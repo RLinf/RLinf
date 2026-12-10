@@ -2336,6 +2336,27 @@ class Worker(metaclass=WorkerMeta):
                     f"{peer_address.get_name()}:\n{traceback.format_exc()}"
                 )
 
+        # A surviving peer may have reset and advanced the group epoch after a
+        # transient init/transport failure without dying; reset locally to rejoin.
+        initialized_epoch = group._initialized_epoch
+        if not dead_peers and initialized_epoch is not None:
+            try:
+                current_epoch = (
+                    self._collective._coll_manager.get_collective_group_epoch(
+                        group_name
+                    )
+                )
+            except Exception:
+                current_epoch = initialized_epoch
+            if current_epoch != initialized_epoch:
+                with self._comm_lock:
+                    current_group = self._collective._name_group_map.get(group_name)
+                    if (
+                        current_group is group
+                        and current_group._initialized_epoch == initialized_epoch
+                    ):
+                        current_group.reset_on_failure(peer_dead=True)
+
         return {"group_name": group_name, "dead_peers": dead_peers}
 
     def on_concerned_worker_death(

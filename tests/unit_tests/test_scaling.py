@@ -4271,6 +4271,8 @@ class TestMasterPortLifecycleOnFailedInit:
         group._worker_addresses = worker_addresses
         group._rank = rank
         group._lock = threading.RLock()
+        group._init_lock = threading.Lock()
+        group._initialized_epoch = None
         group._coll_manager = mock.Mock()
         group._coll_manager.get_collective_group_epoch.return_value = 0
         group._coll_manager.get_collective_group_barrier_count.return_value = world_size
@@ -4308,7 +4310,9 @@ class TestMasterPortLifecycleOnFailedInit:
         group._coll_manager.set_master_port_info.assert_called_once_with(
             "cg-test", 55555
         )
-        group._coll_manager.reset_master_port_info.assert_called_once_with("cg-test")
+        group._coll_manager.reset_master_port_info.assert_called_once_with(
+            "cg-test", expected_port=55555
+        )
         group._mc_group.init.assert_called_once()
 
     def test_rank0_resets_master_port_when_rendezvous_aborts(self):
@@ -4339,7 +4343,9 @@ class TestMasterPortLifecycleOnFailedInit:
             "cg-test", 55555
         )
         # The critical assertion: reset fired despite the raise.
-        group._coll_manager.reset_master_port_info.assert_called_once_with("cg-test")
+        group._coll_manager.reset_master_port_info.assert_called_once_with(
+            "cg-test", expected_port=55555
+        )
         # And the underlying process-group init was never reached.
         group._mc_group.init.assert_not_called()
 
@@ -4358,7 +4364,9 @@ class TestMasterPortLifecycleOnFailedInit:
                 group._init_process_group()
 
         group._coll_manager.set_master_port_info.assert_called_once()
-        group._coll_manager.reset_master_port_info.assert_called_once_with("cg-test")
+        group._coll_manager.reset_master_port_info.assert_called_once_with(
+            "cg-test", expected_port=55555
+        )
 
     def test_rank0_does_not_reset_if_port_was_never_published(self):
         """A failure BEFORE ``set_master_port_info`` must not trigger a reset.
@@ -5360,6 +5368,85 @@ class TestDynamicNodeJoinDiscovery:
             "dead_worker_address": "peer:1",
             "removed_groups": ["cg-self-peer"],
         }
+
+    def test_concurrent_init_process_group_runs_single_rendezvous(self):
+        """Concurrent queue threads must serialize _init_process_group so only one TCPStore is bound."""
+        group = TestMasterPortLifecycleOnFailedInit._make_group(rank=0)
+        entered_init = threading.Event()
+        release_init = threading.Event()
+
+        def slow_mc_init(**_kwargs):
+            entered_init.set()
+            assert release_init.wait(timeout=5.0)
+            group._mc_group.is_initialized = True
+
+        group._mc_group.init.side_effect = slow_mc_init
+        errors: list[BaseException] = []
+
+        def run_init():
+            try:
+                group._init_process_group()
+            except BaseException as exc:
+                errors.append(exc)
+
+        with mock.patch(
+            "torch.distributed.TCPStore",
+            side_effect=lambda **_kw: (
+                TestMasterPortLifecycleOnFailedInit._fake_tcp_store()
+            ),
+        ) as store_cls:
+            t1 = threading.Thread(target=run_init)
+            t1.start()
+            assert entered_init.wait(timeout=5.0)
+
+            t2 = threading.Thread(target=run_init)
+            t2.start()
+            # Give t2 a moment to contend on the init path while t1 is outside _lock.
+            time.sleep(0.05)
+            release_init.set()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+
+        assert not errors
+        assert store_cls.call_count == 1
+        assert group._coll_manager.set_master_port_info.call_count == 1
+        assert group._mc_group.init.call_count == 1
+        assert group._initialized_epoch == 0
+
+    def test_check_collective_group_liveness_resets_on_epoch_advance(self):
+        """Alive peer with an advanced group epoch must still trigger local group reset."""
+        worker = Worker.__new__(Worker)
+        worker._comm_lock = threading.RLock()
+        worker._self_dispatch_lock = threading.Lock()
+        worker._self_dispatched_groups = set()
+        worker._worker_address = WorkerAddress("self", 0)
+        peer_addr = WorkerAddress("peer", 0)
+
+        fake_group = mock.MagicMock()
+        fake_group._initialized_epoch = 0
+        fake_group._group_info = mock.MagicMock(
+            workers=[
+                mock.MagicMock(address=worker._worker_address, unique_id="u-self"),
+                mock.MagicMock(address=peer_addr, unique_id="u-peer"),
+            ]
+        )
+        worker._collective = mock.MagicMock()
+        worker._collective._name_group_map = {"cg-self-peer": fake_group}
+        worker._worker_manager = mock.MagicMock()
+        worker._worker_manager.get_worker_info.return_value = mock.MagicMock(
+            alive=True, actor_name="peer:0", unique_id="u-peer"
+        )
+
+        with mock.patch.object(Worker, "check_worker_alive", return_value=True):
+            # Matching epoch: no reset.
+            worker._collective._coll_manager.get_collective_group_epoch.return_value = 0
+            worker.check_collective_group_liveness("cg-self-peer")
+            fake_group.reset_on_failure.assert_not_called()
+
+            # Peer advanced epoch after transient init/transport failure: reset locally.
+            worker._collective._coll_manager.get_collective_group_epoch.return_value = 1
+            worker.check_collective_group_liveness("cg-self-peer")
+            fake_group.reset_on_failure.assert_called_once_with(peer_dead=True)
 
 
 if __name__ == "__main__":

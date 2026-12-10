@@ -380,6 +380,8 @@ class CollectiveGroup:
         )
         self._logger = logging.getLogger(cur_worker_address.get_name())
         self._lock = threading.Lock()
+        self._init_lock = threading.Lock()
+        self._initialized_epoch: Optional[int] = None
         # Lazily populated sub-groups for the hybrid broadcast path.
         # IPC sub-groups: one per (src_rank, same_device_dst_rank) pair.
         self._ipc_sub_groups: dict[tuple[int, int], "CollectiveGroup"] = {}
@@ -1644,6 +1646,7 @@ class CollectiveGroup:
                 self._mc_group.shutdown(peer_dead=peer_dead)
             self._mc_group = None
             self._group_info = None
+            self._initialized_epoch = None
             self._reset_work_queues()
             self._requeue_saved_work(self._send_work_queues, send_replay_batches)
             self._requeue_saved_work(self._recv_work_queues, recv_replay_batches)
@@ -1679,6 +1682,7 @@ class CollectiveGroup:
             if self._mc_group is mc_group:
                 self._mc_group = None
                 self._group_info = None
+                self._initialized_epoch = None
 
     def _raise_if_rendezvous_should_abort(self, barrier_epoch: int) -> None:
         """Escape hatch for ``_init_process_group``'s rendezvous loops.
@@ -1706,6 +1710,7 @@ class CollectiveGroup:
             stale_group_name = self._group_info.group_name
             self._group_info = None
             self._mc_group = None
+            self._initialized_epoch = None
             raise MCProcessGroupError(
                 f"Collective group {stale_group_name} was reset "
                 f"during rendezvous (epoch {barrier_epoch} -> {current_epoch})"
@@ -1735,6 +1740,7 @@ class CollectiveGroup:
                 stale_unique_id = recorded.unique_id
                 self._group_info = None
                 self._mc_group = None
+                self._initialized_epoch = None
                 # Unblock peers waiting on the old group's epoch barrier.
                 self._coll_manager.unregister_collective_group_if_stale(
                     stale_group_name, address, stale_unique_id
@@ -1754,171 +1760,195 @@ class CollectiveGroup:
         from .multi_channel_pg import MCProcessGroupError
 
         with self._lock:
-            self._init_group()
-            if self._mc_group.is_initialized:
+            if self._mc_group is not None and self._mc_group.is_initialized:
                 return
 
-            from ..cluster import Cluster
+        # Serialize local init across concurrent queue threads without holding
+        # self._lock across blocking store/PG init so reset_on_failure cannot deadlock.
+        with self._init_lock:
+            with self._lock:
+                self._init_group()
+                if self._mc_group.is_initialized:
+                    return
 
-            connect_timeout = timedelta(
-                seconds=Cluster.GROUP_RENDEZVOUS_CONNECT_TIMEOUT_S
-            )
+                from ..cluster import Cluster
 
-            # Read the epoch BEFORE we start publishing/joining so the
-            # rendezvous loops below notice any reset that lands between now
-            # and barrier completion.  Used for both the master-port wait and
-            # the barrier wait.
-            barrier_epoch = self._coll_manager.get_collective_group_epoch(
-                self._group_info.group_name
-            )
-            rendezvous_group_name = self._group_info.group_name
+                connect_timeout = timedelta(
+                    seconds=Cluster.GROUP_RENDEZVOUS_CONNECT_TIMEOUT_S
+                )
 
-            # Track whether rank 0 published a port so cleanup knows whether it
-            # owns resetting the published master port.
-            rank0_published_master_port = False
-            master_port = None
-            store = None
-            try:
-                # Rank 0 binds port=0 on the TCPStore server and publishes its
-                # port BEFORE joining the barrier so no other socket can claim
-                # the port and every non-master reads this epoch's port after
-                # the barrier.
-                if self._rank == 0:
-                    store = dist.TCPStore(
-                        host_name=self._group_info.master_addr,
-                        port=0,
-                        world_size=self._group_info.world_size,
-                        is_master=True,
-                        timeout=connect_timeout,
-                        wait_for_workers=False,
-                    )
-                    master_port = store.port
-                    try:
-                        self._coll_manager.set_master_port_info(
-                            self._group_info.group_name, master_port
+                # Read the epoch BEFORE we start publishing/joining so the
+                # rendezvous loops below notice any reset that lands between now
+                # and barrier completion.  Used for both the master-port wait and
+                # the barrier wait.
+                barrier_epoch = self._coll_manager.get_collective_group_epoch(
+                    self._group_info.group_name
+                )
+                rendezvous_group_name = self._group_info.group_name
+
+                # Track whether rank 0 published a port so cleanup knows whether it
+                # owns resetting the published master port.
+                rank0_published_master_port = False
+                master_port = None
+                store = None
+                try:
+                    # Rank 0 binds port=0 on the TCPStore server and publishes its
+                    # port BEFORE joining the barrier so no other socket can claim
+                    # the port and every non-master reads this epoch's port after
+                    # the barrier.
+                    if self._rank == 0:
+                        store = dist.TCPStore(
+                            host_name=self._group_info.master_addr,
+                            port=0,
+                            world_size=self._group_info.world_size,
+                            is_master=True,
+                            timeout=connect_timeout,
+                            wait_for_workers=False,
                         )
-                    except ValueError as error:
-                        # Another rank unregistered this group concurrently while
-                        # we were binding the store; reset local state and retry.
-                        self._mc_group = None
-                        self._group_info = None
-                        raise MCProcessGroupError(
-                            f"Collective group {rendezvous_group_name} was unregistered "
-                            f"before master port could be published: {error}"
-                        ) from error
-                    rank0_published_master_port = True
+                        master_port = store.port
+                        try:
+                            self._coll_manager.set_master_port_info(
+                                self._group_info.group_name, master_port
+                            )
+                        except ValueError as error:
+                            # Another rank unregistered this group concurrently while
+                            # we were binding the store; reset local state and retry.
+                            self._mc_group = None
+                            self._group_info = None
+                            self._initialized_epoch = None
+                            raise MCProcessGroupError(
+                                f"Collective group {rendezvous_group_name} was unregistered "
+                                f"before master port could be published: {error}"
+                            ) from error
+                        rank0_published_master_port = True
 
-                # Rendezvous before process-group init so all expected workers are present.
-                self._coll_manager.join_collective_group_barrier(
-                    self._group_info.group_name,
-                    barrier_epoch,
-                    self._cur_worker_address.get_name(),
-                )
-                barrier_count = self._coll_manager.get_collective_group_barrier_count(
-                    self._group_info.group_name, barrier_epoch
-                )
-                count = 0
-                while barrier_count < self._group_info.world_size:
-                    time.sleep(0.001)
+                    # Rendezvous before process-group init so all expected workers are present.
+                    self._coll_manager.join_collective_group_barrier(
+                        self._group_info.group_name,
+                        barrier_epoch,
+                        self._cur_worker_address.get_name(),
+                    )
                     barrier_count = (
                         self._coll_manager.get_collective_group_barrier_count(
                             self._group_info.group_name, barrier_epoch
                         )
                     )
-                    count += 1
-                    if count % CollectiveGroup.RENDEZVOUS_ABORT_CHECK_INTERVAL == 0:
-                        self._raise_if_rendezvous_should_abort(barrier_epoch)
-                    if count % Cluster.TIMEOUT_WARN_TIME == 0:
-                        self._logger.warning(
-                            f"Waiting for reconnect barrier of collective group {self._group_info.group_name}: {barrier_count}/{self._group_info.world_size} joined for {count // 1000} seconds"
-                        )
-
-                # Read the master port AFTER the barrier.
-                if self._rank != 0:
                     count = 0
-                    while master_port is None:
-                        master_port = self._coll_manager.get_master_port_info(
-                            self._group_info.group_name
-                        )
-                        if master_port is not None:
-                            break
+                    while barrier_count < self._group_info.world_size:
                         time.sleep(0.001)
+                        barrier_count = (
+                            self._coll_manager.get_collective_group_barrier_count(
+                                self._group_info.group_name, barrier_epoch
+                            )
+                        )
                         count += 1
                         if count % CollectiveGroup.RENDEZVOUS_ABORT_CHECK_INTERVAL == 0:
                             self._raise_if_rendezvous_should_abort(barrier_epoch)
                         if count % Cluster.TIMEOUT_WARN_TIME == 0:
                             self._logger.warning(
-                                f"Waiting for master port for collective group {self._group_info.group_name} to be set for {count // 1000} seconds"
+                                f"Waiting for reconnect barrier of collective group {self._group_info.group_name}: {barrier_count}/{self._group_info.world_size} joined for {count // 1000} seconds"
                             )
 
-                self._logger.debug(
-                    f"Initializing process group for collective group {self._group_info.group_name}, master address {self._group_info.master_addr}, master port {master_port}, world size {self._group_info.world_size}, rank {self._rank}"
+                    # Read the master port AFTER the barrier.
+                    if self._rank != 0:
+                        count = 0
+                        while master_port is None:
+                            master_port = self._coll_manager.get_master_port_info(
+                                self._group_info.group_name
+                            )
+                            if master_port is not None:
+                                break
+                            time.sleep(0.001)
+                            count += 1
+                            if (
+                                count % CollectiveGroup.RENDEZVOUS_ABORT_CHECK_INTERVAL
+                                == 0
+                            ):
+                                self._raise_if_rendezvous_should_abort(barrier_epoch)
+                            if count % Cluster.TIMEOUT_WARN_TIME == 0:
+                                self._logger.warning(
+                                    f"Waiting for master port for collective group {self._group_info.group_name} to be set for {count // 1000} seconds"
+                                )
+
+                    self._logger.debug(
+                        f"Initializing process group for collective group {self._group_info.group_name}, master address {self._group_info.master_addr}, master port {master_port}, world size {self._group_info.world_size}, rank {self._rank}"
+                    )
+                except BaseException:
+                    if rank0_published_master_port:
+                        self._coll_manager.reset_master_port_info(
+                            rendezvous_group_name, expected_port=master_port
+                        )
+                    raise
+
+                # Capture init parameters; blocking TCPStore connect, store sync,
+                # and process-group init run below WITHOUT ``self._lock`` held.
+                mc_group = self._mc_group
+                init_master_addr = self._group_info.master_addr
+                init_world_size = self._group_info.world_size
+                init_rank = self._rank
+                init_group_name = self._group_info.group_name
+                # The torch process-group name must be UNIQUE per rendezvous attempt.
+                init_pg_name = f"{init_group_name}@e{barrier_epoch}"
+
+            # Run the blocking rendezvous/init OUTSIDE ``self._lock`` so peer-death
+            # resets are not blocked while waiting on the store or process group.
+            try:
+                if store is None:
+                    store = dist.TCPStore(
+                        host_name=init_master_addr,
+                        port=master_port,
+                        world_size=init_world_size,
+                        is_master=False,
+                        timeout=connect_timeout,
+                        wait_for_workers=False,
+                    )
+
+                # Wait until every rank has joined the store before initializing
+                # process groups and clearing the published master port.
+                if store.add("__rlinf_init_workers__", 1) == init_world_size:
+                    store.set("__rlinf_init_ready__", "1")
+                store.wait(["__rlinf_init_ready__"], connect_timeout)
+
+                mc_group.init(
+                    world_size=init_world_size,
+                    rank=init_rank,
+                    group_name=init_pg_name,
+                    options=options,
+                    store=store,
                 )
-            except BaseException:
+            except MCProcessGroupError:
+                self._reset_group_for_rendezvous_retry(mc_group, init_group_name)
+                raise
+            except Exception as error:
+                self._reset_group_for_rendezvous_retry(mc_group, init_group_name)
+                raise MCProcessGroupError(
+                    f"Process group init for collective group {init_group_name} "
+                    f"failed: {error}"
+                ) from error
+            finally:
                 if rank0_published_master_port:
                     self._coll_manager.reset_master_port_info(
-                        rendezvous_group_name, expected_port=master_port
+                        init_group_name, expected_port=master_port
                     )
-                raise
-
-            # Capture init parameters; blocking TCPStore connect, store sync,
-            # and process-group init run below WITHOUT ``self._lock`` held.
-            mc_group = self._mc_group
-            init_master_addr = self._group_info.master_addr
-            init_world_size = self._group_info.world_size
-            init_rank = self._rank
-            init_group_name = self._group_info.group_name
-            # The torch process-group name must be UNIQUE per rendezvous attempt.
-            init_pg_name = f"{init_group_name}@e{barrier_epoch}"
-
-        # Run the blocking rendezvous/init OUTSIDE ``self._lock`` so peer-death
-        # resets are not blocked while waiting on the store or process group.
-        try:
-            if store is None:
-                store = dist.TCPStore(
-                    host_name=init_master_addr,
-                    port=master_port,
-                    world_size=init_world_size,
-                    is_master=False,
-                    timeout=connect_timeout,
-                    wait_for_workers=False,
-                )
-
-            # Wait until every rank has joined the store before initializing
-            # process groups and clearing the published master port.
-            if store.add("__rlinf_init_workers__", 1) == init_world_size:
-                store.set("__rlinf_init_ready__", "1")
-            store.wait(["__rlinf_init_ready__"], connect_timeout)
-
-            mc_group.init(
-                world_size=init_world_size,
-                rank=init_rank,
-                group_name=init_pg_name,
-                options=options,
-                store=store,
-            )
-        except MCProcessGroupError:
-            self._reset_group_for_rendezvous_retry(mc_group, init_group_name)
-            raise
-        except Exception as error:
-            self._reset_group_for_rendezvous_retry(mc_group, init_group_name)
-            raise MCProcessGroupError(
-                f"Process group init for collective group {init_group_name} "
-                f"failed: {error}"
-            ) from error
-        finally:
-            if rank0_published_master_port:
-                self._coll_manager.reset_master_port_info(
-                    init_group_name, expected_port=master_port
-                )
-        with self._lock:
-            if self._mc_group is not mc_group:
+            orphaned = False
+            with self._lock:
+                if self._mc_group is not mc_group:
+                    orphaned = True
+                else:
+                    self._initialized_epoch = barrier_epoch
+            if orphaned:
+                try:
+                    mc_group.shutdown(peer_dead=True)
+                except Exception:
+                    pass
                 raise MCProcessGroupError(
                     f"Collective group {init_group_name} was reset during "
                     "initialization; retrying"
                 )
 
-        self._logger.debug(f"Process group {init_group_name} initialized successfully.")
+            self._logger.debug(
+                f"Process group {init_group_name} initialized successfully."
+            )
 
     @contextmanager
     def _track_payload_time(self, work: Optional[AsyncFuncWork]):
