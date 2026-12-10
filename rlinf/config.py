@@ -28,7 +28,7 @@ from omegaconf.dictconfig import DictConfig
 
 # Register built-in physical robots before parsing cluster hardware configs.
 import rlinf.robotics.robots  # noqa: F401
-from rlinf.envs import SupportedEnvType
+from rlinf.envs import EVAL_CONFIG_RESOLVERS, SupportedEnvType
 from rlinf.envs.layout import EnvLayout, EnvSpec
 from rlinf.scheduler.cluster import Cluster
 from rlinf.utils.fsdp_config import validate_fsdp_wrapper_config
@@ -1400,11 +1400,10 @@ def validate_eval_env_cfg(
         The number of eval envs each env worker runs per pipeline stage.
     """
     for eval_env_cfg in EnvLayout.env_cfgs(cfg.env.eval, "env.eval").values():
-        if eval_env_cfg.env_type == "behavior2026":
-            from rlinf.envs.sim.behavior.utils import resolve_step_limits
-
+        resolver = EVAL_CONFIG_RESOLVERS.get(eval_env_cfg.env_type)
+        if resolver is not None:
             with open_dict(eval_env_cfg):
-                resolve_step_limits(eval_env_cfg, num_action_chunks)
+                resolver(eval_env_cfg, num_action_chunks)
     resolve_env_mode_cfg(cfg.env.eval, "env.eval", env_world_size)
     assert cfg.env.eval.total_num_envs > 0, (
         "Total number of parallel environments for evaluation must be greater than 0"

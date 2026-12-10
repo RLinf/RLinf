@@ -65,7 +65,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval_2025 \
+         bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval \
            rollout.model.model_path=./RLinf-Pi0-Behavior
 
    .. tab-item:: 2026 · OpenPI π₀.₅
@@ -109,7 +109,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh behavior2026 \
+         bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval_2026 \
            rollout.model.model_path=./RLinf-Pi05-BEHAVIOR-1K-PT50-CS32
 
       This evaluates the base layout for ``turning_on_radio``. For a public instance, use the command under Advanced Usage below.
@@ -133,7 +133,7 @@ Convert third-party OpenPI checkpoints (such as OpenPI-Comet) to PyTorch format 
       * - Config file
         - Env preset
         - Model
-      * - ``behavior_openpi_pi05_eval_2025.yaml``
+      * - ``behavior_openpi_pi05_eval.yaml``
         - ``behavior_r1pro``
         - π₀.₅ (``openpi``)
       * - ``behavior_openpi_pi05_eval_2026.yaml``
@@ -167,7 +167,7 @@ Convert third-party OpenPI checkpoints (such as OpenPI-Comet) to PyTorch format 
       * - ``rollout_epoch``
         - Eval rounds averaged into final metrics; both year presets default to ``4``.
       * - ``max_episode_steps``
-        - Max steps per trajectory: ``4096`` in the 2025 preset. The 2026 default is ``null``, which uses the selected task's official limit.
+        - The 2025 preset allows 4,096 steps per episode. With the 2026 default of ``null``, RLinf uses ``int(1.5 * length) + 1``, where ``length`` is the mean demonstration length in the task metadata.
       * - ``max_steps_per_rollout_epoch``
         - Steps per rollout round; must be divisible by ``rollout.model.num_action_chunks``. The 2026 default is ``null``, which rounds the episode limit up to a full action chunk.
       * - ``num_env_subprocess``
@@ -204,25 +204,24 @@ Convert third-party OpenPI checkpoints (such as OpenPI-Comet) to PyTorch format 
 
    .. code-block:: bash
 
-      bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval_2025 \
+      bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval \
         rollout.model.model_path=./RLinf-Pi0-Behavior \
         env.eval.omni_config.task.activity_name=picking_up_trash
 
-      bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval_2025 \
+      bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval \
         rollout.model.model_path=./RLinf-Pi0-Behavior \
         env.eval.total_num_envs=4 \
         env.eval.num_env_subprocess=2
 
    **Evaluate public instance 301 (2026)**
 
-   Set the full scene template and the directory of saved instance states. The task name remains ``turning_on_radio``.
+   The preset loads the radio scene. Point ``activity_instance_dir`` to the directory containing the cached radio states and select instance 301.
 
    .. code-block:: bash
 
-      bash evaluations/run_eval.sh behavior2026 \
+      bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval_2026 \
         rollout.model.model_path=./RLinf-Pi05-BEHAVIOR-1K-PT50-CS32 \
-        +env.eval.omni_config.scene.scene_instance="$OMNIGIBSON_DATA_PATH/2026-challenge-task-instances/scene_test/public/house_double_floor_lower/json/house_double_floor_lower_task_turning_on_radio_0_301_template.json" \
-        env.eval.omni_config.task.activity_instance_dir="$OMNIGIBSON_DATA_PATH/2026-challenge-task-instances/scene_test/public/house_double_floor_lower/json" \
+        env.eval.omni_config.task.activity_instance_dir="$OMNIGIBSON_DATA_PATH/2026-challenge-task-instances/scene_test/public/house_double_floor_lower/json/house_double_floor_lower_task_turning_on_radio_instances" \
         env.eval.omni_config.task.activity_instance_id=301
 
    **Random offline instance sampling (2025)**

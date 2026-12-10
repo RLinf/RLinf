@@ -882,6 +882,43 @@ jobs:
           rm -rf .venv
           rm -rf /tmp/tmp*
 
+  embodied-openpi-behavior-2026-eval-test:
+    runs-on: embodied
+    env:
+      OMNIGIBSON_DATA_PATH: ${{ vars.BEHAVIOR_2026_DATA_PATH || '/workspace/dataset/behavior-2026-data' }}
+      MODEL_PATH: ${{ vars.BEHAVIOR_2026_MODEL_PATH || '/workspace/dataset/ci_behavior/model' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install BEHAVIOR 2026
+        run: |
+          unset UV_DEFAULT_INDEX
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          bash requirements/install.sh embodied --model openpi --env behavior2026
+
+      - name: Evaluate a cached radio instance for 33 steps
+        timeout-minutes: 30
+        run: |
+          unset PYTHONPATH
+          source .venv-behavior2026/bin/activate
+          python -m pytest -q tests/unit_tests/test_envs.py tests/unit_tests/test_models.py -k test_behavior_
+          instances="$OMNIGIBSON_DATA_PATH/2026-challenge-task-instances/scene_test/public/house_double_floor_lower/json"
+          bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval_2026 \
+            '~cluster.component_placement' '+cluster.component_placement={rollout:0,env:1}' \
+            runner.max_epochs=1 \
+            env.eval.total_num_envs=1 env.eval.rollout_epoch=1 env.eval.video_cfg.save_video=false \
+            env.eval.max_episode_steps=33 env.eval.max_steps_per_rollout_epoch=64 \
+            env.eval.omni_config.task.activity_instance_id=303 \
+            "env.eval.omni_config.task.activity_instance_dir=$instances/house_double_floor_lower_task_turning_on_radio_instances" \
+            ++env.eval.omni_config.scene.scene_instance=house_double_floor_lower_task_turning_on_radio_0_0_template \
+            "rollout.model.model_path='$MODEL_PATH'"
+
+      - name: Clean up
+        if: always()
+        run: rm -rf .venv-behavior2026
+
   embodied-gr00t-maniskill-libero-test:
     runs-on: embodied
     steps:

@@ -67,6 +67,8 @@ rollout:
 
   model:
     model_path: /path/to/RLinf-Pi05-BEHAVIOR-1K-PT50-CS32
+    openpi_data:
+      norm_stats_path: ${rollout.model.model_path}/assets/behavior-1k/2025-challenge-demos/norm_stats.json
     add_value_head: False
     action_dim: 23
     num_action_chunks: 32

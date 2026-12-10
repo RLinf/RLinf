@@ -14,8 +14,12 @@
 
 import warnings
 from enum import Enum
+from typing import TYPE_CHECKING
 
 from rlinf.utils.robosuite_compat import install_robosuite_egl_device_shim
+
+if TYPE_CHECKING:
+    from omegaconf import DictConfig
 
 # Must run before any simulator is imported, in worker processes and in the
 # simulator subprocesses they spawn alike. See ``rlinf.utils.robosuite_compat``.
@@ -80,6 +84,15 @@ class SupportedEnvType(Enum):
             )
             return cls.WORLD_MODEL
         return None
+
+
+def _resolve_behavior2026_limits(cfg: "DictConfig", chunk_size: int) -> None:
+    from rlinf.envs.sim.behavior.utils import resolve_step_limits
+
+    resolve_step_limits(cfg, chunk_size)
+
+
+EVAL_CONFIG_RESOLVERS = {"behavior2026": _resolve_behavior2026_limits}
 
 
 def get_env_cls(env_type: str, env_cfg=None):

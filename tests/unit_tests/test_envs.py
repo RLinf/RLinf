@@ -806,13 +806,13 @@ def test_behavior_2026_resets_missing_pose_to_selected_scene_template(
     assert settle.call_args_list == [mock.call(env, [1])] * 3
 
 
-@pytest.mark.parametrize("listed", [False, True], ids=["single", "heterogeneous"])
+@pytest.mark.parametrize("legacy_type", [None, "behavior", "behavior2025"])
 @pytest.mark.parametrize(
     "episode,budget,expected",
     [(None, None, (3226, 3232)), (33, None, (33, 64)), (65, 32, (65, 32))],
 )
 def test_behavior_step_limits_are_resolved_by_eval_config_validation(
-    monkeypatch, tmp_path, listed, episode, budget, expected
+    monkeypatch, tmp_path, legacy_type, episode, budget, expected
 ):
     metadata = tmp_path / "2026-challenge-task-instances/metadata"
     metadata.mkdir(parents=True)
@@ -827,23 +827,26 @@ def test_behavior_step_limits_are_resolved_by_eval_config_validation(
         max_steps_per_rollout_epoch=budget,
         omni_config={"task": {"activity_name": "turning_on_radio"}},
     )
-    legacy = _env(
-        "behavior2025", 4, max_episode_steps=4096, max_steps_per_rollout_epoch=4096
-    )
-    mode = {"envs": {"behavior": behavior, "legacy": legacy}} if listed else behavior
+    mode = behavior
+    if legacy_type:
+        # Legacy rollout budgets can span episodes without the 2026 chunk cap.
+        legacy = _env(
+            legacy_type, 4, max_episode_steps=33, max_steps_per_rollout_epoch=4096
+        )
+        mode = {"envs": {"behavior": behavior, "legacy": legacy}}
     cfg = OmegaConf.create({"env": {"eval": mode}})
     OmegaConf.set_struct(cfg, True)
 
     validate_eval_env_cfg(cfg, env_world_size=2, stage_num=1, num_action_chunks=32)
 
     configs = EnvLayout.env_cfgs(cfg.env.eval, "env.eval")
-    behavior_cfg = configs["env.eval.envs.behavior" if listed else "env.eval"]
+    behavior_cfg = configs["env.eval.envs.behavior" if legacy_type else "env.eval"]
     assert (
         behavior_cfg.max_episode_steps,
         behavior_cfg.max_steps_per_rollout_epoch,
     ) == expected
-    if listed:
-        assert cfg.env.eval.envs.legacy.max_episode_steps == 4096
+    if legacy_type:
+        assert cfg.env.eval.envs.legacy.max_episode_steps == 33
         assert cfg.env.eval.envs.legacy.max_steps_per_rollout_epoch == 4096
 
 
@@ -1009,3 +1012,27 @@ def test_behavior_scene_query_returns_only_selected_row(
     )
     assert record["obb_world"]["center"] == center.tolist()
     assert record["aabb_world"]["min"] == (center - 1).tolist()
+
+
+def test_behavior_fixed_eval_stops_at_the_episode_limit(behavior_sharded_slice):
+    env, _ = behavior_sharded_slice
+    env._fixed_eval, env._steps_since_reset = True, 32
+    env.cfg = SimpleNamespace(max_episode_steps=33)
+    env.max_episode_steps = torch.tensor(33)
+    env.auto_reset = env.ignore_terminations = False
+    env.reward_coef = 1.0
+    env._init_metrics()
+    # The two simulator rows time out on the only remaining action.
+    timeouts = torch.ones(env.num_envs, dtype=torch.bool)
+    env.pool.env_chunk_step_slice = mock.Mock(
+        return_value=([None], [torch.zeros(2)], [~timeouts], [timeouts], [[{}, {}]])
+    )
+    chunk = torch.arange(64).reshape(2, 32, 1)
+    _, _, terminated, truncated, _ = env.chunk_step(chunk)
+
+    stepped = env.pool.env_chunk_step_slice.call_args.args[-1]
+    torch.testing.assert_close(stepped, chunk[:, :1])
+    assert not terminated.any() and truncated.all()
+    with pytest.raises(RuntimeError, match="Reset"):
+        env.chunk_step(chunk)
+    assert env.pool.env_chunk_step_slice.call_count == 1

@@ -724,7 +724,7 @@ configure_nvidia() {
     _rest=${_torch_ver#*.}
     _tmin=${_rest%%.*}
     if [ -n "$_torch_ver" ] && [[ "$_tmaj" =~ ^[0-9]+$ ]] && [[ "$_tmin" =~ ^[0-9]+$ ]] \
-        && { [ "$_tmaj" -gt 2 ] || { [ "$_tmaj" -eq 2 ] && [ "$_tmin" -ge 11 ]; }; }; then
+        && { [ "$_tmaj" -gt 2 ] || { [ "$_tmaj" -eq 2 ] && [ "$_tmin" -ge 11 ]; } || [[ "$BEHAVIOR_YEAR" == 2026 ]]; }; then
         local _cpu_only=0
         # An explicit UV_TORCH_BACKEND=cuXXX wins over driver detection, for
         # hosts with CUDA forward-compatibility libraries installed.
@@ -754,6 +754,10 @@ configure_nvidia() {
             if [ "$_tag_rc" -eq 2 ]; then
                 exit 1
             fi
+        fi
+        if [[ "$BEHAVIOR_YEAR" == 2026 ]] && { [[ "$_tag_rc" != 0 ]] || [[ "$UV_TORCH_BACKEND" != auto && "$UV_TORCH_BACKEND" != "$_cuda_tag" ]]; }; then
+            echo "No CUDA build of Torch $_torch_ver matches the requested NVIDIA backend ${UV_TORCH_BACKEND}." >&2
+            return 1
         fi
         if [ "$_cpu_only" -eq 1 ]; then
             PLATFORM_TORCH_STR=""
@@ -4008,27 +4012,18 @@ install_behavior2026_env() {
         git -C "$behavior_dir" checkout --detach "$ref"
     fi
 
-    local cuda_tag="${UV_TORCH_BACKEND:-auto}" cuda_limit cuda_version
-    if [[ "$cuda_tag" == auto ]]; then
-        cuda_limit=$(detect_nvidia_driver_max_cuda) || cuda_limit=$(python -c 'import torch; print((torch.version.cuda or "12.8").replace(".", ""))')
-        cuda_tag=$(detect_nvidia_torch_cuda_tag 2.7.0 https://download.pytorch.org/whl "$cuda_limit") || return 1
+    local cuda_version
+    cuda_version=$(python -c 'import torch; print(torch.version.cuda or "")')
+    local -a sdk_env=()
+    if [ "$USE_MIRRORS" -eq 1 ]; then
+        sdk_env+=("PIP_INDEX_URL=${PIP_INDEX_URL:-$UV_DEFAULT_INDEX}")
     fi
-    case "$cuda_tag" in
-        cu118) cuda_version=11.8 ;;
-        cu126) cuda_version=12.6 ;;
-        cu128) cuda_version=12.8 ;;
-        *) echo "behavior2026 requires a Torch 2.7.0 CUDA wheel (cu118, cu126 or cu128); got $cuda_tag." >&2; return 1 ;;
-    esac
-    export UV_TORCH_BACKEND="$cuda_tag"
     export OMNI_KIT_ACCEPT_EULA=YES
     if ! grep -q '^export OMNI_KIT_ACCEPT_EULA=' "$VENV_DIR/bin/activate" 2>/dev/null; then
         echo "export OMNI_KIT_ACCEPT_EULA=YES" >> "$VENV_DIR/bin/activate"
     fi
     pushd "$behavior_dir" >/dev/null
-    # The SDK checks public Torch versions only. Select matching CUDA builds before setup.
-    python -m pip install --index-url "https://download.pytorch.org/whl/$cuda_tag" \
-        "torch==2.7.0+$cuda_tag" "torchvision==0.22.0+$cuda_tag" "torchaudio==2.7.0+$cuda_tag"
-    ./setup.sh --cuda-version "$cuda_version" --omnigibson --bddl --joylo --confirm-no-conda --accept-nvidia-eula
+    env "${sdk_env[@]}" ./setup.sh --cuda-version "$cuda_version" --omnigibson --bddl --joylo --confirm-no-conda --accept-nvidia-eula
     uv pip install "warp-lang==1.12.0" "dm_tree>=0.1.9" "hydra-core>=1.3.2" "msgpack>=1.1.0" "gspread>=6.2.1" "open3d>=0.19.0" av "numpy<2"
     popd >/dev/null
     uv pip uninstall flash-attn || true

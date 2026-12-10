@@ -100,7 +100,7 @@
    * - ``--model``\ （:doc:`WAM / VLM / 生成 <../examples/vla_wam_index>`）
      - ``cosmos3``、``diffusion``、``dreamzero``、``fastwam``、``qwen3_vl``、``sglang``
    * - ``--env``\ （:doc:`仿真器 <../examples/simulators_index>`）
-     - ``behavior``、``calvin``、``d4rl``、``embodichain``、``frankasim``、``genesis``、``geniesim``、``habitat``、``isaaclab``、``libero``、``liberoplus``、``liberopro``、``maniskill_libero``、``metaworld``、``mujoco_warp``、``polaris``、``robocasa``、``robocasa365``、``robodojo``、``robolab``、``robotwin``、``roboverse``、``simple``、``supermimic``
+     - ``behavior``、``behavior2025``、``behavior2026``、``calvin``、``d4rl``、``embodichain``、``frankasim``、``genesis``、``geniesim``、``habitat``、``isaaclab``、``libero``、``liberoplus``、``liberopro``、``maniskill_libero``、``metaworld``、``mujoco_warp``、``polaris``、``robocasa``、``robocasa365``、``robodojo``、``robolab``、``robotwin``、``roboverse``、``simple``、``supermimic``
    * - ``--env``\ （:doc:`世界模型 <../examples/world_model_index>`）
      - ``opensora``、``wan``
    * - ``--env``\ （:doc:`真机 <../examples/real_world_index>`）
@@ -123,7 +123,7 @@
       * - ``--venv <dir>``
         - 指定虚拟环境目录（默认 ``.venv``）。
       * - ``--python <version>``
-        - 按需指定 Python 版本（如 ``behavior`` 和 ``d4rl`` 需要 ``3.10``）。
+        - 按需指定 Python 版本。BEHAVIOR 2025 和 ``d4rl`` 使用 Python 3.10，BEHAVIOR 2026 使用 Python 3.11.14。
       * - ``--no-root``
         - 跳过 ``sudo`` 系统库安装，适合已预装系统依赖的主机。
       * - ``--no-flash-attn`` / ``--no-apex``

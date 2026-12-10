@@ -65,7 +65,7 @@ BEHAVIOR-1K 是基于 OmniGibson 与 Isaac Sim 的大规模家居场景仿真基
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval_2025 \
+         bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval \
            rollout.model.model_path=./RLinf-Pi0-Behavior
 
    .. tab-item:: 2026 · OpenPI π₀.₅
@@ -109,7 +109,7 @@ BEHAVIOR-1K 是基于 OmniGibson 与 Isaac Sim 的大规模家居场景仿真基
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh behavior2026 \
+         bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval_2026 \
            rollout.model.model_path=./RLinf-Pi05-BEHAVIOR-1K-PT50-CS32
 
       默认评测 ``turning_on_radio`` 的基础布局。固定公开实例的评测命令见下方“进阶用法”。
@@ -133,7 +133,7 @@ BEHAVIOR-1K 是基于 OmniGibson 与 Isaac Sim 的大规模家居场景仿真基
       * - 配置文件
         - 环境预设
         - 模型
-      * - ``behavior_openpi_pi05_eval_2025.yaml``
+      * - ``behavior_openpi_pi05_eval.yaml``
         - ``behavior_r1pro``
         - π₀.₅（``openpi``）
       * - ``behavior_openpi_pi05_eval_2026.yaml``
@@ -167,7 +167,7 @@ BEHAVIOR-1K 是基于 OmniGibson 与 Isaac Sim 的大规模家居场景仿真基
       * - ``rollout_epoch``
         - 评测轮次，多轮指标取平均；两版预设均为 ``4``。
       * - ``max_episode_steps``
-        - 单条轨迹步数上限。2025 预设为 ``4096``；2026 默认为 ``null``，按所选任务读取官方上限。
+        - 2025 预设的单回合上限为 4,096 步。2026 默认为 ``null``，RLinf 按 ``int(1.5 * length) + 1`` 计算上限，``length`` 是任务元数据中的平均演示步数。
       * - ``max_steps_per_rollout_epoch``
         - 每轮 rollout 的总交互步数，须能被 ``rollout.model.num_action_chunks`` 整除。2026 默认为 ``null``，将轨迹上限向上取整到完整动作块。
       * - ``num_env_subprocess``
@@ -204,25 +204,24 @@ BEHAVIOR-1K 是基于 OmniGibson 与 Isaac Sim 的大规模家居场景仿真基
 
    .. code-block:: bash
 
-      bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval_2025 \
+      bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval \
         rollout.model.model_path=./RLinf-Pi0-Behavior \
         env.eval.omni_config.task.activity_name=picking_up_trash
 
-      bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval_2025 \
+      bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval \
         rollout.model.model_path=./RLinf-Pi0-Behavior \
         env.eval.total_num_envs=4 \
         env.eval.num_env_subprocess=2
 
    **评测公开实例 301（2026）**
 
-   指定完整场景模板和实例状态目录，任务名保持为 ``turning_on_radio``。
+   预设会加载收音机场景。将 ``activity_instance_dir`` 指向存放收音机实例状态的目录，然后选择实例 301。
 
    .. code-block:: bash
 
-      bash evaluations/run_eval.sh behavior2026 \
+      bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval_2026 \
         rollout.model.model_path=./RLinf-Pi05-BEHAVIOR-1K-PT50-CS32 \
-        +env.eval.omni_config.scene.scene_instance="$OMNIGIBSON_DATA_PATH/2026-challenge-task-instances/scene_test/public/house_double_floor_lower/json/house_double_floor_lower_task_turning_on_radio_0_301_template.json" \
-        env.eval.omni_config.task.activity_instance_dir="$OMNIGIBSON_DATA_PATH/2026-challenge-task-instances/scene_test/public/house_double_floor_lower/json" \
+        env.eval.omni_config.task.activity_instance_dir="$OMNIGIBSON_DATA_PATH/2026-challenge-task-instances/scene_test/public/house_double_floor_lower/json/house_double_floor_lower_task_turning_on_radio_instances" \
         env.eval.omni_config.task.activity_instance_id=301
 
    **使用离线 instance 随机采样（2025）**
