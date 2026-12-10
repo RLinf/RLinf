@@ -108,7 +108,7 @@
    * - ``--engine``
      - ``sglang``\ （``agentic`` 默认）、``vllm``\ （``agentic``）、``phyai``\ （``embodied`` 搭配 ``--model openpi --env libero``）
    * - ``--platform``
-     - ``nvidia``\ （默认）、``amd``、``ascend``、``musa``、``kunlun``、``biren``、``metax``\ （Intel XPU 使用 PyTorch XPU 环境，暂未通过 ``--platform`` 选项安装，详见 :ref:`硬件支持矩阵 <model-hardware-support>`）
+     - ``nvidia``\ （默认）、``amd``、``ascend``、``musa``、``kunlun``、``biren``、``metax``、``iluvatar``\ （``iluvatar`` 沿用已安装的天数智芯 CoreX PyTorch；Intel XPU 使用 PyTorch XPU 环境，没有 ``--platform`` 取值，详见 :ref:`硬件支持矩阵 <model-hardware-support>`）
 
 .. dropdown:: 更多安装参数（可选）
 
@@ -158,7 +158,7 @@
      - 大规模分离式与混合式训练、Megatron + SGLang / vLLM、世界模型
      - :doc:`多节点训练 <../guides/multi_node>`
 
-除 NVIDIA GPU 外，RLinf 还支持 AMD ROCm、华为昇腾 CANN、摩尔线程 MUSA、Intel XPU、昆仑芯 XPU、沐曦 MACA 与壁仞 SUPA。已验证的模型与环境组合见 :ref:`硬件支持矩阵 <model-hardware-support>`。
+除 NVIDIA GPU 外，RLinf 还支持 AMD ROCm、华为昇腾 CANN、摩尔线程 MUSA、Intel XPU、昆仑芯 XPU、沐曦 MACA、壁仞 SUPA 与天数智芯 CoreX。已验证的模型与环境组合见 :ref:`硬件支持矩阵 <model-hardware-support>`。
 
 .. list-table:: 软件环境
    :header-rows: 1

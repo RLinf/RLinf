@@ -202,12 +202,12 @@ RLinf ships built-in runners for sync/async embodied RL, reasoning, agents, SFT,
 3. Core Abstractions: Hardware, Robotics & Registries
 -----------------------------------------------------
 
-The same color-coded workers map onto any hardware topology through ``cluster.component_placement``—from one shared GPU to eight accelerator vendors and physical robot hosts. On real robots, modular parts snap into one Robot object with a single read/write API shared across self-check, data collection, online RL, and real-world evaluation.
+The same color-coded workers map onto any hardware topology through ``cluster.component_placement``—from one shared GPU to nine accelerator vendors and physical robot hosts. On real robots, modular parts snap into one Robot object with a single read/write API shared across self-check, data collection, online RL, and real-world evaluation.
 
 .. raw:: html
 
    <div style="margin: 1.25rem 0;">
-     <svg viewBox="0 0 920 308" width="100%" role="img" aria-label="Left: Hardware placement across GPUs, 8 accelerators, and robot hosts. Right: Modular robotics parts snapping into one Robot API." style="display:block;max-width:920px;margin:0 auto;background:transparent;font-family:var(--pst-font-family-base,Inter,sans-serif);">
+     <svg viewBox="0 0 920 340" width="100%" role="img" aria-label="Left: Hardware placement across GPUs, 9 accelerators, and robot hosts. Right: Modular robotics parts snapping into one Robot API." style="display:block;max-width:920px;margin:0 auto;background:transparent;font-family:var(--pst-font-family-base,Inter,sans-serif);">
        <defs>
          <marker id="w2-pur-en" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
            <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--pst-color-primary, #6d28d9)"/>
@@ -260,29 +260,32 @@ The same color-coded workers map onto any hardware topology through ``cluster.co
 
        <!-- Hardware Abstraction Rail -->
        <rect x="16" y="220" width="416" height="24" rx="12" fill="var(--rlinf-nav-active-bg, rgba(109,40,217,0.12))"/>
-       <text x="224" y="236" text-anchor="middle" font-size="11" font-weight="700" fill="var(--pst-color-primary, #6d28d9)">Hardware Layer  ·  8 Accelerator Backends</text>
+       <text x="224" y="236" text-anchor="middle" font-size="11" font-weight="700" fill="var(--pst-color-primary, #6d28d9)">Hardware Layer  ·  9 Accelerator Backends</text>
 
-       <!-- 8 Vendor Pills (2 rows of 4) -->
-       <rect x="16" y="252" width="98" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
-       <text x="65" y="267" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">NVIDIA CUDA</text>
-       <rect x="122" y="252" width="98" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
-       <text x="171" y="267" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">AMD ROCm</text>
-       <rect x="228" y="252" width="98" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
-       <text x="277" y="267" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">Ascend CANN</text>
-       <rect x="334" y="252" width="98" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
-       <text x="383" y="267" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">MUSA</text>
+       <!-- 9 Vendor Pills (3 rows of 3) -->
+       <rect x="16" y="252" width="132" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
+       <text x="82" y="267" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">NVIDIA CUDA</text>
+       <rect x="158" y="252" width="132" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
+       <text x="224" y="267" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">AMD ROCm</text>
+       <rect x="300" y="252" width="132" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
+       <text x="366" y="267" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">Ascend CANN</text>
 
-       <rect x="16" y="280" width="98" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
-       <text x="65" y="295" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">Intel XPU</text>
-       <rect x="122" y="280" width="98" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
-       <text x="171" y="295" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">Kunlunxin</text>
-       <rect x="228" y="280" width="98" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
-       <text x="277" y="295" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">MetaX</text>
-       <rect x="334" y="280" width="98" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
-       <text x="383" y="295" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">Biren</text>
+       <rect x="16" y="280" width="132" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
+       <text x="82" y="295" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">MUSA</text>
+       <rect x="158" y="280" width="132" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
+       <text x="224" y="295" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">Intel XPU</text>
+       <rect x="300" y="280" width="132" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
+       <text x="366" y="295" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">Kunlunxin</text>
+
+       <rect x="16" y="308" width="132" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
+       <text x="82" y="323" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">MetaX</text>
+       <rect x="158" y="308" width="132" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
+       <text x="224" y="323" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">Biren</text>
+       <rect x="300" y="308" width="132" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
+       <text x="366" y="323" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">Iluvatar</text>
 
        <!-- Center Divider -->
-       <line x1="460" y1="16" x2="460" y2="298" stroke="var(--rlinf-border, #e2e8f0)" stroke-width="1.5" stroke-dasharray="4 4"/>
+       <line x1="460" y1="16" x2="460" y2="330" stroke="var(--rlinf-border, #e2e8f0)" stroke-width="1.5" stroke-dasharray="4 4"/>
 
        <!-- RIGHT PANEL: Robotics Composable Bricks -->
        <text x="488" y="22" font-size="13.5" font-weight="700" fill="var(--pst-color-text-base, #0f172a)">Robotics Composable Interface</text>
