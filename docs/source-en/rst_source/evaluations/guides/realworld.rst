@@ -61,7 +61,7 @@ Run ``ray status`` to confirm both nodes are online before launching below.
 Setup and Run
 -------------
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
 
 .. tab-set::
 
@@ -74,13 +74,14 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **2. Launch from the GPU Head Node**
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh realworld realworld_pnp_eval \
+         rlinf eval realworld_pnp_eval \
            rollout.model.model_path=./pi0-model \
            runner.ckpt_path=./full_weights.pt
 
@@ -93,13 +94,14 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **2. Launch**
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh realworld realworld_eval \
+         rlinf eval realworld_eval \
            rollout.model.model_path=./pi0-sft-model
 
    .. tab-item:: Dual Franka RTC (π₀.₅)
@@ -111,13 +113,14 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **2. Launch**
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh realworld realworld_dual_franka_pi05_RTC \
+         rlinf eval realworld_dual_franka_pi05_RTC \
            rollout.model.model_path=./pi05-dual-franka
 
 .. _realworld-eval-config:
@@ -154,6 +157,9 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       * - ``realworld_dual_yam_openpi_pi05_eval.yaml``
         - Dual YAM (2 nodes)
         - π₀.₅
+      * - ``realworld_ur5e_openpi_pi05_eval.yaml``
+        - :doc:`UR5e <../../examples/embodied/ur5e>` (1 workstation)
+        - π₀.₅
 
    Core fields to update in real-robot configs:
 
@@ -164,11 +170,11 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       * - Field
         - Notes
       * - ``cluster.node_groups`` / ``component_placement``
-        - Set ``robot_ip`` and align ``node_ranks`` with each host's ``RLINF_NODE_RANK`` (``env`` on robot node, ``rollout`` on GPU node).
+        - Align ``node_ranks`` with each host's ``RLINF_NODE_RANK``. For UR5e, set ``robot_ip`` and ``camera_serials`` in the node group's ``hardware.configs`` entry.
       * - ``env.eval.override_cfg``
-        - Set ``camera_serials``, ``task_description`` (must match SFT), and ``target_ee_pose`` (plus ``reset_ee_pose`` and pose limits for ``FrankaEnv-v1``).
+        - Match ``task_description`` to SFT. Follow the task recipe for camera mapping, reset pose, and workspace limits.
       * - ``rollout.model.model_path`` / ``runner.ckpt_path``
-        - Base model directory containing ``norm_stats.json`` and optional SFT ``full_weights.pt``; match ``rollout.model.openpi.config_name`` to training.
+        - PnP can load SFT weights through ``runner.ckpt_path`` on top of the base model. UR5e takes the SFT checkpoint directory in ``rollout.model.model_path``. For both, set ``rollout.model.openpi_data.norm_stats_path`` to the training statistics file.
       * - ``env.eval.rollout_epoch`` / ``max_steps_per_rollout_epoch``
         - Rounds and per-round step budget; ``max_steps_per_rollout_epoch`` must be divisible by ``rollout.model.num_action_chunks``.
       * - ``env.eval.teleop``
@@ -189,7 +195,7 @@ Task metrics print to the terminal, logs go to ``logs/<timestamp>-<config_name>/
      - Fix
    * - Node placement or rank mismatch
      - Run ``env`` workers on the node wired to Franka and match ``node_ranks`` to ``RLINF_NODE_RANK``.
-   * - Cameras not detected
+   * - Franka cameras not detected
      - Run ``python -m toolkits.realworld_check.test_franka_camera`` on the control node and update ``env.eval.override_cfg.camera_serials``.
    * - Abnormal robot actions
      - Verify ``norm_stats.json`` matches training and ``rollout.model.openpi.config_name`` matches the checkpoint.

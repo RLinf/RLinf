@@ -651,6 +651,44 @@ def validate_fp32_master_adamw_config(
         )
 
 
+def validate_streamed_adamw_config(
+    *,
+    optimizer: str = "adamw",
+    strategy: str,
+    use_orig_params: bool = False,
+    use_fp32_master_params: bool = False,
+    grad_scaler_enabled: bool = False,
+    chunk_bytes: Any = None,
+) -> None:
+    """Validate FSDP and optimizer settings supported by ``StreamedAdamW``."""
+    if str(optimizer).lower() == "muon":
+        raise ValueError(
+            "optim.streamed_adamw=True cannot be combined with optim.optimizer='muon'."
+        )
+    if str(strategy).lower() == "fsdp" and not use_orig_params:
+        raise ValueError(
+            "optim.streamed_adamw=True with fsdp_config.strategy=fsdp "
+            "requires fsdp_config.use_orig_params=True (or strategy=fsdp2)."
+        )
+    if use_fp32_master_params:
+        raise ValueError(
+            "optim.streamed_adamw=True cannot be combined with "
+            "optim.use_fp32_master_params=True because StreamedAdamW "
+            "already maintains host-resident FP32 master weights."
+        )
+    if grad_scaler_enabled:
+        raise ValueError(
+            "optim.streamed_adamw=True cannot be combined with "
+            "fsdp_config.grad_scaler.enabled=True."
+        )
+    if chunk_bytes is not None and (
+        isinstance(chunk_bytes, bool) or int(chunk_bytes) <= 0
+    ):
+        raise ValueError(
+            f"optim.streamed_adamw_chunk_bytes must be positive, got {chunk_bytes}."
+        )
+
+
 def validate_muon_config(
     *,
     strategy: str,
@@ -839,6 +877,18 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
             raise ValueError(
                 f"Unsupported optim.optimizer {raw_optimizer!r}; "
                 "expected 'adam', 'adamw', or 'muon'."
+            )
+        if optim_cfg.get("streamed_adamw", False):
+            grad_scaler_cfg = cfg.fsdp_config.get("grad_scaler", None) or {}
+            validate_streamed_adamw_config(
+                optimizer=optimizer_name,
+                strategy=cfg.fsdp_config.strategy,
+                use_orig_params=bool(cfg.fsdp_config.use_orig_params),
+                use_fp32_master_params=bool(
+                    optim_cfg.get("use_fp32_master_params", False)
+                ),
+                grad_scaler_enabled=bool(grad_scaler_cfg.get("enabled", False)),
+                chunk_bytes=optim_cfg.get("streamed_adamw_chunk_bytes", None),
             )
         if optimizer_name == "muon":
             validate_muon_config(
@@ -1742,6 +1792,8 @@ def validate_embodied_cfg(cfg):
         _inherit_rollout_model_path(cfg.get("rollout", None), cfg.get("actor", None))
     model_cfg = cfg.rollout.model if only_eval else cfg.actor.model
     algorithm_cfg = cfg.get("algorithm", {}) or {}
+    if not only_eval and cfg.get("algorithm", None) is not None:
+        _validate_ppo_clip_cfg(cfg.algorithm)
     if not only_eval and algorithm_cfg.get("loss_type") == "embodied_refl":
         validate_refl_cfg(cfg)
     model_type = SupportedModel(model_cfg.model_type)
@@ -2788,6 +2840,7 @@ def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
                 )
             ),
         )
+        _validate_ppo_clip_cfg(cfg.algorithm)
 
         cfg.rollout = validate_rollout_cfg(
             cfg.rollout, cfg.algorithm, cfg.get("actor", None)
@@ -3446,6 +3499,7 @@ def validate_coding_online_rl_cfg(cfg: DictConfig) -> DictConfig:
             or cfg.algorithm.get("importance_sampling_fix", False)
         )
         _validate_importance_sampling_cfg(cfg.algorithm)
+        _validate_ppo_clip_cfg(cfg.algorithm)
 
         cfg.rollout = validate_rollout_cfg(
             cfg.rollout, cfg.algorithm, cfg.get("actor", None)
@@ -3585,6 +3639,38 @@ def _validate_loss_agg_cfg(algorithm_cfg: DictConfig) -> None:
     if loss_agg_func is not None:
         load_user_extension_module()
         get_loss_agg_func(loss_agg_func, algorithm_cfg=algorithm_cfg)
+
+
+def _validate_ppo_clip_cfg(algorithm_cfg: DictConfig) -> None:
+    """Validate PPO dual-clip and log-ratio clipping options in ``algorithm``."""
+    from rlinf.algorithms.utils import resolve_clip_ratio_c
+
+    resolve_clip_ratio_c(algorithm_cfg.get("clip_ratio_c", None))
+    clip_min = algorithm_cfg.get("clip_log_ratio_min", None)
+    clip_max = algorithm_cfg.get("clip_log_ratio_max", None)
+    for name, value in (
+        ("algorithm.clip_log_ratio_min", clip_min),
+        ("algorithm.clip_log_ratio_max", clip_max),
+    ):
+        if value is None:
+            continue
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
+            raise ValueError(
+                f"Expected {name} to be None or a finite number, got {value!r}."
+            )
+    if (
+        clip_min is not None
+        and clip_max is not None
+        and float(clip_min) > float(clip_max)
+    ):
+        raise ValueError(
+            "Expected algorithm.clip_log_ratio_min <= algorithm.clip_log_ratio_max, "
+            f"got {clip_min!r} > {clip_max!r}."
+        )
 
 
 def validate_cfg(cfg: DictConfig) -> DictConfig:
