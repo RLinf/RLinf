@@ -6473,12 +6473,10 @@ def test_chunked_fp32_head_handles_peft_model_and_lora_lm_head():
 
 
 def test_fsdp_vlm_sft_worker_validates_eval_mode_and_owns_activation_pool(monkeypatch):
-    import sys
-    import types
     from contextlib import nullcontext
 
-    import rlinf.hybrid_engines.fsdp as fsdp_pkg
-    from rlinf.workers.sft import fsdp_sft_worker
+    from rlinf.hybrid_engines.fsdp.activation_offload import PinnedActivationPool
+    from rlinf.workers.sft import fsdp_sft_worker, fsdp_vlm_sft_worker
     from rlinf.workers.sft.fsdp_vlm_sft_worker import FSDPVlmSftWorker
 
     # 1. Invalid eval_mode fails fast in __init__.
@@ -6498,29 +6496,6 @@ def test_fsdp_vlm_sft_worker_validates_eval_mode_and_owns_activation_pool(monkey
     with pytest.raises(ValueError, match="eval_mode"):
         FSDPVlmSftWorker(bad_cfg)
 
-    # 2. Worker lazily instantiates and reuses its own PinnedActivationPool instance.
-    created_pools = []
-    seen_kwargs = []
-
-    class _FakePool:
-        def __init__(self, max_pool_bytes=None):
-            self.max_pool_bytes = max_pool_bytes
-            created_pools.append(self)
-
-    def _fake_offload_ctx(**kwargs):
-        seen_kwargs.append(kwargs)
-        return nullcontext()
-
-    fake_offload_mod = types.ModuleType("rlinf.hybrid_engines.fsdp.activation_offload")
-    fake_offload_mod.PinnedActivationPool = _FakePool
-    fake_offload_mod.activation_cpu_offload_context = _fake_offload_ctx
-    monkeypatch.setitem(
-        sys.modules,
-        "rlinf.hybrid_engines.fsdp.activation_offload",
-        fake_offload_mod,
-    )
-    monkeypatch.setattr(fsdp_pkg, "activation_offload", fake_offload_mod, raising=False)
-
     good_cfg = OmegaConf.create(
         {
             "actor": {
@@ -6534,6 +6509,39 @@ def test_fsdp_vlm_sft_worker_validates_eval_mode_and_owns_activation_pool(monkey
             }
         }
     )
+
+    # 2. Real activation_offload integration: lazy PinnedActivationPool enters cleanly
+    # without tripping mutual-exclusion validation on pinned_pool_max_bytes.
+    real_worker = FSDPVlmSftWorker(good_cfg)
+    assert real_worker._activation_offload_pool is None
+    with real_worker._activation_offload_context():
+        pass
+    first_pool = real_worker._activation_offload_pool
+    assert isinstance(first_pool, PinnedActivationPool)
+    assert first_pool.max_pool_bytes == 2 * (1024**3)
+    with real_worker._activation_offload_context():
+        pass
+    assert real_worker._activation_offload_pool is first_pool
+
+    # 3. Mocked call kwargs confirm pinned_pool reuse and omission of size overrides,
+    # as well as pin_memory=False skipping pool creation.
+    created_pools = []
+    seen_kwargs = []
+
+    class _FakePool:
+        def __init__(self, max_pool_bytes=None):
+            self.max_pool_bytes = max_pool_bytes
+            created_pools.append(self)
+
+    def _fake_offload_ctx(**kwargs):
+        seen_kwargs.append(kwargs)
+        return nullcontext()
+
+    monkeypatch.setattr(fsdp_vlm_sft_worker, "PinnedActivationPool", _FakePool)
+    monkeypatch.setattr(
+        fsdp_vlm_sft_worker, "activation_cpu_offload_context", _fake_offload_ctx
+    )
+
     worker = FSDPVlmSftWorker(good_cfg)
     assert worker._activation_offload_pool is None
     with worker._activation_offload_context():
@@ -6543,9 +6551,32 @@ def test_fsdp_vlm_sft_worker_validates_eval_mode_and_owns_activation_pool(monkey
     assert len(created_pools) == 1
     assert created_pools[0].max_pool_bytes == 2 * (1024**3)
     assert seen_kwargs[0]["pinned_pool"] is created_pools[0]
-    assert seen_kwargs[0]["pinned_pool_max_bytes"] is None
+    assert "pinned_pool_max_bytes" not in seen_kwargs[0]
+    assert "pinned_slab_bytes" not in seen_kwargs[0]
     assert seen_kwargs[1]["pinned_pool"] is created_pools[0]
-    assert seen_kwargs[1]["pinned_pool_max_bytes"] is None
+    assert "pinned_pool_max_bytes" not in seen_kwargs[1]
+
+    pageable_cfg = OmegaConf.create(
+        {
+            "actor": {
+                "eval_mode": "loss",
+                "model": {"model_type": "qwen3_8"},
+                "fsdp_config": {
+                    "activation_cpu_offload": True,
+                    "activation_cpu_offload_pin_memory": False,
+                    "activation_cpu_offload_pinned_pool_gb": 2.0,
+                },
+            }
+        }
+    )
+    pageable_worker = FSDPVlmSftWorker(pageable_cfg)
+    with pageable_worker._activation_offload_context():
+        pass
+    assert pageable_worker._activation_offload_pool is None
+    assert len(created_pools) == 1
+    assert seen_kwargs[2]["pin_memory"] is False
+    assert seen_kwargs[2]["pinned_pool"] is None
+    assert "pinned_pool_max_bytes" not in seen_kwargs[2]
 
 
 def test_qwen3_8_4node_sft_config_composes_cleanly():

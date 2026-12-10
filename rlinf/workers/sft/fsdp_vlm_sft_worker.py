@@ -22,6 +22,10 @@ import torch
 from omegaconf import DictConfig
 
 from rlinf.config import SupportedModel
+from rlinf.hybrid_engines.fsdp.activation_offload import (
+    PinnedActivationPool,
+    activation_cpu_offload_context,
+)
 from rlinf.hybrid_engines.fsdp.fp32_head import (
     forward_chunked_fp32_ce_loss,
     resolve_chunked_fp32_lm_head,
@@ -79,45 +83,16 @@ class FSDPVlmSftWorker(FSDPSftWorker):
     def _activation_offload_context(self):
         if not (self._activation_cpu_offload and torch.is_grad_enabled()):
             return nullcontext()
-        offload_ctx = None
-        pool_cls = None
-        try:
-            from rlinf.hybrid_engines.fsdp import activation_offload as offload_mod
-
-            offload_ctx = getattr(offload_mod, "activation_cpu_offload_context", None)
-            pool_cls = getattr(offload_mod, "PinnedActivationPool", None)
-        except ImportError:
-            pass
-        if offload_ctx is None or pool_cls is None:
-            from rlinf.hybrid_engines.fsdp import utils as fsdp_utils
-
-            if offload_ctx is None:
-                offload_ctx = getattr(
-                    fsdp_utils, "activation_cpu_offload_context", None
-                )
-            if pool_cls is None:
-                pool_cls = getattr(fsdp_utils, "PinnedActivationPool", None)
-        if offload_ctx is None:
-            raise RuntimeError(
-                "actor.fsdp_config.activation_cpu_offload=True requires "
-                "activation_cpu_offload_context in rlinf.hybrid_engines.fsdp."
-            )
         pinned_pool = getattr(self, "_activation_offload_pool", None)
         if self._activation_cpu_offload_pin_memory and pinned_pool is None:
-            if pool_cls is not None:
-                pinned_pool = pool_cls(
-                    max_pool_bytes=self._activation_cpu_offload_pinned_pool_bytes
-                )
-                self._activation_offload_pool = pinned_pool
-        return offload_ctx(
+            pinned_pool = PinnedActivationPool(
+                max_pool_bytes=self._activation_cpu_offload_pinned_pool_bytes
+            )
+            self._activation_offload_pool = pinned_pool
+        return activation_cpu_offload_context(
             enabled=True,
             pin_memory=self._activation_cpu_offload_pin_memory,
             gpu_memory_threshold_bytes=self._activation_cpu_offload_gpu_limit_bytes,
-            pinned_pool_max_bytes=(
-                None
-                if pinned_pool is not None
-                else self._activation_cpu_offload_pinned_pool_bytes
-            ),
             pinned_pool=pinned_pool,
         )
 
