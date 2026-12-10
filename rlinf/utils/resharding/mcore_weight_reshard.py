@@ -29,6 +29,7 @@ from rlinf.scheduler import Worker
 from .reshard_config import ReshardConfig
 from .utils import (
     _apply_layer_offset,
+    coalesced_all_gather_dict,
     pp_merge_params,
     reshard_tensor_by_rank,
 )
@@ -67,9 +68,16 @@ class MegatronCoreWeightReshard:
         # When the only target wants exactly this rank's TP shard, the gather
         # clones local shards instead of all_gathering. Set by the actor worker.
         self.tp_gather_is_identity = False
+        # When the only target wants exactly this rank's EP experts (mg_ep ==
+        # rollout_ep, tpe == 1, dst_ep_rank == ep_rank), skip EP all_gather.
+        self.ep_gather_is_identity = False
 
     def set_tp_gather_is_identity(self, tp_gather_is_identity):
         self.tp_gather_is_identity = tp_gather_is_identity
+
+    def set_ep_gather_is_identity(self, ep_gather_is_identity: bool):
+        """Enable or disable the identity fast path for expert-parallel gather."""
+        self.ep_gather_is_identity = ep_gather_is_identity
 
     def divide_model_to_bucket(self, model):
         bucket_capacity = self.bucket_capacity
@@ -283,17 +291,25 @@ class MegatronCoreWeightReshard:
                 )
 
             if ep_size > 1:
-                # gather experts across ep ranks
                 experts_per_chunk = num_moe_experts // ep_size
                 ep_gathered_params = {}
-                for key, val in expert_params.items():
-                    weight_list = [torch.zeros_like(val) for _ in range(ep_size)]
-                    torch.distributed.all_gather(weight_list, val, group=ep_group)
-                    for idx in range(ep_size):
+                if self.ep_gather_is_identity:
+                    ep_rank = parallel_state.get_expert_model_parallel_rank()
+                    for key, val in expert_params.items():
                         key2 = rename_expert_layer_num(
-                            key, get_expert_num(key) + idx * experts_per_chunk
+                            key, get_expert_num(key) + ep_rank * experts_per_chunk
                         )
-                        ep_gathered_params[key2] = weight_list[idx]
+                        ep_gathered_params[key2] = val.clone()
+                else:
+                    # Coalesce EP all-gather into one flat buffer per dtype.
+                    gathered_by_key = coalesced_all_gather_dict(expert_params, ep_group)
+                    for key, weight_list in gathered_by_key.items():
+                        local_expert_num = get_expert_num(key)
+                        for idx in range(ep_size):
+                            key2 = rename_expert_layer_num(
+                                key, local_expert_num + idx * experts_per_chunk
+                            )
+                            ep_gathered_params[key2] = weight_list[idx]
                 expert_params = ep_gathered_params
 
             # Merge before the per-target filter, so the exchanged metadata

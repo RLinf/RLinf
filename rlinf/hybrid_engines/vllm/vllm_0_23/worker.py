@@ -95,23 +95,20 @@ class VLLMWorker(_VllmInnerWorker):
         model = self.model_runner.model
         colocate = self.placement_mode == PlacementMode.COLLOCATED
         batch_weight = []
+        backing_tensors = []
         if colocate:
-            for name, handle in state_dict.items():
-                func, args = handle
-                list_args = list(args)
-                # NOTE: the key is to change device id to the current device id
-                # in case two processes have different CUDA_VISIBLE_DEVICES
-                list_args[6] = torch.cuda.current_device()
-                new_weight = func(*list_args)
-                batch_weight.append((name, new_weight))
+            from rlinf.utils.resharding.utils import unpack_ipc_state_dict
+
+            batch_weight, backing_tensors = unpack_ipc_state_dict(
+                state_dict, _RLinfWorker.torch_platform.current_device()
+            )
             model.load_weights(batch_weight)
         else:
             # disaggregate mode, recv tensor directly
             model.load_weights(state_dict.items())
 
-        for name, weight in batch_weight:
-            del weight
         batch_weight.clear()
+        backing_tensors.clear()
 
     def sync_hf_weight(self) -> None:
         use_cudagraph = not self.rlinf_config.rollout.enforce_eager

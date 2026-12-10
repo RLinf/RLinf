@@ -305,15 +305,14 @@ class Scheduler(_Scheduler):
             self.rollout_sync_mode == RolloutSyncMode.COLLOCATED
         )
         batch_weight = []
+        backing_tensors = []
         if rollout_sync_mode_collocated:
-            for name, handle in state_dict.items():
-                func, args = handle
-                list_args = list(args)
-                # NOTE: the key is to change device id to the current device id
-                # in case two processes have different CUDA_VISIBLE_DEVICES
-                list_args[6] = Worker.torch_platform.current_device()
-                new_weight = func(*list_args)
-                batch_weight.append((rename(name), new_weight))
+            from rlinf.utils.resharding.utils import unpack_ipc_state_dict
+
+            named_weights, backing_tensors = unpack_ipc_state_dict(
+                state_dict, Worker.torch_platform.current_device()
+            )
+            batch_weight = [(rename(name), weight) for name, weight in named_weights]
         else:
             # disaggregate mode, recv tensor directly
             for name, tensor in state_dict.items():
@@ -329,9 +328,8 @@ class Scheduler(_Scheduler):
                 ]
             )
 
-        for name, weight in batch_weight:
-            del weight
         batch_weight.clear()
+        backing_tensors.clear()
 
     @torch.no_grad()
     def _sync_draft_embed_and_head(self) -> None:

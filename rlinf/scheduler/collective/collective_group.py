@@ -2137,14 +2137,44 @@ class CollectiveGroup:
         comm_id: int,
         async_op: bool = False,
     ) -> Optional[AsyncWork]:
-        """Handle same device send/recv in _send_tensor_list."""
-        tensor_handles = [reduce_tensor(tensor) for tensor in tensors]
+        """Handle same-device send in ``_send_tensor_list`` via coalesced IPC."""
+        flat_buffers: list[torch.Tensor] = []
+        if len(tensors) > 1:
+            dtype_groups: dict[torch.dtype, list[tuple[int, torch.Tensor]]] = {}
+            for idx, tensor in enumerate(tensors):
+                dtype_groups.setdefault(tensor.dtype, []).append((idx, tensor))
+
+            packed_meta: list[list[tuple[int, tuple[int, ...], int, int]]] = []
+            for dtype, group in dtype_groups.items():
+                total_numel = sum(t.numel() for _, t in group)
+                flat = torch.empty(total_numel, dtype=dtype, device=group[0][1].device)
+                meta: list[tuple[int, tuple[int, ...], int, int]] = []
+                offset = 0
+                for idx, tensor in group:
+                    numel = tensor.numel()
+                    if numel > 0:
+                        flat[offset : offset + numel].copy_(tensor.reshape(-1))
+                    meta.append((idx, tuple(tensor.shape), offset, numel))
+                    offset += numel
+                flat_buffers.append(flat)
+                packed_meta.append(meta)
+
+            Worker.torch_platform.current_stream().synchronize()
+            payload: Any = (
+                "packed",
+                len(tensors),
+                [
+                    (reduce_tensor(flat), meta)
+                    for flat, meta in zip(flat_buffers, packed_meta)
+                ],
+            )
+        else:
+            payload = [reduce_tensor(tensor) for tensor in tensors]
+
         self._logger.debug(
-            f"Sending {len(tensor_handles)} tensors via IPC from worker {self._cur_worker_address.get_name()}"
+            f"Sending {len(tensors)} tensors via IPC from worker {self._cur_worker_address.get_name()}"
         )
-        handles_tensor, handles_tensor_size = self._object_to_tensor(
-            tensor_handles, "cpu"
-        )
+        handles_tensor, handles_tensor_size = self._object_to_tensor(payload, "cpu")
 
         self._send(
             handles_tensor_size,
@@ -2164,12 +2194,14 @@ class CollectiveGroup:
             device=CollectiveGroup.CPU,
             comm_id=comm_id,
         )
+        flat_buffers.clear()
         Worker.torch_platform.ipc_collect()
 
         if async_op:
             return work
 
     def _recv_tensor_list_via_ipc(self, comm_id: int) -> list[torch.Tensor]:
+        """Handle same-device recv in ``_recv_tensor_list`` via coalesced IPC."""
         self._logger.debug(
             f"Receiving tensors via IPC in worker {self._cur_worker_address.get_name()}"
         )
@@ -2187,24 +2219,35 @@ class CollectiveGroup:
             device=CollectiveGroup.CPU,
             comm_id=comm_id,
         )
-        tensor_handles = self._tensor_to_object(handles_tensor, handles_tensor_size)
+        payload = self._tensor_to_object(handles_tensor, handles_tensor_size)
+        dev = Worker.torch_platform.current_device()
 
-        remote_tensors = [
-            rebuild_func(*rebuild_args)
-            for (rebuild_func, rebuild_args) in tensor_handles
-        ]
-        tensors = [
-            tensor.clone().detach().to(Worker.torch_platform.current_device())
-            for tensor in remote_tensors
-        ]
+        if isinstance(payload, tuple) and len(payload) == 3 and payload[0] == "packed":
+            _, num_tensors, packed_handles = payload
+            tensors: list[Optional[torch.Tensor]] = [None] * num_tensors
+            remote_flats: list[torch.Tensor] = []
+            for (rebuild_func, rebuild_args), meta in packed_handles:
+                remote_flat = rebuild_func(*rebuild_args)
+                remote_flats.append(remote_flat)
+                local_flat = remote_flat.clone().detach().to(dev)
+                for idx, shape, offset, numel in meta:
+                    tensors[idx] = local_flat[offset : offset + numel].view(shape)
+            Worker.torch_platform.current_stream().synchronize()
+            remote_flats.clear()
+            result = [t for t in tensors if t is not None]
+        else:
+            remote_tensors = [
+                rebuild_func(*rebuild_args) for (rebuild_func, rebuild_args) in payload
+            ]
+            result = [tensor.clone().detach().to(dev) for tensor in remote_tensors]
+            Worker.torch_platform.current_stream().synchronize()
+            remote_tensors.clear()
 
-        Worker.torch_platform.current_stream().synchronize()
-        remote_tensors.clear()
         zero_tensor = torch.tensor(0, dtype=torch.long, device="cpu")
         self._recv(zero_tensor, CollectiveGroup.CPU, comm_id)
         Worker.torch_platform.ipc_collect()
 
-        return tensors
+        return result
 
     def _send_tensor_list_to_uncertain_peer(
         self,
@@ -2414,13 +2457,25 @@ class CollectiveGroup:
                         accel_tensors, comm_id, async_op
                     )
                 else:
-                    for tensor in accel_tensors:
+                    if len(accel_tensors) == 1:
                         last_work = self._send(
-                            tensor,
+                            accel_tensors[0],
                             device=CollectiveGroup.ACCEL,
                             comm_id=comm_id,
                             async_op=async_op,
                         )
+                    else:
+                        dtype_groups: dict[torch.dtype, list[torch.Tensor]] = {}
+                        for tensor in accel_tensors:
+                            dtype_groups.setdefault(tensor.dtype, []).append(tensor)
+                        for group in dtype_groups.values():
+                            flat = torch.cat([t.reshape(-1) for t in group])
+                            last_work = self._send(
+                                flat,
+                                device=CollectiveGroup.ACCEL,
+                                comm_id=comm_id,
+                                async_op=async_op,
+                            )
 
         if async_op:
             return last_work
@@ -2563,8 +2618,25 @@ class CollectiveGroup:
                     ):
                         tensors[idx] = tensor
                 else:
-                    for _, tensor, _ in accel_entries:
-                        self._recv(tensor, CollectiveGroup.ACCEL, comm_id)
+                    if len(accel_entries) == 1:
+                        self._recv(accel_entries[0][1], CollectiveGroup.ACCEL, comm_id)
+                    else:
+                        dev = Worker.torch_platform.current_device()
+                        dtype_groups: dict[
+                            torch.dtype, list[tuple[int, torch.Size, int]]
+                        ] = {}
+                        for idx, tensor, (shape, dtype) in accel_entries:
+                            dtype_groups.setdefault(dtype, []).append(
+                                (idx, shape, tensor.numel())
+                            )
+                        for dtype, group in dtype_groups.items():
+                            total_numel = sum(numel for _, _, numel in group)
+                            flat = torch.empty(total_numel, dtype=dtype, device=dev)
+                            self._recv(flat, CollectiveGroup.ACCEL, comm_id)
+                            offset = 0
+                            for idx, shape, numel in group:
+                                tensors[idx] = flat[offset : offset + numel].view(shape)
+                                offset += numel
         return tensors, pb_data
 
     def _send_tensor_dict(
