@@ -1,16 +1,16 @@
-集合通信
-========
+连接与点对点通信
+================
 
-该组件在 PyTorch ``torch.distributed`` 之上为 Worker 之间提供 **严格顺序** 和 **异步句柄** 的点对点 (P2P) 数据传输。它包含两个对外的类：
+该组件在 RLinf 统一传输层之上，为 Worker 之间提供 **严格保序**、带 **异步句柄** 的点对点（P2P）和广播数据传输。它包含两个对外层：
 
-- **Collective**：每个 Worker 的单例，用于创建/缓存通信组。  
-- **CollectiveGroup**：一个两节点的通信组，实现了张量、张量列表/字典以及可序列化 Python 对象的 P2P send/recv。  
+- **ClusterRendezvous**：每个 Worker 持有的建连协调器，通过 ``ConnectionManager`` 交换对端元信息，为参与通信的 Worker 构建对称连接规格。
+- **Connection**：对称的多 rank 通信端点，统一提供保序的 P2P ``send``/``recv``、直接预分配张量收发以及 ``broadcast``，自动路由 CPU 与加速器数据面。
 
 
-组的创建与缓存
+连接的创建与缓存
 ----------------------------------------
 
-``Collective`` 类在每个 Worker 上实例化（每个 Worker 一个单例），负责创建并缓存 ``CollectiveGroup`` 实例。当两个 Worker 或一组 Worker 需要通信时，必须建立一个包含所有参与者的 collective group。在本框架中的典型用法是通过 ``Collective.create_collective_group(worker_addresses, group_name=None)`` 来形成点对点通信组，该方法会返回给定 Worker 地址集合的现有 ``CollectiveGroup``，或者新建一个。  
+每个 ``Worker`` 持有建连协调器，并按对端集合与连接名缓存连接。多个 Worker 首次通过 ``Worker.send``、``Worker.recv`` 或 ``Worker.broadcast`` 通信时，主对端向 ``ConnectionManager`` 注册参与者并生成对称规格（排序后的对端列表、master 地址/端口以及单调递增的 epoch），各对端据此确定本端 rank，后续调用直接复用已缓存的 ``Connection``。
 
 
 .. _collectivegroup_p2p:
@@ -18,23 +18,26 @@
 点对点通信
 -------------------------------------
 
-``CollectiveGroup`` 是 RLinf 中管理两个 Worker 间点对点通信的核心抽象。它会根据 ``group_info`` 确定本地 rank（0 或 1），并在首次使用时 **延迟初始化** 通信进程组。  
+``Connection`` 是 RLinf 管理对端间点对点与广播通信的核心抽象。它根据协商得到的连接规格确定本端 rank，并在首次收发时 **延迟初始化** 底层传输数据面：
 
-在内部，会分别为 GPU (NCCL) 和 CPU (Gloo) 创建独立的 **发送** 和 **接收** 进程组，形成专用的单向通道；在双 Worker 设置中，精心配置的广播等价于 send/recv。初始化过程使用 TCP rendezvous 协调端口分配与同步，确保双方准备就绪。每个方向都有一个基于专用 CUDA stream 的工作队列，严格保证 send/recv 操作的顺序，避免消息交错。  
+- **CPU 数据面**\ （同机优先 POSIX 共享内存与 Unix 域套接字，跨机走持久化零拷贝 TCP 流）：负责元数据头、控制帧和 CPU tensor。
+- **加速器数据面**\ （仅在首次传输加速器 tensor 时懒初始化）：同卡对端走零 pickle 的 CUDA IPC，跨卡或跨机对端走多通道无状态 CCL（NCCL / RCCL / MCCL / KCCL / BCCL）。
 
-建立进程组后，``CollectiveGroup`` 可以执行通信。主要 API 有：
+每个方向维护独立的工作队列，存在加速器时绑定专用流，严格保证 send/recv 顺序并避免消息交错。
 
-- **Send**: ``send(obj, async_op=False)`` 向组内的另一方发送一个对象（张量、张量列表、张量字典或任意可序列化对象）。此方法会先发送一个小的 **header**，指明对象类型，以便接收端正确解析负载。  
+建立连接后，``Connection`` 提供以下主要 API：
 
-- **Recv**: ``recv(async_op=False)`` 从对端接收一个对象。它首先接收类型码（CPU/Gloo），然后调用相应的接收器重建对象。  
+- **Send**：``send(obj, async_op=False)`` 向对端发送单个 tensor 或任意嵌套容器（字典、列表、元组、集合、dataclass、NumPy 数组、CPU 与加速器混合 tensor，以及可序列化的叶子对象）。单个 tensor 走快速通道；嵌套容器单遍拆分为控制骨架、CPU tensor（经 CPU 数据面）与加速器 tensor（经加速器数据面）。
 
-- **Direct Tensor Send/Recv**: ``send_tensor(tensor, async_op=False)`` 与 ``recv_tensor(tensor, async_op=False)`` 针对仅传输单个张量且接收端已分配好张量缓冲区的情况进行了优化，避免了额外的元数据往返。  
+- **Recv**：``recv(async_op=False)`` 从对端接收对象。它先经 CPU 数据面读取协议头，再在各自数据面接收 CPU 与加速器 tensor，并重建原始数据结构。
+
+- **Direct Tensor Send/Recv**：针对仅传输单个张量且接收端已分配好缓冲区的场景专门优化，避免额外的元数据往返。
 
 .. note::
-   所有 tensor 都必须连续；非连续 tensor 会触发错误提示。同一个受支持的 tensor 容器中可以同时包含 CPU 与 accelerator tensor，系统会将它们划分到对应的通信路径。
+   所有 tensor 都必须连续；非连续 tensor 会触发错误提示。任意嵌套容器中可以同时包含 CPU 与加速器 tensor，系统会自动将它们分发到对应的传输数据面。
 
 .. warning::
-   ``send_tensor`` **必须** 与 ``recv_tensor`` 配对使用（反之亦然）。不要在同一消息中将它们与通用的 ``send``/``recv`` 混用。  
+   直接张量收发接口 **必须** 配对使用，不要在同一消息中与通用的 ``send``/``recv`` 混用。
 
 
 Tensor 压缩
@@ -45,14 +48,14 @@ Tensor 压缩
 适用范围
 ~~~~~~~~
 
-压缩仅作用于通用 ``Worker.send``/``Worker.recv`` 优化路径携带的 CPU tensor：单个 tensor、tensor list 或 tuple、值全为 tensor 的 dictionary，以及从 dataclass 中提取的 tensor 字段。对于同时包含 CPU 和 accelerator tensor 的容器，只有 CPU tensor 会成为候选。通过 Worker send/recv 通信的 Channel 会继承相同行为。
+压缩作用于 ``Worker.send``/``Worker.recv`` 携带的所有 CPU tensor（及连续 NumPy 数组）：包括单个 tensor，以及从任意嵌套列表、元组、字典、集合或 dataclass 中提取出的 CPU tensor（即使与加速器 tensor 或可序列化叶子对象混合共存）。通过 Worker send/recv 通信的 Channel 会继承相同行为。
 
-任意 pickled Python object、accelerator tensor、``broadcast``，以及直接调用 ``send_tensor``/``recv_tensor`` 的路径不会压缩。这些边界是有意保留的：
+非张量的可序列化控制对象、accelerator tensor、``broadcast``，以及直接预分配张量收发不会压缩。这些边界是有意保留的：
 
-- 任意 object 路径主要承载控制数据和 metadata，其序列化 payload 通常很小；再执行一次 codec、申请 buffer 并发送压缩 header，开销通常会高于节省的字节数。包含大量 tensor 的数据应使用 tensor list、dictionary 或 dataclass 路径，避免 tensor storage 经由 pickle，并让符合条件的 CPU tensor 直接参与压缩。
-- accelerator tensor 通常使用 NCCL 类 collective 或同设备 IPC 等高吞吐设备通信。CPU 压缩会引入设备同步、device-to-host 与 host-to-device copy，破坏 accelerator 通信流水线；常见的浮点模型 tensor 也可能难以压缩，因此额外工作可能带来负收益。
-- 直接 ``send_tensor``/``recv_tensor`` 的接收端已经持有目标 tensor，因此该路径会刻意省略 metadata exchange。压缩会引入可变 wire size 和 framing metadata，从而破坏该快速路径的契约。
-- ``broadcast`` 使用独立的多接收端、拓扑感知传输路径。本次改动只处理点对点 payload ownership 与 fallback，不改变 broadcast scheduling 或 buffer lifetime。
+- 非张量控制数据和 metadata 通常很小，再执行一次 codec、申请 buffer 并发送压缩头，开销往往高于节省的字节数。
+- accelerator tensor 使用高吞吐设备通信（如 CCL 或同设备 IPC）。若在 CPU 上压缩会引入设备同步与主机拷贝，破坏流水线。
+- 直接预分配张量收发省略了 metadata 交换，因为接收端已经持有目标缓冲区；可变长度压缩头会破坏该快速路径契约。
+- ``broadcast`` 采用多接收端拓扑感知路径，保持原始载荷以确保广播调度与缓冲区生命周期一致。
 
 tensor list 的元素仍然是独立的 wire payload；该功能只减少每个 payload 的字节数，不会将它们拼凑起来。
 
@@ -171,7 +174,7 @@ tensor list 的元素仍然是独立的 wire payload；该功能只减少每个 
 运行与回退
 ~~~~~~~~~~
 
-每个 Worker 在加载作业级配置时会 probe 已配置的系统 codec library，因此缺少依赖会在 Worker 启动期间失败。native codec context 和 buffer 仍然延迟创建：每个 Worker 在加载配置时创建一个空的 ``TensorBufferPool``，并在首个符合压缩条件的 tensor 出现时创建一个 ``TensorCodecProvider``。两者都由该 Worker 的所有 ``CollectiveGroup`` 共享。LZ4 无锁、无 slot 限制地共享一个无状态 codec；Zstd 则从由 compression 和 decompression 共享的单个有界 LIFO queue 中独占 codec。发送流程如下：
+每个 Worker 在加载作业级配置时会 probe 已配置的系统 codec library，因此缺少依赖会在 Worker 启动期间失败。native codec context 和 buffer 仍然延迟创建：每个 Worker 在加载配置时创建一个空缓冲池，并在首个符合压缩条件的 tensor 出现时创建共享编解码提供器，供该 Worker 的所有 ``Connection`` 复用。LZ4 无锁、无 slot 限制地共享一个无状态 codec；Zstd 则从由 compression 和 decompression 共享的单个有界 LIFO queue 中独占 codec。发送流程如下：
 
 1. 获取 provider 的 codec。LZ4 不会耗尽；Zstd codec queue 饱和时不会等待，本次传输保持 raw。
 2. 按原始顺序遍历 CPU tensor，根据 ``min_bytes`` 和 ``excluded_dtypes`` 筛选，并为每个符合条件的 tensor 尝试获取 buffer。当 codec 不支持该 tensor 的大小，或者预算内没有可用 buffer 时，该 tensor 保持 raw。
@@ -193,8 +196,8 @@ buffer pool 按 capacity 索引 idle buffer，并查找能够容纳请求的最�
 
 - ``AsyncWork``：抽象基类，包含 ``wait()``、``async_wait()``、``then(func, *args, **kwargs)``、``done()``，以及链式操作辅助函数（``get_next_work()``、``get_last_work()``）。  
 - ``AsyncFuncWork``：在前序任务完成时执行 Python 回调，记录一个 CUDA 事件，并可通过 ``then`` 进行链式调用。若回调返回另一个 ``AsyncWork``，则完成会延迟到链中最后的任务完成。  
-- ``AsyncCollWork``：将一个 ``torch.distributed`` 的工作（如 broadcast）封装为可等待接口。它也支持 ``then`` （单一底层任务）。  
-- ``AsyncChannelWork``：将 ``ray.ObjectRef`` 封装为可等待对象（用于 channel RPC）。  
+- ``AsyncCollWork``：将 ``torch.distributed`` 或 CPU 数据面 socket 工作句柄封装为可等待接口，也支持 ``then``\ （单一底层任务）。
+- ``AsyncChannelWork``：将有序 Channel RPC future 封装为可等待对象。
 
 关键特性：
 
@@ -207,10 +210,10 @@ buffer pool 按 capacity 索引 idle buffer，并查找能够容纳请求的最�
 .. code-block:: python
 
    # 使用 await 的异步对象 send/recv
-   send_work = group.send(obj, async_op=True)      # AsyncWork
+   send_work = conn.send(obj, async_op=True)       # AsyncWork
    await send_work.async_wait()                    # 非阻塞等待
 
-   recv_work = group.recv(async_op=True)           # AsyncWork
+   recv_work = conn.recv(async_op=True)            # AsyncWork
    obj = recv_work.wait()                          # 阻塞等待；返回接收到的对象
 
 .. code-block:: python
@@ -220,12 +223,14 @@ buffer pool 按 capacity 索引 idle buffer，并查找能够容纳请求的最�
        # 例如：转移到 CPU、类型转换或通知其他子系统
        return None
 
-   w = group.recv_tensor(tensor, async_op=True)    # 接收端预分配的张量
+   w = conn.recv_tensor(tensor, async_op=True)     # 接收端预分配的张量
    w2 = w.then(postprocess)                        # AsyncFuncWork
    w2.wait()                                       # 确保 postprocess 完成
 
 
-总结
---------------
+延伸阅读
+--------
 
-总之，**collective** 组件为 Worker 之间的点对点数据传输提供了引擎。它屏蔽了 PyTorch 分布式后端的复杂细节，通过管理多个进程组来模拟 send/recv，并对 GPU 传输进行了优化。框架用户通常通过 `Worker.send/recv` 或 channel 操作来调用这些功能，而不是直接调用 `CollectiveGroup`。  
+- 在同一连接底座上暴露或连接 HTTP 服务，见 :doc:`http_transport`\ 。
+- 基于 Worker 连接的异步队列通信，见 :doc:`channel`\ 。
+- 查看 ``Worker`` 通信方法总览，见 :doc:`worker`\ 。

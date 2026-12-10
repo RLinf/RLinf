@@ -1,21 +1,18 @@
-Collective Communication
-========================
+Connection and P2P Communication
+================================
 
-This component provides point-to-point (P2P) data transfer between workers with **strict ordering** and **async handles**, on top of PyTorch ``torch.distributed``.
-It consists of two public-facing classes:
+This component provides point-to-point (P2P) and broadcast data transfer between workers with **strict ordering** and **async handles**, backed by RLinf's unified transport layer.
+It consists of two public-facing layers:
 
-- **Collective**: per-worker singleton that creates/caches communication groups.
-- **CollectiveGroup**: a two-rank communication group that implements P2P send/recv for tensors, lists/dicts of tensors, and picklable Python objects.
+- **ClusterRendezvous**: per-worker rendezvous helper that exchanges peer metadata through ``ConnectionManager`` and builds a symmetric connection specification for participating workers.
+- **Connection**: a symmetric multi-rank communication endpoint that implements ordered P2P ``send``/``recv``, direct pre-allocated tensor transfer, and ``broadcast`` across CPU and accelerator planes.
 
 
-Group Creation & Caching
+Connection Creation & Caching
 ----------------------------------------
 
-The ``Collective`` class is instantiated on each worker (as a singleton per worker) and is responsible for creating and caching ``CollectiveGroup`` instances.
-When two workers or a set of workers need to communicate, a collective group must be established that includes all participants.
-The typical usage in this framework is to form groups for point-to-point communication by
-``Collective.create_collective_group(worker_addresses, group_name=None)``,
-which either retrieves an existing ``CollectiveGroup`` for the given set of worker addresses or creates a new one.
+Each ``Worker`` owns a rendezvous helper and caches connections by peer set and connection name.
+When two or more workers first communicate via ``Worker.send``, ``Worker.recv``, or ``Worker.broadcast``, the master peer registers the participants with ``ConnectionManager`` to produce a symmetric specification (sorted peers, master address/port, and monotonic epoch), and each peer resolves its own rank and reuses the cached ``Connection`` on subsequent calls.
 
 
 .. _collectivegroup_p2p:
@@ -23,30 +20,30 @@ which either retrieves an existing ``CollectiveGroup`` for the given set of work
 P2P Communication
 -------------------------------------
 
-A ``CollectiveGroup`` is the core abstraction in RLinf for managing point-to-point communication between two workers.
-It determines the local rank (0 or 1) from ``group_info`` and **lazily initializes** communication process groups on first use.
-Internally, separate **send** and **receive** process groups are created for both GPU (NCCL) and CPU (Gloo), forming dedicated one-way channels; in a two-worker setup, a carefully configured broadcast is equivalent to a send/receive.
-Initialization uses a TCP rendezvous to coordinate port allocation and synchronization, ensuring both sides are ready.
-Each direction maintains a work queue backed by a dedicated CUDA stream, strictly preserving the order of send/recv operations and preventing message interleaving.
+A ``Connection`` manages point-to-point and broadcast communication between participating peers.
+It determines the local rank from the negotiated specification and **lazily initializes** its underlying transport planes on first use:
 
-With the process groups in place, ``CollectiveGroup`` can perform communications. The main APIs are:
+- **CPU plane**: handles metadata headers, control frames, and CPU tensors over POSIX shared memory and Unix domain sockets when peers share a host, or persistent TCP streams across nodes.
+- **Accelerator plane**: lazily created only when an accelerator tensor is transferred. Peers on the same device exchange handles via zero-pickle CUDA IPC; peers across devices or nodes use multi-channel stateless CCL collectives (NCCL / RCCL / MCCL / KCCL / BCCL).
 
-- **Send**: ``send(obj, async_op=False)`` sends an object (tensor, list of tensors, dict of tensors, or arbitrary picklable object) to the single other peer in the group.
-  This method first sends a small **header** indicating the object type so that the receiver can interpret the payload.
+Each direction maintains a work queue backed by a dedicated accelerator stream when an accelerator is present, preserving operation ordering and preventing message interleaving.
 
-- **Recv**: ``recv(async_op=False)`` receives an object from the peer.
-  It first receives the type code (CPU/Gloo), then dispatches to the appropriate receiver to reconstruct the object.
+With a ``Connection`` established, the main APIs are:
 
-- **Direct Tensor Send/Recv**: ``send_tensor(tensor, async_op=False)`` and ``recv_tensor(tensor, async_op=False)`` are optimized for the case where only one tensor is being transferred and the receiver already has an allocated tensor buffer.
-  These avoid the extra round-trip of sending metadata.
+- **Send**: ``send(obj, async_op=False)`` sends a tensor or arbitrarily nested container (dicts, lists, tuples, sets, dataclasses, NumPy arrays, mixed CPU and accelerator tensors, and picklable leaf objects) to the peer.
+  Bare tensors take a fast single-tensor path; nested containers are split in one pass so CPU tensors travel over the CPU plane and accelerator tensors travel over the accelerator plane.
+
+- **Recv**: ``recv(async_op=False)`` receives an object from the peer, reads the wire header over the CPU plane, receives any CPU and accelerator tensors on their respective planes, and reassembles the original structure.
+
+- **Direct Tensor Send/Recv**: direct pre-allocated tensor send/receive avoids the extra metadata round-trip when transferring one tensor into a receiver-owned buffer.
 
 .. note::
    All tensors must be contiguous; non-contiguity raises a helpful error. CPU
-   and accelerator tensors may coexist in one supported tensor container and
-   are partitioned onto their respective communication paths.
+   and accelerator tensors may coexist inside arbitrarily nested containers and
+   are routed automatically onto their respective transport planes.
 
 .. warning::
-   ``send_tensor`` **must** be paired with ``recv_tensor`` (and vice versa). Do not mix them with the generic ``send``/``recv`` for the same message.
+   Direct tensor sends and receives **must** be paired with each other. Do not mix them with generic ``send``/``recv`` for the same message.
 
 
 Tensor Compression
@@ -59,34 +56,26 @@ configuration and propagates it to every Worker.
 Scope
 ~~~~~
 
-Compression applies to CPU tensors carried by the optimized generic
-``Worker.send``/``Worker.recv`` paths: a tensor, a tensor list or tuple, a
-tensor-valued dictionary, or tensor fields extracted from a dataclass. For a
-mixed CPU/accelerator container, only its CPU tensors are candidates. A Channel
-that communicates through Worker send/recv inherits the same behavior.
+Compression applies to CPU tensors (and contiguous NumPy arrays) carried by
+``Worker.send``/``Worker.recv``: bare tensors as well as CPU tensors extracted
+from arbitrarily nested lists, tuples, dicts, sets, or dataclasses (even when
+mixed with accelerator tensors or picklable leaves). A Channel communicating
+through Worker send/recv inherits the same behavior.
 
-Arbitrary pickled Python objects, accelerator tensors, ``broadcast``, and direct
-``send_tensor``/``recv_tensor`` calls are not compressed. These boundaries are
+Non-tensor picklable leaves, accelerator tensors, ``broadcast``, and direct
+pre-allocated tensor transfers are not compressed. These boundaries are
 deliberate:
 
-- The arbitrary-object path is intended for control data and metadata. Its
-  serialized payloads are usually small, so another codec pass, buffer, and
-  compression header would normally cost more than the bytes saved. Large
-  tensor-bearing data should use the tensor list, dictionary, or dataclass paths
-  so tensor storage does not pass through pickle and eligible CPU tensors can be
-  compressed directly.
-- Accelerator tensors normally use high-throughput device communication such as
-  NCCL-like collectives or same-device IPC. CPU compression would require device
-  synchronization and device-to-host and host-to-device copies, disrupting the
-  accelerator communication pipeline; common floating-point model tensors may
-  also compress poorly. The extra work can therefore produce a net slowdown.
-- Direct ``send_tensor``/``recv_tensor`` deliberately avoids metadata exchange
-  because the receiver already owns the destination. Compression would require
-  adding a variable wire size and framing metadata, which would break that fast
-  path's contract.
-- ``broadcast`` has separate multi-receiver and topology-aware transfer paths.
-  This change is limited to point-to-point payload ownership and fallback, so it
-  does not alter broadcast scheduling or buffer lifetime.
+- Non-tensor control payloads and metadata are usually small, so an extra codec
+  pass, buffer lease, and compression header would cost more than the bytes saved.
+- Accelerator tensors use high-throughput device communication such as CCL
+  collectives or same-device IPC. Compressing them on CPU would add device
+  synchronization and host copies, slowing down the pipeline.
+- Direct pre-allocated tensor send/recv omits metadata exchange because the
+  receiver already owns the destination buffer; variable-length compression
+  headers would break that fast path.
+- ``broadcast`` uses multi-receiver topology-aware transfer paths and keeps
+  payloads raw so broadcast scheduling and buffer lifetimes remain uniform.
 
 Tensor-list elements also remain separate wire payloads; this feature reduces
 their byte counts but does not coalesce them.
@@ -236,7 +225,7 @@ job-wide configuration, so a missing dependency fails during Worker startup.
 Native codec contexts and buffers remain lazy: each Worker creates an empty
 ``TensorBufferPool`` while loading its configuration, then creates one
 ``TensorCodecProvider`` when an eligible tensor first needs compression. Both
-resources are shared across all of the Worker's ``CollectiveGroup`` instances.
+resources are shared across all of the Worker's ``Connection`` instances.
 LZ4 shares one stateless codec without a lock or slot limit. Zstd leases an
 exclusive codec from one bounded LIFO queue shared by compression and
 decompression. A send uses them as follows:
@@ -282,8 +271,8 @@ All P2P APIs support asynchronous operation and return awaitable **work handles*
 
 - ``AsyncWork``: abstract base with ``wait()``, ``async_wait()``, ``then(func, *args, **kwargs)``, ``done()``, and chaining helpers (``get_next_work()``, ``get_last_work()``).
 - ``AsyncFuncWork``: executes a Python callback when its predecessor completes, records a CUDA event, and can be chained via ``then``. If the callback returns another ``AsyncWork``, completion is deferred until the **last** work in that chain finishes.
-- ``AsyncCollWork``: wraps a ``torch.distributed`` work (e.g., broadcast) into our awaitable interface. It also supports ``then`` (single underlying work).
-- ``AsyncChannelWork``: wraps a ``ray.ObjectRef`` as an awaitable (for channel RPCs).
+- ``AsyncCollWork``: wraps a ``torch.distributed`` or CPU-plane socket work handle into our awaitable interface. It also supports ``then`` (single underlying work).
+- ``AsyncChannelWork``: wraps an ordered channel RPC future as an awaitable.
 
 Key properties:
 
@@ -296,10 +285,10 @@ Minimal examples:
 .. code-block:: python
 
    # Async object send/recv with await
-   send_work = group.send(obj, async_op=True)      # AsyncWork
+   send_work = conn.send(obj, async_op=True)       # AsyncWork
    await send_work.async_wait()                    # non-blocking await
 
-   recv_work = group.recv(async_op=True)           # AsyncWork
+   recv_work = conn.recv(async_op=True)            # AsyncWork
    obj = recv_work.wait()                          # blocking wait; returns received object
 
 .. code-block:: python
@@ -309,12 +298,13 @@ Minimal examples:
        # e.g., move to CPU, cast, or notify another subsystem
        return None
 
-   w = group.recv_tensor(tensor, async_op=True)    # receiver-side preallocated tensor
+   w = conn.recv_tensor(tensor, async_op=True)     # receiver-side preallocated tensor
    w2 = w.then(postprocess)                        # AsyncFuncWork
    w2.wait()                                       # ensure postprocess finished
 
-Summary
---------------
+Where to Go Next
+----------------
 
-In summary, the **collective** component provides the engine for P2P data transfer between workers. It abstracts away the details of using PyTorch's distributed backends, managing multiple process groups to simulate send/receive, and optimizing for GPU transfers. 
-Users of the framework typically invoke these via the `Worker.send/recv` or channel operations, rather than calling `CollectiveGroup` directly.
+- Expose or connect to HTTP services built on the same connection layer in :doc:`http_transport`.
+- Use producer-consumer queues on top of worker connections in :doc:`channel`.
+- Review ``Worker`` communication methods in :doc:`worker`.

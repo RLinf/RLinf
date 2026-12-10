@@ -19,7 +19,7 @@ Cluster
 - **全局管理器 actor**：在集群上启动三个单例管理 actor：
 
   - ``WorkerManager``：记录每个已启动 worker 的元信息与状态。
-  - ``CollectiveManager``：协调集合通信组的地址与端口信息。
+  - ``ConnectionManager``：协调连接组的握手元数据与命名 HTTP 服务端点。
   - ``NodeManager``：向各 worker 提供节点拓扑、加速器数量与主端口信息。
 
 节点组与异构硬件

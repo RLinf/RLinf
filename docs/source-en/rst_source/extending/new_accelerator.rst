@@ -39,7 +39,7 @@ Create a backend module (for example ``rlinf/scheduler/hardware/accelerators/exa
    from .accelerator import AcceleratorManager, AcceleratorType, ProfileConfig
 
    if TYPE_CHECKING:
-       from ...collective import CollectiveGroupOptions
+       from ...connection import ConnectionOptions
 
 
    def _ensure_vendor_torch() -> bool:
@@ -127,7 +127,7 @@ Create a backend module (for example ``rlinf/scheduler/hardware/accelerators/exa
            return "example"
 
        @staticmethod
-       def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):
+       def get_accel_pg_options(options: Optional["ConnectionOptions"]):
            return None
 
 Each static method answers one scheduler or runtime query:
@@ -147,7 +147,7 @@ Override optional hooks on ``AcceleratorManager`` only when your platform needs 
 
 ``Accelerator`` (the default ``Hardware`` policy in ``rlinf/scheduler/hardware/accelerators/accelerator.py``) discovers devices automatically by iterating over ``AcceleratorManager.manager_register``. Wire your backend in two files so registration runs on package import:
 
-1. In ``rlinf/scheduler/hardware/accelerators/accelerator.py``, add your enum member to ``AcceleratorType``. If ``MultiChannelProcessGroup`` supports your CCL backend, add the same member to ``AcceleratorUtil.CCL_SUPPORT_LIST``; otherwise multi-channel collectives fall back to Gloo.
+1. In ``rlinf/scheduler/hardware/accelerators/accelerator.py``, add your enum member to ``AcceleratorType``. If ``Transport`` supports your CCL backend, add the same member to ``AcceleratorUtil.CCL_SUPPORT_LIST``; otherwise multi-channel connections stage tensors through the CPU plane.
 
 .. code-block:: python
 

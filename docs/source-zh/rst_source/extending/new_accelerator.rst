@@ -39,7 +39,7 @@ RLinf 将所有厂商相关的加速卡逻辑收敛在 ``rlinf/scheduler/hardwar
    from .accelerator import AcceleratorManager, AcceleratorType, ProfileConfig
 
    if TYPE_CHECKING:
-       from ...collective import CollectiveGroupOptions
+       from ...connection import ConnectionOptions
 
 
    def _ensure_vendor_torch() -> bool:
@@ -127,7 +127,7 @@ RLinf 将所有厂商相关的加速卡逻辑收敛在 ``rlinf/scheduler/hardwar
            return "example"
 
        @staticmethod
-       def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):
+       def get_accel_pg_options(options: Optional["ConnectionOptions"]):
            return None
 
 按调用顺序说明每个静态方法的职责：
@@ -147,7 +147,7 @@ RLinf 将所有厂商相关的加速卡逻辑收敛在 ``rlinf/scheduler/hardwar
 
 ``Accelerator``\ （``rlinf/scheduler/hardware/accelerators/accelerator.py`` 中的默认 ``Hardware`` 策略）会遍历 ``AcceleratorManager.manager_register`` 自动完成设备发现。只需修改以下两处，就能在导入硬件包时自动完成注册：
 
-1. 在 ``rlinf/scheduler/hardware/accelerators/accelerator.py`` 中向 ``AcceleratorType`` 添加枚举成员。若 ``MultiChannelProcessGroup`` 已支持该集合通信后端，再把同一枚举加入 ``AcceleratorUtil.CCL_SUPPORT_LIST``；否则多通道集合通信会回退到 Gloo。
+1. 在 ``rlinf/scheduler/hardware/accelerators/accelerator.py`` 中向 ``AcceleratorType`` 添加枚举成员。若 ``Transport`` 已支持该集合通信后端，再把同一枚举加入 ``AcceleratorUtil.CCL_SUPPORT_LIST``；否则多通道连接会通过 CPU 数据面中转。
 
 .. code-block:: python
 

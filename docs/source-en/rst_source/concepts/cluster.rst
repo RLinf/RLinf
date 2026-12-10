@@ -19,7 +19,7 @@ When the driver creates a ``Cluster``, initialization proceeds in five steps:
 - **Global Manager Actors**: ``Cluster`` launches three singleton management actors on the cluster:
 
   - ``WorkerManager``: tracks every launched worker's metadata and lifecycle.
-  - ``CollectiveManager``: coordinates collective group rendezvous information.
+  - ``ConnectionManager``: coordinates connection rendezvous metadata and named HTTP service endpoints.
   - ``NodeManager``: exposes cluster node layout (IP, accelerator counts, master port) to workers.
 
 Node Groups and Heterogeneous Hardware

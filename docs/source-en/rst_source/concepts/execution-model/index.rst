@@ -24,8 +24,8 @@ workers exchange work.
      - Chunk ownership, accumulation, and Actor output for embodied algorithms.
    * - :doc:`Session Server Architecture <../session_server_architecture>`
      - Control-plane and data-plane separation for multi-turn agent runs.
-   * - :doc:`Collective Communication <../collective>`
-     - Collective operations and asynchronous work handles.
+   * - :doc:`Connection and P2P Communication <../collective>`
+     - Symmetric connections, dual-plane P2P/broadcast transfers, and async work handles.
    * - :doc:`HTTP Transport <../http_transport>`
      - Zero-pickle HTTP transport with automatic SHM, TCP, IPC, and CCL upgrades.
    * - :doc:`Env Runtime <../env_runtime>`
@@ -41,6 +41,6 @@ workers exchange work.
    Channel <../channel>
    Trajectory Collector <../trajectory_collector>
    Session Server Architecture <../session_server_architecture>
-   Collective Communication <../collective>
+   Connection and P2P Communication <../collective>
    HTTP Transport <../http_transport>
    Env Runtime <../env_runtime>

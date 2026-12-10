@@ -10,7 +10,7 @@ Worker
 -------
 
 .. autoclass:: rlinf.scheduler.Worker
-   :members: worker_address, create_group, send, recv, send_tensor, recv_tensor, create_channel, connect_channel, broadcast
+   :members: worker_address, create_group, send, recv, send_tensor, recv_tensor, create_channel, connect_channel, broadcast, create_http_server, close_http_server, connect_http_server, close_http_client, close_all_http
    :member-order: bysource
    :class-doc-from: class
    :exclude-members: __new__

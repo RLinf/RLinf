@@ -65,14 +65,14 @@ WorkerInfo
      - Hierarchical ``WorkerAddress`` of the worker.
    * - ``rank``
      - Rank of the worker within its group.
-   * - ``node_id``
-     - Identifier of the node hosting the worker.
-   * - ``gpu_id``
+   * - ``cluster_node_rank``
+     - Node rank hosting the worker.
+   * - ``accelerator_rank``
      - Accelerator ID assigned to the worker.
    * - ``node_ip``
      - IP address of the hosting node.
-   * - ``available_gpus``
-     - List of accelerator device IDs visible to the worker.
+   * - ``available_accelerators``
+     - List of global accelerator device IDs visible to the worker.
 
 WorkerAddress
 ~~~~~~~~~~~~~
@@ -82,9 +82,10 @@ WorkerAddress
 Communication Methods
 ~~~~~~~~~~~~~~~~~~~~~
 
-A ``Worker`` exposes two communication patterns:
+A ``Worker`` exposes three communication patterns:
 
-- **Point-to-point messaging**: ``send(object, dst_group_name, dst_rank, async_op=False)`` and ``recv(src_group_name, src_rank, async_op=False)`` transfer arbitrary Python objects or tensors, while ``send_tensor`` and ``recv_tensor`` transfer pre-allocated tensors without extra metadata overhead. Actual transport is delegated to ``CollectiveGroup`` (see :ref:`collectivegroup_p2p`).
+- **Point-to-point messaging**: ``send(object, dst_group_name, dst_rank, async_op=False)`` and ``recv(src_group_name, src_rank, async_op=False)`` transfer arbitrary Python objects or mixed CPU and GPU tensors, while direct tensor send/receive methods transfer pre-allocated tensors without extra metadata overhead. Actual transport is delegated to ``Connection`` (see :ref:`collectivegroup_p2p`).
+- **Worker HTTP services**: ``create_http_server(name, register=False)`` (set ``register=True`` to publish the URL in ``ConnectionManager``), ``connect_http_server(url_or_name)``, and the matching close helpers expose and connect to HTTP endpoints backed by the same scheduler connection layer (see :doc:`http_transport`).
 - **Channels**: ``create_channel(name, node_id=0, maxsize=0)`` and ``connect_channel(name)`` connect workers to FIFO queues for producer-consumer data flow using ``put()``, ``get()``, and ``get_batch()`` (see :doc:`channel`).
 
 WorkerGroup

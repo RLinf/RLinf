@@ -1,57 +1,53 @@
 HTTP Transport
 ==============
 
-RLinf's HTTP transport moves nested Python dictionaries, PyTorch tensors, and NumPy arrays over a standard HTTP URL without ``pickle``. Clients connect to one ``http://host:port`` endpoint and automatically negotiate shared memory, zero-copy TCP streams, CUDA IPC, or CCL, while external clients still reach the exact same routes with plain JSON.
+RLinf's HTTP transport moves nested Python dictionaries, PyTorch tensors, and NumPy arrays over a standard HTTP URL without ``pickle``. Clients connect to one ``http://host:port`` endpoint and automatically upgrade to a 2-rank scheduler connection over shared memory, zero-copy TCP streams, CUDA IPC, or CCL, while external clients still reach the exact same routes with plain JSON.
 
 Server and Client Usage
 -----------------------
 
-Define binary-frame routes on the transport server (HTTPTransportServer) and call them from the client (HTTPTransportClient). Both sides use ``transport="auto"`` by default, so application code needs no transport configuration:
+Import the HTTP server and client directly from ``rlinf.scheduler``. Both sides use ``transport="auto"`` by default, so application code needs no transport configuration:
 
 .. code-block:: python
 
    import asyncio
    import torch
-   from rlinf.scheduler.transport import HTTPTransportClient, HTTPTransportServer
+   from rlinf.scheduler import HTTPClient, HTTPServer
 
 
    async def main() -> None:
-       server = HTTPTransportServer(host="127.0.0.1", port=0)
+       server = HTTPServer(host="127.0.0.1", port=0)
 
-       async def echo(payload, request):
-           del request
+       async def echo(payload):
            return {"step": payload["step"], "obs": payload["obs"] + 1.0}
 
        server.add_frame_route("/echo", echo)
 
        async with server:
-           async with HTTPTransportClient(server.url) as client:
+           async with HTTPClient(server.url) as client:
                reply = await client.post_frame(
                    "/echo", {"step": 1, "obs": torch.zeros((256, 256))}
                )
-               print(client.active_transport, reply["obs"].shape)
+               print(client.negotiated_transport, reply["obs"].shape)
 
 
    asyncio.run(main())
 
-The ``/echo`` route accepts both binary frames (``application/x-rlinf-frame``) and standard ``application/json``. Clients such as ``curl`` or ``urllib`` receive plain JSON with no extra setup.
+Inside a scheduler worker, use the built-in lifecycle methods ``self.create_http_server(name, register=False)`` and ``self.connect_http_server(url_or_name)`` (along with the matching close methods). Setting ``register=True`` publishes the URL in ``ConnectionManager`` so peer workers can connect by name.
 
-Automatic Negotiation and GPU Channels
---------------------------------------
+The ``/echo`` route accepts RLinf connections, binary WebSockets, ``RLF1`` HTTP frames, and standard ``application/json``. Clients such as ``curl`` or ``urllib`` receive plain JSON with no extra setup.
 
-On the first ``post_frame`` call, the client probes ``GET /__rlinf_transport__`` once and selects the fastest reachable data plane for that peer:
+Connection Handshake and Dual-Plane Routing
+-------------------------------------------
 
-1. **Same-host CPU** (``shm``): connects to the server's Unix domain socket and offloads large tensors to a bounded POSIX shared-memory pool, reclaiming slots on reply.
-2. **Cross-host CPU** (``tcp-stream``): opens a persistent ``TCP_NODELAY`` binary stream that reads large payloads directly into reusable receive buffers with zero intermediate copies.
-3. **L7-proxy fallback** (``ws-stream`` -> ``http-frame`` -> ``http-json``): when only the HTTP port is reachable, traffic stays on same-port binary WebSockets or ``RLF1`` HTTP binary frames (with optional LZ4/Zstd compression), and falls back to standard JSON for non-RLinf servers.
+On the first ``post_frame`` call, ``transport="auto"`` performs one HTTP handshake to exchange peer topology and establish a 2-rank connection backed by the shared scheduler transport:
 
-When a request or response carries a GPU tensor larger than ``direct_threshold_bytes`` (default 64 KB) between two separate processes on accelerators, ``transport="auto"`` opens a direct GPU channel for tensor data and keeps small control metadata on the binary stream:
+1. **CPU plane**: same-host peers sharing IPC and network namespaces connect over a Unix domain socket and offload large tensors (≥ 256 KB, up to 32 MB per slot by default) to POSIX shared memory while keeping small messages inline; cross-host peers use persistent ``TCP_NODELAY`` zero-copy streams.
+2. **Accelerator plane** (initialized lazily on first GPU tensor): when a payload carries GPU tensors (≥ 64 KB by default on RPCs), each tensor routes by physical GPU UUID. Same-GPU cross-process pairs use zero-pickle CUDA IPC; cross-GPU and cross-node pairs use a standalone 2-rank CCL group (NCCL, RCCL, MCCL, KCCL, or BCCL) outside PyTorch's default process group. Pure-CPU workloads never initialize the accelerator plane or CUDA.
+3. **Mixed CPU and GPU payloads**: a single nested dictionary, list, or dataclass containing both CPU and GPU tensors splits in one pass so CPU tensors stay on the CPU plane and GPU tensors transfer directly over the accelerator plane with no redundant host copies.
+4. **Proxy and external fallback** (``ws-stream`` -> ``http-frame`` -> ``http-json``): when only the HTTP port is reachable through an L7 proxy, traffic stays on same-port binary WebSockets or ``RLF1`` HTTP frames (with optional LZ4 or Zstd compression), and falls back to plain JSON for external non-RLinf servers.
 
-- **Same physical GPU across processes** (matched by physical GPU UUID): selects CUDA ``ipc`` (exchanges IPC handles and acknowledges copies).
-- **Different physical GPUs on the same host or across nodes**: selects ``ccl`` using a dedicated 2-rank NCCL/RCCL/HCCL/MCCL group outside PyTorch's default process group, falling back to ``ipc`` on the same host if CCL is unavailable.
-- **CPU-only workloads**: never open a GPU channel and never initialize a CUDA context.
-
-Measured 16 MB round-trip p50 latency (8 tensors, 2x NVIDIA A100-SXM4-80GB nodes) comparing standard HTTP baselines against ``transport="auto"``:
+Measured 16 MB round-trip p50 latency (8 tensors, 2x NVIDIA A100-SXM4-80GB nodes; ``client.negotiated_transport`` reports ``"connection"`` with the active data plane noted in parentheses):
 
 .. list-table::
    :header-rows: 1
@@ -60,48 +56,46 @@ Measured 16 MB round-trip p50 latency (8 tensors, 2x NVIDIA A100-SXM4-80GB nodes
    * - Scenario (16 MB)
      - HTTP JSON
      - HTTP Pickle+B64
-     - RLinf Transport (``auto``)
+     - RLinf Connection (``auto``)
      - Speedup vs Pickle
    * - Intra-node CPU
-     - 2516.0 ms
-     - 176.3 ms
-     - 2.18 ms (``uds-shm``)
-     - 80.9x
+     - 2528.3 ms
+     - 173.1 ms
+     - 3.01 ms (UDS + SHM)
+     - 57.6x
    * - Intra-node GPU (same GPU)
-     - 2478.4 ms
-     - 192.1 ms
-     - 3.37 ms (``auto -> ipc``)
-     - 57.0x
+     - 2538.0 ms
+     - 173.9 ms
+     - 3.04 ms (CUDA IPC; 0.84 ms / 19.1 GB/s for 1 tensor)
+     - 57.2x
    * - Intra-node GPU (cross GPU)
-     - 2478.4 ms
-     - 192.1 ms
-     - 1.03 ms (``auto -> ccl``)
-     - 186.9x
-   * - Cross-node CPU (``eth0``)
-     - -
-     - 178.4 ms
-     - 4.42 ms (``tcp-stream``)
-     - 40.3x
+     - 2538.0 ms
+     - 173.9 ms
+     - 0.82 ms (NCCL; 0.47 ms / 34.4 GB/s for 1 tensor)
+     - 211.3x
+   * - Cross-node CPU (net1)
+     - 2608.3 ms
+     - 191.0 ms
+     - 7.84 ms (TCP stream)
+     - 24.4x
    * - Cross-node GPU (net1)
-     - 2473.8 ms
-     - 182.0 ms
-     - 3.97 ms (``auto -> ccl``)
-     - 45.8x
+     - 2496.4 ms
+     - 175.2 ms
+     - 3.55 ms (cross-node NCCL)
+     - 49.4x
 
 Shared Scheduler Data Plane
 ---------------------------
 
-RLinf's scheduler builds its channels and collectives on the same transport layer. For CPU tensors, CPUTensorGroup replaces PyTorch Gloo with shared memory on one host and zero-copy TCP across hosts (1.39x faster than Gloo at 16 MB intra-node and 1.56x faster at 1 KB cross-node). Collective metadata and CUDA IPC tensors share the same zero-pickle codec.
+Cluster worker point-to-point communication, channels, and HTTP endpoints all share the same connection and dual-plane transport implementation. On the CPU plane, the zero-Gloo socket and shared-memory group replaces PyTorch Gloo (1.39x faster at 16 MB intra-node and 1.56x faster at 1 KB cross-node). Dead-peer teardown closes the CPU plane locally and aborts CCL communicators locally so a crashed client never stalls a resident server.
 
-Custom Wire Types and Direct Backends
--------------------------------------
+Custom Wire Types
+-----------------
 
-The binary codec refuses unknown Python types instead of falling back to ``pickle``. To pass custom dataclasses over HTTP transport or collectives, register them explicitly on BinaryFrameCodec before sending.
-
-To plug in a custom RDMA or vendor accelerator direct channel, subclass DirectTensorBackend (implementing host probing and channel creation) and register it with ``@DirectTensorBackend.register("my_backend")``.
+To send custom dataclasses with zero pickle over HTTP or worker connections, call ``BinaryFrameCodec.register_wire_dataclass(...)`` before sending (or ``codec.register_dataclass(...)`` on a dedicated codec instance).
 
 Where to Go Next
 ----------------
 
 - Use HTTP transport through pre-warmed environment serving in :doc:`../guides/env_runtime`.
-- See how worker queues and collectives build on the scheduler in :doc:`channel` and :doc:`collective`.
+- See how worker queues and peer connections build on the scheduler in :doc:`channel` and :doc:`collective`.

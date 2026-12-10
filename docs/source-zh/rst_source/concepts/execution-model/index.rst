@@ -23,8 +23,8 @@
      - 具身算法中的 chunk 所有权、累积和 Actor 输出。
    * - :doc:`Session Server 架构 <../session_server_architecture>`
      - 多轮 Agent 任务的控制面、数据面分离设计。
-   * - :doc:`集合通信 <../collective>`
-     - 集合通信操作与异步工作句柄。
+   * - :doc:`连接与点对点通信 <../collective>`
+     - 对称连接、双面点对点/广播传输与异步工作句柄。
    * - :doc:`HTTP 高性能传输 <../http_transport>`
      - 零 pickle HTTP 传输层与自动 SHM、TCP、IPC、CCL 升级机制。
    * - :doc:`环境运行时 <../env_runtime>`
@@ -40,6 +40,6 @@
    Channel <../channel>
    Trajectory Collector <../trajectory_collector>
    Session Server 架构 <../session_server_architecture>
-   集合通信 <../collective>
+   连接与点对点通信 <../collective>
    HTTP 高性能传输 <../http_transport>
    环境运行时 <../env_runtime>
