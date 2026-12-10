@@ -32,6 +32,7 @@ from sglang.srt.managers.io_struct import (
 from rlinf.utils.http_client import InferenceHTTPClient
 from rlinf.workers.rollout.backend import RlinfContext, RolloutBackend
 from rlinf.workers.rollout.sglang.process import SGLangServerProcess
+from rlinf.workers.rollout.sglang_server_args import resolve_extra_env
 from rlinf.workers.rollout.utils import RolloutEngineStats
 
 from . import Engine, io_struct
@@ -66,16 +67,19 @@ class SGLangEngineBackend(RolloutBackend):
 
     async def initialize(self) -> None:
         self._engine = Engine(**self._server_args)
+        init_args = (
+            self._rlinf_ctx.parent_address,
+            self._rlinf_ctx.weight_reload,
+            self._rlinf_ctx.placement,
+            self._rlinf_ctx.cfg,
+            self._rlinf_ctx.model_instance_id,
+        )
+        if self._rlinf_ctx.actor_weight_rank_map is not None:
+            init_args = (*init_args, self._rlinf_ctx.actor_weight_rank_map)
         await self.engine.tokenizer_manager.run_task_method(
             io_struct.TaskMethodInput(
                 method_name="init_rlinf_worker",
-                args=(
-                    self._rlinf_ctx.parent_address,
-                    self._rlinf_ctx.weight_reload,
-                    self._rlinf_ctx.placement,
-                    self._rlinf_ctx.cfg,
-                    self._rlinf_ctx.model_instance_id,
-                ),
+                args=init_args,
             )
         )
 
@@ -236,14 +240,6 @@ class SGLangServerBackend(RolloutBackend):
             )
         )
         server_args_kwargs = dict(self._server_args)
-        # The server's /server_info serializes ServerArgs to JSON and the
-        # router's registration reads it; torch.dtype objects fail that
-        # encoding. Hand the subprocess sglang's string dtype name (same
-        # choices as ServerArgs --dtype); None stays None.
-        if server_args_kwargs.get("dtype") is not None:
-            server_args_kwargs["dtype"] = str(server_args_kwargs["dtype"]).removeprefix(
-                "torch."
-            )
         # With the session server, the router's forwarding client holds
         # idle connections to the engines for 50 s (sgl-model-gateway
         # app_context.rs, hardcoded `.pool_idle_timeout(50s)` in
@@ -253,13 +249,19 @@ class SGLangServerBackend(RolloutBackend):
         # (ECONNRESET race); validate_session_server_cfg checks the
         # configured values. Without the session server, uvicorn's
         # default of 5 s stays.
-        extra_env = None
-        if session_server_enabled:
-            extra_env = {
-                "SGLANG_TIMEOUT_KEEP_ALIVE": str(
-                    self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
-                )
-            }
+        sglang_cfg = OmegaConf.select(
+            self._rlinf_ctx.cfg, "rollout.sglang", default=None
+        )
+        engine_keep_alive_s = (
+            self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
+            if session_server_enabled
+            else None
+        )
+        extra_env = resolve_extra_env(
+            sglang_cfg,
+            session_server_enabled=session_server_enabled,
+            engine_keep_alive_s=engine_keep_alive_s,
+        )
         self._process = SGLangServerProcess(
             server_args_kwargs=server_args_kwargs,
             acquire_free_port=self._acquire_free_port,
@@ -300,16 +302,19 @@ class SGLangServerBackend(RolloutBackend):
         self._client = InferenceHTTPClient(
             self._process.get_control_url(), keepalive_timeout=4.0
         )
+        init_args = (
+            self._rlinf_ctx.parent_address,
+            self._rlinf_ctx.weight_reload,
+            self._rlinf_ctx.placement,
+            self._rlinf_ctx.cfg,
+            self._rlinf_ctx.model_instance_id,
+        )
+        if self._rlinf_ctx.actor_weight_rank_map is not None:
+            init_args = (*init_args, self._rlinf_ctx.actor_weight_rank_map)
         await self._client.async_run_task_method(
             io_struct.TaskMethodInput(
                 method_name="init_rlinf_worker",
-                args=(
-                    self._rlinf_ctx.parent_address,
-                    self._rlinf_ctx.weight_reload,
-                    self._rlinf_ctx.placement,
-                    self._rlinf_ctx.cfg,
-                    self._rlinf_ctx.model_instance_id,
-                ),
+                args=init_args,
             )
         )
 

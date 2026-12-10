@@ -552,12 +552,14 @@ class ChannelWorker(Worker):
         if nowait:
             try:
                 weighted_item: WeightedItem = await self._take(key, consumer, True)
+                item = self._collector.on_get(weighted_item.item, key)
             except asyncio.QueueEmpty:
-                weighted_item = WeightedItem(weight=0, item=_QueueEmptySentinel())
+                item = _QueueEmptySentinel()
         else:
             weighted_item: WeightedItem = await self._take(key, consumer, False)
+            item = self._collector.on_get(weighted_item.item, key)
         send_work = self.send(
-            weighted_item.item,
+            item,
             dst_addr.root_group_name,
             dst_addr.rank_path,
             async_op=True,
@@ -579,7 +581,7 @@ class ChannelWorker(Worker):
             weighted_item: WeightedItem = self._queue_map[key].get_nowait()
         else:
             weighted_item: WeightedItem = await self._queue_map[key].get()
-        return weighted_item.item
+        return self._collector.on_get(weighted_item.item, key)
 
     async def get_batch(
         self,
@@ -607,7 +609,7 @@ class ChannelWorker(Worker):
                 break
             current_weight += next_item.weight
             item = await queue.get()
-            batch.append(item.item)
+            batch.append(self._collector.on_get(item.item, key))
             if current_weight >= target_weight:
                 break
 
@@ -640,7 +642,7 @@ class ChannelWorker(Worker):
                 break
             current_weight += next_item.weight
             item = await self._queue_map[key].get()
-            batch.append(item.item)
+            batch.append(self._collector.on_get(item.item, key))
             if current_weight >= target_weight:
                 break
         return batch
@@ -680,10 +682,16 @@ class ChannelWorker(Worker):
             raise ValueError(
                 f"Expected a key other than the default queue, got {key!r}"
             )
-        dropped = self.qsize(key)
-        self._queue_map.pop(key, None)
-        self._consumer_queues.pop(key, None)
-        return dropped
+        dropped_items: list[Any] = []
+        shared_queue = self._queue_map.pop(key, None)
+        if shared_queue is not None:
+            dropped_items.extend(weighted.item for weighted in shared_queue.peek_all())
+        consumer_queues = self._consumer_queues.pop(key, None)
+        if consumer_queues is not None:
+            for queue in consumer_queues.values():
+                dropped_items.extend(weighted.item for weighted in queue.peek_all())
+        self._collector.on_remove_key(key, dropped_items)
+        return len(dropped_items)
 
     async def ensure_key_replica(self, key: Any, src_node_rank: int = -1) -> int:
         """Assign (or fetch) the replica rank that should host the given key.

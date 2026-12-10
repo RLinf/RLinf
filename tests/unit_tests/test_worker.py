@@ -277,6 +277,252 @@ class TestWorkerGroup:
         assert sorted(results2) == [200 + i for i in range(num_workers)]
 
 
+class FlakyScaleTestWorker(Worker):
+    """Worker whose methods can fail selectively on specific ranks."""
+
+    def __init__(self, fail_on_init_rank: int | None = None):
+        super().__init__()
+        if fail_on_init_rank is not None and self._rank == fail_on_init_rank:
+            raise RuntimeError(f"Simulated init OOM on rank {self._rank}")
+
+    def ping(self) -> int:
+        return self._rank
+
+    def fail_on_rank(self, bad_rank: int) -> int:
+        if self._rank == bad_rank:
+            raise RuntimeError(f"Simulated runtime error on rank {self._rank}")
+        return self._rank
+
+
+class TestDynamicWorkerGroupScaling:
+    """Tests for dynamic WorkerGroup scale-out / scale-in and Cluster node refresh."""
+
+    def test_add_and_remove_workers_real_ray(self, cluster: Cluster):
+        from rlinf.scheduler.manager import WorkerManager
+        from rlinf.scheduler.worker import WorkerGroup
+
+        group_name = f"dyn_scale_{uuid.uuid4().hex[:8]}"
+        group = DistributedTestWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name=group_name,
+        )
+        try:
+            assert group.active_ranks == [0]
+            assert group.sum_with_rank(10).wait() == [10]
+
+            # Scale out by 2 workers on node 0
+            added = group.add_workers(NodePlacementStrategy([0, 0]))
+            assert added == [1, 2]
+            assert group.active_ranks == [0, 1, 2]
+            assert group._world_size == 3
+            assert sorted(group.sum_with_rank(10).wait()) == [10, 11, 12]
+            assert sorted(group.execute_on(1, 2).sum_with_rank(100).wait()) == [
+                101,
+                102,
+            ]
+
+            # WorkerManager and from_group_name reflect the expanded group
+            wm = WorkerManager.get_proxy()
+            assert wm.get_group_ranks(group_name) == [0, 1, 2]
+            attached = WorkerGroup.from_group_name(DistributedTestWorker, group_name)
+            assert attached.active_ranks == [0, 1, 2]
+
+            # Scale in middle rank 1; remaining ranks stay active
+            removed = group.remove_workers([1])
+            assert removed == [1]
+            assert group.active_ranks == [0, 2]
+            assert group._world_size == 2
+            assert sorted(group.sum_with_rank(10).wait()) == [10, 12]
+            assert wm.get_group_ranks(group_name) == [0, 2]
+
+            # Subsequent scale-out assigns monotonic rank 3 (never reuses rank 1)
+            added_again = group.add_workers(NodePlacementStrategy([0]))
+            assert added_again == [3]
+            assert group.active_ranks == [0, 2, 3]
+            assert sorted(group.sum_with_rank(10).wait()) == [10, 12, 13]
+            assert wm.get_group_ranks(group_name) == [0, 2, 3]
+
+            # Removing unknown rank raises ValueError
+            with pytest.raises(ValueError, match="unknown rank"):
+                group.remove_workers([99])
+        finally:
+            group._close()
+
+    def test_execute_on_fail_fast_false_surfaces_exception(self, cluster: Cluster):
+        group_name = f"dyn_failfast_{uuid.uuid4().hex[:8]}"
+        group = FlakyScaleTestWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name=group_name,
+        )
+        try:
+            with pytest.raises(ray.exceptions.RayTaskError, match="Simulated runtime"):
+                group.execute_on(1, fail_fast=False).fail_on_rank(1).wait()
+            # Driver survived (no SIGUSR1) and healthy rank 0 still responds
+            assert group.execute_on(0).ping().wait() == [0]
+        finally:
+            group._close()
+
+    def test_add_workers_rollback_on_init_failure(self, cluster: Cluster):
+        from rlinf.scheduler.manager import WorkerManager
+
+        group_name = f"dyn_rollback_{uuid.uuid4().hex[:8]}"
+        group = FlakyScaleTestWorker.create_group(fail_on_init_rank=1).launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name=group_name,
+        )
+        try:
+            assert group.active_ranks == [0]
+            with pytest.raises(Exception):
+                group.add_workers(NodePlacementStrategy([0]), wait_ready=True)
+            # Existing rank 0 stays untouched and WorkerManager has no leaked rank 1
+            assert group.active_ranks == [0]
+            assert group._world_size == 1
+            assert group.ping().wait() == [0]
+            wm = WorkerManager.get_proxy()
+            assert wm.get_group_ranks(group_name) == [0]
+            # Next add_workers gets monotonic rank 2 and succeeds
+            added = group.add_workers(NodePlacementStrategy([0]), wait_ready=True)
+            assert added == [2]
+            assert sorted(group.ping().wait()) == [0, 2]
+        finally:
+            group._close()
+
+    def test_cluster_refresh_nodes_appends_new_node(self):
+        from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo, NodeProbe
+
+        node0 = NodeInfo(
+            node_rank=0,
+            ray_id="ray-node-0",
+            node_ip="10.0.0.1",
+            num_cpus=16,
+            python_interpreter_path=sys.executable,
+            hardware_resources=[],
+            node_labels=[],
+            default_env_vars={},
+            env_vars={},
+        )
+        node1 = NodeInfo(
+            node_rank=1,
+            ray_id="ray-node-1",
+            node_ip="10.0.0.2",
+            num_cpus=16,
+            python_interpreter_path=sys.executable,
+            hardware_resources=[],
+            node_labels=[],
+            default_env_vars={},
+            env_vars={},
+        )
+        fake_cluster = object.__new__(Cluster)
+        fake_cluster._nodes = [node0]
+        fake_cluster._num_nodes = 1
+        fake_cluster._cluster_cfg = None
+        fake_cluster._logger = logging.getLogger("test.cluster.refresh")
+        fake_cluster._node_groups = [
+            NodeGroupInfo(
+                label=NodeGroupInfo.DEFAULT_GROUP_LABEL,
+                nodes=fake_cluster._nodes,
+            ),
+            NodeGroupInfo(
+                label=NodeGroupInfo.NODE_PLACEMENT_GROUP_LABEL,
+                nodes=[node0],
+                ignore_hardware=True,
+            ),
+        ]
+        updated_calls = []
+        fake_cluster._node_manager = SimpleNamespace(
+            update_nodes=lambda nodes, groups, cfg: updated_calls.append(
+                ([n.node_rank for n in nodes], len(groups))
+            )
+        )
+        fake_cluster._set_scheduler_env_vars = lambda: None
+
+        with mock.patch.object(
+            NodeProbe, "probe_additional_nodes", return_value=[node1]
+        ):
+            added = fake_cluster.refresh_nodes()
+
+        assert added == [node1]
+        assert [n.node_rank for n in fake_cluster._nodes] == [0, 1]
+        assert fake_cluster._num_nodes == 2
+        assert fake_cluster.get_node_group("cluster").node_ranks == [0, 1]
+        assert fake_cluster.get_node_group("node").node_ranks == [0, 1]
+        assert updated_calls == [([0, 1], 2)]
+
+    def test_worker_manager_and_node_manager_dynamic_updates(self):
+        from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo
+        from rlinf.scheduler.manager.node_manager import NodeManager
+        from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
+
+        wm = WorkerManager()
+
+        def _make_info(rank: int, world_size: int) -> WorkerInfo:
+            return WorkerInfo(
+                address=WorkerAddress("rollout_dyn", rank),
+                rank=rank,
+                group_world_size=world_size,
+                cluster_node_rank=0,
+                accelerator_type=AcceleratorType.NO_ACCEL,
+                accelerator_model="cpu",
+                accelerator_rank=0,
+                node_ip="127.0.0.1",
+                node_port=0,
+                available_accelerators=[],
+                hardware_infos=[],
+            )
+
+        wm.register_worker(WorkerAddress("rollout_dyn", 0), _make_info(0, 2))
+        wm.register_worker(WorkerAddress("rollout_dyn", 1), _make_info(1, 2))
+        assert wm.get_group_ranks("rollout_dyn") == [0, 1]
+
+        # Scale out rank 2 and sync group_world_size
+        wm.register_worker(WorkerAddress("rollout_dyn", 2), _make_info(2, 3))
+        wm.update_group_world_size("rollout_dyn", 3)
+        assert wm.get_group_ranks("rollout_dyn") == [0, 1, 2]
+        assert wm.get_worker_info(WorkerAddress("rollout_dyn", 0)).group_world_size == 3
+
+        # Scale in rank 1
+        assert wm.unregister_worker(WorkerAddress("rollout_dyn", 1)) is True
+        assert wm.unregister_worker(WorkerAddress("rollout_dyn", 1)) is False
+        wm.update_group_world_size("rollout_dyn", 2)
+        assert wm.get_group_ranks("rollout_dyn") == [0, 2]
+        assert wm.get_worker_info(WorkerAddress("rollout_dyn", 1)) is None
+        assert wm.get_worker_info(WorkerAddress("rollout_dyn", 2)).group_world_size == 2
+
+        # NodeManager.update_nodes updates nodes and groups cleanly
+        node0 = NodeInfo(
+            node_rank=0,
+            ray_id="r0",
+            node_ip="10.0.0.1",
+            num_cpus=8,
+            python_interpreter_path=sys.executable,
+            hardware_resources=[],
+            node_labels=[],
+            default_env_vars={},
+            env_vars={},
+        )
+        node1 = NodeInfo(
+            node_rank=1,
+            ray_id="r1",
+            node_ip="10.0.0.2",
+            num_cpus=8,
+            python_interpreter_path=sys.executable,
+            hardware_resources=[],
+            node_labels=[],
+            default_env_vars={},
+            env_vars={},
+        )
+        nm = NodeManager([node0], [NodeGroupInfo(label="cluster", nodes=[node0])], None)
+        nm.update_nodes(
+            [node0, node1], [NodeGroupInfo(label="cluster", nodes=[node0, node1])], None
+        )
+        nodes, groups, _ = nm.get_nodes()
+        assert len(nodes) == 2
+        assert groups[0].node_ranks == [0, 1]
+
+
 class TestLoadUserExtensions:
     """Tests for the Worker._load_user_extensions method."""
 

@@ -141,6 +141,8 @@ SupportedModel.WAN22_TI2V_5B = SupportedModel.register("wan22_ti2v_5b", force=Tr
 SupportedModel.QWEN2_5_VL_SFT = SupportedModel.register("qwen2.5_vl", force=True)
 SupportedModel.QWEN3_VL_SFT = SupportedModel.register("qwen3_vl", force=True)
 SupportedModel.QWEN3_VL_MOE_SFT = SupportedModel.register("qwen3_vl_moe", force=True)
+SupportedModel.QWEN3_5_SFT = SupportedModel.register("qwen3_5", force=True)
+SupportedModel.QWEN3_8 = SupportedModel.register("qwen3_8", force=True)
 SupportedModel.GR00T_N1D6 = SupportedModel.register("gr00t_n1d6", force=True)
 SupportedModel.DEEPSEEK_V3 = SupportedModel.register("deepseek_v3", force=True)
 # GLM-4.7-Flash: MLA (DeepSeek-V3-style) + GLM MoE + MTP, via Megatron-Bridge
@@ -373,6 +375,9 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
             f"backend_type=server; the server backend is only implemented for "
             f"the default serving worker (leave serving_mode unset)."
         )
+        from rlinf.workers.rollout.sglang_server_args import validate_sglang_config
+
+        validate_sglang_config(cfg)
         return cfg
 
     def validate_vllm_cfg(cfg):
@@ -450,9 +455,11 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                         "actor.model.load_mtp=True requires NEXTN or its EAGLE "
                         f"alias, got speculative_algorithm={algorithm!r}."
                     )
-                    mamba_strategy = cfg.sglang.get("mamba_scheduler_strategy")
-                    if mamba_strategy is None:
-                        mamba_strategy = "no_buffer"
+                    mamba_strategy = (
+                        cfg.sglang.get("mamba_scheduler_strategy")
+                        or cfg.sglang.get("mamba_radix_cache_strategy")
+                        or "no_buffer"
+                    )
                     defaults = {
                         "speculative_algorithm": "NEXTN",
                         "speculative_draft_model_path": cfg.model.model_path,
@@ -535,7 +542,7 @@ def validate_model_cfg_by_hf_config(cfg, hf_model_path, hf_config=None):
     model_type = cfg.model.get("model_type")
     text_config = (
         hf_config.text_config
-        if model_type in ("qwen3_vl", "qwen3_vl_moe", "qwen3_5")
+        if model_type in ("qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_8")
         else hf_config
     )
 
@@ -726,6 +733,28 @@ def validate_muon_config(
             )
 
 
+def validate_gradient_checkpointing_ratio(raw_ratio: Any) -> float:
+    """Validate and normalize ``fsdp_config.gradient_checkpointing_ratio``.
+
+    ``None`` defaults to ``1.0`` (full checkpointing). Non-null values must be
+    finite numbers in ``(0.0, 1.0]``.
+    """
+    if raw_ratio is None:
+        return 1.0
+    if isinstance(raw_ratio, bool) or not isinstance(raw_ratio, (int, float)):
+        raise ValueError(
+            "fsdp_config.gradient_checkpointing_ratio must be a float in "
+            f"(0.0, 1.0], got {raw_ratio!r}."
+        )
+    ratio = float(raw_ratio)
+    if not math.isfinite(ratio) or not (0.0 < ratio <= 1.0):
+        raise ValueError(
+            "fsdp_config.gradient_checkpointing_ratio must be in (0.0, 1.0], "
+            f"got {raw_ratio!r}."
+        )
+    return ratio
+
+
 def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
     def validate_amp_cfg(config: DictConfig) -> DictConfig:
         """Validate AMP configuration and ensure mutual exclusivity with FSDP mixed_precision."""
@@ -832,6 +861,18 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         cfg.fsdp_config.enable_gradient_accumulation = cfg.fsdp_config.get(
             "enable_gradient_accumulation", False
         )
+        ckpt_ratio = validate_gradient_checkpointing_ratio(
+            cfg.fsdp_config.get("gradient_checkpointing_ratio", 1.0)
+        )
+        if ckpt_ratio < 1.0 and not bool(
+            cfg.fsdp_config.get("gradient_checkpointing", False)
+        ):
+            logging.warning(
+                "fsdp_config.gradient_checkpointing_ratio=%s has no effect when "
+                "fsdp_config.gradient_checkpointing is False.",
+                ckpt_ratio,
+            )
+        cfg.fsdp_config.gradient_checkpointing_ratio = ckpt_ratio
 
         assert cfg.fsdp_config.backward_prefetch in [
             None,
@@ -2911,7 +2952,10 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
             )
     _validate_agentic_tokenizer_cfg(cfg)
     reward_cfg = cfg.get("reward", None)
-    if reward_cfg is None or reward_cfg.get("reward_type", None) != "searchr1":
+    reward_type = (
+        reward_cfg.get("reward_type", None) if reward_cfg is not None else None
+    )
+    if reward_type not in ("searchr1", "embodied_vlm"):
         return cfg
 
     with open_dict(cfg.agentloop):
@@ -2938,7 +2982,7 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
             "data.apply_chat_template: True or remove the kwargs."
         )
 
-    if cfg.critic.get("use_critic_model", False):
+    if OmegaConf.select(cfg, "critic.use_critic_model", default=False):
         if not cfg.runner.get("synchronous", False):
             raise ValueError("SearchR1 PPO requires runner.synchronous=True.")
         if (
@@ -2981,7 +3025,7 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
             )
 
     component_placement = ModelParallelComponentPlacement(cfg, Cluster())
-    if cfg.critic.get("use_critic_model", False) and (
+    if OmegaConf.select(cfg, "critic.use_critic_model", default=False) and (
         not component_placement.is_collocated
         or component_placement.get_hardware_ranks("critic")
         != component_placement.get_hardware_ranks("actor")
@@ -3187,6 +3231,18 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
                 "faster than steps, so the epoch-derived step count "
                 "is wrong."
             )
+    persist_dir = cfg.rollout_buffer.get("persist_dir", None)
+    if persist_dir is not None and (
+        not isinstance(persist_dir, str) or not persist_dir.strip()
+    ):
+        raise ValueError(
+            f"rollout_buffer.persist_dir must be a non-empty string or null, "
+            f"found {persist_dir!r}."
+        )
+    with open_dict(cfg):
+        cfg.rollout_buffer.persist_shared_fs = bool(
+            cfg.rollout_buffer.get("persist_shared_fs", True)
+        )
     if cfg.rollout.pause_mode not in ("in_place", "retract", "drain"):
         raise ValueError(
             f"rollout.pause_mode must be one of in_place/retract/drain, "
@@ -3260,6 +3316,25 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             if task_settings.get("generate_timeout_s", None) is None:
                 task_settings.generate_timeout_s = session_cfg.generate_timeout_s
         session_cfg.verify_assembly = bool(session_cfg.get("verify_assembly", False))
+        removed_engine_session_keys = [
+            key
+            for key in (
+                "engine_session",
+                "engine_streaming_session",
+                "keep_sessions_on_weight_sync",
+                "engine_session_capacity",
+            )
+            if key in session_cfg
+        ]
+        if removed_engine_session_keys:
+            raise ValueError(
+                f"Removed session_server keys {removed_engine_session_keys}: "
+                "direct SGLang engine_session routing has been removed in favor "
+                "of standard SGLangRouterWorker with session_server.use_media_urls=True "
+                "and rollout.sglang.mm_preprocess_cache_size_mb > 0."
+            )
+        session_cfg.topk_log_probs = int(session_cfg.get("topk_log_probs", 0))
+        session_cfg.use_media_urls = bool(session_cfg.get("use_media_urls", True))
         # Checked before the conversion: dict() of anything else raises a
         # TypeError naming the call, not the config key.
         chat_template_kwargs = session_cfg.get("chat_template_kwargs", None)
@@ -3275,7 +3350,6 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         return cfg
 
     _validate_agentic_tokenizer_cfg(cfg)
-
     if not cfg.runner.get("async_mode", False):
         raise ValueError(
             "session_server.enable requires runner.async_mode: only the "
@@ -3407,6 +3481,15 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "reuse an idle connection the engine's uvicorn has already "
             "closed (an ECONNRESET race)."
         )
+    sglang_cfg = OmegaConf.select(cfg, "rollout.sglang", default=None)
+    if sglang_cfg is not None:
+        from rlinf.workers.rollout.sglang_server_args import validate_env
+
+        validate_env(
+            sglang_cfg.get("env", None),
+            backend_type=sglang_cfg.get("backend_type", "engine"),
+            session_server_enabled=True,
+        )
     try:
         import sglang_router  # noqa: F401
     except ImportError:
@@ -3414,11 +3497,33 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "rollout.router.type 'sglang' requires the sglang_router "
             "package; install it in the training environment."
         )
+    reward_type = OmegaConf.select(cfg, "reward.reward_type", default=None)
+    if reward_type == "embodied_vlm" and cfg.session_server.use_media_urls:
+        cache_mb = OmegaConf.select(
+            cfg, "rollout.sglang.mm_preprocess_cache_size_mb", default=None
+        )
+        if not (
+            isinstance(cache_mb, (int, float))
+            and not isinstance(cache_mb, bool)
+            and cache_mb > 0
+        ):
+            logging.warning(
+                "session_server.use_media_urls=True on embodied_vlm without "
+                "rollout.sglang.mm_preprocess_cache_size_mb > 0: SGLang will "
+                "re-fetch and re-preprocess historical /media/<sha256> images "
+                "on every turn. Set rollout.sglang.mm_preprocess_cache_size_mb "
+                "(e.g. 8192 or 16384) to enable O(1) preprocess cache hits."
+            )
     if cfg.session_server.num_servers < 1 or cfg.session_server.payload_shards < 1:
         raise ValueError(
             f"session_server.num_servers and session_server.payload_shards "
             f"must both be >= 1, found {cfg.session_server.num_servers} and "
             f"{cfg.session_server.payload_shards}."
+        )
+    if cfg.session_server.topk_log_probs < 0:
+        raise ValueError(
+            f"session_server.topk_log_probs must be >= 0, found "
+            f"{cfg.session_server.topk_log_probs}."
         )
     component_placement = ModelParallelComponentPlacement(cfg, Cluster())
     if component_placement.rollout_num_model_instances == 1:
@@ -3426,6 +3531,37 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "session_server.enable with a single rollout instance: the "
             "router adds a forwarding hop but no routing; it stays "
             "supported so single-node runs need no separate config."
+        )
+    return cfg
+
+
+def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
+    """Validate algorithm score-centering settings."""
+    if not bool(OmegaConf.select(cfg, "algorithm.score_centering", default=False)):
+        return cfg
+    loss_type = OmegaConf.select(cfg, "algorithm.loss_type", default=None)
+    if loss_type != "reinforce":
+        raise ValueError(
+            "algorithm.score_centering=True requires "
+            f"algorithm.loss_type='reinforce', found {loss_type!r}."
+        )
+    if OmegaConf.select(cfg, "session_server.enable", default=False):
+        topk = int(OmegaConf.select(cfg, "session_server.topk_log_probs", default=0))
+        if topk <= 0:
+            raise ValueError(
+                "algorithm.score_centering=True requires "
+                f"session_server.topk_log_probs > 0, found {topk}."
+            )
+    sampling_cfg = (
+        OmegaConf.select(cfg, "algorithm.sampling_params", default=None) or {}
+    )
+    top_p = float(sampling_cfg.get("top_p", 1.0))
+    top_k = int(sampling_cfg.get("top_k", -1))
+    if top_p != 1.0 or top_k != -1:
+        raise ValueError(
+            "algorithm.score_centering=True requires full-support "
+            f"sampling (top_p=1.0 and top_k=-1), found top_p={top_p}, "
+            f"top_k={top_k}."
         )
     return cfg
 
@@ -3834,6 +3970,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
 
     cfg = validate_async_agent_cfg(cfg)
     cfg = validate_session_server_cfg(cfg)
+    cfg = validate_score_centering_cfg(cfg)
     return cfg
 
 

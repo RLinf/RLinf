@@ -618,6 +618,32 @@ class TestSessionServerConfig:
         with pytest.raises(ValueError, match="is not supported for runner.task_type"):
             validate_reasoning_eval_cfg(cfg)
 
+    def test_session_server_rejects_sglang_keep_alive_env_override(self):
+        """SGLANG_TIMEOUT_KEEP_ALIVE is owned by session_server.engine_keep_alive_s."""
+        cfg = OmegaConf.create(
+            {
+                "cluster": {"auto_scheduler": False},
+                "runner": {"async_mode": True},
+                "reward": {"reward_type": "searchr1"},
+                "actor": {"training_backend": "megatron"},
+                "rollout": {
+                    "sglang": {
+                        "backend_type": "server",
+                        "env": {"SGLANG_TIMEOUT_KEEP_ALIVE": "90"},
+                    },
+                },
+                "session_server": {
+                    "enable": True,
+                    "keep_alive_s": 60,
+                    "engine_keep_alive_s": 120,
+                    "generate_timeout_s": 600,
+                    "per_task": {},
+                },
+            }
+        )
+        with pytest.raises(ValueError, match="SGLANG_TIMEOUT_KEEP_ALIVE"):
+            validate_session_server_cfg(cfg)
+
     @pytest.mark.parametrize(
         ("training_backend", "reward_type"),
         [
@@ -2848,6 +2874,7 @@ class TestVoidCleanup:
 
         worker._groups = {}
         worker._metrics = {}
+        worker._retained_history_bytes = 0
         worker._report_discard = record_discard
         worker._payload_writer = _Writer()
 
@@ -2982,3 +3009,352 @@ class TestPayloadWriterFailures:
 async def _append_async(target, value):
     """Record a group id the way the writer's callback does."""
     target.append(value)
+
+
+class TestMultimodalSessionAndAssembly:
+    """Stateless multimodal session turns, top-K extraction, and turn merging."""
+
+    @staticmethod
+    def _make_worker(*, router_client, topk_log_probs: int = 2):
+        cfg = OmegaConf.create(
+            {
+                "runner": {"seq_length": 4096},
+                "algorithm": {
+                    "group_size": 1,
+                    "sampling_params": {"do_sample": False, "max_new_tokens": 32},
+                },
+                "rollout": {
+                    "return_logprobs": True,
+                    "router": {"max_idle_secs": 600},
+                    "model": {"model_path": None},
+                },
+                "session_server": {
+                    "enable": False,
+                    "host": "127.0.0.1",
+                    "port": 0,
+                    "use_media_urls": False,
+                    "topk_log_probs": topk_log_probs,
+                },
+            }
+        )
+        cfg = validate_session_server_cfg(cfg)
+
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker._cfg = cfg
+        worker._server_index = 0
+        worker._expected_group_size = 1
+        worker._sampling_params = {"temperature": 0, "max_new_tokens": 32}
+        worker._return_logprob = True
+        worker._verify_assembly = False
+        worker._use_media_urls = False
+        worker._topk_log_probs = topk_log_probs
+        worker._generate_timeout_s = 60.0
+        worker._per_task_generate_timeout_s = {}
+        worker._payload_put_timeout_s = 30.0
+        worker._discard_record_ttl_s = 600.0
+        worker._groups = {}
+        worker._sessions = {}
+        worker._reported_groups = {}
+        worker._reported_sessions = {}
+        worker._loaded_versions = [2]
+        worker._router_client = router_client
+        worker._retained_history_bytes = 0
+        worker._next_payload_shard = 0
+        worker._metrics = {
+            "session_server/prefix_continuous": 0,
+            "session_server/prefix_rewritten": 0,
+            "session_server/prefix_underreported": 0,
+            "session_server/forward_count": 0,
+            "session_server/forward_time_total_s": 0.0,
+            "session_server/payload_write_failed": 0,
+        }
+        emitted_parts: list[PayloadPart] = []
+
+        class _CaptureWriter:
+            num_shards = 1
+            pending_bytes = 0
+
+            async def emit_part(self, shard, part, *, extra_pending_bytes=0):
+                del shard, extra_pending_bytes
+                emitted_parts.append(part)
+                return 64, None
+
+            async def put(self, *args, **kwargs):
+                return True
+
+            def channel_for(self, shard):
+                return SimpleNamespace(name=f"payload_{shard}")
+
+        worker._payload_writer = _CaptureWriter()
+        return worker, emitted_parts
+
+    def test_multimodal_stateless_turns_record_topk_and_clear_history(self):
+        """Multimodal turns forward full stateless history through the router,
+        record prompt_tokens and top-K logprobs, track retained_history_bytes,
+        and release retained buffers on close."""
+        calls: list[tuple[str, dict, dict]] = []
+
+        class _FakeRouterClient:
+            async def async_post(self, path, body, headers=None, timeout_s=None):
+                del timeout_s
+                calls.append((path, dict(body), dict(headers or {})))
+                assert path == "/generate"
+                turn_no = len(calls)
+                out_ids = [100 + turn_no, 200 + turn_no]
+                return {
+                    "text": f"resp-{turn_no}",
+                    "output_ids": out_ids,
+                    "meta_info": {
+                        "finish_reason": {"type": "stop"},
+                        "weight_version": 2,
+                        "prompt_tokens": 10 * turn_no,
+                        "cached_tokens": 0 if turn_no == 1 else 10,
+                        "output_token_logprobs": [
+                            (-0.2, out_ids[0]),
+                            (-0.4, out_ids[1]),
+                        ],
+                        "output_top_logprobs": [
+                            [(-0.2, out_ids[0]), (-1.5, 9)],
+                            [(-0.4, out_ids[1]), (-1.2, 8)],
+                        ],
+                    },
+                }
+
+        worker, emitted_parts = self._make_worker(
+            router_client=_FakeRouterClient(),
+            topk_log_probs=2,
+        )
+
+        async def _run():
+            created = await worker._create_session(
+                {
+                    "group_id": 7,
+                    "traj_index": 0,
+                    "group_size": 1,
+                    "task_name": "embodied_vlm",
+                }
+            )
+            sid = json.loads(created.body)["session_id"]
+            resp1 = await worker._generate(
+                sid,
+                {"text": "SYS+U0", "image_data": ["img0a", "img0b"]},
+            )
+            resp2 = await worker._generate(
+                sid,
+                {"text": "+U1", "image_data": ["img1a", "img1b"]},
+            )
+            metrics_live = await worker.get_metrics()
+            await worker._close_session(
+                sid, {"kept_lens": {0: 2, 1: 2}, "is_end": {1: True}}
+            )
+            metrics_after = await worker.get_metrics()
+            return (
+                json.loads(resp1.body),
+                json.loads(resp2.body),
+                metrics_live,
+                metrics_after,
+            )
+
+        r1, r2, metrics_live, metrics_after = asyncio.run(_run())
+        assert r1["prompt_tokens"] == 10 and r1["cached_tokens"] == 0
+        assert r2["prompt_tokens"] == 20 and r2["cached_tokens"] == 10
+
+        assert len(calls) == 2
+        assert calls[0][2]["X-SMG-Routing-Key"] == "7"
+        assert calls[0][1]["text"] == "SYS+U0"
+        assert calls[0][1]["image_data"] == ["img0a", "img0b"]
+        assert calls[1][1]["text"] == "SYS+U0resp-1+U1"
+        assert calls[1][1]["image_data"] == ["img0a", "img0b", "img1a", "img1b"]
+        assert "session_params" not in calls[0][1]
+        assert "session_params" not in calls[1][1]
+        assert calls[0][1]["sampling_params"]["no_stop_trim"] is True
+        assert calls[0][1]["sampling_params"]["skip_special_tokens"] is False
+        assert calls[0][1]["sampling_params"]["spaces_between_special_tokens"] is False
+        assert calls[0][1]["top_logprobs_num"] == 2
+
+        assert metrics_live["session_server/retained_history_bytes"] > 0
+        assert metrics_after["session_server/retained_history_bytes"] == 0
+
+        assert len(emitted_parts) == 2
+        assert emitted_parts[0].delta_text == "SYS+U0"
+        assert emitted_parts[1].delta_text == "+U1"
+        assert emitted_parts[0].prompt_tokens == 10
+        assert emitted_parts[1].prompt_tokens == 20
+        assert emitted_parts[0].topk_ids == [[101, 9], [201, 8]]
+        assert emitted_parts[1].topk_logprobs == [[-0.2, -1.5], [-0.4, -1.2]]
+
+    def test_multimodal_assembly_rejects_prompt_tokens_mismatch(self):
+        """Read-side multimodal assembly verifies actor processor token count
+        against engine-reported prompt_tokens and raises on mismatch."""
+        import torch
+
+        class _StubProcessor:
+            def __call__(self, text, images=None, **kwargs):
+                del images, kwargs
+                n = 3 if text[0] == "SYS+U0" else 2
+                return {
+                    "input_ids": torch.arange(n, dtype=torch.long).unsqueeze(0),
+                    "pixel_values": torch.zeros((1, 4)),
+                    "image_grid_thw": torch.tensor([[1, 2, 2]]),
+                }
+
+        def _make_payload(turn1_prompt_tokens: int) -> GroupPayload:
+            p0 = PayloadPart(
+                group_id=9,
+                traj_index=0,
+                turn_index=0,
+                input_ids=[],
+                output_ids=[10, 11],
+                logprobs=[-0.1, -0.2],
+                version_start=1,
+                weight_version=1,
+                finish_reason={"type": "stop"},
+                delta_text="SYS+U0",
+                output_text="a0",
+                prompt_tokens=3,
+            )
+            p1 = PayloadPart(
+                group_id=9,
+                traj_index=0,
+                turn_index=1,
+                input_ids=[],
+                output_ids=[12],
+                logprobs=[-0.3],
+                version_start=1,
+                weight_version=1,
+                finish_reason={"type": "stop"},
+                delta_text="+U1",
+                output_text="a1",
+                prompt_tokens=turn1_prompt_tokens,
+            )
+            fin = PayloadPart(
+                group_id=9,
+                traj_index=-1,
+                turn_index=-1,
+                input_ids=[],
+                output_ids=[],
+                logprobs=None,
+                version_start=1,
+                weight_version=1,
+                finish_reason={},
+                last=True,
+                rewards=[1.0],
+                verdicts={
+                    0: {
+                        "kept_lens": {0: 2, 1: 1},
+                        "continues_prev": [False, True],
+                        "is_end": {0: False, 1: True},
+                        "not_training": {},
+                        "extra_fields_train": {},
+                    }
+                },
+            )
+            return GroupPayload(group_id=9, parts=[p0, p1, fin])
+
+        # Matching prompt_tokens (3 + 2 + 2 = 7) succeeds.
+        ok = assemble_group_payload(
+            _make_payload(7),
+            return_logprobs=True,
+            processor=_StubProcessor(),
+        )
+        assert ok.num_sequence == 1
+
+        # Mismatched prompt_tokens raises ValueError with counts.
+        with pytest.raises(ValueError, match="prompt token count mismatch"):
+            assemble_group_payload(
+                _make_payload(9),
+                return_logprobs=True,
+                processor=_StubProcessor(),
+            )
+
+        # Explicitly exceeding response_budget during replay raises instead of
+        # silently dropping the observation.
+        with pytest.raises(ValueError, match="Replay assembly dropped observation"):
+            assemble_group_payload(
+                _make_payload(7),
+                return_logprobs=True,
+                processor=_StubProcessor(),
+                response_budget=3,
+            )
+
+    def test_multimodal_assembly_handles_text_only_turns(self):
+        """Text-mode trajectories without images assemble without crashing on
+        empty pixel/grid chunks."""
+        import torch
+
+        class _TextOnlyProcessor:
+            def __call__(self, text, images=None, **kwargs):
+                del images, kwargs
+                n = 3 if text[0] == "SYS+U0" else 2
+                return {
+                    "input_ids": torch.arange(n, dtype=torch.long).unsqueeze(0),
+                }
+
+        p0 = PayloadPart(
+            group_id=12,
+            traj_index=0,
+            turn_index=0,
+            input_ids=[],
+            output_ids=[10, 11],
+            logprobs=[-0.1, -0.2],
+            version_start=1,
+            weight_version=1,
+            finish_reason={"type": "stop"},
+            delta_text="SYS+U0",
+            image_data=None,
+            output_text="a0",
+            prompt_tokens=3,
+        )
+        p1 = PayloadPart(
+            group_id=12,
+            traj_index=0,
+            turn_index=1,
+            input_ids=[],
+            output_ids=[12],
+            logprobs=[-0.3],
+            version_start=1,
+            weight_version=2,
+            finish_reason={"type": "stop"},
+            delta_text="+U1",
+            image_data=None,
+            output_text="a1",
+            prompt_tokens=7,
+        )
+        fin = PayloadPart(
+            group_id=12,
+            traj_index=-1,
+            turn_index=-1,
+            input_ids=[],
+            output_ids=[],
+            logprobs=None,
+            version_start=1,
+            weight_version=2,
+            finish_reason={},
+            last=True,
+            rewards=[1.0],
+            verdicts={
+                0: {
+                    "kept_lens": {0: 2, 1: 1},
+                    "continues_prev": [False, True],
+                    "is_end": {0: False, 1: True},
+                    "not_training": {},
+                    "extra_fields_train": {},
+                }
+            },
+        )
+        result = assemble_group_payload(
+            GroupPayload(group_id=12, parts=[p0, p1, fin]),
+            return_logprobs=True,
+            processor=_TextOnlyProcessor(),
+        )
+        assert result.num_sequence == 1
+        assert result.multi_modal_inputs == [None]
+        assert result.prompt_lengths == [3]
+        assert result.response_lengths == [5]
+        assert result.response_mask == [
+            [False, False, False, True, True, False, False, True]
+        ]
+        assert result.rollout_logprobs == [[-0.1, -0.2, 0.0, 0.0, -0.3]]
+        assert result.version_start == [1]
+        assert result.version_end == [2]
+        assert result.is_end == [True]

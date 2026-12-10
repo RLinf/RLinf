@@ -50,6 +50,7 @@ def _cfg(
     max_actor_accept_staleness: int | None = None,
     max_dropped_groups_per_step: int = 1000,
     task_name: str | None = None,
+    persist_dir: str | None = None,
 ):
     algorithm = {
         "group_size": 2,
@@ -81,6 +82,7 @@ def _cfg(
                 "max_inflight_groups": max_inflight_groups,
                 "max_buffered_groups": max_buffered_groups,
                 "max_dropped_groups_per_step": max_dropped_groups_per_step,
+                "persist_dir": persist_dir,
             },
         }
     )
@@ -129,17 +131,54 @@ class _QueueChannel:
 
 
 class _RecordingPayloadChannel:
-    """A payload channel that records the keys it is asked to drop."""
+    """A payload channel that stores keyed payloads and records removals."""
 
-    def __init__(self, name="Payload"):
+    def __init__(self, name="Payload", collector=None):
         self.name = name
+        self.collector = collector
+        self.items: dict = {}
         self.removed: list = []
+        self.get_keys: list = []
+
+    def put_payload(self, key, payload):
+        if self.collector is not None:
+            for part in payload.parts:
+                for out_key, out_item in self.collector.collect(part, key):
+                    self.items[out_key] = out_item
+        else:
+            self.items[key] = payload
+
+    def peek_all(self, key, async_op=False):
+        items = [self.items[key]] if key in self.items else []
+        if not async_op:
+            return items
+
+        async def _wait():
+            return items
+
+        return mock.MagicMock(async_wait=_wait)
+
+    def get(self, key, async_op=False):
+        self.get_keys.append(key)
+        item = self.items.pop(key)
+        if self.collector is not None:
+            item = self.collector.on_get(item, key)
+        if not async_op:
+            return item
+
+        async def _wait():
+            return item
+
+        return mock.MagicMock(async_wait=_wait)
 
     def remove_key(self, key, async_op=False):
         self.removed.append(key)
+        dropped = [self.items.pop(key)] if key in self.items else []
+        if self.collector is not None:
+            self.collector.on_remove_key(key, dropped)
 
         async def _wait():
-            return None
+            return len(dropped)
 
         return mock.MagicMock(async_wait=_wait)
 
@@ -216,8 +255,9 @@ def _make_worker(
     max_actor_accept_staleness=None,
     max_dropped_groups_per_step=1000,
     task_name=None,
+    persist_dir=None,
 ):
-    """A RolloutBufferWorker with the loop state but no Worker init."""
+    """A RolloutBufferWorker with real loop state and no Ray Worker init."""
     cfg = _cfg(
         rollout_batch_size,
         max_inflight_groups=max_inflight_groups,
@@ -226,22 +266,12 @@ def _make_worker(
         max_actor_accept_staleness=max_actor_accept_staleness,
         max_dropped_groups_per_step=max_dropped_groups_per_step,
         task_name=task_name,
+        persist_dir=persist_dir,
     )
-    worker = RolloutBufferWorker.__new__(RolloutBufferWorker)
-    worker.cfg = cfg
-    worker.buffer = RolloutBuffer(cfg, _ToyDataset(num_samples))
-    # This double holds the parsed flag directly; parsing from cfg is
-    # covered by test_reject_equal_flag_is_parsed_from_repo_shape.
-    worker.reject_equal_reward = reject_equal_reward
-    worker.max_actor_accept_staleness = max_actor_accept_staleness
-    worker.max_dropped_groups_per_step = max_dropped_groups_per_step
-    worker.task_name = task_name
+    with mock.patch.object(Worker, "__init__", return_value=None):
+        worker = RolloutBufferWorker(cfg, _ToyDataset(num_samples))
     worker.log_warning = mock.MagicMock()
     worker.log_info = mock.MagicMock()
-    worker._resident_task = None
-    worker._data_iter = None
-    worker._rollout_channel = None
-    worker._pending_fetch = None
     return worker
 
 
@@ -1562,3 +1592,333 @@ def test_real_length_groups_keep_versions_through_buffer_release():
         assert actual.task_name == "searchr1"
         assert actual.group_metadata().earliest_version == actual.version_start[0]
         assert list(map(len, actual.to_actor_batch()["advantages"])) == [3, 6]
+
+
+class TestDiskPersistence:
+    """Automatic disk persistence and reload of ready rollout groups."""
+
+    @staticmethod
+    def _sample_group_payload(group_id: int, rewards: list[float]):
+        from rlinf.workers.rollout.session_server.payload import (
+            GroupPayload,
+            PayloadPart,
+        )
+
+        return GroupPayload(
+            group_id=group_id,
+            parts=[
+                PayloadPart(
+                    group_id=group_id,
+                    traj_index=0,
+                    turn_index=0,
+                    input_ids=[1, 2],
+                    output_ids=[3, 4],
+                    logprobs=[-0.1, -0.2],
+                    version_start=0,
+                    weight_version=0,
+                    finish_reason={"type": "stop"},
+                ),
+                PayloadPart(
+                    group_id=group_id,
+                    traj_index=0,
+                    turn_index=1,
+                    input_ids=[],
+                    output_ids=[],
+                    logprobs=None,
+                    version_start=0,
+                    weight_version=0,
+                    finish_reason={},
+                    last=True,
+                    rewards=rewards,
+                    verdicts={0: {"kept_lengths": [2]}},
+                ),
+            ],
+        )
+
+    @staticmethod
+    def _make_spilling_channel(persist_dir: str, *, shared_storage: bool = True):
+        from rlinf.scheduler.channel import ChannelContext
+        from rlinf.workers.rollout.session_server.payload import PayloadCollector
+
+        collector = PayloadCollector()
+        collector.setup(
+            ChannelContext(
+                name="Payload",
+                options={
+                    "persist_dir": persist_dir,
+                    "shared_storage": shared_storage,
+                },
+            )
+        )
+        return _RecordingPayloadChannel(name="Payload", collector=collector)
+
+    def test_rollout_side_payload_spill_metadata_reload_and_cleanup(self):
+        """PayloadCollector spills GroupPayload on the rollout side;
+        RolloutBufferWorker never calls channel.get and only persists
+        lightweight metadata indices for cross-restart reload."""
+        from rlinf.data.schema import GroupDelivery
+        from rlinf.workers.rollout.session_server.payload import (
+            SpilledGroupPayload,
+            fetch_group_payload,
+        )
+
+        async def run():
+            with tempfile.TemporaryDirectory() as persist_dir:
+                # First run buffers 1 of 2 groups, then terminates before training.
+                worker1 = _make_worker(
+                    rollout_batch_size=2,
+                    task_name="embodied_vlm",
+                    persist_dir=persist_dir,
+                )
+                payload_ch1 = self._make_spilling_channel(persist_dir)
+                dl_ch1 = _QueueChannel()
+                agent_ch1 = _QueueChannel()
+                rollout_ch1 = _QueueChannel()
+                resident1 = asyncio.create_task(
+                    worker1.run_continuously(
+                        agent_ch1, dl_ch1, rollout_ch1, [payload_ch1]
+                    )
+                )
+                try:
+                    req0 = await asyncio.wait_for(dl_ch1._queue.get(), timeout=5)
+                    gid0 = req0.group_ids[0]
+                    payload_ch1.put_payload(
+                        gid0, self._sample_group_payload(gid0, [1.0, 0.0])
+                    )
+                    assert isinstance(payload_ch1.items[gid0], SpilledGroupPayload)
+                    agent_ch1.put(_ref_result(gid0, earliest_version=0))
+                    for _ in range(100):
+                        if worker1.buffer._buffered_groups() == 1:
+                            break
+                        await asyncio.sleep(0.01)
+                    assert worker1.buffer._buffered_groups() == 1
+                    # Buffer worker stays strictly metadata-only: never pulls payload bytes.
+                    assert payload_ch1.get_keys == []
+                    assert payload_ch1.removed == []
+                    meta_files = [
+                        f for f in os.listdir(persist_dir) if f.startswith("meta_")
+                    ]
+                    assert len(meta_files) == 1
+                    spilled_files = os.listdir(os.path.join(persist_dir, "payloads"))
+                    assert len(spilled_files) == 1
+                finally:
+                    await worker1.stop()
+                    await asyncio.wait_for(resident1, timeout=5)
+
+                # Second run starts fresh on the same persist_dir and reloads group 0.
+                worker2 = _make_worker(
+                    rollout_batch_size=2,
+                    task_name="embodied_vlm",
+                    persist_dir=persist_dir,
+                )
+                await worker2.set_loaded_versions({0: 0})
+                payload_ch2 = self._make_spilling_channel(persist_dir)
+                dl_ch2 = _QueueChannel()
+                agent_ch2 = _QueueChannel()
+                rollout_ch2 = _QueueChannel()
+                resident2 = asyncio.create_task(
+                    worker2.run_continuously(
+                        agent_ch2, dl_ch2, rollout_ch2, [payload_ch2]
+                    )
+                )
+                try:
+                    req1 = await asyncio.wait_for(dl_ch2._queue.get(), timeout=5)
+                    gid1 = req1.group_ids[0]
+                    assert gid1 == 1
+                    assert worker2.buffer._buffered_groups() == 1
+
+                    await worker2.release_batch(version=0)
+                    assert rollout_ch2._queue.empty()
+
+                    payload_ch2.put_payload(
+                        gid1, self._sample_group_payload(gid1, [0.0, 1.0])
+                    )
+                    agent_ch2.put(_ref_result(gid1, earliest_version=0))
+                    deliveries = [
+                        await asyncio.wait_for(rollout_ch2._queue.get(), timeout=5)
+                        for _ in range(2)
+                    ]
+                    assert all(isinstance(d, GroupDelivery) for d in deliveries)
+                    assert [d.group_id for d in deliveries] == [0, 1]
+                    # Restored group uses file://; live group stays channel://.
+                    assert deliveries[0].payload_ref.locator.startswith("file://")
+                    assert deliveries[1].payload_ref.locator.startswith("channel://")
+                    assert payload_ch2.get_keys == []
+
+                    # Actor fetches both payloads and unlinks their spilled files.
+                    p0 = fetch_group_payload(deliveries[0].payload_ref, [payload_ch2])
+                    p1 = fetch_group_payload(deliveries[1].payload_ref, [payload_ch2])
+                    assert p0.parts[-1].rewards == [1.0, 0.0]
+                    assert p1.parts[-1].rewards == [0.0, 1.0]
+                    assert os.listdir(os.path.join(persist_dir, "payloads")) == []
+                    assert [
+                        f for f in os.listdir(persist_dir) if f.startswith("meta_")
+                    ] == []
+                finally:
+                    await worker2.stop()
+                    await asyncio.wait_for(resident2, timeout=5)
+
+        asyncio.run(run())
+
+    def test_rejected_group_deletes_spilled_file_locally_and_local_disk_mode_streams(
+        self,
+    ):
+        """remove_key cleans up spilled files locally without moving bytes, and
+        shared_storage=False materializes GroupPayload inside on_get."""
+        from rlinf.data.schema import PayloadRef
+        from rlinf.workers.rollout.session_server.payload import (
+            GroupPayload,
+            fetch_group_payload,
+        )
+
+        with tempfile.TemporaryDirectory() as persist_dir:
+            # Rejected group deletes file via on_remove_key without get().
+            ch_shared = self._make_spilling_channel(persist_dir, shared_storage=True)
+            ch_shared.put_payload(5, self._sample_group_payload(5, [1.0, 1.0]))
+            assert len(os.listdir(os.path.join(persist_dir, "payloads"))) == 1
+            ch_shared.remove_key(5)
+            assert ch_shared.get_keys == []
+            assert os.listdir(os.path.join(persist_dir, "payloads")) == []
+
+            # Node-local mode (shared_storage=False) materializes in on_get.
+            ch_local = self._make_spilling_channel(persist_dir, shared_storage=False)
+            ch_local.put_payload(6, self._sample_group_payload(6, [0.0, 1.0]))
+            assert len(os.listdir(os.path.join(persist_dir, "payloads"))) == 1
+            payload = fetch_group_payload(
+                PayloadRef(locator="channel://Payload", key=6), [ch_local]
+            )
+            assert isinstance(payload, GroupPayload)
+            assert payload.parts[-1].rewards == [0.0, 1.0]
+            assert os.listdir(os.path.join(persist_dir, "payloads")) == []
+
+    def test_restore_prunes_stale_equal_reward_corrupt_and_tmp_files(self):
+        """Startup restore keeps only valid fresh groups and cleans bad files."""
+        from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+        def _make_direct(group_id: int, earliest: int, rewards: list[float]):
+            return DynamicRolloutResult(
+                num_sequence=2,
+                group_size=2,
+                idx_to_traj=[0, 1],
+                input_ids=[[1, 2], [1, 2]],
+                prompt_lengths=[1, 1],
+                response_lengths=[1, 1],
+                is_end=[True, True],
+                rewards=rewards,
+                group_id=group_id,
+                task_name="embodied_vlm",
+                version_start=[earliest, earliest],
+                version_end=[earliest, earliest],
+            )
+
+        async def run():
+            with tempfile.TemporaryDirectory() as persist_dir:
+                stale_res = _make_direct(0, earliest=0, rewards=[0.0, 1.0])
+                equal_res = _make_direct(1, earliest=4, rewards=[1.0, 1.0])
+                valid_res = _make_direct(2, earliest=4, rewards=[0.0, 1.0])
+                for idx, res in enumerate([stale_res, equal_res, valid_res]):
+                    torch.save(
+                        {
+                            "format_version": 2,
+                            "kind": "direct_result",
+                            "task_name": "embodied_vlm",
+                            "metadata": res.group_metadata(),
+                            "result": res,
+                        },
+                        os.path.join(
+                            persist_dir, f"meta_0000000000000000000{idx}_00000001.pt"
+                        ),
+                    )
+                with open(
+                    os.path.join(persist_dir, "meta_00000000000000000003_00000001.pt"),
+                    "wb",
+                ) as f:
+                    f.write(b"corrupt")
+                with open(
+                    os.path.join(
+                        persist_dir, "meta_00000000000000000004_00000001.pt.tmp"
+                    ),
+                    "wb",
+                ) as f:
+                    f.write(b"partial")
+
+                worker = _make_worker(
+                    rollout_batch_size=1,
+                    reject_equal_reward=True,
+                    max_actor_accept_staleness=2,
+                    task_name="embodied_vlm",
+                    persist_dir=persist_dir,
+                )
+                await worker.set_loaded_versions({0: 5})
+                dl_ch = _QueueChannel()
+                agent_ch = _QueueChannel()
+                rollout_ch = _QueueChannel()
+                resident = asyncio.create_task(
+                    worker.run_continuously(agent_ch, dl_ch, rollout_ch)
+                )
+                try:
+                    for _ in range(100):
+                        if worker.buffer._buffered_groups() == 1:
+                            break
+                        await asyncio.sleep(0.01)
+                    assert worker.buffer._buffered_groups() == 1
+                    remaining = os.listdir(persist_dir)
+                    assert remaining == ["meta_00000000000000000002_00000001.pt"]
+                    # Release-time staleness drop deletes the remaining persisted file.
+                    await worker.release_batch(version=10)
+                    await asyncio.sleep(0.05)
+                    assert worker.buffer._buffered_groups() == 0
+                    assert os.listdir(persist_dir) == []
+                finally:
+                    await worker.stop()
+                    await asyncio.wait_for(resident, timeout=5)
+
+        asyncio.run(run())
+
+    def test_checkpoint_skip_count_excludes_restored_groups(self):
+        """Checkpoint skip accounting ignores groups restored from disk."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            worker = _make_worker(rollout_batch_size=2)
+            for idx in range(2):
+                res = _result(group_id=idx, rewards=[0.0, 1.0])
+                worker.buffer.restore_group(res, res.group_metadata(), None)
+            worker.buffer.release_groups()
+            asyncio.run(worker.save_checkpoint(tmp_dir))
+            message = worker.log_info.call_args[0][0]
+            assert "fetched 0 samples" in message
+            assert "skip 0 prompts" in message
+
+
+def test_update_capacity_updates_limits_and_wakes_admission():
+    buffer = RolloutBuffer(
+        _cfg(rollout_batch_size=2, max_inflight_groups=4, max_buffered_groups=4),
+        _ToyDataset(8),
+    )
+    buffer._admission_event.clear()
+    updated = buffer.update_capacity(max_inflight_groups=12, max_buffered_groups=10)
+    assert updated == (12, 10)
+    assert buffer.max_inflight_groups == 12
+    assert buffer.max_buffered_groups == 10
+    assert buffer._admission_event.is_set()
+
+    # Partial update preserves untouched limit
+    updated_partial = buffer.update_capacity(max_inflight_groups=8)
+    assert updated_partial == (8, 10)
+
+    with pytest.raises(ValueError, match="max_inflight_groups"):
+        buffer.update_capacity(max_inflight_groups=0)
+    with pytest.raises(ValueError, match="max_buffered_groups"):
+        buffer.update_capacity(max_buffered_groups=1)
+
+
+def test_rollout_buffer_worker_update_capacity():
+    cfg = _cfg(rollout_batch_size=2, max_inflight_groups=3, max_buffered_groups=4)
+    with mock.patch.object(Worker, "__init__", return_value=None):
+        worker = RolloutBufferWorker(cfg, _ToyDataset(num_samples=8))
+    worker.log_info = lambda *_args, **_kwargs: None
+    result = asyncio.run(
+        worker.update_capacity(max_inflight_groups=9, max_buffered_groups=6)
+    )
+    assert result == (9, 6)
+    assert worker.buffer.max_inflight_groups == 9
+    assert worker.buffer.max_buffered_groups == 6

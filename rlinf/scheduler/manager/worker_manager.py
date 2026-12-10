@@ -244,10 +244,30 @@ class WorkerNode:
 
         """
         child_address = self._worker_address.get_child_address(rank)
+        for existing in self._nodes:
+            if existing._worker_address.rank == rank:
+                existing._worker_info = worker_info
+                return
         child_node = WorkerNode(child_address, worker_info)
 
         # Maintain sorted order of child nodes based on their rank
         bisect.insort(self._nodes, child_node, key=lambda x: x._worker_address.rank)
+
+    def remove_child(self, rank: int) -> bool:
+        """Remove a child worker node (and its subtree) by rank.
+
+        Args:
+            rank (int): The rank of the child worker node to remove.
+
+        Returns:
+            bool: True if a matching child was removed, False otherwise.
+
+        """
+        for idx, child in enumerate(self._nodes):
+            if child._worker_address.rank == rank:
+                self._nodes.pop(idx)
+                return True
+        return False
 
     def __str__(self):
         """Produce the string representation of the worker node tree."""
@@ -316,3 +336,46 @@ class WorkerManager(Manager):
             if node is not None:
                 return node._worker_info
         return None
+
+    def unregister_worker(self, worker_address: WorkerAddress) -> bool:
+        """Remove a worker (and any child sub-workers) from the worker manager.
+
+        Args:
+            worker_address (WorkerAddress): The address of the worker to unregister.
+
+        Returns:
+            bool: True if the worker was found and removed, False otherwise.
+
+        """
+        parent_address = worker_address.get_parent_address()
+        if parent_address is None:
+            for idx, root in enumerate(self._root_workers):
+                if root._worker_address == worker_address:
+                    self._root_workers.pop(idx)
+                    return True
+            return False
+        for root in self._root_workers:
+            parent_node = WorkerNode.find_node(root, parent_address)
+            if parent_node is not None:
+                return parent_node.remove_child(worker_address.rank)
+        return False
+
+    def update_group_world_size(self, group_name: str, new_world_size: int) -> None:
+        """Update the recorded ``group_world_size`` on all direct workers of a group."""
+        root_address = WorkerAddress(group_name)
+        for root in self._root_workers:
+            node = WorkerNode.find_node(root, root_address)
+            if node is not None:
+                for child in node._nodes:
+                    if child._worker_info is not None:
+                        child._worker_info.group_world_size = new_world_size
+                return
+
+    def get_group_ranks(self, group_name: str) -> list[int]:
+        """Return the sorted list of registered direct worker ranks for a group."""
+        root_address = WorkerAddress(group_name)
+        for root in self._root_workers:
+            node = WorkerNode.find_node(root, root_address)
+            if node is not None:
+                return [child._worker_address.rank for child in node._nodes]
+        return []

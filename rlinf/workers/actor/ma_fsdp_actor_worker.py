@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Optional
+from typing import Any, Optional
 
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 import rlinf.algorithms  # noqa: F401
 from rlinf.algorithms.loss_scales import restore_source_dp_normalization
@@ -24,6 +24,7 @@ from rlinf.algorithms.registry import (
     get_loss_scales,
     policy_loss,
 )
+from rlinf.algorithms.score_centering import build_score_centering_kwargs
 from rlinf.algorithms.utils import (
     build_dynamic_advantage_kwargs,
     build_policy_loss_kwargs,
@@ -36,8 +37,14 @@ from rlinf.data.schema.actor_batch import (
 )
 from rlinf.data.schema.reasoning_results import (
     DynamicRolloutResult,
+    GroupDelivery,
     RolloutResult,
 )
+from rlinf.hybrid_engines.fsdp.activation_offload import (
+    PinnedActivationPool,
+    activation_cpu_offload_context,
+)
+from rlinf.hybrid_engines.fsdp.fp32_head import forward_chunked_fp32_head
 from rlinf.hybrid_engines.fsdp.utils import (
     pack_fsdp_input,
     unpack_fsdp_logprobs,
@@ -67,11 +74,32 @@ from rlinf.utils.utils import (
 from rlinf.workers.actor.fsdp_actor_worker import (
     FSDPActor,
 )
-from rlinf.workers.rollout.session_server.assembly import receive_rollout_result
+from rlinf.workers.rollout.session_server.assembly import (
+    assemble_group_payload,
+    verify_group_assembly,
+)
+from rlinf.workers.rollout.session_server.payload import fetch_group_payload
 
 
 class MAFSDPActor(FSDPActor):
-    """FSDP actor for multi-agent dynamic rollouts."""
+    """FSDP actor for multi-agent and multimodal VLM dynamic rollouts.
+
+    Supports both collocated synchronous training and disaggregated async
+    training (including SessionServer ``GroupDelivery`` payloads, chunked FP32
+    LM head forward, ``reinforce`` loss, and top-K score centering).
+    """
+
+    _payload_channels: Optional[list[Channel]] = None
+    _processor: Any = None
+    _score_centering: bool = False
+    _use_fp32_head: bool = False
+    _global_token_mean: bool = False
+    _current_global_valid_tokens: Optional[float] = None
+    _activation_cpu_offload: bool = False
+    _activation_cpu_offload_pin_memory: bool = True
+    _activation_cpu_offload_gpu_limit_bytes: int = 0
+    _activation_cpu_offload_pinned_pool_bytes: Optional[int] = None
+    _activation_offload_pool: Optional[PinnedActivationPool] = None
 
     def __init__(
         self,
@@ -80,9 +108,10 @@ class MAFSDPActor(FSDPActor):
         cfg_fsdp: Optional[DictConfig] = None,
     ) -> None:
         super().__init__(cfg, placement, cfg_fsdp)
-        # Set by run_training for the duration of get_step_batch and read by
-        # _receive_rollout_result.
+        # Set by run_training for the duration of a training step and read by
+        # _assemble_delivery when SessionServer is enabled.
         self._payload_channels: Optional[list[Channel]] = None
+        self._processor: Any = None
         self.is_dynamic_rollout_batch = self.cfg.agentloop.is_dynamic_rollout_batch
         assert self.is_dynamic_rollout_batch, (
             "MAFSDPActor requires agentloop.is_dynamic_rollout_batch=True"
@@ -103,15 +132,94 @@ class MAFSDPActor(FSDPActor):
         self.loss_scale_fns = get_loss_scales(loss_scales)
         self.pack_traj = self.cfg.actor.get("pack_traj", True)
 
+        is_reinforce = self.cfg.algorithm.get("loss_type", None) == "reinforce"
+        self._score_centering = bool(self.cfg.algorithm.get("score_centering", False))
+        self._use_fp32_head = bool(self.cfg.actor.get("use_fp32_head", is_reinforce))
+        self._global_token_mean = bool(
+            self.cfg.algorithm.get("global_token_mean", is_reinforce)
+        )
+        self._current_global_valid_tokens: Optional[float] = None
+        fsdp_cfg = self.cfg.actor.get("fsdp_config", {})
+        self._activation_cpu_offload = bool(
+            fsdp_cfg.get("activation_cpu_offload", False)
+        )
+        self._activation_cpu_offload_pin_memory = bool(
+            fsdp_cfg.get("activation_cpu_offload_pin_memory", True)
+        )
+        gpu_limit_gb = float(fsdp_cfg.get("activation_cpu_offload_gpu_limit_gb", 0.0))
+        self._activation_cpu_offload_gpu_limit_bytes = int(
+            max(gpu_limit_gb, 0.0) * (1024**3)
+        )
+        pinned_pool_gb = fsdp_cfg.get("activation_cpu_offload_pinned_pool_gb", None)
+        self._activation_cpu_offload_pinned_pool_bytes = (
+            int(max(float(pinned_pool_gb), 0.0) * (1024**3))
+            if pinned_pool_gb is not None
+            else None
+        )
+        self._activation_offload_pool: Optional[PinnedActivationPool] = None
+
     def _use_streaming_pipeline(self) -> bool:
-        """MAFSDPActor gathers the full step batch instead of streaming chunks."""
+        """MAFSDPActor pulls balanced dynamic groups per step, not streaming micro-batches."""
         return False
+
+    def _activation_offload_context(self):
+        enabled = self._activation_cpu_offload and torch.is_grad_enabled()
+        pinned_pool = None
+        if enabled and self._activation_cpu_offload_pin_memory:
+            if self._activation_offload_pool is None:
+                self._activation_offload_pool = PinnedActivationPool(
+                    max_pool_bytes=self._activation_cpu_offload_pinned_pool_bytes
+                )
+            pinned_pool = self._activation_offload_pool
+        return activation_cpu_offload_context(
+            enabled=enabled,
+            pin_memory=self._activation_cpu_offload_pin_memory,
+            gpu_memory_threshold_bytes=self._activation_cpu_offload_gpu_limit_bytes,
+            pinned_pool=pinned_pool,
+        )
+
+    def _processor_or_load(self) -> Any:
+        if self._processor is None:
+            from transformers import AutoProcessor
+
+            self._processor = AutoProcessor.from_pretrained(
+                self.cfg.actor.model.model_path,
+                trust_remote_code=self.cfg.actor.model.get("trust_remote_code", True),
+            )
+        return self._processor
 
     def _receive_rollout_result(
         self, channel: Channel
     ) -> RolloutResult | DynamicRolloutResult:
-        """Fetch one rollout result, assembling delivered groups when needed."""
-        return receive_rollout_result(channel, self._payload_channels, self.cfg)
+        """Fetch one rollout result, assembling delivered SessionServer groups."""
+        result = channel.get()
+        if isinstance(result, GroupDelivery):
+            result = self._assemble_delivery(result)
+        return result
+
+    def _assemble_delivery(self, delivery: GroupDelivery) -> DynamicRolloutResult:
+        """Fetch and assemble one delivered group's payload from disk or its channel."""
+        payload = fetch_group_payload(delivery.payload_ref, self._payload_channels)
+        has_multimodal = any(
+            part.delta_text is not None for part in payload.parts if not part.last
+        )
+        processor = self._processor_or_load() if has_multimodal else None
+        pixel_dtype = OmegaConf.select(self.cfg, "data.pixel_dtype", default=None)
+        # Replay assembly always runs with an unbounded token budget so turns
+        # already generated and kept are never dropped on the read side.
+        result = assemble_group_payload(
+            payload,
+            not self.cfg.algorithm.recompute_logprobs,
+            processor=processor,
+            response_budget=None,
+            pixel_dtype=pixel_dtype,
+        )
+        result.group_id = delivery.group_id
+        result.task_name = delivery.task_name
+        verify = next(part.verify for part in payload.parts if part.last)
+        if verify is not None:
+            verify_group_assembly(result, verify, self.cfg)
+        return result
 
     def _get_num_rollout_results_per_dp(self) -> int:
         """Count question groups; each group can contain a different turn count."""
@@ -184,10 +292,14 @@ class MAFSDPActor(FSDPActor):
         idx_starts, idx_ends = [0] * len(rows), lengths
         multi_modal_inputs = {}
         if "multi_modal_inputs" in m_batch:
-            for key in m_batch["multi_modal_inputs"][0]:
-                multi_modal_inputs[key] = torch.cat(
-                    [inputs[key] for inputs in m_batch["multi_modal_inputs"]], dim=0
-                ).to(device)
+            valid_mm = [
+                inputs for inputs in m_batch["multi_modal_inputs"] if inputs is not None
+            ]
+            if valid_mm:
+                for key in valid_mm[0]:
+                    multi_modal_inputs[key] = torch.cat(
+                        [inputs[key] for inputs in valid_mm], dim=0
+                    ).to(device)
         if self.enable_dynamic_batch_size:
             input_ids, position_ids, attention_mask = pack_fsdp_input(
                 rows,
@@ -204,7 +316,7 @@ class MAFSDPActor(FSDPActor):
             attention_mask = batch_pad_to_fixed_len(
                 [torch.ones_like(row, dtype=torch.bool) for row in rows], width, 0
             )
-        with self.amp_context:
+        with self.amp_context, self._activation_offload_context():
             outputs = self.model(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -325,17 +437,43 @@ class MAFSDPActor(FSDPActor):
             self.model,
             is_last_micro_batch=(idx + 1) == micro_batch_cnt,
         )
-        # batch for forward
-        logprobs, entropy = self.forward_batch(m_batch, True)
+        device = self.torch_platform.current_device()
+        can_use_fp32_head = (
+            self._use_fp32_head
+            and hasattr(self.model, "model")
+            and hasattr(self.model, "get_output_embeddings")
+            and self.model.get_output_embeddings() is not None
+        )
+        if self._score_centering and not can_use_fp32_head:
+            raise RuntimeError(
+                "algorithm.score_centering=True requires the chunked FP32 "
+                "LM head path (actor.use_fp32_head=True on a model exposing "
+                ".model and get_output_embeddings())."
+            )
+        train_head_rows: Optional[list[torch.Tensor]] = None
+        if can_use_fp32_head:
+            logprobs, entropy, train_head_rows = forward_chunked_fp32_head(
+                self.model,
+                m_batch,
+                device=device,
+                temperature=float(self.cfg.algorithm.sampling_params.temperature),
+                amp_context=self.amp_context,
+                activation_offload_context_fn=self._activation_offload_context,
+                collect_heads=self._score_centering,
+            )
+            width = max(len(row) for row in logprobs)
+        else:
+            logprobs, entropy = self.forward_batch(m_batch, True)
+            width = self.cfg.actor.model.encoder_seq_length
 
-        width = self.cfg.actor.model.encoder_seq_length
         outputs = DynamicRolloutResult.materialize_actor_batch(
             {"logprobs": logprobs, "entropy": entropy},
             width,
             0,
-            self.torch_platform.current_device(),
+            device,
         )
         logprobs, entropy = outputs["logprobs"], outputs["entropy"]
+        raw_topk_logprobs = m_batch.get("rollout_topk_logprobs")
         m_batch = DynamicRolloutResult.materialize_actor_batch(
             {
                 key: value
@@ -352,7 +490,7 @@ class MAFSDPActor(FSDPActor):
             },
             width,
             0,
-            self.torch_platform.current_device(),
+            device,
         )
         # batch for backward
         old_logprobs = m_batch.get("recomputed_logprobs")
@@ -365,7 +503,21 @@ class MAFSDPActor(FSDPActor):
 
         loss_mask = self.get_response_loss_mask(m_batch)
 
-        loss, mbs_metrics_data = policy_loss(
+        extra_loss_kwargs: dict[str, Any] = {}
+        if self._score_centering:
+            extra_loss_kwargs.update(
+                build_score_centering_kwargs(
+                    logprobs,
+                    loss_mask,
+                    train_head_rows,
+                    raw_topk_logprobs,
+                    device=device,
+                )
+            )
+        if self._current_global_valid_tokens is not None:
+            extra_loss_kwargs["global_valid_tokens"] = self._current_global_valid_tokens
+
+        pg_loss, mbs_metrics_data = policy_loss(
             **build_policy_loss_kwargs(
                 task_type=self.task_type,
                 algorithm_cfg=self.cfg.algorithm,
@@ -376,28 +528,54 @@ class MAFSDPActor(FSDPActor):
                 loss_mask=loss_mask,
                 ref_logprobs=ref_logprobs,
                 rollout_logprobs=m_batch.get("rollout_logprobs"),
+                fast_path_zero_loss_mask=True,
+                **extra_loss_kwargs,
             )
         )
 
-        entropy_loss = torch.tensor(0.0, device=self.torch_platform.current_device())
+        aux_loss = torch.tensor(0.0, device=device)
+        entropy_loss = torch.tensor(0.0, device=device)
         if self.calculate_entropy:
             entropy_loss = self.loss_agg_func(entropy, loss_mask)
             if self.calculate_entropy_loss:
-                loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
+                aux_loss = aux_loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 
-        kl_loss = torch.tensor(0.0, device=self.torch_platform.current_device())
+        kl_loss = torch.tensor(0.0, device=device)
         if self.kl_beta > 0 and ref_logprobs is not None:
             kld = kl_penalty(logprobs, ref_logprobs, self.kl_penalty_type)
             kl_loss = self.loss_agg_func(kld * m_batch["loss_scales"], loss_mask)
-            loss = loss + kl_loss * self.kl_beta
+            aux_loss = aux_loss + kl_loss * self.kl_beta
 
-        # add to log
-        # scale loss for gradient accumulation and backprop
-        final_loss_metric = loss.detach()
-        loss = loss / self.gradient_accumulation
+        # Scale loss for gradient accumulation and backprop.
+        if self._current_global_valid_tokens is not None:
+            # pg_loss is already normalized by global valid tokens across all
+            # micro-batches and DP ranks, so only pg_loss multiplies by dp_world
+            # (offsetting FSDP's DP mean all-reduce) while per-microbatch aux
+            # terms (entropy / KL) divide by gradient_accumulation as usual.
+            dp_world = (
+                torch.distributed.get_world_size(group=getattr(self, "_dp_group", None))
+                if torch.distributed.is_initialized()
+                else 1
+            )
+            backward_loss = (
+                pg_loss * float(dp_world) + aux_loss / self.gradient_accumulation
+            )
+            # Scale logged policy/final loss by dp_world * gradient_accumulation
+            # so averaging across micro-batches and DP ranks recovers the exact
+            # global token-mean loss.
+            metric_scale = float(dp_world * self.gradient_accumulation)
+            if "actor/policy_loss" in mbs_metrics_data:
+                mbs_metrics_data["actor/policy_loss"] = (
+                    mbs_metrics_data["actor/policy_loss"] * metric_scale
+                )
+            final_loss_metric = pg_loss.detach() * metric_scale + aux_loss.detach()
+        else:
+            total_loss = pg_loss + aux_loss
+            final_loss_metric = total_loss.detach()
+            backward_loss = total_loss / self.gradient_accumulation
 
         with backward_ctx:
-            self.grad_scaler.scale(loss).backward()
+            self.grad_scaler.scale(backward_loss).backward()
 
         mbs_metrics_data.update(
             {
@@ -409,8 +587,9 @@ class MAFSDPActor(FSDPActor):
 
         return mbs_metrics_data
 
-    def _compute_rollout_metrics(self, batch: DynamicActorBatch):
-        rollout_metrics_compute_data_group = self.get_rollout_metrics_group(batch)
+    def _compute_rollout_metrics(
+        self, batch: DynamicActorBatch, rollout_metrics_compute_data_group
+    ):
         if rollout_metrics_compute_data_group is None:
             return None
 
@@ -423,6 +602,29 @@ class MAFSDPActor(FSDPActor):
             )
         )
         rollout_metrics = cpu_dict(rollout_metrics)
+        for extra_key, metric_key in (
+            ("extra:episode_success", "episode_success"),
+            ("extra:milestone_grasped", "milestone_grasped"),
+            ("extra:milestone_lifted", "milestone_lifted"),
+            ("extra:stagnated", "stagnated_rate"),
+        ):
+            if extra_key in batch:
+                vals = batch[extra_key].to(
+                    device=self.torch_platform.current_device(), dtype=torch.float64
+                )
+                stat = torch.tensor(
+                    [float(vals.sum().item()), float(vals.numel())],
+                    dtype=torch.float64,
+                    device=self.torch_platform.current_device(),
+                )
+                if torch.distributed.is_initialized():
+                    torch.distributed.all_reduce(
+                        stat,
+                        op=torch.distributed.ReduceOp.SUM,
+                        group=rollout_metrics_compute_data_group,
+                    )
+                if stat[1].item() > 0:
+                    rollout_metrics[metric_key] = float(stat[0].item() / stat[1].item())
 
         if self.cfg.actor.get("calculate_flops", False):
             rollout_tflops = self.flops_calculator.flops_generate(
@@ -441,6 +643,27 @@ class MAFSDPActor(FSDPActor):
                 }
             )
         return rollout_metrics
+
+    def _compute_global_valid_tokens(self, mini_batch: DynamicActorBatch) -> float:
+        """Sum valid response tokens across this mini-batch and all DP ranks."""
+        local_tokens = float(
+            sum(
+                int(mask.to(dtype=torch.bool).sum().item())
+                for mask in mini_batch["response_mask"]
+            )
+        )
+        token_tensor = torch.tensor(
+            local_tokens,
+            dtype=torch.float64,
+            device=self.torch_platform.current_device(),
+        )
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(
+                token_tensor,
+                op=torch.distributed.ReduceOp.SUM,
+                group=getattr(self, "_dp_group", None),
+            )
+        return float(token_tensor.item())
 
     def run_training(
         self,
@@ -472,9 +695,12 @@ class MAFSDPActor(FSDPActor):
                 "normalize_advantages is not implemented in multi-agent"
             )
 
-        rollout_metrics = self._compute_rollout_metrics(global_batch)
+        rollout_metrics_group = self.get_rollout_metrics_group(global_batch)
+        rollout_metrics = self._compute_rollout_metrics(
+            global_batch, rollout_metrics_group
+        )
         staleness_metrics = compute_dp_staleness_metrics(
-            rollout_results, version, self.get_rollout_metrics_group(global_batch)
+            rollout_results, version, rollout_metrics_group
         )
         if staleness_metrics is not None:
             if rollout_metrics is None:
@@ -529,7 +755,14 @@ class MAFSDPActor(FSDPActor):
             for mini_batch in mini_batches:
                 if not mini_batch["input_ids"]:
                     continue
-                mean_metric_dict = self.training_step(batch=mini_batch)
+                if self._global_token_mean:
+                    self._current_global_valid_tokens = (
+                        self._compute_global_valid_tokens(mini_batch)
+                    )
+                try:
+                    mean_metric_dict = self.training_step(batch=mini_batch)
+                finally:
+                    self._current_global_valid_tokens = None
                 training_metrics_list.append(mean_metric_dict)
 
             if not self.lr_sched_sync_with_optim:

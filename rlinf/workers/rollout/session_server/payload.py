@@ -24,12 +24,20 @@ the writing side: the puts, their settlements, and the pending-byte budget.
 """
 
 import asyncio
+import os
+import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterator, Optional
 
+import torch
 from ray.exceptions import RayActorError
 
-from rlinf.scheduler.channel import Channel, Collector, register_collector
+from rlinf.scheduler.channel import (
+    Channel,
+    ChannelContext,
+    Collector,
+    register_collector,
+)
 from rlinf.scheduler.collective import PeerCommunicationError
 from rlinf.utils.logging import get_logger
 
@@ -45,13 +53,18 @@ __all__ = [
     "PayloadPart",
     "PayloadDiscard",
     "GroupPayload",
+    "SpilledGroupPayload",
     "PayloadCollector",
     "PayloadWriter",
+    "extract_topk_logprobs",
     "routing_key_for",
     "payload_key_for",
     "create_payload_channels",
     "payload_locator_for",
     "payload_channel_for",
+    "file_payload_locator_for",
+    "file_payload_path_for",
+    "fetch_group_payload",
 ]
 
 
@@ -92,6 +105,19 @@ class PayloadPart:
         verify: Assembly-verification record, on the finalize part only and
             only in verify mode: the reference result fields the agent
             reported at close, both sides' per-turn sampling params.
+        delta_text: Incremental prompt text for this turn when using
+            multimodal or text streaming sessions, else None.
+        image_data: Base64-encoded images introduced on this turn only,
+            else None.
+        output_text: Decoded text returned by the engine for this turn,
+            stored when ``delta_text`` is set.
+        topk_ids: Optional per-token top-K candidate token ids from the
+            sampler (shape ``[len(output_ids), K]``).
+        topk_logprobs: Optional per-token top-K logprobs from the sampler
+            (shape ``[len(output_ids), K]``).
+        prompt_tokens: Engine-reported prompt token count for this turn, when
+            available. Used on the read side to verify multimodal re-tokenization
+            alignment.
     """
 
     group_id: int
@@ -108,6 +134,12 @@ class PayloadPart:
     rewards: Optional[list] = None
     verdicts: Optional[dict] = None
     verify: Optional[dict] = None
+    delta_text: Optional[str] = None
+    image_data: Optional[list[str]] = None
+    output_text: Optional[str] = None
+    topk_ids: Optional[list[list[int]]] = None
+    topk_logprobs: Optional[list[list[float]]] = None
+    prompt_tokens: Optional[int] = None
 
 
 @dataclass
@@ -136,20 +168,82 @@ class GroupPayload:
     parts: list[PayloadPart]
 
 
+@dataclass(frozen=True)
+class SpilledGroupPayload:
+    """Lightweight handle for a ``GroupPayload`` spilled to disk on rollout.
+
+    Stored inside the rollout-side payload channel queue when disk persistence
+    is enabled so rollout RAM retains only this index rather than full images
+    and token lists.
+    """
+
+    group_id: int
+    path: str
+    shared: bool = True
+
+
+def _write_payload_atomic(path: str, payload: GroupPayload) -> None:
+    tmp_path = f"{path}.tmp"
+    try:
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
+def _unlink_if_exists(path: str) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def _load_payload_file(path: str) -> GroupPayload:
+    loaded = torch.load(path, weights_only=False)
+    if isinstance(loaded, dict) and "payload" in loaded:
+        loaded = loaded["payload"]
+    if not isinstance(loaded, GroupPayload):
+        raise TypeError(
+            f"Expected GroupPayload in spilled payload file {path!r}, "
+            f"found {type(loaded).__name__}."
+        )
+    return loaded
+
+
 @register_collector("payload")
 class PayloadCollector(Collector):
     """Accumulate a group's parts on the payload channel.
 
     Parts are accumulated per key and held until the finalize part (``last``)
     arrives, at which point the group's parts are emitted as one
-    :class:`GroupPayload` and the key's state is dropped. A
-    :class:`PayloadDiscard` drops the key's state and emits nothing. The
-    channel serializes same-key puts, so the accumulation needs no locking.
+    :class:`GroupPayload` (or spilled atomically to disk as a lightweight
+    :class:`SpilledGroupPayload` handle when ``persist_dir`` is configured)
+    and the key's pending state is dropped. A :class:`PayloadDiscard` drops
+    the key's state and emits nothing. The channel serializes same-key puts,
+    so the accumulation needs no locking.
     """
 
     def __init__(self) -> None:
-        """Initialize with no pending groups."""
+        """Initialize with no pending groups and in-memory emission."""
         self._pending: dict[Any, list[PayloadPart]] = {}
+        self._persist_dir: Optional[str] = None
+        self._shared_storage: bool = True
+        self._channel_name: str = "payload"
+        self._spill_seq: int = 0
+
+    def setup(self, ctx: ChannelContext) -> None:
+        """Configure optional rollout-side disk spilling from channel options."""
+        persist_dir = ctx.options.get("persist_dir")
+        if persist_dir:
+            self._persist_dir = os.path.join(
+                os.path.abspath(str(persist_dir)), "payloads"
+            )
+        else:
+            self._persist_dir = None
+        self._shared_storage = bool(ctx.options.get("shared_storage", True))
+        self._channel_name = ctx.name.replace(os.sep, "_")
 
     def collect(self, item: Any, key: Any) -> Iterator[tuple[Any, Any]]:
         """Fold one part into its key's state.
@@ -160,7 +254,8 @@ class PayloadCollector(Collector):
             key: The key the item was put under.
 
         Yields:
-            ``(key, GroupPayload)`` when the item finalizes the group;
+            ``(key, GroupPayload)`` (or ``(key, SpilledGroupPayload)`` when
+            disk persistence is enabled) when the item finalizes the group;
             nothing otherwise.
 
         Raises:
@@ -179,7 +274,42 @@ class PayloadCollector(Collector):
         parts.append(item)
         if item.last:
             del self._pending[key]
-            yield key, GroupPayload(group_id=item.group_id, parts=parts)
+            payload = GroupPayload(group_id=item.group_id, parts=parts)
+            if self._persist_dir is not None:
+                os.makedirs(self._persist_dir, exist_ok=True)
+                self._spill_seq += 1
+                file_path = os.path.join(
+                    self._persist_dir,
+                    f"payload_{self._channel_name}_{time.time_ns():020d}_"
+                    f"{self._spill_seq:08d}_g{item.group_id}.pt",
+                )
+                _write_payload_atomic(file_path, payload)
+                yield (
+                    key,
+                    SpilledGroupPayload(
+                        group_id=item.group_id,
+                        path=file_path,
+                        shared=self._shared_storage,
+                    ),
+                )
+                return
+            yield key, payload
+
+    def on_get(self, item: Any, key: Any) -> Any:
+        """Materialize node-local spilled payloads on the rollout channel worker."""
+        del key
+        if isinstance(item, SpilledGroupPayload) and not item.shared:
+            payload = _load_payload_file(item.path)
+            _unlink_if_exists(item.path)
+            return payload
+        return item
+
+    def on_remove_key(self, key: Any, dropped_items: list[Any]) -> None:
+        """Clean up pending parts and any spilled files dropped with ``key``."""
+        self._pending.pop(key, None)
+        for item in dropped_items:
+            if isinstance(item, SpilledGroupPayload):
+                _unlink_if_exists(item.path)
 
 
 class PayloadWriter:
@@ -242,13 +372,14 @@ class PayloadWriter:
         return self._channels[shard]
 
     async def emit_part(
-        self, shard: int, part: PayloadPart
+        self, shard: int, part: PayloadPart, *, extra_pending_bytes: int = 0
     ) -> tuple[int, Optional[asyncio.Task]]:
         """Put one part in the background, with backpressure.
 
         The put is issued synchronously here (issuance order is the queue
         order); its settlement runs as a task, or is awaited inline once the
-        pending byte budget is exceeded. Every-turn parts carry no weight:
+        pending byte budget (including any ``extra_pending_bytes`` held by
+        the caller) is exceeded. Every-turn parts carry no weight:
         the byte estimate rides on the finalize part's put, the queue element
         the runner's payload_queued_bytes gauge sums.
 
@@ -263,7 +394,7 @@ class PayloadWriter:
             part, key=payload_key_for(part.group_id), async_op=True
         )
         self._pending_bytes += nbytes
-        if self._pending_bytes > self._max_pending_bytes:
+        if self._pending_bytes + extra_pending_bytes > self._max_pending_bytes:
             await self._settle_put(part.group_id, nbytes, work)
             return nbytes, None
         task = asyncio.create_task(self._settle_put(part.group_id, nbytes, work))
@@ -371,11 +502,86 @@ class PayloadWriter:
         return success
 
 
+def extract_topk_logprobs(
+    meta_info: dict[str, Any],
+    output_ids: list[int],
+    topk: int,
+) -> tuple[
+    Optional[list[float]], Optional[list[list[int]]], Optional[list[list[float]]]
+]:
+    """Extract per-token logprobs and top-K heads from SGLang ``meta_info``.
+
+    Supports SGLang 0.5.x ``output_top_logprobs`` where each token entry is a
+    list of ``(logprob, token_id[, text])`` tuples or dicts with
+    ``logprob``/``token_id`` keys.
+    """
+    raw_token_lps = meta_info.get("output_token_logprobs")
+    token_logprobs: Optional[list[float]] = None
+    if isinstance(raw_token_lps, list) and len(raw_token_lps) == len(output_ids):
+        token_logprobs = []
+        for entry in raw_token_lps:
+            if isinstance(entry, (list, tuple)) and entry:
+                token_logprobs.append(float(entry[0]))
+            elif isinstance(entry, dict) and "logprob" in entry:
+                token_logprobs.append(float(entry["logprob"]))
+            else:
+                token_logprobs.append(float(entry))
+
+    if topk <= 0:
+        return token_logprobs, None, None
+
+    if not output_ids:
+        return token_logprobs, [], []
+
+    raw_topk = meta_info.get("output_top_logprobs")
+    if not isinstance(raw_topk, list) or len(raw_topk) != len(output_ids):
+        got_len = len(raw_topk) if isinstance(raw_topk, list) else None
+        raise ValueError(
+            f"Expected {len(output_ids)} output_top_logprobs entries for "
+            f"topk={topk}, got {type(raw_topk).__name__} (len={got_len})."
+        )
+
+    topk_ids: list[list[int]] = []
+    topk_lps: list[list[float]] = []
+    for step_idx, step_entries in enumerate(raw_topk):
+        step_ids: list[int] = []
+        step_lps: list[float] = []
+        if isinstance(step_entries, list):
+            for entry in step_entries[:topk]:
+                if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                    lp, tid = float(entry[0]), int(entry[1])
+                elif isinstance(entry, dict):
+                    lp = float(entry["logprob"])
+                    tid = int(entry["token_id"])
+                else:
+                    continue
+                step_ids.append(tid)
+                step_lps.append(lp)
+        if len(step_ids) < topk:
+            raise ValueError(
+                f"Token {step_idx} returned {len(step_ids)} output_top_logprobs "
+                f"entries, expected {topk}."
+            )
+        topk_ids.append(step_ids)
+        topk_lps.append(step_lps)
+    return token_logprobs, topk_ids, topk_lps
+
+
 def _estimate_part_bytes(part: PayloadPart) -> int:
-    """Rough byte cost of a part's serialized token and logprob lists."""
+    """Rough byte cost of a part's serialized token, image, and logprob payloads."""
     nbytes = (len(part.input_ids) + len(part.output_ids)) * _BYTES_PER_LIST_ELEMENT
     if part.logprobs is not None:
         nbytes += len(part.logprobs) * _BYTES_PER_LIST_ELEMENT
+    if part.delta_text is not None:
+        nbytes += len(part.delta_text)
+    if part.output_text is not None:
+        nbytes += len(part.output_text)
+    if part.image_data is not None:
+        nbytes += sum(len(img) for img in part.image_data)
+    if part.topk_ids is not None:
+        nbytes += sum(len(row) for row in part.topk_ids) * _BYTES_PER_LIST_ELEMENT
+    if part.topk_logprobs is not None:
+        nbytes += sum(len(row) for row in part.topk_logprobs) * _BYTES_PER_LIST_ELEMENT
     return nbytes + _PART_OVERHEAD_BYTES
 
 
@@ -404,6 +610,8 @@ def create_payload_channels(
     num_shards: int = 1,
     producer: Any = None,
     node_rank: Optional[int] = None,
+    persist_dir: Optional[str] = None,
+    shared_storage: bool = True,
 ) -> list[Channel]:
     """Create the payload channels that sit beside one session server.
 
@@ -422,12 +630,24 @@ def create_payload_channels(
             resolve the node when ``node_rank`` is None.
         node_rank: Explicit node for the channels; takes precedence over
             ``producer``.
+        persist_dir: Optional rollout-side spill directory passed to
+            :class:`PayloadCollector`. ``None`` keeps zero-disk-I/O in-memory
+            buffering.
+        shared_storage: Whether ``persist_dir`` is mounted at the same path
+            on rollout and actor nodes (actors read spilled files directly).
+            Set ``False`` for node-local disks so the rollout-side
+            ``ChannelWorker`` reads and streams the payload on ``get``.
 
     Returns:
         The channels indexed by shard.
     """
     if num_shards < 1:
         raise ValueError(f"num_shards must be >= 1, got {num_shards}.")
+    hook_options = (
+        {"persist_dir": persist_dir, "shared_storage": shared_storage}
+        if persist_dir
+        else None
+    )
     channels = []
     for shard in range(num_shards):
         shard_name = name if num_shards == 1 else f"{name}_{shard}"
@@ -437,6 +657,7 @@ def create_payload_channels(
                 collector=PayloadCollector,
                 producers=None if producer is None else [producer],
                 node_rank=node_rank,
+                hook_options=hook_options,
             )
         )
     return channels
@@ -474,3 +695,64 @@ def payload_channel_for(locator: str, channels: Any) -> Channel:
         if channel.name == name:
             return channel
     raise ValueError(f"no payload channel named {name!r} for locator {locator!r}.")
+
+
+def file_payload_locator_for(path: str) -> str:
+    """Return the locator string naming a persisted payload file on disk."""
+    return f"file://{os.path.abspath(path)}"
+
+
+def file_payload_path_for(locator: str) -> Optional[str]:
+    """Return the filesystem path for a ``file://`` payload locator, else None."""
+    prefix = "file://"
+    if isinstance(locator, str) and locator.startswith(prefix):
+        return locator[len(prefix) :]
+    return None
+
+
+def fetch_group_payload(payload_ref: Any, payload_channels: Any) -> GroupPayload:
+    """Load one delivered group's payload from its payload channel or disk.
+
+    For a ``file://`` locator (used when restoring ready groups persisted from
+    a prior run), the file is loaded directly and unlinked after reading. For a
+    ``channel://`` locator, the group (or a shared-storage
+    :class:`SpilledGroupPayload` handle) is fetched from the rollout-side
+    channel and its key is removed immediately; if a spilled handle is
+    returned, the actor reads the file directly and unlinks it.
+
+    Args:
+        payload_ref: ``PayloadRef`` naming either a ``channel://`` or
+            ``file://`` payload location.
+        payload_channels: Payload channels passed to the actor, required for
+            ``channel://`` locators.
+
+    Returns:
+        The group's :class:`GroupPayload`.
+    """
+    file_path = file_payload_path_for(payload_ref.locator)
+    if file_path is not None:
+        payload = _load_payload_file(file_path)
+        _unlink_if_exists(file_path)
+        return payload
+
+    assert payload_channels is not None, (
+        "a group arrived as a GroupDelivery with a channel locator but this "
+        "actor has no payload channels: run_training must receive them when "
+        "the session server is enabled."
+    )
+    channel = payload_channel_for(payload_ref.locator, payload_channels)
+    item = channel.get(key=payload_ref.key)
+    channel.remove_key(key=payload_ref.key, async_op=True)
+    if isinstance(item, SpilledGroupPayload):
+        if not os.path.exists(item.path):
+            raise FileNotFoundError(
+                f"Spilled payload file {item.path!r} is not visible on the "
+                "actor node. Mount rollout_buffer.persist_dir on shared "
+                "storage across rollout and actor nodes, or set "
+                "rollout_buffer.persist_shared_fs=False to stream node-local "
+                "spilled payloads through the rollout channel worker."
+            )
+        payload = _load_payload_file(item.path)
+        _unlink_if_exists(item.path)
+        return payload
+    return item

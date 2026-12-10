@@ -32,6 +32,10 @@ except ImportError:
         from sglang.srt.managers.communicator import FanOutCommunicator as _Communicator
 from sglang.srt.server_args import PortArgs, ServerArgs
 
+from rlinf.workers.rollout.session_server.media_store import (
+    extract_content_hash_from_url,
+)
+
 from .io_struct import (
     AbortGenerationInput,
     AbortGenerationOutput,
@@ -54,16 +58,14 @@ class TokenizerManager(_TokenizerManager):
             port_args=port_args,
         )
 
-        self.run_task_method_communicator = _Communicator(
-            self.send_to_scheduler,
-            fan_out=server_args.dp_size,
-        )
-        self.sync_hf_weight_communicator = _Communicator(
-            self.send_to_scheduler, server_args.dp_size
-        )
-        self.abort_generation_communicator = _Communicator(
-            self.send_to_scheduler, server_args.dp_size
-        )
+        # SGLang 0.5.19 keeps a zmq socket on send_to_scheduler. FanOutCommunicator
+        # calls its first argument, so the send function is _dispatch_to_scheduler.
+        # Older releases exposed the send callable itself as send_to_scheduler.
+        dispatch = getattr(self, "_dispatch_to_scheduler", self.send_to_scheduler)
+        fan_out = server_args.dp_size
+        self.run_task_method_communicator = _Communicator(dispatch, fan_out=fan_out)
+        self.sync_hf_weight_communicator = _Communicator(dispatch, fan_out=fan_out)
+        self.abort_generation_communicator = _Communicator(dispatch, fan_out=fan_out)
 
         _extra_mapping = [
             (TaskMethodOutput, self.run_task_method_communicator.handle_recv),
@@ -94,7 +96,7 @@ class TokenizerManager(_TokenizerManager):
         if isinstance(obj, str):
             obj = TaskMethodInput(method_name=obj)
         res: list[TaskMethodOutput] = await self.run_task_method_communicator(obj)
-        return res[0].result
+        return res[0].unpacked_result()
 
     async def sync_hf_weight(
         self,
@@ -113,6 +115,35 @@ class TokenizerManager(_TokenizerManager):
     ):
         self.auto_create_handle_loop()
         await self.abort_generation_communicator(obj)
+
+    @classmethod
+    def _normalize_mm_content_hashes(cls, obj) -> None:
+        """Infer ``mm_content_hashes`` from RLinf ``/media/<sha256>`` URLs.
+
+        ``sglang-router``'s ``GenerateRequest`` schema does not expose a
+        top-level ``mm_content_hashes`` field, so ``SessionServerWorker``
+        embeds the SHA-256 content digest in the URL path
+        (``http://<host>:<port>/media/<64-hex>``). Recovering the digests here
+        lets SGLang's ``mm_preprocess_cache`` with ``trust_mm_content_hashes``
+        resolve cached images in O(1) without re-fetching or re-decoding.
+        """
+        images = getattr(obj, "image_data", None)
+        if (
+            getattr(obj, "mm_content_hashes", None) is None
+            and isinstance(images, list)
+            and images
+        ):
+            inferred = [
+                extract_content_hash_from_url(item) if isinstance(item, str) else None
+                for item in images
+            ]
+            if any(inferred):
+                obj.mm_content_hashes = inferred
+        # Use super() rather than the module-level _TokenizerManager binding,
+        # which RLinf's Patcher rewrites to TokenizerManager itself.
+        parent_fn = getattr(super(), "_normalize_mm_content_hashes", None)
+        if parent_fn is not None:
+            parent_fn(obj)
 
     # to return output_ids and response_text simaltaneously in sglang 0.4.x.
     # copied from srt/managers/tokenizer_manager.py (0.4.6) and only add "output_ids" in out_dict when isinstance(recv_obj, BatchStrOut) is True

@@ -120,7 +120,7 @@ class TestPeerWhitelistMiddleware:
             handler_ran, status = _drive(path, peer)
             assert handler_ran, f"{path}: handler must run"
             assert status == 200, f"{path}: got {status}"
-        for path in LOCAL_ONLY_PATHS:
+        for path in (*LOCAL_ONLY_PATHS, "/open_session", "/close_session"):
             handler_ran, status = _drive(path, peer)
             assert not handler_ran, f"{path}: handler must not run"
             assert status == 403, f"{path}: got {status}"

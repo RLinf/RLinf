@@ -105,6 +105,7 @@ Why RLinf
   Embodied Models <rst_source/examples/vla_wam_index>
   SFT & Imitation <rst_source/examples/sft_index>
   RL Recipes <rst_source/examples/methods_index>
+  Embodied Agents <rst_source/examples/embodied_agent/index>
   World Models <rst_source/examples/world_model_index>
   Evaluation <rst_source/evaluations/index>
 

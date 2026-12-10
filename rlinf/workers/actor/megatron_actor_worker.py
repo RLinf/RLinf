@@ -373,6 +373,10 @@ class MegatronActor(MegatronWorker):
         self._weight_dst_rank_in_rollout = instance_ids_to_entry_process_ranks(
             rank_map[self._rank], self.component_placement
         )
+        self._rebuild_rollout_weight_target_coords()
+
+    def _rebuild_rollout_weight_target_coords(self) -> None:
+        """Derive per-target sharding coordinates and unanimous identity-gather flag."""
         placement = self.component_placement
         enable_dp_lm_head = self.cfg.rollout.get("sglang", {}).get(
             "enable_dp_lm_head", False
@@ -438,9 +442,14 @@ class MegatronActor(MegatronWorker):
             == parallel_state.get_tensor_model_parallel_world_size()
             and dst_tp_rank_scalar == parallel_state.get_tensor_model_parallel_rank()
         )
-        tp_gather_is_identity = torch.tensor(
-            [1 if local_ok else 0], device=torch.cuda.current_device()
-        )
+        if (
+            getattr(self, "torch_platform", None) is not None
+            and self.torch_platform.is_available()
+        ):
+            device = self.torch_platform.current_device()
+        else:
+            device = "cpu"
+        tp_gather_is_identity = torch.tensor([1 if local_ok else 0], device=device)
         torch.distributed.all_reduce(
             tp_gather_is_identity,
             op=torch.distributed.ReduceOp.MIN,
@@ -449,6 +458,51 @@ class MegatronActor(MegatronWorker):
         self.rollout_weights_reshard.set_tp_gather_is_identity(
             bool(tp_gather_is_identity.item())
         )
+
+    def get_rollout_weight_dst_ranks(self) -> list[tuple[int, int]]:
+        """Return the rollout ``(entry_process_rank, tp_rank)`` targets assigned to this rank."""
+        if self.rollout_sync_mode == RolloutSyncMode.COLLOCATED:
+            return (
+                [self._weight_dst_rank_in_rollout]
+                if self._weight_dst_rank_in_rollout is not None
+                else []
+            )
+        return list(self._weight_dst_rank_in_rollout)
+
+    def add_rollout_weight_dst_ranks(
+        self,
+        targets_by_actor_rank: dict[int, list[tuple[int, int]]],
+    ) -> list[tuple[int, int]]:
+        """Append dynamically scaled-out rollout targets and recompute sharding coords."""
+        assert self.rollout_sync_mode == RolloutSyncMode.DISAGGREGATED, (
+            "Dynamic rollout weight targets are only supported in disaggregated mode."
+        )
+        additions = targets_by_actor_rank.get(self._rank, [])
+        existing = set(self._weight_dst_rank_in_rollout)
+        for target in additions:
+            pair = (int(target[0]), int(target[1]))
+            if pair not in existing:
+                self._weight_dst_rank_in_rollout.append(pair)
+                existing.add(pair)
+        self._rebuild_rollout_weight_target_coords()
+        return list(self._weight_dst_rank_in_rollout)
+
+    def remove_rollout_weight_dst_ranks(
+        self,
+        targets: list[tuple[int, int]],
+    ) -> list[tuple[int, int]]:
+        """Remove dynamically scaled-in rollout targets and recompute sharding coords."""
+        assert self.rollout_sync_mode == RolloutSyncMode.DISAGGREGATED, (
+            "Dynamic rollout weight targets are only supported in disaggregated mode."
+        )
+        to_remove = {(int(t[0]), int(t[1])) for t in targets}
+        self._weight_dst_rank_in_rollout = [
+            t
+            for t in self._weight_dst_rank_in_rollout
+            if (int(t[0]), int(t[1])) not in to_remove
+        ]
+        self._rebuild_rollout_weight_target_coords()
+        return list(self._weight_dst_rank_in_rollout)
 
     def divide_model_to_bucket(self):
         model_bucket_list = self.rollout_weights_reshard.divide_model_to_bucket(

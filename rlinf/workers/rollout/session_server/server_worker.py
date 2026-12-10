@@ -52,10 +52,12 @@ from rlinf.workers.rollout.session_server.chat_completions import (
     ChatCompletions,
     ChatConversation,
 )
+from rlinf.workers.rollout.session_server.media_store import SessionMediaStore
 from rlinf.workers.rollout.session_server.payload import (
     PayloadDiscard,
     PayloadPart,
     PayloadWriter,
+    extract_topk_logprobs,
     payload_key_for,
     payload_locator_for,
     routing_key_for,
@@ -110,6 +112,18 @@ class _SessionState:
     # Set while a request of this session is being served, by either
     # endpoint: a session handles one request at a time.
     inflight: bool = False
+    # Stateless multimodal multi-turn history resent on turn 2+.
+    # In Token-In-Token-Out (TITO) mode (when the caller supplies incremental
+    # delta ``input_ids``), ``committed_input_ids`` accumulates exact token IDs
+    # (delta prompt IDs + engine ``output_ids``) so prior assistant turns are
+    # never detokenized and re-tokenized by the engine. Legacy text-only
+    # callers without ``input_ids`` fall back to ``committed_text``.
+    # ``all_image_data`` holds content-addressed /media/<digest> URLs when
+    # use_media_urls is True, or raw base64 strings otherwise.
+    committed_text: str = ""
+    committed_input_ids: list[int] = field(default_factory=list)
+    all_image_data: list[str] = field(default_factory=list)
+    history_bytes: int = 0
 
 
 @dataclass
@@ -202,11 +216,16 @@ class SessionServerWorker(Worker):
         # result, the generate responses carry logprobs, and the finalize
         # part carries both sides' sampling params.
         self._verify_assembly = bool(session_server_cfg.verify_assembly)
+        self._topk_log_probs = int(session_server_cfg.get("topk_log_probs", 0))
+        self._use_media_urls = bool(session_server_cfg.get("use_media_urls", True))
 
         self._groups: dict[int, _GroupState] = {}
         self._sessions: dict[str, _SessionState] = {}
         self._loaded_versions: list[int] = []
         self._router_client: Optional[InferenceHTTPClient] = None
+        self._media_store = SessionMediaStore()
+        self._media_base_url: Optional[str] = None
+        self._retained_history_bytes = 0
         self._agent_output_channel: Optional[Channel] = None
         # Built by serve(), once the payload channels exist.
         self._payload_writer: Optional[PayloadWriter] = None
@@ -283,6 +302,10 @@ class SessionServerWorker(Worker):
         async def handle_abort(group_id: int, raw_request: Request):
             body = await raw_request.json()
             return await self._abort(group_id, body)
+
+        @app.get("/media/{digest}")
+        async def handle_get_media(digest: str):
+            return self._get_media(digest)
 
         @app.get("/health")
         async def handle_health():
@@ -369,6 +392,7 @@ class SessionServerWorker(Worker):
         """
         assert self._http_server_task is None, "serve is already running."
         assert payload_channels, "serve needs at least one payload channel."
+        assert router_url, "serve needs router_url."
         try:
             # The length the actor trains on, which the chat entry enforces.
             self._max_seq_length = int(self._cfg.runner.seq_length)
@@ -386,6 +410,8 @@ class SessionServerWorker(Worker):
                 on_write_failure=self._note_write_failure,
                 on_peer_failure=lambda exc: self._fail_serving("payload put", exc),
             )
+            self._media_base_url = None
+            self._get_media_base_url()
             self._http_server_task = asyncio.create_task(self._run_http_server())
             self.log_info(
                 f"Session server {self._server_index} serving on "
@@ -433,6 +459,10 @@ class SessionServerWorker(Worker):
         if self._router_client is not None:
             await self._router_client.aclose()
             self._router_client = None
+        media_store = getattr(self, "_media_store", None)
+        if media_store is not None:
+            media_store.clear()
+        self._retained_history_bytes = 0
 
     async def wait_until_serving(self) -> None:
         """Wait until the HTTP server accepts connections.
@@ -460,6 +490,86 @@ class SessionServerWorker(Worker):
             host = ray.util.get_node_ip_address()
         return f"{host}:{self._port}"
 
+    def _get_media_base_url(self) -> str:
+        """Return the cached ``http://host:port`` base URL for ``/media/<digest>``."""
+        base_url = getattr(self, "_media_base_url", None)
+        if base_url is not None:
+            return base_url
+        host = self._host
+        if host == "0.0.0.0":
+            try:
+                import ray.util
+
+                host = ray.util.get_node_ip_address()
+            except Exception:
+                host = "127.0.0.1"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        base_url = f"http://{host}:{self._port}"
+        self._media_base_url = base_url
+        return base_url
+
+    @staticmethod
+    def _media_owner_key(session: _SessionState) -> str:
+        return f"{session.group_id}:{session.traj_index}"
+
+    def _release_session_media(self, session: _SessionState) -> None:
+        media_store = getattr(self, "_media_store", None)
+        if media_store is not None:
+            media_store.release_owner(self._media_owner_key(session))
+
+    def _append_history(
+        self,
+        session: _SessionState,
+        appended_text: str,
+        appended_images: Optional[list[str]],
+        appended_input_ids: Optional[list[int]] = None,
+    ) -> None:
+        """Record committed turn history and image refs for stateless resend on turn 2+."""
+        added = 0
+        if appended_input_ids:
+            session.committed_input_ids.extend(appended_input_ids)
+            added += 8 * len(appended_input_ids)
+        if appended_text:
+            session.committed_text += appended_text
+            added += len(appended_text)
+        if appended_images:
+            session.all_image_data.extend(appended_images)
+            added += sum(len(img) for img in appended_images)
+        session.history_bytes += added
+        self._retained_history_bytes = (
+            getattr(self, "_retained_history_bytes", 0) + added
+        )
+
+    def _clear_history(self, session: _SessionState) -> None:
+        """Drop retained stateless history buffers for ``session``."""
+        if session.history_bytes:
+            self._retained_history_bytes = max(
+                0, getattr(self, "_retained_history_bytes", 0) - session.history_bytes
+            )
+            session.history_bytes = 0
+        session.committed_text = ""
+        session.committed_input_ids.clear()
+        session.all_image_data.clear()
+
+    def _get_media(self, digest: str) -> Response:
+        """Serve raw image bytes for a content-addressed ``/media/<digest>`` URL."""
+        media_store = getattr(self, "_media_store", None)
+        blob = media_store.get(digest) if media_store is not None else None
+        if blob is None:
+            return self._error(404, f"unknown media digest {digest}")
+        raw_bytes, media_type = blob
+        return Response(
+            content=raw_bytes,
+            media_type=media_type,
+            headers={
+                "Cache-Control": "public, max-age=3600, immutable",
+                # Avoid stale keep-alive races between SGLang's pooled
+                # requests.Session and uvicorn's short timeout_keep_alive.
+                "Connection": "close",
+            },
+        )
+
     async def set_loaded_versions(self, versions: dict[int, int]) -> None:
         """Record the weight versions every rollout instance has loaded.
 
@@ -486,6 +596,13 @@ class SessionServerWorker(Worker):
             )
         else:
             metrics["session_server/pending_payload_bytes"] = 0
+        metrics["session_server/retained_history_bytes"] = getattr(
+            self, "_retained_history_bytes", 0
+        )
+        media_store = getattr(self, "_media_store", None)
+        metrics["session_server/media_store_bytes"] = (
+            media_store.total_bytes if media_store is not None else 0
+        )
         return metrics
 
     def _expire_discard_records(self) -> None:
@@ -506,6 +623,8 @@ class SessionServerWorker(Worker):
         for group_id in expired:
             group = self._groups.pop(group_id)
             for session in group.sessions.values():
+                self._clear_history(session)
+                self._release_session_media(session)
                 if session.session_id is not None:
                     self._sessions.pop(session.session_id, None)
 
@@ -657,13 +776,19 @@ class SessionServerWorker(Worker):
             if error is not None:
                 return self._error(*error)
             rlinf_block = body.get("rlinf") or {}
+            delta_text = body.get("text")
+            image_data = body.get("image_data")
+            is_text_mode = isinstance(delta_text, str) and bool(delta_text)
+            excluded = (
+                ("rlinf", "input_ids", "sampling_params", "text", "image_data")
+                if is_text_mode
+                else ("rlinf", "input_ids", "sampling_params")
+            )
             # Every other body field rides through to the engine unchanged:
             # the request is sglang's /generate shape apart from the rlinf
             # block.
             passthrough = {
-                key: value
-                for key, value in body.items()
-                if key not in ("rlinf", "input_ids", "sampling_params")
+                key: value for key, value in body.items() if key not in excluded
             }
             result, error = await self._generate_core(
                 session,
@@ -671,15 +796,20 @@ class SessionServerWorker(Worker):
                 body.get("sampling_params"),
                 rlinf_block.get("prev_kept_len"),
                 passthrough,
+                delta_text=delta_text if is_text_mode else None,
+                image_data=image_data if is_text_mode else None,
             )
             if error is not None:
                 return self._error(*error)
-            content = {
+            content: dict[str, Any] = {
                 "output_ids": list(result["output_ids"]),
                 "finish_reason": dict(result["finish_reason"]),
                 "weight_version": result["weight_version"],
                 "cached_tokens": result["cached_tokens"],
             }
+            if is_text_mode:
+                content["text"] = result.get("text") or ""
+                content["prompt_tokens"] = result.get("prompt_tokens", 0)
             if self._verify_assembly:
                 # Only the verification needs the agent-side logprobs; normal
                 # responses keep them out of the data plane.
@@ -687,29 +817,35 @@ class SessionServerWorker(Worker):
             return JSONResponse(content=content)
         finally:
             session.inflight = False
+            self._maybe_release_discarded_group_media(session.group_id)
 
     async def _generate_core(
         self,
         session: _SessionState,
-        input_ids: list,
+        input_ids: Any,
         sampling_overrides: Any,
         prev_kept_len: Optional[int],
         body_fields: Optional[dict] = None,
+        *,
+        delta_text: Optional[str] = None,
+        image_data: Optional[list[str]] = None,
     ) -> tuple[Optional[dict], Optional[tuple[int, str]]]:
-        """Run one generation turn for ``session``; both entries share it.
+        """Run one generation turn for ``session``; all entries share it.
 
         Validates the inputs, records the prefix bookkeeping, forwards to
-        the router, checks the abort / weight-version contracts, writes the
-        payload part, and updates the metrics and versions. The caller has
-        already checked with :meth:`_turn_refusal` that the trajectory may
-        take a turn, before changing any session state.
+        the router (serving multimodal turn images via content-addressed
+        ``/media/<digest>`` URLs when enabled), checks the abort /
+        weight-version contracts, writes the payload part, and updates the
+        metrics and versions. The caller has already checked with
+        :meth:`_turn_refusal` that the trajectory may take a turn, before
+        changing any session state.
 
         Returns:
             The engine result (``text``, ``output_ids``, ``finish_reason``,
-            ``weight_version``, ``cached_tokens``, ``logprobs``) —
-            ``logprobs`` only when the assembly check needs them — or the
-            status and message of the failure, which each entry wraps in its
-            own error shape.
+            ``weight_version``, ``cached_tokens``, ``prompt_tokens``,
+            ``logprobs``) — ``logprobs`` only when the assembly check needs
+            them — or the status and message of the failure, which each entry
+            wraps in its own error shape.
 
         Args:
             body_fields: Extra request fields forwarded to the engine as-is
@@ -717,9 +853,38 @@ class SessionServerWorker(Worker):
                 input_ids and sampling_params; the chat entry passes none).
                 ``sampling_params`` and ``return_logprob`` are always
                 overwritten by this server's merged values.
+            delta_text: Incremental prompt text for multimodal / text turns;
+                None for token-id turns.
+            image_data: Optional base64-encoded images introduced on this turn.
         """
-        if not isinstance(input_ids, list) or not input_ids:
-            return None, (400, "input_ids must be a non-empty list")
+        is_text_mode = delta_text is not None
+        if not is_text_mode:
+            if not isinstance(input_ids, list) or not input_ids:
+                return None, (400, "input_ids must be a non-empty list")
+        else:
+            if input_ids is None:
+                input_ids = []
+            elif not isinstance(input_ids, list) or any(
+                not isinstance(tok, int) or isinstance(tok, bool) for tok in input_ids
+            ):
+                return None, (
+                    400,
+                    "input_ids must be a list of ints when provided",
+                )
+            if image_data is not None and (
+                not isinstance(image_data, list)
+                or any(not isinstance(item, str) for item in image_data)
+            ):
+                return None, (400, "image_data must be a list of base64 strings")
+        use_tito_ids = bool(is_text_mode and input_ids)
+        if is_text_mode and session.turns:
+            session_uses_tito = bool(session.committed_input_ids)
+            if use_tito_ids != session_uses_tito:
+                return None, (
+                    400,
+                    "cannot mix token-id (TITO) and text-only multimodal turns "
+                    "within the same session",
+                )
         if prev_kept_len is not None and (
             not isinstance(prev_kept_len, int) or prev_kept_len < 0
         ):
@@ -733,18 +898,100 @@ class SessionServerWorker(Worker):
 
         group = self._groups[session.group_id]
         version_start = min(self._loaded_versions)
-        turn = new_turn_record(
-            input_ids, session.last_input, session.last_output, prev_kept_len
-        )
+        if is_text_mode:
+            if session.entry is None:
+                session.entry = "multimodal"
+            turn = TurnRecord(
+                input_len=0,
+                declared_prev_kept_len=prev_kept_len,
+                continues_prev=len(session.turns) > 0,
+            )
+        else:
+            turn = new_turn_record(
+                input_ids, session.last_input, session.last_output, prev_kept_len
+            )
 
         forwarded = dict(body_fields or {})
-        forwarded["input_ids"] = input_ids
+        routing_key = routing_key_for(session.group_id)
+        turn_images: Optional[list[str]] = (
+            list(image_data) if image_data is not None else None
+        )
+        history_images: Optional[list[str]] = turn_images
+        if is_text_mode:
+            images_for_turn = turn_images or []
+            media_store = getattr(self, "_media_store", None)
+            use_media_urls = bool(
+                getattr(self, "_use_media_urls", False) and media_store is not None
+            )
+            if use_media_urls and images_for_turn:
+                try:
+                    media_urls = media_store.put_images(
+                        self._media_owner_key(session),
+                        images_for_turn,
+                        base_url=self._get_media_base_url(),
+                    )
+                except ValueError as exc:
+                    return None, (400, f"invalid image_data: {exc}")
+                history_images = media_urls
+                # Send brand-new frames inline so SGLang populates its
+                # mm_preprocess_cache directly without making a reverse HTTP
+                # GET callback to this SessionServer; reuse the /media/<sha256>
+                # URL when a frame already appeared on an earlier turn. Prior
+                # turns in session.all_image_data stay as compact /media URLs
+                # resolved in O(1) from mm_preprocess_cache (falling back to
+                # HTTP GET only on rare LRU eviction or cross-replica migration).
+                seen_urls = set(session.all_image_data)
+                engine_turn_images = [
+                    url if url in seen_urls else raw
+                    for raw, url in zip(images_for_turn, media_urls)
+                ]
+            else:
+                engine_turn_images = images_for_turn
+            send_images = [*session.all_image_data, *engine_turn_images]
+            if use_tito_ids:
+                # Token-In-Token-Out (TITO) multimodal mode: forward exact
+                # committed token IDs (previous delta IDs + exact engine
+                # output_ids) plus this turn's delta input_ids, omitting "text"
+                # so SGLang expands image placeholders directly on input_ids
+                # and never re-tokenizes prior assistant outputs (eliminating
+                # BPE retokenization drift).
+                forwarded["input_ids"] = [*session.committed_input_ids, *input_ids]
+            else:
+                forwarded["text"] = session.committed_text + delta_text
+            if send_images:
+                forwarded["image_data"] = send_images
+            forwarded.setdefault(
+                "rid",
+                f"ss{self._server_index}-g{session.group_id}"
+                f"-t{session.traj_index}-k{len(session.turns)}",
+            )
+        else:
+            forwarded["input_ids"] = input_ids
         forwarded["sampling_params"] = self._merged_sampling_params(sampling_overrides)
-        forwarded["return_logprob"] = self._return_logprob
+        if is_text_mode:
+            # Keep matched stop/EOS tokens (e.g. <|im_end|>) and special-token
+            # boundaries intact in result["text"] so both agent-side parsing
+            # and legacy text-only history resends stay aligned with output_ids.
+            forwarded["sampling_params"].setdefault("no_stop_trim", True)
+            forwarded["sampling_params"].setdefault("skip_special_tokens", False)
+            forwarded["sampling_params"].setdefault(
+                "spaces_between_special_tokens", False
+            )
+        need_topk = self._topk_log_probs > 0
+        forwarded["return_logprob"] = self._return_logprob or need_topk
+        if need_topk:
+            forwarded["top_logprobs_num"] = self._topk_log_probs
 
+        if group.discard_reason is not None:
+            return None, (410, f"group {session.group_id} was discarded")
+        if self._router_client is None:
+            return None, (
+                500,
+                f"no router client available for group {session.group_id}",
+            )
         try:
             result = await self._forward_generate(
-                forwarded, routing_key_for(session.group_id), group.task_name
+                forwarded, routing_key, group.task_name
             )
         except Exception as exc:
             self.log_error(
@@ -795,22 +1042,46 @@ class SessionServerWorker(Worker):
             return None, (410, f"group {session.group_id} was discarded")
 
         logprobs = None
-        if self._return_logprob:
+        topk_ids = None
+        topk_logprobs = None
+        if need_topk:
+            try:
+                token_lps, topk_ids, topk_logprobs = extract_topk_logprobs(
+                    meta_info, output_ids, self._topk_log_probs
+                )
+            except ValueError as exc:
+                return None, (500, f"invalid engine top-K logprobs: {exc}")
+            if self._return_logprob:
+                logprobs = token_lps if token_lps is not None else []
+        elif self._return_logprob:
             token_logprobs = meta_info.get("output_token_logprobs") or []
             logprobs = [float(item[0]) for item in token_logprobs]
 
+        output_text = result.get("text")
+        raw_prompt_tokens = meta_info.get("prompt_tokens")
+        prompt_tokens = (
+            int(raw_prompt_tokens) if raw_prompt_tokens is not None else None
+        )
         turn.output_len = len(output_ids)
         part = PayloadPart(
             group_id=session.group_id,
             traj_index=session.traj_index,
             turn_index=len(session.turns),
-            input_ids=list(input_ids),
+            input_ids=[] if is_text_mode else list(input_ids),
             output_ids=list(output_ids),
             logprobs=logprobs,
             version_start=version_start,
             weight_version=weight_version,
             finish_reason=dict(finish_reason),
             prev_kept_len=prev_kept_len,
+            delta_text=delta_text,
+            image_data=turn_images,
+            output_text=str(output_text)
+            if is_text_mode and output_text is not None
+            else None,
+            topk_ids=topk_ids,
+            topk_logprobs=topk_logprobs,
+            prompt_tokens=prompt_tokens,
         )
         await self._emit_part(session, part)
         if group.discard_reason is not None:
@@ -820,12 +1091,25 @@ class SessionServerWorker(Worker):
             # response is rejected like any other post-discard request.
             return None, (410, f"group {session.group_id} was discarded")
         session.turns.append(turn)
-        if turn.continues_prev is False:
+        if turn.continues_prev is False and not is_text_mode:
             # The arrival-time classification found a break inside the
             # previous input, which is a history rewrite. Counted here: a
             # turn a failed forward never records is no rewrite either.
             self._metrics["session_server/prefix_rewritten"] += 1
-        session.last_input = list(input_ids)
+        if is_text_mode:
+            if use_tito_ids:
+                self._append_history(
+                    session,
+                    "",
+                    history_images,
+                    appended_input_ids=[*input_ids, *output_ids],
+                )
+            else:
+                self._append_history(
+                    session, delta_text + str(output_text or ""), history_images
+                )
+        if not is_text_mode and input_ids:
+            session.last_input = list(input_ids)
         session.last_output = list(output_ids)
         if self._verify_assembly:
             turn.merged_sampling_params = forwarded["sampling_params"]
@@ -836,15 +1120,25 @@ class SessionServerWorker(Worker):
 
         return (
             {
-                "text": result.get("text"),
+                "text": output_text,
                 "output_ids": list(output_ids),
                 "finish_reason": dict(finish_reason),
                 "weight_version": weight_version,
                 "cached_tokens": meta_info.get("cached_tokens", 0),
+                "prompt_tokens": meta_info.get("prompt_tokens", 0),
                 "logprobs": logprobs if self._verify_assembly else None,
             },
             None,
         )
+
+    def _maybe_release_discarded_group_media(self, group_id: int) -> None:
+        """Release a voided group's media entries for non-inflight sessions."""
+        group = self._groups.get(group_id)
+        if group is None or group.discard_reason is None:
+            return
+        for session in group.sessions.values():
+            if not session.inflight:
+                self._release_session_media(session)
 
     def _merged_sampling_params(self, overrides: Any) -> dict:
         """Config defaults merged with this call's overrides, in the order
@@ -855,7 +1149,10 @@ class SessionServerWorker(Worker):
         return params
 
     async def _forward_generate(
-        self, body: dict, routing_key: int, task_name: str
+        self,
+        body: dict,
+        routing_key: int,
+        task_name: str,
     ) -> dict:
         """POST to the router's /generate; connect failures are retried.
 
@@ -884,7 +1181,10 @@ class SessionServerWorker(Worker):
         return await self._post_generate(body, headers, timeout_s)
 
     async def _post_generate(
-        self, body: dict, headers: dict[str, str], timeout_s: float
+        self,
+        body: dict,
+        headers: dict[str, str],
+        timeout_s: float,
     ) -> dict:
         """One /generate POST, with the forward-time metrics accounted."""
         started = asyncio.get_running_loop().time()
@@ -1025,6 +1325,7 @@ class SessionServerWorker(Worker):
             return JSONResponse(content=response)
         finally:
             session.inflight = False
+            self._maybe_release_discarded_group_media(session.group_id)
 
     def _session_max_len(self, session: _SessionState) -> int:
         """The longest sequence this session's turns may produce.
@@ -1078,7 +1379,20 @@ class SessionServerWorker(Worker):
         group = self._groups.get(part.group_id)
         if group is None:
             return
-        nbytes, task = await self._payload_writer.emit_part(group.payload_shard, part)
+        retained_bytes = getattr(self, "_retained_history_bytes", 0)
+        media_store = getattr(self, "_media_store", None)
+        if media_store is not None:
+            retained_bytes += media_store.total_bytes
+        if retained_bytes:
+            nbytes, task = await self._payload_writer.emit_part(
+                group.payload_shard,
+                part,
+                extra_pending_bytes=retained_bytes,
+            )
+        else:
+            nbytes, task = await self._payload_writer.emit_part(
+                group.payload_shard, part
+            )
         group.payload_bytes += nbytes
         if task is not None and not group.finalized:
             group.pending_settles.append(task)
@@ -1222,6 +1536,8 @@ class SessionServerWorker(Worker):
             # does; a turn the agent declares nothing about did not end.
             turn.is_end = is_end.get(turn_index, is_end.get(str(turn_index), False))
         session.extra_fields_train = extra_fields_train
+        self._clear_history(session)
+        self._release_session_media(session)
 
         group.closed.add(session.traj_index)
         await self._maybe_finalize(group)
@@ -1413,6 +1729,9 @@ class SessionServerWorker(Worker):
         self._remember_reported(group_id, session_ids)
         for sid in session_ids:
             self._sessions.pop(sid, None)
+        for session in group.sessions.values():
+            self._clear_history(session)
+            self._release_session_media(session)
         self._groups.pop(group_id, None)
         return True
 
@@ -1439,8 +1758,10 @@ class SessionServerWorker(Worker):
             session.last_input = None
             session.last_output = None
             session.chat = None
+            self._clear_history(session)
             session.extra_fields_train.clear()
             session.not_training_turns.clear()
+        self._maybe_release_discarded_group_media(group_id)
         group.verify_result = None
         if reason == _WRITE_FAILED:
             self._metrics["session_server/payload_write_failed"] += 1

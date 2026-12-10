@@ -44,3 +44,14 @@ class NodeManager(Manager):
     def get_nodes(self):
         """Get the list of nodes in the cluster."""
         return self._nodes, self._node_groups, self._cluster_cfg
+
+    def update_nodes(
+        self,
+        nodes: list[NodeInfo],
+        node_groups: list[NodeGroupInfo],
+        cluster_cfg: Optional[ClusterConfig],
+    ):
+        """Update the cluster node and node-group metadata after dynamic node discovery."""
+        self._nodes = nodes
+        self._node_groups = node_groups
+        self._cluster_cfg = cluster_cfg

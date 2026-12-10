@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Callable, Optional
+from typing import Callable, Optional, Union
 
 import torch
 
@@ -680,3 +680,65 @@ def compute_grpo_actor_loss_fn(**kwargs) -> tuple[torch.Tensor, dict]:
     metrics_data.update(actor_metrics_data)
 
     return actor_loss, metrics_data
+
+
+def compute_reinforce_score_centering_loss(
+    logprobs: torch.Tensor,
+    advantages: torch.Tensor,
+    loss_mask: Optional[torch.Tensor] = None,
+    loss_agg_func: Optional[Callable[..., torch.Tensor]] = None,
+    sc_correction: Optional[torch.Tensor] = None,
+    sc_sampler_head_mass: Optional[torch.Tensor] = None,
+    sc_train_head_mass: Optional[torch.Tensor] = None,
+    global_valid_tokens: Optional[Union[float, torch.Tensor]] = None,
+    **kwargs,
+) -> tuple[torch.Tensor, dict]:
+    """Token-mean REINFORCE policy loss with optional top-K score centering.
+
+    Computes ``pg_losses = -advantages * logprobs + advantages * sc_correction``
+    with no PPO clipping, KL term, or entropy bonus.
+
+    When ``global_valid_tokens`` is provided (global valid token count across all
+    micro-batches and DP ranks), the loss is normalized by that denominator so
+    gradient accumulation yields an exact batch-wide token mean.
+    """
+    del kwargs
+    if loss_agg_func is None:
+        loss_agg_func = masked_mean
+    if loss_mask is None:
+        loss_mask = torch.ones_like(logprobs, dtype=torch.bool)
+    mask_bool = loss_mask.to(device=logprobs.device, dtype=torch.bool)
+    token_loss = -advantages * logprobs
+    if sc_correction is not None:
+        token_loss = token_loss + advantages * sc_correction
+    if global_valid_tokens is not None:
+        denom = (
+            global_valid_tokens.to(device=token_loss.device, dtype=token_loss.dtype)
+            if torch.is_tensor(global_valid_tokens)
+            else token_loss.new_tensor(float(global_valid_tokens))
+        ).clamp_min(1.0)
+        policy_loss = (token_loss * mask_bool.to(dtype=token_loss.dtype)).sum() / denom
+    else:
+        policy_loss = loss_agg_func(token_loss, mask_bool, None)
+    metrics = {
+        "actor/policy_loss": policy_loss.detach(),
+        "actor/clip_fraction": torch.zeros((), device=policy_loss.device),
+        "actor/ratio": torch.ones((), device=policy_loss.device),
+    }
+    if sc_correction is not None:
+        metrics["actor/sc_correction"] = masked_mean(sc_correction.detach(), mask_bool)
+    if sc_sampler_head_mass is not None:
+        metrics["actor/sc_sampler_head_mass"] = masked_mean(
+            sc_sampler_head_mass.detach(), mask_bool
+        )
+    if sc_train_head_mass is not None:
+        metrics["actor/sc_train_head_mass"] = masked_mean(
+            sc_train_head_mass.detach(), mask_bool
+        )
+    return policy_loss, metrics
+
+
+@register_policy_loss("reinforce")
+def compute_reinforce_loss_fn(**kwargs) -> tuple[torch.Tensor, dict]:
+    """Registered token-mean REINFORCE policy loss with optional score centering."""
+    return compute_reinforce_score_centering_loss(**kwargs)
