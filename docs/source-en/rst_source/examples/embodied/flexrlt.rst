@@ -262,3 +262,14 @@ The curves below compare RL Token (TD3, 8 GPUs) with FlexRLT (4 GPUs, frozen π�
      - 59.61%
      - 56.25%
      - 60.16%
+
+ManiSkill EEF preinsert (1 mm)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+An independent evaluation used the same five environment seeds for both policies, with 10 episodes per seed. After 800,000 critic updates, EXPO succeeded in 36/50 episodes (72%), up 32 percentage points from 20/50 (40%) for the frozen π₀.₅ SFT policy.
+
+.. figure:: https://raw.githubusercontent.com/lancel-nv/RLinf/9255e43287cf1a3fc99e3dbf4a8aca99fc676d20/pic/expo_preinsert_success.png
+   :alt: EXPO training and periodic evaluation success rates over 800,000 critic updates on ManiSkill EEF preinsert
+   :width: 100%
+
+   The left panel shows training success and its trailing 20-point mean. Periodic evaluations on the right used environment seed 2026 and 50 episodes per point. The success rate peaked at 84% after 690,000 and 740,000 critic updates and ended at 80%.
