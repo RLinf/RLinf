@@ -54,7 +54,7 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
         self.rl_cfg = model_cfg.cosmos3
         self.num_steps = int(model_cfg.get("num_inference_steps", 4))
         self.action_chunk = int(model_cfg.num_action_chunks)
-        self._rotation_affines = None
+        self.logprob_action_dim = int(model_cfg.logprob_action_dim)
         self._action_normalizer = None
         self.value_head = ValueHead(
             input_dim=int(model.net.hidden_size),
@@ -79,23 +79,7 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
         dtype = next(self.value_head.parameters()).dtype
         return self.value_head(features.to(dtype))[:, 0].float()
 
-    def _sde_rotation_affines(self, reference):
-        if (
-            self._rotation_affines is None
-            or self._rotation_affines[0].device != reference.device
-        ):
-            native = self._get_action_normalizer()
-            lo = reference.new_tensor(list(self.rl_cfg.rotation_q01))
-            hi = reference.new_tensor(list(self.rl_cfg.rotation_q99))
-            self._rotation_affines = (
-                native.offset[3:9].to(reference),
-                native.scale[3:9].to(reference),
-                (hi + lo) / 2,
-                (hi - lo) / 2,
-            )
-        return self._rotation_affines
-
-    def _action_step(self, context, state, velocity, indices, affines, sample=None):
+    def _action_step(self, context, state, velocity, indices, sample=None):
         """Draw or replay a stochastic action and score its executed prefix."""
         times = context.timesteps
         mean, std = rl_sampler.sample_mean_var(
@@ -103,17 +87,16 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
             context.actions(velocity),
             times[indices],
             times[indices + 1],
-            affines,
             float(self.rl_cfg.noise_level),
         )
         if sample is None:
             sample = mean + std * torch.randn_like(mean)
-        chunk = self.action_chunk
+        chunk, dim = self.action_chunk, self.logprob_action_dim
         logprobs = rl_sampler.gaussian_logprob(
-            sample[:, :chunk],
-            mean[:, :chunk],
-            std[:, :chunk],
-            native_mask=context.actions(context.free_mask)[:, :chunk],
+            sample[:, :chunk, :dim],
+            mean[:, :chunk, :dim],
+            std[:, :chunk, :dim],
+            mask=context.actions(context.free_mask)[:, :chunk, :dim],
         )
         return sample, logprobs.contiguous()
 
@@ -158,17 +141,14 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
                 indices = torch.full(
                     (batch_size,), index, device=state.device, dtype=torch.long
                 )
-                affines = self._sde_rotation_affines(state)
                 sample, old_logprob = self._action_step(
-                    context, state, velocity, indices, affines
+                    context, state, velocity, indices
                 )
-                native_next = rl_sampler.from_sde_action(
-                    sample, context.action_shape[-1], *affines
-                )
-                context.actions(next_state).copy_(native_next)
-                # Replay the Gaussian draw before the many-to-one rot6d conversion.
+                context.actions(next_state).copy_(sample)
                 replay["wam_state"] = state
-                replay["wam_action_next"] = sample
+                replay["wam_action_next"] = sample[
+                    ..., : self.logprob_action_dim
+                ].contiguous()
                 replay["denoise_inds"] = indices
             state = rl_sampler.enforce_condition(context, next_state)
         actions = self.decode_actions(context.actions(state))
@@ -201,7 +181,6 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
             state,
             velocity,
             indices,
-            self._sde_rotation_affines(state),
             sample=action_next,
         )
         return {
