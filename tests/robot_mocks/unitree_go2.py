@@ -44,6 +44,8 @@ class FakeGo2SDK:
         self.stop_code = 0
         self.move_code = 0
         self.move_error = False
+        self.posture_code = 0
+        self.posture_error = False
         self.events: list[tuple[Any, ...]] = []
         self.writes: list[tuple[object, str, float]] = []
         self.stopped = threading.Event()
@@ -130,6 +132,21 @@ class FakeGo2SDK:
                 if fake.move_error:
                     raise OSError("Simulated DDS send failure")
                 return fake.move_code
+
+            def _posture(self, name: str) -> int:
+                fake.events.append((name,))
+                if fake.posture_error:
+                    raise OSError("Simulated posture RPC failure")
+                return fake.posture_code
+
+            def StandUp(self) -> int:
+                return self._posture("stand_up")
+
+            def StandDown(self) -> int:
+                return self._posture("stand_down")
+
+            def BalanceStand(self) -> int:
+                return self._posture("balance_stand")
 
         class ChannelFactory:
             __initialized = False

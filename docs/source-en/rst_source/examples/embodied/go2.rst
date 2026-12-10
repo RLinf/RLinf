@@ -110,6 +110,32 @@ Setup and Run
 
       Choose one of the six direction names above and enter ``GO`` after the on-site checks. The check sends the command at 10 Hz for one second, then requests a stop. Use ``--seconds 2`` for two seconds or ``--output <path>`` to choose a new report file.
 
+Posture Commands
+----------------
+
+Use ``check_go2_posture`` to request one posture change. Keep the robot stable, clear the surrounding area, and have a tested remote stop ready. The command uses the configured network interface and asks for ``GO`` before accessing hardware.
+
+.. list-table::
+   :header-rows: 1
+
+   * - ``--posture``
+     - SDK request
+   * - ``stand_up``
+     - ``StandUp()``
+   * - ``stand_down``
+     - ``StandDown()``
+   * - ``balance_stand``
+     - ``BalanceStand()``
+
+.. code-block:: bash
+
+   python -m toolkits.realworld_check.check_go2_posture --interface <interface> --posture stand_up --dry-run
+   python -m toolkits.realworld_check.check_go2_posture --interface <interface> --posture stand_up
+
+Replace ``<interface>`` with the robot network interface and choose a posture from the table. The tool requests a stop before sending the selected SDK request once, checks state reception for three seconds, then closes the connection. Reports are saved under ``outputs/go2_posture``; use ``--output <path>`` to select a new file. ``sdk_acknowledged`` records a successful SDK response. Confirm the resulting posture on site.
+
+Programmatic callers can use ``Go2Base.set_posture()`` on a connected base with ``enable_motion=True``. A stale state, a latched fault or an unsuccessful SDK request blocks further posture commands until reconnection. The velocity action space remains ``[vx, vy, yaw_rate]``.
+
 Visualization and Results
 -------------------------
 

@@ -10426,3 +10426,134 @@ def test_go2_sport_conflicts_only_include_potential_motion_commands(
     )
     monkeypatch.setattr(run.os, "getpid", lambda: 100)
     assert sorted(run.competing_processes()) == [23, 24]
+
+
+@pytest.mark.parametrize("posture", ["stand_up", "stand_down", "balance_stand"])
+def test_go2_posture_requests_stop_then_one_sdk_call(go2_sdk, connect_go2, posture):
+    base = connect_go2()
+    base.send_action({"velocity": [0.1, 0, 0]})
+    base.set_posture(posture)
+    assert go2_sdk.events[-2:] == [("stop",), (posture,)]
+    assert base.diagnose().healthy
+    assert go2_sdk.events.count((posture,)) == 1
+
+
+@pytest.mark.parametrize("posture", ["stand_up", "stand_down", "balance_stand"])
+def test_go2_posture_requires_connection_and_motion_opt_in(go2_sdk, posture):
+    base = Go2Base("fake-go2")
+    with pytest.raises(RuntimeError, match="Connect Go2"):
+        base.set_posture(posture)
+    base.connect()
+    try:
+        with pytest.raises(PermissionError, match="enable_motion=true"):
+            base.set_posture(posture)
+    finally:
+        base.disconnect()
+    assert not any(event[0] in ("client", posture) for event in go2_sdk.events)
+
+
+@pytest.mark.parametrize("failure", ["code", "rpc", "state", "stop"])
+def test_go2_posture_failure_latches_and_blocks_retry(go2_sdk, connect_go2, failure):
+    base = connect_go2(state_timeout=0.05)
+    if failure == "code":
+        go2_sdk.posture_code = 4202
+    elif failure == "rpc":
+        go2_sdk.posture_error = True
+    elif failure == "state":
+        time.sleep(0.06)
+    else:
+        go2_sdk.stop_code = 7
+    try:
+        with pytest.raises((RuntimeError, TimeoutError, OSError)):
+            base.set_posture("stand_up")
+        assert not base.diagnose().healthy
+        before = go2_sdk.events.count(("stand_up",))
+        with pytest.raises(RuntimeError):
+            base.set_posture("stand_up")
+        assert go2_sdk.events.count(("stand_up",)) == before
+        assert before == int(failure in ("code", "rpc"))
+    finally:
+        go2_sdk.stop_code = 0
+
+
+def test_go2_posture_rejects_unknown_command_without_sdk_calls(go2_sdk, connect_go2):
+    base = connect_go2()
+    events = list(go2_sdk.events)
+    with pytest.raises(ValueError, match="Unknown Go2 posture"):
+        base.set_posture("damp")
+    assert go2_sdk.events == events
+
+
+@pytest.mark.parametrize("posture", ["stand_up", "stand_down", "balance_stand"])
+@pytest.mark.parametrize("failed", [False, True])
+def test_go2_posture_check_report_and_cleanup(go2_sdk, posture, failed):
+    from toolkits.realworld_check.check_go2_posture import run_check
+
+    go2_sdk.posture_code = 4202 if failed else 0
+    with go2_sdk.streaming():
+        report = run_check("fake-go2", posture, observe_seconds=0.02)
+    assert report["sdk_acknowledged"] is (not failed)
+    assert bool(report["errors"]) is failed
+    assert report["operator_confirmed_posture"] is None
+    assert report["close_completed"]
+    assert go2_sdk.events.count((posture,)) == 1
+    assert not any(event[0] == "move" for event in go2_sdk.events)
+    assert go2_sdk.events[-1] == ("close",)
+    if not failed:
+        assert report["state_samples"] > 0
+        assert len(report["state_before"]["joint_position"]) == 12
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_go2_posture_cli_requires_confirmation(
+    go2_sdk, monkeypatch, tmp_path, confirmed
+):
+    from toolkits.realworld_check import check_go2_posture as run
+
+    output = tmp_path / "posture.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "check_go2_posture",
+            "--interface",
+            "fake-go2",
+            "--posture",
+            "stand_up",
+            "--output",
+            str(output),
+        ],
+    )
+    monkeypatch.setattr(run, "competing_processes", lambda: [])
+    monkeypatch.setattr("builtins.input", lambda _: "GO" if confirmed else "")
+    original_check = run.run_check
+    monkeypatch.setattr(
+        run,
+        "run_check",
+        lambda interface, posture: original_check(
+            interface, posture, observe_seconds=0.02
+        ),
+    )
+    with go2_sdk.streaming():
+        run.main()
+    assert output.exists() is confirmed
+    assert go2_sdk.events.count(("stand_up",)) == int(confirmed)
+
+
+def test_go2_posture_dry_run_has_no_hardware_access(go2_sdk, monkeypatch):
+    from toolkits.realworld_check import check_go2_posture as run
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "check_go2_posture",
+            "--interface",
+            "fake-go2",
+            "--posture",
+            "stand_down",
+            "--dry-run",
+        ],
+    )
+    run.main()
+    assert go2_sdk.events == []

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Go2 high-level SDK2 adapter; no joint commands or posture transitions.
+"""Go2 high-level SDK2 velocity and explicit posture control.
 
 Velocity uses m/s, m/s, rad/s, as SportClient.Move does. A watchdog requests
 StopMove when commands or state reception expire. It cannot stop a robot
@@ -265,6 +265,48 @@ class Go2Base(MobileBase):
         """Request StopMove after pending sends; faults remain latched until reconnect."""
         with self._send_lock, self._lock:
             self._stop()
+
+    def set_posture(self, posture: str) -> None:
+        """Request stand_up, stand_down or balance_stand through SDK2.
+
+        The caller must confirm the operation on site before calling. A successful
+        return acknowledges the SDK request; observe the robot to confirm its pose.
+        Requests require motion opt-in and fresh state. They serialize with velocity
+        commands and request a stop before changing posture.
+
+        Args:
+            posture: One of stand_up, stand_down or balance_stand.
+        """
+        if posture not in ("stand_up", "stand_down", "balance_stand"):
+            raise ValueError(f"Unknown Go2 posture {posture!r}.")
+        if not self.is_connected:
+            raise RuntimeError("Connect Go2 before changing posture.")
+        with self._send_lock, self._lock:
+            if self._shutdown.is_set():
+                raise RuntimeError("Go2 connection is closing.")
+            if self.enable_motion is not True:
+                raise PermissionError(
+                    "Go2 posture control requires enable_motion=true."
+                )
+            if self._fault is not None:
+                raise RuntimeError(self._fault)
+            self.get_observation()
+            self._stop()
+            if self._fault is not None:
+                raise RuntimeError(self._fault)
+            methods = {
+                "stand_up": self._client.StandUp,
+                "stand_down": self._client.StandDown,
+                "balance_stand": self._client.BalanceStand,
+            }
+            try:
+                code = methods[posture]()
+                if code != 0:
+                    raise RuntimeError(f"Go2 {posture} returned {code}.")
+                self.get_observation()
+            except BaseException:
+                self._trip("Go2 posture request failed; reconnect before motion.")
+                raise
 
     def get_observation(self) -> Observation:
         """Read a copied recent state; stale reception trips the motion latch."""

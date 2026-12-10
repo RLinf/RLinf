@@ -110,6 +110,36 @@ Go2 高层运动控制
 
       每次选上表中的一个方向，完成现场检查后输入 ``GO``。程序默认以 10 Hz 发送 1 秒速度指令，随后请求停止。用 ``--seconds 2`` 可延长至 2 秒，用 ``--output <path>`` 可指定新的报告文件。
 
+姿态控制
+--------
+
+使用 ``check_go2_posture`` 执行一次起立、趴下或平衡站立。运行前确认机器人状态稳定、周围空旷，且遥控器停止操作已经测试有效。程序会在连接硬件前要求输入 ``GO``。
+
+.. list-table::
+   :header-rows: 1
+
+   * - ``--posture``
+     - 操作
+     - SDK 接口
+   * - ``stand_up``
+     - 起立
+     - ``StandUp()``
+   * - ``stand_down``
+     - 趴下
+     - ``StandDown()``
+   * - ``balance_stand``
+     - 平衡站立
+     - ``BalanceStand()``
+
+.. code-block:: bash
+
+   python -m toolkits.realworld_check.check_go2_posture --interface <interface> --posture stand_up --dry-run
+   python -m toolkits.realworld_check.check_go2_posture --interface <interface> --posture stand_up
+
+将 ``<interface>`` 替换为连接机器狗的网卡，从表中选择姿态。程序先请求停止移动，再下发一次姿态指令，随后检查 3 秒状态接收并关闭连接。报告保存在 ``outputs/go2_posture``，可用 ``--output <path>`` 指定新文件。``sdk_acknowledged`` 表示 SDK 返回成功，实际姿态仍需现场确认。
+
+在代码中可以通过已连接且启用 ``enable_motion=True`` 的 ``Go2Base`` 调用 ``set_posture()``。状态过期、已有锁存故障或 SDK 请求失败后，需要重新连接才能继续下发姿态命令。速度动作仍为 ``[vx, vy, yaw_rate]``。
+
 可视化与结果
 ------------
 
