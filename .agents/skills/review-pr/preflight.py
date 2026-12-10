@@ -451,10 +451,22 @@ def _recent_history(
     return history
 
 
-def build_brief(repo_root: Path, base: str, head: str) -> dict[str, object]:
+def build_brief(
+    repo_root: Path, base: str, head: str, *, since: str | None = None
+) -> dict[str, object]:
     """Assemble the preflight contract-graph and blast-radius brief."""
     merge_base = _git(repo_root, "merge-base", base, head).strip()
-    numstat = _git(repo_root, "diff", "--numstat", f"{merge_base}..{head}")
+    pr_files = {
+        line.strip()
+        for line in _git(
+            repo_root, "diff", "--name-only", f"{merge_base}..{head}"
+        ).splitlines()
+        if line.strip()
+    }
+    diff_start = (
+        _git(repo_root, "merge-base", since, head).strip() if since else merge_base
+    )
+    numstat = _git(repo_root, "diff", "--numstat", f"{diff_start}..{head}")
 
     partitions: dict[str, list[str]] = {
         "shared_infra": [],
@@ -474,6 +486,8 @@ def build_brief(repo_root: Path, base: str, head: str) -> dict[str, object]:
         if len(parts) < 3:
             continue
         ins, dels, path = parts[0], parts[1], parts[-1]
+        if since and path not in pr_files:
+            continue
         changed_files.add(path)
         if ins.isdigit():
             total_added += int(ins)
@@ -482,16 +496,16 @@ def build_brief(repo_root: Path, base: str, head: str) -> dict[str, object]:
         partitions[_classify_file(path)].append(path)
 
     # Extract diff only on non-doc text files for contract tokens + doc headings separately.
-    diff_text = _git(
-        repo_root,
-        "diff",
-        "-U0",
-        f"{merge_base}..{head}",
-        "--",
-        ":!docs/",
-        ":!*.svg",
-        ":!*.png",
-    )
+    diff_cmd = ["diff", "-U0", f"{diff_start}..{head}", "--"]
+    if since:
+        non_doc = sorted(
+            f
+            for f in changed_files
+            if not f.startswith("docs/") and not f.endswith((".svg", ".png"))
+        )
+        diff_text = _git(repo_root, *diff_cmd, *non_doc) if non_doc else ""
+    else:
+        diff_text = _git(repo_root, *diff_cmd, ":!docs/", ":!*.svg", ":!*.png")
     tokens = _extract_contract_tokens(diff_text)
     untouched = _find_untouched_consumers(repo_root, head, changed_files, tokens)
 
@@ -503,7 +517,7 @@ def build_brief(repo_root: Path, base: str, head: str) -> dict[str, object]:
     history = _recent_history(repo_root, merge_base, core_for_history, limit=12)
     changed_py = [f for f in changed_files if f.endswith(".py")]
     design_signals = _scan_design_structure(repo_root, head, changed_py)
-    tooling_signals = _scan_tooling_signals(repo_root, merge_base, head, changed_files)
+    tooling_signals = _scan_tooling_signals(repo_root, diff_start, head, changed_files)
     docs_signals = _scan_docs_signals(repo_root, head, changed_files)
 
     total_changed_lines = total_added + total_deleted
@@ -515,6 +529,7 @@ def build_brief(repo_root: Path, base: str, head: str) -> dict[str, object]:
 
     return {
         "base": base,
+        "since": since,
         "merge_base": merge_base[:12],
         "head": _git(repo_root, "rev-parse", "--short=12", head).strip(),
         "total_files": len(changed_files),
@@ -531,8 +546,9 @@ def build_brief(repo_root: Path, base: str, head: str) -> dict[str, object]:
 
 
 def _render_text(brief: dict[str, object]) -> str:
+    since_note = f" (delta since {brief['since']})" if brief.get("since") else ""
     lines = [
-        f"Preflight brief: head {brief['head']} vs {brief['base']} (merge-base {brief['merge_base']})",
+        f"Preflight brief: head {brief['head']} vs {brief['base']} (merge-base {brief['merge_base']}){since_note}",
         f"Scope: {brief['total_files']} files (+{brief['total_added']}/-{brief['total_deleted']} lines) · blind_pass_required={brief['needs_blind_pass']}",
         "",
         "Partitions:",
@@ -619,12 +635,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--head", default="HEAD", help="Head ref to inspect.")
     parser.add_argument(
+        "--since",
+        default=None,
+        help="Optional prior reviewed SHA to scope Round 2+ deltas without pulling in merged upstream commits.",
+    )
+    parser.add_argument(
         "--json", action="store_true", help="Output JSON instead of text."
     )
     args = parser.parse_args(argv)
 
     root = _repo_root()
-    brief = build_brief(root, args.base, args.head)
+    brief = build_brief(root, args.base, args.head, since=args.since)
     if args.json:
         print(json.dumps(brief, indent=2))
     else:

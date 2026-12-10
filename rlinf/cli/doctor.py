@@ -211,7 +211,11 @@ class EnvironmentDoctor:
                             "(check 'ray status' before stopping or align Ray versions)"
                         )
             except subprocess.TimeoutExpired:
-                cluster_note = "status timed out"
+                status = CheckStatus.WARN
+                cluster_note = (
+                    "ray status timed out (stale Ray session? "
+                    "check 'ray status' or set RAY_ADDRESS=local)"
+                )
             except OSError as exc:
                 status = CheckStatus.WARN
                 cluster_note = f"ray status failed: {exc}"

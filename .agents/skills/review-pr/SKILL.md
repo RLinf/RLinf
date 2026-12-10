@@ -39,9 +39,9 @@ Before running `preflight.py` or `route.py check`—so no script output or blind
 
 Write down your design and taste findings before proceeding so step 3 stays unanchored.
 
-## 3. Run automated checks and optional single-subagent pass
+## 3. Run automated checks, live reproduction, and CI audit
 
-In the PR worktree, run the preflight contract graph, area checks, and PR linter in one turn:
+In the PR worktree, run the preflight contract graph, area checks, PR linter, and live CI status check in one turn (for Round 2+ re-reviews, pass `--base "$BASE" --since <last_reviewed_sha>` to `preflight.py` so merged upstream commits stay excluded):
 
 ```bash
 python3 "$SKILLS/review-pr/preflight.py" --base "$BASE"
@@ -52,12 +52,11 @@ python3 "$SKILLS/create-pr/lint_pr.py" lint --pr "$N"
 
 Review unrouted files directly, follow each routed area's `SKILL.md § Check` judgment list, and report any script that could not run in `Check summary`.
 
-**Minimize subagents (reuse one KV cache).** Default to **0 subagents**: the lead reviewer completes steps 2–6 directly in one context window so files and rules are read once instead of cold-started across multiple agents. On **Round 2+ re-reviews**, pass `--base <last_reviewed_sha>` to `preflight.py` and scope your file reads to the delta (`<last_reviewed_sha>..$PR_HEAD`) plus verification of prior open threads instead of re-reading unchanged files from `$BASE`.
+**Always run live tests, reproduction, and CI-log audit (never skip because subagents = 0):**
+1. **CI failures**: check `gh pr checks "$N" --repo RLinf/RLinf` at start and again before finalizing. Whenever any check fails, fetch its exact job log (`gh api --allow-escape-sequences repos/RLinf/RLinf/actions/jobs/<job_id>/logs`) and diagnose whether it is a real PR bug or host flake.
+2. **Real tests & live reproduction**: check free host hardware (`nvidia-smi`, `ray status`) and preinstalled venvs/assets. Run unit tests matching CI layout (e.g., with `<repo>/.venv` present and from outside repo root when testing CLI/paths), and whenever user-facing workflows, CLI, models, envs, or metrics change and the host has free GPUs/assets, **actually run the shortest real end-to-end command from the PR's docs** (recording setup, first failure, every intervention, and functional vs. metric result). Run this directly in the lead (0 extra subagents) by default; spawn a lighter Fresh-User subagent (no `rlinf/` or `tests/`) only when strict docs-only isolation is needed.
 
-Spawn a fresh read-only subagent (**at most 1–2 total, never a fork, capped at ~12 turns with batched parallel reads**) only when a concrete trigger applies:
-
-- **Blind Correctness Pass** *(only on large Round-1 PRs with `blind_pass_required=True` and >500 changed product lines; keep main model)*: pass `preflight.py` brief + `$BASE...$PR_HEAD` + [reference.md](reference.md) with **no PR narrative, commits, or prior comments**, focusing purely on logic/boundaries, untouched consumers, concurrency/lifecycle, and test substance.
-- **Fresh-User Reproduction** *(only when user-facing workflows or metrics changed and the host has free hardware/assets; lighter/faster model is fine)*: pass PR URL, head SHA, doc pages, and free hardware (`nvidia-smi`/`ray status`) with **no `rlinf/` or `tests/`**; run strictly from user docs and report minimal setup, first failure, every intervention, and functional vs. metric results.
+**Minimize subagents (reuse one KV cache).** Default to **0 subagents**: the lead reviewer completes steps 2–6 directly in one context window so files and rules are read once instead of cold-started across multiple agents. On **Round 2+ re-reviews**, scope file reads to the delta since `<last_reviewed_sha>` plus verification of prior open threads. Spawn a fresh read-only subagent (**at most 1–2 total, never a fork, capped at ~12 turns with batched parallel reads**) only for a **Blind Correctness Pass** on large Round-1 PRs (`blind_pass_required=True` and >500 changed product lines; keep main model, pass only `preflight.py` + `$BASE...$PR_HEAD` + [reference.md](reference.md) with no PR narrative or prior comments) or a strict docs-only **Fresh-User Reproduction** (lighter model).
 
 ## 4. Audit through five core invariants
 

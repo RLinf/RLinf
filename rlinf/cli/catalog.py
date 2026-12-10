@@ -1342,7 +1342,10 @@ class RecipeCatalog:
             effective_family = family or inferred_family
             if effective_family in self._TRAIN_ONLY_FAMILIES:
                 inferred_mode = RecipeMode.TRAIN
-            elif self._is_eval_stem(resolved_path.stem):
+            elif self._is_eval_stem(resolved_path.stem) or (
+                effective_family == RecipeFamily.EMBODIED
+                and self._is_eval_only_embodied_config(resolved_path)
+            ):
                 inferred_mode = RecipeMode.EVAL
             elif "collect" in resolved_path.stem.lower():
                 inferred_mode = RecipeMode.COLLECT

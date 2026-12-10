@@ -2620,10 +2620,20 @@ def test_wrong_mode_file_path_raises_with_subcommand_hint():
 
 
 def test_direct_venv_interpreter_loads_activate_exports_without_virtual_env(tmp_path):
-    fake_repo = tmp_path / "repo"
-    fake_repo.mkdir()
+    fake_repo_no_venv = tmp_path / "repo_no_venv"
+    fake_repo_no_venv.mkdir()
+    fake_repo_with_venv = tmp_path / "repo_with_venv"
+    repo_default_py = fake_repo_with_venv / ".venv" / "bin" / "python"
+    repo_default_py.parent.mkdir(parents=True)
+    repo_default_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    repo_default_py.chmod(0o755)
+
     direct_venv = tmp_path / "direct-venv"
     venv.create(direct_venv, with_pip=False, symlinks=True, system_site_packages=False)
+    # Stub hydra inside direct_venv so it models an installed RLinf venv even when
+    # REPO_ROOT/.venv exists (as on CI runners).
+    site_pkgs = next((direct_venv / "lib").glob("python*/site-packages"))
+    (site_pkgs / "hydra.py").write_text("", encoding="utf-8")
     activate_file = direct_venv / "bin" / "activate"
     activate_file.write_text(
         activate_file.read_text(encoding="utf-8")
@@ -2635,8 +2645,10 @@ def test_direct_venv_interpreter_loads_activate_exports_without_virtual_env(tmp_
         "from rlinf.cli.catalog import RecipeCatalog, RecipeMode\n"
         "from rlinf.cli.launcher import LaunchPlanner, VenvResolver\n"
         f"repo = Path({str(REPO_ROOT)!r})\n"
-        f"py, venv_dir = VenvResolver.resolve_python(Path({str(fake_repo)!r}), base_env={{}})\n"
-        f"assert venv_dir == Path({str(direct_venv)!r}).resolve(), (py, venv_dir)\n"
+        f"py1, vd1 = VenvResolver.resolve_python(Path({str(fake_repo_no_venv)!r}), base_env={{}})\n"
+        f"assert vd1 == Path({str(direct_venv)!r}).resolve(), (py1, vd1)\n"
+        f"py2, vd2 = VenvResolver.resolve_python(Path({str(fake_repo_with_venv)!r}), base_env={{}})\n"
+        f"assert vd2 == Path({str(direct_venv)!r}).resolve(), (py2, vd2)\n"
         "spec = RecipeCatalog(repo).resolve('maniskill_ppo_mlp', RecipeMode.TRAIN)\n"
         "plan = LaunchPlanner(repo).build_plan(spec, base_env={'PATH': '/usr/bin:/bin'})\n"
         "assert plan.env.get('RLINF_DIRECT_ACTIVATE_TEST') == 'loaded_from_prefix', plan.env\n"
@@ -2675,6 +2687,19 @@ def test_external_show_and_mode_validation_handle_no_eval_and_train_only(tmp_pat
     ext_diff.write_text("runner:\n  task_type: diffusion\n", encoding="utf-8")
     with pytest.raises(ValueError, match="does not support 'eval' mode"):
         CATALOG.resolve(str(ext_diff), RecipeMode.EVAL, family=RecipeFamily.DIFFUSION)
+
+    ext_eval_only = tmp_path / "custom_robot_check.yaml"
+    ext_eval_only.write_text(
+        "defaults:\n"
+        "  - env/maniskill_pick_cube@env.eval\n"
+        "rollout:\n"
+        "  model:\n"
+        "    model_type: openpi\n",
+        encoding="utf-8",
+    )
+    eval_spec = CATALOG.resolve_any_mode(str(ext_eval_only))
+    assert eval_spec.mode == RecipeMode.EVAL
+    assert eval_spec.entry_script == REPO_ROOT / "evaluations/eval_embodied_agent.py"
 
 
 def test_doctor_flags_pep420_namespace_ray_shadow(monkeypatch):

@@ -570,7 +570,7 @@ class RLinfCLI:
         )
         if repo_root is not None:
             child_env["REPO_PATH"] = str(repo_root)
-            child_env.setdefault("RLINF_REPO_PATH", str(repo_root))
+            child_env["RLINF_REPO_PATH"] = str(repo_root)
         existing_pp = child_env.get("PYTHONPATH", "")
         child_env["PYTHONPATH"] = (
             f"{import_root}{os.pathsep}{existing_pp}"
@@ -610,9 +610,7 @@ class RLinfCLI:
             return None
 
         root = RecipeCatalog.find_repo_root(self._repo_root)
-        target_py, resolved_venv = VenvResolver.resolve_python(
-            root, venv=args.venv if hasattr(args, "venv") else None
-        )
+        target_py, resolved_venv = VenvResolver.resolve_python(root, venv=args.venv)
         if os.path.abspath(target_py) == os.path.abspath(sys.executable):
             return None
 
