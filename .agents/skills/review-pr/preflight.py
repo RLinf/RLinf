@@ -32,6 +32,7 @@ LLM review pass starts:
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import subprocess
@@ -65,6 +66,131 @@ ENV_VAR_RE = re.compile(r"\b((?:RLINF|REPO)_[A-Z0-9_]{2,}|REPO_PATH)\b")
 IGNORE_SYMBOLS = frozenset(
     {"main", "setup", "teardown", "test", "run", "init", "forward"}
 )
+FEATURE_SWITCH_RE = re.compile(
+    r"\b(?:model_type|env_type|family|profile|backend|subgroup|accelerator_type)\b|"
+    r"['\"][a-z0-9_-]+['\"]\s+in\s+[A-Za-z0-9_.]*(?:name|stem|target|path|cfg|config)"
+)
+UTILITY_PATH_RE = re.compile(r"(?:^|/)(?:utils?|helpers?|common)(?:/|_|\.py$)")
+
+
+def _elif_chain_len(node: ast.If) -> int:
+    depth = 1
+    cur = node
+    while len(cur.orelse) == 1 and isinstance(cur.orelse[0], ast.If):
+        depth += 1
+        cur = cur.orelse[0]
+    return depth
+
+
+def _is_mutable_literal(node: ast.AST | None) -> bool:
+    if isinstance(node, (ast.Dict, ast.List, ast.Set)):
+        return True
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        return node.func.id in {"dict", "list", "set", "defaultdict"}
+    return False
+
+
+def _scan_design_structure(
+    repo_root: Path, head: str, py_files: list[str]
+) -> list[dict[str, object]]:
+    """Compute objective OOP, global-state, and branching design signals via AST."""
+    signals: list[dict[str, object]] = []
+    for path in sorted(py_files):
+        if path.startswith(("tests/", ".agents/", "docs/")) or path.endswith(
+            "__init__.py"
+        ):
+            continue
+        source = _git(repo_root, "show", f"{head}:{path}", check=False)
+        if not source.strip():
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+
+        top_classes = 0
+        top_funcs = 0
+        total_globals = 0
+        mutable_globals = 0
+        for stmt in tree.body:
+            if isinstance(stmt, ast.ClassDef):
+                top_classes += 1
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                top_funcs += 1
+            elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                val = stmt.value
+                total_globals += 1
+                if _is_mutable_literal(val):
+                    mutable_globals += 1
+
+        nested_elifs: set[int] = set()
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.If)
+                and len(node.orelse) == 1
+                and isinstance(node.orelse[0], ast.If)
+            ):
+                nested_elifs.add(id(node.orelse[0]))
+
+        long_elifs = 0
+        max_elif = 0
+        feature_switches = 0
+        defensive_guards = 0
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.If):
+                if id(node) not in nested_elifs:
+                    depth = _elif_chain_len(node)
+                    if depth > max_elif:
+                        max_elif = depth
+                    if depth >= 3:
+                        long_elifs += 1
+                test_src = ast.get_source_segment(source, node.test) or ""
+                if FEATURE_SWITCH_RE.search(test_src):
+                    feature_switches += 1
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                if node.func.id == "hasattr" or (
+                    node.func.id == "getattr" and len(node.args) >= 3
+                ):
+                    defensive_guards += 1
+            elif isinstance(node, ast.ExceptHandler):
+                if node.type is None or (
+                    isinstance(node.type, ast.Name) and node.type.id == "Exception"
+                ):
+                    defensive_guards += 1
+
+        flags: list[str] = []
+        is_util = bool(UTILITY_PATH_RE.search(path))
+        if not is_util and top_funcs >= 5 and top_funcs > top_classes * 3:
+            flags.append("procedural-non-util")
+        if mutable_globals >= 2:
+            flags.append("mutable-globals")
+        if total_globals >= 6:
+            flags.append("global-sprawl")
+        if max_elif >= 4 or long_elifs >= 2:
+            flags.append("if-elif-dispatch")
+        if feature_switches >= 2:
+            flags.append("feature-switch")
+        if defensive_guards >= 3:
+            flags.append("defensive-guards")
+
+        if flags:
+            signals.append(
+                {
+                    "path": path,
+                    "lines": len(source.splitlines()),
+                    "classes": top_classes,
+                    "top_funcs": top_funcs,
+                    "globals": total_globals,
+                    "mutable_globals": mutable_globals,
+                    "long_elifs": long_elifs,
+                    "max_elif": max_elif,
+                    "feature_switches": feature_switches,
+                    "defensive_guards": defensive_guards,
+                    "flags": flags,
+                }
+            )
+    return signals
 
 
 def _git(repo_root: Path, *args: str, check: bool = True) -> str:
@@ -253,6 +379,8 @@ def build_brief(repo_root: Path, base: str, head: str) -> dict[str, object]:
         + partitions["feature_code"]
     )
     history = _recent_history(repo_root, merge_base, core_for_history, limit=12)
+    changed_py = [f for f in changed_files if f.endswith(".py")]
+    design_signals = _scan_design_structure(repo_root, head, changed_py)
 
     total_changed_lines = total_added + total_deleted
     needs_blind_pass = bool(
@@ -270,6 +398,7 @@ def build_brief(repo_root: Path, base: str, head: str) -> dict[str, object]:
         "total_deleted": total_deleted,
         "needs_blind_pass": needs_blind_pass,
         "partitions": {k: sorted(v) for k, v in partitions.items() if v},
+        "design_signals": design_signals,
         "untouched_consumers": untouched,
         "recent_main_history": history,
     }
@@ -287,6 +416,23 @@ def _render_text(brief: dict[str, object]) -> str:
         preview = ", ".join(files[:6])
         suffix = f" (+{len(files) - 6} more)" if len(files) > 6 else ""
         lines.append(f"  - {bucket} ({len(files)}): {preview}{suffix}")
+
+    design_signals: list[dict[str, object]] = brief["design_signals"]  # type: ignore[assignment]
+    if design_signals:
+        lines.append("")
+        lines.append(
+            f"Design structure signals (AST audit of changed .py files, {len(design_signals)} flagged):"
+        )
+        for sig in design_signals:
+            flags = ", ".join(sig["flags"])  # type: ignore[arg-type]
+            lines.append(
+                f"  - {sig['path']} ({sig['lines']}L): "
+                f"classes={sig['classes']}, top_funcs={sig['top_funcs']}, "
+                f"globals={sig['globals']} (mutable={sig['mutable_globals']}), "
+                f"elif>=3={sig['long_elifs']} (max={sig['max_elif']}), "
+                f"feature_switches={sig['feature_switches']}, "
+                f"defensive_guards={sig['defensive_guards']} -> [{flags}]"
+            )
 
     untouched: list[dict[str, object]] = brief["untouched_consumers"]  # type: ignore[assignment]
     lines.append("")

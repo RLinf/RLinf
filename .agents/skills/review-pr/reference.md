@@ -12,9 +12,10 @@ Domain checklist for step 4 of [SKILL.md](SKILL.md). Architectural patterns live
 
 ## design
 
-- [ ] **Patterns & ownership**: follows [patterns.md § Design](../code/patterns.md#design) (no component branches in shared code, no piggybacking unrelated behavior onto an existing flag, single-owner lifecycle, no global monkey-patches, fix at owning layer, direct common path).
+- [ ] **OOP & no global sprawl**: follows [patterns.md § Small abstractions with one owner](../code/patterns.md#small-abstractions-with-one-owner)—state and behavior live on cohesive classes (with `@staticmethod` for stateless helpers; module-level functions only in `utils/` modules), with no mutable module globals, sprawling module-level lookup tables, or procedural bags of free functions.
+- [ ] **Generalize, don't special-case**: follows [patterns.md § Generalize; don't special-case](../code/patterns.md#generalize-dont-special-case)—replace feature/model/env/family/profile/backend `if/elif` chains and substring switches with polymorphism, registries, specs, or subclass hooks; keep component logic contained in its owning layer with explicit single-owner lifecycle and no global monkey-patches.
 - [ ] **Extension points & sibling fit**: plugs into existing registries/enums (`register_*`, `SupportedModel`, `SupportedEnvType`, `validate_cfg`) and matches the newest idiomatic `main` sibling, not legacy boilerplate.
-- [ ] **Test-driven guards & dead code**: no product code weakened for test mocks/stubs; every added/refactored product file, symbol, config key, or compat shim has a non-test production consumer (or is a documented public API / registry entry).
+- [ ] **Boundary-only validation & dead code**: validate external inputs once at the boundary, not via internal `hasattr`/`getattr` or mock-appeasing guards; every added/refactored product file, symbol, config key, or compat shim has a non-test production consumer (or is a documented public API / registry entry).
 - [ ] **Install, CI & YAML discipline**: `requirements/install.sh` keeps `main()` and shared helpers component-agnostic and `install_<env>_env()` model-agnostic; `requirements/embodied/{models,envs}/` has one file per component with no cross-product wrappers ([install § Conventions](../install/SKILL.md#conventions)); static YAMLs keep user fields read-only; added `.github/workflows/ci-tests.yml` lines are non-redundant.
 
 ## reuse
