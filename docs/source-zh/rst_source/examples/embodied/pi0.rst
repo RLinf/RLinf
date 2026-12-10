@@ -1,5 +1,5 @@
-π₀ / π₀.₅ 强化学习
-====================
+OpenPI 强化学习
+===============
 
 .. |huggingface| image:: /_static/svg/hf-logo.svg
    :width: 16px
@@ -10,16 +10,11 @@
    :align: center
    :width: 35%
 
-   π₀ / π₀.₅ 基于流匹配的 VLA 模型。
+   OpenPI π₀ / π₀.₅ 基于流匹配的 VLA 模型。
 
 使用 RLinf 在多种仿真器上对 **π₀** 与 **π₀.₅** 这两类基于流匹配的 VLA 模型做强化学习微调（PPO / GRPO）。方法细节见论文 `πRL: Online RL Fine-Tuning for Flow-Based Vision-Language-Action Models <https://arxiv.org/abs/2510.25889>`__。
 
-需要在 SFT 和评测中使用相机历史时，参阅 :doc:`视觉短期记忆 <pi0/short_memory>`。
-
-.. toctree::
-   :hidden:
-
-   视觉短期记忆 <pi0/short_memory>
+需要微调预训练基座权重得到 SFT checkpoint 时，参阅 :doc:`OpenPI 监督微调 <sft_openpi>`。
 
 概览
 ----------------------------------------
@@ -456,7 +451,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
    **LoRA 与 FSDP 分片**
 
-   - 对 VLM 做 LoRA 微调时，设置 ``actor.model.is_lora: True`` 与 ``actor.model.lora_rank: 8``。OpenPI 暂不支持梯度检查点，保持 ``gradient_checkpointing: False``。
+   - 对 VLM 做 LoRA 微调时，设置 ``actor.model.is_lora: True`` 与 ``actor.model.lora_rank: 8``。RL 配方保持 ``gradient_checkpointing: False``\ （SFT 与在线 DAgger 支持 ``gradient_checkpointing: True`` 配合 ``gradient_checkpointing_use_reentrant: False``，见 :doc:`sft_openpi`）。
    - OpenPI 支持 FSDP1 的 ``no_shard``、``shard_grad_op`` 和 ``full_shard``。设置 ``actor.fsdp_config.sharding_strategy: full_shard`` 与 ``actor.fsdp_config.use_orig_params: true`` 可在 actor 各 rank 间分片训练状态，同时保留配方原有的混合精度配置。
 
    **最小测试配置与 OOM 排查**

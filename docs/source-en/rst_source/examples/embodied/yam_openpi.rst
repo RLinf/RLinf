@@ -131,7 +131,7 @@ Setup and Run
          * - ``actor.model.openpi_data.norm_stats_path``
            - ``YAM_DATASET/norm_stats.json``.
 
-      The config uses FP32 weights, BF16 compute, and ``no_shard`` (:doc:`sft_openpi`), so each actor GPU holds full weights, gradients, and optimizer states. On a single 48 GB GPU, start with ``actor.micro_batch_size: 1``, ``actor.global_batch_size: 1``, and ``actor.model.precision: bf16`` (verify quality for your task; keep global batch divisible by micro batch times actor workers).
+      The config uses FP32 master weights, BF16 compute, and ``no_shard`` (:doc:`sft_openpi`), so each actor GPU holds full weights, gradients, and optimizer states. When GPU memory is tight (e.g. a 48 GB GPU), keep FP32 master weights and lower ``micro_batch_size``, enable gradient checkpointing, or use ``full_shard`` across GPUs instead of dropping precision to BF16. Consider enabling ``ema_decay: 0.99`` for smoother real-robot rollouts.
 
       **Launch SFT and locate saved checkpoints:**
 
@@ -197,7 +197,7 @@ Monitor SFT curves on the GPU node with ``tensorboard --logdir logs --port 6006`
    * - Symptom
      - Fix
    * - Out-of-memory error during SFT on a 48 GB GPU
-     - Set ``actor.micro_batch_size: 1``, ``actor.global_batch_size: 1``, and ``actor.model.precision: bf16`` in the SFT YAML, check free memory with ``nvidia-smi``, and increase batch size only after one optimizer step completes.
+     - Keep ``actor.model.precision: fp32`` (to preserve FP32 master weights and optimizer states), set ``actor.micro_batch_size: 1`` and ``actor.global_batch_size: 1``, enable ``gradient_checkpointing: true`` under ``actor.fsdp_config`` (and add ``sharding_strategy: full_shard`` for multi-GPU runs), check free memory with ``nvidia-smi``, and increase batch size only after one optimizer step completes.
    * - Ray worker fails to join the head node
      - Verify mutual ``ping -c 1`` between ``GPU_IP`` and ``CONTROL_IP``, confirm ``RAY_AUTH_MODE=token`` uses identical tokens on both hosts, and check ``ray status`` before launching.
    * - Grippers move unexpectedly on eval startup

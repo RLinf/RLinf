@@ -9,10 +9,12 @@ DiffusionART
 
 使用 DiffusionART 微调 SD3 或 Wan2.2，通过 OCR 奖励改善图像和视频中的文字渲染。完成 :doc:`共用准备步骤 <video_models>` 后，选择对应配置启动训练。
 
+OpenPI π₀ 机器人 policy 的训练见 :ref:`LIBERO Object 与 Spatial <diffusion-art-libero>`。
+
 概览
 ----
 
-两个配置均使用 LoRA、FSDP2 和确定性 ODE 采样，奖励来自生成文字与提示词中目标文字的 OCR 相似度。
+图像和视频配置使用 LoRA、FSDP2 和确定性 ODE 采样，通过 OCR 相似度衡量文字准确性。LIBERO 使用 FSDP 训练 OpenPI π₀，奖励来自稀疏的任务成功信号。
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -25,17 +27,17 @@ DiffusionART
    .. grid-item-card:: 模型
       :text-align: center
 
-      SD3 / Wan2.2
+      SD3 / Wan2.2 / OpenPI π₀
 
    .. grid-item-card:: 环境 / 数据
       :text-align: center
 
-      OCR 提示词
+      OCR 提示词 / LIBERO
 
    .. grid-item-card:: 训练
       :text-align: center
 
-      LoRA · FSDP2 · BF16
+      FSDP / FSDP2 · LoRA · BF16
 
 任务
 ~~~~
@@ -293,3 +295,195 @@ ART 使用 ``wan22_ti2v_5b_art_video_ocr`` 配置，NFT 使用 ``wan22_ti2v_5b_n
      - 10
      - -1
      - 10
+
+.. _diffusion-art-libero:
+
+LIBERO Object 与 Spatial
+-------------------------
+
+使用 OpenPI π₀ 在完整 LIBERO 轨迹上训练。单任务实验可用自然锚点分组建立基线，或用状态聚类比较相近状态下的动作。
+
+.. list-table:: LIBERO ART 配置
+   :header-rows: 1
+
+   * - 任务套件
+     - 自然锚点
+     - 状态聚类
+   * - Object
+     - ``libero_object_0_art_openpi``
+     - ``libero_object_0_art_cluster_openpi``
+   * - Spatial
+     - ``libero_spatial_0_art_openpi``
+     - ``libero_spatial_0_art_cluster_openpi``
+
+各配置默认训练 task 0，共 50 轮。
+
+选择分组方式
+~~~~~~~~~~~~
+
+**自然锚点**\ （``algorithm.art_grouping=index``）比较从相同初始状态出发的轨迹，用各状态下的参考动作减小后续状态分叉带来的影响。先用这种方式建立基线，可以覆盖更多训练数据。
+
+**状态聚类**\ （``algorithm.art_grouping=cluster``）比较同一任务中相近状态下的动作。只有成功入簇的状态参与参数更新，可通过 ``train/actor/cluster_row_frac`` 查看覆盖率。
+
+该模式支持 ``libero_object``、``libero_spatial`` 和 ``libero_10``\ （``libero_10`` 需使用 ``RLinf/RLinf-Pi0-LIBERO-Long-SFT`` checkpoint）。
+
+安装与运行
+~~~~~~~~~~
+
+下文结果使用 4 张 NVIDIA A800 80 GB GPU。配置通过 ``cluster.component_placement`` 将 actor、环境和 rollout 部署到同一组 GPU。系统依赖见 :doc:`../start/installation`。
+
+.. tab-set::
+
+   .. tab-item:: OpenPI π₀
+
+      **1. 安装环境**
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         bash requirements/install.sh embodied --model openpi --env libero && source .venv/bin/activate
+
+      **2. 下载模型**
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT --local-dir ./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT
+
+      **3. 启动训练**
+
+      用自然锚点分组训练 Object task 0：
+
+      .. code-block:: bash
+
+         bash examples/embodiment/run_embodiment.sh libero_object_0_art_openpi \
+           actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT
+
+      用状态聚类训练 Spatial task 6：
+
+      .. code-block:: bash
+
+         bash examples/embodiment/run_embodiment.sh libero_spatial_0_art_cluster_openpi \
+           actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT \
+           'env.train.task_id_filter=[6]' 'env.eval.task_id_filter=[6]'
+
+      训练其他单任务时，同时修改两个任务过滤器。每 10 轮评估一次，日志保存在 ``logs/<timestamp>-<config>/``。
+
+.. warning::
+
+   默认同时创建 128 个训练环境和 48 个评估环境，主机内存预算应超过 448 GiB。四张 A100 80 GB GPU 上的复现每轮约需 12 分钟。内存较小的机器可将训练环境和 batch size 减半，关闭训练中评估，每 10 轮保存一次：
+
+   .. code-block:: bash
+
+      bash examples/embodiment/run_embodiment.sh libero_object_0_art_openpi \
+        actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT \
+        env.train.total_num_envs=64 actor.global_batch_size=1536 \
+        runner.val_check_interval=-1 runner.save_interval=10
+
+   这会改变每轮轨迹预算。下表结果使用默认的 128 个训练环境。
+
+.. dropdown:: Spatial 全部 10 个任务联合训练
+
+   两种分组方式都训练 200 轮。由于 ``env.eval.total_num_envs=48`` 且 ``env.eval.max_episode_steps=240``，将 ``env.eval.max_steps_per_rollout_epoch`` 设为 ``2640`` 即可覆盖全部 500 个评估状态（``ceil(500 / 48) * 240 = 2640``）。
+
+   如需使用状态聚类，将配置名替换为 ``libero_spatial_0_art_cluster_openpi``：
+
+   .. code-block:: bash
+
+      bash examples/embodiment/run_embodiment.sh libero_spatial_0_art_openpi \
+        actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT \
+        runner.max_steps=200 runner.max_epochs=200 \
+        env.train.task_id_filter=null env.eval.task_id_filter=null \
+        env.eval.max_steps_per_rollout_epoch=2640
+
+可视化与结果
+~~~~~~~~~~~~
+
+以下实验均使用 4 张 NVIDIA A800 80 GB GPU，actor 种子为 42，训练与评估环境种子均为 0。单任务每次评估 50 条轨迹；多次运行的结果用均值 ± 样本标准差表示。
+
+.. list-table:: 自然锚点单任务成功率
+   :header-rows: 1
+
+   * - 任务
+     - 完整运行次数
+     - 第 50 轮
+   * - Object 0
+     - 3
+     - 99.3% ± 1.2%
+   * - Spatial 0
+     - 1
+     - 94.0%
+   * - Spatial 1
+     - 1
+     - 100.0%
+   * - Spatial 2
+     - 1
+     - 100.0%
+   * - Spatial 3
+     - 1
+     - 94.0%
+   * - Spatial 4
+     - 1
+     - 88.0%
+   * - Spatial 5
+     - 1
+     - 0.0%
+   * - Spatial 6
+     - 4
+     - 97.0% ± 2.6%
+   * - Spatial 7
+     - 1
+     - 86.0%
+   * - Spatial 8
+     - 2
+     - 86.0% ± 2.8%
+   * - Spatial 9
+     - 2
+     - 71.0% ± 4.2%
+
+Spatial 5 的初始 SFT 成功率为 2.0%，在稀疏二值奖励下成功轨迹过少，难以提供稳定更新信号。
+
+.. list-table:: 状态聚类单任务成功率
+   :header-rows: 1
+
+   * - 任务
+     - 完整运行次数
+     - 第 50 轮
+   * - Spatial 6
+     - 2
+     - 95.0% ± 1.4%
+   * - Spatial 7
+     - 1
+     - 78.0%
+   * - Spatial 8
+     - 1
+     - 86.0%
+   * - Spatial 9
+     - 1
+     - 38.0%
+
+联合训练每次用一个 policy 学习 Spatial 的全部 10 个任务，共训练 200 轮，每次评估 500 条轨迹。
+
+.. list-table:: Spatial 全部 10 个任务联合训练成功率
+   :header-rows: 1
+
+   * - 分组方式
+     - 完整运行次数
+     - 第 200 轮
+     - 最高成功率
+     - 对应轮次
+   * - 自然锚点
+     - 1
+     - 74.0%
+     - 75.0%
+     - 190
+   * - 状态聚类
+     - 1
+     - 72.6%
+     - 77.6%
+     - 170
+
+运行 ``tensorboard --logdir ./logs`` 查看 ``eval/success_once``。状态聚类模式下，``train/actor/cluster_row_frac`` 表示入簇覆盖率，``train/actor/cluster_active_frac`` 表示产生非零引导的簇占比。通用训练与评估指标见 :doc:`../reference/metrics`。
+
+默认配置在训练中评估，checkpoint 保存处于关闭状态。如需 :doc:`独立评估 LIBERO <../evaluations/guides/libero>`，训练时设置 ``runner.save_interval=10``，再用 π₀ 配置 ``libero_goal_openpi_eval`` 调整任务集和评估步数。评估指南中的 Spatial/Object OpenPI 配置使用 π₀.₅。
+
+独立评估时，``rollout.model.model_path`` 保持指向下载的 SFT 模型，以读取归一化统计；``runner.ckpt_path`` 指向已保存的 ``actor/model_state_dict/full_weights.pt``。

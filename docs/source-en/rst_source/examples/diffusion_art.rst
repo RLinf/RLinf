@@ -11,11 +11,12 @@ Fine-tune SD3 or Wan2.2 with DiffusionART to improve text rendering in images
 and videos using OCR rewards. Complete the :doc:`shared setup <video_models>`,
 then launch the image or video config.
 
+For OpenPI π₀ robot policies, see the :ref:`LIBERO Object and Spatial recipes <diffusion-art-libero>`.
+
 Overview
 --------
 
-Both configs use LoRA, FSDP2, and deterministic ODE sampling. OCR rewards measure
-how closely the generated text matches the target text in the prompt.
+The image and video configs use LoRA, FSDP2, and deterministic ODE sampling, with OCR rewards for text accuracy. LIBERO trains OpenPI π₀ with FSDP and sparse task-success rewards.
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -28,17 +29,17 @@ how closely the generated text matches the target text in the prompt.
    .. grid-item-card:: Models
       :text-align: center
 
-      SD3 / Wan2.2
+      SD3 / Wan2.2 / OpenPI π₀
 
    .. grid-item-card:: Environments / Data
       :text-align: center
 
-      OCR prompts
+      OCR prompts / LIBERO
 
    .. grid-item-card:: Training
       :text-align: center
 
-      LoRA · FSDP2 · BF16
+      FSDP / FSDP2 · LoRA · BF16
 
 Tasks
 ~~~~~
@@ -323,3 +324,195 @@ configurations use ``algorithm.nft_tau=[1.0,0.01,0,70]``.
      - 10
      - -1
      - 10
+
+.. _diffusion-art-libero:
+
+LIBERO Object and Spatial
+-------------------------
+
+Train OpenPI π₀ on complete LIBERO trajectories. Start with natural-anchor grouping for a single-task baseline, or use state clusters to compare actions at similar states.
+
+.. list-table:: LIBERO ART Configurations
+   :header-rows: 1
+
+   * - Suite
+     - Natural Anchor
+     - State Clusters
+   * - Object
+     - ``libero_object_0_art_openpi``
+     - ``libero_object_0_art_cluster_openpi``
+   * - Spatial
+     - ``libero_spatial_0_art_openpi``
+     - ``libero_spatial_0_art_cluster_openpi``
+
+Each configuration trains task 0 for 50 rounds by default.
+
+Choose a Grouping Method
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+**Natural anchor** (``algorithm.art_grouping=index``) compares trajectories that start from the same initial state. A state-dependent action reference helps account for their later divergence. Use this mode for the baseline with the broadest training coverage.
+
+**State clusters** (``algorithm.art_grouping=cluster``) compare actions at nearby states within the same task. Only states assigned to a cluster contribute to training updates, so check coverage with ``train/actor/cluster_row_frac``.
+
+This mode supports ``libero_object``, ``libero_spatial``, and ``libero_10`` (use the ``RLinf/RLinf-Pi0-LIBERO-Long-SFT`` checkpoint for ``libero_10``).
+
+Setup and Run
+~~~~~~~~~~~~~
+
+The reported runs use four NVIDIA A800 80 GB GPUs. The configurations colocate actor, environment, and rollout components through ``cluster.component_placement``. See :doc:`../start/installation` for system prerequisites.
+
+.. tab-set::
+
+   .. tab-item:: OpenPI π₀
+
+      **1. Install**
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         bash requirements/install.sh embodied --model openpi --env libero && source .venv/bin/activate
+
+      **2. Download**
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT --local-dir ./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT
+
+      **3. Launch**
+
+      Train Object task 0 with natural-anchor grouping:
+
+      .. code-block:: bash
+
+         bash examples/embodiment/run_embodiment.sh libero_object_0_art_openpi \
+           actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT
+
+      For Spatial task 6 with state clusters:
+
+      .. code-block:: bash
+
+         bash examples/embodiment/run_embodiment.sh libero_spatial_0_art_cluster_openpi \
+           actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT \
+           'env.train.task_id_filter=[6]' 'env.eval.task_id_filter=[6]'
+
+      To choose another single task, change both task filters. Evaluation runs every ten rounds; logs are written to ``logs/<timestamp>-<config>/``.
+
+.. warning::
+
+   The defaults create 128 training and 48 evaluation environments. Budget more than 448 GiB of host RAM; a four-A100 80 GB reproduction took about 12 minutes per round. For a smaller host, use 64 training environments with half the batch size, disable in-training evaluation, and save every ten rounds:
+
+   .. code-block:: bash
+
+      bash examples/embodiment/run_embodiment.sh libero_object_0_art_openpi \
+        actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT \
+        env.train.total_num_envs=64 actor.global_batch_size=1536 \
+        runner.val_check_interval=-1 runner.save_interval=10
+
+   This changes the rollout budget. The results below use the default 128 training environments.
+
+.. dropdown:: Joint training on all ten Spatial tasks
+
+   Both grouping methods train for 200 rounds. With ``env.eval.total_num_envs=48`` and ``env.eval.max_episode_steps=240``, ``env.eval.max_steps_per_rollout_epoch=2640`` covers all 500 evaluation states (``ceil(500 / 48) * 240 = 2640``).
+
+   Replace ``libero_spatial_0_art_openpi`` with ``libero_spatial_0_art_cluster_openpi`` to run state-cluster grouping:
+
+   .. code-block:: bash
+
+      bash examples/embodiment/run_embodiment.sh libero_spatial_0_art_openpi \
+        actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT \
+        runner.max_steps=200 runner.max_epochs=200 \
+        env.train.task_id_filter=null env.eval.task_id_filter=null \
+        env.eval.max_steps_per_rollout_epoch=2640
+
+Visualization and Results
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+All runs use four NVIDIA A800 80 GB GPUs, actor seed 42, and training/evaluation environment seed 0. Single-task evaluation runs 50 trajectories per evaluation; for repeated runs, the tables report the mean ± sample standard deviation.
+
+.. list-table:: Natural-Anchor Single-Task Success Rates
+   :header-rows: 1
+
+   * - Task
+     - Completed Runs
+     - Round 50
+   * - Object 0
+     - 3
+     - 99.3% ± 1.2%
+   * - Spatial 0
+     - 1
+     - 94.0%
+   * - Spatial 1
+     - 1
+     - 100.0%
+   * - Spatial 2
+     - 1
+     - 100.0%
+   * - Spatial 3
+     - 1
+     - 94.0%
+   * - Spatial 4
+     - 1
+     - 88.0%
+   * - Spatial 5
+     - 1
+     - 0.0%
+   * - Spatial 6
+     - 4
+     - 97.0% ± 2.6%
+   * - Spatial 7
+     - 1
+     - 86.0%
+   * - Spatial 8
+     - 2
+     - 86.0% ± 2.8%
+   * - Spatial 9
+     - 2
+     - 71.0% ± 4.2%
+
+Spatial 5 starts from a 2.0% SFT baseline, so sparse binary rewards yield too few successful rollouts for reliable updates.
+
+.. list-table:: State-Cluster Single-Task Success Rates
+   :header-rows: 1
+
+   * - Task
+     - Completed Runs
+     - Round 50
+   * - Spatial 6
+     - 2
+     - 95.0% ± 1.4%
+   * - Spatial 7
+     - 1
+     - 78.0%
+   * - Spatial 8
+     - 1
+     - 86.0%
+   * - Spatial 9
+     - 1
+     - 38.0%
+
+Each joint run trains one policy on all ten Spatial tasks for 200 rounds and evaluates 500 trajectories per evaluation.
+
+.. list-table:: Joint Ten-Task Spatial Success Rates
+   :header-rows: 1
+
+   * - Grouping
+     - Completed Runs
+     - Round 200
+     - Best Success
+     - Best Round
+   * - Natural anchor
+     - 1
+     - 74.0%
+     - 75.0%
+     - 190
+   * - State clusters
+     - 1
+     - 72.6%
+     - 77.6%
+     - 170
+
+Run ``tensorboard --logdir ./logs`` and watch ``eval/success_once``. For clusters, ``train/actor/cluster_row_frac`` reports coverage and ``train/actor/cluster_active_frac`` reports the fraction of clusters with nonzero guidance. See :doc:`../reference/metrics` for shared training and evaluation metrics.
+
+The defaults evaluate during training and leave checkpoint saving disabled. For :doc:`standalone LIBERO evaluation <../evaluations/guides/libero>`, enable ``runner.save_interval=10`` and adapt the π₀ configuration ``libero_goal_openpi_eval`` to your task suite and episode budget. The guide's Spatial/Object OpenPI presets use π₀.₅.
+
+Keep ``rollout.model.model_path`` pointed at the downloaded SFT model for its normalization statistics. Set ``runner.ckpt_path`` to the saved ``actor/model_state_dict/full_weights.pt``.

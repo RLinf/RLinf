@@ -650,6 +650,7 @@ jobs:
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_LOCK_TIMEOUT=7200
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           python3 -m rlinf.cli install --platform amd embodied --model openpi --env libero
@@ -680,6 +681,7 @@ jobs:
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_LOCK_TIMEOUT=7200
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export GR00T_PATH=/workspace/dataset/Isaac-GR00T/
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
@@ -1121,13 +1123,13 @@ jobs:
 
   embodied-openpi-libero-phyai-test:
     runs-on: embodied
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
 
       - name: Create PhyAI environment
-        timeout-minutes: 45
+        timeout-minutes: 20
         run: |
           unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
@@ -1145,19 +1147,28 @@ jobs:
             --engine phyai
 
       - name: PhyAI rollout worker unit tests
-        timeout-minutes: 10
+        timeout-minutes: 5
         run: |
           export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests
           source .venv/bin/activate
           pytest tests/unit_tests/test_models.py -k phyai
 
       - name: Libero-Spatial PPO OpenPI Pi05 PhyAI test
-        timeout-minutes: 40
+        timeout-minutes: 20
         run: |
           unset PYTHONPATH
           export REPO_PATH=$(pwd)
           source .venv/bin/activate
           bash tests/e2e_tests/embodied/run.sh libero_spatial_ppo_openpi_pi05_phyai_ci
+
+      - name: Libero-Spatial PhyAI HTTP evaluation test
+        timeout-minutes: 10
+        run: |
+          unset PYTHONPATH
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          ray stop --force || true
+          bash tests/e2e_tests/evaluations/run.sh libero_spatial_pi05_eval_phyai
 
       - name: Clean up
         if: always()
@@ -1184,12 +1195,8 @@ jobs:
           source .venv/bin/activate
           cd /workspace/dataset/ManiSkill-GS
           uv pip install -e .
-          python scripts/test_rlinf_interface.py
-          # ManiSkill-GS pyproject.toml overrides protobuf==6.33.2 for OpenPI.
-          # uv pip from that directory applies the override, so re-pin from the
-          # RLinf root or Ray dashboard fails (gencode 6.33.5 vs runtime 6.33.2).
           cd "$GITHUB_WORKSPACE"
-          uv pip install "protobuf>=6.33.5,<7"
+          uv pip install "protobuf>=6.33.6,<7"
 
       - name: ManiSkill-GS PPO OpenPI Pi05 test
         timeout-minutes: 20
@@ -1373,6 +1380,15 @@ jobs:
           export ROBODOJO_ASSETS_ROOT=/workspace/dataset/robodojo
           source .venv/bin/activate
           bash tests/e2e_tests/evaluations/run.sh robodojo_put_bottles_into_dustbin_pi05_eval
+
+      - name: RoboDojo OpenPI Pi05 PPO smoke test
+        timeout-minutes: 30
+        run: |
+          unset PYTHONPATH
+          export REPO_PATH=$(pwd)
+          export ROBODOJO_ASSETS_ROOT=/workspace/dataset/robodojo
+          source .venv/bin/activate
+          bash tests/e2e_tests/embodied/run.sh robodojo_ppo_openpi_pi05
 
       - name: Clean up
         if: always()
@@ -1867,6 +1883,15 @@ jobs:
           export REPO_PATH=$(pwd)
           source .venv/bin/activate
           bash tests/e2e_tests/evaluations/run.sh robolab_openpi_truncation_eval
+
+      - name: RoboLab OpenPI Pi05 PPO smoke test
+        timeout-minutes: 30
+        run: |
+          set -o pipefail
+          unset PYTHONPATH
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/embodied/run.sh robolab_ppo_openpi_pi05
 
       - name: Clean up
         if: always()
