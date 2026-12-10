@@ -47,6 +47,7 @@ That launches ManiSkill3 PPO MLP training on one GPU. Next, read the [RLinf Walk
 
 ## What's NEW!
 
+- [2026/12] 🔥 RLinf supports full-parameter GR00T-N1.7 supervised fine-tuning on LIBERO demonstrations with FSDP. Doc: [GR00T-N1.7 Supervised Fine-Tuning](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/sft_gr00t.html).
 - [2026/12] 🔥 RLinf supports full-parameter OpenWAM SFT on LIBERO with FSDP2. Doc: [OpenWAM SFT](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/sft_openwam.html).
 - [2026/12] 🔥 RLinf supports DiffusionART for OpenPI π₀ on LIBERO with natural-anchor and state-cluster grouping. With natural-anchor grouping at round 50, single-task Object 0 reaches 99.3% ± 1.2% and 8 of 10 LIBERO Spatial tasks reach 86.0%–100.0%; on joint ten-task Spatial training at round 200, natural anchor reaches 74.0% (peak 75.0%) and state clusters reach 72.6% (peak 77.6%). Doc: [DiffusionART on LIBERO](https://rlinf.readthedocs.io/en/latest/rst_source/examples/diffusion_art.html#diffusion-art-libero).
 - [2026/12] 🔥 RLinf supports PPO training on RoboDojo and RoboLab with OpenPI π₀.₅. Docs: [RoboDojo](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/robodojo.html), [RoboLab](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/robolab.html).
@@ -235,7 +236,7 @@ RLinf supports supervised fine-tuning (SFT), simulation RL, and real-world RL. T
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/pi0_fast.html">π₀-FAST (LeRobot)</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/maniskill.html">OpenVLA</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/openvla_oft.html">OpenVLA-OFT</a> ✅</li>
-              <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/gr00t.html">GR00T (N1.5, N1.6, N1.7)</a> ✅</li>
+              <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/gr00t.html">GR00T (N1.5, N1.6, N1.7)</a> ✅ · <a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/sft_gr00t.html">N1.7 SFT</a></li>
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/dexbotic.html">Dexbotic</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/starvla.html">StarVLA</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/lingbotvla.html">LingbotVLA 1.0</a> ✅</li>

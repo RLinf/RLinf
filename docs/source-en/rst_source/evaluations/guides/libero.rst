@@ -17,7 +17,7 @@ LIBERO is a robotic manipulation simulation benchmark built on robosuite (MuJoCo
    .. grid-item-card:: Models
       :text-align: center
 
-      OpenPI · OpenVLA-OFT · FastWAM · MolmoAct2 · StarVLA · Evo-1 · π₀-FAST · DreamZero · Cosmos3 · OpenWAM
+      OpenPI · OpenVLA-OFT · FastWAM · MolmoAct2 · StarVLA · Evo-1 · π₀-FAST · DreamZero · Cosmos3 · OpenWAM · GR00T-N1.7
 
    .. grid-item-card:: Config Dir
       :text-align: center
@@ -27,7 +27,7 @@ LIBERO is a robotic manipulation simulation benchmark built on robosuite (MuJoCo
    .. grid-item-card:: Related Training
       :text-align: center
 
-      :doc:`LIBERO <../../examples/embodied/libero>` · :doc:`FastWAM <../../examples/embodied/sft_fastwam>` · :doc:`DreamZero <../../examples/embodied/sft_dreamzero>` · :doc:`OpenWAM <../../examples/embodied/sft_openwam>`
+      :doc:`LIBERO <../../examples/embodied/libero>` · :doc:`FastWAM <../../examples/embodied/sft_fastwam>` · :doc:`DreamZero <../../examples/embodied/sft_dreamzero>` · :doc:`OpenWAM <../../examples/embodied/sft_openwam>` · :doc:`GR00T-N1.7 <../../examples/embodied/sft_gr00t>`
 
 Setup and Run
 -------------
@@ -307,6 +307,36 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
          Each environment runs 125 episodes with the preset's ordered initial states. Use the same budget for Object and Goal; for Long, select ``libero_10_openwam_eval`` and set ``env.eval.max_steps_per_rollout_epoch=87500``. Compare checkpoints with identical settings and initial states.
 
+   .. tab-item:: GR00T-N1.7
+
+      **1. Install**
+
+      Install the ``gr00t_n1d7`` environment from the repository root (see :doc:`../../examples/embodied/sft_gr00t`):
+
+      .. code-block:: bash
+
+         bash requirements/install.sh embodied --model gr00t_n1d7 --env maniskill_libero && source .venv/bin/activate
+
+      **2. Download**
+
+      Accept the access terms for `Cosmos-Reason2-2B <https://huggingface.co/nvidia/Cosmos-Reason2-2B>`_ and authenticate with ``hf auth login``, then download the LIBERO Spatial checkpoint and backbone configuration:
+
+      .. code-block:: bash
+
+         hf auth login
+         hf download nvidia/GR00T-N1.7-LIBERO --include 'libero_spatial/*' --local-dir ./GR00T-N1.7-LIBERO
+         hf download nvidia/Cosmos-Reason2-2B --include '*.json' '*.txt' --local-dir ./Cosmos-Reason2-2B
+
+      **3. Evaluate (LIBERO-Spatial)**
+
+      .. code-block:: bash
+
+         bash evaluations/run_eval.sh libero libero_spatial_gr00t_n1d7_eval \
+           rollout.model.model_path=./GR00T-N1.7-LIBERO/libero_spatial \
+           rollout.model.backbone_model_path=./Cosmos-Reason2-2B
+
+      To evaluate a fine-tuned SFT checkpoint instead, pass its ``global_step_<N>`` directory as ``rollout.model.model_path`` (see :doc:`GR00T-N1.7 Supervised Fine-Tuning <../../examples/embodied/sft_gr00t>`). The default config runs all 500 trials across 40 parallel environments and reports ``eval/success_once``.
+
 .. note::
 
    **Host RAM & full-suite coverage:** Each LIBERO env holds ~2 GiB of host RAM, so configs using ``total_num_envs=500`` need ~1 TiB RAM. On smaller hosts, lower ``env.eval.total_num_envs`` and raise ``env.eval.max_steps_per_rollout_epoch`` together so ``auto_reset`` still covers all 500 states (see :ref:`Evaluation Configuration <libero-eval-config>`).
@@ -408,6 +438,9 @@ With ``--env libero``, ``install.sh`` clones LIBERO into ``.venv/libero`` (or re
       * - ``libero_10_openwam_eval.yaml``
         - Long (``libero_10``)
         - OpenWAM
+      * - ``libero_spatial_gr00t_n1d7_eval.yaml``
+        - Spatial
+        - GR00T-N1.7
 
 .. _apxinf-backend:
 
