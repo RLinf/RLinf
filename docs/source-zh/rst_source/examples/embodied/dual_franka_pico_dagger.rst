@@ -143,15 +143,17 @@
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          export LIBFRANKA_VERSION=0.19.0
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       **训练与 Rollout 节点**\ （在线 DAgger GPU 节点）：
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **启动 PICO 数据流并在 env 节点验流**\ （确认数据正常后再启用机械臂）：
 
@@ -176,7 +178,7 @@
 
       .. code-block:: bash
 
-         bash examples/embodiment/collect_data.sh realworld_dual_franka_collect_data_pico
+         rlinf collect realworld_dual_franka_collect_data_pico
 
       **采集操作步骤：**
 
@@ -206,7 +208,7 @@
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_realworld_async.sh realworld_dual_franka_dagger_openpi
+         rlinf train --async realworld_dual_franka_dagger_openpi
 
       **运行期按键与接管：**
 
@@ -408,4 +410,4 @@
    * - 快速运动触发 ``joint_velocity_violation``
      - 针对当前 Robotiq 负载与 10 Hz 控制频率调小 ``compliance.max_step``\ （或单侧 ``left_compliance`` / ``right_compliance``）。
    * - 单机数据采集误连到旧 Ray 集群
-     - 启动 ``collect_data.sh`` 前执行 ``ray stop --force``，并确认已激活 Python 3.11 虚拟环境。
+     - 启动 ``rlinf collect`` 前执行 ``ray stop --force``，并确认已激活 Python 3.11 虚拟环境。

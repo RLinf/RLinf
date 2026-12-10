@@ -135,7 +135,15 @@ USE_MIRRORS=0
 # where it defaults to https://gh-proxy.com/ (see setup_mirror).
 GITHUB_PREFIX="${GITHUB_PREFIX:-}"
 NO_ROOT=0
-NO_INSTALL_RLINF_CMD="--no-install-project"
+# Install RLinf editable by default inside a full repository checkout so the
+# `rlinf` CLI entry point is available in the venv. Docker builds only copy
+# pyproject.toml and requirements/, so they automatically stay --no-install-project.
+REPO_ROOT="$(dirname "$SCRIPT_DIR")"
+if [ -d "$REPO_ROOT/rlinf" ] && [ -f "$REPO_ROOT/README.md" ] && [ -f "$REPO_ROOT/LICENSE" ]; then
+    NO_INSTALL_RLINF_CMD=""
+else
+    NO_INSTALL_RLINF_CMD="--no-install-project"
+fi
 SUPPORTED_TARGETS=("embodied" "agentic" "docs")
 SUPPORTED_ENGINES=("sglang" "vllm" "phyai")
 SUPPORTED_MODELS=("openvla" "openvla-oft" "openpi" "psi0" "pi0_fast" "gr00t" "gr00t_n1d6" "gr00t_n1d7" "dexbotic" "starvla" "lingbotvla" "lingbotvlav2" "dreamzero" "fastwam" "cosmos3" "openwam" "qwen3_vl" "abot_m0" "molmoact2" "evo1" "diffusion" "sglang")
@@ -210,7 +218,8 @@ Common options:
     --no-natten            Skip natten install. Useful when no SHI-Labs wheel matches the
                            installed torch x cuda x python combo; install manually from
                            https://whl.natten.org instead.
-    --install-rlinf        Install RLinf itself into the python.
+    --install-rlinf        Install RLinf itself into the python (default in a repo checkout).
+    --no-install-rlinf     Skip installing RLinf itself (--no-install-project).
 EOF
 }
 
@@ -329,6 +338,10 @@ parse_args() {
                 ;;
             --install-rlinf)
                 NO_INSTALL_RLINF_CMD=""
+                shift
+                ;;
+            --no-install-rlinf)
+                NO_INSTALL_RLINF_CMD="--no-install-project"
                 shift
                 ;;
             --no-flash-attn)
@@ -2099,7 +2112,7 @@ create_and_sync_venv() {
     if [ "$MODEL" = "diffusion" ]; then
         sync_args+=(--inexact)
     fi
-    uv sync --active "${sync_args[@]}" "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
+    uv sync --active "${sync_args[@]}" "${PLATFORM_UV_SYNC_ARGS[@]}" --no-install-project
 }
 
 install_flash_attn() {
@@ -2436,7 +2449,7 @@ install_qwen3_vl_sglang_deps() {
         exit 1
     fi
 
-    uv sync --extra agentic --inexact --active "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
+    uv sync --extra agentic --inexact --active "${PLATFORM_UV_SYNC_ARGS[@]}" --no-install-project
     install_sglang "$SGLANG_VERSION"
     uv pip install "transformers==${TRANSFORMERS_VERSION}"
     python - "$TORCH_VERSION" "$SGLANG_VERSION" "$TRANSFORMERS_VERSION" <<'EOF'
@@ -2470,7 +2483,7 @@ install_common_embodied_deps() {
     if [ "$MODEL" = "diffusion" ]; then
         sync_args+=(--inexact)
     fi
-    uv sync --extra embodied --active "${sync_args[@]}" "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
+    uv sync --extra embodied --active "${sync_args[@]}" "${PLATFORM_UV_SYNC_ARGS[@]}" --no-install-project
     if [ -n "$PLATFORM_COMMON_REQ_EXCLUDE_RE" ]; then
         { grep -Ev "$PLATFORM_COMMON_REQ_EXCLUDE_RE" "$SCRIPT_DIR/embodied/envs/common.txt" || [ $? -eq 1 ]; } \
             | uv pip install -r -
@@ -3779,7 +3792,7 @@ install_env_only() {
 #=======================ENV INSTALLERS=======================
 
 install_dummy_env() {
-    uv sync --extra embodied --active "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
+    uv sync --extra embodied --active "${PLATFORM_UV_SYNC_ARGS[@]}" --no-install-project
 }
 
 # LIBERO and its forks cache absolute paths in ~/.libero, ~/.liberopro and
@@ -3963,7 +3976,7 @@ install_mujoco_warp_env() {
 
 install_d4rl_env() {
     # Install base embodied dependencies first (gym/gymnasium/transformers stack).
-    uv sync --extra embodied --active "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
+    uv sync --extra embodied --active "${PLATFORM_UV_SYNC_ARGS[@]}" --no-install-project
 
     uv pip install "cython<3.0"
     uv pip install "gym==0.23.1"
@@ -4696,10 +4709,6 @@ install_dosw1_env() {
         echo "[dosw1] WARNING: DOSW1 airbot_api source not found at '$dosw1_api_path'." >&2
         echo "[dosw1] WARNING: Skipping 'airbot_api' install. Set DOSW1_API_PATH to the source directory if you need the local SDK." >&2
     fi
-
-    local repo_root
-    repo_root="$(dirname "$SCRIPT_DIR")"
-    uv pip install -e "$repo_root" --no-deps
 }
 
 install_yam_env() {
@@ -4981,7 +4990,7 @@ install_agentic() {
     local engine_req
     engine_req=$(agentic_requirements_file "$engine" "$engine_ver")
 
-    uv sync --extra agentic --active "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
+    uv sync --extra agentic --active "${PLATFORM_UV_SYNC_ARGS[@]}" --no-install-project
     if [ "$engine" = "sglang" ]; then
         install_sglang "$engine_ver"
     else
@@ -5190,6 +5199,10 @@ main() {
     # Env/model installs may have changed the protobuf runtime or gencode.
     echo "[install.sh] Ensuring ${RAY_COMPAT_DEPS[*]} for Ray dashboard/agent"
     uv pip install "${RAY_COMPAT_DEPS[@]}"
+    restore_pyproject
+    if [ -z "$NO_INSTALL_RLINF_CMD" ]; then
+        uv pip install -e "$REPO_ROOT" --no-deps
+    fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

@@ -62,10 +62,9 @@ UR5e 配置与控制
 
       .. code-block:: bash
 
-         git clone https://github.com/RLinf/RLinf.git
-         cd RLinf
-         bash requirements/install.sh embodied --model openpi --env ur5e
-         source .venv/bin/activate
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env ur5e && source .venv/bin/activate
 
       **检查控制器。** 在 PolyScope 中设置 TCP 和负载，并按 `ur_rtde 控制器配置指南 <https://sdurobotics.gitlab.io/ur_rtde/pages/getting_started/environment_setup.html>`_ 开启网络服务。控制主机需能访问 Dashboard（29999）、Primary 和 Secondary（30001 和 30002）、实时接口（30003）及 RTDE（30004）。开启控制会话前，将控制器切换到 Remote Control 模式，并确认状态为 NORMAL / RUNNING。
 
@@ -126,7 +125,7 @@ UR5e 配置与控制
 
       .. code-block:: bash
 
-         bash examples/embodiment/collect_data.sh realworld_ur5e_collect_data
+         rlinf collect realworld_ur5e_collect_data
 
       推拉或转动 SpaceMouse 控制末端平移或旋转，左键闭合夹爪，右键张开。在键盘上按 **a** 开始记录，按 **b** 标记分段，按 **c** 保存成功的 episode。记录中再次按 **a** 会丢弃这一条。
 
@@ -151,7 +150,7 @@ UR5e 配置与控制
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh realworld_ur5e_sft_openpi_pi05 \
+         rlinf train realworld_ur5e_sft_openpi_pi05 \
            data.train_data_paths="$PWD/data/ur5e_dataset" \
            actor.model.model_path=./pi05_base_openpi \
            actor.model.openpi_data.norm_stats_path=./assets/pi05_ur5e/data/ur5e_dataset/norm_stats.json
@@ -166,7 +165,7 @@ UR5e 配置与控制
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh realworld realworld_ur5e_openpi_pi05_eval \
+         rlinf eval realworld_ur5e_openpi_pi05_eval \
            rollout.model.model_path=./checkpoints/ur5e_openpi_sft/global_step_30000 \
            rollout.model.openpi_data.norm_stats_path=./assets/pi05_ur5e/data/ur5e_dataset/norm_stats.json
 
