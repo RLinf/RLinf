@@ -969,6 +969,11 @@ class DynamicRolloutResult:
     extra_fields_traj: Optional[dict] = None  # [group_size]
     extra_fields_group: Optional[dict] = None  # [1]
 
+    # Optional per-response-token top-K candidate ids/log-probs from rollout sampler
+    # for off-policy score centering: [num_sequence][num_response_tokens][K].
+    rollout_topk_ids: Optional[list[list[list[int]]]] = None
+    rollout_topk_logprobs: Optional[list[list[list[float]]]] = None
+
     def group_metadata(self) -> GroupMetadata:
         """Summarize this group for routing and filtering decisions.
 
@@ -1028,6 +1033,15 @@ class DynamicRolloutResult:
                 torch.cat((torch.zeros(p), torch.as_tensor(row, dtype=torch.float32)))
                 for p, row in zip(self.prompt_lengths, self.rollout_logprobs)
             ]
+        if self.rollout_topk_ids is not None:
+            batch["rollout_topk_ids"] = [
+                torch.as_tensor(row, dtype=torch.long) for row in self.rollout_topk_ids
+            ]
+        if self.rollout_topk_logprobs is not None:
+            batch["rollout_topk_logprobs"] = [
+                torch.as_tensor(row, dtype=torch.float32)
+                for row in self.rollout_topk_logprobs
+            ]
         for key in (
             "recomputed_logprobs",
             "ref_logprobs",
@@ -1050,10 +1064,13 @@ class DynamicRolloutResult:
         result = {}
         for key, value in batch.items():
             if isinstance(value, list) and value and torch.is_tensor(value[0]):
-                padded = batch_pad_to_fixed_len(
-                    value, seq_length, pad_token if key == "input_ids" else 0
-                )
-                result[key] = padded.to(device)
+                if value[0].ndim == 1:
+                    padded = batch_pad_to_fixed_len(
+                        value, seq_length, pad_token if key == "input_ids" else 0
+                    )
+                    result[key] = padded.to(device)
+                else:
+                    result[key] = [item.to(device) for item in value]
             elif torch.is_tensor(value):
                 result[key] = value.to(device)
             else:
@@ -1185,6 +1202,12 @@ class DynamicRolloutResult:
                         pack_map[right] = [*pack_map.pop(left, []), left]
                         passed_as_suffix.add(right)
                         break
+
+        if not pack_map:
+            return batch
+
+        if "rollout_topk_ids" in batch or "rollout_topk_logprobs" in batch:
+            return batch
 
         num_sequence = len(batch["idx_to_traj"])
         new_idx_to_traj = []
@@ -1450,6 +1473,21 @@ class DynamicRolloutResult:
                         merged_result.extra_fields_train[k] = []
                     merged_result.extra_fields_train[k].extend(v)
 
+        for opt_list_key in ("rollout_topk_ids", "rollout_topk_logprobs"):
+            has_field = [
+                getattr(res, opt_list_key) is not None for res in rollout_results
+            ]
+            if any(has_field):
+                if not all(has_field):
+                    raise ValueError(
+                        "Cannot merge rollout results that mix results with and "
+                        f"without {opt_list_key}."
+                    )
+                merged_vals: list = []
+                for res in rollout_results:
+                    merged_vals.extend(getattr(res, opt_list_key))
+                setattr(merged_result, opt_list_key, merged_vals)
+
         return merged_result
 
     @staticmethod
@@ -1540,6 +1578,14 @@ class DynamicRolloutResult:
                 if rollout_result.returns is not None
                 else None,
                 extra_fields_train=split_extra_fields_train,
+                rollout_topk_ids=rollout_result.rollout_topk_ids[start_idx:end_idx]
+                if rollout_result.rollout_topk_ids is not None
+                else None,
+                rollout_topk_logprobs=rollout_result.rollout_topk_logprobs[
+                    start_idx:end_idx
+                ]
+                if rollout_result.rollout_topk_logprobs is not None
+                else None,
             )
 
             split_results.append(split_result)

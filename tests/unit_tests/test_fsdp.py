@@ -6787,3 +6787,163 @@ def test_fsdp_actor_all_masked_microbatch_and_minibatch(tmp_path, monkeypatch):
         assert empty_m["actor/rollout_train_kl"] == pytest.approx(0.0)
         for g in empty_g:
             assert torch.isfinite(g).all() and g.abs().max().item() == 0.0
+
+
+def test_ma_fsdp_actor_reinforce_score_centering_and_global_token_mean(monkeypatch):
+    from rlinf.algorithms.registry import get_loss_agg_func
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+    from rlinf.scheduler import Worker
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+
+    def _build_actor(*, dynamic: bool, grad_accum: int):
+        actor = _multi_turn_actor(dynamic=dynamic)
+        actor.task_type = "reasoning"
+        actor.gradient_accumulation = grad_accum
+        actor.calculate_entropy = actor.calculate_entropy_loss = False
+        actor.kl_beta = 0.0
+        actor.kl_penalty_type = "low_var_kl"
+        actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+        actor._strategy = FSDPStrategy(
+            OmegaConf.create({"fsdp_config": {"enable_gradient_accumulation": False}}),
+            1,
+        )
+        actor._score_centering = True
+        actor._global_token_mean = True
+        actor._dp_group = None
+        actor.cfg.algorithm.update(
+            {
+                "loss_type": "reinforce",
+                "loss_agg_func": "token-mean",
+                "score_centering": True,
+                "global_token_mean": True,
+            }
+        )
+        actor.loss_agg_func = get_loss_agg_func("token-mean")
+        return actor
+
+    def _make_batch(seq_specs):
+        result = DynamicRolloutResult(
+            num_sequence=len(seq_specs),
+            group_size=1,
+            idx_to_traj=list(range(len(seq_specs))),
+            input_ids=[spec["ids"] for spec in seq_specs],
+            prompt_lengths=[spec["prompt_len"] for spec in seq_specs],
+            response_lengths=[
+                len(spec["ids"]) - spec["prompt_len"] for spec in seq_specs
+            ],
+            is_end=[True] * len(seq_specs),
+            rewards=[spec["adv"] for spec in seq_specs],
+            rollout_topk_ids=[spec["topk_ids"] for spec in seq_specs],
+            rollout_topk_logprobs=[spec["topk_lps"] for spec in seq_specs],
+        )
+        batch = result.to_actor_batch()
+        batch["advantages"] = [
+            torch.full((len(spec["ids"]),), spec["adv"], dtype=torch.float32)
+            for spec in seq_specs
+        ]
+        batch["loss_scales"] = [
+            torch.ones(len(spec["ids"]), dtype=torch.float32) for spec in seq_specs
+        ]
+        return batch
+
+    specs = [
+        {
+            "ids": [1, 3, 5, 7, 9, 11],
+            "prompt_len": 3,
+            "adv": 1.2,
+            "topk_ids": [[7, 2, 4], [9, 6, 8], [11, 1, 3]],
+            "topk_lps": [[-0.4, -1.3, -2.0], [-0.5, -1.1, -1.9], [-0.3, -1.4, -2.2]],
+        },
+        {
+            "ids": [2, 4, 6, 8, 10, 12, 14, 16, 18, 20],
+            "prompt_len": 3,
+            "adv": -0.7,
+            "topk_ids": [
+                [8, 1, 2],
+                [10, 3, 4],
+                [12, 5, 6],
+                [14, 7, 8],
+                [16, 9, 10],
+                [18, 11, 12],
+                [20, 13, 14],
+            ],
+            "topk_lps": [
+                [-0.6, -1.2, -1.8],
+                [-0.5, -1.4, -2.1],
+                [-0.4, -1.3, -2.0],
+                [-0.7, -1.1, -1.7],
+                [-0.3, -1.5, -2.3],
+                [-0.5, -1.2, -1.9],
+                [-0.4, -1.6, -2.2],
+            ],
+        },
+    ]
+
+    full_batch = _make_batch(specs)
+    mb0 = _make_batch([specs[0]])
+    mb1 = _make_batch([specs[1]])
+
+    # 1. Two unequal-length micro-batches with global_token_mean match single combined pass.
+    actor_ref = _build_actor(dynamic=False, grad_accum=1)
+    actor_ref._current_global_valid_tokens = actor_ref._compute_global_valid_tokens(
+        full_batch
+    )
+    assert actor_ref._current_global_valid_tokens == pytest.approx(10.0)
+    metrics_ref = actor_ref.forward_backward_batch(0, full_batch, 1)
+
+    actor_split = _build_actor(dynamic=False, grad_accum=2)
+    actor_split._current_global_valid_tokens = actor_split._compute_global_valid_tokens(
+        full_batch
+    )
+    m0 = actor_split.forward_backward_batch(0, mb0, 2)
+    m1 = actor_split.forward_backward_batch(1, mb1, 2)
+
+    for (name, p_ref), (_, p_split) in zip(
+        actor_ref.model.named_parameters(), actor_split.model.named_parameters()
+    ):
+        assert torch.allclose(p_split.grad, p_ref.grad, atol=1e-5, rtol=1e-5), (
+            f"global_token_mean gradient mismatch on {name}"
+        )
+
+    avg_policy_loss = 0.5 * (
+        m0["actor/policy_loss"].item() + m1["actor/policy_loss"].item()
+    )
+    assert avg_policy_loss == pytest.approx(
+        metrics_ref["actor/policy_loss"].item(), rel=1e-5, abs=1e-5
+    )
+    for key in (
+        "actor/sc_correction",
+        "actor/sc_sampler_head_mass",
+        "actor/sc_train_head_mass",
+    ):
+        assert key in metrics_ref
+        assert torch.isfinite(metrics_ref[key])
+
+    # 2. Packed dynamic_batch_size=True matches padded gradients and loss.
+    actor_packed = _build_actor(dynamic=True, grad_accum=1)
+    actor_packed._current_global_valid_tokens = (
+        actor_packed._compute_global_valid_tokens(full_batch)
+    )
+    metrics_packed = actor_packed.forward_backward_batch(0, full_batch, 1)
+    assert metrics_packed["actor/policy_loss"].item() == pytest.approx(
+        metrics_ref["actor/policy_loss"].item(), rel=1e-5, abs=1e-5
+    )
+    for (name, p_ref), (_, p_packed) in zip(
+        actor_ref.model.named_parameters(), actor_packed.model.named_parameters()
+    ):
+        assert torch.allclose(p_packed.grad, p_ref.grad, atol=1e-5, rtol=1e-5), (
+            f"packed vs padded score-centering gradient mismatch on {name}"
+        )
+
+    # 3. Missing rollout_topk_ids fails fast when score_centering=True.
+    missing_batch = {
+        k: v
+        for k, v in full_batch.items()
+        if k not in ("rollout_topk_ids", "rollout_topk_logprobs")
+    }
+    actor_fail = _build_actor(dynamic=False, grad_accum=1)
+    with pytest.raises(RuntimeError, match="rollout_topk_ids"):
+        actor_fail.forward_backward_batch(0, missing_batch, 1)

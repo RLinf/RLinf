@@ -3430,6 +3430,42 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
     return cfg
 
 
+def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
+    """Validate algorithm score-centering settings."""
+    if not bool(OmegaConf.select(cfg, "algorithm.score_centering", default=False)):
+        return cfg
+    loss_type = OmegaConf.select(cfg, "algorithm.loss_type", default=None)
+    if loss_type != "reinforce":
+        raise ValueError(
+            "algorithm.score_centering=True requires "
+            f"algorithm.loss_type='reinforce', found {loss_type!r}."
+        )
+    if bool(OmegaConf.select(cfg, "algorithm.importance_sampling_fix", default=False)):
+        raise ValueError(
+            "algorithm.score_centering=True cannot be combined with "
+            "algorithm.importance_sampling_fix=True."
+        )
+    if OmegaConf.select(cfg, "session_server.enable", default=False):
+        topk = int(OmegaConf.select(cfg, "session_server.topk_log_probs", default=0))
+        if topk <= 0:
+            raise ValueError(
+                "algorithm.score_centering=True requires "
+                f"session_server.topk_log_probs > 0, found {topk}."
+            )
+    sampling_cfg = (
+        OmegaConf.select(cfg, "algorithm.sampling_params", default=None) or {}
+    )
+    top_p = float(sampling_cfg.get("top_p", 1.0))
+    top_k = int(sampling_cfg.get("top_k", -1))
+    if top_p != 1.0 or top_k != -1:
+        raise ValueError(
+            "algorithm.score_centering=True requires full-support "
+            f"sampling (top_p=1.0 and top_k=-1), found top_p={top_p}, "
+            f"top_k={top_k}."
+        )
+    return cfg
+
+
 def validate_reasoning_eval_cfg(cfg: DictConfig) -> DictConfig:
     session_cfg = cfg.get("session_server", None)
     if session_cfg is not None and session_cfg.get("enable", False):
@@ -3865,6 +3901,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
 
     cfg = validate_async_agent_cfg(cfg)
     cfg = validate_session_server_cfg(cfg)
+    cfg = validate_score_centering_cfg(cfg)
     return cfg
 
 
