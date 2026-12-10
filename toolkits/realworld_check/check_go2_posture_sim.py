@@ -83,7 +83,25 @@ class PhysicsGo2:
             self.model.actuator_ctrlrange[:, 1],
         )
         self.data.xfrc_applied[self.base_id, 1] = lateral_force
+        previous_time = float(self.data.time)
         self.mj.mj_step(self.model, self.data)
+        numerical_warnings = [
+            warning.name
+            for warning in (
+                self.mj.mjtWarning.mjWARN_BADQPOS,
+                self.mj.mjtWarning.mjWARN_BADQVEL,
+                self.mj.mjtWarning.mjWARN_BADQACC,
+                self.mj.mjtWarning.mjWARN_BADCTRL,
+            )
+            if self.data.warning[warning].number
+        ]
+        if numerical_warnings:
+            raise RuntimeError(f"MuJoCo numerical instability: {numerical_warnings}")
+        expected_time = previous_time + self.model.opt.timestep
+        if not math.isclose(self.data.time, expected_time, rel_tol=0, abs_tol=1e-9):
+            raise RuntimeError(
+                f"MuJoCo time discontinuity: expected {expected_time}, got {self.data.time}"
+            )
         if (
             not np.isfinite(self.data.qpos).all()
             or not np.isfinite(self.data.qvel).all()

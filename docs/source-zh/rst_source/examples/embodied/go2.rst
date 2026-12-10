@@ -138,19 +138,31 @@ Go2 高层运动控制
 
 将 ``<interface>`` 替换为连接机器狗的网卡，从表中选择姿态。程序先请求停止移动，再下发一次姿态指令，随后检查 3 秒状态接收并关闭连接。报告保存在 ``outputs/go2_posture``，可用 ``--output <path>`` 指定新文件。``sdk_acknowledged`` 表示 SDK 返回成功，实际姿态仍需现场确认。
 
-状态过期或 SDK 请求失败后，先确认机器狗的实际状态，再通过新连接重新运行检查。速度采集继续使用 ``[vx, vy, yaw_rate]``。
+状态过期或 SDK 请求失败后，先确认机器狗的实际状态，再通过新连接重新运行检查。
 
 物理仿真验证
 ------------
 
-使用 MuJoCo 3.3.7 和 `Menagerie Go2 模型 <https://github.com/google-deepmind/mujoco_menagerie/tree/main/unitree_go2>`_ 离线验证姿态控制。在 RLinf 环境中安装 ``mujoco==3.3.7``、``imageio-ffmpeg`` 和 ``opencv-python-headless``，然后指定模型的场景文件运行。
+使用 MuJoCo 3.3.7 和 Menagerie Go2 模型离线验证姿态控制。在 Ubuntu 上安装 Mesa 软件渲染依赖，并在 RLinf 环境中安装 Python 包。Mesa 支持纯 CPU 主机运行这项检查。
 
 .. code-block:: bash
 
-   MUJOCO_GL=egl PYTHONPATH=.:tests python -m toolkits.realworld_check.check_go2_posture_sim \
-     --scene <model-directory>/unitree_go2/scene.xml --output outputs/go2_posture_physics
+   sudo apt-get install libegl1 libgl1-mesa-dri
+   python -m pip install mujoco==3.3.7 imageio-ffmpeg opencv-python-headless
+   git clone --filter=blob:none --sparse https://github.com/google-deepmind/mujoco_menagerie.git
+   git -C mujoco_menagerie checkout 526cc497b73413ecd990200b926be9357c6e6b26
+   git -C mujoco_menagerie sparse-checkout set unitree_go2
 
-测试通过内存中的 SDK 通信适配调用现有姿态接口，由带力矩限幅的 PD 控制器驱动关节。MuJoCo 计算重力、地面接触和机器人运动。测试依次执行起立、承受 15 N 且持续 0.15 秒横向推力时的平衡站立、趴下，输出视频、三张截图、状态序列以及包含验收阈值的报告。这里验证仿真控制器及接口连接，宇树固件中的姿态行为仍需真机确认。
+从 RLinf 仓库根目录运行下列命令。场景路径对应刚下载的模型，每次运行请指定一个新的输出目录。
+
+.. code-block:: bash
+
+   MUJOCO_GL=egl LIBGL_ALWAYS_SOFTWARE=1 PYTHONPATH=.:tests python -m toolkits.realworld_check.check_go2_posture_sim \
+     --scene mujoco_menagerie/unitree_go2/scene.xml --output outputs/go2_posture_physics
+
+测试依次执行起立、承受 15 N 且持续 0.15 秒横向推力时的平衡站立、趴下。打开输出目录中的 ``go2-postures.mp4`` 观察动作。程序以状态码 0 退出，且 ``report.json`` 中三个结果的 ``passed`` 均为 ``true`` 时，表示本轮验证通过。报告包含验收阈值，``trace.json`` 记录实测高度、倾角和速度。
+
+模型由仿真 PD 控制器驱动，MuJoCo 计算重力、接触和运动。数值失稳或仿真时间不连续时，程序立即终止检查。宇树固件中的实际姿态行为仍需真机验证。
 
 可视化与结果
 ------------

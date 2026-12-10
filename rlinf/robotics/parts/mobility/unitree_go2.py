@@ -114,6 +114,7 @@ class Go2Base(MobileBase):
         self._client: Any = None
         self._move_client: Any = None
         self._move_in_flight = False
+        self._posture_in_flight = False
         self._deadline: float | None = None
         self._retry_stop_at: float | None = None
         self._fault: str | None = None
@@ -291,15 +292,21 @@ class Go2Base(MobileBase):
             if self._fault is not None:
                 raise RuntimeError(self._fault)
             self.get_observation()
-            self._stop()
-            if self._fault is not None:
-                raise RuntimeError(self._fault)
             methods = {
                 "stand_up": self._client.StandUp,
                 "stand_down": self._client.StandDown,
                 "balance_stand": self._client.BalanceStand,
             }
+            # Monitor gaps across both the preparatory stop and posture RPC.
+            with self._state_lock:
+                if self._deadline is None:
+                    self._state_gap = False
+            self._posture_in_flight = True
             try:
+                self._stop()
+                if self._fault is not None:
+                    raise RuntimeError(self._fault)
+                self.get_observation()
                 code = methods[posture]()
                 if code != 0:
                     raise RuntimeError(f"Go2 {posture} returned {code}.")
@@ -307,6 +314,8 @@ class Go2Base(MobileBase):
             except BaseException:
                 self._trip("Go2 posture request failed; reconnect before motion.")
                 raise
+            finally:
+                self._posture_in_flight = False
 
     def get_observation(self) -> Observation:
         """Read a copied recent state; stale reception trips the motion latch."""
@@ -315,7 +324,8 @@ class Go2Base(MobileBase):
         with self._lock:
             with self._state_lock:
                 expired = time.monotonic() - self._received_at > self.state_timeout or (
-                    self._deadline is not None and self._state_gap
+                    (self._deadline is not None or self._posture_in_flight)
+                    and self._state_gap
                 )
                 reading = (
                     None

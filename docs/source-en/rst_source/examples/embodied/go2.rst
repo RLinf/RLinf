@@ -134,19 +134,31 @@ Use ``check_go2_posture`` to request one posture change. Keep the robot stable, 
 
 Replace ``<interface>`` with the robot network interface and choose a posture from the table. The tool requests a stop before sending the selected SDK request once, checks state reception for three seconds, then closes the connection. Reports are saved under ``outputs/go2_posture``; use ``--output <path>`` to select a new file. ``sdk_acknowledged`` records a successful SDK response. Confirm the resulting posture on site.
 
-If state reception expires or an SDK request fails, check the robot's condition before starting another check with a new connection. Velocity collection continues to use ``[vx, vy, yaw_rate]``.
+If state reception expires or an SDK request fails, check the robot's condition before starting another check with a new connection.
 
 Physics Verification
 --------------------
 
-Use MuJoCo 3.3.7 with the `Menagerie Go2 model <https://github.com/google-deepmind/mujoco_menagerie/tree/main/unitree_go2>`_ to check the posture adapter offline. Install ``mujoco==3.3.7``, ``imageio-ffmpeg`` and ``opencv-python-headless`` in the RLinf environment, then run with the model's scene file.
+Use MuJoCo 3.3.7 and the Menagerie Go2 model to check the posture adapter offline. On Ubuntu, install Mesa software-rendering dependencies and the Python packages in the RLinf environment. Mesa supports this check on a CPU-only host.
 
 .. code-block:: bash
 
-   MUJOCO_GL=egl PYTHONPATH=.:tests python -m toolkits.realworld_check.check_go2_posture_sim \
-     --scene <model-directory>/unitree_go2/scene.xml --output outputs/go2_posture_physics
+   sudo apt-get install libegl1 libgl1-mesa-dri
+   python -m pip install mujoco==3.3.7 imageio-ffmpeg opencv-python-headless
+   git clone --filter=blob:none --sparse https://github.com/google-deepmind/mujoco_menagerie.git
+   git -C mujoco_menagerie checkout 526cc497b73413ecd990200b926be9357c6e6b26
+   git -C mujoco_menagerie sparse-checkout set unitree_go2
 
-The simulation exercises the production posture adapter through an in-memory SDK transport. A torque-limited PD controller drives the Go2 joints under gravity and contact dynamics. The sequence covers standing up, holding balance during a 15 N lateral push for 0.15 seconds, and lying down. The output directory contains a video, three snapshots, a state trace and a report with acceptance thresholds. This checks the simulated controller and adapter; Unitree firmware behavior requires hardware validation.
+Run from the RLinf repository root. The scene path below refers to the model downloaded above; choose a new output directory for each run.
+
+.. code-block:: bash
+
+   MUJOCO_GL=egl LIBGL_ALWAYS_SOFTWARE=1 PYTHONPATH=.:tests python -m toolkits.realworld_check.check_go2_posture_sim \
+     --scene mujoco_menagerie/unitree_go2/scene.xml --output outputs/go2_posture_physics
+
+The sequence covers standing up, holding balance during a 15 N lateral push for 0.15 seconds, and lying down. Open ``go2-postures.mp4`` in the output directory to inspect the motion. Verification succeeds when the command exits with status 0 and all three entries in ``report.json`` have ``passed: true``. The report includes acceptance thresholds, and ``trace.json`` contains the measured heights, tilts and speeds.
+
+A simulated PD controller drives the model under gravity and contact dynamics. Numerical instability or a simulation-time discontinuity aborts the check. Unitree firmware behavior requires hardware validation.
 
 Visualization and Results
 -------------------------

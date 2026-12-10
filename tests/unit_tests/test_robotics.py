@@ -10557,3 +10557,140 @@ def test_go2_posture_dry_run_has_no_hardware_access(go2_sdk, monkeypatch):
     )
     run.main()
     assert go2_sdk.events == []
+
+
+@pytest.mark.parametrize("during", ["stop", "posture"])
+@pytest.mark.parametrize("driving", [False, True])
+def test_go2_posture_latches_recovered_state_gap(
+    go2_sdk, connect_go2, monkeypatch, during, driving
+):
+    from rlinf.robotics.parts.mobility import unitree_go2
+
+    now = [1000.0]
+    monkeypatch.setattr(unitree_go2, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    base = connect_go2(state_timeout=0.05)
+    if driving:
+        base.send_action({"velocity": [0.1, 0, 0]})
+    original_stop = base._client.StopMove
+    injected = False
+
+    def interrupt_state():
+        nonlocal injected
+        if not injected:
+            injected = True
+            now[0] += 0.07
+            go2_sdk.publish()
+        return original_stop() if during == "stop" else 0
+
+    monkeypatch.setattr(
+        base._client, "StopMove" if during == "stop" else "StandUp", interrupt_state
+    )
+    with pytest.raises(TimeoutError, match="state reception expired"):
+        base.set_posture("stand_up")
+    assert not base.diagnose().healthy
+    events = list(go2_sdk.events)
+    with pytest.raises(RuntimeError):
+        base.set_posture("stand_up")
+    with pytest.raises(RuntimeError):
+        base.send_action({"velocity": [0.1, 0, 0]})
+    assert sum(event[0] == "move" for event in go2_sdk.events) == int(driving)
+    assert sum(event[0] == "stand_up" for event in go2_sdk.events) == sum(
+        event[0] == "stand_up" for event in events
+    )
+
+
+def test_go2_posture_preserves_pending_velocity_state_gap(
+    go2_sdk, connect_go2, monkeypatch
+):
+    from rlinf.robotics.parts.mobility import unitree_go2
+
+    now = [1000.0]
+    monkeypatch.setattr(unitree_go2, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    base = connect_go2(state_timeout=0.05)
+    base.send_action({"velocity": [0.1, 0, 0]})
+    original_stand = base._client.StandUp
+
+    def delayed_method_lookup(client):
+        now[0] += 0.07
+        go2_sdk.publish()
+        return original_stand
+
+    monkeypatch.setattr(type(base._client), "StandUp", property(delayed_method_lookup))
+    with pytest.raises(RuntimeError):
+        base.set_posture("stand_up")
+    assert not base.diagnose().healthy
+    assert ("stand_up",) not in go2_sdk.events
+
+
+def test_go2_posture_accepts_recovered_idle_state(go2_sdk, connect_go2, monkeypatch):
+    from rlinf.robotics.parts.mobility import unitree_go2
+
+    now = [1000.0]
+    monkeypatch.setattr(unitree_go2, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    base = connect_go2(state_timeout=0.05)
+    now[0] += 0.07
+    go2_sdk.publish()
+    base.set_posture("stand_up")
+    assert base.diagnose().healthy
+    assert go2_sdk.events[-1] == ("stand_up",)
+
+
+@pytest.fixture
+def go2_physics_plant(tmp_path):
+    pytest.importorskip("mujoco")
+    from toolkits.realworld_check.check_go2_posture_sim import PhysicsGo2
+
+    # A free-base test model exercises MuJoCo's numerical checks without meshes.
+    legs = []
+    motors = []
+    for leg, x, y in (
+        ("FL", 0.2, 0.1),
+        ("FR", 0.2, -0.1),
+        ("RL", -0.2, 0.1),
+        ("RR", -0.2, -0.1),
+    ):
+        legs.append(f"""
+          <body pos="{x} {y} 0"><joint name="{leg}_0" axis="1 0 0"/><geom/>
+            <body pos="0 0 -0.1"><joint name="{leg}_1"/><geom/>
+              <body pos="0 0 -0.1"><joint name="{leg}_2"/><geom name="{leg}"/>
+              </body>
+            </body>
+          </body>""")
+        motors.extend(f'<motor joint="{leg}_{i}"/>' for i in range(3))
+    scene = tmp_path / "go2-numerics.xml"
+    scene.write_text(f"""<mujoco>
+      <default>
+        <joint damping="1"/>
+        <geom type="sphere" size="0.02" mass="0.1" contype="0" conaffinity="0"/>
+        <motor ctrllimited="true" ctrlrange="-23.7 23.7"/>
+      </default>
+      <worldbody><body name="base"><freejoint/><geom size="0.1" mass="5"/>
+        {"".join(legs)}
+      </body></worldbody>
+      <actuator>{"".join(motors)}</actuator>
+    </mujoco>""")
+    return PhysicsGo2(scene)
+
+
+@pytest.mark.parametrize("warmup_steps", [0, 50])
+def test_go2_posture_physics_rejects_numerical_reset(go2_physics_plant, warmup_steps):
+    plant = go2_physics_plant
+    for _ in range(warmup_steps):
+        plant.step()
+    plant.data.qvel[6] = 1e12
+    with pytest.raises(RuntimeError, match="numerical instability"):
+        plant.step()
+
+
+def test_go2_posture_physics_rejects_time_discontinuity(go2_physics_plant, monkeypatch):
+    plant = go2_physics_plant
+    plant.step()
+    original_step = plant.mj.mj_step
+
+    def reset_time(model, data):
+        original_step(model, data)
+        data.time = 0.0
+
+    monkeypatch.setattr(plant.mj, "mj_step", reset_time)
+    with pytest.raises(RuntimeError, match="time discontinuity"):
+        plant.step()
