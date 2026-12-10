@@ -35,6 +35,7 @@ from typing import Any, ClassVar
 from rlinf.utils.logging import get_logger
 
 from .manifest import EnvManifest, EnvMode, ResourceSpec
+from .manifests import BuiltinManifestCatalog
 
 logger = get_logger()
 
@@ -47,32 +48,7 @@ class EnvRegistry:
     _MANIFESTS: ClassVar[dict[str, EnvManifest]] = {}
     _ENTRY_POINTS_LOADED: ClassVar[bool] = False
     _LOADED_EXT_MODULES: ClassVar[set[str]] = set()
-    _BUILTINS: ClassVar[dict[str, EnvManifest]] = {
-        "python_sandbox": EnvManifest(
-            name="python_sandbox",
-            mode="session",
-            runtime="nono",
-            fallback_runtimes=("bwrap", "container", "venv"),
-            command=("python3",),
-            network=False,
-        ),
-        "swe_bench": EnvManifest(
-            name="swe_bench",
-            mode="session",
-            runtime="container",
-            fallback_runtimes=("bwrap",),
-            network=False,
-            resources=ResourceSpec(cpu=2.0, memory_mb=4096, pids_limit=512),
-        ),
-        "osworld": EnvManifest(
-            name="osworld",
-            mode="session",
-            runtime="crosvm",
-            fallback_runtimes=("qemu", "container"),
-            network=False,
-            resources=ResourceSpec(cpu=2.0, memory_mb=4096, kvm=True, disk_mb=8192),
-        ),
-    }
+    _BUILTINS: ClassVar[dict[str, EnvManifest]] = BuiltinManifestCatalog.all()
 
     @classmethod
     def register(
@@ -91,28 +67,7 @@ class EnvRegistry:
         resources: ResourceSpec | None = None,
         force: bool = False,
     ) -> Any:
-        """Register an environment manifest directly or as a class/factory decorator.
-
-        Args:
-            manifest_or_name: Complete :class:`EnvManifest` or an env name string.
-                When given a name without ``loader``, ``image``, or ``command``,
-                returns a decorator binding the decorated callable as ``loader``.
-            mode: Native interaction style (``"vector"`` or ``"session"``).
-            runtime: Preferred runtime driver name.
-            fallback_runtimes: Fallback runtime names.
-            loader: Class, factory callable, or ``"module:attr"`` path.
-            image: Optional container or VM image URI.
-            command: Optional default command inside a sandbox.
-            deps: Python dependency specifiers for isolated venv installs.
-            env_vars: Environment variables injected at launch.
-            network: Whether outbound network is allowed.
-            resources: Per-instance resource quotas.
-            force: Whether to overwrite an existing registration with the same name.
-
-        Returns:
-            The registered :class:`EnvManifest`, or a decorator when used as
-            ``@EnvRegistry.register("my_env", ...)``.
-        """
+        """Register an environment manifest directly or as a class/factory decorator."""
         if isinstance(manifest_or_name, EnvManifest):
             cls._store(manifest_or_name, force=force)
             return manifest_or_name
@@ -199,7 +154,9 @@ class EnvRegistry:
                 cls._LOADED_EXT_MODULES.add(mod_name)
 
     @staticmethod
-    def _load_dir_manifest(name: str, env_dir: str | Path | None) -> EnvManifest | None:
+    def _load_dir_manifest(
+        name: str, env_dir: str | Path | None
+    ) -> EnvManifest | None:
         if env_dir is None:
             return None
         registry_file = Path(env_dir) / "registry.json"
@@ -232,16 +189,7 @@ class EnvRegistry:
         *,
         env_dir: str | Path | None = None,
     ) -> EnvManifest:
-        """Resolve an environment manifest by name across all registration sources.
-
-        Lookup order:
-        1. Explicitly registered manifests (in-process, entry points, ``RLINF_EXT_MODULE``).
-        2. Installed declarative manifests in ``<env_dir>/registry.json``.
-        3. Built-in sandbox manifests and legacy embodied ``SupportedEnvType`` entries.
-
-        Raises:
-            KeyError: If no environment matches ``name``.
-        """
+        """Resolve an environment manifest by name across all registration sources."""
         cls.load_external()
         if name in cls._MANIFESTS:
             return cls._MANIFESTS[name]

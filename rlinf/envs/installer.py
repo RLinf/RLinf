@@ -36,6 +36,7 @@ from typing import Any, ClassVar
 from rlinf.utils.logging import get_logger
 
 from .manifest import EnvManifest
+from .protocols.envhub import EnvHubAdapter
 from .protocols.openenv import OpenEnvAdapter
 from .registry import EnvRegistry
 from .runtime import LeaseSpec, RuntimeCapabilities, RuntimeRegistry
@@ -63,6 +64,7 @@ class EnvInstallPlan:
     env_dir: Path
     runtime_name: str
     slot_dir: Path
+    cache_dir: Path | None = None
     envd_target: Path | None = None
     install_venv_deps: bool = False
     use_mirror: bool = False
@@ -132,6 +134,17 @@ class EnvInstaller:
     """Four-stage environment installer scoped to one explicit ``--dir`` root."""
 
     CN_PYPI_MIRROR: ClassVar[str] = "https://mirrors.aliyun.com/pypi/simple/"
+    ENVD_RUNTIMES: ClassVar[frozenset[str]] = frozenset(
+        {
+            "container",
+            "lite_desktop",
+            "bwrap",
+            "nono",
+            "crosvm",
+            "qemu",
+            "firecracker",
+        }
+    )
 
     def __init__(self, env_dir: str | Path = ".rlinf") -> None:
         self.env_dir = Path(env_dir).expanduser().resolve()
@@ -149,38 +162,82 @@ class EnvInstaller:
             runtimes=RuntimeRegistry.probe_all(),
         )
 
-    def _load_target_manifest(self, target: str | Path) -> EnvManifest:
+    def _load_target_manifest(
+        self,
+        target: str | Path,
+        *,
+        cache_dir: Path | None = None,
+        dry_run: bool = False,
+    ) -> EnvManifest:
+        target_str = str(target).strip()
+        if target_str.startswith("envhub://"):
+            repo_id, _ = EnvHubAdapter.parse_uri(target_str)
+            if dry_run:
+                slug = EnvHubAdapter.sanitize_name(repo_id.replace("/", "_"))
+                return EnvManifest(
+                    name=slug,
+                    mode="vector",
+                    runtime="venv",
+                    env_vars={"RLINF_ENVHUB_URI": target_str},
+                )
+            local_repo = EnvHubAdapter.fetch_repo(
+                target_str,
+                cache_dir=cache_dir or (self.env_dir / "cache"),
+                fallback_cache_dir=self.env_dir / "cache",
+            )
+            return EnvHubAdapter.parse_pyproject(local_repo)
+        if target_str.startswith("openenv://"):
+            raw_ref = target_str.removeprefix("openenv://").strip("/")
+            slug = EnvHubAdapter.sanitize_name(raw_ref.replace("/", "_"))
+            return EnvManifest(
+                name=slug or "openenv",
+                mode="session",
+                runtime="container",
+                fallback_runtimes=("venv",),
+                image=raw_ref,
+            )
         candidate = Path(target)
         if candidate.is_file():
             if candidate.name == "openenv.yaml":
                 return OpenEnvAdapter.parse_yaml(candidate)
+            if candidate.name == "pyproject.toml":
+                return EnvHubAdapter.parse_pyproject(candidate)
             return EnvManifest.from_yaml(candidate)
         if candidate.is_dir():
             if (candidate / "manifest.yaml").is_file():
                 return EnvManifest.from_yaml(candidate / "manifest.yaml")
             if (candidate / "openenv.yaml").is_file():
                 return OpenEnvAdapter.parse_yaml(candidate / "openenv.yaml")
-        return EnvRegistry.get(str(target), env_dir=self.env_dir)
+            if (candidate / "pyproject.toml").is_file():
+                return EnvHubAdapter.parse_pyproject(candidate / "pyproject.toml")
+        return EnvRegistry.get(target_str, env_dir=self.env_dir)
 
     def resolve_plan(
         self,
         target: str | Path,
         *,
+        cache_dir: str | Path | None = None,
         runtime: str | None = None,
         use_mirror: bool = False,
+        dry_run: bool = False,
     ) -> EnvInstallPlan:
         """Stage 2 (Resolve): resolve manifest, target runtime, and install steps."""
-        manifest = self._load_target_manifest(target)
+        resolved_cache = Path(cache_dir).expanduser().resolve() if cache_dir else None
+        manifest = self._load_target_manifest(
+            target, cache_dir=resolved_cache, dry_run=dry_run
+        )
         driver_cls = RuntimeRegistry.resolve(manifest, override=runtime)
         slot_dir = self.env_dir / "envs" / manifest.name
 
         steps: list[str] = [f"create slot {slot_dir}"]
+        if resolved_cache is not None:
+            steps.append(f"reuse shared read-only cache {resolved_cache}")
         install_venv_deps = driver_cls.name == "venv" and len(manifest.deps) > 0
         if install_venv_deps:
             steps.append(f"uv venv + install {len(manifest.deps)} deps into {slot_dir}")
 
         envd_target: Path | None = None
-        if driver_cls.name in ("container", "bwrap", "nono"):
+        if driver_cls.name in self.ENVD_RUNTIMES:
             envd_target = self.env_dir / "runtimes" / "bin" / "rlinf-envd"
             if not envd_target.is_file():
                 steps.append(f"provision rlinf-envd into {envd_target}")
@@ -191,6 +248,7 @@ class EnvInstaller:
             env_dir=self.env_dir,
             runtime_name=driver_cls.name,
             slot_dir=slot_dir,
+            cache_dir=resolved_cache,
             envd_target=envd_target,
             install_venv_deps=install_venv_deps,
             use_mirror=use_mirror,
@@ -262,10 +320,15 @@ class EnvInstaller:
                     raise RuntimeError(
                         "`uv` is required to install isolated Python venv dependencies."
                     )
+                uv_env = dict(os.environ)
+                if plan.cache_dir is not None:
+                    uv_cache = plan.cache_dir / "uv"
+                    if uv_cache.is_dir() or os.access(plan.cache_dir, os.W_OK):
+                        uv_env["UV_CACHE_DIR"] = str(uv_cache)
                 venv_cmd = [uv_bin, "venv", str(plan.slot_dir)]
                 if plan.manifest.python:
                     venv_cmd.extend(["--python", plan.manifest.python])
-                subprocess.run(venv_cmd, check=True)
+                subprocess.run(venv_cmd, check=True, env=uv_env)
 
                 pip_cmd = [
                     uv_bin,
@@ -277,7 +340,7 @@ class EnvInstaller:
                 if plan.use_mirror:
                     pip_cmd.extend(["--default-index", self.CN_PYPI_MIRROR])
                 pip_cmd.extend(plan.manifest.deps)
-                subprocess.run(pip_cmd, check=True)
+                subprocess.run(pip_cmd, check=True, env=uv_env)
             else:
                 plan.slot_dir.mkdir(parents=True, exist_ok=True)
 
@@ -304,6 +367,7 @@ class EnvInstaller:
         reg["envs"][record.name] = {
             "runtime": record.runtime,
             "slot_dir": record.slot_dir,
+            "cache_dir": str(plan.cache_dir) if plan.cache_dir else None,
             "manifest": record.manifest,
             "installed_at": record.installed_at,
             "envd_binary": record.envd_binary,

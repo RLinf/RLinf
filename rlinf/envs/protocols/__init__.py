@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Protocol adapters for OpenEnv, EnvHub, and external MCP environments."""
+"""Open ecosystem protocol adapters (OpenEnv and LeRobot EnvHub)."""
 
+from .envhub import EnvHubAdapter
 from .openenv import OpenEnvAdapter
 
 __all__ = [
+    "EnvHubAdapter",
     "OpenEnvAdapter",
 ]

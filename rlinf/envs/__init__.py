@@ -229,6 +229,9 @@ def get_env_cls(env_type: str, env_cfg=None):
 
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "BuiltinManifestCatalog": (".manifests", "BuiltinManifestCatalog"),
+    "EnvFault": (".session", "EnvFault"),
+    "EnvHubAdapter": (".protocols.envhub", "EnvHubAdapter"),
     "EnvInstaller": (".installer", "EnvInstaller"),
     "EnvManifest": (".manifest", "EnvManifest"),
     "EnvPool": (".pool", "EnvPool"),
@@ -238,8 +241,11 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "EnvSession": (".session", "EnvSession"),
     "EnvState": (".session", "EnvState"),
     "EvalResult": (".session", "EvalResult"),
+    "MultiEnvPool": (".pool", "MultiEnvPool"),
     "ResourceSpec": (".manifest", "ResourceSpec"),
     "RuntimeRegistry": (".runtime", "RuntimeRegistry"),
+    "SnapshotRef": (".runtime.vm", "SnapshotRef"),
+    "SnapshotStore": (".runtime.vm", "SnapshotStore"),
     "StepResult": (".session", "StepResult"),
     "SyncEnvPool": (".pool", "SyncEnvPool"),
     "ToolResult": (".session", "ToolResult"),
