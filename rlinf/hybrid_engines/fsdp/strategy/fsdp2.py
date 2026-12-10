@@ -27,6 +27,7 @@ from rlinf.hybrid_engines.fsdp import (
     MixedPrecisionPolicy,
     OffloadPolicy,
 )
+from rlinf.hybrid_engines.fsdp.optim import unwrap_optimizers
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
 from rlinf.hybrid_engines.fsdp.utils import (
     FSDPVersion,
@@ -125,14 +126,15 @@ class FSDP2Strategy(FSDPStrategyBase):
         Args:
             - optimizer (Optimizer): The optimizer.
         """
-        for st in optimizer.state.values():
-            if not isinstance(st, dict):
-                continue
-            for k, v in list(st.items()):
-                if torch.is_tensor(v):
-                    if v.device.type != "cpu":
-                        st[k] = v.detach().to("cpu", non_blocking=True)
-                        del v
+        for opt in unwrap_optimizers(optimizer):
+            for st in opt.state.values():
+                if not isinstance(st, dict):
+                    continue
+                for k, v in list(st.items()):
+                    if torch.is_tensor(v):
+                        if v.device.type != "cpu":
+                            st[k] = v.detach().to("cpu", non_blocking=True)
+                            del v
         clear_memory()
 
     @torch.no_grad()
@@ -145,21 +147,22 @@ class FSDP2Strategy(FSDPStrategyBase):
             - device (torch.device): The target device.
         """
         target = torch.device(device)
-        for param_group in optimizer.param_groups:
-            # Non-fused, non-capturable optimizers keep ``step`` on CPU so that
-            # ``step.item()`` does not synchronize the GPU stream.
-            keep_step_on_cpu = not (
-                param_group.get("fused") or param_group.get("capturable")
-            )
-            for param in param_group["params"]:
-                st = optimizer.state.get(param)
-                if not isinstance(st, dict):
-                    continue
-                for k, v in list(st.items()):
-                    if k == "step" and keep_step_on_cpu:
+        for opt in unwrap_optimizers(optimizer):
+            for param_group in opt.param_groups:
+                # Non-fused, non-capturable optimizers keep ``step`` on CPU so that
+                # ``step.item()`` does not synchronize the GPU stream.
+                keep_step_on_cpu = not (
+                    param_group.get("fused") or param_group.get("capturable")
+                )
+                for param in param_group["params"]:
+                    st = opt.state.get(param)
+                    if not isinstance(st, dict):
                         continue
-                    if torch.is_tensor(v) and v.device != target:
-                        st[k] = v.detach().to(target, non_blocking=True)
+                    for k, v in list(st.items()):
+                        if k == "step" and keep_step_on_cpu:
+                            continue
+                        if torch.is_tensor(v) and v.device != target:
+                            st[k] = v.detach().to(target, non_blocking=True)
         clear_memory()
 
     def clip_grad_norm_(

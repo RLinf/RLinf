@@ -27,6 +27,7 @@ import pickle
 import random
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -35,11 +36,13 @@ import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
+from safetensors.torch import load_file, save_file
 
 from rlinf.algorithms.losses import compute_ppo_critic_loss
 from rlinf.algorithms.prefix_off_policy import build_prefix_off_policy_algorithm
 from rlinf.algorithms.refl_scorers import build_refl_scorer, register_refl_scorer
 from rlinf.config import SupportedModel, validate_embodied_cfg
+from rlinf.envs.action_utils import prepare_actions
 from rlinf.hybrid_engines.fsdp.utils import get_fsdp_wrap_policy
 from rlinf.models import get_model, register_model
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
@@ -62,6 +65,16 @@ from rlinf.models.embodiment.openpi.modules.siglip import (
     SigLIPViT,
 )
 from rlinf.models.embodiment.openpi.rlt_config import OpenPiPytorchRLTConfig
+from rlinf.models.embodiment.openwam.checkpoint import (
+    _checkpoint_with_encoder_override,
+)
+from rlinf.models.embodiment.openwam.openwam_policy import OpenWAMPolicy
+from rlinf.models.embodiment.openwam.processing import (
+    _batch_value,
+    _infer_batch_size,
+    _libero_state_to_eef10,
+    _to_pil,
+)
 from rlinf.models.embodiment.prefix_features import (
     PREFIX_OBS_KEYS,
     PrefixFeatureModel,
@@ -81,6 +94,10 @@ from rlinf.utils.env_helpers.delay_sampler import (
 from rlinf.workers.rollout.embodied_http_worker import EmbodiedRolloutRouterWorker
 from rlinf.workers.rollout.phyai import phyai_rollout_worker
 from rlinf.workers.rollout.phyai.phyai_rollout_worker import PhyAIRolloutWorker
+from toolkits.openwam.export_checkpoint import (
+    export_checkpoint,
+    infer_step,
+)
 
 
 @pytest.mark.parametrize("layout", ["hwc", "chw"])
@@ -1016,6 +1033,302 @@ class _DummyFSDPModel(torch.nn.Module):
         self.head._fsdp_wrap_name = "custom_head"
 
 
+@pytest.fixture
+def openwam_eval_cluster(monkeypatch):
+    import rlinf.config as config_module
+    from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo
+    from rlinf.scheduler.hardware import Accelerator, HardwareInfo, HardwareResource
+
+    node = NodeInfo(
+        node_labels=[],
+        node_rank=0,
+        ray_id="test-node",
+        node_ip="127.0.0.1",
+        num_cpus=32,
+        python_interpreter_path=sys.executable,
+        default_env_vars={},
+        env_vars={},
+        hardware_resources=[
+            HardwareResource(
+                type=Accelerator.HW_TYPE,
+                infos=[
+                    HardwareInfo(type=Accelerator.HW_TYPE, model="NV_GPU:Mock")
+                    for _ in range(4)
+                ],
+            )
+        ],
+    )
+    group = NodeGroupInfo(label=NodeGroupInfo.DEFAULT_GROUP_LABEL, nodes=[node])
+    cluster = SimpleNamespace(
+        get_node_group=lambda label=None: group,
+        get_node_info=lambda rank: node,
+    )
+    monkeypatch.setattr(config_module, "Cluster", lambda *args, **kwargs: cluster)
+    return cluster
+
+
+@pytest.fixture
+def openwam_eval_recipe(monkeypatch, openwam_eval_cluster):
+    import hydra
+
+    repo = Path(__file__).resolve().parents[2]
+    # The eval recipes resolve ``env/libero_*`` through ${oc.env:EMBODIED_PATH}.
+    monkeypatch.setenv("EMBODIED_PATH", str(repo / "examples/embodiment"))
+    monkeypatch.setenv("REPO_PATH", str(repo))
+
+    def load(name, overrides=None, subdir="libero"):
+        config_dir = repo / "evaluations" / subdir
+        with hydra.initialize_config_dir(
+            version_base="1.1", config_dir=str(config_dir)
+        ):
+            return hydra.compose(config_name=name, overrides=overrides or [])
+
+    return load
+
+
+@pytest.mark.parametrize(
+    ("name", "suite", "max_steps"),
+    [
+        ("libero_spatial_openwam_eval", "libero_spatial", 600),
+        ("libero_object_openwam_eval", "libero_object", 600),
+        ("libero_goal_openwam_eval", "libero_goal", 600),
+        ("libero_10_openwam_eval", "libero_10", 700),
+    ],
+)
+def test_openwam_libero_eval_recipes_validate(
+    openwam_eval_recipe, openwam_eval_cluster, name, suite, max_steps
+):
+    """Every LIBERO suite recipe follows OpenWAM's LIBERO protocol."""
+    from rlinf.config import validate_cfg
+    from rlinf.utils.placement import HybridComponentPlacement
+
+    cfg = openwam_eval_recipe(name)
+    cfg.runner.task_type = "embodied_eval"
+    cfg = validate_cfg(cfg)
+    assert cfg.env.eval.task_suite_name == suite
+    # benchmarks/libero/policy_config.yml: 600 steps, 700 for libero_10, 30
+    # settling steps after every reset.
+    assert cfg.env.eval.max_episode_steps == max_steps
+    assert cfg.env.eval.max_steps_per_rollout_epoch == max_steps
+    assert cfg.env.eval.num_steps_wait == 30
+    assert cfg.rollout.model.openwam.inference_horizon == 10
+    assert cfg.rollout.model.num_action_chunks == 10
+    assert cfg.rollout.model.load_to_device is True
+    placement = HybridComponentPlacement(cfg, openwam_eval_cluster)
+    env_workers = placement.get_strategy("env").get_placement(openwam_eval_cluster)
+    rollout_workers = placement.get_strategy("rollout").get_placement(
+        openwam_eval_cluster
+    )
+    assert [worker.visible_accelerators for worker in env_workers] == [
+        ["0"],
+        ["1"],
+        ["2"],
+    ]
+    assert [worker.visible_accelerators for worker in rollout_workers] == [["3"]]
+    assert cfg.env.eval.total_num_envs == placement.get_world_size("env") == 3
+    assert cfg.runner.logger.experiment_name == f"{suite}_openwam_eval"
+
+
+def test_openwam_libero_eval_smoke_recipe_validates(openwam_eval_recipe):
+    """The e2e smoke recipe keeps its short step budget divisible by the chunk."""
+    from rlinf.config import validate_cfg
+
+    repo = Path(__file__).resolve().parents[2]
+    cfg = openwam_eval_recipe(
+        "libero_spatial_openwam_eval",
+        subdir=str(repo / "tests/e2e_tests/evaluations"),
+    )
+    cfg.runner.task_type = "embodied_eval"
+    cfg = validate_cfg(cfg)
+    env = cfg.env.eval
+    assert env.total_num_envs == 1
+    assert env.max_episode_steps == env.max_steps_per_rollout_epoch == 30
+    assert env.max_steps_per_rollout_epoch % cfg.rollout.model.num_action_chunks == 0
+    assert cfg.rollout.model.openwam.inference_horizon == 10
+    assert env.skip_intermediate_renders is True
+
+
+def test_openwam_observation_adapter_smoke():
+    observations = {
+        "states": np.zeros((2, 7), dtype=np.float32),
+        "main_images": np.zeros((2, 16, 16, 3), dtype=np.uint8),
+        "task_descriptions": ["pick", "place"],
+    }
+
+    assert _infer_batch_size(observations) == 2
+    assert _batch_value(observations, ("states",), 1).shape == (7,)
+    assert _to_pil(_batch_value(observations, ("main_images",), 0)).size == (16, 16)
+
+
+def test_openwam_libero_state_adapter_smoke():
+    state = np.array([0.1, 0.2, 0.3, 0.0, 0.0, 0.0, 0.04, 0.04], dtype=np.float32)
+    eef10 = _libero_state_to_eef10(state)
+    assert eef10.shape == (10,)
+    np.testing.assert_allclose(eef10[:3], state[:3])
+    np.testing.assert_allclose(eef10[3:9], [1, 0, 0, 0, 1, 0])
+    assert eef10[9] == -1.0
+
+
+@pytest.mark.parametrize("shape", [(1, 10), (2, 3, 10)])
+def test_openwam_libero_action_adapter(shape):
+    angle = 0.4
+    action = np.broadcast_to(
+        [
+            0.25,
+            -0.1,
+            2,
+            np.cos(angle),
+            np.sin(angle),
+            0,
+            -np.sin(angle),
+            np.cos(angle),
+            0,
+            0.75,
+        ],
+        shape,
+    ).copy()
+    converted = prepare_actions(
+        action, "libero", "openwam", num_action_chunks=3, action_dim=10
+    )
+    expected = np.broadcast_to([0.25, -0.1, 1, 0, 0, angle, -0.75], shape[:-1] + (7,))
+    np.testing.assert_allclose(converted, expected, atol=1e-7)
+    assert converted.dtype == np.float32
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf])
+def test_openwam_libero_action_adapter_rejects_nonfinite_values(value):
+    invalid = np.array([[value, 0, 0, 1, 0, 0, 0, 1, 0, 1]], dtype=np.float32)
+    with pytest.raises(ValueError, match="non-finite"):
+        prepare_actions(
+            invalid, "libero", "openwam", num_action_chunks=1, action_dim=10
+        )
+
+
+@pytest.mark.parametrize("load_fails", [False, True])
+def test_openwam_encoder_path_override_stages_checkpoint(tmp_path, load_fails):
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "checkpoint_step_1.safetensors").write_bytes(b"weights")
+    (checkpoint / "normalization_stats.npy").write_bytes(b"stats")
+    (checkpoint / "config.yaml").write_text(
+        "model:\n  video_backbone:\n    encoder:\n      name: vjepa2_1\n      model_path: /old/host/path\n",
+        encoding="utf-8",
+    )
+    encoder = tmp_path / "encoder"
+    encoder.mkdir()
+    original_config = (checkpoint / "config.yaml").read_bytes()
+
+    expected = (
+        pytest.raises(RuntimeError, match="checkpoint loader failed")
+        if load_fails
+        else nullcontext()
+    )
+    with expected:
+        with _checkpoint_with_encoder_override(
+            str(checkpoint), str(encoder)
+        ) as staged_path:
+            staged = Path(staged_path)
+            cfg = OmegaConf.load(staged / "config.yaml")
+            assert cfg.model.video_backbone.encoder.model_path == str(encoder.resolve())
+            assert (staged / "checkpoint_step_1.safetensors").is_symlink()
+            assert (staged / "normalization_stats.npy").is_symlink()
+            if load_fails:
+                raise RuntimeError("checkpoint loader failed")
+
+    assert not Path(staged_path).exists()
+    assert (checkpoint / "config.yaml").read_bytes() == original_config
+
+
+def test_openwam_eval_inference_horizon_truncates_chunks():
+    """Eval executes the first ``inference_horizon`` actions of a 32-step chunk."""
+    pytest.importorskip("openwam.dataloader.transforms.multiview")
+
+    class _Engine:
+        architecture = SimpleNamespace(action_dim=10)
+
+        def generate(self, condition):
+            return {"actions": np.tile(np.arange(32, dtype=np.float32)[:, None], 10)}
+
+    obs = {
+        "images": np.zeros((2, 8, 8, 3), dtype=np.uint8),
+        "task_descriptions": ["a", "b"],
+    }
+    full = OpenWAMPolicy(_Engine(), num_frames=33, height=8, width=8, denoise_steps=2)
+    actions, _ = full.predict_action_batch(obs, mode="eval")
+    assert actions.shape == (2, 32, 10)
+
+    policy = OpenWAMPolicy(
+        _Engine(),
+        num_frames=33,
+        height=8,
+        width=8,
+        denoise_steps=2,
+        inference_horizon=10,
+    )
+    actions, _ = policy.predict_action_batch(obs, mode="eval")
+    assert actions.shape == (2, 10, 10)
+    assert torch.equal(actions[0, :, 0], torch.arange(10, dtype=torch.float32))
+
+    with pytest.raises(ValueError, match="inference_horizon"):
+        OpenWAMPolicy(
+            _Engine(),
+            num_frames=33,
+            height=8,
+            width=8,
+            denoise_steps=2,
+            inference_horizon=33,
+        )
+
+
+def test_openwam_policy_rejects_rl_paths():
+    """This adapter trains with SFT and rolls out for evaluation only."""
+    engine = SimpleNamespace(architecture=SimpleNamespace(action_dim=10))
+    policy = OpenWAMPolicy(engine, num_frames=33, height=8, width=8, denoise_steps=2)
+    with pytest.raises(NotImplementedError, match="mode='eval'"):
+        policy.predict_action_batch({"task_descriptions": ["a"]}, mode="train")
+    with pytest.raises(NotImplementedError, match="SFT and evaluation only"):
+        policy(forward_type=ForwardType.SAC)
+
+
+def test_openwam_sft_forward_delegates_native_loss():
+    class _Architecture(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(()))
+            self.seen = None
+
+        def prepare_inputs(self, data):
+            self.seen = data
+            return {"marker": torch.tensor(1.0)}
+
+        def compute_loss(self, **kwargs):
+            assert kwargs["lambda_video"] == 0.25
+            assert kwargs["lambda_action"] == 0.75
+            return {
+                "loss": self.weight * 2,
+                "loss_video": self.weight.detach(),
+                "loss_action": self.weight.detach() * 3,
+            }
+
+    architecture = _Architecture()
+    engine = type("_Engine", (), {"architecture": architecture})()
+    policy = OpenWAMPolicy(
+        engine,
+        num_frames=33,
+        height=384,
+        width=320,
+        denoise_steps=10,
+        lambda_video=0.25,
+        lambda_action=0.75,
+    )
+    sample = {"video": [], "prompt": "pick"}
+    output = policy(forward_type=ForwardType.SFT, data=[sample])
+    assert output["loss"].requires_grad
+    assert architecture.seen == [sample]
+    assert output["loss_action"].item() == 3
+    assert set(policy.state_dict()) == {"architecture.weight"}
+
+
 def test_custom_model_registration_smoke():
     model_type = f"custom_model_smoke_{int(time.time() * 1000)}"
     received = {"torch_dtype": None}
@@ -1648,6 +1961,160 @@ def test_openpi_env_io_reads_history():
     torch.testing.assert_close(
         observation.history_time_offsets, history["time_offsets"]
     )
+
+
+def test_openpi_env_io_dispatches_per_env_pipelines_by_env_name(monkeypatch):
+    if importlib.util.find_spec("openpi") is None:
+        openpi_pkg = ModuleType("openpi")
+        transforms_mod = ModuleType("openpi.transforms")
+
+        def _compose(fns):
+            def _apply(sample):
+                for fn in fns:
+                    sample = fn(sample)
+                return sample
+
+            return _apply
+
+        transforms_mod.compose = _compose
+        openpi_pkg.transforms = transforms_mod
+        monkeypatch.setitem(sys.modules, "openpi", openpi_pkg)
+        monkeypatch.setitem(sys.modules, "openpi.transforms", transforms_mod)
+
+    from rlinf.models.embodiment.openpi.env_io import EnvIO
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    adapter = EnvIO()
+    adapter._config = Pi0Config()
+    adapter.config_name = "pi05_libero"
+    adapter.action_chunk = 4
+    adapter.state_indices = ()
+    adapter.device = torch.device("cpu")
+
+    class _ScaleInput:
+        def __init__(self, scale: float):
+            self.scale = scale
+
+        def __call__(self, sample):
+            return {
+                **sample,
+                "state": np.asarray(sample["observation/state"]) * self.scale,
+            }
+
+    class _SliceOutput:
+        def __init__(self, width: int):
+            self.width = width
+
+        def __call__(self, outputs):
+            return {
+                **outputs,
+                "actions": np.asarray(outputs["actions"])[..., : self.width],
+            }
+
+    adapter.setup_transforms([_ScaleInput(1.0)], [_SliceOutput(7)])
+    adapter.register_env_io(
+        "libero",
+        config_name="pi05_libero",
+        action_env_dim=7,
+        transforms=[_ScaleInput(2.0)],
+        output_transforms=[_SliceOutput(7)],
+    )
+    adapter.register_env_io(
+        "robodojo",
+        config_name="pi05_aloha_robotwin",
+        action_env_dim=14,
+        transforms=[_ScaleInput(3.0)],
+        output_transforms=[_SliceOutput(14)],
+    )
+
+    state = torch.ones(2, 8)
+    model_actions = torch.zeros(2, 4, 32)
+    sample = {"observation/state": state, "prompt": ["a", "b"]}
+    assert adapter.input_transform(sample, env_name="libero")["state"].eq(2.0).all()
+    assert adapter.input_transform(sample, env_name="robodojo")["state"].eq(3.0).all()
+    assert adapter.decode_actions(model_actions, state, env_name="libero").shape == (
+        2,
+        4,
+        7,
+    )
+    assert adapter.decode_actions(model_actions, state, env_name="robodojo").shape == (
+        2,
+        4,
+        14,
+    )
+    assert adapter._env_io("libero").action_env_dim == 7
+    assert adapter._env_io("robodojo").action_env_dim == 14
+    with pytest.raises(KeyError, match="unknown"):
+        adapter._env_io("unknown")
+
+
+def test_openpi_shared_network_slices_each_env_action():
+    transforms = pytest.importorskip("openpi.transforms")
+    from rlinf.models.embodiment.openpi import _shared_openpi_model_overrides
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.transforms.pipeline import (
+        build_openpi_transforms,
+    )
+
+    shared_cfg = Pi0Config(
+        pi05=True,
+        action_dim=32,
+        action_horizon=10,
+        discrete_state_input=True,
+    )
+    fake_model = SimpleNamespace(
+        pi05=True,
+        action_dim=shared_cfg.action_dim,
+        action_horizon=shared_cfg.action_horizon,
+        _config=shared_cfg,
+    )
+    # Omitting openpi.discrete_state_input leaves each TrainConfig's default intact.
+    default_overrides = _shared_openpi_model_overrides(
+        fake_model, OmegaConf.create({"openpi": {}})
+    )
+    assert "discrete_state_input" not in default_overrides
+
+    shared_overrides = _shared_openpi_model_overrides(
+        fake_model, OmegaConf.create({"openpi": {"discrete_state_input": True}})
+    )
+    assert shared_overrides["discrete_state_input"] is True
+
+    envs = (
+        ("libero", "pi05_libero", 8, 7, None),
+        ("robodojo", "pi05_aloha_robotwin", 14, 14, {"adapt_to_pi": False}),
+        ("robolab", "pi05_droid_robolab", 8, 8, None),
+    )
+    image = np.zeros((224, 224, 3), dtype=np.uint8)
+    for _name, config_name, state_dim, action_dim, data_kwargs in envs:
+        inputs, outputs = build_openpi_transforms(
+            "",
+            config_name,
+            data_kwargs=data_kwargs,
+            model_overrides=shared_overrides,
+            use_model_path_assets=False,
+        )
+        state = np.zeros(state_dim, dtype=np.float32)
+        wrist = (
+            np.zeros((2, 224, 224, 3), dtype=np.uint8)
+            if config_name == "pi05_aloha_robotwin"
+            else image
+        )
+        encoded = transforms.compose(inputs)(
+            {
+                "observation/image": image,
+                "observation/wrist_image": wrist,
+                "observation/state": state,
+                "prompt": "pick up the object",
+            }
+        )
+        assert "tokenized_prompt" in encoded
+        decoded = transforms.compose(outputs)(
+            {
+                "actions": np.zeros((shared_cfg.action_horizon, shared_cfg.action_dim)),
+                "state": state,
+            }
+        )
+        assert decoded["actions"].shape == (shared_cfg.action_horizon, action_dim)
 
 
 def _make_model(*, prefix_seq_len: int = 5) -> RLTTokenTransformer:
@@ -4152,6 +4619,493 @@ def test_cosmos3_sglang_response_keeps_every_env_in_input_order():
     assert actions.shape == (2, 16, 7)
     assert torch.all(actions[0, :, 6] == -0.5)
     assert torch.all(actions[1, :, 6] == 0.5)
+
+
+# --- OpenWAM checkpoint export ---------------------------------------------
+
+
+def _make_source(tmp_path: Path) -> Path:
+    source = tmp_path / "openwam-sft"
+    (source / "tokenizer").mkdir(parents=True)
+    (source / "tokenizer" / "tokenizer.json").write_text("{}")
+    (source / "config.yaml").write_text("model:\n  architecture: dual_system\n")
+    np.save(source / "normalization_stats.npy", np.zeros(3, dtype=np.float32))
+    save_file(
+        {
+            "action_backbone.weight": torch.zeros(2, 2),
+            "video_backbone.bias": torch.zeros(2),
+            "vlm_backbone.ignored": torch.zeros(1),
+        },
+        str(source / "checkpoint_step_30000.safetensors"),
+    )
+    return source
+
+
+def _make_rlinf_checkpoint(tmp_path: Path, extra: dict | None = None) -> Path:
+    step_dir = tmp_path / "results" / "checkpoints" / "global_step_7"
+    (step_dir / "actor" / "model_state_dict").mkdir(parents=True)
+    state = {
+        "architecture.action_backbone.weight": torch.full((2, 2), 3.0),
+        "architecture.video_backbone.bias": torch.full((2,), 4.0),
+        "architecture.vlm_backbone.ignored": torch.ones(1),
+    }
+    state.update(extra or {})
+    torch.save(state, step_dir / "actor" / "model_state_dict" / "full_weights.pt")
+    return step_dir
+
+
+def test_openwam_compose_fills_every_camera_slot():
+    """Head on top, left/right wrists below; single-view crops to the canvas."""
+    pytest.importorskip("openwam.dataloader.transforms.multiview")
+    from PIL import Image
+
+    from rlinf.models.embodiment.openwam.processing import (
+        _compose_observation_image,
+    )
+
+    def solid(color, size=(64, 48)):
+        return np.full((size[1], size[0], 3), color, dtype=np.uint8)
+
+    head = Image.fromarray(solid((255, 0, 0)))
+    wrists = np.stack([solid((0, 255, 0)), solid((0, 0, 255))])  # [2, H, W, 3]
+    layout = ["head_camera", "left_camera", "right_camera"]
+    image = _compose_observation_image(
+        head, wrists, multiview=True, camera_layout=layout, height=384, width=320
+    )
+    array = np.asarray(image)
+    assert array.shape == (384, 320, 3)
+    assert tuple(array[100, 160]) == (255, 0, 0)
+    assert tuple(array[320, 80]) == (0, 255, 0)
+    assert tuple(array[320, 240]) == (0, 0, 255)
+    # One wrist camera only: the right slot stays black, as in the dataset reader.
+    array = np.asarray(
+        _compose_observation_image(
+            head, wrists[0], multiview=True, camera_layout=layout, height=384, width=320
+        )
+    )
+    assert tuple(array[320, 80]) == (0, 255, 0) and tuple(array[320, 240]) == (0, 0, 0)
+    single = _compose_observation_image(
+        Image.fromarray(solid((9, 9, 9), size=(640, 480))),
+        None,
+        multiview=False,
+        camera_layout=layout,
+        height=384,
+        width=320,
+    )
+    assert single.size == (320, 384)
+
+
+def test_openwam_sft_recipe_builds_on_cpu_and_rejects_rl(monkeypatch):
+    """The SFT preset defers device placement to FSDP; RL recipes are refused."""
+    import hydra
+
+    from rlinf.config import validate_embodied_cfg, validate_sft_cfg
+
+    repo = Path(__file__).resolve().parents[2]
+    with hydra.initialize_config_dir(
+        version_base="1.1", config_dir=str(repo / "examples/sft/config")
+    ):
+        cfg = hydra.compose(config_name="libero_sft_openwam")
+    assert cfg.actor.model.load_to_device is False
+    assert cfg.cluster.component_placement.actor == "0-7"
+    assert cfg.actor.global_batch_size == 8
+    assert cfg.actor.fsdp_config.gradient_checkpointing is True
+    # fp32 master weights: bf16 ones round away nearly every update at lr=1e-6.
+    assert cfg.actor.model.precision == "fp32"
+    assert cfg.actor.fsdp_config.mixed_precision.param_dtype == "bf16"
+    # One FSDP unit (see OpenWAMPolicy); FSDP2 avoids FSDP1's full-precision
+    # unsharded flat parameter that does not fit for 12B parameters in fp32.
+    assert cfg.actor.fsdp_config.strategy == "fsdp2"
+    assert list(cfg.actor.fsdp_config.wrap_policy.module_classes_to_wrap) == [
+        "ResidualBlock"
+    ]
+    assert validate_sft_cfg(cfg) is cfg
+
+    rl_cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "embodied", "only_eval": False},
+            "actor": {"model": {"model_type": "openwam"}},
+            "rollout": {"model": {"model_type": "openwam"}},
+            "algorithm": {},
+        }
+    )
+    with pytest.raises(ValueError, match="RL training with the OpenWAM policy"):
+        validate_embodied_cfg(rl_cfg)
+
+
+@pytest.mark.parametrize("name", ["mixture_sft_openwam"])
+def test_openwam_dataset_sft_recipes_inherit_the_libero_recipe(name):
+    """The mixture recipe only changes paths and the experiment name."""
+    import hydra
+
+    from rlinf.config import validate_sft_cfg
+
+    repo = Path(__file__).resolve().parents[2]
+    with hydra.initialize_config_dir(
+        version_base="1.1", config_dir=str(repo / "examples/sft/config")
+    ):
+        cfg = hydra.compose(config_name=name)
+        base = hydra.compose(config_name="libero_sft_openwam")
+    assert validate_sft_cfg(cfg) is cfg
+    assert cfg.runner.logger.experiment_name == name
+    assert str(cfg.data.train_data_paths).startswith("/path/to/")
+    assert cfg.data.train_data_paths != base.data.train_data_paths
+    assert str(cfg.actor.model.model_path).startswith("/path/to/")
+    assert cfg.actor.model.precision == "fp32"
+    assert cfg.actor.model.load_to_device is False
+    assert cfg.actor.fsdp_config.strategy == "fsdp2"
+    assert cfg.actor.optim.lr == base.actor.optim.lr
+
+
+def test_openwam_libero_sft_smoke_recipe_validates(monkeypatch):
+    """The e2e SFT smoke reads CI assets and keeps the recipe's FSDP2 layout."""
+    import hydra
+
+    from rlinf.config import validate_sft_cfg
+
+    repo = Path(__file__).resolve().parents[2]
+    # The smoke resolves the SFT presets through ${oc.env:REPO_PATH}.
+    monkeypatch.setenv("REPO_PATH", str(repo))
+    with hydra.initialize_config_dir(
+        version_base="1.1", config_dir=str(repo / "tests/e2e_tests/sft")
+    ):
+        cfg = hydra.compose(config_name="libero_sft_openwam")
+    with hydra.initialize_config_dir(
+        version_base="1.1", config_dir=str(repo / "examples/sft/config")
+    ):
+        recipe = hydra.compose(config_name="libero_sft_openwam")
+    assert validate_sft_cfg(cfg) is cfg
+    assert cfg.runner.max_steps == 1
+    assert str(cfg.actor.model.model_path).startswith("/workspace/dataset/")
+    assert str(cfg.data.train_data_paths).startswith("/workspace/dataset/")
+    assert cfg.actor.fsdp_config.strategy == recipe.actor.fsdp_config.strategy
+    assert (
+        cfg.actor.fsdp_config.wrap_policy.module_classes_to_wrap
+        == recipe.actor.fsdp_config.wrap_policy.module_classes_to_wrap
+    )
+
+
+def test_openwam_get_model_requires_model_config_path():
+    """The model factory reports a role-neutral missing checkpoint field."""
+    from rlinf.models.embodiment.openwam import get_model
+
+    with pytest.raises(ValueError, match="model_path.*model config"):
+        get_model(OmegaConf.create({}))
+
+
+def test_openwam_get_model_honors_load_to_device(monkeypatch):
+    """SFT builds the policy on the CPU for FSDP; rollout loads straight to the device."""
+    from rlinf.models.embodiment import openwam as openwam_module
+
+    seen, retargets = [], []
+
+    def fake_from_checkpoint(cls, **kwargs):
+        seen.append(kwargs)
+        policy = torch.nn.Module()
+        policy.retarget_runtime_device = MagicMock()
+        retargets.append(policy.retarget_runtime_device)
+        return policy
+
+    monkeypatch.setattr(
+        OpenWAMPolicy, "from_checkpoint", classmethod(fake_from_checkpoint)
+    )
+    cfg = OmegaConf.create(
+        {
+            "model_path": "/ckpt",
+            "device": "cuda:1",
+            "load_to_device": False,
+            "num_frames": 33,
+            "openwam": {"inference_horizon": 10},
+        }
+    )
+    openwam_module.get_model(cfg, torch.bfloat16)
+    cfg.load_to_device = True
+    openwam_module.get_model(cfg, torch.bfloat16)
+    assert [call["device"] for call in seen] == ["cpu", "cuda:1"]
+    assert seen[0]["inference_horizon"] == 10
+    assert seen[0]["torch_dtype"] == torch.bfloat16
+    # The CPU-built policy still prepares inputs on the accelerator FSDP uses.
+    retargets[0].assert_called_once_with(torch.device("cuda:1"))
+    retargets[1].assert_not_called()
+
+
+def test_openwam_retarget_runtime_device_updates_cached_devices():
+    """Retargeting rewrites OpenWAM's cached devices and leaves weights alone."""
+    video = SimpleNamespace(_device=torch.device("cpu"))
+    architecture = SimpleNamespace(
+        action_dim=10,
+        _device=torch.device("cpu"),
+        backbones={"video": video, "vlm": SimpleNamespace()},
+    )
+    policy = OpenWAMPolicy(
+        SimpleNamespace(architecture=architecture),
+        num_frames=33,
+        height=8,
+        width=8,
+        denoise_steps=2,
+    )
+    policy.retarget_runtime_device("cuda:3")
+    assert architecture._device == torch.device("cuda:3")
+    assert video._device == torch.device("cuda:3")
+    assert not hasattr(architecture.backbones["vlm"], "_device")
+
+
+def test_openwam_from_checkpoint_disables_video_decode(tmp_path, monkeypatch):
+    """The engine reads decode_video from the top-level cfg.optimization only."""
+    import sys
+
+    from omegaconf import OmegaConf
+
+    class _Architecture(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1, dtype=torch.bfloat16))
+            self.frozen = torch.nn.Dropout(p=0.5)
+            self._dtype = torch.bfloat16
+            self.calls = []
+
+        def freeze_modules(self, names):
+            self.calls.append(("freeze", list(names)))
+            return list(names)
+
+        def init_training_schedulers(self, num_timesteps):
+            self.calls.append(("schedulers", num_timesteps))
+
+        def set_training_runtime(self, **kwargs):
+            self.calls.append(("runtime", kwargs))
+
+    engines = []
+
+    class _Engine:
+        def __init__(self, cfg, architecture):
+            self.cfg, self.architecture = cfg, architecture
+            engines.append(self)
+
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.yaml").write_text(
+        "model:\n  video_backbone:\n    encoder:\n      name: wan22_vae\n"
+    )
+    loaded_cfg = OmegaConf.create(
+        {
+            "model": {"freeze": ["frozen"]},
+            "dataloader": {"num_frames": 33, "video_stride": 4},
+            "inference": {},
+        }
+    )
+    deploy = ModuleType("openwam.deploy")
+    deploy.JointInferenceEngine = _Engine
+    deploy.load_from_checkpoint_dir = lambda path, device, ckpt_name: (
+        loaded_cfg,
+        _Architecture(),
+    )
+    monkeypatch.setitem(sys.modules, "openwam", ModuleType("openwam"))
+    monkeypatch.setitem(sys.modules, "openwam.deploy", deploy)
+
+    policy = OpenWAMPolicy.from_checkpoint(
+        model_path=str(ckpt),
+        ckpt_name=None,
+        device="cpu",
+        torch_dtype=torch.float32,
+        num_frames=33,
+        height=384,
+        width=320,
+        denoise_steps=4,
+        runtime_dtype=torch.bfloat16,
+    )
+    cfg = engines[0].cfg
+    # The engine reads the switch from the top-level optimization section.
+    assert cfg.optimization.decode_video is False
+    assert (cfg.inference.num_frames, cfg.inference.denoise_steps) == (33, 4)
+    assert cfg.inference.video_num_frames == 9
+    assert policy.architecture.calls[0] == ("freeze", ["frozen"])
+    # precision reaches the weights: fp32 master weights for the SFT optimizer.
+    assert next(policy.parameters()).dtype == torch.float32
+    assert policy.architecture._dtype == torch.bfloat16
+    policy.train()
+    assert policy.architecture.frozen.training is False
+    # RLinf's fsdp_config.gradient_checkpointing reaches OpenWAM's runtime flags
+    # and keeps the checkpoint's timestep boundaries.
+    policy.gradient_checkpointing_enable()
+    kind, runtime = policy.architecture.calls[-1]
+    assert kind == "runtime" and runtime["use_gradient_checkpointing"] is True
+    assert runtime["max_timestep_boundary"] == 1.0
+
+    # Eval recipes pass no runtime dtype: OpenWAM's cached input dtype must
+    # follow the recast parameters instead of the checkpoint's training dtype.
+    policy = OpenWAMPolicy.from_checkpoint(
+        model_path=str(ckpt),
+        ckpt_name=None,
+        device="cpu",
+        torch_dtype=torch.float32,
+        num_frames=33,
+        height=384,
+        width=320,
+        denoise_steps=4,
+    )
+    assert next(policy.parameters()).dtype == torch.float32
+    assert policy.architecture._dtype == torch.float32
+
+
+def test_openwam_export_rebuilds_native_checkpoint_dir(tmp_path):
+    source = _make_source(tmp_path)
+    step_dir = _make_rlinf_checkpoint(tmp_path)
+    out = tmp_path / "exported"
+
+    written = export_checkpoint(step_dir, source, out)
+
+    assert written == out / "checkpoint_step_7.safetensors"
+    exported = load_file(str(written))
+    assert set(exported) == {"action_backbone.weight", "video_backbone.bias"}
+    assert torch.equal(exported["action_backbone.weight"], torch.full((2, 2), 3.0))
+    assert (out / "config.yaml").read_text() == (source / "config.yaml").read_text()
+    assert (out / "tokenizer" / "tokenizer.json").is_file()
+    assert (out / "normalization_stats.npy").is_file()
+    assert np.array_equal(
+        np.load(out / "normalization_stats.npy"), np.zeros(3, dtype=np.float32)
+    )
+    assert not list(out.glob("checkpoint_step_30000*"))
+    assert not (out / "rlinf_value_head.pt").exists()
+
+    # An explicit --normalization-stats file overrides the source checkpoint's stats.
+    custom_stats = tmp_path / "custom_stats.npy"
+    np.save(custom_stats, np.ones(3, dtype=np.float32))
+    override_out = tmp_path / "exported-override"
+    export_checkpoint(step_dir, source, override_out, normalization_stats=custom_stats)
+    assert np.array_equal(
+        np.load(override_out / "normalization_stats.npy"), np.ones(3, dtype=np.float32)
+    )
+    with pytest.raises(FileNotFoundError, match="Normalization stats file not found"):
+        export_checkpoint(
+            step_dir,
+            source,
+            tmp_path / "missing-stats-out",
+            normalization_stats=tmp_path / "does_not_exist.npy",
+        )
+    # Keys outside architecture.* (for example an RL value head) are rejected.
+    foreign = _make_rlinf_checkpoint(
+        tmp_path / "foreign", {"value_head.0.weight": torch.ones(1, 8)}
+    )
+    with pytest.raises(ValueError, match="outside architecture"):
+        export_checkpoint(foreign, source, tmp_path / "foreign-out")
+
+
+def test_openwam_export_rejects_foreign_source(tmp_path):
+    source = _make_source(tmp_path)
+    step_dir = _make_rlinf_checkpoint(
+        tmp_path, {"architecture.action_backbone.extra": torch.zeros(1)}
+    )
+    with pytest.raises(ValueError, match="differ from the source"):
+        export_checkpoint(step_dir, source, tmp_path / "out")
+    written = export_checkpoint(
+        step_dir, source, tmp_path / "out", allow_key_mismatch=True
+    )
+    assert "action_backbone.extra" in load_file(str(written))
+
+
+def test_openwam_export_links_assets_and_infers_step(tmp_path):
+    source = _make_source(tmp_path)
+    step_dir = _make_rlinf_checkpoint(tmp_path)
+    assert infer_step(step_dir) == 7
+    out = tmp_path / "linked"
+    export_checkpoint(step_dir, source, out, step=12, link_assets=True)
+    assert (out / "tokenizer").is_symlink()
+    assert (out / "checkpoint_step_12.safetensors").is_file()
+    # A bare weights file outside a global_step_N directory needs --step.
+    bare = tmp_path / "weights.pt"
+    bare.write_bytes(
+        (step_dir / "actor" / "model_state_dict" / "full_weights.pt").read_bytes()
+    )
+    assert infer_step(bare) is None
+    with pytest.raises(ValueError, match="--step"):
+        export_checkpoint(bare, source, tmp_path / "nostep")
+    written = export_checkpoint(bare, source, tmp_path / "bare", step=3)
+    assert written.name == "checkpoint_step_3.safetensors"
+
+
+@pytest.mark.parametrize("bad_rotation", [[0, 0, 0, 0, 0, 0], [1, 0, 0, 2, 0, 0]])
+def test_openwam_libero_degenerate_rotation_keeps_orientation(bad_rotation):
+    actions = np.zeros((1, 2, 10), dtype=np.float32)
+    actions[..., :3] = [0.1, -0.2, 0.3]
+    actions[..., 9] = 0.75
+    actions[0, 0, 3:9] = [1, 0, 0, 0, 1, 0]
+    actions[0, 1, 3:9] = bad_rotation
+    result = prepare_actions(actions, "libero", "openwam", 2, 10)
+    expected = np.broadcast_to([0.1, -0.2, 0.3, 0, 0, 0, -0.75], (1, 2, 7))
+    np.testing.assert_allclose(result, expected, atol=1e-6)
+    assert np.isfinite(result).all()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        [
+            "rollout.model.num_action_chunks=0",
+            "rollout.model.openwam.inference_horizon=0",
+        ],
+        [
+            "rollout.model.num_action_chunks=0",
+            "rollout.model.num_frames=1",
+            "rollout.model.openwam.inference_horizon=null",
+        ],
+        [
+            "rollout.model.num_action_chunks=-1",
+            "rollout.model.openwam.inference_horizon=-1",
+        ],
+    ],
+)
+def test_openwam_eval_rejects_nonpositive_chunks(openwam_eval_recipe, overrides):
+    from rlinf.config import validate_openwam_eval_cfg
+
+    cfg = openwam_eval_recipe("libero_spatial_openwam_eval", overrides)
+    with pytest.raises(ValueError, match="positive"):
+        validate_openwam_eval_cfg(cfg)
+
+
+@pytest.mark.parametrize(
+    "bad_field,bad_value,message",
+    [
+        (
+            "max_steps_per_rollout_epoch",
+            605,
+            "env.eval.envs.second.max_steps_per_rollout_epoch",
+        ),
+        ("env_type", "robotwin", "env.eval.envs.second.env_type"),
+    ],
+)
+def test_openwam_eval_validates_each_environment(
+    openwam_eval_recipe, bad_field, bad_value, message
+):
+    from rlinf.config import validate_openwam_eval_cfg
+
+    cfg = openwam_eval_recipe("libero_spatial_openwam_eval")
+    env_cfg = OmegaConf.to_container(cfg.env.eval, resolve=True)
+    cfg.env.eval = {"envs": {"first": env_cfg, "second": env_cfg}}
+    validate_openwam_eval_cfg(cfg)
+    cfg.env.eval.envs.second[bad_field] = bad_value
+    with pytest.raises(ValueError, match=message):
+        validate_openwam_eval_cfg(cfg)
+
+
+def test_openwam_eval_validation_rejects_inconsistent_recipes(openwam_eval_recipe):
+    """Chunking, step budget and action bridge are checked before the model loads."""
+    from rlinf.config import validate_cfg
+
+    def validate(*overrides):
+        cfg = openwam_eval_recipe("libero_spatial_openwam_eval", list(overrides))
+        cfg.runner.task_type = "embodied_eval"
+        return validate_cfg(cfg)
+
+    validate()
+    with pytest.raises(ValueError, match="num_action_chunks=10"):
+        validate("rollout.model.num_action_chunks=32")
+    with pytest.raises(ValueError, match="num_action_chunks=48"):
+        validate(
+            "rollout.model.openwam.inference_horizon=null",
+            "rollout.model.num_frames=49",
+        )
+    with pytest.raises(ValueError, match="multiple of"):
+        validate("env.eval.max_steps_per_rollout_epoch=605")
 
 
 @pytest.mark.parametrize(
@@ -8314,3 +9268,149 @@ def test_openpi_tanh_gelu_and_bilinear_rotation(monkeypatch):
         obs, train=True, image_keys=("base_0_rgb",), image_resolution=(16, 16)
     )
     assert captured.get("interpolation") == TF.InterpolationMode.BILINEAR
+
+
+@pytest.mark.parametrize("main_key", ["base_0_rgb", "left_wrist_0_rgb"])
+@pytest.mark.parametrize("stacked", [False, True])
+def test_arx5_sft_and_eval_preserve_camera_identity(main_key, stacked):
+    pytest.importorskip("openpi")
+    from rlinf.models.embodiment.openpi.policies.dual_arm_tcp_rot6d_policy import (
+        DualArmTcpRot6dInputs,
+    )
+
+    names = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
+    images = {
+        key: np.full((8, 8, 3), i + 1, dtype=np.uint8) for i, key in enumerate(names)
+    }
+    extra = [images[key] for key in names if key != main_key]
+    raw = {
+        "observation/image": images[main_key],
+        "observation/state": np.arange(20),
+        "prompt": b"pick up",
+    }
+    if stacked:
+        raw["observation/extra_view_image"] = np.stack(extra)
+    else:
+        for i, image in enumerate(extra):
+            raw[f"observation/extra_view_image-{i}"] = (
+                image.transpose(2, 0, 1).astype(np.float32) / 255
+            )
+    result = DualArmTcpRot6dInputs(main_image_key=main_key, pad_in_input=False)(raw)
+    for key in names:
+        np.testing.assert_array_equal(result["image"][key], images[key])
+    np.testing.assert_array_equal(result["state"], np.r_[2:11, 0:1, 11:20, 1:2])
+    assert result["prompt"] == "pick up"
+    assert all(result["image_mask"].values())
+
+    if main_key == "left_wrist_0_rgb" and not stacked:
+        padded = DualArmTcpRot6dInputs(action_dim=32)(
+            {**raw, "actions": np.zeros((2, 20), dtype=np.float32)}
+        )
+        assert padded["state"].shape == (32,)
+        assert padded["actions"].shape == (2, 32)
+        for key in names:
+            np.testing.assert_array_equal(padded["image"][key], images[key])
+
+
+def test_arx5_sft_delta_normalization_round_trips_to_eval_actions():
+    pytest.importorskip("openpi")
+    from openpi import transforms
+    from openpi.shared.normalize import NormStats
+    from scipy.spatial.transform import Rotation
+
+    from rlinf.models.embodiment.openpi.policies.dual_arm_tcp_rot6d_policy import (
+        DualArmTcpRot6dInputs,
+        DualArmTcpRot6dOutputs,
+    )
+    from rlinf.models.embodiment.openpi.transforms.rigid_body_delta import (
+        DUAL_ARM_ROT6D_LAYOUT,
+        RigidBodyAbsoluteActions,
+        RigidBodyDeltaActions,
+    )
+    from rlinf.utils.rot6d import matrix_to_rot6d
+
+    state = np.zeros(20, dtype=np.float32)
+    state[:2] = [-0.3, 0.7]
+    state[2:5], state[11:14] = [0.2, 0.1, 0.3], [-0.2, 0.4, 0.1]
+    state[5:11] = matrix_to_rot6d(Rotation.from_euler("z", 0.7).as_matrix())
+    state[14:20] = matrix_to_rot6d(Rotation.from_euler("x", -0.4).as_matrix())
+    frame = {
+        "observation/state": state,
+        "observation/image": np.zeros((8, 8, 3), dtype=np.uint8),
+        "observation/extra_view_image": np.zeros((2, 8, 8, 3), dtype=np.uint8),
+    }
+    mapped = DualArmTcpRot6dInputs(main_image_key="base_0_rgb", pad_in_input=False)(
+        frame
+    )
+    absolute = np.tile(mapped["state"], (4, 1))
+    absolute[:, :3] += [0.05, -0.02, 0.03]
+    absolute[:, 13:19] = matrix_to_rot6d(Rotation.from_euler("y", 0.3).as_matrix())
+    absolute[:, [9, 19]] = [0.8, -0.5]
+    stats = {
+        key: NormStats(
+            mean=np.zeros(20),
+            std=np.ones(20),
+            q01=np.full(20, -2.0),
+            q99=np.full(20, 2.0),
+        )
+        for key in ["state", "actions"]
+    }
+    inputs = transforms.compose(
+        [
+            RigidBodyDeltaActions(DUAL_ARM_ROT6D_LAYOUT),
+            transforms.Normalize(stats, use_quantiles=True),
+            transforms.PadStatesAndActions(32),
+        ]
+    )
+    encoded = inputs({"state": mapped["state"].copy(), "actions": absolute.copy()})
+    assert encoded["state"].shape == (32,)
+    assert encoded["actions"].shape == (4, 32)
+    outputs = transforms.compose(
+        [
+            transforms.Unnormalize(stats, use_quantiles=True),
+            RigidBodyAbsoluteActions(DUAL_ARM_ROT6D_LAYOUT),
+            DualArmTcpRot6dOutputs(),
+        ]
+    )
+    recovered = outputs(encoded)["actions"]
+    np.testing.assert_allclose(recovered, absolute, atol=1e-5)
+
+
+def test_arx5_sft_eval_configs_agree(monkeypatch):
+    from hydra import compose, initialize_config_dir
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/sft"))
+    with initialize_config_dir(
+        version_base=None, config_dir=str(root / "examples/sft/config")
+    ):
+        sft = compose(config_name="realworld_sft_openpi_dual_arx5_tcp_rot6d")
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    for key in ("ARX5_SFT_CHECKPOINT", "ARX5_NORM_STATS", "ARX5_TASK_DESCRIPTION"):
+        monkeypatch.setenv(key, "test-placeholder")
+    with initialize_config_dir(
+        version_base=None, config_dir=str(root / "evaluations/realworld")
+    ):
+        evaluation = compose(config_name="realworld_dual_arx5_openpi_pi05_eval")
+    from rlinf.config import validate_only_eval_rollout_model
+    from rlinf.robotics import DualARX5Config
+
+    validate_only_eval_rollout_model(evaluation.rollout.model)
+    train_model, eval_model = sft.actor.model, evaluation.rollout.model
+    assert train_model.action_dim == eval_model.action_dim == 20
+    assert train_model.openpi.action_horizon == eval_model.openpi.action_horizon == 20
+    assert train_model.openpi.config_name == eval_model.openpi.config_name
+    assert (
+        train_model.openpi.discrete_state_input
+        is eval_model.openpi.discrete_state_input
+        is False
+    )
+    assert (
+        train_model.openpi_data.main_image_key
+        == eval_model.openpi_data.main_image_key
+        == evaluation.env.eval.main_image_key
+    )
+    hardware = evaluation.cluster.node_groups[0].hardware.configs[0]
+    DualARX5Config(**OmegaConf.to_container(hardware, resolve=True))
+    assert evaluation.env.eval.total_num_envs == 1
+    assert evaluation.cluster.component_placement.rollout == 0

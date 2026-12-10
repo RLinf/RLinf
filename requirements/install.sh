@@ -138,7 +138,7 @@ NO_ROOT=0
 NO_INSTALL_RLINF_CMD="--no-install-project"
 SUPPORTED_TARGETS=("embodied" "agentic" "docs")
 SUPPORTED_ENGINES=("sglang" "vllm" "phyai")
-SUPPORTED_MODELS=("openvla" "openvla-oft" "openpi" "psi0" "pi0_fast" "gr00t" "gr00t_n1d6" "gr00t_n1d7" "dexbotic" "starvla" "lingbotvla" "lingbotvlav2" "dreamzero" "fastwam" "cosmos3" "qwen3_vl" "abot_m0" "molmoact2" "evo1" "diffusion" "sglang")
+SUPPORTED_MODELS=("openvla" "openvla-oft" "openpi" "psi0" "pi0_fast" "gr00t" "gr00t_n1d6" "gr00t_n1d7" "dexbotic" "starvla" "lingbotvla" "lingbotvlav2" "dreamzero" "fastwam" "cosmos3" "openwam" "qwen3_vl" "abot_m0" "molmoact2" "evo1" "diffusion" "sglang")
 SUPPORTED_ENVS=("behavior" "maniskill_libero" "libero" "metaworld" "calvin" "isaaclab" "robocasa" "robocasa365" "franka" "franka-ros" "frankasim" "robotwin" "robodojo" "habitat" "opensora" "wan" "genesis" "geniesim" "xsquare_turtle2" "liberopro" "liberoplus" "roboverse" "embodichain" "d4rl" "mujoco_warp" "dosw1" "gim_arm" "so101" "lekiwi" "piper" "arx5" "yam" "dummy" "polaris" "supermimic" "simple" "robolab" "dexjoco")
 
 #=======================Utility Functions=======================
@@ -196,7 +196,7 @@ Common options:
                            system (/opt/rocm/.info/version, hipconfig, rocminfo). Composes
                            UV_TORCH_BACKEND=rocm<version>. Ignored on other platforms.
     --python <version>     Python version for the venv (e.g. 3.11.14). Defaults to 3.11.14,
-                           or 3.12.12 for agentic on the torch 2.11 stack.
+                           3.12 for arx5, or 3.12.12 for agentic on the torch 2.11 stack.
                            Must be >=3.10. Some envs (behavior, d4rl) require 3.10 and will override this.
     --use-mirror           Use mirrors for faster downloads. GitHub downloads go through
                            the proxy in the GITHUB_PREFIX environment variable
@@ -1735,7 +1735,7 @@ apply_model_default_torch() {
     local model_torch="-"
     case "$MODEL" in
         openpi)
-            if [ "$ENV_NAME" = "yam" ]; then
+            if [ "$ENV_NAME" = "yam" ] || [ "$ENV_NAME" = "arx5" ]; then
                 # OpenPI 0.1.1 requires torch 2.7.1; sync its matching vision/codec stack.
                 model_torch="2.7.1"
             fi
@@ -2668,6 +2668,20 @@ install_openvla_oft_model() {
 
 install_openpi_model() {
     case "$ENV_NAME" in
+        arx5)
+            if [ "$USER_SET_PYTHON" -eq 0 ]; then
+                # The distributed ARX5 SDK contains CPython 3.12 extensions.
+                PYTHON_VERSION="3.12"
+            fi
+            create_and_sync_venv
+            install_common_embodied_deps
+            install_arx5_env
+            # Resolve OpenPI against the ARX5 SDK NumPy 1.x bound and match
+            # transformers metadata to rlinf-transformer-openpi.
+            uv pip install "rlinf-openpi==0.1.1" "transformers==4.53.2" \
+                -r "$SCRIPT_DIR/embodied/envs/arx5.txt"
+            use_opencv_gui_wheel
+            ;;
         geniesim)
             create_and_sync_venv
             install_common_embodied_deps
@@ -3538,6 +3552,39 @@ install_cosmos3_model() {
     esac
 }
 
+install_openwam_deps() {
+    local openwam_path
+    openwam_path=$(clone_or_reuse_repo OPENWAM_PATH "$VENV_DIR/openwam" "${GITHUB_PREFIX}https://github.com/OpenWAM-Official/OpenWAM.git")
+    if [ -z "${OPENWAM_PATH:-}" ]; then
+        git -C "$openwam_path" checkout "${OPENWAM_GIT_REF:-a8992b613fdb5b1c4649f53b3a914379c49e3892}" >&2
+    fi
+
+    uv pip install -r "$SCRIPT_DIR/embodied/models/openwam.txt"
+    # --no-deps: OpenWAM pins transformers>=5.5 and deepspeed<0.19, neither of which
+    # it actually needs. See embodied/models/openwam.txt for the analysis.
+    uv pip install -e "$openwam_path" --no-deps
+}
+
+install_openwam_model() {
+    create_and_sync_venv
+    install_common_embodied_deps
+
+    case "$ENV_NAME" in
+        maniskill_libero|libero)
+            install_${ENV_NAME}_env
+            ;;
+        "")
+            ;;
+        *)
+            echo "Environment '$ENV_NAME' is not supported for OpenWAM model." >&2
+            exit 1
+            ;;
+    esac
+
+    install_openwam_deps
+    install_flash_attn
+}
+
 install_diffusion_model() {
     # PaddleOCR/PaddlePaddle 2.6 is used by the OCR reward and is tested with
     # Python 3.10 in the diffusion (generation) examples.
@@ -3617,13 +3664,16 @@ install_franka_ros_realworld_env() {
 install_env_only() {
     if [ "$ENV_NAME" = "d4rl" ] || [ "$ENV_NAME" = "simple" ]; then
         PYTHON_VERSION="3.10"
+    elif [ "$ENV_NAME" = "arx5" ] && [ "$USER_SET_PYTHON" -eq 0 ]; then
+        # The distributed ARX5 SDK contains CPython 3.12 extensions.
+        PYTHON_VERSION="3.12"
     fi
     create_and_sync_venv
     SKIP_ROS=${SKIP_ROS:-0}
     # A robot host trains in its env venv, so it takes the same embodied extra,
     # training dependencies and system libraries as a model install.
     case "$ENV_NAME" in
-        franka|franka-ros|so101|lekiwi|piper|dosw1|gim_arm|xsquare_turtle2|yam)
+        franka|franka-ros|so101|lekiwi|piper|dosw1|gim_arm|xsquare_turtle2|yam|arx5)
             install_common_embodied_deps
             ;;
     esac
@@ -4281,12 +4331,10 @@ install_franka_franky_env() {
 
 install_arx5_env() {
     local requirements="$SCRIPT_DIR/embodied/envs/arx5.txt"
-    uv sync --extra embodied --active "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
     uv pip install -r "$requirements"
     install_lerobot -r "$requirements"
     # Resolve Diffusers/Hub against the Transformers pin from the embodied extra.
     uv pip install "diffusers>=0.27.2,<0.40" "huggingface-hub>=0.34.0,<1.0"
-    uv pip check
     use_opencv_gui_wheel
 }
 
@@ -5078,6 +5126,9 @@ main() {
                     ;;
                 cosmos3)
                     install_cosmos3_model
+                    ;;
+                openwam)
+                    install_openwam_model
                     ;;
                 qwen3_vl)
                     install_qwen3_vl_model
