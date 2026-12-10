@@ -51,7 +51,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model psi0 --env simple
+         rlinf install embodied --model psi0 --env simple && source .venv/bin/activate
 
       **2. Download Checkpoint and Reset States**
 
@@ -99,7 +99,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model psi0 --env simple
+         rlinf install embodied --model psi0 --env simple && source .venv/bin/activate
 
       **2. Download Checkpoint and Reset States**
 

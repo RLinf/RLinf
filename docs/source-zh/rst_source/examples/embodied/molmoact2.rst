@@ -96,7 +96,7 @@ MolmoAct2 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model molmoact2 --env libero
+         rlinf install embodied --model molmoact2 --env libero && source .venv/bin/activate
 
       安装前设置 ``MOLMOACT2_LEROBOT_PATH``，可以复用已有的 `RLinf/lerobot <https://github.com/RLinf/lerobot/tree/RLinf/molmoact2-hf-inference>`__ checkout。
 

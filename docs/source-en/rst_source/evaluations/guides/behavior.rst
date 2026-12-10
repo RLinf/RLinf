@@ -43,7 +43,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env behavior
+         rlinf install embodied --model openpi --env behavior && source .venv/bin/activate
 
       **2. Download Isaac Sim 4.5, BEHAVIOR-1K Assets (>30 GB), and Checkpoint**
 
@@ -66,7 +66,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
          rlinf eval behavior_openpi_pi05_eval \
            rollout.model.model_path=./RLinf-Pi0-Behavior
 
-``rlinf eval`` fills ``OMNIGIBSON_DATASET_PATH``, ``OMNIGIBSON_KEY_PATH``, ``OMNIGIBSON_ASSET_PATH``, ``EXP_PATH``, and ``CARB_APP_PATH`` from ``ISAAC_PATH`` and ``OMNIGIBSON_DATA_PATH``. Convert third-party OpenPI checkpoints (such as OpenPI-Comet) to PyTorch format before setting ``rollout.model.model_path``; for OpenVLA-OFT, derive an eval YAML from ``examples/embodiment/config/`` (see :doc:`../reference/configuration`).
+``rlinf eval`` derives the OmniGibson and Isaac kit environment variables automatically from ``ISAAC_PATH`` and ``OMNIGIBSON_DATA_PATH``. Convert third-party OpenPI checkpoints (such as OpenPI-Comet) to PyTorch format before setting ``rollout.model.model_path``; for OpenVLA-OFT, derive an eval YAML from ``examples/embodiment/config/`` (see :doc:`../reference/configuration`).
 
 .. dropdown:: Hardware, Isaac Sim, and Example Configs
 
@@ -87,7 +87,9 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
         - ``behavior_r1pro``
         - π₀.₅ (``openpi``)
 
-   When ``evaluations/behavior/<config>.yaml`` is absent, ``rlinf eval`` falls back to ``examples/embodiment/config/`` only for eval-ready configs that define ``rollout.model`` (with ``model_type`` and ``num_action_chunks``). To evaluate a training-only config, rebind ``@actor.model`` to ``@rollout.model`` per :doc:`../reference/configuration`. Keep ``action_dim: 23``, ``num_action_chunks: 32``, and ``openpi.config_name: pi05_behavior`` aligned with training. Generic ``env.eval`` fields live in :ref:`env-eval-fields` (:doc:`../reference/configuration`).
+   When ``evaluations/behavior/<config>.yaml`` is absent, ``rlinf eval`` falls back to ``examples/embodiment/config/`` only for eval-ready configs defining ``rollout.model``. To evaluate a training-only config, rebind the model preset to ``@rollout.model`` per :doc:`../reference/configuration`.
+
+   Keep ``action_dim: 23``, ``num_action_chunks: 32``, and ``openpi.config_name: pi05_behavior`` aligned with training. Generic ``env.eval`` fields live in :ref:`env-eval-fields` (:doc:`../reference/configuration`).
 
 .. _behavior-eval-config:
 

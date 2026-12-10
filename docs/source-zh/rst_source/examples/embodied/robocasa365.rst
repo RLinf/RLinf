@@ -87,7 +87,7 @@ RoboCasa365 是 RLinf 中面向基准测试的厨房操作集成。与旧版 :do
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env robocasa365
+         rlinf install embodied --model openpi --env robocasa365 && source .venv/bin/activate
 
       **2a. 下载资源与模型**
 

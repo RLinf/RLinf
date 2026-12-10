@@ -120,7 +120,7 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model gr00t --env maniskill_libero
+         rlinf install embodied --model gr00t --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -173,7 +173,7 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model gr00t_n1d6 --env maniskill_libero
+         rlinf install embodied --model gr00t_n1d6 --env maniskill_libero && source .venv/bin/activate
 
       For **Huawei Ascend CANN**, add ``--platform ascend`` before ``embodied`` (see the **Huawei Ascend CANN** tab for container, driver, and OSMesa rendering setup).
 
@@ -207,7 +207,7 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model gr00t_n1d7 --env maniskill_libero
+         rlinf install embodied --model gr00t_n1d7 --env maniskill_libero && source .venv/bin/activate
 
       For **Huawei Ascend CANN**, add ``--platform ascend`` before ``embodied`` (see the **Huawei Ascend CANN** tab for container, driver, and OSMesa rendering setup).
 
@@ -274,7 +274,7 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
 
       .. code-block:: bash
 
-         rlinf install --platform amd --rocm 6.4 embodied --model gr00t --env libero
+         rlinf install --platform amd --rocm 6.4 embodied --model gr00t --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -300,7 +300,7 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
 
       .. code-block:: bash
 
-         rlinf install --platform amd --rocm 6.4 embodied --model gr00t --env maniskill_libero
+         rlinf install --platform amd --rocm 6.4 embodied --model gr00t --env maniskill_libero && source .venv/bin/activate
 
       Configure CPU simulation:
 
@@ -338,7 +338,7 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
 
       .. code-block:: bash
 
-         rlinf install --platform ascend embodied --model gr00t --env libero
+         rlinf install --platform ascend embodied --model gr00t --env libero && source .venv/bin/activate
 
       .. include:: _ascend_torch.rst
 
@@ -366,7 +366,7 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
 
       .. code-block:: bash
 
-         rlinf install --platform ascend embodied --model gr00t --env maniskill_libero
+         rlinf install --platform ascend embodied --model gr00t --env maniskill_libero && source .venv/bin/activate
 
       Configure CPU simulation:
 
@@ -396,7 +396,7 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
 
       .. code-block:: bash
 
-         rlinf install --platform musa embodied --model gr00t --env libero
+         rlinf install --platform musa embodied --model gr00t --env libero && source .venv/bin/activate
 
       **2. Download**
 

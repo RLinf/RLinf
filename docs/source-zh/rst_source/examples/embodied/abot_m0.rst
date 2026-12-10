@@ -99,7 +99,7 @@ ABot-M0 作为 VLA 策略接入 RLinf：适配层冻结预训练感知模块，�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model abot_m0 --env maniskill_libero
+         rlinf install embodied --model abot_m0 --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载资源与模型**
 
@@ -151,7 +151,7 @@ ABot-M0 作为 VLA 策略接入 RLinf：适配层冻结预训练感知模块，�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model abot_m0 --env liberoplus
+         rlinf install embodied --model abot_m0 --env liberoplus && source .venv/bin/activate
 
       **2. 下载资源与模型**
 

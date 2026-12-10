@@ -43,7 +43,7 @@ Install Isaac Sim 5.1.0 and source its ``setup_conda_env.sh`` in every new termi
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env polaris
+         rlinf install embodied --model openpi --env polaris && source .venv/bin/activate
 
       **2. Download Scenes and Model**
 
@@ -67,7 +67,7 @@ Install Isaac Sim 5.1.0 and source its ``setup_conda_env.sh`` in every new termi
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env polaris
+         rlinf install embodied --model openpi --env polaris && source .venv/bin/activate
 
       **2. Download Scenes and Model**
 

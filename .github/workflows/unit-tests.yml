@@ -12,7 +12,7 @@ jobs:
 
       - name: Create environment and install dependencies
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
@@ -102,7 +102,7 @@ jobs:
 
       - name: Create ROCm environment and install dependencies
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_LOCK_TIMEOUT=7200
@@ -201,7 +201,7 @@ jobs:
 
       - name: Create MUSA environment and install dependencies
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
@@ -271,7 +271,7 @@ jobs:
 
       - name: Create ROCm OpenVLA environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_LOCK_TIMEOUT=7200
@@ -301,7 +301,7 @@ jobs:
 
       - name: Create ROCm OpenVLA-OFT environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_LOCK_TIMEOUT=7200
@@ -331,7 +331,7 @@ jobs:
 
       - name: Create MUSA OpenVLA environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
@@ -362,7 +362,7 @@ jobs:
 
       - name: Create MUSA OpenVLA-OFT environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python

@@ -43,7 +43,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env libero
+         rlinf install embodied --model openpi --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -67,7 +67,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openvla-oft --env libero
+         rlinf install embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -91,7 +91,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model fastwam --env libero
+         rlinf install embodied --model fastwam --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -116,7 +116,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model molmoact2 --env libero
+         rlinf install embodied --model molmoact2 --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -140,7 +140,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model starvla --env libero
+         rlinf install embodied --model starvla --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -201,7 +201,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model dreamzero --env libero
+         rlinf install embodied --model dreamzero --env libero && source .venv/bin/activate
          git clone https://github.com/RLinf/dreamzero.git ../dreamzero
 
       **2. Download Checkpoints, WAN2.2 Components, and Generate LIBERO Metadata**
@@ -238,7 +238,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env libero
+         rlinf install embodied --model openpi --env libero && source .venv/bin/activate
          git clone --recursive https://github.com/RLinf/APXinf-robo.git ../APXinf-robo
          (cd ../APXinf-robo && pip install maturin && \
            CARGO_TARGET_DIR=target/wheel maturin build --release --features cuda \

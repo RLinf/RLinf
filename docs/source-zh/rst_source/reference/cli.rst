@@ -9,10 +9,12 @@ CLI 参考
 
    pip install rlinf-cli          # 或：uv tool install rlinf-cli
 
-所有子命令都会自动检测 ``.venv``，加载其 ``bin/activate`` 导出变量，并转发到当前 RLinf 仓库。也可以不全局安装，直接通过 ``uvx --from rlinf-cli rlinf <subcommand>`` 临时执行。
+各子命令按优先级解析目标虚拟环境（显式 ``--venv`` > 当前已激活的 ``VIRTUAL_ENV`` > 仓库根目录 ``.venv``），加载其 ``bin/activate`` 导出变量，并在当前 RLinf 仓库中执行。也可以不全局安装，直接用 ``uvx --from rlinf-cli rlinf <subcommand>`` 临时调用。
 
 子命令一览
 ----------
+
+``rlinf`` 提供 9 个子命令，覆盖环境管理、配方查找与任务启动；配合可选的 shell hook，``rlinf install`` 与 ``rlinf use`` 可以在当前终端直接激活虚拟环境。
 
 .. list-table::
    :header-rows: 1
@@ -21,17 +23,17 @@ CLI 参考
    * - 命令
      - 作用
    * - ``rlinf install``
-     - 调用 ``requirements/install.sh`` 创建 ``uv`` 虚拟环境，并自动安装 shell hook。
+     - 调用 ``requirements/install.sh`` 创建 ``uv`` 虚拟环境，并在交互终端中安装 shell hook。
    * - ``rlinf use``
      - 切换当前终端的虚拟环境（``--list`` 列出 ``.venv`` 与 ``.venv-*``）。
    * - ``rlinf shell-init``
-     - 安装（默认）、打印（``--print``）或卸载（``--uninstall``）自动激活环境用的 shell hook，支持 bash、zsh、fish 与 pwsh。
+     - 安装（默认）、打印（``--print``）或卸载（``--uninstall``）shell hook，支持 bash、zsh、fish 与 pwsh。
    * - ``rlinf doctor``
      - 检查 Python、仓库根目录、加速卡、EGL / Vulkan / OSMesa 渲染库、Ray 与 Hugging Face（追加 ``--network`` 检测 ``HF_ENDPOINT`` 连通性）。
    * - ``rlinf list``
      - 列出精选配方，或用 ``--all``、``--family``、``--mode``、``--env``、``--model``、``--search`` 筛选全部配方。
    * - ``rlinf show <target>``
-     - 查看配方的配置文件路径、入口脚本、节点数、放置方案、必需环境变量及启动命令（``--raw`` 输出原始 YAML）。
+     - 查看配方的配置文件路径、入口脚本、节点数、placement、必需环境变量及启动命令（``--raw`` 输出原始 YAML）。
    * - ``rlinf train <target>``
      - 启动训练配方或本地 YAML 文件，支持直接追加 Hydra 参数覆盖。
    * - ``rlinf eval <target>``
@@ -42,12 +44,14 @@ CLI 参考
 环境安装与切换
 --------------
 
+用 ``rlinf install`` 创建独立虚拟环境，再用 ``rlinf use`` 切换当前终端环境，或通过 ``--venv`` 为单条命令指定环境：
+
 .. code-block:: bash
 
    # 查看全部支持的目标、模型、环境、推理引擎与硬件平台
    rlinf install --list
 
-   # 安装默认 .venv（自动为后续新终端安装 shell hook）
+   # 安装默认 .venv（交互终端下自动安装 shell hook）
    rlinf install embodied --model openpi --env libero
 
    # 并存另一套环境栈
@@ -66,12 +70,14 @@ CLI 参考
 查找与校验配方
 --------------
 
+按条件检索内置配方、查看配置摘要，并在正式启动前校验 Hydra 组合结果：
+
 .. code-block:: bash
 
    # 浏览精选配方或按条件筛选全量目录
    rlinf list
    rlinf list --family embodied --env libero
-   rlinf list --search openpi pi05 -v
+   rlinf list --search "openpi pi05" -v
 
    # 查看元数据、必需环境变量或原始 YAML
    rlinf show libero_spatial_ppo_openpi_pi05
@@ -87,7 +93,7 @@ CLI 参考
 启动任务
 --------
 
-``rlinf train``、``rlinf eval`` 与 ``rlinf collect`` 均支持传入配方名（可带 ``<subgroup>/<name>`` 前缀）或本地 YAML 路径。末尾追加的 Hydra 参数覆盖会原样透传；透传原生标志时在前面加 ``--``。
+向启动子命令传入 ``rlinf list`` 中的配方名（可带 ``<subgroup>/<name>`` 前缀）或本地 YAML 路径。末尾追加的 Hydra 覆盖项会原样透传；透传原生标志时在前面加 ``--``。
 
 .. list-table::
    :header-rows: 1
@@ -98,7 +104,7 @@ CLI 参考
    * - ``--venv <dir>``
      - 使用 ``<dir>`` 中的 Python 解释器与激活环境启动任务。
    * - ``--placement <spec>``
-     - 覆盖 ``cluster.component_placement``：传入 ``--placement 0`` 或 ``--placement 0-3@a800`` 将全部组件共置，或多次传入 ``--placement actor,rollout=0@4090 --placement env=0@franka`` 按组件与异构/真机 ``node_group`` 分配（支持 ``<ranks>@<node_group>[,...]``，未提及的组件保留原配置）。
+     - 覆盖 ``cluster.component_placement``：传入 ``--placement 0`` 或 ``--placement 0-3@a800`` 让所有组件共用同一组 GPU，或多次传入 ``--placement actor,rollout=0@4090 --placement env=0@franka`` 按组件与异构/真机 ``node_group`` 分配（支持 ``<ranks>@<node_group>[,...]``，未提及的组件保留原配置）。
    * - ``--log-dir <dir>``
      - 显式指定 ``runner.logger.log_path``，覆盖默认带时间戳的 ``logs/`` 目录。
    * - ``--async``

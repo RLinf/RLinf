@@ -106,7 +106,7 @@ DAgger 工作原理
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env maniskill_libero
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
          hf download RLinf/RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT --local-dir ./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT
 
       在 ``examples/embodiment/config/libero_spatial_dagger_openpi.yaml``\ （在线 LeRobot 对应 ``libero_spatial_dagger_openpi_lerobot.yaml``）中填写学生和专家路径（rollout 会自动沿用 ``actor.model.model_path``）：
@@ -141,7 +141,7 @@ DAgger 工作原理
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env robotwin
+         rlinf install embodied --model openpi --env robotwin && source .venv/bin/activate
          hf download RLinf/RLinf-Pi0-RoboTwin-SFT-adjust_bottle --local-dir ./RLinf-Pi0-RoboTwin-SFT-adjust_bottle
 
       在 ``examples/embodiment/config/robotwin_adjust_bottle_dagger_openpi.yaml`` 中填写学生模型、专家模型和 RoboTwin 资产路径：
@@ -178,7 +178,7 @@ DAgger 工作原理
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env maniskill_libero
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       在 ``examples/embodiment/config/maniskill_dagger_mlp.yaml`` 中配置专家 checkpoint（可来自 :doc:`mlp` 的 PPO 训练结果）和可选学生 warm start：
 

@@ -87,7 +87,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openvla-oft --env maniskill_libero
+         rlinf install embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
          hf download RLinf/RLinf-OpenVLAOFT-LIBERO-130-Base-Lora --local-dir ./RLinf-OpenVLAOFT-LIBERO-130-Base-Lora
          hf download RLinf/RLinf-OpenVLAOFT-LIBERO-130 --local-dir ./RLinf-OpenVLAOFT-LIBERO-130
 

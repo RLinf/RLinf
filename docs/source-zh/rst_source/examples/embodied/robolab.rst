@@ -88,7 +88,7 @@ RoboLab 是基于 Isaac Sim 的机器人操作 benchmark，包含 120 个任务�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env robolab
+         rlinf install embodied --model openpi --env robolab && source .venv/bin/activate
 
       **2. 下载模型**
 

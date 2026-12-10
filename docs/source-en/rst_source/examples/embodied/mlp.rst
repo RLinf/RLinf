@@ -103,7 +103,7 @@ No pretrained checkpoint is needed; the MLP policy trains from scratch.
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env maniskill_libero
+         rlinf install embodied --env maniskill_libero && source .venv/bin/activate
 
       **2. Launch**
 
@@ -144,7 +144,7 @@ No pretrained checkpoint is needed; the MLP policy trains from scratch.
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env frankasim
+         rlinf install embodied --env frankasim && source .venv/bin/activate
 
       **2. Launch**
 

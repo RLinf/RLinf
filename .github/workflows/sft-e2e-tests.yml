@@ -12,12 +12,12 @@ jobs:
 
       - name: Create OpenWAM environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          bash requirements/install.sh embodied --model openwam --env libero
+          python3 -m rlinf.cli install embodied --model openwam --env libero
 
       - name: OpenWAM LIBERO FSDP SFT test
         timeout-minutes: 30
@@ -54,7 +54,7 @@ jobs:
 
       - name: Create dreamzero sft environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
@@ -114,7 +114,7 @@ jobs:
 
       - name: Create sft environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
@@ -152,7 +152,7 @@ jobs:
 
       - name: Create FastWAM environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
@@ -197,7 +197,7 @@ jobs:
 
       - name: Create sft environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
@@ -230,7 +230,7 @@ jobs:
 
       - name: Create vlm sft environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
@@ -278,7 +278,7 @@ jobs:
 
       - name: Create reward model environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
@@ -308,7 +308,7 @@ jobs:
 
       - name: Create Cosmos3 SFT and SGLang eval environments
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python

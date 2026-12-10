@@ -43,7 +43,7 @@ rlinf install embodied --env maniskill_libero
 rlinf train maniskill_ppo_mlp
 ```
 
-上述命令会在单张 GPU 上启动 ManiSkill3 PPO MLP 训练——`rlinf` 自动识别 `.venv` 并加载其环境变量，无需手动 `source .venv/bin/activate`。运行 `rlinf list` 可浏览配方，`rlinf doctor` 可检查本地环境。接下来可以阅读 [快速熟悉 RLinf](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/start/walkthrough.html) 了解框架与仓库结构，或直接浏览 [具身示例](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/index.html) 与 [智能体示例](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/agentic/index.html)。
+上述命令会在单张 GPU 上启动 ManiSkill3 PPO MLP 训练，`rlinf` 会自动识别 `.venv` 并加载其环境变量，无需手动 `source .venv/bin/activate`。运行 `rlinf list` 可浏览配方，`rlinf doctor` 可检查本地环境。接下来可以阅读 [快速熟悉 RLinf](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/start/walkthrough.html) 了解框架与仓库结构，或直接浏览 [具身示例](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/index.html) 与 [智能体示例](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/agentic/index.html)。
 
 ## 最新动态
 

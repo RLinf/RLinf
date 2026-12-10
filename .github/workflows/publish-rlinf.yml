@@ -1,12 +1,14 @@
 name: Publish rlinf to PyPI
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - "pyproject.toml"
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      allow_dev:
+        description: "Allow publishing .dev pre-release versions"
+        type: boolean
+        default: false
 
 concurrency:
   group: publish-rlinf
@@ -27,13 +29,19 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
 
-      - name: Check whether version is already published on PyPI
+      - name: Check whether version is eligible and unpublished on PyPI
         id: check_version
         shell: bash
+        env:
+          ALLOW_DEV: ${{ inputs.allow_dev || false }}
         run: |
           set -euo pipefail
           version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
+          if [[ "$version" == *".dev"* ]] && [ "${ALLOW_DEV}" != "true" ]; then
+            echo "Refusing to publish dev version '${version}' without allow_dev=true." >&2
+            exit 1
+          fi
           status="$(curl -s -o /dev/null -w "%{http_code}" "https://pypi.org/pypi/rlinf/${version}/json")"
           if [ "$status" = "200" ]; then
             echo "should_publish=false" >> "$GITHUB_OUTPUT"

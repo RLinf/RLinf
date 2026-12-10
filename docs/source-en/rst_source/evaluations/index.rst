@@ -117,7 +117,9 @@ Dedicated guides for world-action models served through RLinf's SGLang embodied 
 
 .. note::
 
-   **Config fallback:** If ``evaluations/<benchmark>/<config>.yaml`` does not exist, ``rlinf eval`` falls back to ``examples/embodiment/config/`` for eval-ready configs that define ``rollout.model`` (with ``model_type`` and ``num_action_chunks``). To evaluate a training-only config that defines only ``actor.model``, rebind ``@rollout.model`` per :doc:`reference/configuration`. Standard LIBERO, LIBERO-PRO, and LIBERO-PLUS are switched via environment variables (see :doc:`guides/libero`).
+   **Config fallback:** If ``evaluations/<benchmark>/<config>.yaml`` does not exist, ``rlinf eval`` falls back to ``examples/embodiment/config/`` for eval-ready configs defining ``rollout.model``.
+
+   To evaluate a training-only config that defines only ``actor.model``, rebind the model preset to ``@rollout.model`` per :doc:`reference/configuration`. Standard LIBERO, LIBERO-PRO, and LIBERO-PLUS are switched via environment variables (see :doc:`guides/libero`).
 
 Evaluation Architecture
 -----------------------

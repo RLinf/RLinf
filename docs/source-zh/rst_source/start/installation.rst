@@ -79,11 +79,13 @@
 
 .. tip::
 
-   **使用 ``rlinf`` 命令无需手动激活环境：** ``rlinf train``、``rlinf eval``、``rlinf collect`` 与 ``rlinf doctor`` 会自动识别 ``.venv``\ （或通过 ``--venv <dir>`` 指定目录）并加载其 ``bin/activate`` 导出变量。``rlinf install`` 还会自动安装 shell hook（支持 bash、zsh、fish、pwsh），后续新开的终端会自动激活 ``.venv`` 并支持用 ``rlinf use <venv>`` 切换环境，方便直接调用 ``hf``、``python`` 或 ``pytest``。完整 CLI 用法见 :doc:`../reference/cli`。
+   **使用 ``rlinf`` 命令无需手动激活：** ``rlinf`` 会自动识别 ``.venv``\ （或通过 ``--venv <dir>`` 指定目录）并加载其 ``bin/activate`` 导出变量。
+
+   **其他工具与 shell hook：** 交互终端中执行 ``rlinf install`` 会安装 shell hook（支持 bash、zsh、fish、pwsh），使 ``rlinf use <venv>`` 可在当前终端直接切换环境。运行 ``hf`` 或 ``python`` 等独立工具前，请重新加载终端或执行 ``source .venv/bin/activate``\ （详见 :doc:`../reference/cli`）。
 
    **国内镜像加速：** 在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
 
-   **不安装 ``rlinf-cli`` 时：** 所有 ``rlinf install ...`` 命令也可直接替换为 ``rlinf install ...``。
+   **不安装 ``rlinf-cli`` 时：** 所有 ``rlinf install ...`` 命令也可直接替换为 ``bash requirements/install.sh ...``。
 
 支持的模型、环境与硬件平台
 --------------------------

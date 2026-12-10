@@ -44,7 +44,7 @@
 
       .. code-block:: bash
 
-         source .venv/bin/activate   # 仅在当前终端尚未重新加载 shell hook 时需要
+         source .venv/bin/activate   # 激活 .venv，使 hf 命令可用
          hf download deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B --local-dir ./DeepSeek-R1-Distill-Qwen-1.5B
          hf download --repo-type dataset inclusionAI/AReaL-boba-Data --local-dir ./AReaL-boba-Data
          rlinf train qwen2.5-1.5b-single-gpu \

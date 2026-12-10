@@ -92,7 +92,7 @@ Franka π₀ SFT 与部署
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env franka
+         rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **测量目标位姿**
 

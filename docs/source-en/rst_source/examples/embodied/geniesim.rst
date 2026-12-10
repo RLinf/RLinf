@@ -128,7 +128,7 @@ GenieSim training runs across two nodes: install RLinf and launch training on th
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env geniesim
+         rlinf install embodied --model openpi --env geniesim && source .venv/bin/activate
 
       **2. Download**
 

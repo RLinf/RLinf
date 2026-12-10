@@ -88,7 +88,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env embodichain
+         rlinf install embodied --env embodichain && source .venv/bin/activate
 
       Use the installed package configs by default. To point at a local EmbodiChain checkout, set ``export EMBODICHAIN_PATH=/path/to/EmbodiChain``.
 

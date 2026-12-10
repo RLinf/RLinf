@@ -48,7 +48,7 @@ RLinf integrates FUSCO through patching, supporting MoE training with Megatron-L
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         rlinf install agentic && source .venv/bin/activate
 
          git clone https://github.com/infinigence/FUSCO.git
          cd FUSCO && python setup.py install && cd ..

@@ -43,7 +43,7 @@ Train a policy from D4RL offline datasets with IQL — no online environment int
 
       Offline
 
-| **You'll do:** install with D4RL → pick a config → run ``run_offline_rl.sh`` → watch ``eval/return``.
+| **You'll do:** install with D4RL → pick a config → run ``rlinf train`` → watch ``eval/return``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · D4RL datasets (downloaded on first run).
 
 Tasks
@@ -98,7 +98,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env d4rl
+         rlinf install embodied --env d4rl && source .venv/bin/activate
 
       The launch script sets ``MUJOCO_GL=egl`` and ``PYOPENGL_PLATFORM=egl`` by default for headless runs.
 
@@ -124,13 +124,13 @@ Setup and Run
       .. code-block:: bash
 
          # MuJoCo (default)
-         ./examples/embodiment/run_offline_rl.sh d4rl_iql_mujoco
+         rlinf train d4rl_iql_mujoco
 
          # AntMaze
-         ./examples/embodiment/run_offline_rl.sh d4rl_iql_antmaze
+         rlinf train d4rl_iql_antmaze
 
          # Kitchen / Adroit
-         ./examples/embodiment/run_offline_rl.sh d4rl_iql_kitchen_adroit
+         rlinf train d4rl_iql_kitchen_adroit
 
 .. dropdown:: Advanced configuration (optional)
 

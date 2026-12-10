@@ -121,7 +121,7 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openvla-oft --env libero
+         rlinf install embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -162,7 +162,7 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         rlinf install --platform amd --rocm 6.4 embodied --model openvla-oft --env libero
+         rlinf install --platform amd --rocm 6.4 embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -190,7 +190,7 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         rlinf install --platform amd --rocm 6.4 embodied --model openvla-oft --env maniskill_libero
+         rlinf install --platform amd --rocm 6.4 embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       Configure CPU simulation:
 
@@ -221,7 +221,7 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         rlinf install --platform ascend embodied --model openvla-oft --env libero
+         rlinf install --platform ascend embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       .. include:: _ascend_torch.rst
 
@@ -251,7 +251,7 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         rlinf install --platform ascend embodied --model openvla-oft --env maniskill_libero
+         rlinf install --platform ascend embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       Configure CPU simulation:
 
@@ -276,7 +276,7 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         rlinf install --platform musa embodied --model openvla-oft --env libero
+         rlinf install --platform musa embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       RLinf detects MUSA devices and assigns them through the same placement configuration used on other GPU backends.
 

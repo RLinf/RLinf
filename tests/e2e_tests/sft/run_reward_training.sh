@@ -11,4 +11,5 @@ shift 1 2>/dev/null || true
 
 export PYTHONPATH="${REPO_PATH}${PYTHONPATH:+:${PYTHONPATH}}"
 
-rlinf train --family reward "${REPO_PATH}/tests/e2e_tests/sft/${CONFIG}.yaml" "$@"
+PYTHON_BIN="$(command -v python || command -v python3)"
+"${PYTHON_BIN}" -m rlinf.cli train --family reward "${REPO_PATH}/tests/e2e_tests/sft/${CONFIG}.yaml" "$@"

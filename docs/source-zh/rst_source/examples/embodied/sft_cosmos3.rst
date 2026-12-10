@@ -49,7 +49,7 @@ Cosmos3 监督微调
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          unset PYTHONPATH
-         rlinf install embodied --model cosmos3 --env libero
+         rlinf install embodied --model cosmos3 --env libero && source .venv/bin/activate
          git clone https://github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
          export COSMOS_FRAMEWORK_PATH="$PWD/cosmos-framework"
 

@@ -101,7 +101,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env maniskill_libero
+         rlinf install embodied --env maniskill_libero && source .venv/bin/activate
 
       **2. Launch**
 
@@ -121,7 +121,7 @@ Setup and Run
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          export LIBFRANKA_VERSION=0.19.0
-         rlinf install embodied --env franka
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       **2. Launch**
 

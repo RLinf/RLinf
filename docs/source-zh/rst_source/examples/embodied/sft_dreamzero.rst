@@ -86,7 +86,7 @@ DreamZero 监督微调
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model dreamzero --env libero
+         rlinf install embodied --model dreamzero --env libero && source .venv/bin/activate
          git clone https://github.com/RLinf/dreamzero.git ../dreamzero
          export DREAMZERO_PATH="$(realpath ../dreamzero)"
 
@@ -188,7 +188,7 @@ DreamZero 监督微调
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install --platform ascend embodied --model dreamzero
+         rlinf install --platform ascend embodied --model dreamzero && source .venv/bin/activate
          git clone https://github.com/RLinf/dreamzero.git ../dreamzero
          export DREAMZERO_PATH="$(realpath ../dreamzero)"
 

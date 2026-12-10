@@ -76,7 +76,7 @@ Franka GELLO 遥操作
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env franka
+         rlinf install embodied --env franka && source .venv/bin/activate
 
          git clone https://github.com/wuphilipp/gello_software.git ../gello_software
          git -C ../gello_software submodule update --init third_party/DynamixelSDK

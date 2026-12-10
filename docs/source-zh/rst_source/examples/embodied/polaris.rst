@@ -104,7 +104,7 @@ PolaRiS 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env polaris
+         rlinf install embodied --model openpi --env polaris && source .venv/bin/activate
 
       下载 Isaac Sim 5.1.0 并初始化其 shell 环境：
 
@@ -155,7 +155,7 @@ PolaRiS 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env polaris
+         rlinf install embodied --model openpi --env polaris && source .venv/bin/activate
 
       下载 Isaac Sim 5.1.0 并初始化其 shell 环境：
 

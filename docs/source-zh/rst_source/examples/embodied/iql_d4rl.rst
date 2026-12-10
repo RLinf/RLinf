@@ -43,7 +43,7 @@ IQL (D4RL)
 
       离线
 
-| **你将完成：** 安装（含 D4RL）→ 选择配置 → 运行 ``run_offline_rl.sh`` → 观察 ``eval/return``。
+| **你将完成：** 安装（含 D4RL）→ 选择配置 → 运行 ``rlinf train`` → 观察 ``eval/return``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · D4RL 数据集（首次运行时自动下载）。
 
 任务
@@ -98,7 +98,7 @@ IQL 原理
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env d4rl
+         rlinf install embodied --env d4rl && source .venv/bin/activate
 
       启动脚本默认设置 ``MUJOCO_GL=egl`` 与 ``PYOPENGL_PLATFORM=egl``，便于无头运行。
 
@@ -124,13 +124,13 @@ IQL 原理
       .. code-block:: bash
 
          # MuJoCo（默认）
-         ./examples/embodiment/run_offline_rl.sh d4rl_iql_mujoco
+         rlinf train d4rl_iql_mujoco
 
          # AntMaze
-         ./examples/embodiment/run_offline_rl.sh d4rl_iql_antmaze
+         rlinf train d4rl_iql_antmaze
 
          # Kitchen / Adroit
-         ./examples/embodiment/run_offline_rl.sh d4rl_iql_kitchen_adroit
+         rlinf train d4rl_iql_kitchen_adroit
 
 .. dropdown:: 进阶配置（可选）
 

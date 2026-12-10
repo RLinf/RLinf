@@ -70,7 +70,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env yam
+         rlinf install embodied --model openpi --env yam && source .venv/bin/activate
 
       **Merge shards and compute norm stats on the YAM controller** (set ``YAM_COLLECTION`` to the run directory containing ``lerobot_dataset/``):
 

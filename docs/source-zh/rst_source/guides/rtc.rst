@@ -31,7 +31,7 @@ RTC 使用 ``软重叠引导``\ （soft overlap guidance）来平滑 chunk 边�
 .. code-block:: bash
 
    # 安装依赖
-   rlinf install embodied --model openpi --env maniskill_libero
+   rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
    # 下载模型
    hf download RLinf/RLinf-Pi05-LIBERO-SFT --local-dir ./RLinf-Pi05-LIBERO-SFT
@@ -129,13 +129,13 @@ RTC 将 ``wait_inference_time`` 从数秒降至约 2ms（接近零），几乎�
 
 .. code-block:: bash
 
-   rlinf install embodied --env franka
+   rlinf install embodied --env franka && source .venv/bin/activate
 
 训练节点安装
 
 .. code-block:: bash
 
-   rlinf install embodied --model openpi --env franka
+   rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
 下载模型
 

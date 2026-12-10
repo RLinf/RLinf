@@ -45,7 +45,7 @@ need to clone extra repositories or set ``PYTHONPATH``:
 
 .. code-block:: bash
 
-   rlinf install agentic
+   rlinf install agentic && source .venv/bin/activate
    python -c "from megatron.bridge import AutoBridge; print('Megatron-Bridge OK')"
 
 This creates a Python 3.12 virtual environment, installs ``megatron-bridge``

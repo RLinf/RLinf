@@ -36,6 +36,7 @@ from .catalog import (
     extract_component_placement,
     extract_required_env_vars,
 )
+from .shell import ACTIVATE_FILE_ENV
 
 _KEY_ENV_KEYS: tuple[str, ...] = (
     "REPO_PATH",
@@ -82,6 +83,15 @@ def _prepend_pythonpath(env: dict[str, str], paths: Sequence[str]) -> None:
     env["PYTHONPATH"] = os.pathsep.join(ordered)
 
 
+def _append_pythonpath(env: dict[str, str], paths: Sequence[str]) -> None:
+    existing = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    ordered: list[str] = []
+    for item in [*existing, *paths]:
+        if item and item not in ordered:
+            ordered.append(item)
+    env["PYTHONPATH"] = os.pathsep.join(ordered)
+
+
 def _apply_sim_env(env: dict[str, str], repo_root: Path) -> None:
     """Apply the same non-destructive defaults as ``examples/embodiment/sim_env.sh``."""
     env.setdefault("MUJOCO_GL", "egl")
@@ -117,6 +127,7 @@ def _build_env(
     base_env: Mapping[str, str],
 ) -> dict[str, str]:
     env = dict(base_env)
+    env.pop(ACTIVATE_FILE_ENV, None)
     env["REPO_PATH"] = str(repo_root)
     _prepend_pythonpath(env, [str(repo_root)])
 
@@ -155,11 +166,12 @@ def _build_env(
         env.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "1")
         env.setdefault("TOKENIZERS_PARALLELISM", "false")
         env.setdefault("RAY_DEDUP_LOGS", "0")
-        extra_paths = [str(repo_root / "examples")]
+        _prepend_pythonpath(env, [str(repo_root / "examples")])
         megatron_path = Path("/opt/Megatron-LM")
-        if megatron_path.is_dir():
-            extra_paths.append(str(megatron_path))
-        _prepend_pythonpath(env, extra_paths)
+        existing_pp = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+        has_megatron = any("megatron-lm" in p.lower() for p in existing_pp)
+        if megatron_path.is_dir() and not has_megatron:
+            _append_pythonpath(env, [str(megatron_path)])
     elif profile == "reward":
         env.setdefault("REWARD_PATH", str(repo_root / "examples/reward"))
         env.setdefault("EMBODIED_PATH", str(repo_root / "examples/reward"))
@@ -402,6 +414,12 @@ def _build_placement_overrides(
             "Use one form consistently."
         )
 
+    if importlib.util.find_spec("yaml") is None:
+        raise ValueError(
+            "PyYAML is required for '--placement' to inspect 'cluster.component_placement'. "
+            "Install an environment first ('rlinf install ...') or pass '--venv <dir>'."
+        )
+
     base_placement = extract_component_placement(recipe, repo_root) or {}
 
     if not any(has_eq):
@@ -460,10 +478,11 @@ def _build_placement_overrides(
         f"{_hydra_escape_key(str(k))}: {_hydra_format_value(v)}"
         for k, v in final_mapping.items()
     )
-    return [
-        "~cluster.component_placement",
-        f"+cluster.component_placement={{{entries}}}",
-    ]
+    overrides_out: list[str] = []
+    if base_placement:
+        overrides_out.append("~cluster.component_placement")
+    overrides_out.append(f"+cluster.component_placement={{{entries}}}")
+    return overrides_out
 
 
 def build_launch_plan(
@@ -517,8 +536,11 @@ def build_launch_plan(
 
     resolved_log_dir: Path | None = None
     resolved_log_file: Path | None = None
+    env_log_dir = env.get("RLINF_LOG_DIR", "").strip()
     if log_dir is not None:
         resolved_log_dir = log_dir.expanduser().resolve()
+    elif env_log_dir and not _has_override_key(overrides, "runner.logger.log_path"):
+        resolved_log_dir = Path(env_log_dir).expanduser().resolve()
     elif recipe.inject_log_path and not _has_override_key(
         overrides, "runner.logger.log_path"
     ):
@@ -580,6 +602,21 @@ def format_dry_run(plan: LaunchPlan) -> str:
             lines.append(f"export {key}={shlex.quote(plan.env[key])}")
     lines.append(shlex.join(plan.command))
     return "\n".join(lines) + "\n"
+
+
+def _normalize_returncode(rc: int) -> int:
+    """Convert negative POSIX signal return codes to ``128 + signum``."""
+    return 128 + (-rc) if rc < 0 else rc
+
+
+def _same_foreground_pgrp() -> bool:
+    """Return ``True`` when the current process shares the terminal foreground pgrp."""
+    if not hasattr(os, "tcgetpgrp") or not hasattr(os, "getpgrp"):
+        return False
+    try:
+        return sys.stdin.isatty() and os.tcgetpgrp(sys.stdin.fileno()) == os.getpgrp()
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def _format_duration(seconds: float) -> str:
@@ -719,6 +756,8 @@ def execute_launch_plan(
         stdout=subprocess.PIPE if log_handle is not None else None,
         stderr=subprocess.STDOUT if log_handle is not None else None,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
     )
 
@@ -731,24 +770,47 @@ def execute_launch_plan(
 
         prev_sigterm = signal.signal(signal.SIGTERM, _forward_sigterm)
 
+    def _drain_stdout() -> None:
+        if log_handle is None or proc.stdout is None:
+            return
+        for line in proc.stdout:
+            out.write(line)
+            out.flush()
+            log_handle.write(line)
+            log_handle.flush()
+
+    rc = 1
+    interrupted = False
     try:
-        if log_handle is not None and proc.stdout is not None:
-            for line in proc.stdout:
-                out.write(line)
-                out.flush()
-                log_handle.write(line)
-                log_handle.flush()
-        rc = proc.wait()
-    except KeyboardInterrupt:
-        if proc.poll() is None:
-            proc.send_signal(signal.SIGINT)
-        rc = proc.wait()
+        while True:
+            try:
+                _drain_stdout()
+                rc = proc.wait()
+                break
+            except KeyboardInterrupt:
+                if not interrupted:
+                    interrupted = True
+                    if proc.poll() is None and not _same_foreground_pgrp():
+                        proc.send_signal(signal.SIGINT)
+                else:
+                    if proc.poll() is None:
+                        proc.terminate()
     finally:
         if prev_sigterm is not None:
             signal.signal(signal.SIGTERM, prev_sigterm)
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        if proc.stdout is not None:
+            proc.stdout.close()
         if log_handle is not None:
             log_handle.close()
 
+    rc = _normalize_returncode(rc)
     elapsed = _format_duration(time.monotonic() - start_time)
     status_word = "Finished" if rc == 0 else f"Failed (exit {rc})"
     out.write(f"[rlinf] {status_word} in {elapsed}{log_note}\n")

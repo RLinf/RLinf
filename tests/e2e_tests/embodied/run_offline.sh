@@ -20,4 +20,5 @@ export MUJOCO_GL=${BACKEND}
 export PYOPENGL_PLATFORM=${BACKEND}
 export PYTHONPATH="${REPO_PATH}${PYTHONPATH:+:${PYTHONPATH}}"
 
-rlinf train --family offline_rl "${REPO_PATH}/tests/e2e_tests/embodied/${CONFIG}.yaml" "$@"
+PYTHON_BIN="$(command -v python || command -v python3)"
+"${PYTHON_BIN}" -m rlinf.cli train --family offline_rl --subgroup embodied "${REPO_PATH}/tests/e2e_tests/embodied/${CONFIG}.yaml" "$@"

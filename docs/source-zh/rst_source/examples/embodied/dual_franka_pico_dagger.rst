@@ -144,14 +144,14 @@
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          export LIBFRANKA_VERSION=0.19.0
-         rlinf install embodied --env franka
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       **训练与 Rollout 节点**\ （在线 DAgger GPU 节点）：
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env franka
+         rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **启动 PICO 数据流并在 env 节点验流**\ （确认数据正常后再启用机械臂）：
 

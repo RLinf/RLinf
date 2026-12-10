@@ -86,7 +86,7 @@ RoboDojo 支持 Linux x86_64 与 NVIDIA CUDA GPU（暂不支持纯 CPU、macOS �
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          export ROBODOJO_ASSETS_ROOT=$PWD/data/robodojo
-         rlinf install embodied --model openpi --env robodojo
+         rlinf install embodied --model openpi --env robodojo && source .venv/bin/activate
 
       **2. 下载资源与模型**
 
@@ -160,7 +160,7 @@ RoboDojo 支持 Linux x86_64 与 NVIDIA CUDA GPU（暂不支持纯 CPU、macOS �
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          export ROBODOJO_ASSETS_ROOT=$PWD/data/robodojo
-         rlinf install embodied --env robodojo
+         rlinf install embodied --env robodojo && source .venv/bin/activate
 
       **2. 下载资源**
 

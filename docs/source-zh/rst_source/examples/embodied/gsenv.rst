@@ -93,7 +93,7 @@ GSEnv（也称 ManiSkill-GS）将 ManiSkill 物理仿真与 3D Gaussian Splattin
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env maniskill_libero
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
          git clone -b v01 https://github.com/chenkang455/ManiSkill-GS.git
          uv pip install -e ./ManiSkill-GS
 

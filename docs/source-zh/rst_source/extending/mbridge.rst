@@ -39,7 +39,7 @@ MBridge 使用 RLinf 的 agentic 运行环境。``install.sh`` 会一并安装 M
 
 .. code-block:: bash
 
-   rlinf install agentic
+   rlinf install agentic && source .venv/bin/activate
    python -c "from megatron.bridge import AutoBridge; print('Megatron-Bridge OK')"
 
 该命令会创建 Python 3.12 虚拟环境，安装 ``megatron-bridge`` 0.5.0 与 ``nvidia-modelopt`` 0.45.0，并把 Megatron-LM ``core_r0.18.0`` 克隆到虚拟环境目录下，由 ``.venv/bin/activate`` 加入 ``PYTHONPATH``。如需复用已有的 Megatron-LM 目录，可在安装前设置 ``MEGATRON_PATH=<megatron_dir>``；``install.sh`` 会直接复用该目录且不切换分支，请自行确认其位于 ``core_r0.18.0``。

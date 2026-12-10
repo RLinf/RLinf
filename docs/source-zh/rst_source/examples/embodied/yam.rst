@@ -79,7 +79,7 @@ YAM PICO 数据采集
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env yam
+         rlinf install embodied --env yam && source .venv/bin/activate
 
       **2. 查询 CAN 接口、相机序列号与模型 XML**\ （只读查询，不会启用电机或图像流）：
 

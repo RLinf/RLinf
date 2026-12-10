@@ -43,7 +43,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env libero
+         rlinf install embodied --model openpi --env libero && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -67,7 +67,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openvla-oft --env libero
+         rlinf install embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -91,7 +91,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model fastwam --env libero
+         rlinf install embodied --model fastwam --env libero && source .venv/bin/activate
 
       **2. 下载模型与归一化统计**
 
@@ -116,7 +116,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model molmoact2 --env libero
+         rlinf install embodied --model molmoact2 --env libero && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -140,7 +140,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model starvla --env libero
+         rlinf install embodied --model starvla --env libero && source .venv/bin/activate
 
       **2. 下载模型与基座 VLM**
 
@@ -201,7 +201,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model dreamzero --env libero
+         rlinf install embodied --model dreamzero --env libero && source .venv/bin/activate
          git clone https://github.com/RLinf/dreamzero.git ../dreamzero
 
       **2. 下载权重、WAN2.2 组件并生成 LIBERO metadata**
@@ -238,7 +238,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env libero
+         rlinf install embodied --model openpi --env libero && source .venv/bin/activate
          git clone --recursive https://github.com/RLinf/APXinf-robo.git ../APXinf-robo
          (cd ../APXinf-robo && pip install maturin && \
            CARGO_TARGET_DIR=target/wheel maturin build --release --features cuda \

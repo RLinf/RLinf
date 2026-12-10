@@ -102,7 +102,7 @@ DSRL shares the OpenPI environment and model dependencies with :doc:`pi0`.
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env maniskill_libero
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
 

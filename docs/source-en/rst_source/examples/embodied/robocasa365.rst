@@ -91,7 +91,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env robocasa365
+         rlinf install embodied --model openpi --env robocasa365 && source .venv/bin/activate
 
       **2a. Download Assets & Checkpoint**
 

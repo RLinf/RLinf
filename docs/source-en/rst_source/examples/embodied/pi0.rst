@@ -119,7 +119,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env maniskill_libero
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -202,7 +202,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env maniskill_libero
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -284,7 +284,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env libero
+         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -312,7 +312,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env maniskill_libero
+         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       Configure CPU simulation:
 
@@ -337,7 +337,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         rlinf install --platform ascend embodied --model openpi --env libero
+         rlinf install --platform ascend embodied --model openpi --env libero && source .venv/bin/activate
 
       .. include:: _ascend_torch.rst
 
@@ -367,7 +367,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         rlinf install --platform ascend embodied --model openpi --env maniskill_libero
+         rlinf install --platform ascend embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       Configure CPU simulation:
 
@@ -392,7 +392,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         rlinf install --platform musa embodied --model openpi --env libero
+         rlinf install --platform musa embodied --model openpi --env libero && source .venv/bin/activate
 
       If a Transformers model path requests ``attn_implementation: flash_attention_2`` and Transformers cannot detect the vendor package, select ``sdpa`` instead.
 

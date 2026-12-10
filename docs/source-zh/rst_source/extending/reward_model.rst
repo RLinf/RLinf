@@ -252,7 +252,7 @@ train/eval 按 episode 划分，因此同一个 episode 中切出的窗口不会
 2. Reward Model 训练
 ^^^^^^^^^^^^^^^^^^^^
 
-RLinf 支持两条 reward 训练路径。``examples/reward/run_reward_training.sh`` 用于训练 ResNet 图像 reward model，``examples/sft/run_vlm_sft.sh`` 用于微调 VLM Trend reward model。
+RLinf 支持两条 reward 训练路径：``rlinf train reward_training`` 用于训练 ResNet 图像 reward model，使用 VLM SFT 配方运行 ``rlinf train`` 用于微调 VLM Trend reward model。
 
 2.1 在线 Reward Model 类型
 """"""""""""""""""""""""""
@@ -293,7 +293,7 @@ RLinf 支持两条 reward 训练路径。``examples/reward/run_reward_training.s
 
 .. note::
 
-   ``run_reward_training.sh`` 负责组织启动命令与日志目录；训练数据路径以 ``reward_training.yaml`` 中的 ``data.train_data_paths`` 和 ``data.val_data_paths`` 为准。
+   ``rlinf train reward_training`` 负责组织启动命令与日志目录；训练数据路径以 ``reward_training.yaml`` 中的 ``data.train_data_paths`` 和 ``data.val_data_paths`` 为准。
 
 2.2.2 配置 ResNet 模型
 ......................
@@ -741,8 +741,8 @@ ManiSkill PickCube3View 实验从独立评估成功率为 58.89% 的 policy chec
 完整工作流如下：
 
 1. 在环境配置中开启 ``data_collection``，并将数据保存为 ``pickle`` 格式。
-2. 对于 ResNet reward，使用 ``preprocess_reward_dataset.py`` 构建 ``train.pt`` / ``val.pt``，再用 ``run_reward_training.sh`` 训练。
-3. 对于 VLM Trend reward，使用 ``examples/reward/vlm_trend/preprocess_reward_dataset.py`` 构建双视角历史窗口数据，再用 ``run_vlm_sft.sh`` 微调。
+2. 对于 ResNet reward，使用 ``preprocess_reward_dataset.py`` 构建 ``train.pt`` / ``val.pt``，再用 ``rlinf train reward_training`` 训练。
+3. 对于 VLM Trend reward，使用 ``examples/reward/vlm_trend/preprocess_reward_dataset.py`` 构建双视角历史窗口数据，再用 ``rlinf train``\ （VLM SFT 配方）微调。
 4. 在 RL YAML 中开启 ``reward.use_reward_model=True``，并通过示例配置接入 reward worker 完成在线推理。
 
 

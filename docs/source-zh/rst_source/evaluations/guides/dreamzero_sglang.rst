@@ -45,7 +45,7 @@ DreamZero SGLang 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env libero --model dreamzero
+         rlinf install embodied --env libero --model dreamzero && source .venv/bin/activate
          pip install -e "./sglang/python[diffusion]"
 
       **2. 下载 LIBERO SFT Diffusers Checkpoint**

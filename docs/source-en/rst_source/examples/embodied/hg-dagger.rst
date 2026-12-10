@@ -98,7 +98,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         LIBFRANKA_VERSION=0.19.0 rlinf install embodied --env franka
+         LIBFRANKA_VERSION=0.19.0 rlinf install embodied --env franka && source .venv/bin/activate
 
       **2. Join the Ray cluster**
 
@@ -185,7 +185,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env franka
+         rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **2. Start the Ray head node**
 

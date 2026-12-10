@@ -88,7 +88,7 @@
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model <model> --env <env>
+         rlinf install embodied --model <model> --env <env> && source .venv/bin/activate
 
       **2. 下载模型**
 

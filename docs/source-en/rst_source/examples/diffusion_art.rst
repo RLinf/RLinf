@@ -108,7 +108,7 @@ Both ART configs use CPU OCR; see :doc:`video_models` for full shared setup note
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model diffusion
+         rlinf install embodied --model diffusion && source .venv/bin/activate
 
       **2. Download**
 
@@ -136,7 +136,7 @@ Both ART configs use CPU OCR; see :doc:`video_models` for full shared setup note
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model diffusion
+         rlinf install embodied --model diffusion && source .venv/bin/activate
 
       **2. Download**
 
@@ -370,7 +370,7 @@ The reported runs use four NVIDIA A800 80 GB GPUs. The configurations colocate a
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -384,14 +384,14 @@ The reported runs use four NVIDIA A800 80 GB GPUs. The configurations colocate a
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_object_0_art_openpi \
+         rlinf train libero_object_0_art_openpi \
            actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT
 
       For Spatial task 6 with state clusters:
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_0_art_cluster_openpi \
+         rlinf train libero_spatial_0_art_cluster_openpi \
            actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT \
            'env.train.task_id_filter=[6]' 'env.eval.task_id_filter=[6]'
 
@@ -403,7 +403,7 @@ The reported runs use four NVIDIA A800 80 GB GPUs. The configurations colocate a
 
    .. code-block:: bash
 
-      bash examples/embodiment/run_embodiment.sh libero_object_0_art_openpi \
+      rlinf train libero_object_0_art_openpi \
         actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT \
         env.train.total_num_envs=64 actor.global_batch_size=1536 \
         runner.val_check_interval=-1 runner.save_interval=10
@@ -418,7 +418,7 @@ The reported runs use four NVIDIA A800 80 GB GPUs. The configurations colocate a
 
    .. code-block:: bash
 
-      bash examples/embodiment/run_embodiment.sh libero_spatial_0_art_openpi \
+      rlinf train libero_spatial_0_art_openpi \
         actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT \
         runner.max_steps=200 runner.max_epochs=200 \
         env.train.task_id_filter=null env.eval.task_id_filter=null \

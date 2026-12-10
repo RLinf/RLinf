@@ -82,14 +82,14 @@ Start from the :doc:`RLinf installation prerequisites
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model diffusion
+         rlinf install embodied --model diffusion && source .venv/bin/activate
 
    .. tab-item:: GPU OCR (Wan NFT)
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model diffusion --paddle-gpu
+         rlinf install embodied --model diffusion --paddle-gpu && source .venv/bin/activate
 
 The installer creates a Python 3.10 environment with Diffusers, PEFT,
 Transformers, and PaddleOCR (``--paddle-gpu`` supports CUDA 11.x/12.x for Wan
@@ -123,7 +123,7 @@ access terms on Hugging Face first if using SD3.5):
 
          hf download Wan-AI/Wan2.2-TI2V-5B-Diffusers --local-dir ./Wan2.2-TI2V-5B-Diffusers
 
-Pass the downloaded checkpoint and dataset paths directly via Hydra CLI overrides when launching ``run_diffusion.sh`` (or update ``actor.model.model_path``, ``env.train.dataset.path``, and ``env.eval.dataset.path`` in the YAML):
+Pass the downloaded checkpoint and dataset paths directly via Hydra CLI overrides when launching ``rlinf train`` (or update ``actor.model.model_path``, ``env.train.dataset.path``, and ``env.eval.dataset.path`` in the YAML):
 
 .. code-block:: bash
 

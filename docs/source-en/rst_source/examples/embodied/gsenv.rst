@@ -97,7 +97,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env maniskill_libero
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
          git clone -b v01 https://github.com/chenkang455/ManiSkill-GS.git
          uv pip install -e ./ManiSkill-GS
 

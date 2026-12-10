@@ -267,8 +267,8 @@ mixed across splits.
 2. Reward Model Training
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
-RLinf supports two reward training paths. ``examples/reward/run_reward_training.sh``
-trains the ResNet image reward model, while ``examples/sft/run_vlm_sft.sh``
+RLinf supports two reward training paths: ``rlinf train reward_training``
+trains the ResNet image reward model, while ``rlinf train`` with a VLM SFT config
 fine-tunes a VLM reward model such as the VLM Trend reward model.
 
 2.1 Online Reward Model Types
@@ -315,7 +315,7 @@ Before training, edit ``examples/reward/config/reward_training.yaml`` so it poin
 
 .. note::
 
-   ``run_reward_training.sh`` prepares the launch command and log directory;
+   ``rlinf train reward_training`` prepares the launch command and log directory;
    dataset paths come from ``data.train_data_paths`` and ``data.val_data_paths``
    in ``reward_training.yaml``.
 
@@ -846,8 +846,8 @@ reached 81.25%. In-training validation matched the independent
 The full workflow is:
 
 1. Enable ``data_collection`` in the environment config and save raw data in ``pickle`` format.
-2. For ResNet rewards, use ``preprocess_reward_dataset.py`` to build ``train.pt`` / ``val.pt`` and train with ``run_reward_training.sh``.
-3. For VLM Trend rewards, use ``examples/reward/vlm_trend/preprocess_reward_dataset.py`` to build dual-view history-window data and fine-tune with ``run_vlm_sft.sh``.
+2. For ResNet rewards, use ``preprocess_reward_dataset.py`` to build ``train.pt`` / ``val.pt`` and train with ``rlinf train reward_training``.
+3. For VLM Trend rewards, use ``examples/reward/vlm_trend/preprocess_reward_dataset.py`` to build dual-view history-window data and fine-tune with ``rlinf train`` (VLM SFT recipe).
 4. Enable ``reward.use_reward_model=True`` in your RL YAML and plug the trained reward worker into online RL inference.
 
 

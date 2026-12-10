@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import importlib.metadata
+import importlib.util
 import json
 import os
 import subprocess
@@ -50,7 +51,7 @@ from .launcher import (
     load_venv_activate_env,
     resolve_venv_python,
 )
-from .shell import SUPPORTED_SHELLS, handle_shell_init, handle_use
+from .shell import ACTIVATE_FILE_ENV, SUPPORTED_SHELLS, handle_shell_init, handle_use
 
 _KNOWN_LAUNCH_FLAGS: tuple[str, ...] = (
     "--family",
@@ -100,6 +101,7 @@ def _get_version() -> str:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rlinf",
+        allow_abbrev=False,
         description=(
             "Thin unified CLI for discovering, inspecting, checking, and "
             "launching RLinf training, evaluation, and data collection runs."
@@ -252,6 +254,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="List discovered virtual environments (.venv, .venv-*).",
     )
+    use_parser.add_argument(
+        "--no-shell-hook",
+        action="store_true",
+        help="Skip installing the rlinf shell hook into your shell rc file.",
+    )
 
     # rlinf shell-init
     shell_init_parser = subparsers.add_parser(
@@ -306,7 +313,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     list_parser.add_argument(
         "--search",
-        help="Filter recipes by space-separated tokens across family, mode, subgroup, and name.",
+        nargs="+",
+        help="Filter recipes by one or more space-separated tokens across family, mode, subgroup, and name.",
     )
     list_parser.add_argument(
         "-v",
@@ -345,6 +353,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional subgroup (e.g. searchr1, wideseek_r1, libero).",
     )
     show_parser.add_argument(
+        "--venv",
+        type=Path,
+        help="Virtual environment directory used for YAML inspection when PyYAML is unavailable.",
+    )
+    show_parser.add_argument(
         "--raw",
         action="store_true",
         help="Print the raw YAML configuration file.",
@@ -360,6 +373,7 @@ def _build_parser() -> argparse.ArgumentParser:
     def _add_launch_subparser(name: str, help_text: str) -> argparse.ArgumentParser:
         sub = subparsers.add_parser(
             name,
+            allow_abbrev=False,
             help=help_text,
             description=(
                 f"{help_text} Any extra Hydra overrides (e.g. runner.max_epochs=10, "
@@ -468,7 +482,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def _validate_forwarded_overrides(overrides: list[str]) -> None:
     """Catch mistyped CLI flags (like ``--dr-run``) before forwarding to Hydra."""
     for token in overrides:
-        if not token.startswith("-") or "=" in token:
+        if not token.startswith("-"):
             continue
         flag_name = token.split("=", 1)[0]
         if flag_name in _HYDRA_CLI_FLAGS:
@@ -620,8 +634,9 @@ def _handle_list(
 ) -> int:
     root = find_repo_root(repo_root)
     all_recipes = discover_recipes(root)
+    search_query = " ".join(args.search) if args.search else None
     has_filters = any(
-        [args.all, args.family, args.mode, args.env, args.model, args.search]
+        [args.all, args.family, args.mode, args.env, args.model, search_query]
     )
     featured_only = not has_filters
     selected = filter_recipes(
@@ -631,7 +646,7 @@ def _handle_list(
         mode=RecipeMode(args.mode) if args.mode else None,
         env=args.env,
         model=args.model,
-        search=args.search,
+        search=search_query,
     )
     if args.as_json:
         payload = [
@@ -665,6 +680,7 @@ def _handle_show(
     *,
     repo_root: Path | None,
     stream: TextIO,
+    err_stream: TextIO,
 ) -> int:
     root = find_repo_root(repo_root)
     spec = resolve_recipe_any_mode(
@@ -679,6 +695,14 @@ def _handle_show(
         stream.flush()
         return 0
 
+    if importlib.util.find_spec("yaml") is None:
+        err_stream.write(
+            "[rlinf] warning: PyYAML is not installed in the current Python; "
+            "YAML metadata fields (placement, nodes, model, env vars) are unavailable. "
+            "Run 'rlinf install ...' or pass '--venv <dir>'.\n"
+        )
+        err_stream.flush()
+
     info = inspect_recipe(spec, root)
     if args.as_json:
         stream.write(json.dumps(info, indent=2) + "\n")
@@ -686,6 +710,83 @@ def _handle_show(
         stream.write(_format_show_summary(info))
     stream.flush()
     return 0
+
+
+def _build_delegated_env(
+    *,
+    resolved_venv: Path | None,
+    repo_root: Path | None,
+    marker_env: str,
+) -> dict[str, str]:
+    child_env = (
+        load_venv_activate_env(resolved_venv, os.environ)
+        if resolved_venv is not None
+        else dict(os.environ)
+    )
+    child_env.pop(ACTIVATE_FILE_ENV, None)
+    child_env[marker_env] = "1"
+    import_root = (
+        repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
+    )
+    if repo_root is not None:
+        child_env["REPO_PATH"] = str(repo_root)
+        child_env.setdefault("RLINF_REPO_PATH", str(repo_root))
+    existing_pp = child_env.get("PYTHONPATH", "")
+    child_env["PYTHONPATH"] = (
+        f"{import_root}{os.pathsep}{existing_pp}" if existing_pp else str(import_root)
+    )
+    return child_env
+
+
+def _maybe_delegate_for_yaml(
+    raw_args: list[str],
+    args: argparse.Namespace,
+    *,
+    repo_root: Path | None,
+    custom_streams: bool,
+    stream: TextIO,
+    err_stream: TextIO,
+) -> int | None:
+    """Re-exec into the resolved venv Python when PyYAML is missing in the launcher."""
+    if os.environ.get("_RLINF_CLI_DELEGATED") == "1":
+        return None
+    if importlib.util.find_spec("yaml") is not None:
+        return None
+    if args.command == "show" and getattr(args, "raw", False):
+        return None
+
+    root = find_repo_root(repo_root)
+    target_py, resolved_venv = resolve_venv_python(
+        root, venv=getattr(args, "venv", None)
+    )
+    if os.path.abspath(target_py) == os.path.abspath(sys.executable):
+        return None
+
+    child_env = _build_delegated_env(
+        resolved_venv=resolved_venv,
+        repo_root=root,
+        marker_env="_RLINF_CLI_DELEGATED",
+    )
+    cmd = [target_py, "-m", "rlinf.cli", *raw_args]
+    if not custom_streams and os.name == "posix":
+        os.execve(target_py, cmd, child_env)
+
+    proc = subprocess.run(
+        cmd,
+        env=child_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.stdout:
+        stream.write(proc.stdout)
+        stream.flush()
+    if proc.stderr:
+        err_stream.write(proc.stderr)
+        err_stream.flush()
+    return proc.returncode
 
 
 def _handle_doctor(
@@ -700,42 +801,42 @@ def _handle_doctor(
             root = find_repo_root(repo_root)
         except FileNotFoundError:
             root = None
+        target_py: str | None = None
+        resolved_venv: Path | None = None
         if root is not None:
             target_py, resolved_venv = resolve_venv_python(root, venv=args.venv)
-            if os.path.abspath(target_py) != os.path.abspath(sys.executable):
-                child_env = (
-                    load_venv_activate_env(resolved_venv, os.environ)
-                    if resolved_venv is not None
-                    else dict(os.environ)
-                )
-                child_env["_RLINF_DOCTOR_DELEGATED"] = "1"
-                child_env["REPO_PATH"] = str(root)
-                existing_pp = child_env.get("PYTHONPATH", "")
-                child_env["PYTHONPATH"] = (
-                    f"{root}{os.pathsep}{existing_pp}" if existing_pp else str(root)
-                )
-                cmd = [target_py, "-m", "rlinf.cli", "doctor"]
-                if args.network:
-                    cmd.append("--network")
-                if args.as_json:
-                    cmd.append("--json")
-                proc = subprocess.run(
-                    cmd,
-                    env=child_env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if proc.stdout:
-                    stream.write(proc.stdout)
-                    stream.flush()
-                if proc.stderr:
-                    err_stream.write(proc.stderr)
-                    err_stream.flush()
-                return proc.returncode
         elif args.venv is not None:
-            # Explicit --venv outside a repo checkout still validates the path.
-            resolve_venv_python(Path.cwd(), venv=args.venv)
+            target_py, resolved_venv = resolve_venv_python(Path.cwd(), venv=args.venv)
+
+        if target_py is not None and os.path.abspath(target_py) != os.path.abspath(
+            sys.executable
+        ):
+            child_env = _build_delegated_env(
+                resolved_venv=resolved_venv,
+                repo_root=root,
+                marker_env="_RLINF_DOCTOR_DELEGATED",
+            )
+            cmd = [target_py, "-m", "rlinf.cli", "doctor"]
+            if args.network:
+                cmd.append("--network")
+            if args.as_json:
+                cmd.append("--json")
+            proc = subprocess.run(
+                cmd,
+                env=child_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if proc.stdout:
+                stream.write(proc.stdout)
+                stream.flush()
+            if proc.stderr:
+                err_stream.write(proc.stderr)
+                err_stream.flush()
+            return proc.returncode
 
     return render_doctor(
         repo_root=repo_root,
@@ -799,6 +900,7 @@ def main(
     Returns:
         Process exit code (``0`` on success, non-zero on error).
     """
+    custom_streams = stream is not None or err_stream is not None
     out = sys.stdout if stream is None else stream
     err = sys.stderr if err_stream is None else err_stream
     parser = _build_parser()
@@ -845,6 +947,7 @@ def main(
             return handle_use(
                 args.venv,
                 list_venvs=args.list_venvs,
+                auto_install_shell_hook=not args.no_shell_hook,
                 repo_root=resolved_root,
                 stream=out,
                 err_stream=err,
@@ -859,8 +962,19 @@ def main(
             )
         if args.command == "list":
             return _handle_list(args, repo_root=repo_root, stream=out)
+        if args.command in {"show", "train", "eval", "collect"}:
+            delegated_rc = _maybe_delegate_for_yaml(
+                raw_args,
+                args,
+                repo_root=repo_root,
+                custom_streams=custom_streams,
+                stream=out,
+                err_stream=err,
+            )
+            if delegated_rc is not None:
+                return delegated_rc
         if args.command == "show":
-            return _handle_show(args, repo_root=repo_root, stream=out)
+            return _handle_show(args, repo_root=repo_root, stream=out, err_stream=err)
         if args.command == "doctor":
             return _handle_doctor(
                 args,

@@ -86,7 +86,7 @@ Franka-Sim 是基于 `SERL <https://rail-berkeley.github.io/serl/docs/sim_quick_
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openvla --env frankasim
+         rlinf install embodied --model openvla --env frankasim && source .venv/bin/activate
 
       **2. 下载模型**
 

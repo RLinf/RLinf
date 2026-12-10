@@ -101,7 +101,7 @@ Franka 奖励模型
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env franka
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       **2. 采集专家演示与奖励标注数据**
 
@@ -187,7 +187,7 @@ Franka 奖励模型
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env franka
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       **2. 采集双视角轨迹**
 

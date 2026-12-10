@@ -110,7 +110,7 @@ Search-R1 强化学习训练
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         rlinf install agentic && source .venv/bin/activate
 
       **2. 下载模型与数据**
 
@@ -174,7 +174,7 @@ Search-R1 强化学习训练
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         rlinf install agentic && source .venv/bin/activate
 
       **2. 下载模型与数据**
 

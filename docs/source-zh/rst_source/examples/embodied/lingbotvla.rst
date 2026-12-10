@@ -101,7 +101,7 @@ LingbotVLA 1.0 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model lingbotvla --env robotwin
+         rlinf install embodied --model lingbotvla --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support
          (cd RoboTwin && bash script/_download_assets.sh)
 
@@ -166,7 +166,7 @@ LingbotVLA 1.0 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model lingbotvla --env robotwin
+         rlinf install embodied --model lingbotvla --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support
          (cd RoboTwin && bash script/_download_assets.sh)
 

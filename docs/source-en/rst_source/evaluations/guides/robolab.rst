@@ -43,7 +43,7 @@ Requires Linux, Python 3.11, ``uv``, and an NVIDIA GPU with a working Vulkan dri
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env robolab
+         rlinf install embodied --model openpi --env robolab && source .venv/bin/activate
 
       **2. Download Model**
 
@@ -67,7 +67,7 @@ Requires Linux, Python 3.11, ``uv``, and an NVIDIA GPU with a working Vulkan dri
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env robolab
+         rlinf install embodied --model openpi --env robolab && source .venv/bin/activate
 
       **2. Download Model**
 

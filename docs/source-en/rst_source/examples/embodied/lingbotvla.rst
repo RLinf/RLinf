@@ -105,7 +105,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model lingbotvla --env robotwin
+         rlinf install embodied --model lingbotvla --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support
          (cd RoboTwin && bash script/_download_assets.sh)
 
@@ -170,7 +170,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model lingbotvla --env robotwin
+         rlinf install embodied --model lingbotvla --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support
          (cd RoboTwin && bash script/_download_assets.sh)
 

@@ -95,7 +95,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env metaworld
+         rlinf install embodied --model openpi --env metaworld && source .venv/bin/activate
 
       **2. Download**
 
@@ -138,7 +138,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env metaworld
+         rlinf install embodied --model openpi --env metaworld && source .venv/bin/activate
 
       **2. Download**
 
@@ -178,7 +178,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openvla-oft --env metaworld
+         rlinf install embodied --model openvla-oft --env metaworld && source .venv/bin/activate
 
       **2. Download**
 

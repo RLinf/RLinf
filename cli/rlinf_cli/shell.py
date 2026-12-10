@@ -34,43 +34,65 @@ HOOK_END = "# <<< rlinf shell hook <<<"
 
 _POSIX_HOOK = f"""{HOOK_START}
 rlinf() {{
-  local _rlinf_act_file=""
-  local _rlinf_rc=0
-  _rlinf_act_file="$(mktemp "${{TMPDIR:-/tmp}}/rlinf-activate.XXXXXX" 2>/dev/null || true)"
-  if [ -n "$_rlinf_act_file" ]; then
-    {ACTIVATE_FILE_ENV}="$_rlinf_act_file" command rlinf "$@"
-    _rlinf_rc=$?
-    if [ "$_rlinf_rc" -eq 0 ] && [ -s "$_rlinf_act_file" ]; then
-      local _rlinf_venv=""
-      IFS= read -r _rlinf_venv < "$_rlinf_act_file"
-      if [ -n "$_rlinf_venv" ] && [ -f "$_rlinf_venv/bin/activate" ]; then
-        . "$_rlinf_venv/bin/activate"
+  case "${{1:-}}" in
+    use|install)
+      local _rlinf_act_file=""
+      local _rlinf_rc=0
+      _rlinf_act_file="$(mktemp "${{TMPDIR:-/tmp}}/rlinf-activate.XXXXXX" 2>/dev/null || true)"
+      if [ -n "$_rlinf_act_file" ]; then
+        trap 'rm -f "$_rlinf_act_file"' INT
+        {ACTIVATE_FILE_ENV}="$_rlinf_act_file" command rlinf "$@" || _rlinf_rc=$?
+        trap - INT
+        if [ "$_rlinf_rc" -eq 0 ] && [ -s "$_rlinf_act_file" ]; then
+          local _rlinf_venv=""
+          IFS= read -r _rlinf_venv < "$_rlinf_act_file" || true
+          rm -f "$_rlinf_act_file"
+          if [ -n "$_rlinf_venv" ] && [ -f "$_rlinf_venv/bin/activate" ]; then
+            set --
+            . "$_rlinf_venv/bin/activate"
+          fi
+        else
+          rm -f "$_rlinf_act_file"
+        fi
+      else
+        command rlinf "$@" || _rlinf_rc=$?
       fi
-    fi
-    rm -f "$_rlinf_act_file"
-  else
-    command rlinf "$@"
-    _rlinf_rc=$?
-  fi
-  return "$_rlinf_rc"
+      return "$_rlinf_rc"
+      ;;
+    *)
+      command rlinf "$@"
+      ;;
+  esac
 }}
 {HOOK_END}"""
 
 _FISH_HOOK = f"""{HOOK_START}
-function rlinf --wraps=rlinf --description "RLinf CLI with automatic venv activation"
-    set -l _rlinf_tmp (set -q TMPDIR; and echo $TMPDIR; or echo /tmp)
-    set -l _rlinf_act_file (mktemp "$_rlinf_tmp/rlinf-activate.XXXXXX" 2>/dev/null)
-    if test -n "$_rlinf_act_file"
-        env {ACTIVATE_FILE_ENV}="$_rlinf_act_file" command rlinf $argv
-        set -l _rlinf_rc $status
-        if test $_rlinf_rc -eq 0 -a -s "$_rlinf_act_file"
-            set -l _rlinf_venv (string trim -- (cat "$_rlinf_act_file"))
-            if test -n "$_rlinf_venv" -a -f "$_rlinf_venv/bin/activate.fish"
-                source "$_rlinf_venv/bin/activate.fish"
-            end
+function rlinf --wraps=rlinf --description "RLinf CLI with venv activation for install/use"
+    if test (count $argv) -ge 1; and contains -- $argv[1] use install
+        set -l _rlinf_tmp /tmp
+        if test -n "$TMPDIR"
+            set _rlinf_tmp "$TMPDIR"
         end
-        rm -f "$_rlinf_act_file"
-        return $_rlinf_rc
+        set -l _rlinf_act_file (mktemp "$_rlinf_tmp/rlinf-activate.XXXXXX" 2>/dev/null)
+        if test -n "$_rlinf_act_file"
+            begin
+                set -lx {ACTIVATE_FILE_ENV} "$_rlinf_act_file"
+                command rlinf $argv
+            end
+            set -l _rlinf_rc $status
+            if test $_rlinf_rc -eq 0 -a -s "$_rlinf_act_file"
+                set -l _rlinf_venv (string trim -- (cat "$_rlinf_act_file"))
+                rm -f "$_rlinf_act_file"
+                if test -n "$_rlinf_venv" -a -f "$_rlinf_venv/bin/activate.fish"
+                    source "$_rlinf_venv/bin/activate.fish"
+                end
+            else
+                rm -f "$_rlinf_act_file"
+            end
+            return $_rlinf_rc
+        else
+            command rlinf $argv
+        end
     else
         command rlinf $argv
     end
@@ -79,24 +101,30 @@ end
 
 _PWSH_HOOK = f"""{HOOK_START}
 function rlinf {{
+    $bin = (Get-Command rlinf -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    if ($args.Count -eq 0 -or ($args[0] -ne "use" -and $args[0] -ne "install")) {{
+        & $bin @args
+        return
+    }}
     $actFile = [System.IO.Path]::GetTempFileName()
     $prev = $env:{ACTIVATE_FILE_ENV}
     $env:{ACTIVATE_FILE_ENV} = $actFile
     $rc = 0
     try {{
-        $bin = (Get-Command rlinf -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
         & $bin @args
         $rc = $LASTEXITCODE
         if ($rc -eq 0 -and (Test-Path $actFile)) {{
-            $venv = (Get-Content -Path $actFile -Raw).Trim()
-            if ($venv) {{
-                $script = if (Test-Path (Join-Path $venv "Scripts/Activate.ps1")) {{
-                    Join-Path $venv "Scripts/Activate.ps1"
-                }} else {{
-                    Join-Path $venv "bin/Activate.ps1"
-                }}
-                if (Test-Path $script) {{
-                    . $script
+            $raw = Get-Content -Path $actFile -Raw -ErrorAction SilentlyContinue
+            if ($raw) {{
+                $venv = $raw.Trim()
+                if ($venv) {{
+                    foreach ($rel in @("Scripts/Activate.ps1", "Scripts/activate.ps1", "bin/Activate.ps1", "bin/activate.ps1")) {{
+                        $script = Join-Path $venv $rel
+                        if (Test-Path $script) {{
+                            . $script
+                            break
+                        }}
+                    }}
                 }}
             }}
         }}
@@ -151,6 +179,14 @@ def is_ci_environment(env: Mapping[str, str] | None = None) -> bool:
     """Return ``True`` when running inside a CI environment."""
     env_map = os.environ if env is None else env
     return bool(env_map.get("CI") or env_map.get("GITHUB_ACTIONS"))
+
+
+def is_interactive_tty() -> bool:
+    """Return ``True`` when both stdin and stdout are attached to an interactive TTY."""
+    try:
+        return bool(sys.stdin.isatty() and sys.stdout.isatty())
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def render_shell_hook(shell: str) -> str:
@@ -220,7 +256,16 @@ def manual_activate_command(
     if detected == "fish":
         return f"source {venv_str}/bin/activate.fish"
     if detected == "pwsh":
-        script = "Scripts/Activate.ps1" if os.name == "nt" else "bin/Activate.ps1"
+        venv_path = Path(venv_dir)
+        for rel in (
+            "Scripts/Activate.ps1",
+            "Scripts/activate.ps1",
+            "bin/activate.ps1",
+            "bin/Activate.ps1",
+        ):
+            if (venv_path / rel).is_file():
+                return f". {venv_str}/{rel}"
+        script = "Scripts/Activate.ps1" if os.name == "nt" else "bin/activate.ps1"
         return f". {venv_str}/{script}"
     return f"source {venv_str}/bin/activate"
 
@@ -252,8 +297,9 @@ def install_shell_hook(
         )
 
     hook_text = render_shell_hook(target_shell).rstrip("\n")
-    rc = shell_rc_path(target_shell, home=home, env=env)
+    rc: Path | None = None
     try:
+        rc = shell_rc_path(target_shell, home=home, env=env)
         rc.parent.mkdir(parents=True, exist_ok=True)
         existing = rc.read_text(encoding="utf-8") if rc.exists() else ""
         match = _HOOK_BLOCK_RE.search(existing)
@@ -279,7 +325,7 @@ def install_shell_hook(
         content = (prefix + "\n\n" if prefix else "") + hook_text + "\n"
         rc.write_text(content, encoding="utf-8")
         return ShellHookResult(shell=target_shell, rc_path=rc, status="installed")
-    except OSError as exc:
+    except (OSError, RuntimeError, UnicodeError) as exc:
         return ShellHookResult(
             shell=target_shell,
             rc_path=rc,
@@ -304,17 +350,18 @@ def uninstall_shell_hook(
             detail="Could not detect shell from $SHELL.",
         )
 
-    rc = shell_rc_path(target_shell, home=home, env=env)
-    if not rc.exists():
-        return ShellHookResult(shell=target_shell, rc_path=rc, status="not_found")
+    rc: Path | None = None
     try:
+        rc = shell_rc_path(target_shell, home=home, env=env)
+        if not rc.exists():
+            return ShellHookResult(shell=target_shell, rc_path=rc, status="not_found")
         existing = rc.read_text(encoding="utf-8")
         if not _HOOK_BLOCK_RE.search(existing):
             return ShellHookResult(shell=target_shell, rc_path=rc, status="not_found")
         cleaned = _HOOK_BLOCK_RE.sub("\n", existing).strip("\n")
         rc.write_text((cleaned + "\n") if cleaned else "", encoding="utf-8")
         return ShellHookResult(shell=target_shell, rc_path=rc, status="removed")
-    except OSError as exc:
+    except (OSError, RuntimeError, UnicodeError) as exc:
         return ShellHookResult(
             shell=target_shell,
             rc_path=rc,
@@ -337,7 +384,10 @@ def request_shell_activation(
     act_file = env_map.get(ACTIVATE_FILE_ENV)
     if not act_file:
         return False
-    Path(act_file).write_text(str(venv_dir.resolve()) + "\n", encoding="utf-8")
+    try:
+        Path(act_file).write_text(str(venv_dir.resolve()) + "\n", encoding="utf-8")
+    except OSError:
+        return False
     return True
 
 
@@ -515,14 +565,18 @@ def handle_use(
 
     activate_cmd = manual_activate_command(resolved, env=env_map)
     reload_hint: str | None = None
-    if auto_install_shell_hook and not is_ci_environment(env_map):
+    if (
+        auto_install_shell_hook
+        and not is_ci_environment(env_map)
+        and (home is not None or is_interactive_tty())
+    ):
         hook_res = install_shell_hook(home=home, env=env_map)
         if hook_res.status in ("installed", "updated"):
             assert hook_res.rc_path is not None and hook_res.shell is not None
             verb = "Installed" if hook_res.status == "installed" else "Updated"
             out.write(
                 f"[rlinf] {verb} {hook_res.shell} shell hook in {hook_res.rc_path} "
-                "(future shells auto-activate).\n"
+                "(enables in-shell activation for 'rlinf install' and 'rlinf use').\n"
             )
             reload_hint = manual_reload_command(hook_res.rc_path, hook_res.shell)
         elif hook_res.status == "already_installed":

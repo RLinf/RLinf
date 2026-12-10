@@ -178,7 +178,7 @@ Franka 在线强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env franka
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       若固件需要 0.15.0，在命令前加 ``LIBFRANKA_VERSION=0.15.0``；需要自定义 wheel 时用 ``FRANKY_WHEEL`` 指定 URL 或本地路径；系统 APT 依赖已装好时可追加 ``--no-root``。
 
@@ -238,8 +238,8 @@ Franka 在线强化学习
 
       .. code-block:: bash
 
-         RLINF_LOG_DIR="$PWD/logs/franka-demo" \
-           rlinf collect realworld_collect_data \
+         rlinf collect realworld_collect_data \
+           --log-dir "$PWD/logs/franka-demo" \
            "env.eval.override_cfg.target_ee_pose=$FRANKA_TARGET_POSE"
 
          rlinf train realworld_peginsertion_rlpd_cnn_async \
@@ -247,7 +247,7 @@ Franka 在线强化学习
            "algorithm.demo_buffer.load_path=$PWD/logs/franka-demo/demo_buffer" \
            "actor.model.model_path=$PWD/models/RLinf-ResNet10-pretrained"
 
-      每次重新采集请更换 ``RLINF_LOG_DIR``，避免混入不同批次数据。运行中全程监控机械臂，按需用 SpaceMouse 干预；结束时中断启动脚本并等待机械臂停稳。
+      每次重新采集请更换 ``--log-dir``\ （或 ``RLINF_LOG_DIR``），避免混入不同批次数据。运行中全程监控机械臂，按需用 SpaceMouse 干预；结束时中断启动脚本并等待机械臂停稳。
 
    .. tab-item:: 多机部署（控制机 + GPU）
 
@@ -258,7 +258,7 @@ Franka 在线强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env franka
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       **2. 采集演示并下载权重**
 

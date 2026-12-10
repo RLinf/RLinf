@@ -44,7 +44,7 @@ OpenPI 强化学习
 
       NVIDIA CUDA · :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <pi0-hardware>`\ （π₀ / π₀.₅，LIBERO · ManiSkill）
 
-| **你将完成：** 安装 → 下载 SFT checkpoint → 选择配置 → 启动 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装 → 下载 SFT checkpoint → 选择配置 → 启动 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 一个 π₀ / π₀.₅ SFT checkpoint（见下文）。
 
 任务
@@ -116,7 +116,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env maniskill_libero
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -199,7 +199,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env maniskill_libero
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -281,7 +281,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env libero
+         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env libero && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -309,7 +309,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env maniskill_libero
+         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       配置 CPU simulation：
 
@@ -334,7 +334,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         rlinf install --platform ascend embodied --model openpi --env libero
+         rlinf install --platform ascend embodied --model openpi --env libero && source .venv/bin/activate
 
       .. include:: _ascend_torch.rst
 
@@ -364,7 +364,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         rlinf install --platform ascend embodied --model openpi --env maniskill_libero
+         rlinf install --platform ascend embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       配置 CPU simulation：
 
@@ -389,7 +389,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         rlinf install --platform musa embodied --model openpi --env libero
+         rlinf install --platform musa embodied --model openpi --env libero && source .venv/bin/activate
 
       若 Transformers 模型路径指定 ``attn_implementation: flash_attention_2``，但 Transformers 无法检测厂商包，请改用 ``sdpa``。
 

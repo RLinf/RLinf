@@ -29,7 +29,7 @@ AgentLightning 强化学习
 
       单节点 · 至少 1 张 40 GB GPU
 
-| **你将完成：** 安装 Agent Lightning 依赖 → 下载模型与 ``calc_x`` 数据集 → 运行 ``run_calc_x.sh``。
+| **你将完成：** 安装 Agent Lightning 依赖 → 下载模型与 ``calc_x`` 数据集 → 运行 ``rlinf train``。
 | **前置条件：** :doc:`安装与硬件参考 </rst_source/start/installation>` · 从 Google Drive 获取的 ``calc_x`` parquet 数据集。
 
 安装与运行
@@ -48,7 +48,7 @@ AgentLightning 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         rlinf install agentic && source .venv/bin/activate
          uv pip install -r requirements/agentic/agentlightning_constraints.txt
          uv pip install "agentlightning==0.3.0" "litellm<1.95" \
            "autogen-agentchat" "autogen-ext[openai]" "mcp>=1.10.0" \
@@ -91,7 +91,7 @@ AgentLightning 强化学习
 
       .. dropdown:: 独立评测与 YAML 配置（可选）
 
-         如需直接修改配置文件而非命令行传参，在对应 YAML 中填写 ``rollout.model.model_path``、``data.train_data_paths`` 和 ``data.val_data_paths`` 后，仅传配置名运行 ``run_calc_x.sh`` 即可。
+         如需直接修改配置文件而非命令行传参，在对应 YAML 中填写 ``rollout.model.model_path``、``data.train_data_paths`` 和 ``data.val_data_paths`` 后，仅传配方名运行 ``rlinf train`` 即可。
 
          对 Hugging Face checkpoint 做独立评测时，使用对应的 ``*_eval`` 配置并指定 ``rollout.model.model_path``：
 

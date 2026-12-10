@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import os
@@ -23,7 +24,6 @@ import re
 import shlex
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import time
@@ -634,19 +634,21 @@ def test_execute_launch_plan_forwards_sigterm_to_child(tmp_path):
 
 
 def test_e2e_shell_wrappers_invoke_rlinf_cli(tmp_path):
-    # Provide an executable `rlinf` shim on PATH backed by the repo's CLI module
-    # so we test the real e2e shell scripts end-to-end with `--dry-run`.
+    # Verify all 20 e2e shell scripts work via `python -m rlinf.cli` even when
+    # no `rlinf` console script exists on PATH (Docker / --no-install-rlinf).
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    rlinf_shim = bin_dir / "rlinf"
-    rlinf_shim.write_text(
-        f'#!/bin/sh\nexec {sys.executable} -m rlinf.cli "$@"\n',
-        encoding="utf-8",
-    )
-    rlinf_shim.chmod(rlinf_shim.stat().st_mode | stat.S_IEXEC)
+    py_shim = bin_dir / "python"
+    py_shim.symlink_to(sys.executable)
 
+    # Filter out any directory containing an `rlinf` binary so PATH has no `rlinf`.
+    filtered_path = os.pathsep.join(
+        p
+        for p in os.environ.get("PATH", "").split(os.pathsep)
+        if p and not (Path(p) / "rlinf").exists()
+    )
     env = dict(os.environ)
-    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["PATH"] = f"{bin_dir}:{filtered_path}"
     env["REPO_PATH"] = str(REPO_ROOT)
 
     cases = [
@@ -660,6 +662,17 @@ def test_e2e_shell_wrappers_invoke_rlinf_cli(tmp_path):
             ],
             "train_embodied_agent.py",
             "maniskill_sac_mlp",
+        ),
+        (
+            [
+                "bash",
+                "tests/e2e_tests/embodied/run.sh",
+                "maniskill_async_ppo_openpi_pi05_musa",
+                "osmesa",
+                "--dry-run",
+            ],
+            "train_embodied_agent.py",
+            "maniskill_async_ppo_openpi_pi05_musa",
         ),
         (
             [
@@ -902,15 +915,16 @@ def test_doctor_runs_cleanly_and_surfaces_resource_env(monkeypatch):
     assert "CUDA_VISIBLE_DEVICES=0,1" in by_name["Accelerators"].detail
     assert "RLINF_NODE_RANK=2" in by_name["Ray"].detail
 
+    expected_rc = 1 if any(r.status == CheckStatus.FAIL for r in results) else 0
     out = io.StringIO()
     rc = main(["doctor"], repo_root=REPO_ROOT, stream=out)
-    assert rc in (0, 1)
+    assert rc == expected_rc
     assert "[OK  ] Python" in out.getvalue()
     assert "[OK  ] Repository" in out.getvalue()
 
     out_json = io.StringIO()
     rc_json = main(["doctor", "--json"], repo_root=REPO_ROOT, stream=out_json)
-    assert rc_json in (0, 1)
+    assert rc_json == expected_rc
     parsed = json.loads(out_json.getvalue())
     assert [entry["name"] for entry in parsed] == names
 
@@ -1262,6 +1276,8 @@ def test_install_works_without_omegaconf_or_torch(tmp_path):
 def test_execute_install_plan_prints_activation_and_propagates_exit_code(
     tmp_path, monkeypatch
 ):
+    from rlinf.cli import installer as installer_mod
+
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("SHELL", "/bin/bash")
     monkeypatch.delenv(ACTIVATE_FILE_ENV, raising=False)
@@ -1275,10 +1291,35 @@ def test_execute_install_plan_prints_activation_and_propagates_exit_code(
         repo_root=REPO_ROOT,
         command=[sys.executable, "-c", "pass"],
     )
+
+    # Non-interactive shell must NOT mutate ~/.bashrc.
+    monkeypatch.setattr(installer_mod, "is_interactive_tty", lambda: False)
+    out_non_tty = io.StringIO()
+    assert execute_install_plan(ok_plan, stream=out_non_tty) == 0
+    assert "source .venv-test/bin/activate" in out_non_tty.getvalue()
+    assert "rlinf doctor" in out_non_tty.getvalue()
+    assert not (tmp_path / ".bashrc").exists()
+
+    # Interactive shell installs hook ONLY after install.sh exits 0.
+    monkeypatch.setattr(installer_mod, "is_interactive_tty", lambda: True)
+    fail_home = tmp_path / "fail-home"
+    fail_home.mkdir()
+    monkeypatch.setenv("HOME", str(fail_home))
+    fail_plan = InstallPlan(
+        target="embodied",
+        venv_dir=".venv-test",
+        script_path=REPO_ROOT / "requirements/install.sh",
+        repo_root=REPO_ROOT,
+        command=[sys.executable, "-c", "import sys; sys.exit(3)"],
+    )
+    out_fail = io.StringIO()
+    assert execute_install_plan(fail_plan, stream=out_fail) == 3
+    assert "Install failed (exit 3)" in out_fail.getvalue()
+    assert not (fail_home / ".bashrc").exists()
+
+    monkeypatch.setenv("HOME", str(tmp_path))
     out = io.StringIO()
     assert execute_install_plan(ok_plan, stream=out) == 0
-    assert "source .venv-test/bin/activate" in out.getvalue()
-    assert "rlinf doctor" in out.getvalue()
     assert HOOK_START in (tmp_path / ".bashrc").read_text(encoding="utf-8")
 
     # When invoked through an active shell hook, writes target venv to RLINF_ACTIVATE_FILE.
@@ -1290,23 +1331,6 @@ def test_execute_install_plan_prints_activation_and_propagates_exit_code(
     assert act_file.read_text(encoding="utf-8").strip() == str(
         (REPO_ROOT / ".venv-test").resolve()
     )
-
-    # Even if install.sh fails mid-run, shell hook was already installed up front.
-    fail_home = tmp_path / "fail-home"
-    fail_home.mkdir()
-    monkeypatch.setenv("HOME", str(fail_home))
-    monkeypatch.delenv(ACTIVATE_FILE_ENV, raising=False)
-    fail_plan = InstallPlan(
-        target="embodied",
-        venv_dir=".venv-test",
-        script_path=REPO_ROOT / "requirements/install.sh",
-        repo_root=REPO_ROOT,
-        command=[sys.executable, "-c", "import sys; sys.exit(3)"],
-    )
-    out_fail = io.StringIO()
-    assert execute_install_plan(fail_plan, stream=out_fail) == 3
-    assert "Install failed (exit 3)" in out_fail.getvalue()
-    assert HOOK_START in (fail_home / ".bashrc").read_text(encoding="utf-8")
 
 
 def test_all_ci_workflow_install_commands_resolve_cleanly():
@@ -1508,8 +1532,9 @@ def test_lightweight_global_cli_package_end_to_end(tmp_path):
             text=True,
             check=False,
         )
-        if proc_install.returncode != 0:
-            pytest.skip(f"uv pip install ./cli unavailable: {proc_install.stderr}")
+        assert proc_install.returncode == 0, (
+            f"uv pip install ./cli failed:\n{proc_install.stderr}"
+        )
     else:
         pytest.skip("uv not available to build cli/ package")
 
@@ -1528,7 +1553,19 @@ def test_lightweight_global_cli_package_end_to_end(tmp_path):
     assert ver.returncode == 0, ver.stderr
     assert ver.stdout.strip().startswith("rlinf ")
 
-    # Outside a checkout, global rlinf reports a clear actionable error.
+    # Outside a checkout, --help exits 0 with standalone guidance.
+    help_outside = subprocess.run(
+        [str(rlinf_bin), "--help"],
+        cwd=tmp_path,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_outside.returncode == 0, help_outside.stderr
+    assert "shell-init" in help_outside.stdout and "use" in help_outside.stdout
+
+    # Outside a checkout, global rlinf reports a clear actionable error for repo commands.
     outside = subprocess.run(
         [str(rlinf_bin), "list"],
         cwd=tmp_path,
@@ -1539,6 +1576,42 @@ def test_lightweight_global_cli_package_end_to_end(tmp_path):
     )
     assert outside.returncode == 2
     assert "RLinf repository checkout" in outside.stderr
+
+    # Isolated PyYAML-less rlinf-cli delegates show and --placement into the resolved venv Python.
+    py_venv_root = Path(os.path.abspath(sys.executable)).parent.parent
+    if (py_venv_root / "bin" / "python").is_file():
+        show_proc = subprocess.run(
+            [str(rlinf_bin), "show", "maniskill_ppo_mlp", "--venv", str(py_venv_root)],
+            cwd=REPO_ROOT,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert show_proc.returncode == 0, show_proc.stderr
+        assert "Placement:" in show_proc.stdout
+        assert "Task type:" in show_proc.stdout
+
+        place_proc = subprocess.run(
+            [
+                str(rlinf_bin),
+                "train",
+                "maniskill_ppo_mlp",
+                "--venv",
+                str(py_venv_root),
+                "--placement",
+                "env=0@franka",
+                "--dry-run",
+            ],
+            cwd=REPO_ROOT,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert place_proc.returncode == 0, place_proc.stderr
+        assert "rollout\\,actor" in place_proc.stdout
+        assert "franka" in place_proc.stdout
 
     # Inside the checkout, global rlinf delegates to rlinf/cli with zero third-party deps.
     dry = subprocess.run(
@@ -1966,3 +2039,465 @@ def test_placement_flag_validation_errors():
         rc = main(bad_argv, repo_root=REPO_ROOT, stream=io.StringIO(), err_stream=err)
         assert rc == 2, f"Expected exit 2 for {bad_argv}, got {rc}"
         assert expected_msg in err.getvalue(), f"Unexpected stderr: {err.getvalue()}"
+
+
+def test_realworld_collect_eval_and_external_async_routing():
+    # F2: real-world collect/eval configs without 'realworld' in stem route accurately.
+    arx5_collect = resolve_recipe(
+        "collect_data_dual_arx5", RecipeMode.COLLECT, REPO_ROOT
+    )
+    assert (
+        arx5_collect.entry_script
+        == REPO_ROOT / "examples/embodiment/collect_real_data.py"
+    )
+    assert arx5_collect.env_profile == "embodied_real"
+
+    dosw1_collect = resolve_recipe("dosw1_collect_data", RecipeMode.COLLECT, REPO_ROOT)
+    assert (
+        dosw1_collect.entry_script
+        == REPO_ROOT / "examples/embodiment/collect_real_data.py"
+    )
+    assert dosw1_collect.env_profile == "embodied_real"
+
+    dosw1_train = resolve_recipe("dosw1_pick_sac_flow", RecipeMode.TRAIN, REPO_ROOT)
+    assert dosw1_train.env_profile == "embodied_real"
+
+    so101_eval = resolve_recipe(
+        "realworld_so101_eval_openpi", RecipeMode.EVAL, REPO_ROOT
+    )
+    assert so101_eval.mode == RecipeMode.EVAL
+    assert so101_eval.entry_script == REPO_ROOT / "evaluations/eval_embodied_agent.py"
+    assert so101_eval.env_profile == "embodied_real"
+
+    # F4: external embodied YAML with 'async' in filename stays on train_embodied_agent.py
+    # unless --async is passed explicitly.
+    musa_yaml = (
+        REPO_ROOT / "tests/e2e_tests/embodied/maniskill_async_ppo_openpi_pi05_musa.yaml"
+    )
+    sync_spec = resolve_recipe(str(musa_yaml), RecipeMode.TRAIN, REPO_ROOT)
+    assert (
+        sync_spec.entry_script
+        == REPO_ROOT / "examples/embodiment/train_embodied_agent.py"
+    )
+
+    async_spec = resolve_recipe(
+        str(musa_yaml), RecipeMode.TRAIN, REPO_ROOT, use_async=True
+    )
+    assert async_spec.entry_script == REPO_ROOT / "examples/embodiment/train_async.py"
+
+
+def test_placement_fails_loudly_without_pyyaml_and_omits_delete_when_absent(
+    tmp_path, monkeypatch
+):
+    # F1: _build_placement_overrides fails loudly when PyYAML is unavailable.
+    spec = resolve_recipe("maniskill_ppo_mlp", RecipeMode.TRAIN, REPO_ROOT)
+    orig_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a, **kw: None
+        if name == "yaml"
+        else orig_find_spec(name, *a, **kw),
+    )
+    with pytest.raises(ValueError, match="PyYAML is required"):
+        build_launch_plan(
+            spec,
+            REPO_ROOT,
+            placements=["0"],
+            base_env={},
+            python_executable=sys.executable,
+        )
+    monkeypatch.setattr(importlib.util, "find_spec", orig_find_spec)
+
+    # F8: YAML without cluster.component_placement does not emit ~cluster.component_placement.
+    no_place_yaml = tmp_path / "minimal_no_placement.yaml"
+    no_place_yaml.write_text(
+        "cluster:\n  num_nodes: 1\nrunner:\n  task_type: embodied\n",
+        encoding="utf-8",
+    )
+    ext_spec = resolve_recipe(str(no_place_yaml), RecipeMode.TRAIN, REPO_ROOT)
+    plan = build_launch_plan(
+        ext_spec,
+        REPO_ROOT,
+        placements=["actor,env,rollout=0"],
+        base_env={},
+        python_executable=sys.executable,
+    )
+    assert "~cluster.component_placement" not in plan.command
+    assert any(tok.startswith("+cluster.component_placement=") for tok in plan.command)
+
+
+def test_agent_reason_env_appends_opt_megatron_after_caller_pythonpath(
+    tmp_path, monkeypatch
+):
+    # F9: caller PYTHONPATH and custom Megatron-LM path are never shadowed by /opt/Megatron-LM.
+    fake_opt_megatron = tmp_path / "opt_megatron"
+    fake_opt_megatron.mkdir()
+    spec = resolve_recipe("searchr1/train_qwen2.5", RecipeMode.TRAIN, REPO_ROOT)
+    plan = build_launch_plan(
+        spec,
+        REPO_ROOT,
+        base_env={"PYTHONPATH": "/workspace/dataset/Megatron-LM-011"},
+        python_executable=sys.executable,
+    )
+    pp_entries = plan.env["PYTHONPATH"].split(os.pathsep)
+    assert "/workspace/dataset/Megatron-LM-011" in pp_entries
+    assert "/opt/Megatron-LM" not in pp_entries
+
+
+def test_execute_launch_plan_sigint_drains_large_pipe_and_handles_non_utf8(tmp_path):
+    # F6: child printing >128 KB after SIGINT must not deadlock, and non-UTF-8 output must not crash.
+    ready_file = tmp_path / "ready"
+    child_script = tmp_path / "noisy_sigint.py"
+    child_script.write_text(
+        "import pathlib, signal, sys, time\n"
+        f"ready = pathlib.Path({str(ready_file)!r})\n"
+        "def on_int(signum, frame):\n"
+        "    sys.stdout.buffer.write(b'shutdown-log-' * 16000 + b'\\xff\\xfe\\n')\n"
+        "    sys.stdout.buffer.flush()\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGINT, on_int)\n"
+        "ready.write_text('ok')\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    runner_script = tmp_path / "driver.py"
+    runner_script.write_text(
+        "import io, pathlib, sys\n"
+        "from rlinf.cli.catalog import RecipeFamily, RecipeMode, RecipeSpec\n"
+        "from rlinf.cli.launcher import LaunchPlan, execute_launch_plan\n"
+        f"spec = RecipeSpec('t', RecipeFamily.EMBODIED, RecipeMode.TRAIN, pathlib.Path({str(child_script)!r}), pathlib.Path({str(tmp_path)!r}), pathlib.Path({str(child_script)!r}))\n"
+        f"plan = LaunchPlan(spec, [sys.executable, {str(child_script)!r}], dict(), pathlib.Path({str(tmp_path / 'logs')!r}), pathlib.Path({str(tmp_path / 'logs/run.log')!r}))\n"
+        "rc = execute_launch_plan(plan, stream=io.StringIO(), err_stream=io.StringIO())\n"
+        "sys.exit(rc)\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    proc = subprocess.Popen(
+        [sys.executable, str(runner_script)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + 10
+    while not ready_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert ready_file.exists(), "child did not reach ready state"
+    proc.send_signal(signal.SIGINT)
+    rc = proc.wait(timeout=10)
+    assert rc == 0, proc.stderr.read() if proc.stderr else ""
+    log_text = (tmp_path / "logs/run.log").read_text(encoding="utf-8")
+    assert "shutdown-log-" in log_text
+
+
+def test_shell_hooks_bash_fish_pwsh_safety_and_cleanup(tmp_path):
+    # F3 & F11: POSIX hook gates activation to use/install, clears $@, and cleans up under set -e.
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_rlinf = fake_bin / "rlinf"
+    fake_rlinf.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "check-env" ]; then\n'
+        '  printf "ACT=%s\\n" "${RLINF_ACTIVATE_FILE:-UNSET}"\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [ "$1" = "use" ] && [ "$2" = "fail" ]; then\n'
+        "  exit 2\n"
+        "fi\n"
+        'if [ "$1" = "use" ] && [ -n "${RLINF_ACTIVATE_FILE:-}" ]; then\n'
+        '  printf "%s\\n" "$2" > "$RLINF_ACTIVATE_FILE"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_rlinf.chmod(0o755)
+
+    fake_venv = tmp_path / "myvenv"
+    (fake_venv / "bin").mkdir(parents=True)
+    (fake_venv / "bin" / "activate").write_text(
+        'ACTIVATE_ARGC="$#"\nexport ACTIVATE_ARGC\nexport VIRTUAL_ENV="'
+        + str(fake_venv)
+        + '"\n',
+        encoding="utf-8",
+    )
+
+    tmp_dir = tmp_path / "hook_tmp"
+    tmp_dir.mkdir()
+    posix_hook = render_shell_hook("bash")
+    script = (
+        "set -euo pipefail\n"
+        f'export PATH="{fake_bin}:$PATH"\n'
+        f'export TMPDIR="{tmp_dir}"\n'
+        f"{posix_hook}\n"
+        "rlinf check-env\n"
+        "rlinf use fail || rc=$?\n"
+        'printf "FAIL_RC=%s\\n" "${rc:-0}"\n'
+        f'rlinf use "{fake_venv}"\n'
+        'printf "ARGC=%s VENV=%s\\n" "${ACTIVATE_ARGC:-missing}" "${VIRTUAL_ENV:-}"\n'
+    )
+    proc = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "ACT=UNSET" in proc.stdout
+    assert "FAIL_RC=2" in proc.stdout
+    assert f"ARGC=0 VENV={fake_venv}" in proc.stdout
+    assert list(tmp_dir.iterdir()) == []
+
+    # F3: Fish hook never passes `command` to /usr/bin/env and handles empty TMPDIR.
+    fish_hook = render_shell_hook("fish")
+    assert "env RLINF_ACTIVATE_FILE" not in fish_hook
+    assert "set -lx RLINF_ACTIVATE_FILE" in fish_hook
+    assert 'test -n "$TMPDIR"' in fish_hook
+    if shutil.which("fish"):
+        fish_check = subprocess.run(
+            ["fish", "-n"],
+            input=fish_hook,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert fish_check.returncode == 0, fish_check.stderr
+
+    # F3: PowerShell hook guards empty Get-Content -Raw and checks lowercase activate.ps1.
+    pwsh_hook = render_shell_hook("pwsh")
+    assert "if ($raw)" in pwsh_hook
+    assert "bin/activate.ps1" in pwsh_hook
+    assert '$args[0] -ne "use"' in pwsh_hook
+
+
+def test_shell_hook_handles_unset_home_and_non_utf8_rc(tmp_path, monkeypatch):
+    # F10: install_shell_hook / uninstall_shell_hook return status='error' instead of crashing.
+    bad_home = tmp_path / "bad_home"
+    bad_home.mkdir()
+    (bad_home / ".bashrc").write_bytes(b"\xff\xfeinvalid-utf8\n")
+    res_bad = install_shell_hook("bash", home=bad_home, env={})
+    assert res_bad.status == "error"
+    res_un = uninstall_shell_hook("bash", home=bad_home, env={})
+    assert res_un.status == "error"
+
+    monkeypatch.setattr(
+        Path,
+        "home",
+        classmethod(lambda cls: (_ for _ in ()).throw(RuntimeError("HOME not set"))),
+    )
+    res_no_home = install_shell_hook("bash", env={})
+    assert res_no_home.status == "error"
+
+
+def test_sdist_build_ignores_unrelated_parent_pyproject(tmp_path):
+    # F12: unpacking cli sdist inside another Python project must read PKG-INFO, not ../pyproject.toml.
+    uv_bin = shutil.which("uv")
+    if uv_bin is None:
+        pytest.skip("uv not available")
+
+    import tarfile
+
+    dist_dir = tmp_path / "dist"
+    build_sdist = subprocess.run(
+        [
+            uv_bin,
+            "build",
+            "--sdist",
+            "--no-build-isolation",
+            str(REPO_ROOT / "cli"),
+            "--out-dir",
+            str(dist_dir),
+        ],
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(p for p in sys.path if "site-packages" in p),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert build_sdist.returncode == 0, build_sdist.stderr
+    sdists = list(dist_dir.glob("rlinf_cli-*.tar.gz"))
+    assert len(sdists) == 1
+
+    fake_parent = tmp_path / "other_project"
+    fake_parent.mkdir()
+    (fake_parent / "pyproject.toml").write_text(
+        '[project]\nname = "other"\nversion = "9.9.9"\n',
+        encoding="utf-8",
+    )
+    with tarfile.open(sdists[0], "r:gz") as tf:
+        tf.extractall(fake_parent)
+    unpacked = next(fake_parent.glob("rlinf_cli-*"))
+
+    whl_out = tmp_path / "whl_out"
+    build_whl = subprocess.run(
+        [
+            uv_bin,
+            "build",
+            "--wheel",
+            "--no-build-isolation",
+            str(unpacked),
+            "--out-dir",
+            str(whl_out),
+        ],
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(p for p in sys.path if "site-packages" in p),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert build_whl.returncode == 0, build_whl.stderr
+    wheels = list(whl_out.glob("rlinf_cli-*.whl"))
+    assert len(wheels) == 1
+    assert "9.9.9" not in wheels[0].name
+
+
+def test_cli_find_checkout_root_traverses_parents():
+    # F13: find_checkout_root(start=subdir) walks parents of start.
+    sys.path.insert(0, str(REPO_ROOT / "cli"))
+    try:
+        import rlinf_cli
+
+        assert rlinf_cli.find_checkout_root(REPO_ROOT / "rlinf" / "cli") == REPO_ROOT
+    finally:
+        sys.path.remove(str(REPO_ROOT / "cli"))
+
+
+def test_doctor_env_visibility_malformed_hf_and_outside_repo_venv(
+    tmp_path, monkeypatch
+):
+    # F14: empty CUDA_VISIBLE_DEVICES, ROCR/MACA/SUPA vars, malformed HF_ENDPOINT,
+    # and explicit --venv delegation outside a repo checkout.
+    from rlinf.cli import doctor as doctor_mod
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "0,1")
+    monkeypatch.setenv("MACA_VISIBLE_DEVICES", "2")
+    monkeypatch.setenv("SUPA_VISIBLE_DEVICES", "3")
+    summary = doctor_mod._visible_device_env_summary()
+    assert "CUDA_VISIBLE_DEVICES=''" in summary
+    assert "ROCR_VISIBLE_DEVICES=0,1" in summary
+    assert "MACA_VISIBLE_DEVICES=2" in summary
+    assert "SUPA_VISIBLE_DEVICES=3" in summary
+
+    monkeypatch.setenv("HF_ENDPOINT", "hf-mirror.com")
+    hf_res = doctor_mod._check_huggingface(check_network=True)
+    assert hf_res.status == CheckStatus.WARN
+
+    # Outside a repo checkout, `rlinf doctor --venv <alt_venv>` delegates to alt_venv's Python.
+    alt_venv = tmp_path / "alt-venv"
+    venv.create(alt_venv, with_pip=False, symlinks=True)
+    out = io.StringIO()
+    err = io.StringIO()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("RLINF_REPO_PATH", raising=False)
+    rc = main(
+        ["doctor", "--venv", str(alt_venv), "--json"],
+        repo_root=tmp_path,
+        stream=out,
+        err_stream=err,
+    )
+    assert rc in (0, 1)
+    checks = json.loads(out.getvalue())
+    py_detail = next(c["detail"] for c in checks if c["name"] == "Python")
+    assert str(alt_venv) in py_detail
+
+
+def test_rlinf_log_dir_fallback_search_tokens_typo_guard_and_subgroups(tmp_path):
+    # F18: RLINF_LOG_DIR fallback sets runner.logger.log_path when --log-dir is omitted.
+    collect_spec = resolve_recipe(
+        "realworld_collect_data", RecipeMode.COLLECT, REPO_ROOT
+    )
+    target_log = tmp_path / "franka-demo"
+    plan = build_launch_plan(
+        collect_spec,
+        REPO_ROOT,
+        base_env={"RLINF_LOG_DIR": str(target_log)},
+        python_executable=sys.executable,
+    )
+    assert plan.log_dir == target_log.resolve()
+    assert f"runner.logger.log_path={target_log.resolve()}" in plan.command
+
+    # F21: multi-token unquoted --search matches quoted --search.
+    out_unquoted = io.StringIO()
+    out_quoted = io.StringIO()
+    assert (
+        main(
+            ["list", "--search", "openpi", "pi05", "--json"],
+            repo_root=REPO_ROOT,
+            stream=out_unquoted,
+        )
+        == 0
+    )
+    assert (
+        main(
+            ["list", "--search", "openpi pi05", "--json"],
+            repo_root=REPO_ROOT,
+            stream=out_quoted,
+        )
+        == 0
+    )
+    assert json.loads(out_unquoted.getvalue()) == json.loads(out_quoted.getvalue())
+    assert len(json.loads(out_unquoted.getvalue())) > 0
+
+    # F22: typo guard catches --flag=value typos.
+    for bad_flag in ("--placment=0", "--ven=.venv"):
+        err = io.StringIO()
+        rc = main(
+            ["train", "maniskill_ppo_mlp", bad_flag, "--dry-run"],
+            repo_root=REPO_ROOT,
+            stream=io.StringIO(),
+            err_stream=err,
+        )
+        assert rc == 2
+        assert "Unknown option" in err.getvalue()
+
+    # F24: explicit --subgroup overrides filename substring routing for SFT and offline_rl.
+    dummy_yaml = tmp_path / "generic_config.yaml"
+    dummy_yaml.write_text("runner:\n  task_type: sft\n", encoding="utf-8")
+    vlm_spec = resolve_recipe(
+        str(dummy_yaml),
+        RecipeMode.TRAIN,
+        REPO_ROOT,
+        family=RecipeFamily.SFT,
+        subgroup="vlm",
+    )
+    assert vlm_spec.entry_script == REPO_ROOT / "examples/sft/train_vlm_sft.py"
+    recap_spec = resolve_recipe(
+        str(dummy_yaml),
+        RecipeMode.TRAIN,
+        REPO_ROOT,
+        family=RecipeFamily.OFFLINE_RL,
+        subgroup="recap",
+    )
+    assert (
+        recap_spec.entry_script
+        == REPO_ROOT / "examples/offline_rl/advantage_labeling/recap/train_value.py"
+    )
+    steam_spec = resolve_recipe(
+        str(dummy_yaml),
+        RecipeMode.TRAIN,
+        REPO_ROOT,
+        family=RecipeFamily.OFFLINE_RL,
+        subgroup="steam",
+    )
+    assert (
+        steam_spec.entry_script
+        == REPO_ROOT / "examples/offline_rl/advantage_labeling/steam/train_steam.py"
+    )
+    cfg_spec = resolve_recipe(
+        str(dummy_yaml),
+        RecipeMode.TRAIN,
+        REPO_ROOT,
+        family=RecipeFamily.OFFLINE_RL,
+        subgroup="cfg_rl",
+    )
+    assert (
+        cfg_spec.entry_script
+        == REPO_ROOT / "examples/offline_rl/policy_optimization/cfg_rl/train_cfg.py"
+    )

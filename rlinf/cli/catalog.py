@@ -170,23 +170,80 @@ def find_repo_root(start: Path | None = None) -> Path:
     )
 
 
+_ENV_TYPE_REAL_RE = re.compile(
+    r"^\s*env_type\s*:\s*['\"]?real['\"]?\s*(?:#.*)?$",
+    re.MULTILINE,
+)
+_ENV_DEFAULT_RE = re.compile(r"\benv/([A-Za-z0-9_./-]+)")
+
+
+def _is_real_env_config(cfg_file: Path, search_dirs: list[Path]) -> bool:
+    """Return ``True`` if ``cfg_file`` targets a real-world robot environment."""
+    if "realworld" in cfg_file.stem.lower():
+        return True
+    try:
+        text = cfg_file.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    if _ENV_TYPE_REAL_RE.search(text):
+        return True
+    for raw_name in _ENV_DEFAULT_RE.findall(text):
+        rel = raw_name.split("@", 1)[0].strip()
+        rel_file = rel if rel.endswith((".yaml", ".yml")) else f"{rel}.yaml"
+        for base_dir in search_dirs:
+            cand = base_dir / "env" / rel_file
+            if cand.is_file():
+                try:
+                    if _ENV_TYPE_REAL_RE.search(cand.read_text(encoding="utf-8")):
+                        return True
+                except OSError:
+                    pass
+                break
+    return False
+
+
+def _is_eval_only_embodied_config(cfg_file: Path) -> bool:
+    """Return ``True`` when an embodied YAML defines an eval-only run."""
+    if "eval" in cfg_file.stem.lower():
+        return True
+    parsed = _read_yaml_dict(cfg_file)
+    if not parsed or "actor" in parsed:
+        return False
+    env_cfg = parsed.get("env")
+    has_eval_env = (
+        isinstance(env_cfg, dict) and "eval" in env_cfg and "train" not in env_cfg
+    )
+    has_rollout = isinstance(parsed.get("rollout"), dict)
+    raw_defaults = parsed.get("defaults")
+    if isinstance(raw_defaults, list):
+        default_strs = [str(d) for d in raw_defaults]
+        has_eval_env = has_eval_env or (
+            any("@env.eval" in d for d in default_strs)
+            and not any("@env.train" in d for d in default_strs)
+        )
+        has_rollout = has_rollout or any("@rollout." in d for d in default_strs)
+        if any("@actor." in d for d in default_strs):
+            return False
+    return has_eval_env and has_rollout
+
+
 def _classify_embodied_config(repo_root: Path, cfg_file: Path) -> RecipeSpec:
     stem = cfg_file.stem
     lower = stem.lower()
-    is_realworld = "realworld" in lower
+    is_realworld = _is_real_env_config(
+        cfg_file, [cfg_file.parent, repo_root / "examples/embodiment/config"]
+    )
     env_profile = "embodied_real" if is_realworld else "embodied_sim"
 
     if "collect" in lower:
         if "collect_dataset" in lower:
             entry = repo_root / "examples/reward/realworld_collect_process_dataset.py"
-        elif is_realworld:
+        elif "collect_data" in lower or is_realworld:
             entry = repo_root / "examples/embodiment/collect_real_data.py"
+            env_profile = "embodied_real"
         else:
             entry = repo_root / "examples/embodiment/train_embodied_agent.py"
         mode = RecipeMode.COLLECT
-    elif "async" in lower:
-        entry = repo_root / "examples/embodiment/train_async.py"
-        mode = RecipeMode.TRAIN
     elif "d4rl" in lower or "offline" in lower:
         return RecipeSpec(
             name=stem,
@@ -198,6 +255,12 @@ def _classify_embodied_config(repo_root: Path, cfg_file: Path) -> RecipeSpec:
             env_profile=env_profile,
             inject_log_path=True,
         )
+    elif _is_eval_only_embodied_config(cfg_file):
+        entry = repo_root / "evaluations/eval_embodied_agent.py"
+        mode = RecipeMode.EVAL
+    elif "async" in lower:
+        entry = repo_root / "examples/embodiment/train_async.py"
+        mode = RecipeMode.TRAIN
     else:
         entry = repo_root / "examples/embodiment/train_embodied_agent.py"
         mode = RecipeMode.TRAIN
@@ -998,6 +1061,9 @@ def _build_external_spec(
     config_root = repo_root / _FAMILY_CONFIG_ROOTS[resolved_family]
     lower = yaml_path.stem.lower()
 
+    embodied_search = [yaml_path.parent, repo_root / "examples/embodiment/config"]
+    is_real_external = _is_real_env_config(yaml_path, embodied_search)
+
     if resolved_family == RecipeFamily.AGENT:
         if not resolved_subgroup:
             supported = ", ".join(sorted(set(_AGENT_SUBGROUP_ALIASES.values())))
@@ -1010,7 +1076,7 @@ def _build_external_spec(
         searchpath: tuple[Path, ...] = ()
     elif mode == RecipeMode.EVAL:
         entry_script = repo_root / "evaluations/eval_embodied_agent.py"
-        env_profile = "embodied_real" if "realworld" in lower else "embodied_sim"
+        env_profile = "embodied_real" if is_real_external else "embodied_sim"
         searchpath = (
             () if has_searchpath else (repo_root / "examples/embodiment/config",)
         )
@@ -1019,16 +1085,29 @@ def _build_external_spec(
             entry_script = (
                 repo_root / "examples/reward/realworld_collect_process_dataset.py"
             )
-        elif "collect_data" in lower or "realworld" in lower:
+            env_profile = "embodied_real" if is_real_external else "embodied_sim"
+        elif "collect_data" in lower or is_real_external:
             entry_script = repo_root / "examples/embodiment/collect_real_data.py"
+            env_profile = "embodied_real"
         else:
             entry_script = repo_root / "examples/embodiment/train_embodied_agent.py"
-        env_profile = "embodied_real" if "realworld" in lower else "embodied_sim"
+            env_profile = "embodied_sim"
         searchpath = (
             () if has_searchpath else (repo_root / "examples/embodiment/config",)
         )
     elif resolved_family == RecipeFamily.SFT:
-        is_vlm = "vlm" in lower
+        if resolved_subgroup:
+            sub_l = resolved_subgroup.lower()
+            if sub_l == "vlm":
+                is_vlm = True
+            elif sub_l == "vla":
+                is_vlm = False
+            else:
+                raise ValueError(
+                    f"Unknown SFT subgroup '{resolved_subgroup}'. Expected one of: vla, vlm."
+                )
+        else:
+            is_vlm = "vlm" in lower
         entry_script = repo_root / (
             "examples/sft/train_vlm_sft.py"
             if is_vlm
@@ -1037,23 +1116,29 @@ def _build_external_spec(
         env_profile = "sft_vlm" if is_vlm else "sft_vla"
         searchpath = () if has_searchpath else (config_root,)
     elif resolved_family == RecipeFamily.OFFLINE_RL:
-        if "cfg" in lower:
-            entry_script = (
-                repo_root
-                / "examples/offline_rl/policy_optimization/cfg_rl/train_cfg.py"
-            )
+        offline_subgroup_entries = {
+            "cfg_rl": "examples/offline_rl/policy_optimization/cfg_rl/train_cfg.py",
+            "recap": "examples/offline_rl/advantage_labeling/recap/train_value.py",
+            "steam": "examples/offline_rl/advantage_labeling/steam/train_steam.py",
+            "embodied": "examples/embodiment/train_offline_rl.py",
+        }
+        if resolved_subgroup:
+            sub_l = resolved_subgroup.lower()
+            if sub_l not in offline_subgroup_entries:
+                supported = ", ".join(sorted(offline_subgroup_entries))
+                raise ValueError(
+                    f"Unknown offline_rl subgroup '{resolved_subgroup}'. "
+                    f"Expected one of: {supported}."
+                )
+            entry_script = repo_root / offline_subgroup_entries[sub_l]
+        elif "cfg" in lower:
+            entry_script = repo_root / offline_subgroup_entries["cfg_rl"]
         elif "recap" in lower:
-            entry_script = (
-                repo_root
-                / "examples/offline_rl/advantage_labeling/recap/train_value.py"
-            )
+            entry_script = repo_root / offline_subgroup_entries["recap"]
         elif "steam" in lower:
-            entry_script = (
-                repo_root
-                / "examples/offline_rl/advantage_labeling/steam/train_steam.py"
-            )
+            entry_script = repo_root / offline_subgroup_entries["steam"]
         else:
-            entry_script = repo_root / "examples/embodiment/train_offline_rl.py"
+            entry_script = repo_root / offline_subgroup_entries["embodied"]
         env_profile = "embodied_sim"
         searchpath = (
             ()
@@ -1082,10 +1167,10 @@ def _build_external_spec(
     else:
         entry_script = (
             repo_root / "examples/embodiment/train_async.py"
-            if (use_async or "async" in lower)
+            if use_async
             else repo_root / "examples/embodiment/train_embodied_agent.py"
         )
-        env_profile = "embodied_real" if "realworld" in lower else "embodied_sim"
+        env_profile = "embodied_real" if is_real_external else "embodied_sim"
         searchpath = (
             () if has_searchpath else (repo_root / "examples/embodiment/config",)
         )

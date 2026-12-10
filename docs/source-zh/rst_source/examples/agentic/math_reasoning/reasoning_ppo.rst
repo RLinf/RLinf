@@ -46,7 +46,7 @@ Qwen2.5 数学推理（PPO）
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         rlinf install agentic && source .venv/bin/activate
 
       **2. 下载模型与数据**
 

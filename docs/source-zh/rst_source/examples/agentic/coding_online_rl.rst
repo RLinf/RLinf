@@ -50,7 +50,7 @@ Coding Online RL
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         rlinf install agentic && source .venv/bin/activate
          uv pip install httpx
 
       将实际 RLinf 服务地址写入 ``~/.continue/config.yaml``，并在 Continue 的 Models 设置里把 Autocomplete 模型选为 ``my-autocomplete``：
@@ -101,7 +101,7 @@ Coding Online RL
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         rlinf install agentic && source .venv/bin/activate
          uv pip install httpx modelscope
 
       **2. 下载模型与数据**

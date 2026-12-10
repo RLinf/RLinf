@@ -97,7 +97,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openvla-oft --env behavior
+         rlinf install embodied --model openvla-oft --env behavior && source .venv/bin/activate
 
       **2. Download**
 
@@ -145,7 +145,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env behavior
+         rlinf install embodied --model openpi --env behavior && source .venv/bin/activate
 
       **2. Download**
 

@@ -122,7 +122,7 @@ NVIDIA CUDA 按模型选择对应标签页；AMD GPU 请切换到 **AMD ROCm** �
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openvla-oft --env robotwin
+         rlinf install embodied --model openvla-oft --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin
          (cd ../RoboTwin && bash script/_download_assets.sh)
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
@@ -173,7 +173,7 @@ NVIDIA CUDA 按模型选择对应标签页；AMD GPU 请切换到 **AMD ROCm** �
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env robotwin
+         rlinf install embodied --model openpi --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin
          (cd ../RoboTwin && bash script/_download_assets.sh)
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
@@ -236,7 +236,7 @@ NVIDIA CUDA 按模型选择对应标签页；AMD GPU 请切换到 **AMD ROCm** �
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model lingbotvla --env robotwin
+         rlinf install embodied --model lingbotvla --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin
          (cd ../RoboTwin && bash script/_download_assets.sh)
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
@@ -291,7 +291,7 @@ NVIDIA CUDA 按模型选择对应标签页；AMD GPU 请切换到 **AMD ROCm** �
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env robotwin
+         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin
          (cd ../RoboTwin && bash script/_download_assets.sh)
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"

@@ -43,7 +43,7 @@ PolaRiS 是基于 Isaac Sim 5.1.0 的桌面操作仿真平台，提供 TapeIntoC
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env polaris
+         rlinf install embodied --model openpi --env polaris && source .venv/bin/activate
 
       **2. 下载场景与模型**
 
@@ -67,7 +67,7 @@ PolaRiS 是基于 Isaac Sim 5.1.0 的桌面操作仿真平台，提供 TapeIntoC
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env polaris
+         rlinf install embodied --model openpi --env polaris && source .venv/bin/activate
 
       **2. 下载场景与模型**
 

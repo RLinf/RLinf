@@ -43,7 +43,7 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openvla-oft --env robotwin
+         rlinf install embodied --model openvla-oft --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin && (cd ../RoboTwin && bash script/_download_assets.sh)
 
       **2. 下载模型**
@@ -69,7 +69,7 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env robotwin
+         rlinf install embodied --model openpi --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin && (cd ../RoboTwin && bash script/_download_assets.sh)
 
       **2. 下载模型**
@@ -94,7 +94,7 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env robotwin
+         rlinf install embodied --model openpi --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin && (cd ../RoboTwin && bash script/_download_assets.sh)
 
       **2. 下载模型**
@@ -119,7 +119,7 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model lingbotvla --env robotwin
+         rlinf install embodied --model lingbotvla --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin && (cd ../RoboTwin && bash script/_download_assets.sh)
 
       **2. 下载基座权重、SFT 权重与 Qwen2.5-VL 骨干**
@@ -153,7 +153,7 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model lingbotvlav2 --env robotwin
+         rlinf install embodied --model lingbotvlav2 --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin && (cd ../RoboTwin && bash script/_download_assets.sh)
 
       **2. 下载 RoboTwin 权重与 Qwen3-VL 骨干**
@@ -217,7 +217,7 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
         - ``click_bell``
         - LingbotVLA 2.0
 
-   若 ``evaluations/robotwin/<config>.yaml`` 不存在，``rlinf eval`` 仅对 ``examples/embodiment/config/`` 中已定义 ``rollout.model``\ （含 ``model_type`` 与 ``num_action_chunks``）的评测就绪配置生效。内置 ``eval_seeds.json`` 覆盖 **22 个任务**，若要评测纯训练配置请按 :doc:`../reference/configuration` 改写为评测 YAML。
+   若 ``evaluations/robotwin/<config>.yaml`` 不存在，``rlinf eval`` 仅对 ``examples/embodiment/config/`` 中已定义 ``rollout.model`` 的评测就绪配置生效。内置 ``eval_seeds.json`` 覆盖 **22 个任务**，若要评测纯训练配置请按 :doc:`../reference/configuration` 改写为评测 YAML。
 
 .. _robotwin-eval-config:
 

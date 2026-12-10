@@ -29,7 +29,7 @@ Overview
 
       8×A100 (TP=8, EP=8)
 
-| **What you'll do:** install ``agentic`` deps → download Moonlight-16B and AReaL-boba data → launch ``run_main_grpo_math.sh`` → monitor reward in TensorBoard.
+| **What you'll do:** install ``agentic`` deps → download Moonlight-16B and AReaL-boba data → launch ``rlinf train`` → monitor reward in TensorBoard.
 | **Prerequisites:** :doc:`Installation & Hardware </rst_source/start/installation>` · 8×A100 GPUs · NVIDIA driver ≥ 580 and CUDA 13.3 toolkit (``nvcc``).
 
 Setup and Run
@@ -48,7 +48,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         rlinf install agentic && source .venv/bin/activate
 
       **2. Download**
 

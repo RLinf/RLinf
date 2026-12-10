@@ -98,7 +98,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env franka
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       **2. Teleoperation and target pose setup**
 
@@ -124,12 +124,12 @@ Setup and Run
          # Expert demos
          rlinf collect realworld_collect_dexhand_data
 
-         # Reward raw episodes (increase success_hold_steps and use a separate RLINF_LOG_DIR)
-         RLINF_LOG_DIR="$PWD/logs/dexhand-reward-raw" \
-           rlinf collect realworld_collect_dexhand_data \
+         # Reward raw episodes (increase success_hold_steps and use a separate --log-dir)
+         rlinf collect realworld_collect_dexhand_data \
+           --log-dir "$PWD/logs/dexhand-reward-raw" \
            "env.eval.override_cfg.success_hold_steps=20"
 
-      Copy the reward raw episodes to the training node (or use shared storage), preprocess with ``examples/reward/preprocess_reward_dataset.py``, and train the reward model with ``examples/reward/run_reward_training.sh`` per :doc:`franka_reward_model`.
+      Copy the reward raw episodes to the training node (or use shared storage), preprocess with ``examples/reward/preprocess_reward_dataset.py``, and train the reward model with ``rlinf train reward_training`` per :doc:`franka_reward_model`.
 
       ``realworld_dexpnp_rlpd_cnn_async.yaml`` defaults to **2 nodes** (``cluster.num_nodes: 2``: GPU training node as head, Franka control node as worker). Start the 2-node Ray cluster per :doc:`franka`, then launch async RLPD on the training node:
 

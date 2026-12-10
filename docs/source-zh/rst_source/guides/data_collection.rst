@@ -10,7 +10,7 @@
 
 采集真机示范或仿真 rollout 数据时，所有输出统一写入 ``save_dir``\ （默认为 ``${runner.logger.log_path}``）。RLinf 提供两个采集入口：
 
-- **真机遥操作**：运行 ``examples/embodiment/collect_data.sh`` 录制示范。``export_format`` 可指定单个格式，也可将 ``replay_buffer`` 与一种 episode 格式组合写出；省略该字段时默认同时写出 ``replay_buffer`` 和 ``lerobot_dataset``。
+- **真机遥操作**：运行 ``rlinf collect`` 录制示范。``export_format`` 可指定单个格式，也可将 ``replay_buffer`` 与一种 episode 格式组合写出；省略该字段时默认同时写出 ``replay_buffer`` 和 ``lerobot_dataset``。
 
 - **训练或评估**：在训练或评估配置中开启 ``env`` 下的 ``data_collection``。每个 env worker 一次写出一种 episode 格式，可选 ``lerobot_dataset`` 或 ``pickle_episode``。
 

@@ -77,7 +77,7 @@ DexJoCo 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env dexjoco
+         rlinf install embodied --env dexjoco && source .venv/bin/activate
 
       **2. 下载并导出数据**
 
@@ -142,7 +142,7 @@ DexJoCo 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env dexjoco
+         rlinf install embodied --model openpi --env dexjoco && source .venv/bin/activate
 
       **2. 下载并转换基座权重**
 

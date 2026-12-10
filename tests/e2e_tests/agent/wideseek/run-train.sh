@@ -11,4 +11,5 @@ export TOKENIZERS_PARALLELISM=false
 export RAY_DEDUP_LOGS=0
 export PYTHONPATH="${REPO_PATH}${PYTHONPATH:+:${PYTHONPATH}}"
 
-rlinf train --family agent --subgroup wideseek_r1 "${REPO_PATH}/tests/e2e_tests/agent/wideseek/qwen3-train.yaml" "$@"
+PYTHON_BIN="$(command -v python || command -v python3)"
+"${PYTHON_BIN}" -m rlinf.cli train --family agent --subgroup wideseek_r1 "${REPO_PATH}/tests/e2e_tests/agent/wideseek/qwen3-train.yaml" "$@"

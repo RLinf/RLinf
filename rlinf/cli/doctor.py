@@ -77,11 +77,18 @@ def _visible_device_env_summary() -> str:
     keys = (
         "CUDA_VISIBLE_DEVICES",
         "HIP_VISIBLE_DEVICES",
+        "ROCR_VISIBLE_DEVICES",
         "ASCEND_RT_VISIBLE_DEVICES",
         "MTHREADS_VISIBLE_DEVICES",
+        "MACA_VISIBLE_DEVICES",
+        "SUPA_VISIBLE_DEVICES",
         "ZE_AFFINITY_MASK",
     )
-    parts = [f"{k}={os.environ[k]}" for k in keys if os.environ.get(k)]
+    parts = [
+        f"{k}={os.environ[k]!r}" if os.environ[k] == "" else f"{k}={os.environ[k]}"
+        for k in keys
+        if k in os.environ
+    ]
     return f" ({', '.join(parts)})" if parts else ""
 
 
@@ -101,7 +108,7 @@ def _check_accelerators() -> CheckResult:
         from rlinf.scheduler.hardware.accelerators import Accelerator
 
         hw_resource = Accelerator.enumerate()
-    except (ImportError, RuntimeError, OSError) as exc:
+    except Exception as exc:
         return CheckResult(
             name="Accelerators",
             status=CheckStatus.WARN,
@@ -161,7 +168,10 @@ def _check_ray() -> CheckResult:
             detail=f"Ray not importable: {exc}",
         )
 
-    ray_bin = shutil.which("ray")
+    ray_candidate = Path(sys.executable).parent / (
+        "ray.exe" if os.name == "nt" else "ray"
+    )
+    ray_bin = str(ray_candidate) if ray_candidate.is_file() else shutil.which("ray")
     cluster_note = "no active cluster"
     status = CheckStatus.OK
     if ray_bin is not None:
@@ -185,6 +195,9 @@ def _check_ray() -> CheckResult:
                     )
         except subprocess.TimeoutExpired:
             cluster_note = "status timed out"
+        except OSError as exc:
+            status = CheckStatus.WARN
+            cluster_note = f"ray status failed: {exc}"
 
     node_rank = os.environ.get("RLINF_NODE_RANK")
     net_dev = os.environ.get("RLINF_COMM_NET_DEVICES")
@@ -224,15 +237,15 @@ def _check_huggingface(*, check_network: bool) -> CheckResult:
             ),
         )
 
-    req = urllib.request.Request(endpoint, method="HEAD")
     try:
+        req = urllib.request.Request(endpoint, method="HEAD")
         with urllib.request.urlopen(req, timeout=5) as resp:
             return CheckResult(
                 name="Hugging Face",
                 status=CheckStatus.OK,
                 detail=f"huggingface_hub {version}, {endpoint} reachable (HTTP {resp.status})",
             )
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, ValueError, TimeoutError, OSError) as exc:
         return CheckResult(
             name="Hugging Face",
             status=CheckStatus.WARN,

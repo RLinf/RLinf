@@ -113,7 +113,7 @@ StarVLA 推理输出动作块 ``[B, T, D_action]``，其中 ``T = actor.model.nu
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model starvla --env maniskill_libero
+         rlinf install embodied --model starvla --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -155,7 +155,7 @@ StarVLA 推理输出动作块 ``[B, T, D_action]``，其中 ``T = actor.model.nu
 
       .. code-block:: bash
 
-         rlinf install --platform ascend embodied --model starvla --env libero
+         rlinf install --platform ascend embodied --model starvla --env libero && source .venv/bin/activate
 
       **2. 下载模型**
 

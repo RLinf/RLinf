@@ -189,7 +189,7 @@ Robbyant R2 配置与强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env maniskill_libero
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       **2. 配置硬件与 R2ReachEnv-v1**
 

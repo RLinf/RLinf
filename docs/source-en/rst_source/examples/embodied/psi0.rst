@@ -82,7 +82,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model psi0 --env simple
+         rlinf install embodied --model psi0 --env simple && source .venv/bin/activate
 
       **2a. Qwen3-VL Metadata & Shared SIMPLE Assets**
 

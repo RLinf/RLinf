@@ -44,7 +44,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         source .venv/bin/activate   # only needed before your shell hook reloads
+         source .venv/bin/activate   # activate .venv so hf is on PATH
          hf download deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B --local-dir ./DeepSeek-R1-Distill-Qwen-1.5B
          hf download --repo-type dataset inclusionAI/AReaL-boba-Data --local-dir ./AReaL-boba-Data
          rlinf train qwen2.5-1.5b-single-gpu \

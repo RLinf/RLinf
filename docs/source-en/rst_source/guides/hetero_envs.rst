@@ -160,7 +160,7 @@ Prerequisites:
 
    .. code-block:: bash
 
-      rlinf install embodied --model openvla-oft --env maniskill_libero
+      rlinf install embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
 2. Download the checkpoints (set ``HF_ENDPOINT=https://hf-mirror.com`` in mainland China):
 

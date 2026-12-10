@@ -73,7 +73,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env piper
+         rlinf install embodied --env piper && source .venv/bin/activate
 
       **2. Bring up the SocketCAN interface**
 

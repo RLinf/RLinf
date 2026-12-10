@@ -29,9 +29,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence, TextIO
 
+from .launcher import _normalize_returncode, _same_foreground_pgrp
 from .shell import (
     install_shell_hook,
     is_ci_environment,
+    is_interactive_tty,
     is_shell_hook_active,
     manual_activate_command,
     manual_reload_command,
@@ -287,25 +289,6 @@ def execute_install_plan(
         return 0
 
     out.write(f"[rlinf] Installing target '{plan.target}' into '{plan.venv_dir}'\n")
-    if (
-        not is_shell_hook_active()
-        and auto_install_shell_hook
-        and not is_ci_environment()
-    ):
-        hook_res = install_shell_hook()
-        if hook_res.status in ("installed", "updated"):
-            assert hook_res.rc_path is not None and hook_res.shell is not None
-            reload_cmd = manual_reload_command(hook_res.rc_path, hook_res.shell)
-            verb = "Installed" if hook_res.status == "installed" else "Updated"
-            out.write(
-                f"[rlinf] {verb} {hook_res.shell} shell hook in {hook_res.rc_path} "
-                f"(future shells auto-activate; reload now with '{reload_cmd}').\n"
-            )
-        elif hook_res.status in ("unsupported", "error"):
-            out.write(
-                "[rlinf] Shell hook could not be installed automatically "
-                f"({hook_res.detail}). Run 'rlinf shell-init <shell>' to set it up.\n"
-            )
     out.flush()
 
     start_time = time.monotonic()
@@ -320,18 +303,57 @@ def execute_install_plan(
 
         prev_sigterm = signal.signal(signal.SIGTERM, _forward_sigterm)
 
+    rc = 1
+    interrupted = False
     try:
-        rc = proc.wait()
-    except KeyboardInterrupt:
-        if proc.poll() is None:
-            proc.send_signal(signal.SIGINT)
-        rc = proc.wait()
+        while True:
+            try:
+                rc = proc.wait()
+                break
+            except KeyboardInterrupt:
+                if not interrupted:
+                    interrupted = True
+                    if proc.poll() is None and not _same_foreground_pgrp():
+                        proc.send_signal(signal.SIGINT)
+                else:
+                    if proc.poll() is None:
+                        proc.terminate()
     finally:
         if prev_sigterm is not None:
             signal.signal(signal.SIGTERM, prev_sigterm)
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
+    rc = _normalize_returncode(rc)
     elapsed = time.monotonic() - start_time
     if rc == 0:
+        if (
+            not is_shell_hook_active()
+            and auto_install_shell_hook
+            and not is_ci_environment()
+            and is_interactive_tty()
+        ):
+            hook_res = install_shell_hook()
+            if hook_res.status in ("installed", "updated"):
+                assert hook_res.rc_path is not None and hook_res.shell is not None
+                reload_cmd = manual_reload_command(hook_res.rc_path, hook_res.shell)
+                verb = "Installed" if hook_res.status == "installed" else "Updated"
+                out.write(
+                    f"[rlinf] {verb} {hook_res.shell} shell hook in {hook_res.rc_path} "
+                    f"(enables in-shell activation for 'rlinf install' and 'rlinf use'; "
+                    f"reload now with '{reload_cmd}').\n"
+                )
+            elif hook_res.status in ("unsupported", "error"):
+                out.write(
+                    "[rlinf] Shell hook could not be installed automatically "
+                    f"({hook_res.detail}). Run 'rlinf shell-init <shell>' to set it up.\n"
+                )
+
         venv_path = Path(plan.venv_dir).expanduser()
         if not venv_path.is_absolute():
             venv_path = (plan.repo_root / venv_path).resolve()
