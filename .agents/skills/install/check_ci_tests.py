@@ -670,6 +670,8 @@ def check_workflow(path: str, lines: list[str], repo_root: Path) -> list[route.F
     """Check one ``.github/workflows/*-tests.yml`` file against CI conventions."""
     findings: list[route.Finding] = []
     jobs = parse_workflow(lines)
+    self_hosted_venv_jobs = 0
+    matched_install_jobs = 0
 
     for job in jobs:
         # Job-level gating or error suppression.
@@ -704,6 +706,11 @@ def check_workflow(path: str, lines: list[str], repo_root: Path) -> list[route.F
             or "uv venv" in step.run_text
             for step in job.steps
         )
+        if _is_self_hosted(job.runs_on):
+            if any(".venv" in step.run_text for step in job.steps):
+                self_hosted_venv_jobs += 1
+            if has_install:
+                matched_install_jobs += 1
         always_cleanups = [
             step
             for step in job.steps
@@ -947,6 +954,19 @@ def check_workflow(path: str, lines: list[str], repo_root: Path) -> list[route.F
                                 f"removed by '{job.name}' Clean up step; write under ../results instead",
                             )
                         )
+
+    if self_hosted_venv_jobs > 0 and matched_install_jobs == 0:
+        findings.append(
+            route.Finding(
+                "major",
+                path,
+                1,
+                "install/ci-checker-coverage",
+                f"workflow has {self_hosted_venv_jobs} self-hosted job(s) referencing .venv "
+                "but none matched _INSTALL_MARKERS; update check_ci_tests.py so "
+                "install/ci-cleanup is not silently bypassed",
+            )
+        )
 
     return findings
 
