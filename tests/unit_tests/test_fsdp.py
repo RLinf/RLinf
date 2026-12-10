@@ -4393,6 +4393,309 @@ def test_fsdp_actors_forward_ref_rollout_logprobs_and_handle_is_fix(monkeypatch)
         LOSS_REGISTRY.pop("test_fsdp_stage2_capture", None)
 
 
+def test_embodied_and_fsdp_actors_unify_clip_ratio_c_without_model_allowlist(
+    monkeypatch,
+):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    import rlinf.workers.actor.async_ppo_fsdp_worker as async_ppo_mod
+    from rlinf.algorithms.registry import (
+        LOSS_REGISTRY,
+        get_loss_agg_func,
+        register_policy_loss,
+    )
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+    from rlinf.scheduler import Worker
+    from rlinf.workers.actor.async_ppo_fsdp_worker import AsyncPPOEmbodiedFSDPActor
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+
+    seen: list[dict] = []
+
+    @register_policy_loss("test_unified_clip_ratio_c_capture")
+    def _capture_loss(
+        logprobs,
+        advantages,
+        loss_mask,
+        clip_ratio_low=None,
+        clip_ratio_high=None,
+        clip_ratio_c=None,
+        clip_log_ratio_min=None,
+        clip_log_ratio_max=None,
+        **kwargs,
+    ):
+        seen.append(
+            {
+                "clip_ratio_low": clip_ratio_low,
+                "clip_ratio_high": clip_ratio_high,
+                "clip_ratio_c": clip_ratio_c,
+                "clip_log_ratio_min": clip_log_ratio_min,
+                "clip_log_ratio_max": clip_log_ratio_max,
+            }
+        )
+        loss = (-logprobs * advantages).mean()
+        return loss, {"actor/policy_loss": loss.detach()}
+
+    class _TinyEmbodiedPolicy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros((2, 1, 2)))
+
+        def forward(self, **kwargs):
+            return {"logprobs": self.w, "prev_logprobs": torch.zeros((2, 1, 2))}
+
+    try:
+        # 1. EmbodiedFSDPActor honors clip_ratio_c, log-ratio clip, and
+        # ratio_clip_eps fallback uniformly across all model types.
+        for model_type, alg_overrides, expected in (
+            (
+                "mlp_policy",
+                {"clip_ratio_low": 0.2, "clip_ratio_high": 0.2},
+                (0.2, 0.2, None, None, None),
+            ),
+            (
+                "mlp_policy",
+                {"ratio_clip_eps": 0.15},
+                (0.15, 0.15, None, None, None),
+            ),
+            (
+                "openpi",
+                {
+                    "clip_ratio_low": 0.2,
+                    "clip_ratio_high": 0.2,
+                    "clip_ratio_c": 3.0,
+                    "clip_log_ratio_min": -20.0,
+                    "clip_log_ratio_max": 20.0,
+                },
+                (0.2, 0.2, 3.0, -20.0, 20.0),
+            ),
+            (
+                "gr00t_n1d6",
+                {
+                    "clip_ratio_low": 0.2,
+                    "clip_ratio_high": 0.2,
+                    "clip_ratio_c": None,
+                },
+                (0.2, 0.2, None, None, None),
+            ),
+            (
+                "gr00t_n1d6",
+                {
+                    "clip_ratio_low": 0.2,
+                    "clip_ratio_high": 0.2,
+                    "clip_ratio_c": 2.5,
+                },
+                (0.2, 0.2, 2.5, None, None),
+            ),
+        ):
+            actor = object.__new__(EmbodiedFSDPActor)
+            actor.device = torch.device("cpu")
+            actor.amp_context = nullcontext()
+            actor.before_micro_batch = lambda *_args, **_kwargs: nullcontext()
+            actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+            actor.gradient_accumulation = 1
+            actor.optimizer_steps = 0
+            actor.critic_warmup_steps = 0
+            actor.enable_sft_co_train = False
+            actor.model = _TinyEmbodiedPolicy()
+            actor.cfg = OmegaConf.create(
+                {
+                    "runner": {"task_type": "embodied"},
+                    "actor": {"model": {"model_type": model_type, "action_dim": 2}},
+                    "algorithm": {
+                        "adv_type": "grpo",
+                        "loss_type": "test_unified_clip_ratio_c_capture",
+                        "logprob_type": "chunk_level",
+                        "reward_type": "chunk_level",
+                        "entropy_bonus": 0.0,
+                        **alg_overrides,
+                    },
+                }
+            )
+            micro_batch = {
+                "prev_logprobs": torch.zeros((2, 1, 2)),
+                "advantages": torch.ones((2,)),
+                "loss_mask": torch.ones((2,), dtype=torch.bool),
+                "loss_mask_ratio": torch.ones((2,)),
+                "forward_inputs": {},
+            }
+            actor.train_micro_batch(micro_batch, {}, is_last=True, global_batch_rows=2)
+            assert seen[-1] == {
+                "clip_ratio_low": expected[0],
+                "clip_ratio_high": expected[1],
+                "clip_ratio_c": expected[2],
+                "clip_log_ratio_min": expected[3],
+                "clip_log_ratio_max": expected[4],
+            }
+
+        # 2. FSDPActor and MAFSDPActor default omitted clip_ratio_c to None
+        # instead of silently defaulting to 3.0.
+        st_actor = object.__new__(FSDPActor)
+        st_actor.torch_platform = torch.cpu
+        st_actor.amp_context = nullcontext()
+        st_actor.entropy_op_type = "torch"
+        st_actor.cfg = OmegaConf.create(
+            {
+                "algorithm": {
+                    "loss_type": "test_unified_clip_ratio_c_capture",
+                    "loss_agg_func": "token-mean",
+                    "clip_ratio_low": 0.2,
+                    "clip_ratio_high": 0.2,
+                    "sampling_params": {"temperature": 1.0},
+                },
+                "runner": {"seq_length": 12},
+            }
+        )
+        st_actor.task_type = "reasoning"
+        st_actor.response_len = 6
+        st_actor.gradient_accumulation = 1
+        st_actor.calculate_entropy = st_actor.calculate_entropy_loss = False
+        st_actor.kl_beta = 0.0
+        st_actor.kl_penalty_type = "low_var_kl"
+        st_actor.max_tokens_per_mbs = 64
+        st_actor.enable_dynamic_batch_size = False
+        st_actor.variable_seq_lengths = False
+        st_actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+        st_actor._strategy = FSDPStrategy(
+            OmegaConf.create({"fsdp_config": {"enable_gradient_accumulation": False}}),
+            1,
+        )
+        st_actor.loss_agg_func = get_loss_agg_func("token-mean")
+        st_actor.model = _CausalLanguageModel()
+        st_actor.model.train()
+        st_batch = {
+            "input_ids": torch.tensor(
+                [[1, 2, 3, 4, 5, 6, 7, 8], [2, 3, 4, 5, 6, 7, 8, 9]]
+            ),
+            "attention_mask": torch.ones((2, 8), dtype=torch.bool),
+            "position_ids": torch.arange(8).unsqueeze(0).expand(2, 8).clone(),
+            "response_mask": torch.tensor(
+                [
+                    [False, False, True, True, True, False, False, False],
+                    [False, False, True, True, False, False, False, False],
+                ]
+            ),
+            "advantages": torch.ones((2, 6)),
+            "recomputed_logprobs": torch.zeros((2, 6)),
+        }
+        st_actor.forward_backward_batch(0, dict(st_batch), 1)
+        assert seen[-1]["clip_ratio_c"] is None
+
+        st_actor.cfg.algorithm.clip_ratio_c = 3.0
+        st_actor.forward_backward_batch(0, dict(st_batch), 1)
+        assert seen[-1]["clip_ratio_c"] == 3.0
+
+        ma_actor = _multi_turn_actor(dynamic=False)
+        ma_actor.task_type = "reasoning"
+        ma_actor.gradient_accumulation = 1
+        ma_actor.calculate_entropy = ma_actor.calculate_entropy_loss = False
+        ma_actor.kl_beta = 0.0
+        ma_actor.kl_penalty_type = "low_var_kl"
+        ma_actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+        ma_actor._strategy = FSDPStrategy(
+            OmegaConf.create({"fsdp_config": {"enable_gradient_accumulation": False}}),
+            1,
+        )
+        ma_actor.cfg.algorithm.update(
+            {
+                "loss_type": "test_unified_clip_ratio_c_capture",
+                "loss_agg_func": "token-mean",
+                "clip_ratio_low": 0.2,
+                "clip_ratio_high": 0.2,
+            }
+        )
+        ma_actor.loss_agg_func = get_loss_agg_func("token-mean")
+        ma_batch = _multi_turn_batch()
+        with torch.no_grad():
+            old = ma_actor.forward_batch(ma_batch)
+        ma_batch["recomputed_logprobs"] = old
+        ma_batch["advantages"] = [mask.float() for mask in ma_batch["response_mask"]]
+        ma_batch["loss_scales"] = [mask.float() for mask in ma_batch["response_mask"]]
+        ma_actor.forward_backward_batch(0, ma_batch, 1)
+        assert seen[-1]["clip_ratio_c"] is None
+
+        # 3. AsyncPPOEmbodiedFSDPActor delegates PPO clipping kwargs through
+        # build_policy_loss_kwargs (including ratio_clip_eps fallback).
+        monkeypatch.setenv("LOCAL_RANK", "0")
+        monkeypatch.setattr(async_ppo_mod, "put_tensor_device", lambda data, _dev: data)
+        monkeypatch.setattr(async_ppo_mod, "clear_memory", lambda: None)
+        monkeypatch.setattr(async_ppo_mod, "all_reduce_dict", lambda d, **_kwargs: d)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+        async_micro_batch = {
+            "prev_logprobs": torch.zeros((2, 1, 2)),
+            "advantages": torch.ones((2,)),
+            "loss_mask": torch.ones((2,), dtype=torch.bool),
+            "loss_mask_ratio": torch.ones((2,)),
+            "forward_inputs": {},
+        }
+        for model_type, alg_overrides, expected in (
+            (
+                "mlp_policy",
+                {"ratio_clip_eps": 0.15},
+                (0.15, 0.15, None, None, None),
+            ),
+            (
+                "openpi",
+                {
+                    "clip_ratio_low": 0.1,
+                    "clip_ratio_high": 0.2,
+                    "clip_ratio_c": 3.0,
+                    "clip_log_ratio_min": -20.0,
+                    "clip_log_ratio_max": 20.0,
+                },
+                (0.1, 0.2, 3.0, -20.0, 20.0),
+            ),
+        ):
+            async_actor = object.__new__(AsyncPPOEmbodiedFSDPActor)
+            async_actor.is_weight_offloaded = False
+            async_actor.is_optimizer_offloaded = False
+            async_actor.amp_context = nullcontext()
+            async_actor.before_micro_batch = lambda *_args, **_kwargs: nullcontext()
+            async_actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+            async_actor.optimizer = SimpleNamespace(zero_grad=lambda: None)
+            async_actor.lr_scheduler = SimpleNamespace(step=lambda: None)
+            async_actor.optimizer_step = lambda: (0.0, [1e-4])
+            async_actor._order_training_batch = lambda: None
+            async_actor._global_batch_entries = lambda: [
+                [(None, dict(async_micro_batch))]
+            ]
+            async_actor.optimizer_steps = 0
+            async_actor.critic_warmup_steps = 0
+            async_actor.version = 0
+            async_actor.model = _TinyEmbodiedPolicy()
+            async_actor.cfg = OmegaConf.create(
+                {
+                    "runner": {"task_type": "embodied"},
+                    "actor": {"model": {"model_type": model_type, "action_dim": 2}},
+                    "algorithm": {
+                        "adv_type": "grpo",
+                        "loss_type": "test_unified_clip_ratio_c_capture",
+                        "logprob_type": "chunk_level",
+                        "reward_type": "chunk_level",
+                        "normalize_advantages": False,
+                        "entropy_bonus": 0.0,
+                        **alg_overrides,
+                    },
+                }
+            )
+            async_actor.run_training()
+            assert seen[-1] == {
+                "clip_ratio_low": expected[0],
+                "clip_ratio_high": expected[1],
+                "clip_ratio_c": expected[2],
+                "clip_log_ratio_min": expected[3],
+                "clip_log_ratio_max": expected[4],
+            }
+    finally:
+        LOSS_REGISTRY.pop("test_unified_clip_ratio_c_capture", None)
+
+
 def test_composite_optimizer_shares_param_groups_and_checkpoint_roundtrip(monkeypatch):
     from types import SimpleNamespace
 
