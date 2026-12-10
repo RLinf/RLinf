@@ -76,7 +76,8 @@ Franka GELLO 遥操作
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env franka && source .venv/bin/activate
 
          git clone https://github.com/wuphilipp/gello_software.git ../gello_software
          git -C ../gello_software submodule update --init third_party/DynamixelSDK
@@ -120,9 +121,7 @@ Franka GELLO 遥操作
       .. code-block:: bash
 
          # 终端 1 —— 启动单臂采集（双臂关节采集使用 realworld_collect_data_gello_joint_dual_franka）
-         bash examples/embodiment/collect_data.sh \
-             realworld_collect_data_gello 2>&1 \
-             | tee logs/collect.log
+         rlinf collect realworld_collect_data_gello 2>&1 | tee logs/collect.log
 
          # 终端 2 —— 实时进度条（传 --no-replay 可直接从日志末尾开始监听）
          python -m toolkits.realworld_check.collect_monitor logs/collect.log
@@ -143,7 +142,7 @@ Franka GELLO 遥操作
         - ``null``
         - GELLO 设备的串口路径，``teleop`` 为 ``gello`` 时必填。
 
-   双臂关节采集请向 ``examples/embodiment/collect_data.sh`` 传入 ``realworld_collect_data_gello_joint_dual_franka``。完整的数据采集流程和导出格式见 :doc:`franka`。
+   双臂关节采集（2 节点集群，``cluster.num_nodes=2``）请运行 ``rlinf collect realworld_collect_data_gello_joint_dual_franka``。完整的数据采集流程和导出格式见 :doc:`franka`。
 
 .. dropdown:: 集群配置注意事项
 

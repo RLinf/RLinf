@@ -29,10 +29,8 @@ import numpy as np
 import torch
 import torch.distributed
 import torch.nn.functional as F
-from torch.optim import Optimizer
 
 from rlinf.hybrid_engines.fsdp import DTensor
-from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer, unwrap_optimizers
 from rlinf.scheduler import Worker
 from rlinf.utils.metric_utils import compute_loss_mask
 
@@ -1044,82 +1042,6 @@ def output_redirector(func):
         os._exit(0)
 
     return wrapper
-
-
-def warmup_optimizer_state(optimizer: Optimizer) -> None:
-    """
-    pre initialize optimizer.state to avoid KeyError during subsequent load_state_dict/set_optimizer_state_dict.
-    This function does not modify parameter values (by temporarily setting lr to zero + using zero gradients
-    to achieve this).
-    Suitable for mainstream optimizers such as Adam/AdamW/SGD/RMSprop/Adagrad/Adamax/Adadelta (including fused/foreach variants).
-    Not suitable for LBFGS (requires closure and multiple forward/backward passes);
-    if using LBFGS, please manually initialize or switch to another optimizer and then switch back.
-    """
-    if isinstance(optimizer, CompositeOptimizer):
-        for sub_opt in unwrap_optimizers(optimizer):
-            warmup_optimizer_state(sub_opt)
-        return
-
-    if isinstance(optimizer, torch.optim.LBFGS):
-        raise RuntimeError("fake_optimizer_step does not support LBFGS")
-
-    def zero_grad_like(p):
-        if getattr(p, "is_meta", False) or (
-            hasattr(p, "device") and p.device.type == "meta"
-        ):
-            return None  # skip meta
-        try:
-            if p.layout is torch.strided and not isinstance(p, DTensor):
-                return torch.zeros_like(p, memory_format=torch.preserve_format)
-        except Exception:
-            pass
-        return p.detach().new_zeros(p.shape)
-
-    # backup every param group's lr
-    saved_lrs = []
-    for g in optimizer.param_groups:
-        saved_lrs.append(g.get("lr", None))
-        g["lr"] = 0.0
-
-    # backup every param's grad, and fill zero grad (ensure every param will init state during step())
-    saved_grads = {}
-    all_params = []
-    for g in optimizer.param_groups:
-        for p in g.get("params", []):
-            if p is None:
-                continue
-            all_params.append(p)
-            saved_grads[p] = p.grad  # may be None, save as is
-            if p.grad is None:
-                p.grad = zero_grad_like(p)
-
-    # step to create optimizer.state entries
-    # use torch.no_grad to avoid any unexpected side effects from custom optimizers
-    with torch.no_grad():
-        optimizer.step()
-
-    # restore every param group's lr
-    for g, lr in zip(optimizer.param_groups, saved_lrs):
-        if lr is not None:
-            g["lr"] = lr
-
-    for p in all_params:
-        p.grad = saved_grads[p]
-
-    # The empty step above advances each Adam param's step counter to 1, which biases
-    # the first real update through bias correction and diverges from a freshly-built
-    # optimizer. Reset the step counter to 0 so this state initialization is a true
-    # no-op for training dynamics, while preserving the already-zeroed exp_avg/exp_avg_sq
-    # entries so load_state_dict still finds initialized state.
-    for p in all_params:
-        st = optimizer.state.get(p, {})
-        step = st.get("step", None)
-        if step is None:
-            continue
-        if torch.is_tensor(step):
-            step.zero_()
-        else:
-            st["step"] = 0
 
 
 def get_rng_state() -> dict:
