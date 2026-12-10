@@ -9,7 +9,7 @@ seed: 0
 group_size: 1
 use_fixed_reset_state_ids: False
 max_steps_per_rollout_epoch: 100
-max_episode_steps: 1000
+max_episode_steps: 100
 teleop: none
 keyboard_intervention_wrapper: False
 # Joint-position control of both arms: the action is

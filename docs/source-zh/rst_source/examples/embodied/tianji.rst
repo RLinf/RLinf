@@ -91,7 +91,7 @@
 
 .. warning::
 
-   急停按钮要放在手边。创建 ``TianjiReachEnv-v1`` 时，\ **两条手臂会同时**\ 以最高 30 deg/s 的速度移动到 ``reset_joint_qpos``\ （默认全零）。请先清空两条手臂周围的空间，把 ``reset_joint_qpos`` 设成确认过的姿态，或者设置 ``reset_on_init: false``，从当前姿态开始。
+   急停按钮要放在手边。创建 ``TianjiReachEnv-v1`` 时，\ **两条手臂会同时**\ 以最高 30 deg/s 的速度移动到 ``reset_joint_qpos``\ （默认全零）。之后每次 episode reset 都会做同样的动作，包括 rollout 开始时的第一次 reset。请先清空两条手臂周围的空间，并把 ``reset_joint_qpos`` 设成确认过的姿态。``reset_on_init: false`` 只会跳过创建环境时的那次移动。
 
 URDF 限位只管每个关节不超出行程，挡不住一条手臂撞上另一条手臂、立柱或相机支架。请把 ``joint_limit_low`` 和 ``joint_limit_high`` 收窄到确认无碰撞的范围；超出这个范围的 reset 姿态和目标姿态，环境会直接拒绝。
 
@@ -117,13 +117,14 @@ driver 超过 1 s 没有发布关节状态时，RLinf 停止下发运动指令�
          ROS_PY=$(/usr/bin/python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
          rlinf install --no-flash-attn embodied --env dummy --python "$ROS_PY"
 
-      加载 ROS 2 和虚拟环境，再确认 ROS 2 的包能正常导入。把 ``<distro>`` 换成你的 ROS 2 版本，例如 ``humble`` 或 ``jazzy``：
+      ``dummy`` 环境不带相机 SDK，要另外安装默认相机类型使用的 RealSense SDK。加载 ROS 2 和虚拟环境，装好相机 SDK，再确认这些包都能正常导入。把 ``<distro>`` 换成你的 ROS 2 版本，例如 ``humble`` 或 ``jazzy``：
 
       .. code-block:: bash
 
          source /opt/ros/<distro>/setup.bash
          source .venv/bin/activate
-         python -c "import rclpy, control_msgs.action, trajectory_msgs.msg"
+         uv pip install pyrealsense2
+         python -c "import rclpy, control_msgs.action, trajectory_msgs.msg, pyrealsense2"
 
       在这个节点上执行 ``ray start`` 之前，也要先 source 这两个脚本，Ray worker 才能用上 ROS 2。
 

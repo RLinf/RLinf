@@ -91,7 +91,7 @@ Hardware and Safety
 
 .. warning::
 
-   Keep the emergency stop within reach. Creating ``TianjiReachEnv-v1`` moves **both arms at once** to ``reset_joint_qpos`` (all zeros by default) at up to 30 deg/s. Clear the space around both arms, set ``reset_joint_qpos`` to a pose you have checked, or set ``reset_on_init: false`` to start from the current pose.
+   Keep the emergency stop within reach. Creating ``TianjiReachEnv-v1`` moves **both arms at once** to ``reset_joint_qpos`` (all zeros by default) at up to 30 deg/s. Every episode reset, including the first one a rollout runs, makes the same move. Clear the space around both arms and set ``reset_joint_qpos`` to a pose you have checked. ``reset_on_init: false`` only skips the move at construction.
 
 The URDF limits stop each joint at the end of its travel, but they do not keep one arm from hitting the other arm, the stand, or a camera mount. Narrow ``joint_limit_low`` and ``joint_limit_high`` to a range you have checked is clear. The env refuses reset and target poses outside those bounds.
 
@@ -117,13 +117,14 @@ Setup and Run
          ROS_PY=$(/usr/bin/python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
          rlinf install --no-flash-attn embodied --env dummy --python "$ROS_PY"
 
-      Source ROS 2 and the virtualenv, then confirm that the ROS 2 packages import. Replace ``<distro>`` with your ROS 2 release, such as ``humble`` or ``jazzy``:
+      The ``dummy`` env installs no camera SDK, so install the RealSense SDK, which the default camera type uses. Source ROS 2 and the virtualenv, install the SDK, then confirm that everything imports. Replace ``<distro>`` with your ROS 2 release, such as ``humble`` or ``jazzy``:
 
       .. code-block:: bash
 
          source /opt/ros/<distro>/setup.bash
          source .venv/bin/activate
-         python -c "import rclpy, control_msgs.action, trajectory_msgs.msg"
+         uv pip install pyrealsense2
+         python -c "import rclpy, control_msgs.action, trajectory_msgs.msg, pyrealsense2"
 
       Source the same two scripts before ``ray start`` on this node, so Ray workers inherit ROS 2.
 

@@ -12,47 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A ROS2 node spun on a background thread, shared-safely across parts.
+"""A ROS2 node spun on a background thread, in a context of its own.
 
-Several parts of one robot -- the two arms of a Tianji Marvin -- may each
-open a ROS2 node in the same process. ``rclpy`` has one global
-context, so the first part to connect initialises it and the last one to
-disconnect shuts it down; a part disconnecting early must not tear down the
-context its siblings are still using.
+Each session initialises and shuts down a private ``rclpy`` context, never
+the process-wide default one, so disconnecting it cannot stop ROS for
+anything else in the process -- the other Tianji arm, or an R2 that
+initialised the default context itself.
 """
 
 import threading
 import time
 from typing import Any, Optional
-
-_context_lock = threading.Lock()
-_context_users = 0
-_context_inited_here = False
-
-
-def _acquire_rclpy() -> None:
-    """Initialise ``rclpy`` on first use, counting users."""
-    global _context_users, _context_inited_here
-    import rclpy
-
-    with _context_lock:
-        if _context_users == 0 and not rclpy.ok():
-            rclpy.init()
-            _context_inited_here = True
-        _context_users += 1
-
-
-def _release_rclpy() -> None:
-    """Shut ``rclpy`` down when the last user that needed it leaves."""
-    global _context_users, _context_inited_here
-    import rclpy
-
-    with _context_lock:
-        _context_users = max(0, _context_users - 1)
-        if _context_users == 0 and _context_inited_here:
-            _context_inited_here = False
-            if rclpy.ok():
-                rclpy.shutdown()
 
 
 class ROS2NodeSession:
@@ -67,17 +37,20 @@ class ROS2NodeSession:
         self.node: Any = None
         self._executor: Any = None
         self._thread: Optional[threading.Thread] = None
-        self._acquired = False
+        self._context: Any = None
 
     def open(self) -> Any:
         """Create the node and start spinning it; returns the node."""
+        import rclpy
+        from rclpy.context import Context
         from rclpy.executors import SingleThreadedExecutor
         from rclpy.node import Node
 
-        _acquire_rclpy()
-        self._acquired = True
-        self.node = Node(self._node_name)
-        self._executor = SingleThreadedExecutor()
+        context = Context()
+        rclpy.init(context=context)
+        self._context = context
+        self.node = Node(self._node_name, context=context)
+        self._executor = SingleThreadedExecutor(context=context)
         self._executor.add_node(self.node)
         self._thread = threading.Thread(target=self._executor.spin, daemon=True)
         self._thread.start()
@@ -100,9 +73,9 @@ class ROS2NodeSession:
                     self.node = None
                     self._executor = None
                     self._thread = None
-                    if self._acquired:
-                        self._acquired = False
-                        _release_rclpy()
+                    if self._context is not None:
+                        context, self._context = self._context, None
+                        context.try_shutdown()
 
     @staticmethod
     def wait(future: Any, timeout: float) -> bool:

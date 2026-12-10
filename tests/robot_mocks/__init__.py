@@ -144,10 +144,14 @@ def sdk_modules() -> dict[str, types.ModuleType]:
     made.update(grippers.modules())
     vendor_modules = sdks.modules()
     # R2 and the Tianji ROS2 backend both import ``rclpy``; one module serves
-    # both, R2's members winning where they overlap.
+    # both, R2's members winning where they overlap. Tianji's ``init`` and
+    # ``shutdown`` track contexts, and are no-ops for R2's calls.
     shared_rclpy = vendor_modules["rclpy"]
     for name, value in vars(made["rclpy"]).items():
-        vars(shared_rclpy).setdefault(name, value)
+        if name in ("init", "shutdown"):
+            setattr(shared_rclpy, name, value)
+        else:
+            vars(shared_rclpy).setdefault(name, value)
     made.update(vendor_modules)
     made.update(teleop.modules())
     return made

@@ -121,7 +121,7 @@ class TianjiReachEnv(TianjiEnv):
         distance = np.abs(measured - np.asarray(self.config.target_joint_qpos, float))
         # Success is tracked whatever the reward shaping, so a dense-reward
         # run still terminates on success instead of running to the limit.
-        hit = bool(np.all(distance < self.config.reward_threshold))
+        hit = bool(np.all(distance <= self.config.reward_threshold))
         self._success_hold_counter = self._success_hold_counter + 1 if hit else 0
         terminated = self._success_hold_counter >= self.config.success_hold_steps
         if self.config.use_dense_reward:
