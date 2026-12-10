@@ -1292,17 +1292,20 @@ def test_envd_wakeup_and_vsock_proxy_handshake(tmp_path):
         import contextlib
 
         proxy_srv = await asyncio.start_unix_server(_proxy_conn, path=str(proxy_path))
+        vsock_client = EnvdClient(uds_path=proxy_path, vsock_port=52026)
         try:
-            vsock_client = EnvdClient(uds_path=proxy_path, vsock_port=52026)
             assert await vsock_client.health() is True
             res = await vsock_client.exec("echo via_vsock_proxy")
             assert res.exit_code == 0
             assert res.stdout.strip() == "via_vsock_proxy"
-            assert seen_ports == [52026, 52026]
+            # Persistent connection reuses the single Firecracker CONNECT handshake.
+            assert seen_ports == [52026]
         finally:
+            await vsock_client.aclose()
             proxy_srv.close()
             await proxy_srv.wait_closed()
             await client.shutdown()
+            await client.aclose()
 
     try:
         asyncio.run(_run())
@@ -2571,3 +2574,1187 @@ def test_review_regressions_pool_server_batcher_and_envhub(tmp_path):
             assert torch.equal(obs["v"], torch.full((2, 1), 7.0))
 
     asyncio.run(_check_installed_hub_autoload())
+
+
+def test_tuning_resolver_six_subsystems_and_strict_errors(tmp_path):
+    from rlinf.envs import (
+        HostCapabilities,
+        QemuCapabilities,
+        TuningResolver,
+        TuningSpec,
+        TuningUnavailableError,
+    )
+
+    # 1. TuningSpec YAML / dict round-trip, merge semantics, and unified *_mb naming
+    yaml_path = tmp_path / "tuned_manifest.yaml"
+    yaml_path.write_text(
+        yaml.safe_dump(
+            {
+                "name": "tuned_vm_env",
+                "mode": "session",
+                "runtime": "qemu",
+                "resources": {"cpu": 2.0, "memory_mb": 2048, "disk_mb": 4096},
+                "tuning": {
+                    "preset": "auto",
+                    "memory": {"shm_mb": 512, "backing": "auto"},
+                    "disk": {"io_engine": "auto", "shared_fs": "auto"},
+                    "graphics": {"backend": "auto", "resolution": "1280x720"},
+                    "boot": {"virtio_rng": True, "envd_inject": "auto"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest = EnvManifest.from_yaml(yaml_path)
+    assert manifest.tuning is not None
+    assert manifest.tuning.memory.shm_mb == 512
+    assert manifest.tuning.graphics.resolution == "1280x720"
+    merged = manifest.tuning.merge(TuningSpec.from_dict({"memory": {"shm_mb": 1024}}))
+    assert merged.memory.shm_mb == 1024
+    assert merged.graphics.resolution == "1280x720"
+
+    # 1b. Invalid TuningSpec enum fields raise ValueError immediately
+    with pytest.raises(ValueError, match="tuning.graphics.backend"):
+        TuningSpec.from_dict({"graphics": {"backend": "virlg"}})
+    with pytest.raises(ValueError, match="tuning.network.mode"):
+        TuningSpec.from_dict({"network": {"mode": "slirp"}})
+    with pytest.raises(ValueError, match="tuning.memory.backing"):
+        TuningSpec.from_dict({"memory": {"backing": "bogus"}})
+
+    # 2. Real QEMU help output parsing
+    sample_devices = (
+        "Controller/Bridge/Hub devices:\n"
+        'name "vhost-vsock-pci", bus PCI\n'
+        'name "virtio-gpu-gl-pci", bus PCI\n'
+        'name "virtio-balloon-pci", bus PCI\n'
+        'name "vhost-user-fs-pci", bus PCI\n'
+        'name "virtio-9p-pci", bus PCI\n'
+    )
+    sample_netdevs = "Available netdev backend types:\nuser\ntap\nsocket\n"
+    sample_displays = "Available display backend types:\nnone\negl-headless\nvnc\n"
+    sample_machines = (
+        "Supported machines are:\n"
+        "microvm              microvm (i386)\n"
+        "q35                  Standard PC (Q35 + ICH9, 2009)\n"
+    )
+    parsed_qemu = QemuCapabilities(
+        binary="/usr/bin/qemu-system-x86_64",
+        devices=QemuCapabilities._parse_quoted_names(sample_devices),
+        netdevs=QemuCapabilities._parse_netdevs(sample_netdevs),
+        displays=QemuCapabilities._parse_first_tokens(sample_displays),
+        machines=QemuCapabilities._parse_first_tokens(sample_machines),
+    )
+    assert parsed_qemu.has_slirp is True
+    assert parsed_qemu.has_virgl is True
+    assert parsed_qemu.has_egl_headless is True
+    assert parsed_qemu.has_vsock is True
+    assert parsed_qemu.has_balloon is True
+    assert parsed_qemu.has_virtiofs is True
+    assert parsed_qemu.has_9p is True
+    assert parsed_qemu.has_microvm is True
+    assert parsed_qemu.has_q35 is True
+
+    rich_host = HostCapabilities(
+        os_name="Linux",
+        arch="x86_64",
+        kernel="6.6.0",
+        cpu_count=32,
+        total_memory_mb=65536,
+        numa_nodes=2,
+        has_kvm_rw=True,
+        has_vhost_net=True,
+        has_vhost_vsock=True,
+        ksm_available=True,
+        ksm_enabled=True,
+        hugepages_free_mb=8192,
+        render_nodes=("/dev/dri/renderD128",),
+        io_uring_supported=True,
+        qemu=parsed_qemu,
+        crosvm_bin="/usr/bin/crosvm",
+        firecracker_bin="/usr/bin/firecracker",
+        pasta_bin="/usr/bin/pasta",
+        virtiofsd_bin="/usr/libexec/virtiofsd",
+        musl_target_installed=True,
+    )
+
+    # 3. Workload-aware preset: auto (decoupled from GPU count!)
+    vec_plan = TuningResolver.resolve(
+        resources=ResourceSpec(cpu=4.0, memory_mb=2048, gpu=0.0),
+        tuning=TuningSpec(),
+        runtime_name="venv",
+        mode="vector",
+        network_enabled=False,
+        num_envs_per_node=64,
+        host=rich_host,
+    )
+    assert vec_plan.preset == "low_latency"
+
+    dense_gpu_plan = TuningResolver.resolve(
+        resources=ResourceSpec(cpu=2.0, memory_mb=2048, gpu=1.0),
+        tuning=TuningSpec(),
+        runtime_name="qemu",
+        mode="session",
+        network_enabled=True,
+        num_envs_per_node=8,
+        host=rich_host,
+        has_envd_binary=True,
+        has_kernel=True,
+    )
+    assert dense_gpu_plan.preset == "dense"
+    assert dense_gpu_plan.memory.backing == "ksm"
+    assert dense_gpu_plan.memory.balloon == "free_page_reporting"
+    assert dense_gpu_plan.network.control_channel == "vsock"
+    assert dense_gpu_plan.graphics.backend == "virgl"
+    assert dense_gpu_plan.graphics.render_node == "/dev/dri/renderD128"
+    assert dense_gpu_plan.boot.mode == "direct_kernel"
+    assert dense_gpu_plan.boot.envd_inject == "initramfs"
+
+    low_lat_plan = TuningResolver.resolve(
+        resources=ResourceSpec(cpu=2.0, memory_mb=2048, gpu=0.0),
+        tuning=TuningSpec(),
+        runtime_name="qemu",
+        mode="session",
+        network_enabled=True,
+        num_envs_per_node=2,
+        host=rich_host,
+        has_envd_binary=True,
+        has_kernel=False,
+    )
+    assert low_lat_plan.preset == "low_latency"
+    assert low_lat_plan.boot.envd_inject == "seed_iso"
+
+    high_mem_pressure_plan = TuningResolver.resolve(
+        resources=ResourceSpec(cpu=2.0, memory_mb=20000, gpu=0.0),
+        tuning=TuningSpec(),
+        runtime_name="qemu",
+        mode="session",
+        network_enabled=False,
+        num_envs_per_node=2,
+        host=rich_host,
+    )
+    assert high_mem_pressure_plan.preset == "dense"
+
+    # 4. Restricted host: explicit fields aggregate ALL errors into TuningUnavailableError
+    restricted_qemu = QemuCapabilities(
+        binary="/usr/bin/qemu-system-x86_64",
+        devices=frozenset({"virtio-gpu-pci", "virtio-9p-pci"}),
+        netdevs=frozenset({"tap"}),
+        displays=frozenset({"none"}),
+        machines=frozenset({"q35"}),
+    )
+    restricted_host = HostCapabilities(
+        os_name="Linux",
+        arch="x86_64",
+        kernel="6.6.0",
+        cpu_count=8,
+        total_memory_mb=16384,
+        numa_nodes=1,
+        has_kvm_rw=True,
+        has_vhost_net=False,
+        has_vhost_vsock=False,
+        ksm_available=True,
+        ksm_enabled=False,
+        hugepages_free_mb=0,
+        render_nodes=(),
+        io_uring_supported=True,
+        qemu=restricted_qemu,
+        crosvm_bin=None,
+        firecracker_bin=None,
+        pasta_bin="/usr/bin/pasta",
+        virtiofsd_bin=None,
+        musl_target_installed=False,
+    )
+    strict_tuning = TuningSpec.from_dict(
+        {
+            "preset": "dense",
+            "memory": {"backing": "ksm"},
+            "disk": {"shared_fs": "virtiofs"},
+            "network": {"mode": "user", "control_channel": "vsock"},
+            "graphics": {"backend": "virgl"},
+            "boot": {"envd_inject": "initramfs"},
+        }
+    )
+    with pytest.raises(TuningUnavailableError) as exc_info:
+        TuningResolver.resolve(
+            resources=ResourceSpec(cpu=2.0, memory_mb=2048),
+            tuning=strict_tuning,
+            runtime_name="qemu",
+            mode="session",
+            network_enabled=True,
+            num_envs_per_node=8,
+            host=restricted_host,
+            has_envd_binary=False,
+            has_kernel=False,
+        )
+    err = exc_info.value
+    failed_fields = {f"{i.subsystem}.{i.field_name}" for i in err.issues}
+    assert "memory.backing" in failed_fields
+    assert "disk.shared_fs" in failed_fields
+    assert "network.mode" in failed_fields
+    assert "network.control_channel" in failed_fields
+    assert "graphics.backend" in failed_fields
+    assert "boot.envd_inject" in failed_fields
+    err_text = str(err)
+    assert "ksm/run" in err_text
+    assert "pasta" in err_text
+    assert "virtiofsd" in err_text
+
+    # 5. Same restricted host with all-auto degrades cleanly and records TuningDecisions
+    degraded = TuningResolver.resolve(
+        resources=ResourceSpec(cpu=2.0, memory_mb=2048, gpu=1.0),
+        tuning=TuningSpec(),
+        runtime_name="qemu",
+        mode="session",
+        network_enabled=True,
+        num_envs_per_node=8,
+        host=restricted_host,
+        has_envd_binary=False,
+        has_kernel=False,
+    )
+    assert degraded.memory.backing == "standard"
+    assert degraded.network.mode == "pasta"
+    assert degraded.graphics.backend == "software"
+    assert degraded.boot.envd_inject == "preinstalled"
+    assert len(degraded.decisions) >= 3
+
+    # 6. EnvInstaller.render_doctor & EnvServeConfig.from_yaml wiring
+    inst_dir = tmp_path / "doctor-rlinf"
+    installer = EnvInstaller(env_dir=inst_dir)
+    doctor_out = installer.render_doctor("python_sandbox", num_envs=4)
+    assert "Host Tuning Capabilities:" in doctor_out
+    assert "LaunchPlan:" in doctor_out
+
+    serve_yaml = tmp_path / "serve_tuned.yaml"
+    serve_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "env": {
+                    "train": {
+                        "name": "python_sandbox",
+                        "num_envs": 4,
+                        "runtime": "venv",
+                        "endpoint": "http://127.0.0.1:9191",
+                        "tuning": {"preset": "low_latency", "memory": {"shm_mb": 256}},
+                        "k8s": {"mode": "agent_sandbox", "namespace": "rl-prod"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    serve_cfg = EnvServeConfig.from_yaml(serve_yaml)
+    assert serve_cfg.tuning == {"preset": "low_latency", "memory": {"shm_mb": 256}}
+    assert serve_cfg.env_cfg["k8s"] == {
+        "mode": "agent_sandbox",
+        "namespace": "rl-prod",
+    }
+
+    # EnvPool resolves LaunchPlan once at start() and surfaces it in pool_stats()
+    async def _check_pool_tuning():
+        async with EnvPool(
+            "python_sandbox",
+            num_envs=2,
+            runtime="venv",
+            dir=tmp_path / "pool-dir",
+            scratch_dir=tmp_path / "pool-scratch",
+            tuning={"preset": "low_latency", "memory": {"shm_mb": 512}},
+        ) as pool:
+            assert pool.launch_plan is not None
+            assert pool.launch_plan.preset == "low_latency"
+            assert pool.launch_plan.memory.shm_mb == 512
+            assert pool.pool_stats()["launch_plan"]["memory"]["shm_mb"] == 512
+
+    asyncio.run(_check_pool_tuning())
+
+
+def test_vm_and_desktop_launch_plan_commands_and_zero_edit_injection(tmp_path):
+    from rlinf.envs import (
+        EnvdRuntimeInjector,
+        HostCapabilities,
+        InitramfsBuilder,
+        NoCloudSeedBuilder,
+        QemuCapabilities,
+        TuningResolver,
+        TuningSpec,
+    )
+    from rlinf.envs.runtime.desktop import LiteDesktopRuntime
+    from rlinf.envs.runtime.vm import CrosvmRuntime, FirecrackerRuntime, QemuRuntime
+
+    fake_envd = tmp_path / "rlinf-envd"
+    fake_envd_bytes = b"\x7fELFfake-static-rlinf-envd-binary-payload-0123456789"
+    fake_envd.write_bytes(fake_envd_bytes)
+    fake_envd.chmod(0o755)
+
+    # 1. InitramfsBuilder: base initrd non-destructive init-bottom hook + standalone /init
+    base_initrd = tmp_path / "base-initrd.gz"
+    base_initrd.write_bytes(
+        InitramfsBuilder.build_cpio_gz(
+            [
+                ("etc/base-marker", b"from-base-initrd\n", 0o100644),
+                ("init", b"#!/bin/sh\nexec /bin/base-init\n", 0o100755),
+            ]
+        )
+    )
+    overlay_initrd = tmp_path / "merged-initrd.gz"
+    InitramfsBuilder.build_envd_initrd(
+        envd_binary=fake_envd,
+        output_path=overlay_initrd,
+        base_initrd=base_initrd,
+        vsock_port=5050,
+    )
+    entries = InitramfsBuilder.read_cpio_entries(overlay_initrd)
+    assert entries["etc/base-marker"] == b"from-base-initrd\n"
+    assert entries["init"] == b"#!/bin/sh\nexec /bin/base-init\n"
+    assert entries["rlinf-envd"] == fake_envd_bytes
+    assert b"--vsock 5050" in entries["scripts/init-bottom/rlinf-envd"]
+
+    standalone_initrd = tmp_path / "standalone-initrd.gz"
+    InitramfsBuilder.build_envd_initrd(
+        envd_binary=fake_envd,
+        output_path=standalone_initrd,
+        vsock_port=5050,
+    )
+    standalone_entries = InitramfsBuilder.read_cpio_entries(standalone_initrd)
+    assert standalone_entries["rlinf-envd"] == fake_envd_bytes
+    assert b"switch_root" in standalone_entries["init"]
+
+    # 2. NoCloudSeedBuilder: ECMA-119 ISO9660 CIDATA image with valid YAML
+    seed_iso = tmp_path / "seed.iso"
+    NoCloudSeedBuilder.build_seed_iso(
+        envd_binary=fake_envd,
+        output_path=seed_iso,
+        instance_id="vm-lease-42",
+        vsock_port=5050,
+    )
+    vol_id, iso_files = NoCloudSeedBuilder.read_iso_files(seed_iso)
+    assert vol_id == "CIDATA"
+    parsed_meta = yaml.safe_load(iso_files["meta-data"].decode("utf-8"))
+    assert parsed_meta["instance-id"] == "vm-lease-42"
+    parsed_user = yaml.safe_load(iso_files["user-data"].decode("utf-8"))
+    assert (
+        parsed_user["write_files"][0]["path"]
+        == "/etc/systemd/system/rlinf-envd.service"
+    )
+    assert "--vsock 5050" in parsed_user["write_files"][0]["content"]
+    assert iso_files["rlinf-envd"] == fake_envd_bytes
+
+    # 3. Build full 6-subsystem LaunchPlan and verify EnvdRuntimeInjector + VM/Desktop commands
+    full_host = HostCapabilities(
+        os_name="Linux",
+        arch="x86_64",
+        kernel="6.6.0",
+        cpu_count=32,
+        total_memory_mb=65536,
+        numa_nodes=2,
+        has_kvm_rw=True,
+        has_vhost_net=True,
+        has_vhost_vsock=True,
+        ksm_available=True,
+        ksm_enabled=True,
+        hugepages_free_mb=8192,
+        render_nodes=("/dev/dri/renderD128",),
+        io_uring_supported=True,
+        qemu=QemuCapabilities(
+            binary="/usr/bin/qemu-system-x86_64",
+            devices=frozenset(
+                {
+                    "vhost-vsock-pci",
+                    "virtio-gpu-gl-pci",
+                    "virtio-balloon-pci",
+                    "vhost-user-fs-pci",
+                    "virtio-9p-pci",
+                }
+            ),
+            netdevs=frozenset({"user", "tap"}),
+            displays=frozenset({"none", "egl-headless"}),
+            machines=frozenset({"microvm", "q35"}),
+        ),
+        crosvm_bin="/usr/bin/crosvm",
+        firecracker_bin="/usr/bin/firecracker",
+        pasta_bin="/usr/bin/pasta",
+        virtiofsd_bin="/usr/libexec/virtiofsd",
+        musl_target_installed=True,
+    )
+    kernel_file = tmp_path / "vmlinuz"
+    kernel_file.write_bytes(b"kernel")
+    plan = TuningResolver.resolve(
+        resources=ResourceSpec(cpu=2.0, memory_mb=2048, gpu=1.0),
+        tuning=TuningSpec.from_dict(
+            {
+                "preset": "dense",
+                "memory": {
+                    "shm_mb": 1024,
+                    "backing": "ksm",
+                    "balloon": "free_page_reporting",
+                },
+                "disk": {"io_engine": "io_uring", "durability": "ephemeral"},
+                "network": {"mode": "user", "control_channel": "vsock"},
+                "graphics": {"backend": "virgl"},
+                "boot": {
+                    "mode": "direct_kernel",
+                    "kernel": str(kernel_file),
+                    "machine": "q35",
+                    "virtio_rng": True,
+                    "envd_inject": "seed_iso",
+                },
+            }
+        ),
+        runtime_name="qemu",
+        mode="session",
+        network_enabled=True,
+        num_envs_per_node=8,
+        host=full_host,
+        has_envd_binary=True,
+        has_kernel=True,
+    )
+    lease = LeaseSpec(
+        lease_id="vm-cmd-1",
+        resources=ResourceSpec(cpu=2.0, memory_mb=2048, gpu=1.0),
+        launch_plan=plan,
+        envd_binary=fake_envd,
+    )
+    art_seed = EnvdRuntimeInjector.prepare(
+        plan=plan,
+        workdir=tmp_path / "inj-seed",
+        instance_id="inj-2",
+        envd_binary=fake_envd,
+    )
+    assert art_seed.seed_iso_path is not None and art_seed.seed_iso_path.is_file()
+
+    initramfs_plan = TuningResolver.resolve(
+        resources=ResourceSpec(cpu=2.0, memory_mb=2048),
+        tuning=TuningSpec.from_dict(
+            {
+                "boot": {
+                    "mode": "direct_kernel",
+                    "kernel": str(kernel_file),
+                    "initrd": str(base_initrd),
+                    "envd_inject": "initramfs",
+                }
+            }
+        ),
+        runtime_name="qemu",
+        mode="session",
+        network_enabled=False,
+        num_envs_per_node=2,
+        host=full_host,
+        has_envd_binary=True,
+        has_kernel=True,
+    )
+    art_initrd = EnvdRuntimeInjector.prepare(
+        plan=initramfs_plan,
+        workdir=tmp_path / "inj-initrd",
+        instance_id="inj-1",
+        envd_binary=fake_envd,
+    )
+    assert art_initrd.initrd_path is not None and art_initrd.initrd_path.is_file()
+    assert "rlinf-envd" in InitramfsBuilder.read_cpio_entries(art_initrd.initrd_path)
+    manifest = EnvManifest(
+        name="osworld_vm", mode="session", runtime="qemu", network=True
+    )
+    disk_img = tmp_path / "overlay.qcow2"
+    disk_img.write_bytes(b"qcow")
+    qmp_sock = tmp_path / "qmp.sock"
+    qemu_cmd = QemuRuntime.build_launch_command(
+        qemu_bin="/usr/bin/qemu-system-x86_64",
+        qmp_sock=qmp_sock,
+        cid=42,
+        cpus=2,
+        memory_mb=2048,
+        disk_path=disk_img,
+        network=True,
+        kernel_path=kernel_file,
+        initrd_path=overlay_initrd,
+        seed_iso_path=seed_iso,
+        launch_plan=plan,
+    )
+    qemu_joined = " ".join(qemu_cmd)
+    assert "-M q35,mem-merge=on" in qemu_joined
+    assert "virtio-balloon-pci,free-page-reporting=on" in qemu_joined
+    assert "cache=unsafe,aio=io_uring" in qemu_joined
+    assert "virtio-gpu-gl-pci" in qemu_joined
+    assert "egl-headless,rendernode=/dev/dri/renderD128" in qemu_joined
+    assert "vhost-vsock-pci,guest-cid=42" in qemu_joined
+    assert "virtio-rng-pci" in qemu_joined
+    assert f"-kernel {kernel_file}" in qemu_joined
+    assert f"-initrd {overlay_initrd}" in qemu_joined
+    assert f"file={seed_iso},format=raw,readonly=on,if=virtio" in qemu_joined
+
+    # microvm uses PCI-free virtio-*-device + pasta stream netdev + native aio -> cache=none
+    microvm_plan = TuningResolver.resolve(
+        resources=ResourceSpec(cpu=2.0, memory_mb=1024),
+        tuning=TuningSpec.from_dict(
+            {
+                "disk": {"io_engine": "native"},
+                "network": {"mode": "pasta"},
+                "boot": {
+                    "mode": "direct_kernel",
+                    "kernel": str(kernel_file),
+                    "machine": "microvm",
+                },
+            }
+        ),
+        runtime_name="qemu",
+        mode="session",
+        network_enabled=True,
+        num_envs_per_node=2,
+        host=full_host,
+        has_envd_binary=True,
+        has_kernel=True,
+    )
+    microvm_cmd = " ".join(
+        QemuRuntime.build_launch_command(
+            qemu_bin="/usr/bin/qemu-system-x86_64",
+            qmp_sock=qmp_sock,
+            cid=43,
+            cpus=2,
+            memory_mb=1024,
+            disk_path=disk_img,
+            network=True,
+            kernel_path=kernel_file,
+            launch_plan=microvm_plan,
+        )
+    )
+    assert "-M microvm" in microvm_cmd
+    assert "vhost-vsock-device,guest-cid=43" in microvm_cmd
+    assert "virtio-rng-device" in microvm_cmd
+    assert "virtio-net-device,netdev=net0" in microvm_cmd
+    assert "stream,id=net0,server=off,addr.type=unix" in microvm_cmd
+    assert "cache=none,aio=native" in microvm_cmd
+
+    # virtiofs emits shared memfd + vhost-user-fs-pci
+    vfs_plan = TuningResolver.resolve(
+        resources=ResourceSpec(cpu=2.0, memory_mb=1024),
+        tuning=TuningSpec.from_dict({"disk": {"shared_fs": "virtiofs"}}),
+        runtime_name="qemu",
+        mode="session",
+        network_enabled=False,
+        num_envs_per_node=2,
+        host=full_host,
+    )
+    vfs_cmd = " ".join(
+        QemuRuntime.build_launch_command(
+            qemu_bin="/usr/bin/qemu-system-x86_64",
+            qmp_sock=qmp_sock,
+            cid=44,
+            cpus=2,
+            memory_mb=1024,
+            disk_path=disk_img,
+            launch_plan=vfs_plan,
+        )
+    )
+    assert "memory-backend-memfd,id=ram0,size=1024M," in vfs_cmd
+    assert "share=on" in vfs_cmd
+    assert "vhost-user-fs-pci,chardev=charfs0,tag=workspace" in vfs_cmd
+
+    # microvm + graphics is rejected cleanly by TuningResolver
+    from rlinf.envs import TuningUnavailableError
+
+    with pytest.raises(TuningUnavailableError, match="no PCI bus"):
+        TuningResolver.resolve(
+            resources=ResourceSpec(cpu=2.0, memory_mb=1024, gpu=1.0),
+            tuning=TuningSpec.from_dict(
+                {"graphics": {"backend": "virgl"}, "boot": {"machine": "microvm"}}
+            ),
+            runtime_name="qemu",
+            mode="session",
+            network_enabled=False,
+            num_envs_per_node=2,
+            host=full_host,
+        )
+
+    crosvm_cmd = CrosvmRuntime.build_launch_command(
+        crosvm_bin="/usr/bin/crosvm",
+        control_sock=tmp_path / "crosvm.sock",
+        cid=42,
+        cpus=2,
+        memory_mb=2048,
+        disk_path=disk_img,
+        kernel_path=kernel_file,
+        initrd_path=overlay_initrd,
+        seed_iso_path=seed_iso,
+        launch_plan=plan,
+    )
+    crosvm_joined = " ".join(crosvm_cmd)
+    assert "--gpu backend=virglrenderer" in crosvm_joined
+    assert "--balloon-page-reporting" in crosvm_joined
+    assert "--initrd" in crosvm_joined
+    assert f"--disk {seed_iso}" in crosvm_joined
+
+    fc_reqs = FirecrackerRuntime.build_boot_requests(
+        cpus=2,
+        memory_mb=2048,
+        kernel_path=kernel_file,
+        disk_path=disk_img,
+        vsock_uds=tmp_path / "vsock.sock",
+        cid=42,
+        initrd_path=overlay_initrd,
+        launch_plan=plan,
+    )
+    fc_map = {path: body for _, path, body in fc_reqs}
+    assert fc_map["/boot-source"]["initrd_path"] == str(overlay_initrd)
+    assert "/balloon" in fc_map and fc_map["/balloon"]["deflate_on_oom"] is True
+    assert "/entropy" in fc_map
+
+    desk_cmd = LiteDesktopRuntime.build_run_command(
+        cli="docker",
+        image="ghcr.io/rlinf/osworld-desktop:latest",
+        workdir=tmp_path,
+        manifest=manifest,
+        lease=lease,
+    )
+    assert "--shm-size" in desk_cmd and "1024m" in desk_cmd
+    assert "/dev/dri/renderD128:/dev/dri/renderD128" in desk_cmd
+
+
+def test_envd_real_binary_uds_tcp_http_and_env_v2(tmp_path):
+    import socket
+
+    import aiohttp
+
+    if shutil.which("cargo") is None:
+        pytest.skip("cargo not installed on this host")
+
+    envd_bin = tmp_path / "bin" / "rlinf-envd"
+    built = EnvInstaller._maybe_build_local_envd(envd_bin)
+    assert built is not None and built.is_file()
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    async def _run():
+        # 1. UDS mode: persistent connection reuse + OP_EXEC_V2 with metacharacters + reconnect
+        ws_uds = tmp_path / "ws-uds"
+        ws_uds.mkdir()
+        sock_path = tmp_path / "envd.sock"
+        proc_uds = await asyncio.create_subprocess_exec(
+            str(built),
+            "--uds",
+            str(sock_path),
+            "--workspace",
+            str(ws_uds),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        client_uds = EnvdClient(uds_path=sock_path)
+        try:
+            for _ in range(50):
+                if sock_path.exists() and await client_uds.health():
+                    break
+                await asyncio.sleep(0.05)
+            assert await client_uds.health() is True
+            # Verify persistent connection is cached across calls
+            first_writer = client_uds._writer
+            assert first_writer is not None
+
+            await client_uds.put_file("sub/hello.txt", b"uds-bytes-\x00\xff")
+            assert await client_uds.get_file("sub/hello.txt") == b"uds-bytes-\x00\xff"
+            assert client_uds._writer is first_writer
+
+            # OP_EXEC_V2 passes env values literally without shell interpretation
+            tricky_val = "a'b\"c $HOME $(touch SHOULD_NOT_RUN)"
+            res = await client_uds.exec(
+                'printf "%s" "$TRICKY_VAR"',
+                env={"TRICKY_VAR": tricky_val},
+            )
+            assert res.exit_code == 0
+            assert res.stdout == tricky_val
+            assert not (ws_uds / "SHOULD_NOT_RUN").exists()
+
+            await client_uds.reset()
+            assert not (ws_uds / "sub" / "hello.txt").exists()
+
+            # Restart rlinf-envd on the same UDS path and verify automatic reconnect on idempotent health()
+            proc_uds.terminate()
+            await proc_uds.wait()
+            proc_uds = await asyncio.create_subprocess_exec(
+                str(built),
+                "--uds",
+                str(sock_path),
+                "--workspace",
+                str(ws_uds),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            for _ in range(50):
+                if sock_path.exists() and await client_uds.health():
+                    break
+                await asyncio.sleep(0.05)
+            assert await client_uds.health() is True
+            assert client_uds._writer is not first_writer
+        finally:
+            await client_uds.aclose()
+            proc_uds.terminate()
+            await proc_uds.wait()
+
+        # 2. TCP + OP_AUTH token mode (also verify RLINF_ENVD_TOKEN does NOT leak into child exec!)
+        ws_tcp = tmp_path / "ws-tcp"
+        ws_tcp.mkdir()
+        tcp_port = _free_port()
+        tcp_env = dict(os.environ)
+        tcp_env["RLINF_ENVD_TOKEN"] = "tcp-secret-42"
+        proc_tcp = await asyncio.create_subprocess_exec(
+            str(built),
+            "--tcp",
+            f"127.0.0.1:{tcp_port}",
+            "--workspace",
+            str(ws_tcp),
+            env=tcp_env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        good_tcp = EnvdClient(
+            tcp_host="127.0.0.1", tcp_port=tcp_port, token="tcp-secret-42"
+        )
+        bad_tcp = EnvdClient(
+            tcp_host="127.0.0.1", tcp_port=tcp_port, token="wrong-token"
+        )
+        unauth_tcp = EnvdClient(tcp_host="127.0.0.1", tcp_port=tcp_port)
+        try:
+            for _ in range(50):
+                if await good_tcp.health():
+                    break
+                await asyncio.sleep(0.05)
+            assert await good_tcp.health() is True
+            assert await unauth_tcp.health() is False
+            with pytest.raises(RuntimeError, match="auth|invalid|unauthorized|error"):
+                await bad_tcp.exec("echo nope")
+            await good_tcp.put_file("t.txt", b"tcp-ok")
+            assert await good_tcp.get_file("t.txt") == b"tcp-ok"
+            ex = await good_tcp.exec(
+                'printf "%s:%s:%s" "$K1" "$(cat t.txt)" "${RLINF_ENVD_TOKEN:-UNSET}"',
+                env={"K1": "V1"},
+            )
+            assert ex.stdout == "V1:tcp-ok:UNSET"
+            await good_tcp.shutdown()
+        finally:
+            await good_tcp.aclose()
+            await bad_tcp.aclose()
+            await unauth_tcp.aclose()
+            if proc_tcp.returncode is None:
+                proc_tcp.terminate()
+            await proc_tcp.wait()
+
+        # 3. HTTP + Bearer token mode (GET /healthz, POST /envd, parser hardening, path confinement)
+        ws_http = tmp_path / "ws-http"
+        ws_http.mkdir()
+        http_port = _free_port()
+        proc_http = await asyncio.create_subprocess_exec(
+            str(built),
+            "--http",
+            f"127.0.0.1:{http_port}",
+            "--token",
+            "http-secret-99",
+            "--workspace",
+            str(ws_http),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        base_url = f"http://127.0.0.1:{http_port}"
+        http_client = EnvdClient(http_url=f"{base_url}/envd", token="http-secret-99")
+        try:
+            for _ in range(50):
+                if await http_client.health():
+                    break
+                await asyncio.sleep(0.05)
+            async with aiohttp.ClientSession() as raw:
+                async with raw.get(f"{base_url}/healthz") as hz:
+                    assert hz.status == 200
+                    assert hz.headers.get("X-RLinf-Envd") == "1"
+                async with raw.post(f"{base_url}/envd", data=b"\x01") as unauth:
+                    assert unauth.status == 401
+            # Raw TCP test for malformed Content-Length -> 400 and Transfer-Encoding -> 501
+            r1, w1 = await asyncio.open_connection("127.0.0.1", http_port)
+            w1.write(
+                b"POST /envd HTTP/1.1\r\nHost: localhost\r\nContent-Length: nope\r\n\r\n"
+            )
+            await w1.drain()
+            line1 = await r1.readline()
+            w1.close()
+            await w1.wait_closed()
+            assert b"400 Bad Request" in line1
+
+            r2, w2 = await asyncio.open_connection("127.0.0.1", http_port)
+            w2.write(
+                b"POST /envd HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+            )
+            await w2.drain()
+            line2 = await r2.readline()
+            w2.close()
+            await w2.wait_closed()
+            assert b"501 Not Implemented" in line2
+
+            await http_client.put_file("h.bin", b"http-envd-payload")
+            assert await http_client.get_file("h.bin") == b"http-envd-payload"
+            with pytest.raises(
+                RuntimeError, match="escape|traversal|outside|workspace"
+            ):
+                await http_client.get_file("../escape.txt")
+            ex_h = await http_client.exec(
+                'printf "%s" "$HTTP_ENV"', env={"HTTP_ENV": "hello-http"}
+            )
+            assert ex_h.stdout == "hello-http"
+            await http_client.reset()
+            assert not (ws_http / "h.bin").exists()
+            await http_client.shutdown()
+        finally:
+            await http_client.aclose()
+            if proc_http.returncode is None:
+                proc_http.terminate()
+            await proc_http.wait()
+
+    asyncio.run(_run())
+
+
+def test_k8s_agent_sandbox_crds_and_live_sandbox_router(tmp_path):
+    import socket
+
+    import aiohttp
+
+    from rlinf.envs.runtime import AgentSandboxInstance, K8sSandboxConfig
+    from rlinf.envs.runtime.remote import K8sSandboxRuntime
+
+    # 1. Config parsing + CRD manifest generation (zero-edit InitContainer + emptyDir)
+    manifest = EnvManifest(
+        name="swe_k8s",
+        mode="session",
+        runtime="k8s",
+        image="ghcr.io/org/swe-bench:v1",
+        resources=ResourceSpec(cpu=2.0, memory_mb=4096, gpu=0.0),
+    )
+    lease = LeaseSpec(
+        lease_id="k8s-lease-1",
+        resources=manifest.resources,
+        task={
+            "k8s": {
+                "mode": "agent_sandbox",
+                "namespace": "rl-prod",
+                "router_url": "http://sandbox-router.rl-prod.svc:8080/",
+                "template_name": "swe-template",
+                "port": 8888,
+                "protocol": "auto",
+                "token": "k8s-tok",
+            }
+        },
+    )
+    cfg = K8sSandboxConfig.from_manifest_and_lease(manifest, lease)
+    assert cfg.mode == "agent_sandbox"
+    assert cfg.namespace == "rl-prod"
+    assert cfg.router_url == "http://sandbox-router.rl-prod.svc:8080"
+    assert cfg.port == 8888
+    assert cfg.token == "k8s-tok"
+
+    bad_lease = LeaseSpec(lease_id="bad", task={"k8s": {"mode": "unknown"}})
+    with pytest.raises(ValueError, match="k8s.mode"):
+        K8sSandboxConfig.from_manifest_and_lease(manifest, bad_lease)
+    with pytest.raises(ValueError, match="k8s.port"):
+        K8sSandboxConfig.from_manifest_and_lease(
+            manifest, LeaseSpec(lease_id="p0", task={"k8s": {"port": 0}})
+        )
+    with pytest.raises(ValueError, match="claim_ready_timeout_s"):
+        K8sSandboxConfig.from_manifest_and_lease(
+            manifest,
+            LeaseSpec(lease_id="t0", task={"k8s": {"claim_ready_timeout_s": 0}}),
+        )
+
+    manifest_with_k8s_env = EnvManifest(
+        name="swe_k8s",
+        mode="session",
+        runtime="k8s",
+        image="ghcr.io/org/swe-bench:v1",
+        env_vars={"RLINF_K8S_TOKEN": "should-not-leak", "APP_ENV": "1"},
+        resources=ResourceSpec(cpu=2.0, memory_mb=4096, gpu=0.0),
+    )
+    tpl = K8sSandboxRuntime.build_sandbox_template_manifest(
+        template_name="swe-template",
+        namespace="rl-prod",
+        manifest=manifest_with_k8s_env,
+        lease=lease,
+        runtime_class="gvisor",
+        port=8888,
+        inject_envd=True,
+        envd_image="ghcr.io/rlinf/rlinf-envd:v1",
+        token_env_name="SANDBOX_SECRET",
+    )
+    assert tpl["apiVersion"] == "extensions.agents.x-k8s.io/v1alpha1"
+    assert tpl["kind"] == "SandboxTemplate"
+    pod_spec = tpl["spec"]["podTemplate"]["spec"]
+    assert pod_spec["runtimeClassName"] == "gvisor"
+    assert pod_spec["initContainers"][0]["name"] == "inject-rlinf-envd"
+    assert pod_spec["initContainers"][0]["image"] == "ghcr.io/rlinf/rlinf-envd:v1"
+    assert pod_spec["volumes"] == [{"name": "rlinf-envd-bin", "emptyDir": {}}]
+    assert pod_spec["containers"][0]["command"] == [
+        "/opt/rlinf/rlinf-envd",
+        "--http",
+        "0.0.0.0:8888",
+        "--workspace",
+        "/workspace",
+    ]
+    container_env_map = {
+        e["name"]: e["value"] for e in pod_spec["containers"][0]["env"]
+    }
+    assert "RLINF_K8S_TOKEN" not in container_env_map
+    assert container_env_map["APP_ENV"] == "1"
+    assert container_env_map["RLINF_ENVD_TOKEN"] == "$(SANDBOX_SECRET)"
+    assert pod_spec["containers"][0]["readinessProbe"]["httpGet"]["path"] == "/healthz"
+    with pytest.raises(ValueError, match="token_env_name"):
+        K8sSandboxRuntime.build_sandbox_template_manifest(
+            template_name="bad-tok",
+            namespace="rl-prod",
+            manifest=manifest,
+            lease=lease,
+            token_env_name="BAD;rm -rf /",
+        )
+
+    warm_pool = K8sSandboxRuntime.build_warm_pool_manifest(
+        pool_name="swe-warm",
+        template_name="swe-template",
+        namespace="rl-prod",
+        replicas=16,
+    )
+    assert warm_pool["kind"] == "SandboxWarmPool"
+    assert warm_pool["spec"]["replicas"] == 16
+    assert warm_pool["spec"]["sandboxTemplateRef"]["name"] == "swe-template"
+
+    claim = K8sSandboxRuntime.build_sandbox_claim_manifest(
+        claim_name="rlinf-claim-1",
+        template_name="swe-template",
+        namespace="rl-prod",
+        env_name="swe_k8s",
+    )
+    assert claim["kind"] == "SandboxClaim"
+    assert claim["spec"]["sandboxTemplateRef"]["name"] == "swe-template"
+
+    # 2. Live sandbox-router reverse proxy -> real rlinf-envd --http (auto detects envd)
+    # 3. Live sandbox-router -> standard Agent Sandbox HTTP endpoints (auto fallback)
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    async def _run_live_routers():
+        # Part A: Standard Agent Sandbox HTTP backend behind sandbox-router
+        std_ws = tmp_path / "std-sb-ws"
+        std_ws.mkdir()
+        seen_headers: list[dict[str, str]] = []
+
+        def _check_router_headers(req: web.Request) -> None:
+            seen_headers.append(
+                {
+                    "id": req.headers.get("X-Sandbox-ID", ""),
+                    "ns": req.headers.get("X-Sandbox-Namespace", ""),
+                    "port": req.headers.get("X-Sandbox-Port", ""),
+                }
+            )
+            if (
+                req.headers.get("X-Sandbox-ID") != "sb-std-7"
+                or req.headers.get("X-Sandbox-Namespace") != "rl-prod"
+                or req.headers.get("X-Sandbox-Port") != "8888"
+            ):
+                raise web.HTTPBadRequest(text="missing sandbox-router headers")
+
+        async def _std_health(req: web.Request) -> web.Response:
+            _check_router_headers(req)
+            return web.json_response({"status": "ok"})
+
+        async def _std_healthz(req: web.Request) -> web.Response:
+            _check_router_headers(req)
+            # No X-RLinf-Envd header -> triggers agent_sandbox_http fallback
+            return web.Response(text="ok")
+
+        async def _std_exec(req: web.Request) -> web.Response:
+            _check_router_headers(req)
+            body = await req.json()
+            env_map = dict(os.environ)
+            env_map.update(body.get("env") or {})
+            proc = await asyncio.create_subprocess_shell(
+                body["command"],
+                cwd=str(std_ws),
+                env=env_map,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out, err = await proc.communicate()
+            return web.json_response(
+                {
+                    "exit_code": proc.returncode,
+                    "stdout": out.decode("utf-8"),
+                    "stderr": err.decode("utf-8"),
+                }
+            )
+
+        async def _std_upload(req: web.Request) -> web.Response:
+            _check_router_headers(req)
+            rel = req.query["path"]
+            reader = await req.multipart()
+            part = await reader.next()
+            assert part is not None
+            data = await part.read()
+            dst = std_ws / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data)
+            return web.json_response({"ok": True})
+
+        async def _std_download(req: web.Request) -> web.Response:
+            _check_router_headers(req)
+            rel = req.match_info["rel"]
+            src = std_ws / rel
+            if not src.is_file():
+                raise web.HTTPNotFound()
+            return web.Response(body=src.read_bytes())
+
+        std_app = web.Application()
+        std_app.router.add_get("/health", _std_health)
+        std_app.router.add_get("/healthz", _std_healthz)
+        std_app.router.add_post("/execute", _std_exec)
+        std_app.router.add_post("/upload", _std_upload)
+        std_app.router.add_get("/download/{rel:.*}", _std_download)
+        std_runner = web.AppRunner(std_app)
+        await std_runner.setup()
+        std_site = web.TCPSite(std_runner, "127.0.0.1", 0)
+        await std_site.start()
+        std_port = std_site._server.sockets[0].getsockname()[1]
+
+        inst_std = AgentSandboxInstance(
+            instance_id="l-std",
+            claim_name="claim-std",
+            sandbox_id="sb-std-7",
+            namespace="rl-prod",
+            router_url=f"http://127.0.0.1:{std_port}",
+            port=8888,
+            protocol="auto",
+        )
+        try:
+            assert await inst_std.health() is True
+            assert inst_std.active_protocol == "agent_sandbox_http"
+            await inst_std.put_file("nested/a.txt", b"hello-std-sandbox")
+            assert await inst_std.get_file("nested/a.txt") == b"hello-std-sandbox"
+            ex = await inst_std.exec(
+                'printf "%s:%s" "$SB_ENV" "$(cat nested/a.txt)"',
+                env={"SB_ENV": "ok"},
+            )
+            assert ex.exit_code == 0
+            assert ex.stdout == "ok:hello-std-sandbox"
+            with pytest.raises(ValueError, match="relative|escape|workspace|cwd"):
+                await inst_std.get_file("../escape.txt")
+            with pytest.raises(ValueError, match="relative|escape|workspace|cwd"):
+                await inst_std.exec("pwd", cwd="../etc")
+            assert len(seen_headers) >= 4
+        finally:
+            await inst_std.aclose()
+            await std_runner.cleanup()
+
+        # Part B: Real rlinf-envd --http behind a live sandbox-router reverse proxy
+        if shutil.which("cargo") is None:
+            return
+        envd_bin = EnvInstaller._maybe_build_local_envd(
+            tmp_path / "k8s-bin" / "rlinf-envd"
+        )
+        assert envd_bin is not None
+        envd_ws = tmp_path / "k8s-envd-ws"
+        envd_ws.mkdir()
+        envd_port = _free_port()
+        envd_proc = await asyncio.create_subprocess_exec(
+            str(envd_bin),
+            "--http",
+            f"127.0.0.1:{envd_port}",
+            "--token",
+            "router-tok-77",
+            "--workspace",
+            str(envd_ws),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        # Real reverse-proxy simulating kubernetes-sigs/agent-sandbox sandbox-router
+        # Injects 1 transient 503 on /healthz to prove negotiate_protocol does NOT latch wrong protocol!
+        proxy_session = aiohttp.ClientSession()
+        routed_count = 0
+        transient_503_left = 1
+
+        async def _proxy_handler(req: web.Request) -> web.Response:
+            nonlocal routed_count, transient_503_left
+            if (
+                req.headers.get("X-Sandbox-ID") != "sb-envd-42"
+                or req.headers.get("X-Sandbox-Namespace") != "rl-prod"
+                or req.headers.get("X-Sandbox-Port") != "8888"
+            ):
+                raise web.HTTPBadRequest(text="invalid sandbox-router headers")
+            routed_count += 1
+            if req.path == "/healthz" and transient_503_left > 0:
+                transient_503_left -= 1
+                return web.Response(status=503, text="pod warming")
+            fwd_headers = {}
+            if "Authorization" in req.headers:
+                fwd_headers["Authorization"] = req.headers["Authorization"]
+            if "Content-Type" in req.headers:
+                fwd_headers["Content-Type"] = req.headers["Content-Type"]
+            body = await req.read()
+            async with proxy_session.request(
+                req.method,
+                f"http://127.0.0.1:{envd_port}{req.path_qs}",
+                headers=fwd_headers,
+                data=body if body else None,
+            ) as upstream:
+                resp_body = await upstream.read()
+                resp_headers = {}
+                if "X-RLinf-Envd" in upstream.headers:
+                    resp_headers["X-RLinf-Envd"] = upstream.headers["X-RLinf-Envd"]
+                return web.Response(
+                    status=upstream.status, body=resp_body, headers=resp_headers
+                )
+
+        proxy_app = web.Application()
+        proxy_app.router.add_route("*", "/{tail:.*}", _proxy_handler)
+        proxy_runner = web.AppRunner(proxy_app)
+        await proxy_runner.setup()
+        proxy_site = web.TCPSite(proxy_runner, "127.0.0.1", 0)
+        await proxy_site.start()
+        proxy_port = proxy_site._server.sockets[0].getsockname()[1]
+
+        inst_envd = AgentSandboxInstance(
+            instance_id="l-envd",
+            claim_name="claim-envd",
+            sandbox_id="sb-envd-42",
+            namespace="rl-prod",
+            router_url=f"http://127.0.0.1:{proxy_port}",
+            port=8888,
+            protocol="auto",
+            token="router-tok-77",
+        )
+        try:
+            for _ in range(50):
+                try:
+                    async with proxy_session.get(
+                        f"http://127.0.0.1:{envd_port}/healthz"
+                    ) as r:
+                        if r.status == 200:
+                            break
+                except aiohttp.ClientError:
+                    await asyncio.sleep(0.05)
+            # First health() hits transient 503 -> returns False without latching agent_sandbox_http
+            assert await inst_envd.health() is False
+            assert inst_envd.active_protocol == "auto"
+            # Second health() succeeds and latches envd!
+            assert await inst_envd.health() is True
+            assert inst_envd.active_protocol == "envd"
+            await inst_envd.put_file("k8s.dat", b"\x01\x02envd-over-router")
+            assert await inst_envd.get_file("k8s.dat") == b"\x01\x02envd-over-router"
+            ex_e = await inst_envd.exec(
+                'printf "%s" "$K8S_VAR"', env={"K8S_VAR": "routed-ok"}
+            )
+            assert ex_e.exit_code == 0
+            assert ex_e.stdout == "routed-ok"
+            await inst_envd.reset()
+            assert not (envd_ws / "k8s.dat").exists()
+            assert routed_count >= 5
+        finally:
+            await inst_envd.aclose()
+            await proxy_runner.cleanup()
+            await proxy_session.close()
+            envd_proc.terminate()
+            await envd_proc.wait()
+
+    asyncio.run(_run_live_routers())
