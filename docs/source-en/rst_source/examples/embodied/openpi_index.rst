@@ -32,7 +32,7 @@ Choose a guide by training stage:
 
       Condition OpenPI π₀.₅ on multi-frame camera history for LIBERO-Mem SFT and evaluation.
 
-For end-to-end real-robot workflows (teleoperation → SFT → deployment), see :doc:`Franka π₀ <franka_pi0_sft_deploy>`, :doc:`Dual Franka π₀.₅ <dual_franka_openpi_pytorch>`, :doc:`Dual YAM π₀.₅ <yam_openpi>`, and :doc:`SO-101 π₀.₅ <so101>`.
+For end-to-end real-robot workflows (teleoperation → SFT → deployment), see :doc:`Dual ARX X5 π₀.₅ <arx5>`, :doc:`Franka π₀ <franka_pi0_sft_deploy>`, :doc:`Dual Franka π₀.₅ <dual_franka_openpi_pytorch>`, :doc:`Dual YAM π₀.₅ <yam_openpi>`, :doc:`SO-101 π₀.₅ <so101>`, and :doc:`UR5e π₀.₅ <ur5e>`.
 
 .. toctree::
    :hidden:
