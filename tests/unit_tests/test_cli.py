@@ -2095,3 +2095,68 @@ def test_cli_env_delegation_accepts_path_venv_and_dir(tmp_path, monkeypatch):
     )
     assert rc_venv == 0, err_venv.getvalue()
     assert "envs" in json.loads(out_venv.getvalue())
+
+
+def test_cli_env_cache_dir_envhub_and_snapshot_subcommands(tmp_path, monkeypatch):
+    monkeypatch.setenv("_RLINF_ENV_DELEGATED", "1")
+    root = find_repo_root()
+    env_dir = tmp_path / "rlinf"
+    cache_dir = tmp_path / "shared-cache"
+
+    # 1. rlinf env install --cache-dir --dry-run envhub://...
+    out_dry = io.StringIO()
+    err_dry = io.StringIO()
+    rc_dry = main(
+        [
+            "env",
+            "install",
+            "envhub://lerobot/pusht_env",
+            "--dir",
+            str(env_dir),
+            "--cache-dir",
+            str(cache_dir),
+            "--dry-run",
+        ],
+        repo_root=root,
+        stream=out_dry,
+        err_stream=err_dry,
+    )
+    assert rc_dry == 0, err_dry.getvalue()
+    assert "lerobot_pusht_env" in out_dry.getvalue()
+    assert str(cache_dir.resolve()) in out_dry.getvalue()
+
+    # 2. rlinf env snapshot list / remove
+    from rlinf.envs.runtime.vm import SnapshotRef, SnapshotStore
+
+    store = SnapshotStore(env_dir)
+    snap_dir = store.snapshot_dir("osworld", "gold-01")
+    store.save(
+        SnapshotRef(
+            snapshot_id="gold-01",
+            env_name="osworld",
+            runtime="crosvm",
+            directory=snap_dir,
+            created_at=100.0,
+        )
+    )
+    out_ls = io.StringIO()
+    rc_ls = main(
+        ["env", "snapshot", "list", "--dir", str(env_dir), "--json"],
+        repo_root=root,
+        stream=out_ls,
+        err_stream=io.StringIO(),
+    )
+    assert rc_ls == 0
+    snaps = json.loads(out_ls.getvalue())["snapshots"]
+    assert [s["snapshot_id"] for s in snaps] == ["gold-01"]
+
+    out_rm = io.StringIO()
+    rc_rm = main(
+        ["env", "snapshot", "remove", "osworld", "gold-01", "--dir", str(env_dir)],
+        repo_root=root,
+        stream=out_rm,
+        err_stream=io.StringIO(),
+    )
+    assert rc_rm == 0
+    assert "Removed: osworld/gold-01" in out_rm.getvalue()
+    assert store.list() == []
