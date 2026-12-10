@@ -507,7 +507,10 @@ class ChannelWorker(Worker):
             nowait (bool): If True, directly raise asyncio.QueueFull if the queue is full. Defaults to False.
 
         """
-        item, (key, weight) = self.recv(src_addr.root_group_name, src_addr.rank_path)
+        recv_work = self.recv(
+            src_addr.root_group_name, src_addr.rank_path, async_op=True
+        )
+        item, (key, weight) = await recv_work.async_wait()
         for out_key, out_item in iter_collected(self._collector, item, key):
             await self._enqueue(out_key, out_item, weight, nowait=nowait)
 
