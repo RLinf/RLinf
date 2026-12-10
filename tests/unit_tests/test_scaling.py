@@ -5161,6 +5161,88 @@ class TestDynamicNodeJoinDiscovery:
         by_ip_explicit = {n.node_ip: n for n in m3}
         assert by_ip_explicit["10.0.0.25"].node_rank == 1
 
+    def test_merge_node_snapshots_same_ip_preserves_ray_id_ranks(self):
+        """Multi-node clusters sharing an IP must preserve alive nodes by ray_id."""
+        import copy
+
+        from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeProbe
+
+        prev = [
+            self._make_node(0, "ray-0", "10.0.0.1"),
+            self._make_node(1, "ray-1", "10.0.0.1"),
+        ]
+        # Node 2 joins on the same IP with explicit RLINF_NODE_RANK=2.
+        ref_join = [
+            self._make_node(0, "ray-0", "10.0.0.1"),
+            self._make_node(1, "ray-1", "10.0.0.1"),
+            self._make_node(2, "ray-2", "10.0.0.1"),
+        ]
+        merged, _ = NodeProbe.merge_node_snapshots(
+            copy.deepcopy(prev),
+            ref_join,
+            [NodeGroupInfo(label=NodeGroupInfo.DEFAULT_GROUP_LABEL, nodes=ref_join)],
+            match_by_rank=True,
+        )
+        assert [(n.node_rank, n.ray_id, n.alive) for n in merged] == [
+            (0, "ray-0", True),
+            (1, "ray-1", True),
+            (2, "ray-2", True),
+        ]
+
+        # Node 1 dies, then rejoins with a new ray_id and explicit RLINF_NODE_RANK=1.
+        ref_dead = [
+            self._make_node(0, "ray-0", "10.0.0.1"),
+            self._make_node(2, "ray-2", "10.0.0.1"),
+        ]
+        after_death, _ = NodeProbe.merge_node_snapshots(
+            copy.deepcopy(merged),
+            ref_dead,
+            [NodeGroupInfo(label=NodeGroupInfo.DEFAULT_GROUP_LABEL, nodes=ref_dead)],
+            match_by_rank=True,
+        )
+        assert [(n.node_rank, n.ray_id, n.alive) for n in after_death] == [
+            (0, "ray-0", True),
+            (1, "ray-1", False),
+            (2, "ray-2", True),
+        ]
+
+        ref_rejoin = [
+            self._make_node(0, "ray-0", "10.0.0.1"),
+            self._make_node(1, "ray-1-new", "10.0.0.1"),
+            self._make_node(2, "ray-2", "10.0.0.1"),
+        ]
+        after_rejoin, _ = NodeProbe.merge_node_snapshots(
+            copy.deepcopy(after_death),
+            ref_rejoin,
+            [NodeGroupInfo(label=NodeGroupInfo.DEFAULT_GROUP_LABEL, nodes=ref_rejoin)],
+            match_by_rank=True,
+        )
+        assert [(n.node_rank, n.ray_id, n.alive) for n in after_rejoin] == [
+            (0, "ray-0", True),
+            (1, "ray-1-new", True),
+            (2, "ray-2", True),
+        ]
+
+    def test_check_worker_alive_falls_back_to_get_actor_without_dashboard(self):
+        """check_worker_alive must detect dead actors via GCS even when dashboard is off."""
+        with (
+            mock.patch(
+                "ray.util.state.list_actors",
+                side_effect=RuntimeError("dashboard unavailable"),
+            ),
+            mock.patch("ray.get_actor", return_value=mock.Mock()),
+        ):
+            assert Worker.check_worker_alive("group:0") is True
+
+        with (
+            mock.patch(
+                "ray.util.state.list_actors",
+                side_effect=RuntimeError("dashboard unavailable"),
+            ),
+            mock.patch("ray.get_actor", side_effect=ValueError("not found")),
+        ):
+            assert Worker.check_worker_alive("group:0") is False
+
     def test_is_nccl_pg_and_force_unregister_on_real_process_groups(self):
         """_is_nccl_pg must detect PyTorch 2.x ProcessGroup wrappers by backend."""
         from datetime import timedelta

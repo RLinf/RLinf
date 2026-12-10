@@ -1789,8 +1789,15 @@ class Worker(metaclass=WorkerMeta):
 
             return len(actors) > 0
         except Exception:
-            # Simply treat the worker as alive if any unexpected error occurs during state query
-            return True
+            # Fall back to GCS named-actor lookup when the Ray State API /
+            # dashboard is unavailable (e.g., --include-dashboard=false).
+            try:
+                ray.get_actor(name=worker_name, namespace=Cluster.NAMESPACE)
+                return True
+            except ValueError:
+                return False
+            except Exception:
+                return True
 
     def _check_initialized(self):
         """Check if the Worker has been initialized.

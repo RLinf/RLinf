@@ -449,38 +449,65 @@ class NodeProbe:
     ) -> tuple[list[NodeInfo], list[NodeGroupInfo]]:
         """Merge the latest live probe into a stable node-rank snapshot."""
         merged_nodes_by_rank: dict[int, NodeInfo] = {}
-        previous_by_ip = {node.node_ip: node for node in previous_nodes}
         previous_by_ray_id = {node.ray_id: node for node in previous_nodes}
         previous_by_rank = {node.node_rank: node for node in previous_nodes}
+        previous_by_ip: dict[str, list[NodeInfo]] = {}
+        for node in previous_nodes:
+            previous_by_ip.setdefault(node.node_ip, []).append(node)
         matched_previous_ranks: set[int] = set()
         next_rank = max((node.node_rank for node in previous_nodes), default=-1) + 1
 
+        # Pass 1: preserve ranks of still-alive Ray nodes by exact ray_id so
+        # nodes sharing an IP never steal each other's ranks.
+        unmatched_nodes: list[NodeInfo] = []
         for node in refreshed_nodes:
-            matched_previous = previous_by_ip.get(node.node_ip)
-            if matched_previous is None:
-                matched_previous = previous_by_ray_id.get(node.ray_id)
+            matched_previous = previous_by_ray_id.get(node.ray_id)
+            if matched_previous is not None:
+                stable_rank = matched_previous.node_rank
+                matched_previous_ranks.add(stable_rank)
+                node.node_rank = stable_rank
+                node.alive = True
+                merged_nodes_by_rank[stable_rank] = node
+            else:
+                unmatched_nodes.append(node)
+
+        # Pass 2: assign ranks to newly joined or restarted Ray nodes.
+        for node in unmatched_nodes:
+            matched_previous = None
             if (
-                matched_previous is None
-                and match_by_rank
+                match_by_rank
                 and node.node_rank != -1
                 and node.node_rank in previous_by_rank
+                and node.node_rank not in matched_previous_ranks
             ):
                 matched_previous = previous_by_rank[node.node_rank]
-            if (
-                matched_previous is not None
-                and matched_previous.node_rank in matched_previous_ranks
-            ):
-                matched_previous = None
-
-            stable_rank = (
-                matched_previous.node_rank
-                if matched_previous is not None
-                else next_rank
-            )
             if matched_previous is None:
-                next_rank += 1
+                ip_candidates = [
+                    prev
+                    for prev in previous_by_ip.get(node.node_ip, [])
+                    if prev.node_rank not in matched_previous_ranks
+                ]
+                if len(ip_candidates) == 1:
+                    matched_previous = ip_candidates[0]
+
+            if matched_previous is not None:
+                stable_rank = matched_previous.node_rank
+                matched_previous_ranks.add(stable_rank)
+            elif (
+                match_by_rank
+                and node.node_rank >= 0
+                and node.node_rank not in merged_nodes_by_rank
+                and node.node_rank not in previous_by_rank
+            ):
+                stable_rank = node.node_rank
+                next_rank = max(next_rank, stable_rank + 1)
             else:
-                matched_previous_ranks.add(matched_previous.node_rank)
+                while (
+                    next_rank in merged_nodes_by_rank or next_rank in previous_by_rank
+                ):
+                    next_rank += 1
+                stable_rank = next_rank
+                next_rank += 1
 
             node.node_rank = stable_rank
             node.alive = True

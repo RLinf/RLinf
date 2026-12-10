@@ -276,6 +276,7 @@ jobs:
               - *agent
               - 'tests/e2e_tests/auto_placement/**'
               - 'tests/e2e_tests/dynamic_scheduler/**'
+              - 'tests/e2e_tests/elastic_scaling/**'
               - '.github/workflows/scheduler-tests.yml'
             checked_files_filter:
               - *install
