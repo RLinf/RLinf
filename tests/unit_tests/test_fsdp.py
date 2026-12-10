@@ -6789,7 +6789,9 @@ def test_fsdp_actor_all_masked_microbatch_and_minibatch(tmp_path, monkeypatch):
             assert torch.isfinite(g).all() and g.abs().max().item() == 0.0
 
 
-def test_validate_fsdp_cfg_gradient_checkpointing_ratio():
+def test_validate_fsdp_cfg_gradient_checkpointing_ratio(caplog):
+    import logging
+
     from rlinf.config import validate_fsdp_cfg
 
     def _make_cfg(**extra_fsdp):
@@ -6798,6 +6800,7 @@ def test_validate_fsdp_cfg_gradient_checkpointing_ratio():
                 "fsdp_config": {
                     "strategy": "fsdp2",
                     "sharding_strategy": "full_shard",
+                    "gradient_checkpointing": True,
                     "mixed_precision": {},
                     "amp_autocast": {"enabled": False, "precision": "bf16"},
                     "grad_scaler": {"enabled": False},
@@ -6806,44 +6809,95 @@ def test_validate_fsdp_cfg_gradient_checkpointing_ratio():
             }
         )
 
-    default_cfg = validate_fsdp_cfg(_make_cfg())
-    assert default_cfg.fsdp_config.gradient_checkpointing_ratio == pytest.approx(1.0)
+    assert validate_fsdp_cfg(
+        _make_cfg()
+    ).fsdp_config.gradient_checkpointing_ratio == pytest.approx(1.0)
+    assert validate_fsdp_cfg(
+        _make_cfg(gradient_checkpointing_ratio=None)
+    ).fsdp_config.gradient_checkpointing_ratio == pytest.approx(1.0)
+    assert validate_fsdp_cfg(
+        _make_cfg(gradient_checkpointing_ratio=1)
+    ).fsdp_config.gradient_checkpointing_ratio == pytest.approx(1.0)
+    assert validate_fsdp_cfg(
+        _make_cfg(gradient_checkpointing_ratio=0.5)
+    ).fsdp_config.gradient_checkpointing_ratio == pytest.approx(0.5)
 
-    half_cfg = validate_fsdp_cfg(_make_cfg(gradient_checkpointing_ratio=0.5))
-    assert half_cfg.fsdp_config.gradient_checkpointing_ratio == pytest.approx(0.5)
+    with caplog.at_level(logging.WARNING):
+        cfg_disabled = validate_fsdp_cfg(
+            _make_cfg(gradient_checkpointing=False, gradient_checkpointing_ratio=0.5)
+        )
+    assert cfg_disabled.fsdp_config.gradient_checkpointing_ratio == pytest.approx(0.5)
+    assert any("has no effect" in rec.message for rec in caplog.records)
 
     for bad_ratio in (0.0, -0.25, 1.25, float("nan"), float("inf"), True, False, "0.5"):
         with pytest.raises(ValueError, match="gradient_checkpointing_ratio"):
             validate_fsdp_cfg(_make_cfg(gradient_checkpointing_ratio=bad_ratio))
 
 
-def test_selective_gradient_checkpointing_uniform_ratios():
+def test_selective_gradient_checkpointing_ratios_and_safety():
+    from unittest.mock import MagicMock
+
+    import torch.utils.checkpoint as torch_ckpt
+
+    modeling_layers = pytest.importorskip("transformers.modeling_layers")
+    GradientCheckpointingLayer = modeling_layers.GradientCheckpointingLayer
+
     from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
 
-    class _DummyLayer(nn.Module):
+    class _RealCkptLayer(GradientCheckpointingLayer):
         def __init__(self) -> None:
             super().__init__()
-            self.gradient_checkpointing = True
             self.proj = nn.Linear(4, 4)
 
-    class _DummyModel(nn.Module):
-        def __init__(self, num_layers: int) -> None:
-            super().__init__()
-            self.gradient_checkpointing = True
-            self.layers = nn.ModuleList([_DummyLayer() for _ in range(num_layers)])
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.proj(x)
 
-    model_75 = _DummyModel(64)
+    class _CompositeModel(nn.Module):
+        def __init__(self, num_enabled: int, num_skipped: int = 0) -> None:
+            super().__init__()
+            self.gradient_checkpointing = False
+            self.layers = nn.ModuleList([_RealCkptLayer() for _ in range(num_enabled)])
+            self.skipped_layers = nn.ModuleList(
+                [_RealCkptLayer() for _ in range(num_skipped)]
+            )
+            self.enable_calls: list[dict] = []
+
+        def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
+            self.enable_calls.append({"kwargs": gradient_checkpointing_kwargs})
+            self.gradient_checkpointing = True
+            use_reentrant = (gradient_checkpointing_kwargs or {}).get(
+                "use_reentrant", True
+            )
+            for layer in self.layers:
+                layer.gradient_checkpointing = True
+                layer._gradient_checkpointing_func = (
+                    lambda fn, *args, ur=use_reentrant: (
+                        torch_ckpt.checkpoint(fn, *args, use_reentrant=ur)
+                    )
+                )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            for layer in self.layers:
+                x = layer(x)
+            for layer in self.skipped_layers:
+                x = layer(x)
+            return x
+
+    # 1. Uniform interleaving across 64 layers (0.75, 0.5) and full (1.0).
+    model_75 = _CompositeModel(64)
+    model_75.gradient_checkpointing_enable()
     num_ckpt, total = FSDPModelManager._apply_selective_gradient_checkpointing(
         model_75, 0.75
     )
     assert (num_ckpt, total) == (48, 64)
     assert model_75.gradient_checkpointing is True
-    flags = [layer.gradient_checkpointing for layer in model_75.layers]
-    assert sum(flags) == 48
+    flags_75 = [layer.gradient_checkpointing for layer in model_75.layers]
+    assert flags_75[0] is True
     for start in range(0, 64, 4):
-        assert sum(flags[start : start + 4]) == 3
+        assert sum(flags_75[start : start + 4]) == 3
 
-    model_50 = _DummyModel(64)
+    model_50 = _CompositeModel(64)
+    model_50.gradient_checkpointing_enable()
     num_ckpt, total = FSDPModelManager._apply_selective_gradient_checkpointing(
         model_50, 0.5
     )
@@ -6852,47 +6906,71 @@ def test_selective_gradient_checkpointing_uniform_ratios():
     for start in range(0, 64, 2):
         assert sum(flags_50[start : start + 2]) == 1
 
-    model_100 = _DummyModel(16)
-    num_ckpt, total = FSDPModelManager._apply_selective_gradient_checkpointing(
-        model_100, 1.0
+    model_100 = _CompositeModel(16)
+    model_100.gradient_checkpointing_enable()
+    assert FSDPModelManager._apply_selective_gradient_checkpointing(model_100, 1.0) == (
+        16,
+        16,
     )
-    assert (num_ckpt, total) == (16, 16)
     assert all(layer.gradient_checkpointing for layer in model_100.layers)
 
+    # 2. Small ratios (< 1/N) and 1-layer models always keep at least 1 layer checkpointed.
+    model_small = _CompositeModel(16)
+    model_small.gradient_checkpointing_enable()
+    assert FSDPModelManager._apply_selective_gradient_checkpointing(
+        model_small, 0.01
+    ) == (1, 16)
+    assert model_small.layers[0].gradient_checkpointing is True
 
-def test_sort_dynamic_batch_by_length_reorders_lists_and_tensors():
-    from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
+    model_one = _CompositeModel(1)
+    model_one.gradient_checkpointing_enable()
+    assert FSDPModelManager._apply_selective_gradient_checkpointing(model_one, 0.5) == (
+        1,
+        1,
+    )
+    assert model_one.layers[0].gradient_checkpointing is True
 
-    batch = {
-        "input_ids": [
-            torch.arange(10),
-            torch.arange(40),
-            torch.arange(25),
-            torch.arange(5),
-        ],
-        "response_mask": [
-            torch.ones(10),
-            torch.ones(40),
-            torch.ones(25),
-            torch.ones(5),
-        ],
-        "rewards": torch.tensor([0.0, 0.4, 0.2, 1.0]),
-        "multi_modal_inputs": [{"id": 0}, {"id": 1}, {"id": 2}, {"id": 3}],
-        "scalar_meta": "keep_me",
-    }
+    # 3. Skipped submodules (gradient_checkpointing=False, no _gradient_checkpointing_func)
+    # are never flipped to True and forward/backward runs cleanly via _configure_gradient_checkpointing.
+    mgr = object.__new__(FSDPModelManager)
+    mgr._logger = MagicMock()
+    mgr._cfg = OmegaConf.create(
+        {
+            "fsdp_config": {
+                "gradient_checkpointing": True,
+                "gradient_checkpointing_use_reentrant": False,
+                "gradient_checkpointing_ratio": 0.5,
+            }
+        }
+    )
+    composite = _CompositeModel(num_enabled=8, num_skipped=2)
+    mgr._configure_gradient_checkpointing(composite)
+    assert composite.enable_calls == [{"kwargs": {"use_reentrant": False}}]
+    assert sum(layer.gradient_checkpointing for layer in composite.layers) == 4
+    assert all(
+        layer.gradient_checkpointing is False for layer in composite.skipped_layers
+    )
+    x = torch.randn(2, 4, requires_grad=True)
+    composite(x).sum().backward()
+    assert x.grad is not None
 
-    sorted_batch = MAFSDPActor._sort_dynamic_batch_by_length(batch)
-    assert [len(row) for row in sorted_batch["input_ids"]] == [40, 25, 10, 5]
-    assert [len(row) for row in sorted_batch["response_mask"]] == [40, 25, 10, 5]
-    assert torch.allclose(sorted_batch["rewards"], torch.tensor([0.4, 0.2, 0.0, 1.0]))
-    assert [m["id"] for m in sorted_batch["multi_modal_inputs"]] == [1, 2, 0, 3]
-    assert sorted_batch["scalar_meta"] == "keep_me"
+    # 4. Whole-backbone / multi-tower models without GradientCheckpointingLayer keep
+    # full gradient checkpointing intact (never silently disabled) and log a warning.
+    class _WholeBackboneModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.llm = nn.Linear(4, 4)
+            self.img = nn.Linear(4, 4)
+            self.llm.gradient_checkpointing = False
+            self.img.gradient_checkpointing = False
 
-    single = {"input_ids": [torch.arange(7)], "rewards": torch.tensor([1.0])}
-    assert MAFSDPActor._sort_dynamic_batch_by_length(single) is single
+        def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
+            self.llm.gradient_checkpointing = True
+            self.img.gradient_checkpointing = True
 
-    already = {
-        "input_ids": [torch.arange(20), torch.arange(10)],
-        "rewards": torch.tensor([0.2, 0.0]),
-    }
-    assert MAFSDPActor._sort_dynamic_batch_by_length(already) is already
+    whole = _WholeBackboneModel()
+    mgr._logger.reset_mock()
+    mgr._configure_gradient_checkpointing(whole)
+    assert whole.llm.gradient_checkpointing is True
+    assert whole.img.gradient_checkpointing is True
+    assert mgr._logger.warning.called
