@@ -347,6 +347,8 @@ JAX 对齐与收敛关键配置
         - BEHAVIOR-1K（流式加载）
       * - ``pi0_maniskill`` · ``pi05_maniskill``
         - ManiSkill
+      * - ``pi05_maniskill_eef_rot6d``
+        - ManiSkill 末端预插入（10 维动作）
       * - ``pi05_metaworld``
         - MetaWorld
       * - ``pi05_calvin``

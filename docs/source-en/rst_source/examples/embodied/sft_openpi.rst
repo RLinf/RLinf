@@ -347,6 +347,8 @@ To export a standalone OpenPI deployment directory, inspect ``python -m rlinf.ut
         - BEHAVIOR-1K (streaming loader)
       * - ``pi0_maniskill`` · ``pi05_maniskill``
         - ManiSkill
+      * - ``pi05_maniskill_eef_rot6d``
+        - ManiSkill EEF preinsert (10D actions)
       * - ``pi05_metaworld``
         - MetaWorld
       * - ``pi05_calvin``

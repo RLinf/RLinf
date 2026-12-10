@@ -39,7 +39,7 @@ Algorithm Decision Matrix
      - Embodied (ManiSkill)
      - Yes (Q-ensemble)
      - No
-     - :doc:`FlexRLT <../../examples/embodied/flexrlt>`
+     - :doc:`FlexRLT <../../examples/embodied/flexrlt>` · ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_async.yaml`` · ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_eef_preinsert_async.yaml``
    * - :doc:`GRPO <grpo>`
      - Critic-free group-relative
      - Embodied, Reasoning, Agentic, VQA

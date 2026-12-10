@@ -1,10 +1,45 @@
 EXPO
 ====
 
-EXPO 将冻结模型给出的动作块和小幅修正后的动作块放在一起评分，执行得分最高的一组。训练和评测都会随机采样修正量和 critic 组合。运行示例见 :doc:`FlexRLT <../../examples/embodied/flexrlt>`。
+1. 简介
+-------
 
-ManiSkill 配置每次采样 8 组候选动作，每组再产生 1 个修正版。从 10 个目标 critic 中抽出 2 个，以两者较小的 Q 值为这 16 组动作打分。训练 critic 时，先累加已执行动作块的奖励，再独立抽取 2 个目标 critic 估计下一动作的价值，折扣 ``algorithm.gamma`` 只乘一次。任务终止后不再累加后续价值；因超时结束时，``algorithm.bootstrap_time_limits`` 决定是否保留这一项。
+EXPO 在冻结的 policy 给出的候选动作块和 actor 修正后的动作块中选择一组执行。两个 ManiSkill 配置都生成 8 组候选，每组各修正一次。随机抽取的两个目标 critic 对这 16 组动作分别打分，取两者较低的分数。训练和评测都执行得分最高的一组。
 
-actor 学习修正回放中实际执行的动作。它的目标是提高在线 critic 的平均 Q 值，同时用熵温度调节修正量的随机性。温度更新使用同一条件分布。计算 critic 目标时，配置取 ``algorithm.backup_entropy: false``。
+2. 目标函数
+-----------
 
-每个坐标的修正上限取自 ``actor.model.actor_head.edit_scale``，末端控制使用归一化坐标。计算对数概率时计入 tanh 变换和缩放因子。配置为 ``algorithm.entropy_tuning.target_entropy: null`` 时，对整个动作块逐坐标累加 :math:`\log s_i - 0.5` 得到目标熵，其中 :math:`s_i` 是第 :math:`i` 个坐标的修正上限。
+critic 先累加已执行动作块的奖励，再按上述方法选出下一动作块 :math:`a'`。随后重新抽取两个目标 critic :math:`i,j`，计算目标值：
+
+.. math::
+
+   y = \sum_t r_t + \gamma b \min_{k \in \{i,j\}} \bar Q_k(s', a').
+
+每个动作块只折扣一次。任务终止时，:math:`b=0`。因超时结束时，由 ``algorithm.bootstrap_time_limits`` 决定是否计入下一动作块的价值。critic 的目标不含熵项。
+
+actor 以回放中实际执行的动作 :math:`a` 为起点，采样修正动作 :math:`\tilde a`，并最小化以下损失：
+
+.. math::
+
+   L_{\rm actor} = \mathbb E\big[\alpha \log \pi(\tilde a \mid s,a) - Q_{\rm mean}(s,\tilde a)\big].
+
+:math:`Q_{\rm mean}` 是在线 critic 的平均评分。计算修正动作的概率密度时计入 tanh 变换和缩放。熵温度用同一个条件分布更新。设置 ``target_entropy: null`` 时，目标熵为 :math:`\sum_i (\log s_i - 0.5)`，其中 :math:`s_i` 是动作块中各坐标的修正上限。
+
+3. 配置
+-------
+
+启动命令见 :doc:`FlexRLT <../../examples/embodied/flexrlt>`。关节控制使用 ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_async.yaml``。末端预插入使用 ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_eef_preinsert_async.yaml``，修正上限按归一化后的动作坐标设置。
+
+.. code-block:: yaml
+
+   algorithm:
+     name: expo
+     num_candidates: 8
+     num_edits: 8
+     gamma: 0.99
+     bootstrap_time_limits: true
+     backup_entropy: false
+     entropy_tuning:
+       alpha_type: exp
+       initial_alpha: 1.0e-5
+       target_entropy: null

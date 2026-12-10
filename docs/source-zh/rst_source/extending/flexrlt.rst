@@ -210,6 +210,43 @@ Rollout 期间，冻结 VLA 把原始观测编码为 ``{z_rl, proprio, ref_chunk
    export RLINF_EXT_MODULE=flexrlt_ext
    bash examples/embodiment/run_embodiment.sh my_flexrlt_custom
 
+扩展 EXPO
+---------
+
+接入新的特征模型或修改 EXPO 的动作选择方式时，可按下表实现对应方法。
+
+.. list-table::
+   :header-rows: 1
+
+   * - 类
+     - 方法
+     - 用途
+   * - ``OpenPiPrefixMixin``
+     - ``extract_prefix_obs(env_obs, *, num_candidates=None)``
+     - 返回形状为 ``[batch, proposals, steps, actions]`` 的候选动作，第一组用作参考动作块。
+   * - ``PrefixEXPOAlgorithm``
+     - ``predict_action_batch(model, obs, *, mode)``
+     - 给候选动作打分，返回选中的动作和 rollout 数据。
+   * - ``PrefixEXPOAlgorithm``
+     - ``alpha_loss(context, batch)``
+     - 返回标量温度损失。学习熵温度时启用 ``trains_entropy_temperature``。
+   * - ``PrefixEXPOAlgorithm``
+     - ``rollout_state_dict(online, target)``
+     - 合并在线 actor 和目标 critic 的权重。启用 ``rollout_uses_target_critic`` 后，rollout 会收到这两部分权重。
+
+在 CPU 上检查选出的权重：
+
+.. code-block:: bash
+
+   python - <<'PYTHON'
+   import torch
+   from rlinf.algorithms.prefix_off_policy.base import rollout_actor_target_critic
+   online = {"actor_head.bias": torch.ones(1), "q_head.bias": torch.zeros(1)}
+   target = {"q_head.bias": torch.ones(1)}
+   weights = rollout_actor_target_critic(online, target)
+   assert all(value.item() == 1 for value in weights.values())
+   PYTHON
+
 参考细则
 --------
 
@@ -240,34 +277,4 @@ Rollout 期间，冻结 VLA 把原始观测编码为 ``{z_rl, proprio, ref_chunk
    - **内置 ``ac``**：随机 Actor（``fixed_std_mlp``）、在线下一步动作 bootstrap、``algorithm.actor_agg_q: q1``。
    - **内置 ``td3``**：确定性带噪 Actor（``deterministic_mlp``）、目标策略平滑（``target_policy_noise`` 默认 ``0.1``，``target_noise_clip`` 默认 ``0.5``），每 ``critic_actor_ratio``\ （默认 ``2``）次 Critic 更新同步更新一次 Actor 与目标网络。
    - 两者均取前两个 Q 头的最小值作为 Critic 目标（``algorithm.agg_q: min``），并使用 ``algorithm.entropy_tuning.alpha_type: fixed_alpha``。
-   - **EXPO** 学习有界随机策略和熵温度，用目标 Critic 筛选动作。详见 :doc:`../reference/algorithms/expo`。
-
-扩展 EXPO
---------------
-
-.. list-table::
-   :header-rows: 1
-
-   * - 接口
-     - 使用场景
-   * - ``extract_prefix_obs``
-     - 接入新模型时，按关键字参数 ``num_candidates`` 指定的数量生成候选，返回形状为 （批量，候选数，步数，动作维度） 的候选动作，第一组作为参考动作。
-   * - ``predict_action_batch``
-     - 更换动作选择策略时，在这里对候选动作评分。
-   * - ``alpha_loss``
-     - 需要学习熵温度时，实现温度损失并开启 ``trains_entropy_temperature``。
-   * - ``rollout_state_dict``
-     - 动作选择依赖目标 Critic 时，开启 ``rollout_uses_target_critic`` 并组合在线 Actor 和目标 Critic 的权重。
-
-在 CPU 上检查选出的权重：
-
-.. code-block:: bash
-
-   python - <<'PYTHON'
-   import torch
-   from rlinf.algorithms.prefix_off_policy.base import rollout_actor_target_critic
-   online = {"actor_head.bias": torch.ones(1), "q_head.bias": torch.zeros(1)}
-   target = {"q_head.bias": torch.ones(1)}
-   weights = rollout_actor_target_critic(online, target)
-   assert all(value.item() == 1 for value in weights.values())
-   PYTHON
+   - **EXPO** 的 actor 在给定范围内修正动作，目标 critic 给候选动作打分。详见 :doc:`../reference/algorithms/expo`。

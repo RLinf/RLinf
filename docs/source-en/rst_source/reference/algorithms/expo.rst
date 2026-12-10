@@ -1,10 +1,45 @@
 EXPO
 ====
 
-EXPO ranks action chunks from a frozen policy alongside bounded edits of those chunks. Both training and evaluation sample the edits and the critic pair. For launch commands, see :doc:`FlexRLT <../../examples/embodied/flexrlt>`.
+1. Introduction
+---------------
 
-The ManiSkill presets draw 8 proposals and edit each one. Two of the 10 target critics score all 16 choices using the smaller Q value. Rollout executes the highest-scoring chunk. The critic target sums the rewards in the executed chunk and applies ``algorithm.gamma`` once. A second, independently sampled pair evaluates the next action. For terminal chunks, the target contains only the observed rewards. A time limit permits bootstrapping when ``algorithm.bootstrap_time_limits`` is true.
+EXPO selects an action chunk from the proposals of a frozen policy and bounded edits of those proposals. In the two ManiSkill presets, the policy proposes eight chunks and the actor edits each one. Two randomly chosen target critics score all 16 chunks. EXPO executes the chunk with the highest minimum score. Training and evaluation use the same selection rule.
 
-The actor edits the executed replay action. It minimizes the temperature-weighted log probability of the edit minus the mean online Q value. The temperature uses the same conditional distribution. The critic backup excludes entropy (``algorithm.backup_entropy: false``).
+2. Objective Function
+---------------------
 
-Each coordinate’s edit bound comes from ``actor.model.actor_head.edit_scale``. For EEF actions the bound applies in normalized coordinates. The log density accounts for the tanh transform and edit scale. With ``algorithm.entropy_tuning.target_entropy: null``, the target sums :math:`\log s_i - 0.5` over the chunk, where :math:`s_i` is the bound for coordinate :math:`i`.
+The critic adds the rewards in the executed chunk. For the next chunk, it selects an action :math:`a'` as above and draws a fresh pair of target critics :math:`i,j` to compute the target:
+
+.. math::
+
+   y = \sum_t r_t + \gamma b \min_{k \in \{i,j\}} \bar Q_k(s', a').
+
+The discount applies once per chunk. The bootstrap mask :math:`b` is zero at termination. On a timeout, ``algorithm.bootstrap_time_limits`` controls whether to bootstrap. The critic target excludes entropy.
+
+The actor learns to edit the action :math:`a` stored in replay. It samples an edited action :math:`\tilde a` and minimizes
+
+.. math::
+
+   L_{\rm actor} = \mathbb E\big[\alpha \log \pi(\tilde a \mid s,a) - Q_{\rm mean}(s,\tilde a)\big].
+
+Here :math:`Q_{\rm mean}` is the mean over the online critics. The edit density includes the tanh and scale corrections. The temperature update uses the same conditional distribution. With ``target_entropy: null``, the target entropy is :math:`\sum_i (\log s_i - 0.5)`, where :math:`s_i` is the edit bound for each action coordinate in the chunk.
+
+3. Configuration
+----------------
+
+See :doc:`FlexRLT <../../examples/embodied/flexrlt>` for the launch commands. The joint-action preset is ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_async.yaml``. The EEF preinsert preset is ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_eef_preinsert_async.yaml`` and sets the edit bounds in normalized action coordinates.
+
+.. code-block:: yaml
+
+   algorithm:
+     name: expo
+     num_candidates: 8
+     num_edits: 8
+     gamma: 0.99
+     bootstrap_time_limits: true
+     backup_entropy: false
+     entropy_tuning:
+       alpha_type: exp
+       initial_alpha: 1.0e-5
+       target_entropy: null

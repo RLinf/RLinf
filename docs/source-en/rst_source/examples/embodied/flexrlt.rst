@@ -30,13 +30,13 @@ Overview
       STEAM (4 GPUs) · EXPO (2 GPUs)
 
 | **STEAM workflow:** install OpenPI + ManiSkill → download checkpoints & backbones → launch ``maniskill_prefix_stage2_td3_mlp_steam`` → watch ``env/success_once``.
-| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · 4 NVIDIA GPUs for STEAM (80 GB recommended), 2 for EXPO.
+| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · 4 NVIDIA GPUs for STEAM (80 GB recommended), 2 for EXPO. Install ``gsutil`` to download the EEF base weights.
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/flexrlt_flow.png
    :alt: FlexRLT rollout, optional STEAM routing, replay, and actor-critic updates
    :width: 100%
 
-   The VLA stays frozen while the actor and critic learn from replay. This preset uses STEAM to decide when the actor takes control; other presets can use the environment gate.
+   The VLA stays frozen while the actor and critic learn from replay. In the STEAM example, the gate decides when the actor takes control.
 
 Comparison with RL Token
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -60,26 +60,28 @@ The preset ``maniskill_prefix_stage2_td3_mlp_steam`` runs ``PegInsertionSideWide
      - The RLT recipe's actor-critic combination
      - Choose the feature model, actor, critic, and algorithm separately
 
-This recipe uses pooled image-prefix features and TD3. To swap the feature model, policy heads, or update rule, see :doc:`../../extending/flexrlt`.
+The STEAM example uses pooled image-prefix features and TD3. To swap the feature model, policy heads, or update rule, see :doc:`../../extending/flexrlt`.
 
 Setup and Run
 -------------
 
-.. include:: _setup_common.rst
+.. dropdown:: Install OpenPI and ManiSkill
+
+   See :doc:`/rst_source/start/installation` for regional mirrors and Docker images.
+
+   .. code-block:: bash
+
+      git clone https://github.com/RLinf/RLinf.git && cd RLinf
+      bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+
+For the EXPO update rule, see :doc:`the algorithm reference <../../reference/algorithms/expo>`.
 
 .. tab-set::
 
    .. tab-item:: ManiSkill (TD3 + STEAM)
       :sync: flexrlt-maniskill
 
-      **1. Install**
-
-      .. code-block:: bash
-
-         git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
-
-      **2. Download Checkpoints & Backbones**
+      **1. Download Checkpoints & Backbones**
 
       Download the feature VLA, expert VLA, STEAM value model, calibrated phase head, and SigLIP/Gemma backbones into ``./data/steam_peg``, then point the STEAM value model's ``config.json`` at the local backbones:
 
@@ -101,7 +103,7 @@ Setup and Run
 
          python -c "import json, pathlib; r = pathlib.Path('$CKPT_ROOT'); p = r / 'rlt_steam_value_model_sft/checkpoints/global_step_5000/actor/config.json'; d = json.loads(p.read_text()); d['vision_repo_id'], d['language_repo_id'] = str(r / 'siglip-so400m-patch14-384'), str(r / 'gemma-3-270m'); p.write_text(json.dumps(d, indent=2))"
 
-      **3. Launch**
+      **2. Launch**
 
       .. code-block:: bash
 
@@ -128,18 +130,10 @@ Setup and Run
 
          Pass the new ``steam_phase_head.pt`` to ``phase_head_path`` and keep gate thresholds ``null`` to load the calibrated recommendations.
 
-.. _maniskill-eef-preinsert:
+   .. tab-item:: EXPO (EEF preinsert)
+      :name: maniskill-eef-preinsert
 
-EXPO on ManiSkill
------------------
-
-EXPO selects a chunk from frozen π₀.₅ proposals and small edits of those proposals. Install OpenPI and ManiSkill as above. Both presets use 2 NVIDIA GPUs. Choose one task below, then run the shared training command. See :doc:`the EXPO objective <../../reference/algorithms/expo>`.
-
-.. tab-set::
-
-   .. tab-item:: EEF Actions for a Held Peg
-
-      The gripper starts with the peg tip 50 mm from the hole. The clearance is 1 mm per side. The collector saves a demonstration only if replay succeeds with a maximum state error of 0.002. The ManiSkill install includes the wrist-camera Panda assets. From the repository root, collect the data and compute its 10-dimensional normalization statistics.
+      The gripper starts with the peg tip 50 mm from the hole, with 1 mm clearance per side. Collect demonstrations and compute the 10-dimensional normalization statistics. The collector keeps successful replays with a maximum state error of 0.002.
 
       .. code-block:: bash
 
@@ -149,9 +143,18 @@ EXPO selects a chunk from frozen π₀.₅ proposals and small edits of those pr
          python -m toolkits.lerobot.calculate_norm_stats \
            --config-name pi05_maniskill_eef_rot6d --repo-id "$DATASET"
 
-      Prepare π₀.₅ base weights in ``./pi05_base_openpi`` using the conversion command in :doc:`OpenPI SFT <sft_openpi>` with ``--action-horizon 10`` and the new stats file. Pass the same dataset to both the sampler and the OpenPI transforms.
+      Convert the π₀.₅ base weights using the EEF statistics and a 10-step action horizon. Then train the SFT policy.
 
       .. code-block:: bash
+
+         mkdir -p ./checkpoints/jax
+         gsutil -m cp -r gs://openpi-assets/checkpoints/pi05_base ./checkpoints/jax/
+         python -m rlinf.utils.ckpt_convertor.openpi.convert --mode jax_to_openpi \
+           --input-model ./checkpoints/jax/pi05_base \
+           --input-norm-stats "$DATASET/norm_stats.json" \
+           --output-model ./pi05_base_openpi \
+           --output-norm-stats ./pi05_base_openpi/physical-intelligence/maniskill/norm_stats.json \
+           --action-dim 32 --action-horizon 10 --max-token-len 200
 
          SFT=maniskill_peg_preinsert_eef_sft_openpi_pi05
          bash examples/sft/run_vla_sft.sh "$SFT" \
@@ -161,21 +164,46 @@ EXPO selects a chunk from frozen π₀.₅ proposals and small edits of those pr
            actor.model.openpi_data.norm_stats_path="$DATASET/norm_stats.json" \
            runner.logger.log_path="$PWD/logs/preinsert-sft"
 
-      Measure the SFT baseline on the same 50 evaluation episodes. With 1 frozen proposal and 0 edits, the only available action is the SFT policy’s own prediction.
+      Set the paths for EXPO after SFT finishes.
 
       .. code-block:: bash
 
          CONFIG=maniskill_prefix_expo_openpi_pi05_eef_preinsert_async
          FEATURE="$PWD/logs/preinsert-sft/$SFT/checkpoints/global_step_2000/actor"
          STATS="$DATASET/norm_stats.json"
+
+      To measure the SFT baseline, evaluate one frozen proposal with no edits.
+
+      .. code-block:: bash
+
          bash evaluations/run_eval.sh maniskill "$CONFIG" \
            algorithm.num_candidates=1 algorithm.num_edits=0 \
            rollout.prefix_feature_model.model_path="$FEATURE" \
            rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS"
 
-   .. tab-item:: Joint Actions for Pick and Insert
+      Start EXPO training. TensorBoard records critic updates under ``prefix/update_step`` and evaluation success under ``eval/success_once``.
 
-      The Panda starts with an empty gripper. Download the joint-action SFT checkpoint and its normalization statistics.
+      .. code-block:: bash
+
+         bash examples/embodiment/run_async.sh "$CONFIG" \
+           rollout.prefix_feature_model.model_path="$FEATURE" \
+           rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
+           runner.logger.log_path="$PWD/logs/expo"
+
+      To evaluate a saved checkpoint, export its online actor and target critic. This example uses the first save at runner epoch 50.
+
+      .. code-block:: bash
+
+         ACTOR="$PWD/logs/expo/$CONFIG/checkpoints/global_step_50/actor"
+         python -m toolkits.rlt.export_expo_checkpoint "$ACTOR"
+         bash evaluations/run_eval.sh maniskill "$CONFIG" \
+           rollout.prefix_feature_model.model_path="$FEATURE" \
+           rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
+           runner.ckpt_path="$ACTOR/expo_eval.pt"
+
+   .. tab-item:: EXPO (joint pick and insert)
+
+      The robot starts with an empty gripper and must pick up the peg before inserting it. Download the joint-action SFT checkpoint and its normalization statistics.
 
       .. code-block:: bash
 
@@ -185,41 +213,25 @@ EXPO selects a chunk from frozen π₀.₅ proposals and small edits of those pr
          FEATURE="$PWD/data/joint/global_step_1000/actor"
          STATS="$FEATURE/maniskill_peginsertionside_joint/norm_stats.json"
 
-Train and Evaluate EXPO
-~~~~~~~~~~~~~~~~~~~~~~~
+      Start EXPO training. TensorBoard records critic updates under ``prefix/update_step`` and evaluation success under ``eval/success_once``.
 
-Run with the config, checkpoint, and stats file from your chosen task. Track ``prefix/update_step`` and ``eval/success_once`` in TensorBoard.
+      .. code-block:: bash
 
-.. code-block:: bash
+         bash examples/embodiment/run_async.sh "$CONFIG" \
+           rollout.prefix_feature_model.model_path="$FEATURE" \
+           rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
+           runner.logger.log_path="$PWD/logs/expo"
 
-   bash examples/embodiment/run_async.sh "$CONFIG" \
-     rollout.prefix_feature_model.model_path="$FEATURE" \
-     rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
-     runner.logger.log_path="$PWD/logs/expo"
+      To evaluate a saved checkpoint, export its online actor and target critic. This example uses the first save at runner epoch 50.
 
-.. dropdown:: Evaluate a Saved EXPO Checkpoint
+      .. code-block:: bash
 
-   For standalone evaluation, take the editor and target critics from the same checkpoint. The first scheduled save is at runner epoch 50.
-
-   .. code-block:: bash
-
-      ACTOR="$PWD/logs/expo/$CONFIG/checkpoints/global_step_50/actor"
-      python - "$ACTOR" <<'PYTHON'
-      import sys
-      from pathlib import Path
-
-      import torch
-      from rlinf.algorithms.prefix_off_policy.base import rollout_actor_target_critic
-
-      actor = Path(sys.argv[1])
-      online = torch.load(actor / "model_state_dict/full_weights.pt", map_location="cpu", weights_only=True)
-      target = torch.load(actor / "sac_components/target_model/checkpoint_rank_0.pt", map_location="cpu", weights_only=True)
-      torch.save(rollout_actor_target_critic(online, target), actor / "expo_eval.pt")
-      PYTHON
-      bash evaluations/run_eval.sh maniskill "$CONFIG" \
-        rollout.prefix_feature_model.model_path="$FEATURE" \
-        rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
-        runner.ckpt_path="$ACTOR/expo_eval.pt"
+         ACTOR="$PWD/logs/expo/$CONFIG/checkpoints/global_step_50/actor"
+         python -m toolkits.rlt.export_expo_checkpoint "$ACTOR"
+         bash evaluations/run_eval.sh maniskill "$CONFIG" \
+           rollout.prefix_feature_model.model_path="$FEATURE" \
+           rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
+           runner.ckpt_path="$ACTOR/expo_eval.pt"
 
 Visualization and Results
 -------------------------
@@ -271,5 +283,7 @@ ManiSkill EEF preinsert (1 mm)
    :width: 100%
 
    Every checkpoint was evaluated on the same five environment seeds, with 10 episodes per seed. The frozen SFT policy succeeded in 20/50 episodes (40%). EXPO reached 60% at 40,000 critic updates, fell to 44% at 80,000, and rose to 78% (39 of 50 episodes) at 100,000, a gain of 38 percentage points over SFT.
+
+To reproduce the figure, set ``env.eval.rollout_epoch=1`` and run each checkpoint with ``env.eval.seed`` set to 2026, 3026, 4026, 5026 and 6026 in turn. Combine the successes across all 50 episodes.
 
 Two evaluations of the 800,000-update checkpoint on the same five seeds yielded 72% (36/50) and 78% (39/50).

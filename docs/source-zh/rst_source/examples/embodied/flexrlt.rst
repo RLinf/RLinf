@@ -1,7 +1,7 @@
 FlexRLT
 ========
 
-在 ManiSkill 中，FlexRLT 利用冻结的 π₀.₅ 特征训练策略。STEAM 决定何时让 actor 接管，EXPO 则从候选动作及其修正版中选出一组执行。
+在 ManiSkill 中，FlexRLT 用冻结的 π₀.₅ 特征训练 policy。STEAM 决定何时让 actor 接管，EXPO 则从候选动作及其修正版中选出一组执行。
 
 概览
 ----
@@ -30,13 +30,13 @@ FlexRLT
       STEAM（4 卡）· EXPO（2 卡）
 
 | **STEAM 流程：** 安装 OpenPI + ManiSkill → 下载权重与 Backbone → 启动 ``maniskill_prefix_stage2_td3_mlp_steam`` → 观察 ``env/success_once``。
-| **前置条件：** :doc:`环境安装 </rst_source/start/installation>` · STEAM 使用 4 张 NVIDIA GPU（建议单卡 80 GB），EXPO 使用 2 张。
+| **前置条件：** :doc:`环境安装 </rst_source/start/installation>` · STEAM 使用 4 张 NVIDIA GPU（建议单卡 80 GB），EXPO 使用 2 张。 下载末端预插入任务的基座权重需要 ``gsutil``。
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/flexrlt_flow_zh.png
    :alt: FlexRLT 的采集、可选 STEAM 路由、replay 和 actor-critic 更新流程
    :width: 100%
 
-   VLA 保持冻结，Actor 和 Critic 从 replay 学习。本页配置用 STEAM 判断 Actor 接管的时机，其他配置也可以使用环境 gate。
+   VLA 保持冻结，Actor 和 Critic 从 replay 学习。STEAM 示例用门控判断何时让 actor 接管。
 
 与 RL Token 对比
 ~~~~~~~~~~~~~~~~
@@ -60,26 +60,28 @@ FlexRLT
      - RLT 示例配套的 actor-critic 组合
      - 特征模型、Actor、Critic 和算法可分别选择
 
-本例使用图像 prefix 池化和 TD3。如需替换特征模型、网络头或更新规则，见 :doc:`../../extending/flexrlt`。
+STEAM 示例使用图像 prefix 池化和 TD3。如需替换特征模型、网络头或更新规则，见 :doc:`../../extending/flexrlt`。
 
 安装与运行
 ----------
 
-.. include:: _setup_common.rst
+.. dropdown:: 安装 OpenPI 和 ManiSkill
+
+   区域镜像和 Docker 镜像见 :doc:`环境安装 </rst_source/start/installation>`。
+
+   .. code-block:: bash
+
+      git clone https://github.com/RLinf/RLinf.git && cd RLinf
+      bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+
+EXPO 的更新规则见 :doc:`算法参考 <../../reference/algorithms/expo>`。
 
 .. tab-set::
 
    .. tab-item:: ManiSkill（TD3 + STEAM）
       :sync: flexrlt-maniskill
 
-      **1. 安装环境**
-
-      .. code-block:: bash
-
-         git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
-
-      **2. 下载权重与 Backbone**
+      **1. 下载权重与 Backbone**
 
       将特征 VLA、Expert VLA、STEAM value model、校准 phase head 以及 SigLIP / Gemma backbone 下载到 ``./data/steam_peg``，并将 STEAM value model 的 ``config.json`` 指向本地 backbone 目录：
 
@@ -101,7 +103,7 @@ FlexRLT
 
          python -c "import json, pathlib; r = pathlib.Path('$CKPT_ROOT'); p = r / 'rlt_steam_value_model_sft/checkpoints/global_step_5000/actor/config.json'; d = json.loads(p.read_text()); d['vision_repo_id'], d['language_repo_id'] = str(r / 'siglip-so400m-patch14-384'), str(r / 'gemma-3-270m'); p.write_text(json.dumps(d, indent=2))"
 
-      **3. 启动训练**
+      **2. 启动训练**
 
       .. code-block:: bash
 
@@ -128,18 +130,10 @@ FlexRLT
 
          将新生成的 ``steam_phase_head.pt`` 传给 ``phase_head_path``，并保持 gate 阈值为 ``null`` 以加载建议值。
 
-.. _maniskill-eef-preinsert:
+   .. tab-item:: EXPO（末端预插入）
+      :name: maniskill-eef-preinsert
 
-在 ManiSkill 上运行 EXPO
-----------------------------------------
-
-EXPO 让冻结的 π₀.₅ 提出候选动作，再从原动作和微调后的动作中选一组执行。先按上文安装 OpenPI 和 ManiSkill，准备 2 张 NVIDIA GPU。从下面两种任务中任选一种，再启动在线训练。更新规则见 :doc:`EXPO 算法 <../../reference/algorithms/expo>`。
-
-.. tab-set::
-
-   .. tab-item:: 末端控制：从预插入位姿开始
-
-      夹爪起步时已经握住插销，销尖距孔口 50 mm，单侧间隙为 1 mm。采集器只保留回放成功且最大状态误差不超过 0.002 的示范。腕部相机版 Panda 的模型随 ManiSkill 安装。在仓库根目录采集示范，并计算 10 维末端状态和动作的归一化统计。
+      夹爪起步时已握住插销，销尖距孔口 50 mm，单侧间隙为 1 mm。先采集示范，再计算 10 维归一化统计。采集器只保留回放成功且最大状态误差不超过 0.002 的示范。
 
       .. code-block:: bash
 
@@ -149,9 +143,18 @@ EXPO 让冻结的 π₀.₅ 提出候选动作，再从原动作和微调后的�
          python -m toolkits.lerobot.calculate_norm_stats \
            --config-name pi05_maniskill_eef_rot6d --repo-id "$DATASET"
 
-      按 :doc:`OpenPI SFT <sft_openpi>` 中的转换示例准备 π₀.₅ 基座权重，输出到 ``./pi05_base_openpi``。转换时使用刚生成的统计文件，动作长度设为 ``--action-horizon 10``。启动 SFT 时，采样器和 OpenPI 数据转换都要指向同一份数据。
+      用刚生成的末端动作统计转换 π₀.₅ 基座权重，动作长度设为 10 步。然后启动 SFT。
 
       .. code-block:: bash
+
+         mkdir -p ./checkpoints/jax
+         gsutil -m cp -r gs://openpi-assets/checkpoints/pi05_base ./checkpoints/jax/
+         python -m rlinf.utils.ckpt_convertor.openpi.convert --mode jax_to_openpi \
+           --input-model ./checkpoints/jax/pi05_base \
+           --input-norm-stats "$DATASET/norm_stats.json" \
+           --output-model ./pi05_base_openpi \
+           --output-norm-stats ./pi05_base_openpi/physical-intelligence/maniskill/norm_stats.json \
+           --action-dim 32 --action-horizon 10 --max-token-len 200
 
          SFT=maniskill_peg_preinsert_eef_sft_openpi_pi05
          bash examples/sft/run_vla_sft.sh "$SFT" \
@@ -161,21 +164,46 @@ EXPO 让冻结的 π₀.₅ 提出候选动作，再从原动作和微调后的�
            actor.model.openpi_data.norm_stats_path="$DATASET/norm_stats.json" \
            runner.logger.log_path="$PWD/logs/preinsert-sft"
 
-      先测 SFT 基线。每次只生成 1 组候选动作，关闭动作修正，就会直接执行 SFT 策略的预测。评测使用与 EXPO 相同的 50 个回合。
+      SFT 完成后，设置 EXPO 的配置名、权重和统计文件路径。
 
       .. code-block:: bash
 
          CONFIG=maniskill_prefix_expo_openpi_pi05_eef_preinsert_async
          FEATURE="$PWD/logs/preinsert-sft/$SFT/checkpoints/global_step_2000/actor"
          STATS="$DATASET/norm_stats.json"
+
+      如需测量 SFT 基线，只生成一组候选动作并关闭动作修正。
+
+      .. code-block:: bash
+
          bash evaluations/run_eval.sh maniskill "$CONFIG" \
            algorithm.num_candidates=1 algorithm.num_edits=0 \
            rollout.prefix_feature_model.model_path="$FEATURE" \
            rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS"
 
-   .. tab-item:: 关节控制：从抓取到插孔
+      启动 EXPO 训练。TensorBoard 中的 ``prefix/update_step`` 记录 critic 更新次数，``eval/success_once`` 记录评测成功率。
 
-      这个任务从空夹爪开始，需要先抓起插销。下载关节控制策略的 SFT 权重和配套的归一化统计。
+      .. code-block:: bash
+
+         bash examples/embodiment/run_async.sh "$CONFIG" \
+           rollout.prefix_feature_model.model_path="$FEATURE" \
+           rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
+           runner.logger.log_path="$PWD/logs/expo"
+
+      单独评测时，从同一个 checkpoint 导出在线 actor 和目标 critic。下面使用第 50 个训练 epoch 保存的权重。
+
+      .. code-block:: bash
+
+         ACTOR="$PWD/logs/expo/$CONFIG/checkpoints/global_step_50/actor"
+         python -m toolkits.rlt.export_expo_checkpoint "$ACTOR"
+         bash evaluations/run_eval.sh maniskill "$CONFIG" \
+           rollout.prefix_feature_model.model_path="$FEATURE" \
+           rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
+           runner.ckpt_path="$ACTOR/expo_eval.pt"
+
+   .. tab-item:: EXPO（关节控制抓取与插孔）
+
+      机器人从空夹爪开始，先抓起插销，再插入孔中。下载关节控制的 SFT 权重和配套的归一化统计。
 
       .. code-block:: bash
 
@@ -185,41 +213,25 @@ EXPO 让冻结的 π₀.₅ 提出候选动作，再从原动作和微调后的�
          FEATURE="$PWD/data/joint/global_step_1000/actor"
          STATS="$FEATURE/maniskill_peginsertionside_joint/norm_stats.json"
 
-在线训练与评测
-~~~~~~~~~~~~~~
+      启动 EXPO 训练。TensorBoard 中的 ``prefix/update_step`` 记录 critic 更新次数，``eval/success_once`` 记录评测成功率。
 
-沿用所选任务的配置、权重和统计文件启动训练。在 TensorBoard 中查看更新次数 ``prefix/update_step`` 和评测成功率 ``eval/success_once``。
+      .. code-block:: bash
 
-.. code-block:: bash
+         bash examples/embodiment/run_async.sh "$CONFIG" \
+           rollout.prefix_feature_model.model_path="$FEATURE" \
+           rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
+           runner.logger.log_path="$PWD/logs/expo"
 
-   bash examples/embodiment/run_async.sh "$CONFIG" \
-     rollout.prefix_feature_model.model_path="$FEATURE" \
-     rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
-     runner.logger.log_path="$PWD/logs/expo"
+      单独评测时，从同一个 checkpoint 导出在线 actor 和目标 critic。下面使用第 50 个训练 epoch 保存的权重。
 
-.. dropdown:: 单独评测 EXPO checkpoint
+      .. code-block:: bash
 
-   单独评测时，从同一份 checkpoint 取出在线 actor 和目标 critic。下面用第 50 轮保存的第一份 checkpoint。
-
-   .. code-block:: bash
-
-      ACTOR="$PWD/logs/expo/$CONFIG/checkpoints/global_step_50/actor"
-      python - "$ACTOR" <<'PYTHON'
-      import sys
-      from pathlib import Path
-
-      import torch
-      from rlinf.algorithms.prefix_off_policy.base import rollout_actor_target_critic
-
-      actor = Path(sys.argv[1])
-      online = torch.load(actor / "model_state_dict/full_weights.pt", map_location="cpu", weights_only=True)
-      target = torch.load(actor / "sac_components/target_model/checkpoint_rank_0.pt", map_location="cpu", weights_only=True)
-      torch.save(rollout_actor_target_critic(online, target), actor / "expo_eval.pt")
-      PYTHON
-      bash evaluations/run_eval.sh maniskill "$CONFIG" \
-        rollout.prefix_feature_model.model_path="$FEATURE" \
-        rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
-        runner.ckpt_path="$ACTOR/expo_eval.pt"
+         ACTOR="$PWD/logs/expo/$CONFIG/checkpoints/global_step_50/actor"
+         python -m toolkits.rlt.export_expo_checkpoint "$ACTOR"
+         bash evaluations/run_eval.sh maniskill "$CONFIG" \
+           rollout.prefix_feature_model.model_path="$FEATURE" \
+           rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
+           runner.ckpt_path="$ACTOR/expo_eval.pt"
 
 可视化与结果
 ------------
@@ -271,5 +283,7 @@ ManiSkill 末端预插入（1 mm）
    :width: 100%
 
    各点均使用相同的 5 个环境种子，每个种子评测 10 个回合。冻结的 SFT 模型在 50 个回合中成功 20 次（40%）。EXPO 的成功率在 4 万次 critic 更新时达到 60%，8 万次时回落到 44%，10 万次时为 78%（39/50），比 SFT 高 38 个百分点。
+
+要复现图中结果，设 ``env.eval.rollout_epoch=1``，将 ``env.eval.seed`` 依次设为 2026、3026、4026、5026 和 6026。每个 checkpoint 分别评测，再汇总 50 个回合的成功次数。
 
 在同一组种子上评测 80 万次更新的 checkpoint，两次成功率分别为 72%（36/50）和 78%（39/50）。

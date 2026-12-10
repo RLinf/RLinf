@@ -210,6 +210,43 @@ Export ``RLINF_EXT_MODULE`` so every Ray worker loads your registrations, then l
    export RLINF_EXT_MODULE=flexrlt_ext
    bash examples/embodiment/run_embodiment.sh my_flexrlt_custom
 
+EXPO Extension Hooks
+--------------------
+
+Implement these methods when adding a feature model or changing how EXPO selects actions.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Class
+     - Method
+     - Contract
+   * - ``OpenPiPrefixMixin``
+     - ``extract_prefix_obs(env_obs, *, num_candidates=None)``
+     - Return candidates shaped ``[batch, proposals, steps, actions]``. The first is the reference chunk.
+   * - ``PrefixEXPOAlgorithm``
+     - ``predict_action_batch(model, obs, *, mode)``
+     - Rank proposals and return the selected actions and rollout data.
+   * - ``PrefixEXPOAlgorithm``
+     - ``alpha_loss(context, batch)``
+     - Return a scalar loss for the temperature. Enable ``trains_entropy_temperature`` for a trainable temperature.
+   * - ``PrefixEXPOAlgorithm``
+     - ``rollout_state_dict(online, target)``
+     - Combine the online actor and target critic weights. Enable ``rollout_uses_target_critic`` to send both to rollout.
+
+Check the weight selection on CPU:
+
+.. code-block:: bash
+
+   python - <<'PYTHON'
+   import torch
+   from rlinf.algorithms.prefix_off_policy.base import rollout_actor_target_critic
+   online = {"actor_head.bias": torch.ones(1), "q_head.bias": torch.zeros(1)}
+   target = {"q_head.bias": torch.ones(1)}
+   weights = rollout_actor_target_critic(online, target)
+   assert all(value.item() == 1 for value in weights.values())
+   PYTHON
+
 Reference Details
 -----------------
 
@@ -241,33 +278,3 @@ Reference Details
    - **Built-in ``td3``**: deterministic actor with action noise (``deterministic_mlp``), target policy smoothing (``target_policy_noise`` default ``0.1``, ``target_noise_clip`` default ``0.5``), coupled actor + target updates every ``critic_actor_ratio`` (default ``2``) critic steps.
    - Both rules use minimum-of-first-two-Q critic targets (``algorithm.agg_q: min``) and ``algorithm.entropy_tuning.alpha_type: fixed_alpha``.
    - **Built-in EXPO** uses a bounded stochastic actor, a learned temperature and target critics for selection. See :doc:`../reference/algorithms/expo`.
-
-EXPO Extension Hooks
---------------------
-
-.. list-table::
-   :header-rows: 1
-
-   * - Interface
-     - When to implement it
-   * - ``extract_prefix_obs``
-     - Accept the keyword ``num_candidates`` and return that many proposals per observation, shaped [batch, proposals, steps, actions]. The first proposal is the reference chunk.
-   * - ``predict_action_batch``
-     - A new selector ranks the proposals during rollout.
-   * - ``alpha_loss``
-     - Set ``trains_entropy_temperature`` when the learner should optimize a temperature.
-   * - ``rollout_state_dict``
-     - Set ``rollout_uses_target_critic`` when selection needs the online actor and target critics.
-
-Check the weight selection on CPU:
-
-.. code-block:: bash
-
-   python - <<'PYTHON'
-   import torch
-   from rlinf.algorithms.prefix_off_policy.base import rollout_actor_target_critic
-   online = {"actor_head.bias": torch.ones(1), "q_head.bias": torch.zeros(1)}
-   target = {"q_head.bias": torch.ones(1)}
-   weights = rollout_actor_target_critic(online, target)
-   assert all(value.item() == 1 for value in weights.values())
-   PYTHON
