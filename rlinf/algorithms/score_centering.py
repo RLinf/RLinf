@@ -64,7 +64,12 @@ def score_centering_correction(
         )
         sampler_mass_f32 = sampler_mass.to(dtype=torch.float32)
         trainer_mass_f32 = trainer_mass.to(dtype=torch.float32)
-    correction = (residual * train_head_log_probs).sum(-1)
+    safe_train_log_probs = torch.where(
+        residual != 0,
+        train_head_log_probs,
+        torch.zeros_like(train_head_log_probs),
+    )
+    correction = (residual * safe_train_log_probs).sum(-1)
     return correction, sampler_mass_f32, trainer_mass_f32
 
 
@@ -224,7 +229,7 @@ def build_score_centering_kwargs(
             continue
         corr, s_mass, t_mass = score_centering_correction(
             train_head[valid],
-            sampler_head[valid].to(device=device, dtype=torch.float32),
+            sampler_head.to(device=device, dtype=torch.float32)[valid],
         )
         valid_pos = resp_pos[valid]
         sc_corr[row_idx, valid_pos] = corr

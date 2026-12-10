@@ -1344,9 +1344,32 @@ class DynamicRolloutResult:
                     for idx in idxes
                 ]
                 all_pos = torch.cat(turn_positions)
-                all_heads = torch.cat([split_params[key][idx] for idx in idxes], dim=0)
-                if all_pos.numel() > 0:
+                turn_heads = [split_params[key][idx] for idx in idxes]
+                non_empty_heads = [h for h in turn_heads if h.shape[0] > 0]
+                if non_empty_heads:
+                    all_heads = torch.cat(non_empty_heads, dim=0)
+                    if all_heads.shape[0] != all_pos.numel():
+                        raise ValueError(
+                            f"Score centering {key} count ({all_heads.shape[0]}) "
+                            "does not match merged response_mask count "
+                            f"({all_pos.numel()})."
+                        )
                     all_heads = all_heads[torch.argsort(all_pos)]
+                else:
+                    if all_pos.numel() != 0:
+                        raise ValueError(
+                            f"Score centering {key} is empty while merged "
+                            f"response_mask has {all_pos.numel()} tokens."
+                        )
+                    trailing_shape = next(
+                        (
+                            h.shape[1:]
+                            for h in turn_heads
+                            if h.ndim > 1 and all(d > 0 for d in h.shape[1:])
+                        ),
+                        (0,),
+                    )
+                    all_heads = turn_heads[0].new_zeros((0, *trailing_shape))
                 split_params[key][suffix] = all_heads
 
             response_mask = [split_params["response_mask"][idx] for idx in idxes]
@@ -1420,6 +1443,25 @@ class DynamicRolloutResult:
         return version_start, version_end
 
     @staticmethod
+    def _merge_optional_topk_field(
+        rollout_results: list["DynamicRolloutResult"],
+        field_name: str,
+    ) -> Optional[list]:
+        """Validate and concatenate an optional top-K list field across results."""
+        has_field = [getattr(res, field_name) is not None for res in rollout_results]
+        if not any(has_field):
+            return None
+        if not all(has_field):
+            raise ValueError(
+                "Cannot merge rollout results that mix results with and "
+                f"without {field_name}."
+            )
+        merged_vals: list = []
+        for res in rollout_results:
+            merged_vals.extend(getattr(res, field_name))
+        return merged_vals
+
+    @staticmethod
     def merge_result_list(
         rollout_results: list["DynamicRolloutResult"],
     ) -> "DynamicRolloutResult":
@@ -1440,6 +1482,12 @@ class DynamicRolloutResult:
         version_start, version_end = DynamicRolloutResult._merge_version_fields(
             rollout_results
         )
+        rollout_topk_ids = DynamicRolloutResult._merge_optional_topk_field(
+            rollout_results, "rollout_topk_ids"
+        )
+        rollout_topk_logprobs = DynamicRolloutResult._merge_optional_topk_field(
+            rollout_results, "rollout_topk_logprobs"
+        )
 
         merged_result = DynamicRolloutResult(
             num_sequence=sum(res.num_sequence for res in rollout_results),
@@ -1447,6 +1495,8 @@ class DynamicRolloutResult:
             idx_to_traj=[],
             input_ids=[],
             rollout_logprobs=None,
+            rollout_topk_ids=rollout_topk_ids,
+            rollout_topk_logprobs=rollout_topk_logprobs,
             prompt_lengths=[],
             response_lengths=[],
             is_end=[],
@@ -1480,7 +1530,7 @@ class DynamicRolloutResult:
             if res.rewards is not None:
                 if isinstance(res.rewards, list):
                     merged_result.rewards = merge_list(
-                        merged_result.rewards, res.rewards
+                        merged_result.rewards, list(res.rewards)
                     )
                 elif isinstance(res.rewards, torch.Tensor):
                     merged_result.rewards = merge_tensor(
@@ -1508,21 +1558,6 @@ class DynamicRolloutResult:
                     if merged_result.extra_fields_train[k] is None:
                         merged_result.extra_fields_train[k] = []
                     merged_result.extra_fields_train[k].extend(v)
-
-        for opt_list_key in ("rollout_topk_ids", "rollout_topk_logprobs"):
-            has_field = [
-                getattr(res, opt_list_key) is not None for res in rollout_results
-            ]
-            if any(has_field):
-                if not all(has_field):
-                    raise ValueError(
-                        "Cannot merge rollout results that mix results with and "
-                        f"without {opt_list_key}."
-                    )
-                merged_vals: list = []
-                for res in rollout_results:
-                    merged_vals.extend(getattr(res, opt_list_key))
-                setattr(merged_result, opt_list_key, merged_vals)
 
         return merged_result
 

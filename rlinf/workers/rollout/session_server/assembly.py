@@ -303,7 +303,14 @@ def receive_rollout_result(
     # Remove the now-empty keyed queue; the synchronous get above has already
     # consumed the single delivery for this group.
     payload_channel.remove_key(key=result.payload_ref.key, async_op=True)
-    assembled = assemble_group_payload(payload, not cfg.algorithm.recompute_logprobs)
+    rollout_cfg = cfg.get("rollout", None)
+    return_logprobs = (
+        bool(rollout_cfg.return_logprobs)
+        if rollout_cfg is not None
+        and rollout_cfg.get("return_logprobs", None) is not None
+        else not cfg.algorithm.recompute_logprobs
+    )
+    assembled = assemble_group_payload(payload, return_logprobs)
     assembled.group_id = result.group_id
     assembled.task_name = result.task_name
     verify = next(part.verify for part in payload.parts if part.last)
