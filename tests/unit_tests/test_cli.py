@@ -2501,3 +2501,43 @@ def test_rlinf_log_dir_fallback_search_tokens_typo_guard_and_subgroups(tmp_path)
         cfg_spec.entry_script
         == REPO_ROOT / "examples/offline_rl/policy_optimization/cfg_rl/train_cfg.py"
     )
+    # Multi-directory searchpath uses hydra.searchpath=[...] instead of repeated --config-dir.
+    cfg_plan = build_launch_plan(
+        cfg_spec,
+        REPO_ROOT,
+        base_env={"_RLINF_CLI_DELEGATED": "1"},
+        python_executable=sys.executable,
+    )
+    assert cfg_plan.command.count("--config-dir") == 0
+    assert any(
+        tok.startswith("hydra.searchpath=[file://")
+        and "examples/offline_rl/config" in tok
+        and "examples/embodiment/config" in tok
+        for tok in cfg_plan.command
+    )
+    assert "_RLINF_CLI_DELEGATED" not in cfg_plan.env
+
+    # External REWARD YAMLs route eval and collect to reward scripts, not embodied defaults.
+    reward_eval_spec = resolve_recipe(
+        str(dummy_yaml),
+        RecipeMode.EVAL,
+        REPO_ROOT,
+        family=RecipeFamily.REWARD,
+    )
+    assert (
+        reward_eval_spec.entry_script
+        == REPO_ROOT / "examples/reward/eval_realworld_teleop.py"
+    )
+    assert reward_eval_spec.env_profile == "reward"
+
+    reward_collect_spec = resolve_recipe(
+        str(dummy_yaml),
+        RecipeMode.COLLECT,
+        REPO_ROOT,
+        family=RecipeFamily.REWARD,
+    )
+    assert (
+        reward_collect_spec.entry_script
+        == REPO_ROOT / "examples/reward/realworld_collect_process_dataset.py"
+    )
+    assert reward_collect_spec.env_profile == "reward"

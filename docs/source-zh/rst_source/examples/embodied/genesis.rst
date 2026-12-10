@@ -37,7 +37,7 @@ Genesis 强化学习
 
       1 节点 · 1 GPU
 
-| **你将完成：** 安装 → 可选下载 ResNet → 启动 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装 → 可选下载 ResNet → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 安装步骤中的 Genesis 依赖。
 
 任务

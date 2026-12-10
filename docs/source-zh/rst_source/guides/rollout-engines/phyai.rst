@@ -144,7 +144,7 @@ HTTP 服务评测使用 `LeRobot PI0.5 LIBERO checkpoint <https://huggingface.co
 .. code-block:: bash
 
    source .venv/bin/activate
-   bash evaluations/run_eval.sh libero libero_spatial_pi05_eval_phyai \
+   rlinf eval libero/libero_spatial_pi05_eval_phyai \
      rollout.phyai.checkpoint_dir=./pi05_libero_finetuned_v044 \
      rollout.phyai.tokenizer_dir=./paligemma-3b-pt-224
 
@@ -160,7 +160,7 @@ HTTP 服务评测使用 `LeRobot PI0.5 LIBERO checkpoint <https://huggingface.co
 .. code-block:: bash
 
    source .venv/bin/activate
-   bash evaluations/run_eval.sh libero libero_spatial_pi05_eval_phyai \
+   rlinf eval libero/libero_spatial_pi05_eval_phyai \
      rollout.phyai.gateway_url=http://127.0.0.1:30000
 
 此时模型路径和 tokenizer 由外部模型服务自行配置。注意保持模型服务的 ``server.model_name``、Gateway 的 ``--backend`` 参数以及 RLinf 的 ``rollout.phyai.model_name`` 一致（默认均为 ``pi05``）。独立部署方式见 `PhyAI 服务与 Gateway 文档 <https://phyai.mintlify.app/zh/deployment/server-gateway>`_。

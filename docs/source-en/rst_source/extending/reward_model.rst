@@ -587,7 +587,7 @@ For VLM reward inference, install embodied dependencies with VLM reward support:
 .. code-block:: bash
 
    rlinf install embodied --env maniskill_libero --model qwen3_vl \
-     --torch 2.8.0 --sglang 0.5.4 --transformers 4.57.1
+     --torch 2.8.0 --sglang 0.5.4 --transformers 4.57.1 && source .venv/bin/activate
 
 Before deploying any of the reward methods below, warm up the MLP policy with
 ManiSkill's dense environment reward using ``maniskill_ppo_mlp`` with

@@ -1,7 +1,7 @@
 SuperMimic Evaluation
 =====================
 
-Evaluate a trained SuperMimic checkpoint on the Unitree G1 in MuJoCo Warp across two protocols: **LAFAN1 motion tracking** and **standing push recovery**. Both run through ``evaluations/run_eval.sh`` and export JSON and CSV summaries.
+Evaluate a trained SuperMimic checkpoint on the Unitree G1 in MuJoCo Warp across two protocols: **LAFAN1 motion tracking** and **standing push recovery**. Both run through ``rlinf eval`` and export JSON and CSV summaries.
 
 Related docs: :doc:`SuperMimic training recipe <../../examples/embodied/supermimic>` · :doc:`G1 Motion Tracking Environment <../../examples/embodied/g1_mimic>` · :doc:`Motion data preparation <../../examples/embodied/supermimic_motion>`.
 

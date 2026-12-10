@@ -1074,6 +1074,17 @@ def _build_external_spec(
         entry_script = _resolve_agent_entry(repo_root, resolved_subgroup, mode, lower)
         env_profile = "agent_reason"
         searchpath: tuple[Path, ...] = ()
+    elif resolved_family == RecipeFamily.REWARD:
+        if mode == RecipeMode.EVAL or "teleop" in lower:
+            entry_script = repo_root / "examples/reward/eval_realworld_teleop.py"
+        elif mode == RecipeMode.COLLECT or "collect" in lower:
+            entry_script = (
+                repo_root / "examples/reward/realworld_collect_process_dataset.py"
+            )
+        else:
+            entry_script = repo_root / "examples/reward/train_reward_model.py"
+        env_profile = "reward"
+        searchpath = () if has_searchpath else (config_root,)
     elif mode == RecipeMode.EVAL:
         entry_script = repo_root / "evaluations/eval_embodied_agent.py"
         env_profile = "embodied_real" if is_real_external else "embodied_sim"
@@ -1153,17 +1164,6 @@ def _build_external_spec(
         entry_script = repo_root / "examples/reasoning/main_grpo.py"
         env_profile = "agent_reason"
         searchpath = ()
-    elif resolved_family == RecipeFamily.REWARD:
-        if "teleop" in lower:
-            entry_script = repo_root / "examples/reward/eval_realworld_teleop.py"
-        elif "collect" in lower:
-            entry_script = (
-                repo_root / "examples/reward/realworld_collect_process_dataset.py"
-            )
-        else:
-            entry_script = repo_root / "examples/reward/train_reward_model.py"
-        env_profile = "reward"
-        searchpath = () if has_searchpath else (config_root,)
     else:
         entry_script = (
             repo_root / "examples/embodiment/train_async.py"

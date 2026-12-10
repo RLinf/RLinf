@@ -100,7 +100,7 @@ IQL 原理
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          rlinf install embodied --env d4rl && source .venv/bin/activate
 
-      启动脚本默认设置 ``MUJOCO_GL=egl`` 与 ``PYOPENGL_PLATFORM=egl``，便于无头运行。
+      ``rlinf train`` 默认设置 ``MUJOCO_GL=egl`` 与 ``PYOPENGL_PLATFORM=egl``，便于无头运行。
 
       **2. 启动训练**
 
@@ -119,11 +119,11 @@ IQL 原理
          * - Kitchen / Adroit
            - ``examples/embodiment/config/d4rl_iql_kitchen_adroit.yaml``
 
-      在仓库根目录启动任一任务族（省略参数时默认使用 ``d4rl_iql_mujoco``；日志写入 ``logs/<timestamp>-<config_name>/``）：
+      在仓库根目录启动任一任务族（日志写入 ``logs/<timestamp>-<config_name>/``）：
 
       .. code-block:: bash
 
-         # MuJoCo（默认）
+         # MuJoCo
          rlinf train d4rl_iql_mujoco
 
          # AntMaze

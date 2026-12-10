@@ -31,7 +31,7 @@
 
       2 节点 · 16 GPU（支持单节点覆盖）
 
-| **你将完成：** 安装已验证的 π₀-FAST 运行时 → 下载三个固定版本权重 → 启动 ``run_embodiment.sh``\ （或 ``run_eval.sh``）→ 观察 ``eval/success_once``。
+| **你将完成：** 安装已验证的 π₀-FAST 运行时 → 下载三个固定版本权重 → 运行 ``rlinf train``\ （或 ``rlinf eval``）→ 观察 ``eval/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 已获取 ``google/paligemma-3b-pt-224`` 的 Hugging Face 访问权限。
 
 任务

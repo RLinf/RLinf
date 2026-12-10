@@ -536,7 +536,7 @@ reward channel 已启用时，``EnvWorker`` 会先获取 ``reward_model_output``
 .. code-block:: bash
 
    rlinf install embodied --env maniskill_libero --model qwen3_vl \
-     --torch 2.8.0 --sglang 0.5.4 --transformers 4.57.1
+     --torch 2.8.0 --sglang 0.5.4 --transformers 4.57.1 && source .venv/bin/activate
 
 部署下方任一 reward 方法前，先使用 ManiSkill 稠密环境奖励预热 MLP policy，采用 ``maniskill_ppo_mlp`` 并保持 ``reward.use_reward_model: false``。本地 VLM Trend、本地 Success + Potential 和 SGLang API 推理都需要完成这一步。使用同一组 1,024 个固定 reset state、每条 50 步的 episode 评估保存的 checkpoint，选择 ``eval/success_at_end`` 约为 50% 的权重，再开始使用 reward model 的 PPO 训练：
 

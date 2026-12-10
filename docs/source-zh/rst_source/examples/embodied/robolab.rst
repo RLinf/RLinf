@@ -118,7 +118,7 @@ RoboLab 是基于 Isaac Sim 的机器人操作 benchmark，包含 120 个任务�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh \
+         rlinf train \
            robolab_banana_in_bowl_ppo_openpi_pi05 \
            actor.model.model_path=./RLinf-Pi05-RoboLab-droid-jointpos
 

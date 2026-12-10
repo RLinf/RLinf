@@ -36,7 +36,7 @@ RoboCasa365 是 RLinf 中面向基准测试的厨房操作集成。与旧版 :do
 
       1 节点 · 8 GPU
 
-| **你将完成：** 安装 → 下载 RoboCasa365 资产与 π₀ 检查点 → 启动 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装 → 下载 RoboCasa365 资产与 π₀ 检查点 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · RoboCasa365 厨房资产 · OpenPI π₀ 检查点。
 
 任务

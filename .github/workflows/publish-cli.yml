@@ -76,8 +76,11 @@ jobs:
           tar -xzf dist/rlinf_cli-*.tar.gz -C "$tmp_parent"
           sdist_dir="$(find "$tmp_parent" -maxdepth 1 -mindepth 1 -type d -name 'rlinf_cli-*' | head -n 1)"
           uv build --wheel "$sdist_dir" --out-dir "$tmp_parent/out"
-          test -f "$tmp_parent/out/rlinf_cli-${version}-py3-none-any.whl"
-          (cd "$tmp_parent" && uvx --isolated --from "$tmp_parent/out/rlinf_cli-${version}-py3-none-any.whl" rlinf --help)
+          built_whl="$(find "$tmp_parent/out" -maxdepth 1 -name 'rlinf_cli-*.whl' | head -n 1)"
+          test -n "$built_whl"
+          out_ver="$(cd "$tmp_parent" && uvx --isolated --from "$built_whl" rlinf --version)"
+          test "$out_ver" = "rlinf ${version}"
+          (cd "$tmp_parent" && uvx --isolated --from "$built_whl" rlinf --help)
 
       - name: Publish to PyPI
         if: steps.check_version.outputs.should_publish == 'true'

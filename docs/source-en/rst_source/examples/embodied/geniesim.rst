@@ -180,7 +180,7 @@ GenieSim training runs across two nodes: install RLinf and launch training on th
 
       Each recipe's ``env.train.override_cfg.addresses`` lists the required server endpoints; edit this list to change the address or port. Training-time validation is disabled by default; if you enable it with a positive ``runner.val_check_interval``, set ``GENIESIM_EVAL_HOST`` to the validation simulation node and start one server per port in ``env.eval.override_cfg.addresses``.
 
-      For standalone evaluation, export the simulation server IP and port and run ``evaluations/run_eval.sh`` (``GENIESIM_EVAL_SERVER_ADDR`` sets ``env.eval.override_cfg.address`` in ``evaluations/geniesim/geniesim_pick_block_color_eval.yaml``; see the :doc:`Evaluation CLI <../../evaluations/reference/cli>`):
+      For standalone evaluation, export the simulation server IP and port and run ``rlinf eval`` (``GENIESIM_EVAL_SERVER_ADDR`` sets ``env.eval.override_cfg.address`` in ``evaluations/geniesim/geniesim_pick_block_color_eval.yaml``; see the :doc:`Evaluation CLI <../../evaluations/reference/cli>`):
 
       .. code-block:: bash
 

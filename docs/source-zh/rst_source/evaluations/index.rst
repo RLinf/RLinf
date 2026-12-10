@@ -30,7 +30,7 @@ RLinf 提供统一的具身智能评测入口，支持在仿真或真机环境�
 支持的评测基准
 --------------
 
-下表汇总了 ``evaluations/`` 中可通过 ``evaluations/run_eval.sh`` 直接启动的具身评测基准。
+下表汇总了 ``evaluations/`` 中可通过 ``rlinf eval`` 直接启动的具身评测基准。
 
 .. list-table::
    :header-rows: 1

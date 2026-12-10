@@ -39,7 +39,7 @@ DAgger
 
       Sync · Async
 
-| **你将完成：** 安装 → 设置学生/专家检查点 → 运行 ``rlinf train``\ （或 ``run_async.sh``）→ 观察 ``env/success_once``。
+| **你将完成：** 安装 → 设置学生/专家检查点 → 运行 ``rlinf train``\ （或加 ``--async``）→ 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 学生与专家检查点（见下文步骤）。
 
 支持的配置
@@ -167,7 +167,7 @@ DAgger 工作原理
       .. code-block:: bash
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
-         # 同步模式（异步模式换为 run_async.sh）
+         # 同步模式（异步模式追加 --async）
          rlinf train robotwin_adjust_bottle_dagger_openpi
 
    .. tab-item:: ManiSkill（MLP）
@@ -192,7 +192,7 @@ DAgger 工作原理
 
       .. code-block:: bash
 
-         # 同步模式（异步模式换为 run_async.sh）
+         # 同步模式（异步模式追加 --async）
          rlinf train maniskill_dagger_mlp
 
 .. dropdown:: 在线 LeRobot DAgger

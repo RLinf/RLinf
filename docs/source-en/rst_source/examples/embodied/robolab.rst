@@ -118,7 +118,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh \
+         rlinf train \
            robolab_banana_in_bowl_ppo_openpi_pi05 \
            actor.model.model_path=./RLinf-Pi05-RoboLab-droid-jointpos
 

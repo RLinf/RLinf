@@ -144,7 +144,7 @@ RoboDojo supports Linux x86_64 with an NVIDIA CUDA GPU (CPU-only, macOS, and AMD
       .. code-block:: bash
 
          export ROBODOJO_ASSETS_ROOT=$PWD/data/robodojo
-         bash examples/embodiment/run_embodiment.sh \
+         rlinf train \
            robodojo_put_bottles_into_dustbin_ppo_openpi_pi05 \
            actor.model.model_path="$ROBODOJO_ASSETS_ROOT/ckpt/RoboDojo/Pi_05_robodojo_arx_x5"
 

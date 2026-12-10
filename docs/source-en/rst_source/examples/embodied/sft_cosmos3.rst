@@ -29,7 +29,7 @@ Overview
 
       8× A800 80GB GPU
 
-| **You'll do:** install → download and convert base weights to DCP → configure data paths → launch ``run_vla_sft.sh`` → convert checkpoint for evaluation.
+| **You'll do:** install → download and convert base weights to DCP → configure data paths → launch ``rlinf train`` → convert checkpoint for evaluation.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · Cosmos3-Nano base weights (DCP) · Wan2.2 VAE · LIBERO LeRobot v3 dataset.
 
 Setup and Run

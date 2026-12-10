@@ -42,7 +42,7 @@ GenieSim 仿真和 RLinf 训练分在两个 GPU 节点上跑。跑 RLinf 的是�
 
       两个 GPU 节点
 
-| **操作顺序：** 安装 → 启动 GenieSim 服务 → 启动 ``run_embodiment.sh`` → 看 ``env/success_once``。
+| **操作顺序：** 安装 → 启动 GenieSim 服务 → 运行 ``rlinf train`` → 看 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 一台能连上的 GenieSim 服务 · 一个 VLA 检查点。
 
 任务
@@ -160,7 +160,7 @@ GenieSim 训练横跨两个节点：在 **RLinf 训练节点** 安装依赖、�
 
       每个配方的 ``env.train.override_cfg.addresses`` 写着所需的 server 地址，换地址或端口时修改该列表。训练默认不开启验证；将 ``runner.val_check_interval`` 设为正数时，还需设置 ``GENIESIM_EVAL_HOST`` 并按 ``env.eval.override_cfg.addresses`` 启动同数量的验证 server。
 
-      独立评测时导出仿真 server IP 与端口，再运行 ``evaluations/run_eval.sh``\ （``GENIESIM_EVAL_SERVER_ADDR`` 对应 ``evaluations/geniesim/geniesim_pick_block_color_eval.yaml`` 中的 ``env.eval.override_cfg.address``，更多选项见 :doc:`评测 CLI <../../evaluations/reference/cli>`）：
+      独立评测时导出仿真 server IP 与端口，再运行 ``rlinf eval``\ （``GENIESIM_EVAL_SERVER_ADDR`` 对应 ``evaluations/geniesim/geniesim_pick_block_color_eval.yaml`` 中的 ``env.eval.override_cfg.address``，更多选项见 :doc:`评测 CLI <../../evaluations/reference/cli>`）：
 
       .. code-block:: bash
 

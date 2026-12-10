@@ -149,7 +149,7 @@ ARX X5
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env arx5 --model openpi && source .venv/bin/activate
+         rlinf install embodied --env arx5 --model openpi && source .venv/bin/activate
 
       **2. 同步合并数据集并计算归一化统计**
 
@@ -185,7 +185,7 @@ ARX X5
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh realworld_sft_openpi_dual_arx5_tcp_rot6d \
+         rlinf train realworld_sft_openpi_dual_arx5_tcp_rot6d \
              data.train_data_paths="$ARX5_DATASET" \
              runner.logger.log_path=./logs/arx5_sft \
              actor.model.model_path=./pi05_base_openpi \
@@ -209,7 +209,7 @@ ARX X5
          export ARX5_SFT_CHECKPOINT="$(realpath ./logs/arx5_sft/dual_arx5_tcp_rot6d_openpi_sft/checkpoints/global_step_30000/actor/model_state_dict/full_weights.pt)"
          export ARX5_NORM_STATS="$(realpath ./arx5-data/lerobot_merged/norm_stats.json)"
          export ARX5_TASK_DESCRIPTION="Pick and place the objects with both arms."
-         bash evaluations/run_eval.sh realworld_dual_arx5_openpi_pi05_eval
+         rlinf eval realworld_dual_arx5_openpi_pi05_eval
 
       使用 PICO 手柄按键控制评估：按 **B** 开始回合，按 **X** 记为成功，按 **A** 记为失败。终端输出已打分回合的成功率。按 Ctrl+C 请求停止后，程序会等待双臂回位再退出。
 

@@ -79,13 +79,13 @@ Then pick your target stack below (or run ``rlinf install --list`` to inspect al
 
 .. tip::
 
-   **No manual activation for ``rlinf`` commands:** ``rlinf`` detects ``.venv`` automatically (or uses ``--venv <dir>``) and loads its ``bin/activate`` exports.
+   **No manual activation for rlinf commands:** ``rlinf`` detects ``.venv`` automatically (or uses ``--venv <dir>``) and loads its ``bin/activate`` exports.
 
-   **Shell hook for other tools:** interactive ``rlinf install`` runs install a shell hook (bash, zsh, fish, pwsh) so ``rlinf use <venv>`` activates environments in your current shell. Reload your shell once—or run ``source .venv/bin/activate``—before running standalone tools such as ``hf`` or ``python`` (see :doc:`../reference/cli`).
+   **Shell hook for other tools:** interactive ``rlinf install`` runs install a shell hook (bash, zsh, fish, pwsh) so ``rlinf use <venv>`` activates environments in your current shell. Reload your shell once and run ``rlinf use .venv``—or run ``source .venv/bin/activate``—before running standalone tools such as ``hf`` or Python (see :doc:`../reference/cli`).
 
    **Mainland China mirror:** append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
 
-   **Without ``rlinf-cli``:** every ``rlinf install ...`` command also works directly via ``bash requirements/install.sh ...``.
+   **Without rlinf-cli:** every ``rlinf install ...`` command also works directly via ``bash requirements/install.sh ...``.
 
 Supported Models, Environments, and Platforms
 ---------------------------------------------

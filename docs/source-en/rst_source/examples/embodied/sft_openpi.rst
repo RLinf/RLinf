@@ -308,7 +308,7 @@ Visualization and Results
 
 - **Monitor training**: Run ``tensorboard --logdir ./logs --port 6006`` to track ``train/loss``, ``train/grad_norm``, and ``train/learning_rate`` (see :doc:`Training metrics <../../reference/metrics>`).
 - **Evaluate SFT checkpoints directly**: OpenPI evaluation loads ``./logs/<timestamp>-<config>/<experiment_name>/checkpoints/global_step_<N>`` directly (resolving ``full_weights.pt``, i.e. EMA weights when enabled) without converting to ``model.safetensors``.
-- **Match training metadata**: Keep ``openpi.task: eval`` and match ``config_name``, action chunk length, and ``discrete_state_input`` to training (for example, LIBERO π₀.₅ SFT trains with ``discrete_state_input: False`). Pass normalization stats with ``++rollout.model.openpi_data.norm_stats_path=...`` so Hydra accepts the override even when the eval YAML omits the block:
+- **Match training metadata**: Keep ``openpi.task: eval`` and match ``config_name``, action chunk length, and ``discrete_state_input`` to training (for example, LIBERO π₀.₅ SFT trains with ``discrete_state_input: False``). Pass normalization stats with ``++rollout.model.openpi_data.norm_stats_path=...`` so Hydra accepts the override even when the eval YAML omits the block:
 
 .. code-block:: bash
 

@@ -4,7 +4,7 @@ set -x
 tabs 4
 
 # Default REPO_PATH to repo root when not set (e.g. local run)
-REPO_PATH=${REPO_PATH:-$(cd "$(dirname "$0")/../../.." && pwd)}
+REPO_PATH="${REPO_PATH:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}"
 export REPO_PATH
 
 CONFIG="${1%.yaml}"

@@ -195,9 +195,9 @@ OpenPI 三仿真器 PPO
 
    .. code-block:: bash
 
-      bash requirements/install.sh embodied --model openpi --env libero --venv .venv-libero
-      bash requirements/install.sh embodied --model openpi --env robodojo --venv .venv-robodojo
-      bash requirements/install.sh embodied --model openpi --env robolab --venv .venv-robolab
+      rlinf install embodied --model openpi --env libero --venv .venv-libero
+      rlinf install embodied --model openpi --env robodojo --venv .venv-robodojo
+      rlinf install embodied --model openpi --env robolab --venv .venv-robolab
 
 2. 在 ``examples/embodiment/config/libero_robodojo_robolab_ppo_openpi_pi05.yaml`` 中填写本地路径（或启动时通过 Hydra CLI 覆盖）：
 
@@ -211,7 +211,7 @@ OpenPI 三仿真器 PPO
 
       source .venv-libero/bin/activate
       export ROBODOJO_ASSETS_ROOT=$PWD/data/robodojo
-      bash examples/embodiment/run_embodiment.sh libero_robodojo_robolab_ppo_openpi_pi05
+      rlinf train libero_robodojo_robolab_ppo_openpi_pi05
 
 4. 在终端指标表或 TensorBoard（目录位于 ``logs/<timestamp>-libero_robodojo_robolab_ppo_openpi_pi05/``）中查看 ``env/libero/success_once``、``env/robodojo/success_once`` 和 ``env/robolab/success_once``。
 

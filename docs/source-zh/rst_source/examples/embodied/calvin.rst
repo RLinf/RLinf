@@ -42,7 +42,7 @@ CALVIN 强化学习
 
       1 节点 · 8 GPUs
 
-| **你将完成：** 安装 → 下载 SFT 检查点 → 启动 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装 → 下载 SFT 检查点 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 安装步骤中的 CALVIN 资产 · SFT 检查点。
 
 任务

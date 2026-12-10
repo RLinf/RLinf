@@ -197,9 +197,9 @@ Prerequisites:
 
    .. code-block:: bash
 
-      bash requirements/install.sh embodied --model openpi --env libero --venv .venv-libero
-      bash requirements/install.sh embodied --model openpi --env robodojo --venv .venv-robodojo
-      bash requirements/install.sh embodied --model openpi --env robolab --venv .venv-robolab
+      rlinf install embodied --model openpi --env libero --venv .venv-libero
+      rlinf install embodied --model openpi --env robodojo --venv .venv-robodojo
+      rlinf install embodied --model openpi --env robolab --venv .venv-robolab
 
 2. Set your local paths in ``examples/embodiment/config/libero_robodojo_robolab_ppo_openpi_pi05.yaml`` (or pass them as Hydra CLI overrides on launch):
 
@@ -213,7 +213,7 @@ Prerequisites:
 
       source .venv-libero/bin/activate
       export ROBODOJO_ASSETS_ROOT=$PWD/data/robodojo
-      bash examples/embodiment/run_embodiment.sh libero_robodojo_robolab_ppo_openpi_pi05
+      rlinf train libero_robodojo_robolab_ppo_openpi_pi05
 
 4. Check ``env/libero/success_once``, ``env/robodojo/success_once``, and ``env/robolab/success_once`` in the terminal table or TensorBoard under ``logs/<timestamp>-libero_robodojo_robolab_ppo_openpi_pi05/``.
 

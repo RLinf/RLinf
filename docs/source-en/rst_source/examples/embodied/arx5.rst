@@ -149,7 +149,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env arx5 --model openpi && source .venv/bin/activate
+         rlinf install embodied --env arx5 --model openpi && source .venv/bin/activate
 
       **2. Copy the merged dataset and compute normalization stats**
 
@@ -185,7 +185,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh realworld_sft_openpi_dual_arx5_tcp_rot6d \
+         rlinf train realworld_sft_openpi_dual_arx5_tcp_rot6d \
              data.train_data_paths="$ARX5_DATASET" \
              runner.logger.log_path=./logs/arx5_sft \
              actor.model.model_path=./pi05_base_openpi \
@@ -209,7 +209,7 @@ Setup and Run
          export ARX5_SFT_CHECKPOINT="$(realpath ./logs/arx5_sft/dual_arx5_tcp_rot6d_openpi_sft/checkpoints/global_step_30000/actor/model_state_dict/full_weights.pt)"
          export ARX5_NORM_STATS="$(realpath ./arx5-data/lerobot_merged/norm_stats.json)"
          export ARX5_TASK_DESCRIPTION="Pick and place the objects with both arms."
-         bash evaluations/run_eval.sh realworld_dual_arx5_openpi_pi05_eval
+         rlinf eval realworld_dual_arx5_openpi_pi05_eval
 
       On the PICO controllers, press **B** to start an episode, **X** to score a success, or **A** to score a failure. The terminal prints the scored success rate. Press Ctrl+C to request shutdown and wait for both arms to park before exiting.
 

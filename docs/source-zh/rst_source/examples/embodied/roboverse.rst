@@ -42,7 +42,7 @@ RoboVerse 强化学习
 
       1 节点 · 4 GPUs
 
-| **你将完成：** 安装 → 下载资源 + 模型 → 启动 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装 → 下载资源 + 模型 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · RoboVerse 资源 · SFT 检查点。
 
 任务

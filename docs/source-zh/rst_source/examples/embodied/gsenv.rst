@@ -42,7 +42,7 @@ GSEnv（也称 ManiSkill-GS）将 ManiSkill 物理仿真与 3D Gaussian Splattin
 
       1 节点 · 8 GPU
 
-| **你将完成：** 安装 → 添加 ManiSkill-GS 资产 → 下载模型 → 启动 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装 → 添加 ManiSkill-GS 资产 → 下载模型 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · ManiSkill-GS checkout · GSEnv 资产 · SFT 检查点。
 
 任务

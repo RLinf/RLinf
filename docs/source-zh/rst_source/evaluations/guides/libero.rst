@@ -271,7 +271,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openwam --env libero && source .venv/bin/activate
+         rlinf install embodied --model openwam --env libero && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -283,7 +283,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_openwam_eval \
+         rlinf eval libero/libero_spatial_openwam_eval \
            rollout.model.model_path=./OpenWAM-Alpha-Sim-LIBERO
 
       默认只运行 3 个 episode：3 张 GPU 各运行一个环境，第 4 张 GPU 运行推理。评测整个套件时，使用下方的完整覆盖配置。保留每次 reset 后的 30 步环境静置（settling steps）、每次预测执行的 10 个动作，以及 600 步单回合步数上限。其他套件使用 ``libero_object_openwam_eval``\、\ ``libero_goal_openwam_eval`` 或 ``libero_10_openwam_eval``\；Long 的单回合步数上限为 700 步。
@@ -298,7 +298,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
 
          .. code-block:: bash
 
-            bash evaluations/run_eval.sh libero libero_spatial_openwam_eval \
+            rlinf eval libero/libero_spatial_openwam_eval \
               rollout.model.model_path=./OpenWAM-Alpha-Sim-LIBERO \
               cluster.component_placement.env=0-3 \
               cluster.component_placement.rollout=4-7 \

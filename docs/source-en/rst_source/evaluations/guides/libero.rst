@@ -271,7 +271,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openwam --env libero && source .venv/bin/activate
+         rlinf install embodied --model openwam --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -283,7 +283,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_openwam_eval \
+         rlinf eval libero/libero_spatial_openwam_eval \
            rollout.model.model_path=./OpenWAM-Alpha-Sim-LIBERO
 
       The default runs only three episodes, using three GPUs for one environment each and a fourth GPU for inference. Use Full OpenWAM Coverage below for a suite score. Keep the 30 settling steps, 10 executed actions per prediction, and 600-step episode budget. Use ``libero_object_openwam_eval``, ``libero_goal_openwam_eval``, or ``libero_10_openwam_eval`` for the other suites; Long uses 700 steps.
@@ -298,7 +298,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
          .. code-block:: bash
 
-            bash evaluations/run_eval.sh libero libero_spatial_openwam_eval \
+            rlinf eval libero/libero_spatial_openwam_eval \
               rollout.model.model_path=./OpenWAM-Alpha-Sim-LIBERO \
               cluster.component_placement.env=0-3 \
               cluster.component_placement.rollout=4-7 \

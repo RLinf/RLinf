@@ -34,7 +34,7 @@ Evaluate and GRPO-fine-tune LeRobot π₀-FAST on LIBERO-10 (Long).
 
       2 nodes · 16 GPUs (or 1 node override)
 
-| **You'll do:** install the validated π₀-FAST runtime → download the three pinned checkpoints → run ``rlinf train`` (or ``run_eval.sh``) → watch ``eval/success_once``.
+| **You'll do:** install the validated π₀-FAST runtime → download the three pinned checkpoints → run ``rlinf train`` (or ``rlinf eval``) → watch ``eval/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · Hugging Face access to ``google/paligemma-3b-pt-224``.
 
 Tasks

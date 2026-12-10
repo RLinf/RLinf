@@ -318,6 +318,14 @@ def execute_install_plan(
                 else:
                     if proc.poll() is None:
                         proc.terminate()
+                        try:
+                            rc = proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            rc = proc.wait()
+                    else:
+                        rc = proc.returncode
+                    break
     finally:
         if prev_sigterm is not None:
             signal.signal(signal.SIGTERM, prev_sigterm)

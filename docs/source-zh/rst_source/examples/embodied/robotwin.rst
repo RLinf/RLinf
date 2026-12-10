@@ -42,7 +42,7 @@ RoboTwin 强化学习
 
       NVIDIA CUDA · :ref:`AMD ROCm <robotwin-hardware>`\ （1–2 节点 · 8–16 GPUs）
 
-| **你将完成：** 安装 → 克隆 RoboTwin + 资产 → 下载 SFT 模型 → 启动 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装 → 克隆 RoboTwin + 资产 → 下载 SFT 模型 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · RoboTwin 仓库与资产 · SFT 检查点。
 
 任务

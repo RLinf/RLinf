@@ -100,7 +100,7 @@ Setup and Run
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          rlinf install embodied --env d4rl && source .venv/bin/activate
 
-      The launch script sets ``MUJOCO_GL=egl`` and ``PYOPENGL_PLATFORM=egl`` by default for headless runs.
+      ``rlinf train`` sets ``MUJOCO_GL=egl`` and ``PYOPENGL_PLATFORM=egl`` by default for headless runs.
 
       **2. Launch**
 
@@ -119,11 +119,11 @@ Setup and Run
          * - Kitchen / Adroit
            - ``examples/embodiment/config/d4rl_iql_kitchen_adroit.yaml``
 
-      Launch any task family from the repository root (defaults to ``d4rl_iql_mujoco`` when omitted; logs write to ``logs/<timestamp>-<config_name>/``):
+      Launch any task family from the repository root (logs write to ``logs/<timestamp>-<config_name>/``):
 
       .. code-block:: bash
 
-         # MuJoCo (default)
+         # MuJoCo
          rlinf train d4rl_iql_mujoco
 
          # AntMaze

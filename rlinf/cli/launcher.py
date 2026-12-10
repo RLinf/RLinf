@@ -128,6 +128,8 @@ def _build_env(
 ) -> dict[str, str]:
     env = dict(base_env)
     env.pop(ACTIVATE_FILE_ENV, None)
+    env.pop("_RLINF_CLI_DELEGATED", None)
+    env.pop("_RLINF_DOCTOR_DELEGATED", None)
     env["REPO_PATH"] = str(repo_root)
     _prepend_pythonpath(env, [str(repo_root)])
 
@@ -150,6 +152,7 @@ def _build_env(
     elif profile == "embodied_real":
         env.setdefault("EMBODIED_PATH", str(repo_root / "examples/embodiment"))
         env.setdefault("EVALUATIONS_PATH", str(repo_root / "evaluations"))
+        env.setdefault("TOKENIZERS_PARALLELISM", "false")
     elif profile == "diffusion":
         env.setdefault("DIFFUSION_PATH", str(repo_root / "examples/diffusion"))
         env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -531,8 +534,13 @@ def build_launch_plan(
         recipe.name,
     ]
 
-    for path in recipe.searchpath:
-        command.extend(["--config-dir", str(path)])
+    if len(recipe.searchpath) == 1:
+        command.extend(["--config-dir", str(recipe.searchpath[0])])
+    elif len(recipe.searchpath) > 1 and not _has_override_key(
+        overrides, "hydra.searchpath"
+    ):
+        sp_entries = ",".join(f"file://{p}" for p in recipe.searchpath)
+        command.append(f"hydra.searchpath=[{sp_entries}]")
 
     resolved_log_dir: Path | None = None
     resolved_log_file: Path | None = None
@@ -795,6 +803,14 @@ def execute_launch_plan(
                 else:
                     if proc.poll() is None:
                         proc.terminate()
+                        try:
+                            rc = proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            rc = proc.wait()
+                    else:
+                        rc = proc.returncode
+                    break
     finally:
         if prev_sigterm is not None:
             signal.signal(signal.SIGTERM, prev_sigterm)
