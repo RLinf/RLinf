@@ -744,7 +744,6 @@ class FSDPActor(FSDPModelManager, Worker):
                 old_logprobs=old_logprobs,
                 advantages=advantages,
                 loss_mask=loss_mask,
-                clip_ratio_c=self.cfg.algorithm.get("clip_ratio_c", 3.0),
                 ref_logprobs=ref_logprobs,
                 rollout_logprobs=m_batch.get("rollout_logprobs"),
             )
