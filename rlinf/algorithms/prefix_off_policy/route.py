@@ -244,7 +244,8 @@ class FullTaskPrefixRoute(PrefixRoute):
 
 
 def build_prefix_route(cfg: Any) -> PrefixRoute:
-    schedule_cfg = cfg.algorithm.get("rlt_schedule", {}) or {}
+    algo_cfg = cfg.get("algorithm") or {}
+    schedule_cfg = algo_cfg.get("rlt_schedule") or {}
     use_schedule = bool(schedule_cfg.get("enable", False))
     warmup_updates = int(schedule_cfg.get("warmup_post_collect_updates", 0))
     routing = cfg.get("rollout", {}).get("policy_routing", "gated")

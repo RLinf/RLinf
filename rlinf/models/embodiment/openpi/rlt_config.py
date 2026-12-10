@@ -81,10 +81,10 @@ def build_rlt_config(model_cfg: Any, *, parent_cfg: Any) -> OpenPiPytorchRLTConf
         parent_cfg, "prefix.image_only", default=legacy_image_only
     )
 
-    action_space = str(
-        OmegaConf.select(parent_cfg, "prefix.action_space", default="environment")
-    )
-    if action_space not in {"environment", "normalized_model"}:
+    action_space = OmegaConf.select(parent_cfg, "prefix.action_space")
+    if action_space is None:
+        action_space = "environment"
+    if action_space not in ("environment", "normalized_model"):
         raise ValueError(f"Unsupported prefix.action_space={action_space!r}.")
 
     return OpenPiPytorchRLTConfig(

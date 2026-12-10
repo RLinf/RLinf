@@ -9223,13 +9223,21 @@ def test_stage2_pooling_respects_explicit_image_only_setting(image_only, expecte
     ],
 )
 def test_prefix_eval_config_validates_without_actor(monkeypatch, config_name):
+    from rlinf.algorithms.prefix_off_policy.rollout import PrefixRolloutRuntime
+
     cfg = _compose_prefix_config(monkeypatch, "examples/embodiment/config", config_name)
     OmegaConf.resolve(cfg)
     cfg.runner.only_eval = True
     cfg.cluster.component_placement = {"env,rollout": "0"}
     del cfg.actor
+    del cfg.algorithm.entropy_tuning
+    del cfg.algorithm.target_policy_noise
+    cfg.rollout.model.actor_head.noise_sigma = 0.27
     validate_embodied_cfg(cfg)
-    assert isinstance(get_model(cfg.rollout.model), PrefixPolicy)
+    model = get_model(cfg.rollout.model)
+    assert isinstance(model, PrefixPolicy)
+    runtime = PrefixRolloutRuntime(cfg, model, None)
+    assert runtime.algorithm.target_policy_noise == pytest.approx(0.27)
 
 
 def test_openpi_tanh_gelu_and_bilinear_rotation(monkeypatch):
@@ -9774,23 +9782,58 @@ def test_prefix_full_task_route_rejects_competing_routes(rollout_config):
         build_prefix_route(cfg)
 
 
-def test_prefix_expo_eval_runtime_without_training_actor_config():
+def test_prefix_expo_eval_runtime_without_training_config():
     from rlinf.algorithms.prefix_off_policy.rollout import PrefixRolloutRuntime
 
+    _, context, batch = _make_prefix_expo_case()
+    cfg = context.cfg
+    cfg.runner = {"only_eval": True}
+    cfg.rollout = {"model": cfg.actor.model, "policy_routing": "full_task"}
+    del cfg.actor
+    del cfg.algorithm.entropy_tuning
+    OmegaConf.set_struct(cfg, True)
+    runtime = PrefixRolloutRuntime(cfg, context.model, None)
+    actions, _ = runtime.algorithm.predict_action_batch(
+        context.model, batch["curr_obs"], mode="eval"
+    )
+    assert actions.shape == (3, 2, 2)
+
+
+def test_prefix_eval_runtime_without_algorithm():
+    from rlinf.algorithms.prefix_off_policy.rollout import PrefixRolloutRuntime
+
+    cfg = OmegaConf.create(
+        {"runner": {"only_eval": True}, "rollout": {"policy_routing": "full_task"}}
+    )
+    OmegaConf.set_struct(cfg, True)
+    assert PrefixRolloutRuntime(cfg, None, None).algorithm is None
+
+
+@pytest.mark.parametrize("key", ["alpha_type", "initial_alpha"])
+def test_prefix_expo_requires_explicit_training_temperature(key):
     _, context, _ = _make_prefix_expo_case()
-    context.cfg.runner = {"only_eval": True}
-    context.cfg.rollout = {
-        "model": context.cfg.actor.model,
-        "policy_routing": "full_task",
-    }
-    del context.cfg.actor
-    runtime = PrefixRolloutRuntime(context.cfg, context.model, None)
-    assert runtime.algorithm.num_candidates == 3
-    assert runtime.algorithm.target_entropy == pytest.approx(4 * (math.log(0.02) - 0.5))
+    del context.cfg.algorithm.entropy_tuning[key]
+    with pytest.raises(ValueError, match=key):
+        build_prefix_off_policy_algorithm(context.cfg)
 
 
-@pytest.mark.parametrize("space", ["environment", "normalized_model"])
-def test_openpi_prefix_action_coordinates(space):
+def test_prefix_expo_exported_checkpoint_uses_target_critic(tmp_path):
+    from toolkits.rlt.export_expo_checkpoint import export_expo_checkpoint
+
+    online = {"actor_head.bias": torch.ones(2), "q_head.bias": torch.zeros(2)}
+    target = {"actor_head.bias": torch.zeros(2), "q_head.bias": torch.ones(2)}
+    (tmp_path / "model_state_dict").mkdir()
+    (tmp_path / "sac_components/target_model").mkdir(parents=True)
+    torch.save(online, tmp_path / "model_state_dict/full_weights.pt")
+    torch.save(target, tmp_path / "sac_components/target_model/checkpoint_rank_0.pt")
+    weights = torch.load(export_expo_checkpoint(tmp_path), weights_only=True)
+    torch.testing.assert_close(weights["actor_head.bias"], online["actor_head.bias"])
+    torch.testing.assert_close(weights["q_head.bias"], target["q_head.bias"])
+
+
+@pytest.mark.parametrize("space", [None, "environment", "normalized_model"])
+@pytest.mark.parametrize("action_chunk", [None, 2])
+def test_openpi_prefix_action_coordinates(space, action_chunk):
     from rlinf.models.embodiment.openpi.prefix import OpenPiPrefixMixin
     from rlinf.models.embodiment.openpi.rlt_config import build_rlt_config
 
@@ -9798,12 +9841,13 @@ def test_openpi_prefix_action_coordinates(space):
     adapter = OpenPiPrefixMixin()
     adapter.rlt_cfg = build_rlt_config(cfg.openpi, parent_cfg=cfg)
     adapter.action_env_dim = 2
+    adapter.action_chunk = action_chunk
     adapter.output_transform = lambda data: {
-        "actions": data["actions"][..., :2] * 3 + 1
+        "actions": data["actions"][:, :action_chunk, :2] * 3 + 1
     }
     actions = torch.randn(3, 5, 32)
-    expected = actions[..., :2]
-    if space == "environment":
+    expected = actions[:, :action_chunk, :2]
+    if space != "normalized_model":
         expected = expected * 3 + 1
     torch.testing.assert_close(
         adapter.prefix_action_chunk(actions, torch.zeros(3, 32)), expected

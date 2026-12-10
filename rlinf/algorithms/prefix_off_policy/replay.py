@@ -128,9 +128,16 @@ class PrefixReplayService:
         if env_cfg.get("auto_reset", False) or trajectory.dones is None:
             return trajectory
 
-        flat = self.replay_buffer._flatten_trajectory(trajectory)
-        epochs = env_cfg.get("rollout_epoch", 1)
         steps, num_envs = trajectory.rewards.shape[:2]
+        # Rollouts with an initial done row per epoch carry their own boundaries.
+        extra = trajectory.dones.shape[0] - steps
+        epochs = extra if extra > 0 else env_cfg.get("rollout_epoch", 1)
+        if extra < 0 or epochs < 1 or steps % epochs:
+            raise ValueError(
+                f"Inconsistent replay boundaries: {steps} reward steps, "
+                f"{trajectory.dones.shape[0]} done rows and {epochs} epochs."
+            )
+        flat = self.replay_buffer._flatten_trajectory(trajectory)
         dones = flat["dones"].reshape(epochs, steps // epochs, num_envs, -1).any(-1)
         # Keep the first done chunk and restart the mask at each epoch's reset.
         valid = (dones.long().cumsum(1) - dones.long() == 0).flatten()

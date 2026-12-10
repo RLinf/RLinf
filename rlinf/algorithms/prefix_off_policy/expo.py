@@ -61,6 +61,8 @@ class PrefixEXPOAlgorithm(PrefixOffPolicyAlgorithm):
             raise ValueError("EXPO requires a bounded residual actor head.")
         if self.critic_capabilities.supports_cross_q:
             raise ValueError("EXPO requires independent target critics, not CrossQ.")
+        if cfg.get("runner", {}).get("only_eval", False):
+            return
         if use_simulator_transition_replay(cfg):
             raise ValueError(
                 "EXPO requires algorithm.rlt_transition_replay=false for action chunks."
@@ -72,9 +74,13 @@ class PrefixEXPOAlgorithm(PrefixOffPolicyAlgorithm):
         self._configured_actor_agg_q(default="mean", allowed=("mean",))
         if cfg.algorithm.get("reference_dropout_prob", 0):
             raise ValueError("EXPO requires reference_dropout_prob=0.")
-        entropy = cfg.algorithm.entropy_tuning
-        alpha_type = entropy.get("alpha_type", "exp")
-        initial = float(entropy.get("initial_alpha", 1e-5))
+        entropy = cfg.algorithm.get("entropy_tuning") or {}
+        if entropy.get("alpha_type") is None or entropy.get("initial_alpha") is None:
+            raise ValueError(
+                "EXPO training requires entropy_tuning.alpha_type and initial_alpha."
+            )
+        alpha_type = entropy["alpha_type"]
+        initial = float(entropy["initial_alpha"])
         if (
             alpha_type not in {"exp", "softplus", "fixed_alpha"}
             or not math.isfinite(initial)

@@ -76,7 +76,7 @@ class OpenPiPrefixMixin:
     ) -> torch.Tensor:
         """Return proposals in the coordinates accepted by the environment adapter."""
         if self.rlt_cfg.prefix_action_space == "normalized_model":
-            return actions[..., : self.action_env_dim]
+            return actions[:, : self.action_chunk, : self.action_env_dim]
         return self.output_transform({"actions": actions, "state": state})["actions"]
 
     @torch.no_grad()

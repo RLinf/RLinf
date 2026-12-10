@@ -110,6 +110,8 @@ class PrefixOffPolicyAlgorithm(ABC):
                 "Prefix critic targets use the minimum of the first two Q heads; "
                 f"expected algorithm.agg_q='min' or unset, got {critic_agg_q!r}."
             )
+        if self.cfg.get("runner", {}).get("only_eval", False):
+            return
         # Matches the SAC worker default, which builds an alpha optimizer
         # whenever alpha_type is not fixed_alpha.
         entropy_cfg = self.cfg.algorithm.get("entropy_tuning", None) or {}

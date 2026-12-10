@@ -55,10 +55,9 @@ class PrefixRolloutRuntime:
         gate: Any = None,
         expert_model: Any = None,
     ) -> None:
+        algo_cfg = cfg.get("algorithm") or {}
         self.algorithm = (
-            build_prefix_off_policy_algorithm(cfg)
-            if cfg.algorithm.get("name")
-            else None
+            build_prefix_off_policy_algorithm(cfg) if algo_cfg.get("name") else None
         )
         self.policy_model = policy_model
         self.feature_model = feature_model

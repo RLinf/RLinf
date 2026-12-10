@@ -327,7 +327,7 @@ def test_prefix_chunk_replay_keeps_only_live_transitions(
                     "envs": {
                         "task": {
                             "auto_reset": auto_reset,
-                            "rollout_epoch": epochs,
+                            "rollout_epoch": 1 if initial_boundary else epochs,
                         }
                     }
                 }
@@ -400,6 +400,27 @@ def test_prefix_chunk_replay_keeps_only_live_transitions(
     finally:
         buffer.close()
         demos.close()
+
+
+@pytest.mark.parametrize("epochs", [0, 2])
+def test_prefix_chunk_replay_rejects_invalid_epoch_boundaries(epochs):
+    cfg = OmegaConf.create(
+        {
+            "algorithm": {"rlt_transition_replay": False},
+            "env": {"train": {"rollout_epoch": epochs}},
+        }
+    )
+    reward = torch.ones(3, 2, 2)
+    trajectory = Trajectory(actions=reward, rewards=reward, dones=reward.bool())
+    buffer = TrajectoryReplayBuffer(sample_window_size=2)
+    replay = PrefixReplayService(cfg)
+    replay.bind_buffers(buffer, None)
+    try:
+        with pytest.raises(ValueError, match="Inconsistent replay boundaries"):
+            replay.ingest([trajectory])
+        assert buffer.total_samples == 0
+    finally:
+        buffer.close()
 
 
 def test_prefix_chunk_replay_handles_missing_rewards_or_dones():
