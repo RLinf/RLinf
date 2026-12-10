@@ -650,10 +650,18 @@ class HTTPTransportClient:
                 caps = await self.get_json(_TRANSPORT_INFO_PATH, timeout_s=2.0)
             except Exception:
                 if mode == "auto":
-                    self._active_transport = "http-frame"
+                    self._active_transport = "http-json"
                     self._negotiated = True
                     return
                 raise
+            if not isinstance(caps, dict) or caps.get("protocol") != "RLF1":
+                if mode == "auto":
+                    self._active_transport = "http-json"
+                    self._negotiated = True
+                    return
+                raise RuntimeError(
+                    f"Peer {self._base_url} does not advertise RLF1 binary transport."
+                )
 
             # Tier 1: Same-host UDS + POSIX SHM zero-copy data plane.
             if mode in ("auto", "shm"):

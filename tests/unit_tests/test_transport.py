@@ -572,11 +572,16 @@ def test_transport_auto_negotiation_shm_tcp_ws_http_and_json_fallback():
                 assert res["tag"] == "proxy"
 
         # 4. Non-RLinf JSON-only server returning 415 to RLF1: auto falls back to http-json.
+        # 4. Non-RLinf JSON-only server (no /__rlinf_transport__, rejects non-JSON
+        # with 422 like FastAPI/sglang-router): auto directly selects http-json
+        # with zero failed probe POSTs.
         ext_app = web.Application()
+        ext_posts = {"count": 0}
 
         async def _json_only(request: web.Request) -> web.StreamResponse:
+            ext_posts["count"] += 1
             if request.content_type != "application/json":
-                return web.Response(status=415, text="JSON only")
+                return web.Response(status=422, text="JSON only")
             data = await request.json()
             return web.json_response({"echo": data["tag"], "sum": sum(data["x"])})
 
@@ -594,6 +599,7 @@ def test_transport_auto_negotiation_shm_tcp_ws_http_and_json_fallback():
                     "/op", {"x": torch.tensor([1.0, 2.0, 3.0]), "tag": "ext"}
                 )
                 assert cli.active_transport == "http-json"
+                assert ext_posts["count"] == 1
                 assert res == {"echo": "ext", "sum": 6.0}
         finally:
             await runner.cleanup()
