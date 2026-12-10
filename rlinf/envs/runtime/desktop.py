@@ -135,13 +135,29 @@ class LiteDesktopRuntime(ContainerRuntime):
         lease: LeaseSpec,
         envd_binary: Path | None = None,
         sock_dir: Path | None = None,
-        shm_size: str = "512m",
-        display: str = ":99",
-        resolution: str = "1280x720x24",
+        shm_size: str | None = None,
+        display: str | None = None,
+        resolution: str | None = None,
     ) -> list[str]:
         """Build the OCI ``run`` command for a headless X11 desktop container."""
         network = manifest.network if lease.network is None else lease.network
         res = lease.resources
+        plan = lease.launch_plan
+        eff_shm = (
+            shm_size
+            if shm_size is not None
+            else (f"{plan.memory.shm_mb}m" if plan is not None else "512m")
+        )
+        eff_display = (
+            display
+            if display is not None
+            else (plan.graphics.display if plan is not None else ":99")
+        )
+        eff_resolution = (
+            resolution
+            if resolution is not None
+            else (plan.graphics.resolution if plan is not None else "1280x720x24")
+        )
         argv = [
             cli,
             "run",
@@ -153,18 +169,29 @@ class LiteDesktopRuntime(ContainerRuntime):
             "--pids-limit",
             str(res.pids_limit),
             "--shm-size",
-            shm_size,
+            eff_shm,
             "-v",
             f"{workdir}:/workspace",
             "-w",
             "/workspace",
             "-e",
-            f"DISPLAY={display}",
+            f"DISPLAY={eff_display}",
             "-e",
-            f"RLINF_DESKTOP_RESOLUTION={resolution}",
+            f"RLINF_DESKTOP_RESOLUTION={eff_resolution}",
         ]
         if not network:
             argv.extend(["--network", "none"])
+        if (
+            plan is not None
+            and plan.graphics.backend in ("virgl", "egl", "vulkan")
+            and plan.graphics.render_node
+        ):
+            argv.extend(
+                [
+                    "--device",
+                    f"{plan.graphics.render_node}:{plan.graphics.render_node}",
+                ]
+            )
 
         merged_env = dict(manifest.env_vars)
         merged_env.update(lease.env_vars)
@@ -218,9 +245,22 @@ class LiteDesktopRuntime(ContainerRuntime):
             scratch_root=lease.scratch_root,
             explicit_workdir=lease.workdir,
         )
-        display = manifest.env_vars.get("DISPLAY", ":99")
-        resolution = manifest.env_vars.get("RLINF_DESKTOP_RESOLUTION", "1280x720x24")
-        shm_size = manifest.env_vars.get("RLINF_SHM_SIZE", "512m")
+        plan = lease.launch_plan
+        display = (
+            plan.graphics.display
+            if plan is not None
+            else manifest.env_vars.get("DISPLAY", ":99")
+        )
+        resolution = (
+            plan.graphics.resolution
+            if plan is not None
+            else manifest.env_vars.get("RLINF_DESKTOP_RESOLUTION", "1280x720x24")
+        )
+        shm_size = (
+            f"{plan.memory.shm_mb}m"
+            if plan is not None
+            else manifest.env_vars.get("RLINF_SHM_SIZE", "512m")
+        )
 
         envd_bin = (
             Path(lease.envd_binary)
@@ -266,6 +306,9 @@ class LiteDesktopRuntime(ContainerRuntime):
                         f"rlinf-envd inside lite_desktop {container_id} did not become ready."
                     )
         except BaseException:
+            if envd_client is not None:
+                with contextlib.suppress(Exception):
+                    await envd_client.aclose()
             if proc is not None and proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()

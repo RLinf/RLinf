@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import shlex
 import shutil
 import subprocess
@@ -81,14 +82,14 @@ class ContainerRuntimeInstance(RuntimeInstance):
         else:
             cwd_in_container = "/workspace"
 
-        if self._envd is not None and not env:
+        if self._envd is not None:
             cmd_str = (
                 command
                 if isinstance(command, str)
                 else shlex.join(str(c) for c in command)
             )
             return await self._envd.exec(
-                cmd_str, timeout_s=timeout_s, cwd=cwd_in_container
+                cmd_str, timeout_s=timeout_s, cwd=cwd_in_container, env=env
             )
 
         argv = [self._cli, "exec", "-w", cwd_in_container]
@@ -264,6 +265,9 @@ class ContainerRuntime(RuntimeDriver, CoWWorkspaceMixin):
         )
         network = manifest.network if lease.network is None else lease.network
         res = lease.resources
+        plan = lease.launch_plan
+        if plan is not None and plan.network.mode == "none":
+            network = False
 
         argv = [
             cli,
@@ -280,6 +284,18 @@ class ContainerRuntime(RuntimeDriver, CoWWorkspaceMixin):
             "-w",
             "/workspace",
         ]
+        if plan is not None:
+            argv.extend(["--shm-size", f"{plan.memory.shm_mb}m"])
+            if (
+                plan.graphics.backend in ("virgl", "egl", "vulkan")
+                and plan.graphics.render_node
+            ):
+                argv.extend(
+                    [
+                        "--device",
+                        f"{plan.graphics.render_node}:{plan.graphics.render_node}",
+                    ]
+                )
         if not network:
             argv.extend(["--network", "none"])
 
@@ -339,6 +355,9 @@ class ContainerRuntime(RuntimeDriver, CoWWorkspaceMixin):
                         f"rlinf-envd inside container {container_id} did not become ready at {uds_path}."
                     )
         except BaseException:
+            if envd_client is not None:
+                with contextlib.suppress(Exception):
+                    await envd_client.aclose()
             if proc is not None and proc.returncode is None:
                 proc.kill()
                 await proc.wait()
@@ -362,6 +381,8 @@ class ContainerRuntime(RuntimeDriver, CoWWorkspaceMixin):
 
     async def destroy(self, instance: RuntimeInstance) -> None:
         if isinstance(instance, ContainerRuntimeInstance):
+            if instance._envd is not None:
+                await instance._envd.aclose()
             await self._rm_container(instance._cli, instance.container_id)
             if instance._sock_dir is not None:
                 shutil.rmtree(instance._sock_dir, ignore_errors=True)

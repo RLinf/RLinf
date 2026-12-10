@@ -29,9 +29,12 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from ..manifest import EnvManifest, ResourceSpec
+
+if TYPE_CHECKING:
+    from ..tuning import LaunchPlan
 
 IsolationLevel = Literal["none", "os", "container", "vm", "remote"]
 
@@ -74,6 +77,7 @@ class LeaseSpec:
     network: bool | None = None
     env_dir: Path | None = None
     envd_binary: Path | None = None
+    launch_plan: LaunchPlan | None = None
 
     def __post_init__(self) -> None:
         EnvManifest.validate_safe_name(self.lease_id, field_name="LeaseSpec.lease_id")

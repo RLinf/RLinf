@@ -21,9 +21,12 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import yaml
+
+if TYPE_CHECKING:
+    from .tuning import TuningSpec
 
 EnvMode = Literal["vector", "session"]
 
@@ -130,6 +133,7 @@ class EnvManifest:
     resources: ResourceSpec = field(default_factory=ResourceSpec)
     python: str | None = None
     verify_import: str | None = None
+    tuning: TuningSpec | None = None
 
     @classmethod
     def validate_safe_name(cls, value: str, *, field_name: str) -> str:
@@ -185,6 +189,8 @@ class EnvManifest:
             "python": self.python,
             "verify_import": self.verify_import,
         }
+        if self.tuning is not None:
+            data["tuning"] = self.tuning.to_dict()
         if isinstance(self.loader, str):
             data["loader"] = self.loader
         return data
@@ -192,6 +198,16 @@ class EnvManifest:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> EnvManifest:
         """Build an :class:`EnvManifest` from a dictionary (e.g. parsed YAML)."""
+        raw_tuning = data.get("tuning")
+        tuning_obj = None
+        if raw_tuning is not None:
+            from .tuning import TuningSpec
+
+            tuning_obj = (
+                raw_tuning
+                if isinstance(raw_tuning, TuningSpec)
+                else TuningSpec.from_dict(raw_tuning)
+            )
         return cls(
             name=str(data["name"]),
             mode=data.get("mode", "session"),
@@ -206,6 +222,7 @@ class EnvManifest:
             resources=ResourceSpec.from_dict(data.get("resources")),
             python=data.get("python"),
             verify_import=data.get("verify_import"),
+            tuning=tuning_obj,
         )
 
     @classmethod

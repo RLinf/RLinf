@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from ..manifest import EnvManifest
+from ..tuning import LaunchPlan
 from .base import (
     ArtifactRef,
     CoWWorkspaceMixin,
@@ -52,6 +53,7 @@ from .base import (
     RuntimeInstance,
 )
 from .envd_client import EnvdClient
+from .envd_inject import EnvdRuntimeInjector
 from .registry import RuntimeRegistry
 
 
@@ -448,9 +450,9 @@ class VMRuntimeInstance(RuntimeInstance):
         cmd_str = (
             command if isinstance(command, str) else shlex.join(str(c) for c in command)
         )
-        if env:
-            cmd_str = f"{RuntimeDriver.format_shell_env_exports(env)}; {cmd_str}"
-        return await self.envd.exec(cmd_str, timeout_s=timeout_s, cwd=cwd or "")
+        return await self.envd.exec(
+            cmd_str, timeout_s=timeout_s, cwd=cwd or "", env=env
+        )
 
     async def put_file(self, rel_path: str, content: bytes) -> None:
         await self.envd.put_file(rel_path, content)
@@ -660,19 +662,30 @@ class CrosvmRuntime(VMRuntimeBase):
         memory_mb: int,
         disk_path: Path,
         kernel_path: Path | None = None,
+        initrd_path: Path | None = None,
+        seed_iso_path: Path | None = None,
         restore_snapshot: Path | None = None,
         network: bool = False,
         extra_params: str = "console=ttyS0 root=/dev/vda rw",
+        launch_plan: LaunchPlan | None = None,
     ) -> list[str]:
-        """Build a deterministic ``crosvm run`` command line."""
+        """Build a deterministic ``crosvm run`` command line honoring ``launch_plan``."""
+        eff_cpus = (
+            int(max(1, round(launch_plan.compute.cpu))) if launch_plan else max(1, cpus)
+        )
+        eff_mem = (
+            max(256, launch_plan.memory.memory_mb)
+            if launch_plan
+            else max(256, memory_mb)
+        )
         argv = [
             crosvm_bin,
             "run",
             "--disable-sandbox",
             "--cpus",
-            str(max(1, cpus)),
+            str(eff_cpus),
             "--mem",
-            str(max(256, memory_mb)),
+            str(eff_mem),
             "--cid",
             str(cid),
             "--socket",
@@ -681,6 +694,23 @@ class CrosvmRuntime(VMRuntimeBase):
             str(disk_path),
         ]
         del network
+        if launch_plan is not None:
+            if launch_plan.memory.balloon == "free_page_reporting":
+                argv.append("--balloon-page-reporting")
+            if launch_plan.graphics.backend in ("virgl", "egl", "vulkan"):
+                argv.extend(["--gpu", "backend=virglrenderer"])
+            elif launch_plan.graphics.backend == "software":
+                argv.extend(["--gpu", "backend=2d"])
+            if launch_plan.boot.cmdline:
+                extra_params = launch_plan.boot.cmdline
+            if kernel_path is None and launch_plan.boot.kernel:
+                kernel_path = Path(launch_plan.boot.kernel)
+            if initrd_path is None and launch_plan.boot.initrd:
+                initrd_path = Path(launch_plan.boot.initrd)
+        if seed_iso_path is not None:
+            argv.extend(["--disk", str(seed_iso_path)])
+        if initrd_path is not None:
+            argv.extend(["--initrd", str(initrd_path)])
         if restore_snapshot is not None:
             argv.extend(["--restore", str(restore_snapshot)])
         if kernel_path is not None:
@@ -724,6 +754,14 @@ class CrosvmRuntime(VMRuntimeBase):
             )
             snap_raw = (lease.task or {}).get("snapshot_path")
             restore_snap = Path(str(snap_raw)) if snap_raw else None
+            injected = await asyncio.to_thread(
+                EnvdRuntimeInjector.prepare,
+                plan=lease.launch_plan,
+                workdir=workdir,
+                instance_id=lease.lease_id,
+                envd_binary=lease.envd_binary,
+                vsock_port=self.DEFAULT_ENVD_VSOCK_PORT,
+            )
             argv = self.build_launch_command(
                 crosvm_bin=crosvm_bin,
                 control_sock=control_sock,
@@ -732,8 +770,11 @@ class CrosvmRuntime(VMRuntimeBase):
                 memory_mb=lease.resources.memory_mb,
                 disk_path=overlay_disk,
                 kernel_path=kernel,
+                initrd_path=injected.initrd_path,
+                seed_iso_path=injected.seed_iso_path,
                 restore_snapshot=restore_snap,
                 network=manifest.network if lease.network is None else lease.network,
+                launch_plan=lease.launch_plan,
             )
             with open(workdir / "vmm.log", "ab") as log_fp:
                 proc = await asyncio.create_subprocess_exec(
@@ -773,6 +814,8 @@ class CrosvmRuntime(VMRuntimeBase):
         if isinstance(instance, VMRuntimeInstance):
             with contextlib.suppress(Exception):
                 await instance.envd.shutdown()
+            with contextlib.suppress(Exception):
+                await instance.envd.aclose()
             if instance.process is not None and instance.process.returncode is None:
                 instance.process.terminate()
                 try:
@@ -801,12 +844,12 @@ class QemuRuntime(VMRuntimeBase):
     @classmethod
     def probe(cls) -> RuntimeCapabilities:
         bin_name = cls._qemu_binary_name()
-        bin_path = shutil.which(bin_name)
+        bin_path = cls.find_vmm_binary(bin_name)
         kvm_ok, kvm_reason = cls.has_kvm_rw()
         available = bin_path is not None and kvm_ok
         reason = None
         if bin_path is None:
-            reason = f"`{bin_name}` not found in PATH"
+            reason = f"`{bin_name}` not found in PATH or <dir>/runtimes/bin"
         elif not kvm_ok:
             reason = kvm_reason
         return RuntimeCapabilities(
@@ -832,43 +875,240 @@ class QemuRuntime(VMRuntimeBase):
         enable_kvm: bool = True,
         network: bool = False,
         incoming_state: Path | None = None,
+        kernel_path: Path | None = None,
+        initrd_path: Path | None = None,
+        seed_iso_path: Path | None = None,
+        shared_dir: Path | None = None,
+        pasta_sock: Path | None = None,
+        virtiofs_sock: Path | None = None,
+        launch_plan: LaunchPlan | None = None,
     ) -> list[str]:
-        """Build a deterministic ``qemu-system-*`` command line."""
+        """Build a deterministic ``qemu-system-*`` command line honoring all 6 ``LaunchPlan`` subsystems."""
+        eff_cpus = (
+            int(max(1, round(launch_plan.compute.cpu))) if launch_plan else max(1, cpus)
+        )
+        eff_mem = (
+            max(256, launch_plan.memory.memory_mb)
+            if launch_plan
+            else max(256, memory_mb)
+        )
         fmt = "qcow2" if disk_path.suffix.lower() == ".qcow2" else "raw"
-        argv = [
-            qemu_bin,
-            "-display",
-            "none",
-            "-nographic",
-            "-smp",
-            str(max(1, cpus)),
-            "-m",
-            str(max(256, memory_mb)),
-            "-qmp",
-            f"unix:{qmp_sock},server,nowait",
-            "-drive",
-            f"file={disk_path},format={fmt},if=virtio",
-            "-device",
-            f"vhost-vsock-pci,guest-cid={cid}",
-            "-device",
-            "virtio-rng-pci",
-        ]
+        is_microvm = launch_plan is not None and launch_plan.boot.machine == "microvm"
+        bus_suffix = "device" if is_microvm else "pci"
+
+        # 1. Boot / machine + Memory backing (KSM / hugepages)
+        machine_opts: list[str] = []
+        if launch_plan is not None:
+            machine_opts.append(launch_plan.boot.machine)
+            if launch_plan.memory.backing == "ksm":
+                machine_opts.append("mem-merge=on")
+            elif launch_plan.memory.backing == "standard":
+                machine_opts.append("mem-merge=off")
+        argv: list[str] = [qemu_bin]
+        if machine_opts:
+            argv.extend(["-M", ",".join(machine_opts)])
+
+        # 2. Graphics subsystem
+        gfx_backend = launch_plan.graphics.backend if launch_plan else "none"
+        if gfx_backend in ("virgl", "egl", "vulkan"):
+            disp_arg = "egl-headless"
+            if launch_plan and launch_plan.graphics.render_node:
+                disp_arg = f"egl-headless,rendernode={launch_plan.graphics.render_node}"
+            argv.extend(["-display", disp_arg, "-device", "virtio-gpu-gl-pci"])
+        elif gfx_backend == "software":
+            argv.extend(["-display", "none", "-device", "virtio-gpu-pci"])
+        else:
+            argv.extend(["-display", "none", "-nographic"])
+
+        # 3. Compute subsystem
+        argv.extend(["-smp", str(eff_cpus), "-m", str(eff_mem)])
         if enable_kvm:
-            argv.extend(["-enable-kvm", "-cpu", "host"])
-        if not network:
+            cpu_arg = (
+                launch_plan.compute.cpu_model if launch_plan is not None else "host"
+            )
+            argv.extend(["-enable-kvm", "-cpu", "host" if cpu_arg == "host" else "max"])
+        elif launch_plan is not None and launch_plan.compute.cpu_model == "generic":
+            argv.extend(["-cpu", "max"])
+
+        # Memory hugepages / shared memfd (also required for virtiofs) / balloon
+        has_shared_memfd = False
+        if launch_plan is not None:
+            if launch_plan.memory.backing == "hugepages":
+                argv.extend(
+                    [
+                        "-object",
+                        f"memory-backend-memfd,id=ram0,size={eff_mem}M,hugetlb=on,share=on",
+                        "-machine",
+                        "memory-backend=ram0",
+                    ]
+                )
+                has_shared_memfd = True
+            elif (
+                launch_plan.memory.backing == "file_cow"
+                or launch_plan.disk.shared_fs == "virtiofs"
+            ):
+                argv.extend(
+                    [
+                        "-object",
+                        f"memory-backend-memfd,id=ram0,size={eff_mem}M,share=on",
+                        "-machine",
+                        "memory-backend=ram0",
+                    ]
+                )
+                has_shared_memfd = True
+            if launch_plan.memory.balloon == "free_page_reporting":
+                argv.extend(
+                    [
+                        "-device",
+                        f"virtio-balloon-{bus_suffix},free-page-reporting=on",
+                    ]
+                )
+        del has_shared_memfd
+
+        # 4. Control socket + vsock + rng
+        argv.extend(["-qmp", f"unix:{qmp_sock},server,nowait"])
+        if launch_plan is None or launch_plan.network.control_channel == "vsock":
+            argv.extend(["-device", f"vhost-vsock-{bus_suffix},guest-cid={cid}"])
+        if launch_plan is None or launch_plan.boot.virtio_rng:
+            argv.extend(["-device", f"virtio-rng-{bus_suffix}"])
+
+        # 5. Disk & shared-filesystem subsystem
+        drive_opts = [f"file={disk_path}", f"format={fmt}"]
+        if launch_plan is not None:
+            # QEMU requires cache.direct=on (cache=none) for Linux native AIO.
+            if launch_plan.disk.io_engine == "native":
+                drive_opts.append("cache=none")
+            elif launch_plan.disk.durability == "ephemeral":
+                drive_opts.append("cache=unsafe")
+            else:
+                drive_opts.append("cache=writeback")
+            drive_opts.append(f"aio={launch_plan.disk.io_engine}")
+            if launch_plan.disk.device == "virtio_scsi":
+                drive_opts.extend(["if=none", "id=hd0"])
+                argv.extend(
+                    [
+                        "-drive",
+                        ",".join(drive_opts),
+                        "-device",
+                        "virtio-scsi-pci,id=scsi0",
+                        "-device",
+                        "scsi-hd,drive=hd0",
+                    ]
+                )
+            else:
+                drive_opts.append("if=virtio")
+                argv.extend(["-drive", ",".join(drive_opts)])
+            if launch_plan.disk.shared_fs == "9p" and shared_dir is not None:
+                argv.extend(
+                    [
+                        "-fsdev",
+                        f"local,id=fs0,path={shared_dir},security_model=mapped-xattr",
+                        "-device",
+                        "virtio-9p-pci,fsdev=fs0,mount_tag=workspace",
+                    ]
+                )
+            elif launch_plan.disk.shared_fs == "virtiofs":
+                eff_vfs_sock = virtiofs_sock or qmp_sock.with_name("virtiofs.sock")
+                argv.extend(
+                    [
+                        "-chardev",
+                        f"socket,id=charfs0,path={eff_vfs_sock}",
+                        "-device",
+                        "vhost-user-fs-pci,chardev=charfs0,tag=workspace",
+                    ]
+                )
+        else:
+            drive_opts.append("if=virtio")
+            argv.extend(["-drive", ",".join(drive_opts)])
+
+        # 6. Network subsystem
+        net_mode = (
+            launch_plan.network.mode
+            if launch_plan is not None
+            else ("user" if network else "none")
+        )
+        if net_mode == "none":
             argv.extend(["-nic", "none"])
+        elif net_mode == "user":
+            argv.extend(
+                [
+                    "-netdev",
+                    "user,id=net0",
+                    "-device",
+                    f"virtio-net-{bus_suffix},netdev=net0",
+                ]
+            )
+        elif net_mode == "pasta":
+            eff_pasta_sock = pasta_sock or qmp_sock.with_name("pasta.sock")
+            argv.extend(
+                [
+                    "-netdev",
+                    f"stream,id=net0,server=off,addr.type=unix,addr.path={eff_pasta_sock}",
+                    "-device",
+                    f"virtio-net-{bus_suffix},netdev=net0",
+                ]
+            )
+        elif net_mode == "tap":
+            argv.extend(
+                [
+                    "-netdev",
+                    "tap,id=net0,script=no,downscript=no",
+                    "-device",
+                    f"virtio-net-{bus_suffix},netdev=net0",
+                ]
+            )
+        elif net_mode == "vhost_net":
+            argv.extend(
+                [
+                    "-netdev",
+                    "tap,id=net0,vhost=on,script=no,downscript=no",
+                    "-device",
+                    f"virtio-net-{bus_suffix},netdev=net0",
+                ]
+            )
+
+        # 7. Direct kernel boot / initramfs / NoCloud seed ISO / snapshot restore
+        eff_kernel = kernel_path or (
+            Path(launch_plan.boot.kernel)
+            if launch_plan is not None and launch_plan.boot.kernel
+            else None
+        )
+        eff_initrd = initrd_path or (
+            Path(launch_plan.boot.initrd)
+            if launch_plan is not None and launch_plan.boot.initrd
+            else None
+        )
+        if eff_kernel is not None and (
+            launch_plan is None or launch_plan.boot.mode == "direct_kernel"
+        ):
+            argv.extend(["-kernel", str(eff_kernel)])
+            if eff_initrd is not None:
+                argv.extend(["-initrd", str(eff_initrd)])
+            if launch_plan is not None and launch_plan.boot.cmdline:
+                argv.extend(["-append", launch_plan.boot.cmdline])
+        if seed_iso_path is not None:
+            # Expose NoCloud CIDATA seed image as a read-only raw virtio block
+            # device (QEMU rejects media=cdrom with if=virtio).
+            argv.extend(
+                [
+                    "-drive",
+                    f"file={seed_iso_path},format=raw,readonly=on,if=virtio",
+                ]
+            )
         if incoming_state is not None:
             argv.extend(["-incoming", f"exec:cat {shlex.quote(str(incoming_state))}"])
         return argv
 
     async def spawn(self, manifest: EnvManifest, lease: LeaseSpec) -> VMRuntimeInstance:
-        qemu_bin = shutil.which(self._qemu_binary_name())
+        qemu_bin = self.find_vmm_binary(self._qemu_binary_name(), lease.env_dir)
         if qemu_bin is None:
-            raise RuntimeError(f"`{self._qemu_binary_name()}` not found in PATH.")
+            raise RuntimeError(
+                f"`{self._qemu_binary_name()}` not found in PATH or <dir>/runtimes/bin."
+            )
         kvm_ok, kvm_reason = self.has_kvm_rw()
         if lease.resources.kvm and not kvm_ok:
             raise RuntimeError(f"QEMU requires KVM: {kvm_reason}")
-        _, base_disk = self.resolve_vm_images(manifest, lease)
+        kernel, base_disk = self.resolve_vm_images(manifest, lease)
         if base_disk is None or not base_disk.is_file():
             raise FileNotFoundError(
                 f"QEMU requires a VM disk image (manifest.image or task['disk']); got {base_disk}."
@@ -891,6 +1131,14 @@ class QemuRuntime(VMRuntimeBase):
             )
             snap_raw = (lease.task or {}).get("snapshot_path")
             incoming_state = Path(str(snap_raw)) if snap_raw else None
+            injected = await asyncio.to_thread(
+                EnvdRuntimeInjector.prepare,
+                plan=lease.launch_plan,
+                workdir=workdir,
+                instance_id=lease.lease_id,
+                envd_binary=lease.envd_binary,
+                vsock_port=self.DEFAULT_ENVD_VSOCK_PORT,
+            )
             argv = self.build_launch_command(
                 qemu_bin=qemu_bin,
                 qmp_sock=qmp_sock,
@@ -901,6 +1149,11 @@ class QemuRuntime(VMRuntimeBase):
                 enable_kvm=kvm_ok,
                 network=manifest.network if lease.network is None else lease.network,
                 incoming_state=incoming_state,
+                kernel_path=kernel,
+                initrd_path=injected.initrd_path,
+                seed_iso_path=injected.seed_iso_path,
+                shared_dir=workdir,
+                launch_plan=lease.launch_plan,
             )
             with open(workdir / "vmm.log", "ab") as log_fp:
                 proc = await asyncio.create_subprocess_exec(
@@ -940,6 +1193,8 @@ class QemuRuntime(VMRuntimeBase):
         if isinstance(instance, VMRuntimeInstance):
             with contextlib.suppress(Exception):
                 await QMPClient(instance.control_sock).execute("quit", timeout_s=2.0)
+            with contextlib.suppress(Exception):
+                await instance.envd.aclose()
             if instance.process is not None and instance.process.returncode is None:
                 instance.process.kill()
                 await instance.process.wait()
@@ -985,26 +1240,45 @@ class FirecrackerRuntime(VMRuntimeBase):
         vsock_uds: Path,
         cid: int,
         boot_args: str = "console=ttyS0 reboot=k panic=1 pci=off",
+        initrd_path: Path | None = None,
+        launch_plan: LaunchPlan | None = None,
     ) -> list[tuple[str, str, dict[str, Any]]]:
         """Build the ordered Firecracker API requests for a cold microVM boot."""
-        return [
+        eff_cpus = (
+            int(max(1, round(launch_plan.compute.cpu))) if launch_plan else max(1, cpus)
+        )
+        eff_mem = (
+            max(128, launch_plan.memory.memory_mb)
+            if launch_plan
+            else max(128, memory_mb)
+        )
+        eff_args = (
+            launch_plan.boot.cmdline
+            if launch_plan is not None and launch_plan.boot.cmdline
+            else boot_args
+        )
+        boot_source: dict[str, Any] = {
+            "kernel_image_path": str(kernel_path),
+            "boot_args": eff_args,
+        }
+        eff_initrd = initrd_path or (
+            Path(launch_plan.boot.initrd)
+            if launch_plan is not None and launch_plan.boot.initrd
+            else None
+        )
+        if eff_initrd is not None:
+            boot_source["initrd_path"] = str(eff_initrd)
+        reqs: list[tuple[str, str, dict[str, Any]]] = [
             (
                 "PUT",
                 "/machine-config",
                 {
-                    "vcpu_count": max(1, cpus),
-                    "mem_size_mib": max(128, memory_mb),
+                    "vcpu_count": eff_cpus,
+                    "mem_size_mib": eff_mem,
                     "track_dirty_pages": True,
                 },
             ),
-            (
-                "PUT",
-                "/boot-source",
-                {
-                    "kernel_image_path": str(kernel_path),
-                    "boot_args": boot_args,
-                },
-            ),
+            ("PUT", "/boot-source", boot_source),
             (
                 "PUT",
                 "/drives/rootfs",
@@ -1023,8 +1297,26 @@ class FirecrackerRuntime(VMRuntimeBase):
                     "uds_path": str(vsock_uds),
                 },
             ),
-            ("PUT", "/actions", {"action_type": "InstanceStart"}),
         ]
+        if (
+            launch_plan is not None
+            and launch_plan.memory.balloon == "free_page_reporting"
+        ):
+            reqs.append(
+                (
+                    "PUT",
+                    "/balloon",
+                    {
+                        "amount_mib": 0,
+                        "deflate_on_oom": True,
+                        "stats_polling_interval_s": 0,
+                    },
+                )
+            )
+        if launch_plan is not None and launch_plan.boot.virtio_rng:
+            reqs.append(("PUT", "/entropy", {}))
+        reqs.append(("PUT", "/actions", {"action_type": "InstanceStart"}))
+        return reqs
 
     @staticmethod
     def build_restore_requests(
@@ -1134,6 +1426,14 @@ class FirecrackerRuntime(VMRuntimeBase):
                     base_disk,
                     workdir / f"rootfs{base_disk.suffix or '.ext4'}",
                 )
+                injected = await asyncio.to_thread(
+                    EnvdRuntimeInjector.prepare,
+                    plan=lease.launch_plan,
+                    workdir=workdir,
+                    instance_id=lease.lease_id,
+                    envd_binary=lease.envd_binary,
+                    vsock_port=self.DEFAULT_ENVD_VSOCK_PORT,
+                )
                 reqs = self.build_boot_requests(
                     cpus=int(max(1, round(lease.resources.cpu))),
                     memory_mb=lease.resources.memory_mb,
@@ -1141,6 +1441,8 @@ class FirecrackerRuntime(VMRuntimeBase):
                     disk_path=overlay_disk,
                     vsock_uds=vsock_uds,
                     cid=cid,
+                    initrd_path=injected.initrd_path,
+                    launch_plan=lease.launch_plan,
                 )
             api_client = UDSHttpClient(api_sock)
             for method, path, body in reqs:
@@ -1161,6 +1463,9 @@ class FirecrackerRuntime(VMRuntimeBase):
             if snap_state and snap_mem:
                 await envd.wakeup()
         except BaseException:
+            if "envd" in locals():
+                with contextlib.suppress(Exception):
+                    await envd.aclose()
             await ProcessGroupMixin.terminate_process(proc)
             if cid is not None:
                 VsockCIDAllocator.default().release(cid)
@@ -1185,6 +1490,8 @@ class FirecrackerRuntime(VMRuntimeBase):
         if isinstance(instance, VMRuntimeInstance):
             with contextlib.suppress(Exception):
                 await instance.envd.shutdown()
+            with contextlib.suppress(Exception):
+                await instance.envd.aclose()
             if instance.process is not None and instance.process.returncode is None:
                 instance.process.terminate()
                 try:
