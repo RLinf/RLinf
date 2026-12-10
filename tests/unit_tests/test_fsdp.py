@@ -6224,8 +6224,7 @@ def test_chunked_fp32_head_all_masked_microbatch_keeps_lm_head_in_autograd():
 def test_fsdp_vlm_sft_worker_validates_eval_mode_and_owns_activation_pool(monkeypatch):
     from contextlib import nullcontext
 
-    from rlinf.hybrid_engines.fsdp import activation_offload as fsdp_offload
-    from rlinf.workers.sft import fsdp_sft_worker
+    from rlinf.workers.sft import fsdp_sft_worker, fsdp_vlm_sft_worker
     from rlinf.workers.sft.fsdp_vlm_sft_worker import FSDPVlmSftWorker
 
     # 1. Invalid eval_mode fails fast in __init__.
@@ -6258,12 +6257,11 @@ def test_fsdp_vlm_sft_worker_validates_eval_mode_and_owns_activation_pool(monkey
         seen_kwargs.append(kwargs)
         return nullcontext()
 
-    monkeypatch.setattr(fsdp_offload, "PinnedActivationPool", _FakePool, raising=False)
+    monkeypatch.setattr(fsdp_vlm_sft_worker, "PinnedActivationPool", _FakePool)
     monkeypatch.setattr(
-        fsdp_offload,
+        fsdp_vlm_sft_worker,
         "activation_cpu_offload_context",
         _fake_offload_ctx,
-        raising=False,
     )
 
     good_cfg = OmegaConf.create(

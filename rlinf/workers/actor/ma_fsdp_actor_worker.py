@@ -116,6 +116,19 @@ class MAFSDPActor(FSDPActor):
     LM head forward, ``reinforce`` loss, and top-K score centering).
     """
 
+    _sort_micro_batches_by_length: bool = False
+    _payload_channels: Optional[list[Channel]] = None
+    _processor: Any = None
+    _score_centering: bool = False
+    _use_fp32_head: bool = False
+    _global_token_mean: bool = False
+    _current_global_valid_tokens: Optional[float] = None
+    _activation_cpu_offload: bool = False
+    _activation_cpu_offload_pin_memory: bool = True
+    _activation_cpu_offload_gpu_limit_bytes: int = 0
+    _activation_cpu_offload_pinned_pool_bytes: Optional[int] = None
+    _activation_offload_pool: Optional[PinnedActivationPool] = None
+
     def __init__(
         self,
         cfg: DictConfig,
@@ -123,9 +136,10 @@ class MAFSDPActor(FSDPActor):
         cfg_fsdp: Optional[DictConfig] = None,
     ) -> None:
         super().__init__(cfg, placement, cfg_fsdp)
-        # Set by run_training for the duration of get_step_batch and read by
-        # _receive_rollout_result.
+        # Set by run_training for the duration of a training step and read by
+        # _assemble_delivery when SessionServer is enabled.
         self._payload_channels: Optional[list[Channel]] = None
+        self._processor: Any = None
         self.is_dynamic_rollout_batch = self.cfg.agentloop.is_dynamic_rollout_batch
         assert self.is_dynamic_rollout_batch, (
             "MAFSDPActor requires agentloop.is_dynamic_rollout_batch=True"
@@ -148,19 +162,15 @@ class MAFSDPActor(FSDPActor):
         self._sort_micro_batches_by_length = bool(
             self.cfg.actor.get("sort_micro_batches_by_length", False)
         )
-        # Set by run_training for the duration of a training step and read by
-        # _assemble_delivery when SessionServer is enabled.
-        self._payload_channels: Optional[list[Channel]] = None
-        self._processor: Any = None
 
-        is_reinforce = self.cfg.algorithm.loss_type == "reinforce"
+        is_reinforce = self.cfg.algorithm.get("loss_type", None) == "reinforce"
         self._score_centering = bool(self.cfg.algorithm.get("score_centering", False))
         self._use_fp32_head = bool(self.cfg.actor.get("use_fp32_head", is_reinforce))
         self._global_token_mean = bool(
             self.cfg.algorithm.get("global_token_mean", is_reinforce)
         )
         self._current_global_valid_tokens: Optional[float] = None
-        fsdp_cfg = self.cfg.actor.fsdp_config
+        fsdp_cfg = self.cfg.actor.get("fsdp_config", {})
         self._activation_cpu_offload = bool(
             fsdp_cfg.get("activation_cpu_offload", False)
         )
@@ -192,17 +202,12 @@ class MAFSDPActor(FSDPActor):
                     max_pool_bytes=self._activation_cpu_offload_pinned_pool_bytes
                 )
             pinned_pool = self._activation_offload_pool
-        offload_kwargs: dict[str, Any] = {
-            "enabled": enabled,
-            "pin_memory": self._activation_cpu_offload_pin_memory,
-            "gpu_memory_threshold_bytes": self._activation_cpu_offload_gpu_limit_bytes,
-            "pinned_pool": pinned_pool,
-        }
-        if pinned_pool is None:
-            offload_kwargs["pinned_pool_max_bytes"] = (
-                self._activation_cpu_offload_pinned_pool_bytes
-            )
-        return activation_cpu_offload_context(**offload_kwargs)
+        return activation_cpu_offload_context(
+            enabled=enabled,
+            pin_memory=self._activation_cpu_offload_pin_memory,
+            gpu_memory_threshold_bytes=self._activation_cpu_offload_gpu_limit_bytes,
+            pinned_pool=pinned_pool,
+        )
 
     def _processor_or_load(self) -> Any:
         if self._processor is None:
