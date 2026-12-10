@@ -722,12 +722,33 @@ class Channel:
             put_kwargs = {
                 "src_addr": self._current_worker.worker_address,
             }
+            current_send_work: list[Optional[AsyncWork]] = [None]
+
+            def _resend_if_completed() -> None:
+                prev_send = current_send_work[0]
+                if prev_send is None or not prev_send.done():
+                    return
+                try:
+                    prev_send.wait()
+                except Exception:
+                    return
+                new_send = self._current_worker.send(
+                    item,
+                    self._channel_name,
+                    target_rank,
+                    async_op=True,
+                    piggyback_payload=(key, weight),
+                )
+                current_send_work[0] = new_send
+                self._fail_put_on_send_error(async_channel_work, new_send)
+
             async_channel_work = AsyncChannelWork(
                 channel_name=self._channel_name,
                 channel_key=key,
                 channel_actor=target_actor,
                 method="put",
                 channel_actor_getter=self._channel_actor_getter(target_rank),
+                on_retry=_resend_if_completed if self._auto_recovery else None,
                 **put_kwargs,
             )
             send_work = self._current_worker.send(
@@ -737,6 +758,7 @@ class Channel:
                 async_op=True,
                 piggyback_payload=(key, weight),
             )
+            current_send_work[0] = send_work
             self._fail_put_on_send_error(async_channel_work, send_work)
 
             if async_op:
@@ -785,12 +807,33 @@ class Channel:
                 "src_addr": self._current_worker.worker_address,
                 "nowait": True,
             }
+            current_send_work: list[Optional[AsyncWork]] = [None]
+
+            def _resend_if_completed() -> None:
+                prev_send = current_send_work[0]
+                if prev_send is None or not prev_send.done():
+                    return
+                try:
+                    prev_send.wait()
+                except Exception:
+                    return
+                new_send = self._current_worker.send(
+                    item,
+                    self._channel_name,
+                    target_rank,
+                    async_op=True,
+                    piggyback_payload=(key, weight),
+                )
+                current_send_work[0] = new_send
+                self._fail_put_on_send_error(async_channel_work, new_send)
+
             async_channel_work = AsyncChannelWork(
                 channel_name=self._channel_name,
                 channel_key=key,
                 channel_actor=target_actor,
                 method="put",
                 channel_actor_getter=self._channel_actor_getter(target_rank),
+                on_retry=_resend_if_completed if self._auto_recovery else None,
                 **put_kwargs,
             )
             send_work = self._current_worker.send(
@@ -800,6 +843,7 @@ class Channel:
                 async_op=True,
                 piggyback_payload=(key, weight),
             )
+            current_send_work[0] = send_work
             self._fail_put_on_send_error(async_channel_work, send_work)
             try:
                 async_channel_work.wait()

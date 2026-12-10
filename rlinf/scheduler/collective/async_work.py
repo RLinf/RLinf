@@ -531,6 +531,7 @@ class AsyncChannelWork(AsyncWork):
         method: str,
         *args,
         channel_actor_getter: Optional[Callable[[], ray.actor.ActorHandle]] = None,
+        on_retry: Optional[Callable[[], None]] = None,
         retry_interval_s: float = 1.0,
         ordered: bool = True,
         **kwargs,
@@ -544,6 +545,8 @@ class AsyncChannelWork(AsyncWork):
             method (str): The method to call on the channel actor.
             *args: Positional arguments to pass to the method.
             channel_actor_getter: Waits for a refreshed actor after owner-side recovery.
+            on_retry: Optional hook called right before re-issuing the RPC on a
+                replacement channel actor.
             retry_interval_s: Sleep before refreshing a failed actor handle.
             ordered: Whether to serialize this operation per ``channel_key``.
             **kwargs: Keyword arguments to pass to the method.
@@ -551,6 +554,7 @@ class AsyncChannelWork(AsyncWork):
         self._channel_key = f"{channel_name}:{channel_key}"
         self._channel_actor = channel_actor
         self._channel_actor_getter = channel_actor_getter
+        self._on_retry = on_retry
         self._retry_interval_s = retry_interval_s
         self._ordered = ordered
         self._method = method
@@ -661,9 +665,19 @@ class AsyncChannelWork(AsyncWork):
             if self._future.done():
                 return
             self._channel_actor = self._channel_actor_getter()
+            if self._future.done():
+                return
+            if self._on_retry is not None:
+                self._on_retry()
+            if self._future.done():
+                return
             self._execute()
         except Exception as retry_error:
             self._settle_exception(retry_error)
+
+    def cancel(self) -> None:
+        """Mark this channel RPC work settled so late actor errors do not retry."""
+        self._settle_result(None)
 
     def fail(self, exc: Exception) -> None:
         """Fail this work with ``exc`` while its future is still pending.
@@ -814,6 +828,17 @@ class AsyncChannelCommWork(AsyncWork):
             call_future.add_done_callback(self._on_call_done)
         if self._request_work is not None:
             self._request_work.add_done_callback(self._on_request_done)
+            if isinstance(self._request_work, AsyncChannelWork):
+                request_work = self._request_work
+
+                def _cancel_request_on_data(fut: Future) -> None:
+                    try:
+                        fut.wait()
+                    except Exception:
+                        return
+                    request_work.cancel()
+
+                self._data_future.add_done_callback(_cancel_request_on_data)
 
     def _fail_peer(self, exc: Exception) -> None:
         """Fail every pending get on this channel rank and mark the peer failed."""
