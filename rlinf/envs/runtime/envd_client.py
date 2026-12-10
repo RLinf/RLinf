@@ -12,20 +12,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Async Unix Domain Socket client for the minimal Rust ``rlinf-envd`` daemon."""
+"""Async Unix Domain Socket / vsock client for the minimal Rust ``rlinf-envd`` daemon."""
 
 from __future__ import annotations
 
 import asyncio
+import os
+import socket
 import struct
+import time
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from .base import ExecResult
 
 
 class EnvdClient:
-    """Binary UDS client speaking the ``rlinf-envd`` protocol."""
+    """Binary UDS / vsock client speaking the ``rlinf-envd`` protocol.
+
+    Supports three transports seamlessly:
+
+    * Direct Unix Domain Socket (``uds_path``) for L1/L2 sandboxes.
+    * Firecracker/crosvm UDS-proxied vsock (``uds_path`` + ``vsock_port``),
+      which sends ``CONNECT <port>\\n`` and waits for ``OK <host_port>\\n``.
+    * Native Linux ``AF_VSOCK`` (``vsock_cid`` + ``vsock_port``) for KVM VMs.
+    """
 
     OP_HEALTH: ClassVar[int] = 0x01
     OP_EXEC: ClassVar[int] = 0x02
@@ -34,13 +45,59 @@ class EnvdClient:
     OP_RESET: ClassVar[int] = 0x05
     OP_SHUTDOWN: ClassVar[int] = 0x06
     OP_TUNNEL: ClassVar[int] = 0x07
+    OP_WAKEUP: ClassVar[int] = 0x08
     STATUS_OK: ClassVar[int] = 0x00
+    MAX_FRAME_BYTES: ClassVar[int] = 64 * 1024 * 1024
 
     def __init__(
-        self, uds_path: str | Path, *, default_timeout_s: float = 60.0
+        self,
+        uds_path: str | Path | None = None,
+        *,
+        vsock_cid: int | None = None,
+        vsock_port: int | None = None,
+        default_timeout_s: float = 60.0,
     ) -> None:
-        self.uds_path = Path(uds_path)
+        if uds_path is None and (vsock_cid is None or vsock_port is None):
+            raise ValueError(
+                "Provide either 'uds_path' or ('vsock_cid', 'vsock_port')."
+            )
+        self.uds_path = Path(uds_path) if uds_path is not None else None
+        self.vsock_cid = vsock_cid
+        self.vsock_port = vsock_port
         self._default_timeout_s = default_timeout_s
+
+    @staticmethod
+    def _recv_exact_sock(sock: socket.socket, nbytes: int) -> bytes:
+        buf = bytearray(nbytes)
+        mv = memoryview(buf)
+        pos = 0
+        while pos < nbytes:
+            n = sock.recv_into(mv[pos:])
+            if n == 0:
+                raise EOFError("Peer closed vsock connection.")
+            pos += n
+        return bytes(buf)
+
+    def _roundtrip_af_vsock_blocking(
+        self, opcode: int, payload: bytes, timeout_s: float
+    ) -> bytes:
+        assert self.vsock_cid is not None and self.vsock_port is not None
+        af_vsock = getattr(socket, "AF_VSOCK", 40)
+        sock = socket.socket(af_vsock, socket.SOCK_STREAM)
+        sock.settimeout(timeout_s)
+        try:
+            sock.connect((self.vsock_cid, self.vsock_port))
+            body = bytes([opcode]) + payload
+            sock.sendall(struct.pack("<I", len(body)) + body)
+            raw_len = self._recv_exact_sock(sock, 4)
+            resp_len = struct.unpack("<I", raw_len)[0]
+            if resp_len == 0 or resp_len > self.MAX_FRAME_BYTES:
+                raise ValueError(
+                    f"rlinf-envd response size {resp_len} out of bounds (1..{self.MAX_FRAME_BYTES})."
+                )
+            return self._recv_exact_sock(sock, resp_len)
+        finally:
+            sock.close()
 
     async def _roundtrip(
         self,
@@ -51,14 +108,33 @@ class EnvdClient:
     ) -> bytes:
         effective_timeout = self._default_timeout_s if timeout_s is None else timeout_s
 
+        if self.uds_path is None:
+            return await asyncio.to_thread(
+                self._roundtrip_af_vsock_blocking, opcode, payload, effective_timeout
+            )
+
         async def _io() -> bytes:
+            assert self.uds_path is not None
             reader, writer = await asyncio.open_unix_connection(str(self.uds_path))
             try:
+                if self.vsock_port is not None:
+                    # Firecracker / crosvm host-side vsock-over-UDS handshake.
+                    writer.write(f"CONNECT {self.vsock_port}\n".encode("ascii"))
+                    await writer.drain()
+                    ack = await reader.readline()
+                    if not ack.startswith(b"OK "):
+                        raise ConnectionError(
+                            f"vsock proxy handshake failed: {ack.decode('utf-8', errors='replace').strip()}"
+                        )
                 body = bytes([opcode]) + payload
                 writer.write(struct.pack("<I", len(body)) + body)
                 await writer.drain()
                 raw_len = await reader.readexactly(4)
                 resp_len = struct.unpack("<I", raw_len)[0]
+                if resp_len == 0 or resp_len > self.MAX_FRAME_BYTES:
+                    raise ValueError(
+                        f"rlinf-envd response size {resp_len} out of bounds (1..{self.MAX_FRAME_BYTES})."
+                    )
                 return await reader.readexactly(resp_len)
             finally:
                 writer.close()
@@ -79,11 +155,13 @@ class EnvdClient:
         raise RuntimeError(f"rlinf-envd error: {err_msg}")
 
     async def wait_ready(self, *, timeout_s: float = 10.0) -> bool:
-        """Poll ``health`` until ``rlinf-envd`` accepts UDS connections."""
+        """Poll ``health`` until ``rlinf-envd`` accepts connections."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_s
         while loop.time() < deadline:
-            if self.uds_path.exists() and await self.health():
+            if (
+                self.uds_path is None or self.uds_path.exists()
+            ) and await self.health():
                 return True
             await asyncio.sleep(0.02)
         return False
@@ -181,6 +259,29 @@ class EnvdClient:
         """Clear transient workspace files and reap stray children inside the guest."""
         resp = await self._roundtrip(self.OP_RESET)
         self._check_status(resp)
+
+    async def wakeup(
+        self,
+        *,
+        unix_epoch_ms: int | None = None,
+        entropy: bytes | None = None,
+    ) -> dict[str, Any]:
+        """Run the post-snapshot-restore hook (wall clock sync + RNG reseed)."""
+        ts_ms = int(time.time() * 1000) if unix_epoch_ms is None else int(unix_epoch_ms)
+        ent = os.urandom(64) if entropy is None else bytes(entropy)
+        payload = struct.pack("<QI", ts_ms, len(ent)) + ent
+        resp = await self._roundtrip(self.OP_WAKEUP, payload, timeout_s=5.0)
+        body = self._check_status(resp)
+        if len(body) < 6:
+            raise RuntimeError(
+                f"Truncated wakeup response from rlinf-envd: got {len(body)} bytes."
+            )
+        clock_synced, entropy_mixed, pid = struct.unpack_from("<BBI", body, 0)
+        return {
+            "clock_synced": bool(clock_synced),
+            "entropy_mixed": bool(entropy_mixed),
+            "pid": int(pid),
+        }
 
     async def shutdown(self) -> None:
         """Ask ``rlinf-envd`` to exit cleanly."""

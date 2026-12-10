@@ -70,7 +70,15 @@ class RuntimeRegistry:
     def _ensure_loaded(cls) -> None:
         if not cls._BUILTINS_LOADED:
             cls._BUILTINS_LOADED = True
-            from . import bwrap, container, nono, venv  # noqa: F401
+            from . import (  # noqa: F401
+                bwrap,
+                container,
+                desktop,
+                nono,
+                remote,
+                venv,
+                vm,
+            )
 
         if not cls._ENTRY_POINTS_LOADED:
             cls._ENTRY_POINTS_LOADED = True
@@ -120,20 +128,7 @@ class RuntimeRegistry:
         *,
         override: str | None = None,
     ) -> type[RuntimeDriver]:
-        """Select the first available runtime driver for ``manifest`` on this host.
-
-        Args:
-            manifest: Target environment manifest declaring primary and fallback
-                runtimes.
-            override: Explicit runtime name requested by the caller. When set,
-                only this runtime is checked (no silent fallback).
-
-        Returns:
-            Available :class:`RuntimeDriver` subclass.
-
-        Raises:
-            RuntimeError: If no candidate runtime is available on the host.
-        """
+        """Select the first available runtime driver for ``manifest`` on this host."""
         candidates = (
             (override,)
             if override is not None

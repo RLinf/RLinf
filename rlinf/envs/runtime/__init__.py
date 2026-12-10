@@ -27,6 +27,7 @@ from .base import (
 )
 from .envd_client import EnvdClient
 from .registry import RuntimeRegistry
+from .vm import SnapshotRef, SnapshotStore, VsockCIDAllocator
 
 __all__ = [
     "ArtifactRef",
@@ -40,4 +41,7 @@ __all__ = [
     "RuntimeDriver",
     "RuntimeInstance",
     "RuntimeRegistry",
+    "SnapshotRef",
+    "SnapshotStore",
+    "VsockCIDAllocator",
 ]
