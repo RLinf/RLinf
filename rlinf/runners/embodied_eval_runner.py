@@ -70,6 +70,7 @@ class EmbodiedEvalRunner:
         self.logger = get_logger()
 
     def init_workers(self):
+        env_proxy_bound = False
         try:
             rollout_handle = self.rollout.init_worker()
             session_handle = (
@@ -87,6 +88,10 @@ class EmbodiedEvalRunner:
                     start_embodied_session_server,
                 )
 
+                def _mark_env_proxy_bound() -> None:
+                    nonlocal env_proxy_bound
+                    env_proxy_bound = True
+
                 self._session_serve_handles.clear()
                 start_embodied_session_server(
                     session_server=self.session_server,
@@ -97,11 +102,12 @@ class EmbodiedEvalRunner:
                     resp_channel=self.session_resp_channel,
                     session_router=self.session_router,
                     serve_handles_out=self._session_serve_handles,
+                    on_env_proxy_bound=_mark_env_proxy_bound,
                 )
             else:
                 env_handle.wait()
         except BaseException:
-            self._finish_run()
+            self._finish_run(close_env_proxy=env_proxy_bound)
             raise
 
     def _wait_with_session_server(self, handle: Handle):
@@ -173,7 +179,7 @@ class EmbodiedEvalRunner:
         eval_metrics.update(rollout_metrics)
         return eval_metrics
 
-    def _finish_run(self) -> None:
+    def _finish_run(self, *, close_env_proxy: bool = True) -> None:
         errors: list[BaseException] = []
         if self.session_server is not None and not self._session_stopped:
             from rlinf.workers.rollout.sglang.launcher import (
@@ -191,6 +197,7 @@ class EmbodiedEvalRunner:
                     rollout_group=self.rollout,
                     serve_handles=serve_handles,
                     logger=self.logger,
+                    close_env_proxy=close_env_proxy,
                 )
             )
         try:

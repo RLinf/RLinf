@@ -44,7 +44,7 @@ Entrypoints:
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Callable, Sequence
 
 from omegaconf import DictConfig, OmegaConf
 
@@ -256,9 +256,11 @@ def start_embodied_session_server(
     session_router: WorkerGroup | None = None,
     actor_channel=None,
     serve_handles_out: list | None = None,
+    on_env_proxy_bound: Callable[[], None] | None = None,
 ) -> list:
     """Connect, serve, and bind the embodied session server group to env workers."""
     serve_handles: list = []
+    env_proxy_bound = False
     try:
         connect_embodied_session_server(session_server, rollout_group, session_router)
         serve_kwargs = {
@@ -276,6 +278,9 @@ def start_embodied_session_server(
             serve_handles_out.extend(serve_handles)
         env_init_handle.wait()
         session_proxy = session_server.get_proxy()
+        env_proxy_bound = True
+        if on_env_proxy_bound is not None:
+            on_env_proxy_bound()
         env_group.set_session_proxy(session_proxy).wait()
         return serve_handles
     except BaseException:
@@ -289,6 +294,7 @@ def start_embodied_session_server(
                 rollout_group=rollout_group,
                 serve_handles=serve_handles,
                 logger=get_logger(),
+                close_env_proxy=env_proxy_bound,
             )
         raise
 
@@ -316,16 +322,19 @@ def stop_embodied_session_server(
     rollout_group,
     serve_handles: Sequence,
     logger,
+    close_env_proxy: bool = True,
 ) -> list[BaseException]:
     """Stop embodied session-server components in order with per-step error isolation."""
     errors: list[BaseException] = []
-    steps = [
-        (
-            "env.close_session_proxy",
-            lambda: env_group.close_session_proxy().wait(),
-        ),
-        ("session_server.stop", lambda: session_server.stop().wait()),
-    ]
+    steps: list[tuple[str, Callable[[], object]]] = []
+    if close_env_proxy:
+        steps.append(
+            (
+                "env.close_session_proxy",
+                lambda: env_group.close_session_proxy().wait(),
+            )
+        )
+    steps.append(("session_server.stop", lambda: session_server.stop().wait()))
     for idx, serve_handle in enumerate(serve_handles):
         steps.append(
             (

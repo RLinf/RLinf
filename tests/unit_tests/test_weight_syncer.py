@@ -2475,6 +2475,7 @@ def test_fsdp_llm_actor_cuda_ipc_weight_sync():
             self._logger = logging.getLogger(__name__)
             self._stacklevel = 1
             self.is_pipeline = False
+            self.is_disaggregated = False
             self.enable_offload = False
             self.device = Worker.torch_platform.current_device()
             self.model = _TinyWeightSyncModel().to(self.device)
@@ -5031,6 +5032,17 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
         "group_name": "RolloutGroup",
         "targets": [(0, 0), (1, 0)],
         "use_cuda_ipc": False,
+        "dtype": None,
+    }
+
+    captured.clear()
+    worker.is_disaggregated = False
+    worker._weight_dst_rank_in_rollout = (0, 0)
+    inspect.unwrap(FSDPActor.sync_model_to_rollout)(worker)
+    assert captured == {
+        "group_name": "RolloutGroup",
+        "targets": [(0, 0)],
+        "use_cuda_ipc": True,
         "dtype": None,
     }
 

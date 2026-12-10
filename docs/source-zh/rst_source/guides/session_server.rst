@@ -187,7 +187,7 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
         - 说明
       * - ``enable``
         - ``False``\ （Agentic）/ ``True``\ （具身 SGLang）
-        - 开启 session server 数据面（具身 SGLang 任务默认自动开启）。
+        - 开启 session server 数据面（具身 SGLang 任务省略时自动开启，且须保持为 ``True``）。
       * - ``transport``
         - ``http``\ （Agentic）/ ``channel``\ （具身）
         - 调用方传输方式：Agentic 与 ``/v1/chat/completions`` 须使用 ``http``；具身任务须使用 ``channel``。
@@ -245,7 +245,7 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
         - 说明
       * - ``enable``
         - ``True``\ （Agentic）/ ``False``\ （具身）
-        - 是否启动共享 SGLang Router（Agentic 任务须保持为 ``True``）。
+        - 是否启动共享 SGLang Router（Agentic 任务须保持为 ``True``；具身任务开启时需安装包含具身路由支持的 Router 版本）。
       * - ``type``
         - ``sglang``
         - Router 后端类型（须为 ``sglang``）。

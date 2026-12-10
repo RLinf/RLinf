@@ -4921,9 +4921,10 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
     assert runner.rollout_channel is None
     assert created_channels == ["SessionReq", "SessionResp"]
 
-    # Partial failure in init_workers rolls back started session server, router,
-    # rollout, and log worker exactly once via _finish_run() (F57).
-    teardown_events: list[str] = []
+    # Early failure before env.set_session_proxy() skips env.close_session_proxy()
+    # so rollback never queues behind EnvWorker.init_worker() (F63).
+    from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
+    from rlinf.workers.rollout.sglang.launcher import start_embodied_session_server
 
     class _Done:
         def __init__(self, value=None):
@@ -4933,9 +4934,137 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
             return self._value
 
     class _Fail:
-        def wait(self):
-            raise RuntimeError("actor init boom")
+        def __init__(self, message: str):
+            self._message = message
 
+        def wait(self):
+            raise RuntimeError(self._message)
+
+    def _forbid_close_proxy():
+        raise AssertionError(
+            "close_session_proxy must not be called before proxy is bound"
+        )
+
+    monkeypatch.setattr(
+        "rlinf.workers.rollout.sglang.launcher.connect_embodied_session_server",
+        lambda *args, **kwargs: None,
+    )
+
+    # (a) EmbodiedRunner.init_workers fails in rollout.init_worker().wait().
+    early_events: list[str] = []
+    runner.rollout = SimpleNamespace(
+        worker_group_name="Rollout",
+        init_worker=lambda: _Fail("rollout init boom"),
+        stop=lambda: early_events.append("rollout.stop") or _Done(),
+    )
+    runner.session_server = SimpleNamespace(
+        worker_group_name="SessionServer",
+        worker_info_list=[object()],
+        init_worker=lambda: _Done(),
+        stop=lambda: early_events.append("session_server.stop") or _Done(),
+    )
+    runner.session_router = SimpleNamespace(
+        worker_group_name="Router",
+        stop=lambda: early_events.append("session_router.stop") or _Done(),
+    )
+    runner.env = SimpleNamespace(
+        worker_group_name="Env",
+        init_worker=lambda: _Done(),
+        close_session_proxy=_forbid_close_proxy,
+    )
+    with pytest.raises(RuntimeError, match="rollout init boom"):
+        runner.init_workers()
+    assert early_events == [
+        "session_server.stop",
+        "session_router.stop",
+        "rollout.stop",
+    ]
+    assert runner._session_stopped is True
+    assert runner._log_stopped is True
+
+    # (b) EmbodiedEvalRunner.init_workers fails in env.init_worker().wait() after serve().
+    eval_events: list[str] = []
+    eval_runner = EmbodiedEvalRunner.__new__(EmbodiedEvalRunner)
+    eval_runner.session_req_channel = object()
+    eval_runner.session_resp_channel = object()
+    eval_runner._session_stopped = False
+    eval_runner._session_serve_handles = []
+    eval_runner.logger = SimpleNamespace(warning=lambda msg: None)
+    eval_runner.metric_logger = SimpleNamespace(finish=lambda: None)
+    eval_runner.rollout = SimpleNamespace(
+        init_worker=lambda: _Done(),
+        stop=lambda: eval_events.append("rollout.stop") or _Done(),
+    )
+    eval_runner.session_server = SimpleNamespace(
+        worker_info_list=[object()],
+        init_worker=lambda: _Done(),
+        serve=lambda **kwargs: _Done(),
+        execute_on=lambda rank: SimpleNamespace(
+            wait_until_stopped=lambda: SimpleNamespace(
+                wait=lambda: eval_events.append("serve.wait")
+            )
+        ),
+        stop=lambda: eval_events.append("session_server.stop") or _Done(),
+    )
+    eval_runner.session_router = SimpleNamespace(
+        stop=lambda: eval_events.append("session_router.stop") or _Done(),
+    )
+    eval_runner.env = SimpleNamespace(
+        init_worker=lambda: _Fail("env init boom"),
+        close_session_proxy=_forbid_close_proxy,
+    )
+    with pytest.raises(RuntimeError, match="env init boom"):
+        eval_runner.init_workers()
+    assert eval_events == [
+        "session_server.stop",
+        "serve.wait",
+        "session_router.stop",
+        "rollout.stop",
+    ]
+    assert eval_runner._session_stopped is True
+
+    # (c) Standalone start_embodied_session_server self-rollback skips close_session_proxy
+    # when env_init_handle.wait() fails before set_session_proxy().
+    standalone_events: list[str] = []
+    standalone_rollout = SimpleNamespace(
+        stop=lambda: standalone_events.append("rollout.stop") or _Done()
+    )
+    standalone_server = SimpleNamespace(
+        worker_info_list=[object()],
+        serve=lambda **kwargs: _Done(),
+        execute_on=lambda rank: SimpleNamespace(
+            wait_until_stopped=lambda: SimpleNamespace(
+                wait=lambda: standalone_events.append("serve.wait")
+            )
+        ),
+        stop=lambda: standalone_events.append("session_server.stop") or _Done(),
+    )
+    standalone_router = SimpleNamespace(
+        stop=lambda: standalone_events.append("session_router.stop") or _Done()
+    )
+    standalone_env = SimpleNamespace(close_session_proxy=_forbid_close_proxy)
+    with pytest.raises(RuntimeError, match="standalone env init boom"):
+        start_embodied_session_server(
+            session_server=standalone_server,
+            rollout_group=standalone_rollout,
+            env_group=standalone_env,
+            env_init_handle=_Fail("standalone env init boom"),
+            req_channel=object(),
+            resp_channel=object(),
+            session_router=standalone_router,
+        )
+    assert standalone_events == [
+        "session_server.stop",
+        "serve.wait",
+        "session_router.stop",
+        "rollout.stop",
+    ]
+
+    # Late failure after env.set_session_proxy() closes the bound env proxy first
+    # and tears down session server, router, rollout, and log worker once (F57).
+    teardown_events: list[str] = []
+    runner._session_stopped = False
+    runner._session_serve_handles = []
     runner.rollout = SimpleNamespace(
         worker_group_name="Rollout",
         init_worker=lambda: _Done(),
@@ -4970,11 +5099,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
     )
     runner.actor = SimpleNamespace(
         worker_group_name="Actor",
-        init_worker=lambda: _Fail(),
-    )
-    monkeypatch.setattr(
-        "rlinf.workers.rollout.sglang.launcher.connect_embodied_session_server",
-        lambda *args, **kwargs: None,
+        init_worker=lambda: _Fail("actor init boom"),
     )
     with pytest.raises(RuntimeError, match="actor init boom"):
         runner.init_workers()

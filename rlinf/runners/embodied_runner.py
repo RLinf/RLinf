@@ -205,6 +205,7 @@ class EmbodiedRunner:
 
     def init_workers(self):
         # create worker in order to decrease the maximum memory usage
+        env_proxy_bound = False
         try:
             rollout_handle = self.rollout.init_worker()
             session_handle = (
@@ -225,6 +226,10 @@ class EmbodiedRunner:
                     start_embodied_session_server,
                 )
 
+                def _mark_env_proxy_bound() -> None:
+                    nonlocal env_proxy_bound
+                    env_proxy_bound = True
+
                 self._session_serve_handles.clear()
                 start_embodied_session_server(
                     session_server=self.session_server,
@@ -236,6 +241,7 @@ class EmbodiedRunner:
                     session_router=self.session_router,
                     actor_channel=self.actor_channel,
                     serve_handles_out=self._session_serve_handles,
+                    on_env_proxy_bound=_mark_env_proxy_bound,
                 )
             else:
                 env_handle.wait()
@@ -255,7 +261,7 @@ class EmbodiedRunner:
             )
             self.actor.load_checkpoint(actor_checkpoint_path).wait()
         except BaseException:
-            self._finish_run()
+            self._finish_run(close_env_proxy=env_proxy_bound)
             raise
 
     def update_rollout_weights(self):
@@ -583,7 +589,7 @@ class EmbodiedRunner:
             step, self.max_steps, start_time, logging_metrics, start_step
         )
 
-    def _finish_run(self) -> None:
+    def _finish_run(self, *, close_env_proxy: bool = True) -> None:
         errors: list[BaseException] = []
         if self.session_server is not None and not self._session_stopped:
             from rlinf.workers.rollout.sglang.launcher import (
@@ -601,6 +607,7 @@ class EmbodiedRunner:
                     rollout_group=self.rollout,
                     serve_handles=serve_handles,
                     logger=self.logger,
+                    close_env_proxy=close_env_proxy,
                 )
             )
         try:
