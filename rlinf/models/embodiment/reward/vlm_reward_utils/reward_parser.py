@@ -15,27 +15,37 @@
 import json
 import logging
 import re
-from typing import Any
+from typing import Any, Callable
 
 import torch
+
+from rlinf.utils.registry import load_extension_module
 
 logger = logging.getLogger(__name__)
 
 REWARD_PARSER_REGISTRY: dict[str, type] = {}
 
 
-def _load_extension_module() -> None:
-    from rlinf.scheduler.cluster import load_user_extension_module
+def register_reward_parser(name: str, *, force: bool = False) -> Callable[[type], type]:
+    """Register a VLM reward output parser class under ``name``.
 
-    load_user_extension_module()
+    Args:
+        name: Case-insensitive name selected by ``reward.model.reward_parser_name``.
+        force: Replace an existing registration when ``True``.
 
-
-def register_reward_parser(name: str, *, force: bool = False):
+    Returns:
+        Class decorator registering the decorated class.
+    """
     if not isinstance(name, str) or not name.strip():
         raise ValueError("RewardParser name must be a non-empty string.")
     name_lower = name.strip().lower()
 
-    def decorator(cls: type):
+    def decorator(cls: type) -> type:
+        if not isinstance(cls, type):
+            raise TypeError(
+                f"RewardParser {name_lower!r} must be a class, "
+                f"got {type(cls).__name__}."
+            )
         if not force and name_lower in REWARD_PARSER_REGISTRY:
             raise ValueError(
                 f"RewardParser {name_lower!r} is already registered. "
@@ -48,11 +58,14 @@ def register_reward_parser(name: str, *, force: bool = False):
 
 
 def get_reward_parser(name: str) -> type:
+    """Resolve a registered VLM reward output parser class by name.
+
+    Loads ``RLINF_EXT_MODULE`` automatically on lookup when configured.
+    """
     if not isinstance(name, str) or not name.strip():
         raise ValueError(f"RewardParser {name!r} not registered")
     name_lower = name.strip().lower()
-    if name_lower not in REWARD_PARSER_REGISTRY:
-        _load_extension_module()
+    load_extension_module()
     if name_lower not in REWARD_PARSER_REGISTRY:
         raise ValueError(
             f"RewardParser {name!r} not registered. "

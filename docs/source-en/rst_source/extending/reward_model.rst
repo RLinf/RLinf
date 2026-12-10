@@ -39,11 +39,11 @@ To add a new learned reward model architecture, subclass ``BaseRewardModel`` and
 Implement the Reward Model Class
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Create a module under ``rlinf/models/embodiment/reward/`` and implement ``forward`` (training loss and metrics) and ``compute_reward`` (no-gradient inference returning a ``[B]`` or ``[B, 1]`` tensor):
+Create a module in your own package (or under ``rlinf/models/embodiment/reward/`` for in-tree models) and implement ``forward`` (training loss and metrics) and ``compute_reward`` (no-gradient inference returning a ``[B]`` or ``[B, 1]`` tensor):
 
 .. code-block:: python
 
-   # rlinf/models/embodiment/reward/my_reward_model.py
+   # my_pkg/my_reward_model.py
    from typing import Any, Optional
 
    import torch
@@ -107,7 +107,7 @@ Register the Reward Model
    .. tab-item:: In-Tree (Inside RLinf)
       :sync: ext-in-tree
 
-      Add a lazy import entry to ``_REWARD_MODEL_IMPORTS`` in ``rlinf/models/embodiment/reward/__init__.py`` so ``_register_builtin_reward_models`` registers it via ``register_reward_model`` at import time:
+      Add a lazy import entry to ``_REWARD_MODEL_IMPORTS`` in ``rlinf/models/embodiment/reward/__init__.py`` so it is registered automatically at import time:
 
       .. code-block:: python
 
@@ -119,7 +119,7 @@ Register the Reward Model
              ),
          }
 
-If you train the model through ``FSDPRewardWorker`` and need config validation on ``actor.model.model_type``, also register the name in ``SupportedModel`` (or via ``register_model``).
+Both ``EmbodiedRewardWorker`` (online RL inference) and ``FSDPRewardWorker`` (reward training via ``examples/reward/train_reward_model.py``) recognize names registered through ``register_reward_model`` automatically.
 
 Select in YAML and Verify
 ^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -154,8 +154,9 @@ Custom VLM Input Builders and Parsers
 
 If your custom reward uses a VLM backbone and only changes prompt formatting or output parsing, keep ``model_type`` set to ``"vlm"`` or ``"buffered_vlm"`` and register plugins instead of writing a new model class. Both registries also load ``RLINF_EXT_MODULE`` automatically on lookup and support ``force=True`` overrides:
 
-- Register a prompt/input builder with ``@register_input_builder("<name>")`` from ``rlinf.models.embodiment.reward.vlm_reward_utils.input_builder`` and set ``reward.model.input_builder_name``.
-- Register a response parser with ``@register_reward_parser("<name>")`` from ``rlinf.models.embodiment.reward.vlm_reward_utils.reward_parser`` and set ``reward.model.reward_parser_name``.
+- Import ``register_input_builder`` from ``rlinf.models.embodiment.reward.vlm_reward_utils.input_builder``, decorate your class with ``@register_input_builder("<name>")``, and set ``reward.model.input_builder_name``.
+- Import ``register_reward_parser`` from ``rlinf.models.embodiment.reward.vlm_reward_utils.reward_parser``, decorate your class with ``@register_reward_parser("<name>")``, and set ``reward.model.reward_parser_name``.
+- For out-of-tree plugins, import the module defining your builder or parser inside your ``RLINF_EXT_MODULE`` ``register()`` hook.
 
 
 .. _sim-reward-model:
@@ -303,19 +304,7 @@ fine-tunes a VLM reward model such as the VLM Trend reward model.
 2.1 Online Reward Model Types
 """""""""""""""""""""""""""""
 
-The embodied reward worker selects an implementation via ``reward.model.model_type``:
-
-.. code-block:: python
-
-   reward_model_registry = {
-       "resnet": ResNetRewardModel,
-       "robotwin_t5": RoboTwinT5RewardModel,
-       "vlm": VLMRewardModel,
-       "buffered_vlm": BufferedVLMRewardModel,
-       "shaped_vlm": ShapedVLMRewardModel,
-   }
-
-Where:
+The embodied reward worker selects an implementation via ``reward.model.model_type``. Built-in types registered in ``rlinf/models/embodiment/reward/__init__.py`` include (and custom models can be added with ``register_reward_model``):
 
 - ``resnet``: single-frame binary classifier; outputs sigmoid probabilities.
 - ``robotwin_t5``: single-frame success classifier conditioned on the task

@@ -88,7 +88,7 @@ Verify registration and scoring locally on CPU without launching Ray:
    .. tab-item:: In-Tree (Inside RLinf)
       :sync: ext-in-tree
 
-      Import your module in ``rlinf/algorithms/rewards/__init__.py`` so every worker registers it automatically, then override ``reward.reward_type`` at launch.
+      Add a lazy entry to ``_BUILTIN_REWARD_IMPORTS`` in ``rlinf/algorithms/rewards/__init__.py`` so every worker registers it automatically at import time, then override ``reward.reward_type`` at launch.
 
    .. tab-item:: Out-of-Tree (External Repo)
       :sync: ext-out-of-tree

@@ -13,10 +13,12 @@
 # limitations under the License.
 
 from dataclasses import dataclass, field
-from typing import Any, Optional, Union
+from typing import Any, Callable, Optional, Union
 
 import torch
 from PIL import Image
+
+from rlinf.utils.registry import load_extension_module
 
 
 def _to_pil_images(
@@ -73,18 +75,26 @@ def extract_images(
 INPUT_BUILDER_REGISTRY: dict[str, type] = {}
 
 
-def _load_extension_module() -> None:
-    from rlinf.scheduler.cluster import load_user_extension_module
+def register_input_builder(name: str, *, force: bool = False) -> Callable[[type], type]:
+    """Register a VLM reward input builder class under ``name``.
 
-    load_user_extension_module()
+    Args:
+        name: Case-insensitive name selected by ``reward.model.input_builder_name``.
+        force: Replace an existing registration when ``True``.
 
-
-def register_input_builder(name: str, *, force: bool = False):
+    Returns:
+        Class decorator registering the decorated class.
+    """
     if not isinstance(name, str) or not name.strip():
         raise ValueError("InputBuilder name must be a non-empty string.")
     name_lower = name.strip().lower()
 
-    def decorator(cls: type):
+    def decorator(cls: type) -> type:
+        if not isinstance(cls, type):
+            raise TypeError(
+                f"InputBuilder {name_lower!r} must be a class, "
+                f"got {type(cls).__name__}."
+            )
         if not force and name_lower in INPUT_BUILDER_REGISTRY:
             raise ValueError(
                 f"InputBuilder {name_lower!r} is already registered. "
@@ -97,11 +107,14 @@ def register_input_builder(name: str, *, force: bool = False):
 
 
 def get_input_builder(name: str) -> type:
+    """Resolve a registered VLM reward input builder class by name.
+
+    Loads ``RLINF_EXT_MODULE`` automatically on lookup when configured.
+    """
     if not isinstance(name, str) or not name.strip():
         raise ValueError(f"InputBuilder {name!r} not registered")
     name_lower = name.strip().lower()
-    if name_lower not in INPUT_BUILDER_REGISTRY:
-        _load_extension_module()
+    load_extension_module()
     if name_lower not in INPUT_BUILDER_REGISTRY:
         raise ValueError(
             f"InputBuilder {name!r} not registered. "

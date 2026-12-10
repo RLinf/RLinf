@@ -53,7 +53,7 @@
 
 - ``__init__(self, config)`` 接收 Hydra 配置中的 ``cfg.reward`` 节点。
 - ``get_reward(self, completions, answers, **kwargs)`` 按顺序为每条回复返回一个浮点分值；如需同时获取输入 prompt，在 YAML 中设置 ``reward.use_prompt: True`` 即可通过 ``kwargs["prompts"]`` 读取。
-- ``register_reward("exact_match", ExactMatchReward)`` 将打分类或无参延迟加载函数写入 ``reward_registry``\ （覆盖已有条目时传入 ``force=True``\ ）；``get_rule_based_reward_class`` 查找未命中时会自动加载 ``RLINF_EXT_MODULE``。
+- ``register_reward("exact_match", ExactMatchReward)`` 将打分类或无参延迟加载函数写入 ``reward_registry``\ （覆盖已有条目时传入 ``force=True``\ ）；``get_rule_based_reward_class`` 查找时会自动加载 ``RLINF_EXT_MODULE``。
 
 2. 在 YAML 中启用并本地验证
 ---------------------------
@@ -88,7 +88,7 @@
    .. tab-item:: 主仓库内注册（In-Tree）
       :sync: ext-in-tree
 
-      在 ``rlinf/algorithms/rewards/__init__.py`` 中导入你的模块，确保每个 worker 导入时自动生效，启动时指定 ``reward.reward_type`` 即可。
+      在 ``rlinf/algorithms/rewards/__init__.py`` 的 ``_BUILTIN_REWARD_IMPORTS`` 中添加延迟导入项，确保每个 worker 导入时自动生效，启动时指定 ``reward.reward_type`` 即可。
 
    .. tab-item:: 外部仓库注册（Out-of-Tree）
       :sync: ext-out-of-tree

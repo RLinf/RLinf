@@ -34,16 +34,16 @@
 1. 自定义奖励模型
 -----------------
 
-新增自定义奖励模型架构时，继承 ``BaseRewardModel`` 并通过 ``register_reward_model`` 注册模型类或按需加载函数。在线 RL 推理与奖励训练 worker 都会通过 ``get_reward_model_class`` 查找实现类，并在未命中时自动加载 ``RLINF_EXT_MODULE``。
+新增自定义 Reward Model 架构时，继承 ``BaseRewardModel`` 并通过 ``register_reward_model`` 注册模型类或延迟加载函数。在线 RL 推理与 Reward Model 训练 worker 都会通过 ``get_reward_model_class`` 查找实现类，并在查找时自动加载 ``RLINF_EXT_MODULE``。
 
-实现奖励模型类
-^^^^^^^^^^^^^^
+实现 Reward Model 类
+^^^^^^^^^^^^^^^^^^^^
 
-在 ``rlinf/models/embodiment/reward/`` 下新建模块，实现训练前向 ``forward``\ （返回包含 ``loss`` 和 ``accuracy`` 的字典）与无梯度推理 ``compute_reward``\ （返回形状为 ``[B]`` 或 ``[B, 1]`` 的张量）：
+在外部扩展包（或主仓库 ``rlinf/models/embodiment/reward/`` 目录）下新建模块，实现训练前向 ``forward``\ （返回包含 loss 与 accuracy 的字典）与无梯度推理 ``compute_reward``\ （返回形状为 ``[B]`` 或 ``[B, 1]`` 的张量）：
 
 .. code-block:: python
 
-   # rlinf/models/embodiment/reward/my_reward_model.py
+   # my_pkg/my_reward_model.py
    from typing import Any, Optional
 
    import torch
@@ -107,7 +107,7 @@
    .. tab-item:: 主仓库内注册（In-Tree）
       :sync: ext-in-tree
 
-      在 ``rlinf/models/embodiment/reward/__init__.py`` 的 ``_REWARD_MODEL_IMPORTS`` 中添加按需导入项，模块加载时会自动通过 ``register_reward_model`` 注册：
+      在 ``rlinf/models/embodiment/reward/__init__.py`` 的 ``_REWARD_MODEL_IMPORTS`` 中添加延迟导入项，模块加载时会自动注册：
 
       .. code-block:: python
 
@@ -119,7 +119,7 @@
              ),
          }
 
-如需通过 ``FSDPRewardWorker`` 训练并经过 ``actor.model.model_type`` 配置校验，同时在 ``SupportedModel``\ （或通过 ``register_model``\ ）中注册该名称。
+在线 RL 推理（``EmbodiedRewardWorker``\ ）与奖励模型训练（``FSDPRewardWorker`` / ``examples/reward/train_reward_model.py``\ ）都会自动识别通过 ``register_reward_model`` 注册的名称。
 
 在 YAML 中选择并验证
 ^^^^^^^^^^^^^^^^^^^^
@@ -154,8 +154,9 @@
 
 如果自定义奖励复用 VLM 底座、只需修改 prompt 格式或文本解析逻辑，保持 ``model_type`` 为 ``"vlm"`` 或 ``"buffered_vlm"``，直接注册插件即可，无需新建模型类。两类注册表查找时同样会自动加载 ``RLINF_EXT_MODULE``，并支持 ``force=True`` 覆盖：
 
-- 从 ``rlinf.models.embodiment.reward.vlm_reward_utils.input_builder`` 导入 ``@register_input_builder("<name>")`` 注册输入构造器，并在 YAML 中设置 ``reward.model.input_builder_name``。
-- 从 ``rlinf.models.embodiment.reward.vlm_reward_utils.reward_parser`` 导入 ``@register_reward_parser("<name>")`` 注册解析器，并在 YAML 中设置 ``reward.model.reward_parser_name``。
+- 从 ``rlinf.models.embodiment.reward.vlm_reward_utils.input_builder`` 导入 ``register_input_builder``，用 ``@register_input_builder("<name>")`` 装饰自定义类，并在 YAML 中设置 ``reward.model.input_builder_name``。
+- 从 ``rlinf.models.embodiment.reward.vlm_reward_utils.reward_parser`` 导入 ``register_reward_parser``，用 ``@register_reward_parser("<name>")`` 装饰自定义类，并在 YAML 中设置 ``reward.model.reward_parser_name``。
+- 外部仓库扩展只需在 ``RLINF_EXT_MODULE`` 的 ``register()`` 函数中导入定义上述插件的模块即可生效。
 
 
 .. _sim-reward-model:
@@ -286,19 +287,7 @@ RLinf 支持两条 reward 训练路径。``examples/reward/run_reward_training.s
 2.1 在线 Reward Model 类型
 """"""""""""""""""""""""""
 
-在线 embodied reward worker 通过 ``reward.model.model_type`` 选择实现类：
-
-.. code-block:: python
-
-   reward_model_registry = {
-       "resnet": ResNetRewardModel,
-       "robotwin_t5": RoboTwinT5RewardModel,
-       "vlm": VLMRewardModel,
-       "buffered_vlm": BufferedVLMRewardModel,
-       "shaped_vlm": ShapedVLMRewardModel,
-   }
-
-其中：
+在线 embodied reward worker 通过 ``reward.model.model_type`` 选择实现类。内置类型注册在 ``rlinf/models/embodiment/reward/__init__.py`` 中（自定义类型可通过 ``register_reward_model`` 注册）：
 
 - ``resnet``：单帧图像二分类，输出 sigmoid 概率。
 - ``robotwin_t5``：以任务指令（T5 编码）为条件的单帧成功分类器，用于 :doc:`BWM 示例 <../examples/embodied/bwm>`。
