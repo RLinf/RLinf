@@ -124,7 +124,7 @@ DreamZero SGLang 评测需要 CUDA 13.0 及以上版本和 1–8 张 NVIDIA 80 G
 评测结果
 --------
 
-`RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers <https://huggingface.co/RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers>`_\ （由 18,000 步 SFT checkpoint 转换而来，第 3,000–21,000 步完整评测曲线见 :doc:`DreamZero SFT <../../examples/embodied/sft_dreamzero>`）在 LIBERO-Spatial 上的参考评测结果如下：
+`RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers <https://huggingface.co/RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers>`_\ （由 18,000 步 SFT checkpoint 转换而来，第 3,000–21,000 步完整评测结果见 :doc:`DreamZero SFT <../../examples/embodied/sft_dreamzero>`）在 LIBERO-Spatial 上的参考评测结果如下：
 
 .. list-table::
    :header-rows: 1

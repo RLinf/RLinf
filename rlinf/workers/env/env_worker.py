@@ -83,6 +83,9 @@ class EnvWorker(Worker):
     collect_final_values = True
     should_stop = False
     _session_proxy = None
+    _interact_task: asyncio.Task | None = None
+    _interact_future: asyncio.Future | None = None
+    _eval_future: asyncio.Future | None = None
 
     def __init__(self, cfg: DictConfig):
         Worker.__init__(self)
@@ -95,7 +98,9 @@ class EnvWorker(Worker):
         self.train_video_cnt = 0
         self.eval_video_cnt = 0
         self.should_stop = False
-        self._eval_future = None
+        self._interact_task: asyncio.Task | None = None
+        self._interact_future: asyncio.Future | None = None
+        self._eval_future: asyncio.Future | None = None
 
         self.env_list = []
         self.eval_env_list = []
@@ -1326,6 +1331,29 @@ class EnvWorker(Worker):
         *,
         cooperative_yield: bool,
     ) -> dict[str, torch.Tensor]:
+        task = asyncio.create_task(
+            self._run_interact_once_impl(
+                input_channel,
+                rollout_channel,
+                reward_channel,
+                cooperative_yield=cooperative_yield,
+            )
+        )
+        self._interact_future = task
+        try:
+            return await task
+        finally:
+            if self._interact_future is task:
+                self._interact_future = None
+
+    async def _run_interact_once_impl(
+        self,
+        input_channel: Channel,
+        rollout_channel: Channel,
+        reward_channel: Channel | None,
+        *,
+        cooperative_yield: bool,
+    ) -> dict[str, torch.Tensor]:
         env_metrics = defaultdict(list)
 
         try:
@@ -1469,7 +1497,19 @@ class EnvWorker(Worker):
             await asyncio.gather(*pending, return_exceptions=True)
 
     async def close_session_proxy(self) -> None:
-        """Cancel pending proxy RPCs and close any lazily opened proxy clients."""
+        """Cancel active proxy rollouts/RPCs and close lazily opened proxy clients."""
+        interact_task = self._interact_task
+        if interact_task is not None and not interact_task.done():
+            interact_task.cancel()
+            await asyncio.gather(interact_task, return_exceptions=True)
+            if self._interact_task is interact_task:
+                self._interact_task = None
+        interact_future = self._interact_future
+        if interact_future is not None and not interact_future.done():
+            interact_future.cancel()
+            await asyncio.gather(interact_future, return_exceptions=True)
+            if self._interact_future is interact_future:
+                self._interact_future = None
         eval_future = self._eval_future
         if eval_future is not None and not eval_future.done():
             eval_future.cancel()

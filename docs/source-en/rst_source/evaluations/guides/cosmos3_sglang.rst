@@ -44,7 +44,6 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
       .. code-block:: bash
 
-         unset PYTHONPATH
          bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
          # Optional: uncomment to skip downloading Git LFS demo media (assets/, *.mp4, *.png) and keep LFS pointer files locally for a faster clone; evaluation only reads the JSON action stats
          # export GIT_LFS_SKIP_SMUDGE=1
@@ -68,7 +67,6 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
       .. code-block:: bash
 
-         unset PYTHONPATH
          bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
          # Optional: uncomment to skip downloading Git LFS demo media (assets/, *.mp4, *.png) and keep LFS pointer files locally for a faster clone; evaluation only reads the JSON action stats
          # export GIT_LFS_SKIP_SMUDGE=1
@@ -92,7 +90,6 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
       .. code-block:: bash
 
-         unset PYTHONPATH
          bash requirements/install.sh embodied --model cosmos3 --env libero && source .venv/bin/activate
 
       **2. Download Wan 2.2 VAE**

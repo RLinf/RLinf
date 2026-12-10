@@ -7,9 +7,7 @@ Diffusion-NFT
 
    使用 Diffusion-NFT 训练的 SD3 与 Wan2.2 生成模型。
 
-使用 Diffusion-NFT 微调 SD3 或 Wan2.2，改善图像和视频中的文字渲染。训练对同一 prompt 的候选做 OCR 评分，再用相对奖励更新模型。完成 :doc:`共用准备步骤 <video_models>` 后，选择下方配置启动训练，并检查 reward 和生成样本。
-
-使用 SGLang rollout 后端训练 Cosmos3-Edge 具身机器人 policy，见 :ref:`LIBERO-Spatial（Cosmos3-Edge） <diffusion-nft-cosmos3>`。
+使用 Diffusion-NFT 训练视觉生成与具身控制模型：基于 OCR 奖励微调 SD3 或 Wan2.2 的图像与视频文字渲染，或在 LIBERO-Spatial 上基于回合成功奖励训练 Cosmos3-Edge 机器人 policy（支持 SGLang 与 Hugging Face 两种 rollout 后端，见 :ref:`LIBERO-Spatial（Cosmos3-Edge） <diffusion-nft-cosmos3>`）。
 
 概览
 ----
@@ -39,8 +37,8 @@ Diffusion-NFT
 
       SD3.5：1–8 张 GPU；Wan2.2：4–8 张 80 GB GPU；Cosmos3-Edge：4 张 80 GB GPU
 
-| **操作流程：** 选择配置 → 启动训练 → 检查 OCR reward 和生成样本。
-| **前置条件：** :doc:`共用安装、模型与数据集准备 <video_models>` · SD3.5 Medium（BF16 + LoRA）需要 1–8 张 GPU，Wan2.2 TI2V 5B 需要 4–8 张 80 GB GPU（A800/A100/H100）。
+| **操作流程：** 选择配置 → 启动 Diffusion-NFT 训练 → 检查 OCR 或回合成功 reward 与生成结果。
+| **前置条件：** :doc:`视觉生成共用准备 <video_models>`\ （SD3.5：1–8 张 GPU；Wan2.2：4–8 张 80 GB GPU）或 :doc:`Cosmos3 SFT 与权重准备 <embodied/sft_cosmos3>`\ （Cosmos3-Edge：4 张 80 GB GPU）。
 
 任务
 ~~~~
@@ -79,20 +77,24 @@ Diffusion-NFT
 观测与动作
 ~~~~~~~~~~
 
-每个 episode 对当前 prompt 生成的一张图像或一段视频打分。
+视觉生成任务对单次生成的图像或视频打分；Cosmos3-Edge 具身任务在 LIBERO-Spatial 环境中交互并按回合完成情况计分。
 
 .. list-table::
    :header-rows: 1
-   :widths: 24 76
+   :widths: 18 41 41
 
    * - 数据
-     - 含义
+     - SD3 / Wan2.2（OCR）
+     - Cosmos3-Edge（LIBERO-Spatial）
    * - 观测
      - 含有引号内目标文字的文本 prompt。
+     - 第三人称与腕部相机图像、机械臂本体状态及任务语言指令。
    * - 动作
      - 生成的图像或视频。
+     - 16 步相对动作块（每段 rollout 交互 256 个环境步）。
    * - 奖励
      - 图像 OCR 相似度或视频逐帧 OCR 分数。
+     - LIBERO-Spatial 仿真环境返回的回合成功稀疏奖励。
 
 安装与运行
 ----------

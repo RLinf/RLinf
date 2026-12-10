@@ -3,7 +3,7 @@ Session Server
 
 The session server collects multi-turn agent trajectories directly on the rollout nodes and assembles them into training data. Instead of streaming full trajectories through the buffer worker on node 0, the session server keeps trajectory payloads on the rollout side, forwards generation requests through an SGLang router, and exposes an OpenAI-compatible ``/v1/chat/completions`` endpoint.
 
-If you are new to the overall data plane or asynchronous agentic training, read :doc:`Session Server Architecture <../concepts/session_server_architecture>` and :doc:`Async Agentic RL <async_agentic>` first. For embodied SGLang evaluation and RL (which use ``session_server.transport: channel`` by default), see :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`.
+If you are new to the overall data plane or asynchronous agentic training, read :doc:`Session Server Architecture <../concepts/session_server_architecture>` and :doc:`Async Agentic RL <async_agentic>` first. For embodied SGLang evaluation and RL (which run over ``session_server.transport: channel``), see :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`.
 
 When to Use It
 --------------

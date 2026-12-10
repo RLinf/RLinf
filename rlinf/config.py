@@ -3288,6 +3288,15 @@ def _validate_embodied_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -
                 "rollout.router.type 'sglang' requires the sglang_router "
                 "package; install it in the training environment."
             )
+    else:
+        if cfg.session_server.engine_keep_alive_s <= 4:
+            raise ValueError(
+                f"session_server.engine_keep_alive_s "
+                f"({cfg.session_server.engine_keep_alive_s}) must be > 4 when "
+                "rollout.router.enable is false: direct backend HTTP clients "
+                "hold idle connections for 4.0 s, so 4 or less risks "
+                "ECONNRESET on pooled idle connections."
+            )
 
 
 def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -> None:

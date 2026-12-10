@@ -3158,11 +3158,16 @@ class _ImmediateWork:
 class _MemoryChannel:
     """In-memory keyed asyncio channel matching RLinf Channel.put/get semantics."""
 
-    def __init__(self, *, fail_put: Optional[BaseException] = None):
+    def __init__(
+        self,
+        *,
+        name: str = "MemoryChannel",
+        fail_put: Optional[BaseException] = None,
+    ):
         self._queues: dict[Any, asyncio.Queue] = defaultdict(asyncio.Queue)
         self._fail_put = fail_put
         self.is_local: bool = False
-        self.name: Optional[str] = None
+        self.name: str = name
         self.items: list[tuple[Any, Any]] = []
         self.removed_keys: list[Any] = []
         self.put_gate: Optional[asyncio.Event] = None
@@ -3405,7 +3410,19 @@ def test_session_server_get_endpoint_spec_returns_channel_names_and_proxy_reconn
     worker._cluster_node_rank = 0
     worker.task_type = "embodied"
     worker._only_eval = True
-    worker._embodied_entry = None
+    worker._embodied_entry = EmbodiedEntry(
+        worker._cfg,
+        rank=0,
+        select_backend_client=lambda idx=None: _FakeHTTPClient(0),
+        backend_client_count=lambda: 1,
+        has_router=lambda: False,
+        get_min_loaded_version=lambda: 0,
+        record_forward=lambda dt: None,
+        only_eval=True,
+        http_max_retries=5,
+        http_retry_backoff_s=1.0,
+        adapter=_DemoAdapter(),
+    )
     worker._transport = "channel"
     worker._req_channel = req_stub
     worker._resp_channel = resp_stub
@@ -3587,11 +3604,16 @@ def test_payload_writer_tensor_bytes_backpressure_and_flush_fail_fast():
         )
         emit_task = asyncio.create_task(writer.emit(0, part))
         await asyncio.sleep(0.02)
-        # Exceeds 4096 budget, so emit awaits inline until channel unblocks.
+        # Exceeds 4096 budget, so emit awaits inline until channel unblocks,
+        # and concurrent flush() waits for that tracked settlement too (F65).
         assert not emit_task.done()
+        flush_task = asyncio.create_task(writer.flush())
+        await asyncio.sleep(0.02)
+        assert not flush_task.done()
         assert writer.pending_bytes >= 8192
         ch.put_gate.set()
         nbytes, bg_task = await emit_task
+        await flush_task
         assert nbytes >= 8192
         assert bg_task is None
         assert writer.pending_bytes == 0
@@ -3613,16 +3635,27 @@ def test_payload_writer_tensor_bytes_backpressure_and_flush_fail_fast():
         await writer.emit(0, part)
         with pytest.raises(RuntimeError, match="channel write boom"):
             await writer.flush()
+        # Sticky _last_error: subsequent flush() also raises instead of succeeding (F65).
+        with pytest.raises(RuntimeError, match="channel write boom"):
+            await writer.flush()
         assert len(failed_keys) == 1
         await writer.aclose()
 
     asyncio.run(run_fail_fast())
 
 
-def test_channel_session_proxy_concurrent_rpc_and_error_propagation():
+def test_channel_session_proxy_concurrent_rpc_and_error_propagation(monkeypatch):
+    from rlinf.workers.rollout.session_server import proxy as proxy_mod
+
     async def run():
-        req_ch = _MemoryChannel()
-        resp_ch = _MemoryChannel()
+        req_ch = _MemoryChannel(name="SessionReq")
+        resp_ch = _MemoryChannel(name="SessionResp")
+        channels = {"SessionReq": req_ch, "SessionResp": resp_ch}
+        monkeypatch.setattr(
+            proxy_mod.Channel,
+            "connect",
+            classmethod(lambda cls, name, cw: channels[name]),
+        )
         cfg = OmegaConf.create(
             {
                 "runner": {"task_type": "embodied_eval", "only_eval": True},
@@ -4098,8 +4131,16 @@ def test_multi_env_worker_caller_rank_isolates_backend_sharding_and_dreamzero_se
     DreamZeroSGLangAdapter = dz_module.DreamZeroSGLangAdapter
 
     async def run():
-        req_ch = _MemoryChannel()
-        resp_ch = _MemoryChannel()
+        from rlinf.workers.rollout.session_server import proxy as proxy_mod
+
+        req_ch = _MemoryChannel(name="SessionReq")
+        resp_ch = _MemoryChannel(name="SessionResp")
+        channels = {"SessionReq": req_ch, "SessionResp": resp_ch}
+        monkeypatch.setattr(
+            proxy_mod.Channel,
+            "connect",
+            classmethod(lambda cls, name, cw: channels[name]),
+        )
         cfg = OmegaConf.create(
             {
                 "runner": {"task_type": "embodied_eval", "only_eval": True},
@@ -4297,6 +4338,14 @@ def test_validate_session_server_cfg_embodied_single_source(monkeypatch):
             _base_cfg(
                 extra_ss={"engine_keep_alive_s": 40},
                 router={"enable": True, "pool_idle_timeout_secs": 50},
+            )
+        )
+    # Direct mode (router disabled) requires engine_keep_alive_s > 4 (F66).
+    with pytest.raises(ValueError, match="engine_keep_alive_s"):
+        validate_session_server_cfg(
+            _base_cfg(
+                extra_ss={"engine_keep_alive_s": 4},
+                router={"enable": False},
             )
         )
     with pytest.raises(ValueError, match="request_timeout_secs"):
@@ -6075,5 +6124,42 @@ def test_env_worker_cooperative_stop_cancels_inflight_proxy_eval_and_commits():
         assert await worker.evaluate() == {}
         assert eval_rpc_calls == 1
         assert finish_rollout_calls == 0
+
+        # close_session_proxy cancels an active interact() suspended in a non-RPC
+        # await (_maybe_wait_env_delay) before clearing _session_proxy (F64).
+        delay_entered = asyncio.Event()
+        delay_release = asyncio.Event()
+
+        async def _blocking_delay(stage_id):
+            del stage_id
+            delay_entered.set()
+            await delay_release.wait()
+
+        def _forbid_channel_fallback(*args, **kwargs):
+            raise AssertionError("interact() fell back to legacy channel after close")
+
+        worker.rollout_epoch = 1
+        worker.n_train_chunk_steps = 1
+        worker.stage_num = 1
+        worker.train_enable_offload = False
+        worker._session_proxy = _HangingProxy()
+        worker._prefetched_train_bootstrap = [EnvOutput(obs={"state": torch.zeros(1)})]
+        worker._build_env_transition = lambda out: SimpleNamespace()
+        worker._maybe_wait_env_delay = _blocking_delay
+        worker.recv_from = _forbid_channel_fallback
+        worker._publish_step = _forbid_channel_fallback
+        worker._send_train_bootstrap = lambda *a, **k: None
+        worker._pending_proxy_tasks = {}
+        worker._pending_proxy_commits = []
+
+        interact_task = asyncio.create_task(worker.interact(None, None, None))
+        await asyncio.wait_for(delay_entered.wait(), timeout=1.0)
+        assert worker._interact_future is not None
+        await worker.close_session_proxy()
+        delay_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await interact_task
+        assert worker._interact_future is None
+        assert worker._session_proxy is None
 
     asyncio.run(_run())

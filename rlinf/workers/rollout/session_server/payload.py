@@ -280,11 +280,11 @@ class PayloadWriter:
         estimated_bytes = self._size_fn(item) if nbytes is None else int(nbytes)
         work = self.channel_for(shard).put(item, weight=weight, key=key, async_op=True)
         self._pending_bytes += estimated_bytes
-        if await_completion or self._pending_bytes > self._max_pending_bytes:
-            await self._settle_put(key, estimated_bytes, work)
-            return estimated_bytes, None
         task = asyncio.create_task(self._settle_put(key, estimated_bytes, work))
         self._track(task)
+        if await_completion or self._pending_bytes > self._max_pending_bytes:
+            await task
+            return estimated_bytes, None
         return estimated_bytes, task
 
     async def emit_part(
@@ -305,7 +305,6 @@ class PayloadWriter:
             await asyncio.gather(*pending)
         if self._last_error is not None:
             error = self._last_error
-            self._last_error = None
             raise RuntimeError(
                 f"PayloadWriter failed to deliver payload: {error!r}"
             ) from error
@@ -338,10 +337,10 @@ class PayloadWriter:
         work = self.channel_for(shard).put(
             item, weight=weight, key=payload_key_for(group_id), async_op=True
         )
-        if await_completion:
-            return await self._settle_put(group_id, 0, work)
         task = asyncio.create_task(self._settle_put(group_id, 0, work))
         self._track(task)
+        if await_completion:
+            return await task
         return True
 
     async def remove_key(self, shard: int, group_id: int) -> None:

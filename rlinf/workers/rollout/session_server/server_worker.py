@@ -343,18 +343,13 @@ class SessionServerWorker(Worker):
             # plus local server overhead between router response and HTTP return.
             return max(generate_timeouts) + self._payload_put_timeout_s + 30.0
         if self._only_eval:
-            if self._embodied_entry is not None:
-                retries = self._embodied_entry.http_max_retries
-                backoff = self._embodied_entry.http_retry_backoff_s
-            else:
-                raw_retries = OmegaConf.select(
-                    self._cfg, "session_server.http_max_retries", default=None
+            if self._embodied_entry is None:
+                raise RuntimeError(
+                    "EmbodiedEntry is not initialized; call init_worker() before "
+                    "get_endpoint_spec()."
                 )
-                retries = 5 if raw_retries is None else int(raw_retries)
-                raw_backoff = OmegaConf.select(
-                    self._cfg, "session_server.http_retry_backoff_s", default=None
-                )
-                backoff = 1.0 if raw_backoff is None else float(raw_backoff)
+            retries = self._embodied_entry.http_max_retries
+            backoff = self._embodied_entry.http_retry_backoff_s
             backoff_total = backoff * retries * (retries + 1) / 2.0
             return self._generate_timeout_s * (retries + 1) + backoff_total + 30.0
         return 2.0 * self._generate_timeout_s + self._payload_put_timeout_s + 30.0
@@ -382,12 +377,14 @@ class SessionServerWorker(Worker):
                 )
             req_name = self._req_channel.name
             resp_name = self._resp_channel.name
+            if not req_name or not resp_name:
+                raise RuntimeError(
+                    "Embodied channel endpoints require named distributed channels."
+                )
             return SessionEndpointSpec(
                 rank=self._server_index,
                 node_rank=node_rank,
                 transport="channel",
-                req_channel=None if req_name is not None else self._req_channel,
-                resp_channel=None if resp_name is not None else self._resp_channel,
                 req_channel_name=req_name,
                 resp_channel_name=resp_name,
                 request_timeout_s=request_timeout_s,

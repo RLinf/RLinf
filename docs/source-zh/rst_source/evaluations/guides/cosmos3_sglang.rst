@@ -44,7 +44,6 @@ Cosmos3 SGLang 评测
 
       .. code-block:: bash
 
-         unset PYTHONPATH
          bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
          # 可选：取消下一行注释可跳过下载 Git LFS 演示媒体大文件（assets/、*.mp4、*.png 等，本地仅保留 LFS 指针文件）以加快克隆；评测仅需读取 JSON 动作统计文件，不受影响
          # export GIT_LFS_SKIP_SMUDGE=1
@@ -68,7 +67,6 @@ Cosmos3 SGLang 评测
 
       .. code-block:: bash
 
-         unset PYTHONPATH
          bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
          # 可选：取消下一行注释可跳过下载 Git LFS 演示媒体大文件（assets/、*.mp4、*.png 等，本地仅保留 LFS 指针文件）以加快克隆；评测仅需读取 JSON 动作统计文件，不受影响
          # export GIT_LFS_SKIP_SMUDGE=1
@@ -92,7 +90,6 @@ Cosmos3 SGLang 评测
 
       .. code-block:: bash
 
-         unset PYTHONPATH
          bash requirements/install.sh embodied --model cosmos3 --env libero && source .venv/bin/activate
 
       **2. 下载 Wan 2.2 VAE**

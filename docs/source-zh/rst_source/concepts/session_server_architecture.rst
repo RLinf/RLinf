@@ -3,7 +3,7 @@ Session Server 架构
 
 在 RLinf 中，session server 是多轮 Agent 与具身 SGLang 工作流统一的 rollout 数据面。在多轮 Agent 训练中，它通过 HTTP（``/generate`` 与 OpenAI 兼容的 ``/v1/chat/completions``）代理 SGLang server，将同组轨迹固定路由到同一个服务实例以复用前缀 KV Cache，并把大体积轨迹数据保存在 rollout 节点本地，不经主节点中转。
 
-session server 数据面与调度方式、placement 相互独立，同步或共置（collocated）Runner 同样可以复用这套服务组与本地 Payload Channel。多轮 Agent 训练在分离式异步 Runner（``runner.async_mode: true``）与 Megatron 或 FSDP Actor 上使用 HTTP 传输（``session_server.transport: http``），下文即按这一端到端流程展开；具身 SGLang 评测与 RL 训练复用同一套 worker 组并默认走 RLinf channel 传输（``session_server.transport: channel``，见 :doc:`具身 Rollout 模型（SGLang） <../extending/sglang_embodied_model>`）。如需接入其他自定义 Runner，见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
+session server 数据面与调度方式、placement 相互独立，同步或共置（collocated）Runner 同样可以复用这套服务组与本地 Payload Channel。多轮 Agent 训练在分离式异步 Runner（``runner.async_mode: true``）与 Megatron 或 FSDP Actor 上使用 HTTP 传输（``session_server.transport: http``），下文即按这一端到端流程展开；具身 SGLang 评测与 RL 训练复用同一套 worker 组并走 RLinf channel 传输（``session_server.transport: channel``，见 :doc:`具身 Rollout 模型（SGLang） <../extending/sglang_embodied_model>`）。如需接入其他自定义 Runner，见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
 
 端到端架构
 ----------

@@ -267,7 +267,7 @@ class ChannelSessionProxy(SessionProxy):
         self.endpoints = state["endpoints"]
         self._caller_rank = state["_caller_rank"]
         self._caller_node_rank = state["_caller_node_rank"]
-        self._caller_bound = bool(state.get("_caller_bound", False))
+        self._caller_bound = bool(state["_caller_bound"])
         self._free_slots = []
         self._next_slot = 0
         self._allocated_keys = set()
@@ -442,7 +442,7 @@ class HttpSessionProxy(SessionProxy):
         self.endpoints = state["endpoints"]
         self._caller_rank = state["_caller_rank"]
         self._caller_node_rank = state["_caller_node_rank"]
-        self._caller_bound = bool(state.get("_caller_bound", False))
+        self._caller_bound = bool(state["_caller_bound"])
         self._clients = {}
 
     def _client_for(self, endpoint: SessionEndpointSpec) -> Any:

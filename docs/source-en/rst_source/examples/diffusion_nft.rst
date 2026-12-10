@@ -7,13 +7,7 @@ Diffusion-NFT
 
    SD3 and Wan2.2 generation models trained with Diffusion-NFT.
 
-Fine-tune SD3 or Wan2.2 with Diffusion-NFT to improve text rendering in images
-and videos. Candidates generated for the same prompt are scored with OCR;
-relative rewards guide the model update. After the
-:doc:`shared setup <video_models>`, select a recipe below, launch training, and
-inspect rewards and generated samples.
-
-For embodied robot policy training on LIBERO with the SGLang rollout backend, see :ref:`Cosmos3-Edge on LIBERO-Spatial <diffusion-nft-cosmos3>`.
+Train diffusion and flow-matching models with Diffusion-NFT across visual generation and embodied robot control: fine-tune SD3 or Wan2.2 with OCR rewards for text rendering in images and videos, or train Cosmos3-Edge on LIBERO-Spatial with episode success rewards using SGLang or Hugging Face rollout (:ref:`Cosmos3-Edge on LIBERO-Spatial <diffusion-nft-cosmos3>`).
 
 Overview
 --------
@@ -46,8 +40,8 @@ and derivation, see the
 
       SD3.5: 1–8 GPUs; Wan2.2: 4–8× 80 GB GPUs; Cosmos3-Edge: 4× 80 GB GPUs
 
-| **You'll do:** select a recipe → launch training → inspect OCR reward and generated samples.
-| **Prerequisites:** :doc:`Shared installation, model, and dataset setup <video_models>` · 1–8 GPUs for SD3.5 Medium (BF16 + LoRA), 4–8× 80 GB GPUs (A800/A100/H100) for Wan2.2 TI2V 5B.
+| **You'll do:** select a recipe → launch Diffusion-NFT training → inspect OCR or episode-success rewards and rollout outputs.
+| **Prerequisites:** :doc:`Shared video-model setup <video_models>` (SD3.5: 1–8 GPUs; Wan2.2: 4–8× 80 GB GPUs) or :doc:`Cosmos3 SFT & asset setup <embodied/sft_cosmos3>` (Cosmos3-Edge: 4× 80 GB GPUs).
 
 Tasks
 ~~~~~
@@ -86,20 +80,24 @@ The configs cover image OCR, frame-aware video OCR, and LIBERO-Spatial embodied 
 Observation and Action
 ~~~~~~~~~~~~~~~~~~~~~~
 
-Each episode scores one generated image or video for its prompt.
+Each rollout scores generated images or videos for visual models, or multi-step robot trajectories in LIBERO-Spatial for Cosmos3-Edge.
 
 .. list-table::
    :header-rows: 1
-   :widths: 24 76
+   :widths: 18 41 41
 
    * - Value
-     - Meaning
+     - SD3 / Wan2.2 (OCR)
+     - Cosmos3-Edge (LIBERO-Spatial)
    * - Observation
-     - A text prompt containing quoted target text.
+     - Text prompt containing quoted target text.
+     - Workspace and wrist RGB views, robot proprioception, and task instruction.
    * - Action
-     - The generated image or video.
+     - Generated image or video.
+     - 16-step relative robot action chunks executed over a 256-step rollout segment.
    * - Reward
      - Image OCR similarity or frame-aware video OCR scores.
+     - Sparse episode-completion reward from the LIBERO-Spatial simulator.
 
 Setup and Run
 -------------
