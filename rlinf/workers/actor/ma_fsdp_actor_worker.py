@@ -70,6 +70,7 @@ from rlinf.utils.utils import (
     compute_entropy_from_logits,
     cpu_dict,
     cpu_weight_swap,
+    masked_mean,
     validate_valid_token_scale_cfg,
 )
 from rlinf.workers.actor.fsdp_actor_worker import (
@@ -82,6 +83,11 @@ class MAFSDPActor(FSDPActor):
     """FSDP actor for multi-agent dynamic rollouts."""
 
     _score_centering: bool = False
+
+    @staticmethod
+    def _is_reinforce_loss(algorithm_cfg: Any) -> bool:
+        loss_type = algorithm_cfg.get("loss_type", None)
+        return isinstance(loss_type, str) and loss_type.lower() == "reinforce"
 
     def __init__(
         self,
@@ -113,6 +119,15 @@ class MAFSDPActor(FSDPActor):
         self.loss_scale_fns = get_loss_scales(loss_scales)
         self.pack_traj = self.cfg.actor.get("pack_traj", True)
         self._score_centering = bool(self.cfg.algorithm.get("score_centering", False))
+        if (
+            validate_valid_token_scale_cfg(self.cfg.algorithm)
+            and self.loss_agg_func is not masked_mean
+        ):
+            loss_agg = self.cfg.algorithm.get("loss_agg_func", "token-mean")
+            raise ValueError(
+                "algorithm.use_valid_token_scale=True requires "
+                f"algorithm.loss_agg_func='token-mean', got {loss_agg!r}."
+            )
 
     def _use_streaming_pipeline(self) -> bool:
         """MAFSDPActor gathers the full step batch instead of streaming chunks."""
@@ -414,7 +429,7 @@ class MAFSDPActor(FSDPActor):
         if old_logprobs is None:
             old_logprobs = (
                 m_batch.get("rollout_logprobs")
-                if self.cfg.algorithm.loss_type == "reinforce"
+                if self._is_reinforce_loss(self.cfg.algorithm)
                 else m_batch["rollout_logprobs"]
             )
         advantages = m_batch["advantages"] * m_batch["loss_scales"]
@@ -530,9 +545,11 @@ class MAFSDPActor(FSDPActor):
             global_batch, rollout_results = self.get_step_batch(input_channel)
         finally:
             self._payload_channels = None
-        assert (
-            "recomputed_logprobs" in global_batch or "rollout_logprobs" in global_batch
-        )
+        if not self._is_reinforce_loss(self.cfg.algorithm):
+            assert (
+                "recomputed_logprobs" in global_batch
+                or "rollout_logprobs" in global_batch
+            )
 
         global_batch = self.compute_advantages_and_returns(global_batch)
         global_batch["loss_scales"] = [

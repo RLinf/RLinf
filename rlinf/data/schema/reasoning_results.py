@@ -1034,12 +1034,21 @@ class DynamicRolloutResult:
                 for p, row in zip(self.prompt_lengths, self.rollout_logprobs)
             ]
         if self.rollout_topk_ids is not None:
+            k_ids = next((len(tok) for row in self.rollout_topk_ids for tok in row), 0)
             batch["rollout_topk_ids"] = [
-                torch.as_tensor(row, dtype=torch.long) for row in self.rollout_topk_ids
+                torch.as_tensor(row, dtype=torch.long)
+                if len(row) > 0
+                else torch.zeros((0, k_ids), dtype=torch.long)
+                for row in self.rollout_topk_ids
             ]
         if self.rollout_topk_logprobs is not None:
+            k_lps = next(
+                (len(tok) for row in self.rollout_topk_logprobs for tok in row), 0
+            )
             batch["rollout_topk_logprobs"] = [
                 torch.as_tensor(row, dtype=torch.float32)
+                if len(row) > 0
+                else torch.zeros((0, k_lps), dtype=torch.float32)
                 for row in self.rollout_topk_logprobs
             ]
         for key in (
@@ -1064,7 +1073,10 @@ class DynamicRolloutResult:
         result = {}
         for key, value in batch.items():
             if isinstance(value, list) and value and torch.is_tensor(value[0]):
-                if value[0].ndim == 1:
+                if key not in (
+                    "rollout_topk_ids",
+                    "rollout_topk_logprobs",
+                ) and all(item.ndim == 1 for item in value):
                     padded = batch_pad_to_fixed_len(
                         value, seq_length, pad_token if key == "input_ids" else 0
                     )
@@ -1206,12 +1218,10 @@ class DynamicRolloutResult:
         if not pack_map:
             return batch
 
-        if "rollout_topk_ids" in batch or "rollout_topk_logprobs" in batch:
-            return batch
-
         num_sequence = len(batch["idx_to_traj"])
         new_idx_to_traj = []
         split_params: dict[str, Union[torch.Tensor, list]] = {}
+        topk_keys = {"rollout_topk_ids", "rollout_topk_logprobs"}
         tensor_keys = [
             "input_ids",
             "attention_mask",
@@ -1223,6 +1233,8 @@ class DynamicRolloutResult:
             "recomputed_logprobs",
             "rollout_logprobs",
             "ref_logprobs",
+            "rollout_topk_ids",
+            "rollout_topk_logprobs",
             "rewards",
             "advantages",
             "values",
@@ -1247,7 +1259,9 @@ class DynamicRolloutResult:
             "idx_to_traj",
         ]
         for k, v in batch.items():
-            if k in tensor_keys:
+            if k in topk_keys:
+                split_params[k] = [row.clone() for row in v]
+            elif k in tensor_keys:
                 split_params[k] = (
                     [row.clone().unsqueeze(0) for row in v]
                     if k in token_keys
@@ -1316,6 +1330,25 @@ class DynamicRolloutResult:
                 ]
                 split_params["loss_scales"][suffix] = torch.stack(value).sum(dim=0)
 
+            # Fold per-response-token top-K heads across disjoint packed turns in
+            # ascending absolute token position order so they stay aligned with the
+            # merged response_mask.
+            for key in ("rollout_topk_ids", "rollout_topk_logprobs"):
+                if key not in split_params:
+                    continue
+                turn_positions = [
+                    split_params["response_mask"][idx]
+                    .squeeze(0)
+                    .nonzero(as_tuple=False)
+                    .flatten()
+                    for idx in idxes
+                ]
+                all_pos = torch.cat(turn_positions)
+                all_heads = torch.cat([split_params[key][idx] for idx in idxes], dim=0)
+                if all_pos.numel() > 0:
+                    all_heads = all_heads[torch.argsort(all_pos)]
+                split_params[key][suffix] = all_heads
+
             response_mask = [split_params["response_mask"][idx] for idx in idxes]
             split_params["response_mask"][suffix] = (
                 torch.stack(response_mask).sum(dim=0).bool()
@@ -1344,11 +1377,14 @@ class DynamicRolloutResult:
         packed_batch = {}
         for k, v in pack_params.items():
             assert k in tensor_keys, k
-            packed_batch[k] = (
-                [row.squeeze(0) for row in v]
-                if k in token_keys
-                else torch.cat(v, dim=0)
-            )
+            if k in topk_keys:
+                packed_batch[k] = v
+            else:
+                packed_batch[k] = (
+                    [row.squeeze(0) for row in v]
+                    if k in token_keys
+                    else torch.cat(v, dim=0)
+                )
         packed_batch["idx_to_traj"] = new_idx_to_traj
         num_sequence_after = len(new_idx_to_traj)
         folding_scale = context.get("folding_scale", [])
