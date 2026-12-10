@@ -544,7 +544,18 @@ class RolloutDataBalance(UserDict):
         dp_group: Optional[ProcessGroup],
         partitioning_tool: Callable,
     ) -> Self:
-        current_device = Worker.torch_platform.current_device()
+        use_collective = dp_world_size > 1 and dp_group is not None
+        is_gloo = use_collective and torch.distributed.get_backend(dp_group) == "gloo"
+        collective_device = (
+            torch.device("cpu")
+            if is_gloo
+            else torch.device(Worker.torch_platform.current_device())
+        )
+        output_device = (
+            torch.device("cpu")
+            if is_gloo and not Worker.torch_platform.is_available()
+            else collective_device
+        )
 
         # 1. Get local sample count
         current_num_samples = 0
@@ -553,9 +564,9 @@ class RolloutDataBalance(UserDict):
             if isinstance(first_tensor, torch.Tensor) and first_tensor.numel() > 0:
                 current_num_samples = first_tensor.size(0)
 
-        # 2. Calculate local token counts
+        # 2. Calculate local token counts on collective_device
         local_token_counts = torch.zeros(
-            current_num_samples, dtype=torch.int, device=current_device
+            current_num_samples, dtype=torch.int32, device=collective_device
         )
         if current_num_samples > 0 and "attention_mask" in rollout_batches:
             attn_mask = rollout_batches["attention_mask"]
@@ -563,200 +574,226 @@ class RolloutDataBalance(UserDict):
                 isinstance(attn_mask, torch.Tensor)
                 and attn_mask.size(0) == current_num_samples
             ):
-                local_token_counts = attn_mask.sum(dim=1).int()
+                local_token_counts = (
+                    attn_mask.to(collective_device).sum(dim=1).to(torch.int32)
+                )
 
-        # 3. Gather global information: sample counts from each rank
-        if dp_world_size > 1 and dp_group is not None:
-            # Multi-rank case: use all_gather_object
-            all_num_samples = [None] * dp_world_size
-            torch.distributed.all_gather_object(
-                all_num_samples, current_num_samples, group=dp_group
+        # 3. Gather sample counts across DP ranks via tensor collective
+        if use_collective:
+            local_n_t = torch.tensor(
+                [current_num_samples], dtype=torch.int64, device=collective_device
             )
+            all_n_t = torch.empty(
+                dp_world_size, dtype=torch.int64, device=collective_device
+            )
+            torch.distributed.all_gather_into_tensor(all_n_t, local_n_t, group=dp_group)
+            all_num_samples = all_n_t.tolist()
         else:
-            # Single-rank case:
             all_num_samples = [current_num_samples]
-
-        all_num_samples = [
-            int(num_samples) if num_samples is not None else 0
-            for num_samples in all_num_samples
-        ]
 
         global_total_samples = sum(all_num_samples)
         max_samples_rank = max(all_num_samples) if global_total_samples > 0 else 0
 
         # 4. Gather global token counts for all samples
         global_token_counts_list: list[int] = []
-        all_ranks_local_token_counts_list: list[list[int]] = [
-            [] for _ in range(dp_world_size)
-        ]
-
         if global_total_samples > 0:
             padded_local_tokens = torch.zeros(
-                max_samples_rank, dtype=torch.int, device=current_device
+                max_samples_rank, dtype=torch.int32, device=collective_device
             )
             if local_token_counts.numel() > 0:
                 padded_local_tokens[: local_token_counts.size(0)] = local_token_counts
 
-            all_padded_tokens_t = [
-                torch.empty_like(padded_local_tokens) for _ in range(dp_world_size)
-            ]
-            if dp_group and dp_world_size > 1:
-                all_padded_tokens_t = [
-                    torch.zeros(
-                        max_samples_rank, dtype=torch.int, device=current_device
-                    )
-                    for _ in range(dp_world_size)
-                ]
-                torch.distributed.all_gather(
-                    all_padded_tokens_t, padded_local_tokens, group=dp_group
+            if use_collective:
+                all_padded_tokens = torch.empty(
+                    dp_world_size * max_samples_rank,
+                    dtype=torch.int32,
+                    device=collective_device,
+                )
+                torch.distributed.all_gather_into_tensor(
+                    all_padded_tokens, padded_local_tokens, group=dp_group
+                )
+                all_padded_tokens = all_padded_tokens.view(
+                    dp_world_size, max_samples_rank
                 )
             else:
-                all_padded_tokens_t = [padded_local_tokens]
+                all_padded_tokens = padded_local_tokens.unsqueeze(0)
 
-            for i_rank in range(dp_world_size):
-                num_s_rank = all_num_samples[i_rank]
+            for i_rank, num_s_rank in enumerate(all_num_samples):
                 if num_s_rank > 0:
-                    rank_tokens = all_padded_tokens_t[i_rank][:num_s_rank].tolist()
-                    global_token_counts_list.extend(rank_tokens)
-                    all_ranks_local_token_counts_list[i_rank] = rank_tokens
+                    global_token_counts_list.extend(
+                        all_padded_tokens[i_rank, :num_s_rank].tolist()
+                    )
 
-        # 5. Calculate global sample indices assigned to current rank
-        my_assigned_global_indices: list[int] = []
-        all_ranks_assigned_tokens_after_balance: list[int] = [
-            0
-        ] * dp_world_size  # For rank 0 to print summary
-
+        # 5. Deterministically compute per-rank global index assignments
+        partitions_indices_all_ranks: list[list[int]] = [
+            [] for _ in range(dp_world_size)
+        ]
         if global_total_samples > 0:
             if not global_token_counts_list:
                 global_token_counts_list = [1] * global_total_samples
-
             k_partitions = min(global_total_samples, dp_world_size)
             if k_partitions > 0 and len(global_token_counts_list) >= k_partitions:
-                partitions_indices_all_ranks = partitioning_tool(
+                raw_partitions = partitioning_tool(
                     seqlen_list=global_token_counts_list,
                     k_partitions=k_partitions,
                     equal_size=True,
                 )
+                for r_idx in range(min(k_partitions, len(raw_partitions))):
+                    partitions_indices_all_ranks[r_idx] = list(raw_partitions[r_idx])
 
-                if dp_rank < k_partitions and dp_rank < len(
-                    partitions_indices_all_ranks
-                ):
-                    my_assigned_global_indices = partitions_indices_all_ranks[dp_rank]
+        my_assigned_global_indices = (
+            partitions_indices_all_ranks[dp_rank]
+            if dp_rank < len(partitions_indices_all_ranks)
+            else []
+        )
 
-                if dp_group and dp_world_size > 1:
-                    if dp_rank == 0:
-                        for r_idx in range(k_partitions):
-                            if r_idx < len(partitions_indices_all_ranks):
-                                rank_indices = partitions_indices_all_ranks[r_idx]
-                                all_ranks_assigned_tokens_after_balance[r_idx] = sum(
-                                    global_token_counts_list[g_idx]
-                                    for g_idx in rank_indices
-                                )
-
-        # 6. Get superset of all keys that appear on all DP ranks and sort them
-        local_keys = set(rollout_batches.keys())
-        all_keys_sets: list[Optional[set[str]]] = [None] * dp_world_size
-        if dp_group and dp_world_size > 1:
-            torch.distributed.all_gather_object(
-                all_keys_sets, local_keys, group=dp_group
-            )
+        # 6. Exchange tiny key/spec metadata (never full tensor payloads)
+        local_specs: dict[str, tuple[torch.dtype, list[int]]] = {}
+        for k, v in rollout_batches.items():
+            if isinstance(v, torch.Tensor):
+                local_specs[k] = (v.dtype, list(v.shape[1:]))
+        if use_collective:
+            all_specs: list[Optional[dict[str, tuple[torch.dtype, list[int]]]]] = [
+                None
+            ] * dp_world_size
+            torch.distributed.all_gather_object(all_specs, local_specs, group=dp_group)
         else:
-            all_keys_sets = [local_keys]
+            all_specs = [local_specs]
 
-        superset_keys = set().union(*(s for s in all_keys_sets if s is not None))
-        final_ordered_keys = sorted(superset_keys)
-
-        # 7. Gather all data from all ranks (CPU)
-        payload_cpu = {
-            k: v.cpu()
-            for k, v in rollout_batches.items()
-            if k in final_ordered_keys and isinstance(v, torch.Tensor)
-        }
-        all_payloads_cpu: list[Optional[dict[str, torch.Tensor]]] = [
-            None
-        ] * dp_world_size
-        if dp_group and dp_world_size > 1:
-            torch.distributed.all_gather_object(
-                all_payloads_cpu, payload_cpu, group=dp_group
-            )
-            remove_len = len(all_payloads_cpu) % dp_world_size
-            if remove_len > 0:
-                all_payloads_cpu = all_payloads_cpu[:-remove_len]
-        else:
-            all_payloads_cpu = [payload_cpu]
-
-        # 8. Rebuild global batch on CPU and record template specifications
-        global_batch_cpu: dict[str, torch.Tensor] = {}
         template_specs: dict[str, dict[str, Any]] = {}
-        if global_total_samples > 0:
-            for key in final_ordered_keys:
-                tensors_for_key = []
-                for i_rank, rank_payload in enumerate(all_payloads_cpu):
-                    if isinstance(rank_payload, dict) and all_num_samples[i_rank] > 0:
-                        tensor = rank_payload.get(key)
-                        if (
-                            isinstance(tensor, torch.Tensor)
-                            and tensor.numel() > 0
-                            and tensor.size(0) == all_num_samples[i_rank]
-                        ):
-                            tensors_for_key.append(tensor)
-                            if (
-                                key not in template_specs
-                            ):  # Store spec from first valid tensor
-                                template_specs[key] = {
-                                    "dtype": tensor.dtype,
-                                    "shape_suffix": list(tensor.shape[1:]),
-                                }
+        for rank_specs in all_specs:
+            if not rank_specs:
+                continue
+            for k, (dtype, shape_suffix) in rank_specs.items():
+                if k not in template_specs:
+                    template_specs[k] = {
+                        "dtype": dtype,
+                        "shape_suffix": shape_suffix,
+                    }
+        final_ordered_keys = sorted(template_specs.keys())
 
-                if tensors_for_key:
-                    try:
-                        cat_tensor = torch.cat(tensors_for_key, dim=0)
-                        global_batch_cpu[key] = cat_tensor
-                        if (
-                            key not in template_specs and cat_tensor.numel() > 0
-                        ):  # Update spec if first was empty
-                            template_specs[key] = {
-                                "dtype": cat_tensor.dtype,
-                                "shape_suffix": list(cat_tensor.shape[1:]),
-                            }
-                    except Exception:
-                        pass
-
-        # 9. Select data for current rank
-        final_rank_data: dict[str, torch.Tensor] = {}
-
-        def _create_empty_tensor_for_key(
-            k: str, specs: dict[str, dict[str, Any]], dev: torch.device
-        ) -> torch.Tensor:
-            spec = specs.get(k)
+        def _create_empty_tensor_for_key(k: str, dev: torch.device) -> torch.Tensor:
+            spec = template_specs.get(k)
             if spec:
                 return torch.empty(
                     [0] + spec["shape_suffix"], dtype=spec["dtype"], device=dev
                 )
             return torch.empty(0, dtype=torch.float32, device=dev)
 
-        if my_assigned_global_indices:
-            indices_cpu = torch.tensor(my_assigned_global_indices, dtype=torch.long)
-            for key in final_ordered_keys:
-                full_tensor = global_batch_cpu.get(key)
-                if (
-                    isinstance(full_tensor, torch.Tensor)
-                    and full_tensor.numel() > 0
-                    and full_tensor.size(0) == global_total_samples
-                ):
-                    try:
-                        final_rank_data[key] = full_tensor.index_select(
-                            0, indices_cpu
-                        ).to(current_device)
-                    except IndexError:
-                        final_rank_data[key] = _create_empty_tensor_for_key(
-                            key, template_specs, current_device
-                        )
-        else:
-            for key in final_ordered_keys:
-                final_rank_data[key] = _create_empty_tensor_for_key(
-                    key, template_specs, current_device
+        # 7. Single-rank fast path (no collective needed)
+        if not use_collective:
+            final_rank_data: dict[str, torch.Tensor] = {}
+            idx_t = (
+                torch.tensor(
+                    my_assigned_global_indices, dtype=torch.long, device=output_device
                 )
+                if my_assigned_global_indices
+                else None
+            )
+            for key in final_ordered_keys:
+                tensor = rollout_batches.get(key)
+                if (
+                    idx_t is not None
+                    and isinstance(tensor, torch.Tensor)
+                    and tensor.numel() > 0
+                    and tensor.size(0) == global_total_samples
+                ):
+                    final_rank_data[key] = tensor.to(output_device).index_select(
+                        0, idx_t
+                    )
+                else:
+                    final_rank_data[key] = _create_empty_tensor_for_key(
+                        key, output_device
+                    )
+            return cls(final_rank_data, ordered_keys_hint=final_ordered_keys)
+
+        # 8. Build exact all_to_all_single send/recv routing plan across DP ranks
+        rank_offsets = [0] * (dp_world_size + 1)
+        for r in range(dp_world_size):
+            rank_offsets[r + 1] = rank_offsets[r] + all_num_samples[r]
+        my_start, my_end = rank_offsets[dp_rank], rank_offsets[dp_rank + 1]
+
+        send_local_indices: list[int] = []
+        send_splits: list[int] = []
+        for dst in range(dp_world_size):
+            dst_local = [
+                g_idx - my_start
+                for g_idx in partitions_indices_all_ranks[dst]
+                if my_start <= g_idx < my_end
+            ]
+            send_splits.append(len(dst_local))
+            send_local_indices.extend(dst_local)
+
+        recv_splits: list[int] = []
+        recv_global_order: list[int] = []
+        for src in range(dp_world_size):
+            s_start, s_end = rank_offsets[src], rank_offsets[src + 1]
+            from_src = [
+                g_idx
+                for g_idx in my_assigned_global_indices
+                if s_start <= g_idx < s_end
+            ]
+            recv_splits.append(len(from_src))
+            recv_global_order.extend(from_src)
+
+        g_idx_to_recv_pos = {g_idx: pos for pos, g_idx in enumerate(recv_global_order)}
+        recv_perm = [g_idx_to_recv_pos[g_idx] for g_idx in my_assigned_global_indices]
+        needs_recv_reorder = recv_perm != list(range(len(recv_perm)))
+
+        send_perm_t = (
+            torch.tensor(send_local_indices, dtype=torch.long, device=collective_device)
+            if send_local_indices
+            else None
+        )
+        recv_perm_t = (
+            torch.tensor(recv_perm, dtype=torch.long, device=collective_device)
+            if needs_recv_reorder and recv_perm
+            else None
+        )
+        total_recv = sum(recv_splits)
+
+        # 9. Exchange each key directly via all_to_all_single (no CPU pickle)
+        final_rank_data = {}
+        for key in final_ordered_keys:
+            spec = template_specs[key]
+            dtype = spec["dtype"]
+            shape_suffix = spec["shape_suffix"]
+            local_tensor = rollout_batches.get(key)
+
+            if (
+                send_perm_t is not None
+                and isinstance(local_tensor, torch.Tensor)
+                and local_tensor.size(0) == current_num_samples
+            ):
+                send_buf = (
+                    local_tensor.to(collective_device)
+                    .index_select(0, send_perm_t)
+                    .contiguous()
+                )
+            else:
+                send_buf = torch.empty(
+                    [sum(send_splits)] + shape_suffix,
+                    dtype=dtype,
+                    device=collective_device,
+                )
+
+            recv_buf = torch.empty(
+                [total_recv] + shape_suffix, dtype=dtype, device=collective_device
+            )
+            torch.distributed.all_to_all_single(
+                recv_buf,
+                send_buf,
+                output_split_sizes=recv_splits,
+                input_split_sizes=send_splits,
+                group=dp_group,
+            )
+            if recv_perm_t is not None:
+                recv_buf = recv_buf.index_select(0, recv_perm_t)
+            final_rank_data[key] = (
+                recv_buf.to(output_device)
+                if recv_buf.device != output_device
+                else recv_buf
+            )
 
         return cls(final_rank_data, ordered_keys_hint=final_ordered_keys)
 

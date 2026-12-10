@@ -672,12 +672,21 @@ class MegatronWorker(MegatronModelManager, Worker):
             assert batch_size == self.total_batch_size_per_dp, (
                 f"DP Load balance is only available when a single batch contains all data, e.g., in collocated mode. But got {batch_size=} and {self.total_batch_size_per_dp=}."
             )
+        quadratic_weight = self.role_cfg.get(
+            "dp_balance_quadratic_weight",
+            1.0 / max(int(self.encoder_seq_length), 1),
+        )
+        partitioning_tool = (
+            partial(get_seqlen_balanced_partitions, quadratic_weight=quadratic_weight)
+            if quadratic_weight > 0.0
+            else get_seqlen_balanced_partitions
+        )
         batch = RolloutDataBalance.from_rollout_batches(
             rollout_batches=batch,
             dp_world_size=parallel_state.get_data_parallel_world_size(),
             dp_rank=parallel_state.get_data_parallel_rank(),
             dp_group=parallel_state.get_data_parallel_group(),
-            partitioning_tool=get_seqlen_balanced_partitions,
+            partitioning_tool=partitioning_tool,
         )
         return batch
 
