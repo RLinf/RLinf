@@ -319,7 +319,7 @@
    env.train.init_params.asset_root=<asset_root> \
    env.eval.init_params.asset_root=<asset_root>
 
-数值测试对照官方 SAPG 发布代码，检查聚合、GAE、leader 价值目标、损失和梯度。这份配置的网络结构、观测与价值归一化、奖励尺度、学习率调度、仿真后端和环境数量均与论文实验有差异。能否达到论文实验的收敛表现和成功率，需要单独开展学习效果实验验证。
+示例将 ``ppo_compat`` 设为 true，使用参考 PPO 的共享 ELU actor-critic、观测与价值归一化，以及按 KL 调节学习率。它仍使用 IsaacLab，环境数量更少，奖励缩放也与论文配置不同。当前训练曲线仍低于 PPO 基线，因此还不能说明它复现了论文的收敛表现。
 
 致谢
 ----------------------------------------

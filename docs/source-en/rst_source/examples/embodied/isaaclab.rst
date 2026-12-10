@@ -333,11 +333,11 @@ dependencies. Add these overrides to the training command:
    env.train.init_params.asset_root=<asset_root> \
    env.eval.init_params.asset_root=<asset_root>
 
-Numerical checks compare aggregation, GAE, leader value targets, loss and
-gradients with the official SAPG release. This recipe differs from the published
-experiment in network structure, observation and value normalization, reward
-scaling, learning-rate schedule, simulator and environment count. Equivalent
-convergence or success rates require separate learning experiments.
+The recipe sets ``ppo_compat`` to use the reference PPO's shared ELU actor-critic,
+observation and value normalization, and adaptive KL learning rate. It still uses
+IsaacLab, fewer environments, and different reward scaling than the paper setup.
+The current training curve remains below the PPO baseline, so this configuration
+does not establish paper-level convergence.
 
 Acknowledgements
 ----------------
