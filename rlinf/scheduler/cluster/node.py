@@ -290,6 +290,8 @@ class NodeProbe:
         cluster_num_nodes: int,
         cluster_cfg: Optional[ClusterConfig],
         existing_nodes: Optional[list[NodeInfo]] = None,
+        ignored_node_ids: Optional[set[str]] = None,
+        head_env_vars: Optional[dict[str, str]] = None,
     ):
         """Launch the HardwareEnumerator on the specified nodes."""
         from .cluster import Cluster
@@ -302,7 +304,12 @@ class NodeProbe:
         self._nodes: list[NodeInfo] = []
         self._cluster_cfg = cluster_cfg
 
-        node_infos = Cluster.get_alive_nodes()
+        ignored = ignored_node_ids or set()
+        node_infos = [
+            node_info
+            for node_info in Cluster.get_alive_nodes()
+            if node_info["NodeID"] not in ignored
+        ]
         num_nodes = len(node_infos)
         hardware_policy_modules = list(
             dict.fromkeys(policy.__module__ for policy in Hardware.policy_registry)
@@ -334,8 +341,20 @@ class NodeProbe:
             for probe in self._probes:
                 ray.kill(probe, no_restart=True)
 
+        if head_env_vars is not None:
+            # NodeProbe was invoked from a Manager actor whose runtime_env
+            # injects Manager.ENV_LIST (e.g. CLUSTER_NAMESPACE, RAY_ADDRESS)
+            # into child _RemoteNodeProbe actors. Strip those inherited keys
+            # from default_env_vars so Cluster.allocate does not mistakenly
+            # assume the target node's native raylet env already provides them.
+            from ..manager.manager import Manager
+
+            for node in self._nodes:
+                for key in Manager.ENV_LIST:
+                    node.default_env_vars.pop(key, None)
+
         self._sort_nodes(cluster_num_nodes)
-        self._configure_node_envs()
+        self._configure_node_envs(head_env_vars=head_env_vars)
         self._node_groups = self._build_node_groups()
         if existing_nodes is not None:
             self._nodes, self._node_groups = self.merge_node_snapshots(
@@ -502,7 +521,7 @@ class NodeProbe:
             )
         return merged_node_groups
 
-    def _configure_node_envs(self):
+    def _configure_node_envs(self, head_env_vars: Optional[dict[str, str]] = None):
         """Configure each node's environments based on the cluster configuration.
 
         The environment variables follow the following precedence, with the later ones overriding the previous ones if set:
@@ -518,7 +537,7 @@ class NodeProbe:
 
         # First find env vars set between ray start and RLinf initialization on the head node
         head_node_default_env_vars = self.head_node.default_env_vars
-        current_env_vars = os.environ
+        current_env_vars = head_env_vars if head_env_vars is not None else os.environ
         modified_env_vars = {}
         for key, value in current_env_vars.items():
             if (

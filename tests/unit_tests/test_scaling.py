@@ -4772,5 +4772,268 @@ class TestGlooShutdownCleansUp:
         assert p1.exitcode == 0, f"Rank 1 exited with {p1.exitcode}"
 
 
+class TestDynamicNodeJoinDiscovery:
+    """Regression tests for multi-node dynamic node join in NodeManager/NodeProbe/Cluster."""
+
+    @staticmethod
+    def _make_node(
+        node_rank: int,
+        ray_id: str,
+        node_ip: str,
+        default_env_vars: dict[str, str] | None = None,
+        env_vars: dict[str, str] | None = None,
+    ):
+        from rlinf.scheduler.cluster.node import NodeInfo
+        from rlinf.scheduler.hardware import HardwareInfo, HardwareResource
+
+        return NodeInfo(
+            node_rank=node_rank,
+            ray_id=ray_id,
+            node_ip=node_ip,
+            node_labels=[],
+            num_cpus=8,
+            hardware_resources=[
+                HardwareResource(
+                    type="Accelerator",
+                    infos=[
+                        HardwareInfo(type="Accelerator", model="NVIDIA_A100")
+                        for _ in range(4)
+                    ],
+                )
+            ],
+            default_env_vars=dict(default_env_vars or {}),
+            env_vars=dict(env_vars or {}),
+            python_interpreter_path="/usr/bin/python3",
+        )
+
+    def test_node_manager_discovers_joined_node_beyond_initial_num_nodes(self):
+        """NodeManager must discover nodes joining after startup even when requested_num_nodes > 0."""
+        from types import SimpleNamespace
+
+        from rlinf.scheduler.cluster import Cluster
+        from rlinf.scheduler.manager.node_manager import NodeManager
+
+        head = self._make_node(
+            0,
+            "node-head",
+            "10.0.0.1",
+            default_env_vars={"PATH": "/usr/bin"},
+            env_vars={"PATH": "/usr/bin", "PYTHONPATH": "/driver/repo"},
+        )
+        joined = self._make_node(1, "node-new", "10.0.0.2")
+
+        alive_nodes = [
+            {"NodeID": "node-head", "Alive": True},
+            {"NodeID": "node-startup-extra", "Alive": True},
+        ]
+        probe_calls: list[dict] = []
+
+        class _FakeProbe:
+            def __init__(
+                self,
+                cluster_num_nodes,
+                cluster_cfg,
+                existing_nodes=None,
+                ignored_node_ids=None,
+                head_env_vars=None,
+            ):
+                probe_calls.append(
+                    {
+                        "cluster_num_nodes": cluster_num_nodes,
+                        "existing_nodes": existing_nodes,
+                        "ignored_node_ids": set(ignored_node_ids or ()),
+                        "head_env_vars": dict(head_env_vars or {}),
+                    }
+                )
+                self.nodes = [head, joined]
+                self.node_groups = []
+
+        fake_lock_mgr = mock.MagicMock()
+
+        with (
+            mock.patch.object(NodeManager, "_start_monitor_thread"),
+            mock.patch.object(
+                Cluster, "get_alive_nodes", side_effect=lambda: list(alive_nodes)
+            ),
+            mock.patch("rlinf.scheduler.manager.node_manager.NodeProbe", _FakeProbe),
+            mock.patch(
+                "rlinf.scheduler.manager.node_manager.ray.get_runtime_context",
+                return_value=SimpleNamespace(get_node_id=lambda: "node-head"),
+            ),
+        ):
+            nm = NodeManager([head], [], None, requested_num_nodes=1)
+            nm._device_lock_manager = fake_lock_mgr
+
+            # Startup extra node stays ignored when membership has not changed.
+            nm._refresh_nodes_if_needed()
+            assert probe_calls == []
+
+            # A newly joined physical node triggers discovery with cluster_num_nodes=0.
+            alive_nodes.append({"NodeID": "node-new", "Alive": True})
+            nm._refresh_nodes_if_needed()
+
+        assert len(probe_calls) == 1
+        assert probe_calls[0]["cluster_num_nodes"] == 0
+        assert probe_calls[0]["ignored_node_ids"] == {"node-startup-extra"}
+        assert probe_calls[0]["head_env_vars"]["PYTHONPATH"] == "/driver/repo"
+        nodes, _, _ = nm.get_nodes()
+        assert [n.ray_id for n in nodes] == ["node-head", "node-new"]
+        fake_lock_mgr.ensure_capacity.assert_called_once_with(8)
+
+    def test_node_probe_strips_manager_env_and_preserves_head_env_vars(self):
+        """NodeProbe invoked from NodeManager must strip Manager.ENV_LIST from default_env_vars."""
+        from types import SimpleNamespace
+
+        from rlinf.scheduler.cluster import Cluster
+        from rlinf.scheduler.cluster.node import NodeProbe, _RemoteNodeProbe
+        from rlinf.scheduler.manager.manager import Manager
+
+        head_id = "a" * 56
+        ignored_id = "b" * 56
+        new_id = "c" * 56
+
+        head_node = self._make_node(
+            0,
+            head_id,
+            "10.0.0.1",
+            default_env_vars={
+                "PATH": "/usr/bin",
+                "CLUSTER_NAMESPACE": "rlinf",
+                "RAY_ADDRESS": "10.0.0.1:6379",
+            },
+        )
+        new_node = self._make_node(
+            1,
+            new_id,
+            "10.0.0.2",
+            default_env_vars={
+                "PATH": "/usr/bin",
+                "CLUSTER_NAMESPACE": "rlinf",
+                "RAY_ADDRESS": "10.0.0.1:6379",
+                "RLINF_NODE_RANK": "1",
+            },
+        )
+
+        fake_probes = [mock.MagicMock(name="probe0"), mock.MagicMock(name="probe1")]
+        probe_iter = iter(fake_probes)
+        remote_cls = mock.MagicMock()
+        remote_cls.options.return_value.remote.side_effect = lambda *a, **kw: next(
+            probe_iter
+        )
+
+        with (
+            mock.patch(
+                "rlinf.scheduler.cluster.node.ray.is_initialized",
+                return_value=True,
+            ),
+            mock.patch.object(
+                Cluster,
+                "get_alive_nodes",
+                return_value=[
+                    {"NodeID": head_id, "Alive": True},
+                    {"NodeID": ignored_id, "Alive": True},
+                    {"NodeID": new_id, "Alive": True},
+                ],
+            ),
+            mock.patch(
+                "rlinf.scheduler.cluster.node._RemoteNodeProbe",
+                remote_cls,
+            ),
+            mock.patch(
+                "rlinf.scheduler.cluster.node.ray.get",
+                return_value=[head_node, new_node],
+            ),
+            mock.patch("rlinf.scheduler.cluster.node.ray.kill"),
+            mock.patch(
+                "rlinf.scheduler.cluster.node.ray.get_runtime_context",
+                return_value=SimpleNamespace(get_node_id=lambda: head_id),
+            ),
+        ):
+            probe = NodeProbe(
+                0,
+                None,
+                ignored_node_ids={ignored_id},
+                head_env_vars={"PATH": "/usr/bin", "PYTHONPATH": "/shared/repo"},
+            )
+
+        assert _RemoteNodeProbe is not None
+        assert len(probe.nodes) == 2
+        for node in probe.nodes:
+            for key in Manager.ENV_LIST:
+                assert key not in node.default_env_vars
+            assert node.env_vars.get("PYTHONPATH") == "/shared/repo"
+
+    def test_cluster_allocate_retains_explicit_env_vars_matching_default(self):
+        """Cluster.allocate must keep explicitly passed env_vars even if default_env_vars matches."""
+        from rlinf.scheduler.cluster import Cluster, NodeGroupInfo
+
+        node = self._make_node(
+            1,
+            "c" * 56,
+            "10.0.0.2",
+            default_env_vars={
+                "CLUSTER_NAMESPACE": "rlinf",
+                "RAY_ADDRESS": "10.0.0.1:6379",
+                "UNCHANGED_VAR": "same",
+            },
+            env_vars={
+                "CLUSTER_NAMESPACE": "rlinf",
+                "RAY_ADDRESS": "10.0.0.1:6379",
+                "UNCHANGED_VAR": "same",
+            },
+        )
+        node_group = NodeGroupInfo(
+            label=NodeGroupInfo.DEFAULT_GROUP_LABEL,
+            nodes=[node],
+            hardware_type="Accelerator",
+        )
+        cluster = Cluster.__new__(Cluster)
+        cluster._node_manager = mock.MagicMock()
+        cluster._node_manager.get_nodes.return_value = ([node], [node_group], None)
+        cluster._runtime_code_sync_strip_roots = ()
+        cluster._ray_code_sync_fragment = None
+        cluster._distributed_log_collector = None
+
+        captured_options: dict = {}
+
+        class _FakeRemoteCls:
+            def options(self, **kwargs):
+                captured_options.update(kwargs)
+                return self
+
+            def remote(self, *args, **kwargs):
+                return "fake-actor"
+
+        with mock.patch(
+            "rlinf.scheduler.cluster.cluster.ray.remote",
+            return_value=_FakeRemoteCls(),
+        ):
+            cluster.allocate(
+                cls=object,
+                worker_name="RolloutGroup:1",
+                worker_rank=1,
+                node_rank=1,
+                max_concurrency=None,
+                env_vars={
+                    "CLUSTER_NAMESPACE": "rlinf",
+                    "RAY_ADDRESS": "10.0.0.1:6379",
+                },
+                node_group_label=NodeGroupInfo.DEFAULT_GROUP_LABEL,
+                disable_distributed_log=True,
+                cls_args=(),
+                cls_kwargs={},
+            )
+
+        sent_env = captured_options["runtime_env"]["env_vars"]
+        assert sent_env["CLUSTER_NAMESPACE"] == "rlinf"
+        assert sent_env["RAY_ADDRESS"] == "10.0.0.1:6379"
+        assert "UNCHANGED_VAR" not in sent_env
+
+    def test_worker_repr_safe_before_init_completes(self):
+        """Worker.__repr__ must not raise AttributeError when init fails early."""
+        bare_worker = Worker.__new__(Worker)
+        assert repr(bare_worker) == "Worker(rank=?)"
+
+
 if __name__ == "__main__":
     pytest.main(["-v", __file__])

@@ -930,10 +930,11 @@ class Cluster:
                 merged_env_vars,
                 self._runtime_code_sync_strip_roots,
             )
+        explicit_env_keys = set(env_vars.keys()) | set(cfg_node_env_vars.keys())
         runtime_env_vars = {
             key: value
             for key, value in merged_env_vars.items()
-            if node.default_env_vars.get(key) != value
+            if key in explicit_env_keys or node.default_env_vars.get(key) != value
         }
         runtime_env_worker = Cluster._combine_ray_runtime_env(
             Cluster._job_code_sync_fragment_for_child_runtime_env(

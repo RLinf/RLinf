@@ -57,6 +57,9 @@ class NodeManager(Manager):
         self._cluster_cfg = cluster_cfg
         self._device_lock_manager = None
         self._alive_node_ids = {node.ray_id for node in nodes if node.alive}
+        self._ignored_startup_node_ids = {
+            node["NodeID"] for node in Cluster.get_alive_nodes() if node["Alive"]
+        } - self._alive_node_ids
         self._start_monitor_thread()
 
     def get_nodes(self):
@@ -120,7 +123,9 @@ class NodeManager(Manager):
         """Refresh node metadata when Ray membership changes."""
         current_alive_nodes = Cluster.get_alive_nodes()
         current_alive_node_ids = {
-            node["NodeID"] for node in current_alive_nodes if node["Alive"]
+            node["NodeID"]
+            for node in current_alive_nodes
+            if node["Alive"] and node["NodeID"] not in self._ignored_startup_node_ids
         }
         with self._state_lock:
             if current_alive_node_ids == self._alive_node_ids:
@@ -165,14 +170,21 @@ class NodeManager(Manager):
         cluster_cfg: Optional[ClusterConfig],
     ) -> tuple[list[NodeInfo], list[NodeGroupInfo]]:
         """Refresh node metadata directly from Ray."""
-        probe_num_nodes = (
-            0 if self._requested_num_nodes == 0 else self._requested_num_nodes
-        )
         with self._state_lock:
             previous_nodes = list(self._nodes)
+        head_ray_id = ray.get_runtime_context().get_node_id()
+        prev_head = next(
+            (node for node in previous_nodes if node.ray_id == head_ray_id),
+            None,
+        )
+        head_env_vars = prev_head.env_vars if prev_head is not None else None
+        # Pass cluster_num_nodes=0 so dynamically joined nodes beyond the
+        # initial cluster.num_nodes are discovered rather than truncated.
         node_probe = NodeProbe(
-            probe_num_nodes,
+            0,
             cluster_cfg,
             existing_nodes=previous_nodes,
+            ignored_node_ids=self._ignored_startup_node_ids,
+            head_env_vars=head_env_vars,
         )
         return node_probe.nodes, node_probe.node_groups

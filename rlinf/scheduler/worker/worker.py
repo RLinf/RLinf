@@ -2504,4 +2504,6 @@ class Worker(metaclass=WorkerMeta):
 
     def __repr__(self):
         """Return a string representation of the Worker."""
-        return f"{self._group_name}(rank={self._rank})"
+        group_name = getattr(self, "_group_name", self.__class__.__name__)
+        rank = getattr(self, "_rank", "?")
+        return f"{group_name}(rank={rank})"
