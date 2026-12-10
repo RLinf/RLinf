@@ -44,13 +44,13 @@ def _load_extension_module() -> None:
     ):
         return
     from rlinf.scheduler.cluster.utils import (
-        _LOADING_EXT_MODULES,
+        _LOADED_EXT_MODULES,
         load_user_extension_module,
     )
 
     load_user_extension_module()
     mod = sys.modules.get(ext_name)
-    if mod is not None and mod not in _LOADING_EXT_MODULES:
+    if mod is not None and mod in _LOADED_EXT_MODULES:
         _LOADED_EXT_CACHE = (ext_name, mod)
 
 

@@ -231,7 +231,7 @@
          export PYTHONPATH="/path/to/ext_parent:${PYTHONPATH}"
          export RLINF_EXT_MODULE=my_pkg.rlinf_ext
 
-      如果模拟器不支持挂起和恢复，传入 ``supports_offload=False``；需要自定义配置校验或覆盖内置环境时，传入 ``validate_cfg`` 或 ``force=True``\ （完整参数见 :doc:`../reference/api/env`\ ）。
+如果模拟器不支持挂起和恢复，传入 ``supports_offload=False``；需要自定义配置校验或覆盖内置环境时，传入 ``validate_cfg`` 或 ``force=True``\ （完整参数见 :doc:`../reference/api/env`\ ）。
 
 4. 添加 Hydra 配置预设
 ----------------------
@@ -252,11 +252,11 @@
      save_video: false
      video_base_dir: ${runner.logger.log_path}/video/train
 
-在具身 RL YAML 配置的 defaults 列表中引用该预设（``env/train: point_reach``\ ），或在命令行直接覆盖（外部仓库环境需先导出 ``RLINF_EXT_MODULE``\ ）：
+在具身 RL YAML 配置的 defaults 列表中引用该预设（``- env/point_reach@env.train``\ ），或在命令行直接覆盖（外部仓库环境需先导出 ``RLINF_EXT_MODULE``\ ）：
 
 .. code-block:: bash
 
-   RLINF_EXT_MODULE=my_pkg.rlinf_ext bash examples/embodiment/run_embodiment.sh <config_name> env/train=point_reach
+   RLINF_EXT_MODULE=my_pkg.rlinf_ext bash examples/embodiment/run_embodiment.sh <config_name> env@env.train=point_reach
 
 5. 在本地 CPU 上验证
 --------------------

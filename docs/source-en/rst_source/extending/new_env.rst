@@ -231,7 +231,7 @@ If your simulator uses policy actions directly, omit ``prepare_actions`` and RLi
          export PYTHONPATH="/path/to/ext_parent:${PYTHONPATH}"
          export RLINF_EXT_MODULE=my_pkg.rlinf_ext
 
-      Pass ``supports_offload=False`` if your simulator cannot suspend and resume, ``validate_cfg`` for custom config checks, or ``force=True`` to override a built-in env (see :doc:`../reference/api/env`).
+Pass ``supports_offload=False`` if your simulator cannot suspend and resume, ``validate_cfg`` for custom config checks, or ``force=True`` to override a built-in env (see :doc:`../reference/api/env`).
 
 4. Add a Hydra Configuration Preset
 -----------------------------------
@@ -252,11 +252,11 @@ Create a Hydra preset at ``examples/embodiment/config/env/point_reach.yaml`` wit
      save_video: false
      video_base_dir: ${runner.logger.log_path}/video/train
 
-Reference the preset in an embodied RL YAML defaults list (``env/train: point_reach``) or override it on the command line (export ``RLINF_EXT_MODULE`` first for out-of-tree envs):
+Reference the preset in an embodied RL YAML defaults list (``- env/point_reach@env.train``) or override it on the command line (export ``RLINF_EXT_MODULE`` first for out-of-tree envs):
 
 .. code-block:: bash
 
-   RLINF_EXT_MODULE=my_pkg.rlinf_ext bash examples/embodiment/run_embodiment.sh <config_name> env/train=point_reach
+   RLINF_EXT_MODULE=my_pkg.rlinf_ext bash examples/embodiment/run_embodiment.sh <config_name> env@env.train=point_reach
 
 5. Verify Locally on CPU
 ------------------------

@@ -1744,6 +1744,9 @@ def test_register_env_via_ext_module_validate_cfg_and_env_worker(monkeypatch):
         assert all(isinstance(env, _ExtSimEnv) for env in envs)
         assert created == [(env_name, 1, 2, 4), (env_name, 1, 3, 4)]
     finally:
+        import rlinf.envs as envs_mod
+
+        envs_mod._LOADED_EXT_CACHE = None
         _ENV_REGISTRY.pop(env_name, None)
         SupportedEnvType.envs.pop(env_name, None)
         _ENV_REGISTRY["maniskill"] = prev_maniskill_reg
@@ -2107,12 +2110,14 @@ def test_unloaded_ext_module_override_concurrency_and_cache(tmp_path, monkeypatc
         monkeypatch.setenv("RLINF_EXT_MODULE", concurrent_mod)
         mod_obj = __import__(concurrent_mod)
         results = {}
+        b_entering = threading.Event()
 
         def _worker_a():
             results["a"] = get_env_registration("concurrent_ext_env")
 
         def _worker_b():
             assert mod_obj.ENTERED.wait(timeout=5.0)
+            b_entering.set()
             results["b"] = get_env_registration("concurrent_ext_env")
 
         thread_a = threading.Thread(target=_worker_a)
@@ -2120,12 +2125,24 @@ def test_unloaded_ext_module_override_concurrency_and_cache(tmp_path, monkeypatc
         thread_a.start()
         thread_b.start()
         assert mod_obj.ENTERED.wait(timeout=5.0)
+        assert b_entering.wait(timeout=5.0)
         mod_obj.RELEASE.set()
         thread_a.join(timeout=5.0)
         thread_b.join(timeout=5.0)
         assert not thread_a.is_alive() and not thread_b.is_alive()
         assert mod_obj.CALLS == 1
         assert results["a"] is not None and results["b"] is results["a"]
+
+        # A module whose register() raises must not poison _LOADED_EXT_CACHE.
+        broken_mod = "test_ext_broken_env_mod"
+        (tmp_path / f"{broken_mod}.py").write_text(
+            "def register():\n    raise RuntimeError('broken ext')\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("RLINF_EXT_MODULE", broken_mod)
+        envs_mod._LOADED_EXT_CACHE = None
+        assert get_env_registration("libero") is not None
+        assert envs_mod._LOADED_EXT_CACHE is None
 
         # Production startup order: validate_embodied_cfg calls load_user_extension_module()
         # first while register() does a re-entrant lookup without force=True.
@@ -2168,6 +2185,7 @@ def test_unloaded_ext_module_override_concurrency_and_cache(tmp_path, monkeypatc
         for mod_name in (
             ext_mod,
             concurrent_mod,
+            "test_ext_broken_env_mod",
             "test_ext_startup_order_env_mod",
         ):
             sys.modules.pop(mod_name, None)

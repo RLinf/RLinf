@@ -2131,6 +2131,24 @@ def validate_embodied_cfg(cfg):
             "reuse across environments."
         )
 
+    # Validate registered env hooks and offload capabilities before touching Cluster().
+    with open_dict(cfg):
+        env_block = cfg.get("env", None) or {}
+        env_cfgs = {
+            **EnvLayout.env_cfgs(env_block.get("train", None), "env.train"),
+            **EnvLayout.env_cfgs(env_block.get("eval", None), "env.eval"),
+        }
+        for env_path, env_cfg in env_cfgs.items():
+            env_type = SupportedEnvType(env_cfg.env_type)
+            registration = get_env_registration(env_type)
+            if registration is not None and not registration.supports_offload:
+                assert not env_cfg.get("enable_offload", False), (
+                    f"{env_path}.enable_offload must be false for {env_type.value}; "
+                    "this environment does not support offload suspend/resume."
+                )
+            if registration is not None and registration.validate_cfg is not None:
+                registration.validate_cfg(cfg, env_path, env_cfg)
+
     # process num-envs
     component_placement = HybridComponentPlacement(cfg, Cluster())
     stage_num = cfg.rollout.pipeline_stage_num
@@ -2438,18 +2456,6 @@ def validate_embodied_cfg(cfg):
         ) and not any(
             env_cfg.get("enable_offload", False) for env_cfg in train_env_cfgs.values()
         )
-        eval_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("eval", None), "env.eval")
-        env_cfgs = {**train_env_cfgs, **eval_env_cfgs}
-        for env_path, env_cfg in env_cfgs.items():
-            env_type = SupportedEnvType(env_cfg.env_type)
-            registration = get_env_registration(env_type)
-            if registration is not None and not registration.supports_offload:
-                assert not env_cfg.get("enable_offload", False), (
-                    f"{env_path}.enable_offload must be false for {env_type.value}; "
-                    "this environment does not support offload suspend/resume."
-                )
-            if registration is not None and registration.validate_cfg is not None:
-                registration.validate_cfg(cfg, env_path, env_cfg)
 
     if model_type == SupportedModel.SUPERMIMIC:
         from rlinf.algorithms.supermimic.validate import (
