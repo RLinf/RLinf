@@ -337,6 +337,8 @@ JAX 对齐与收敛关键配置
         - 真机 Franka
       * - ``pi05_dualarx5_tcp_rot6d``
         - 真机双臂 ARX X5
+      * - ``pi05_ur5e``
+        - 真机 UR5e
       * - ``pi05_yam_joint``
         - 真机双臂 YAM
       * - ``pi05_so101_joint``

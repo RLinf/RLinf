@@ -157,6 +157,9 @@ RealWorld 评测
       * - ``realworld_dual_yam_openpi_pi05_eval.yaml``
         - Dual YAM（双节点）
         - π₀.₅
+      * - ``realworld_ur5e_openpi_pi05_eval.yaml``
+        - :doc:`UR5e <../../examples/embodied/ur5e>`\ （单机）
+        - π₀.₅
 
    真机配置需重点核对以下字段：
 
@@ -167,11 +170,11 @@ RealWorld 评测
       * - 字段
         - 说明
       * - ``cluster.node_groups`` / ``component_placement``
-        - 填写 ``robot_ip`` 并让 ``node_ranks`` 与各节点的 ``RLINF_NODE_RANK`` 对齐（``env`` 在控制节点，``rollout`` 在 GPU 节点）。
+        - 将 ``node_ranks`` 与各主机的 ``RLINF_NODE_RANK`` 对齐。UR5e 的 ``robot_ip`` 和 ``camera_serials`` 填在节点组的 ``hardware.configs`` 条目中。
       * - ``env.eval.override_cfg``
-        - 设置 ``camera_serials``、``task_description``\ （须与 SFT 一致）与 ``target_ee_pose``\ （``FrankaEnv-v1`` 还需 ``reset_ee_pose`` 与位姿限位）。
+        - ``task_description`` 与 SFT 保持一致。相机映射、复位位姿和工作空间范围按对应任务指南填写。
       * - ``rollout.model.model_path`` / ``runner.ckpt_path``
-        - 含 ``norm_stats.json`` 的基座模型目录与可选 SFT ``full_weights.pt``；``rollout.model.openpi.config_name`` 须与训练一致。
+        - PnP 可通过 ``runner.ckpt_path`` 为基座模型加载 SFT 权重。UR5e 的 ``rollout.model.model_path`` 指向 SFT checkpoint 目录。两者都可通过 ``rollout.model.openpi_data.norm_stats_path`` 指定训练时使用的归一化统计文件。
       * - ``env.eval.rollout_epoch`` / ``max_steps_per_rollout_epoch``
         - 评测轮数与每轮步数上限；``max_steps_per_rollout_epoch`` 须为 ``rollout.model.num_action_chunks`` 的整数倍。
       * - ``env.eval.teleop``
@@ -192,7 +195,7 @@ RealWorld 评测
      - 处理
    * - 节点拓扑或 rank 不匹配
      - ``env`` worker 须运行在直连 Franka 的节点，且 ``node_ranks`` 与 ``RLINF_NODE_RANK`` 一致。
-   * - 相机未检测到
+   * - Franka 相机未检测到
      - 在控制节点运行 ``python -m toolkits.realworld_check.test_franka_camera``，核对 ``env.eval.override_cfg.camera_serials``。
    * - 机械臂动作异常
      - 确认 ``norm_stats.json`` 与训练一致，并核对 ``rollout.model.openpi.config_name`` 匹配对应权重。
