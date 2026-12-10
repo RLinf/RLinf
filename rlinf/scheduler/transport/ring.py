@@ -180,7 +180,9 @@ class StagingRingBuffer:
                 self._head = end
             else:
                 tail = self._slots[0].start
-                if self._head >= tail:
+                if self._head == tail:
+                    return None
+                if self._head > tail:
                     if self._head + size <= self.capacity_bytes:
                         start = self._head
                         end = start + size

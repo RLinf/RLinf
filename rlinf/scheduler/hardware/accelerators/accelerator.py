@@ -23,7 +23,7 @@ from omegaconf import ListConfig
 from ..hardware import Hardware, HardwareConfig, HardwareInfo, HardwareResource
 
 if TYPE_CHECKING:
-    from ...collective import CollectiveGroupOptions
+    from ...connection import ConnectionOptions
 
 
 # ---------------------------------------------------------------------------
@@ -248,11 +248,11 @@ class AcceleratorManager:
         raise NotImplementedError
 
     @staticmethod
-    def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):
+    def get_accel_pg_options(options: Optional["ConnectionOptions"]):
         """Get the accelerator CCL process group options.
 
         Args:
-            options (Optional[CollectiveGroupOptions]): The options for the collective group.
+            options (Optional[ConnectionOptions]): The options for the connection.
 
         Returns:
             Optional[dist.ProcessGroup.Options]: The accelerator CCL process group options.
@@ -515,7 +515,7 @@ class AcceleratorUtil:
 
     @staticmethod
     def get_accel_pg_options(
-        accelerator_type: AcceleratorType, options: Optional["CollectiveGroupOptions"]
+        accelerator_type: AcceleratorType, options: Optional["ConnectionOptions"]
     ):
         """Get the accelerator CCL process group options based on the accelerator type."""
         if accelerator_type == AcceleratorType.NO_ACCEL:

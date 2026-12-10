@@ -20,14 +20,12 @@ import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
-from ray._private.accelerators.npu import NPUAcceleratorManager
-
 from .accelerator import AcceleratorManager, AcceleratorType, ProfileConfig
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from ...collective import CollectiveGroupOptions
+    from ...connection import ConnectionOptions
 
 
 @AcceleratorManager.register_profiling_config(AcceleratorType.NPU)
@@ -157,6 +155,8 @@ class AscendNPUManager(AcceleratorManager):
     @staticmethod
     def get_num_devices():
         """Get the number of Ascend NPU devices on the node."""
+        from ray._private.accelerators.npu import NPUAcceleratorManager
+
         return NPUAcceleratorManager.get_current_node_num_accelerators()
 
     @staticmethod
@@ -167,6 +167,8 @@ class AscendNPUManager(AcceleratorManager):
     @staticmethod
     def get_accelerator_model():
         """Get the model of the Ascend NPU."""
+        from ray._private.accelerators.npu import NPUAcceleratorManager
+
         return NPUAcceleratorManager.get_current_node_accelerator_type()
 
     @staticmethod
@@ -246,6 +248,6 @@ class AscendNPUManager(AcceleratorManager):
         install_npu_fused_rotary()
 
     @staticmethod
-    def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):
+    def get_accel_pg_options(options: Optional["ConnectionOptions"]):
         """Get the accelerator CCL process group options."""
         return None

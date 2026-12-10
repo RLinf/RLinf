@@ -31,11 +31,11 @@ import torch
 import yaml
 from aiohttp import web
 
-from rlinf.scheduler.transport import (
+from rlinf.scheduler import (
     BinaryFrameCodec,
-    BinaryWebSocket,
     CompressionCodec,
-    HTTPTransportServer,
+    HTTPServer,
+    WebSocketBinaryStream,
 )
 from rlinf.utils.logging import get_logger
 
@@ -217,8 +217,6 @@ class EnvServeConfig:
 class EnvServer:
     """Standalone pre-warmed HTTP + WebSocket binary-frame environment server."""
 
-    STEP_RESULT_WIRE_TAG: ClassVar[str] = "__rlinf_step_result__"
-
     @staticmethod
     def _is_numeric_nested_list(obj: Any) -> bool:
         if isinstance(obj, (int, float)) and not isinstance(obj, bool):
@@ -226,23 +224,6 @@ class EnvServer:
         if isinstance(obj, list) and obj:
             return EnvServer._is_numeric_nested_list(obj[0])
         return False
-
-    @classmethod
-    def _step_result_to_wire(cls, res: Any, *, tag: bool = True) -> Any:
-        if isinstance(res, StepResult):
-            out: dict[str, Any] = {
-                "observation": res.observation,
-                "reward": res.reward,
-                "done": res.done,
-                "truncated": res.truncated,
-                "info": res.info,
-            }
-            if tag:
-                out[cls.STEP_RESULT_WIRE_TAG] = True
-            return out
-        if isinstance(res, list):
-            return [cls._step_result_to_wire(item, tag=tag) for item in res]
-        return res
 
     def __init__(
         self,
@@ -264,7 +245,8 @@ class EnvServer:
             else max(0.05, min(lease_ttl_s / 2.0, 15.0))
         )
         self._codec = BinaryFrameCodec(compression=compression)
-        self._http = HTTPTransportServer(host=host, port=port, codec=self._codec)
+        self._codec.register_dataclass(StepResult)
+        self._http = HTTPServer(host=host, port=port, codec=self._codec)
         self._leases: dict[str, EnvSession] = {}
         self._lease_owner: dict[str, str] = {}
         self._client_last_seen: dict[str, float] = {}
@@ -479,45 +461,35 @@ class EnvServer:
                 )
             return {"leases": out}
 
-        async def _reset_frame(payload: dict[str, Any], request: web.Request) -> Any:
-            tag = request.content_type == BinaryFrameCodec.CONTENT_TYPE
+        async def _reset_frame(payload: dict[str, Any]) -> Any:
             self._touch_client(payload.get("client_id"))
             if payload.get("batch"):
-                res = await self.pool.reset(
+                return await self.pool.reset(
                     seed=payload.get("seed"), tasks=payload.get("tasks")
                 )
-                return self._step_result_to_wire(res, tag=tag)
             lease_id = str(payload["lease_id"])
             sess = self._leases.get(lease_id)
             if sess is None:
                 raise web.HTTPNotFound(text=f"Unknown lease {lease_id!r}")
-            res = await sess.reset(task=payload.get("task"), seed=payload.get("seed"))
-            return self._step_result_to_wire(res, tag=tag)
+            return await sess.reset(task=payload.get("task"), seed=payload.get("seed"))
 
-        async def _step_frame(payload: dict[str, Any], request: web.Request) -> Any:
-            tag = request.content_type == BinaryFrameCodec.CONTENT_TYPE
+        async def _step_frame(payload: dict[str, Any]) -> Any:
             self._touch_client(payload.get("client_id"))
             if payload.get("batch"):
                 actions = payload["actions"]
-                if not tag and self._is_numeric_nested_list(actions):
+                if self._is_numeric_nested_list(actions):
                     actions = torch.as_tensor(actions, dtype=torch.float32)
-                res = await self.pool.step(actions)
-                return self._step_result_to_wire(res, tag=tag)
+                return await self.pool.step(actions)
             lease_id = str(payload["lease_id"])
             sess = self._leases.get(lease_id)
             if sess is None:
                 raise web.HTTPNotFound(text=f"Unknown lease {lease_id!r}")
-            res = await sess.step(payload["action"])
-            return self._step_result_to_wire(res, tag=tag)
+            return await sess.step(payload["action"])
 
-        async def _chunk_step_frame(
-            payload: dict[str, Any], request: web.Request
-        ) -> Any:
+        async def _chunk_step_frame(payload: dict[str, Any]) -> Any:
             self._touch_client(payload.get("client_id"))
             actions = payload["actions"]
-            if request.content_type != BinaryFrameCodec.CONTENT_TYPE and isinstance(
-                actions, list
-            ):
+            if self._is_numeric_nested_list(actions):
                 actions = torch.as_tensor(actions, dtype=torch.float32)
             return await self.pool.chunk_step(actions)
 
@@ -533,10 +505,7 @@ class EnvServer:
             await self.pool.set_is_start(bool(body.get("value", True)))
             return {"ok": True}
 
-        async def _put_file_frame(
-            payload: dict[str, Any], request: web.Request
-        ) -> dict[str, Any]:
-            del request
+        async def _put_file_frame(payload: dict[str, Any]) -> dict[str, Any]:
             self._touch_client(payload.get("client_id"))
             lease_id = str(payload["lease_id"])
             sess = self._leases.get(lease_id)
@@ -554,10 +523,7 @@ class EnvServer:
             await sess.put_file(str(payload["rel_path"]), raw_content)
             return {"ok": True}
 
-        async def _get_file_frame(
-            payload: dict[str, Any], request: web.Request
-        ) -> dict[str, Any]:
-            del request
+        async def _get_file_frame(payload: dict[str, Any]) -> dict[str, Any]:
             self._touch_client(payload.get("client_id"))
             lease_id = str(payload["lease_id"])
             sess = self._leases.get(lease_id)
@@ -566,11 +532,10 @@ class EnvServer:
             content = await sess.get_file(str(payload["rel_path"]))
             return {"content": content}
 
-        async def _ws_stream(ws: BinaryWebSocket, request: web.Request) -> None:
-            del request
+        async def _ws_stream(ws: WebSocketBinaryStream) -> None:
             while True:
                 try:
-                    msg = await ws.recv_frame()
+                    msg = await ws.recv()
                 except EOFError:
                     break
                 self._touch_client(msg.get("client_id"))
@@ -578,16 +543,16 @@ class EnvServer:
                 try:
                     if op == "step":
                         res = await self.pool.step(msg["actions"])
-                        await ws.send_frame(self._step_result_to_wire(res))
+                        await ws.send(res)
                     elif op == "reset":
                         res = await self.pool.reset(
                             seed=msg.get("seed"), tasks=msg.get("tasks")
                         )
-                        await ws.send_frame(self._step_result_to_wire(res))
+                        await ws.send(res)
                     else:
-                        await ws.send_frame({"error": f"unknown op {op!r}"})
+                        await ws.send({"error": f"unknown op {op!r}"})
                 except Exception as exc:
-                    await ws.send_frame({"error": str(exc)})
+                    await ws.send({"error": str(exc)})
 
         self._http.add_json_route("GET", "/health", _health)
         self._http.add_json_route("POST", "/acquire", _acquire)
@@ -606,7 +571,7 @@ class EnvServer:
         self._http.add_frame_route("/chunk_step", _chunk_step_frame)
         self._http.add_frame_route("/put_file", _put_file_frame)
         self._http.add_frame_route("/get_file", _get_file_frame)
-        self._http.add_ws_route("/ws", _ws_stream)
+        self._http.add_ws_frame_route("/ws", _ws_stream)
 
     async def start(self) -> None:
         """Start and pre-warm the underlying pool, then begin serving HTTP."""
@@ -627,7 +592,7 @@ class EnvServer:
                 await self._reaper_task
             self._reaper_task = None
         try:
-            await self._http.stop()
+            await self._http.close()
         finally:
             for lease_id, sess in list(self._leases.items()):
                 try:

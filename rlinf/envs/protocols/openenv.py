@@ -22,7 +22,7 @@ from typing import Any
 
 import yaml
 
-from rlinf.scheduler.transport import HTTPTransportClient
+from rlinf.scheduler import HTTPClient
 
 from ..manifest import EnvManifest
 from ..session import EnvSession, EnvState, StepResult, ToolResult, ToolSchema
@@ -40,7 +40,7 @@ class OpenEnvAdapter:
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._env_name = env_name
-        self._client = HTTPTransportClient(self._base_url, timeout_s=timeout_s)
+        self._client = HTTPClient(self._base_url, timeout_s=timeout_s)
 
     @staticmethod
     def parse_yaml(
@@ -179,4 +179,4 @@ class OpenEnvAdapter:
 
     async def aclose(self) -> None:
         """Close the underlying HTTP transport client."""
-        await self._client.aclose()
+        await self._client.close()

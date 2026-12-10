@@ -24,12 +24,10 @@ from dataclasses import dataclass
 from functools import cache
 from typing import TYPE_CHECKING, ClassVar, Optional
 
-from ray._private.accelerators.amd_gpu import AMDGPUAcceleratorManager
-
 from .accelerator import AcceleratorManager, AcceleratorType, ProfileConfig
 
 if TYPE_CHECKING:
-    from ...collective import CollectiveGroupOptions
+    from ...connection import ConnectionOptions
 
 logger = logging.getLogger(__name__)
 
@@ -341,6 +339,8 @@ class AMDGPUManager(AcceleratorManager):
     @staticmethod
     def get_num_devices():
         """Get the number of AMD GPU devices on the node."""
+        from ray._private.accelerators.amd_gpu import AMDGPUAcceleratorManager
+
         return AMDGPUAcceleratorManager.get_current_node_num_accelerators()
 
     @staticmethod
@@ -351,6 +351,8 @@ class AMDGPUManager(AcceleratorManager):
     @staticmethod
     def get_accelerator_model():
         """Get the model of the AMD GPU."""
+        from ray._private.accelerators.amd_gpu import AMDGPUAcceleratorManager
+
         return AMDGPUAcceleratorManager.get_current_node_accelerator_type()
 
     @staticmethod
@@ -482,7 +484,7 @@ class AMDGPUManager(AcceleratorManager):
         return "cuda"
 
     @staticmethod
-    def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):
+    def get_accel_pg_options(options: Optional["ConnectionOptions"]):
         """Get the accelerator CCL process group options."""
         from torch.distributed import ProcessGroupNCCL
 

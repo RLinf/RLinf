@@ -12,61 +12,56 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Lightweight Ray-independent transport primitives for RLinf.
+"""Unified dual-plane transport layer (zero Ray, zero aiohttp)."""
 
-Provides zero-pickle binary frame encoding, pooled HTTP/WebSocket transport,
-and same-node POSIX shared-memory tensor pools shared by ``EnvPool``,
-server-mode rollout workers, and agentic services.
-"""
-
+from .accel_plane import AccelPlane
+from .buffer_pool import BufferLease, TensorBufferPool
 from .codec import BinaryFrameCodec, CompressionCodec, EncodedFrame
-from .cpu_group import CPUTensorChannel, CPUTensorGroup, SocketDistWork
-from .direct import (
-    CCLDirectBackend,
-    DirectBackendInfo,
-    DirectTensorBackend,
-    DirectTensorChannel,
-    IPCDirectBackend,
-    IPCDirectChannel,
-    NCCLDirectBackend,
-    TorchDistDirectChannel,
+from .compression import (
+    LZ4CodecProvider,
+    LZ4CompressionConfig,
+    LZ4TensorCodec,
+    TensorCodec,
+    TensorCodecProvider,
+    TensorCompressionWireMetadata,
+    ZstdCodecProvider,
+    ZstdCompressionConfig,
+    ZstdTensorCodec,
 )
-from .http import (
-    BinaryWebSocket,
-    HTTPTransportClient,
-    HTTPTransportServer,
-    TransportError,
-    TransportMode,
+from .cpu_plane import (
+    CPUTensorChannel,
+    CPUTensorGroup,
+    SocketDistWork,
+    SocketStreamIO,
 )
 from .ring import RingBufferLease, StagingRingBuffer
 from .shm import SHMBufferPool, SHMTensorRef
-from .stream import BinaryStreamClient, BinaryStreamServer, SocketStreamIO
+from .transport import Transport, TransportError
 
 __all__ = [
+    "AccelPlane",
     "BinaryFrameCodec",
-    "BinaryStreamClient",
-    "BinaryStreamServer",
-    "BinaryWebSocket",
-    "CCLDirectBackend",
+    "BufferLease",
     "CPUTensorChannel",
     "CPUTensorGroup",
     "CompressionCodec",
-    "DirectBackendInfo",
-    "DirectTensorBackend",
-    "DirectTensorChannel",
     "EncodedFrame",
-    "HTTPTransportClient",
-    "HTTPTransportServer",
-    "IPCDirectBackend",
-    "IPCDirectChannel",
-    "NCCLDirectBackend",
+    "LZ4CodecProvider",
+    "LZ4CompressionConfig",
+    "LZ4TensorCodec",
     "RingBufferLease",
     "SHMBufferPool",
     "SHMTensorRef",
     "SocketDistWork",
     "SocketStreamIO",
     "StagingRingBuffer",
-    "TorchDistDirectChannel",
+    "TensorBufferPool",
+    "TensorCodec",
+    "TensorCodecProvider",
+    "TensorCompressionWireMetadata",
+    "Transport",
     "TransportError",
-    "TransportMode",
+    "ZstdCodecProvider",
+    "ZstdCompressionConfig",
+    "ZstdTensorCodec",
 ]

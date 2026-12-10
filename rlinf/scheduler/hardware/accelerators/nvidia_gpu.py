@@ -26,12 +26,11 @@ from functools import cache
 from typing import TYPE_CHECKING, ClassVar, Optional
 
 from omegaconf import ListConfig
-from ray._private.accelerators.nvidia_gpu import NvidiaGPUAcceleratorManager
 
 from .accelerator import AcceleratorManager, AcceleratorType, ProfileConfig
 
 if TYPE_CHECKING:
-    from ...collective import CollectiveGroupOptions
+    from ...connection import ConnectionOptions
 
 logger = logging.getLogger(__name__)
 
@@ -346,6 +345,8 @@ class NvidiaGPUManager(AcceleratorManager):
     @staticmethod
     def get_num_devices():
         """Get the number of NVIDIA GPU devices on the node."""
+        from ray._private.accelerators.nvidia_gpu import NvidiaGPUAcceleratorManager
+
         return NvidiaGPUAcceleratorManager.get_current_node_num_accelerators()
 
     @staticmethod
@@ -356,7 +357,16 @@ class NvidiaGPUManager(AcceleratorManager):
     @staticmethod
     def get_accelerator_model():
         """Get the model of the NVIDIA GPU."""
-        import ray._private.thirdparty.pynvml as pynvml
+        try:
+            import ray._private.thirdparty.pynvml as pynvml
+        except ImportError:
+            import torch
+
+            if torch.cuda.is_available():
+                return NvidiaGPUManager._normalize_model_name(
+                    torch.cuda.get_device_name(0)
+                )
+            return None
 
         initialized = False
         try:
@@ -499,7 +509,7 @@ class NvidiaGPUManager(AcceleratorManager):
         return "cuda"
 
     @staticmethod
-    def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):
+    def get_accel_pg_options(options: Optional["ConnectionOptions"]):
         """Get the accelerator CCL process group options."""
         from torch.distributed import ProcessGroupNCCL
 

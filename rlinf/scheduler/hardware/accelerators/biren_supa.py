@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Optional
 from .accelerator import AcceleratorManager, AcceleratorType, ProfileConfig
 
 if TYPE_CHECKING:
-    from ...collective import CollectiveGroupOptions
+    from ...connection import ConnectionOptions
 
 
 def _ensure_torch_supa() -> bool:
@@ -131,6 +131,6 @@ class BirenSUPAManager(AcceleratorManager):
         return "supa"
 
     @staticmethod
-    def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):
+    def get_accel_pg_options(options: Optional["ConnectionOptions"]):
         """Return no vendor-specific process-group options."""
         return None

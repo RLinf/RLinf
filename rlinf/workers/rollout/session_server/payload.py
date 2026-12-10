@@ -29,8 +29,12 @@ from typing import Any, Awaitable, Callable, Iterator, Optional
 
 from ray.exceptions import RayActorError
 
-from rlinf.scheduler.channel import Channel, Collector, register_collector
-from rlinf.scheduler.collective import PeerCommunicationError
+from rlinf.scheduler import (
+    Channel,
+    Collector,
+    PeerCommunicationError,
+    register_collector,
+)
 from rlinf.utils.logging import get_logger
 
 logger = get_logger()

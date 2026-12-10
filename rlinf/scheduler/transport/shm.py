@@ -93,6 +93,7 @@ class SHMBufferPool:
 
     ALIGNMENT: ClassVar[int] = 64
     _LOCAL_OWNED_SEGMENTS: ClassVar[set[str]] = set()
+    _LOCAL_OWNED_LOCK: ClassVar[threading.Lock] = threading.Lock()
 
     @classmethod
     def _align_up(cls, size: int) -> int:
@@ -123,7 +124,8 @@ class SHMBufferPool:
         self._allocated: dict[int, int] = {}
         self._lock = threading.Lock()
         if is_owner:
-            self._LOCAL_OWNED_SEGMENTS.add(self._name)
+            with self._LOCAL_OWNED_LOCK:
+                self._LOCAL_OWNED_SEGMENTS.add(self._name)
 
     @classmethod
     def create(
@@ -166,7 +168,9 @@ class SHMBufferPool:
         shm = shared_memory.SharedMemory(name=name, create=False)
         # Attached peers do not own the segment; unregister in separate
         # processes so Python's resource_tracker does not emit leak warnings.
-        if name not in cls._LOCAL_OWNED_SEGMENTS:
+        with cls._LOCAL_OWNED_LOCK:
+            is_local_owner = name in cls._LOCAL_OWNED_SEGMENTS
+        if not is_local_owner:
             resource_tracker.unregister(shm._name, "shared_memory")
         return cls(shm, is_owner=False)
 
@@ -239,8 +243,13 @@ class SHMBufferPool:
             )
         aligned_size = self._align_up(nbytes)
         with self._lock:
+            shm = self._require_open()
             offset = self._alloc(aligned_size)
-        shm.buf[offset : offset + nbytes] = mv
+            try:
+                shm.buf[offset : offset + nbytes] = mv
+            except BaseException:
+                self._free_locked(offset)
+                raise
         return SHMTensorRef(
             pool_name=self._name,
             offset=offset,
@@ -279,7 +288,6 @@ class SHMBufferPool:
         Raises:
             ValueError: If ``ref`` belongs to a different pool or exceeds bounds.
         """
-        shm = self._require_open()
         if ref.pool_name != self._name:
             raise ValueError(
                 f"SHMTensorRef pool {ref.pool_name!r} does not match "
@@ -291,14 +299,16 @@ class SHMBufferPool:
                 f"out of bounds for pool size {self._size}."
             )
         dtype = BinaryFrameCodec.wire_name_to_dtype(ref.dtype)
-        tensor = BinaryFrameCodec.tensor_from_buffer(
-            shm.buf,
-            dtype=dtype,
-            shape=ref.shape,
-            offset=ref.offset,
-            nbytes=ref.nbytes,
-        )
-        return tensor.clone() if copy else tensor
+        with self._lock:
+            shm = self._require_open()
+            tensor = BinaryFrameCodec.tensor_from_buffer(
+                shm.buf,
+                dtype=dtype,
+                shape=ref.shape,
+                offset=ref.offset,
+                nbytes=ref.nbytes,
+            )
+            return tensor.clone() if copy else tensor
 
     def release(self, ref: SHMTensorRef) -> None:
         """Release a previously allocated slot back to the pool and coalesce.
@@ -308,13 +318,12 @@ class SHMBufferPool:
 
         Raises:
             RuntimeError: If called on an attached non-owner pool.
-            KeyError: If ``ref`` is not currently allocated in this pool.
+            ValueError: If ``ref`` belongs to a different pool.
         """
         if not self._is_owner:
             raise RuntimeError(
                 f"Cannot release in attached non-owner SHMBufferPool {self._name!r}."
             )
-        self._require_open()
         if ref.pool_name != self._name:
             raise ValueError(
                 f"SHMTensorRef pool {ref.pool_name!r} does not match "
@@ -323,39 +332,45 @@ class SHMBufferPool:
         if ref.nbytes == 0:
             return
         with self._lock:
-            aligned_size = self._allocated.pop(ref.offset, None)
-            if aligned_size is None:
-                raise KeyError(
-                    f"Offset {ref.offset} is not an active allocation in "
-                    f"SHMBufferPool {self._name!r}."
-                )
-            self._free_blocks.append((ref.offset, aligned_size))
-            self._free_blocks.sort(key=lambda blk: blk[0])
-            merged: list[tuple[int, int]] = []
-            for start, length in self._free_blocks:
-                if merged and merged[-1][0] + merged[-1][1] == start:
-                    prev_start, prev_len = merged[-1]
-                    merged[-1] = (prev_start, prev_len + length)
-                else:
-                    merged.append((start, length))
-            self._free_blocks = merged
+            self._require_open()
+            self._free_locked(ref.offset)
+
+    def _free_locked(self, offset: int) -> None:
+        aligned_size = self._allocated.pop(offset, None)
+        if aligned_size is None:
+            raise KeyError(
+                f"Offset {offset} is not an active allocation in "
+                f"SHMBufferPool {self._name!r}."
+            )
+        self._free_blocks.append((offset, aligned_size))
+        self._free_blocks.sort(key=lambda blk: blk[0])
+        merged: list[tuple[int, int]] = []
+        for start, length in self._free_blocks:
+            if merged and merged[-1][0] + merged[-1][1] == start:
+                prev_start, prev_len = merged[-1]
+                merged[-1] = (prev_start, prev_len + length)
+            else:
+                merged.append((start, length))
+        self._free_blocks = merged
 
     def close(self) -> None:
         """Close the mapping and unlink the segment if owned (idempotent)."""
-        if self._shm is None:
-            return
-        shm = self._shm
-        try:
-            shm.close()
-            self._shm = None
-        finally:
-            if self._is_owner and not self._unlinked:
-                self._unlinked = True
-                self._LOCAL_OWNED_SEGMENTS.discard(self._name)
-                try:
-                    shm.unlink()
-                except FileNotFoundError:
-                    pass
+        with self._lock:
+            if self._shm is None:
+                return
+            shm = self._shm
+            try:
+                shm.close()
+                self._shm = None
+            finally:
+                if self._is_owner and not self._unlinked:
+                    self._unlinked = True
+                    with self._LOCAL_OWNED_LOCK:
+                        self._LOCAL_OWNED_SEGMENTS.discard(self._name)
+                    try:
+                        shm.unlink()
+                    except FileNotFoundError:
+                        pass
 
     def __enter__(self) -> SHMBufferPool:
         """Return self when entering a context manager."""

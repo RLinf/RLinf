@@ -26,10 +26,10 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from rlinf.scheduler.transport import (
+from rlinf.scheduler import (
     BinaryFrameCodec,
     CompressionCodec,
-    HTTPTransportClient,
+    HTTPClient,
     TransportMode,
 )
 from rlinf.utils.logging import get_logger
@@ -106,11 +106,12 @@ class EnvPool:
         self.warm_size = min(warm_size, num_envs)
         self._envd_binary = self._resolve_envd_binary(envd_binary)
         self._codec = BinaryFrameCodec(compression=compression)
+        self._codec.register_dataclass(StepResult)
         self._transport: TransportMode = transport
         self._heartbeat_interval_s = heartbeat_interval_s
 
         self._client_id = f"client-{uuid.uuid4().hex[:12]}"
-        self._http_client: HTTPTransportClient | None = None
+        self._http_client: HTTPClient | None = None
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._ray_backend: Any | None = None
         self._manifest: EnvManifest | None = None
@@ -277,7 +278,7 @@ class EnvPool:
             self._available_permits = self.num_envs
 
             if self.endpoint is not None:
-                self._http_client = HTTPTransportClient(
+                self._http_client = HTTPClient(
                     self.endpoint, codec=self._codec, transport=self._transport
                 )
                 if self._heartbeat_interval_s > 0:
@@ -614,7 +615,7 @@ class EnvPool:
         client = (
             self._http_client
             if worker_url == self.endpoint
-            else HTTPTransportClient(worker_url, codec=self._codec)
+            else HTTPClient(worker_url, codec=self._codec)
         )
         owns_client = client is not self._http_client
 
@@ -716,7 +717,7 @@ class EnvPool:
                 )
             finally:
                 if owns_client:
-                    await client.aclose()
+                    await client.close()
 
         sess = EnvSession(
             session_id=lease_id,
@@ -979,7 +980,7 @@ class EnvPool:
             self._vec_env = None
 
         if self._http_client is not None:
-            await self._http_client.aclose()
+            await self._http_client.close()
             self._http_client = None
 
         if self._ray_backend is not None:
@@ -1020,8 +1021,8 @@ class EnvPool:
 
     @classmethod
     def _wire_to_batch_result(cls, data: Any) -> Any:
-        if isinstance(data, dict) and data.get("__rlinf_step_result__"):
-            return cls._dict_to_step_result(data)
+        if isinstance(data, StepResult):
+            return data
         if isinstance(data, list):
             return [cls._wire_to_batch_result(item) for item in data]
         return data

@@ -1,4 +1,4 @@
-# Copyright 2025 The RLinf Authors.
+# Copyright 2026 The RLinf Authors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,57 +12,47 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Asynchronous work handles and peer communication errors."""
+
 import asyncio
 import threading
 import time
 from concurrent.futures import Future as ConcurrentFuture
-from typing import Any, Callable, Optional, Sequence, overload
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, overload
 
-import ray.actor
 import torch.distributed as dist
 from torch.futures import Future
 
-from ..worker import Worker
-
-
-async def _await_torch_future(future: Future) -> None:
-    """Wait for a torch Future without occupying an executor thread.
-
-    A run_in_executor(None, future.wait) submission parks one default-executor
-    thread per pending wait, so more concurrent waits than pool threads
-    serialize even when their futures are already done.
-    """
-    if future.done():
-        return
-    loop = asyncio.get_running_loop()
-    waiter = loop.create_future()
-
-    def _wake(_fut: Future) -> None:
-        # Runs in the thread completing the future. The loop may already be
-        # closed at shutdown; nobody is waiting then.
-        try:
-            loop.call_soon_threadsafe(lambda: waiter.done() or waiter.set_result(None))
-        except RuntimeError:
-            pass
-
-    future.add_done_callback(_wake)
-    await waiter
+if TYPE_CHECKING:
+    import ray
+    import ray.actor
 
 
 class PeerCommunicationError(RuntimeError):
-    """A collective direction failed earlier, so its later operations do not run.
-
-    One direction of a collective group (send or recv) has one failure state,
-    shared by every pool queue of that direction: the exception of the first
-    operation that failed there. Every later operation of that direction
-    raises this error, chained to that first exception, instead of running.
-    The data stream of a failed direction may have lost messages, so later
-    receives on it cannot be trusted either.
-    """
+    """A connection direction failed earlier, so its later operations do not run."""
 
 
 class AsyncWork:
     """Base class for asynchronous work."""
+
+    @staticmethod
+    async def _await_torch_future(future: Future) -> None:
+        """Wait for a torch Future without occupying an executor thread."""
+        if future.done():
+            return
+        loop = asyncio.get_running_loop()
+        waiter = loop.create_future()
+
+        def _wake(_fut: Future) -> None:
+            try:
+                loop.call_soon_threadsafe(
+                    lambda: waiter.done() or waiter.set_result(None)
+                )
+            except RuntimeError:
+                pass
+
+        future.add_done_callback(_wake)
+        await waiter
 
     @overload
     async def async_wait(self) -> Any:
@@ -74,7 +64,7 @@ class AsyncWork:
 
     @overload
     def then(self, func: Callable, *args, **kwargs) -> "AsyncFuncWork":
-        raise NotImplementedError("AsyncWork must implement wait method")
+        raise NotImplementedError("AsyncWork must implement then method")
 
     @overload
     def done(self):
@@ -95,7 +85,7 @@ class AsyncWork:
 
 
 class AsyncFuncWork(AsyncWork):
-    """Async work class for chaining callback function."""
+    """Async work class for chaining callback functions."""
 
     def __init__(
         self,
@@ -104,19 +94,7 @@ class AsyncFuncWork(AsyncWork):
         pass_self: bool = False,
         **kwargs,
     ):
-        """Initialize the AsyncFuncWork with a function and its arguments.
-
-        Args:
-            func (Callable): The function to call when the work is completed.
-            *args: Positional arguments to pass to the function.
-            pass_self (bool): If True, ``self`` (this AsyncFuncWork instance) is
-                prepended to ``func``'s positional arguments at call time. Use
-                this when the wrapped function needs to attribute timing or
-                other side effects back to this work without going through a
-                global / thread-local.
-            **kwargs: Keyword arguments to pass to the function.
-
-        """
+        """Initialize the AsyncFuncWork with a function and its arguments."""
         self._func = func
         self._args = args
         self._kwargs = kwargs
@@ -125,41 +103,27 @@ class AsyncFuncWork(AsyncWork):
         self._result = None
         self._next_work = None
         self._cuda_event = None
-        self._exec_time = None  # Time spent in the function execution
-        self._perf_time = None  # Time set externally
+        self._exec_time = None
+        self._perf_time = None
 
     @property
     def time(self) -> float:
         """Get the performance time of the function."""
         if self._perf_time is not None:
             return self._perf_time
-        else:
-            return self._exec_time
+        return self._exec_time
 
     def add_perf_time(self, perf_time: float):
-        """Accumulate ``perf_time`` into the work's payload-transfer time.
-
-        Used by collective payload-tracking helpers that may fire multiple times
-        per work (e.g. dataclass sends that ship a tensor list and a skeleton).
-        """
+        """Accumulate ``perf_time`` into the work's payload-transfer time."""
         if self._perf_time is None:
             self._perf_time = perf_time
         else:
             self._perf_time += perf_time
 
     def __call__(self, future: Future):
-        """Execute the function and set the done flag.
-
-        No exception may escape this call: the work queue thread calls it,
-        and an exception that leaves it ends the thread, so this work and
-        every later work on the same queue would stay pending forever. A
-        failure is set on the done future instead.
-        """
+        """Execute the function and record its outcome on the done future."""
         start = time.perf_counter()
         if future is not None:
-            # A work chained with then() is called with the previous step's
-            # done future; when that step failed, this one has no input to
-            # work on.
             try:
                 future.wait()
             except Exception as exc:
@@ -176,17 +140,19 @@ class AsyncFuncWork(AsyncWork):
             self._done.set_exception(exc)
             return
         self._exec_time = time.perf_counter() - start
-        if (
-            Worker.current_worker is not None
-            and Worker.current_worker.has_accelerator
-            and Worker.torch_platform.is_initialized()
-        ):
-            self._cuda_event = Worker.torch_platform.Event()
-            self._cuda_event.record()
+        import sys
+
+        worker_mod = sys.modules.get("rlinf.scheduler.worker.worker")
+        if worker_mod is not None:
+            worker_cls = worker_mod.Worker
+            if (
+                worker_cls.current_worker is not None
+                and worker_cls.current_worker.has_accelerator
+                and worker_cls.torch_platform.is_initialized()
+            ):
+                self._cuda_event = worker_cls.torch_platform.Event()
+                self._cuda_event.record()
         if isinstance(self._result, AsyncWork):
-            # If the result is another AsyncWork, find the last work in the
-            # chain and complete only after all of them are done; an error
-            # anywhere in the chain reaches this work's waiter.
             last_work_in_chain = self._result.get_last_work()
             last_work_in_chain.add_done_callback(
                 lambda _: self._complete_after_chain(last_work_in_chain)
@@ -195,11 +161,6 @@ class AsyncFuncWork(AsyncWork):
             self._done.set_result(True)
 
     def _complete_after_chain(self, last_work: "AsyncWork") -> None:
-        """Complete this work once the AsyncWork it returned has finished.
-
-        Registered with add_done_callback, so it also runs when the chain
-        failed and passes that failure on to this work's waiters.
-        """
         try:
             last_work.wait()
         except Exception as exc:
@@ -208,71 +169,37 @@ class AsyncFuncWork(AsyncWork):
             self._done.set_result(True)
 
     def then(self, func: Callable, *args, **kwargs) -> "AsyncFuncWork":
-        """Set a callback function to be called when the work is completed.
-
-        A work chained with then() does not run its function when the work
-        before it failed; it passes the exception on.
-
-        Args:
-            func (Callable): The function to call when the work is completed. Currently doesn't support return values.
-            *args: Positional arguments to pass to the function.
-            **kwargs: Keyword arguments to pass to the function.
-
-        """
-        # NOTE: If the _done flag is already set, the next work will be executed in the current thread
-        # Do not make any assumptions about which thread the next work will be executed
+        """Register a callback to run after this work succeeds."""
         next_work = AsyncFuncWork(func, *args, **kwargs)
         self._next_work = next_work
         self._done.then(next_work)
         return next_work
 
     def add_done_callback(self, func: Callable[[Future], None]) -> None:
-        """Call ``func`` when this work completes, whether it succeeded or failed.
-
-        Unlike :meth:`then`, the callback also runs after a failure, so it can
-        pass the error on. It is called with this work's done future; calling
-        ``wait()`` on that future raises the work's exception. It runs in the
-        thread that completes the work.
-        """
+        """Call ``func`` when this work completes, whether it succeeded or failed."""
         self._done.add_done_callback(func)
 
     async def async_wait(self):
-        """Async wait for the work to complete.
-
-        Returns:
-            Any: The result of the work if applicable, otherwise None.
-
-        """
+        """Async wait for the work to complete."""
         if not self._done.done():
-            await _await_torch_future(self._done)
-        # Waiting above does not read the future; this raises when the work
-        # failed, as wait() does.
+            await AsyncWork._await_torch_future(self._done)
         self._done.wait()
         if self._cuda_event is not None:
             self._cuda_event.wait()
         result = self._result
         if isinstance(result, AsyncWork):
-            # If the result is another AsyncWork, wait for it to complete
             return result.wait()
-        else:
-            return result
+        return result
 
     def wait(self):
-        """Wait for the work to complete.
-
-        Returns:
-            Any: The result of the work if applicable, otherwise None.
-
-        """
+        """Wait for the work to complete."""
         self._done.wait()
         if self._cuda_event is not None:
             self._cuda_event.wait()
         result = self._result
         if isinstance(result, AsyncWork):
-            # If the result is another AsyncWork, wait for it to complete
             return result.wait()
-        else:
-            return result
+        return result
 
     def done(self):
         """Query the completion state of the work."""
@@ -284,18 +211,10 @@ class AsyncFuncWork(AsyncWork):
 
 
 class AsyncCollWork(AsyncWork):
-    """Wrapper for dist.Work to allow asyncio-like awaitables."""
+    """Wrapper for ``dist.Work`` / ``SocketDistWork`` handles."""
 
-    def __init__(
-        self,
-        works: list[dist.Work],
-    ):
-        """Initialize the AsyncCollWork with a list of dist.Work objects.
-
-        Args:
-            works (List[dist.Work]): The list of dist.Work objects to wrap.
-
-        """
+    def __init__(self, works: list[dist.Work] | dist.Work):
+        """Initialize AsyncCollWork with one or more underlying work handles."""
         super().__init__()
         if not isinstance(works, list):
             works = [works]
@@ -305,9 +224,6 @@ class AsyncCollWork(AsyncWork):
 
     async def async_wait(self):
         """Async wait for the work to complete."""
-        # Keep the executor wait: NCCL work.wait() only synchronizes the
-        # current stream with the work's completion, which is not equivalent
-        # to the completion of work.get_future().
         await asyncio.get_event_loop().run_in_executor(None, self.wait)
 
     def wait(self):
@@ -316,14 +232,7 @@ class AsyncCollWork(AsyncWork):
             work.wait()
 
     def then(self, func: Callable, *args, **kwargs) -> "AsyncFuncWork":
-        """Set a callback function to be called when the work is completed.
-
-        Args:
-            func (Callable): The function to call when the work is completed. Currently doesn't support return values.
-            *args: Positional arguments to pass to the function.
-            **kwargs: Keyword arguments to pass to the function.
-
-        """
+        """Register a callback to run after this work succeeds."""
         assert len(self._works) == 1, "then() does not support multiple works"
         next_work = AsyncFuncWork(func, *args, **kwargs)
         self._next_work = next_work
@@ -331,13 +240,7 @@ class AsyncCollWork(AsyncWork):
         return next_work
 
     def add_done_callback(self, func: Callable[[Future], None]) -> None:
-        """Call ``func`` when this work completes, whether it succeeded or failed.
-
-        Unlike :meth:`then`, the callback also runs after a failure, so it can
-        pass the error on. It is called with the future of its collective;
-        calling ``wait()`` on that future raises the work's exception. It runs
-        in the thread that completes the work.
-        """
+        """Call ``func`` when this work completes, whether it succeeded or failed."""
         assert len(self._works) == 1, (
             "add_done_callback() does not support multiple works"
         )
@@ -361,31 +264,19 @@ class AsyncCollWork(AsyncWork):
 class AsyncChannelWork(AsyncWork):
     """Asynchronous work for channel operations."""
 
-    # Global thread lock, reentrant: a remote call that has already finished
-    # runs _complete in the thread that registers it, which may hold this lock.
     lock: threading.RLock = threading.RLock()
-    # Last future per key in execution loop
     last_future_per_key: dict[str, Future] = {}
 
     def __init__(
         self,
         channel_name: str,
         channel_key: str,
-        channel_actor: ray.actor.ActorHandle,
+        channel_actor: "ray.actor.ActorHandle",
         method: str,
         *args,
         **kwargs,
     ):
-        """Initialize the AsyncChannelWork.
-
-        Args:
-            channel_name (str): The name of the channel.
-            channel_key (str): The key for the channel.
-            channel_actor (ray.actor.ActorHandle): The actor handle for the channel.
-            method (str): The method to call on the channel actor.
-            *args: Positional arguments to pass to the method.
-            **kwargs: Keyword arguments to pass to the method.
-        """
+        """Initialize AsyncChannelWork for an ordered remote channel call."""
         self._channel_key = f"{channel_name}:{channel_key}"
         self._channel_actor = channel_actor
         self._method = method
@@ -393,12 +284,8 @@ class AsyncChannelWork(AsyncWork):
         self._kwargs = kwargs
         self._future = Future()
 
-        # Enqueue the operation
         with AsyncChannelWork.lock:
             last_fut = AsyncChannelWork.last_future_per_key.get(self._channel_key)
-            # Recorded before the call is issued: a call that has already
-            # finished runs _complete right here, and _complete removes the
-            # entry only if it finds its own future.
             AsyncChannelWork.last_future_per_key[self._channel_key] = self._future
             if last_fut is None:
                 self._execute()
@@ -411,21 +298,14 @@ class AsyncChannelWork(AsyncWork):
         future.add_done_callback(self._complete)
 
     def _complete(self, future: ConcurrentFuture) -> None:
-        """Complete the work's future with the remote call's outcome."""
         with AsyncChannelWork.lock:
             if not self._future.done():
                 try:
                     result = future.result()
                 except Exception as exc:
-                    # An exception raised in a concurrent.futures callback is
-                    # only logged, leaving this future forever pending; every
-                    # waiter on it and every later operation chained on the
-                    # same channel key hangs.
                     self._future.set_exception(exc)
                 else:
                     self._future.set_result(result)
-            # Keys are per group on the payload channels: keeping the entry of
-            # a completed key grows this table for the whole run.
             if (
                 AsyncChannelWork.last_future_per_key.get(self._channel_key)
                 is self._future
@@ -433,14 +313,7 @@ class AsyncChannelWork(AsyncWork):
                 del AsyncChannelWork.last_future_per_key[self._channel_key]
 
     def fail(self, exc: Exception) -> None:
-        """Fail this work with ``exc`` while its future is still pending.
-
-        The remote call this work issued may still be in flight, and may
-        complete later; the first outcome to arrive wins, so a settled future
-        is left alone. The key's table entry goes the way _complete removes
-        it, so a later operation on the key does not queue behind a work that
-        never returns.
-        """
+        """Fail this work with ``exc`` while its future is still pending."""
         with AsyncChannelWork.lock:
             if not self._future.done():
                 self._future.set_exception(exc)
@@ -451,23 +324,13 @@ class AsyncChannelWork(AsyncWork):
                 del AsyncChannelWork.last_future_per_key[self._channel_key]
 
     async def async_wait(self):
-        """Async wait for the work to complete.
-
-        Returns:
-            Any: The result of the work if applicable, otherwise None.
-
-        """
+        """Async wait for the work to complete."""
         if not self._future.done():
-            await _await_torch_future(self._future)
+            await AsyncWork._await_torch_future(self._future)
         return self._future.value()
 
     def wait(self):
-        """Wait for the work to complete.
-
-        Returns:
-            Any: The result of the work if applicable, otherwise None.
-
-        """
+        """Wait for the work to complete."""
         self._future.wait()
         return self._future.value()
 
@@ -477,16 +340,11 @@ class AsyncChannelWork(AsyncWork):
 
 
 class AsyncChannelCommWork(AsyncWork):
-    """Asynchronous work for channel operations."""
+    """Asynchronous work for out-of-order channel payload receives."""
 
-    # Futures of pending gets, by (channel name, channel rank) and then by
-    # query ID.
     channel_data_store: dict[tuple[str, int], dict[int, Future]] = {}
-    # Channel ranks whose recv or remote get failed, mapped to the first error:
-    # later data from them is dropped, and new gets fail immediately with that
-    # error instead of waiting forever on a failed peer.
     failed_peers: dict[tuple[str, int], Exception] = {}
-    store_lock = threading.Lock()  # Protect store access
+    store_lock = threading.Lock()
 
     @classmethod
     def get_peer_failure(cls, peer: tuple[str, int]) -> Optional[Exception]:
@@ -500,7 +358,7 @@ class AsyncChannelCommWork(AsyncWork):
         exc: Exception,
         peer: tuple[str, int],
         query_id: int = 0,
-        channel_actor: Optional[ray.actor.ActorHandle] = None,
+        channel_actor: Optional["ray.actor.ActorHandle"] = None,
     ) -> "AsyncChannelCommWork":
         """Build an already-failed work without issuing a remote call or recv."""
         work = cls.__new__(cls)
@@ -516,32 +374,12 @@ class AsyncChannelCommWork(AsyncWork):
         self,
         async_comm_work: AsyncWork,
         query_id: int,
-        channel_actor: ray.actor.ActorHandle,
+        channel_actor: "ray.actor.ActorHandle",
         peer: tuple[str, int],
         call_future: Optional[ConcurrentFuture] = None,
     ):
-        """Initialize the AsyncChannelWork with a async recv comm of the get operation.
-
-        A query_id should be provided to identify the data get query.
-        This is because the received data of this recv call may be from another get,
-        as the async task execution order at the channel worker side is non-deterministic.
-        And so we need to associate the data with an identifier and store it for later retrieval.
-
-        Args:
-            async_comm_work (AsyncWork): The async communication work to wrap.
-            query_id (int): The query ID to associate with the work.
-            channel_actor (ray.actor.ActorHandle): The actor handle for the channel.
-            peer (tuple[str, int]): The ``(channel name, channel rank)`` this
-                work's recv receives from.
-            call_future (Optional[ConcurrentFuture]): Future of the remote
-                ``ChannelWorker.get`` / ``get_batch`` call. When it fails, every
-                pending get on ``peer`` is failed instead of waiting on a recv
-                whose send never completed.
-
-        """
+        """Associate a pending channel recv with its ``query_id``."""
         self._async_comm_work = async_comm_work
-        # The async_comm_work's value is not necessarily the data of the get query associated with the query_id
-        # Only when the query_id's Future is set is the data available
         self._query_id = query_id
         self._channel_actor = channel_actor
         self._peer = peer
@@ -554,18 +392,11 @@ class AsyncChannelCommWork(AsyncWork):
                 self._data_future = AsyncChannelCommWork.channel_data_store.setdefault(
                     peer, {}
                 ).setdefault(query_id, Future())
-        # Runs on success and on failure: a failed recv has to reach the
-        # gets still waiting on this channel rank.
         self._async_comm_work.add_done_callback(lambda _: self._store_channel_data())
         if call_future is not None:
             call_future.add_done_callback(self._on_call_done)
 
     def _fail_peer(self, exc: Exception) -> None:
-        """Fail every pending get on this channel rank and mark the peer failed."""
-        # Recvs from a channel rank are matched to gets by query_id, not order.
-        # Once any recv or remote call fails, remaining gets on this peer may
-        # never receive data, so fail all of them and mark the peer failed to
-        # drop late in-flight recvs. Other channel ranks are unaffected.
         with AsyncChannelCommWork.store_lock:
             pending = AsyncChannelCommWork.channel_data_store.pop(self._peer, {})
             for future in pending.values():
@@ -576,14 +407,12 @@ class AsyncChannelCommWork(AsyncWork):
             AsyncChannelCommWork.failed_peers.setdefault(self._peer, exc)
 
     def _on_call_done(self, future: ConcurrentFuture) -> None:
-        """Surface a remote ChannelWorker failure to all pending gets on this peer."""
         try:
             future.result()
         except Exception as exc:
             self._fail_peer(exc)
 
     def _store_channel_data(self):
-        """Store channel data in the channel data store."""
         try:
             data, query_id = self._async_comm_work.wait()
         except Exception as exc:
@@ -591,8 +420,6 @@ class AsyncChannelCommWork(AsyncWork):
             return
         with AsyncChannelCommWork.store_lock:
             if self._peer in AsyncChannelCommWork.failed_peers:
-                # The rank failed earlier: this data cannot be trusted, and
-                # storing it would leave an entry no get ever takes.
                 return
             data_future = AsyncChannelCommWork.channel_data_store.setdefault(
                 self._peer, {}
@@ -601,14 +428,9 @@ class AsyncChannelCommWork(AsyncWork):
                 data_future.set_result(data)
 
     async def async_wait(self):
-        """Async wait for the work to complete.
-
-        Returns:
-            Any: The result of the work if applicable, otherwise None.
-
-        """
+        """Async wait for the work to complete."""
         if not self._data_future.done():
-            await _await_torch_future(self._data_future)
+            await AsyncWork._await_torch_future(self._data_future)
         with AsyncChannelCommWork.store_lock:
             AsyncChannelCommWork.channel_data_store.get(self._peer, {}).pop(
                 self._query_id, None
@@ -616,12 +438,7 @@ class AsyncChannelCommWork(AsyncWork):
         return self._data_future.value()
 
     def wait(self):
-        """Wait for the work to complete.
-
-        Returns:
-            Any: The result of the work if applicable, otherwise None.
-
-        """
+        """Wait for the work to complete."""
         self._data_future.wait()
         with AsyncChannelCommWork.store_lock:
             AsyncChannelCommWork.channel_data_store.get(self._peer, {}).pop(
@@ -635,10 +452,10 @@ class AsyncChannelCommWork(AsyncWork):
 
 
 class AsyncRayWork(AsyncWork):
-    """Asynchronous work for ray operations."""
+    """Asynchronous work wrapping a Ray ``ObjectRef``."""
 
-    def __init__(self, ray_object: ray.ObjectRef):
-        """Initialize the AsyncRayWork."""
+    def __init__(self, ray_object: "ray.ObjectRef"):
+        """Initialize AsyncRayWork."""
         self._ray_object = ray_object
 
     async def async_wait(self):
@@ -647,6 +464,8 @@ class AsyncRayWork(AsyncWork):
 
     def wait(self):
         """Wait for the work to complete."""
+        import ray
+
         return ray.get(self._ray_object)
 
 
@@ -658,12 +477,7 @@ class AsyncRouteWork(AsyncWork):
         works: Sequence[AsyncWork],
         finalize_fn: Callable[[list[Any]], Any],
     ):
-        """Initialize an async routed work handle.
-
-        Args:
-            works: Async work handles for each routed shard.
-            finalize_fn: Function that validates and merges completed shard results.
-        """
+        """Initialize an async routed work handle."""
         self._works = list(works)
         self._finalize_fn = finalize_fn
         self._result: Any = None
@@ -688,11 +502,7 @@ class AsyncRouteWork(AsyncWork):
         return self._result
 
     def then(self, func: Callable, *args, **kwargs):
-        """Register a chained callback.
-
-        Raises:
-            NotImplementedError: AsyncRouteWork does not support chained callbacks.
-        """
+        """Register a chained callback (unsupported on routed aggregates)."""
         raise NotImplementedError("AsyncRouteWork does not support chained callbacks.")
 
     def done(self):

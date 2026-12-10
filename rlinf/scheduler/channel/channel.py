@@ -25,7 +25,7 @@ from ..cluster import (
     resolve_group_names,
     resolve_worker_names,
 )
-from ..collective import (
+from ..connection import (
     AsyncChannelCommWork,
     AsyncChannelWork,
     AsyncRayWork,

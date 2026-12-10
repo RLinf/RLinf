@@ -12,82 +12,255 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .channel import (
-    Channel,
-    ChannelContext,
-    ChannelWorker,
-    Collector,
-    Dispatcher,
-    WeightedItem,
-    register_collector,
-    register_dispatcher,
-)
-from .cluster import Cluster, ClusterConfig
-from .collective import CollectiveGroupOptions
-from .hardware import (
-    AcceleratorType,
-    AcceleratorUtil,
-    HardwareInfo,
-)
-from .manager import Tracer, WorkerInfo
-from .placement import (
-    ComponentPlacement,
-    FlexiblePlacementStrategy,
-    NodePlacementStrategy,
-    PackedPlacementStrategy,
-    PlacementStrategy,
-)
-from .worker import Worker, WorkerAddress, WorkerGroupFuncResult
-from .worker.routing import (
-    CommMapper,
-    build_recv_plan,
-    build_route_channel_key,
-    build_send_key,
-    build_send_plan,
-    decoupled_build_recv_plan,
-    get_batch_size,
-    get_group_world_size,
-    infer_batch_size,
-    merge_batches,
-    split_batch,
-    split_channel_message,
-)
+"""Top-level public exports for RLinf's scheduler, connection, and transport layers.
+
+Uses PEP 562 lazy module resolution so importing lightweight submodules (such as
+``rlinf.scheduler.transport`` or ``rlinf.scheduler.connection.http``) never
+transitively imports ``ray`` or ``aiohttp`` when unused.
+"""
+
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .channel import (
+        Channel,
+        ChannelContext,
+        ChannelWorker,
+        Collector,
+        Dispatcher,
+        WeightedItem,
+        register_collector,
+        register_dispatcher,
+    )
+    from .cluster import Cluster, ClusterConfig
+    from .connection import (
+        AsyncChannelCommWork,
+        AsyncChannelWork,
+        AsyncCollWork,
+        AsyncFuncWork,
+        AsyncRayWork,
+        AsyncRouteWork,
+        AsyncWork,
+        ClusterRendezvous,
+        Connection,
+        ConnectionOptions,
+        ConnectionSpec,
+        HTTPClient,
+        HTTPServer,
+        PeerCommunicationError,
+        PeerSpec,
+        TransportMode,
+        WebSocketBinaryStream,
+    )
+    from .hardware import (
+        AcceleratorType,
+        AcceleratorUtil,
+        HardwareInfo,
+    )
+    from .manager import ConnectionManager, Tracer, WorkerInfo
+    from .placement import (
+        ComponentPlacement,
+        FlexiblePlacementStrategy,
+        NodePlacementStrategy,
+        PackedPlacementStrategy,
+        PlacementStrategy,
+    )
+    from .transport import (
+        AccelPlane,
+        BinaryFrameCodec,
+        BufferLease,
+        CompressionCodec,
+        CPUTensorChannel,
+        CPUTensorGroup,
+        EncodedFrame,
+        SHMBufferPool,
+        SHMTensorRef,
+        StagingRingBuffer,
+        TensorBufferPool,
+        TensorCodec,
+        TensorCodecProvider,
+        TensorCompressionWireMetadata,
+        Transport,
+        TransportError,
+    )
+    from .worker import Worker, WorkerAddress, WorkerGroupFuncResult
+    from .worker.routing import (
+        CommMapper,
+        build_recv_plan,
+        build_route_channel_key,
+        build_send_key,
+        build_send_plan,
+        decoupled_build_recv_plan,
+        get_batch_size,
+        get_group_world_size,
+        infer_batch_size,
+        merge_batches,
+        split_batch,
+        split_channel_message,
+    )
+
+_EXPORTS: dict[str, str] = {
+    # channel
+    "Channel": ".channel",
+    "ChannelContext": ".channel",
+    "ChannelWorker": ".channel",
+    "Collector": ".channel",
+    "Dispatcher": ".channel",
+    "WeightedItem": ".channel",
+    "register_collector": ".channel",
+    "register_dispatcher": ".channel",
+    # cluster
+    "Cluster": ".cluster",
+    "ClusterConfig": ".cluster",
+    # connection
+    "AsyncChannelCommWork": ".connection",
+    "AsyncChannelWork": ".connection",
+    "AsyncCollWork": ".connection",
+    "AsyncFuncWork": ".connection",
+    "AsyncRayWork": ".connection",
+    "AsyncRouteWork": ".connection",
+    "AsyncWork": ".connection",
+    "ClusterRendezvous": ".connection",
+    "Connection": ".connection",
+    "ConnectionOptions": ".connection",
+    "ConnectionSpec": ".connection",
+    "HTTPClient": ".connection",
+    "HTTPServer": ".connection",
+    "PeerCommunicationError": ".connection",
+    "PeerSpec": ".connection",
+    "TransportMode": ".connection",
+    "WebSocketBinaryStream": ".connection",
+    # hardware
+    "AcceleratorType": ".hardware",
+    "AcceleratorUtil": ".hardware",
+    "HardwareInfo": ".hardware",
+    # manager
+    "ConnectionManager": ".manager",
+    "Tracer": ".manager",
+    "WorkerInfo": ".manager",
+    # placement
+    "ComponentPlacement": ".placement",
+    "FlexiblePlacementStrategy": ".placement",
+    "NodePlacementStrategy": ".placement",
+    "PackedPlacementStrategy": ".placement",
+    "PlacementStrategy": ".placement",
+    # transport
+    "AccelPlane": ".transport",
+    "BinaryFrameCodec": ".transport",
+    "BufferLease": ".transport",
+    "CPUTensorChannel": ".transport",
+    "CPUTensorGroup": ".transport",
+    "CompressionCodec": ".transport",
+    "EncodedFrame": ".transport",
+    "SHMBufferPool": ".transport",
+    "SHMTensorRef": ".transport",
+    "StagingRingBuffer": ".transport",
+    "TensorBufferPool": ".transport",
+    "TensorCodec": ".transport",
+    "TensorCodecProvider": ".transport",
+    "TensorCompressionWireMetadata": ".transport",
+    "Transport": ".transport",
+    "TransportError": ".transport",
+    # worker & routing
+    "Worker": ".worker",
+    "WorkerAddress": ".worker",
+    "WorkerGroupFuncResult": ".worker",
+    "CommMapper": ".worker.routing",
+    "build_recv_plan": ".worker.routing",
+    "build_route_channel_key": ".worker.routing",
+    "build_send_key": ".worker.routing",
+    "build_send_plan": ".worker.routing",
+    "decoupled_build_recv_plan": ".worker.routing",
+    "get_batch_size": ".worker.routing",
+    "get_group_world_size": ".worker.routing",
+    "infer_batch_size": ".worker.routing",
+    "merge_batches": ".worker.routing",
+    "split_batch": ".worker.routing",
+    "split_channel_message": ".worker.routing",
+}
 
 __all__ = [
-    "AcceleratorUtil",
+    "AccelPlane",
     "AcceleratorType",
-    "HardwareInfo",
-    "CollectiveGroupOptions",
+    "AcceleratorUtil",
+    "AsyncChannelCommWork",
+    "AsyncChannelWork",
+    "AsyncCollWork",
+    "AsyncFuncWork",
+    "AsyncRayWork",
+    "AsyncRouteWork",
+    "AsyncWork",
+    "BinaryFrameCodec",
+    "BufferLease",
+    "CPUTensorChannel",
+    "CPUTensorGroup",
+    "Channel",
+    "ChannelContext",
+    "ChannelWorker",
     "Cluster",
     "ClusterConfig",
+    "ClusterRendezvous",
+    "Collector",
+    "CommMapper",
     "ComponentPlacement",
-    "PlacementStrategy",
+    "CompressionCodec",
+    "Connection",
+    "ConnectionManager",
+    "ConnectionOptions",
+    "ConnectionSpec",
+    "Dispatcher",
+    "EncodedFrame",
     "FlexiblePlacementStrategy",
+    "HTTPClient",
+    "HTTPServer",
+    "HardwareInfo",
     "NodePlacementStrategy",
     "PackedPlacementStrategy",
+    "PeerCommunicationError",
+    "PeerSpec",
+    "PlacementStrategy",
+    "SHMBufferPool",
+    "SHMTensorRef",
+    "StagingRingBuffer",
+    "TensorBufferPool",
+    "TensorCodec",
+    "TensorCodecProvider",
+    "TensorCompressionWireMetadata",
+    "Tracer",
+    "Transport",
+    "TransportError",
+    "TransportMode",
+    "WebSocketBinaryStream",
+    "WeightedItem",
     "Worker",
     "WorkerAddress",
     "WorkerGroupFuncResult",
-    "CommMapper",
-    "split_channel_message",
-    "build_send_plan",
-    "build_send_key",
+    "WorkerInfo",
     "build_recv_plan",
     "build_route_channel_key",
+    "build_send_key",
+    "build_send_plan",
     "decoupled_build_recv_plan",
     "get_batch_size",
     "get_group_world_size",
     "infer_batch_size",
-    "split_batch",
     "merge_batches",
-    "WorkerInfo",
-    "Channel",
-    "ChannelContext",
-    "Collector",
-    "Dispatcher",
     "register_collector",
     "register_dispatcher",
-    "ChannelWorker",
-    "WeightedItem",
-    "Tracer",
+    "split_batch",
+    "split_channel_message",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve top-level scheduler exports without eager Ray/aiohttp imports."""
+    mod_name = _EXPORTS.get(name)
+    if mod_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(mod_name, __name__)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value

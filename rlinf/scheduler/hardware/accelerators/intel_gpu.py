@@ -22,8 +22,6 @@ from dataclasses import dataclass
 from functools import cache
 from typing import TYPE_CHECKING, Optional
 
-from ray._private.accelerators.intel_gpu import IntelGPUAcceleratorManager
-
 from .accelerator import AcceleratorManager, AcceleratorType, ProfileConfig
 
 logger = logging.getLogger(__name__)
@@ -42,7 +40,7 @@ _ZE_MAX_DEVICE_NAME = 256
 _CPU_RENDERING_BACKENDS = frozenset({"osmesa", "glx"})
 
 if TYPE_CHECKING:
-    from ...collective import CollectiveGroupOptions
+    from ...connection import ConnectionOptions
 
 
 def _parse_device_ids(value: str, env_var: str) -> list[int]:
@@ -250,6 +248,8 @@ class IntelGPUManager(AcceleratorManager):
     @staticmethod
     def get_num_devices() -> int:
         """Get the number of Intel GPU devices on the node."""
+        from ray._private.accelerators.intel_gpu import IntelGPUAcceleratorManager
+
         num_devices = IntelGPUAcceleratorManager.get_current_node_num_accelerators()
         if num_devices > 0:
             return num_devices
@@ -263,6 +263,8 @@ class IntelGPUManager(AcceleratorManager):
     @staticmethod
     def get_accelerator_model() -> str:
         """Get the model of the Intel GPU."""
+        from ray._private.accelerators.intel_gpu import IntelGPUAcceleratorManager
+
         model = IntelGPUAcceleratorManager.get_current_node_accelerator_type()
         if model:
             return model
@@ -386,6 +388,6 @@ class IntelGPUManager(AcceleratorManager):
         return "xpu"
 
     @staticmethod
-    def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):
+    def get_accel_pg_options(options: Optional["ConnectionOptions"]):
         """Get the accelerator CCL process group options."""
         return None

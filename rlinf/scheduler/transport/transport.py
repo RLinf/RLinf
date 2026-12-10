@@ -1,0 +1,377 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unified dual-plane transport facade (CPU plane + lazy accelerator plane).
+
+Zero Ray and zero ``aiohttp`` dependencies. Owns one :class:`CPUTensorGroup`
+(auto UDS+SHM / TCP_NODELAY) and one lazily initialized :class:`AccelPlane`
+(auto CUDA IPC / stateless multi-vendor CCL), plus safe vs. dead-peer shutdown.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any
+
+import torch
+import torch.distributed as dist
+
+from ..hardware import AcceleratorType, AcceleratorUtil
+from .accel_plane import AccelPlane
+from .codec import BinaryFrameCodec
+from .cpu_plane import CPUTensorGroup, SocketStreamIO
+
+if TYPE_CHECKING:
+    from ..connection.spec import ConnectionOptions, ConnectionSpec
+
+
+class TransportError(RuntimeError):
+    """Unified error raised when a CPU, accelerator, or HTTP transport operation fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        body: str = "",
+    ) -> None:
+        """Store optional HTTP status code and response body alongside ``message``."""
+        super().__init__(message)
+        self.status = status
+        self.body = body
+
+
+class Transport:
+    """Multi-channel transport owning CPU and accelerator data planes."""
+
+    CPU: str = "cpu"
+
+    def __init__(
+        self,
+        *,
+        rank: int,
+        num_channels: int,
+        spec: ConnectionSpec,
+        codec: BinaryFrameCodec | None = None,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        """Bind a transport instance to a :class:`ConnectionSpec` without connecting yet.
+
+        Args:
+            rank: Local rank in ``0 .. spec.world_size - 1``.
+            num_channels: Number of concurrent directional/collective channels.
+            spec: Immutable connection specification describing all peers.
+            codec: Optional shared :class:`BinaryFrameCodec` for metadata framing.
+            logger: Optional diagnostic logger.
+        """
+        self._rank = rank
+        self._peer_rank = 1 if rank == 0 else 0
+        self._world_size = spec.world_size
+        self._num_channels = num_channels
+        self._spec = spec
+        self._group_name = spec.name
+        self._codec = codec or BinaryFrameCodec()
+        self._logger = logger or logging.getLogger(__name__)
+        self._is_initialized = False
+
+        accel_type = (
+            spec.peers[0].accelerator_type if spec.peers else AcceleratorType.NO_ACCEL
+        )
+        accel_model = spec.peers[0].accelerator_model if spec.peers else None
+        same_pid_pair = (
+            spec.world_size == 2
+            and spec.peers[0].pid is not None
+            and spec.peers[0].pid == spec.peers[1].pid
+            and spec.peers[0].host_id is not None
+            and spec.peers[0].host_id == spec.peers[1].host_id
+        )
+        self._no_accel_ccl = (
+            same_pid_pair
+            or any(
+                peer.accelerator_type != accel_type
+                or peer.accelerator_model != accel_model
+                for peer in spec.peers
+            )
+            or accel_type == AcceleratorType.NO_ACCEL
+            or accel_type not in AcceleratorUtil.CCL_SUPPORT_LIST
+        )
+        self._accel_type = accel_type
+        self._accel_ccl_backend = (
+            AcceleratorUtil.get_ccl_backend(accel_type)
+            if not self._no_accel_ccl
+            else None
+        )
+        self._cpu_plane: CPUTensorGroup | None = None
+        self._accel_plane: AccelPlane | None = None
+        self._store: dist.Store | None = None
+
+    @property
+    def is_initialized(self) -> bool:
+        """Return whether the CPU transport plane is connected."""
+        return self._is_initialized
+
+    @property
+    def has_accel_ccl(self) -> bool:
+        """Return whether direct multi-rank accelerator CCL is available."""
+        return not self._no_accel_ccl
+
+    @property
+    def cpu_plane(self) -> CPUTensorGroup:
+        """Return the initialized :class:`CPUTensorGroup`."""
+        if self._cpu_plane is None:
+            raise TransportError(f"Transport {self._group_name} is not initialized.")
+        return self._cpu_plane
+
+    @property
+    def accel_plane(self) -> AccelPlane:
+        """Return the :class:`AccelPlane` attached to this transport."""
+        if self._accel_plane is None:
+            raise TransportError(f"Transport {self._group_name} is not initialized.")
+        return self._accel_plane
+
+    @property
+    def codec(self) -> BinaryFrameCodec:
+        """Return the :class:`BinaryFrameCodec` bound to this transport."""
+        return self._codec
+
+    def init(
+        self,
+        *,
+        store: dist.Store,
+        timeout: timedelta,
+        handshake_timeout: timedelta | None = None,
+        options: ConnectionOptions | None = None,
+    ) -> None:
+        """Initialize the CPU plane immediately and arm lazy accelerator CCL init."""
+        store.set_timeout(handshake_timeout or timeout)
+        self._store = store
+        advertised_ip = (
+            self._spec.peers[self._rank].ip
+            if 0 <= self._rank < len(self._spec.peers)
+            else None
+        )
+        local_ip = SocketStreamIO.resolve_local_ip(advertised_ip)
+        cpu_store = dist.PrefixStore(f"rlinf_cpu_{self._group_name}", store)
+        self._cpu_plane = CPUTensorGroup(
+            store=cpu_store,
+            rank=self._rank,
+            world_size=self._world_size,
+            num_channels=self._num_channels,
+            group_name=self._group_name,
+            timeout=timeout,
+            local_ip=local_ip,
+            logger=self._logger,
+        )
+        if handshake_timeout is not None and handshake_timeout != timeout:
+            store.set_timeout(timeout)
+        self._accel_plane = AccelPlane(
+            rank=self._rank,
+            world_size=self._world_size,
+            num_channels=self._num_channels,
+            group_name=self._group_name,
+            accel_type=self._accel_type,
+            ccl_backend=self._accel_ccl_backend,
+            store=store,
+            timeout=timeout,
+            options=options or self._spec.options,
+            logger=self._logger,
+        )
+        self._is_initialized = True
+
+    def _validate_channel(self, channel_id: int) -> None:
+        if not self._is_initialized or self._cpu_plane is None:
+            raise TransportError(f"Transport {self._group_name} is not initialized.")
+        if channel_id < 0 or channel_id >= self._num_channels:
+            raise ValueError(
+                f"Invalid channel_id {channel_id}; expected [0, {self._num_channels - 1}]."
+            )
+
+    def send_bytes(
+        self,
+        data: bytes | bytearray | memoryview,
+        channel_id: int = 0,
+        *,
+        sync_ack: bool = False,
+    ) -> None:
+        """Send a variable-length byte frame to the peer on ``channel_id``."""
+        self._validate_channel(channel_id)
+        try:
+            self._cpu_plane.send_channels[channel_id].send_bytes(
+                data, dst_rank=self._peer_rank, sync_ack=sync_ack
+            )
+        except Exception as exc:
+            raise TransportError(
+                f"Transport send_bytes failed on {self._group_name}: {exc}"
+            ) from exc
+
+    def recv_bytes(self, channel_id: int = 0) -> bytearray:
+        """Receive a variable-length byte frame from the peer on ``channel_id``."""
+        self._validate_channel(channel_id)
+        try:
+            return self._cpu_plane.recv_channels[channel_id].recv_bytes(
+                src_rank=self._peer_rank
+            )
+        except Exception as exc:
+            raise TransportError(
+                f"Transport recv_bytes failed on {self._group_name}: {exc}"
+            ) from exc
+
+    def send(
+        self,
+        tensor: torch.Tensor,
+        device: str,
+        channel_id: int,
+        async_op: bool = False,
+        sync_ack: bool = False,
+    ) -> Any:
+        """Send ``tensor`` over the CPU or accelerator plane."""
+        self._validate_channel(channel_id)
+        is_accel = device != self.CPU
+        if is_accel and not self._no_accel_ccl:
+            try:
+                return self._accel_plane.send(tensor, channel_id, async_op=async_op)
+            except Exception as exc:
+                raise TransportError(
+                    f"Transport accel send failed on {self._group_name}: {exc}"
+                ) from exc
+
+        wire_tensor = (
+            AccelPlane.stage_to_pinned_cpu(tensor)
+            if (is_accel and self._no_accel_ccl)
+            else tensor
+        )
+        try:
+            return self._cpu_plane.send_channels[channel_id].broadcast(
+                wire_tensor,
+                src=self._rank,
+                async_op=async_op,
+                sync_ack=sync_ack,
+            )
+        except Exception as exc:
+            raise TransportError(
+                f"Transport CPU send failed on {self._group_name}: {exc}"
+            ) from exc
+
+    def recv(
+        self,
+        tensor: torch.Tensor,
+        device: str,
+        channel_id: int,
+        async_op: bool = False,
+    ) -> tuple[Any, torch.Tensor]:
+        """Receive into ``tensor`` over the CPU or accelerator plane.
+
+        Returns ``(raw_work_or_None, staged_buffer)``. When ``self._no_accel_ccl``
+        and ``device != "cpu"``, ``staged_buffer`` is a pinned host buffer that
+        must be copied back into ``tensor`` once the transfer completes.
+        """
+        self._validate_channel(channel_id)
+        is_accel = device != self.CPU
+        if is_accel and not self._no_accel_ccl:
+            try:
+                work = self._accel_plane.recv(tensor, channel_id, async_op=async_op)
+                return work, tensor
+            except Exception as exc:
+                raise TransportError(
+                    f"Transport accel recv failed on {self._group_name}: {exc}"
+                ) from exc
+
+        recv_tensor = (
+            AccelPlane.empty_pinned(tensor.shape, tensor.dtype, tensor.device.type)
+            if (is_accel and self._no_accel_ccl)
+            else tensor
+        )
+        try:
+            work = self._cpu_plane.recv_channels[channel_id].broadcast(
+                recv_tensor,
+                src=self._peer_rank,
+                async_op=async_op,
+            )
+        except Exception as exc:
+            raise TransportError(
+                f"Transport CPU recv failed on {self._group_name}: {exc}"
+            ) from exc
+        if not async_op and is_accel and self._no_accel_ccl:
+            tensor.copy_(recv_tensor, non_blocking=True)
+        return work, recv_tensor
+
+    def broadcast(
+        self,
+        tensor: torch.Tensor,
+        device: str,
+        channel_id: int,
+        src: int,
+        async_op: bool = False,
+    ) -> tuple[Any, torch.Tensor]:
+        """Broadcast ``tensor`` from ``src`` over the CPU or accelerator plane."""
+        self._validate_channel(channel_id)
+        is_accel = device != self.CPU
+        if is_accel and not self._no_accel_ccl:
+            try:
+                work = self._accel_plane.broadcast(
+                    tensor, channel_id, src=src, async_op=async_op
+                )
+                return work, tensor
+            except Exception as exc:
+                raise TransportError(
+                    f"Transport accel broadcast failed on {self._group_name}: {exc}"
+                ) from exc
+
+        broadcast_tensor = tensor
+        if is_accel and self._no_accel_ccl:
+            if self._rank == src:
+                broadcast_tensor = AccelPlane.stage_to_pinned_cpu(tensor)
+            else:
+                broadcast_tensor = AccelPlane.empty_pinned(
+                    tensor.shape, tensor.dtype, tensor.device.type
+                )
+        try:
+            work = self._cpu_plane.collective_channels[channel_id].broadcast(
+                broadcast_tensor,
+                src=src,
+                async_op=async_op,
+            )
+        except Exception as exc:
+            raise TransportError(
+                f"Transport CPU broadcast failed on {self._group_name}: {exc}"
+            ) from exc
+        if not async_op and is_accel and self._no_accel_ccl and self._rank != src:
+            tensor.copy_(broadcast_tensor, non_blocking=True)
+        return work, broadcast_tensor
+
+    def copy_staged_to_accel(
+        self, device: str, accel_tensor: torch.Tensor, staged_tensor: torch.Tensor
+    ) -> torch.Tensor:
+        """Copy a staged CPU receive buffer onto ``accel_tensor`` when CCL is disabled."""
+        if (
+            self._no_accel_ccl
+            and device != self.CPU
+            and accel_tensor is not staged_tensor
+        ):
+            accel_tensor.copy_(staged_tensor, non_blocking=True)
+        return accel_tensor
+
+    def shutdown(self, *, peer_dead: bool = False) -> None:
+        """Tear down CPU and accelerator planes idempotently."""
+        self._is_initialized = False
+        if self._cpu_plane is not None:
+            self._cpu_plane.close()
+        if self._accel_plane is not None:
+            self._accel_plane.shutdown(peer_dead=peer_dead)
+        self._store = None
+
+    def close(self) -> None:
+        """Alias for :meth:`shutdown` with ``peer_dead=False``."""
+        self.shutdown(peer_dead=False)

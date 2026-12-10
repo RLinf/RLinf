@@ -12,15 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Bounded reusable CPU tensor buffers for collective payload processing."""
+"""Bounded reusable CPU tensor buffers for transport payload processing."""
+
+from __future__ import annotations
 
 import threading
 from bisect import bisect_left, insort
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from ..cluster.config import TensorBufferPoolConfig
+if TYPE_CHECKING:
+    from ..cluster.config import TensorBufferPoolConfig
 
 
 class TensorBufferPool:

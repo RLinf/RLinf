@@ -57,9 +57,6 @@ class EncodedFrame:
         total_bytes: int,
         leases: list[RingBufferLease],
         owners: list[Any],
-        shm_refs: list[Any] | None = None,
-        direct_tensors: list[torch.Tensor] | None = None,
-        has_accelerator_tensor: bool = False,
     ) -> None:
         """Create an encoded frame wrapper.
 
@@ -69,21 +66,12 @@ class EncodedFrame:
             total_bytes: Total serialized frame byte length.
             leases: Ring buffer leases to release after transmission.
             owners: Backing Python/tensor owners kept alive until release.
-            shm_refs: Optional :class:`SHMTensorRef` list offloaded into SHM.
-            direct_tensors: Optional device tensors scheduled for direct P2P.
-            has_accelerator_tensor: Whether the payload contained at least one
-                non-CPU tensor meeting ``direct_threshold_bytes``.
         """
         self.body = body
         self.chunks = chunks
         self.total_bytes = total_bytes
         self._leases = leases
         self._owners = owners
-        self.shm_refs: list[Any] = list(shm_refs) if shm_refs else []
-        self.direct_tensors: list[torch.Tensor] = (
-            list(direct_tensors) if direct_tensors else []
-        )
-        self.has_accelerator_tensor: bool = bool(has_accelerator_tensor)
         self._released = False
 
     @property
@@ -263,9 +251,9 @@ class BinaryFrameCodec:
 
     @staticmethod
     def _load_native_tensor_codec(codec_name: str) -> Any | None:
-        """Lazily bind RLinf collective's ctypes LZ4/Zstd tensor codec when available."""
+        """Lazily bind the transport layer's ctypes LZ4/Zstd tensor codec."""
         try:
-            from ..collective.tensor_compression import (
+            from .compression import (
                 LZ4TensorCodec,
                 ZstdTensorCodec,
             )
@@ -341,6 +329,7 @@ class BinaryFrameCodec:
         self._d2h_ring_bytes = d2h_ring_bytes
         self._d2h_ring: StagingRingBuffer | None = None
         self._native_codecs: dict[str, Any | None] = {}
+        self._init_lock = threading.Lock()
         self._zstd_lock = threading.Lock()
         self._dataclass_registry: dict[str, type[Any]] = {}
         self._dataclass_names: dict[type[Any], str] = {}
@@ -369,7 +358,11 @@ class BinaryFrameCodec:
 
     def _get_native_codec(self, codec_name: str) -> Any | None:
         if codec_name not in self._native_codecs:
-            self._native_codecs[codec_name] = self._load_native_tensor_codec(codec_name)
+            with self._init_lock:
+                if codec_name not in self._native_codecs:
+                    self._native_codecs[codec_name] = self._load_native_tensor_codec(
+                        codec_name
+                    )
         return self._native_codecs[codec_name]
 
     def _resolve_dataclass_name(self, cls: type[Any]) -> str | None:
@@ -381,19 +374,13 @@ class BinaryFrameCodec:
     def _stage_device_tensors(
         self,
         payload: Any,
-        *,
-        skip_ids: set[int] | None = None,
     ) -> tuple[dict[int, tuple[Any, memoryview]], list[Any]]:
         """Batch-copy all non-CPU tensors in ``payload`` with one stream sync."""
         device_tensors: dict[int, torch.Tensor] = {}
 
         def _collect(obj: Any) -> None:
             if isinstance(obj, torch.Tensor):
-                if (
-                    obj.device.type != "cpu"
-                    and obj.numel() > 0
-                    and (skip_ids is None or id(obj) not in skip_ids)
-                ):
+                if obj.device.type != "cpu" and obj.numel() > 0:
                     device_tensors.setdefault(id(obj), obj)
             elif isinstance(obj, dict):
                 for v in obj.values():
@@ -411,7 +398,11 @@ class BinaryFrameCodec:
 
         total_bytes = sum(t.numel() * t.element_size() for t in device_tensors.values())
         if self._d2h_ring is None:
-            self._d2h_ring = StagingRingBuffer(self._d2h_ring_bytes, pinned=True)
+            with self._init_lock:
+                if self._d2h_ring is None:
+                    self._d2h_ring = StagingRingBuffer(
+                        self._d2h_ring_bytes, pinned=True
+                    )
 
         lease = self._d2h_ring.try_acquire(total_bytes)
         if lease is not None:
@@ -445,107 +436,30 @@ class BinaryFrameCodec:
 
         return staged, extra_owners
 
-    @staticmethod
-    def find_direct_tensor_device(
-        payload: Any,
-        *,
-        threshold_bytes: int = 64 * 1024,
-    ) -> torch.device | None:
-        """Return the device of the first qualifying non-CPU tensor in ``payload``."""
-        stack: list[Any] = [payload]
-        while stack:
-            obj = stack.pop()
-            if isinstance(obj, torch.Tensor):
-                if (
-                    obj.device.type != "cpu"
-                    and obj.numel() * obj.element_size() >= threshold_bytes
-                ):
-                    return obj.device
-            elif isinstance(obj, dict):
-                stack.extend(obj.values())
-            elif isinstance(obj, (list, tuple)):
-                stack.extend(obj)
-            elif dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-                for field in dataclasses.fields(obj):
-                    stack.append(getattr(obj, field.name))
-        return None
-
     def encode_chunks(
         self,
         payload: Any,
-        *,
-        shm_pool: Any | None = None,
-        shm_threshold_bytes: int = 4096,
-        shm_refs_out: list[Any] | None = None,
-        direct_tensors_out: list[torch.Tensor] | None = None,
-        direct_threshold_bytes: int = 64 * 1024,
-        direct_device_type: str | None = None,
-        has_accel_out: list[bool] | None = None,
     ) -> tuple[list[bytes | memoryview], int, list[Any]]:
         """Encode ``payload`` into gather-write chunks without concatenating tensors.
 
         Unsupported object types fail with ``TypeError``; pickle fallback is
-        intentionally disabled. Optionally offloads qualifying tensors into
-        ``shm_pool`` (same-host zero-copy POSIX SHM) or ``direct_tensors_out``
-        (GPU-to-GPU direct P2P channels).
+        intentionally disabled.
 
         Args:
             payload: Nested Python object containing primitives, dicts, lists,
                 tuples, ``torch.Tensor``, and ``numpy.ndarray``.
-            shm_pool: Optional :class:`SHMBufferPool` for zero-copy same-host
-                tensor offload.
-            shm_threshold_bytes: Minimum tensor byte size to offload into SHM.
-            shm_refs_out: Optional list populated with allocated SHM refs.
-            direct_tensors_out: Optional list populated with device tensors
-                bypassing D2H for direct GPU-to-GPU P2P transfer.
-            direct_threshold_bytes: Minimum tensor byte size for direct P2P.
-            direct_device_type: Required tensor device type (e.g. ``"cuda"`` or
-                ``"cpu"``) for direct P2P offload.
-            has_accel_out: Optional list populated with ``True`` if any encoded
-                non-CPU tensor meets ``direct_threshold_bytes``.
 
         Returns:
             Tuple of ``(chunks, total_bytes, owners)`` where ``owners`` must
             remain alive until all ``memoryview`` chunks have been transmitted.
         """
-        direct_ids: set[int] | None = None
-        if direct_tensors_out is not None and direct_device_type is not None:
-            direct_ids = set()
-
-            def _scan_direct(obj: Any) -> None:
-                if isinstance(obj, torch.Tensor):
-                    if (
-                        obj.device.type == direct_device_type
-                        and obj.numel() * obj.element_size() >= direct_threshold_bytes
-                    ):
-                        direct_ids.add(id(obj))
-                elif isinstance(obj, dict):
-                    for v in obj.values():
-                        _scan_direct(v)
-                elif isinstance(obj, (list, tuple)):
-                    for v in obj:
-                        _scan_direct(v)
-                elif dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-                    for field in dataclasses.fields(obj):
-                        _scan_direct(getattr(obj, field.name))
-
-            _scan_direct(payload)
-
         data_chunks: list[bytes | memoryview] = []
         if self.strict_types:
             staged_d2h: dict[int, tuple[Any, memoryview]] = {}
             d2h_owners: list[Any] = []
         else:
-            staged_d2h, d2h_owners = self._stage_device_tensors(
-                payload, skip_ids=direct_ids
-            )
-        if has_accel_out is not None and (
-            bool(direct_ids)
-            or any(len(mv) >= direct_threshold_bytes for _t, mv in staged_d2h.values())
-        ):
-            has_accel_out.append(True)
+            staged_d2h, d2h_owners = self._stage_device_tensors(payload)
         owners: list[Any] = list(d2h_owners)
-        allocated_shm_refs: list[Any] = []
         cursor = 0
 
         def _append_blob(
@@ -625,39 +539,12 @@ class BinaryFrameCodec:
                         "requires_grad tensors to preserve device and autograd metadata."
                     )
                 dtype_name = self.dtype_to_wire_name(obj.dtype)
-                if direct_ids is not None and id(obj) in direct_ids:
-                    assert direct_tensors_out is not None
-                    idx = len(direct_tensors_out)
-                    direct_tensors_out.append(obj.detach().contiguous())
-                    return {
-                        marker_key: "direct",
-                        "idx": idx,
-                        "dtype": dtype_name,
-                        "shape": list(obj.shape),
-                    }
                 staged_hit = staged_d2h.get(id(obj))
                 if staged_hit is not None:
                     owner, mv = staged_hit
                 else:
                     owner, mv = self.tensor_to_byte_view(obj)
                 raw_nbytes = len(mv)
-                if shm_pool is not None and raw_nbytes >= shm_threshold_bytes:
-                    try:
-                        ref = shm_pool.put_view(
-                            mv, dtype_name=dtype_name, shape=tuple(obj.shape)
-                        )
-                        allocated_shm_refs.append(ref)
-                        return {
-                            marker_key: "shm",
-                            "pool": ref.pool_name,
-                            "dtype": dtype_name,
-                            "shape": list(obj.shape),
-                            "offset": ref.offset,
-                            "nbytes": ref.nbytes,
-                        }
-                    except MemoryError:
-                        # Fall back seamlessly to inline bytes when SHM is full.
-                        pass
                 offset, stored_nbytes, codec_name = _append_blob(mv, owner)
                 return {
                     marker_key: "tensor",
@@ -736,15 +623,7 @@ class BinaryFrameCodec:
             for item in d2h_owners:
                 if isinstance(item, RingBufferLease):
                     item.release()
-            if shm_pool is not None:
-                for ref in allocated_shm_refs:
-                    try:
-                        shm_pool.release(ref)
-                    except Exception:
-                        pass
             raise
-        if shm_refs_out is not None:
-            shm_refs_out.extend(allocated_shm_refs)
         prefix = self._PREFIX_STRUCT.pack(self._FRAME_MAGIC, len(header_bytes))
         chunks: list[bytes | memoryview] = [prefix, header_bytes, *data_chunks]
         total_bytes = len(prefix) + len(header_bytes) + cursor
@@ -756,10 +635,6 @@ class BinaryFrameCodec:
         *,
         ring: StagingRingBuffer | None = None,
         coalesce_threshold: int = 256 * 1024,
-        shm_pool: Any | None = None,
-        shm_threshold_bytes: int = 4096,
-        direct_threshold_bytes: int = 64 * 1024,
-        direct_device_type: str | None = None,
     ) -> EncodedFrame:
         """Encode ``payload`` into a ring-coalesced small frame or gather chunks.
 
@@ -773,32 +648,11 @@ class BinaryFrameCodec:
             ring: Optional reusable :class:`StagingRingBuffer` for small frames.
             coalesce_threshold: Maximum frame byte size to coalesce into one
                 contiguous view.
-            shm_pool: Optional :class:`SHMBufferPool` for same-host tensor offload.
-            shm_threshold_bytes: Minimum tensor byte size to offload into SHM.
-            direct_threshold_bytes: Minimum tensor byte size for direct P2P offload.
-            direct_device_type: When set (e.g. ``"cuda"``), matching tensors above
-                ``direct_threshold_bytes`` are returned in ``frame.direct_tensors``
-                without D2H copy.
 
         Returns:
             :class:`EncodedFrame` context manager owning any borrowed ring leases.
         """
-        shm_refs: list[Any] = []
-        direct_tensors: list[torch.Tensor] | None = (
-            [] if direct_device_type is not None else None
-        )
-        has_accel_out: list[bool] = []
-        chunks, total_bytes, owners = self.encode_chunks(
-            payload,
-            shm_pool=shm_pool,
-            shm_threshold_bytes=shm_threshold_bytes,
-            shm_refs_out=shm_refs,
-            direct_tensors_out=direct_tensors,
-            direct_threshold_bytes=direct_threshold_bytes,
-            direct_device_type=direct_device_type,
-            has_accel_out=has_accel_out,
-        )
-        has_accel = bool(has_accel_out)
+        chunks, total_bytes, owners = self.encode_chunks(payload)
         owner_leases = [o for o in owners if isinstance(o, RingBufferLease)]
         if total_bytes <= coalesce_threshold:
             wire_lease = ring.try_acquire(total_bytes) if ring is not None else None
@@ -816,9 +670,6 @@ class BinaryFrameCodec:
                         total_bytes=total_bytes,
                         leases=[wire_lease],
                         owners=[],
-                        shm_refs=shm_refs,
-                        direct_tensors=direct_tensors,
-                        has_accelerator_tensor=has_accel,
                     )
                 buf = bytearray(total_bytes)
                 pos = 0
@@ -833,19 +684,10 @@ class BinaryFrameCodec:
                     total_bytes=total_bytes,
                     leases=[],
                     owners=[buf],
-                    shm_refs=shm_refs,
-                    direct_tensors=direct_tensors,
-                    has_accelerator_tensor=has_accel,
                 )
             except BaseException:
                 if wire_lease is not None:
                     wire_lease.release()
-                if shm_pool is not None:
-                    for ref in shm_refs:
-                        try:
-                            shm_pool.release(ref)
-                        except Exception:
-                            pass
                 raise
             finally:
                 for lease in owner_leases:
@@ -857,9 +699,6 @@ class BinaryFrameCodec:
             total_bytes=total_bytes,
             leases=owner_leases,
             owners=owners,
-            shm_refs=shm_refs,
-            direct_tensors=direct_tensors,
-            has_accelerator_tensor=has_accel,
         )
 
     def encode(self, payload: Any) -> bytearray:
@@ -889,12 +728,6 @@ class BinaryFrameCodec:
     def decode(
         self,
         buffer: bytearray | memoryview | bytes | torch.Tensor | np.ndarray,
-        *,
-        allow_shm: bool = False,
-        shm_pools: dict[str, Any] | None = None,
-        shm_copy: bool = True,
-        shm_refs_out: list[Any] | None = None,
-        direct_tensors: list[torch.Tensor] | None = None,
     ) -> Any:
         """Decode a binary frame back into Python objects, tensors, and arrays.
 
@@ -902,17 +735,6 @@ class BinaryFrameCodec:
             buffer: Complete encoded binary frame. Passing a writable
                 ``bytearray``, ``memoryview``, ``np.ndarray``, or CPU ``uint8``
                 ``torch.Tensor`` enables zero-copy tensor reconstruction.
-            allow_shm: Whether to permit ``"shm"`` shared-memory tensor
-                markers. Must only be enabled on trusted same-host local
-                transports (such as UDS).
-            shm_pools: Optional cache mapping pool name to attached
-                :class:`SHMBufferPool` for resolving same-host SHM tensor refs.
-            shm_copy: Whether to clone tensors reconstructed from SHM so slots
-                can be immediately reclaimed safely.
-            shm_refs_out: Optional list populated with decoded
-                :class:`SHMTensorRef` entries for piggybacked slot release.
-            direct_tensors: Optional list of tensors already received via a
-                direct GPU-to-GPU P2P channel.
 
         Returns:
             Decoded Python object with reconstructed ``torch.Tensor`` and
@@ -1091,60 +913,6 @@ class BinaryFrameCodec:
                     return _reconstruct_tensor(obj)
                 if kind == "ndarray":
                     return _reconstruct_ndarray(obj)
-                if kind == "shm":
-                    if not allow_shm:
-                        raise ValueError(
-                            "Refusing SHM tensor marker on non-local transport "
-                            "(allow_shm=False)."
-                        )
-                    from .shm import SHMBufferPool, SHMTensorRef
-
-                    pool_name = str(obj["pool"])
-                    offset = int(obj["offset"])
-                    nbytes = int(obj["nbytes"])
-                    dtype_name = str(obj["dtype"])
-                    dtype = self.wire_name_to_dtype(dtype_name)
-                    if offset < 0 or nbytes < 0 or nbytes > self.max_decompressed_bytes:
-                        raise ValueError(
-                            f"SHM tensor bounds invalid: offset={offset}, nbytes={nbytes}, "
-                            f"max={self.max_decompressed_bytes}."
-                        )
-                    valid_shape = self._validate_shape_and_nbytes(
-                        obj["shape"], dtype.itemsize, nbytes
-                    )
-                    ref = SHMTensorRef(
-                        pool_name=pool_name,
-                        offset=offset,
-                        nbytes=nbytes,
-                        dtype=dtype_name,
-                        shape=valid_shape,
-                    )
-                    if shm_pools is not None:
-                        pool = shm_pools.get(pool_name)
-                        if pool is None:
-                            pool = SHMBufferPool.attach(pool_name)
-                            shm_pools[pool_name] = pool
-                        tensor = pool.get_tensor(ref, copy=shm_copy)
-                    else:
-                        pool = SHMBufferPool.attach(pool_name)
-                        try:
-                            tensor = pool.get_tensor(ref, copy=True)
-                        finally:
-                            pool.close()
-                    if shm_refs_out is not None:
-                        shm_refs_out.append(ref)
-                    return tensor
-                if kind == "direct":
-                    if direct_tensors is None:
-                        raise ValueError(
-                            "Frame references direct P2P tensors but none were provided."
-                        )
-                    idx = int(obj["idx"])
-                    if idx < 0 or idx >= len(direct_tensors):
-                        raise ValueError(
-                            f"Direct tensor index {idx} out of range (len={len(direct_tensors)})."
-                        )
-                    return direct_tensors[idx]
                 if kind == "tuple":
                     return tuple(_reconstruct(v) for v in obj["v"])
                 if kind == "size":
@@ -1267,3 +1035,248 @@ class BinaryFrameCodec:
             )
             return torch.frombuffer(raw, dtype=torch.uint8)
         raise ValueError(f"Unknown wire compression codec {codec_name!r}.")
+
+    _SPLIT_MAGIC: ClassVar[bytes] = b"RLS1"
+
+    def split_payload(
+        self,
+        payload: Any,
+        *,
+        small_accel_inline_bytes: int = 0,
+        allow_pickle_leaf: bool = True,
+        require_contiguous: bool = False,
+    ) -> tuple[bytes, list[torch.Tensor], list[torch.Tensor]]:
+        """Recursively split an arbitrary nested payload for dual-plane transport.
+
+        Extracts CPU tensors/NumPy arrays into ``cpu_tensors`` and accelerator
+        tensors into ``accel_tensors``, leaving a compact MessagePack skeleton
+        (``RLS1``) with slot descriptors. Unknown custom Python objects fall
+        back to leaf-only serialization when ``allow_pickle_leaf`` is ``True``
+        so sibling tensors still transfer zero-copy.
+        """
+        import pickle
+
+        cpu_tensors: list[torch.Tensor] = []
+        accel_tensors: list[torch.Tensor] = []
+        marker_key = self._MARKER_KEY
+
+        def _pickle_leaf(val: Any) -> bytes:
+            try:
+                return pickle.dumps(val, protocol=pickle.HIGHEST_PROTOCOL)
+            except Exception:
+                import cloudpickle
+
+                return cloudpickle.dumps(val)
+
+        def _is_scalar_key(key: Any) -> bool:
+            if key is None:
+                return True
+            if type(key) in (str, bytes, bool):
+                return True
+            if type(key) is int:
+                return -(1 << 63) <= key < (1 << 64)
+            return False
+
+        def _split(obj: Any) -> Any:
+            if obj is None:
+                return None
+            obj_type = type(obj)
+            if obj_type in (bool, float, str, bytes):
+                return obj
+            if obj_type is int:
+                if -(1 << 63) <= obj < (1 << 64):
+                    return obj
+                return {marker_key: "bigint", "v": str(obj)}
+            if isinstance(obj, np.generic):
+                return obj.item()
+            if obj_type is bytearray:
+                return {marker_key: "bytearray", "v": bytes(obj)}
+            if isinstance(obj, torch.Tensor):
+                if require_contiguous and not obj.is_contiguous():
+                    raise ValueError(
+                        "All tensors must be contiguous when using P2P communication. "
+                        "Call .contiguous() before sending."
+                    )
+                contig = (
+                    obj.detach() if require_contiguous else obj.detach().contiguous()
+                )
+                dtype_name = self.dtype_to_wire_name(contig.dtype)
+                shape = list(contig.shape)
+                if contig.device.type == "cpu":
+                    idx = len(cpu_tensors)
+                    cpu_tensors.append(contig)
+                    return {
+                        marker_key: "slot_cpu",
+                        "i": idx,
+                        "d": dtype_name,
+                        "s": shape,
+                    }
+                nbytes = contig.numel() * contig.element_size()
+                if small_accel_inline_bytes > 0 and nbytes < small_accel_inline_bytes:
+                    idx = len(cpu_tensors)
+                    cpu_tensors.append(contig.cpu().contiguous())
+                    return {
+                        marker_key: "slot_cpu",
+                        "i": idx,
+                        "d": dtype_name,
+                        "s": shape,
+                        "dev": str(contig.device),
+                    }
+                idx = len(accel_tensors)
+                accel_tensors.append(contig)
+                return {
+                    marker_key: "slot_accel",
+                    "i": idx,
+                    "d": dtype_name,
+                    "s": shape,
+                    "dev": str(contig.device),
+                }
+            if isinstance(obj, np.ndarray):
+                arr = np.ascontiguousarray(obj)
+                try:
+                    t_view = torch.from_numpy(
+                        arr if arr.flags.writeable else arr.copy()
+                    )
+                except TypeError:
+                    if not allow_pickle_leaf:
+                        raise
+                    return {marker_key: "pkl", "v": _pickle_leaf(obj)}
+                idx = len(cpu_tensors)
+                cpu_tensors.append(t_view)
+                return {
+                    marker_key: "slot_np",
+                    "i": idx,
+                    "d": str(arr.dtype),
+                    "s": list(arr.shape),
+                }
+            if obj_type is dict:
+                if all(_is_scalar_key(k) for k in obj.keys()):
+                    out: dict[Any, Any] = {}
+                    escaped = False
+                    for k, v in obj.items():
+                        if k == marker_key:
+                            escaped = True
+                        out[k] = _split(v)
+                    if escaped:
+                        return {marker_key: "dict", "v": out}
+                    return out
+                return {
+                    marker_key: "kv_dict",
+                    "items": [[_split(k), _split(v)] for k, v in obj.items()],
+                }
+            if obj_type is list:
+                return [_split(item) for item in obj]
+            if obj_type is tuple:
+                return {marker_key: "tuple", "v": [_split(item) for item in obj]}
+            if obj_type is set:
+                return {marker_key: "set", "v": [_split(item) for item in obj]}
+            if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+                wire_name = self._resolve_dataclass_name(obj_type)
+                if wire_name is not None:
+                    return {
+                        marker_key: "dc",
+                        "n": wire_name,
+                        "f": {
+                            f.name: _split(getattr(obj, f.name))
+                            for f in dataclasses.fields(obj)
+                        },
+                    }
+                if allow_pickle_leaf:
+                    state = {
+                        f.name: _split(getattr(obj, f.name))
+                        for f in dataclasses.fields(obj)
+                    }
+                    if hasattr(obj, "__dict__"):
+                        for k, v in obj.__dict__.items():
+                            if k not in state:
+                                state[k] = _split(v)
+                    return {
+                        marker_key: "dc_dyn",
+                        "cls": _pickle_leaf(obj_type),
+                        "f": state,
+                    }
+            if allow_pickle_leaf:
+                return {marker_key: "pkl", "v": _pickle_leaf(obj)}
+            raise TypeError(
+                f"BinaryFrameCodec cannot split unsupported type {obj_type.__name__}."
+            )
+
+        tree = _split(payload)
+        skeleton = self._SPLIT_MAGIC + msgpack.packb(tree, use_bin_type=True)
+        return skeleton, cpu_tensors, accel_tensors
+
+    def reassemble_payload(
+        self,
+        skeleton_bytes: bytes | bytearray | memoryview,
+        cpu_tensors: list[torch.Tensor],
+        accel_tensors: list[torch.Tensor],
+        *,
+        target_accel_device: torch.device | str | None = None,
+    ) -> Any:
+        """Reconstruct a payload split by :meth:`split_payload`."""
+        import pickle
+
+        mv = memoryview(skeleton_bytes)
+        if len(mv) < 4 or bytes(mv[:4]) != self._SPLIT_MAGIC:
+            raise ValueError(
+                f"Invalid split skeleton header: expected {self._SPLIT_MAGIC!r}."
+            )
+        tree = msgpack.unpackb(mv[4:], raw=False, strict_map_key=False)
+        marker_key = self._MARKER_KEY
+
+        def _restore(obj: Any) -> Any:
+            if isinstance(obj, dict):
+                tag = obj.get(marker_key)
+                if tag is None:
+                    return {k: _restore(v) for k, v in obj.items()}
+                if tag == "slot_cpu":
+                    t = cpu_tensors[int(obj["i"])]
+                    dev_str = obj.get("dev")
+                    if dev_str is not None and target_accel_device is not None:
+                        t = t.to(target_accel_device, non_blocking=True)
+                    return t
+                if tag == "slot_accel":
+                    return accel_tensors[int(obj["i"])]
+                if tag == "slot_np":
+                    t = cpu_tensors[int(obj["i"])]
+                    arr = t.numpy()
+                    target_dtype = np.dtype(obj["d"])
+                    if arr.dtype != target_dtype:
+                        arr = arr.view(target_dtype)
+                    return arr.reshape(tuple(int(d) for d in obj["s"]))
+                if tag == "tuple":
+                    return tuple(_restore(x) for x in obj["v"])
+                if tag == "set":
+                    return {_restore(x) for x in obj["v"]}
+                if tag == "bytearray":
+                    return bytearray(obj["v"])
+                if tag == "bigint":
+                    return int(obj["v"])
+                if tag == "dict":
+                    return {k: _restore(v) for k, v in obj["v"].items()}
+                if tag == "kv_dict":
+                    return {_restore(k): _restore(v) for k, v in obj["items"]}
+                if tag == "dc":
+                    dc_cls = self._resolve_dataclass_type(str(obj["n"]))
+                    if dc_cls is None:
+                        raise ValueError(
+                            f"Unregistered wire dataclass {obj['n']!r} in split payload."
+                        )
+                    instance = object.__new__(dc_cls)
+                    for k, v in obj["f"].items():
+                        object.__setattr__(instance, k, _restore(v))
+                    return instance
+                if tag == "dc_dyn":
+                    dc_cls = pickle.loads(obj["cls"])
+                    instance = object.__new__(dc_cls)
+                    for k, v in obj["f"].items():
+                        object.__setattr__(instance, k, _restore(v))
+                    return instance
+                if tag == "pkl":
+                    return pickle.loads(obj["v"])
+                raise ValueError(f"Unknown split payload tag {tag!r}.")
+            if isinstance(obj, list):
+                return [_restore(x) for x in obj]
+            return obj
+
+        return _restore(tree)

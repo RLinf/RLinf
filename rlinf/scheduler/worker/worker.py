@@ -24,7 +24,15 @@ import time
 import traceback
 import warnings
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Callable, Collection, Optional, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Collection,
+    Coroutine,
+    Optional,
+    TypeVar,
+)
 
 import ray
 import ray.util.state
@@ -41,9 +49,15 @@ from ..manager import WorkerAddress
 from .routing import split_channel_message
 
 if TYPE_CHECKING:
-    from ..collective import CollectiveGroupOptions
-    from ..collective.tensor_compression import TensorCodecProvider
+    from ..connection import (
+        ClusterRendezvous,
+        Connection,
+        ConnectionOptions,
+        HTTPClient,
+        HTTPServer,
+    )
     from ..manager import WorkerInfo
+    from ..transport.compression import TensorCodecProvider
     from .worker_group import WorkerGroup
 
 WorkerClsType = TypeVar("WorkerClsType")
@@ -476,7 +490,10 @@ class Worker(metaclass=WorkerMeta):
 
         # Init ray and managers
         self._manager_proxy = None
-        self._collective = None
+        self._rendezvous: Optional[ClusterRendezvous] = None
+        self._connections: dict[str, Connection] = {}
+        self._http_servers: dict[str, HTTPServer] = {}
+        self._http_clients: dict[str, HTTPClient] = {}
         self._setup_managers()
 
         # Setup MASTER_ADDR and MASTER_PORT
@@ -579,25 +596,21 @@ class Worker(metaclass=WorkerMeta):
         dst_group_name: str,
         dst_rank: int | list[int],
         async_op: bool = False,
-        options: Optional["CollectiveGroupOptions"] = None,
+        options: Optional["ConnectionOptions"] = None,
         piggyback_payload: Optional[Any] = None,
     ):
-        """Send an object to a specific worker address in the collective group.
+        """Send an object to a specific worker address.
 
-        The function is specially optimized for tensors, tensor lists or tuples,
-        tensor dictionaries, and dataclasses containing tensor fields. Supported
-        containers may mix CPU and accelerator tensors; each tensor uses its
-        corresponding communication path.
+        Supports bare tensors, tensor containers, dataclasses, and arbitrary
+        nested structures mixing CPU tensors, accelerator tensors, NumPy arrays,
+        and scalars. CPU payloads transfer over the CPU plane and accelerator
+        tensors transfer over the accelerator plane (CUDA IPC or CCL).
 
         .. note::
             Do not mix send with recv_tensor
 
         .. note::
-            Complex nested dictionaries are serialized as Python objects and sent
-            through the CPU communication path.
-
-        .. note::
-            When transferring GPU objects, the first send needs to be paired with a recv at the other end. Calling async send or recv first at both ends will result in communication hang, because NCCL communicators are established in a lazy manner when the first pair of send/recv is called.
+            When transferring GPU objects, the first send needs to be paired with a recv at the other end. Calling async send or recv first at both ends will result in communication hang, because CCL communicators are established lazily on first use.
 
         .. note::
             This method is not thread safe.
@@ -605,18 +618,18 @@ class Worker(metaclass=WorkerMeta):
         Args:
             object (torch.Tensor | List[torch.Tensor] | Dict[str, torch.Tensor] | Any): The object to send.
             dst_group_name (str): The name of the destination worker group.
-            dst_rank (int | List[int]): The rank or list of ranks in the destination worker group to send the object to. For SPMD-like workers, this should be a single rank. For SPSD-like workers forked by parent workers, this can be a list of ranks that forms a path from the root worker to the target worker.
+            dst_rank (int | List[int]): The rank or list of ranks in the destination worker group to send the object to.
             async_op (bool): Whether to perform the operation asynchronously.
-            options (Optional[CollectiveGroupOptions]): The options for the collective group. The options will only take effect when two workers first communicate with each other, and will be ignored for subsequent communications. This option must match the options of the recv side.
-            piggyback_payload (Optional[Any]): The payload to piggyback on the send operation. This payload will be sent to the recv side and can be used to pass additional information to the recv side without disrupting the object's data structure, e.g., list/dict of tensors that are optimized for sending.
+            options (Optional[ConnectionOptions]): Optional transport options applied when the connection is first initialized. Must match the recv side.
+            piggyback_payload (Optional[Any]): Optional payload piggybacked on the send operation.
 
         Returns:
             Optional[AsyncWork]: An AsyncWork object if async_op is True, otherwise None.
 
         """
         dst_addr = WorkerAddress(dst_group_name, ranks=dst_rank)
-        group = self._get_collective_group(dst_addr)
-        return group.send(
+        conn = self._get_peer_connection(dst_addr)
+        return conn.send(
             object=object,
             async_op=async_op,
             options=options,
@@ -628,31 +641,31 @@ class Worker(metaclass=WorkerMeta):
         src_group_name: str,
         src_rank: int | list[int],
         async_op: bool = False,
-        options: Optional["CollectiveGroupOptions"] = None,
+        options: Optional["ConnectionOptions"] = None,
     ):
-        """Out-of-place receive of an object from a specific worker address in the collective group.
+        """Out-of-place receive of an object from a specific worker address.
 
         .. note::
             Do not mix recv with send_tensor
 
         .. note::
-            When transferring GPU objects, the first send needs to be paired with a recv at the other end. Calling async send or recv first at both ends will result in communication hang, because NCCL communicators are established in a lazy manner when the first pair of send/recv is called.
+            When transferring GPU objects, the first send needs to be paired with a recv at the other end. Calling async send or recv first at both ends will result in communication hang, because CCL communicators are established lazily on first use.
 
         .. note::
             This method is not thread safe.
 
         Args:
-            async_op (bool): Whether to perform the operation asynchronously.
             src_group_name (str): The name of the source worker group.
-            src_rank (int | List[int]): The rank or list of ranks in the source worker group to receive the object from. For SPMD-like workers, this should be a single rank. For SPSD-like workers forked by parent workers, this can be a list of ranks that forms a path from the root worker to the target worker.
-            options (Optional[CollectiveGroupOptions]): The options for the collective group. The options will only take effect when two workers first communicate with each other, and will be ignored for subsequent communications. This option must match the options of the send side.
+            src_rank (int | List[int]): The rank or list of ranks in the source worker group to receive the object from.
+            async_op (bool): Whether to perform the operation asynchronously.
+            options (Optional[ConnectionOptions]): Optional transport options applied when the connection is first initialized. Must match the send side.
 
         Returns:
-            AsyncWork | torch.Tensor | List[torch.Tensor] | Dict[str, torch.Tensor] | Any: An AsyncWork object if async_op is True, otherwise the received object. If the send side sends a piggyback payload, the received object will be a tuple of the received object and the piggyback payload.
+            AsyncWork | torch.Tensor | List[torch.Tensor] | Dict[str, torch.Tensor] | Any: An AsyncWork object if async_op is True, otherwise the received object (or ``(object, piggyback_payload)`` when piggybacked).
         """
         src_addr = WorkerAddress(src_group_name, ranks=src_rank)
-        group = self._get_collective_group(src_addr)
-        return group.recv(async_op=async_op, options=options)
+        conn = self._get_peer_connection(src_addr)
+        return conn.recv(async_op=async_op, options=options)
 
     def send_tensor(
         self,
@@ -660,15 +673,12 @@ class Worker(metaclass=WorkerMeta):
         dst_group_name: str,
         dst_rank: int | list[int],
         async_op: bool = False,
-        options: Optional["CollectiveGroupOptions"] = None,
+        options: Optional["ConnectionOptions"] = None,
     ):
-        """Send a tensor to a specific worker address in the collective group. This function is optimized for sending a single tensor and does not introduce metadata communication overhead like send. But it needs to be paired with the in-place recv_tensor function which requires apriori knowledge of the tensor shape and dtype.
+        """Send a single contiguous tensor directly without metadata overhead.
 
         .. note::
             Do not mix send_tensor with recv
-
-        .. note::
-            When transferring GPU objects, the first send_tensor needs to be paired with a recv_tensor at the other end. Calling async send_tensor or recv_tensor first at both ends will result in communication hang, because NCCL communicators are established in a lazy manner when the first pair of send/recv is called.
 
         .. note::
             This method is not thread safe.
@@ -676,17 +686,17 @@ class Worker(metaclass=WorkerMeta):
         Args:
             tensor (torch.Tensor): The tensor to send.
             dst_group_name (str): The name of the destination worker group.
-            dst_rank (int | List[int]): The rank or list of ranks in the destination worker group to send the tensor to. For SPMD-like workers, this should be a single rank. For SPSD-like workers forked by parent workers, this can be a list of ranks that forms a path from the root worker to the target worker.
+            dst_rank (int | List[int]): The rank or list of ranks in the destination worker group to send the tensor to.
             async_op (bool): Whether to perform the operation asynchronously.
-            options (Optional[CollectiveGroupOptions]): The options for the collective group. The options will only take effect when two workers first communicate with each other, and will be ignored for subsequent communications. This option must match the options of the send side.
+            options (Optional[ConnectionOptions]): Optional transport options applied when the connection is first initialized. Must match the recv side.
 
         Returns:
             Optional[AsyncWork]: An AsyncWork object if async_op is True, otherwise None.
 
         """
         dst_addr = WorkerAddress(dst_group_name, ranks=dst_rank)
-        group = self._get_collective_group(dst_addr)
-        return group.send_tensor(tensor=tensor, async_op=async_op, options=options)
+        conn = self._get_peer_connection(dst_addr)
+        return conn.send_tensor(tensor=tensor, async_op=async_op, options=options)
 
     def recv_tensor(
         self,
@@ -694,33 +704,30 @@ class Worker(metaclass=WorkerMeta):
         src_group_name: str,
         src_rank: int | list[int],
         async_op: bool = False,
-        options: Optional["CollectiveGroupOptions"] = None,
+        options: Optional["ConnectionOptions"] = None,
     ):
-        """In-place receive of a tensor from a specific worker address in the collective group. This function is optimized for receiving a single tensor and does not introduce metadata communication overhead like recv. But it requires preallocation of the tensor with the correct shape and dtype.
+        """In-place receive of a single preallocated contiguous tensor.
 
         .. note::
             Do not mix recv_tensor with send
 
         .. note::
-            When transferring GPU objects, the first send_tensor needs to be paired with a recv_tensor at the other end. Calling async send_tensor or recv_tensor first at both ends will result in communication hang, because NCCL communicators are established in a lazy manner when the first pair of send/recv is called.
-
-        .. note::
             This method is not thread safe.
 
         Args:
-            tensor (torch.Tensor): The tensor to receive. It must be preallocated with the correct shape and dtype.
+            tensor (torch.Tensor): Preallocated destination tensor with matching shape and dtype.
             src_group_name (str): The name of the source worker group.
-            src_rank (int | List[int]): The rank or list of ranks in the source worker group to receive the tensor from. For SPMD-like workers, this should be a single rank. For SPSD-like workers forked by parent workers, this can be a list of ranks that forms a path from the root worker to the target worker.
+            src_rank (int | List[int]): The rank or list of ranks in the source worker group to receive the tensor from.
             async_op (bool): Whether to perform the operation asynchronously.
-            options (Optional[CollectiveGroupOptions]): The options for the collective group. The options will only take effect when two workers first communicate with each other, and will be ignored for subsequent communications. This option must match the options of the send side.
+            options (Optional[ConnectionOptions]): Optional transport options applied when the connection is first initialized. Must match the send side.
 
         Returns:
             Optional[AsyncWork]: An AsyncWork object if async_op is True, otherwise None.
 
         """
         src_addr = WorkerAddress(src_group_name, ranks=src_rank)
-        group = self._get_collective_group(src_addr)
-        return group.recv_tensor(tensor=tensor, async_op=async_op, options=options)
+        conn = self._get_peer_connection(src_addr)
+        return conn.recv_tensor(tensor=tensor, async_op=async_op, options=options)
 
     def broadcast(
         self,
@@ -730,7 +737,7 @@ class Worker(metaclass=WorkerMeta):
         ] = None,
         src: Optional[tuple[str, tuple[int] | int]] = None,
         async_op: bool = False,
-        options: Optional["CollectiveGroupOptions"] = None,
+        options: Optional["ConnectionOptions"] = None,
     ):
         """Broadcast an object across workers in one or more groups.
 
@@ -743,7 +750,7 @@ class Worker(metaclass=WorkerMeta):
             groups: The participating groups with ranks. Each element must be a (group_name, ranks) tuple where ranks is either a single int (one worker of the rank), a list of ints (multiple workers of the same group), a tuple of ints (one worker of the rank path), or a list of tuples of ints (multiple workers of the rank paths of the same group).
             src: The source group and rank. If not provided, the source will be the first worker address in the expanded group list.
             async_op (bool): Whether to perform the operation asynchronously.
-            options (Optional[CollectiveGroupOptions]): The options for the collective group.
+            options (Optional[ConnectionOptions]): Optional connection transport options.
 
         Returns:
             AsyncWork | Any: An AsyncWork object if async_op is True, otherwise the
@@ -809,9 +816,9 @@ class Worker(metaclass=WorkerMeta):
             src_addr = worker_addresses[0]
         with self._lock:
             worker_addresses.sort()
-            group = self._collective.create_collective_group(worker_addresses)
+            conn = self._get_or_create_connection(worker_addresses)
 
-        return group.broadcast(
+        return conn.broadcast(
             object=object,
             src_addr=src_addr,
             async_op=async_op,
@@ -863,6 +870,177 @@ class Worker(metaclass=WorkerMeta):
 
         return Channel.connect(name=channel_name, current_worker=self)
 
+    def create_http_server(
+        self,
+        name: str,
+        *,
+        host: Optional[str] = None,
+        port: int = 0,
+        compression: str = "none",
+        register: bool = False,
+        **kwargs: Any,
+    ) -> "HTTPServer":
+        """Create a worker-owned :class:`HTTPServer` bound to this worker's node and device.
+
+        When ``register`` is ``True``, the server URL is automatically registered
+        in :class:`ConnectionManager` on :meth:`HTTPServer.start` and unregistered
+        on :meth:`HTTPServer.close`, allowing peer workers to connect by ``name``
+        via :meth:`connect_http_server`.
+
+        Args:
+            name: Logical server name unique within this worker (and cluster-wide when ``register=True``).
+            host: Optional bind host; defaults to this worker's ``node_ip``.
+            port: Bind port; ``0`` chooses an ephemeral port.
+            compression: Payload compression codec (``"none"``, ``"lz4"``, or ``"zstd"``).
+            register: Register the bound URL in :class:`ConnectionManager` when started.
+            **kwargs: Extra keyword arguments forwarded to :class:`HTTPServer`.
+
+        Returns:
+            The created :class:`HTTPServer` ready for route registration and ``await server.start()``.
+        """
+        from ..connection import HTTPServer
+        from ..transport import BinaryFrameCodec
+
+        self._setup_managers()
+        if name in self._http_servers:
+            raise ValueError(
+                f"Worker {self._worker_name} already owns an HTTPServer named {name!r}."
+            )
+        bind_host = host if host is not None else self._worker_info.node_ip
+        local_device = (
+            torch.device(
+                f"{self.torch_device_type}:{self.torch_platform.current_device()}"
+            )
+            if self.has_accelerator and self.torch_platform.is_initialized()
+            else None
+        )
+        codec = kwargs.pop("codec", None) or BinaryFrameCodec(compression=compression)
+        on_start = None
+        on_close = None
+        if register:
+            assert self._rendezvous is not None
+            conn_mgr = self._rendezvous.connection_manager
+
+            def _on_start(url: str) -> None:
+                conn_mgr.register_http_endpoint(name, url)
+
+            def _on_close() -> None:
+                conn_mgr.unregister_http_endpoint(name)
+
+            on_start = _on_start
+            on_close = _on_close
+
+        server = HTTPServer(
+            host=bind_host,
+            port=port,
+            codec=codec,
+            local_device=kwargs.pop("local_device", local_device),
+            on_start=on_start,
+            on_close=on_close,
+            **kwargs,
+        )
+        self._http_servers[name] = server
+        return server
+
+    def close_http_server(self, name: str) -> Coroutine[Any, Any, None]:
+        """Return a coroutine that closes and removes a worker-owned :class:`HTTPServer`.
+
+        Defined as a regular method returning a coroutine (rather than ``async def``)
+        so Ray does not force synchronous ``Worker`` subclasses into asyncio actors.
+        """
+        server = self._http_servers.pop(name, None)
+
+        async def _close() -> None:
+            if server is not None:
+                await server.close()
+
+        return _close()
+
+    def connect_http_server(
+        self,
+        url_or_name: str,
+        *,
+        name: Optional[str] = None,
+        transport: str = "auto",
+        compression: str = "none",
+        timeout_s: float = 60.0,
+        **kwargs: Any,
+    ) -> "HTTPClient":
+        """Create a worker-owned :class:`HTTPClient` for a URL or registered service name.
+
+        Args:
+            url_or_name: Full HTTP URL (e.g. ``"http://10.0.0.1:8080"``) or a
+                service name registered in :class:`ConnectionManager`.
+            name: Optional tracking key for :meth:`close_http_client`; defaults to ``url_or_name``.
+            transport: Transport mode (``"auto"``, ``"connection"``, ``"ws-stream"``, ``"http-frame"``, ``"http-json"``).
+            compression: Payload compression codec (``"none"``, ``"lz4"``, or ``"zstd"``).
+            timeout_s: Request and handshake timeout in seconds.
+            **kwargs: Extra keyword arguments forwarded to :class:`HTTPClient`.
+
+        Returns:
+            A tracked :class:`HTTPClient` bound to this worker's accelerator when available.
+        """
+        from ..connection import HTTPClient
+        from ..transport import BinaryFrameCodec
+
+        self._setup_managers()
+        if "://" in url_or_name:
+            resolved_url = url_or_name
+        else:
+            assert self._rendezvous is not None
+            resolved_url = self._rendezvous.connection_manager.get_http_endpoint(
+                url_or_name
+            )
+            if resolved_url is None:
+                raise KeyError(
+                    f"No HTTP server endpoint named {url_or_name!r} is registered in ConnectionManager."
+                )
+
+        key = name or url_or_name
+        local_device = (
+            torch.device(
+                f"{self.torch_device_type}:{self.torch_platform.current_device()}"
+            )
+            if self.has_accelerator and self.torch_platform.is_initialized()
+            else None
+        )
+        codec = kwargs.pop("codec", None) or BinaryFrameCodec(compression=compression)
+        client = HTTPClient(
+            resolved_url,
+            transport=transport,  # type: ignore[arg-type]
+            codec=codec,
+            timeout_s=timeout_s,
+            local_device=kwargs.pop("local_device", local_device),
+            **kwargs,
+        )
+        self._http_clients[key] = client
+        return client
+
+    def close_http_client(self, name: str) -> Coroutine[Any, Any, None]:
+        """Return a coroutine that closes and removes a worker-owned :class:`HTTPClient`."""
+        client = self._http_clients.pop(name, None)
+
+        async def _close() -> None:
+            if client is not None:
+                await client.close()
+
+        return _close()
+
+    def close_all_http(self) -> Coroutine[Any, Any, None]:
+        """Return a coroutine that closes all worker-owned HTTP clients and servers."""
+        clients = list(self._http_clients.values())
+        self._http_clients.clear()
+        servers = list(self._http_servers.values())
+        self._http_servers.clear()
+
+        async def _close_all() -> None:
+            for client in clients:
+                await client.close()
+            for server in servers:
+                await server.close()
+
+        return _close_all()
+
     def send_to(
         self,
         group_name: str,
@@ -876,7 +1054,7 @@ class Worker(metaclass=WorkerMeta):
         batch_size: int | None = None,
         split_fn: Optional[Callable[[Any, list[int]], list[Any]]] = None,
         enable_p2p: bool = False,
-        options: Optional["CollectiveGroupOptions"] = None,
+        options: Optional["ConnectionOptions"] = None,
         decoupled_mode: bool = False,
         send_queue_size: int = 0,
         peer_ranks: Optional[Collection[int]] = None,
@@ -935,7 +1113,7 @@ class Worker(metaclass=WorkerMeta):
         Returns:
             ``AsyncRouteWork`` if ``async_op`` is True; otherwise ``None``.
         """
-        from ..collective import AsyncRouteWork
+        from ..connection import AsyncRouteWork
         from .routing import (
             build_send_plan,
             decoupled_build_send_plan,
@@ -1076,7 +1254,7 @@ class Worker(metaclass=WorkerMeta):
         merge_fn: Optional[Callable[[list[Any]], Any]] = None,
         infer_batch_size_fn: Optional[Callable[[Any], int]] = None,
         enable_p2p: bool = False,
-        options: Optional["CollectiveGroupOptions"] = None,
+        options: Optional["ConnectionOptions"] = None,
         decoupled_mode: bool = False,
         recv_queue_size: int = 0,
         peer_ranks: Optional[Collection[int]] = None,
@@ -1142,7 +1320,7 @@ class Worker(metaclass=WorkerMeta):
                 "decoupled_mode is True."
             )
 
-        from ..collective import AsyncRouteWork
+        from ..connection import AsyncRouteWork
         from .routing import (
             build_recv_plan,
             decoupled_build_recv_plan,
@@ -1453,17 +1631,18 @@ class Worker(metaclass=WorkerMeta):
 
     def _setup_managers(self):
         """When the Worker is not a Ray actor, we need to initialize Ray if it is not already initialized."""
-        from ..collective import Collective
+        from ..connection import ClusterRendezvous
         from ..manager import WorkerManager
 
         if (
             self._manager_proxy is None
-            or self._collective is None
+            or self._rendezvous is None
             or Worker.PID != os.getpid()
         ):
             self._manager_proxy = WorkerManager.get_proxy()
             self._manager_proxy.register_worker(self._worker_address, self._worker_info)
-            self._collective = Collective(self)
+            self._rendezvous = ClusterRendezvous(self)
+            self._connections = {}
 
             Worker.PID = os.getpid()
 
@@ -1583,8 +1762,8 @@ class Worker(metaclass=WorkerMeta):
         the same settings and both ends of a transfer agree by construction.
         """
         from ..cluster.config import TensorBufferPoolConfig
-        from ..collective.tensor_buffer_pool import TensorBufferPool
-        from ..collective.tensor_compression import probe_tensor_codec_library
+        from ..transport.buffer_pool import TensorBufferPool
+        from ..transport.compression import TensorCodec
 
         collective_config = Cluster().collective_config
         self._tensor_compression_config = (
@@ -1604,7 +1783,7 @@ class Worker(metaclass=WorkerMeta):
             self._tensor_compression_config is not None
             and self._tensor_compression_config.enabled
         ):
-            probe_tensor_codec_library(self._tensor_compression_config.codec)
+            TensorCodec.probe_library(self._tensor_compression_config.codec)
 
     def _get_tensor_codec_provider(self) -> "TensorCodecProvider":
         """Return the lazily initialized Worker-wide codec provider."""
@@ -1701,14 +1880,39 @@ class Worker(metaclass=WorkerMeta):
         except Exception as e:
             warnings.warn(f"Failed to enable ptrace from any same-UID process: {e}")
 
-    def _get_collective_group(self, peer_addr: WorkerAddress):
-        """Get a collective group for communication with a peer worker."""
-        workers = [self._worker_address, peer_addr]
-        # Ensure the order is the same with the same two ranks
-        workers = sorted(workers, key=lambda x: x.get_name())
+    def _get_or_create_connection(
+        self,
+        worker_addresses: list[WorkerAddress],
+        conn_name: Optional[str] = None,
+    ) -> "Connection":
+        """Return (creating lazily if needed) a cluster :class:`Connection`."""
+        from ..connection import ClusterRendezvous, Connection
+
+        self._setup_managers()
+        assert self._rendezvous is not None
+        name = conn_name or ClusterRendezvous.default_name(worker_addresses)
+        existing = self._connections.get(name)
+        if existing is not None:
+            return existing
+        spec = self._rendezvous.get_existing_spec(name)
+        conn = Connection.from_rendezvous(
+            spec=spec,
+            rendezvous=self._rendezvous,
+            name=name,
+            worker_addresses=worker_addresses,
+            cur_worker_address=self._worker_address,
+            worker=self,
+            sub_connection_factory=self._get_or_create_connection,
+        )
+        self._connections[name] = conn
+        return conn
+
+    def _get_peer_connection(self, peer_addr: WorkerAddress) -> "Connection":
+        """Get a 2-rank :class:`Connection` for communication with a peer worker."""
+        workers = sorted([self._worker_address, peer_addr], key=lambda x: x.get_name())
         self._setup_managers()
         with self._lock:
-            return self._collective.create_collective_group(workers)
+            return self._get_or_create_connection(workers)
 
     def _setup_worker_info(self):
         """Get the worker information for local access.

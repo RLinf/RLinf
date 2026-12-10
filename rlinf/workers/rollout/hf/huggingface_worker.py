@@ -521,8 +521,7 @@ class MultiStepRolloutWorker(Worker):
 
             AsyncRouteWork wrapping the async channel put operations.
         """
-        from rlinf.scheduler import build_send_key, split_batch
-        from rlinf.scheduler.collective import AsyncRouteWork
+        from rlinf.scheduler import AsyncRouteWork, build_send_key, split_batch
 
         assert tag in self.batch_router, (
             f"{tag=} need to be already in the batch_router"

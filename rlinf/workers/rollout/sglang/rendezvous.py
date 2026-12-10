@@ -43,7 +43,7 @@ _DEFAULT_TIMEOUT_S = 300.0
 
 Generous on purpose: the broadcast only completes once every node's rollout
 worker reaches ``initialize()``, which includes importing heavy modules.
-(CollectiveGroupOptions has no timeout knob, so we enforce it ourselves.)
+(ConnectionOptions has no timeout knob, so we enforce it ourselves.)
 """
 
 _READINESS_TIMEOUT_S = 1200.0
