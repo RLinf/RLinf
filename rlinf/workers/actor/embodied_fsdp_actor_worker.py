@@ -202,12 +202,16 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             self.offload_optimizer()
 
     def model_provider_func(self) -> nn.Module:
-        checkpoint_path = self.cfg.runner.get("ckpt_path")
-        model = get_model(self.cfg.actor.model, checkpoint_path=checkpoint_path)
+        model = get_model(self.cfg.actor.model)
         if model is None:
             model = super().model_provider_func()
-            if checkpoint_path:
-                model.load_state_dict(torch.load(checkpoint_path))
+
+        if self.cfg.runner.get("ckpt_path", None):
+            model_dict = torch.load(
+                self.cfg.runner.ckpt_path, **self.cfg.runner.get("ckpt_load_kwargs", {})
+            )
+            model.load_state_dict(model_dict)
+
         return model
 
     def get_rollout_state_dict(self) -> dict:

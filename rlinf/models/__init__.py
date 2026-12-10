@@ -16,7 +16,6 @@ import copy
 import os
 from typing import Callable, Optional
 
-import torch
 from omegaconf import DictConfig, open_dict
 
 from rlinf.config import (
@@ -518,8 +517,7 @@ def merge_lora(model, path: str, scale: float):
     return merged
 
 
-def get_model(cfg: DictConfig, *, checkpoint_path: str | None = None):
-    """Build the configured policy and optionally load its initial weights."""
+def get_model(cfg: DictConfig):
     model_type = str(cfg.model_type)
     model_builder = _MODEL_REGISTRY.get(model_type)
     if model_builder is None:
@@ -556,7 +554,7 @@ def get_model(cfg: DictConfig, *, checkpoint_path: str | None = None):
     ):
         from rlinf.models.embodiment.cosmos3.tasks.rl import prepare_moe_gen_lora
 
-        prepare_moe_gen_lora(model, model_cfg.lora_rank, checkpoint_path)
+        prepare_moe_gen_lora(model, model_cfg.lora_rank)
         return model
 
     if model_cfg.is_lora:
@@ -619,8 +617,6 @@ def get_model(cfg: DictConfig, *, checkpoint_path: str | None = None):
             for param in model.value_head.parameters():
                 param.requires_grad = True
 
-    if checkpoint_path:
-        model.load_state_dict(torch.load(checkpoint_path))
     return model
 
 

@@ -31,9 +31,6 @@ from rlinf.models.embodiment.cosmos3.cosmos3_policy import Cosmos3Policy
 from rlinf.models.embodiment.cosmos3.env_io import Cosmos3EnvIO
 from rlinf.models.embodiment.cosmos3.sampling import rl_sampler
 from rlinf.models.embodiment.modules.value_head import ValueHead
-from rlinf.utils.logging import get_logger
-
-logger = get_logger()
 
 
 class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
@@ -192,47 +189,33 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
         }
 
 
-def _read_ppo_checkpoint(checkpoint_path: str) -> dict[str, torch.Tensor]:
-    state = torch.load(
-        checkpoint_path, map_location="cpu", weights_only=True, mmap=True
-    )
-    return {
-        key: value
-        for key, value in state.items()
-        if not key.startswith("omni.net_ema.")
-    }
+def _adapt_sft_weights(projection_weights, model, state_dict, prefix, *_):
+    """Load plain SFT projections into PEFT base layers and keep fresh PPO weights."""
+    for key in tuple(state_dict):
+        if key.startswith(prefix + "omni.net_ema."):
+            del state_dict[key]
+
+    if not any(key.endswith(projection_weights) for key in state_dict):
+        return
+    if any(".base_layer." in key or ".lora_" in key for key in state_dict):
+        return
+
+    for key, value in model.state_dict(prefix=prefix).items():
+        if ".base_layer." in key:
+            plain_key = key.replace(".base_layer.", ".")
+            if plain_key in state_dict:
+                state_dict[key] = state_dict.pop(plain_key)
+        elif (
+            ".lora_A." in key
+            or ".lora_B." in key
+            or key.startswith(prefix + "value_head.")
+        ):
+            state_dict.setdefault(key, value)
 
 
-def _load_base_state(
-    model: Cosmos3Policy, state: dict[str, torch.Tensor], checkpoint_path: str
-) -> None:
-    result = model.load_state_dict(state, strict=False)
-    missing = [key for key in result.missing_keys if not key.startswith("value_head.")]
-    if missing or result.unexpected_keys:
-        raise RuntimeError(
-            f"WAM checkpoint mismatch: missing={missing}, unexpected={result.unexpected_keys}."
-        )
-    logger.info(
-        "Loaded WAM checkpoint %s; initialized value parameters=%d",
-        checkpoint_path,
-        len(result.missing_keys),
-    )
-
-
-def prepare_moe_gen_lora(
-    model: Cosmos3Policy, rank: int, checkpoint_path: str | None = None
-) -> None:
-    """Initialize generation-only LoRA from base weights or a full LoRA PPO checkpoint."""
+def prepare_moe_gen_lora(model: Cosmos3Policy, rank: int) -> None:
+    """Initialize generation-only LoRA for Cosmos3 PPO."""
     from peft import LoraConfig, inject_adapter_in_model
-
-    # Plain SFT weights use .weight; adapter checkpoints use .base_layer.weight.
-    state = _read_ppo_checkpoint(checkpoint_path) if checkpoint_path else None
-    has_adapters = state is not None and any(
-        ".lora_A." in key or ".lora_B." in key for key in state
-    )
-    if state is not None and not has_adapters:
-        _load_base_state(model, state, checkpoint_path)
-        del state
 
     projections = {
         "self_attn.q_proj_moe_gen",
@@ -272,8 +255,10 @@ def prepare_moe_gen_lora(
     for param in layers.parameters():
         if param.requires_grad and param.dtype != dtype:
             param.data = param.data.to(dtype=dtype)
-    if has_adapters:
-        model.load_state_dict(state, strict=True)
+    projection_weights = tuple(f".{name}.weight" for name in projections)
+    model.register_load_state_dict_pre_hook(
+        partial(_adapt_sft_weights, projection_weights)
+    )
 
 
 # A LIBERO rollout projects 16 samples of 16 noisy action frames per call.
