@@ -840,6 +840,25 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
                 f"Unsupported optim.optimizer {raw_optimizer!r}; "
                 "expected 'adam', 'adamw', or 'muon'."
             )
+        raw_fused_adamw = optim_cfg.get("fused_adamw", False)
+        if not isinstance(raw_fused_adamw, bool):
+            raise ValueError(
+                f"optim.fused_adamw must be a boolean, got {raw_fused_adamw!r}."
+            )
+        if raw_fused_adamw:
+            if str(cfg.fsdp_config.strategy).lower() != "fsdp2":
+                raise ValueError(
+                    "optim.fused_adamw requires fsdp_config.strategy='fsdp2', "
+                    f"got {cfg.fsdp_config.strategy!r}."
+                )
+            if optim_cfg.get("use_fp32_master_params", False):
+                raise ValueError(
+                    "optim.fused_adamw does not support use_fp32_master_params=true."
+                )
+            if cfg.fsdp_config.cpu_offload:
+                raise ValueError(
+                    "optim.fused_adamw does not support fsdp_config.cpu_offload=true."
+                )
         if optimizer_name == "muon":
             validate_muon_config(
                 strategy=cfg.fsdp_config.strategy,

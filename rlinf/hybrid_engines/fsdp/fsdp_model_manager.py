@@ -44,6 +44,7 @@ from rlinf.hybrid_engines.fsdp.muon import build_muon
 from rlinf.hybrid_engines.fsdp.optim import (
     build_adamw,
     group_params_by_lr,
+    unwrap_optimizers,
     validate_adam_mixed_precision,
 )
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
@@ -611,6 +612,68 @@ class FSDPModelManager:
         adam_eps = self._cfg.optim.get("adam_eps", 1e-8)
         weight_decay = self._cfg.optim.get("weight_decay", 1e-2)
 
+        raw_fused_adamw = self._cfg.optim.get("fused_adamw", False)
+        if not isinstance(raw_fused_adamw, bool):
+            raise ValueError(
+                f"actor.optim.fused_adamw must be a boolean, got {raw_fused_adamw!r}."
+            )
+        fused_adamw = raw_fused_adamw
+        use_fp32_master_params = bool(
+            self._cfg.optim.get("use_fp32_master_params", False)
+        )
+        cpu_offload = bool(self._cfg.fsdp_config.get("cpu_offload", False))
+        cuda_available = (
+            Worker.torch_device_type == "cuda" and Worker.torch_platform.is_available()
+        )
+        if enable_critic_warmup:
+            active_params = [
+                param
+                for name, param in model.named_parameters()
+                if param.requires_grad
+                and ("value_head" in name or "model.value_head" in name)
+            ]
+        else:
+            active_params = [
+                param
+                for name, param in model.named_parameters()
+                if param.requires_grad or name in self.store_requires_grad_param_name
+            ]
+        has_scalar_params = any(p.dim() == 0 for p in active_params)
+        can_fuse_adamw = (
+            not use_fp32_master_params
+            and not cpu_offload
+            and cuda_available
+            and not has_scalar_params
+        )
+        if fused_adamw and (not can_fuse_adamw or not isinstance(model, FSDPModule)):
+            failures = []
+            if not cuda_available:
+                failures.append(
+                    f"device_type={Worker.torch_device_type!r} "
+                    f"(available={Worker.torch_platform.is_available()})"
+                )
+            if not isinstance(model, FSDPModule):
+                failures.append(f"expected FSDPModule, got {type(model).__name__}")
+            if use_fp32_master_params:
+                failures.append(f"use_fp32_master_params={use_fp32_master_params!r}")
+            if cpu_offload:
+                failures.append(f"cpu_offload={cpu_offload!r}")
+            if has_scalar_params:
+                failures.append("scalar (0-d) parameters present")
+            raise ValueError(
+                "actor.optim.fused_adamw requires CUDA FSDP2, native AdamW, "
+                "non-scalar parameters, and fsdp_config.cpu_offload=false; "
+                f"failed: {'; '.join(failures)}."
+            )
+        # Keep the existing automatic choice for NO_SHARD configurations.
+        # Fused AdamW avoids a large foreach temp buffer during optimizer warmup
+        # for NO_SHARD models. Sharded scalar parameters cannot use this path.
+        use_fused_adamw = fused_adamw or (
+            can_fuse_adamw
+            and self._cfg.fsdp_config.get("sharding_strategy", "full_shard")
+            == "no_shard"
+        )
+
         params_actor = []
         params_critic = []
         actor_params_names = []
@@ -637,21 +700,6 @@ class FSDPModelManager:
                         actor_params_names.append(name)
 
         lr_multipliers = getattr(model, "lr_multipliers", None)
-        use_fp32_master_params = bool(
-            self._cfg.optim.get("use_fp32_master_params", False)
-        )
-
-        # Fused AdamW avoids a large foreach temp buffer during optimizer warmup
-        # for NO_SHARD models. Sharded scalar parameters cannot use this path.
-        all_params = [*params_actor, *params_critic]
-        use_fused_adamw = (
-            not use_fp32_master_params
-            and self._cfg.fsdp_config.get("sharding_strategy", "full_shard")
-            == "no_shard"
-            and Worker.torch_device_type == "cuda"
-            and Worker.torch_platform.is_available()
-            and not any(p.dim() == 0 for p in all_params)
-        )
 
         if optimizer_type in ("adam", "adamw"):
             validate_adam_mixed_precision(
@@ -685,6 +733,8 @@ class FSDPModelManager:
                 use_fp32_master_params=use_fp32_master_params,
                 fused=use_fused_adamw,
             )
+            if fused_adamw and not all(g.get("fused") for g in optimizer.param_groups):
+                raise RuntimeError("This PyTorch build does not support fused AdamW.")
         elif optimizer_type == "muon":
             optimizer = build_muon(
                 list(zip(actor_params_names, params_actor)),
@@ -709,6 +759,21 @@ class FSDPModelManager:
                 fused_adamw=use_fused_adamw,
                 require_muon_params=bool(params_actor),
             )
+            adamw_opts = [
+                opt
+                for opt in unwrap_optimizers(optimizer)
+                if isinstance(opt, torch.optim.AdamW)
+            ]
+            if fused_adamw and not adamw_opts:
+                raise ValueError(
+                    "actor.optim.fused_adamw=true with optim.optimizer='muon' "
+                    "requires at least one AdamW parameter group, but all trainable "
+                    "parameters were routed to Muon."
+                )
+            if fused_adamw and not all(
+                g.get("fused") for opt in adamw_opts for g in opt.param_groups
+            ):
+                raise RuntimeError("This PyTorch build does not support fused AdamW.")
         else:
             raise ValueError(
                 f"Unsupported optim.optimizer {raw_optimizer!r}; "

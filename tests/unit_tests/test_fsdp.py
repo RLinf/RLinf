@@ -2564,6 +2564,319 @@ def test_prefix_async_replay_drains_without_rank_collectives(tmp_path):
     )
 
 
+def _make_fsdp2_model(
+    *, with_scalar_param: bool = False, bias: bool = True
+) -> nn.Module:
+    model = nn.Sequential(nn.Linear(2, 2, bias=bias))
+    model._no_split_modules = ["Linear"]
+    sharded = apply_fsdp2_to_model(
+        model,
+        {},
+        create_device_mesh(1),
+        MixedPrecisionPolicy(),
+        OffloadPolicy(),
+        reshard_after_forward=True,
+    )
+    if with_scalar_param:
+        sharded.scale = nn.Parameter(torch.tensor(1.0))
+    return sharded
+
+
+def _make_fsdp_optimizer_manager(
+    *,
+    fused_adamw: object,
+    use_fp32_master_params: bool = False,
+    cpu_offload: bool = False,
+    sharding_strategy: str = "full_shard",
+    optimizer: str = "adamw",
+):
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    manager = object.__new__(FSDPModelManager)
+    manager._cfg = OmegaConf.create(
+        {
+            "optim": {
+                "optimizer": optimizer,
+                "lr": 1e-4,
+                "adam_beta1": 0.9,
+                "adam_beta2": 0.999,
+                "adam_eps": 1e-8,
+                "weight_decay": 0.0,
+                "use_fp32_master_params": use_fp32_master_params,
+                "fused_adamw": fused_adamw,
+            },
+            "fsdp_config": {
+                "cpu_offload": cpu_offload,
+                "sharding_strategy": sharding_strategy,
+            },
+        }
+    )
+    manager._logger = logging.getLogger("test_fused_adamw")
+    manager.store_requires_grad_param_name = []
+    return manager
+
+
+def test_validate_fsdp_cfg_fused_adamw():
+    def make_actor_cfg(optim_override, fsdp_override=None):
+        fsdp_cfg = {
+            "strategy": "fsdp2",
+            "sharding_strategy": "full_shard",
+            "cpu_offload": False,
+            "mixed_precision": {
+                "param_dtype": None,
+                "reduce_dtype": None,
+                "buffer_dtype": None,
+            },
+            **(fsdp_override or {}),
+        }
+        return OmegaConf.create({"optim": optim_override, "fsdp_config": fsdp_cfg})
+
+    valid = validate_fsdp_cfg(make_actor_cfg({"fused_adamw": True}))
+    assert valid.optim.fused_adamw is True
+
+    for optim_override, fsdp_override, match in (
+        ({"fused_adamw": "false"}, None, "optim.fused_adamw must be a boolean"),
+        ({"fused_adamw": 1}, None, "optim.fused_adamw must be a boolean"),
+        (
+            {"fused_adamw": True},
+            {"strategy": "fsdp"},
+            "optim.fused_adamw requires fsdp_config.strategy='fsdp2'",
+        ),
+        (
+            {"fused_adamw": True, "use_fp32_master_params": True},
+            None,
+            "optim.fused_adamw does not support use_fp32_master_params=true",
+        ),
+        (
+            {"fused_adamw": True},
+            {"cpu_offload": True},
+            "optim.fused_adamw does not support fsdp_config.cpu_offload=true",
+        ),
+    ):
+        with pytest.raises(ValueError, match=match):
+            validate_fsdp_cfg(make_actor_cfg(optim_override, fsdp_override))
+
+
+def test_fused_adamw_accepts_cuda_fsdp2_and_passes_fused_flag(
+    single_rank_env, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from rlinf.hybrid_engines.fsdp import fsdp_model_manager as manager_mod
+
+    model = _make_fsdp2_model()
+    assert isinstance(model, FSDPModule)
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cuda", raising=False)
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(is_available=lambda: True),
+        raising=False,
+    )
+
+    seen: dict[str, object] = {}
+
+    def fake_build_adamw(
+        params, *, eps, weight_decay, use_fp32_master_params=False, fused=False
+    ):
+        seen["fused"] = fused
+        seen["use_fp32_master_params"] = use_fp32_master_params
+        opt = torch.optim.AdamW(params, eps=eps, weight_decay=weight_decay)
+        for group in opt.param_groups:
+            group["fused"] = fused
+        return opt
+
+    monkeypatch.setattr(manager_mod, "build_adamw", fake_build_adamw)
+    manager = _make_fsdp_optimizer_manager(fused_adamw=True)
+    optimizer = manager.build_optimizer(model)
+
+    assert seen == {"fused": True, "use_fp32_master_params": False}
+    assert all(group.get("fused") for group in optimizer.param_groups)
+
+
+@pytest.mark.parametrize(
+    "case,expected_fragment",
+    [
+        ("non_cuda", "device_type='cpu'"),
+        ("not_fsdp2", "expected FSDPModule, got Linear"),
+        ("fp32_master", "use_fp32_master_params=True"),
+        ("cpu_offload", "cpu_offload=True"),
+        ("scalar_param", "scalar (0-d) parameters present"),
+    ],
+)
+def test_fused_adamw_rejects_failing_prerequisites_with_specific_reasons(
+    single_rank_env, monkeypatch, case, expected_fragment
+):
+    from types import SimpleNamespace
+
+    if case == "not_fsdp2":
+        model: nn.Module = nn.Linear(2, 2)
+    else:
+        model = _make_fsdp2_model(with_scalar_param=(case == "scalar_param"))
+
+    monkeypatch.setattr(
+        Worker,
+        "torch_device_type",
+        "cpu" if case == "non_cuda" else "cuda",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(is_available=lambda: case != "non_cuda"),
+        raising=False,
+    )
+
+    manager = _make_fsdp_optimizer_manager(
+        fused_adamw=True,
+        use_fp32_master_params=(case == "fp32_master"),
+        cpu_offload=(case == "cpu_offload"),
+    )
+
+    with pytest.raises(ValueError, match="actor.optim.fused_adamw requires") as exc:
+        manager.build_optimizer(model)
+    assert expected_fragment in str(exc.value)
+
+
+def test_fused_adamw_rejects_non_bool_and_preserves_critic_warmup_state(
+    single_rank_env, monkeypatch
+):
+    from types import SimpleNamespace
+
+    model = _make_fsdp2_model()
+    bad_type_manager = _make_fsdp_optimizer_manager(fused_adamw="false")
+    with pytest.raises(ValueError, match="actor.optim.fused_adamw must be a boolean"):
+        bad_type_manager.build_optimizer(model)
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu", raising=False)
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(is_available=lambda: False),
+        raising=False,
+    )
+    warmup_manager = _make_fsdp_optimizer_manager(fused_adamw=True)
+    before = {name: p.requires_grad for name, p in model.named_parameters()}
+    with pytest.raises(ValueError, match="actor.optim.fused_adamw requires"):
+        warmup_manager.build_optimizer(model, enable_critic_warmup=True)
+    after = {name: p.requires_grad for name, p in model.named_parameters()}
+    assert after == before
+    assert warmup_manager.store_requires_grad_param_name == []
+
+
+def test_no_shard_auto_fused_adamw_disabled_when_cpu_offload_enabled(
+    single_rank_env, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from rlinf.hybrid_engines.fsdp import fsdp_model_manager as manager_mod
+
+    model = _make_fsdp2_model()
+    monkeypatch.setattr(Worker, "torch_device_type", "cuda", raising=False)
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(is_available=lambda: True),
+        raising=False,
+    )
+
+    seen: dict[str, object] = {}
+
+    def fake_build_adamw(
+        params, *, eps, weight_decay, use_fp32_master_params=False, fused=False
+    ):
+        seen["fused"] = fused
+        return torch.optim.AdamW(params, eps=eps, weight_decay=weight_decay)
+
+    monkeypatch.setattr(manager_mod, "build_adamw", fake_build_adamw)
+    manager = _make_fsdp_optimizer_manager(
+        fused_adamw=False,
+        cpu_offload=True,
+        sharding_strategy="no_shard",
+    )
+    manager.build_optimizer(model)
+    assert seen == {"fused": False}
+
+
+def test_fused_adamw_raises_when_build_adamw_falls_back(single_rank_env, monkeypatch):
+    from types import SimpleNamespace
+
+    model = _make_fsdp2_model()
+    monkeypatch.setattr(Worker, "torch_device_type", "cuda", raising=False)
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(is_available=lambda: True),
+        raising=False,
+    )
+
+    real_adamw = torch.optim.AdamW
+
+    def reject_fused_adamw(*args, **kwargs):
+        if kwargs.get("fused"):
+            raise RuntimeError("fused AdamW unsupported in this build")
+        return real_adamw(*args, **kwargs)
+
+    monkeypatch.setattr(torch.optim, "AdamW", reject_fused_adamw)
+    manager = _make_fsdp_optimizer_manager(fused_adamw=True)
+    with pytest.raises(RuntimeError, match="does not support fused AdamW"):
+        manager.build_optimizer(model)
+
+
+def test_muon_fused_adamw_verifies_sub_optimizer_and_rejects_empty_adamw(
+    single_rank_env, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from rlinf.hybrid_engines.fsdp import muon as muon_mod
+    from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cuda", raising=False)
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(is_available=lambda: True),
+        raising=False,
+    )
+
+    # 1. Mixed 2D + 1D parameters route bias to AdamW with fused=True.
+    model_with_bias = _make_fsdp2_model(bias=True)
+    seen: dict[str, object] = {}
+
+    def fake_build_adamw(
+        params, *, eps, weight_decay, use_fp32_master_params=False, fused=False
+    ):
+        seen["fused"] = fused
+        opt = torch.optim.AdamW(params, eps=eps, weight_decay=weight_decay)
+        for group in opt.param_groups:
+            group["fused"] = fused
+        return opt
+
+    monkeypatch.setattr(muon_mod, "build_adamw", fake_build_adamw)
+    manager = _make_fsdp_optimizer_manager(fused_adamw=True, optimizer="muon")
+    optimizer = manager.build_optimizer(model_with_bias)
+    assert isinstance(optimizer, CompositeOptimizer)
+    assert seen == {"fused": True}
+
+    # 2. If AdamW falls back to unfused under Muon, raise RuntimeError.
+    def fallback_build_adamw(
+        params, *, eps, weight_decay, use_fp32_master_params=False, fused=False
+    ):
+        return torch.optim.AdamW(params, eps=eps, weight_decay=weight_decay)
+
+    monkeypatch.setattr(muon_mod, "build_adamw", fallback_build_adamw)
+    with pytest.raises(RuntimeError, match="does not support fused AdamW"):
+        manager.build_optimizer(model_with_bias)
+
+    # 3. If all trainable parameters are 2D (no AdamW sub-optimizer), do not
+    # vacuously accept fused_adamw=True.
+    model_no_bias = _make_fsdp2_model(bias=False)
+    monkeypatch.setattr(muon_mod, "build_adamw", fake_build_adamw)
+    with pytest.raises(ValueError, match="requires at least one AdamW parameter group"):
+        manager.build_optimizer(model_no_bias)
+
+
 def _make_ema_model_manager(
     model: torch.nn.Module,
     *,
