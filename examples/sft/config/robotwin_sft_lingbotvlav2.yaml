@@ -1,0 +1,77 @@
+defaults:
+  - model/lingbotvlav2@actor.model
+  - hybrid_engines/fsdp@actor.fsdp_config
+  - _self_
+  - override hydra/job_logging: stdout
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor: 0-7
+
+runner:
+  task_type: sft
+  logger:
+    log_path: ../results
+    project_name: rlinf
+    experiment_name: robotwin_sft_lingbotvlav2
+    logger_backends: [tensorboard]
+  max_epochs: -1
+  max_steps: 10000
+  val_check_interval: -1
+  save_interval: 1000
+  resume_dir: null
+
+data:
+  train_data_paths: /path/to/robotwin_train.txt
+  num_workers: 8
+
+actor:
+  group_name: ActorGroup
+  training_backend: fsdp
+  model:
+    model_path: /path/to/lingbot-vla-v2-6b
+    tokenizer_path: /path/to/Qwen3-VL-4B-Instruct
+    log_detailed_sft_metrics: false
+    lingbotvlav2:
+      config_path: ./.venv/lingbot-vla-v2
+      training_config_path: /path/to/your/robotwin.yaml
+  micro_batch_size: 32
+  global_batch_size: 256
+  seed: 42
+  enable_offload: false
+
+  fsdp_config:
+    strategy: fsdp2
+
+  optim:
+    optimizer: muon
+    lr: 1.0e-4
+    min_lr: 5.0e-5
+    lr_scheduler: cosine
+    lr_warmup_steps: 0
+    weight_decay: 0.0
+    adam_beta1: 0.9
+    adam_beta2: 0.95
+    adam_eps: 1.0e-8
+    momentum: 0.95
+    nesterov: true
+    ns_steps: 5
+    muon_eps: 1.0e-7
+    adjust_lr_fn: match_rms_adamw
+    muon_include_3d_params: true
+    muon_exclude_patterns:
+      - embed_tokens
+      - embedding
+      - pos_embed
+      - lm_head
+      - output_layer
+    clip_grad: 1.0
+    total_training_steps: 10000

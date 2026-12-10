@@ -1,5 +1,5 @@
 model_type: lingbotvlav2
-# Fill in absolute paths for the model and its assets before running.
+# Fill in paths for the model and its assets before running.
 model_path: ""
 tokenizer_path: ""
 # Storage dtype of the trainable weights. Rollout and eval use bf16; the PPO
@@ -13,6 +13,7 @@ num_steps: 10
 forward_micro_batch_size: 1
 noise_level: 0.3
 add_value_head: true
+enable_alignment_heads: true
 value_type: chunk_level
 value_head:
   hidden_sizes: [512, 128]

@@ -1,0 +1,6 @@
+model_type: lingbotvlav2
+precision: fp32
+num_action_chunks: 50
+action_dim: 14
+is_lora: false
+enable_alignment_heads: true

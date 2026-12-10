@@ -5251,3 +5251,64 @@ def test_activation_offload_post_copy_record_error_syncs_and_releases(monkeypatc
     assert not alloc[0].pending_events
     pool.release_slab_lease(alloc[0])
     pool.clear()
+
+
+def test_fsdp2_strategy_wrap_model_delegates_to_model_apply_fsdp2_hook(monkeypatch):
+    from rlinf.hybrid_engines.fsdp import FSDPModule
+    from rlinf.hybrid_engines.fsdp.strategy import fsdp2 as fsdp2_mod
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+
+    cfg = OmegaConf.create(
+        {
+            "fsdp_config": {
+                "strategy": "fsdp2",
+                "cpu_offload": False,
+                "reshard_after_forward": True,
+                "mixed_precision": {
+                    "param_dtype": None,
+                    "reduce_dtype": None,
+                },
+            }
+        }
+    )
+    strategy = FSDP2Strategy(cfg=cfg, world_size=1)
+    sentinel_mesh = object()
+
+    class FakeFSDPModel(torch.nn.Module, FSDPModule):
+        def __new__(cls, *args, **kwargs):
+            return torch.nn.Module.__new__(cls)
+
+        def __init__(self, return_mode: str):
+            super().__init__()
+            self.return_mode = return_mode
+            self.seen_args = None
+
+        def apply_fsdp2(self, device_mesh, fsdp_config):
+            self.seen_args = (device_mesh, fsdp_config)
+            if self.return_mode == "fsdp":
+                return self
+            if self.return_mode == "plain":
+                return torch.nn.Linear(2, 2)
+            return None
+
+    fallback_calls = []
+
+    def fake_apply_fsdp2(module, **kwargs):
+        fallback_calls.append(module)
+        return module
+
+    monkeypatch.setattr(fsdp2_mod, "apply_fsdp2_to_model", fake_apply_fsdp2)
+
+    custom = FakeFSDPModel(return_mode="fsdp")
+    assert strategy.wrap_model(custom, sentinel_mesh) is custom
+    assert custom.seen_args == (sentinel_mesh, cfg.fsdp_config)
+    assert fallback_calls == []
+
+    passthrough = FakeFSDPModel(return_mode="none")
+    assert strategy.wrap_model(passthrough, sentinel_mesh) is passthrough
+    assert passthrough.seen_args == (sentinel_mesh, cfg.fsdp_config)
+    assert fallback_calls == [passthrough]
+
+    invalid = FakeFSDPModel(return_mode="plain")
+    with pytest.raises(TypeError, match="FSDPModule or None"):
+        strategy.wrap_model(invalid, sentinel_mesh)

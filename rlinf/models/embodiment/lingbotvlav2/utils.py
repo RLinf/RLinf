@@ -12,16 +12,60 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""LingBot-VLA 2.0 RL helpers that do not need the V2 package.
+"""LingBot-VLA V2 checkpoint and RL helpers.
 
 A training rollout follows the flow ODE except at one random denoising step per
 sample, where it draws from the flow-SDE transition. PPO scores only that step,
 as RLinf's LingBot-VLA and OpenPI policies do.
 """
 
-from typing import Callable, Optional
+import json
+from copy import deepcopy
+from pathlib import Path
+from typing import Any, Callable, Optional
 
 import torch
+import yaml
+from omegaconf import DictConfig, OmegaConf, open_dict
+from torch import nn
+
+_DEFAULT_IMAGE_SIZE = 256
+
+
+def read_checkpoint_metadata(
+    checkpoint_dir: str | Path,
+    training_config_path: str | Path,
+    action_chunk_size: int,
+) -> dict[str, Any]:
+    """Read checkpoint metadata, falling back to the training config if incomplete."""
+    checkpoint_dir = Path(checkpoint_dir).expanduser()
+    with (checkpoint_dir / "config.json").open() as f:
+        metadata = json.load(f)
+    if "max_action_dim" in metadata and "chunk_size" in metadata:
+        return metadata
+
+    cli_config_path = checkpoint_dir.parent.parent.parent / "lingbotvla_cli.yaml"
+    if cli_config_path.is_file():
+        from lingbotvla.checkpoint_metadata import read_checkpoint_config
+
+        return read_checkpoint_config(checkpoint_dir)
+
+    fallback_config = load_training_config(training_config_path)
+    metadata = {**fallback_config["model"], **fallback_config["train"]}
+    metadata.setdefault("chunk_size", action_chunk_size)
+    for field in ("max_action_dim", "max_state_dim", "chunk_size"):
+        if not isinstance(metadata.get(field), int) or metadata[field] <= 0:
+            raise ValueError(
+                f"Expected positive {field} in {training_config_path}, "
+                f"got {metadata.get(field)!r}."
+            )
+    return metadata
+
+
+def resolve_image_size(data_config: dict[str, Any]) -> int:
+    """Return the configured image size or the V2 data default."""
+    return int(data_config.get("img_size", _DEFAULT_IMAGE_SIZE))
+
 
 _TRAINABLE_PARTS = (
     ".qwen_expert.",
@@ -41,6 +85,301 @@ def is_rl_trainable(name: str) -> bool:
     return any(part in name for part in _TRAINABLE_PARTS) and not any(
         part in name for part in _FROZEN_PARTS
     )
+
+
+def load_training_config(training_config_path: str | Path) -> dict[str, Any]:
+    """Load the upstream LingBot-VLA V2 training YAML and coerce float coefficients."""
+    with Path(training_config_path).expanduser().open() as f:
+        training_config = yaml.safe_load(f)
+    training_config["train"].setdefault("align_params", {})
+    for key in (
+        "bias_update_speed",
+        "sequence_wise_loss_coeff",
+        "router_z_loss_coeff",
+        "routed_scaling_factor",
+    ):
+        if key in training_config["train"]:
+            training_config["train"][key] = float(training_config["train"][key])
+    return training_config
+
+
+def load_vla_checkpoint(
+    model: nn.Module,
+    checkpoint_dir: Path,
+    strict: bool = True,
+    allowed_extra_keys_fn: Callable[[], set[str]] | None = None,
+) -> None:
+    """Load safetensors weights, optionally allowing extra keys from a provider."""
+    from safetensors.torch import load_model
+    from transformers.modeling_utils import load_sharded_checkpoint
+
+    index_path = checkpoint_dir / "model.safetensors.index.json"
+    if index_path.is_file():
+        result = load_sharded_checkpoint(
+            model, str(checkpoint_dir), strict=strict, prefer_safe=True
+        )
+        missing = set(result.missing_keys)
+        unexpected = set(result.unexpected_keys)
+    elif (checkpoint_dir / "model.safetensors").is_file():
+        raw_missing, raw_unexpected = load_model(
+            model,
+            str(checkpoint_dir / "model.safetensors"),
+            strict=strict,
+        )
+        missing = set(raw_missing)
+        unexpected = set(raw_unexpected)
+    else:
+        raise FileNotFoundError(f"No safetensors checkpoint in {checkpoint_dir}")
+
+    if missing:
+        raise RuntimeError(
+            f"Checkpoint is missing required LingBot-VLA V2 keys: {sorted(missing)}"
+        )
+    if not unexpected:
+        return
+    if strict or allowed_extra_keys_fn is None:
+        raise RuntimeError(
+            f"Unexpected LingBot-VLA V2 checkpoint keys: {sorted(unexpected)}"
+        )
+
+    allowed = allowed_extra_keys_fn()
+    extra = unexpected - allowed
+    if extra:
+        raise RuntimeError(
+            "Unexpected checkpoint keys outside the disabled alignment heads: "
+            f"extra={sorted(extra)} allowed={sorted(allowed)}"
+        )
+
+
+def build_moe_lr_multipliers(train_cfg: dict[str, Any]) -> dict[str, float]:
+    """Return per-layer MoE expert LR multipliers from the training config."""
+    if not (
+        train_cfg.get("use_moe", False) and train_cfg.get("use_moe_expert_lr", False)
+    ):
+        return {}
+    token_moe_layers = train_cfg.get("token_moe_layers") or ()
+    if not token_moe_layers:
+        return {}
+    token_scale = (
+        float(train_cfg["token_num_experts"]) / float(train_cfg["token_top_k"])
+    ) ** 0.5
+    return {f".layers.{int(idx)}.mlp.experts.": token_scale for idx in token_moe_layers}
+
+
+def validate_model_config(
+    config: DictConfig, torch_dtype: torch.dtype, required_paths: tuple[str, ...]
+) -> None:
+    """Validate precision, LoRA, and required path entries for a V2 adapter."""
+    if torch_dtype not in (torch.bfloat16, torch.float32):
+        raise ValueError(
+            "Expected model.precision bf16 (rollout) or fp32 (actor), "
+            f"got {torch_dtype}."
+        )
+    for key in required_paths:
+        value = OmegaConf.select(config, key)
+        if not value:
+            raise ValueError(
+                f"Expected a non-empty path in model.{key}, got {value!r}."
+            )
+    if config.is_lora:
+        raise ValueError("V2 LoRA is not supported")
+
+
+def validate_lingbotvlav2_sft_cfg(cfg: DictConfig) -> None:
+    """Validate LingBot-VLA V2 SFT config and mark the model config for SFT."""
+    from rlinf.config import torch_dtype_from_precision
+
+    model_cfg = cfg.actor.model
+    for key in (
+        "model_path",
+        "tokenizer_path",
+        "lingbotvlav2.config_path",
+        "lingbotvlav2.training_config_path",
+    ):
+        value = OmegaConf.select(model_cfg, key, default=None)
+        if not value:
+            raise ValueError(
+                f"LingBot-VLA V2 SFT requires a non-empty actor.model.{key}, "
+                f"got {value!r}."
+            )
+    if model_cfg.get("is_lora", False):
+        raise ValueError(
+            "LingBot-VLA V2 SFT does not support actor.model.is_lora=true."
+        )
+    precision = model_cfg.get("precision")
+    try:
+        precision_dtype = torch_dtype_from_precision(precision)
+    except (AssertionError, TypeError, ValueError):
+        precision_dtype = None
+    if precision_dtype != torch.float32:
+        raise ValueError(
+            "LingBot-VLA V2 SFT requires actor.model.precision=fp32, "
+            f"got {precision!r}."
+        )
+
+    data_cfg = cfg.get("data") or {}
+    if data_cfg.get("train_data_paths") is None:
+        raise ValueError("LingBot-VLA V2 SFT requires data.train_data_paths to be set.")
+    if data_cfg.get("val_data_paths") is not None:
+        raise ValueError(
+            "LingBot-VLA V2 SFT does not support data.val_data_paths; keep it null."
+        )
+    if cfg.actor.get("enable_offload", False):
+        raise ValueError(
+            "LingBot-VLA V2 SFT does not support actor.enable_offload=true."
+        )
+
+    fsdp_cfg = cfg.actor.get("fsdp_config") or {}
+    raw_strategy = fsdp_cfg.get("strategy")
+    strategy = raw_strategy.lower() if isinstance(raw_strategy, str) else raw_strategy
+    if strategy != "fsdp2":
+        raise ValueError(
+            "LingBot-VLA V2 SFT requires actor.fsdp_config.strategy=fsdp2, "
+            f"got {raw_strategy!r}."
+        )
+    raw_sharding = fsdp_cfg.get("sharding_strategy", "full_shard")
+    sharding_strategy = (
+        raw_sharding.strip().lower().replace("-", "_")
+        if isinstance(raw_sharding, str)
+        else raw_sharding
+    )
+    if sharding_strategy != "full_shard":
+        raise ValueError(
+            "LingBot-VLA V2 SFT requires "
+            f"actor.fsdp_config.sharding_strategy=full_shard, got {raw_sharding!r}."
+        )
+    if fsdp_cfg.get("gradient_checkpointing", False):
+        raise ValueError(
+            "LingBot-VLA V2 SFT configures gradient checkpointing via "
+            "train.enable_gradient_checkpointing in "
+            "actor.model.lingbotvlav2.training_config_path; "
+            "keep actor.fsdp_config.gradient_checkpointing=false."
+        )
+    if fsdp_cfg.get("cpu_offload", False):
+        raise ValueError(
+            "LingBot-VLA V2 SFT does not support actor.fsdp_config.cpu_offload=true."
+        )
+    amp_cfg = fsdp_cfg.get("amp_autocast") or {}
+    if amp_cfg.get("enabled", False):
+        raise ValueError(
+            "LingBot-VLA V2 SFT manages mixed precision in "
+            "training_config_path; keep actor.fsdp_config.amp_autocast.enabled=false."
+        )
+    grad_scaler_cfg = fsdp_cfg.get("grad_scaler") or {}
+    if grad_scaler_cfg.get("enabled", False):
+        raise ValueError(
+            "LingBot-VLA V2 SFT does not support actor.fsdp_config.grad_scaler.enabled=true."
+        )
+    mp_cfg = fsdp_cfg.get("mixed_precision") or {}
+    for mp_key in ("param_dtype", "reduce_dtype", "buffer_dtype"):
+        if mp_cfg.get(mp_key) is not None:
+            raise ValueError(
+                "LingBot-VLA V2 SFT manages mixed precision in "
+                "training_config_path; keep "
+                f"actor.fsdp_config.mixed_precision.{mp_key}=null, "
+                f"got {mp_cfg.get(mp_key)!r}."
+            )
+    with open_dict(cfg.actor.model):
+        cfg.actor.model.is_sft = True
+
+
+def init_vla_parallel_state(world_size: int | None = None) -> None:
+    """Align upstream V2 data-parallel state with RLinf's active process group."""
+    # Rollout and standalone evaluation workers have no process group.
+    # Actors initialize theirs before constructing the model.
+    if world_size is None:
+        if not torch.distributed.is_initialized():
+            return
+        world_size = torch.distributed.get_world_size()
+    from lingbotvla.distributed.parallel_state import (
+        get_parallel_state,
+        init_parallel_state,
+    )
+
+    from rlinf.scheduler import Worker
+
+    # RLinf owns the process group and parameter sharding. The native
+    # MoE runtime still needs a matching topology to disable EP/TP.
+    init_parallel_state(
+        dp_size=world_size,
+        dp_shard_size=world_size,
+        dp_mode="fsdp2",
+        device_type=Worker.torch_device_type or "cpu",
+    )
+    state = get_parallel_state()
+    if (
+        state.dp_size != world_size
+        or state.dp_shard_size != world_size
+        or state.ep_enabled
+        or state.tp_enabled
+        or state.pp_enabled
+        or state.sp_enabled
+    ):
+        raise ValueError("V2 parallel state must match RLinf data parallelism")
+
+
+def build_vla_policy(
+    model_config: Any,
+    config: DictConfig,
+    checkpoint_dir: Path,
+    *,
+    enable_alignment_heads: bool,
+    pre_load_dtype: torch.dtype | None = None,
+) -> tuple[nn.Module, int, int]:
+    """Build, patch, and load the upstream LingBot-VLA V2 policy."""
+    from lingbotvla.models.vla.lingbot_vla.modeling_lingbot_vla_v2 import (
+        LingbotVlaV2Policy,
+    )
+    from lingbotvla.models.vla.lingbot_vla.qwen2_action_expert import (
+        apply_lingbot_qwen2_patch,
+    )
+    from lingbotvla.models.vla.lingbot_vla.qwen3vl_in_vla import (
+        apply_lingbot_qwen3_vl_patch,
+    )
+
+    full_model_config = None
+    if not enable_alignment_heads:
+        full_model_config = deepcopy(model_config)
+        model_config.align_params = {}
+
+    horizon = int(model_config.n_action_steps)
+    latent_dim = int(model_config.max_action_dim)
+    if config.num_action_chunks != horizon:
+        raise ValueError("num_action_chunks must match the V2 checkpoint horizon")
+    if config.action_dim != 14 or model_config.max_state_dim != 55:
+        raise ValueError("This V2 adapter requires RoboTwin 14D controls and 55D state")
+
+    apply_lingbot_qwen3_vl_patch()
+    apply_lingbot_qwen2_patch()
+    vla_model = LingbotVlaV2Policy(model_config, eval=True)
+    if pre_load_dtype is not None:
+        vla_model.to(dtype=pre_load_dtype)
+
+    def _disabled_alignment_keys() -> set[str]:
+        if not full_model_config.align_params:
+            raise RuntimeError(
+                "Checkpoint contains unexpected keys while enable_alignment_heads=false "
+                "and train.align_params is empty in training_config_path; declare the "
+                "checkpoint's align_params in training_config_path or verify the checkpoint."
+            )
+        from accelerate import init_empty_weights
+
+        with init_empty_weights():
+            full_policy = LingbotVlaV2Policy(full_model_config, eval=True)
+        return set(full_policy.state_dict()) - set(vla_model.state_dict())
+
+    load_vla_checkpoint(
+        vla_model,
+        checkpoint_dir,
+        strict=enable_alignment_heads,
+        allowed_extra_keys_fn=(
+            None if enable_alignment_heads else _disabled_alignment_keys
+        ),
+    )
+    # No-grad inference kernels can have different numerical reductions.
+    # The source package exposes a common differentiable MoE backend.
+    vla_model.set_moe_forward_backend("differentiable")
+    return vla_model, horizon, latent_dim
 
 
 # Maps a latent [batch, horizon, dim] and per-sample times [batch] to a velocity.

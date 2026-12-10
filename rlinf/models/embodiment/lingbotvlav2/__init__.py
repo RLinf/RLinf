@@ -13,11 +13,15 @@
 # limitations under the License.
 
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 
 def get_model(cfg: DictConfig, torch_dtype: torch.dtype | None = None):
-    """Build V2 through its independently installed training package."""
+    """Build LingBot-VLA V2 for SFT or RL/evaluation."""
+    if OmegaConf.select(cfg, "is_sft", default=False):
+        from .lingbotvlav2_sft_model import LingbotVLAV2SftModel
+
+        return LingbotVLAV2SftModel(cfg, torch_dtype=torch_dtype)
     from .lingbotvlav2_action_model import LingbotVLAV2ActionModel
 
     return LingbotVLAV2ActionModel(cfg, torch_dtype=torch_dtype)

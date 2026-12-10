@@ -176,7 +176,9 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
            rollout.model.lingbotvlav2.robot_config_path=./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml \
            rollout.model.lingbotvlav2.stats_path=./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
 
-      默认使用 2 张 GPU（``rollout: 0``、``env: 1``）。LingbotVLA 1.0 与 2.0 均安装 ``lingbotvla`` 包，须分别使用独立的虚拟环境（详见 :doc:`../../examples/embodied/lingbotvlav2`）。
+      默认使用 2 张 GPU（``rollout: 0``、``env: 1``）与 ``total_num_envs: 2``。LingbotVLA 1.0 与 2.0 均安装 ``lingbotvla`` 包，须分别使用独立的虚拟环境（详见 :doc:`../../examples/embodied/lingbotvlav2`）。
+
+      评测 SFT checkpoint，请参阅 :doc:`LingbotVLA 2.0 SFT <../../examples/embodied/sft_lingbotvlav2>`。
 
 .. note::
 
@@ -215,7 +217,10 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
         - LingbotVLA 1.0
       * - ``robotwin_click_bell_lingbotvlav2_eval.yaml``
         - ``click_bell``
-        - LingbotVLA 2.0
+        - LingbotVLA 2.0（官方权重 / PPO）
+      * - ``robotwin_click_bell_lingbotvlav2_sft_eval.yaml``
+        - ``click_bell``
+        - LingbotVLA 2.0（SFT）
 
    若 ``evaluations/robotwin/<config>.yaml`` 不存在，``run_eval.sh`` 仅对 ``examples/embodiment/config/`` 中已定义 ``rollout.model``\ （含 ``model_type`` 与 ``num_action_chunks``）的评测就绪配置生效。内置 ``eval_seeds.json`` 覆盖 **22 个任务**，若要评测纯训练配置请按 :doc:`../reference/configuration` 改写为评测 YAML。
 
@@ -223,7 +228,9 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
 
 .. dropdown:: 评测配置详解
 
-   RoboTwin 评测对 ``eval_seeds.json`` 中预筛选的 **success seeds**\ （22 个任务，每任务 150–320 条种子）各跑一条轨迹，汇总 ``eval/success_once``。启动时全局打乱种子并按 worker 无重叠切分。默认配置（``total_num_envs: 128``、``rollout_epoch: 1``、``use_fixed_reset_state_ids: True``）每轮评测约 128 条轨迹；设置 ``use_fixed_reset_state_ids: False`` 可在 ``auto_reset`` 时自动切换后续种子。
+   RoboTwin 从 ``eval_seeds.json`` 的预筛选种子中抽取评测场景，并汇总 ``eval/success_once``\ 。文件覆盖 22 个任务，每个任务有 150–320 条种子。启动时先打乱种子，再无重叠地分给各 env worker。
+
+   固定 reset 状态时，覆盖的种子数由 ``env.eval.total_num_envs`` 决定。将 ``use_fixed_reset_state_ids`` 设为 ``False`` 后，``auto_reset`` 会切换到后续种子。
 
    **示例任务种子数与步数上限**
 
@@ -335,6 +342,6 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
    * - GPU 显存不足
      - 在 YAML 中开启 ``env.enable_offload: True`` 与 ``rollout.enable_offload: True``，或调小 ``env.eval.total_num_envs``。
    * - 种子覆盖不完整
-     - 默认 128 并行 + ``use_fixed_reset_state_ids: True`` 只覆盖部分种子，详见 :ref:`评测配置详解 <robotwin-eval-config>`。
+     - 固定 reset 状态时只覆盖部分种子。切换种子的方法见 :ref:`评测配置详解 <robotwin-eval-config>`。
    * - EGL 渲染报错
      - ``run_eval.sh`` 默认使用 EGL 渲染；机器不支持 EGL 时执行 ``export MUJOCO_GL=osmesa`` 与 ``export PYOPENGL_PLATFORM=osmesa``。

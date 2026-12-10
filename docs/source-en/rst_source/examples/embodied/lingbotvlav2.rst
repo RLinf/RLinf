@@ -17,6 +17,8 @@ latent action space, which the robot configuration maps to RoboTwin's 14 joint
 commands. PPO updates only the action expert; the Qwen3-VL backbone and the
 action expert's MoE routers stay frozen.
 
+For supervised fine-tuning from the Foundation Base, follow :doc:`LingbotVLA 2.0 SFT <sft_lingbotvlav2>`.
+
 Overview
 --------
 
@@ -150,15 +152,17 @@ LingbotVLA 1.0 and 2.0 both install a Python package named ``lingbotvla``, so ea
       .. dropdown:: Advanced configuration (optional)
 
          - **Resume training**: set ``runner.resume_dir`` in the training config to a saved checkpoint directory.
+         - **Attention backend**: PPO rollouts and evaluation use ``eager`` because the cached prefix makes the key sequence longer than the query sequence. The :doc:`SFT recipe <sft_lingbotvlav2>` uses ``flex_cached`` for the full sequence.
          - **Flow-SDE PPO & critic warmup**: rollout samples one random denoising step per chunk from the flow-SDE and integrates the rest with the ODE. PPO scores that step over the 14 decoded latent coordinates with ``logprob_type: token_level``, dual-clip ``clip_ratio_c: 3.0``, chunk-level rewards, and ``actor.optim.critic_warmup_steps: 20``.
          - **Mixed precision**: the actor stores trainable action-expert weights in ``fp32`` so small updates do not round away, while FSDP2 computes in ``bf16`` and rollout keeps a ``bf16`` copy.
          - **Log-prob drift guard**: before each update, the actor re-scores every sampled SDE step. ``algorithm.max_recompute_logprob_gap: 1.0e-3`` halts training if the summed log-probability differs between rollout and actor by more than the threshold (logged under ``actor/rollout_train_joint_logprob_gap_max``).
-         - **Standalone evaluation**: follow the :doc:`RoboTwin evaluation guide <../../evaluations/guides/robotwin>` with ``robotwin_click_bell_lingbotvlav2_eval`` (in a new shell, export the two variables above first). To evaluate a PPO checkpoint instead of the released weights, pass its full weights file:
+         - **Evaluate a PPO checkpoint**: reuse the RoboTwin checkout and exports above. Replace ``PPO_CHECKPOINT_DIR`` with your saved ``global_step_N`` directory under ``logs/<timestamp>-robotwin_click_bell_ppo_lingbotvlav2/robotwin_ppo_lingbotvlav2/checkpoints/``. See the :doc:`RoboTwin evaluation guide <../../evaluations/guides/robotwin>` for placement and seed settings.
 
            .. code-block:: bash
 
+              export PPO_CHECKPOINT_DIR="$PWD/logs/robotwin_ppo_lingbotvlav2/checkpoints/global_step_100"
               bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_eval \
-                runner.ckpt_path=./logs/checkpoints/global_step_100/actor/model_state_dict/full_weights.pt
+                runner.ckpt_path="${PPO_CHECKPOINT_DIR}/actor/model_state_dict/full_weights.pt"
 
 Visualization and Results
 -------------------------

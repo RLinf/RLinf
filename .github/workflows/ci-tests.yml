@@ -214,6 +214,12 @@ jobs:
             unit_test_filter: &unit
               - 'examples/agent/tools/search_local_server_qdrant/**'
               - *shared
+              - 'examples/embodiment/config/model/lingbotvlav2.yaml'
+              - 'examples/sft/config/model/lingbotvlav2.yaml'
+              - 'examples/sft/config/robotwin_sft_lingbotvlav2.yaml'
+              - 'evaluations/robotwin/robotwin_click_bell_lingbotvlav2*eval.yaml'
+              - 'rlinf/models/embodiment/lingbotvlav2/**'
+              - 'toolkits/lerobot/convert_robotwin_to_lerobot.py'
               - 'rlinf/workers/actor/fsdp_prefix_off_policy_worker.py'
               - 'rlinf/workers/sft/fsdp_steam_sft_worker.py'
               - 'rlinf/models/embodiment/mlp_policy/**'

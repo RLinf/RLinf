@@ -9,6 +9,8 @@ LingbotVLA 2.0 强化学习
 
 用 PPO 在 RoboTwin 2.0 上微调 `LingbotVLA 2.0 <https://huggingface.co/robbyant/lingbot-vla-v2-6b-robotwin>`__ 的动作专家。RLinf **原生**\ 加载官方发布的 RoboTwin checkpoint，并以它作为训练起点。LingbotVLA 2.0 是基于 Qwen3-VL 底座的视觉-语言-动作模型：它的混合专家（MoE）动作专家通过 flow matching 在 55 维的 latent 动作空间中生成 50 步动作块，再由机器人配置映射为 RoboTwin 的 14 维关节指令。PPO 只更新动作专家，Qwen3-VL 底座和动作专家的 MoE 路由器保持冻结。
 
+从 Foundation Base 开始监督微调，请参阅 :doc:`LingbotVLA 2.0 SFT <sft_lingbotvlav2>`。
+
 概览
 ----------------------------------------
 
@@ -142,15 +144,17 @@ LingbotVLA 1.0 与 2.0 安装的 Python 包都叫 ``lingbotvla``，需要各自�
       .. dropdown:: 进阶配置（可选）
 
          - **断点续训**：在训练配置中将 ``runner.resume_dir`` 设为已保存的 checkpoint 目录。
+         - **注意力后端**\ ：PPO rollout 和评测复用前缀 KV 缓存，key 序列比 query 序列长，因此使用 ``eager``\ 。\ :doc:`SFT 配方 <sft_lingbotvlav2>` 使用 ``flex_cached`` 计算整段序列。
          - **Flow-SDE PPO 与价值头预热**：rollout 在每个动作块中随机选一个去噪步按 flow-SDE 采样，其余步沿 ODE 推进。PPO 对该步解码出的 14 个 latent 坐标以 ``logprob_type: token_level`` 和 ``clip_ratio_c: 3.0`` 计算更新，配合 chunk 级奖励与 ``actor.optim.critic_warmup_steps: 20``。
          - **混合精度**：actor 以 ``fp32`` 保存可训练的动作专家权重以避免小学习率更新被舍入，FSDP2 仍以 ``bf16`` 计算，rollout 保留 ``bf16`` 权重副本。
          - **log-prob 漂移保护**：每次更新前 actor 重新计算每个采样 SDE 步的概率。若样本在 rollout 与 actor 间的总 log-probability 差值超过 ``algorithm.max_recompute_logprob_gap: 1.0e-3``，训练停止；最大差值记录在 ``actor/rollout_train_joint_logprob_gap_max``。
-         - **独立评测**：按 :doc:`RoboTwin 评测指南 <../../evaluations/guides/robotwin>` 运行独立评测，配置为 ``robotwin_click_bell_lingbotvlav2_eval``\ （在新终端中评测前先导出上方两个环境变量）。如需评测 PPO checkpoint，传入其完整权重文件：
+         - **评测 PPO checkpoint**\ ：沿用上面克隆的 RoboTwin 和两条路径导出命令。将 ``PPO_CHECKPOINT_DIR`` 替换为 ``logs/<timestamp>-robotwin_click_bell_ppo_lingbotvlav2/robotwin_ppo_lingbotvlav2/checkpoints/`` 下保存的 ``global_step_N`` 目录路径。placement 与种子设置见 :doc:`RoboTwin 评测指南 <../../evaluations/guides/robotwin>`。
 
            .. code-block:: bash
 
+              export PPO_CHECKPOINT_DIR="$PWD/logs/robotwin_ppo_lingbotvlav2/checkpoints/global_step_100"
               bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_eval \
-                runner.ckpt_path=./logs/checkpoints/global_step_100/actor/model_state_dict/full_weights.pt
+                runner.ckpt_path="${PPO_CHECKPOINT_DIR}/actor/model_state_dict/full_weights.pt"
 
 可视化与结果
 ----------------------------------------
