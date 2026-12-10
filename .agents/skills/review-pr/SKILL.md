@@ -29,11 +29,19 @@ gh api "repos/RLinf/RLinf/pulls/$N/comments" --paginate
 
 Check out `$PR_HEAD` in a separate git worktree for area checks and verification. Without `gh`, read `<PR URL>.diff` and files on `github.com/RLinf/RLinf/blob/main/<path>`.
 
-## 2. Understand, route, and run automated checks
+## 2. Harness-free design & taste pass first (0 subagents)
 
-Read the PR description, linked issue, commits, and diff to note the goal, touched areas, closest current siblings on `main` (`git log "$BASE" -- <dir>`), and every claim ("behavior-preserving", coverage, metrics) as a hypothesis to verify.
+Before running `preflight.py` or `route.py check`—so no script output or blind spot anchors your judgment—read the PR goal, diff stat, closest current `main` siblings (`git log "$BASE" -- <dir>`), and raw changed files directly against RLinf's design bar:
 
-In the PR worktree, build the preflight contract graph and AST design-structure report (file partitions, OOP/global/`if-elif` design signals, untouched repo consumers, and recent `main` git history on touched core files) and run automated checks:
+- **Code** (when product `.py` files change; skip long unit-test files during design review): judge first-principles against `AGENTS.md` and [code/patterns.md](../code/patterns.md)—OOP encapsulation and single ownership (no mutable globals or procedural function soups outside `utils/`), generalization over feature/model/env `if/elif` chains, naming, containment, and boundary-only validation.
+- **Install & tooling** (when `requirements/`, `docker/`, `toolkits/`, `ray_utils/`, `.github/`, or `tests/e2e_tests/` change): judge against [install/SKILL.md § Conventions](../install/SKILL.md#conventions)—component-agnostic `install.sh` and shared helpers, one-file-per-component requirements, clean CLI/script ergonomics, minimal CI/Docker glue.
+- **Docs & IA** (when `docs/` or `README*.md` change): read newly added or architecture/index pages plus 3–5 representative modified pages (never read hundreds of mechanical bulk-edit pages one by one—leave bulk consistency to `route.py check` and one-shot scripts in step 4). Judge audience clarity, sidebar/sibling fit, plain EN and native ZH prose, and concise copy-pasteable commands against [docs/SKILL.md](../docs/SKILL.md).
+
+Write down your design and taste findings before proceeding so step 3 stays unanchored.
+
+## 3. Run automated checks and optional single-subagent pass
+
+In the PR worktree, run the preflight contract graph, area checks, and PR linter in one turn:
 
 ```bash
 python3 "$SKILLS/review-pr/preflight.py" --base "$BASE"
@@ -44,18 +52,12 @@ python3 "$SKILLS/create-pr/lint_pr.py" lint --pr "$N"
 
 Review unrouted files directly, follow each routed area's `SKILL.md § Check` judgment list, and report any script that could not run in `Check summary`.
 
-## 3. Run structurally isolated passes
+**Minimize subagents (reuse one KV cache).** Default to **0 subagents**: the lead reviewer completes steps 2–6 directly in one context window so files and rules are read once instead of cold-started across multiple agents. On **Round 2+ re-reviews**, pass `--base <last_reviewed_sha>` to `preflight.py` and scope your file reads to the delta (`<last_reviewed_sha>..$PR_HEAD`) plus verification of prior open threads instead of re-reading unchanged files from `$BASE`.
 
-Never mix bug-hunting, design/taste judgment, user reproduction, and prior-thread verification in one agent. Keep **harness-assisted checks** (`preflight.py`, `route.py check`) strictly separate from **harness-free design & taste critics** so a bug or blind spot in a script never anchors or blinds taste review. Spawn only the **fresh agents (never a fork)** whose domain the PR touches—using `run_workflow` for code-enforced parallel isolation when available, or fresh subagents otherwise—each working read-only in a worktree at `$PR_HEAD`:
+Spawn a fresh read-only subagent (**at most 1–2 total, never a fork, capped at ~12 turns with batched parallel reads**) only when a concrete trigger applies:
 
-| Pass | Trigger | Context given (strictly isolated) | Focus |
-|---|---|---|---|
-| **Code Correctness & Blast-Radius** *(harness-assisted)* | `blind_pass_required=True` or Round 2+ | `preflight.py` brief + net diff `$BASE...$PR_HEAD` + repo read access + [reference.md](reference.md) (**no PR narrative, commits, or prior comments**) | Logic/boundaries, untouched consumers, recent `main` regressions, concurrency/lifecycle, test substance |
-| **Code Design & Taste** *(harness-free)* | Any product `.py` file changed | Raw changed product files + closest `main` siblings + `AGENTS.md` + [code/patterns.md](../code/patterns.md) (**no `preflight.py`, no `check.py`, no rigid checklist, no bug-hunting**) | First-principles senior-maintainer judgment: OOP encapsulation & single ownership (no globals/procedural soup outside `utils/`), generalization over `if/elif`, abstraction quality, naming, containment, boundary-only validation |
-| **Install & Tooling Design** *(harness-free)* | `requirements/`, `docker/`, `toolkits/`, `ray_utils/`, `.github/`, or `tests/e2e_tests/` touched | Raw changed files + closest `main` siblings + `AGENTS.md` + [install/SKILL.md § Conventions](../install/SKILL.md#conventions) + [code/patterns.md](../code/patterns.md) (**no `preflight.py` or `check.py`**) | Component-agnostic `install.sh`/helpers, one-file-per-component req layout, helper reuse, clean CLI/script ergonomics, minimal CI/Docker design without ad-hoc glue |
-| **Docs & IA Taste** *(harness-free)* | `docs/` or `README*.md` touched | Raw changed/linked docs + closest `main` siblings + `index.rst` + [docs/SKILL.md](../docs/SKILL.md) + `docs/rules/` (**no `rlinf/` source, no `preflight.py` or `check.py`**) | Information architecture, audience clarity, sidebar/sibling identity, plain EN & native ZH prose, concise copy-pasteable commands, whole-repo scans for doc-wide claims |
-| **Fresh-User Reproduction** | User-facing workflow or metrics changed and host has free hardware/assets | PR URL, head SHA, doc pages, free hardware (`nvidia-smi`/`ray status`), host install rules (**no `rlinf/` or `tests/`**) | Run strictly from user docs; report minimal setup, first failure, every intervention, functional vs. metric results separately (shortest config for long runs) |
-| **Earlier-Thread Audit** | Round 2+ only | Prior PR comments/reviews + current worktree (isolated from blind passes above) | Verify every prior finding in current code, carry open findings forward, name fixed ones in verdict, skip reasonably answered minor nits |
+- **Blind Correctness Pass** *(only on large Round-1 PRs with `blind_pass_required=True` and >500 changed product lines; keep main model)*: pass `preflight.py` brief + `$BASE...$PR_HEAD` + [reference.md](reference.md) with **no PR narrative, commits, or prior comments**, focusing purely on logic/boundaries, untouched consumers, concurrency/lifecycle, and test substance.
+- **Fresh-User Reproduction** *(only when user-facing workflows or metrics changed and the host has free hardware/assets; lighter/faster model is fine)*: pass PR URL, head SHA, doc pages, and free hardware (`nvidia-smi`/`ray status`) with **no `rlinf/` or `tests/`**; run strictly from user docs and report minimal setup, first failure, every intervention, and functional vs. metric results.
 
 ## 4. Audit through five core invariants
 
@@ -69,7 +71,7 @@ Do not review only changed hunks line by line. Apply these five invariants acros
 
 ## 5. Skeptical verification, deduplication, and classification
 
-Treat every candidate finding from step 3 as a false positive by default until proven. Run cheap CPU probes in the PR worktree (`hydra.compose`, `validate_cfg`, imports, focused tests, `git grep`) instead of guessing, inspect installed third-party library source, and drop any candidate below **80/100 confidence** (or lacking a concrete path/evidence; keep `unresolved` only when hardware/assets prevent local verification).
+Treat every candidate finding from steps 2–4 as a false positive by default until proven. Run cheap CPU probes in the PR worktree (`hydra.compose`, `validate_cfg`, imports, focused tests, `git grep`) instead of guessing, inspect installed third-party library source, and drop any candidate below **80/100 confidence** (or lacking a concrete path/evidence; keep `unresolved` only when hardware/assets prevent local verification).
 
 - **Status**: `confirmed` (proven by a run or complete line-cited trace on `$PR_HEAD`), `unresolved` (needs hardware, assets, or author intent—state what settles it), or `dismissed` (drop silently).
 - **Dedup & severity**: Merge findings sharing one root cause into a single item listing affected locations. Assign severity strictly per [README.md § Findings](../README.md#findings); `critical` requires a concrete failure path (wrong result, crash, deadlock, data loss, broken backend, failed docs build, or uncompletable workflow).
