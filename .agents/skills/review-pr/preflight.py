@@ -193,6 +193,128 @@ def _scan_design_structure(
     return signals
 
 
+def _scan_tooling_signals(
+    repo_root: Path, merge_base: str, head: str, changed_files: set[str]
+) -> dict[str, object]:
+    """Summarize shell, install, Docker, toolkit, and workflow taste signals."""
+    tooling_files = sorted(
+        f
+        for f in changed_files
+        if f.startswith(
+            (
+                "requirements/",
+                "docker/",
+                "toolkits/",
+                "ray_utils/",
+                ".github/",
+                "tests/e2e_tests/",
+            )
+        )
+        or f.endswith(".sh")
+    )
+    if not tooling_files:
+        return {}
+
+    flagged: list[dict[str, object]] = []
+    for path in tooling_files:
+        if path.endswith(".sh"):
+            diff = _git(
+                repo_root,
+                "diff",
+                "-U0",
+                f"{merge_base}..{head}",
+                "--",
+                path,
+                check=False,
+            )
+            added = [
+                ln[1:]
+                for ln in diff.splitlines()
+                if ln.startswith("+") and not ln.startswith("+++")
+            ]
+            env_model_branches = sum(
+                1
+                for ln in added
+                if re.search(r"\$(?:ENV_NAME|MODEL|TARGET)\b", ln)
+                and re.search(r"\b(?:if|elif|case)\b", ln)
+            )
+            if env_model_branches >= 2 or len(added) >= 40:
+                flagged.append(
+                    {
+                        "path": path,
+                        "added_lines": len(added),
+                        "component_branches": env_model_branches,
+                    }
+                )
+        elif path.startswith("requirements/") and path.endswith(".txt"):
+            src = _git(repo_root, "show", f"{head}:{path}", check=False)
+            chained = sum(1 for ln in src.splitlines() if ln.strip().startswith("-r "))
+            if chained > 0:
+                flagged.append({"path": path, "chained_r_includes": chained})
+
+    return {
+        "total_tooling_files": len(tooling_files),
+        "touches_install_sh": "requirements/install.sh" in changed_files,
+        "touches_workflows": any(
+            f.startswith(".github/workflows/") for f in tooling_files
+        ),
+        "flagged": flagged[:10],
+    }
+
+
+def _scan_docs_signals(
+    repo_root: Path, head: str, changed_files: set[str]
+) -> dict[str, object]:
+    """Summarize docs information-architecture and ergonomics signals."""
+    doc_files = sorted(
+        f
+        for f in changed_files
+        if f.startswith("docs/") or f in ("README.md", "README.zh-CN.md")
+    )
+    if not doc_files:
+        return {}
+
+    en_docs = [
+        f for f in doc_files if f.startswith("docs/source-en/") or f == "README.md"
+    ]
+    zh_docs = [
+        f
+        for f in doc_files
+        if f.startswith("docs/source-zh/") or f == "README.zh-CN.md"
+    ]
+    index_docs = [f for f in doc_files if f.endswith("index.rst") or "/_" in f]
+
+    dense_pages: list[dict[str, object]] = []
+    for path in doc_files:
+        if not path.endswith(".rst"):
+            continue
+        src = _git(repo_root, "show", f"{head}:{path}", check=False)
+        max_para_words = 0
+        cur_words = 0
+        for raw in src.splitlines():
+            stripped = raw.strip()
+            if (
+                not stripped
+                or stripped.startswith(("..", "*", "|", ":", "#"))
+                or raw.startswith("   ")
+            ):
+                max_para_words = max(max_para_words, cur_words)
+                cur_words = 0
+            else:
+                cur_words += len(stripped.split())
+        max_para_words = max(max_para_words, cur_words)
+        if max_para_words >= 90:
+            dense_pages.append({"path": path, "max_para_words": max_para_words})
+
+    dense_pages.sort(key=lambda x: -int(x["max_para_words"]))  # type: ignore[arg-type]
+    return {
+        "en_count": len(en_docs),
+        "zh_count": len(zh_docs),
+        "index_or_partial_touched": index_docs[:8],
+        "dense_pages": dense_pages[:8],
+    }
+
+
 def _git(repo_root: Path, *args: str, check: bool = True) -> str:
     proc = subprocess.run(
         ["git", *args],
@@ -381,6 +503,8 @@ def build_brief(repo_root: Path, base: str, head: str) -> dict[str, object]:
     history = _recent_history(repo_root, merge_base, core_for_history, limit=12)
     changed_py = [f for f in changed_files if f.endswith(".py")]
     design_signals = _scan_design_structure(repo_root, head, changed_py)
+    tooling_signals = _scan_tooling_signals(repo_root, merge_base, head, changed_files)
+    docs_signals = _scan_docs_signals(repo_root, head, changed_files)
 
     total_changed_lines = total_added + total_deleted
     needs_blind_pass = bool(
@@ -399,6 +523,8 @@ def build_brief(repo_root: Path, base: str, head: str) -> dict[str, object]:
         "needs_blind_pass": needs_blind_pass,
         "partitions": {k: sorted(v) for k, v in partitions.items() if v},
         "design_signals": design_signals,
+        "tooling_signals": tooling_signals,
+        "docs_signals": docs_signals,
         "untouched_consumers": untouched,
         "recent_main_history": history,
     }
@@ -433,6 +559,34 @@ def _render_text(brief: dict[str, object]) -> str:
                 f"feature_switches={sig['feature_switches']}, "
                 f"defensive_guards={sig['defensive_guards']} -> [{flags}]"
             )
+
+    tooling_signals: dict[str, object] = brief["tooling_signals"]  # type: ignore[assignment]
+    if tooling_signals:
+        lines.append("")
+        lines.append(
+            f"Tooling & install signals: {tooling_signals['total_tooling_files']} files "
+            f"(install.sh={tooling_signals['touches_install_sh']}, workflows={tooling_signals['touches_workflows']})"
+        )
+        for item in tooling_signals["flagged"]:  # type: ignore[attr-defined]
+            lines.append(f"  - {item}")
+
+    docs_signals: dict[str, object] = brief["docs_signals"]  # type: ignore[assignment]
+    if docs_signals:
+        lines.append("")
+        lines.append(
+            f"Docs & IA signals: en={docs_signals['en_count']}, zh={docs_signals['zh_count']}, "
+            f"index/partials={len(docs_signals['index_or_partial_touched'])}"  # type: ignore[arg-type]
+        )
+        if docs_signals["index_or_partial_touched"]:
+            lines.append(
+                f"  - index/partials: {', '.join(docs_signals['index_or_partial_touched'])}"  # type: ignore[arg-type]
+            )
+        if docs_signals["dense_pages"]:
+            top_dense = ", ".join(
+                f"{d['path']} ({d['max_para_words']}w)"
+                for d in docs_signals["dense_pages"]  # type: ignore[attr-defined]
+            )
+            lines.append(f"  - dense paragraphs: {top_dense}")
 
     untouched: list[dict[str, object]] = brief["untouched_consumers"]  # type: ignore[assignment]
     lines.append("")
