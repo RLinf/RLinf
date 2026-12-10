@@ -33,6 +33,10 @@ runner:
   save_interval: 100
   resume_dir: null
   ckpt_path: /mnt/public/rhy/SFT_RLinf/RLinf/logs/20261115-10:52:52-libero_sft_cosmos3_edge/libero_sft_cosmos3_edge_spatial/checkpoints/global_step_300/actor/model_state_dict/full_weights.pt
+  ckpt_load_kwargs:
+    map_location: cpu
+    mmap: true
+    weights_only: true
   weight_sync_interval: 1
 
 algorithm:
