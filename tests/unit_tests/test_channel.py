@@ -2868,6 +2868,7 @@ def _get_channel(channel_name, recv_factory, actor_handle):
     """A Channel stub whose recv and channel-actor handle are injectable."""
     channel = Channel.__new__(Channel)
     channel._local_channel = None
+    channel._auto_recovery = False
     channel._channel_name = channel_name
     channel._current_worker = SimpleNamespace(
         worker_address=WorkerAddress("Worker", ranks=0),
@@ -2890,6 +2891,7 @@ def _put_channel(send_work):
     """
     channel = Channel.__new__(Channel)
     channel._local_channel = None
+    channel._auto_recovery = False
     channel._channel_name = "chan"
     # A send that has already finished when it returns, the way a fast remote
     # call does: the failure is there for the put to pick up.
@@ -2945,6 +2947,7 @@ def test_channel_close_stops_recovery_thread_and_shuts_down_owner_group():
     channel._is_owner = True
     channel._recovery_stop_event = stop_event
     channel._recovery_thread = thread
+    channel._recovery_condition = threading.Condition()
     channel._channel_worker_group = worker_group
     channel._channel_actors_by_rank = {0: object()}
     channel._main_channel_worker_actor = object()
@@ -2962,6 +2965,7 @@ def test_channel_close_stops_recovery_thread_and_shuts_down_owner_group():
     non_owner._is_owner = False
     non_owner._recovery_stop_event = None
     non_owner._recovery_thread = None
+    non_owner._recovery_condition = threading.Condition()
     non_owner._channel_worker_group = Mock()
     non_owner._channel_actors_by_rank = {0: object()}
     non_owner._main_channel_worker_actor = object()

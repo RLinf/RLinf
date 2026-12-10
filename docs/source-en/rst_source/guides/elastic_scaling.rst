@@ -100,6 +100,14 @@ Set both ``max_restarts`` and ``max_func_retries`` to non-zero values (or ``-1``
 
 When a worker crashes during a remote call, RLinf restarts that rank, resets its point-to-point collectives and channels, and replays the failed call. Healthy ranks keep their results.
 
+To also recreate crashed channel actors automatically (off by default so channel failures propagate immediately), pass ``auto_recovery=True`` when creating the channel:
+
+.. code-block:: python
+
+   from rlinf.scheduler import Channel
+
+   rollout_channel = Channel.create("Rollout", auto_recovery=True)
+
 Continue After an Unrecoverable Failure
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

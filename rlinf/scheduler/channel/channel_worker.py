@@ -300,6 +300,7 @@ class ChannelWorker(Worker):
         collector: Any = None,
         dispatcher: Any = None,
         context: ChannelContext | None = None,
+        auto_recovery: bool = False,
     ):
         """Initialize the ChannelWorker with a maximum size for the queue.
 
@@ -310,9 +311,11 @@ class ChannelWorker(Worker):
             dispatcher (Any): Dispatcher spec choosing each item's consumer. See
                 :func:`~rlinf.scheduler.channel.hooks.resolve_dispatcher`. Defaults to one shared queue per key.
             context (ChannelContext): Description of the channel handed to both hooks' ``setup``.
+            auto_recovery (bool): Whether the channel owner restarts crashed channel actors.
 
         """
         super().__init__()
+        self._auto_recovery = auto_recovery
         self._queue_map: dict[str, PeekQueue] = {}
         self._queue_map[DEFAULT_KEY] = PeekQueue(maxsize=maxsize)
         self._key_to_channel_rank: dict[Any, int] = {}
@@ -513,6 +516,10 @@ class ChannelWorker(Worker):
         if key not in self._queue_map:
             return self._queue_map[DEFAULT_KEY].maxsize
         return self._queue_map[key].maxsize
+
+    def auto_recovery(self) -> bool:
+        """Return whether this channel uses owner-side actor auto-recovery."""
+        return self._auto_recovery
 
     async def put(
         self,

@@ -80,8 +80,13 @@ class CollectiveManager(Manager):
             group_info (CollectiveGroupInfo): The collective group information to register.
 
         """
-        self._name_info_map[group_info.group_name] = group_info
-        self._group_epoch_map.setdefault(group_info.group_name, 0)
+        group_name = group_info.group_name
+        existing = self._name_info_map.get(group_name)
+        current_epoch = self._group_epoch_map.setdefault(group_name, 0)
+        has_stale_barrier = (group_name, current_epoch) in self._group_barrier_members
+        self._name_info_map[group_name] = group_info
+        if (existing is not None and existing != group_info) or has_stale_barrier:
+            self.advance_collective_group_epoch(group_name)
 
     def get_collective_group(self, group_name: str) -> Optional[CollectiveGroupInfo]:
         """Get the collective group information by name.

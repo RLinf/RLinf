@@ -80,7 +80,7 @@ Replacing an instance behind a slot only works if communication between slots su
 RLinf handles instance swaps across both transport layers:
 
 - **Point-to-point collectives**: Collective groups record the unique instance ID of each participating slot and version each rendezvous with a monotonic epoch. When a slot's instance dies, restarts, or is scaled down and later reused, RLinf notifies connected peers, aborts blocked transfers, invalidates the old group metadata, and builds a fresh communicator on the next transfer.
-- **Asynchronous channels**: Channel queues route by logical name and monitor both channel actors and connected workers. If a channel actor crashes, RLinf recreates it and reconnects producers and consumers; if a producer or consumer worker crashes or scales, healthy peers on the same channel keep running.
+- **Asynchronous channels**: Channel queues route by logical name. If a producer or consumer worker crashes or scales, healthy peers on the same channel keep running. When created with ``auto_recovery=True`` (default ``False`` so channel crashes fail fast), the channel owner also monitors its channel actors, recreates any crashed actor, and reconnects producers and consumers.
 
 Scheduler vs. Runner Responsibilities
 -------------------------------------

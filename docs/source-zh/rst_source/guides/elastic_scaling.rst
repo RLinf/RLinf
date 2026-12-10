@@ -100,6 +100,14 @@
 
 远程调用期间如果 worker 进程崩溃，RLinf 会重启故障 rank、重置相连的点对点通信组和数据通道，并只在这个 rank 上重放失败的调用。健康 rank 的已有结果保持不变。
 
+如果希望通道进程崩溃时也自动重建（默认关闭，崩溃直接向上抛错以保持快速失败），在创建通道时传入 ``auto_recovery=True``\ ：
+
+.. code-block:: python
+
+   from rlinf.scheduler import Channel
+
+   rollout_channel = Channel.create("Rollout", auto_recovery=True)
+
 不可恢复故障后继续运行
 ~~~~~~~~~~~~~~~~~~~~~~
 

@@ -21,7 +21,7 @@ import time
 import uuid
 from copy import deepcopy
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Generic, NamedTuple, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, NamedTuple, Optional, TypeVar
 
 import numpy as np
 import ray
@@ -285,9 +285,7 @@ class WorkerGroup(Generic[WorkerClsType]):
             for result in replay_results:
                 # Fan the recovered ranks back out to every inflight logical call.
                 result._schedule_replay_on_recovered_ranks(recovered_ranks)
-                result._mark_ranks_terminal_if_exhausted(
-                    sorted(set(recoverable_ranks) - set(recovered_ranks))
-                )
+                result._mark_ranks_terminal_if_exhausted(recoverable_ranks)
             self._clear_pending_recovery_ranks(
                 sorted(set(recoverable_ranks) - set(recovered_ranks))
             )
@@ -733,7 +731,12 @@ class WorkerGroup(Generic[WorkerClsType]):
                 self.update_state()
                 self._wait_for_worker_up()
 
-    def _scale_down_if_active(self, ranks: list[int], force: bool = False) -> list[int]:
+    def _scale_down_if_active(
+        self,
+        ranks: list[int],
+        force: bool = False,
+        expected_workers: Optional[dict[int, Any]] = None,
+    ) -> list[int]:
         """Atomically scale down ranks that are still locally active.
 
         Args:
@@ -745,9 +748,21 @@ class WorkerGroup(Generic[WorkerClsType]):
                 so the failure-path scale-down must not push the surviving ranks
                 down to ``world_size - 1``; otherwise survivors are never
                 restored and end up disagreeing with the recovered rank.
+            expected_workers: Optional rank-to-actor map; when provided, a rank
+                is only shut down if the currently active actor handle still
+                matches ``expected_workers[rank]`` (prevents a stale error from
+                killing a newly recovered replacement actor).
         """
         with self._membership_lock:
-            ranks_to_remove = sorted(set(ranks) & set(self._active_ranks()))
+            active_ranks = set(self._active_ranks())
+            rank_worker_map = self._rank_to_worker()
+            ranks_to_remove = sorted(
+                rank
+                for rank in set(ranks) & active_ranks
+                if expected_workers is None
+                or rank not in expected_workers
+                or rank_worker_map.get(rank) == expected_workers[rank]
+            )
             if not ranks_to_remove:
                 return []
             self._scale_down_impl(ranks_to_remove, force=force)
@@ -1321,6 +1336,7 @@ class WorkerGroupFunc:
         """
         try:
             refs_by_rank: dict[int, ray.remote_function.RemoteFunction] = {}
+            dispatched_workers: dict[int, Any] = {}
             with self._worker_group._membership_lock:
                 rank_worker_map = self._worker_group._rank_to_worker()
                 active_ranks = sorted(rank_worker_map.keys())
@@ -1349,6 +1365,7 @@ class WorkerGroupFunc:
                     refs_by_rank[rank] = getattr(worker, self._func_name).remote(
                         *args, **kwargs
                     )
+                    dispatched_workers[rank] = worker
 
             result = WorkerGroupFuncResult(
                 self._worker_group,
@@ -1361,6 +1378,7 @@ class WorkerGroupFunc:
                 self._worker_group._max_restarts,
                 self._worker_group._max_func_retries,
                 self._worker_group._failover,
+                dispatched_workers=dispatched_workers,
             )
             return result
         finally:
@@ -1386,6 +1404,7 @@ class WorkerGroupFuncResult:
         max_restarts: int,
         max_func_retries: int,
         failover: bool = True,
+        dispatched_workers: Optional[dict[int, Any]] = None,
     ):
         """Initialize the WorkerGroupFuncResult with the results of the Ray function execution.
 
@@ -1409,11 +1428,17 @@ class WorkerGroupFuncResult:
                 recovery disabled, failed ranks are pruned and return ``None``;
                 with recovery enabled, exhausting retry budgets raises
                 ``WorkerGroupFuncExecutionError`` from ``.wait()``.
+            dispatched_workers (Optional[dict[int, Any]]): Rank-to-actor handle
+                map captured at dispatch time so stale failures never tear down
+                a newly recovered replacement actor.
 
         """
         self._worker_group: WorkerGroup = worker_group
         self._call_id = str(uuid.uuid4())
         self._remote_results_by_rank = dict(results)
+        self._dispatched_workers_by_rank: dict[int, Any] = dict(
+            dispatched_workers or {}
+        )
         self._local_results = None
         self._wait_error: Optional[BaseException] = None
         self._func_name = func_name
@@ -1482,6 +1507,8 @@ class WorkerGroupFuncResult:
                 refs_by_rank[rank] = getattr(worker, self._func_name).remote(
                     *self._args, **self._kwargs
                 )
+                with self._state_lock:
+                    self._dispatched_workers_by_rank[rank] = worker
         return refs_by_rank
 
     def _has_restart_budget(self, rank: int) -> bool:
@@ -1587,6 +1614,8 @@ class WorkerGroupFuncResult:
             for rank in ranks:
                 if rank not in self._target_ranks:
                     continue
+                if rank in self._resolved_ranks or rank in self._pending_replay_refs:
+                    continue
                 if self._can_attempt_recovery(rank):
                     # Still recoverable: leave it owed in ``_ranks_waiting_for_replay``
                     # so a later cycle reschedules it. Discarding here would strand
@@ -1635,20 +1664,28 @@ class WorkerGroupFuncResult:
     def _wait_for_replay_decision(
         self, unresolved_ranks: list[int]
     ) -> tuple[dict[int, ray.remote_function.RemoteFunction], list[int]]:
-        """Wait until replay refs or terminal decisions exist for unresolved ranks."""
+        """Wait up to one retry interval for replay refs or terminal decisions."""
         with self._replay_condition:
-            while True:
-                replay_refs = {
-                    rank: self._pending_replay_refs.pop(rank)
-                    for rank in list(unresolved_ranks)
-                    if rank in self._pending_replay_refs
-                }
-                terminal_ranks = [
-                    rank for rank in unresolved_ranks if rank in self._terminal_ranks
-                ]
-                if replay_refs or terminal_ranks:
-                    return replay_refs, terminal_ranks
-                self._replay_condition.wait(timeout=self.AUTO_RECOVERY_RETRY_INTERVAL_S)
+            replay_refs = {
+                rank: self._pending_replay_refs.pop(rank)
+                for rank in list(unresolved_ranks)
+                if rank in self._pending_replay_refs
+            }
+            terminal_ranks = [
+                rank for rank in unresolved_ranks if rank in self._terminal_ranks
+            ]
+            if replay_refs or terminal_ranks:
+                return replay_refs, terminal_ranks
+            self._replay_condition.wait(timeout=self.AUTO_RECOVERY_RETRY_INTERVAL_S)
+            replay_refs = {
+                rank: self._pending_replay_refs.pop(rank)
+                for rank in list(unresolved_ranks)
+                if rank in self._pending_replay_refs
+            }
+            terminal_ranks = [
+                rank for rank in unresolved_ranks if rank in self._terminal_ranks
+            ]
+            return replay_refs, terminal_ranks
 
     def _consume_replay_decision(
         self, unresolved_ranks: list[int]
@@ -1693,7 +1730,8 @@ class WorkerGroupFuncResult:
                     unresolved_ranks.update(initial_waiting)
                     self._trigger_recovery(sorted(initial_waiting))
                 elif self._failover:
-                    terminal_ranks.update(initial_waiting)
+                    self._finalize_failure(sorted(initial_waiting))
+                    return
 
             while pending_refs or unresolved_ranks:
                 if unresolved_ranks:
@@ -1703,6 +1741,9 @@ class WorkerGroupFuncResult:
                     for rank in newly_terminal:
                         unresolved_ranks.discard(rank)
                         terminal_ranks.add(rank)
+                    if self._failover and terminal_ranks:
+                        self._finalize_failure(sorted(terminal_ranks))
+                        return
                     for rank, ref in replay_refs.items():
                         unresolved_ranks.discard(rank)
                         pending_refs[rank] = ref
@@ -1753,15 +1794,31 @@ class WorkerGroupFuncResult:
                         sys.stderr.flush()
                         self._failed_ranks.add(rank)
                         self._last_errors[rank] = error
+                        with self._state_lock:
+                            failed_worker = self._dispatched_workers_by_rank.get(rank)
+                        scale_down_kwargs = (
+                            {"expected_workers": {rank: failed_worker}}
+                            if failed_worker is not None
+                            else {}
+                        )
                         if self._recovery_enabled():
                             self._worker_group._mark_ranks_pending_recovery([rank])
-                            self._worker_group._scale_down_if_active([rank], force=True)
+                            self._worker_group._scale_down_if_active(
+                                [rank],
+                                force=True,
+                                **scale_down_kwargs,
+                            )
                             unresolved_ranks.add(rank)
                             self._trigger_recovery([rank])
                         elif self._failover:
                             terminal_ranks.add(rank)
+                            self._finalize_failure(sorted(terminal_ranks))
+                            return
                         else:
-                            self._worker_group._scale_down_if_active([rank])
+                            self._worker_group._scale_down_if_active(
+                                [rank],
+                                **scale_down_kwargs,
+                            )
                 elif unresolved_ranks:
                     # No pending refs to watch; wait for recovery to produce
                     # either replay refs or terminal decisions for this call.
@@ -1771,10 +1828,28 @@ class WorkerGroupFuncResult:
                     for rank in newly_terminal:
                         unresolved_ranks.discard(rank)
                         terminal_ranks.add(rank)
+                    if self._failover and terminal_ranks:
+                        self._finalize_failure(sorted(terminal_ranks))
+                        return
                     for rank, ref in replay_refs.items():
                         unresolved_ranks.discard(rank)
                         pending_refs[rank] = ref
                         ref_to_rank[ref] = rank
+                    if (
+                        not replay_refs
+                        and not newly_terminal
+                        and self._recovery_enabled()
+                    ):
+                        recovering = self._worker_group._snapshot_recovering_ranks()
+                        with self._state_lock:
+                            pending_replay = set(self._pending_replay_refs)
+                        stalled = [
+                            rank
+                            for rank in unresolved_ranks
+                            if rank not in recovering and rank not in pending_replay
+                        ]
+                        if stalled:
+                            self._trigger_recovery(sorted(stalled))
 
             if terminal_ranks:
                 self._finalize_failure(sorted(terminal_ranks))

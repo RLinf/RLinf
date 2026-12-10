@@ -359,7 +359,9 @@ def test_single_node_elastic_scaling_and_fault_recovery_e2e() -> None:
                 max_restarts=-1,
                 max_func_retries=-1,
             )
-            channel = Channel.create(name="e2e_single_ch", distributed=True)
+            channel = Channel.create(
+                name="e2e_single_ch", distributed=True, auto_recovery=True
+            )
 
             # 1. Multi-cycle elastic scale_up / scale_down / force scale_down / rank reuse.
             scale_plan = [
@@ -532,12 +534,27 @@ def test_multi_node_dynamic_join_node_death_and_rejoin_e2e() -> None:
             # 1. Start 2-node Ray cluster (head=node 0, worker=node 1).
             p0, head_addr, l0 = _start_ray_node(tmp_root, 0, num_cpus=4, num_gpus=1)
             procs["n0"] = (p0, l0)
-            time.sleep(3)
+            head_host, head_port_str = head_addr.rsplit(":", 1)
+            head_port = int(head_port_str)
+
+            def _head_ready() -> bool:
+                assert p0.poll() is None, (
+                    f"Ray head node exited early with code {p0.returncode}"
+                )
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    sock.settimeout(0.5)
+                    return sock.connect_ex((head_host, head_port)) == 0
+
+            _wait_until(_head_ready, timeout_s=30.0, description="Ray head GCS ready")
+
             p1, _, l1 = _start_ray_node(
                 tmp_root, 1, head_addr=head_addr, num_cpus=4, num_gpus=1
             )
             procs["n1"] = (p1, l1)
-            time.sleep(3)
+            time.sleep(2.0)
+            assert p1.poll() is None, (
+                f"Ray worker node 1 exited early with code {p1.returncode}"
+            )
 
             os.environ["RAY_ADDRESS"] = head_addr
             cluster = Cluster(num_nodes=2)

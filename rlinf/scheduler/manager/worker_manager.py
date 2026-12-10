@@ -520,10 +520,6 @@ class WorkerManager(Manager):
                 revived.append((address, unique_id))
 
             for address, unique_id in confirmed_dead:
-                with self._liveness_lock:
-                    if address in self._known_dead_workers:
-                        continue
-                    self._known_dead_workers.add(address)
                 self.unregister_worker(address, unique_id=unique_id)
 
             for address, unique_id in revived:

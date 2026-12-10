@@ -1862,7 +1862,7 @@ class TestWorkerGroupAutoRecovery:
         recovered_worker.do_work.remote.return_value = replay_ref
         recovery_calls: list[list[int]] = []
 
-        def scale_down_if_active(ranks, force=False):
+        def scale_down_if_active(ranks, force=False, expected_workers=None):
             group._workers = [
                 worker for worker in group._workers if worker.rank not in ranks
             ]
@@ -2148,7 +2148,7 @@ class TestWorkerGroupAutoRecovery:
         failed_ref = object()
         healthy_ref = object()
 
-        def scale_down_if_active(ranks, force=False):
+        def scale_down_if_active(ranks, force=False, expected_workers=None):
             group._workers = [
                 worker for worker in group._workers if worker.rank not in ranks
             ]
@@ -2213,7 +2213,7 @@ class TestWorkerGroupAutoRecovery:
         recovered_worker = mock.Mock()
         recovered_worker.do_work.remote.return_value = replay_ref
 
-        def scale_down_if_active(ranks, force=False):
+        def scale_down_if_active(ranks, force=False, expected_workers=None):
             group._workers = [
                 worker for worker in group._workers if worker.rank not in ranks
             ]
@@ -2288,7 +2288,7 @@ class TestWorkerGroupAutoRecovery:
         recovered_worker.do_work.remote.side_effect = [replay_ref_one, replay_ref_two]
         recovery_calls: list[list[int]] = []
 
-        def scale_down_if_active(ranks, force=False):
+        def scale_down_if_active(ranks, force=False, expected_workers=None):
             group._workers = [
                 worker for worker in group._workers if worker.rank not in ranks
             ]
@@ -2418,8 +2418,8 @@ class TestWorkerGroupAutoRecovery:
         result_two._begin_recovery_attempt.assert_called_once_with([0])
         result_one._schedule_replay_on_recovered_ranks.assert_called_once_with([0])
         result_two._schedule_replay_on_recovered_ranks.assert_called_once_with([0])
-        result_one._mark_ranks_terminal_if_exhausted.assert_called_once_with([])
-        result_two._mark_ranks_terminal_if_exhausted.assert_called_once_with([])
+        result_one._mark_ranks_terminal_if_exhausted.assert_called_once_with([0])
+        result_two._mark_ranks_terminal_if_exhausted.assert_called_once_with([0])
 
     def test_recovery_not_skipped_when_another_call_already_has_decision(self):
         """A call that failed a rank *after* another call already holds a replay
@@ -3436,6 +3436,42 @@ class TestFailoverOption:
             failover_mock.assert_called_once()
 
         group.shutdown()
+
+    def test_failover_true_fails_fast_while_sibling_rank_blocks(self, cluster: Cluster):
+        """Default failover=True must signal SIGUSR1 immediately when one rank fails,
+        without waiting for healthy sibling ranks still running a long call."""
+        import signal
+
+        sigusr1_received = threading.Event()
+        prev_handler = signal.getsignal(signal.SIGUSR1)
+
+        def _capture_sigusr1(_signum, _frame):
+            sigusr1_received.set()
+
+        signal.signal(signal.SIGUSR1, _capture_sigusr1)
+        group = SlowWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name="failover_fast_exit",
+        )
+        try:
+            result = group.slow_task(30.0)
+            start = time.monotonic()
+            group.scale_down([1], force=True)
+
+            with pytest.raises(WorkerGroupFuncExecutionError):
+                result.wait()
+            elapsed = time.monotonic() - start
+            assert sigusr1_received.wait(timeout=2.0), (
+                "Expected SIGUSR1 to be sent on default failover=True"
+            )
+            assert elapsed < 10.0, (
+                f"Expected fast failover without waiting for rank 0's 30s task, "
+                f"took {elapsed:.2f}s"
+            )
+        finally:
+            group.shutdown()
+            signal.signal(signal.SIGUSR1, prev_handler)
 
     def test_failover_false_subsequent_calls_work(self, cluster: Cluster):
         """After a failure with failover=False, new calls on surviving ranks succeed."""

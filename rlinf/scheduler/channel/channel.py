@@ -15,7 +15,7 @@
 import asyncio
 import threading
 import uuid
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import ray
 import ray.actor
@@ -164,6 +164,7 @@ class Channel:
         producers: Any = None,
         consumers: Any = None,
         hook_options: Optional[dict[str, Any]] = None,
+        auto_recovery: bool = False,
     ) -> "Channel":
         """Create a new channel with the specified name, node ID, and accelerator ID.
 
@@ -187,6 +188,9 @@ class Channel:
                 size read from the worker manager, so a dealing dispatcher can split work
                 evenly across them.
             hook_options (dict): Free-form options handed to the hooks' ``setup``.
+            auto_recovery (bool): Whether the owner process monitors and recreates
+                crashed channel workers automatically. Defaults to False so channel
+                actor failures propagate immediately for fast failover.
 
         Returns:
             Channel: A new instance of the Channel class.
@@ -206,7 +210,8 @@ class Channel:
                 Worker.current_worker,
                 local_channel=local_channel,
                 maxsize=maxsize,
-                start_recovery_thread=False,
+                is_owner=False,
+                auto_recovery=False,
             )
             return channel
 
@@ -238,6 +243,7 @@ class Channel:
                 collector=collector,
                 dispatcher=dispatcher,
                 context=context,
+                auto_recovery=auto_recovery,
             ).launch(
                 cluster=cluster,
                 name=name,
@@ -263,7 +269,8 @@ class Channel:
             current_worker=Worker.current_worker,
             maxsize=maxsize,
             channel_actors=channel_actors,
-            start_recovery_thread=True,
+            is_owner=True,
+            auto_recovery=auto_recovery,
         )
         return channel
 
@@ -290,6 +297,7 @@ class Channel:
             for worker in channel_worker_group.worker_info_list
         }
         maxsize = channel_worker_group.execute_on(0).maxsize().wait()[0]
+        auto_recovery = channel_worker_group.execute_on(0).auto_recovery().wait()[0]
 
         channel = cls()
         channel._initialize(
@@ -299,7 +307,8 @@ class Channel:
             current_worker=current_worker,
             channel_actors=channel_actors,
             maxsize=maxsize,
-            start_recovery_thread=False,
+            is_owner=False,
+            auto_recovery=auto_recovery,
         )
         return channel
 
@@ -312,7 +321,8 @@ class Channel:
         local_channel: Optional["LocalChannel"] = None,
         maxsize: int = 0,
         channel_actors: Optional[dict[int, ray.actor.ActorHandle]] = None,
-        start_recovery_thread: bool = False,
+        is_owner: bool = False,
+        auto_recovery: bool = False,
     ):
         self._channel_name = channel_name
         self._channel_worker_group = channel_worker_group
@@ -337,12 +347,15 @@ class Channel:
             Channel.local_channel_map[self._local_channel_id] = self._local_channel
         else:
             self._local_channel_id = None
-        self._is_owner = start_recovery_thread
+        self._is_owner = is_owner
+        self._auto_recovery = auto_recovery
+        self._closed = False
+        self._expected_channel_ranks: set[int] = set(self._channel_actors_by_rank)
         self._recovery_thread: threading.Thread | None = None
         self._recovery_stop_event: threading.Event | None = None
         self._recovery_condition = threading.Condition()
         self._recovering_channel_ranks: set[int] = set()
-        if start_recovery_thread and self._local_channel is None:
+        if is_owner and auto_recovery and self._local_channel is None:
             self._start_recovery_thread()
 
     def close(self) -> None:
@@ -352,6 +365,9 @@ class Channel:
                 Channel.local_channel_map.pop(self._local_channel_id, None)
             return
 
+        self._closed = True
+        with self._recovery_condition:
+            self._recovery_condition.notify_all()
         if self._recovery_stop_event is not None:
             self._recovery_stop_event.set()
         recovery_thread = self._recovery_thread
@@ -490,7 +506,9 @@ class Channel:
         while not self._recovery_stop_event.is_set():
             if not ray.is_initialized():
                 return
-            ranks = sorted(self._channel_actors_by_rank.keys())
+            ranks = sorted(
+                self._expected_channel_ranks or self._channel_actors_by_rank.keys()
+            )
             for rank in ranks:
                 if self._recovery_stop_event.is_set():
                     break
@@ -513,8 +531,7 @@ class Channel:
             self._recovering_channel_ranks.add(rank)
             self._recovery_condition.notify_all()
         try:
-            self._channel_worker_group.sync_worker_state()
-            self._channel_worker_group._scale_down_if_active([rank])
+            self._channel_worker_group._scale_down_if_active([rank], force=True)
             recovered_ranks = self._channel_worker_group._recover_failed_workers([rank])
             if rank not in recovered_ranks:
                 Worker.logger.warning(
@@ -536,22 +553,36 @@ class Channel:
     def _wait_for_channel_actor(self, rank: int) -> ray.actor.ActorHandle:
         """Wait until the owner recovery thread has restored a channel rank."""
         while True:
+            if self._closed or not ray.is_initialized():
+                raise RuntimeError(
+                    f"Channel {self._channel_name} rank {rank} closed before recovery completed."
+                )
             self._refresh_channel_actors()
-            actor = self._get_channel_actor(rank)
+            actor = self._channel_actors_by_rank.get(rank)
             if actor is not None and self._is_channel_rank_alive(rank):
                 AsyncChannelCommWork.clear_peer_failure((self._channel_name, rank))
                 return actor
             with self._recovery_condition:
                 self._recovery_condition.wait(timeout=1.0)
 
+    def _channel_actor_getter(
+        self, rank: int
+    ) -> Optional[Callable[[], ray.actor.ActorHandle]]:
+        """Return a recovery lookup callback when auto-recovery is enabled."""
+        if not self._auto_recovery:
+            return None
+        return lambda r=rank: self._wait_for_channel_actor(r)
+
     def _call_channel_actor(self, rank: int, method_name: str, **kwargs) -> Any:
-        """Call a channel actor method, waiting for owner-side recovery if needed."""
+        """Call a channel actor method, waiting for owner-side recovery if enabled."""
         actor = self._get_channel_actor(rank)
         while True:
             try:
                 return ray.get(getattr(actor, method_name).remote(**kwargs))
             except Exception as error:
-                if not self._is_recoverable_actor_error(error):
+                if not self._auto_recovery or not self._is_recoverable_actor_error(
+                    error
+                ):
                     raise
                 Worker.logger.warning(
                     f"Channel {self._channel_name} rank {rank} call {method_name} "
@@ -696,9 +727,7 @@ class Channel:
                 channel_key=key,
                 channel_actor=target_actor,
                 method="put",
-                channel_actor_getter=lambda rank=target_rank: (
-                    self._wait_for_channel_actor(rank)
-                ),
+                channel_actor_getter=self._channel_actor_getter(target_rank),
                 **put_kwargs,
             )
             send_work = self._current_worker.send(
@@ -722,9 +751,7 @@ class Channel:
                 channel_key=key,
                 channel_actor=target_actor,
                 method="put_via_ray",
-                channel_actor_getter=lambda rank=target_rank: (
-                    self._wait_for_channel_actor(rank)
-                ),
+                channel_actor_getter=self._channel_actor_getter(target_rank),
                 **put_kwargs,
             )
             if async_op:
@@ -763,9 +790,7 @@ class Channel:
                 channel_key=key,
                 channel_actor=target_actor,
                 method="put",
-                channel_actor_getter=lambda rank=target_rank: (
-                    self._wait_for_channel_actor(rank)
-                ),
+                channel_actor_getter=self._channel_actor_getter(target_rank),
                 **put_kwargs,
             )
             send_work = self._current_worker.send(
@@ -831,9 +856,7 @@ class Channel:
                 channel_key=key,
                 channel_actor=target_actor,
                 method="get",
-                channel_actor_getter=lambda rank=target_rank: (
-                    self._wait_for_channel_actor(rank)
-                ),
+                channel_actor_getter=self._channel_actor_getter(target_rank),
                 ordered=False,
                 **get_kwargs,
             )
@@ -858,9 +881,7 @@ class Channel:
                 channel_key=key,
                 channel_actor=target_actor,
                 method="get_via_ray",
-                channel_actor_getter=lambda rank=target_rank: (
-                    self._wait_for_channel_actor(rank)
-                ),
+                channel_actor_getter=self._channel_actor_getter(target_rank),
                 **get_kwargs,
             )
             if async_op:
@@ -898,9 +919,7 @@ class Channel:
             channel_key=key,
             channel_actor=target_actor,
             method="remove_key",
-            channel_actor_getter=lambda rank=target_rank: self._wait_for_channel_actor(
-                rank
-            ),
+            channel_actor_getter=self._channel_actor_getter(target_rank),
             key=key,
         )
         if async_op:
@@ -944,9 +963,7 @@ class Channel:
                 channel_key=key,
                 channel_actor=target_actor,
                 method="get",
-                channel_actor_getter=lambda rank=target_rank: (
-                    self._wait_for_channel_actor(rank)
-                ),
+                channel_actor_getter=self._channel_actor_getter(target_rank),
                 ordered=False,
                 **get_kwargs,
             )
@@ -1020,9 +1037,7 @@ class Channel:
                 channel_key=key,
                 channel_actor=target_actor,
                 method="get_batch",
-                channel_actor_getter=lambda rank=target_rank: (
-                    self._wait_for_channel_actor(rank)
-                ),
+                channel_actor_getter=self._channel_actor_getter(target_rank),
                 ordered=False,
                 **get_kwargs,
             )
@@ -1046,9 +1061,7 @@ class Channel:
                 channel_key=key,
                 channel_actor=target_actor,
                 method="get_batch_via_ray",
-                channel_actor_getter=lambda rank=target_rank: (
-                    self._wait_for_channel_actor(rank)
-                ),
+                channel_actor_getter=self._channel_actor_getter(target_rank),
                 **get_kwargs,
             )
             if async_op:

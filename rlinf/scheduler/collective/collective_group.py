@@ -1647,6 +1647,8 @@ class CollectiveGroup:
             self._mc_group = None
             self._group_info = None
             self._initialized_epoch = None
+            self._ipc_sub_groups.clear()
+            self._diff_dev_broadcast_sub_groups.clear()
             self._reset_work_queues()
             self._requeue_saved_work(self._send_work_queues, send_replay_batches)
             self._requeue_saved_work(self._recv_work_queues, recv_replay_batches)
@@ -1670,19 +1672,22 @@ class CollectiveGroup:
         peer_dead: bool = True,
     ) -> None:
         """Force a clean re-synchronization after a failed process-group init."""
-        try:
-            self._coll_manager.advance_collective_group_epoch(group_name)
-        except Exception:
-            pass
-        try:
-            mc_group.shutdown(peer_dead=peer_dead)
-        except Exception:
-            pass
+        should_advance_epoch = False
         with self._lock:
             if self._mc_group is mc_group:
                 self._mc_group = None
                 self._group_info = None
                 self._initialized_epoch = None
+                should_advance_epoch = True
+        if should_advance_epoch:
+            try:
+                self._coll_manager.advance_collective_group_epoch(group_name)
+            except Exception:
+                pass
+        try:
+            mc_group.shutdown(peer_dead=peer_dead)
+        except Exception:
+            pass
 
     def _raise_if_rendezvous_should_abort(self, barrier_epoch: int) -> None:
         """Escape hatch for ``_init_process_group``'s rendezvous loops.

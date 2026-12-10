@@ -197,7 +197,8 @@ class MultiChannelProcessGroup:
             else group_name + "gloo_send_0"
         )
         if store is not None:
-            store.set_timeout(timeout)
+            # Keep the caller's connect timeout during PG construction so a
+            # mid-init peer crash fails promptly instead of blocking for RLINF_TIMEOUT.
             base_store = dist.PrefixStore(base_group_name, store)
             base_init_method = None
         else:
@@ -348,6 +349,9 @@ class MultiChannelProcessGroup:
                 self._recv_gloo_process_groups,
                 self._send_gloo_process_groups,
             )
+
+        if store is not None:
+            store.set_timeout(timeout)
 
         self._is_initialized = True
 
