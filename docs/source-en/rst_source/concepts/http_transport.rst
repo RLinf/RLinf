@@ -70,23 +70,23 @@ Measured 16 MB round-trip p50 latency (8 tensors, 2x NVIDIA A100-SXM4-80GB nodes
    * - Intra-node GPU (same GPU)
      - 2478.4 ms
      - 192.1 ms
-     - 5.56 ms (``auto -> ipc``)
-     - 34.5x
+     - 3.37 ms (``auto -> ipc``)
+     - 57.0x
    * - Intra-node GPU (cross GPU)
      - 2478.4 ms
      - 192.1 ms
-     - 1.38 ms (``auto -> ccl``)
-     - 139.7x
+     - 1.03 ms (``auto -> ccl``)
+     - 186.9x
    * - Cross-node CPU (``eth0``)
      - -
      - 178.4 ms
      - 4.42 ms (``tcp-stream``)
      - 40.3x
-   * - Cross-node GPU (eth0 / net1)
+   * - Cross-node GPU (net1)
      - 2473.8 ms
      - 182.0 ms
-     - 8.27 ms (``tcp-stream``) / 3.10 ms (``ccl``)
-     - 22.0x / 58.7x
+     - 3.97 ms (``auto -> ccl``)
+     - 45.8x
 
 Shared Scheduler Data Plane
 ---------------------------

@@ -70,23 +70,23 @@ RLinf 的 HTTP 传输层通过标准 ``http://host:port`` 入口传输嵌套字�
    * - 同机 GPU（同卡）
      - 2478.4 ms
      - 192.1 ms
-     - 5.56 ms（\ ``auto -> ipc``\ ）
-     - 34.5x
+     - 3.37 ms（\ ``auto -> ipc``\ ）
+     - 57.0x
    * - 同机 GPU（跨卡）
      - 2478.4 ms
      - 192.1 ms
-     - 1.38 ms（\ ``auto -> ccl``\ ）
-     - 139.7x
+     - 1.03 ms（\ ``auto -> ccl``\ ）
+     - 186.9x
    * - 跨机 CPU（\ ``eth0``\ ）
      - -
      - 178.4 ms
      - 4.42 ms（\ ``tcp-stream``\ ）
      - 40.3x
-   * - 跨机 GPU（eth0 / net1）
+   * - 跨机 GPU（net1）
      - 2473.8 ms
      - 182.0 ms
-     - 8.27 ms（\ ``tcp-stream``\ ）/ 3.10 ms（\ ``ccl``\ ）
-     - 22.0x / 58.7x
+     - 3.97 ms（\ ``auto -> ccl``\ ）
+     - 45.8x
 
 调度层数据面复用
 ----------------
