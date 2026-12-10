@@ -90,7 +90,7 @@ Embodied PPO presets live in ``examples/embodiment/config/algorithm/ppo.yaml``. 
       entropy_bonus: 0          # Optional: encourage exploration
       clip_ratio_high: 0.2      # PPO clipping parameter (epsilon)
       clip_ratio_low: 0.2       # Should match clip_ratio_high
-      clip_ratio_c: 3.0         # Dual-clip bound
+      clip_ratio_c: null        # Optional dual-clip bound (null disables; finite > 1.0 enables)
       value_clip: 0.2           # Stabilizes value function updates
 
       gamma: 0.99               # Discount factor for GAE
@@ -148,7 +148,7 @@ The configuration for LLM inference tasks is similar to that for embodied tasks.
        loss_agg_func: "token-mean"
 
        # For actor loss
-       clip_ratio_c: 3.0
+       clip_ratio_c: null        # Optional dual-clip bound (null disables; finite > 1.0 enables)
        clip_ratio_low: 0.2
        clip_ratio_high: 0.2
 

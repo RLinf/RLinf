@@ -185,7 +185,7 @@ algorithm
    * - ``algorithm.calculate_entropy``
      - 是否计算/记录熵项。
    * - ``algorithm.clip_ratio_c``
-     - 悲观 PPO 界的 dual-clip 常数（``null`` 表示禁用）。
+     - PPO 的 dual-clip 边界常数（``null`` 或省略表示禁用；设为大于 ``1.0`` 的有限数值即可启用）。
    * - ``algorithm.adv_type``
      - 优势函数估计类型（如 ``grpo``）。
    * - ``algorithm.normalize_advantages``

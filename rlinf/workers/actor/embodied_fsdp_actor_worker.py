@@ -25,7 +25,11 @@ from torch import nn
 import rlinf.algorithms  # noqa: F401
 from rlinf.algorithms.expert import build_expert_model_config
 from rlinf.algorithms.registry import calculate_adv_and_returns, policy_loss
-from rlinf.algorithms.utils import compute_entropy_loss, safe_normalize
+from rlinf.algorithms.utils import (
+    build_policy_loss_kwargs,
+    compute_entropy_loss,
+    safe_normalize,
+)
 from rlinf.config import SupportedModel
 from rlinf.data.schema.embodied_trajectory import RolloutGeometry
 from rlinf.data.schema.embodied_types import Trajectory, batch_format
@@ -1085,55 +1089,35 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         ]:
             prev_logprobs = output_dict["prev_logprobs"]
 
-        loss_kwargs = {
-            "loss_type": self.cfg.algorithm.loss_type,
-            "logprob_type": self.cfg.algorithm.logprob_type,
-            "reward_type": self.cfg.algorithm.reward_type,
-            "single_action_dim": self.cfg.actor.model.get("action_dim", 7),
-            "logprobs": output_dict["logprobs"],
-            "values": output_dict.get("values", None),
-            "old_logprobs": prev_logprobs,
-            "advantages": advantages,
-            "returns": returns,
-            "prev_values": prev_values,
-            "clip_ratio_high": self.cfg.algorithm.clip_ratio_high,
-            "clip_ratio_low": self.cfg.algorithm.clip_ratio_low,
-            "value_clip": self.cfg.algorithm.get("value_clip", None),
-            "huber_delta": self.cfg.algorithm.get("huber_delta", None),
-            "loss_mask": loss_mask,
-            "loss_mask_ratio": loss_mask_ratio,
-            "task_type": self.cfg.runner.task_type,
-            "critic_warmup": self.optimizer_steps < self.critic_warmup_steps,
-            "logprob_mask": output_dict.get("logprob_mask", None),
-            "log_logprob_diagnostics": self.cfg.algorithm.get(
+        rollout_logprobs = (
+            micro_batch["rollout_logprobs"]
+            if self.cfg.algorithm.get("importance_sampling_fix", False)
+            else None
+        )
+        loss_kwargs = build_policy_loss_kwargs(
+            task_type=self.cfg.runner.task_type,
+            algorithm_cfg=self.cfg.algorithm,
+            logprobs=output_dict["logprobs"],
+            old_logprobs=prev_logprobs,
+            advantages=advantages,
+            loss_mask=loss_mask,
+            rollout_logprobs=rollout_logprobs,
+            fast_path_zero_loss_mask=False,
+            logprob_type=self.cfg.algorithm.logprob_type,
+            reward_type=self.cfg.algorithm.reward_type,
+            single_action_dim=self.cfg.actor.model.get("action_dim", 7),
+            values=output_dict.get("values", None),
+            returns=returns,
+            prev_values=prev_values,
+            value_clip=self.cfg.algorithm.get("value_clip", None),
+            huber_delta=self.cfg.algorithm.get("huber_delta", None),
+            loss_mask_ratio=loss_mask_ratio,
+            critic_warmup=self.optimizer_steps < self.critic_warmup_steps,
+            logprob_mask=output_dict.get("logprob_mask", None),
+            log_logprob_diagnostics=self.cfg.algorithm.get(
                 "log_logprob_diagnostics", False
             ),
-            "algorithm_cfg": self.cfg.algorithm,
-            "importance_sampling_fix": bool(
-                self.cfg.algorithm.get("importance_sampling_fix", False)
-            ),
-            "importance_sampling_clip": self.cfg.algorithm.get(
-                "importance_sampling_clip", None
-            ),
-        }
-        if self.cfg.algorithm.get("importance_sampling_fix", False):
-            loss_kwargs["rollout_logprobs"] = micro_batch["rollout_logprobs"]
-
-        if SupportedModel(self.cfg.actor.model.model_type) in [
-            SupportedModel.GR00T_N1D6,
-            SupportedModel.GR00T_N1D7,
-            SupportedModel.PI0_FAST,
-            SupportedModel.LINGBOTVLAV2,
-        ]:
-            loss_kwargs["clip_ratio_c"] = self.cfg.algorithm.get("clip_ratio_c", 3.0)
-            if self.cfg.algorithm.get("clip_log_ratio_min") is not None:
-                loss_kwargs["clip_log_ratio_min"] = (
-                    self.cfg.algorithm.clip_log_ratio_min
-                )
-            if self.cfg.algorithm.get("clip_log_ratio_max") is not None:
-                loss_kwargs["clip_log_ratio_max"] = (
-                    self.cfg.algorithm.clip_log_ratio_max
-                )
+        )
 
         loss, metrics_data = policy_loss(**loss_kwargs)
         entropy_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())

@@ -14,12 +14,34 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
 import torch
 
 from rlinf.utils.utils import masked_mean
+
+
+def resolve_clip_ratio_c(clip_ratio_c: Any) -> Optional[float]:
+    """Validate and normalize PPO dual-clip bound ``algorithm.clip_ratio_c``.
+
+    ``None`` disables dual-clip; otherwise a finite number strictly greater than
+    ``1.0`` is required.
+    """
+    if clip_ratio_c is None:
+        return None
+    if (
+        isinstance(clip_ratio_c, bool)
+        or not isinstance(clip_ratio_c, (int, float))
+        or not math.isfinite(clip_ratio_c)
+        or float(clip_ratio_c) <= 1.0
+    ):
+        raise ValueError(
+            "Expected algorithm.clip_ratio_c to be None or a finite number > 1.0, "
+            f"got {clip_ratio_c!r}."
+        )
+    return float(clip_ratio_c)
 
 
 def apply_importance_sampling_correction(
@@ -545,11 +567,11 @@ def build_policy_loss_kwargs(
     *,
     task_type: str,
     algorithm_cfg: Mapping[str, Any],
-    loss_agg_func: Callable[..., torch.Tensor],
     logprobs: torch.Tensor,
     old_logprobs: torch.Tensor,
     advantages: torch.Tensor,
-    loss_mask: torch.Tensor,
+    loss_mask: Optional[torch.Tensor],
+    loss_agg_func: Optional[Callable[..., torch.Tensor]] = None,
     ref_logprobs: Optional[torch.Tensor] = None,
     rollout_logprobs: Optional[torch.Tensor] = None,
     clip_ratio_low: Optional[float] = None,
@@ -558,13 +580,13 @@ def build_policy_loss_kwargs(
     importance_sampling_fix: Optional[bool] = None,
     importance_sampling_clip: Optional[float] = None,
     fast_path_zero_loss_mask: bool = True,
+    **extra_kwargs: Any,
 ) -> dict[str, Any]:
-    """Build shared ``policy_loss`` kwargs for FSDP and Megatron LLM/agent actors.
+    """Build shared ``policy_loss`` kwargs for FSDP, Megatron, and embodied actors.
 
-    Forwards ``algorithm_cfg``, optional ``ref_logprobs`` / ``rollout_logprobs``,
-    and importance-sampling settings alongside the core tensor and clipping
-    inputs so registered policy losses can read estimator-specific YAML options
-    and behavior-policy log-probabilities without subclassing the actor worker.
+    Resolves clipping, dual-clip (``clip_ratio_c``: ``None`` disables, finite
+    ``> 1.0`` enables), log-ratio clamping, and importance-sampling options from
+    ``algorithm_cfg`` uniformly across all actor workers and model types.
     """
     clip_ratio = algorithm_cfg.get("ratio_clip_eps", None)
     if clip_ratio_low is None:
@@ -575,6 +597,9 @@ def build_policy_loss_kwargs(
         clip_ratio_high = algorithm_cfg.get("clip_ratio_high", None)
         if clip_ratio_high is None:
             clip_ratio_high = clip_ratio
+    if clip_ratio_c is None:
+        clip_ratio_c = algorithm_cfg.get("clip_ratio_c", None)
+    clip_ratio_c = resolve_clip_ratio_c(clip_ratio_c)
     if importance_sampling_fix is None:
         importance_sampling_fix = bool(
             algorithm_cfg.get("importance_sampling_fix", False)
@@ -582,10 +607,10 @@ def build_policy_loss_kwargs(
     if importance_sampling_clip is None:
         importance_sampling_clip = algorithm_cfg.get("importance_sampling_clip", None)
 
-    return {
+    kwargs: dict[str, Any] = {
+        **extra_kwargs,
         "task_type": task_type,
         "loss_type": algorithm_cfg["loss_type"],
-        "loss_agg_func": loss_agg_func,
         "logprobs": logprobs,
         "old_logprobs": old_logprobs,
         "advantages": advantages,
@@ -602,6 +627,9 @@ def build_policy_loss_kwargs(
         "fast_path_zero_loss_mask": fast_path_zero_loss_mask,
         "algorithm_cfg": algorithm_cfg,
     }
+    if loss_agg_func is not None:
+        kwargs["loss_agg_func"] = loss_agg_func
+    return kwargs
 
 
 def expand_to_target_dim(tensor, target_shape):

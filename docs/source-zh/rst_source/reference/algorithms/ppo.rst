@@ -91,7 +91,7 @@ PPO 的目标函数定义如下：
       entropy_bonus: 0          # 可选：鼓励探索
       clip_ratio_high: 0.2      # PPO 裁剪参数 (epsilon)
       clip_ratio_low: 0.2       # 应与 clip_ratio_high 保持一致
-      clip_ratio_c: 3.0         # 双重裁剪上界
+      clip_ratio_c: null        # 可选 dual-clip 边界常数（null 禁用；设为大于 1.0 的有限数值启用）
       value_clip: 0.2           # 稳定价值函数更新
 
       gamma: 0.99               # GAE 折扣因子
@@ -136,7 +136,7 @@ LLM 推理任务的配置与具身任务的配置有相似之处。
        loss_agg_func: "token-mean"
 
        # 用于actor loss
-       clip_ratio_c: 3.0
+       clip_ratio_c: null        # 可选 dual-clip 边界常数（null 禁用；设为大于 1.0 的有限数值启用）
        clip_ratio_low: 0.2
        clip_ratio_high: 0.2
 
