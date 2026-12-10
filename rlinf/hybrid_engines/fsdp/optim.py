@@ -19,6 +19,7 @@ from typing import Any
 import torch
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.optim import Optimizer
+from torch.optim.adamw import adamw
 
 from rlinf.hybrid_engines.fsdp import DTensor, to_local_if_dtensor
 from rlinf.scheduler import Worker
@@ -380,7 +381,7 @@ class StreamedAdamW(torch.optim.AdamW):
     Optimizer moments—and FP32 master copies for low-precision parameters—stay
     in pinned host memory and are pipelined across H2D / compute / D2H streams
     in ``chunk_bytes`` chunks so large updates run in FP32 without spiking GPU
-    memory or hitting BF16/FP32 dtype mismatches in ``_multi_tensor_adam``.
+    memory or hitting BF16/FP32 dtype mismatches in ``torch.optim.adamw.adamw``.
     Subclassing ``torch.optim.AdamW`` keeps ``optimizer.step()``,
     ``load_state_dict()``, and ``LRScheduler`` tracking self-contained and
     thread-safe.
@@ -438,11 +439,6 @@ class StreamedAdamW(torch.optim.AdamW):
             differentiable=False,
             fused=False,
         )
-        for group in self.param_groups:
-            self._validate_group(group)
-            for param in group["params"]:
-                if param.requires_grad and param not in self.state:
-                    self._init_param_state(param)
 
     @staticmethod
     def _has_accelerator() -> bool:
@@ -665,8 +661,6 @@ class StreamedAdamW(torch.optim.AdamW):
     def step(
         self, closure: Callable[[], torch.Tensor] | None = None
     ) -> torch.Tensor | None:
-        from torch.optim.adam import _multi_tensor_adam
-
         loss = None
         if closure is not None:
             with torch.enable_grad():
@@ -693,15 +687,13 @@ class StreamedAdamW(torch.optim.AdamW):
                 ):
                     self._step_cpu_fallback(group, device_params)
                 else:
-                    self._step_accel_group(group, device_params, _multi_tensor_adam)
+                    self._step_accel_group(group, device_params, adamw)
 
         return loss
 
     def _step_cpu_fallback(
         self, group: dict[str, Any], params: list[torch.Tensor]
     ) -> None:
-        from torch.optim.adam import _multi_tensor_adam
-
         beta1, beta2 = group["betas"]
         update_params: list[torch.Tensor] = []
         grads: list[torch.Tensor] = []
@@ -722,26 +714,25 @@ class StreamedAdamW(torch.optim.AdamW):
                 if local_grad.dtype == torch.float32
                 else local_grad.detach().to(dtype=torch.float32)
             )
-        _multi_tensor_adam(
+        adamw(
             update_params,
             grads,
             [to_local_if_dtensor(self.state[param]["exp_avg"]) for param in params],
             [to_local_if_dtensor(self.state[param]["exp_avg_sq"]) for param in params],
             [],
             [self.state[param]["step"] for param in params],
-            None,
-            None,
-            amsgrad=False,
+            foreach=None,
+            capturable=False,
+            differentiable=False,
+            fused=False,
             has_complex=False,
+            amsgrad=False,
             beta1=beta1,
             beta2=beta2,
             lr=group["lr"],
             weight_decay=group["weight_decay"],
             eps=group["eps"],
             maximize=group.get("maximize", False),
-            capturable=False,
-            differentiable=False,
-            decoupled_weight_decay=True,
         )
         for local_param, local_master in masters:
             local_param.copy_(local_master)
@@ -750,7 +741,7 @@ class StreamedAdamW(torch.optim.AdamW):
         self,
         group: dict[str, Any],
         params: list[torch.Tensor],
-        multi_tensor_adam: Callable,
+        adamw_fn: Callable = adamw,
     ) -> None:
         device = to_local_if_dtensor(params[0]).device
         chunks = self._partition_chunks(params)
@@ -764,20 +755,18 @@ class StreamedAdamW(torch.optim.AdamW):
                 group,
                 device,
                 normal_specs,
-                multi_tensor_adam,
+                adamw_fn,
                 slots=self.STAGING_SLOTS,
             )
         for oversized in oversized_specs:
-            self._run_accel_chunks(
-                group, device, [oversized], multi_tensor_adam, slots=1
-            )
+            self._run_accel_chunks(group, device, [oversized], adamw_fn, slots=1)
 
     def _run_accel_chunks(
         self,
         group: dict[str, Any],
         device: torch.device,
         chunk_specs: list[tuple[list[torch.Tensor], list[tuple[int, int, bool]], int]],
-        multi_tensor_adam: Callable,
+        adamw_fn: Callable,
         *,
         slots: int,
     ) -> None:
@@ -848,26 +837,25 @@ class StreamedAdamW(torch.optim.AdamW):
                         to_local_if_dtensor(param.grad) for param in chunk
                     )
                 ]
-                multi_tensor_adam(
+                adamw_fn(
                     update_params,
                     grads,
                     [staged_exp_avg for staged_exp_avg, _, _ in staged],
                     [staged_exp_avg_sq for _, staged_exp_avg_sq, _ in staged],
                     [],
                     [self.state[param]["step"] for param in chunk],
-                    None,
-                    None,
-                    amsgrad=False,
+                    foreach=group.get("foreach", True),
+                    capturable=False,
+                    differentiable=False,
+                    fused=False,
                     has_complex=False,
+                    amsgrad=False,
                     beta1=beta1,
                     beta2=beta2,
                     lr=group["lr"],
                     weight_decay=group["weight_decay"],
                     eps=group["eps"],
                     maximize=group.get("maximize", False),
-                    capturable=False,
-                    differentiable=False,
-                    decoupled_weight_decay=True,
                 )
                 for param, (_, _, staged_master) in zip(chunk, staged, strict=True):
                     if staged_master is not None:
