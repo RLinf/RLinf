@@ -266,10 +266,10 @@ The curves below compare RL Token (TD3, 8 GPUs) with FlexRLT (4 GPUs, frozen π�
 ManiSkill EEF preinsert (1 mm)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-An independent evaluation used the same five environment seeds for both policies, with 10 episodes per seed. After 800,000 critic updates, EXPO succeeded in 36/50 episodes (72%), up 32 percentage points from 20/50 (40%) for the frozen π₀.₅ SFT policy.
-
-.. figure:: https://raw.githubusercontent.com/lancel-nv/RLinf/dc33b850142b197f8aa064fbdcac87fd53a203e6/pic/expo_preinsert_eval_50k.png
-   :alt: EXPO evaluation success every 50,000 critic updates, with five-seed results for SFT at zero and EXPO at 800,000 updates
+.. figure:: https://raw.githubusercontent.com/lancel-nv/RLinf/2a9dbf4f09f869b56608acbb7e7e47f928d84800/pic/expo_preinsert_eval_first_50k.png
+   :alt: Evaluation success from the frozen SFT baseline through the first 50,000 EXPO critic updates
    :width: 100%
 
-   Diamonds mark the independent five-seed evaluations. The line shows one 50-episode evaluation with environment seed 2026 every 50,000 critic updates, from 74% at 50,000 to 80% at 800,000. In the full log, recorded every 10,000 updates, success peaked at 84% at 690,000 and 740,000.
+   With environment seed 2026, the frozen SFT policy succeeded in 30/50 episodes (60%) at zero updates. EXPO reached 37/50 (74%) after 50,000 critic updates. The curve shows evaluations every 10,000 updates, with five episodes in each of 10 environments.
+
+An independent evaluation used the same five environment seeds for both policies, with 10 episodes per seed. After 800,000 critic updates, EXPO succeeded in 36/50 episodes (72%), up 32 percentage points from 20/50 (40%) for the frozen π₀.₅ SFT policy.
