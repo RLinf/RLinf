@@ -19,7 +19,7 @@ Session Server 直接在 rollout 节点上收集多轮 Agent 轨迹并装配为�
    * - **保持默认**
      - Agentic 任务使用同步或评测 Runner、需要 ``pause_mode: drain``，或小规模训练不希望额外部署服务进程时保持关闭；具身 SGLang 训练与评测默认通过 ``transport: channel`` 自动启用。
    * - **启动组件**
-     - Agentic 任务在 rollout 节点上启动 HTTP session server、每个服务对应的 payload channel 以及 1 个共享 SGLang Router；具身 SGLang 任务通过 Ray channel（``transport: channel``，不启动 HTTP 服务）运行 session server，Router 按需启用。
+     - Agentic 任务在 rollout 节点上启动 HTTP session server、每个服务对应的 payload channel 以及 1 个共享 SGLang Router；具身 SGLang 任务通过 RLinf channel（``transport: channel``，不启动 HTTP 服务）运行 session server，Router 按需启用。
 
 开启与启动
 ----------
@@ -186,8 +186,8 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
         - 默认值
         - 说明
       * - ``enable``
-        - ``False``
-        - 开启 session server 数据面。
+        - ``False``\ （Agentic）/ ``True``\ （具身 SGLang）
+        - 开启 session server 数据面（具身 SGLang 任务默认自动开启）。
       * - ``transport``
         - ``http``\ （Agentic）/ ``channel``\ （具身）
         - 调用方传输方式：Agentic 与 ``/v1/chat/completions`` 须使用 ``http``；具身任务须使用 ``channel``。

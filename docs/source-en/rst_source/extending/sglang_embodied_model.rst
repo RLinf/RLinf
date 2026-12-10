@@ -1,7 +1,7 @@
 Embodied Rollout Model (SGLang)
 ===============================
 
-Integrate an embodied policy served by SGLang Diffusion into RLinf's evaluation and RL rollout path. ``SGLangWorker`` runs one SGLang server per GPU group, and ``SessionServerWorker`` runs your SGLang adapter on CPU over Ray channels without loading model weights. For FSDP actor or SFT model registration, see :doc:`Embodied RL Model (FSDP) <new_model_fsdp>` and :doc:`Embodied SFT Model (FSDP) <new_model_sft>`.
+Integrate an embodied policy served by SGLang Diffusion into RLinf's evaluation and RL rollout path. ``SGLangWorker`` runs one SGLang server per GPU group, and ``SessionServerWorker`` runs your SGLang adapter on CPU over RLinf channels without loading model weights. For FSDP actor or SFT model registration, see :doc:`Embodied RL Model (FSDP) <new_model_fsdp>` and :doc:`Embodied SFT Model (FSDP) <new_model_sft>`.
 
 At a Glance
 -----------
@@ -27,7 +27,7 @@ At a Glance
      - Register a lazy builder with ``register_sglang_adapter``.
    * - 5. Add YAML configs
      - ``examples/embodiment/config/model/`` and ``evaluations/<benchmark>/``
-     - Set ``rollout.rollout_backend: sglang``, ``serving_mode: embodied``, ``backend_type: server``, and ``session_server.enable: true``.
+     - Set ``rollout.rollout_backend: sglang``, ``serving_mode: embodied``, ``backend_type: server``, and ``session_server.enable: true`` (auto-enabled when omitted).
    * - 6. Verify locally
      - Standalone CPU script and small eval run
      - Check registration, request encoding, and response decoding on CPU, then run a small GPU evaluation.
@@ -366,17 +366,22 @@ RLinf ships two built-in SGLang adapters registered lazily in ``rlinf/models/emb
    :header-rows: 1
    :widths: 24 38 38
 
-   * - Adapter & Files
+   * - Adapter & Module
      - Evaluation Path
      - RL Rollout and Weight Sync
-   * - ``Cosmos3SGLangAdapter`` (``rlinf/models/embodiment/cosmos3/sglang_adapter.py``; configs ``examples/embodiment/config/model/cosmos3*.yaml``, ``evaluations/libero/libero_spatial_cosmos3_{edge,nano}_eval_sglang.yaml``, ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml``)
+   * - ``Cosmos3SGLangAdapter`` (``rlinf/models/embodiment/cosmos3/sglang_adapter.py``)
      - Enables routing (``supports_router = True``), overrides ``request_groups`` to batch parallel environments by prompt up to ``batching_max_size``, and converts 10-D rot6d predictions to 7-D LIBERO actions using ``libero_native_frame_wise_relative_rot6d.json``.
      - Enables RL rollout (``supports_training = True``) on ``/rollout/generate``, implements ``map_weight_name`` / ``create_weight_target``, and syncs updates via ``weight_syncer/patch_syncer`` with ``session_server.http_max_retries: 0``.
-   * - ``DreamZeroSGLangAdapter`` (``rlinf/models/embodiment/dreamzero/sglang_adapter.py``; configs ``examples/embodiment/config/model/dreamzero_5b.yaml``, ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``)
+   * - ``DreamZeroSGLangAdapter`` (``rlinf/models/embodiment/dreamzero/sglang_adapter.py``)
      - Disables routing (``supports_router = False``) so each server preserves per-slot KV caches across episode steps, sends msgpack payloads to ``/v1/actions/generations``, and normalizes actions on CPU via ``experiment_cfg/metadata.json``.
      - Evaluation-only (``supports_training = False``).
 
-Both models follow the server and session-server rules from Step 5 and omit ``rollout.sglang.server.num_gpus``. For complete environment setup, commands, and benchmark results:
+Reference configs follow the Step 5 parallelism rules (with GPUs per server derived automatically):
+
+- **Cosmos3**: ``examples/embodiment/config/model/cosmos3*.yaml``, ``evaluations/libero/libero_spatial_cosmos3_{edge,nano}_eval_sglang.yaml``, and ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml``.
+- **DreamZero**: ``examples/embodiment/config/model/dreamzero_5b.yaml`` and ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``.
+
+For complete environment setup, commands, and benchmark results:
 
 - Cosmos3 evaluation: :doc:`../evaluations/guides/cosmos3_sglang`
 - Cosmos3 Diffusion-NFT RL training: :ref:`Cosmos3-Edge on LIBERO-Spatial <diffusion-nft-cosmos3>`

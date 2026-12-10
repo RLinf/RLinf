@@ -1610,7 +1610,10 @@ def validate_eval_env_cfg(
 
 def validate_refl_cfg(cfg: DictConfig) -> None:
     """Validate ReFL sampling and the sample budget of each runner step."""
-    rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
+    rollout_backend = (
+        OmegaConf.select(cfg, "rollout.rollout_backend", default="huggingface")
+        or "huggingface"
+    )
     if rollout_backend != "huggingface":
         raise ValueError(
             "ReFL requires rollout.rollout_backend='huggingface', "

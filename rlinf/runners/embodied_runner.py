@@ -205,50 +205,58 @@ class EmbodiedRunner:
 
     def init_workers(self):
         # create worker in order to decrease the maximum memory usage
-        rollout_handle = self.rollout.init_worker()
-        session_handle = (
-            self.session_server.init_worker()
-            if self.session_server is not None
-            else None
-        )
-        env_handle = self.env.init_worker()
-
-        if self.reward is not None:
-            self.reward.init_worker().wait()
-
-        rollout_handle.wait()
-        if session_handle is not None:
-            session_handle.wait()
-        if self.session_server is not None:
-            from rlinf.workers.rollout.sglang.launcher import (
-                start_embodied_session_server,
+        try:
+            rollout_handle = self.rollout.init_worker()
+            session_handle = (
+                self.session_server.init_worker()
+                if self.session_server is not None
+                else None
             )
+            env_handle = self.env.init_worker()
 
-            self._session_serve_handles = start_embodied_session_server(
-                session_server=self.session_server,
-                rollout_group=self.rollout,
-                env_group=self.env,
-                env_init_handle=env_handle,
-                req_channel=self.session_req_channel,
-                resp_channel=self.session_resp_channel,
-                session_router=self.session_router,
-                actor_channel=self.actor_channel,
+            if self.reward is not None:
+                self.reward.init_worker().wait()
+
+            rollout_handle.wait()
+            if session_handle is not None:
+                session_handle.wait()
+            if self.session_server is not None:
+                from rlinf.workers.rollout.sglang.launcher import (
+                    start_embodied_session_server,
+                )
+
+                self._session_serve_handles.clear()
+                start_embodied_session_server(
+                    session_server=self.session_server,
+                    rollout_group=self.rollout,
+                    env_group=self.env,
+                    env_init_handle=env_handle,
+                    req_channel=self.session_req_channel,
+                    resp_channel=self.session_resp_channel,
+                    session_router=self.session_router,
+                    actor_channel=self.actor_channel,
+                    serve_handles_out=self._session_serve_handles,
+                )
+            else:
+                env_handle.wait()
+            self.actor.init_worker().wait()
+
+            resume_dir = self.cfg.runner.get("resume_dir", None)
+            if resume_dir is None:
+                return
+
+            self.logger.info(
+                f"Resuming training from checkpoint directory {resume_dir}."
             )
-        else:
-            env_handle.wait()
-        self.actor.init_worker().wait()
-
-        resume_dir = self.cfg.runner.get("resume_dir", None)
-        if resume_dir is None:
-            return
-
-        self.logger.info(f"Resuming training from checkpoint directory {resume_dir}.")
-        self.global_step = parse_global_step_from_checkpoint_path(resume_dir)
-        actor_checkpoint_path = os.path.join(resume_dir, "actor")
-        assert os.path.exists(actor_checkpoint_path), (
-            f"resume_dir {actor_checkpoint_path} does not exist."
-        )
-        self.actor.load_checkpoint(actor_checkpoint_path).wait()
+            self.global_step = parse_global_step_from_checkpoint_path(resume_dir)
+            actor_checkpoint_path = os.path.join(resume_dir, "actor")
+            assert os.path.exists(actor_checkpoint_path), (
+                f"resume_dir {actor_checkpoint_path} does not exist."
+            )
+            self.actor.load_checkpoint(actor_checkpoint_path).wait()
+        except BaseException:
+            self._finish_run()
+            raise
 
     def update_rollout_weights(self):
         rollout_handle: Handle = self.rollout.sync_model_from_actor()

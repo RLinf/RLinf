@@ -46,26 +46,19 @@ Cosmos3 SGLang 评测
 
          unset PYTHONPATH
          bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
-         # 可选：开启后会跳过下载仓库中的 Git LFS 演示媒体大文件（assets/、*.mp4、*.png 等，本地仅保留 LFS 指针文件）以加快克隆；评测仅需读取 JSON 动作统计文件，不受影响
-         # GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
+         # 可选：取消下一行注释可跳过下载 Git LFS 演示媒体大文件（assets/、*.mp4、*.png 等，本地仅保留 LFS 指针文件）以加快克隆；评测仅需读取 JSON 动作统计文件，不受影响
+         # export GIT_LFS_SKIP_SMUDGE=1
          git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
 
       **2. 启动评测**
 
-      在 ``evaluations/libero/libero_spatial_cosmos3_edge_eval_sglang.yaml`` 中填写本地路径：
-
-      .. code-block:: yaml
-
-         rollout:
-           model:
-             model_path: ./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers
-             action_stats_path: ./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
-
-      在仓库根目录启动评测：
+      在仓库根目录通过 Hydra 命令行参数传入本地路径并启动评测：
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_edge_eval_sglang
+         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_edge_eval_sglang \
+           rollout.model.model_path=./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers \
+           rollout.model.action_stats_path=./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
    .. tab-item:: Cosmos3-Nano（SGLang）
 
@@ -77,58 +70,51 @@ Cosmos3 SGLang 评测
 
          unset PYTHONPATH
          bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
-         # 可选：开启后会跳过下载仓库中的 Git LFS 演示媒体大文件（assets/、*.mp4、*.png 等，本地仅保留 LFS 指针文件）以加快克隆；评测仅需读取 JSON 动作统计文件，不受影响
-         # GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
+         # 可选：取消下一行注释可跳过下载 Git LFS 演示媒体大文件（assets/、*.mp4、*.png 等，本地仅保留 LFS 指针文件）以加快克隆；评测仅需读取 JSON 动作统计文件，不受影响
+         # export GIT_LFS_SKIP_SMUDGE=1
          git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
 
       **2. 启动评测**
 
-      在 ``evaluations/libero/libero_spatial_cosmos3_nano_eval_sglang.yaml`` 中填写本地路径：
-
-      .. code-block:: yaml
-
-         rollout:
-           model:
-             model_path: ./assets/cosmos3-nano-policy-liberoall-5k/model_diffusers
-             action_stats_path: ./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
-
-      在仓库根目录启动评测：
+      在仓库根目录通过 Hydra 命令行参数传入本地路径并启动评测：
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_nano_eval_sglang
+         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_nano_eval_sglang \
+           rollout.model.model_path=./assets/cosmos3-nano-policy-liberoall-5k/model_diffusers \
+           rollout.model.action_stats_path=./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
    .. tab-item:: Cosmos3-Nano（Hugging Face）
 
-      **1. 安装环境与准备资源**
+      **1. 安装环境**
 
-      安装原生 Hugging Face Cosmos3 环境并下载 Wan 2.2 VAE 权重（如果已在 :doc:`Cosmos3 监督微调 <../../examples/embodied/sft_cosmos3>` 中建好 ``.venv``，直接执行 ``source .venv/bin/activate`` 即可）：
+      安装原生 Hugging Face Cosmos3 环境（如果已在 :doc:`Cosmos3 监督微调 <../../examples/embodied/sft_cosmos3>` 中建好 ``.venv``，直接执行 ``source .venv/bin/activate`` 即可）：
 
       .. code-block:: bash
 
          unset PYTHONPATH
          bash requirements/install.sh embodied --model cosmos3 --env libero && source .venv/bin/activate
+
+      **2. 下载 Wan 2.2 VAE**
+
+      下载 Wan 2.2 VAE 权重文件：
+
+      .. code-block:: bash
+
          hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
            --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e \
            --local-dir ./assets/Wan2.2-TI2V-5B
 
-      **2. 启动评测**
+      **3. 启动评测**
 
-      在 ``evaluations/libero/libero_spatial_cosmos3_nano_eval_hf.yaml`` 中填写本地路径：
-
-      .. code-block:: yaml
-
-         rollout:
-           model:
-             model_path: ./assets/cosmos3-nano-policy-liberoall-5k/model_diffusers
-             wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
-             action_stats_path: ./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
-
-      在仓库根目录启动评测：
+      在仓库根目录通过 Hydra 命令行参数传入本地路径并启动评测：
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_nano_eval_hf
+         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_nano_eval_hf \
+           rollout.model.model_path=./assets/cosmos3-nano-policy-liberoall-5k/model_diffusers \
+           rollout.model.wan_vae_path=./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth \
+           rollout.model.action_stats_path=./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
 .. dropdown:: 关键配置
 
@@ -157,7 +143,7 @@ Cosmos3 SGLang 评测
       * - ``rollout.sglang.server.batching_max_size``
         - 单次请求最多合并多少个相同任务指令的并行环境（SGLang Tab；默认为 ``8``）。
       * - ``rollout.pipeline_stage_num``
-        - 重叠环境步进与 rollout 推理的流水线阶段数（Edge SGLang 默认 ``1``，Nano SGLang 与 Hugging Face 默认 ``2``）。
+        - 重叠环境步进与 rollout 推理的流水线阶段数（Edge SGLang 与 Nano Hugging Face 默认 ``1``，Nano SGLang 默认 ``2``）。
       * - ``session_server.generate_timeout_s``
         - 单次 HTTP 请求超时秒数（SGLang Tab；``600``）。
       * - ``env.eval.total_num_envs``

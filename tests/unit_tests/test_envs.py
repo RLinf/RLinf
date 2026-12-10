@@ -564,7 +564,10 @@ def test_config_runs_listed_envs_only_on_the_hf_rollout_backend():
         {
             "runner": {"only_eval": False, "task_type": "embodied"},
             "actor": {"model": {"model_type": "openvla_oft"}},
-            "rollout": {"rollout_backend": "sglang"},
+            "rollout": {
+                "rollout_backend": "sglang",
+                "sglang": {"backend_type": "server"},
+            },
             "algorithm": {},
             "env": {
                 "eval": {

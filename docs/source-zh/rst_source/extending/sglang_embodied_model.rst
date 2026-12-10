@@ -1,7 +1,7 @@
 具身 Rollout 模型（SGLang）
 ===========================
 
-将已适配 SGLang Diffusion 的具身 policy 接入 RLinf 的评测与 RL rollout 流程。``SGLangWorker`` 在每个 GPU 组上拉起一个 SGLang server，``SessionServerWorker`` 在 CPU 侧通过 Ray channel 运行适配器且不加载模型权重。如需接入 FSDP actor 或 SFT 模型，见 :doc:`具身 RL 模型（FSDP） <new_model_fsdp>` 与 :doc:`具身 SFT 模型（FSDP） <new_model_sft>`。
+将已适配 SGLang Diffusion 的具身 policy 接入 RLinf 的评测与 RL rollout 流程。``SGLangWorker`` 在每个 GPU 组上拉起一个 SGLang server，``SessionServerWorker`` 在 CPU 侧通过 RLinf channel 运行适配器且不加载模型权重。如需接入 FSDP actor 或 SFT 模型，见 :doc:`具身 RL 模型（FSDP） <new_model_fsdp>` 与 :doc:`具身 SFT 模型（FSDP） <new_model_sft>`。
 
 接入速览
 --------
@@ -27,7 +27,7 @@
      - 用 ``register_sglang_adapter`` 注册延迟构建函数。
    * - 5. 编写 YAML
      - ``examples/embodiment/config/model/`` 与 ``evaluations/<benchmark>/``
-     - 设置 ``rollout.rollout_backend: sglang``、``serving_mode: embodied``、``backend_type: server`` 与 ``session_server.enable: true``。
+     - 设置 ``rollout.rollout_backend: sglang``、``serving_mode: embodied``、``backend_type: server`` 与 ``session_server.enable: true``\ （省略时自动开启）。
    * - 6. 本地验证
      - 本地 CPU 脚本与小规模评测
      - 在 CPU 上检查注册、编码与解码，再运行小规模 GPU 评测。
@@ -366,17 +366,22 @@ RLinf 在 ``rlinf/models/embodiment/sglang_adapter.py`` 中按需注册了两套
    :header-rows: 1
    :widths: 24 38 38
 
-   * - 适配器与文件
+   * - 适配器与模块
      - 评测路径
      - RL Rollout 与权重同步
-   * - ``Cosmos3SGLangAdapter``\ （``rlinf/models/embodiment/cosmos3/sglang_adapter.py``；配置 ``examples/embodiment/config/model/cosmos3*.yaml``、``evaluations/libero/libero_spatial_cosmos3_{edge,nano}_eval_sglang.yaml``、``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml``）
+   * - ``Cosmos3SGLangAdapter``\ （``rlinf/models/embodiment/cosmos3/sglang_adapter.py``）
      - 开启路由（``supports_router = True``），覆写 ``request_groups`` 按 prompt 和 ``batching_max_size`` 合批并行环境，并用 ``libero_native_frame_wise_relative_rot6d.json`` 将 10 维 rot6d 预测转为 7 维 LIBERO 动作。
      - 开启 RL rollout（``supports_training = True``）经 ``/rollout/generate`` 采样，实现 ``map_weight_name`` / ``create_weight_target``，并配合 ``weight_syncer/patch_syncer`` 与 ``session_server.http_max_retries: 0`` 在线同步权重。
-   * - ``DreamZeroSGLangAdapter``\ （``rlinf/models/embodiment/dreamzero/sglang_adapter.py``；配置 ``examples/embodiment/config/model/dreamzero_5b.yaml``、``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``）
+   * - ``DreamZeroSGLangAdapter``\ （``rlinf/models/embodiment/dreamzero/sglang_adapter.py``）
      - 关闭路由（``supports_router = False``），让每个 server 在回合内保持各槽位 KV 缓存，经 msgpack 请求 ``/v1/actions/generations``，并在 CPU 侧按 ``experiment_cfg/metadata.json`` 做归一化。
      - 仅支持评测（``supports_training = False``）。
 
-两套模型均遵循步骤五中的 server 与 session server 配置约束，并省略 ``rollout.sglang.server.num_gpus``。完整安装步骤、启动命令与实测结果见：
+两套参考配置均遵循步骤五中的并行约束（RLinf 自动推导每个 server 的 GPU 数）：
+
+- **Cosmos3**：``examples/embodiment/config/model/cosmos3*.yaml``、``evaluations/libero/libero_spatial_cosmos3_{edge,nano}_eval_sglang.yaml`` 与 ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml``。
+- **DreamZero**：``examples/embodiment/config/model/dreamzero_5b.yaml`` 与 ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``。
+
+完整安装步骤、启动命令与实测结果见：
 
 - Cosmos3 评测：:doc:`../evaluations/guides/cosmos3_sglang`
 - Cosmos3 Diffusion-NFT 训练：:ref:`LIBERO-Spatial（Cosmos3-Edge） <diffusion-nft-cosmos3>`

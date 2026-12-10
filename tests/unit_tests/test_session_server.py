@@ -3143,9 +3143,16 @@ async def _append_async(target, value):
 class _ImmediateWork:
     def __init__(self, coro):
         self._coro = coro
+        self._done = False
+
+    def done(self) -> bool:
+        return self._done
 
     async def async_wait(self):
-        return await self._coro
+        try:
+            return await self._coro
+        finally:
+            self._done = True
 
 
 class _MemoryChannel:
@@ -3154,6 +3161,8 @@ class _MemoryChannel:
     def __init__(self, *, fail_put: Optional[BaseException] = None):
         self._queues: dict[Any, asyncio.Queue] = defaultdict(asyncio.Queue)
         self._fail_put = fail_put
+        self.is_local: bool = False
+        self.name: Optional[str] = None
         self.items: list[tuple[Any, Any]] = []
         self.removed_keys: list[Any] = []
         self.put_gate: Optional[asyncio.Event] = None
@@ -3192,7 +3201,11 @@ class _MemoryChannel:
             async def _async_wait():
                 return dropped
 
-            return SimpleNamespace(wait=lambda: dropped, async_wait=_async_wait)
+            return SimpleNamespace(
+                wait=lambda: dropped,
+                async_wait=_async_wait,
+                done=lambda: True,
+            )
         return dropped
 
 
@@ -3384,22 +3397,34 @@ def test_session_server_get_endpoint_spec_returns_channel_names_and_proxy_reconn
 ):
     from rlinf.workers.rollout.session_server import proxy as proxy_mod
 
-    req_stub = SimpleNamespace(name="SessionReq")
-    resp_stub = SimpleNamespace(name="SessionResp")
+    req_stub = SimpleNamespace(name="SessionReq", is_local=False)
+    resp_stub = SimpleNamespace(name="SessionResp", is_local=False)
     worker = SessionServerWorker.__new__(SessionServerWorker)
+    worker._cfg = OmegaConf.create({})
     worker._server_index = 0
     worker._cluster_node_rank = 0
     worker.task_type = "embodied"
+    worker._only_eval = True
+    worker._embodied_entry = None
     worker._transport = "channel"
     worker._req_channel = req_stub
     worker._resp_channel = resp_stub
     worker._generate_timeout_s = 120.0
+    worker._payload_put_timeout_s = 300.0
 
     spec = worker.get_endpoint_spec()
     assert spec.req_channel is None
     assert spec.resp_channel is None
     assert spec.req_channel_name == "SessionReq"
     assert spec.resp_channel_name == "SessionResp"
+    # Eval timeout covers retries (5) + linear backoff (15s) + 30s headroom.
+    assert spec.request_timeout_s == pytest.approx(120.0 * 6 + 15.0 + 30.0)
+    # Train timeout covers main + terminal inference + payload_put + 30s headroom.
+    worker._only_eval = False
+    assert worker.get_endpoint_spec().request_timeout_s == pytest.approx(
+        2.0 * 120.0 + 300.0 + 30.0
+    )
+    worker._only_eval = True
     # Pure metadata must pickle without pulling in worker-bound Channel instances.
     assert pickle.loads(pickle.dumps(spec)) == spec
 
@@ -4895,8 +4920,73 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
     assert runner.env_channel is None
     assert runner.rollout_channel is None
     assert created_channels == ["SessionReq", "SessionResp"]
-    runner.log_queue.put(None)
-    runner.log_thread.join(timeout=1.0)
+
+    # Partial failure in init_workers rolls back started session server, router,
+    # rollout, and log worker exactly once via _finish_run() (F57).
+    teardown_events: list[str] = []
+
+    class _Done:
+        def __init__(self, value=None):
+            self._value = value
+
+        def wait(self):
+            return self._value
+
+    class _Fail:
+        def wait(self):
+            raise RuntimeError("actor init boom")
+
+    runner.rollout = SimpleNamespace(
+        worker_group_name="Rollout",
+        init_worker=lambda: _Done(),
+        get_server_url=lambda: _Done(["http://127.0.0.1:30000"]),
+        stop=lambda: teardown_events.append("rollout.stop") or _Done(),
+    )
+    runner.session_server = SimpleNamespace(
+        worker_group_name="SessionServer",
+        worker_info_list=[object()],
+        init_worker=lambda: _Done(),
+        set_backend_endpoints=lambda **kwargs: _Done(),
+        serve=lambda **kwargs: _Done(),
+        execute_on=lambda rank: SimpleNamespace(
+            wait_until_stopped=lambda: SimpleNamespace(
+                wait=lambda: teardown_events.append("serve.wait")
+            )
+        ),
+        get_proxy=lambda: object(),
+        stop=lambda: teardown_events.append("session_server.stop") or _Done(),
+    )
+    runner.session_router = SimpleNamespace(
+        worker_group_name="Router",
+        stop=lambda: teardown_events.append("session_router.stop") or _Done(),
+    )
+    runner.env = SimpleNamespace(
+        worker_group_name="Env",
+        init_worker=lambda: _Done(),
+        set_session_proxy=lambda proxy: _Done(),
+        close_session_proxy=lambda: (
+            teardown_events.append("env.close_session_proxy") or _Done()
+        ),
+    )
+    runner.actor = SimpleNamespace(
+        worker_group_name="Actor",
+        init_worker=lambda: _Fail(),
+    )
+    monkeypatch.setattr(
+        "rlinf.workers.rollout.sglang.launcher.connect_embodied_session_server",
+        lambda *args, **kwargs: None,
+    )
+    with pytest.raises(RuntimeError, match="actor init boom"):
+        runner.init_workers()
+    assert teardown_events == [
+        "env.close_session_proxy",
+        "session_server.stop",
+        "serve.wait",
+        "session_router.stop",
+        "rollout.stop",
+    ]
+    assert runner._session_stopped is True
+    assert runner._log_stopped is True
 
 
 def test_http_server_has_no_embodied_pickle_routes_and_embodied_rejects_http():
@@ -4936,7 +5026,7 @@ def test_channel_session_proxy_bounded_keys_stale_reply_and_resp_put_failure():
     )
 
     # LocalChannel is rejected up front.
-    local_stub = SimpleNamespace(is_local=True)
+    local_stub = SimpleNamespace(is_local=True, name=None)
     with pytest.raises(ValueError, match="LocalChannel"):
         ChannelSessionProxy(
             [
@@ -5017,7 +5107,11 @@ def test_channel_session_proxy_bounded_keys_stale_reply_and_resp_put_failure():
                 delayed_awaited.append(key)
                 return 0
 
-            return SimpleNamespace(wait=lambda: 0, async_wait=_async_wait)
+            return SimpleNamespace(
+                wait=lambda: 0,
+                async_wait=_async_wait,
+                done=lambda: delayed_gate.is_set(),
+            )
 
         orig_remove_key = resp_ch.remove_key
         resp_ch.remove_key = _delayed_remove_key
@@ -5283,7 +5377,7 @@ def test_launch_sglang_session_server_wraps_by_node_group_size(monkeypatch):
 
     class _FakeCluster:
         def get_node_group(self, label=None):
-            return groups[label]
+            return groups.get(label)
 
         def get_node_info(self, rank):
             del rank
@@ -5328,6 +5422,13 @@ def test_launch_sglang_session_server_wraps_by_node_group_size(monkeypatch):
     assert session_server.worker_group_name == "SessionServer"
     assert session_router is None
     assert [p.cluster_node_rank for p in captured["placements"]] == [2, 2, 3, 3]
+
+    # Unknown session_server.node_group raises ValueError naming the label (F59).
+    bad_group_cfg = OmegaConf.merge(
+        cfg, {"session_server": {"node_group": "nonexistent_group"}}
+    )
+    with pytest.raises(ValueError, match="nonexistent_group"):
+        launch_sglang_session_server(bad_group_cfg, _FakeCluster(), rollout_placement)
 
 
 def test_launch_sglang_session_server_agentic_enables_router_by_default(monkeypatch):

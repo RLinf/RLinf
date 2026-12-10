@@ -70,33 +70,39 @@ class EmbodiedEvalRunner:
         self.logger = get_logger()
 
     def init_workers(self):
-        rollout_handle = self.rollout.init_worker()
-        session_handle = (
-            self.session_server.init_worker()
-            if self.session_server is not None
-            else None
-        )
-        env_handle = self.env.init_worker()
-
-        rollout_handle.wait()
-        if session_handle is not None:
-            session_handle.wait()
-        if self.session_server is not None:
-            from rlinf.workers.rollout.sglang.launcher import (
-                start_embodied_session_server,
+        try:
+            rollout_handle = self.rollout.init_worker()
+            session_handle = (
+                self.session_server.init_worker()
+                if self.session_server is not None
+                else None
             )
+            env_handle = self.env.init_worker()
 
-            self._session_serve_handles = start_embodied_session_server(
-                session_server=self.session_server,
-                rollout_group=self.rollout,
-                env_group=self.env,
-                env_init_handle=env_handle,
-                req_channel=self.session_req_channel,
-                resp_channel=self.session_resp_channel,
-                session_router=self.session_router,
-            )
-        else:
-            env_handle.wait()
+            rollout_handle.wait()
+            if session_handle is not None:
+                session_handle.wait()
+            if self.session_server is not None:
+                from rlinf.workers.rollout.sglang.launcher import (
+                    start_embodied_session_server,
+                )
+
+                self._session_serve_handles.clear()
+                start_embodied_session_server(
+                    session_server=self.session_server,
+                    rollout_group=self.rollout,
+                    env_group=self.env,
+                    env_init_handle=env_handle,
+                    req_channel=self.session_req_channel,
+                    resp_channel=self.session_resp_channel,
+                    session_router=self.session_router,
+                    serve_handles_out=self._session_serve_handles,
+                )
+            else:
+                env_handle.wait()
+        except BaseException:
+            self._finish_run()
+            raise
 
     def _wait_with_session_server(self, handle: Handle):
         from rlinf.workers.rollout.sglang.launcher import wait_with_session_server

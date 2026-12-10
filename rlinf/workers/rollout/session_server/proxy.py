@@ -245,9 +245,7 @@ class ChannelSessionProxy(SessionProxy):
                 raise ValueError(
                     f"ChannelSessionProxy endpoint rank={spec.rank} is missing channels."
                 )
-            if getattr(spec.req_channel, "is_local", False) or getattr(
-                spec.resp_channel, "is_local", False
-            ):
+            if spec.req_channel.is_local or spec.resp_channel.is_local:
                 raise ValueError(
                     f"ChannelSessionProxy endpoint rank={spec.rank} requires "
                     "distributed Ray channels, not LocalChannel."
@@ -282,9 +280,7 @@ class ChannelSessionProxy(SessionProxy):
 
     def _record_remove_work(self, work: Any) -> None:
         self._pending_remove_works = [
-            pending
-            for pending in self._pending_remove_works
-            if not (callable(getattr(pending, "done", None)) and pending.done())
+            pending for pending in self._pending_remove_works if not pending.done()
         ]
         if work is not None:
             self._pending_remove_works.append(work)
@@ -372,9 +368,7 @@ class ChannelSessionProxy(SessionProxy):
                         pending_works.append(work)
                 except BaseException:
                     pass
-        awaitables = [
-            work.async_wait() for work in pending_works if hasattr(work, "async_wait")
-        ]
+        awaitables = [work.async_wait() for work in pending_works]
         if awaitables:
             await asyncio.gather(*awaitables, return_exceptions=True)
 

@@ -118,6 +118,14 @@ class EmbodiedEntry:
                 seed = int(OmegaConf.select(cfg, "rollout.model.seed", default=1140))
                 torch.manual_seed(seed + rank)
 
+    @property
+    def http_max_retries(self) -> int:
+        return self._http_max_retries
+
+    @property
+    def http_retry_backoff_s(self) -> float:
+        return self._http_retry_backoff_s
+
     def required_router_paths(self) -> list[str]:
         """Return HTTP paths the router must expose for the active adapter."""
         paths = [self.adapter.endpoint_spec("eval").path]

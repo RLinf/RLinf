@@ -46,26 +46,19 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
          unset PYTHONPATH
          bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
-         # Optional: enable GIT_LFS_SKIP_SMUDGE=1 to skip downloading Git LFS demo media (assets/, *.mp4, *.png) and keep them as LFS pointer files for a faster clone; evaluation only reads the JSON action stats
-         # GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
+         # Optional: uncomment to skip downloading Git LFS demo media (assets/, *.mp4, *.png) and keep LFS pointer files locally for a faster clone; evaluation only reads the JSON action stats
+         # export GIT_LFS_SKIP_SMUDGE=1
          git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
 
       **2. Launch Evaluation**
 
-      Update the local paths in ``evaluations/libero/libero_spatial_cosmos3_edge_eval_sglang.yaml``:
-
-      .. code-block:: yaml
-
-         rollout:
-           model:
-             model_path: ./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers
-             action_stats_path: ./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
-
-      Run evaluation from the repository root:
+      Run evaluation from the repository root, passing your local paths via Hydra CLI overrides:
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_edge_eval_sglang
+         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_edge_eval_sglang \
+           rollout.model.model_path=./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers \
+           rollout.model.action_stats_path=./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
    .. tab-item:: Cosmos3-Nano (SGLang)
 
@@ -77,58 +70,51 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
          unset PYTHONPATH
          bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
-         # Optional: enable GIT_LFS_SKIP_SMUDGE=1 to skip downloading Git LFS demo media (assets/, *.mp4, *.png) and keep them as LFS pointer files for a faster clone; evaluation only reads the JSON action stats
-         # GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
+         # Optional: uncomment to skip downloading Git LFS demo media (assets/, *.mp4, *.png) and keep LFS pointer files locally for a faster clone; evaluation only reads the JSON action stats
+         # export GIT_LFS_SKIP_SMUDGE=1
          git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
 
       **2. Launch Evaluation**
 
-      Update the local paths in ``evaluations/libero/libero_spatial_cosmos3_nano_eval_sglang.yaml``:
-
-      .. code-block:: yaml
-
-         rollout:
-           model:
-             model_path: ./assets/cosmos3-nano-policy-liberoall-5k/model_diffusers
-             action_stats_path: ./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
-
-      Run evaluation from the repository root:
+      Run evaluation from the repository root, passing your local paths via Hydra CLI overrides:
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_nano_eval_sglang
+         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_nano_eval_sglang \
+           rollout.model.model_path=./assets/cosmos3-nano-policy-liberoall-5k/model_diffusers \
+           rollout.model.action_stats_path=./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
    .. tab-item:: Cosmos3-Nano (Hugging Face)
 
-      **1. Install and Prepare Assets**
+      **1. Install**
 
-      Install the native Hugging Face Cosmos3 environment and download the Wan 2.2 VAE checkpoint (if you already created ``.venv`` in :doc:`Cosmos3 SFT <../../examples/embodied/sft_cosmos3>`, skip installation and run ``source .venv/bin/activate``):
+      Install the native Hugging Face Cosmos3 environment (if you already created ``.venv`` in :doc:`Cosmos3 SFT <../../examples/embodied/sft_cosmos3>`, skip installation and run ``source .venv/bin/activate``):
 
       .. code-block:: bash
 
          unset PYTHONPATH
          bash requirements/install.sh embodied --model cosmos3 --env libero && source .venv/bin/activate
+
+      **2. Download Wan 2.2 VAE**
+
+      Download the Wan 2.2 VAE checkpoint:
+
+      .. code-block:: bash
+
          hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
            --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e \
            --local-dir ./assets/Wan2.2-TI2V-5B
 
-      **2. Launch Evaluation**
+      **3. Launch Evaluation**
 
-      Update the local paths in ``evaluations/libero/libero_spatial_cosmos3_nano_eval_hf.yaml``:
-
-      .. code-block:: yaml
-
-         rollout:
-           model:
-             model_path: ./assets/cosmos3-nano-policy-liberoall-5k/model_diffusers
-             wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
-             action_stats_path: ./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
-
-      Run evaluation from the repository root:
+      Run evaluation from the repository root, passing your local paths via Hydra CLI overrides:
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_nano_eval_hf
+         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_nano_eval_hf \
+           rollout.model.model_path=./assets/cosmos3-nano-policy-liberoall-5k/model_diffusers \
+           rollout.model.wan_vae_path=./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth \
+           rollout.model.action_stats_path=./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
 .. dropdown:: Key Configuration
 
@@ -157,7 +143,7 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
       * - ``rollout.sglang.server.batching_max_size``
         - Maximum parallel environments sharing a task prompt batched into one request (SGLang tabs; ``8`` by default).
       * - ``rollout.pipeline_stage_num``
-        - Pipeline stages overlapping environment stepping with rollout inference (``1`` in Edge SGLang eval, ``2`` in Nano SGLang and Hugging Face eval).
+        - Pipeline stages overlapping environment stepping with rollout inference (``1`` in Edge SGLang and Nano Hugging Face eval, ``2`` in Nano SGLang eval).
       * - ``session_server.generate_timeout_s``
         - Per-request HTTP timeout in seconds (SGLang tabs; ``600``).
       * - ``env.eval.total_num_envs``

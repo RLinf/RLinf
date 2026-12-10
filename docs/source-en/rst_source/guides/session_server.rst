@@ -186,8 +186,8 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
         - Default
         - Description
       * - ``enable``
-        - ``False``
-        - Enable the session server data plane.
+        - ``False`` (agentic) / ``True`` (embodied SGLang)
+        - Enable the session server data plane (auto-enabled for embodied SGLang runs unless explicitly disabled).
       * - ``transport``
         - ``http`` (agentic) / ``channel`` (embodied)
         - Caller transport: ``http`` (required for agentic tasks and ``/v1/chat/completions``); ``channel`` (required for embodied tasks).

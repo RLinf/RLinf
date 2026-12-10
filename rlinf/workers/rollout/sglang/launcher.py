@@ -141,9 +141,12 @@ def launch_sglang_session_server(
             if isinstance(session_node_group, str)
             else [str(label) for label in session_node_group]
         )
-        group_nodes = sum(
-            len(cluster.get_node_group(label).node_ranks) for label in labels
-        )
+        group_nodes = 0
+        for label in labels:
+            node_group = cluster.get_node_group(label)
+            if node_group is None:
+                raise ValueError(f"Unknown session_server.node_group label {label!r}.")
+            group_nodes += len(node_group.node_ranks)
         num_nodes = max(1, group_nodes)
         session_node_ranks = [idx % num_nodes for idx in range(num_session_servers)]
     else:
@@ -252,24 +255,42 @@ def start_embodied_session_server(
     resp_channel,
     session_router: WorkerGroup | None = None,
     actor_channel=None,
+    serve_handles_out: list | None = None,
 ) -> list:
     """Connect, serve, and bind the embodied session server group to env workers."""
-    connect_embodied_session_server(session_server, rollout_group, session_router)
-    serve_kwargs = {
-        "req_channel": req_channel,
-        "resp_channel": resp_channel,
-    }
-    if actor_channel is not None:
-        serve_kwargs["actor_channel"] = actor_channel
-    session_server.serve(**serve_kwargs).wait()
-    serve_handles = [
-        session_server.execute_on(rank).wait_until_stopped()
-        for rank in range(len(session_server.worker_info_list))
-    ]
-    env_init_handle.wait()
-    session_proxy = session_server.get_proxy()
-    env_group.set_session_proxy(session_proxy).wait()
-    return serve_handles
+    serve_handles: list = []
+    try:
+        connect_embodied_session_server(session_server, rollout_group, session_router)
+        serve_kwargs = {
+            "req_channel": req_channel,
+            "resp_channel": resp_channel,
+        }
+        if actor_channel is not None:
+            serve_kwargs["actor_channel"] = actor_channel
+        session_server.serve(**serve_kwargs).wait()
+        serve_handles = [
+            session_server.execute_on(rank).wait_until_stopped()
+            for rank in range(len(session_server.worker_info_list))
+        ]
+        if serve_handles_out is not None:
+            serve_handles_out.extend(serve_handles)
+        env_init_handle.wait()
+        session_proxy = session_server.get_proxy()
+        env_group.set_session_proxy(session_proxy).wait()
+        return serve_handles
+    except BaseException:
+        if serve_handles_out is None:
+            from rlinf.utils.logging import get_logger
+
+            stop_embodied_session_server(
+                env_group=env_group,
+                session_server=session_server,
+                session_router=session_router,
+                rollout_group=rollout_group,
+                serve_handles=serve_handles,
+                logger=get_logger(),
+            )
+        raise
 
 
 def wait_with_session_server(handle, serve_handles: Sequence):

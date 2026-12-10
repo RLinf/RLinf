@@ -342,7 +342,22 @@ class SessionServerWorker(Worker):
             # Cover the longest engine generate plus payload write backpressure
             # plus local server overhead between router response and HTTP return.
             return max(generate_timeouts) + self._payload_put_timeout_s + 30.0
-        return self._generate_timeout_s
+        if self._only_eval:
+            if self._embodied_entry is not None:
+                retries = self._embodied_entry.http_max_retries
+                backoff = self._embodied_entry.http_retry_backoff_s
+            else:
+                raw_retries = OmegaConf.select(
+                    self._cfg, "session_server.http_max_retries", default=None
+                )
+                retries = 5 if raw_retries is None else int(raw_retries)
+                raw_backoff = OmegaConf.select(
+                    self._cfg, "session_server.http_retry_backoff_s", default=None
+                )
+                backoff = 1.0 if raw_backoff is None else float(raw_backoff)
+            backoff_total = backoff * retries * (retries + 1) / 2.0
+            return self._generate_timeout_s * (retries + 1) + backoff_total + 30.0
+        return 2.0 * self._generate_timeout_s + self._payload_put_timeout_s + 30.0
 
     def get_endpoint_spec(self) -> SessionEndpointSpec:
         """Return serializable endpoint metadata for :meth:`SessionServerGroup.get_proxy`."""
@@ -360,8 +375,13 @@ class SessionServerWorker(Worker):
                 keepalive_timeout_s=max(1.0, float(self._keep_alive_s) - 1.0),
             )
         elif self._transport == "channel":
-            req_name = getattr(self._req_channel, "name", None)
-            resp_name = getattr(self._resp_channel, "name", None)
+            if self._req_channel is None or self._resp_channel is None:
+                raise RuntimeError(
+                    "Embodied channel endpoints are not bound; call serve() before "
+                    "get_endpoint_spec()."
+                )
+            req_name = self._req_channel.name
+            resp_name = self._resp_channel.name
             return SessionEndpointSpec(
                 rank=self._server_index,
                 node_rank=node_rank,
