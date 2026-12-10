@@ -15,6 +15,8 @@
 import asyncio
 import copy
 import dataclasses
+import json
+import os
 import sys
 import traceback
 from typing import Any, Literal, Optional
@@ -48,6 +50,38 @@ from rlinf.workers.rollout.utils import (
 )
 
 _SERVER_ARGS_FIELDS = {f.name for f in dataclasses.fields(ServerArgs)}
+
+
+def _has_hf_quantization_config(model_path: str) -> bool:
+    """Return True if a local HF model directory declares ``quantization_config``."""
+    config_path = os.path.join(model_path, "config.json")
+    if not os.path.isfile(config_path):
+        return False
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            return "quantization_config" in json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return False
+
+
+def _inject_blockwise_fp8_override(
+    existing_override: Optional[str], block_size: tuple[int, int]
+) -> str:
+    """Merge a blockwise E4M3 ``quantization_config`` into ``json_model_override_args``."""
+    override = json.loads(existing_override) if existing_override else {}
+    assert isinstance(override, dict), (
+        f"json_model_override_args must decode to a JSON object, got {type(override).__name__}"
+    )
+    override.setdefault(
+        "quantization_config",
+        {
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "fmt": "e4m3",
+            "weight_block_size": [int(block_size[0]), int(block_size[1])],
+        },
+    )
+    return json.dumps(override)
 
 
 class SGLangWorker(Worker):
@@ -196,14 +230,22 @@ class SGLangWorker(Worker):
         """
         use_cudagraph = not self._cfg_rollout.enforce_eager
 
+        quantization = self._cfg_rollout.sglang.get("quantization", None)
+        online_fp8_blockwise = (
+            self.weight_reload == "sync"
+            and quantization == "fp8"
+            and not _has_hf_quantization_config(self._cfg_rollout.model.model_path)
+        )
+
         load_format = "dummy"  # dummy means randomize init weight
         if self.weight_reload == "sync":
             validate_weight_first_sync = self._cfg_rollout.get(
                 "validate_weight_first_sync", False
             )
-            if self._cfg.runner.resume_dir is not None:
-                # validate_weight_first_sync compare hf weights with megatron weights,
-                # and if resume_dir is enabled, hf weights can't equal to megatron's.
+            if self._cfg.runner.resume_dir is not None or online_fp8_blockwise:
+                # validate_weight_first_sync compares unquantized HF weights
+                # against Megatron weights, which does not apply on resume or
+                # online FP8 sync.
                 validate_weight_first_sync = False
             independent_draft = (
                 self._cfg_rollout.sglang.get("speculative_algorithm") is not None
@@ -214,7 +256,7 @@ class SGLangWorker(Worker):
                 self._cfg_rollout.validate_weight
                 or validate_weight_first_sync
                 or independent_draft
-            ):
+            ) and not online_fp8_blockwise:
                 load_format = "auto"
         else:
             load_format = "auto"
@@ -235,8 +277,25 @@ class SGLangWorker(Worker):
             if name in (
                 "mm_enable_dp_encoder",
                 "disable_radix_cache",
+                "quantization",
+                "kv_cache_dtype",
+                "deepep_mode",
+                "moe_runner_backend",
+                "fp8_gemm_backend",
+                "fp8_gemm_runner_backend",
+                "json_model_override_args",
             ) or name.startswith(("speculative_", "mamba_")):
                 version_dependent_args[name] = value
+        if online_fp8_blockwise:
+            block_size = tuple(
+                self._cfg_rollout.sglang.get("fp8_weight_block_size", (128, 128))
+            )
+            version_dependent_args["json_model_override_args"] = (
+                _inject_blockwise_fp8_override(
+                    version_dependent_args.get("json_model_override_args"),
+                    block_size,
+                )
+            )
         for name in list(version_dependent_args):
             if name in _SERVER_ARGS_FIELDS:
                 continue

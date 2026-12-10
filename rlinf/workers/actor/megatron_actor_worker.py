@@ -141,6 +141,10 @@ class MegatronActor(MegatronWorker):
             rollout_full_tp_size=_rollout_tp,
             rollout_lm_head_tp_size=_rollout_lm_head_tp,
             enable_dp_attention=_sglang.get("enable_dp_attention", False),
+            rollout_quantization=_sglang.get("quantization", None),
+            fp8_weight_block_size=tuple(
+                _sglang.get("fp8_weight_block_size", (128, 128))
+            ),
         )
         self.rollout_weights_reshard = MegatronCoreWeightReshard(rollout_reshard_config)
         self._setup_rollout_weight_dst_ranks()
@@ -492,11 +496,13 @@ class MegatronActor(MegatronWorker):
         # prev_full_sd keeps it alive until the next bucket's wait.
         send_handles = []
         prev_full_sd = None
+        prev_buffers = []
         for bucket_idx, bucket_weight in enumerate(model_bucket_list):
             for send_handle in send_handles:
                 send_handle.wait()
             send_handles = []
             prev_full_sd = None
+            prev_buffers = []
 
             # Every rank enters the gather: its collectives run on the TP / EP /
             # PP groups, which a rank with no rollout target still belongs to.
@@ -504,18 +510,20 @@ class MegatronActor(MegatronWorker):
             full_sd = self.rollout_weights_reshard.gather_full_model(bucket_weight)
             if self.num_weight_targets > 0:
                 if self.rollout_sync_mode == RolloutSyncMode.COLLOCATED:
-                    buffer = self.rollout_weights_reshard.narrow_to_target(
+                    raw_buffer = self.rollout_weights_reshard.narrow_to_target(
                         full_sd,
                         self.dst_tp_rank,
                         self.dst_ep_rank,
                         dst_lm_head_rank=self.dst_lm_head_rank,
                         dst_shared_rank=self.dst_shared_rank,
                     )
-                    buffer = {k: reduce_tensor(v) for k, v in buffer.items()}
+                    # Keep narrowed/quantized storages alive until send completes.
+                    prev_buffers.append(raw_buffer)
+                    buffer = {k: reduce_tensor(v) for k, v in raw_buffer.items()}
                     if bucket_idx == 0:
                         buffer["bucket_length"] = torch.tensor(
                             [len(model_bucket_list)],
-                            device=torch.cuda.current_device(),
+                            device=self.torch_platform.current_device(),
                         )
                     send_handle = self.send(
                         buffer,
@@ -535,10 +543,11 @@ class MegatronActor(MegatronWorker):
                             dst_lm_head_rank=self.dst_lm_head_rank[target_idx],
                             dst_shared_rank=self.dst_shared_rank[target_idx],
                         )
+                        prev_buffers.append(buffer)
                         if bucket_idx == 0:
                             buffer["bucket_length"] = torch.tensor(
                                 [len(model_bucket_list)],
-                                device=torch.cuda.current_device(),
+                                device=self.torch_platform.current_device(),
                             )
                         send_handle = self.send(
                             buffer,
@@ -547,7 +556,6 @@ class MegatronActor(MegatronWorker):
                             async_op=True,
                         )
                         send_handles.append(send_handle)
-                        del buffer
                 # Keeping one bucket's full_sd alive into the next bucket
                 # overlaps communication with the next gather, at a peak of
                 # two full_sd that bucket_capacity budgets for. A rank with
@@ -559,7 +567,7 @@ class MegatronActor(MegatronWorker):
         for send_handle in send_handles:
             send_handle.wait()
         # Release the last bucket's full_sd, now that its sends are done.
-        del send_handles, prev_full_sd
+        del send_handles, prev_full_sd, prev_buffers
 
         if (
             self.placement_mode == PlacementMode.COLLOCATED

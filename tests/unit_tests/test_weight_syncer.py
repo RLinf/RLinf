@@ -3345,6 +3345,39 @@ class TestMegatronSGLangWeightSync:
         for name, value in options.items():
             assert args[name] == value
 
+    def test_sglang_fp8_online_sync_injects_blockwise_override(
+        self, sglang_args_worker
+    ):
+        import json
+
+        from omegaconf import open_dict
+
+        options = {
+            "quantization": "fp8",
+            "kv_cache_dtype": "fp8_e4m3",
+            "moe_runner_backend": "triton",
+            "fp8_gemm_runner_backend": "cutlass",
+            "fp8_weight_block_size": [128, 128],
+        }
+        worker = sglang_args_worker(
+            model_type="qwen3_moe", load_mtp=False, sglang_options=options
+        )
+        with open_dict(worker._cfg_rollout):
+            worker._cfg_rollout.validate_weight_first_sync = True
+        args = worker._build_server_args()
+        assert args["quantization"] == "fp8"
+        assert args["kv_cache_dtype"] == "fp8_e4m3"
+        assert args["moe_runner_backend"] == "triton"
+        assert args["fp8_gemm_runner_backend"] == "cutlass"
+        assert args["load_format"] == "dummy"
+        override = json.loads(args["json_model_override_args"])
+        assert override["quantization_config"] == {
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "fmt": "e4m3",
+            "weight_block_size": [128, 128],
+        }
+
 
 if __name__ == "__main__":
     unittest.main()
