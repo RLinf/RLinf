@@ -49,10 +49,6 @@ algorithm:
   clip_ratio_high: 0.2
   clip_ratio_low: 0.2
   clip_ratio_c: null
-  value_clip: 0.2
-  huber_delta: 10.0
-  gamma: 0.99
-  gae_lambda: 0.95
   filter_rewards: false
   log_group_success_metrics: true
   rewards_lower_bound: 0.1
@@ -68,8 +64,6 @@ env:
     total_num_envs: 16
     group_size: ${algorithm.group_size}
     use_fixed_reset_state_ids: true
-    auto_reset: false
-    ignore_terminations: false
     seed: 0
     is_eval: false
     max_episode_steps: 665
@@ -91,8 +85,6 @@ env:
     rollout_epoch: 1
     total_num_envs: 16
     group_size: 1
-    auto_reset: false
-    ignore_terminations: false
     is_eval: true
     max_episode_steps: 665
     max_steps_per_rollout_epoch: 680
@@ -122,10 +114,6 @@ actor:
   enable_offload: true
   model:
     add_value_head: false
-    openpi:
-      task: rl
-      noise_method: flow_sde
-      train_expert_only: true
   optim:
     lr: 5.0e-6
     adam_beta1: 0.9
@@ -136,6 +124,7 @@ actor:
   fsdp_config:
     strategy: fsdp
     sharding_strategy: no_shard
+    use_orig_params: true
     gradient_checkpointing: false
 
 reward:

@@ -36,22 +36,30 @@ class Bench2DexDataConfig(DataConfigFactory):
     def create(
         self, assets_dirs: Path, model_config: model.BaseModelConfig
     ) -> DataConfig:
-        if (
-            self.action_dim is None
-            or not 0 < self.action_dim <= model_config.action_dim
-        ):
-            raise ValueError(
-                f"Expected 0 < Bench2Dex action_dim <= {model_config.action_dim}, got {self.action_dim}"
-            )
         base = self.create_base_config(assets_dirs, model_config)
         if base.norm_stats is None:
             raise ValueError("Bench2Dex requires the checkpoint's norm_stats.json")
-        allowed_widths = (self.action_dim, model_config.action_dim)
         for key in ("state", "actions"):
             if key not in base.norm_stats:
                 raise ValueError(
                     f"Bench2Dex norm_stats.json is missing required key {key!r}"
                 )
+        action_dim = self.action_dim
+        if action_dim is None:
+            inferred_actions = len(base.norm_stats["actions"].mean)
+            inferred_state = len(base.norm_stats["state"].mean)
+            if inferred_actions != inferred_state:
+                raise ValueError(
+                    f"Bench2Dex norm_stats state/actions widths differ ({inferred_state} vs {inferred_actions}); "
+                    "pass action_dim explicitly."
+                )
+            action_dim = inferred_actions
+        if not 0 < action_dim <= model_config.action_dim:
+            raise ValueError(
+                f"Expected 0 < Bench2Dex action_dim <= {model_config.action_dim}, got {action_dim}"
+            )
+        allowed_widths = (action_dim, model_config.action_dim)
+        for key in ("state", "actions"):
             stats = base.norm_stats[key]
             if len(stats.mean) not in allowed_widths:
                 raise ValueError(
@@ -92,12 +100,12 @@ class Bench2DexDataConfig(DataConfigFactory):
             use_quantile_norm=True,
             data_transforms=transforms.Group(
                 inputs=[
-                    Bench2DexInputs(self.action_dim),
+                    Bench2DexInputs(action_dim),
                     Bench2DexNormalize(base.norm_stats, use_quantiles=True),
                 ],
                 outputs=[
                     Bench2DexUnnormalize(base.norm_stats, use_quantiles=True),
-                    Bench2DexOutputs(self.action_dim),
+                    Bench2DexOutputs(action_dim),
                 ],
             ),
             model_transforms=model_transforms,

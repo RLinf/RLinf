@@ -16,7 +16,7 @@
 import dataclasses
 import difflib
 import pathlib
-from typing import TYPE_CHECKING, Optional
+from typing import Optional
 
 import openpi.models.pi0_config as pi0_config
 import openpi.training.optimizer as _optimizer
@@ -88,9 +88,6 @@ from rlinf.models.embodiment.openpi.dataconfig.so101_dataconfig import (
 from rlinf.models.embodiment.openpi.dataconfig.yam_dataconfig import (
     LeRobotYamDataConfig,
 )
-
-if TYPE_CHECKING:
-    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 
 _CONFIGS = [
     TrainConfig(
@@ -783,9 +780,6 @@ def get_openpi_config(
     batch_size: Optional[int] = None,
     repo_id: Optional[str] = None,
     data_kwargs: Optional[dict] = None,
-    *,
-    runtime_model_config: Optional["Pi0Config"] = None,
-    action_env_dim: Optional[int] = None,
 ) -> TrainConfig:
     """Get a config by name.
 
@@ -796,10 +790,7 @@ def get_openpi_config(
         repo_id: Optional LeRobot repo_id or local data path to override.
             When using a local path, the original asset_id is preserved so
             that norm_stats can still be loaded from the model checkpoint.
-        runtime_model_config: Resolved PyTorch model configuration. Bench2Dex
-            derives its variable-width transforms from it; fixed task recipes
-            retain their registered model configuration.
-        action_env_dim: Environment action width for variable-width transforms.
+        data_kwargs: Optional dataclass field overrides for ``config.data``.
     """
     if config_name not in _CONFIGS_DICT:
         closest = difflib.get_close_matches(
@@ -819,45 +810,6 @@ def get_openpi_config(
         config = _override_with_model_path(config, model_path)
     if data_kwargs is not None:
         config = _override_with_data_kwargs(config, data_kwargs)
-    if (
-        isinstance(config.data, Bench2DexDataConfig)
-        and runtime_model_config is not None
-    ):
-        if action_env_dim is None or action_env_dim <= 0:
-            raise ValueError(
-                f"Expected a positive action_env_dim, got {action_env_dim}"
-            )
-        if (
-            config.data.action_dim is not None
-            and int(config.data.action_dim) != action_env_dim
-        ):
-            raise ValueError(
-                f"Expected Bench2Dex data action_dim={action_env_dim}, got {config.data.action_dim}"
-            )
-        # Upstream Pi0Config describes token/state transforms, not runtime camera keys.
-        # Preserve registered non-default max_token_len (e.g. 280 for pi05_bench2dex)
-        # when runtime_model_config only carries the generic template default.
-        max_token_len = runtime_model_config.max_token_len
-        template_default = 200 if runtime_model_config.pi05 else 48
-        upstream_len = getattr(config.model, "max_token_len", None)
-        if (
-            upstream_len is not None
-            and upstream_len != template_default
-            and max_token_len == template_default
-        ):
-            max_token_len = upstream_len
-        config = dataclasses.replace(
-            config,
-            data=dataclasses.replace(config.data, action_dim=action_env_dim),
-            model=dataclasses.replace(
-                config.model,
-                action_dim=runtime_model_config.action_dim,
-                action_horizon=runtime_model_config.action_horizon,
-                max_token_len=max_token_len,
-                pi05=runtime_model_config.pi05,
-                discrete_state_input=runtime_model_config.discrete_state_input,
-            ),
-        )
     if batch_size is not None:
         config = dataclasses.replace(config, batch_size=batch_size)
 

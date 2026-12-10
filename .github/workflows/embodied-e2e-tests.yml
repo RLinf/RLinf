@@ -2038,11 +2038,6 @@ jobs:
 
   embodied-openpi-bench2dex-test:
     runs-on: embodied
-    env:
-      JAX_PLATFORMS: cpu
-      BENCH2DEX_ASSETS_PATH: /workspace/dataset/bench2dex/assets
-      BENCH2DEX_PI05_PATH: /workspace/dataset/bench2dex/pi05_task22
-      BENCH2DEX_ANCHOR_DIR: /workspace/dataset/bench2dex/anchors/task22
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
@@ -2054,31 +2049,36 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          bash requirements/install.sh embodied --model openpi --env bench2dex --python 3.11.14
+          export BENCH2DEX_PATH=/workspace/dataset/bench2dex/Bench2Dex
+          export BENCH2DEX_ISAACLAB_PATH=/workspace/dataset/bench2dex/isaaclab
+          bash requirements/install.sh embodied --model openpi --env bench2dex
 
       - name: Bench2Dex synchronous PPO test
-        timeout-minutes: 60
+        timeout-minutes: 30
         run: |
           unset PYTHONPATH
           export REPO_PATH=$(pwd)
+          export JAX_PLATFORMS=cpu
           source .venv/bin/activate
           bash tests/e2e_tests/embodied/run.sh bench2dex_ppo_openpi_pi05
           test -s "../results/bench2dex-sync/bench2dex_ppo_openpi_pi05/checkpoints/global_step_2/actor/dcp_checkpoint/.metadata"
 
       - name: Bench2Dex asynchronous PPO test
-        timeout-minutes: 60
+        timeout-minutes: 30
         run: |
           unset PYTHONPATH
           export REPO_PATH=$(pwd)
+          export JAX_PLATFORMS=cpu
           source .venv/bin/activate
           bash tests/e2e_tests/embodied/run_async.sh bench2dex_async_ppo_openpi_pi05
           test -s "../results/bench2dex-async/bench2dex_async_ppo_openpi_pi05/checkpoints/global_step_2/actor/dcp_checkpoint/.metadata"
 
       - name: Bench2Dex evaluation test
-        timeout-minutes: 30
+        timeout-minutes: 20
         run: |
           unset PYTHONPATH
           export REPO_PATH=$(pwd)
+          export JAX_PLATFORMS=cpu
           source .venv/bin/activate
           bash tests/e2e_tests/evaluations/run.sh bench2dex_openpi_pi05_eval
           python - <<'PY_EVAL'
@@ -2087,8 +2087,8 @@ jobs:
 
           output = Path("../results/bench2dex-eval/benchmark")
           rows = [json.loads(line) for line in (output / "per_episode.jsonl").read_text().splitlines() if line.strip()]
-          assert len(rows) == 4
-          assert {row["episode_index"] for row in rows} == {1, 2, 3, 4}
+          assert len(rows) == 2
+          assert {row["episode_index"] for row in rows} == {1, 2}
           assert all(row.get("error") is None for row in rows)
           assert (output / "summary.json").stat().st_size > 0
           PY_EVAL

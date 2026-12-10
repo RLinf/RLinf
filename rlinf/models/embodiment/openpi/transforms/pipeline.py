@@ -15,12 +15,9 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import TYPE_CHECKING, Any, Callable, Sequence
+from typing import Any, Callable, Sequence
 
 from rlinf.utils.logging import get_logger
-
-if TYPE_CHECKING:
-    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 
 logger = get_logger()
 
@@ -143,7 +140,6 @@ def build_openpi_transforms(
     data_kwargs: dict[str, Any] | None = None,
     model_overrides: dict[str, Any] | None = None,
     *,
-    runtime_model_config: Pi0Config | None = None,
     action_env_dim: int | None = None,
     use_model_path_assets: bool = True,
 ) -> tuple[Sequence, Sequence]:
@@ -159,9 +155,9 @@ def build_openpi_transforms(
     ``{assets_dir}/{asset_id}/norm_stats.json`` from the TrainConfig (after
     ``model_path`` is applied) and missing files skip normalization.
 
-    Runtime model dimensions are passed to the registered task configuration;
-    camera keys are owned by the policy input transform and runtime model.
-    Data-owned normalizers replace the default OpenPI normalization stage.
+    Variable-width ``DataConfigFactory`` implementations that declare an
+    ``action_dim`` field receive ``action_env_dim`` automatically. Data-owned
+    normalizers replace the default OpenPI normalization stage.
 
     Set ``use_model_path_assets=False`` for extra per-env pipelines so they do
     not inherit the shared checkpoint's norm stats.
@@ -177,15 +173,30 @@ def build_openpi_transforms(
         config_name,
         model_path=resolved_model_path,
         data_kwargs=data_kwargs,
-        runtime_model_config=runtime_model_config,
-        action_env_dim=action_env_dim,
     )
+    data_factory = train_config.data
+    if (
+        action_env_dim is not None
+        and dataclasses.is_dataclass(data_factory)
+        and any(f.name == "action_dim" for f in dataclasses.fields(data_factory))
+    ):
+        if action_env_dim <= 0:
+            raise ValueError(
+                f"Expected a positive action_env_dim, got {action_env_dim}"
+            )
+        if (
+            data_factory.action_dim is not None
+            and int(data_factory.action_dim) != action_env_dim
+        ):
+            raise ValueError(
+                f"Expected data action_dim={action_env_dim}, got {data_factory.action_dim}"
+            )
+        if data_factory.action_dim is None:
+            data_factory = dataclasses.replace(data_factory, action_dim=action_env_dim)
     upstream_model_config = apply_openpi_model_overrides(
         train_config.model, model_overrides
     )
-    data_config = train_config.data.create(
-        train_config.assets_dirs, upstream_model_config
-    )
+    data_config = data_factory.create(train_config.assets_dirs, upstream_model_config)
     has_input_normalizer = any(
         isinstance(transform, transforms.Normalize)
         for transform in data_config.data_transforms.inputs

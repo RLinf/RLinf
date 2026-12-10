@@ -32,7 +32,7 @@ The policy consumes stereo and wrist RGB images together with proprioceptive joi
       NVIDIA GPUs
 
 | **You'll do:** install deps → download assets, anchors & convert π₀.₅ weights → run PPO (Task22 warms up the critic first) → evaluate on four channels → monitor ``env/success_once`` and ``eval/success_once``.
-| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · NVIDIA GPUs (8 × 80 GB for Task22, 4 × 80 GB for Task64).
+| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · NVIDIA GPUs (8 × 80 GB for Task22, 4 × 80 GB for Task64) · ~60 GB free disk space for Isaac Sim, Bench2Dex assets, and checkpoints.
 
 Tasks, Observation, and Action
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -78,18 +78,17 @@ Setup and Run
    .. tab-item:: Task22 (Critic Warmup + PPO)
       :sync: bench2dex-task22
 
-      Warms up the critic from the converted π₀.₅ weights, then runs synchronous PPO. Training and validation both use the fixed white-background scene: one Task22 anchor replayed with the ``none`` channel, so no scene randomization is applied.
+      Warms up the critic from the converted π₀.₅ weights, then runs synchronous PPO. Training and validation both replay one Task22 anchor in the fixed white-background scene on the ``none`` channel without scene randomization.
 
       **1. Install**
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env bench2dex \
-           --python 3.11.14 --platform nvidia --venv .venv-bench2dex-openpi
-         source .venv-bench2dex-openpi/bin/activate
+         bash requirements/install.sh embodied --model openpi --env bench2dex
+         source .venv/bin/activate
 
-      Activating ``.venv-bench2dex-openpi`` automatically exports ``BENCH2DEX_PATH`` (the cloned Bench2Dex checkout) and the Isaac Sim EULA flags.
+      Activating ``.venv`` automatically exports ``BENCH2DEX_PATH`` (the cloned Bench2Dex checkout) and the Isaac Sim EULA flags.
 
       **2. Download Assets, Anchors & Convert Weights**
 
@@ -120,12 +119,17 @@ Setup and Run
            --output-norm-stats "$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json" \
            --action-dim 40 --action-horizon 20 --max-token-len 280
 
+      Conversion writes ``model.safetensors`` and ``assets/dex2bench/norm_stats.json`` under ``$BENCH2DEX_PI05_PATH``.
+
       **3. Launch Critic Warmup & PPO**
 
       Warm up the critic for 10 epochs (1,400 optimizer updates):
 
       .. code-block:: bash
 
+         export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
+         export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/22_tool_box_loading/origin-generalization"
+         export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task22"
          bash examples/embodiment/run_embodiment.sh bench2dex_task22_critic_warmup_openpi_pi05 \
            runner.logger.log_path="$PWD/results/task22-warmup"
 
@@ -133,6 +137,9 @@ Setup and Run
 
       .. code-block:: bash
 
+         export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
+         export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/22_tool_box_loading/origin-generalization"
+         export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task22"
          bash examples/embodiment/run_embodiment.sh bench2dex_task22_ppo_openpi_pi05 \
            runner.ckpt_path="$PWD/results/task22-warmup/bench2dex_task22_critic_warmup_openpi_pi05/checkpoints/global_step_10/actor/model_state_dict/full_weights.pt"
 
@@ -144,27 +151,27 @@ Setup and Run
 
       .. code-block:: bash
 
+         export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
+         export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/22_tool_box_loading/origin-generalization"
+         export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task22"
          python -m evaluations.bench2dex.run_all_channels \
            bench2dex_task22_openpi_pi05_eval --output-root ./results/task22-eval \
            --gpu-id 0,1,2,3,4,5,6,7 --num-envs 32 --num-episodes 32
 
-      Evaluating ``$BENCH2DEX_PI05_PATH`` needs no model overrides. To evaluate a trained checkpoint instead, append ``rollout.model.model_path=<path/to/full_weights.pt>`` and ``+rollout.model.openpi_data.norm_stats_path=$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json``, because ``full_weights.pt`` has no adjacent normalization statistics.
-
    .. tab-item:: Task64 (PPO)
       :sync: bench2dex-task64
 
-      Trains π₀.₅ directly with synchronous PPO from the converted weights using 16 parallel environments, or evaluates a checkpoint across all four generalization channels.
+      Trains π₀.₅ directly with synchronous PPO from the converted weights across 16 parallel environments, or evaluates a checkpoint across all four generalization channels.
 
       **1. Install**
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env bench2dex \
-           --python 3.11.14 --platform nvidia --venv .venv-bench2dex-openpi
-         source .venv-bench2dex-openpi/bin/activate
+         bash requirements/install.sh embodied --model openpi --env bench2dex
+         source .venv/bin/activate
 
-      Activating ``.venv-bench2dex-openpi`` automatically exports ``BENCH2DEX_PATH`` (the cloned Bench2Dex checkout) and the Isaac Sim EULA flags.
+      Activating ``.venv`` automatically exports ``BENCH2DEX_PATH`` (the cloned Bench2Dex checkout) and the Isaac Sim EULA flags.
 
       **2. Download Assets, Anchors & Convert Weights**
 
@@ -195,10 +202,15 @@ Setup and Run
            --output-norm-stats "$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json" \
            --action-dim 32 --action-horizon 20 --max-token-len 280
 
+      Conversion writes ``model.safetensors`` and ``assets/dex2bench/norm_stats.json`` under ``$BENCH2DEX_PI05_PATH``.
+
       **3. Launch PPO**
 
       .. code-block:: bash
 
+         export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
+         export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/64_sports_ball_cup_sort/origin-generalization"
+         export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task64"
          bash examples/embodiment/run_embodiment.sh bench2dex_task64_ppo_openpi_pi05
 
       PPO writes logs and checkpoints under ``./logs/`` (model weights at ``.../checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``); confirm rollouts start and ``env/success_once`` updates in TensorBoard.
@@ -209,11 +221,20 @@ Setup and Run
 
       .. code-block:: bash
 
+         export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
+         export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/64_sports_ball_cup_sort/origin-generalization"
+         export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task64"
          python -m evaluations.bench2dex.run_all_channels \
            bench2dex_task64_openpi_pi05_eval --output-root ./results/task64-eval \
            --gpu-id 0,1,2,3 --num-envs 16 --num-episodes 50
 
-      Evaluating ``$BENCH2DEX_PI05_PATH`` needs no model overrides. To evaluate a trained checkpoint instead, append ``rollout.model.model_path=<path/to/full_weights.pt>`` and ``+rollout.model.openpi_data.norm_stats_path=$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json``, because ``full_weights.pt`` has no adjacent normalization statistics.
+Evaluating the converted base checkpoint needs no model overrides. Because an RL training checkpoint (``full_weights.pt``) does not bundle normalization statistics, pass both the checkpoint path and the base ``norm_stats.json`` as shown below, either to ``run_all_channels`` or to ``evaluations/run_eval.sh`` for a single channel:
+
+.. code-block:: bash
+
+   bash evaluations/run_eval.sh bench2dex bench2dex_task64_openpi_pi05_eval \
+     rollout.model.model_path="./logs/bench2dex_task64_ppo_openpi_pi05/checkpoints/global_step_40/actor/model_state_dict/full_weights.pt" \
+     +rollout.model.openpi_data.norm_stats_path="$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json"
 
 The four-channel evaluation runner sweeps the following generalization channels:
 
@@ -271,7 +292,7 @@ The four-channel evaluation runner sweeps the following generalization channels:
       * - ``env.train.max_episode_steps`` / ``env.train.max_steps_per_rollout_epoch``
         - Episode control-step limit from the Bench2Dex task definition, and per-epoch rollout step budget rounded up to a multiple of ``actor.model.num_action_chunks``.
       * - ``env.train.skip_intermediate_renders`` / ``env.eval.skip_intermediate_renders``
-        - Set to ``false`` whenever ``env.train.video_cfg.save_video=true`` or ``env.eval.video_cfg.save_video=true`` is enabled.
+        - Set to ``false`` when enabling ``video_cfg.save_video=true`` on that split.
 
    See :doc:`Placement </rst_source/concepts/placement>` to adjust GPU placement and :doc:`Checkpoint Resume </rst_source/guides/resume>` to resume from a saved run.
 
@@ -279,7 +300,7 @@ The four-channel evaluation runner sweeps the following generalization channels:
 
    - **Missing dex2bench_dataset/textures at startup**: Set ``BENCH2DEX_ASSETS_PATH`` to the parent directory containing ``dex2bench_dataset/``, not ``dex2bench_dataset/`` itself.
    - **Offload rollout-budget error**: When ``env.train.enable_offload=true`` (or ``env.eval.enable_offload=true``), that split's ``max_steps_per_rollout_epoch`` must cover the full episode (``max_episode_steps``) with ``auto_reset=false``. Keep the full rollout budget for quick checks, or disable that split's offload.
-   - **Startup error when recording videos**: Enabling video recording fails startup validation unless ``env.train.skip_intermediate_renders=false`` (or ``env.eval.skip_intermediate_renders=false``) is set.
+   - **Video recording validation error**: Startup validation rejects ``save_video=true`` unless ``skip_intermediate_renders=false`` on the same split (see the Hydra table above).
 
 Visualization and Results
 -------------------------
@@ -288,35 +309,50 @@ Track ``env/success_once`` and ``eval/success_once`` with ``tensorboard --logdir
 
 Multi-channel evaluation writes summary success rates to ``success_rates.tsv`` and per-episode records to each channel's ``per_episode.jsonl`` under ``--output-root``. For general single-config evaluation CLI usage, see :doc:`Evaluation CLI </rst_source/evaluations/reference/cli>`.
 
+.. note::
+
+   The results below cover the verified Task22 fixed-scene synchronous PPO run and Task64 four-channel evaluation/throughput benchmarks. Full training curves for Task64 PPO, Async PPO, GRPO, and Task22 four-channel evaluation are not yet recorded.
+
 Task22 Fixed White-Background PPO
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Synchronous PPO starts from the warmup weights with a fresh optimizer, collects 128 training episodes per epoch, and runs a 32-episode independent evaluation after epochs 10 and 20. The verification run stopped after epoch 22, once independent evaluation reached 100%:
+Synchronous PPO (``bench2dex_task22_ppo_openpi_pi05`` starting from ``bench2dex_task22_critic_warmup_openpi_pi05``) resets the optimizer, collects 128 training episodes per epoch, and runs a 32-episode independent evaluation after epochs 10 and 20. The verification run stopped after epoch 22 once independent evaluation reached 100%:
+
+.. figure:: https://raw.githubusercontent.com/Answer-xc/RLinf/60e92095d8e30a345094e3b75ff9447016a7d49e/pr-assets/bench2dex/task22-white-background.png
+   :width: 85%
+   :align: center
+
+   Task22 fixed white-background training and independent evaluation success rates (``bench2dex_task22_ppo_openpi_pi05``).
 
 .. list-table::
    :header-rows: 1
-   :widths: 38 20 42
+   :widths: 36 28 14 22
 
    * - Split
+     - Config
      - Epoch
      - Success Rate
    * - Training rollout
+     - ``bench2dex_task22_ppo_openpi_pi05``
      - 1
      - 86.72% (111/128)
    * - Training rollout
+     - ``bench2dex_task22_ppo_openpi_pi05``
      - 22
      - 96.88% (124/128)
    * - Independent evaluation
+     - ``bench2dex_task22_ppo_openpi_pi05``
      - 10
      - 96.88% (31/32)
    * - Independent evaluation
+     - ``bench2dex_task22_ppo_openpi_pi05``
      - 20
      - 100.00% (32/32)
 
 Task64 Evaluation and Throughput
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The official ``2000``-step π₀.₅ checkpoint is evaluated on ``64_sports_ball_cup_sort`` with NVIDIA A800 80 GB GPUs. Success rates average 3 runs of 50 episodes per channel on 4 GPUs with 16 environments; the overall mean matches the official result within 0.2 points, while individual channels vary. Throughput counts executed physics steps per second of end-to-end wall time and compares RLinf (64 episodes per channel) with the official single-GPU implementation (50 episodes per channel):
+We evaluate the official ``2000``-step π₀.₅ checkpoint on ``64_sports_ball_cup_sort`` using ``bench2dex_task64_openpi_pi05_eval`` on NVIDIA A800 80 GB GPUs. Success rates average 3 runs of 50 episodes per channel on 4 GPUs with 16 environments; the overall mean matches the official result within 0.2 points, while individual channels vary. Throughput counts executed physics steps per second of end-to-end wall time and compares RLinf (64 episodes per channel) with the official single-GPU implementation (50 episodes per channel):
 
 .. list-table::
    :header-rows: 1

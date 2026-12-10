@@ -1785,21 +1785,43 @@ def validate_openpi_rl_cfg(
     actor_openpi = model_cfg.get("openpi")
     if actor_openpi is None or _openpi_task_name(actor_openpi) != "rl":
         return
+    raw_rollout_openpi = (
+        None if rollout_override is None else rollout_override.get("openpi", None)
+    )
+    has_rollout_image_keys = (
+        raw_rollout_openpi is not None and "image_keys" in raw_rollout_openpi
+    )
     actor_step_range = actor_openpi.get("stochastic_step_range")
     has_rollout_step_range = False
-    if rollout_override is not None:
-        rollout_openpi = rollout_override.get("openpi", None)
-        if rollout_openpi is not None and "stochastic_step_range" in rollout_openpi:
-            has_rollout_step_range = (
-                OmegaConf.is_config(rollout_openpi)
-                and OmegaConf.is_interpolation(rollout_openpi, "stochastic_step_range")
-            ) or rollout_openpi.get("stochastic_step_range") is not None
+    if raw_rollout_openpi is not None and "stochastic_step_range" in raw_rollout_openpi:
+        has_rollout_step_range = (
+            OmegaConf.is_config(raw_rollout_openpi)
+            and OmegaConf.is_interpolation(raw_rollout_openpi, "stochastic_step_range")
+        ) or raw_rollout_openpi.get("stochastic_step_range") is not None
+    if (
+        actor_step_range is None
+        and not has_rollout_step_range
+        and not has_rollout_image_keys
+    ):
+        return
+    rollout_cfg = (
+        _merge_openpi_rollout_cfg(model_cfg, rollout_override)
+        if rollout_override is not None
+        else None
+    )
+    rollout_openpi = None if rollout_cfg is None else rollout_cfg.get("openpi")
+    if rollout_openpi is not None:
+        actor_keys = actor_openpi.get("image_keys")
+        rollout_keys = rollout_openpi.get("image_keys")
+        actor_norm = None if actor_keys is None else tuple(actor_keys)
+        rollout_norm = None if rollout_keys is None else tuple(rollout_keys)
+        if actor_norm != rollout_norm:
+            raise ValueError(
+                "Expected matching actor/rollout openpi.image_keys, "
+                f"got {actor_norm!r} and {rollout_norm!r}"
+            )
     if actor_step_range is None and not has_rollout_step_range:
         return
-    rollout_cfg = None
-    if rollout_override is not None:
-        rollout_cfg = _merge_openpi_rollout_cfg(model_cfg, rollout_override)
-    rollout_openpi = None if rollout_cfg is None else rollout_cfg.get("openpi")
     if rollout_cfg is not None and rollout_openpi is None:
         raise ValueError(
             "Expected matching actor/rollout OpenPI task='rl' and num_steps "
@@ -1863,7 +1885,19 @@ def validate_embodied_cfg(cfg):
     model_cfg = cfg.rollout.model if only_eval else cfg.actor.model
     algorithm_cfg = cfg.get("algorithm", {}) or {}
     if not only_eval and cfg.get("algorithm", None) is not None:
+        from rlinf.data.schema.embodied_types import resolve_bootstrap_type
+
         _validate_ppo_clip_cfg(cfg.algorithm)
+        train_env = cfg.get("env", {}).get("train")
+        auto_reset = bool(
+            OmegaConf.select(train_env, "auto_reset", default=False)
+            if train_env is not None
+            else False
+        )
+        resolve_bootstrap_type(cfg.algorithm, auto_reset=auto_reset)
+        for env_alg in (cfg.algorithm.get("envs") or {}).values():
+            if env_alg is not None:
+                resolve_bootstrap_type(env_alg, auto_reset=auto_reset)
     if not only_eval and algorithm_cfg.get("loss_type") == "embodied_refl":
         validate_refl_cfg(cfg)
     model_type = SupportedModel(model_cfg.model_type)

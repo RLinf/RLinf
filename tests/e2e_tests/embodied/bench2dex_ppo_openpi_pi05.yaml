@@ -19,15 +19,37 @@ runner:
   logger:
     log_path: ../results/bench2dex-sync
     experiment_name: bench2dex_ppo_openpi_pi05
+    logger_backends: null
 
 algorithm:
   update_epoch: 1
 
 env:
   train:
-    total_num_envs: 4
+    total_num_envs: 2
     rollout_epoch: 1
+    max_episode_steps: 40
+    max_steps_per_rollout_epoch: 40
+    init_params:
+      assets_path: /workspace/dataset/bench2dex/assets
+      max_control_steps: 40
+      episode_manifest:
+        - anchor_hdf5: /workspace/dataset/bench2dex/anchors/task22/episode_000001.hdf5
+          seed: 2200001
+  eval:
+    total_num_envs: 2
+    rollout_epoch: 1
+    max_episode_steps: 40
+    max_steps_per_rollout_epoch: 40
+    init_params:
+      assets_path: /workspace/dataset/bench2dex/assets
+      max_control_steps: 40
+      episode_manifest:
+        - anchor_hdf5: /workspace/dataset/bench2dex/anchors/task22/episode_000001.hdf5
+          seed: 2200001
 
 actor:
   micro_batch_size: 1
-  global_batch_size: 140
+  global_batch_size: 4
+  model:
+    model_path: /workspace/dataset/bench2dex/pi05_task22

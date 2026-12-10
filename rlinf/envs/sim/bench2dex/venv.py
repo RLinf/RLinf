@@ -33,7 +33,6 @@ from rlinf.envs.venv import (
     BaseVectorEnv,
     CloudpickleWrapper,
     EnvWorker,
-    SubprocEnvWorker,
 )
 from rlinf.utils.logging import get_logger
 
@@ -73,9 +72,7 @@ def _worker(remote: Connection, env_fn: CloudpickleWrapper) -> None:
         remote.send(_READY)
         while True:
             command, data = remote.recv()
-            if command == "step":
-                remote.send(runtime.step(data))
-            elif command == "chunk_step":
+            if command == "chunk_step":
                 actions, capture_intermediate_observations = data
                 remote.send(
                     runtime.chunk_step(
@@ -90,12 +87,6 @@ def _worker(remote: Connection, env_fn: CloudpickleWrapper) -> None:
             elif command == "setattr":
                 setattr(runtime, data["key"], data["value"])
                 remote.send(None)
-            elif command == "render":
-                render = getattr(runtime, "render", None)
-                remote.send(render(**data) if render is not None else None)
-            elif command == "seed":
-                runtime.reset(seed=data)
-                remote.send(None)
             elif command == "close":
                 owner, runtime = runtime, None
                 owner.close()
@@ -103,7 +94,7 @@ def _worker(remote: Connection, env_fn: CloudpickleWrapper) -> None:
                 return
             else:
                 raise ValueError(f"Unexpected Bench2Dex worker command {command!r}")
-    except EOFError:
+    except (EOFError, BrokenPipeError):
         pass  # The parent closed its connection.
     except Exception:
         failure = _WorkerFailure(command, traceback.format_exc())
@@ -120,7 +111,7 @@ def _worker(remote: Connection, env_fn: CloudpickleWrapper) -> None:
             remote.close()
 
 
-class Bench2DexSubprocEnvWorker(SubprocEnvWorker):
+class Bench2DexSubprocEnvWorker(EnvWorker):
     """Own one spawned simulator; reuse BaseVectorEnv's send-all/receive-all API.
 
     NumPy observations travel through the existing pipe protocol. Isaac imports
@@ -167,7 +158,9 @@ class Bench2DexSubprocEnvWorker(SubprocEnvWorker):
                 EnvWorker.seed(self, kwargs["seed"])
             self._send(["reset", kwargs])
         else:
-            self._send(["step", action])
+            raise NotImplementedError(
+                "Bench2DexSubprocEnvWorker executes actions through send_chunk"
+            )
 
     def recv(self) -> Any:
         """Receive a transition or raise the simulator's original traceback."""
@@ -210,10 +203,10 @@ class Bench2DexSubprocEnvWorker(SubprocEnvWorker):
         self._request("setattr", {"key": key, "value": value})
 
     def render(self, **kwargs: Any) -> Any:
-        return self._request("render", kwargs)
-
-    def seed(self, seed: int | None = None) -> None:
-        self._request("seed", seed)
+        del kwargs
+        raise NotImplementedError(
+            "Bench2Dex renders observations inside reset and chunk_step"
+        )
 
     def request_close(self) -> None:
         """Ask an idle child to exit; drop the pipe if a reply is unconsumed."""
@@ -290,9 +283,7 @@ class Bench2DexVectorEnv(BaseVectorEnv):
         """Close all children against one shared deadline."""
         self._assert_is_not_closed()
         self.is_closed = True
-        finalizer = getattr(self, "_finalizer", None)
-        if finalizer is not None:
-            finalizer.cancel()
+        self._finalizer.cancel()
         _close_workers(self.workers)
 
     def _validate_env_ids(self, ids: list) -> None:

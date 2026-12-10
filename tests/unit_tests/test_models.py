@@ -2020,12 +2020,7 @@ def test_pi0_config_rejects_invalid_image_keys_and_resolve_num_steps():
         )
         == 8
     )
-    assert (
-        resolve_num_steps(
-            SimpleNamespace(num_steps=5, openpi=SimpleNamespace(num_steps=7))
-        )
-        == 7
-    )
+    assert resolve_num_steps({"num_steps": 5, "openpi": {"num_steps": 7}}) == 7
     for bad_steps in (None, True, 0, -1, 3.5):
         with pytest.raises(ValueError, match="num_steps"):
             resolve_num_steps(OmegaConf.create({"num_steps": bad_steps, "openpi": {}}))
@@ -2106,13 +2101,113 @@ def test_validate_embodied_cfg_handles_missing_rollout_model_for_openpi(monkeypa
     assert captured["rollout_override"] is None
 
 
-def test_bench2dex_inputs_clips_out_of_range_float_images():
-    pytest.importorskip("openpi")
-    from openpi.shared import normalize
+def test_validate_openpi_rl_cfg_rejects_mismatched_image_keys():
+    import rlinf.config as rlinf_config
+
+    actor_cfg = OmegaConf.create(
+        {
+            "num_steps": 10,
+            "openpi": {
+                "task": "rl",
+                "noise_method": "flow_sde",
+                "image_keys": [
+                    "base_0_rgb",
+                    "base_1_rgb",
+                    "left_wrist_0_rgb",
+                    "right_wrist_0_rgb",
+                ],
+            },
+        }
+    )
+    matching_override = OmegaConf.create(
+        {
+            "openpi": {
+                "image_keys": [
+                    "base_0_rgb",
+                    "base_1_rgb",
+                    "left_wrist_0_rgb",
+                    "right_wrist_0_rgb",
+                ]
+            }
+        }
+    )
+    rlinf_config.validate_openpi_rl_cfg(actor_cfg, matching_override)
+
+    mismatched_override = OmegaConf.create(
+        {"openpi": {"image_keys": ["base_0_rgb", "left_wrist_0_rgb"]}}
+    )
+    with pytest.raises(ValueError, match=r"openpi\.image_keys"):
+        rlinf_config.validate_openpi_rl_cfg(actor_cfg, mismatched_override)
+
+
+def test_bench2dex_policy_inputs_outputs_and_quantile_normalization(monkeypatch):
+    import dataclasses
+    import importlib
+    import sys
+    import types
+
+    if importlib.util.find_spec("openpi") is None:
+        # External third-party openpi SDK is absent in CPU unit-test CI; stub its
+        # transform base classes so Bench2DexInputs/Outputs/Normalize still run.
+        openpi_mod = types.ModuleType("openpi")
+        transforms_mod = types.ModuleType("openpi.transforms")
+
+        @dataclasses.dataclass
+        class _NormStats:
+            mean: np.ndarray
+            std: np.ndarray
+            q01: np.ndarray | None = None
+            q99: np.ndarray | None = None
+
+        class _DataTransformFn:
+            pass
+
+        class _Normalize(_DataTransformFn):
+            def __init__(self, norm_stats, *, use_quantiles=False):
+                self.norm_stats = norm_stats
+                self.use_quantiles = use_quantiles
+
+            def __call__(self, data):
+                out = dict(data)
+                for key, stats in self.norm_stats.items():
+                    if key in out:
+                        out[key] = self._normalize_quantile(out[key], stats)
+                return out
+
+        class _Unnormalize(_DataTransformFn):
+            def __init__(self, norm_stats, *, use_quantiles=False):
+                self.norm_stats = norm_stats
+                self.use_quantiles = use_quantiles
+
+            def __call__(self, data):
+                out = dict(data)
+                for key, stats in self.norm_stats.items():
+                    if key in out:
+                        out[key] = self._unnormalize_quantile(out[key], stats)
+                return out
+
+        transforms_mod.DataTransformFn = _DataTransformFn
+        transforms_mod.Normalize = _Normalize
+        transforms_mod.Unnormalize = _Unnormalize
+        transforms_mod.NormStats = _NormStats
+        openpi_mod.transforms = transforms_mod
+        monkeypatch.setitem(sys.modules, "openpi", openpi_mod)
+        monkeypatch.setitem(sys.modules, "openpi.transforms", transforms_mod)
+        monkeypatch.delitem(
+            sys.modules,
+            "rlinf.models.embodiment.openpi.policies.bench2dex_policy",
+            raising=False,
+        )
+        norm_stats_cls = _NormStats
+    else:
+        from openpi.shared import normalize
+
+        norm_stats_cls = normalize.NormStats
 
     from rlinf.models.embodiment.openpi.policies.bench2dex_policy import (
         Bench2DexInputs,
         Bench2DexNormalize,
+        Bench2DexOutputs,
         Bench2DexUnnormalize,
     )
 
@@ -2124,8 +2219,12 @@ def test_bench2dex_inputs_clips_out_of_range_float_images():
             "observation/extra_view_image": frame[None, ...],
             "observation/wrist_image": np.stack([frame, frame], axis=0),
             "observation/state": np.zeros(2, dtype=np.float32),
+            "prompt": "load the box",
+            "actions": np.ones((3, 2), dtype=np.float32),
         }
     )
+    assert packed["prompt"] == "load the box"
+    assert packed["actions"].shape == (3, 2)
     for image in packed["image"].values():
         assert image.dtype == np.uint8
         assert image[0, 0].tolist() == [0, 127, 255]
@@ -2141,10 +2240,15 @@ def test_bench2dex_inputs_clips_out_of_range_float_images():
             }
         )
 
-    # Bench2DexNormalize and Bench2DexUnnormalize must both preserve padded
-    # coordinates beyond stats width.
+    outputs = Bench2DexOutputs(action_dim=2)
+    sliced = outputs({"actions": np.array([[1.0, 2.0, 99.0, -5.0]], dtype=np.float32)})
+    np.testing.assert_allclose(sliced["actions"], [[1.0, 2.0]])
+    with pytest.raises(ValueError, match="below environment width"):
+        outputs({"actions": np.zeros((1, 1), dtype=np.float32)})
+
+    # Bench2DexNormalize and Bench2DexUnnormalize preserve padded coordinates.
     stats = {
-        "state": normalize.NormStats(
+        "state": norm_stats_cls(
             mean=np.zeros(2),
             std=np.ones(2),
             q01=np.array([-2.0, 1.0]),
@@ -2173,8 +2277,8 @@ def test_bench2dex_dataconfig_clears_top_level_norm_stats_and_validates_keys(
     from rlinf.models.embodiment.openpi.dataconfig.bench2dex_dataconfig import (
         Bench2DexDataConfig,
     )
-    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
     from rlinf.models.embodiment.openpi.transforms.pipeline import (
+        apply_openpi_model_overrides,
         build_openpi_transforms,
     )
 
@@ -2209,39 +2313,34 @@ def test_bench2dex_dataconfig_clears_top_level_norm_stats_and_validates_keys(
     normalize.save(stats_dir, {"state": stat, "actions": stat})
     data_cfg = factory.create(tmp_path, upstream_model)
     assert data_cfg.norm_stats == {}
-    # An external Normalize(data_cfg.norm_stats) must be a no-op so state is not normalized twice.
     noop = transforms.Normalize(data_cfg.norm_stats, use_quantiles=True)
     sample = {"state": np.array([0.5, 1.0], dtype=np.float32)}
     np.testing.assert_allclose(noop(sample)["state"], sample["state"])
 
-    runtime_cfg = Pi0Config(
-        pi05=True,
-        action_dim=4,
-        action_horizon=2,
-        max_token_len=48,
-        discrete_state_input=True,
+    # Standalone get_openpi_config("pi05_bench2dex", model_path=...) works for
+    # SFT/co-training callers without passing runtime_model_config or action_dim.
+    standalone = get_openpi_config("pi05_bench2dex", model_path=str(tmp_path))
+    standalone_data = standalone.data.create(standalone.assets_dirs, standalone.model)
+    assert standalone_data.norm_stats == {}
+    assert standalone.model.max_token_len == 280
+    assert (
+        apply_openpi_model_overrides(
+            standalone.model, {"max_token_len": 200}
+        ).max_token_len
+        == 280
     )
-    # Generic template default (200 for pi05) preserves pi05_bench2dex's 280.
-    resolved_default = get_openpi_config(
-        "pi05_bench2dex",
-        runtime_model_config=runtime_cfg,
-        action_env_dim=2,
+    assert (
+        apply_openpi_model_overrides(
+            standalone.model, {"max_token_len": 320}
+        ).max_token_len
+        == 320
     )
-    assert resolved_default.model.max_token_len == 280
-    resolved_explicit = get_openpi_config(
-        "pi05_bench2dex",
-        runtime_model_config=Pi0Config(
-            pi05=True, action_dim=4, action_horizon=2, max_token_len=320
-        ),
-        action_env_dim=2,
-    )
-    assert resolved_explicit.model.max_token_len == 320
 
     in_t, out_t = build_openpi_transforms(
         "",
         "pi05_bench2dex",
         data_kwargs={"norm_stats_path": str(stats_dir / "norm_stats.json")},
-        runtime_model_config=runtime_cfg,
+        model_overrides={"action_dim": 4, "action_horizon": 2, "max_token_len": 200},
         action_env_dim=2,
         use_model_path_assets=False,
     )

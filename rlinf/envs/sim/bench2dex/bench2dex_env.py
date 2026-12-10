@@ -31,7 +31,7 @@ from rlinf.utils.nested_dict_process import cat_list_of_dict_tensor
 from .evaluation import Bench2DexResults, normalize_profile
 from .runtime import make_bench2dex_runtime
 from .spec import Bench2DexSpec
-from .venv import Bench2DexSubprocEnvWorker, Bench2DexVectorEnv
+from .venv import Bench2DexSubprocEnvWorker, Bench2DexVectorEnv, _close_workers
 
 
 class Bench2DexEnv(gym.Env):
@@ -94,11 +94,6 @@ class Bench2DexEnv(gym.Env):
         if params.get("output_dir"):
             params["output_dir"] = str(
                 Path(params["output_dir"]).expanduser().resolve()
-            )
-        tactile_cfg = params.get("tactile")
-        if isinstance(tactile_cfg, dict) and tactile_cfg.get("sensor_map_dir"):
-            tactile_cfg["sensor_map_dir"] = str(
-                Path(tactile_cfg["sensor_map_dir"]).expanduser().resolve()
             )
         raw_start_episode = params.get("start_episode")
         start_episode = 1 if raw_start_episode is None else raw_start_episode
@@ -206,9 +201,8 @@ class Bench2DexEnv(gym.Env):
         except BaseException:
             if self.env is not None:
                 self.env.close()
-            else:
-                for worker in workers:
-                    worker.close()
+            elif workers:
+                _close_workers(workers)
             self.env = None
             raise
 
@@ -234,16 +228,6 @@ class Bench2DexEnv(gym.Env):
                 obs[field] = torch.stack(
                     [torch.as_tensor(images[name]) for name in cameras]
                 ).unsqueeze(0)
-        if "tactile" in raw:
-            tactile = raw["tactile"]
-            obs["tactile"] = {
-                "site_names": [list(tactile["site_names"])],
-                **{
-                    key: torch.as_tensor(value).unsqueeze(0)
-                    for key, value in tactile.items()
-                    if key != "site_names"
-                },
-            }
         return obs
 
     def _batch_obs(self, env_ids) -> dict:
@@ -335,9 +319,16 @@ class Bench2DexEnv(gym.Env):
         return info
 
     def reset(
-        self, seed: int | None = None, env_ids=None, reset_state_ids=None
+        self,
+        seed: int | None = None,
+        options: dict | None = None,
+        env_ids=None,
+        reset_state_ids=None,
     ) -> tuple[dict, dict]:
         """Reset selected scenes and return their batch in the requested order."""
+        del options
+        if self._closed:
+            raise RuntimeError("Cannot restart a closed Bench2Dex environment")
         ids = (
             list(range(self.num_envs))
             if env_ids is None
@@ -356,6 +347,7 @@ class Bench2DexEnv(gym.Env):
             raise ValueError(
                 f"Expected unique env_ids in [0,{self.num_envs}), got {ids}"
             )
+        self._start_envs()
         if (
             self.is_eval
             and len(ids) == self.num_envs
@@ -366,15 +358,13 @@ class Bench2DexEnv(gym.Env):
             if self.results is not None:
                 self.results = self._make_results()
             self._episode_indices = list(self._initial_episode_indices)
-            if self.env is not None:
-                for env_id, episode_index in enumerate(self._episode_indices):
-                    self.env.set_env_attr("episode_index", episode_index, id=env_id)
+            for env_id, episode_index in enumerate(self._episode_indices):
+                self.env.set_env_attr("episode_index", episode_index, id=env_id)
             if self.use_fixed_reset_state_ids:
                 self._next_reset_state_id = self._initial_reset_state_id
                 self.update_reset_state_ids()
         if reset_state_ids is None and self.use_fixed_reset_state_ids:
             reset_state_ids = self.reset_state_ids[ids]
-        self._start_envs()
         observations, infos = self.env.reset(
             id=ids, seed=seed, reset_state_ids=reset_state_ids
         )
@@ -405,6 +395,8 @@ class Bench2DexEnv(gym.Env):
         return self._execute_chunk(actions, auto_reset=self.auto_reset)
 
     def _execute_chunk(self, actions, *, auto_reset: bool) -> tuple:
+        if self._closed:
+            raise RuntimeError("Cannot restart a closed Bench2Dex environment")
         positions = (
             torch.as_tensor(actions).detach().to(dtype=torch.float32).cpu().numpy()
         )
@@ -448,7 +440,7 @@ class Bench2DexEnv(gym.Env):
                 self._infos[i] = info
                 self._terminated[i], self._truncated[i] = bool(term), bool(trunc)
                 rewards[i, t] = float(reward) * self.reward_coef
-                valid[i, t] = info["action_steps"] > 0
+                valid[i, t] = True
                 if t == 0 and valid[i, t]:
                     self.policy_queries[i] += 1
                 if self.query_at_success[i] is None and info["success_once"]:
@@ -468,12 +460,11 @@ class Bench2DexEnv(gym.Env):
                         self._round_episodes_completed += 1
             if not self.skip_intermediate_renders or t == count - 1:
                 observations.append(self._batch_obs(all_ids))
-            finished_scope = (
-                newly_finished if (self.is_eval or self.auto_reset) else None
-            )
-            info = self._wrap_info(all_ids, finished_env_ids=finished_scope)
-            info["action_steps"] = valid[:, t].to(torch.int64)
-            infos.append(info)
+                finished_scope = (
+                    newly_finished if (self.is_eval or self.auto_reset) else None
+                )
+                info = self._wrap_info(all_ids, finished_env_ids=finished_scope)
+                infos.append(info)
             terminated[:, t] = self._terminated
             truncated[:, t] = self._truncated
         done = terminated.any(dim=1) | truncated.any(dim=1)
@@ -486,7 +477,6 @@ class Bench2DexEnv(gym.Env):
             observations[-1] = self._batch_obs(ids)
             infos[-1] = dict(
                 self._wrap_info(ids),
-                action_steps=valid[:, -1].to(torch.int64),
                 final_observation=final_obs,
                 final_info=final_info,
                 _final_observation=done.clone(),

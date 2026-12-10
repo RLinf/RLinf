@@ -119,6 +119,9 @@ Benchmark 环境变量
    * - Benchmark
      - 环境变量
      - 说明
+   * - Bench2Dex
+     - ``BENCH2DEX_PATH``、``BENCH2DEX_ASSETS_PATH``、``BENCH2DEX_ANCHOR_DIR``、``BENCH2DEX_PI05_PATH``
+     - 详见 :doc:`../../examples/embodied/bench2dex`
    * - RoboTwin
      - ``ROBOTWIN_PATH=/path/to/RoboTwin``、``ROBOT_PLATFORM=ALOHA``
      - RoboTwin 仓库路径

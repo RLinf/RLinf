@@ -52,6 +52,25 @@ from .spec import (
 )
 
 
+def _resolve_physical_gpu(device: str) -> int:
+    """Map a visible CUDA ordinal to the physical GPU index used by Vulkan."""
+    if not device.startswith("cuda"):
+        return 0
+    ordinal = int(device.split(":")[1]) if ":" in device else 0
+    if ordinal < 0:
+        raise ValueError(f"Expected nonnegative CUDA ordinal, found {ordinal}")
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible:
+        devices = [entry.strip() for entry in visible.split(",") if entry.strip()]
+        if devices and all(entry.isdigit() for entry in devices):
+            if ordinal >= len(devices):
+                raise ValueError(
+                    f"Device {device} is outside CUDA_VISIBLE_DEVICES={visible}"
+                )
+            return int(devices[ordinal])
+    return ordinal
+
+
 def launch_bench2dex_app(
     config: dict,
     spec: Bench2DexSpec,
@@ -69,6 +88,8 @@ def launch_bench2dex_app(
     # Upstream uses top-level packages and relative resources inside this child.
     sys.path.insert(0, str(spec.source_path))
     os.chdir(spec.source_path)
+    for key in ("ISAAC_PATH", "EXP_PATH", "CARB_APP_PATH"):
+        os.environ.pop(key, None)
     from argparse import Namespace
 
     from isaaclab.app import AppLauncher
@@ -92,12 +113,17 @@ def launch_bench2dex_app(
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(user_config, target)
 
+        device = config.get("device") or "cuda:0"
+        physical_gpu = _resolve_physical_gpu(device)
         launcher_args = Namespace(
             headless=True,
             enable_cameras=True,
-            device=config.get("device") or "cuda:0",
+            device=device,
             renderer="RaytracedLighting",
-            kit_args=f"--portable-root {shlex.quote(str(kit_root))}",
+            kit_args=(
+                f"--portable-root {shlex.quote(str(kit_root))} "
+                f"--/renderer/activeGpu={physical_gpu}"
+            ),
         )
         configure_headless_camera_parity_experience(
             launcher_args, log_prefix="bench2dex"
@@ -129,13 +155,6 @@ def make_bench2dex_runtime(
 ) -> Bench2DexRuntime:
     """Launch an application and its independent scene runtime."""
     config = dict(config)
-    tactile_cfg = config.get("tactile")
-    if isinstance(tactile_cfg, dict) and tactile_cfg.get("sensor_map_dir"):
-        tactile_cfg = dict(tactile_cfg)
-        tactile_cfg["sensor_map_dir"] = str(
-            Path(tactile_cfg["sensor_map_dir"]).expanduser().resolve()
-        )
-        config["tactile"] = tactile_cfg
     spec = Bench2DexSpec.from_config(config)
     episodes = load_episodes(config)
     app, kit_root = launch_bench2dex_app(config, spec, shard)
@@ -177,10 +196,6 @@ def create_bench2dex_simulation(spec: Bench2DexSpec, device: str):
 class Bench2DexRuntime:
     """Own and advance one independent scene and its application."""
 
-    kit_root: Path | None = None
-    _mimic_count: int | None = None
-    _collect_cameras: dict | None = None
-
     def __init__(
         self,
         config: dict,
@@ -220,11 +235,18 @@ class Bench2DexRuntime:
         self.episode_stride = shards
         self.device = config.get("device") or "cuda:0"
         self.early_stop = bool(config.get("early_stop", True))
-        self.runtime = self.camera_rig = self.contact_reader = self.tactile_rig = None
+        raw_coef = config.get("success_reward_coef", 1.0)
+        if isinstance(raw_coef, bool):
+            raise ValueError("Expected a finite nonnegative success_reward_coef")
+        self.success_reward_coef = float(raw_coef)
+        if not math.isfinite(self.success_reward_coef) or self.success_reward_coef < 0:
+            raise ValueError("Expected a finite nonnegative success_reward_coef")
+        self.kit_root: Path | None = None
+        self.runtime = self.camera_rig = self.contact_reader = None
         self._last_transition = None
         self._closed = False
-        self._mimic_count = None
-        self._collect_cameras = None
+        self._mimic_count: int | None = None
+        self._collect_cameras: dict | None = None
         with spec.task_path.open() as stream:
             self.task = resolve_sample_paths(
                 yaml.safe_load(stream), str(spec.assets_path)
@@ -413,9 +435,6 @@ class Bench2DexRuntime:
         self.control_steps = self.physics_steps = 0
         self.success_once = self.terminated = self.truncated = False
         self.episode_return = 0.0
-        self.success_reward_coef = float(self.config.get("success_reward_coef", 1.0))
-        if not math.isfinite(self.success_reward_coef) or self.success_reward_coef < 0:
-            raise ValueError("Expected a finite nonnegative success_reward_coef")
         self._last_transition = None
 
     def _set_action(self, action) -> dict:
@@ -485,7 +504,7 @@ class Bench2DexRuntime:
         self.truncated = (
             self.control_steps >= self.spec.max_control_steps and not self.terminated
         )
-        info = dict(self._info(), action_steps=1)
+        info = self._info()
         if self.terminated or self.truncated:
             info["metrics"] = dataclasses.asdict(
                 self.metrics.finalize(
@@ -519,58 +538,11 @@ class Bench2DexRuntime:
             for name in self.spec.camera_names
         }
         qpos = self._joint_positions()
-        obs = {
+        return {
             "images": images,
             "state": select_active(qpos, self.dof).astype(np.float32),
             "instruction": self.task["description"],
         }
-        if self.tactile_rig is not None:
-            capture = self.tactile_rig.capture(dt=self.spec.physics_dt)
-            sites = tuple(self.tactile_rig.site_names)
-            shape = (self.tactile_rig.image_size, self.tactile_rig.image_size)
-            tactile = {"site_names": list(sites)}
-            if sites:
-                for field, dtype in (
-                    ("tacmap", np.uint8),
-                    ("distance_along_normal_m", np.float32),
-                    ("contact_mask", bool),
-                ):
-                    maps = capture[field]
-                    tactile[field] = np.stack(
-                        [
-                            np.asarray(
-                                np.zeros(shape, dtype=dtype)
-                                if maps.get(site) is None
-                                else maps[site],
-                                dtype=dtype,
-                            )
-                            for site in sites
-                        ]
-                    ).copy()
-            else:
-                tactile["tacmap"] = np.zeros((0, *shape), dtype=np.uint8)
-                tactile["distance_along_normal_m"] = np.zeros(
-                    (0, *shape), dtype=np.float32
-                )
-                tactile["contact_mask"] = np.zeros((0, *shape), dtype=bool)
-            tactile["valid"] = np.array(
-                [capture["tacmap"].get(site) is not None for site in sites], dtype=bool
-            )
-            tactile["depth_valid"] = np.array(
-                [
-                    capture["distance_along_normal_m"].get(site) is not None
-                    for site in sites
-                ],
-                dtype=bool,
-            )
-            tactile["contact_valid"] = np.array(
-                [capture["contact_mask"].get(site) is not None for site in sites],
-                dtype=bool,
-            )
-            tactile["max_distance_m"] = np.float32(self.tactile_rig.max_distance)
-            tactile["resolution_step"] = np.int64(self.tactile_rig.resolution_step)
-            obs["tactile"] = tactile
-        return obs
 
     def _info(self) -> dict:
         return {
@@ -601,7 +573,6 @@ class Bench2DexRuntime:
     def reset(
         self,
         seed: int | None = None,
-        env_ids=None,
         *,
         reset_state_id: int | None = None,
     ) -> tuple[dict, dict]:
@@ -618,19 +589,6 @@ class Bench2DexRuntime:
         )
         from utils.runtime_helpers import classify_interactive_objects
 
-        if env_ids is not None:
-            raw_ids = (
-                env_ids.detach().cpu().numpy()
-                if hasattr(env_ids, "detach")
-                else env_ids
-            )
-            flat_ids = list(np.asarray(raw_ids).reshape(-1))
-            if (
-                len(flat_ids) != 1
-                or isinstance(flat_ids[0], (bool, np.bool_))
-                or flat_ids[0] != 0
-            ):
-                raise ValueError("A Bench2Dex process contains only environment 0")
         if reset_state_id is not None and (
             isinstance(reset_state_id, (bool, np.bool_))
             or not isinstance(reset_state_id, (int, np.integer))
@@ -687,22 +645,6 @@ class Bench2DexRuntime:
             ).robot_articulation,
             camera_generalization_sample=sample,
         )
-        tactile_config = self.config.get("tactile") or {}
-        if tactile_config.get("enabled", False):
-            from collector.tacmap_rig import TacMapRig, build_tacmap_raycast_targets
-
-            paths, body_types = build_tacmap_raycast_targets(
-                self.runtime.get("object_prim_paths", {}),
-                self.runtime.get("object_body_types", {}),
-            )
-            self.tactile_rig = TacMapRig(
-                robot_key=self.spec.robot_key,
-                object_prim_paths=paths,
-                object_body_types=body_types,
-                resolution_step=int(tactile_config.get("resolution_step", 1)),
-                max_distance=float(tactile_config.get("max_distance_m", 0.015)),
-                sensor_map_dir=tactile_config.get("sensor_map_dir"),
-            )
         groups, self.controlled, _, _, self.targets = initialize_scene_runtime_state(
             sim=self.sim,
             physics_dt=self.spec.physics_dt,
@@ -717,8 +659,6 @@ class Bench2DexRuntime:
             raise RuntimeError("Bench2Dex scene did not create global_robot")
         self.camera_rig.set_robot_articulation(self.robot)
         self.camera_rig.initialize_after_reset()
-        if self.tactile_rig is not None:
-            self.tactile_rig.initialize_after_reset(self.robot)
         self._configure_episode()
         for _ in range(5):
             self.sim.render()
@@ -773,15 +713,6 @@ class Bench2DexRuntime:
             {name: frames[name].rgb for name in self.spec.camera_names}
         )
 
-    def step(self, action) -> tuple:
-        """Execute one active joint target using the chunk execution path."""
-        action = np.asarray(action).reshape(1, -1)
-        transitions = self.chunk_step(action)
-        if transitions:
-            return transitions[0]
-        obs, _, terminated, truncated, info = self._last_transition
-        return obs, 0.0, terminated, truncated, dict(info, action_steps=0)
-
     def chunk_step(
         self, actions, *, capture_intermediate_observations: bool = True
     ) -> list[tuple]:
@@ -813,8 +744,8 @@ class Bench2DexRuntime:
         return transitions
 
     def _clear_scene(self) -> None:
-        rigs = (self.camera_rig, self.tactile_rig, self.contact_reader)
-        self.camera_rig = self.tactile_rig = self.contact_reader = None
+        rigs = (self.camera_rig, self.contact_reader)
+        self.camera_rig = self.contact_reader = None
         try:
             _close_all(rig for rig in rigs if rig is not None)
         finally:

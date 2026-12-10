@@ -65,8 +65,6 @@ env:
     enable_offload: true
     rollout_epoch: 4
     total_num_envs: 32
-    auto_reset: false
-    ignore_terminations: false
     skip_intermediate_renders: true
     seed: 0
     is_eval: false
@@ -89,8 +87,6 @@ env:
     enable_offload: true
     rollout_epoch: 1
     total_num_envs: 32
-    auto_reset: false
-    ignore_terminations: false
     skip_intermediate_renders: true
     seed: 0
     is_eval: true
@@ -135,11 +131,8 @@ actor:
     openpi:
       embed_dtype: bf16
       model_action_dim: 40
-      task: rl
-      noise_method: flow_sde
       noise_level: 0.3
       stochastic_step_range: [0, 5]
-      train_expert_only: true
       value_after_vlm: true
   optim:
     lr: 2.0e-6

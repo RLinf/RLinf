@@ -418,6 +418,9 @@ class AccumulatorOutput(TrajectoryOutput):
         self._accumulators: dict[
             CollectionScope, dict[SourceID, TrajectoryAccumulator]
         ] = {}
+        self._pending_chunks: dict[
+            CollectionScope, dict[SourceID, dict[tuple[int, int], JoinedChunk]]
+        ] = {}
         self._collect_prev_infos = cfg.rollout.get("collect_prev_infos", True)
         self._collect_transitions = cfg.rollout.get("collect_transitions", False)
         self._enable_prefix = cfg.algorithm.get("loss_type") in {
@@ -444,7 +447,7 @@ class AccumulatorOutput(TrajectoryOutput):
         # A scope is the smallest set that must complete before output is safe.
         scope = self._scope(chunk.key)
         accumulators = self._accumulators.setdefault(scope, {})
-        accumulator = accumulators.setdefault(
+        accumulators.setdefault(
             chunk.source,
             TrajectoryAccumulator(
                 max_episode_length=self._geometry.spec(
@@ -452,7 +455,10 @@ class AccumulatorOutput(TrajectoryOutput):
                 ).cfg.max_episode_steps
             ),
         )
-        self._append_chunk(accumulator, chunk)
+        pending = self._pending_chunks.setdefault(scope, {}).setdefault(
+            chunk.source, {}
+        )
+        pending[(chunk.key.epoch_id, chunk.key.chunk_id)] = chunk
         self._completed_keys.add(chunk.key)
 
         if self._scope_key_count(scope) != self._expected_key_count(scope):
@@ -462,6 +468,12 @@ class AccumulatorOutput(TrajectoryOutput):
                 f"Expected {self._expected_accumulator_count} accumulators, but got "
                 f"{len(accumulators)}."
             )
+
+        scope_chunks = self._pending_chunks.pop(scope)
+        for source, source_chunks in scope_chunks.items():
+            accumulator = accumulators[source]
+            for _, ordered_chunk in sorted(source_chunks.items()):
+                self._append_chunk(accumulator, ordered_chunk)
 
         outputs = list(self._flush(accumulators))
         del self._accumulators[scope]
@@ -793,10 +805,12 @@ class TrajectoryAccumulator:
 
     max_episode_length: int = 0
     steps: list[TrajectoryStep] = field(default_factory=list, repr=False)
-    _last_chunk_key: tuple[int, int] | None = field(
-        default=None, init=False, repr=False
+    _last_chunk_by_epoch: dict[int, int] = field(
+        default_factory=dict, init=False, repr=False
     )
-    _epoch_done: torch.Tensor | None = field(default=None, init=False, repr=False)
+    _epoch_dones: dict[int, torch.Tensor | None] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def append(
         self,
@@ -813,29 +827,30 @@ class TrajectoryAccumulator:
         if key.chunk_id == 0:
             init_done = initial_dones.any(dim=-1) if initial_dones is not None else None
             if init_done is not None and step_done is not None:
-                self._epoch_done = init_done | step_done
+                self._epoch_dones[key.epoch_id] = init_done | step_done
             else:
-                self._epoch_done = step_done if step_done is not None else init_done
+                self._epoch_dones[key.epoch_id] = (
+                    step_done if step_done is not None else init_done
+                )
         elif step_done is not None:
-            self._epoch_done = (
-                step_done
-                if self._epoch_done is None
-                else (self._epoch_done | step_done)
+            prev_done = self._epoch_dones.get(key.epoch_id)
+            self._epoch_dones[key.epoch_id] = (
+                step_done if prev_done is None else (prev_done | step_done)
             )
-        self._last_chunk_key = (key.epoch_id, key.chunk_id)
+        self._last_chunk_by_epoch[key.epoch_id] = key.chunk_id
 
     def previous_dones_for(self, chunk: JoinedChunk) -> torch.Tensor | None:
         """Return cumulative done flags preceding ``chunk`` in this epoch."""
         if chunk.key.chunk_id == 0:
             initial = chunk.env.initial_transition
             return initial.dones if initial is not None else None
-        expected = (chunk.key.epoch_id, chunk.key.chunk_id - 1)
-        if self._last_chunk_key != expected:
+        if self._last_chunk_by_epoch.get(chunk.key.epoch_id) != chunk.key.chunk_id - 1:
             raise ValueError(
                 f"Expected chunk {chunk.key.chunk_id - 1} before "
                 f"chunk {chunk.key.chunk_id} for {chunk.key}."
             )
-        return None if self._epoch_done is None else self._epoch_done[:, None]
+        epoch_done = self._epoch_dones.get(chunk.key.epoch_id)
+        return None if epoch_done is None else epoch_done[:, None]
 
     def assign_history_rewards(
         self,
@@ -856,8 +871,8 @@ class TrajectoryAccumulator:
     def clear(self) -> None:
         """Discard retained steps while preserving configuration."""
         self.steps.clear()
-        self._last_chunk_key = None
-        self._epoch_done = None
+        self._last_chunk_by_epoch.clear()
+        self._epoch_dones.clear()
 
 
 class LeRobotFrameConverter:

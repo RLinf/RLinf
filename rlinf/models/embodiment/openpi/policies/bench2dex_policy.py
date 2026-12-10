@@ -74,32 +74,19 @@ class Bench2DexInputs(transforms.DataTransformFn):
     action_dim: int
 
     def __call__(self, data: dict) -> dict:
-        if "images" in data:
-            # Native Bench2Dex samples use these four upstream camera names.
-            frames = tuple(
-                data["images"][key]
-                for key in (
-                    "cam_stereo_left",
-                    "cam_stereo_right",
-                    "cam_wrist_left",
-                    "cam_wrist_right",
-                )
+        state = np.asarray(data["observation/state"], dtype=np.float32)
+        extra = np.asarray(data["observation/extra_view_image"])
+        wrists = np.asarray(data["observation/wrist_image"])
+        if (
+            extra.ndim != 4
+            or extra.shape[0] != 1
+            or wrists.ndim != 4
+            or wrists.shape[0] != 2
+        ):
+            raise ValueError(
+                "Bench2Dex pi05 expects one extra stereo view and two wrist views"
             )
-            state = np.asarray(data["state"], dtype=np.float32)
-        else:
-            state = np.asarray(data["observation/state"], dtype=np.float32)
-            extra = np.asarray(data["observation/extra_view_image"])
-            wrists = np.asarray(data["observation/wrist_image"])
-            if (
-                extra.ndim != 4
-                or extra.shape[0] != 1
-                or wrists.ndim != 4
-                or wrists.shape[0] != 2
-            ):
-                raise ValueError(
-                    "Bench2Dex pi05 expects one extra stereo view and two wrist views"
-                )
-            frames = (data["observation/image"], extra[0], wrists[0], wrists[1])
+        frames = (data["observation/image"], extra[0], wrists[0], wrists[1])
         if state.shape != (self.action_dim,):
             raise ValueError(
                 f"Expected Bench2Dex state ({self.action_dim},), got {state.shape}"

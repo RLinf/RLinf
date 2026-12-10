@@ -49,28 +49,29 @@ def normalize_profile(profile: str) -> str:
         raise ValueError(f"Expected a Bench2Dex channel, got {profile!r}") from exc
 
 
+def _nested_mapping(config: dict, *path: str) -> dict:
+    value = config
+    for key in path:
+        if not isinstance(value.get(key), dict):
+            value[key] = {}
+        value = value[key]
+    return value
+
+
 def configure_profile(raw: dict, profile: str) -> dict:
     """Apply the axis switches and perturbation ranges from native run_policy.py."""
     profile = normalize_profile(profile)
     config = copy.deepcopy(raw)
 
-    def mapping(*path):
-        value = config
-        for key in path:
-            if not isinstance(value.get(key), dict):
-                value[key] = {}
-            value = value[key]
-        return value
-
     invariant = [
-        mapping("appearance", "background"),
-        mapping("appearance", "table_surface"),
-        mapping("appearance", "light"),
-        mapping("clutter", "tabletop"),
-        mapping("spatial", "camera"),
+        _nested_mapping(config, "appearance", "background"),
+        _nested_mapping(config, "appearance", "table_surface"),
+        _nested_mapping(config, "appearance", "light"),
+        _nested_mapping(config, "clutter", "tabletop"),
+        _nested_mapping(config, "spatial", "camera"),
     ]
-    object_pose = mapping("spatial", "object_pose")
-    table_height = mapping("spatial", "table_height")
+    object_pose = _nested_mapping(config, "spatial", "object_pose")
+    table_height = _nested_mapping(config, "spatial", "table_height")
     covariant = [object_pose, table_height]
     for axis in invariant + covariant:
         axis["enabled"] = False
@@ -100,7 +101,7 @@ def apply_asset_split(raw: dict, split: str) -> dict:
         ("appearance", "table_surface"),
         ("clutter", "tabletop"),
     ):
-        config[category][axis]["asset_split"] = split
+        _nested_mapping(config, category, axis)["asset_split"] = split
     return config
 
 

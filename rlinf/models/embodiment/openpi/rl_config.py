@@ -58,9 +58,7 @@ class Pi0RLConfig:
     @classmethod
     def from_model_config(cls, cfg: Any) -> Pi0RLConfig:
         """Read the model configuration used by both actor and rollout."""
-        model_cfg = (
-            cfg.get("openpi") if hasattr(cfg, "get") else getattr(cfg, "openpi", None)
-        )
+        model_cfg = cfg.get("openpi")
         if model_cfg is None:
             raise ValueError("Expected openpi config mapping, got None")
         step_range = model_cfg.get("stochastic_step_range")

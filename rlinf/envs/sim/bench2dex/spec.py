@@ -82,8 +82,10 @@ class Bench2DexSpec:
             raise ValueError(f"Invalid named joint layout for {robot_key!r}")
         dt = float(config["physics_dt"])
         decimation = int(config["control_decimation"])
-        if dt <= 0 or decimation <= 0:
-            raise ValueError("physics_dt and control_decimation must be positive")
+        if not math.isfinite(dt) or dt <= 0 or decimation <= 0:
+            raise ValueError(
+                "physics_dt must be finite and positive, and control_decimation must be positive"
+            )
         budget = config.get("max_control_steps")
         if budget is None:
             expert_steps = task_data["metrics"].get("expert_time_step")
@@ -221,6 +223,18 @@ def validate_bench2dex_env_cfg(
         OmegaConf.to_container(env_cfg.init_params, resolve=True),
         fallback_control_steps=env_cfg.get("max_episode_steps"),
     )
+    raw_success_reward_coef = env_cfg.init_params.get("success_reward_coef", 1.0)
+    if isinstance(raw_success_reward_coef, bool):
+        raise ValueError(
+            "Expected a finite nonnegative success_reward_coef, "
+            f"got {raw_success_reward_coef!r}"
+        )
+    success_reward_coef = float(raw_success_reward_coef)
+    if not math.isfinite(success_reward_coef) or success_reward_coef < 0:
+        raise ValueError(
+            "Expected a finite nonnegative success_reward_coef, "
+            f"got {raw_success_reward_coef!r}"
+        )
     raw_start_episode = env_cfg.init_params.get("start_episode", 1)
     start_episode = 1 if raw_start_episode is None else raw_start_episode
     if (
@@ -275,7 +289,6 @@ def validate_bench2dex_env_cfg(
         needs_per_action_observations = (
             OmegaConf.select(env_cfg, "video_cfg.save_video", default=False)
             or OmegaConf.select(env_cfg, "data_collection.enabled", default=False)
-            or OmegaConf.select(env_cfg, "init_params.tactile.enabled", default=False)
             or (
                 reward_cfg.get("use_reward_model", False)
                 and not reward_cfg.get("standalone_realworld", False)
@@ -283,7 +296,7 @@ def validate_bench2dex_env_cfg(
         )
         if needs_per_action_observations:
             raise ValueError(
-                "Bench2Dex video, data collection, tactile sensors and external "
+                "Bench2Dex video, data collection, and external "
                 "reward models require skip_intermediate_renders=false"
             )
     if split == "train":

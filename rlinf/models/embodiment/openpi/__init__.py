@@ -290,7 +290,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
 
 def _freeze_after_load(model, task: str) -> None:
     """Freeze after weights load so ``requires_grad`` is the post-load truth."""
-    if task == "rl" and getattr(model, "rl_cfg", None) is not None:
+    if task == "rl":
         if model.rl_cfg.train_expert_only:
             frozen = model.freeze_vlm()
             logger.info(
@@ -392,24 +392,10 @@ def _resolve_action_horizon_and_chunk(cfg, model_cfg) -> tuple[int, int]:
 
 def resolve_num_steps(cfg: Any) -> int:
     """Read denoising steps, preferring ``openpi.num_steps`` over ``num_steps``."""
-    openpi_cfg = (
-        cfg.get("openpi") if hasattr(cfg, "get") else getattr(cfg, "openpi", None)
-    )
-    num_steps = (
-        None
-        if openpi_cfg is None
-        else (
-            openpi_cfg.get("num_steps")
-            if hasattr(openpi_cfg, "get")
-            else getattr(openpi_cfg, "num_steps", None)
-        )
-    )
+    openpi_cfg = cfg.get("openpi")
+    num_steps = None if openpi_cfg is None else openpi_cfg.get("num_steps")
     if num_steps is None:
-        num_steps = (
-            cfg.get("num_steps")
-            if hasattr(cfg, "get")
-            else getattr(cfg, "num_steps", None)
-        )
+        num_steps = cfg.get("num_steps")
     if isinstance(num_steps, bool) or not isinstance(num_steps, int) or num_steps < 1:
         raise ValueError(f"Expected positive integer num_steps, got {num_steps!r}")
     return num_steps
@@ -495,6 +481,7 @@ def _shared_openpi_model_overrides(model, cfg) -> dict[str, Any]:
         "pi05": bool(model.pi05),
         "action_dim": int(model.action_dim),
         "action_horizon": int(model.action_horizon),
+        "discrete_state_input": bool(model_cfg.discrete_state_input),
         "paligemma_variant": model_cfg.paligemma_variant,
         "action_expert_variant": model_cfg.action_expert_variant,
     }
@@ -537,7 +524,6 @@ def _install_env_ios(model, cfg) -> None:
             config_name,
             data_kwargs=data_kwargs or None,
             model_overrides=shared_overrides,
-            runtime_model_config=model._config,
             action_env_dim=action_env_dim,
             use_model_path_assets=False,
         )
@@ -558,15 +544,14 @@ def _install_env_ios(model, cfg) -> None:
 def _install_transforms(model, cfg, config_name: str, model_config):
     from rlinf.models.embodiment.openpi.transforms.pipeline import (
         build_openpi_transforms,
-        extract_openpi_model_overrides,
     )
 
+    del model_config
     input_transforms, output_transforms = build_openpi_transforms(
         cfg.model_path,
         config_name,
         data_kwargs=_resolve_data_kwargs(cfg),
-        model_overrides=extract_openpi_model_overrides(getattr(cfg, "openpi", None)),
-        runtime_model_config=model_config,
+        model_overrides=_shared_openpi_model_overrides(model, cfg),
         action_env_dim=model.action_env_dim,
     )
     model.setup_transforms(input_transforms, output_transforms)

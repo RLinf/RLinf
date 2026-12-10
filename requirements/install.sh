@@ -1203,20 +1203,25 @@ apply_env_default_torch() {
 # resolves the ROCm version these indexes are named after.
 apply_env_torch_source() {
     case "$ENV_NAME:$PLATFORM" in
-        bench2dex:nvidia)
+        bench2dex:*)
+            check_bench2dex_prereqs
             # Bench2Dex publishes torch 2.7.0+cu128; `uv sync` needs the index
             # because it ignores UV_TORCH_BACKEND.
             local index_base="https://download.pytorch.org/whl"
             if [ "$USE_MIRRORS" -eq 1 ]; then
                 index_base="https://mirrors.tencent.com/pytorch-wheels/whl"
             fi
-            PLATFORM_CUDA_TAG="cu128"
-            PLATFORM_TORCH_STR="+cu128"
-            PLATFORM_TORCH_INDEX="${index_base}/cu128"
+            local cuda_tag="cu128"
+            if [[ "${UV_TORCH_BACKEND:-auto}" == cu* ]]; then
+                cuda_tag="$UV_TORCH_BACKEND"
+            fi
+            PLATFORM_CUDA_TAG="$cuda_tag"
+            PLATFORM_TORCH_STR="+${cuda_tag}"
+            PLATFORM_TORCH_INDEX="${index_base}/${cuda_tag}"
             PLATFORM_TORCH_INDEX_FORMAT="simple"
             PLATFORM_TORCH_PACKAGES=("torch" "torchvision" "torchaudio")
             if [ "${UV_TORCH_BACKEND:-auto}" = "auto" ]; then
-                export UV_TORCH_BACKEND="cu128"
+                export UV_TORCH_BACKEND="$cuda_tag"
             fi
             ;;
         supermimic:amd)
@@ -2700,12 +2705,11 @@ install_openpi_model() {
             use_opencv_gui_wheel
             ;;
         bench2dex)
-            check_bench2dex_prereqs
             create_and_sync_venv
             install_common_embodied_deps
             local index_args=()
             mapfile -t index_args < <(platform_index_args)
-            uv pip install "rlinf-openpi==0.1.1" "${index_args[@]}" \
+            env -u UV_TORCH_BACKEND uv pip install "rlinf-openpi==0.1.1" "${index_args[@]}" \
                 --overrides <(sed -nE 's/^[[:space:]]*"(torch(vision|audio)?==[^"]+)".*/\1/p' "$PYPROJECT_FILE")
             install_bench2dex_env
             install_flash_attn
@@ -3696,9 +3700,6 @@ install_env_only() {
         # The distributed ARX5 SDK contains CPython 3.12 extensions.
         PYTHON_VERSION="3.12"
     fi
-    if [ "$ENV_NAME" = "bench2dex" ]; then
-        check_bench2dex_prereqs
-    fi
     create_and_sync_venv
     SKIP_ROS=${SKIP_ROS:-0}
     # A robot host trains in its env venv, so it takes the same embodied extra,
@@ -4166,7 +4167,6 @@ check_bench2dex_prereqs() {
 }
 
 install_bench2dex_env() {
-    check_bench2dex_prereqs
     local isaaclab_dir bench2dex_dir bench2dex_abs default_bench2dex_dir current caller_checkout=0
     local revision="fd90dcc625b66c2e535a8b25bcf75bc81c7b080d"
     default_bench2dex_dir="$(realpath "$VENV_DIR")/bench2dex"
@@ -4180,7 +4180,7 @@ install_bench2dex_env() {
         fi
     fi
     isaaclab_dir=$(clone_or_reuse_repo BENCH2DEX_ISAACLAB_PATH "$VENV_DIR/isaaclab" https://github.com/isaac-sim/IsaacLab.git -b v2.3.0 --depth 1)
-    bench2dex_dir=$(clone_or_reuse_repo BENCH2DEX_PATH "$VENV_DIR/bench2dex" https://github.com/Bench2Dex/Bench2Dex.git -b main)
+    bench2dex_dir=$(clone_or_reuse_repo BENCH2DEX_PATH "$VENV_DIR/bench2dex" https://github.com/Bench2Dex/Bench2Dex.git)
     if [ "$caller_checkout" -eq 0 ]; then
         git -C "$bench2dex_dir" checkout --detach "$revision" >&2
     fi
@@ -4191,9 +4191,11 @@ install_bench2dex_env() {
     fi
     # Install only the scene runtime; teleoperation and upstream model training
     # have separate dependency stacks and are not used by this adapter.
-    uv pip install "isaacsim[all,extscache]==5.1.0" --extra-index-url https://pypi.nvidia.com
+    uv pip install "isaacsim[all,extscache]==5.1.0" \
+        --index-strategy unsafe-best-match --extra-index-url https://pypi.nvidia.com
     # Isaac Sim resolves sibling extensions relative to realpath(__file__).
-    materialize_package_files isaacsim-kernel --extra-index-url https://pypi.nvidia.com
+    materialize_package_files isaacsim-kernel \
+        --index-strategy unsafe-best-match --extra-index-url https://pypi.nvidia.com
     uv pip install "flatdict==4.0.1" --no-build-isolation
     uv pip install -e "$isaaclab_dir/source/isaaclab"
     uv pip install -r "$SCRIPT_DIR/embodied/envs/bench2dex.txt"
@@ -4208,9 +4210,10 @@ install_bench2dex_env() {
     bench2dex_abs=$(realpath "$bench2dex_dir")
     local escaped_bench2dex_dir
     printf -v escaped_bench2dex_dir '%q' "$bench2dex_abs"
-    if ! grep -q '^export BENCH2DEX_PATH=' "$VENV_DIR/bin/activate" 2>/dev/null; then
-        printf '\nexport BENCH2DEX_PATH=${BENCH2DEX_PATH:-%s}\n' "$escaped_bench2dex_dir" >> "$VENV_DIR/bin/activate"
+    if grep -q '^export BENCH2DEX_PATH=' "$VENV_DIR/bin/activate" 2>/dev/null; then
+        sed -i '/^export BENCH2DEX_PATH=/d' "$VENV_DIR/bin/activate"
     fi
+    printf '\nexport BENCH2DEX_PATH=${BENCH2DEX_PATH:-%s}\n' "$escaped_bench2dex_dir" >> "$VENV_DIR/bin/activate"
 }
 
 install_simple_env() {

@@ -119,6 +119,9 @@ Benchmark Environment Variables
    * - Benchmark
      - Environment Variable(s)
      - Notes
+   * - Bench2Dex
+     - ``BENCH2DEX_PATH``, ``BENCH2DEX_ASSETS_PATH``, ``BENCH2DEX_ANCHOR_DIR``, ``BENCH2DEX_PI05_PATH``
+     - See :doc:`../../examples/embodied/bench2dex`
    * - RoboTwin
      - ``ROBOTWIN_PATH=/path/to/RoboTwin``, ``ROBOT_PLATFORM=ALOHA``
      - Path to cloned RoboTwin checkout

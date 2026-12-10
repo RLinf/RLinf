@@ -66,8 +66,6 @@ env:
     skip_intermediate_renders: true
     rollout_epoch: 1
     total_num_envs: 16
-    auto_reset: false
-    ignore_terminations: false
     seed: 0
     is_eval: false
     max_episode_steps: 665
@@ -88,8 +86,6 @@ env:
     skip_intermediate_renders: true
     rollout_epoch: 1
     total_num_envs: 16
-    auto_reset: false
-    ignore_terminations: false
     is_eval: true
     max_episode_steps: 665
     max_steps_per_rollout_epoch: 680
@@ -121,9 +117,6 @@ actor:
   model:
     add_value_head: true
     openpi:
-      task: rl
-      noise_method: flow_sde
-      train_expert_only: true
       value_after_vlm: true
   optim:
     lr: 5.0e-6
@@ -137,6 +130,7 @@ actor:
   fsdp_config:
     strategy: fsdp
     sharding_strategy: no_shard
+    use_orig_params: true
     gradient_checkpointing: false
 
 reward:

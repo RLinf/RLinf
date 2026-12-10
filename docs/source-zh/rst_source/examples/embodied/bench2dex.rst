@@ -32,7 +32,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
       NVIDIA GPU
 
 | **你将完成：** 安装依赖 → 下载资产、场景锚点并转换 π₀.₅ 权重 → 运行 PPO（Task22 先预热 critic）→ 完成四通道评测 → 观察 ``env/success_once`` 与 ``eval/success_once``。
-| **前置条件：** :doc:`环境安装 </rst_source/start/installation>` · NVIDIA GPU（Task22 使用 8 × 80 GB，Task64 使用 4 × 80 GB）。
+| **前置条件：** :doc:`环境安装 </rst_source/start/installation>` · NVIDIA GPU（Task22 使用 8 × 80 GB，Task64 使用 4 × 80 GB）· 约 60 GB 可用磁盘空间（用于 Isaac Sim、Bench2Dex 资产及 checkpoint）。
 
 任务、观测与动作
 ~~~~~~~~~~~~~~~~
@@ -78,18 +78,17 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
    .. tab-item:: Task22（Critic 预热 + PPO）
       :sync: bench2dex-task22
 
-      先从转换后的 π₀.₅ 权重预热 critic，再运行同步 PPO。训练和验证都使用固定白底场景，即以 ``none`` 通道回放单个 Task22 锚点，不做场景随机化。
+      先从转换后的 π₀.₅ 权重预热 critic，再运行同步 PPO。训练和验证都在固定白底场景下以 ``none`` 通道回放单个 Task22 锚点，关闭场景随机化。
 
       **1. 安装环境**
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env bench2dex \
-           --python 3.11.14 --platform nvidia --venv .venv-bench2dex-openpi
-         source .venv-bench2dex-openpi/bin/activate
+         bash requirements/install.sh embodied --model openpi --env bench2dex
+         source .venv/bin/activate
 
-      激活 ``.venv-bench2dex-openpi`` 会自动导出 ``BENCH2DEX_PATH``\ （Bench2Dex 源码目录）和 Isaac Sim EULA 环境变量。
+      激活 ``.venv`` 会自动导出 ``BENCH2DEX_PATH``\ （Bench2Dex 源码目录）和 Isaac Sim EULA 环境变量。
 
       **2. 下载资产、场景锚点并转换权重**
 
@@ -120,12 +119,17 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
            --output-norm-stats "$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json" \
            --action-dim 40 --action-horizon 20 --max-token-len 280
 
+      转换完成后，``$BENCH2DEX_PI05_PATH`` 下会生成 ``model.safetensors`` 与 ``assets/dex2bench/norm_stats.json``。
+
       **3. 启动 Critic 预热与 PPO**
 
       预热 critic 10 轮（1,400 次优化器更新）：
 
       .. code-block:: bash
 
+         export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
+         export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/22_tool_box_loading/origin-generalization"
+         export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task22"
          bash examples/embodiment/run_embodiment.sh bench2dex_task22_critic_warmup_openpi_pi05 \
            runner.logger.log_path="$PWD/results/task22-warmup"
 
@@ -133,6 +137,9 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
 
       .. code-block:: bash
 
+         export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
+         export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/22_tool_box_loading/origin-generalization"
+         export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task22"
          bash examples/embodiment/run_embodiment.sh bench2dex_task22_ppo_openpi_pi05 \
            runner.ckpt_path="$PWD/results/task22-warmup/bench2dex_task22_critic_warmup_openpi_pi05/checkpoints/global_step_10/actor/model_state_dict/full_weights.pt"
 
@@ -144,11 +151,12 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
 
       .. code-block:: bash
 
+         export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
+         export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/22_tool_box_loading/origin-generalization"
+         export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task22"
          python -m evaluations.bench2dex.run_all_channels \
            bench2dex_task22_openpi_pi05_eval --output-root ./results/task22-eval \
            --gpu-id 0,1,2,3,4,5,6,7 --num-envs 32 --num-episodes 32
-
-      评测 ``$BENCH2DEX_PI05_PATH`` 无需额外覆盖模型配置。评测训练得到的 checkpoint 时，追加 ``rollout.model.model_path=<path/to/full_weights.pt>`` 和 ``+rollout.model.openpi_data.norm_stats_path=$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json``，因为 ``full_weights.pt`` 所在目录不包含归一化统计文件。
 
    .. tab-item:: Task64（PPO）
       :sync: bench2dex-task64
@@ -160,11 +168,10 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env bench2dex \
-           --python 3.11.14 --platform nvidia --venv .venv-bench2dex-openpi
-         source .venv-bench2dex-openpi/bin/activate
+         bash requirements/install.sh embodied --model openpi --env bench2dex
+         source .venv/bin/activate
 
-      激活 ``.venv-bench2dex-openpi`` 会自动导出 ``BENCH2DEX_PATH``\ （Bench2Dex 源码目录）和 Isaac Sim EULA 环境变量。
+      激活 ``.venv`` 会自动导出 ``BENCH2DEX_PATH``\ （Bench2Dex 源码目录）和 Isaac Sim EULA 环境变量。
 
       **2. 下载资产、场景锚点并转换权重**
 
@@ -195,10 +202,15 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
            --output-norm-stats "$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json" \
            --action-dim 32 --action-horizon 20 --max-token-len 280
 
+      转换完成后，``$BENCH2DEX_PI05_PATH`` 下会生成 ``model.safetensors`` 与 ``assets/dex2bench/norm_stats.json``。
+
       **3. 启动 PPO**
 
       .. code-block:: bash
 
+         export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
+         export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/64_sports_ball_cup_sort/origin-generalization"
+         export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task64"
          bash examples/embodiment/run_embodiment.sh bench2dex_task64_ppo_openpi_pi05
 
       PPO 会在 ``./logs/`` 下写入日志与 checkpoint（模型权重位于 ``.../checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``），可在 TensorBoard 中确认 rollout 正常推进并查看 ``env/success_once``。
@@ -209,11 +221,20 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
 
       .. code-block:: bash
 
+         export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
+         export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/64_sports_ball_cup_sort/origin-generalization"
+         export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task64"
          python -m evaluations.bench2dex.run_all_channels \
            bench2dex_task64_openpi_pi05_eval --output-root ./results/task64-eval \
            --gpu-id 0,1,2,3 --num-envs 16 --num-episodes 50
 
-      评测 ``$BENCH2DEX_PI05_PATH`` 无需额外覆盖模型配置。评测训练得到的 checkpoint 时，追加 ``rollout.model.model_path=<path/to/full_weights.pt>`` 和 ``+rollout.model.openpi_data.norm_stats_path=$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json``，因为 ``full_weights.pt`` 所在目录不包含归一化统计文件。
+评测转换后的基础权重无需额外覆盖模型配置。由于 RL 训练产出的 ``full_weights.pt`` 不包含归一化统计文件，评测训练 checkpoint 时须按下例同时指定权重路径和基础 ``norm_stats.json``，既可追加给 ``run_all_channels``，也可通过 ``evaluations/run_eval.sh`` 评测单个通道：
+
+.. code-block:: bash
+
+   bash evaluations/run_eval.sh bench2dex bench2dex_task64_openpi_pi05_eval \
+     rollout.model.model_path="./logs/bench2dex_task64_ppo_openpi_pi05/checkpoints/global_step_40/actor/model_state_dict/full_weights.pt" \
+     +rollout.model.openpi_data.norm_stats_path="$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json"
 
 四通道评测脚本依次运行以下四个泛化通道：
 
@@ -271,7 +292,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
       * - ``env.train.max_episode_steps`` / ``env.train.max_steps_per_rollout_epoch``
         - 分别为任务控制步上限（须与任务定义一致），以及按 ``actor.model.num_action_chunks`` 向上取整后的单轮 rollout 步数上限。
       * - ``env.train.skip_intermediate_renders`` / ``env.eval.skip_intermediate_renders``
-        - 开启 ``env.train.video_cfg.save_video=true`` 或 ``env.eval.video_cfg.save_video=true`` 录制视频时，需把这项设为 ``false``。
+        - 在对应阶段启用 ``video_cfg.save_video=true`` 录制视频时，将这项设为 ``false``。
 
    调整 GPU 分配见 :doc:`Placement </rst_source/concepts/placement>`，恢复已保存的训练见 :doc:`断点续训 </rst_source/guides/resume>`。
 
@@ -279,7 +300,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
 
    - **启动时报找不到 dex2bench_dataset/textures**：``BENCH2DEX_ASSETS_PATH`` 须指向包含 ``dex2bench_dataset/`` 的父目录，而不是 ``dex2bench_dataset/`` 本身。
    - **开启 offload 时报 rollout 步数不足**：设置 ``env.train.enable_offload=true``\ （或 ``env.eval.enable_offload=true``）时，对应训练或验证配置的 ``max_steps_per_rollout_epoch`` 必须覆盖完整回合（``max_episode_steps``）且 ``auto_reset=false``。快速验证时请保留完整步数，或关闭对应的 offload。
-   - **开启视频录制时启动校验报错**：启用视频录制前，须把 ``env.train.skip_intermediate_renders`` 或 ``env.eval.skip_intermediate_renders`` 设为 ``false``，否则启动校验会报错。
+   - **视频录制启动校验报错**：启动校验要求开启 ``save_video=true`` 的阶段同时关闭 ``skip_intermediate_renders``\ （见上表配置项）。
 
 可视化与结果
 ------------
@@ -288,35 +309,50 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
 
 四通道评测会在 ``--output-root`` 下生成汇总各通道成功率的 ``success_rates.tsv``，并在各通道子目录写入逐回合的 ``per_episode.jsonl``；通用单配置评测命令行用法见 :doc:`评测 CLI 参考 </rst_source/evaluations/reference/cli>`。
 
+.. note::
+
+   下文记录了已完成验证的 Task22 固定白底同步 PPO 训练结果与 Task64 四通道评测及吞吐数据。Task64 PPO、异步 PPO、GRPO 及 Task22 四通道评测的完整基准曲线尚未收录。
+
 Task22 固定白底同步 PPO
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-同步 PPO 从预热权重加载并新建优化器，每轮收集 128 个训练回合，并在第 10 轮和第 20 轮后各运行 32 个回合的独立评测。独立评测达到 100% 后，验证实验于第 22 轮停止：
+同步 PPO（``bench2dex_task22_ppo_openpi_pi05``，从 ``bench2dex_task22_critic_warmup_openpi_pi05`` 预热权重加载并新建优化器）每轮收集 128 个训练回合，并在第 10 轮和第 20 轮后各运行 32 个回合的独立评测。独立评测达到 100% 后，验证实验于第 22 轮停止：
+
+.. figure:: https://raw.githubusercontent.com/Answer-xc/RLinf/60e92095d8e30a345094e3b75ff9447016a7d49e/pr-assets/bench2dex/task22-white-background.png
+   :width: 85%
+   :align: center
+
+   Task22 固定白底同步 PPO 训练与独立评测成功率曲线（``bench2dex_task22_ppo_openpi_pi05``）。
 
 .. list-table::
    :header-rows: 1
-   :widths: 38 20 42
+   :widths: 36 28 14 22
 
    * - 阶段
+     - 配置
      - 轮次
      - 成功率
    * - 训练 rollout
+     - ``bench2dex_task22_ppo_openpi_pi05``
      - 1
      - 86.72%（111/128）
    * - 训练 rollout
+     - ``bench2dex_task22_ppo_openpi_pi05``
      - 22
      - 96.88%（124/128）
    * - 独立评测
+     - ``bench2dex_task22_ppo_openpi_pi05``
      - 10
      - 96.88%（31/32）
    * - 独立评测
+     - ``bench2dex_task22_ppo_openpi_pi05``
      - 20
      - 100.00%（32/32）
 
 Task64 四通道评测与并行吞吐
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-官方 ``2000`` 步 π₀.₅ checkpoint 在 ``64_sports_ball_cup_sort`` 上使用 NVIDIA A800 80 GB GPU 评测。成功率为 4 卡 16 环境 3 次运行、每通道 50 回合的均值；整体均值与官方结果相差不到 0.2 个百分点，单通道之间存在波动。吞吐为每秒执行的物理步数（按端到端耗时计），对比 RLinf（每通道 64 回合）与官方单卡实现（每通道 50 回合）：
+我们在 NVIDIA A800 80 GB GPU 上使用 ``bench2dex_task64_openpi_pi05_eval`` 评测了官方 ``2000`` 步 π₀.₅ checkpoint（场景 ``64_sports_ball_cup_sort``）。成功率为 4 卡 16 环境 3 次运行、每通道 50 回合的均值；整体均值与官方结果相差不到 0.2 个百分点，单通道之间存在波动。吞吐为每秒执行的物理步数（按端到端耗时计），对比 RLinf（每通道 64 回合）与官方单卡实现（每通道 50 回合）：
 
 .. list-table::
    :header-rows: 1

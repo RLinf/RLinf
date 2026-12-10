@@ -2876,6 +2876,104 @@ def test_bench2dex_history_reward_assignment_includes_timeout_bootstrap():
     assert torch.equal(trajectory.rewards, torch.tensor([[[7.0]], [[9.0]]]))
 
 
+def test_rollout_output_handles_out_of_order_multi_epoch_and_decoupled_chunks():
+    from rlinf.data.schema import embodied_types
+
+    assert "VALID_BOOTSTRAP_TYPES" in embodied_types.__all__
+    assert "resolve_bootstrap_type" in embodied_types.__all__
+
+    # Multi-epoch out-of-order arrival: (epoch=0, chunk=0), (1, 0), (0, 1), (1, 1).
+    cfg = _config(
+        algorithm={"bootstrap_type": "standard", "gamma": 0.5},
+        env={
+            "train": {
+                "auto_reset": False,
+                "rollout_epoch": 2,
+                "max_steps_per_rollout_epoch": 2,
+            }
+        },
+    )
+    collector = _make(cfg)
+    keys = [
+        TrajectoryKey(0, 0, 0, 0, 0),
+        TrajectoryKey(0, 0, 0, 0, 1),
+        TrajectoryKey(0, 1, 0, 0, 0),
+        TrajectoryKey(0, 1, 0, 0, 1),
+    ]
+    e0_c0 = _env_part(
+        keys[0],
+        initial_transition=EnvTransition(dones=torch.zeros(1, 1, dtype=torch.bool)),
+    )
+    e0_c0.transition.dones[:] = False
+    e0_c0.transition.truncations[:] = False
+    e0_c0.transition.rewards[:] = 1.0
+
+    e0_c1 = _env_part(keys[1])
+    e0_c1.transition.dones[:] = True
+    e0_c1.transition.truncations[:] = True
+    e0_c1.transition.rewards[:] = 2.0
+
+    e1_c0 = _env_part(
+        keys[2],
+        initial_transition=EnvTransition(dones=torch.zeros(1, 1, dtype=torch.bool)),
+    )
+    e1_c0.transition.dones[:] = True
+    e1_c0.transition.truncations[:] = False
+    e1_c0.transition.rewards[:] = 3.0
+
+    e1_c1 = _env_part(keys[3])
+    e1_c1.transition.dones[:] = True
+    e1_c1.transition.truncations[:] = True
+    e1_c1.transition.rewards[:] = 4.0
+
+    assert _collect(collector, _policy(keys[0]), e0_c0) == []
+    assert _collect(collector, _policy(keys[2]), e1_c0) == []
+    assert _collect(collector, _policy(keys[1]), e0_c1) == []
+    [(_, trajectory)] = _collect(collector, _policy(keys[3]), e1_c1)
+    # Ordered as (0,0), (0,1), (1,0), (1,1):
+    # - (0,1) truncates after live (0,0), so bootstrap adds gamma * 4.0 = 2.0 -> 4.0
+    # - (1,1) follows terminated (1,0), so previous_dones blocks bootstrap -> 4.0
+    assert torch.equal(
+        trajectory.rewards, torch.tensor([[[1.0]], [[4.0]], [[3.0]], [[4.0]]])
+    )
+
+    # Decoupled intra-epoch out-of-order arrival: chunk 0, chunk 2, chunk 1.
+    cfg_decoupled = _config(
+        algorithm={"bootstrap_type": "standard", "gamma": 0.5},
+        env={
+            "train": {
+                "auto_reset": False,
+                "rollout_epoch": 1,
+                "max_steps_per_rollout_epoch": 3,
+            }
+        },
+    )
+    collector_decoupled = _make(cfg_decoupled)
+    k0, k1, k2 = (TrajectoryKey(1, 0, 0, 0, c) for c in (0, 1, 2))
+    c0 = _env_part(
+        k0, initial_transition=EnvTransition(dones=torch.zeros(1, 1, dtype=torch.bool))
+    )
+    c0.transition.dones[:] = False
+    c0.transition.truncations[:] = False
+    c0.transition.rewards[:] = 10.0
+
+    c1 = _env_part(k1)
+    c1.transition.dones[:] = True
+    c1.transition.truncations[:] = False
+    c1.transition.rewards[:] = 20.0
+
+    c2 = _env_part(k2)
+    c2.transition.dones[:] = True
+    c2.transition.truncations[:] = True
+    c2.transition.rewards[:] = 30.0
+
+    assert _collect(collector_decoupled, _policy(k0), c0) == []
+    assert _collect(collector_decoupled, _policy(k2), c2) == []
+    [(_, traj_dec)] = _collect(collector_decoupled, _policy(k1), c1)
+    # Ordered as (0,0), (0,1), (0,2); c1 terminated, so c2 gets no bootstrap.
+    assert torch.equal(traj_dec.rewards, torch.tensor([[[10.0]], [[20.0]], [[30.0]]]))
+
+
 @pytest.mark.parametrize(
     ("loss_type", "algorithm_name"),
     [

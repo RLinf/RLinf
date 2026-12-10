@@ -2227,6 +2227,8 @@ def _observation_batch_size(obs: dict[str, Any]) -> int:
 
 
 __all__ = [
+    "VALID_BOOTSTRAP_TYPES",
+    "resolve_bootstrap_type",
     "TrajectoryKey",
     "TrajectorySource",
     "EnvTransition",
