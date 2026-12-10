@@ -228,19 +228,31 @@ def launch_sglang_api(
     return get_sglang_api_url(server_group, router_group), server_group, router_group
 
 
+def _get_active_ranks(worker_group) -> list[int]:
+    """Return sorted active ranks of a running ``WorkerGroup``."""
+    return sorted(int(w.rank) for w in worker_group.worker_info_list)
+
+
+def _set_failover(worker_group, failover: bool) -> bool:
+    prev = getattr(worker_group, "_failover", True)
+    if hasattr(worker_group, "set_failover_mode"):
+        worker_group.set_failover_mode(failover)
+    return prev
+
+
 def scale_out_sglang_servers(
     server_group,
     router_group,
     *,
     hardware_ranks_list: list[list[int]],
     node_group: str | Sequence[str] | None = None,
-    refresh_nodes: bool = False,
 ) -> tuple[list[int], list[str]]:
     """Dynamically add new SGLang servers to a running group and attach them to the router.
 
-    Existing servers keep serving requests without interruption. If initializing
-    or registering any new server fails, only the newly spawned servers are
-    unregistered, stopped, and removed from ``server_group``.
+    Existing servers keep serving requests without interruption. Newly joined
+    Ray nodes are discovered automatically by :class:`NodeManager`. If
+    initializing or registering any new server fails, only the newly spawned
+    servers are unregistered, stopped, and removed from ``server_group``.
 
     Args:
         server_group: Running :class:`WorkerGroup` of :class:`SGLangServerWorker`.
@@ -248,50 +260,73 @@ def scale_out_sglang_servers(
         hardware_ranks_list: Per-server lists of global hardware ranks (e.g.
             ``[[2, 3]]`` for one new TP2 server on GPUs 2 and 3).
         node_group: Optional node-group label(s) for ``FlexiblePlacementStrategy``.
-        refresh_nodes: When True, probe newly joined Ray nodes before placing.
 
     Returns:
         ``(new_ranks, new_urls)`` of the newly added and registered servers.
     """
-    if refresh_nodes and getattr(server_group, "_cluster", None) is not None:
-        server_group._cluster.refresh_nodes()
-
     placement = FlexiblePlacementStrategy(
         hardware_ranks_list=[list(g) for g in hardware_ranks_list],
         node_group_label=node_group,
     )
-    new_ranks = server_group.add_workers(placement, wait_ready=True)
+    before_ranks = set(_get_active_ranks(server_group))
+    server_group.scale_up(placement)
+    new_ranks = sorted(set(_get_active_ranks(server_group)) - before_ranks)
     registered_urls: list[str] = []
     try:
-        server_group.execute_on(*new_ranks, fail_fast=False).init_server().wait()
-        new_urls = list(
-            server_group.execute_on(*new_ranks, fail_fast=False).get_server_url().wait()
-        )
+        prev_server_failover = _set_failover(server_group, False)
+        try:
+            server_group.execute_on(*new_ranks).init_server().wait()
+            missing = [
+                r for r in new_ranks if r not in set(_get_active_ranks(server_group))
+            ]
+            if missing:
+                raise RuntimeError(f"New SGLang server rank(s) {missing} failed init.")
+            new_urls = list(server_group.execute_on(*new_ranks).get_server_url().wait())
+        finally:
+            _set_failover(server_group, prev_server_failover)
         if router_group is not None:
-            for url in new_urls:
-                router_group.with_fail_fast(False).register_server(url).wait()
-                registered_urls.append(url)
+            prev_router_failover = _set_failover(router_group, False)
+            try:
+                for url in new_urls:
+                    router_group.register_server(url).wait()
+                    registered_urls.append(url)
+            finally:
+                _set_failover(router_group, prev_router_failover)
     except BaseException:
         if router_group is not None:
-            for url in registered_urls:
+            prev_router_failover = _set_failover(router_group, False)
+            try:
+                for url in registered_urls:
+                    try:
+                        router_group.unregister_server(url).wait()
+                    except Exception:
+                        pass
+            finally:
+                _set_failover(router_group, prev_router_failover)
+        active = set(_get_active_ranks(server_group))
+        live_new_ranks = [rank for rank in new_ranks if rank in active]
+        stop_handles = []
+        prev_server_failover = _set_failover(server_group, False)
+        try:
+            for rank in live_new_ranks:
                 try:
-                    router_group.with_fail_fast(False).unregister_server(url).wait()
+                    stop_handles.append(server_group.execute_on(rank).stop())
                 except Exception:
                     pass
-        stop_handles = []
-        for rank in new_ranks:
-            try:
-                stop_handles.append(
-                    server_group.execute_on(rank, fail_fast=False).stop()
-                )
-            except Exception:
-                pass
+        finally:
+            _set_failover(server_group, prev_server_failover)
         for handle in stop_handles:
             try:
                 handle.wait()
             except Exception:
                 pass
-        server_group.remove_workers(new_ranks)
+        remaining = [
+            rank
+            for rank in live_new_ranks
+            if rank in set(_get_active_ranks(server_group))
+        ]
+        if remaining:
+            server_group.scale_down(remaining)
         raise
     return new_ranks, new_urls
 
@@ -315,31 +350,46 @@ def scale_in_sglang_servers(
     ordered_ranks = list(dict.fromkeys(int(r) for r in ranks))
     if not ordered_ranks:
         return [], []
+    before_ranks = set(_get_active_ranks(server_group))
     removed_urls: list[str] = []
-    for rank in ordered_ranks:
-        try:
-            urls = (
-                server_group.execute_on(rank, fail_fast=False).get_server_url().wait()
-            )
-            for u in urls:
-                if u is not None:
-                    removed_urls.append(str(u))
-        except Exception:
-            continue
+    prev_server_failover = _set_failover(server_group, False)
+    try:
+        for rank in ordered_ranks:
+            if rank not in set(_get_active_ranks(server_group)):
+                continue
+            try:
+                urls = server_group.execute_on(rank).get_server_url().wait()
+                for u in urls:
+                    if u is not None:
+                        removed_urls.append(str(u))
+            except Exception:
+                continue
+    finally:
+        _set_failover(server_group, prev_server_failover)
 
     if router_group is not None:
-        for url in removed_urls:
-            try:
-                router_group.with_fail_fast(False).unregister_server(url).wait()
-            except Exception:
-                pass
+        prev_router_failover = _set_failover(router_group, False)
+        try:
+            for url in removed_urls:
+                try:
+                    router_group.unregister_server(url).wait()
+                except Exception:
+                    pass
+        finally:
+            _set_failover(router_group, prev_router_failover)
 
     stop_handles = []
-    for rank in ordered_ranks:
-        try:
-            stop_handles.append(server_group.execute_on(rank, fail_fast=False).stop())
-        except Exception:
-            pass
+    prev_server_failover = _set_failover(server_group, False)
+    try:
+        for rank in ordered_ranks:
+            if rank not in set(_get_active_ranks(server_group)):
+                continue
+            try:
+                stop_handles.append(server_group.execute_on(rank).stop())
+            except Exception:
+                pass
+    finally:
+        _set_failover(server_group, prev_server_failover)
     try:
         for handle in stop_handles:
             try:
@@ -347,7 +397,14 @@ def scale_in_sglang_servers(
             except Exception:
                 pass
     finally:
-        removed = server_group.remove_workers(ordered_ranks)
+        remaining = [
+            rank
+            for rank in ordered_ranks
+            if rank in set(_get_active_ranks(server_group))
+        ]
+        if remaining:
+            server_group.scale_down(remaining)
+    removed = [rank for rank in ordered_ranks if rank in before_ranks]
     return removed, removed_urls
 
 

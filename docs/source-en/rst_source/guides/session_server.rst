@@ -156,7 +156,7 @@ How Scaling Works
 
 Scale-out runs in two phases so active inference never waits for model loading:
 
-1. **Background warmup.** After checking that the requested GPUs are free and buffer limits are valid, the runner adds the new rollout workers with monotonic ranks and boots SGLang in the background while training and generation continue. If warmup fails (for example due to out-of-memory), only the new workers are rolled back and training keeps running.
+1. **Background warmup.** After checking that the requested GPUs are free and buffer limits are valid, the runner scales up the rollout worker group and boots SGLang in the background while training and generation continue. If warmup fails (for example due to out-of-memory), only the new workers are rolled back and training keeps running.
 2. **Atomic promotion at weight sync.** Once warmup finishes, the runner promotes the new instances inside the next weight-sync window: it pauses only the existing active pool, appends the new shards to the least-loaded actor ranks without disturbing existing P2P links, pushes the updated policy weights to both existing and new instances, and resumes the active pool.
 3. **Router activation and capacity update.** After the new instances hold the latest weight version, the runner registers their URLs with the shared SGLang router and applies any requested admission-limit updates on the rollout buffer so new prompt groups flow to the expanded pool immediately.
 
@@ -183,10 +183,10 @@ While training runs, submit scale-out, scale-in, or status commands against the 
      --control-file ./logs/my_run/rollout_scale_control.json \
      --gpus 2,3 --max-inflight 24
 
-   # Probe newly joined Ray nodes before placing two new TP2 instances
+   # Add two TP2 instances on newly joined Ray nodes (discovered automatically)
    python -m rlinf.elastic.rollout_scaler scale-out \
      --control-file ./logs/my_run/rollout_scale_control.json \
-     --refresh-nodes --gpus 8,9 --gpus 10,11
+     --gpus 8,9 --gpus 10,11
 
    # Drain and remove instance 2 at the next step boundary
    python -m rlinf.elastic.rollout_scaler scale-in \
@@ -197,7 +197,7 @@ While training runs, submit scale-out, scale-in, or status commands against the 
    python -m rlinf.elastic.rollout_scaler status \
      --control-file ./logs/my_run/rollout_scale_control.json
 
-Each ``--gpus`` flag gives the comma-separated global GPU ranks for one new rollout process and must match the rollout process GPU width. Pass ``--refresh-nodes`` when adding instances on nodes that joined the Ray cluster after training started.
+Each ``--gpus`` flag gives the comma-separated global GPU ranks for one new rollout process and must match the rollout process GPU width. Newly joined Ray nodes are discovered automatically by the cluster node manager.
 
 Monitoring and Reference
 ------------------------

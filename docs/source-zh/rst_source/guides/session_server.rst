@@ -156,7 +156,7 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
 
 扩容拆分为后台预热与步骤边界原子切换，存量推理不会因为等待新实例加载模型而停顿：
 
-1. **后台异步预热。** 校验目标 GPU 空闲且并发上限合法后，Runner 以单调递增的新 rank 拉起 rollout worker，并在后台启动 SGLang 加载模型；预热期间训练与存量采样照常运行。如果预热出现显存不足或其他异常，系统只回滚新增 worker，不影响训练主进程。
+1. **后台异步预热。** 校验目标 GPU 空闲且并发上限合法后，Runner 扩容 rollout worker 组并在后台启动 SGLang 加载模型；预热期间训练与存量采样照常运行。如果预热出现显存不足或其他异常，系统只回滚新增 worker，不影响训练主进程。
 2. **同步窗口原子接入。** 预热完成后，Runner 在下一个权重同步窗口完成切换：先只暂停存量活跃实例，再按最小负载把新实例分片追加到各 Actor（存量 P2P 映射与通信组保持不变），随后一次性把最新权重推送给存量与新实例，并恢复存量实例生成。
 3. **路由注册与并发放开。** 新实例对齐权重版本后，Runner 把新服务地址注册进共享 SGLang Router，同时按需更新 Rollout Buffer 的在途与缓冲上限，新任务组随即调度到扩容后的 GPU 上。
 
@@ -183,10 +183,10 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
      --control-file ./logs/my_run/rollout_scale_control.json \
      --gpus 2,3 --max-inflight 24
 
-   # 探测新加入 Ray 集群的节点，并在新节点上扩容 2 个 TP2 实例
+   # 在新加入 Ray 集群的节点上扩容 2 个 TP2 实例（节点由集群自动发现）
    python -m rlinf.elastic.rollout_scaler scale-out \
      --control-file ./logs/my_run/rollout_scale_control.json \
-     --refresh-nodes --gpus 8,9 --gpus 10,11
+     --gpus 8,9 --gpus 10,11
 
    # 在下一个步骤边界排空并下线实例 2
    python -m rlinf.elastic.rollout_scaler scale-in \
@@ -197,7 +197,7 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
    python -m rlinf.elastic.rollout_scaler status \
      --control-file ./logs/my_run/rollout_scale_control.json
 
-每个 ``--gpus`` 参数对应一个新增 rollout 进程的全局 GPU 编号列表，GPU 数量需与单个 rollout 进程配置一致。如果目标 GPU 位于训练启动后新加入的 Ray 节点，附加 ``--refresh-nodes`` 先刷新集群节点列表。
+每个 ``--gpus`` 参数对应一个新增 rollout 进程的全局 GPU 编号列表，GPU 数量需与单个 rollout 进程配置一致。训练启动后新加入 Ray 集群的节点会被自动发现，无需手动刷新。
 
 监控与配置参考
 --------------

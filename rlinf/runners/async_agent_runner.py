@@ -24,6 +24,7 @@ from torch.utils.data import Dataset
 from tqdm import tqdm
 
 from rlinf.elastic import RolloutScaler, RolloutScaleRequest
+from rlinf.elastic.rollout_scaler import without_failover
 from rlinf.runners.agent_runner import AgentRunner
 from rlinf.scheduler import Channel, Cluster
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
@@ -171,7 +172,6 @@ class AsyncAgentRunner(AgentRunner):
         hardware_ranks: list[list[int]],
         *,
         node_group: Optional[str | list[str]] = None,
-        refresh_nodes: bool = False,
         max_inflight_groups: Optional[int] = None,
         max_buffered_groups: Optional[int] = None,
         request_id: Optional[str] = None,
@@ -191,7 +191,6 @@ class AsyncAgentRunner(AgentRunner):
             "action": "scale_out",
             "hardware_ranks": hardware_ranks,
             "node_group": node_group,
-            "refresh_nodes": refresh_nodes,
             "max_inflight_groups": max_inflight_groups,
             "max_buffered_groups": max_buffered_groups,
         }
@@ -235,9 +234,7 @@ class AsyncAgentRunner(AgentRunner):
         if scaler is not None:
             scaler.poll(force=force)
 
-    def _rollout_target(
-        self, instance_ids: Optional[set[int]], *, fail_fast: bool = True
-    ):
+    def _rollout_target(self, instance_ids: Optional[set[int]]):
         """The rollout group restricted to `instance_ids` (None = all).
 
         `execute_on` applies to exactly one remote call and takes worker
@@ -245,12 +242,12 @@ class AsyncAgentRunner(AgentRunner):
         helper converts instance ids to their entry-process ranks first.
         """
         if instance_ids is None:
-            return self.rollout if fail_fast else self.rollout.with_fail_fast(False)
+            return self.rollout
         ranks = sorted(
             instance_id * self.component_placement.rollout_nnodes_per_model_instance
             for instance_id in instance_ids
         )
-        return self.rollout.execute_on(*ranks, fail_fast=fail_fast)
+        return self.rollout.execute_on(*ranks)
 
     def _sync_weights_for_instances(
         self,
@@ -308,19 +305,24 @@ class AsyncAgentRunner(AgentRunner):
         try:
             if ready_scale_outs:
                 merged_additions = scaler.merge_actor_additions(ready_scale_outs)
-                self.actor.with_fail_fast(False).add_rollout_weight_dst_ranks(
-                    merged_additions
-                ).wait()
+                with without_failover(self.actor):
+                    self.actor.add_rollout_weight_dst_ranks(merged_additions).wait()
                 actor_targets_added = True
 
             with self.timer("sync/transfer"):
-                actor_target = (
-                    self.actor.with_fail_fast(False) if ready_scale_outs else self.actor
-                )
-                actor_sync_handle = actor_target.sync_model_to_rollout()
-                self._rollout_target(
-                    sync_target_ids, fail_fast=not bool(ready_scale_outs)
-                ).sync_model_from_actor(version=version).wait()
+                if ready_scale_outs:
+                    with without_failover(self.actor):
+                        actor_sync_handle = self.actor.sync_model_to_rollout()
+                    with without_failover(self.rollout):
+                        rollout_sync_handle = self._rollout_target(
+                            sync_target_ids
+                        ).sync_model_from_actor(version=version)
+                else:
+                    actor_sync_handle = self.actor.sync_model_to_rollout()
+                    rollout_sync_handle = self._rollout_target(
+                        sync_target_ids
+                    ).sync_model_from_actor(version=version)
+                rollout_sync_handle.wait()
                 actor_sync_handle.wait()
                 self.actor.del_reshard_state_dict().wait()
         except BaseException as exc:

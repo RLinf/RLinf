@@ -294,10 +294,6 @@ class FSDPActor(FSDPModelManager, Worker):
             for t in self._weight_dst_rank_in_rollout
             if (int(t[0]), int(t[1])) not in to_remove
         ]
-        for entry_rank, tp_rank in removed_here:
-            self.destroy_p2p_collective_group(
-                self._rollout_group_name, [entry_rank, tp_rank]
-            )
         self.log_info(
             f"Actor rank {self._rank} updated rollout weight targets (-{len(removed_here)}): "
             f"{self._weight_dst_rank_in_rollout}"

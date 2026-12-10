@@ -111,13 +111,13 @@ class _FakeHandle:
 
 
 class _FakeRolloutGroup:
-    """Fake rollout WorkerGroup recording every targeted RPC and lifecycle call."""
+    """Fake rollout WorkerGroup mimicking RLinf's scale_up/scale_down/failover API."""
 
     def __init__(self, initial_ranks: list[int], *, event_log: list[tuple]):
-        self._active_ranks = list(initial_ranks)
-        self._next_rank = max(initial_ranks) + 1 if initial_ranks else 0
+        self._active_ranks = sorted(initial_ranks)
+        self._registered_ranks = set(initial_ranks)
         self._exec_ranks: list[int] | None = None
-        self._exec_fail_fast = True
+        self._failover = True
         self._event_log = event_log
         self._urls: dict[int, str] = {
             r: f"http://10.0.0.1:{30000 + r}" for r in initial_ranks
@@ -127,62 +127,71 @@ class _FakeRolloutGroup:
         self.init_calls: list[dict] = []
         self.sync_error: Exception | None = None
         self.defer_init = True
-        self._cluster = SimpleNamespace(refresh_nodes=lambda: [])
+        self._cluster = SimpleNamespace()
+
+    @property
+    def worker_info_list(self) -> list[SimpleNamespace]:
+        return [SimpleNamespace(rank=r) for r in sorted(self._active_ranks)]
 
     @property
     def active_ranks(self) -> list[int]:
-        return list(self._active_ranks)
+        return sorted(self._active_ranks)
 
     def _consume_target(self) -> tuple[list[int], bool]:
         ranks = (
             list(self._exec_ranks)
             if self._exec_ranks is not None
-            else list(self._active_ranks)
+            else sorted(self._active_ranks)
         )
-        fail_fast = self._exec_fail_fast
+        failover = self._failover
         self._exec_ranks = None
-        self._exec_fail_fast = True
-        return ranks, fail_fast
+        return ranks, failover
 
-    def with_fail_fast(self, fail_fast: bool):
-        self._exec_fail_fast = fail_fast
-        return self
+    def set_failover_mode(self, failover: bool) -> None:
+        self._failover = failover
 
-    def execute_on(self, *ranks: int, fail_fast: bool = True):
+    def execute_on(self, *ranks: int):
         self._exec_ranks = list(ranks)
-        self._exec_fail_fast = fail_fast
         return self
 
-    def add_workers(self, placement_strategy, wait_ready: bool = True) -> list[int]:
+    def scale_up(self, placement_strategy):
         count = len(placement_strategy._hardware_ranks_list)
-        new_ranks = list(range(self._next_rank, self._next_rank + count))
-        self._next_rank += count
-        self._active_ranks.extend(new_ranks)
+        active = set(self._active_ranks)
+        reusable = [r for r in sorted(self._registered_ranks) if r not in active][
+            :count
+        ]
+        next_rank = max(self._registered_ranks) + 1 if self._registered_ranks else 0
+        while len(reusable) < count:
+            reusable.append(next_rank)
+            next_rank += 1
+        new_ranks = reusable
+        self._registered_ranks.update(new_ranks)
+        self._active_ranks = sorted(active | set(new_ranks))
         for r in new_ranks:
             self._urls[r] = f"http://10.0.0.1:{30000 + r}"
-        self._event_log.append(("add_workers", list(new_ranks)))
-        return new_ranks
+        self._event_log.append(("scale_up", list(new_ranks)))
+        return self
 
-    def remove_workers(self, ranks: list[int], call_close: bool = True) -> list[int]:
+    def scale_down(self, ranks: list[int], force: bool = False):
         removed = []
         for r in ranks:
             if r in self._active_ranks:
                 self._active_ranks.remove(r)
                 removed.append(r)
-        self._event_log.append(("remove_workers", list(removed)))
-        self._event_log.append(("remove_workers_detail", list(removed), call_close))
-        return removed
+        self._event_log.append(("scale_down", list(removed)))
+        self._event_log.append(("scale_down_detail", list(removed), force))
+        return self
 
     def init_worker(self, actor_weight_rank_by_instance=None):
-        ranks, fail_fast = self._consume_target()
+        ranks, failover = self._consume_target()
         self.init_calls.append(
             {
                 "ranks": ranks,
-                "fail_fast": fail_fast,
+                "failover": failover,
                 "actor_weight_rank_by_instance": actor_weight_rank_by_instance,
             }
         )
-        self._event_log.append(("init_worker", ranks, fail_fast))
+        self._event_log.append(("init_worker", ranks, failover))
         handle = _FakeHandle(ready=not self.defer_init)
         self.pending_init_handles[tuple(ranks)] = handle
         return handle
@@ -206,9 +215,9 @@ class _FakeRolloutGroup:
         return _FakeHandle(None)
 
     def sync_model_from_actor(self, version: int | None = None):
-        ranks, fail_fast = self._consume_target()
+        ranks, failover = self._consume_target()
         self._event_log.append(("sync_model_from_actor", ranks, version))
-        self._event_log.append(("sync_model_from_actor_ff", ranks, fail_fast))
+        self._event_log.append(("sync_model_from_actor_fo", ranks, failover))
         if self.sync_error is not None:
             return _FakeHandle(error=self.sync_error)
         return _FakeHandle(None)
@@ -248,23 +257,21 @@ class _FakeActorGroup:
             rank: list(t) for rank, t in initial_targets.items()
         }
         self._event_log = event_log
-        self._fail_fast = True
+        self._failover = True
         self.forbid_query_rpc = True
         self.sync_handle_ready = True
-        self.last_fail_fast_by_op: dict[str, bool] = {}
+        self.last_failover_by_op: dict[str, bool] = {}
 
-    def with_fail_fast(self, fail_fast: bool):
-        self._fail_fast = fail_fast
-        return self
+    def set_failover_mode(self, failover: bool) -> None:
+        self._failover = failover
 
-    def _consume_fail_fast(self, op: str) -> bool:
-        ff = self._fail_fast
-        self._fail_fast = True
-        self.last_fail_fast_by_op[op] = ff
-        return ff
+    def _record_failover(self, op: str) -> bool:
+        fo = self._failover
+        self.last_failover_by_op[op] = fo
+        return fo
 
     def get_rollout_weight_dst_ranks(self):
-        self._consume_fail_fast("get_targets")
+        self._record_failover("get_targets")
         if self.forbid_query_rpc:
             raise AssertionError(
                 "RolloutScaler must not block on actor.get_rollout_weight_dst_ranks() "
@@ -274,7 +281,7 @@ class _FakeActorGroup:
         return _FakeHandle(ordered)
 
     def add_rollout_weight_dst_ranks(self, additions: dict[int, list[tuple[int, int]]]):
-        self._consume_fail_fast("add_targets")
+        self._record_failover("add_targets")
         self._event_log.append(("actor_add_targets", additions))
         for actor_rank, pairs in additions.items():
             cur = self.targets.setdefault(actor_rank, [])
@@ -284,7 +291,7 @@ class _FakeActorGroup:
         return _FakeHandle([list(self.targets[r]) for r in sorted(self.targets)])
 
     def remove_rollout_weight_dst_ranks(self, targets: list[tuple[int, int]]):
-        self._consume_fail_fast("remove_targets")
+        self._record_failover("remove_targets")
         self._event_log.append(("actor_remove_targets", list(targets)))
         remove_set = set(targets)
         for actor_rank in self.targets:
@@ -294,12 +301,12 @@ class _FakeActorGroup:
         return _FakeHandle([list(self.targets[r]) for r in sorted(self.targets)])
 
     def sync_model_to_rollout(self):
-        self._consume_fail_fast("sync_model_to_rollout")
+        self._record_failover("sync_model_to_rollout")
         self._event_log.append(("actor_sync_model_to_rollout",))
         return _FakeHandle(None, ready=self.sync_handle_ready)
 
     def del_reshard_state_dict(self):
-        self._consume_fail_fast("del_reshard")
+        self._record_failover("del_reshard")
         self._event_log.append(("actor_del_reshard",))
         return _FakeHandle(None)
 
@@ -309,21 +316,19 @@ class _FakeRouter:
         self.registered: list[str] = []
         self._event_log = event_log
         self.fail_on_url: str | None = None
-        self._fail_fast = True
-        self.fail_fast_calls: list[tuple[str, bool]] = []
+        self._failover = True
+        self.failover_calls: list[tuple[str, bool]] = []
 
-    def with_fail_fast(self, fail_fast: bool):
-        self._fail_fast = fail_fast
-        return self
+    def set_failover_mode(self, failover: bool) -> None:
+        self._failover = failover
 
-    def _consume_fail_fast(self, op: str) -> bool:
-        ff = self._fail_fast
-        self._fail_fast = True
-        self.fail_fast_calls.append((op, ff))
-        return ff
+    def _record_failover(self, op: str) -> bool:
+        fo = self._failover
+        self.failover_calls.append((op, fo))
+        return fo
 
     def register_server(self, url: str):
-        self._consume_fail_fast("register_server")
+        self._record_failover("register_server")
         self._event_log.append(("router_register", url))
         if self.fail_on_url == url:
             return _FakeHandle(error=RuntimeError(f"Failed to register {url}"))
@@ -331,14 +336,14 @@ class _FakeRouter:
         return _FakeHandle({"url": url})
 
     def unregister_server(self, url: str):
-        self._consume_fail_fast("unregister_server")
+        self._record_failover("unregister_server")
         self._event_log.append(("router_unregister", url))
         if url in self.registered:
             self.registered.remove(url)
         return _FakeHandle(None)
 
     def stop(self):
-        self._consume_fail_fast("stop")
+        self._record_failover("stop")
         self._event_log.append(("router_stop",))
         return _FakeHandle(None)
 
@@ -348,16 +353,14 @@ class _FakeRolloutBuffer:
         self.max_inflight = 16
         self.max_buffered = 8
         self._event_log = event_log
-        self._fail_fast = True
-        self.last_fail_fast: bool | None = None
+        self._failover = True
+        self.last_failover: bool | None = None
 
-    def with_fail_fast(self, fail_fast: bool):
-        self._fail_fast = fail_fast
-        return self
+    def set_failover_mode(self, failover: bool) -> None:
+        self._failover = failover
 
     def update_capacity(self, max_inflight_groups=None, max_buffered_groups=None):
-        self.last_fail_fast = self._fail_fast
-        self._fail_fast = True
+        self.last_failover = self._failover
         self._event_log.append(
             ("buffer_update_capacity", max_inflight_groups, max_buffered_groups)
         )
@@ -518,10 +521,6 @@ class TestActorDynamicRolloutTargets:
         actor._rollout_group_name = "RolloutGroup"
         actor._weight_dst_rank_in_rollout = [(0, 0), (1, 0)]
         actor.log_info = lambda *_args, **_kwargs: None
-        destroyed: list[tuple[str, list[int]]] = []
-        actor.destroy_p2p_collective_group = lambda group, ranks: (
-            destroyed.append((group, list(ranks))) or True
-        )
 
         assert actor.get_rollout_weight_dst_ranks() == [(0, 0), (1, 0)]
 
@@ -530,11 +529,10 @@ class TestActorDynamicRolloutTargets:
         assert updated == [(0, 0), (1, 0), (2, 0)]
         assert actor._weight_dst_rank_in_rollout == [(0, 0), (1, 0), (2, 0)]
 
-        # Removing removes only matching pairs and tears down P2P collective group
+        # Removing removes only matching pairs (P2P collective teardown is automatic on scale_down)
         remaining = actor.remove_rollout_weight_dst_ranks([(1, 0), (2, 1)])
         assert remaining == [(0, 0), (2, 0)]
         assert actor._weight_dst_rank_in_rollout == [(0, 0), (2, 0)]
-        assert destroyed == [("RolloutGroup", [1, 0])]
 
     def test_megatron_actor_add_remove_and_rebuild_coords(self):
         torch = pytest.importorskip("torch")
@@ -557,10 +555,6 @@ class TestActorDynamicRolloutTargets:
             rollout_attn_tp_size=2, rollout_ep_size=1
         )
         actor.log_info = lambda *_args, **_kwargs: None
-        destroyed: list[tuple[str, list[int]]] = []
-        actor.destroy_p2p_collective_group = lambda group, ranks: (
-            destroyed.append((group, list(ranks))) or True
-        )
 
         identity_flag = {"value": None}
         actor.rollout_weights_reshard = SimpleNamespace(
@@ -595,7 +589,6 @@ class TestActorDynamicRolloutTargets:
             assert actor.num_weight_targets == 1
             assert actor.dst_tp_rank == [0]
             assert identity_flag["value"] is True
-            assert destroyed == [("RolloutGroup", [2, 1])]
 
 
 # ---------------------------------------------------------------------------
@@ -622,7 +615,6 @@ class TestStandaloneSGLangServerScaling:
             servers,
             router,
             hardware_ranks_list=[[2, 3], [4, 5]],
-            refresh_nodes=True,
         )
         assert new_ranks == [1, 2]
         assert new_urls == [servers._urls[1], servers._urls[2]]
@@ -632,6 +624,7 @@ class TestStandaloneSGLangServerScaling:
             servers._urls[2],
         ]
         assert ("init_server", [1, 2], False) in event_log
+        assert servers._failover is True
 
         removed_ranks, removed_urls = launcher.scale_in_sglang_servers(
             servers, router, ranks=[1]
@@ -647,8 +640,8 @@ class TestStandaloneSGLangServerScaling:
 
         class _FakeServerGroup(_FakeRolloutGroup):
             def init_server(self):
-                ranks, fail_fast = self._consume_target()
-                self._event_log.append(("init_server", ranks, fail_fast))
+                ranks, failover = self._consume_target()
+                self._event_log.append(("init_server", ranks, failover))
                 return _FakeHandle(None)
 
         servers = _FakeServerGroup([0], event_log=event_log)
@@ -668,8 +661,9 @@ class TestStandaloneSGLangServerScaling:
         assert router.registered == [servers._urls[0]]
         assert servers.active_ranks == [0]
         assert ("router_unregister", "http://10.0.0.1:30001") in event_log
-        assert ("remove_workers", [1, 2]) in event_log
-        assert all(ff is False for _, ff in router.fail_fast_calls)
+        assert ("scale_down", [1, 2]) in event_log
+        assert all(fo is False for _, fo in router.failover_calls)
+        assert router._failover is True
 
     def test_scale_in_servers_unregisters_healthy_when_one_rank_is_dead(self):
         launcher = _load_sglang_launcher_module()
@@ -688,7 +682,7 @@ class TestStandaloneSGLangServerScaling:
         assert removed_urls == [servers._urls[2]]
         assert servers._urls[2] not in router.registered
         assert servers.active_ranks == [0]
-        assert all(ff is False for _, ff in router.fail_fast_calls)
+        assert all(fo is False for _, fo in router.failover_calls)
 
 
 # ---------------------------------------------------------------------------
@@ -711,7 +705,8 @@ class TestRolloutScalerAndAsyncAgentRunner:
         assert resp["instance_ids"] == [2]
         assert runner.rollout.active_ranks == [0, 1, 2]
         assert runner.rollout.init_calls[-1]["ranks"] == [2]
-        assert runner.rollout.init_calls[-1]["fail_fast"] is False
+        assert runner.rollout.init_calls[-1]["failover"] is False
+        assert runner.rollout._failover is True
         assert set(runner.rollout.init_calls[-1]["actor_weight_rank_by_instance"]) == {
             2
         }
@@ -752,13 +747,17 @@ class TestRolloutScalerAndAsyncAgentRunner:
 
         assert ("pause_generation", [0, 1], "retract") in event_log
         assert ("sync_model_from_actor", [0, 1, 2], 2) in event_log
-        assert ("sync_model_from_actor_ff", [0, 1, 2], False) in event_log
+        assert ("sync_model_from_actor_fo", [0, 1, 2], False) in event_log
         assert ("continue_generation", [0, 1]) in event_log
         assert ("router_register", runner.rollout._urls[2]) in event_log
-        assert runner.actor.last_fail_fast_by_op["add_targets"] is False
-        assert runner.actor.last_fail_fast_by_op["sync_model_to_rollout"] is False
-        assert runner.rollout_buffer.last_fail_fast is False
-        assert all(ff is False for _, ff in runner._session_router.fail_fast_calls)
+        assert runner.actor.last_failover_by_op["add_targets"] is False
+        assert runner.actor.last_failover_by_op["sync_model_to_rollout"] is False
+        assert runner.rollout_buffer.last_failover is False
+        assert all(fo is False for _, fo in runner._session_router.failover_calls)
+        assert runner.actor._failover is True
+        assert runner.rollout._failover is True
+        assert runner._session_router._failover is True
+        assert runner.rollout_buffer._failover is True
         assert runner._rollout_loaded_versions == {0: 2, 1: 2, 2: 2}
         assert runner.rollout_buffer.max_inflight == 24
         assert runner.rollout_buffer.max_buffered == 12
@@ -788,12 +787,12 @@ class TestRolloutScalerAndAsyncAgentRunner:
         runner._sync_weights_for_instances(version=1)
         assert ("sync_model_from_actor", [0, 1], 1) in event_log
 
-        # Freed GPUs [2, 3] can be requested again on retry
+        # Freed GPUs [2, 3] can be requested again on retry (reusing freed rank 2)
         retry = runner.request_rollout_scale_out(
             hardware_ranks=[[2, 3]], request_id="req-retry"
         )
         assert retry["status"] == "warming_up"
-        assert retry["instance_ids"] == [3]  # monotonic rank 3
+        assert retry["instance_ids"] == [2]
 
     def test_validation_rejects_overlaps_and_bad_requests(self):
         runner, _ = _build_runner_with_scaler()
@@ -877,25 +876,23 @@ class TestRolloutScalerAndAsyncAgentRunner:
         assert ("router_unregister", runner.rollout._urls[2]) in event_log
         assert ("abort_generation", [2]) in event_log
         assert ("actor_remove_targets", [(2, 0), (2, 1)]) in event_log
-        assert ("remove_workers", [2]) in event_log
+        assert ("scale_down", [2]) in event_log
         assert ("buffer_update_capacity", 16, None) in event_log
         assert ("sync_model_from_actor", [0, 1], 2) in event_log
         op_names = [ev[0] for ev in event_log]
-        assert op_names.index("remove_workers") < op_names.index(
-            "buffer_update_capacity"
-        )
-        assert runner.actor.last_fail_fast_by_op["remove_targets"] is False
-        assert runner.rollout_buffer.last_fail_fast is False
-        assert all(ff is False for _, ff in runner._session_router.fail_fast_calls)
+        assert op_names.index("scale_down") < op_names.index("buffer_update_capacity")
+        assert runner.actor.last_failover_by_op["remove_targets"] is False
+        assert runner.rollout_buffer.last_failover is False
+        assert all(fo is False for _, fo in runner._session_router.failover_calls)
         assert runner._rollout_loaded_versions == {0: 2, 1: 2}
         assert runner.rollout.active_ranks == [0, 1]
 
-        # Freed GPUs [2, 3] can be scaled out again with fresh monotonic instance_id 3
+        # Freed GPUs [2, 3] can be scaled out again reusing freed rank 2
         resp2 = runner.request_rollout_scale_out(
             hardware_ranks=[[2, 3]], request_id="out-2"
         )
         assert resp2["status"] == "warming_up"
-        assert resp2["instance_ids"] == [3]
+        assert resp2["instance_ids"] == [2]
 
     def test_promotion_sync_failure_rolls_back_actor_and_workers(self):
         runner, event_log = _build_runner_with_scaler()
@@ -949,7 +946,7 @@ class TestRolloutScalerAndAsyncAgentRunner:
         assert ("actor_remove_targets", [(2, 0), (2, 1)]) in event_log
         assert runner.rollout_buffer.max_inflight == 16
         assert runner.get_rollout_scaling_status()["history"][-1]["status"] == "failed"
-        assert all(ff is False for _, ff in runner._session_router.fail_fast_calls)
+        assert all(fo is False for _, fo in runner._session_router.failover_calls)
 
     def test_node_group_scoping_and_non_mutating_hardware_ranks(self):
         runner, _ = _build_runner_with_scaler()
@@ -1036,9 +1033,9 @@ class TestRolloutScalerAndAsyncAgentRunner:
             runner.get_rollout_scaling_status()["history"][-1]["status"] == "cancelled"
         )
         assert not any(ev[0] == "rollout_stop" for ev in event_log)
-        assert ("remove_workers_detail", [2], False) in event_log
+        assert ("scale_down_detail", [2], True) in event_log
 
-        # Ready-for-sync item calls stop() cleanly before remove_workers
+        # Ready-for-sync item calls stop() cleanly before graceful scale_down
         event_log.clear()
         runner.rollout.defer_init = False
         runner.request_rollout_scale_out(
@@ -1046,8 +1043,8 @@ class TestRolloutScalerAndAsyncAgentRunner:
         )
         runner._poll_rollout_scaling(force=True)
         runner._rollout_scaler.abort_pending_scale_outs()
-        assert ("rollout_stop", [3]) in event_log
-        assert ("remove_workers_detail", [3], True) in event_log
+        assert ("rollout_stop", [2]) in event_log
+        assert ("scale_down_detail", [2], False) in event_log
 
     def test_scale_request_serialization_round_trip(self):
         req = RolloutScaleRequest(
@@ -1055,7 +1052,6 @@ class TestRolloutScalerAndAsyncAgentRunner:
             request_id="req-ser-1",
             hardware_ranks=[[2, 3], [8, 9]],
             node_group="gpu-pool",
-            refresh_nodes=True,
             max_inflight_groups=32,
             max_buffered_groups=16,
         )
