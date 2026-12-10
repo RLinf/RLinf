@@ -27,12 +27,12 @@ from aiohttp import web
 from rlinf.scheduler.transport import (
     BinaryFrameCodec,
     BinaryWebSocket,
+    DirectTensorBackend,
     HTTPTransportClient,
     HTTPTransportServer,
     SHMBufferPool,
     StagingRingBuffer,
     TransportError,
-    probe_direct_backends,
 )
 
 
@@ -611,8 +611,6 @@ def test_transport_auto_negotiation_shm_tcp_ws_http_and_json_fallback():
 def test_codec_dataclass_and_torch_metadata_zero_pickle():
     from dataclasses import dataclass
 
-    from rlinf.scheduler.transport import register_wire_dataclass
-
     @dataclass(frozen=True)
     class _ObsSample:
         step: int
@@ -646,7 +644,7 @@ def test_codec_dataclass_and_torch_metadata_zero_pickle():
         codec.encode(_Unregistered(value=1))
 
     # Global wire registration also works across independent codec instances.
-    @register_wire_dataclass(name="test.global_meta_v1", force=True)
+    @BinaryFrameCodec.register_wire_dataclass(name="test.global_meta_v1", force=True)
     @dataclass
     class _GlobalMeta:
         tag: str
@@ -742,7 +740,7 @@ def test_cpu_tensor_group_p2p_shm_and_binomial_broadcast(tmp_path):
 
 
 def test_direct_tensor_channel_ipc_same_gpu_and_codec_offload():
-    backends = probe_direct_backends()
+    backends = DirectTensorBackend.probe_all()
     assert "ccl" in backends and "nccl" in backends and "ipc" in backends
     assert "gloo" not in backends
     if not backends["ipc"].available:
@@ -760,15 +758,15 @@ def test_direct_tensor_channel_ipc_same_gpu_and_codec_offload():
         [
             "import json, os, torch",
             "from rlinf.scheduler.transport import (",
-            "    BinaryFrameCodec, deserialize_tensor_specs, get_direct_backend,",
+            "    BinaryFrameCodec, DirectTensorBackend,",
             ")",
             "cfg = json.loads(os.environ['RLINF_DIRECT_TEST_CFG'])",
             "dev = torch.device('cuda:0')",
-            "ch = get_direct_backend('ipc').create_channel(",
+            "ch = DirectTensorBackend.get('ipc').create_channel(",
             "    role='client', store_host='127.0.0.1', store_port=cfg['port'], device=dev",
             ")",
             "try:",
-            "    specs = deserialize_tensor_specs(cfg['specs'])",
+            "    specs = DirectTensorBackend.deserialize_tensor_specs(cfg['specs'])",
             "    tensors = ch.recv_tensors(specs)",
             "    codec = BinaryFrameCodec()",
             "    decoded = codec.decode(bytes.fromhex(cfg['frame_hex']), direct_tensors=tensors)",
@@ -781,8 +779,6 @@ def test_direct_tensor_channel_ipc_same_gpu_and_codec_offload():
             "    ch.close()",
         ]
     )
-
-    from rlinf.scheduler.transport import get_direct_backend, serialize_tensor_specs
 
     dev = torch.device("cuda:0")
     codec = BinaryFrameCodec()
@@ -798,7 +794,7 @@ def test_direct_tensor_channel_ipc_same_gpu_and_codec_offload():
         direct_device_type="cuda",
     ) as frame:
         assert len(frame.direct_tensors) == 1
-        specs = serialize_tensor_specs(frame.direct_tensors)
+        specs = DirectTensorBackend.serialize_tensor_specs(frame.direct_tensors)
         frame_hex = bytes(
             frame.body if frame.is_contiguous else b"".join(frame.chunks)
         ).hex()
@@ -816,7 +812,7 @@ def test_direct_tensor_channel_ipc_same_gpu_and_codec_offload():
             env=env,
         )
 
-        server_ch = get_direct_backend("ipc").create_channel(
+        server_ch = DirectTensorBackend.get("ipc").create_channel(
             role="server", store_host="127.0.0.1", store_port=store_port, device=dev
         )
         try:
@@ -841,7 +837,7 @@ def _cleanup_procs(procs: list[subprocess.Popen[str]]) -> None:
 def test_direct_tensor_channel_ccl_gpu_to_gpu():
     from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
 
-    backends = probe_direct_backends()
+    backends = DirectTensorBackend.probe_all()
     accel = getattr(torch, "accelerator", None)
     if not backends["ccl"].available or accel is None or accel.device_count() < 2:
         pytest.skip("Requires multi-vendor CCL and >= 2 accelerators")
@@ -863,12 +859,12 @@ def test_direct_tensor_channel_ccl_gpu_to_gpu():
         [
             "import json, os, torch",
             "from rlinf.scheduler.transport import (",
-            "    BinaryFrameCodec, get_direct_backend,",
+            "    BinaryFrameCodec, DirectTensorBackend,",
             ")",
             "cfg = json.loads(os.environ['RLINF_CCL_TEST_CFG'])",
             "role = cfg['role']",
             "dev = torch.device(cfg['device'])",
-            "ch = get_direct_backend('ccl').create_channel(",
+            "ch = DirectTensorBackend.get('ccl').create_channel(",
             "    role=role, store_host='127.0.0.1', store_port=cfg['port'], device=dev",
             ")",
             "try:",
@@ -1410,7 +1406,7 @@ def test_collective_object_wire_uses_zero_pickle_and_falls_back_cleanly():
 
 def test_direct_ipc_same_gpu_and_cross_gpu_multi_round_stress():
     """Stress zero-pickle IPCDirectBackend across 10 rounds on same GPU and cross GPU."""
-    backends = probe_direct_backends()
+    backends = DirectTensorBackend.probe_all()
     accel = getattr(torch, "accelerator", None)
     if not backends["ipc"].available or accel is None:
         pytest.skip("Requires CUDA/ROCm accelerator for IPC stress test")
@@ -1425,11 +1421,11 @@ def test_direct_ipc_same_gpu_and_cross_gpu_multi_round_stress():
     rank_code = "\n".join(
         [
             "import json, os, torch",
-            "from rlinf.scheduler.transport import get_direct_backend",
+            "from rlinf.scheduler.transport import DirectTensorBackend",
             "cfg = json.loads(os.environ['RLINF_IPC_STRESS_CFG'])",
             "role = cfg['role']",
             "dev = torch.device(cfg['device'])",
-            "ch = get_direct_backend('ipc').create_channel(",
+            "ch = DirectTensorBackend.get('ipc').create_channel(",
             "    role=role, store_host='127.0.0.1', store_port=cfg['port'], device=dev",
             ")",
             "try:",
@@ -1664,10 +1660,7 @@ def test_collective_object_wire_preserves_subclasses_tuple_keys_and_tensor_metad
 
 def test_binary_frame_rejects_shm_marker_on_untrusted_tcp_and_http():
     """Untrusted TCP and HTTP endpoints must reject crafted SHM markers (allow_shm=False)."""
-    from rlinf.scheduler.transport import (
-        BINARY_FRAME_CONTENT_TYPE,
-        BinaryStreamServer,
-    )
+    from rlinf.scheduler.transport import BinaryStreamServer
 
     codec = BinaryFrameCodec()
     with SHMBufferPool.create(size_bytes=64 * 1024) as pool:
@@ -1703,7 +1696,7 @@ def test_binary_frame_rejects_shm_marker_on_untrusted_tcp_and_http():
                         async with sess.post(
                             f"{srv_http.url}/echo",
                             data=crafted,
-                            headers={"Content-Type": BINARY_FRAME_CONTENT_TYPE},
+                            headers={"Content-Type": BinaryFrameCodec.CONTENT_TYPE},
                         ) as resp:
                             assert resp.status >= 400
 
@@ -1821,10 +1814,13 @@ def test_binary_stream_shm_reclamation_on_timeout_and_mid_handler_disconnect(tmp
 
 def test_binary_stream_client_dead_socket_recovery_and_host_id():
     """Dead BinaryStreamClient sockets must fail promptly, reconnect cleanly, and scope host IDs."""
-    from rlinf.scheduler.transport import BinaryStreamClient, BinaryStreamServer
-    from rlinf.scheduler.transport.stream import get_host_id
+    from rlinf.scheduler.transport import (
+        BinaryStreamClient,
+        BinaryStreamServer,
+        SocketStreamIO,
+    )
 
-    host_id = get_host_id()
+    host_id = SocketStreamIO.get_host_id()
     assert len(host_id) > 0
     if os.path.exists("/proc/self/ns/ipc"):
         assert "ipc=" in host_id

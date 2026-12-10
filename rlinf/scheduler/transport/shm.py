@@ -26,25 +26,11 @@ import threading
 import uuid
 from dataclasses import dataclass
 from multiprocessing import resource_tracker, shared_memory
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
-from .codec import (
-    dtype_to_wire_name,
-    tensor_from_buffer,
-    tensor_to_byte_view,
-    wire_name_to_dtype,
-)
-
-_ALIGNMENT = 64
-_LOCAL_OWNED_SEGMENTS: set[str] = set()
-
-
-def _align_up(size: int) -> int:
-    if size <= 0:
-        return 0
-    return ((size + _ALIGNMENT - 1) // _ALIGNMENT) * _ALIGNMENT
+from .codec import BinaryFrameCodec
 
 
 @dataclass(frozen=True)
@@ -105,6 +91,15 @@ class SHMBufferPool:
     same segment to view tensors zero-copy without taking ownership of unlink.
     """
 
+    ALIGNMENT: ClassVar[int] = 64
+    _LOCAL_OWNED_SEGMENTS: ClassVar[set[str]] = set()
+
+    @classmethod
+    def _align_up(cls, size: int) -> int:
+        if size <= 0:
+            return 0
+        return ((size + cls.ALIGNMENT - 1) // cls.ALIGNMENT) * cls.ALIGNMENT
+
     def __init__(
         self,
         shm: shared_memory.SharedMemory,
@@ -128,7 +123,7 @@ class SHMBufferPool:
         self._allocated: dict[int, int] = {}
         self._lock = threading.Lock()
         if is_owner:
-            _LOCAL_OWNED_SEGMENTS.add(self._name)
+            self._LOCAL_OWNED_SEGMENTS.add(self._name)
 
     @classmethod
     def create(
@@ -171,7 +166,7 @@ class SHMBufferPool:
         shm = shared_memory.SharedMemory(name=name, create=False)
         # Attached peers do not own the segment; unregister in separate
         # processes so Python's resource_tracker does not emit leak warnings.
-        if name not in _LOCAL_OWNED_SEGMENTS:
+        if name not in cls._LOCAL_OWNED_SEGMENTS:
             resource_tracker.unregister(shm._name, "shared_memory")
         return cls(shm, is_owner=False)
 
@@ -242,7 +237,7 @@ class SHMBufferPool:
                 dtype=dtype_name,
                 shape=shape_tuple,
             )
-        aligned_size = _align_up(nbytes)
+        aligned_size = self._align_up(nbytes)
         with self._lock:
             offset = self._alloc(aligned_size)
         shm.buf[offset : offset + nbytes] = mv
@@ -263,8 +258,8 @@ class SHMBufferPool:
         Returns:
             :class:`SHMTensorRef` describing the stored tensor.
         """
-        dtype_name = dtype_to_wire_name(tensor.dtype)
-        owner, mv = tensor_to_byte_view(tensor)
+        dtype_name = BinaryFrameCodec.dtype_to_wire_name(tensor.dtype)
+        owner, mv = BinaryFrameCodec.tensor_to_byte_view(tensor)
         try:
             return self.put_view(mv, dtype_name=dtype_name, shape=tuple(tensor.shape))
         finally:
@@ -295,8 +290,8 @@ class SHMBufferPool:
                 f"SHMTensorRef slice [{ref.offset}:{ref.offset + ref.nbytes}] "
                 f"out of bounds for pool size {self._size}."
             )
-        dtype = wire_name_to_dtype(ref.dtype)
-        tensor = tensor_from_buffer(
+        dtype = BinaryFrameCodec.wire_name_to_dtype(ref.dtype)
+        tensor = BinaryFrameCodec.tensor_from_buffer(
             shm.buf,
             dtype=dtype,
             shape=ref.shape,
@@ -356,7 +351,7 @@ class SHMBufferPool:
         finally:
             if self._is_owner and not self._unlinked:
                 self._unlinked = True
-                _LOCAL_OWNED_SEGMENTS.discard(self._name)
+                self._LOCAL_OWNED_SEGMENTS.discard(self._name)
                 try:
                     shm.unlink()
                 except FileNotFoundError:

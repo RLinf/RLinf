@@ -82,9 +82,9 @@ from aiohttp import web
 
 from rlinf.scheduler.transport import (
     BinaryFrameCodec,
+    DirectTensorBackend,
     HTTPTransportClient,
     HTTPTransportServer,
-    probe_direct_backends,
 )
 
 _SIZE_UNITS = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3}
@@ -480,7 +480,7 @@ def _bench_direct_backend(
 ) -> list[BenchResult]:
     """Benchmark cross-process direct/collective channels (Gloo baseline, CPUTensorGroup, IPC, CCL)."""
     if backend in ("ccl", "ipc"):
-        info = probe_direct_backends().get(backend)
+        info = DirectTensorBackend.probe_all().get(backend)
         if info is None or not info.available:
             return []
         if backend == "ccl" and _accelerator_count() < 2:
@@ -543,8 +543,7 @@ elif backend == "cpu-group":
     def close_fn():
         grp.close()
 else:
-    from rlinf.scheduler.transport import get_direct_backend
-    ch = get_direct_backend(backend).create_channel(
+    ch = DirectTensorBackend.get(backend).create_channel(
         role=role, store_host="127.0.0.1", store_port=cfg["port"], device=dev
     )
     send_fn = ch.send_tensors

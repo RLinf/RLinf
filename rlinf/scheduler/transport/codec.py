@@ -31,7 +31,7 @@ import dataclasses
 import math
 import struct
 import threading
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import msgpack
 import numpy as np
@@ -39,222 +39,7 @@ import torch
 
 from .ring import RingBufferLease, StagingRingBuffer
 
-try:
-    import lz4.block as _py_lz4_block
-except ImportError:  # pragma: no cover
-    _py_lz4_block = None
-
-try:
-    import zstandard as _py_zstd
-except ImportError:  # pragma: no cover
-    _py_zstd = None
-
-BINARY_FRAME_CONTENT_TYPE = "application/x-rlinf-frame"
-_FRAME_MAGIC = b"RLF1"
-_PREFIX_STRUCT = struct.Struct("<4sI")
-_MARKER_KEY = "__rlf__"
-
 CompressionCodec = Literal["none", "lz4", "zstd"]
-
-_DTYPE_TO_NAME: dict[torch.dtype, str] = {
-    torch.bool: "bool",
-    torch.uint8: "u8",
-    torch.int8: "i8",
-    torch.int16: "i16",
-    torch.int32: "i32",
-    torch.int64: "i64",
-    torch.float16: "f16",
-    torch.bfloat16: "bf16",
-    torch.float32: "f32",
-    torch.float64: "f64",
-    torch.complex64: "c64",
-    torch.complex128: "c128",
-}
-for _fp8_attr, _fp8_name in (
-    ("float8_e4m3fn", "f8_e4m3fn"),
-    ("float8_e5m2", "f8_e5m2"),
-):
-    _fp8_dtype = getattr(torch, _fp8_attr, None)
-    if _fp8_dtype is not None:
-        _DTYPE_TO_NAME[_fp8_dtype] = _fp8_name
-
-_NAME_TO_DTYPE: dict[str, torch.dtype] = {v: k for k, v in _DTYPE_TO_NAME.items()}
-
-_WIRE_DATACLASSES: dict[str, type[Any]] = {}
-_WIRE_DATACLASS_NAMES: dict[type[Any], str] = {}
-
-
-def register_wire_dataclass(
-    cls: type[Any] | None = None,
-    *,
-    name: str | None = None,
-    force: bool = False,
-) -> Any:
-    """Register a dataclass type for zero-pickle wire encoding and decoding.
-
-    Args:
-        cls: Dataclass type to register (omit when used as a parameterized decorator).
-        name: Optional stable wire type identifier. Defaults to
-            ``f"{cls.__module__}.{cls.__qualname__}"``.
-        force: Replace an existing registration with the same wire name.
-
-    Returns:
-        The registered dataclass type, or a class decorator if ``cls`` is ``None``.
-    """
-
-    def _register(target: type[Any]) -> type[Any]:
-        if not (dataclasses.is_dataclass(target) and isinstance(target, type)):
-            raise TypeError(
-                f"Expected a dataclass type for wire registration, got {target!r}."
-            )
-        wire_name = name or f"{target.__module__}.{target.__qualname__}"
-        existing = _WIRE_DATACLASSES.get(wire_name)
-        if existing is not None and existing is not target and not force:
-            raise ValueError(
-                f"Wire dataclass {wire_name!r} is already registered to {existing!r}."
-            )
-        _WIRE_DATACLASSES[wire_name] = target
-        _WIRE_DATACLASS_NAMES[target] = wire_name
-        return target
-
-    if cls is not None:
-        return _register(cls)
-    return _register
-
-
-def _load_native_tensor_codec(codec_name: str) -> Any | None:
-    """Lazily bind RLinf collective's ctypes LZ4/Zstd tensor codec when available."""
-    try:
-        from ..collective.tensor_compression import LZ4TensorCodec, ZstdTensorCodec
-
-        if codec_name == "lz4":
-            return LZ4TensorCodec(acceleration=1)
-        if codec_name == "zstd":
-            return ZstdTensorCodec(level=1)
-    except Exception:
-        return None
-    return None
-
-
-def dtype_to_wire_name(dtype: torch.dtype) -> str:
-    """Map a PyTorch dtype to its stable wire name.
-
-    Args:
-        dtype: PyTorch dtype to encode.
-
-    Returns:
-        Compact wire name such as ``"bf16"`` or ``"f32"``.
-
-    Raises:
-        ValueError: If ``dtype`` is not supported by the binary frame codec.
-    """
-    name = _DTYPE_TO_NAME.get(dtype)
-    if name is None:
-        supported = sorted(_NAME_TO_DTYPE)
-        raise ValueError(
-            f"Unsupported torch.dtype {dtype!r}; supported dtypes: {supported}."
-        )
-    return name
-
-
-def wire_name_to_dtype(name: str) -> torch.dtype:
-    """Resolve a wire dtype name back to a PyTorch dtype.
-
-    Args:
-        name: Compact wire name produced by :func:`dtype_to_wire_name`.
-
-    Returns:
-        Corresponding PyTorch dtype.
-
-    Raises:
-        ValueError: If ``name`` is not a recognized dtype name.
-    """
-    dtype = _NAME_TO_DTYPE.get(name)
-    if dtype is None:
-        supported = sorted(_NAME_TO_DTYPE)
-        raise ValueError(f"Unknown wire dtype {name!r}; expected one of {supported}.")
-    return dtype
-
-
-def tensor_to_byte_view(tensor: torch.Tensor) -> tuple[torch.Tensor, memoryview]:
-    """Return a CPU contiguous uint8 tensor owner and its zero-copy byte view.
-
-    Viewing as ``torch.uint8`` after flattening works across every dtype,
-    including ``bfloat16`` and ``float8`` types that ``Tensor.numpy()`` rejects.
-    Callers must keep the returned owner tensor alive while using the view.
-
-    Args:
-        tensor: Tensor to expose as raw bytes.
-
-    Returns:
-        Tuple of ``(owner_uint8_tensor, byte_memoryview)``.
-    """
-    flat = tensor.detach().cpu().contiguous().reshape(-1)
-    if flat.numel() == 0:
-        empty = torch.empty(0, dtype=torch.uint8)
-        return empty, memoryview(b"")
-    u8 = flat.view(torch.uint8)
-    return u8, memoryview(u8.numpy()).cast("B")
-
-
-def _validate_shape_and_nbytes(
-    shape: Any,
-    itemsize: int,
-    nbytes: int,
-) -> tuple[int, ...]:
-    if not isinstance(shape, (list, tuple)) or any(
-        not isinstance(d, int) or isinstance(d, bool) or d < 0 for d in shape
-    ):
-        raise ValueError(
-            f"Expected shape to be a sequence of non-negative ints, got {shape!r}."
-        )
-    expected_nbytes = math.prod(shape) * itemsize
-    if expected_nbytes != nbytes:
-        raise ValueError(
-            f"Payload size mismatch for shape {list(shape)} (itemsize={itemsize}): "
-            f"expected {expected_nbytes} bytes, got {nbytes}."
-        )
-    return tuple(shape)
-
-
-def tensor_from_buffer(
-    buf: bytearray | memoryview,
-    *,
-    dtype: torch.dtype,
-    shape: list[int] | tuple[int, ...],
-    offset: int,
-    nbytes: int,
-) -> torch.Tensor:
-    """Reconstruct a PyTorch tensor directly over a writable byte buffer.
-
-    Args:
-        buf: Writable byte buffer backing the tensor data.
-        dtype: Target PyTorch dtype.
-        shape: Target tensor shape.
-        offset: Byte offset inside ``buf``.
-        nbytes: Byte length of the tensor payload.
-
-    Returns:
-        PyTorch tensor viewing ``buf[offset : offset + nbytes]``.
-    """
-    valid_shape = _validate_shape_and_nbytes(shape, dtype.itemsize, nbytes)
-    if nbytes == 0:
-        return torch.empty(valid_shape, dtype=dtype)
-    raw = torch.frombuffer(buf, dtype=torch.uint8, count=nbytes, offset=offset)
-    return raw.view(dtype).reshape(valid_shape)
-
-
-def _sync_device_stream(device: torch.device) -> None:
-    accel = getattr(torch, "accelerator", None)
-    if accel is not None and callable(getattr(accel, "current_stream", None)):
-        accel.current_stream(device).synchronize()
-        return
-    mod = getattr(torch, device.type, None)
-    if mod is not None:
-        if callable(getattr(mod, "current_stream", None)):
-            mod.current_stream(device).synchronize()
-        elif callable(getattr(mod, "synchronize", None)):
-            mod.synchronize(device)
 
 
 class EncodedFrame:
@@ -329,6 +114,178 @@ class BinaryFrameCodec:
     lightweight descriptors in a MessagePack header, and their raw bytes are
     appended directly after the header.
     """
+
+    CONTENT_TYPE: ClassVar[str] = "application/x-rlinf-frame"
+    _FRAME_MAGIC: ClassVar[bytes] = b"RLF1"
+    _PREFIX_STRUCT: ClassVar[struct.Struct] = struct.Struct("<4sI")
+    _MARKER_KEY: ClassVar[str] = "__rlf__"
+    _DTYPE_TO_NAME: ClassVar[dict[torch.dtype, str]] = {
+        torch.bool: "bool",
+        torch.uint8: "u8",
+        torch.int8: "i8",
+        torch.int16: "i16",
+        torch.int32: "i32",
+        torch.int64: "i64",
+        torch.float16: "f16",
+        torch.bfloat16: "bf16",
+        torch.float32: "f32",
+        torch.float64: "f64",
+        torch.complex64: "c64",
+        torch.complex128: "c128",
+        **{
+            getattr(torch, attr): wire
+            for attr, wire in (
+                ("float8_e4m3fn", "f8_e4m3fn"),
+                ("float8_e5m2", "f8_e5m2"),
+            )
+            if hasattr(torch, attr)
+        },
+    }
+    _NAME_TO_DTYPE: ClassVar[dict[str, torch.dtype]] = {
+        v: k for k, v in _DTYPE_TO_NAME.items()
+    }
+    _GLOBAL_DATACLASSES: ClassVar[dict[str, type[Any]]] = {}
+    _GLOBAL_DATACLASS_NAMES: ClassVar[dict[type[Any], str]] = {}
+
+    @classmethod
+    def register_wire_dataclass(
+        cls,
+        target_cls: type[Any] | None = None,
+        *,
+        name: str | None = None,
+        force: bool = False,
+    ) -> Any:
+        """Register a dataclass type globally for zero-pickle wire encoding.
+
+        Args:
+            target_cls: Dataclass type to register (omit when used as a
+                parameterized decorator).
+            name: Optional stable wire type identifier. Defaults to
+                ``f"{target_cls.__module__}.{target_cls.__qualname__}"``.
+            force: Replace an existing registration with the same wire name.
+
+        Returns:
+            The registered dataclass type, or a class decorator if ``target_cls``
+            is ``None``.
+        """
+
+        def _register(target: type[Any]) -> type[Any]:
+            if not (dataclasses.is_dataclass(target) and isinstance(target, type)):
+                raise TypeError(
+                    f"Expected a dataclass type for wire registration, got {target!r}."
+                )
+            wire_name = name or f"{target.__module__}.{target.__qualname__}"
+            existing = cls._GLOBAL_DATACLASSES.get(wire_name)
+            if existing is not None and existing is not target and not force:
+                raise ValueError(
+                    f"Wire dataclass {wire_name!r} is already registered to {existing!r}."
+                )
+            cls._GLOBAL_DATACLASSES[wire_name] = target
+            cls._GLOBAL_DATACLASS_NAMES[target] = wire_name
+            return target
+
+        if target_cls is not None:
+            return _register(target_cls)
+        return _register
+
+    @classmethod
+    def dtype_to_wire_name(cls, dtype: torch.dtype) -> str:
+        """Map a PyTorch dtype to its stable wire name."""
+        name = cls._DTYPE_TO_NAME.get(dtype)
+        if name is None:
+            supported = sorted(cls._NAME_TO_DTYPE)
+            raise ValueError(
+                f"Unsupported torch.dtype {dtype!r}; supported dtypes: {supported}."
+            )
+        return name
+
+    @classmethod
+    def wire_name_to_dtype(cls, name: str) -> torch.dtype:
+        """Resolve a wire dtype name back to a PyTorch dtype."""
+        dtype = cls._NAME_TO_DTYPE.get(name)
+        if dtype is None:
+            supported = sorted(cls._NAME_TO_DTYPE)
+            raise ValueError(
+                f"Unknown wire dtype {name!r}; expected one of {supported}."
+            )
+        return dtype
+
+    @staticmethod
+    def tensor_to_byte_view(tensor: torch.Tensor) -> tuple[torch.Tensor, memoryview]:
+        """Return a CPU contiguous uint8 tensor owner and its zero-copy byte view."""
+        flat = tensor.detach().cpu().contiguous().reshape(-1)
+        if flat.numel() == 0:
+            empty = torch.empty(0, dtype=torch.uint8)
+            return empty, memoryview(b"")
+        u8 = flat.view(torch.uint8)
+        return u8, memoryview(u8.numpy()).cast("B")
+
+    @staticmethod
+    def _validate_shape_and_nbytes(
+        shape: Any,
+        itemsize: int,
+        nbytes: int,
+    ) -> tuple[int, ...]:
+        if not isinstance(shape, (list, tuple)) or any(
+            not isinstance(d, int) or isinstance(d, bool) or d < 0 for d in shape
+        ):
+            raise ValueError(
+                f"Expected shape to be a sequence of non-negative ints, got {shape!r}."
+            )
+        expected_nbytes = math.prod(shape) * itemsize
+        if expected_nbytes != nbytes:
+            raise ValueError(
+                f"Payload size mismatch for shape {list(shape)} (itemsize={itemsize}): "
+                f"expected {expected_nbytes} bytes, got {nbytes}."
+            )
+        return tuple(shape)
+
+    @classmethod
+    def tensor_from_buffer(
+        cls,
+        buf: bytearray | memoryview,
+        *,
+        dtype: torch.dtype,
+        shape: list[int] | tuple[int, ...],
+        offset: int,
+        nbytes: int,
+    ) -> torch.Tensor:
+        """Reconstruct a PyTorch tensor directly over a writable byte buffer."""
+        valid_shape = cls._validate_shape_and_nbytes(shape, dtype.itemsize, nbytes)
+        if nbytes == 0:
+            return torch.empty(valid_shape, dtype=dtype)
+        raw = torch.frombuffer(buf, dtype=torch.uint8, count=nbytes, offset=offset)
+        return raw.view(dtype).reshape(valid_shape)
+
+    @staticmethod
+    def _load_native_tensor_codec(codec_name: str) -> Any | None:
+        """Lazily bind RLinf collective's ctypes LZ4/Zstd tensor codec when available."""
+        try:
+            from ..collective.tensor_compression import (
+                LZ4TensorCodec,
+                ZstdTensorCodec,
+            )
+
+            if codec_name == "lz4":
+                return LZ4TensorCodec(acceleration=1)
+            if codec_name == "zstd":
+                return ZstdTensorCodec(level=1)
+        except Exception:
+            return None
+        return None
+
+    @staticmethod
+    def _sync_device_stream(device: torch.device) -> None:
+        accel = getattr(torch, "accelerator", None)
+        if accel is not None and callable(getattr(accel, "current_stream", None)):
+            accel.current_stream(device).synchronize()
+            return
+        mod = getattr(torch, device.type, None)
+        if mod is not None:
+            if callable(getattr(mod, "current_stream", None)):
+                mod.current_stream(device).synchronize()
+            elif callable(getattr(mod, "synchronize", None)):
+                mod.synchronize(device)
 
     def __init__(
         self,
@@ -408,14 +365,14 @@ class BinaryFrameCodec:
 
     def _get_native_codec(self, codec_name: str) -> Any | None:
         if codec_name not in self._native_codecs:
-            self._native_codecs[codec_name] = _load_native_tensor_codec(codec_name)
+            self._native_codecs[codec_name] = self._load_native_tensor_codec(codec_name)
         return self._native_codecs[codec_name]
 
     def _resolve_dataclass_name(self, cls: type[Any]) -> str | None:
-        return self._dataclass_names.get(cls) or _WIRE_DATACLASS_NAMES.get(cls)
+        return self._dataclass_names.get(cls) or self._GLOBAL_DATACLASS_NAMES.get(cls)
 
     def _resolve_dataclass_type(self, name: str) -> type[Any] | None:
-        return self._dataclass_registry.get(name) or _WIRE_DATACLASSES.get(name)
+        return self._dataclass_registry.get(name) or self._GLOBAL_DATACLASSES.get(name)
 
     def _stage_device_tensors(
         self,
@@ -476,7 +433,7 @@ class BinaryFrameCodec:
                 devices_to_sync[str(tensor.device)] = tensor.device
                 pos = end
             for dev in devices_to_sync.values():
-                _sync_device_stream(dev)
+                self._sync_device_stream(dev)
         except BaseException:
             if lease is not None:
                 lease.release()
@@ -606,6 +563,8 @@ class BinaryFrameCodec:
                 f"got {type(key).__name__}."
             )
 
+        marker_key = self._MARKER_KEY
+
         def _transform(obj: Any) -> Any:
             if obj is None:
                 return None
@@ -617,7 +576,7 @@ class BinaryFrameCodec:
             if obj_type is int or (not strict and isinstance(obj, int)):
                 if -(1 << 63) <= obj < (1 << 64):
                     return obj
-                return {_MARKER_KEY: "bigint", "v": str(obj)}
+                return {marker_key: "bigint", "v": str(obj)}
             if not strict and isinstance(obj, np.generic):
                 return obj.item()
             if obj_type is torch.Tensor or (
@@ -628,13 +587,13 @@ class BinaryFrameCodec:
                         "BinaryFrameCodec(strict_types=True) rejects non-CPU or "
                         "requires_grad tensors to preserve device and autograd metadata."
                     )
-                dtype_name = dtype_to_wire_name(obj.dtype)
+                dtype_name = self.dtype_to_wire_name(obj.dtype)
                 if direct_ids is not None and id(obj) in direct_ids:
                     assert direct_tensors_out is not None
                     idx = len(direct_tensors_out)
                     direct_tensors_out.append(obj.detach().contiguous())
                     return {
-                        _MARKER_KEY: "direct",
+                        marker_key: "direct",
                         "idx": idx,
                         "dtype": dtype_name,
                         "shape": list(obj.shape),
@@ -643,7 +602,7 @@ class BinaryFrameCodec:
                 if staged_hit is not None:
                     owner, mv = staged_hit
                 else:
-                    owner, mv = tensor_to_byte_view(obj)
+                    owner, mv = self.tensor_to_byte_view(obj)
                 raw_nbytes = len(mv)
                 if shm_pool is not None and raw_nbytes >= shm_threshold_bytes:
                     try:
@@ -652,7 +611,7 @@ class BinaryFrameCodec:
                         )
                         allocated_shm_refs.append(ref)
                         return {
-                            _MARKER_KEY: "shm",
+                            marker_key: "shm",
                             "pool": ref.pool_name,
                             "dtype": dtype_name,
                             "shape": list(obj.shape),
@@ -664,7 +623,7 @@ class BinaryFrameCodec:
                         pass
                 offset, stored_nbytes, codec_name = _append_blob(mv, owner)
                 return {
-                    _MARKER_KEY: "tensor",
+                    marker_key: "tensor",
                     "dtype": dtype_name,
                     "shape": list(obj.shape),
                     "offset": offset,
@@ -687,7 +646,7 @@ class BinaryFrameCodec:
                 raw_nbytes = len(mv)
                 offset, stored_nbytes, codec_name = _append_blob(mv, arr)
                 return {
-                    _MARKER_KEY: "ndarray",
+                    marker_key: "ndarray",
                     "dtype": arr.dtype.str,
                     "shape": list(arr.shape),
                     "offset": offset,
@@ -699,29 +658,29 @@ class BinaryFrameCodec:
                 raw = bytes(obj)
                 return raw
             if obj_type is dict or (not strict and isinstance(obj, dict)):
-                if _MARKER_KEY in obj:
+                if marker_key in obj:
                     raise ValueError(
-                        f"Reserved wire marker key {_MARKER_KEY!r} cannot appear in user dicts."
+                        f"Reserved wire marker key {marker_key!r} cannot appear in user dicts."
                     )
                 return {_validate_dict_key(k): _transform(v) for k, v in obj.items()}
             if obj_type is list or (not strict and isinstance(obj, list)):
                 return [_transform(v) for v in obj]
             if obj_type is torch.dtype or (not strict and isinstance(obj, torch.dtype)):
-                return {_MARKER_KEY: "dtype", "v": dtype_to_wire_name(obj)}
+                return {marker_key: "dtype", "v": self.dtype_to_wire_name(obj)}
             if obj_type is torch.Size or (not strict and isinstance(obj, torch.Size)):
-                return {_MARKER_KEY: "size", "v": list(obj)}
+                return {marker_key: "size", "v": list(obj)}
             if obj_type is tuple or (not strict and isinstance(obj, tuple)):
-                return {_MARKER_KEY: "tuple", "v": [_transform(v) for v in obj]}
+                return {marker_key: "tuple", "v": [_transform(v) for v in obj]}
             if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
                 dc_type = type(obj)
                 wire_name = self._resolve_dataclass_name(dc_type)
                 if wire_name is None:
                     raise TypeError(
                         f"BinaryFrameCodec cannot encode unregistered dataclass "
-                        f"{dc_type.__name__}; register it with register_wire_dataclass()."
+                        f"{dc_type.__name__}; register it with BinaryFrameCodec.register_wire_dataclass()."
                     )
                 return {
-                    _MARKER_KEY: "dataclass",
+                    marker_key: "dataclass",
                     "type": wire_name,
                     "fields": {
                         field.name: _transform(getattr(obj, field.name))
@@ -749,7 +708,7 @@ class BinaryFrameCodec:
             raise
         if shm_refs_out is not None:
             shm_refs_out.extend(allocated_shm_refs)
-        prefix = _PREFIX_STRUCT.pack(_FRAME_MAGIC, len(header_bytes))
+        prefix = self._PREFIX_STRUCT.pack(self._FRAME_MAGIC, len(header_bytes))
         chunks: list[bytes | memoryview] = [prefix, header_bytes, *data_chunks]
         total_bytes = len(prefix) + len(header_bytes) + cursor
         return chunks, total_bytes, owners
@@ -956,24 +915,24 @@ class BinaryFrameCodec:
             raw_mv = memoryview(owned_buf).cast("B")
 
         total_len = len(raw_mv)
-        if total_len < _PREFIX_STRUCT.size:
+        if total_len < self._PREFIX_STRUCT.size:
             raise ValueError(
-                f"Binary frame too short: expected at least {_PREFIX_STRUCT.size} "
+                f"Binary frame too short: expected at least {self._PREFIX_STRUCT.size} "
                 f"bytes, got {total_len}."
             )
-        magic, header_len = _PREFIX_STRUCT.unpack_from(raw_mv, 0)
-        if magic != _FRAME_MAGIC:
+        magic, header_len = self._PREFIX_STRUCT.unpack_from(raw_mv, 0)
+        if magic != self._FRAME_MAGIC:
             raise ValueError(
-                f"Invalid binary frame magic: expected {_FRAME_MAGIC!r}, got {magic!r}."
+                f"Invalid binary frame magic: expected {self._FRAME_MAGIC!r}, got {magic!r}."
             )
-        data_base = _PREFIX_STRUCT.size + header_len
+        data_base = self._PREFIX_STRUCT.size + header_len
         if data_base > total_len:
             raise ValueError(
                 f"Corrupt binary frame header length {header_len} exceeds "
                 f"buffer size {total_len}."
             )
         header_obj = msgpack.unpackb(
-            raw_mv[_PREFIX_STRUCT.size : data_base],
+            raw_mv[self._PREFIX_STRUCT.size : data_base],
             raw=False,
             strict_map_key=False,
         )
@@ -1006,9 +965,9 @@ class BinaryFrameCodec:
             return offset, stored_nbytes, raw_nbytes, codec_name
 
         def _reconstruct_tensor(desc: dict[str, Any]) -> torch.Tensor:
-            dtype = wire_name_to_dtype(desc["dtype"])
+            dtype = self.wire_name_to_dtype(desc["dtype"])
             offset, stored_nbytes, raw_nbytes, codec_name = _validate_desc(desc)
-            valid_shape = _validate_shape_and_nbytes(
+            valid_shape = self._validate_shape_and_nbytes(
                 desc["shape"], dtype.itemsize, raw_nbytes
             )
             if raw_nbytes == 0:
@@ -1021,7 +980,7 @@ class BinaryFrameCodec:
                         .view(dtype)
                         .reshape(valid_shape)
                     )
-                return tensor_from_buffer(
+                return self.tensor_from_buffer(
                     owned_buf,
                     dtype=dtype,
                     shape=valid_shape,
@@ -1048,7 +1007,7 @@ class BinaryFrameCodec:
                     f"Refusing unsupported ndarray dtype {desc['dtype']!r}."
                 )
             offset, stored_nbytes, raw_nbytes, codec_name = _validate_desc(desc)
-            valid_shape = _validate_shape_and_nbytes(
+            valid_shape = self._validate_shape_and_nbytes(
                 desc["shape"], dtype.itemsize, raw_nbytes
             )
             if raw_nbytes == 0:
@@ -1080,9 +1039,11 @@ class BinaryFrameCodec:
                 offset=0,
             ).reshape(valid_shape)
 
+        marker_key = self._MARKER_KEY
+
         def _reconstruct(obj: Any) -> Any:
             if isinstance(obj, dict):
-                kind = obj.get(_MARKER_KEY)
+                kind = obj.get(marker_key)
                 if kind == "tensor":
                     return _reconstruct_tensor(obj)
                 if kind == "ndarray":
@@ -1099,13 +1060,13 @@ class BinaryFrameCodec:
                     offset = int(obj["offset"])
                     nbytes = int(obj["nbytes"])
                     dtype_name = str(obj["dtype"])
-                    dtype = wire_name_to_dtype(dtype_name)
+                    dtype = self.wire_name_to_dtype(dtype_name)
                     if offset < 0 or nbytes < 0 or nbytes > self.max_decompressed_bytes:
                         raise ValueError(
                             f"SHM tensor bounds invalid: offset={offset}, nbytes={nbytes}, "
                             f"max={self.max_decompressed_bytes}."
                         )
-                    valid_shape = _validate_shape_and_nbytes(
+                    valid_shape = self._validate_shape_and_nbytes(
                         obj["shape"], dtype.itemsize, nbytes
                     )
                     ref = SHMTensorRef(
@@ -1146,7 +1107,7 @@ class BinaryFrameCodec:
                 if kind == "size":
                     return torch.Size(int(d) for d in obj["v"])
                 if kind == "dtype":
-                    return wire_name_to_dtype(str(obj["v"]))
+                    return self.wire_name_to_dtype(str(obj["v"]))
                 if kind == "bigint":
                     return int(obj["v"])
                 if kind == "dataclass":
@@ -1155,7 +1116,7 @@ class BinaryFrameCodec:
                     if dc_cls is None:
                         raise ValueError(
                             f"Refusing unregistered wire dataclass {wire_name!r}; "
-                            "register it with register_wire_dataclass()."
+                            "register it with BinaryFrameCodec.register_wire_dataclass()."
                         )
                     inst = object.__new__(dc_cls)
                     fields_map = obj["fields"]
@@ -1201,15 +1162,21 @@ class BinaryFrameCodec:
                     n = native.compress_into(src_u8, dst)
                 return memoryview(dst[:n].numpy()).cast("B"), dst
         if self.compression == "lz4":
-            if _py_lz4_block is None:
-                raise RuntimeError("Neither system liblz4 nor python lz4 is installed.")
-            return _py_lz4_block.compress(view, store_size=False), None
+            try:
+                import lz4.block as py_lz4_block
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Neither system liblz4 nor python lz4 is installed."
+                ) from exc
+            return py_lz4_block.compress(view, store_size=False), None
         if self.compression == "zstd":
-            if _py_zstd is None:
+            try:
+                import zstandard as py_zstd
+            except ImportError as exc:
                 raise RuntimeError(
                     "Neither system libzstd nor python zstandard is installed."
-                )
-            return _py_zstd.ZstdCompressor(level=1).compress(view), None
+                ) from exc
+            return py_zstd.ZstdCompressor(level=1).compress(view), None
         raise ValueError(f"Unsupported compression codec {self.compression!r}.")
 
     def _decompress_to_u8_tensor(
@@ -1237,19 +1204,23 @@ class BinaryFrameCodec:
                 native.decompress_into(src_tensor, len(view), dst)
             return dst
         if codec_name == "lz4":
-            if _py_lz4_block is None:
-                raise RuntimeError("Neither system liblz4 nor python lz4 is installed.")
-            raw = bytearray(
-                _py_lz4_block.decompress(view, uncompressed_size=raw_nbytes)
-            )
+            try:
+                import lz4.block as py_lz4_block
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Neither system liblz4 nor python lz4 is installed."
+                ) from exc
+            raw = bytearray(py_lz4_block.decompress(view, uncompressed_size=raw_nbytes))
             return torch.frombuffer(raw, dtype=torch.uint8)
         if codec_name == "zstd":
-            if _py_zstd is None:
+            try:
+                import zstandard as py_zstd
+            except ImportError as exc:
                 raise RuntimeError(
                     "Neither system libzstd nor python zstandard is installed."
-                )
+                ) from exc
             raw = bytearray(
-                _py_zstd.ZstdDecompressor().decompress(view, max_output_size=raw_nbytes)
+                py_zstd.ZstdDecompressor().decompress(view, max_output_size=raw_nbytes)
             )
             return torch.frombuffer(raw, dtype=torch.uint8)
         raise ValueError(f"Unknown wire compression codec {codec_name!r}.")

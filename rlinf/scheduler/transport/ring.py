@@ -28,16 +28,6 @@ from dataclasses import dataclass
 import torch
 
 
-def _accelerator_available() -> bool:
-    accel = getattr(torch, "accelerator", None)
-    if accel is not None and callable(getattr(accel, "is_available", None)):
-        try:
-            return bool(accel.is_available())
-        except Exception:
-            return False
-    return False
-
-
 @dataclass
 class _RingSlot:
     start: int
@@ -129,7 +119,7 @@ class StagingRingBuffer:
         if capacity_bytes <= 0:
             raise ValueError(f"Expected capacity_bytes > 0, got {capacity_bytes}.")
         self.capacity_bytes = capacity_bytes
-        use_pinned = pinned and _accelerator_available()
+        use_pinned = pinned and self._accelerator_available()
         if use_pinned:
             try:
                 self._storage = torch.empty(
@@ -145,6 +135,16 @@ class StagingRingBuffer:
         self._lock = threading.Lock()
         self._head = 0
         self._slots: deque[_RingSlot] = deque()
+
+    @staticmethod
+    def _accelerator_available() -> bool:
+        accel = getattr(torch, "accelerator", None)
+        if accel is not None and callable(getattr(accel, "is_available", None)):
+            try:
+                return bool(accel.is_available())
+            except Exception:
+                return False
+        return False
 
     @property
     def active_leases(self) -> int:

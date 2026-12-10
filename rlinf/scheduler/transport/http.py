@@ -33,7 +33,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 from urllib.parse import urlparse
 
 import aiohttp
@@ -41,49 +41,22 @@ import numpy as np
 import torch
 from aiohttp import web
 
-from .codec import BINARY_FRAME_CONTENT_TYPE, BinaryFrameCodec
-from .direct import (
-    DirectTensorChannel,
-    allocate_direct_store_port,
-    open_direct_channel_async,
-    probe_direct_backends,
-)
+from .codec import BinaryFrameCodec
+from .direct import DirectTensorBackend, DirectTensorChannel
 from .ring import StagingRingBuffer
 from .shm import SHMBufferPool
-from .stream import BinaryStreamClient, BinaryStreamServer, get_host_id
+from .stream import BinaryStreamClient, BinaryStreamServer, SocketStreamIO
 
 TransportMode = Literal[
     "auto", "shm", "tcp-stream", "ws-stream", "http-frame", "http-json"
 ]
-_TRANSPORT_INFO_PATH = "/__rlinf_transport__"
-_WS_STREAM_PATH = "/__rlinf_stream__"
-_DIRECT_INIT_PATH = "/__rlinf_transport__/direct_init"
 
 
 @dataclass(frozen=True)
 class _BinaryStreamRequest:
     """Minimal request view passed to frame handlers dispatched over binary streams."""
 
-    content_type: str = BINARY_FRAME_CONTENT_TYPE
-
-
-def _to_json_compatible(obj: Any) -> Any:
-    """Convert tensors, arrays, and raw bytes into plain JSON-serializable values."""
-    if obj is None or isinstance(obj, (bool, int, float, str)):
-        return obj
-    if isinstance(obj, np.generic):
-        return obj.item()
-    if isinstance(obj, torch.Tensor):
-        return obj.detach().cpu().tolist()
-    if isinstance(obj, np.ndarray):
-        return obj.tolist()
-    if isinstance(obj, (bytes, bytearray, memoryview)):
-        return base64.b64encode(bytes(obj)).decode("ascii")
-    if isinstance(obj, dict):
-        return {str(k): _to_json_compatible(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_to_json_compatible(v) for v in obj]
-    return obj
+    content_type: str = BinaryFrameCodec.CONTENT_TYPE
 
 
 JsonHandler = Callable[[web.Request], Awaitable[Any]]
@@ -183,6 +156,29 @@ class HTTPTransportServer:
     zero-pickle tensor exchange, and same-port WebSocket binary routes.
     """
 
+    TRANSPORT_INFO_PATH: ClassVar[str] = "/__rlinf_transport__"
+    WS_STREAM_PATH: ClassVar[str] = "/__rlinf_stream__"
+    DIRECT_INIT_PATH: ClassVar[str] = "/__rlinf_transport__/direct_init"
+
+    @classmethod
+    def to_json_compatible(cls, obj: Any) -> Any:
+        """Convert tensors, arrays, and raw bytes into plain JSON-serializable values."""
+        if obj is None or isinstance(obj, (bool, int, float, str)):
+            return obj
+        if isinstance(obj, np.generic):
+            return obj.item()
+        if isinstance(obj, torch.Tensor):
+            return obj.detach().cpu().tolist()
+        if isinstance(obj, np.ndarray):
+            return obj.tolist()
+        if isinstance(obj, (bytes, bytearray, memoryview)):
+            return base64.b64encode(bytes(obj)).decode("ascii")
+        if isinstance(obj, dict):
+            return {str(k): cls.to_json_compatible(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [cls.to_json_compatible(v) for v in obj]
+        return obj
+
     def __init__(
         self,
         host: str = "127.0.0.1",
@@ -225,7 +221,7 @@ class HTTPTransportServer:
         self._enable_tcp_stream = enable_tcp_stream
         self._shm_pool_bytes = shm_pool_bytes
         self._shm_threshold_bytes = shm_threshold_bytes
-        self._host_id = get_host_id()
+        self._host_id = SocketStreamIO.get_host_id()
         self._frame_routes: dict[str, Callable[[Any], Awaitable[Any]]] = {}
         self._uds_server: BinaryStreamServer | None = None
         self._tcp_stream_server: BinaryStreamServer | None = None
@@ -246,7 +242,7 @@ class HTTPTransportServer:
                 "supports_gpu": info.supports_gpu,
                 "reason": info.reason,
             }
-            for name, info in probe_direct_backends().items()
+            for name, info in DirectTensorBackend.probe_all().items()
         }
         return {
             "protocol": "RLF1",
@@ -265,8 +261,8 @@ class HTTPTransportServer:
                 if self._tcp_stream_server is not None
                 else None
             ),
-            "ws_stream_path": _WS_STREAM_PATH,
-            "direct_init_path": _DIRECT_INIT_PATH,
+            "ws_stream_path": self.WS_STREAM_PATH,
+            "direct_init_path": self.DIRECT_INIT_PATH,
             "direct_backends": direct_info,
         }
 
@@ -306,12 +302,12 @@ class HTTPTransportServer:
             else:
                 bind_host = self._host
                 advertised_host = self._host
-            store_port = allocate_direct_store_port(bind_host)
+            store_port = DirectTensorBackend.allocate_store_port(bind_host)
             channel_id = f"dc-{uuid.uuid4().hex[:10]}"
 
             async def _open_server() -> None:
                 try:
-                    ch = await open_direct_channel_async(
+                    ch = await DirectTensorBackend.open_channel_async(
                         backend=backend,
                         role="server",
                         store_host=bind_host,
@@ -345,12 +341,12 @@ class HTTPTransportServer:
                     ch.close()
             return {"closed": ch is not None, "channel_id": channel_id}
 
-        self.add_json_route("GET", _TRANSPORT_INFO_PATH, _transport_info)
-        self.add_json_route("POST", _DIRECT_INIT_PATH, _direct_init)
+        self.add_json_route("GET", self.TRANSPORT_INFO_PATH, _transport_info)
+        self.add_json_route("POST", self.DIRECT_INIT_PATH, _direct_init)
         self.add_json_route(
-            "DELETE", f"{_DIRECT_INIT_PATH}/{{channel_id}}", _direct_close
+            "DELETE", f"{self.DIRECT_INIT_PATH}/{{channel_id}}", _direct_close
         )
-        self.add_ws_route(_WS_STREAM_PATH, _ws_rpc)
+        self.add_ws_route(self.WS_STREAM_PATH, _ws_rpc)
 
     @property
     def host(self) -> str:
@@ -411,7 +407,7 @@ class HTTPTransportServer:
         """
 
         async def _wrapped(request: web.Request) -> web.StreamResponse:
-            if request.content_type == BINARY_FRAME_CONTENT_TYPE:
+            if request.content_type == BinaryFrameCodec.CONTENT_TYPE:
                 raw_body = bytearray(await request.read())
                 payload = self._codec.decode(raw_body)
                 result = await handler(payload, request)
@@ -423,7 +419,7 @@ class HTTPTransportServer:
                     response = web.StreamResponse(
                         status=200,
                         headers={
-                            "Content-Type": BINARY_FRAME_CONTENT_TYPE,
+                            "Content-Type": BinaryFrameCodec.CONTENT_TYPE,
                             "Content-Length": str(frame.total_bytes),
                         },
                     )
@@ -442,13 +438,13 @@ class HTTPTransportServer:
                 result = await handler(payload, request)
                 if isinstance(result, web.StreamResponse):
                     return result
-                return web.json_response(_to_json_compatible(result))
+                return web.json_response(self.to_json_compatible(result))
 
             return web.Response(
                 status=415,
                 text=(
                     f"Unsupported Content-Type {request.content_type!r}; expected "
-                    f"{BINARY_FRAME_CONTENT_TYPE!r} or 'application/json'."
+                    f"{BinaryFrameCodec.CONTENT_TYPE!r} or 'application/json'."
                 ),
             )
 
@@ -666,7 +662,10 @@ class HTTPTransportClient:
                 return
             mode = self._requested_transport
             try:
-                caps = await self.get_json(_TRANSPORT_INFO_PATH, timeout_s=2.0)
+                caps = await self.get_json(
+                    HTTPTransportServer.TRANSPORT_INFO_PATH,
+                    timeout_s=min(self._timeout_s, 10.0),
+                )
             except Exception:
                 if mode == "auto":
                     self._active_transport = "http-json"
@@ -687,7 +686,7 @@ class HTTPTransportClient:
                 uds_path = caps.get("uds_path")
                 if (
                     uds_path
-                    and caps.get("host_id") == get_host_id()
+                    and caps.get("host_id") == SocketStreamIO.get_host_id()
                     and Path(str(uds_path)).exists()
                 ):
                     client = BinaryStreamClient(
@@ -786,11 +785,11 @@ class HTTPTransportClient:
             Tuple of ``(channel_id, DirectTensorChannel)``.
         """
         info = await self.post_json(
-            _DIRECT_INIT_PATH,
+            HTTPTransportServer.DIRECT_INIT_PATH,
             {"backend": backend, "device": str(device) if device is not None else None},
             timeout_s=timeout_s,
         )
-        ch = await open_direct_channel_async(
+        ch = await DirectTensorBackend.open_channel_async(
             backend=str(info["backend"]),
             role="client",
             store_host=str(info["store_host"]),
@@ -963,7 +962,9 @@ class HTTPTransportClient:
 
         if self._active_transport == "http-json":
             return await self.post_json(
-                path, _to_json_compatible(payload), timeout_s=timeout_s
+                path,
+                HTTPTransportServer.to_json_compatible(payload),
+                timeout_s=timeout_s,
             )
 
         session = self._get_session()
@@ -976,7 +977,7 @@ class HTTPTransportClient:
             coalesce_threshold=self._coalesce_threshold_bytes,
         ) as frame:
             headers = {
-                "Content-Type": BINARY_FRAME_CONTENT_TYPE,
+                "Content-Type": BinaryFrameCodec.CONTENT_TYPE,
                 "Content-Length": str(frame.total_bytes),
             }
             if frame.is_contiguous:
@@ -998,7 +999,9 @@ class HTTPTransportClient:
                 if resp.status == 415 and self._requested_transport == "auto":
                     self._active_transport = "http-json"
                     return await self.post_json(
-                        path, _to_json_compatible(payload), timeout_s=timeout_s
+                        path,
+                        HTTPTransportServer.to_json_compatible(payload),
+                        timeout_s=timeout_s,
                     )
                 if resp.status >= 400:
                     body = await resp.text()

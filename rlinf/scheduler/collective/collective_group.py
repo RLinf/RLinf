@@ -41,7 +41,7 @@ from ..manager import (
     WorkerInfo,
 )
 from ..transport.codec import BinaryFrameCodec
-from ..transport.direct import pack_ipc_tensor, unpack_ipc_tensor
+from ..transport.direct import IPCDirectChannel
 from ..worker import Worker, WorkerAddress
 from .async_work import AsyncFuncWork, AsyncWork, PeerCommunicationError
 from .tensor_buffer_pool import BufferLease
@@ -60,7 +60,7 @@ _COLLECTIVE_WIRE_CODEC.register_dataclass(TensorPlaceholder)
 def _pack_collective_ipc_handle(tensor: torch.Tensor) -> Any:
     """Prefer zero-pickle IPC handle dicts; fall back to ``reduce_tensor`` for non-CUDA."""
     try:
-        return pack_ipc_tensor(tensor)
+        return IPCDirectChannel.pack_tensor(tensor)
     except TypeError:
         return reduce_tensor(tensor)
 
@@ -82,7 +82,7 @@ def _unpack_collective_ipc_handle(
             if isinstance(target_device, int)
             else target_device
         )
-        return unpack_ipc_tensor(handle, dev, out=out)
+        return IPCDirectChannel.unpack_tensor(handle, dev, out=out)
     remote_tensor_func, remote_tensor_args = handle
     remote_tensor = remote_tensor_func(*remote_tensor_args)
     try:

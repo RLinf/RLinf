@@ -19,17 +19,7 @@ and same-node POSIX shared-memory tensor pools shared by ``EnvPool``,
 server-mode rollout workers, and agentic services.
 """
 
-from .codec import (
-    BINARY_FRAME_CONTENT_TYPE,
-    BinaryFrameCodec,
-    CompressionCodec,
-    EncodedFrame,
-    dtype_to_wire_name,
-    register_wire_dataclass,
-    tensor_from_buffer,
-    tensor_to_byte_view,
-    wire_name_to_dtype,
-)
+from .codec import BinaryFrameCodec, CompressionCodec, EncodedFrame
 from .cpu_group import CPUTensorChannel, CPUTensorGroup, SocketDistWork
 from .direct import (
     CCLDirectBackend,
@@ -38,17 +28,8 @@ from .direct import (
     DirectTensorChannel,
     IPCDirectBackend,
     IPCDirectChannel,
+    NCCLDirectBackend,
     TorchDistDirectChannel,
-    allocate_direct_store_port,
-    deserialize_tensor_specs,
-    get_direct_backend,
-    ipc_collect,
-    open_direct_channel_async,
-    pack_ipc_tensor,
-    probe_direct_backends,
-    register_direct_backend,
-    serialize_tensor_specs,
-    unpack_ipc_tensor,
 )
 from .http import (
     BinaryWebSocket,
@@ -59,10 +40,9 @@ from .http import (
 )
 from .ring import RingBufferLease, StagingRingBuffer
 from .shm import SHMBufferPool, SHMTensorRef
-from .stream import BinaryStreamClient, BinaryStreamServer, get_host_id
+from .stream import BinaryStreamClient, BinaryStreamServer, SocketStreamIO
 
 __all__ = [
-    "BINARY_FRAME_CONTENT_TYPE",
     "BinaryFrameCodec",
     "BinaryStreamClient",
     "BinaryStreamServer",
@@ -79,28 +59,14 @@ __all__ = [
     "HTTPTransportServer",
     "IPCDirectBackend",
     "IPCDirectChannel",
+    "NCCLDirectBackend",
     "RingBufferLease",
     "SHMBufferPool",
     "SHMTensorRef",
     "SocketDistWork",
+    "SocketStreamIO",
     "StagingRingBuffer",
     "TorchDistDirectChannel",
     "TransportError",
     "TransportMode",
-    "allocate_direct_store_port",
-    "deserialize_tensor_specs",
-    "dtype_to_wire_name",
-    "get_direct_backend",
-    "get_host_id",
-    "ipc_collect",
-    "open_direct_channel_async",
-    "pack_ipc_tensor",
-    "probe_direct_backends",
-    "register_direct_backend",
-    "register_wire_dataclass",
-    "serialize_tensor_specs",
-    "tensor_from_buffer",
-    "tensor_to_byte_view",
-    "unpack_ipc_tensor",
-    "wire_name_to_dtype",
 ]
