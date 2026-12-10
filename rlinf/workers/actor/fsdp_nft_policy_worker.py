@@ -26,6 +26,7 @@ from rlinf.algorithms.diffusion.nft import (
     resample_nft_inputs,
     update_nft_ema,
 )
+from rlinf.hybrid_engines.fsdp import mixed_precision as fsdp_mp
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.scheduler.worker.worker import Worker
 from rlinf.utils.distributed import all_reduce_dict
@@ -43,22 +44,17 @@ from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 def _should_apply_ref_mixed_precision(actor_cfg) -> bool:
     """Return whether the unsharded NFT ref model should mirror FSDP1 mixed precision."""
     fsdp_cfg = actor_cfg.get("fsdp_config") or {}
-    if str(fsdp_cfg.get("strategy", "fsdp")).strip().lower() != "fsdp":
+    if fsdp_mp.normalize_fsdp_strategy(fsdp_cfg) != "fsdp":
         return False
     if OmegaConf.select(fsdp_cfg, "amp_autocast.enabled", default=False):
         return False
     mp_cfg = fsdp_cfg.get("mixed_precision") or {}
+    if fsdp_mp.has_root_forward_input_cast(mp_cfg):
+        return False
+    has_rules = bool(fsdp_cfg.get("mixed_precision_rules") or {})
     root_param_dtype = torch_dtype_from_precision(mp_cfg.get("param_dtype", None))
     root_buffer_dtype = torch_dtype_from_precision(mp_cfg.get("buffer_dtype", None))
-    has_rules = bool(fsdp_cfg.get("mixed_precision_rules") or {})
-    if not has_rules and root_param_dtype is None and root_buffer_dtype is None:
-        return False
-    if root_param_dtype is not None and (
-        mp_cfg.get("cast_root_forward_inputs", True) is not False
-        or mp_cfg.get("cast_forward_inputs", True) is not False
-    ):
-        return False
-    return True
+    return has_rules or root_param_dtype is not None or root_buffer_dtype is not None
 
 
 class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
@@ -400,11 +396,7 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
                 if hasattr(ref_config, "compile_transformer_forward"):
                     ref_config.compile_transformer_forward = False
                 if _should_apply_ref_mixed_precision(self.cfg.actor):
-                    from rlinf.hybrid_engines.fsdp.mixed_precision import (
-                        apply_mixed_precision,
-                    )
-
-                    apply_mixed_precision(ref_model, self.cfg.actor)
+                    fsdp_mp.apply_mixed_precision(ref_model, self.cfg.actor)
                 ref_model.requires_grad_(False)
                 ref_model.eval()
                 prepare_reference = getattr(

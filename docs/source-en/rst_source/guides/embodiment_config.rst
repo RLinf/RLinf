@@ -270,9 +270,9 @@ OpenPI, GR00T, etc.) do not use ``rollout.sampling_params``.
    * - ``rollout.match_actor_precision``
      - Mirror the OpenPI actor's FSDP1 mixed-precision policies onto the
        unsharded Hugging Face rollout model so rollout numerics match actor
-       training (default ``False``). See :ref:`Align rollout and actor FSDP
-       mixed precision <openpi-rollout-precision>` for prerequisites and the
-       OpenPI overlay.
+       training (training only, default ``False``). See :ref:`Align rollout
+       and actor FSDP mixed precision <openpi-rollout-precision>` for
+       prerequisites and the OpenPI overlay.
    * - ``rollout.model.model_path``
      - Model checkpoint path used by rollout (may match the actor).
    * - ``rollout.model.precision``

@@ -383,6 +383,7 @@ def test_nft_objective_rejects_unsupported_settings(settings, message):
         ("openpi_fsdp_rollout_true", True, {}, True),
         ("openpi_fsdp_rollout_false", False, {}, True),
         ("openpi_fsdp_no_rollout_section", None, {}, True),
+        ("openpi_fsdp_padded_strategy_skipped", False, {"strategy": " fsdp "}, False),
         (
             "root_cast_enabled_skipped",
             False,

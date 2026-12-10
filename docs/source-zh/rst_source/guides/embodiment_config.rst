@@ -256,7 +256,7 @@ rollout
        ``ceil(env_world_size // rollout_world_size)``；更小的值减少等待时间，更大的值
        提升推理批利用率。详见 :doc:`env_decoupled_mode`。
    * - ``rollout.match_actor_precision``
-     - 将 OpenPI actor 的 FSDP1 混合精度策略镜像到未分片的 Hugging Face rollout 模型，使 rollout 与 actor 训练的计算精度保持一致（默认 ``False``）。前置条件与 OpenPI 配置示例见 :ref:`对齐 rollout 与 actor 的 FSDP 混合精度 <openpi-rollout-precision>`。
+     - 将 OpenPI actor 的 FSDP1 混合精度配置镜像到未分片的 Hugging Face rollout 模型，让 rollout 和 actor 训练的计算精度一致（仅训练阶段支持，默认 ``False``）。前置条件和 OpenPI 配置示例见 :ref:`对齐 rollout 与 actor 的 FSDP 混合精度 <openpi-rollout-precision>`。
    * - ``rollout.model.model_path``
      - rollout 使用的模型检查点路径（可与 Actor 相同）。
    * - ``rollout.model.precision``

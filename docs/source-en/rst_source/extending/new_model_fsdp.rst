@@ -379,11 +379,28 @@ Use ``FP32MasterAdamW`` with FSDP1 and ``no_shard`` to update parameters from re
 
 Set ``keep_low_precision_grads`` in ``mixed_precision_policies`` to retain gradients for specific wrappers. The optimizer preserves parameter groups and optimizer settings, converts gradients to FP32 during updates, and keeps FP32 optimizer states. BF16/FP16 original parameters also have an FP32 master copy. Use the default ``keep_low_precision_grads: false`` with native AdamW.
 
-Mirroring Policies onto Rollout
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Mirroring Policies onto Unsharded Models
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-``apply_mixed_precision(model, actor_cfg)`` in ``rlinf/hybrid_engines/fsdp/mixed_precision.py`` mirrors an FSDP1 actor's wrapper parameter dtypes, buffer dtypes, and input-cast pre-hooks onto an unsharded model before weight synchronization.
+Unsharded rollout replicas and off-policy NFT reference models do not run inside FSDP wrappers, so they need the actor's exact wrapper parameter dtypes, buffer dtypes, and input-cast pre-hooks before weight synchronization. Build the unsharded model with the actor's original parameter dtypes and call ``apply_mixed_precision(model, actor_cfg)`` in ``rlinf/hybrid_engines/fsdp/mixed_precision.py`` before syncing weights.
 
-Because rollout workers call policy task methods rather than ``model.forward``, root input casting cannot be intercepted there; keep global ``cast_forward_inputs`` and ``cast_root_forward_inputs`` disabled whenever a root ``param_dtype`` is configured.
+Because rollout workers call policy task methods rather than ``model.forward``, root input casting cannot run on the unsharded model; global ``mixed_precision.cast_forward_inputs`` and ``mixed_precision.cast_root_forward_inputs`` must stay ``false`` whenever a root ``param_dtype`` is set.
 
-To enable ``rollout.match_actor_precision`` for another FSDP1 model, add its ``SupportedModel`` entry to ``_ROLLOUT_MATCH_ACTOR_PRECISION_MODELS`` in ``rlinf/config.py`` and ensure rollout storage precision and bucket weight sync preserve FP32 weights (see :ref:`Align rollout and actor FSDP mixed precision <openpi-rollout-precision>`).
+To opt another FSDP1 model into ``rollout.match_actor_precision``, add its ``SupportedModel`` entry to ``_ROLLOUT_MATCH_ACTOR_PRECISION_MODELS`` in ``rlinf/config.py`` and satisfy the validation contract below (see :ref:`Align rollout and actor FSDP mixed precision <openpi-rollout-precision>`):
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
+
+   * - Requirement
+     - Contract
+   * - Task and mode
+     - ``runner.task_type`` in ``embodied`` or ``offline``, with ``runner.only_eval=False`` (not ``embodied_eval``).
+   * - Backends
+     - ``rollout.rollout_backend='huggingface'``, ``actor.training_backend='fsdp'``, and ``actor.fsdp_config.strategy='fsdp'``.
+   * - AMP and root input casts
+     - ``actor.fsdp_config.amp_autocast.enabled=False``; when a root ``param_dtype`` is set, both global ``mixed_precision.cast_forward_inputs`` and ``mixed_precision.cast_root_forward_inputs`` must be ``False``.
+   * - Model and weight-sync dtypes
+     - ``rollout.model.precision`` (if set) matches ``actor.model.precision``, any model-specific activation dtype (such as OpenPI ``embed_dtype``) matches the actor's effective dtype, and ``weight_syncer.bucket.bucket_dtype`` is ``null`` or ``fp32`` for bucket sync.
+
+In off-policy NFT (``tau < 1.0``), ``EmbodiedNFTFSDPPolicy`` automatically applies ``apply_mixed_precision`` to its cached reference model whenever the actor uses FSDP1 mixed precision or wrapper rules with AMP and root input casting disabled, independent of ``rollout.match_actor_precision``.

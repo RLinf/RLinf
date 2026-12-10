@@ -1741,7 +1741,7 @@ def _parse_rollout_match_actor_precision(cfg: DictConfig) -> bool:
 
 
 def _validate_rollout_precision_cfg(
-    cfg: DictConfig, model_type: Optional[SupportedModel], only_eval: bool
+    cfg: DictConfig, model_type: Optional[SupportedModel | str], only_eval: bool
 ) -> None:
     if not _parse_rollout_match_actor_precision(cfg):
         return
@@ -1754,7 +1754,7 @@ def _validate_rollout_precision_cfg(
         )
     if model_type not in _ROLLOUT_MATCH_ACTOR_PRECISION_MODELS:
         supported = ", ".join(m.value for m in _ROLLOUT_MATCH_ACTOR_PRECISION_MODELS)
-        got = model_type.value if model_type is not None else None
+        got = model_type.value if isinstance(model_type, SupportedModel) else model_type
         raise ValueError(
             f"rollout.match_actor_precision=True currently only supports {supported}, "
             f"got model_type={got!r}."
@@ -1770,8 +1770,13 @@ def _validate_rollout_precision_cfg(
             "rollout.match_actor_precision=True requires actor.training_backend='fsdp'."
         )
 
+    from rlinf.hybrid_engines.fsdp.mixed_precision import (
+        has_root_forward_input_cast,
+        normalize_fsdp_strategy,
+    )
+
     fsdp_cfg = actor_cfg.get("fsdp_config") or {}
-    strategy = str(fsdp_cfg.get("strategy", "fsdp")).lower()
+    strategy = normalize_fsdp_strategy(fsdp_cfg)
     if strategy != "fsdp":
         raise ValueError(
             "rollout.match_actor_precision=True currently only supports "
@@ -1782,12 +1787,7 @@ def _validate_rollout_precision_cfg(
             "rollout.match_actor_precision=True requires "
             "actor.fsdp_config.amp_autocast.enabled=False."
         )
-    mp_cfg = fsdp_cfg.get("mixed_precision") or {}
-    root_param_dtype = torch_dtype_from_precision(mp_cfg.get("param_dtype", None))
-    if root_param_dtype is not None and (
-        mp_cfg.get("cast_root_forward_inputs", True) is not False
-        or mp_cfg.get("cast_forward_inputs", True) is not False
-    ):
+    if has_root_forward_input_cast(fsdp_cfg.get("mixed_precision")):
         raise ValueError(
             "rollout.match_actor_precision=True with a root mixed_precision.param_dtype "
             "requires actor.fsdp_config.mixed_precision.cast_root_forward_inputs=False "
@@ -2793,9 +2793,13 @@ def validate_offline_cfg(cfg: DictConfig) -> DictConfig:
             raw_model_type = OmegaConf.select(
                 cfg, "actor.model.model_type", default=None
             )
-        model_type = (
-            SupportedModel(raw_model_type) if raw_model_type is not None else None
-        )
+        if raw_model_type is None:
+            model_type: Optional[SupportedModel | str] = None
+        else:
+            try:
+                model_type = SupportedModel(raw_model_type)
+            except NotImplementedError:
+                model_type = raw_model_type
         _validate_rollout_precision_cfg(cfg, model_type, cfg.runner.only_eval)
 
     if cfg.runner.val_check_interval > 0 or cfg.runner.only_eval:

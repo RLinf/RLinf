@@ -483,18 +483,19 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
    Prerequisites:
 
+   - Training only (unsupported when ``runner.only_eval=True`` or ``runner.task_type=embodied_eval``).
    - Match rollout and actor model storage precision (``fp32`` below).
-   - Keep ``actor.fsdp_config.amp_autocast.enabled``, ``cast_forward_inputs``, and ``cast_root_forward_inputs`` disabled (already ``false`` in ``hybrid_engines/openpi_fsdp``).
+   - Keep ``actor.fsdp_config.amp_autocast.enabled``, ``actor.fsdp_config.mixed_precision.cast_forward_inputs``, and ``actor.fsdp_config.mixed_precision.cast_root_forward_inputs`` disabled (already ``false`` in ``hybrid_engines/openpi_fsdp``).
    - For bucket weight sync, keep ``weight_syncer.bucket.bucket_dtype`` set to ``null`` or ``fp32``.
 
-   Add ``hybrid_engines/openpi_fsdp@actor.fsdp_config`` to ``defaults`` after ``base/embodied_rl`` (or replace ``hybrid_engines/fsdp@actor.fsdp_config``), before ``_self_`` when present:
+   In configs that inherit ``base/embodied_rl``, add ``hybrid_engines/openpi_fsdp@actor.fsdp_config`` right after it. In standalone configs that list ``hybrid_engines/fsdp@actor.fsdp_config`` directly (such as ``libero_10_grpo_openpi_pi05.yaml``), replace that line in place so it stays before ``_self_`` and any Hydra override entries:
 
    .. code-block:: yaml
 
       defaults:
         # ...
         - hybrid_engines/openpi_fsdp@actor.fsdp_config
-        - _self_
+        - _self_  # keep if present; place openpi_fsdp before _self_ and override entries
 
       rollout:
         match_actor_precision: true

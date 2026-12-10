@@ -379,11 +379,28 @@ OpenPI 设置 ``actor.model.precision: fp32``，让原始参数使用 FP32；设
 
 在 ``mixed_precision_policies`` 中设置 ``keep_low_precision_grads``，可以为指定 wrapper 保留梯度。优化器沿用参数分组和优化器配置，在更新时将梯度转为 FP32，并保持 FP32 优化器状态。原始 BF16/FP16 参数还会有一份 FP32 master weights。使用原生 AdamW 时，保持默认的 ``keep_low_precision_grads: false``。
 
-将策略镜像到 Rollout
-~~~~~~~~~~~~~~~~~~~~
+将混合精度镜像到未分片模型
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-``rlinf/hybrid_engines/fsdp/mixed_precision.py`` 中的 ``apply_mixed_precision(model, actor_cfg)`` 会在权重同步前，将 FSDP1 actor 各 wrapper 的参数 dtype、buffer dtype 和输入转换 pre-hook 镜像到未分片的 rollout 模型。
+未分片的 rollout 副本和 off-policy NFT reference model 不在 FSDP wrapper 内运行，需要在权重同步前复现 actor 各 wrapper 的参数 dtype、buffer dtype 和输入 cast pre-hook。先按 actor 的原始参数 dtype 构建模型，再在权重同步前调用 ``rlinf/hybrid_engines/fsdp/mixed_precision.py`` 中的 ``apply_mixed_precision(model, actor_cfg)``。
 
-由于 rollout 直接调用策略的任务方法而非 ``model.forward``，根模块前向输入转换无法被拦截；因此设置全局 ``param_dtype`` 时，需关闭全局 ``cast_forward_inputs`` 与 ``cast_root_forward_inputs``。
+由于 rollout 直接调用 policy 的任务方法而不是 ``model.forward``，未分片模型没法拦截根模块的输入 cast；因此配置了全局 ``param_dtype`` 时，必须关闭全局 ``mixed_precision.cast_forward_inputs`` 和 ``mixed_precision.cast_root_forward_inputs``。
 
-为其他 FSDP1 模型接入 ``rollout.match_actor_precision`` 时，在 ``rlinf/config.py`` 的 ``_ROLLOUT_MATCH_ACTOR_PRECISION_MODELS`` 中加入对应的 ``SupportedModel`` 枚举值，并确保 rollout 存储精度与 bucket 权重同步不压缩 FP32 权重（配置示例见 :ref:`对齐 rollout 与 actor 的 FSDP 混合精度 <openpi-rollout-precision>`）。
+要给其他 FSDP1 模型接入 ``rollout.match_actor_precision``，把它的 ``SupportedModel`` 枚举加到 ``rlinf/config.py`` 的 ``_ROLLOUT_MATCH_ACTOR_PRECISION_MODELS`` 里，并满足下表的校验要求（配置示例见 :ref:`对齐 rollout 与 actor 的 FSDP 混合精度 <openpi-rollout-precision>`）：
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 72
+
+   * - 校验项
+     - 要求
+   * - 任务与模式
+     - ``runner.task_type`` 为 ``embodied`` 或 ``offline``，且 ``runner.only_eval=False``\ （不支持 ``embodied_eval``）。
+   * - 后端与 strategy
+     - ``rollout.rollout_backend='huggingface'``、``actor.training_backend='fsdp'``，且 ``actor.fsdp_config.strategy='fsdp'``。
+   * - AMP 与根输入 cast
+     - ``actor.fsdp_config.amp_autocast.enabled=False``；设置全局 ``param_dtype`` 时，全局 ``mixed_precision.cast_forward_inputs`` 和 ``mixed_precision.cast_root_forward_inputs`` 必须都为 ``False``。
+   * - 模型与同步 dtype
+     - ``rollout.model.precision``\ （如显式配置）须与 ``actor.model.precision`` 一致，模型专属的激活 dtype（如 OpenPI ``embed_dtype``）须与 actor 有效 dtype 一致；使用 bucket 权重同步时 ``weight_syncer.bucket.bucket_dtype`` 为 ``null`` 或 ``fp32``。
+
+在 off-policy NFT（``tau < 1.0``）中，只要 actor 启用了 FSDP1 混合精度或 wrapper 规则，并关闭了 AMP 与根输入 cast，``EmbodiedNFTFSDPPolicy`` 会自动对缓存的 reference model 调用 ``apply_mixed_precision``，不依赖 ``rollout.match_actor_precision``。

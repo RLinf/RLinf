@@ -24,7 +24,8 @@ import torch.nn as nn
 from omegaconf import DictConfig
 from torch.distributed.fsdp import MixedPrecision
 from torch.distributed.fsdp.wrap import CustomPolicy
-from torch.distributed.utils import _cast_forward_inputs
+from torch.distributed.utils import _apply_to_tensors, _cast_forward_inputs
+from torch.utils.hooks import RemovableHandle
 
 from rlinf.hybrid_engines.fsdp.utils import (
     _resolve_module_classes_to_wrap,
@@ -33,6 +34,7 @@ from rlinf.hybrid_engines.fsdp.utils import (
 from rlinf.utils.fsdp_config import _parse_wrapper_config, _WrapMode, _WrapperSpec
 from rlinf.utils.fsdp_config import build_mixed_precision as build_mixed_precision
 from rlinf.utils.logging import get_logger
+from rlinf.utils.precision import torch_dtype_from_precision
 
 AutoWrapPolicy = Callable[..., bool]
 
@@ -317,12 +319,28 @@ def get_mixed_precision_wrap_policy(
     return CustomPolicy(policy)
 
 
+def normalize_fsdp_strategy(fsdp_cfg: Mapping | None) -> str:
+    """Return the normalized FSDP strategy name from ``fsdp_config``."""
+    return str((fsdp_cfg or {}).get("strategy", "fsdp")).lower()
+
+
+def has_root_forward_input_cast(mp_cfg: Mapping | None) -> bool:
+    """Return whether root FSDP1 mixed precision enables forward input casting."""
+    cfg = mp_cfg or {}
+    if torch_dtype_from_precision(cfg.get("param_dtype", None)) is None:
+        return False
+    return (
+        cfg.get("cast_root_forward_inputs", True) is not False
+        or cfg.get("cast_forward_inputs", True) is not False
+    )
+
+
 def resolve_mixed_precision(
     model: nn.Module, actor_cfg: DictConfig
 ) -> tuple[MixedPrecision, AutoWrapPolicy | CustomPolicy | None]:
     """Resolve the root FSDP1 mixed-precision and auto-wrap policies."""
-    fsdp_cfg = actor_cfg.fsdp_config
-    mp_cfg = fsdp_cfg.mixed_precision
+    fsdp_cfg = actor_cfg.get("fsdp_config") or {}
+    mp_cfg = fsdp_cfg.get("mixed_precision") or {}
     default_mp = build_mixed_precision(
         {
             **dict(mp_cfg),
@@ -333,7 +351,7 @@ def resolve_mixed_precision(
     base_policy = get_fsdp_wrap_policy(
         module=model,
         config=fsdp_cfg,
-        is_lora=actor_cfg.model.is_lora,
+        is_lora=actor_cfg.model.get("is_lora", False),
         model_type=actor_cfg.model.model_type,
     )
     wrap_policy = get_mixed_precision_wrap_policy(
@@ -348,32 +366,23 @@ def _cast_module_inputs(
     return _cast_forward_inputs(dtype, *args, **kwargs)
 
 
-def _first_floating_dtype(value) -> torch.dtype | None:
-    if isinstance(value, torch.Tensor):
-        return value.dtype if value.is_floating_point() else None
-    if isinstance(value, (tuple, list)):
-        for item in value:
-            dtype = _first_floating_dtype(item)
-            if dtype is not None:
-                return dtype
-    elif isinstance(value, Mapping):
-        for item in value.values():
-            dtype = _first_floating_dtype(item)
-            if dtype is not None:
-                return dtype
-    return None
-
-
-def _register_ignored_class_hooks(module: nn.Module) -> None:
+def _register_ignored_class_hooks(module: nn.Module) -> list[RemovableHandle]:
     """Mirror FSDP1's full-precision pre/post casts without mutating global state."""
     input_dtype: list[torch.dtype | None] = [None]
 
+    def cast_to_fp32(tensor: torch.Tensor) -> torch.Tensor:
+        if tensor.is_floating_point() and tensor.dtype != torch.float32:
+            if input_dtype[0] is None:
+                input_dtype[0] = tensor.dtype
+            return tensor.to(dtype=torch.float32)
+        return tensor
+
     def pre_hook(_module: nn.Module, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
-        dtype = _first_floating_dtype(args)
-        if dtype is None:
-            dtype = _first_floating_dtype(kwargs)
-        input_dtype[0] = dtype
-        return _cast_forward_inputs(torch.float32, *args, **kwargs)
+        input_dtype[0] = None
+        return (
+            _apply_to_tensors(cast_to_fp32, args),
+            _apply_to_tensors(cast_to_fp32, kwargs),
+        )
 
     def post_hook(_module: nn.Module, _args: tuple, output):
         orig_dtype = input_dtype[0]
@@ -382,8 +391,10 @@ def _register_ignored_class_hooks(module: nn.Module) -> None:
             return output
         return _cast_forward_inputs(orig_dtype, output)[0][0]
 
-    module.register_forward_pre_hook(pre_hook, prepend=True, with_kwargs=True)
-    module.register_forward_hook(post_hook)
+    return [
+        module.register_forward_pre_hook(pre_hook, prepend=False, with_kwargs=True),
+        module.register_forward_hook(post_hook),
+    ]
 
 
 def _collect_rollout_policies(
@@ -427,7 +438,25 @@ def _collect_rollout_policies(
     return policies, ignored_modules
 
 
-def _apply_fsdp1_mixed_precision(model: nn.Module, actor_cfg: DictConfig) -> None:
+@torch.no_grad()
+def apply_mixed_precision(model: nn.Module, actor_cfg: DictConfig) -> None:
+    """Mirror an FSDP1 actor's mixed-precision policies onto an unsharded model.
+
+    Build ``model`` with the actor's original parameter dtypes and call this
+    before weight synchronization. Rollout policies invoke task methods rather
+    than ``model.forward``, so callers requiring exact root parity should keep
+    root input casting disabled in ``actor_cfg.fsdp_config.mixed_precision``.
+    """
+    strategy = normalize_fsdp_strategy(actor_cfg.get("fsdp_config"))
+    if strategy != "fsdp":
+        raise ValueError(
+            "apply_mixed_precision only supports actor.fsdp_config.strategy='fsdp', "
+            f"got {strategy!r}."
+        )
+
+    for handle in getattr(model, "_rlinf_mp_hook_handles", ()):
+        handle.remove()
+
     default_mp, auto_wrap = resolve_mixed_precision(model, actor_cfg)
     policies, ignored_modules = _collect_rollout_policies(model, default_mp, auto_wrap)
 
@@ -468,35 +497,21 @@ def _apply_fsdp1_mixed_precision(model: nn.Module, actor_cfg: DictConfig) -> Non
                 if buf.is_floating_point() and buf.dtype != policy.buffer_dtype:
                     buf.data = buf.data.to(dtype=policy.buffer_dtype)
 
+    handles: list[RemovableHandle] = []
     for owner, policy in policies.items():
         if owner in ignored_modules:
-            _register_ignored_class_hooks(owner)
+            handles.extend(_register_ignored_class_hooks(owner))
         elif (
             owner is not model
             and owned_params[owner]
             and policy.cast_forward_inputs
             and policy.param_dtype is not None
         ):
-            owner.register_forward_pre_hook(
-                partial(_cast_module_inputs, policy.param_dtype),
-                prepend=True,
-                with_kwargs=True,
+            handles.append(
+                owner.register_forward_pre_hook(
+                    partial(_cast_module_inputs, policy.param_dtype),
+                    prepend=True,
+                    with_kwargs=True,
+                )
             )
-
-
-@torch.no_grad()
-def apply_mixed_precision(model: nn.Module, actor_cfg: DictConfig) -> None:
-    """Mirror an FSDP1 actor's mixed-precision policies onto an unsharded model.
-
-    Build ``model`` with the actor's original parameter dtypes and call this
-    before weight synchronization. Rollout policies invoke task methods rather
-    than ``model.forward``, so callers requiring exact root parity should keep
-    root input casting disabled in ``actor_cfg.fsdp_config.mixed_precision``.
-    """
-    strategy = str(actor_cfg.fsdp_config.get("strategy", "fsdp")).lower()
-    if strategy != "fsdp":
-        raise ValueError(
-            "apply_mixed_precision only supports actor.fsdp_config.strategy='fsdp', "
-            f"got {strategy!r}."
-        )
-    _apply_fsdp1_mixed_precision(model, actor_cfg)
+    model._rlinf_mp_hook_handles = handles

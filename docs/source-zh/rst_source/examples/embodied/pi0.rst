@@ -476,22 +476,23 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
 .. dropdown:: 对齐 rollout 与 actor 的 FSDP 混合精度（可选）
 
-   以 FP32 主权重搭配 ``hybrid_engines/openpi_fsdp`` 的 BF16 混合精度训练 OpenPI，可在保持优化器更新稳定的同时降低计算开销（详见 :doc:`../../extending/new_model_fsdp`）。若不对齐，未分片的 Hugging Face rollout 模型会停留在全 FP32，前向时容易触发 BF16/FP32 类型不匹配，或与 actor 产生数值漂移。开启 ``rollout.match_actor_precision: true`` 后，rollout 会在权重同步前镜像 actor 各 FSDP1 wrapper 的参数、buffer 和输入精度（权重同步机制见 :doc:`../../extending/weight_syncer`）。
+   用 FP32 master weights 搭配 ``hybrid_engines/openpi_fsdp`` 的 BF16 混合精度训练 OpenPI，既能保证 optimizer 更新稳定，又能降低计算开销（详见 :doc:`../../extending/new_model_fsdp`）。如果不对齐，未分片的 Hugging Face rollout 模型会一直跑在全 FP32 上，forward 时容易报 BF16/FP32 dtype 不匹配，或者和 actor 出现数值漂移。开启 ``rollout.match_actor_precision: true`` 后，rollout 会在权重同步前复现 actor 各 FSDP1 wrapper 的参数、buffer 和输入 dtype（权重同步见 :doc:`../../extending/weight_syncer`）。
 
    前置条件：
 
-   - rollout 与 actor 使用相同的模型存储精度（下例为 ``fp32``）。
-   - 关闭 ``actor.fsdp_config.amp_autocast.enabled``、``cast_forward_inputs`` 与 ``cast_root_forward_inputs``\ （``hybrid_engines/openpi_fsdp`` 默认均已设为 ``false``）。
+   - 仅用于训练（不支持 ``runner.only_eval=True`` 或 ``runner.task_type=embodied_eval``）。
+   - rollout 与 actor 保持相同的模型存储精度（下例为 ``fp32``）。
+   - 关闭 ``actor.fsdp_config.amp_autocast.enabled``、``actor.fsdp_config.mixed_precision.cast_forward_inputs`` 与 ``actor.fsdp_config.mixed_precision.cast_root_forward_inputs``\ （``hybrid_engines/openpi_fsdp`` 默认都已设为 ``false``）。
    - 使用 bucket 权重同步时，将 ``weight_syncer.bucket.bucket_dtype`` 设为 ``null`` 或 ``fp32``。
 
-   在 OpenPI RL 配置的 ``defaults`` 列表中，将 ``hybrid_engines/openpi_fsdp@actor.fsdp_config`` 放在 ``base/embodied_rl`` 之后（或替换 ``hybrid_engines/fsdp@actor.fsdp_config``），若配置含 ``_self_`` 则位于其之前：
+   如果配置继承了 ``base/embodied_rl``，把 ``hybrid_engines/openpi_fsdp@actor.fsdp_config`` 紧跟在它后面。如果是直接写 ``hybrid_engines/fsdp@actor.fsdp_config`` 的独立配置（如 ``libero_10_grpo_openpi_pi05.yaml``），原地替换那一行即可，保证它排在 ``_self_`` 和所有 Hydra override 项之前：
 
    .. code-block:: yaml
 
       defaults:
         # ...
         - hybrid_engines/openpi_fsdp@actor.fsdp_config
-        - _self_
+        - _self_  # 原配置包含时保留；openpi_fsdp 须位于 _self_ 和 override 项之前
 
       rollout:
         match_actor_precision: true
@@ -518,9 +519,9 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
             state_projection: fp32   # 仅 π₀ 使用
             value_head: fp32         # 仅 PPO 使用
 
-   ``actor.model.openpi.embed_dtype: bf16`` 让骨干网络激活以 BF16 计算、主权重仍以 FP32 存储；``hybrid_engines/openpi_fsdp`` 已提供 ``fp32`` 策略及基础 wrapper 规则（projection、norm 和视觉 embedding）。
+   其中 ``actor.model.openpi.embed_dtype: bf16`` 让 backbone 激活以 BF16 计算、master weights 仍保持 FP32；``hybrid_engines/openpi_fsdp`` 已自带 ``fp32`` policy 及基础 wrapper 规则（projection、norm 和 vision embedding）。
 
-   π₀.₅ 需同时移除 ``wrappers`` 和 ``mixed_precision_rules`` 中的 ``state_projection``；关闭 ``add_value_head``\ （如 GRPO）时需同时移除两处 ``value_head``，两项都移除时一并删去空的映射块。
+   训练 π₀.₅ 时同时删掉 ``wrappers`` 和 ``mixed_precision_rules`` 里的 ``state_projection``；关闭 ``add_value_head``\ （如 GRPO）时同时删掉两处 ``value_head``。两项都删掉时，顺手去掉空的块，避免留空块报错。
 
 可视化与结果
 ----------------------------------------
