@@ -29,6 +29,7 @@ from rlinf.scheduler.transport import (
     HTTPTransportClient,
     HTTPTransportServer,
     SHMBufferPool,
+    StagingRingBuffer,
     TransportError,
 )
 
@@ -353,3 +354,105 @@ def test_shm_buffer_pool_cross_pool_release_guard():
             with pytest.raises(ValueError, match="does not match"):
                 pool_b.release(ref_a)
             pool_a.release(ref_a)
+
+
+def test_staging_ring_buffer_wraparound_out_of_order_and_saturation():
+    ring = StagingRingBuffer(capacity_bytes=256)
+    assert ring.active_leases == 0
+
+    # Zero-byte lease succeeds without reserving capacity.
+    empty = ring.try_acquire(0)
+    assert empty is not None and empty.nbytes == 0
+    empty.release()
+
+    # Oversized request returns None immediately (non-blocking fallback).
+    assert ring.try_acquire(257) is None
+
+    a = ring.try_acquire(100)
+    b = ring.try_acquire(100)
+    assert a is not None and b is not None
+    assert ring.active_leases == 2
+    a.view[:] = b"A" * 100
+    b.view[:] = b"B" * 100
+
+    # Only 56 bytes left at end and tail=0, so 80 bytes must return None.
+    assert ring.try_acquire(80) is None
+
+    # Release B out-of-order: tail stays pinned at A (0), so wrap still blocked.
+    b.release()
+    b.release()  # idempotent
+    assert ring.active_leases == 1
+    assert ring.try_acquire(80) is None
+
+    # Releasing A frees both A and B and resets head to 0.
+    a.release()
+    assert ring.active_leases == 0
+
+    # Now exercise circular wraparound with active middle lease.
+    c = ring.try_acquire(140)
+    d = ring.try_acquire(80)
+    assert c is not None and d is not None
+    c.view[:] = b"C" * 140
+    d.view[:] = b"D" * 80
+    c.release()  # tail advances to 140 while head is 220
+
+    # 100 bytes does not fit at [220:256] but wraps cleanly to [0:100] <= tail(140).
+    e = ring.try_acquire(100)
+    assert e is not None
+    e.view[:] = b"E" * 100
+    # Must not overlap D at [140:220] and cannot allocate 50 bytes into [100:140].
+    assert bytes(d.view) == b"D" * 80
+    assert ring.try_acquire(50) is None
+
+    d.release()
+    e.release()
+    assert ring.active_leases == 0
+
+
+def test_encode_frame_coalesces_small_streams_large_and_batches_d2h():
+    codec = BinaryFrameCodec()
+    ring = StagingRingBuffer(capacity_bytes=8192)
+
+    small_payload = {
+        "a": torch.arange(32, dtype=torch.float32),
+        "b": torch.ones((4, 4), dtype=torch.bfloat16),
+    }
+    with codec.encode_frame(small_payload, ring=ring, coalesce_threshold=4096) as f:
+        assert f.is_contiguous is True
+        assert ring.active_leases == 1
+        decoded = codec.decode(bytearray(f.body))
+        assert torch.equal(decoded["a"], small_payload["a"])
+        assert torch.equal(decoded["b"], small_payload["b"])
+    assert ring.active_leases == 0
+
+    # Larger than coalesce_threshold stays zero-copy gather-write without using wire ring.
+    large_payload = {"img": torch.full((64, 64, 3), 7, dtype=torch.uint8)}
+    with codec.encode_frame(large_payload, ring=ring, coalesce_threshold=4096) as f:
+        assert f.is_contiguous is False
+        assert ring.active_leases == 0
+        raw = bytearray()
+        for chunk in f.chunks:
+            raw.extend(chunk)
+        decoded_large = codec.decode(raw)
+        assert torch.equal(decoded_large["img"], large_payload["img"])
+
+    # Exercise batched non-blocking pinned D2H when an accelerator is available.
+    accel = getattr(torch, "accelerator", None)
+    if accel is not None and accel.is_available():
+        dev = accel.current_accelerator()
+        non_contig = torch.arange(24, dtype=torch.float32, device=dev).reshape(4, 6).t()
+        gpu_payload = {
+            "f32": torch.randn(16, 8, dtype=torch.float32, device=dev),
+            "bf16": torch.randn(8, 8, dtype=torch.bfloat16, device=dev),
+            "bool": torch.tensor([True, False, True], device=dev),
+            "non_contig": non_contig,
+        }
+        with codec.encode_frame(gpu_payload, ring=ring, coalesce_threshold=8192) as f:
+            assert f.is_contiguous is True
+            decoded_gpu = codec.decode(bytearray(f.body))
+            for key, expected in gpu_payload.items():
+                assert decoded_gpu[key].device.type == "cpu"
+                assert torch.equal(decoded_gpu[key], expected.cpu())
+        assert codec._d2h_ring is not None
+        assert codec._d2h_ring.active_leases == 0
+        assert ring.active_leases == 0

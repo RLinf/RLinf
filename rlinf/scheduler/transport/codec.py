@@ -37,6 +37,8 @@ import numpy as np
 import torch
 import zstandard
 
+from .ring import RingBufferLease, StagingRingBuffer
+
 BINARY_FRAME_CONTENT_TYPE = "application/x-rlinf-frame"
 _FRAME_MAGIC = b"RLF1"
 _PREFIX_STRUCT = struct.Struct("<4sI")
@@ -177,6 +179,76 @@ def tensor_from_buffer(
     return raw.view(dtype).reshape(valid_shape)
 
 
+def _sync_device_stream(device: torch.device) -> None:
+    accel = getattr(torch, "accelerator", None)
+    if accel is not None and callable(getattr(accel, "current_stream", None)):
+        accel.current_stream(device).synchronize()
+        return
+    mod = getattr(torch, device.type, None)
+    if mod is not None:
+        if callable(getattr(mod, "current_stream", None)):
+            mod.current_stream(device).synchronize()
+        elif callable(getattr(mod, "synchronize", None)):
+            mod.synchronize(device)
+
+
+class EncodedFrame:
+    """Encoded binary frame holding either one coalesced slice or gather chunks.
+
+    Use as a context manager so borrowed :class:`RingBufferLease` slices are
+    returned deterministically once transmission finishes.
+    """
+
+    def __init__(
+        self,
+        *,
+        body: memoryview | None,
+        chunks: list[bytes | memoryview],
+        total_bytes: int,
+        leases: list[RingBufferLease],
+        owners: list[Any],
+    ) -> None:
+        """Create an encoded frame wrapper.
+
+        Args:
+            body: Single contiguous ``memoryview`` when coalesced, else ``None``.
+            chunks: Ordered gather-write chunks covering the full frame.
+            total_bytes: Total serialized frame byte length.
+            leases: Ring buffer leases to release after transmission.
+            owners: Backing Python/tensor owners kept alive until release.
+        """
+        self.body = body
+        self.chunks = chunks
+        self.total_bytes = total_bytes
+        self._leases = leases
+        self._owners = owners
+        self._released = False
+
+    @property
+    def is_contiguous(self) -> bool:
+        """Return ``True`` when the entire frame sits in one contiguous view."""
+        return self.body is not None
+
+    def release(self) -> None:
+        """Release all borrowed ring leases and backing references idempotently."""
+        if self._released:
+            return
+        self._released = True
+        for lease in self._leases:
+            lease.release()
+        self._leases.clear()
+        self._owners.clear()
+
+    def __enter__(self) -> EncodedFrame:
+        """Return self when entering a context manager."""
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        """Release ring leases when leaving a context manager."""
+        del exc_type, exc, tb
+        self.release()
+
+
 class BinaryFrameCodec:
     """Encode and decode nested Python payloads without ``pickle``.
 
@@ -190,6 +262,7 @@ class BinaryFrameCodec:
         compression: CompressionCodec = "none",
         min_compress_bytes: int = 4096,
         max_decompressed_bytes: int = 256 * 1024 * 1024,
+        d2h_ring_bytes: int = 8 * 1024 * 1024,
     ) -> None:
         """Initialize the binary frame codec.
 
@@ -200,6 +273,8 @@ class BinaryFrameCodec:
                 compression to a tensor or array buffer.
             max_decompressed_bytes: Maximum allowed raw tensor/array payload
                 size in bytes during decoding.
+            d2h_ring_bytes: Capacity of the lazily allocated pinned host
+                staging ring used to batch accelerator-to-host tensor copies.
 
         Raises:
             ValueError: If ``compression`` is invalid or size bounds are
@@ -217,9 +292,69 @@ class BinaryFrameCodec:
             raise ValueError(
                 f"Expected max_decompressed_bytes > 0, got {max_decompressed_bytes}."
             )
+        if d2h_ring_bytes <= 0:
+            raise ValueError(f"Expected d2h_ring_bytes > 0, got {d2h_ring_bytes}.")
         self.compression: CompressionCodec = compression
         self.min_compress_bytes = min_compress_bytes
         self.max_decompressed_bytes = max_decompressed_bytes
+        self._d2h_ring_bytes = d2h_ring_bytes
+        self._d2h_ring: StagingRingBuffer | None = None
+
+    def _stage_device_tensors(
+        self, payload: Any
+    ) -> tuple[dict[int, tuple[Any, memoryview]], list[Any]]:
+        """Batch-copy all non-CPU tensors in ``payload`` with one stream sync."""
+        device_tensors: dict[int, torch.Tensor] = {}
+
+        def _collect(obj: Any) -> None:
+            if isinstance(obj, torch.Tensor):
+                if obj.device.type != "cpu" and obj.numel() > 0:
+                    device_tensors.setdefault(id(obj), obj)
+            elif isinstance(obj, dict):
+                for v in obj.values():
+                    _collect(v)
+            elif isinstance(obj, (list, tuple)):
+                for v in obj:
+                    _collect(v)
+
+        _collect(payload)
+        if not device_tensors:
+            return {}, []
+
+        total_bytes = sum(t.numel() * t.element_size() for t in device_tensors.values())
+        if self._d2h_ring is None:
+            self._d2h_ring = StagingRingBuffer(self._d2h_ring_bytes, pinned=True)
+
+        lease = self._d2h_ring.try_acquire(total_bytes)
+        if lease is not None:
+            staging_tensor = lease.tensor
+            staging_mv = lease.view
+            extra_owners: list[Any] = [lease]
+        else:
+            staging_tensor = torch.empty(total_bytes, dtype=torch.uint8)
+            staging_mv = memoryview(staging_tensor.numpy()).cast("B")
+            extra_owners = [staging_tensor]
+
+        staged: dict[int, tuple[Any, memoryview]] = {}
+        devices_to_sync: dict[str, torch.device] = {}
+        pos = 0
+        try:
+            for tid, tensor in device_tensors.items():
+                flat_u8 = tensor.detach().contiguous().reshape(-1).view(torch.uint8)
+                nbytes = flat_u8.numel()
+                end = pos + nbytes
+                staging_tensor[pos:end].copy_(flat_u8, non_blocking=True)
+                staged[tid] = (staging_tensor, staging_mv[pos:end])
+                devices_to_sync[str(tensor.device)] = tensor.device
+                pos = end
+            for dev in devices_to_sync.values():
+                _sync_device_stream(dev)
+        except BaseException:
+            if lease is not None:
+                lease.release()
+            raise
+
+        return staged, extra_owners
 
     def encode_chunks(
         self, payload: Any
@@ -238,7 +373,8 @@ class BinaryFrameCodec:
             remain alive until all ``memoryview`` chunks have been transmitted.
         """
         data_chunks: list[bytes | memoryview] = []
-        owners: list[Any] = []
+        staged_d2h, d2h_owners = self._stage_device_tensors(payload)
+        owners: list[Any] = list(d2h_owners)
         cursor = 0
 
         def _append_blob(
@@ -269,7 +405,11 @@ class BinaryFrameCodec:
                 return obj.item()
             if isinstance(obj, torch.Tensor):
                 dtype_name = dtype_to_wire_name(obj.dtype)
-                owner, mv = tensor_to_byte_view(obj)
+                staged_hit = staged_d2h.get(id(obj))
+                if staged_hit is not None:
+                    owner, mv = staged_hit
+                else:
+                    owner, mv = tensor_to_byte_view(obj)
                 raw_nbytes = len(mv)
                 offset, stored_nbytes, codec_name = _append_blob(mv, owner)
                 return {
@@ -322,12 +462,90 @@ class BinaryFrameCodec:
                 "pickle fallback is disabled."
             )
 
-        header_obj = _transform(payload)
-        header_bytes = msgpack.packb(header_obj, use_bin_type=True)
+        try:
+            header_obj = _transform(payload)
+            header_bytes = msgpack.packb(header_obj, use_bin_type=True)
+        except BaseException:
+            for item in d2h_owners:
+                if isinstance(item, RingBufferLease):
+                    item.release()
+            raise
         prefix = _PREFIX_STRUCT.pack(_FRAME_MAGIC, len(header_bytes))
         chunks: list[bytes | memoryview] = [prefix, header_bytes, *data_chunks]
         total_bytes = len(prefix) + len(header_bytes) + cursor
         return chunks, total_bytes, owners
+
+    def encode_frame(
+        self,
+        payload: Any,
+        *,
+        ring: StagingRingBuffer | None = None,
+        coalesce_threshold: int = 256 * 1024,
+    ) -> EncodedFrame:
+        """Encode ``payload`` into a ring-coalesced small frame or gather chunks.
+
+        Frames up to ``coalesce_threshold`` bytes are packed into one contiguous
+        slice (borrowed from ``ring`` when space is available, avoiding heap
+        allocations and multi-chunk socket write overhead). Larger frames stay
+        in zero-copy gather-write form so large tensors are never copied twice.
+
+        Args:
+            payload: Nested Python object to encode.
+            ring: Optional reusable :class:`StagingRingBuffer` for small frames.
+            coalesce_threshold: Maximum frame byte size to coalesce into one
+                contiguous view.
+
+        Returns:
+            :class:`EncodedFrame` context manager owning any borrowed ring leases.
+        """
+        chunks, total_bytes, owners = self.encode_chunks(payload)
+        owner_leases = [o for o in owners if isinstance(o, RingBufferLease)]
+        if total_bytes <= coalesce_threshold:
+            wire_lease = ring.try_acquire(total_bytes) if ring is not None else None
+            try:
+                if wire_lease is not None:
+                    dest = wire_lease.view
+                    pos = 0
+                    for chunk in chunks:
+                        end = pos + len(chunk)
+                        dest[pos:end] = chunk
+                        pos = end
+                    return EncodedFrame(
+                        body=dest,
+                        chunks=[dest],
+                        total_bytes=total_bytes,
+                        leases=[wire_lease],
+                        owners=[],
+                    )
+                buf = bytearray(total_bytes)
+                pos = 0
+                for chunk in chunks:
+                    end = pos + len(chunk)
+                    buf[pos:end] = chunk
+                    pos = end
+                mv = memoryview(buf)
+                return EncodedFrame(
+                    body=mv,
+                    chunks=[mv],
+                    total_bytes=total_bytes,
+                    leases=[],
+                    owners=[buf],
+                )
+            except BaseException:
+                if wire_lease is not None:
+                    wire_lease.release()
+                raise
+            finally:
+                for lease in owner_leases:
+                    lease.release()
+
+        return EncodedFrame(
+            body=None,
+            chunks=chunks,
+            total_bytes=total_bytes,
+            leases=owner_leases,
+            owners=owners,
+        )
 
     def encode(self, payload: Any) -> bytearray:
         """Encode ``payload`` into a single contiguous ``bytearray``.
@@ -339,14 +557,19 @@ class BinaryFrameCodec:
             Encoded binary frame buffer.
         """
         chunks, total_bytes, owners = self.encode_chunks(payload)
-        out = bytearray(total_bytes)
-        pos = 0
-        for chunk in chunks:
-            end = pos + len(chunk)
-            out[pos:end] = chunk
-            pos = end
-        del owners
-        return out
+        try:
+            out = bytearray(total_bytes)
+            pos = 0
+            for chunk in chunks:
+                end = pos + len(chunk)
+                out[pos:end] = chunk
+                pos = end
+            return out
+        finally:
+            for item in owners:
+                if isinstance(item, RingBufferLease):
+                    item.release()
+            owners.clear()
 
     def decode(self, buffer: bytearray | memoryview | bytes) -> Any:
         """Decode a binary frame back into Python objects, tensors, and arrays.

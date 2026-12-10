@@ -30,6 +30,7 @@ import aiohttp
 from aiohttp import web
 
 from .codec import BINARY_FRAME_CONTENT_TYPE, BinaryFrameCodec
+from .ring import StagingRingBuffer
 
 JsonHandler = Callable[[web.Request], Awaitable[Any]]
 FrameHandler = Callable[[Any, web.Request], Awaitable[Any]]
@@ -59,15 +60,19 @@ class BinaryWebSocket:
         self,
         ws: web.WebSocketResponse | aiohttp.ClientWebSocketResponse,
         codec: BinaryFrameCodec,
+        *,
+        send_ring: StagingRingBuffer | None = None,
     ) -> None:
         """Wrap an open aiohttp WebSocket with a :class:`BinaryFrameCodec`.
 
         Args:
             ws: Active aiohttp server or client WebSocket.
             codec: Frame codec used for binary encoding and decoding.
+            send_ring: Optional staging ring buffer for zero-alloc small frames.
         """
         self._ws = ws
         self._codec = codec
+        self._send_ring = send_ring
 
     async def send_frame(self, payload: Any) -> None:
         """Encode and send ``payload`` as a single WebSocket binary frame.
@@ -75,7 +80,17 @@ class BinaryWebSocket:
         Args:
             payload: Structured payload containing tensors, arrays, or primitives.
         """
-        await self._ws.send_bytes(bytes(self._codec.encode(payload)))
+        with self._codec.encode_frame(
+            payload,
+            ring=self._send_ring,
+            coalesce_threshold=self._send_ring.capacity_bytes
+            if self._send_ring is not None
+            else 256 * 1024,
+        ) as frame:
+            if frame.is_contiguous:
+                await self._ws.send_bytes(frame.body)
+            else:
+                await self._ws.send_bytes(b"".join(frame.chunks))
 
     async def recv_frame(self) -> Any:
         """Receive and decode the next WebSocket binary frame.
@@ -121,6 +136,8 @@ class HTTPTransportServer:
         *,
         codec: BinaryFrameCodec | None = None,
         client_max_size: int = 256 * 1024 * 1024,
+        staging_ring_bytes: int = 4 * 1024 * 1024,
+        coalesce_threshold_bytes: int = 256 * 1024,
     ) -> None:
         """Initialize the transport server without binding a socket yet.
 
@@ -129,10 +146,17 @@ class HTTPTransportServer:
             port: Bind port; ``0`` lets the OS choose an ephemeral port.
             codec: Binary frame codec shared by frame and WebSocket routes.
             client_max_size: Maximum HTTP request body size in bytes.
+            staging_ring_bytes: Capacity of the reusable send ring buffer for
+                coalescing small frames with zero per-frame allocations.
+            coalesce_threshold_bytes: Frames up to this size are packed into
+                one contiguous ring slice for single-write low latency; larger
+                frames stream via zero-copy gather-write.
         """
         self._host = host
         self._port = port
         self._codec = codec or BinaryFrameCodec()
+        self._send_ring = StagingRingBuffer(staging_ring_bytes)
+        self._coalesce_threshold_bytes = coalesce_threshold_bytes
         self._app = web.Application(client_max_size=client_max_size)
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -195,22 +219,26 @@ class HTTPTransportServer:
             raw_body = bytearray(await request.read())
             payload = self._codec.decode(raw_body)
             result = await handler(payload, request)
-            chunks, total_bytes, owners = self._codec.encode_chunks(result)
-            response = web.StreamResponse(
-                status=200,
-                headers={
-                    "Content-Type": BINARY_FRAME_CONTENT_TYPE,
-                    "Content-Length": str(total_bytes),
-                },
-            )
-            await response.prepare(request)
-            try:
-                for chunk in chunks:
-                    await response.write(chunk)
+            with self._codec.encode_frame(
+                result,
+                ring=self._send_ring,
+                coalesce_threshold=self._coalesce_threshold_bytes,
+            ) as frame:
+                response = web.StreamResponse(
+                    status=200,
+                    headers={
+                        "Content-Type": BINARY_FRAME_CONTENT_TYPE,
+                        "Content-Length": str(frame.total_bytes),
+                    },
+                )
+                await response.prepare(request)
+                if frame.is_contiguous:
+                    await response.write(frame.body)
+                else:
+                    for chunk in frame.chunks:
+                        await response.write(chunk)
                 await response.write_eof()
-            finally:
-                del owners
-            return response
+                return response
 
         self._app.router.add_post(path, _wrapped)
 
@@ -232,7 +260,7 @@ class HTTPTransportServer:
         async def _wrapped(request: web.Request) -> web.WebSocketResponse:
             ws = web.WebSocketResponse(max_msg_size=max_msg_size)
             await ws.prepare(request)
-            wrapped = BinaryWebSocket(ws, self._codec)
+            wrapped = BinaryWebSocket(ws, self._codec, send_ring=self._send_ring)
             try:
                 await handler(wrapped, request)
             finally:
@@ -298,6 +326,8 @@ class HTTPTransportClient:
         keepalive_timeout_s: float = 60.0,
         trust_env: bool = False,
         headers: dict[str, str] | None = None,
+        staging_ring_bytes: int = 4 * 1024 * 1024,
+        coalesce_threshold_bytes: int = 256 * 1024,
     ) -> None:
         """Initialize the transport client for a base HTTP URL.
 
@@ -309,9 +339,15 @@ class HTTPTransportClient:
             keepalive_timeout_s: Idle Keep-Alive retention in seconds.
             trust_env: Whether to honor system proxy environment variables.
             headers: Optional default headers (e.g. authorization tokens).
+            staging_ring_bytes: Capacity of the reusable send ring buffer for
+                coalescing small frames with zero per-frame allocations.
+            coalesce_threshold_bytes: Maximum frame size packed into one
+                contiguous ring slice before switching to gather-write streaming.
         """
         self._base_url = base_url.rstrip("/")
         self._codec = codec or BinaryFrameCodec()
+        self._send_ring = StagingRingBuffer(staging_ring_bytes)
+        self._coalesce_threshold_bytes = coalesce_threshold_bytes
         self._timeout_s = timeout_s
         self._max_connections = max_connections
         self._keepalive_timeout_s = keepalive_timeout_s
@@ -432,24 +468,32 @@ class HTTPTransportClient:
         Raises:
             TransportError: If the peer returns HTTP status >= 400.
         """
-        chunks, total_bytes, owners = self._codec.encode_chunks(payload)
-
-        async def _body_stream() -> AsyncIterator[bytes | memoryview]:
-            for chunk in chunks:
-                yield chunk
-
         session = self._get_session()
         timeout = (
             aiohttp.ClientTimeout(total=timeout_s) if timeout_s is not None else None
         )
-        headers = {
-            "Content-Type": BINARY_FRAME_CONTENT_TYPE,
-            "Content-Length": str(total_bytes),
-        }
-        try:
+        with self._codec.encode_frame(
+            payload,
+            ring=self._send_ring,
+            coalesce_threshold=self._coalesce_threshold_bytes,
+        ) as frame:
+            headers = {
+                "Content-Type": BINARY_FRAME_CONTENT_TYPE,
+                "Content-Length": str(frame.total_bytes),
+            }
+            if frame.is_contiguous:
+                body_data: Any = frame.body
+            else:
+
+                async def _body_stream() -> AsyncIterator[bytes | memoryview]:
+                    for chunk in frame.chunks:
+                        yield chunk
+
+                body_data = _body_stream()
+
             async with session.post(
                 self._resolve_url(path),
-                data=_body_stream(),
+                data=body_data,
                 headers=headers,
                 timeout=timeout,
             ) as resp:
@@ -462,8 +506,6 @@ class HTTPTransportClient:
                     )
                 raw = bytearray(await resp.read())
                 return self._codec.decode(raw)
-        finally:
-            owners.clear()
 
     @asynccontextmanager
     async def ws_connect(
@@ -485,7 +527,7 @@ class HTTPTransportClient:
         async with session.ws_connect(
             self._resolve_url(path), max_msg_size=max_msg_size
         ) as ws:
-            yield BinaryWebSocket(ws, self._codec)
+            yield BinaryWebSocket(ws, self._codec, send_ring=self._send_ring)
 
     async def aclose(self) -> None:
         """Close the pooled HTTP session idempotently."""

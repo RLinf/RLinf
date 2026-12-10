@@ -23,6 +23,7 @@ from .codec import (
     BINARY_FRAME_CONTENT_TYPE,
     BinaryFrameCodec,
     CompressionCodec,
+    EncodedFrame,
     dtype_to_wire_name,
     tensor_from_buffer,
     tensor_to_byte_view,
@@ -34,6 +35,7 @@ from .http import (
     HTTPTransportServer,
     TransportError,
 )
+from .ring import RingBufferLease, StagingRingBuffer
 from .shm import SHMBufferPool, SHMTensorRef
 
 __all__ = [
@@ -41,10 +43,13 @@ __all__ = [
     "BinaryFrameCodec",
     "BinaryWebSocket",
     "CompressionCodec",
+    "EncodedFrame",
     "HTTPTransportClient",
     "HTTPTransportServer",
+    "RingBufferLease",
     "SHMBufferPool",
     "SHMTensorRef",
+    "StagingRingBuffer",
     "TransportError",
     "dtype_to_wire_name",
     "tensor_from_buffer",
