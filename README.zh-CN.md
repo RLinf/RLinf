@@ -47,6 +47,7 @@ rlinf train maniskill_ppo_mlp
 
 ## 最新动态
 
+- [2026/12] 🔥 RLinf 推出 `rlinf` 命令行工具（`pip install rlinf-cli`），用统一命令管理环境、浏览配方，并启动训练、评测与数据采集。文档：[CLI 参考](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/reference/cli.html)。
 - [2026/12] 🔥 RLinf 支持用 FSDP2 在 LIBERO 上全参数微调 OpenWAM。文档：[OpenWAM SFT](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/sft_openwam.html)。
 - [2026/12] 🔥 RLinf 支持在 LIBERO 上用 DiffusionART 训练 OpenPI π₀，提供自然锚点和状态聚类两种分组方式。使用自然锚点分组训练单任务，第 50 轮 Object 0 达 99.3% ± 1.2%，LIBERO Spatial 10 个任务中有 8 个达到 86.0%–100.0%；Spatial 全部 10 个任务联合训练第 200 轮，自然锚点达到 74.0%（峰值 75.0%），状态聚类达到 72.6%（峰值 77.6%）。文档：[LIBERO DiffusionART](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/diffusion_art.html#diffusion-art-libero)。
 - [2026/12] 🔥 RLinf 支持在 RoboDojo 和 RoboLab 上用 PPO 训练 OpenPI π₀.₅。文档：[RoboDojo](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/robodojo.html)、[RoboLab](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/robolab.html)。
