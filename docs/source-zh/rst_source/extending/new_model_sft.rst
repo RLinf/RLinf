@@ -186,9 +186,11 @@
 为 VLA 模型复用 ``FSDPVlaSftWorker``
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-如果策略模型支持 ``ForwardType.SFT`` 前向并返回标量 loss（或含 ``"loss"`` 键的字典），直接用 ``register_vla_sft_dataloader`` 注册数据构建函数即可复用 ``FSDPVlaSftWorker`` 与现有 VLA 启动脚本。
+如果 policy 模型支持 ``model(forward_type=ForwardType.SFT, data=batch)``\ （自行将 batch 张量移至模型所在设备，并返回标量 loss 或含 loss 键的字典），用 ``register_vla_sft_dataloader`` 注册数据构建函数即可复用 ``FSDPVlaSftWorker`` 与 ``examples/sft/run_vla_sft.sh``。
 
-由于共享 VLA worker 不做在线评估，配置中需将 ``runner.val_check_interval`` 设为 ``-1`` 且不配置验证集路径；注册 VLA 模型时保持 ``category="embodied"`` 默认值即可。
+由于共享 VLA worker 不做在线评估，配置中需将 ``runner.val_check_interval`` 设为 ``-1`` 且省略 ``data.val_data_paths``；注册 VLA 模型时保持默认 ``embodied`` 类别即可。
+
+``register_vla_sft_dataloader(model_type, build_dataloader, *, max_steps_per_epoch=None, validate_cfg=None, force=False)`` 接收 2 个位置参数和 3 个仅限关键字参数：
 
 .. list-table::
    :header-rows: 1
@@ -196,14 +198,16 @@
 
    * - 参数
      - 作用
+   * - ``model_type``
+     - 必选，匹配 ``actor.model.model_type`` 的模型名称或 ``SupportedModel``。
    * - ``build_dataloader(cfg, world_size, rank, data_paths, eval_dataset)``
      - 必选，返回 ``(data_loader, data_config)``。
-   * - ``max_steps_per_epoch(data_loader, gradient_accumulation)``
-     - 可选，dataloader 无法直接调用 ``len()`` 时返回每轮优化器步数。
-   * - ``validate_cfg(cfg)``
+   * - ``max_steps_per_epoch(data_loader, gradient_accumulation)``\ （仅关键字）
+     - 可选，dataloader 无法直接调用 ``len()`` 时返回每轮优化器步数（``int``\ ）。
+   * - ``validate_cfg(cfg)``\ （仅关键字）
      - 可选，由 ``validate_sft_cfg`` 自动调用的自定义配置校验函数。
-   * - ``force``
-     - 传入 ``force=True`` 可完整替换已有注册项（含内置模型）。
+   * - ``force``\ （仅关键字）
+     - 传入 ``force=True`` 可完整替换已有注册项（含内置模型）及其全部可选钩子。
 
 .. tab-set::
 
@@ -220,15 +224,46 @@
       .. code-block:: python
 
          import torch
-         from torch.utils.data import DataLoader
+         import torch.nn as nn
+         from torch.utils.data import DataLoader, Dataset
          from torch.utils.data.distributed import DistributedSampler
 
          from rlinf.models import register_model
+         from rlinf.models.embodiment.base_policy import ForwardType
          from rlinf.workers.sft import register_vla_sft_dataloader
 
 
+         class TinyVlaSftPolicy(nn.Module):
+             def __init__(self, state_dim: int = 8, action_dim: int = 7):
+                 super().__init__()
+                 self.head = nn.Linear(state_dim, action_dim)
+
+             def forward(self, forward_type=ForwardType.SFT, data=None, **_kwargs):
+                 if forward_type != ForwardType.SFT:
+                     raise NotImplementedError(f"Unsupported forward_type: {forward_type}")
+                 device = self.head.weight.device
+                 states = data["state"].to(device)
+                 actions = data["action"].to(device)
+                 return {"loss": nn.functional.mse_loss(self.head(states), actions)}
+
+
+         class TinyVlaDataset(Dataset):
+             def __init__(self, num_samples: int = 8):
+                 self.num_samples = num_samples
+
+             def __len__(self):
+                 return self.num_samples
+
+             def __getitem__(self, idx):
+                 return {"state": torch.zeros(8), "action": torch.zeros(7)}
+
+
+         def build_my_vla_model(model_cfg, torch_dtype=None):
+             return TinyVlaSftPolicy()
+
+
          def build_my_sft_dataloader(cfg, world_size, rank, data_paths, eval_dataset):
-             dataset = TinySFTDataset(data_paths)
+             dataset = TinyVlaDataset()
              sampler = (
                  DistributedSampler(
                      dataset,
@@ -251,8 +286,8 @@
 
 
          def register():
-             register_model("my_new_model", build_my_model, category="embodied")
-             register_vla_sft_dataloader("my_new_model", build_my_sft_dataloader)
+             register_model("my_vla_model", build_my_vla_model, category="embodied")
+             register_vla_sft_dataloader("my_vla_model", build_my_sft_dataloader)
 
 如果模型属于 VLM 体系，可在 ``FSDPVlmSftWorker`` 中增加分支；需要独立 worker 时，仿照 ``examples/sft/train_vla_sft.py`` 在入口脚本中拉起自定义子类。
 
@@ -266,7 +301,7 @@
    runner:
      task_type: sft
      max_epochs: 5
-     val_check_interval: 1
+     val_check_interval: 1  # FSDPVlaSftWorker 需设为 -1
      save_interval: -1
 
    actor:
@@ -284,7 +319,7 @@
 
    data:
      train_data_paths: /path/to/train.jsonl
-     val_data_paths: /path/to/val.jsonl
+     val_data_paths: /path/to/val.jsonl  # FSDPVlaSftWorker 省略此项
 
 使用 SFT 启动脚本运行训练（模型和 worker 位于外部包时先导出 ``RLINF_EXT_MODULE``\ ）：
 
@@ -367,6 +402,51 @@ VLM SFT 配置改用 ``bash examples/sft/run_vlm_sft.sh <config_name>``。短程
 .. code-block:: text
 
    SFT check passed: samples=8, loss=0.8288, eval_accuracy=0.50
+
+如果通过 ``register_vla_sft_dataloader`` 复用 ``FSDPVlaSftWorker``，可在本地 CPU 上验证配置校验、dataloader 构建与 SFT 前向：
+
+.. code-block:: python
+
+   from contextlib import nullcontext
+   from omegaconf import OmegaConf
+
+   from rlinf.config import validate_sft_cfg
+   from rlinf.models import get_model
+   from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+
+   register()
+   vla_cfg = validate_sft_cfg(
+       OmegaConf.create(
+           {
+               "runner": {"max_epochs": 1},
+               "actor": {
+                   "global_batch_size": 4,
+                   "micro_batch_size": 2,
+                   "model": {
+                       "model_type": "my_vla_model",
+                       "precision": "fp32",
+                       "is_lora": False,
+                       "load_to_device": False,
+                   },
+               },
+               "data": {"train_data_paths": "/tmp/train"},
+           }
+       )
+   )
+   vla_worker = FSDPVlaSftWorker.__new__(FSDPVlaSftWorker)
+   vla_worker.cfg = vla_cfg
+   vla_worker._world_size = 1
+   vla_worker._rank = 0
+   vla_worker.gradient_accumulation = 2
+   vla_worker.amp_context = nullcontext()
+   vla_worker.model = get_model(vla_cfg.actor.model)
+   vla_worker.data_loader, vla_meta = vla_worker.build_dataloader("/tmp/train")
+   loss, metrics = vla_worker.get_train_model_output(next(iter(vla_worker.data_loader)))
+   loss.backward()
+   print(
+       f"VLA SFT check passed: samples={vla_meta['num_samples']}, "
+       f"steps={vla_worker.get_max_steps_per_epoch()}, loss={metrics['loss']:.4f}"
+   )
 
 常见问题排查
 ------------

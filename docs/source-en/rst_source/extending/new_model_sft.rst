@@ -183,12 +183,14 @@ Read the three worker methods in call order:
 - ``get_train_model_output(self, batch)`` moves tensors to ``self.device``, runs the model inside ``self.amp_context``, and returns a scalar ``loss`` tensor with gradients attached plus a ``step_metrics`` dict of detached Python floats or ints.
 - ``get_eval_model_output(self, batch)`` runs inference under ``torch.no_grad()`` and returns the integer number of correct predictions in ``batch``. If your task skips inline evaluation (as ``FSDPVlaSftWorker`` does), raise ``NotImplementedError`` here and set ``runner.val_check_interval: -1``.
 
-Reusing ``FSDPVlaSftWorker`` for VLA Models
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Reuse ``FSDPVlaSftWorker`` for VLA Models
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-If your policy implements SFT forward passes returning a scalar loss tensor (or a dict with a ``"loss"`` key), register a dataloader builder with ``register_vla_sft_dataloader`` to reuse ``FSDPVlaSftWorker`` and ``examples/sft/run_vla_sft.sh`` directly.
+If your policy handles ``model(forward_type=ForwardType.SFT, data=batch)`` (moving batch tensors to its device and returning a scalar loss tensor or a loss dict), register a dataloader builder with ``register_vla_sft_dataloader`` to reuse ``FSDPVlaSftWorker`` and ``examples/sft/run_vla_sft.sh``.
 
-Because the shared VLA worker skips inline evaluation, keep ``runner.val_check_interval`` at ``-1`` and omit validation data paths. Keep the default ``category="embodied"`` when calling ``register_model``.
+Because the shared VLA worker skips inline evaluation, keep ``runner.val_check_interval`` at ``-1`` and omit ``data.val_data_paths``. Keep the default ``embodied`` category when registering the model.
+
+``register_vla_sft_dataloader(model_type, build_dataloader, *, max_steps_per_epoch=None, validate_cfg=None, force=False)`` accepts two positional arguments and three keyword-only options:
 
 .. list-table::
    :header-rows: 1
@@ -196,14 +198,16 @@ Because the shared VLA worker skips inline evaluation, keep ``runner.val_check_i
 
    * - Parameter
      - Role
+   * - ``model_type``
+     - Required model name or ``SupportedModel`` matching ``actor.model.model_type``.
    * - ``build_dataloader(cfg, world_size, rank, data_paths, eval_dataset)``
      - Required builder returning ``(data_loader, data_config)``.
-   * - ``max_steps_per_epoch(data_loader, gradient_accumulation)``
-     - Optional step counter returning an ``int`` when ``len(data_loader)`` is not applicable.
-   * - ``validate_cfg(cfg)``
+   * - ``max_steps_per_epoch(data_loader, gradient_accumulation)`` *(keyword-only)*
+     - Optional callable returning optimizer steps per epoch (``int``) when ``len(data_loader)`` is not applicable.
+   * - ``validate_cfg(cfg)`` *(keyword-only)*
      - Optional config check called inside ``validate_sft_cfg``.
-   * - ``force``
-     - Set ``force=True`` to replace an existing (including built-in) registration cleanly.
+   * - ``force`` *(keyword-only)*
+     - Set ``force=True`` to replace an existing registration (including built-ins) and all of its optional hooks.
 
 .. tab-set::
 
@@ -220,15 +224,46 @@ Because the shared VLA worker skips inline evaluation, keep ``runner.val_check_i
       .. code-block:: python
 
          import torch
-         from torch.utils.data import DataLoader
+         import torch.nn as nn
+         from torch.utils.data import DataLoader, Dataset
          from torch.utils.data.distributed import DistributedSampler
 
          from rlinf.models import register_model
+         from rlinf.models.embodiment.base_policy import ForwardType
          from rlinf.workers.sft import register_vla_sft_dataloader
 
 
+         class TinyVlaSftPolicy(nn.Module):
+             def __init__(self, state_dim: int = 8, action_dim: int = 7):
+                 super().__init__()
+                 self.head = nn.Linear(state_dim, action_dim)
+
+             def forward(self, forward_type=ForwardType.SFT, data=None, **_kwargs):
+                 if forward_type != ForwardType.SFT:
+                     raise NotImplementedError(f"Unsupported forward_type: {forward_type}")
+                 device = self.head.weight.device
+                 states = data["state"].to(device)
+                 actions = data["action"].to(device)
+                 return {"loss": nn.functional.mse_loss(self.head(states), actions)}
+
+
+         class TinyVlaDataset(Dataset):
+             def __init__(self, num_samples: int = 8):
+                 self.num_samples = num_samples
+
+             def __len__(self):
+                 return self.num_samples
+
+             def __getitem__(self, idx):
+                 return {"state": torch.zeros(8), "action": torch.zeros(7)}
+
+
+         def build_my_vla_model(model_cfg, torch_dtype=None):
+             return TinyVlaSftPolicy()
+
+
          def build_my_sft_dataloader(cfg, world_size, rank, data_paths, eval_dataset):
-             dataset = TinySFTDataset(data_paths)
+             dataset = TinyVlaDataset()
              sampler = (
                  DistributedSampler(
                      dataset,
@@ -251,8 +286,8 @@ Because the shared VLA worker skips inline evaluation, keep ``runner.val_check_i
 
 
          def register():
-             register_model("my_new_model", build_my_model, category="embodied")
-             register_vla_sft_dataloader("my_new_model", build_my_sft_dataloader)
+             register_model("my_vla_model", build_my_vla_model, category="embodied")
+             register_vla_sft_dataloader("my_vla_model", build_my_sft_dataloader)
 
 For VLM SFT pipelines, add a branch in ``FSDPVlmSftWorker``; for a standalone worker class, wire it into an entry script modeled on ``examples/sft/train_vla_sft.py``.
 
@@ -266,7 +301,7 @@ Create a Hydra config under ``examples/sft/config/<config_name>.yaml`` starting 
    runner:
      task_type: sft
      max_epochs: 5
-     val_check_interval: 1
+     val_check_interval: 1  # Set -1 for FSDPVlaSftWorker
      save_interval: -1
 
    actor:
@@ -284,7 +319,7 @@ Create a Hydra config under ``examples/sft/config/<config_name>.yaml`` starting 
 
    data:
      train_data_paths: /path/to/train.jsonl
-     val_data_paths: /path/to/val.jsonl
+     val_data_paths: /path/to/val.jsonl  # Omit for FSDPVlaSftWorker
 
 Launch training with the SFT runner script (export ``RLINF_EXT_MODULE`` first when your model and worker live in an external package):
 
@@ -367,6 +402,51 @@ Expected output (exact loss depends on weight initialization):
 .. code-block:: text
 
    SFT check passed: samples=8, loss=0.8288, eval_accuracy=0.50
+
+If you registered a VLA policy and dataloader via ``register_vla_sft_dataloader``, verify config validation, ``FSDPVlaSftWorker.build_dataloader``, and the SFT forward step on CPU:
+
+.. code-block:: python
+
+   from contextlib import nullcontext
+   from omegaconf import OmegaConf
+
+   from rlinf.config import validate_sft_cfg
+   from rlinf.models import get_model
+   from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+
+   register()
+   vla_cfg = validate_sft_cfg(
+       OmegaConf.create(
+           {
+               "runner": {"max_epochs": 1},
+               "actor": {
+                   "global_batch_size": 4,
+                   "micro_batch_size": 2,
+                   "model": {
+                       "model_type": "my_vla_model",
+                       "precision": "fp32",
+                       "is_lora": False,
+                       "load_to_device": False,
+                   },
+               },
+               "data": {"train_data_paths": "/tmp/train"},
+           }
+       )
+   )
+   vla_worker = FSDPVlaSftWorker.__new__(FSDPVlaSftWorker)
+   vla_worker.cfg = vla_cfg
+   vla_worker._world_size = 1
+   vla_worker._rank = 0
+   vla_worker.gradient_accumulation = 2
+   vla_worker.amp_context = nullcontext()
+   vla_worker.model = get_model(vla_cfg.actor.model)
+   vla_worker.data_loader, vla_meta = vla_worker.build_dataloader("/tmp/train")
+   loss, metrics = vla_worker.get_train_model_output(next(iter(vla_worker.data_loader)))
+   loss.backward()
+   print(
+       f"VLA SFT check passed: samples={vla_meta['num_samples']}, "
+       f"steps={vla_worker.get_max_steps_per_epoch()}, loss={metrics['loss']:.4f}"
+   )
 
 Troubleshooting
 ---------------

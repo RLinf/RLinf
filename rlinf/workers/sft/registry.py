@@ -14,14 +14,18 @@
 
 """Dynamic dataloader and config validation registry for VLA SFT."""
 
+from __future__ import annotations
+
 import os
+import sys
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Optional, Union
 
 from omegaconf import DictConfig
 
-from rlinf.config import SupportedModel
+if TYPE_CHECKING:
+    from rlinf.config import SupportedModel
 
 VlaSftDataloaderBuilder = Callable[[DictConfig, int, int, Any, bool], tuple[Any, Any]]
 VlaSftMaxStepsFn = Callable[[Any, int], int]
@@ -39,33 +43,55 @@ class VlaSftDataloaderRegistration:
 
 
 _VLA_SFT_DATALOADER_REGISTRY: dict[str, VlaSftDataloaderRegistration] = {}
-_EXT_MODULE_LOCK = threading.RLock()
-_EXT_MODULE_STATE = threading.local()
+_REGISTRY_LOCK = threading.RLock()
+_LOADED_EXT_CACHE: Optional[tuple[str, Any]] = None
 
 
 def _load_ext_module_if_configured() -> None:
-    if not os.environ.get("RLINF_EXT_MODULE"):
+    global _LOADED_EXT_CACHE
+    ext_name = os.environ.get("RLINF_EXT_MODULE", "").strip()
+    if not ext_name:
         return
-    if getattr(_EXT_MODULE_STATE, "loading", False):
+    cached = _LOADED_EXT_CACHE
+    if (
+        cached is not None
+        and cached[0] == ext_name
+        and sys.modules.get(ext_name) is cached[1]
+    ):
         return
-    with _EXT_MODULE_LOCK:
-        if getattr(_EXT_MODULE_STATE, "loading", False):
-            return
-        from rlinf.scheduler.cluster import load_user_extension_module
+    from rlinf.scheduler.cluster.utils import (
+        _LOADING_EXT_MODULES,
+        load_user_extension_module,
+    )
 
-        _EXT_MODULE_STATE.loading = True
-        try:
-            load_user_extension_module()
-        finally:
-            _EXT_MODULE_STATE.loading = False
+    load_user_extension_module()
+    mod = sys.modules.get(ext_name)
+    if mod is not None and mod not in _LOADING_EXT_MODULES:
+        _LOADED_EXT_CACHE = (ext_name, mod)
+
+
+def _extract_model_type_key(
+    model_type: Optional[Union[str, SupportedModel]],
+) -> Optional[str]:
+    if isinstance(model_type, str):
+        stripped = model_type.strip()
+        return stripped or None
+    if model_type is None:
+        return None
+    config_mod = sys.modules.get("rlinf.config")
+    supported_model_cls = (
+        getattr(config_mod, "SupportedModel", None) if config_mod is not None else None
+    )
+    if supported_model_cls is not None and isinstance(model_type, supported_model_cls):
+        return model_type.value
+    return None
 
 
 def _normalize_model_type(model_type: Union[str, SupportedModel]) -> str:
-    if isinstance(model_type, SupportedModel):
-        return model_type.value
-    if not isinstance(model_type, str) or not model_type.strip():
+    key = _extract_model_type_key(model_type)
+    if key is None:
         raise ValueError("model_type must be a non-empty string or SupportedModel.")
-    return model_type.strip()
+    return key
 
 
 def register_vla_sft_dataloader(
@@ -105,18 +131,19 @@ def register_vla_sft_dataloader(
         raise TypeError(
             f"validate_cfg must be callable or None, got {type(validate_cfg).__name__}."
         )
-    if not force and key in _VLA_SFT_DATALOADER_REGISTRY:
-        raise ValueError(
-            f"VLA SFT dataloader for {key!r} is already registered. "
-            "Set force=True to override it."
+    with _REGISTRY_LOCK:
+        if not force and key in _VLA_SFT_DATALOADER_REGISTRY:
+            raise ValueError(
+                f"VLA SFT dataloader for {key!r} is already registered. "
+                "Set force=True to override it."
+            )
+        registration = VlaSftDataloaderRegistration(
+            model_type=key,
+            build_dataloader=build_dataloader,
+            max_steps_per_epoch=max_steps_per_epoch,
+            validate_cfg=validate_cfg,
         )
-    registration = VlaSftDataloaderRegistration(
-        model_type=key,
-        build_dataloader=build_dataloader,
-        max_steps_per_epoch=max_steps_per_epoch,
-        validate_cfg=validate_cfg,
-    )
-    _VLA_SFT_DATALOADER_REGISTRY[key] = registration
+        _VLA_SFT_DATALOADER_REGISTRY[key] = registration
     return registration
 
 
@@ -128,30 +155,25 @@ def get_vla_sft_dataloader_registration(
     Loads ``RLINF_EXT_MODULE`` automatically on lookup when configured so
     both new models and ``force=True`` overrides of built-ins take effect.
     """
-    if model_type is None:
-        return None
-    if isinstance(model_type, SupportedModel):
-        key = model_type.value
-    elif isinstance(model_type, str):
-        key = model_type.strip()
-        if not key:
-            return None
-    else:
+    key = _extract_model_type_key(model_type)
+    if key is None:
         return None
 
     _load_ext_module_if_configured()
-    return _VLA_SFT_DATALOADER_REGISTRY.get(key)
+    with _REGISTRY_LOCK:
+        return _VLA_SFT_DATALOADER_REGISTRY.get(key)
 
 
 def list_vla_sft_dataloaders() -> list[str]:
     """Return sorted registered VLA SFT model types."""
     _load_ext_module_if_configured()
-    return sorted(_VLA_SFT_DATALOADER_REGISTRY)
+    with _REGISTRY_LOCK:
+        return sorted(_VLA_SFT_DATALOADER_REGISTRY)
 
 
 def _build_openpi_dataloader(
     cfg: DictConfig, world_size: int, rank: int, data_paths: Any, eval_dataset: bool
-) -> Any:
+) -> tuple[Any, Any]:
     from rlinf.data.datasets.openpi import build_openpi_sft_dataloader
 
     return build_openpi_sft_dataloader(cfg, world_size, rank, data_paths, eval_dataset)
@@ -188,7 +210,7 @@ def _validate_openpi_sft_cfg(cfg: DictConfig) -> None:
 
 def _build_lingbotvla_dataloader(
     cfg: DictConfig, world_size: int, rank: int, data_paths: Any, eval_dataset: bool
-) -> Any:
+) -> tuple[Any, Any]:
     del eval_dataset
     from rlinf.models.embodiment.lingbotvla.sft_builder import (
         build_lingbot_sft_dataloader,
@@ -199,7 +221,7 @@ def _build_lingbotvla_dataloader(
 
 def _build_dreamzero_dataloader(
     cfg: DictConfig, world_size: int, rank: int, data_paths: Any, eval_dataset: bool
-) -> Any:
+) -> tuple[Any, Any]:
     from rlinf.data.datasets.dreamzero import build_dreamzero_sft_dataloader
 
     return build_dreamzero_sft_dataloader(
@@ -217,7 +239,7 @@ def _validate_dreamzero_sft_cfg(cfg: DictConfig) -> None:
 
 def _build_cosmos3_dataloader(
     cfg: DictConfig, world_size: int, rank: int, data_paths: Any, eval_dataset: bool
-) -> Any:
+) -> tuple[Any, Any]:
     del world_size, rank
     from rlinf.data.datasets.cosmos3 import build_cosmos3_sft_dataloader
 
@@ -234,7 +256,7 @@ def _validate_cosmos3_sft_cfg(cfg: DictConfig) -> None:
 
 def _build_openwam_dataloader(
     cfg: DictConfig, world_size: int, rank: int, data_paths: Any, eval_dataset: bool
-) -> Any:
+) -> tuple[Any, Any]:
     from rlinf.data.datasets.openwam import build_openwam_sft_dataloader
 
     return build_openwam_sft_dataloader(cfg, world_size, rank, data_paths, eval_dataset)
@@ -242,7 +264,7 @@ def _build_openwam_dataloader(
 
 def _build_evo1_dataloader(
     cfg: DictConfig, world_size: int, rank: int, data_paths: Any, eval_dataset: bool
-) -> Any:
+) -> tuple[Any, Any]:
     del eval_dataset
     from rlinf.models.embodiment.evo1.sft_builder import build_evo1_sft_dataloader
 
@@ -251,7 +273,7 @@ def _build_evo1_dataloader(
 
 def _build_fastwam_dataloader(
     cfg: DictConfig, world_size: int, rank: int, data_paths: Any, eval_dataset: bool
-) -> Any:
+) -> tuple[Any, Any]:
     from rlinf.data.datasets.fastwam import build_fastwam_sft_dataloader
 
     return build_fastwam_sft_dataloader(cfg, world_size, rank, data_paths, eval_dataset)
@@ -259,7 +281,7 @@ def _build_fastwam_dataloader(
 
 def _build_cnn_policy_dataloader(
     cfg: DictConfig, world_size: int, rank: int, data_paths: Any, eval_dataset: bool
-) -> Any:
+) -> tuple[Any, Any]:
     from rlinf.data.datasets.image_action_chunks import build_cnn_sft_dataloader
 
     return build_cnn_sft_dataloader(cfg, world_size, rank, data_paths, eval_dataset)
@@ -267,39 +289,39 @@ def _build_cnn_policy_dataloader(
 
 def _register_builtin_vla_sft_dataloaders() -> None:
     register_vla_sft_dataloader(
-        SupportedModel.OPENPI,
+        "openpi",
         _build_openpi_dataloader,
         max_steps_per_epoch=_openpi_max_steps_per_epoch,
         validate_cfg=_validate_openpi_sft_cfg,
     )
     register_vla_sft_dataloader(
-        SupportedModel.LINGBOTVLA,
+        "lingbotvla",
         _build_lingbotvla_dataloader,
     )
     register_vla_sft_dataloader(
-        SupportedModel.DREAMZERO,
+        "dreamzero",
         _build_dreamzero_dataloader,
         validate_cfg=_validate_dreamzero_sft_cfg,
     )
     register_vla_sft_dataloader(
-        SupportedModel.COSMOS3,
+        "cosmos3",
         _build_cosmos3_dataloader,
         validate_cfg=_validate_cosmos3_sft_cfg,
     )
     register_vla_sft_dataloader(
-        SupportedModel.OPENWAM,
+        "openwam",
         _build_openwam_dataloader,
     )
     register_vla_sft_dataloader(
-        SupportedModel.EVO1,
+        "evo1",
         _build_evo1_dataloader,
     )
     register_vla_sft_dataloader(
-        SupportedModel.FASTWAM,
+        "fastwam",
         _build_fastwam_dataloader,
     )
     register_vla_sft_dataloader(
-        SupportedModel.CNN_POLICY,
+        "cnn_policy",
         _build_cnn_policy_dataloader,
     )
 

@@ -1357,6 +1357,7 @@ def test_vla_sft_dataloader_registry_registers_builtins_and_overrides(monkeypatc
     from rlinf.workers.sft import (
         VlaSftDataloaderRegistration,
         get_vla_sft_dataloader_registration,
+        list_vla_sft_dataloaders,
         register_vla_sft_dataloader,
     )
     from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
@@ -1416,21 +1417,48 @@ def test_vla_sft_dataloader_registry_registers_builtins_and_overrides(monkeypatc
         register_vla_sft_dataloader("custom_vla_unit_test", _custom_builder, force=True)
         assert worker.get_max_steps_per_epoch() == 3
 
-        # Zero ray import when RLINF_EXT_MODULE is unset.
+        # Zero ray / torch / torchdata / config import in a fresh process.
+        import subprocess
         import sys
         from types import ModuleType
 
-        with monkeypatch.context() as mp:
-            mp.delenv("RLINF_EXT_MODULE", raising=False)
-            mp.setitem(sys.modules, "rlinf.scheduler.cluster", None)
-            assert get_vla_sft_dataloader_registration("openpi") is openpi_reg
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; import rlinf.workers.sft as sft; "
+                    "assert sft.get_vla_sft_dataloader_registration('openpi') is not None; "
+                    "assert 'openpi' in sft.list_vla_sft_dataloaders(); "
+                    "assert 'ray' not in sys.modules; "
+                    "assert 'torchdata' not in sys.modules; "
+                    "assert 'rlinf.config' not in sys.modules"
+                ),
+            ],
+            env={k: v for k, v in os.environ.items() if k != "RLINF_EXT_MODULE"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert probe.returncode == 0, probe.stderr
+
+        # list_vla_sft_dataloaders returns sorted names; invalid lookups return None.
+        listed = list_vla_sft_dataloaders()
+        assert listed == sorted(listed)
+        assert "openpi" in listed and "custom_vla_unit_test" in listed
+        for bad_key in (None, "", "   ", 123):
+            assert get_vla_sft_dataloader_registration(bad_key) is None
 
         # Built-in openpi max_steps_per_epoch (official loader vs standard + clamp).
+        def _is_official_openpi(dl):
+            return isinstance(dl, dict)
+
+        def _get_official_batches(dl):
+            return dl["batches"]
+
         fake_openpi_ds = ModuleType("rlinf.data.datasets.openpi")
-        fake_openpi_ds.is_official_openpi_sft_dataloader = lambda dl: isinstance(
-            dl, dict
-        )
-        fake_openpi_ds.get_official_openpi_sft_num_batches = lambda dl: dl["batches"]
+        fake_openpi_ds.is_official_openpi_sft_dataloader = _is_official_openpi
+        fake_openpi_ds.get_official_openpi_sft_num_batches = _get_official_batches
         with monkeypatch.context() as mp:
             mp.setitem(sys.modules, "rlinf.data.datasets.openpi", fake_openpi_ds)
             worker.cfg = OmegaConf.create(
@@ -1485,14 +1513,16 @@ def test_vla_sft_dataloader_registry_registers_builtins_and_overrides(monkeypatc
         }
 
         # Built-in validate_sft_cfg parity under struct mode (dreamzero, cosmos3, non-VLA).
+        def _validate_dz_cfg(model_cfg):
+            return OmegaConf.merge(model_cfg, {"validated": "dreamzero"})
+
+        def _validate_c3_cfg(model_cfg):
+            return OmegaConf.merge(model_cfg, {"validated": "cosmos3"})
+
         fake_dz_cfg = ModuleType("rlinf.models.embodiment.dreamzero.dreamzero_config")
-        fake_dz_cfg.validate_dreamzero_sft_model_cfg = lambda m: OmegaConf.merge(
-            m, {"validated": "dreamzero"}
-        )
+        fake_dz_cfg.validate_dreamzero_sft_model_cfg = _validate_dz_cfg
         fake_c3_cfg = ModuleType("rlinf.models.embodiment.cosmos3.cosmos3_config")
-        fake_c3_cfg.validate_cosmos3_sft_model_cfg = lambda m: OmegaConf.merge(
-            m, {"validated": "cosmos3"}
-        )
+        fake_c3_cfg.validate_cosmos3_sft_model_cfg = _validate_c3_cfg
         with monkeypatch.context() as mp:
             mp.setitem(
                 sys.modules,
@@ -1591,6 +1621,7 @@ def test_vla_sft_dataloader_loads_via_ext_module_and_validates_sft_cfg(
         SupportedModel,
         validate_sft_cfg,
     )
+    from rlinf.workers.sft import list_vla_sft_dataloaders
     from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
     from rlinf.workers.sft.registry import _VLA_SFT_DATALOADER_REGISTRY
 
@@ -1714,8 +1745,59 @@ def test_vla_sft_dataloader_loads_via_ext_module_and_validates_sft_cfg(
         }
         worker.data_loader = loader
         assert worker.get_max_steps_per_epoch() == 5
+
+        # Production startup order: validate_sft_cfg calls load_user_extension_module()
+        # first while register() performs re-entrant lookups and registers without force=True.
+        reentrant_mod_name = "test_ext_vla_sft_reentrant_startup_mod"
+        (tmp_path / f"{reentrant_mod_name}.py").write_text(
+            "\n".join(
+                [
+                    "import torch",
+                    "from rlinf.models import register_model",
+                    "from rlinf.workers.sft import (",
+                    "    get_vla_sft_dataloader_registration,",
+                    "    list_vla_sft_dataloaders,",
+                    "    register_vla_sft_dataloader,",
+                    ")",
+                    "",
+                    "REGISTER_CALLS = 0",
+                    "",
+                    "def _build_model(model_cfg, torch_dtype=None):",
+                    "    return torch.nn.Linear(2, 2)",
+                    "",
+                    "def _build_loader(cfg, world_size, rank, data_paths, eval_dataset):",
+                    "    return [0] * 4, {'ok': True}",
+                    "",
+                    "def register():",
+                    "    global REGISTER_CALLS",
+                    "    REGISTER_CALLS += 1",
+                    "    assert get_vla_sft_dataloader_registration('openpi') is not None",
+                    "    assert 'openpi' in list_vla_sft_dataloaders()",
+                    "    register_model('reentrant_sft_model', _build_model)",
+                    "    register_vla_sft_dataloader('reentrant_sft_model', _build_loader)",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("RLINF_EXT_MODULE", reentrant_mod_name)
+        startup_cfg = OmegaConf.create(
+            {
+                "runner": {"max_epochs": 1},
+                "actor": {
+                    "global_batch_size": 4,
+                    "micro_batch_size": 2,
+                    "model": {"model_type": "reentrant_sft_model"},
+                },
+                "data": {"train_data_paths": "/tmp/reentrant_train"},
+            }
+        )
+        validate_sft_cfg(startup_cfg)
+        assert sys.modules[reentrant_mod_name].REGISTER_CALLS == 1
+        assert "reentrant_sft_model" in list_vla_sft_dataloaders()
     finally:
         sys.modules.pop(ext_mod_name, None)
+        sys.modules.pop("test_ext_vla_sft_reentrant_startup_mod", None)
         _VLA_SFT_DATALOADER_REGISTRY.clear()
         _VLA_SFT_DATALOADER_REGISTRY.update(saved_sft)
         models._MODEL_REGISTRY.clear()
