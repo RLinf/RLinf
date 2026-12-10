@@ -27,6 +27,7 @@ from rlinf.algorithms.registry import policy_loss
 from rlinf.algorithms.utils import (
     build_policy_loss_kwargs,
     kl_penalty,
+    resolve_clip_ratio_c,
 )
 from rlinf.utils.distributed import (
     vocab_parallel_entropy_and_log_probs,
@@ -94,7 +95,9 @@ class MegatronActor(MegatronWorker):
             else clip_ratio
         )
 
-        self.clip_ratio_c = self.cfg.algorithm.clip_ratio_c
+        self.clip_ratio_c = resolve_clip_ratio_c(
+            self.cfg.algorithm.get("clip_ratio_c", None)
+        )
 
         self.ref_policy_state_dict = None
 
