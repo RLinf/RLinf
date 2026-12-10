@@ -10,6 +10,7 @@ algorithm:
   loss_type: decoupled_actor_critic
   staleness_threshold: 1
   behave_weight_threshold: 2.0
+  clip_ratio_c: 3.0
 
 env:
   train:
