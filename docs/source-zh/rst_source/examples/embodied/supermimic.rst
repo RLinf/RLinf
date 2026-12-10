@@ -120,7 +120,7 @@ SuperMimic 算法原理
 
          python toolkits/supermimic/prepare_lafan1.py --out ./data/lafan1_g1 --accept-license
 
-      转换成功后最后一行输出 ``[lafan1] wrote 40 clips, 2.45 h, manifest data/lafan1_g1/manifest.json``。如需离线转换或制作自定义 ``clip_*.pt`` 片段，见 :doc:`supermimic_motion`。
+      转换成功后最后一行输出 ``[lafan1] wrote 40 clips, 2.45 h, manifest data/lafan1_g1/manifest.json``。离线转换、实验性 BONES-SEED 的数据准备或自定义 ``clip_*.pt``\ 片段见 :doc:`supermimic_motion`。BONES-SEED 的启动命令见下方。
 
       **3. 启动训练**
 
@@ -168,6 +168,35 @@ SuperMimic 算法原理
       .. note::
 
          AMD ROCm 上尚未验证完整训练收敛。
+
+实验性 BONES-SEED
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+``./data/bones_g1`` 中的 ``clip_*.pt`` 可先在 0 号 GPU 上试跑。配方默认加载 40 条通过名字过滤的片段（默认 bf16，CUDA 图回放开）：
+
+.. code-block:: bash
+
+   export MUJOCO_GL=disabled
+   export SUPERMIMIC_MOTION_PATH=./data/bones_g1
+   bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord \
+       env.train.motion_format=bones_seed env.eval.motion_format=bones_seed
+
+``.pt`` 全库不使用磁盘上的身体运动学缓存。每个 actor 和每个训练 env worker 大约需要 64 GB 主机内存。
+
+80,000 次更新的结果来自已经打好的打包目录。转换脚本不生成这份目录。四卡命令如下，日志里的 ``kept``\ 应为 135798：
+
+.. code-block:: bash
+
+   export MUJOCO_GL=disabled
+   export SUPERMIMIC_MOTION_PATH=./data/bones_g1_packed
+   bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord \
+       env.train.motion_format=bones_seed env.eval.motion_format=bones_seed \
+       env.train.num_clips=null \
+       runner.max_epochs=80000 \
+       '~cluster.component_placement' \
+       '+cluster.component_placement={actor:0-3,env:0-3,rollout:0-3}'
+
+首次计算身体运动学的 worker 还需要大约 50 GB 主机内存，写入 ``body_kinematics/`` 后，其他 worker 映射这些文件。每个 worker 仍保留约 14 GB 动作张量。环境数和 batch 用配方里的全局总量，多卡时自动均分，见下方多卡训练。全库评测见 :doc:`../../evaluations/guides/supermimic`。
 
 .. dropdown:: 多卡训练
 
@@ -341,3 +370,73 @@ SuperMimic 算法原理
      - 0.227
 
 单卡 TF32 下 RLinf 每次更新比单进程官方代码快约 5%（0.490 秒对比 0.515 秒）。使用默认 bf16 混合精度时，单卡为 0.383 秒（速度提升至 1.34 倍），扩展到 4 卡为 0.227 秒（速度提升至 2.27 倍，完整 6000 次更新耗时约 23 分钟）。
+
+动作跟踪结果（BONES-SEED）
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+下面是打包目录上的一次 4 卡 bf16 GenCoord 运行，共 80,000 次更新。动作库是名字过滤后留下的 135,798 条。20,000 和 80,000 两个 checkpoint 都在这份动作库上做了全库评测：
+
+.. list-table::
+   :header-rows: 1
+   :widths: 14 22 18 24 22
+
+   * - 更新次数
+     - ``normalized_return``
+     - 摔倒
+     - ``body_pos_err``\ （m）
+     - ``torso_ori_err``
+   * - 80000
+     - 0.937
+     - 421（0.310%）
+     - 0.021
+     - 0.079
+   * - 20000
+     - 0.927
+     - 830（0.611%）
+     - 0.023
+     - —
+
+80,000 的存档上，135,798 条里有 0.997 播完，平均一条 7.34 秒。
+
+训练时记下的数如下。单步跟踪奖励最高是 0.1。
+
+.. list-table::
+   :header-rows: 1
+   :widths: 16 18 20 22 24
+
+   * - 更新次数
+     - 单步奖励
+     - 摔倒比例
+     - actor 回报
+     - ``state_loss``
+   * - 20000
+     - 0.085
+     - 0.0028
+     - 13.84
+     - 0.0091
+   * - 40000
+     - 0.086
+     - 0.0032
+     - 13.91
+     - 0.0072
+   * - 80000
+     - 0.087
+     - 0.0033
+     - 14.04
+     - 0.0077
+
+同一套 GenCoord 配置下，在 NVIDIA A800 上每次更新的耗时如下。精度是 bf16。环境数、世界模型批次和想象 rollout 数用配方里的全局总量，多卡时自动均分。计时口径与上一节 LAFAN1 相同。
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
+
+   * - GPU
+     - 秒/次更新
+   * - 1 卡
+     - 0.920
+   * - 2 卡
+     - 0.652
+   * - 4 卡
+     - 0.367
+

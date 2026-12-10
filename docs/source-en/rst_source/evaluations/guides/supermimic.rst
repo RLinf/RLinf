@@ -1,7 +1,7 @@
 SuperMimic Evaluation
 =====================
 
-Evaluate a trained SuperMimic checkpoint on the Unitree G1 in MuJoCo Warp across two protocols: **LAFAN1 motion tracking** and **standing push recovery**. Both run through ``evaluations/run_eval.sh`` and export JSON and CSV summaries.
+Evaluate a trained SuperMimic checkpoint on the Unitree G1 in MuJoCo Warp across two protocols: **LAFAN1 motion tracking** and **standing push recovery**. Experimental BONES-SEED uses the motion-tracking command with the overrides in that section. Both protocols run through ``evaluations/run_eval.sh`` and export JSON and CSV summaries.
 
 Related docs: :doc:`SuperMimic training recipe <../../examples/embodied/supermimic>` · :doc:`G1 Motion Tracking Environment <../../examples/embodied/g1_mimic>` · :doc:`Motion data preparation <../../examples/embodied/supermimic_motion>`.
 
@@ -59,6 +59,28 @@ Activate ``.venv-supermimic`` from the repository root and choose an evaluation 
              runner.eval_export.output_dir=./eval_results/supermimic_6000
 
       * **Custom or >40 clips:** Set ``env.eval.num_clips=null`` and ensure ``env.eval.total_num_envs * env.eval.rollout_epoch`` is at least the total clip count. If any clip exceeds ``13656`` control steps (273.12 s at 50 Hz), raise ``env.eval.max_steps_per_rollout_epoch`` as well.
+
+      Experimental BONES-SEED evaluates a packed directory that already exists. Set ``CHECKPOINT`` to the full path of the 80,000-update ``full_weights.pt``. ``MAX_STEPS`` is computed from ``motion_ends.npy`` as the longest clip in control steps (frame count minus 1). 16,384 environments and 9 rollout epochs cover the 135,798 clips left by the name filter:
+
+      .. code-block:: bash
+
+         source .venv-supermimic/bin/activate
+         export MUJOCO_GL=disabled
+         export SUPERMIMIC_MOTION_PATH=./data/bones_g1_packed
+         export CHECKPOINT=""
+         export MAX_STEPS=$(python -c 'import os, numpy as np; ends = np.load(os.path.join(os.environ["SUPERMIMIC_MOTION_PATH"], "motion_ends.npy")); lengths = np.diff(ends, prepend=0); print(max(int(lengths.max()) - 1, 1))')
+         export TOTAL_NUM_ENVS="env.eval.total_num_envs=16384" ROLLOUT_EPOCH="env.eval.rollout_epoch=9"
+
+         bash evaluations/run_eval.sh supermimic_lafan1_eval \
+             runner.ckpt_path="$CHECKPOINT" \
+             env.eval.motion_format=bones_seed env.eval.num_clips=null \
+             "$TOTAL_NUM_ENVS" "$ROLLOUT_EPOCH" \
+             env.eval.max_steps_per_rollout_epoch="$MAX_STEPS" \
+             '~cluster.component_placement' \
+             '+cluster.component_placement={env:0-3,rollout:0-3}'
+
+      Results go to ``eval_results`` under the log directory.
+
       * **Select another GPU:** Override ``cluster.component_placement``, for example ``'~cluster.component_placement' '+cluster.component_placement={env:1,rollout:1}'``.
 
    .. tab-item:: Standing Push Recovery

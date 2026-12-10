@@ -1,7 +1,7 @@
 G1 动作数据准备
 ===============
 
-为 :doc:`G1 动作跟踪环境 <g1_mimic>` 和 :doc:`SuperMimic <supermimic>` 准备参考动作片段，包括 LAFAN1 离线转换以及自定义 ``clip_*.pt`` 文件格式。
+为 :doc:`G1 动作跟踪环境 <g1_mimic>` 和 :doc:`SuperMimic <supermimic>` 准备参考动作片段，包括 LAFAN1 离线转换、实验性 BONES-SEED 以及自定义 ``clip_*.pt`` 文件格式。
 
 **前置条件：** :doc:`安装 </rst_source/start/installation>` · 按 :doc:`supermimic` 创建的 ``.venv-supermimic`` 虚拟环境。
 
@@ -45,6 +45,59 @@ G1 动作数据准备
              env.train.num_clips=null
 
       评测超过 40 条片段时的容量配置见 :doc:`../../evaluations/guides/supermimic`。如果目录包含 ``manifest.json``，加载器会校验每条片段的 SHA-256 并拒绝未登记文件；不含 ``manifest.json`` 时仅检查张量形状与数值合法性。
+
+   .. tab-item:: BONES-SEED（实验性）
+
+      公开的 G1 重定向数据在 Hugging Face 数据集 `bones-studio/seed <https://huggingface.co/datasets/bones-studio/seed>`_。在网页上接受许可后，下载 ``g1.tar.gz`` 和 ``LICENSE.md``：
+
+      .. code-block:: bash
+
+         hf download bones-studio/seed g1.tar.gz LICENSE.md --repo-type dataset --local-dir ./data/bones-seed
+         tar -xzf ./data/bones-seed/g1.tar.gz -C ./data/bones-seed
+
+      数据集要求登录时，先执行 ``hf auth login``。CSV 位于 ``./data/bones-seed/g1/csv``。
+
+      转换脚本把 120 Hz 的 CSV 重采样为 50 Hz 的 ``clip_*.pt``，这一步保留全部片段：
+
+      .. code-block:: bash
+
+         python toolkits/supermimic/convert_bones_seed.py \
+             --input ./data/bones-seed/g1/csv \
+             --output ./data/bones_g1 \
+             --jobs 16
+
+      成功时最后一行是 ``[bones-seed] done: 142220 converted, 0 skipped, 0 failed``。
+
+      加载 ``clip_*.pt``\ 时，名字撞上附录 E 排除词的片段会被丢掉，142,220 条留下 135,798 条。论文的名字过滤留下 129,667 条，完整词表没有公布。
+
+      转换结果写在 ``./data/bones_g1``。同名文件已经存在时，再次转换会跳过。0 号 GPU 上的 40 条试跑，以及打包目录上的全量训练，见 :doc:`supermimic`。
+
+      ``.pt`` 全库不写入磁盘运动学缓存，每个 actor 和每个训练 env worker 大约需要 64 GB 主机内存。
+
+      80,000 次更新的结果用的是已经打好的 ``./data/bones_g1_packed``。转换脚本不生成它。打包前只收名字过滤留下的片段。``body_kinematics/``\ 需要写权限。首次计算的那个 worker 还需要大约 50 GB 主机内存；写完之后，其他 worker 映射这份约 50 GB 的磁盘缓存。每个 worker 仍保留约 14 GB 动作张量。目录内容如下：
+
+      .. list-table::
+         :header-rows: 1
+         :widths: 46 54
+
+         * - 文件
+           - 内容
+         * - ``root_pos_w.npy``、``root_quat_w.npy``
+           - 根位置、根四元数，一帧一行
+         * - ``root_lin_vel_w.npy``、``root_ang_vel_w.npy``
+           - 世界系下的根线速度和角速度
+         * - ``joint_pos.npy``、``joint_vel.npy``
+           - 29 个关节的位置和速度
+         * - ``motion_ends.npy``
+           - 每条片段结束帧的下标，不含这一帧
+         * - ``joint_names.json``
+           - 按顺序排列的 29 个 G1 关节名
+         * - ``q0.npy``、``motion_names.json``
+           - 可选，默认姿态和片段名
+
+      全量训练把 ``SUPERMIMIC_MOTION_PATH``\ 指到这个目录。``root_ang_vel_w``\ 按世界系存放，加载时转回身体系。
+
+      全库评测见 :doc:`../../evaluations/guides/supermimic`。
 
 片段文件格式
 ------------

@@ -1,7 +1,7 @@
 G1 Motion Data Preparation
 ==========================
 
-Prepare reference motion clips for the :doc:`G1 Motion Tracking Environment <g1_mimic>` and :doc:`SuperMimic <supermimic>`, including offline LAFAN1 conversion and custom ``clip_*.pt`` files.
+Prepare reference motion clips for the :doc:`G1 Motion Tracking Environment <g1_mimic>` and :doc:`SuperMimic <supermimic>`, including offline LAFAN1 conversion, the experimental BONES-SEED path, and custom ``clip_*.pt`` files.
 
 **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · the ``.venv-supermimic`` environment from :doc:`supermimic`.
 
@@ -45,6 +45,59 @@ Activate ``.venv-supermimic`` and run all commands from the RLinf repository roo
              env.train.num_clips=null
 
       To evaluate more than 40 clips, adjust the evaluation capacity settings in :doc:`../../evaluations/guides/supermimic`. If the directory includes a ``manifest.json``, the loader verifies every clip's SHA-256 and rejects unlisted files; without ``manifest.json``, it validates tensor shapes and values only.
+
+   .. tab-item:: BONES-SEED (Experimental)
+
+      The public G1 retargeting is the Hugging Face dataset `bones-studio/seed <https://huggingface.co/datasets/bones-studio/seed>`_. Accept the license on the dataset page, then download ``g1.tar.gz`` and ``LICENSE.md``:
+
+      .. code-block:: bash
+
+         hf download bones-studio/seed g1.tar.gz LICENSE.md --repo-type dataset --local-dir ./data/bones-seed
+         tar -xzf ./data/bones-seed/g1.tar.gz -C ./data/bones-seed
+
+      If the dataset asks you to sign in, run ``hf auth login`` first. The CSVs are under ``./data/bones-seed/g1/csv``.
+
+      Conversion resamples the 120 Hz CSVs to 50 Hz ``clip_*.pt`` files and keeps every clip:
+
+      .. code-block:: bash
+
+         python toolkits/supermimic/convert_bones_seed.py \
+             --input ./data/bones-seed/g1/csv \
+             --output ./data/bones_g1 \
+             --jobs 16
+
+      A successful run ends with ``[bones-seed] done: 142220 converted, 0 skipped, 0 failed``.
+
+      On load, RLinf rejects clips whose names match the exclusion terms listed in Appendix E. That leaves 135,798 of 142,220. The paper's name filter keeps 129,667 and does not publish the full term list.
+
+      Converted clips are written to ``./data/bones_g1``. An existing file is skipped on a later conversion. The 40-clip GPU 0 trial and the packed full run are both in :doc:`supermimic`.
+
+      A full ``clip_*.pt`` library does not write the kinematics cache, so each actor and each training env worker needs about 64 GB of host memory.
+
+      The 80,000-update numbers used ``./data/bones_g1_packed``, which already exists. This script does not create it. Pack only the clips that remain after the name filter. ``body_kinematics/`` must be writable. The worker that computes the cache the first time needs about 50 GB more host memory; after that write, other workers map the 50 GB cache. Each worker still holds about 14 GB of motion. The directory contains:
+
+      .. list-table::
+         :header-rows: 1
+         :widths: 46 54
+
+         * - File
+           - Contents
+         * - ``root_pos_w.npy``, ``root_quat_w.npy``
+           - Root position and quaternion, one row per frame
+         * - ``root_lin_vel_w.npy``, ``root_ang_vel_w.npy``
+           - Root linear and angular velocity in the world frame
+         * - ``joint_pos.npy``, ``joint_vel.npy``
+           - 29 joint positions and velocities
+         * - ``motion_ends.npy``
+           - Exclusive end index of each clip
+         * - ``joint_names.json``
+           - The 29 G1 joint names, in order
+         * - ``q0.npy``, ``motion_names.json``
+           - Optional default pose and clip names
+
+      The full run points ``SUPERMIMIC_MOTION_PATH`` at this directory. ``root_ang_vel_w`` is stored in the world frame and converted to the body frame on load.
+
+      Full-library evaluation is in :doc:`../../evaluations/guides/supermimic`.
 
 Clip File Format
 ----------------

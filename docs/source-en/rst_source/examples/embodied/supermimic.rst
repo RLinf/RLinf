@@ -120,7 +120,7 @@ Setup and Run
 
          python toolkits/supermimic/prepare_lafan1.py --out ./data/lafan1_g1 --accept-license
 
-      A successful run ends with ``[lafan1] wrote 40 clips, 2.45 h, manifest data/lafan1_g1/manifest.json``. For offline conversion or custom ``clip_*.pt`` files, see :doc:`supermimic_motion`.
+      A successful run ends with ``[lafan1] wrote 40 clips, 2.45 h, manifest data/lafan1_g1/manifest.json``. Offline conversion, experimental BONES-SEED data preparation, and custom ``clip_*.pt`` files are in :doc:`supermimic_motion`. The BONES-SEED launch is below.
 
       **3. Launch**
 
@@ -168,6 +168,35 @@ Setup and Run
       .. note::
 
          Full end-to-end training convergence on AMD ROCm is untested.
+
+Experimental BONES-SEED
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+The ``clip_*.pt`` files in ``./data/bones_g1`` can be tried on GPU 0 first. The recipe loads 40 clips that pass the name filter (bf16 and CUDA graph replay stay on):
+
+.. code-block:: bash
+
+   export MUJOCO_GL=disabled
+   export SUPERMIMIC_MOTION_PATH=./data/bones_g1
+   bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord \
+       env.train.motion_format=bones_seed env.eval.motion_format=bones_seed
+
+A full ``clip_*.pt`` library does not use the on-disk body-kinematics cache. Each actor and each training env worker needs about 64 GB of host memory.
+
+The 80,000-update numbers come from a packed directory that already exists. The conversion script does not create it. The four-GPU command follows, and the log should report ``kept`` as 135798:
+
+.. code-block:: bash
+
+   export MUJOCO_GL=disabled
+   export SUPERMIMIC_MOTION_PATH=./data/bones_g1_packed
+   bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord \
+       env.train.motion_format=bones_seed env.eval.motion_format=bones_seed \
+       env.train.num_clips=null \
+       runner.max_epochs=80000 \
+       '~cluster.component_placement' \
+       '+cluster.component_placement={actor:0-3,env:0-3,rollout:0-3}'
+
+The worker that computes body kinematics the first time needs about 50 GB more host memory. After it writes ``body_kinematics/``, the other workers map those files. Each worker still holds about 14 GB of motion. Environment count and batches stay at the recipe's global totals and are split across GPUs, as in Multi-GPU Training below. Full-library evaluation is in :doc:`../../evaluations/guides/supermimic`.
 
 .. dropdown:: Multi-GPU Training
 
@@ -341,3 +370,73 @@ Seconds per global update for the GenCoord recipe on dedicated NVIDIA A800 GPUs 
      - 0.227
 
 On 1 GPU with TF32, RLinf is ~5% faster per update than the single-process official code (0.490 s vs. 0.515 s). With default bf16 mixed precision, 1 GPU reaches 0.383 s (1.34× faster) and 4 GPUs reach 0.227 s (2.27× faster, finishing 6000 updates in ~23 minutes).
+
+Tracking Quality (BONES-SEED)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+One 4-GPU GenCoord run in bf16 trained the packed library for 80,000 updates. The library is the 135,798 clips left by the name filter. The 20,000 and 80,000 checkpoints were both evaluated on that library:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 14 22 18 24 22
+
+   * - Updates
+     - ``normalized_return``
+     - Falls
+     - ``body_pos_err`` (m)
+     - ``torso_ori_err``
+   * - 80000
+     - 0.937
+     - 421 (0.310%)
+     - 0.021
+     - 0.079
+   * - 20000
+     - 0.927
+     - 830 (0.611%)
+     - 0.023
+     - —
+
+On the 80,000 checkpoint, 0.997 of the 135,798 clips play to the end. A clip lasts 7.34 s on average.
+
+Numbers recorded during training. The per-step tracking reward tops out at 0.1.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 16 18 20 22 24
+
+   * - Updates
+     - Step reward
+     - Fall fraction
+     - Actor return
+     - ``state_loss``
+   * - 20000
+     - 0.085
+     - 0.0028
+     - 13.84
+     - 0.0091
+   * - 40000
+     - 0.086
+     - 0.0032
+     - 13.91
+     - 0.0072
+   * - 80000
+     - 0.087
+     - 0.0033
+     - 14.04
+     - 0.0077
+
+Seconds per update for this GenCoord setup on NVIDIA A800 are below. Precision is bf16. Environment count, world-model batches, and imagined rollouts use the recipe's global totals and are split across GPUs. The timing window matches the LAFAN1 section above.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
+
+   * - GPUs
+     - s/update
+   * - 1
+     - 0.920
+   * - 2
+     - 0.652
+   * - 4
+     - 0.367
+
