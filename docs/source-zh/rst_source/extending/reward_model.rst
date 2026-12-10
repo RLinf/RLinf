@@ -3,8 +3,8 @@
 
 在 RLinf 中训练并部署具身 RL 的奖励模型，或接入自定义奖励模型类。按需求选择对应路径：
 
-- **路径 A：实现并注册自定义奖励模型**——继承 ``BaseRewardModel`` 并通过 ``register_reward_model`` 注册，或在内置 VLM 奖励模型上注册自定义输入构造器与输出解析器。
-- **路径 B：训练并使用内置奖励模型**——采集轨迹、预处理数据、训练 ResNet 图像二分类模型或微调 VLM 奖励模型（单帧、历史窗口 VLM Trend，或 Success + Potential shaping VLM），并接入仿真或真机 RL。
+- **路径 A：实现并注册自定义 Reward Model**——继承 ``BaseRewardModel`` 并通过 ``register_reward_model`` 注册，或在内置 VLM Reward Model 上注册自定义输入构造器与输出解析器。
+- **路径 B：训练并使用内置 Reward Model**——采集轨迹、预处理数据、训练 ResNet 图像二分类模型或微调 VLM Reward Model（单帧、历史窗口 VLM Trend，或 Success + Potential shaping VLM），并接入仿真或真机 RL。
 
 速览
 ----
@@ -16,9 +16,9 @@
    * - 场景
      - 内容
      - 直达章节
-   * - 自定义奖励模型
+   * - 自定义 Reward Model
      - 继承 ``BaseRewardModel``、通过 ``register_reward_model`` 注册，或扩展 VLM 输入构造器与解析器插件
-     - :ref:`1. 自定义奖励模型 <custom-reward-model>`
+     - :ref:`1. 自定义 Reward Model <custom-reward-model>`
    * - 内置仿真场景工作流
      - 轨迹采集、数据预处理、ResNet / VLM Trend / Success + Potential 训练，以及在线 RL 推理（本地 Hugging Face 或 SGLang API）
      - :ref:`2. 内置仿真场景工作流 <sim-reward-model>`
@@ -27,19 +27,21 @@
      - :ref:`3. 内置真机场景工作流 <realworld-reward-model>`
    * - 规则类文本 Reward
      - 通过 ``register_reward`` 为推理和 Agent 任务编写确定性 Reward
-     - :doc:`规则 Reward <rule_reward>`
+     - :doc:`基于规则的 Reward <rule_reward>`
 
 .. _custom-reward-model:
 
-1. 自定义奖励模型
------------------
+1. 自定义 Reward Model
+----------------------
 
-新增自定义 Reward Model 架构时，继承 ``BaseRewardModel`` 并通过 ``register_reward_model`` 注册模型类或延迟加载函数。在线 RL 推理与 Reward Model 训练 worker 都会通过 ``get_reward_model_class`` 查找实现类，并在查找时自动加载 ``RLINF_EXT_MODULE``。
+新增自定义 Reward Model 架构时，继承 ``BaseRewardModel`` 并通过 ``register_reward_model`` 注册模型类或延迟加载函数。``get_reward_model_class`` 查找时会自动加载 ``RLINF_EXT_MODULE``。
 
 实现 Reward Model 类
 ^^^^^^^^^^^^^^^^^^^^
 
-在外部扩展包（或主仓库 ``rlinf/models/embodiment/reward/`` 目录）下新建模块，实现训练前向 ``forward``\ （返回包含 loss 与 accuracy 的字典）与无梯度推理 ``compute_reward``\ （返回形状为 ``[B]`` 或 ``[B, 1]`` 的张量）：
+在外部扩展包（或主仓库 ``rlinf/models/embodiment/reward/`` 目录）下新建模块，实现训练前向 ``forward``\ （返回含 loss、accuracy 与 probabilities 的字典）以及无梯度推理 ``compute_reward``\ （返回形状为 ``[B]`` 或 ``[B, 1]`` 的张量）。
+
+使用 ``FSDPRewardWorker`` 和 ``RewardBinaryDataset`` 训练时，``forward`` 会接收形状为 (B, C, H, W) 的图像 batch 作为 ``input_data``；下方示例采用 ``state_dim`` 向量输入，方便无需图像数据即可在 CPU 上测试接口：
 
 .. code-block:: python
 
@@ -51,7 +53,7 @@
    import torch.nn.functional as F
    from omegaconf import DictConfig
 
-   from rlinf.models.embodiment.reward.base_reward_model import BaseRewardModel
+   from rlinf.models.embodiment.reward import BaseRewardModel
 
 
    class MyRewardModel(BaseRewardModel):
@@ -65,20 +67,36 @@
            labels: Optional[torch.Tensor] = None,
        ) -> dict[str, Any]:
            logits = self.head(input_data).squeeze(-1)
+           probs = torch.sigmoid(logits)
            loss = F.binary_cross_entropy_with_logits(logits, labels.float())
-           preds = (torch.sigmoid(logits) >= 0.5).long()
+           preds = (probs >= 0.5).long()
            acc = (preds == labels.long()).float().mean()
-           return {"loss": loss, "accuracy": acc}
+           return {"loss": loss, "accuracy": acc, "probabilities": probs}
 
        @torch.no_grad()
        def compute_reward(self, observations: dict[str, Any]) -> torch.Tensor:
            logits = self.head(observations["states"]).squeeze(-1)
            return torch.sigmoid(logits)
 
-注册奖励模型
-^^^^^^^^^^^^
+注册 Reward Model
+^^^^^^^^^^^^^^^^^
 
 .. tab-set::
+
+   .. tab-item:: 主仓库内注册（In-Tree）
+      :sync: ext-in-tree
+
+      在 ``rlinf/models/embodiment/reward/__init__.py`` 的 ``_REWARD_MODEL_IMPORTS`` 中添加延迟导入项，模块加载时会自动注册：
+
+      .. code-block:: python
+
+         _REWARD_MODEL_IMPORTS = {
+             # ...
+             "my_reward": (
+                 "rlinf.models.embodiment.reward.my_reward_model",
+                 "MyRewardModel",
+             ),
+         }
 
    .. tab-item:: 外部仓库注册（Out-of-Tree）
       :sync: ext-out-of-tree
@@ -104,37 +122,27 @@
 
          export RLINF_EXT_MODULE=my_pkg.rlinf_ext
 
-   .. tab-item:: 主仓库内注册（In-Tree）
-      :sync: ext-in-tree
-
-      在 ``rlinf/models/embodiment/reward/__init__.py`` 的 ``_REWARD_MODEL_IMPORTS`` 中添加延迟导入项，模块加载时会自动注册：
-
-      .. code-block:: python
-
-         _REWARD_MODEL_IMPORTS = {
-             # ...
-             "my_reward": (
-                 "rlinf.models.embodiment.reward.my_reward_model",
-                 "MyRewardModel",
-             ),
-         }
-
-在线 RL 推理（``EmbodiedRewardWorker``\ ）与奖励模型训练（``FSDPRewardWorker`` / ``examples/reward/train_reward_model.py``\ ）都会自动识别通过 ``register_reward_model`` 注册的名称。
-
 在 YAML 中选择并验证
 ^^^^^^^^^^^^^^^^^^^^
 
-在 RL 或奖励模型训练配置中指定注册名：
+在线 RL 推理（``EmbodiedRewardWorker``\ ）在 ``reward.model.model_type`` 中指定注册名；Reward Model 训练（``FSDPRewardWorker``，通过 ``bash examples/reward/run_reward_training.sh`` 启动）在 ``actor.model.model_type`` 中指定注册名：
 
 .. code-block:: yaml
 
+   # 在线 RL 推理（EmbodiedRewardWorker）
    reward:
      use_reward_model: True
      model:
        model_type: "my_reward"
        state_dim: 16
 
-在 CPU 上本地验证注册查找和 ``compute_reward`` 输出形状：
+   # Reward Model 训练（FSDPRewardWorker）
+   actor:
+     model:
+       model_type: "my_reward"
+       state_dim: 16
+
+在 CPU 上本地验证注册查找、训练前向 ``forward`` 与推理 ``compute_reward``：
 
 .. code-block:: bash
 
@@ -145,18 +153,35 @@
 
    cls = get_reward_model_class("my_reward")
    model = cls(OmegaConf.create({"state_dim": 16}))
-   out = model.compute_reward({"states": torch.zeros(4, 16)})
-   assert out.shape == (4,)
+   out = model(torch.zeros(4, 16), labels=torch.ones(4))
+   assert {"loss", "accuracy", "probabilities"} <= set(out)
+   rewards = model.compute_reward({"states": torch.zeros(4, 16)})
+   assert rewards.shape == (4,)
+   print("Reward model check passed:", tuple(rewards.shape))
    '
+
+预期输出：
+
+.. code-block:: text
+
+   Reward model check passed: (4,)
 
 自定义 VLM 输入构造器与输出解析器
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-如果自定义奖励复用 VLM 底座、只需修改 prompt 格式或文本解析逻辑，保持 ``model_type`` 为 ``"vlm"`` 或 ``"buffered_vlm"``，直接注册插件即可，无需新建模型类。两类注册表查找时同样会自动加载 ``RLINF_EXT_MODULE``，并支持 ``force=True`` 覆盖：
+如果自定义 Reward Model 复用 VLM 底座、只需修改 prompt 格式或文本解析逻辑，保持 ``model_type`` 为 ``"vlm"``、``"buffered_vlm"`` 或 ``"shaped_vlm"``\ （或使用 API reward worker），直接注册插件即可，无需新建模型类。
 
-- 从 ``rlinf.models.embodiment.reward.vlm_reward_utils.input_builder`` 导入 ``register_input_builder``，用 ``@register_input_builder("<name>")`` 装饰自定义类，并在 YAML 中设置 ``reward.model.input_builder_name``。
-- 从 ``rlinf.models.embodiment.reward.vlm_reward_utils.reward_parser`` 导入 ``register_reward_parser``，用 ``@register_reward_parser("<name>")`` 装饰自定义类，并在 YAML 中设置 ``reward.model.reward_parser_name``。
-- 外部仓库扩展只需在 ``RLINF_EXT_MODULE`` 的 ``register()`` 函数中导入定义上述插件的模块即可生效。
+两类插件注册表查找时同样会自动加载 ``RLINF_EXT_MODULE``，并支持 ``force=True`` 覆盖：
+
+- 继承 ``rlinf.models.embodiment.reward.vlm_reward_utils.input_builder`` 中的 ``BaseInputBuilder``，用 ``@register_input_builder("<name>")`` 装饰，并在 YAML 中设置 ``reward.model.input_builder_name``。
+- 继承 ``rlinf.models.embodiment.reward.vlm_reward_utils.reward_parser`` 中的 ``BaseRewardParser``，用 ``@register_reward_parser("<name>")`` 装饰，并在 YAML 中设置 ``reward.model.reward_parser_name``。
+- 外部仓库扩展只需在 ``RLINF_EXT_MODULE`` 的 ``register()`` 函数中导入定义插件的模块即可触发注册：
+
+.. code-block:: python
+
+   # my_pkg/rlinf_ext.py
+   def register():
+       import my_pkg.vlm_plugins  # 执行 @register_input_builder / @register_reward_parser
 
 
 .. _sim-reward-model:
@@ -287,7 +312,7 @@ RLinf 支持两条 reward 训练路径。``examples/reward/run_reward_training.s
 2.1 在线 Reward Model 类型
 """"""""""""""""""""""""""
 
-在线 embodied reward worker 通过 ``reward.model.model_type`` 选择实现类。内置类型注册在 ``rlinf/models/embodiment/reward/__init__.py`` 中（自定义类型可通过 ``register_reward_model`` 注册）：
+在线 ``EmbodiedRewardWorker`` 通过 ``reward.model.model_type`` 选择实现类。自定义类型可通过 ``register_reward_model`` 注册，``rlinf/models/embodiment/reward/__init__.py`` 中包含以下内置类型：
 
 - ``resnet``：单帧图像二分类，输出 sigmoid 概率。
 - ``robotwin_t5``：以任务指令（T5 编码）为条件的单帧成功分类器，用于 :doc:`BWM 示例 <../examples/embodied/bwm>`。

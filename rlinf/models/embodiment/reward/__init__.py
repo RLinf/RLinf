@@ -14,11 +14,10 @@
 
 """Reward models for embodied RL."""
 
-from typing import TYPE_CHECKING, Any, Union
+from typing import TYPE_CHECKING, Any, Callable, Union
 
 from rlinf.models.embodiment.reward.base_reward_model import BaseRewardModel
 from rlinf.utils.registry import (
-    ClassLoader,
     LazyClassRegistry,
     load_class_by_path,
 )
@@ -34,7 +33,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
         VLMRewardModel,
     )
 
-RewardModelLoader = ClassLoader
+RewardModelLoader = Callable[[], type[BaseRewardModel]]
 
 __all__ = [
     "BaseRewardModel",

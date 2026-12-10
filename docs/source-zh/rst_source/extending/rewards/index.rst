@@ -16,7 +16,7 @@
       :link: ../reward_model
       :link-type: doc
 
-      扩展 ``BaseRewardModel`` 或训练内置 ResNet / VLM 具身 Reward 模型。
+      继承 ``BaseRewardModel`` 并通过 ``register_reward_model`` 注册，或训练内置 ResNet / VLM 具身 Reward Model。
 
 .. toctree::
    :hidden:

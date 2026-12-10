@@ -67,7 +67,7 @@ Which Guide Should I Read?
 
 .. tip::
 
-   **No fork needed:** To register a custom model, advantage, policy loss, rule reward, reward model, or tool-call parser from your own repository, expose a ``register()`` hook and export ``RLINF_EXT_MODULE=<your_pkg.module>`` before launching (see :ref:`out-of-tree-extensions` in :doc:`Embodied RL Model (FSDP) <new_model_fsdp>`, :doc:`Model-Based Reward <reward_model>`, and :doc:`Advantage & Policy Loss <new_algorithm>`).
+   **No fork needed:** To register a custom model, advantage, policy loss, rule reward, reward model, or tool-call parser from your own repository, expose a ``register()`` hook and export ``RLINF_EXT_MODULE=<your_pkg.module>`` before launching (see :ref:`out-of-tree-extensions` in :doc:`Embodied RL Model (FSDP) <new_model_fsdp>`, or the Out-of-Tree tabs in :doc:`Model-Based Reward <reward_model>`, :doc:`Rule-Based Reward <rule_reward>`, and :doc:`Advantage & Policy Loss <new_algorithm>`).
 
 Choose an Extension Area
 ------------------------
