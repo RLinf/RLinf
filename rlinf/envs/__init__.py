@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import dataclasses
+import os
+import threading
 import warnings
 from typing import Any, Callable, ClassVar, Optional
 
@@ -26,20 +28,25 @@ from rlinf.utils.robosuite_compat import install_robosuite_egl_device_shim
 # simulator subprocesses they spawn alike. See ``rlinf.utils.robosuite_compat``.
 install_robosuite_egl_device_shim()
 
-_LOADING_EXT_MODULE = False
+_EXT_MODULE_LOCK = threading.RLock()
+_EXT_MODULE_STATE = threading.local()
 
 
 def _load_extension_module() -> None:
-    global _LOADING_EXT_MODULE
-    if _LOADING_EXT_MODULE:
+    if not os.environ.get("RLINF_EXT_MODULE"):
         return
-    _LOADING_EXT_MODULE = True
-    try:
+    if getattr(_EXT_MODULE_STATE, "loading", False):
+        return
+    with _EXT_MODULE_LOCK:
+        if getattr(_EXT_MODULE_STATE, "loading", False):
+            return
         from rlinf.scheduler.cluster import load_user_extension_module
 
-        load_user_extension_module()
-    finally:
-        _LOADING_EXT_MODULE = False
+        _EXT_MODULE_STATE.loading = True
+        try:
+            load_user_extension_module()
+        finally:
+            _EXT_MODULE_STATE.loading = False
 
 
 @dataclasses.dataclass(frozen=True, init=False)
@@ -57,21 +64,7 @@ class SupportedEnvType:
     envs: ClassVar[dict[str, SupportedEnvType]] = {}
 
     @classmethod
-    def register(cls, value: str, force: bool = False) -> SupportedEnvType:
-        """Register ``value`` and return its singleton :class:`SupportedEnvType`.
-
-        Args:
-            value: Non-empty environment type name (for example ``"point_reach"``).
-            force: When ``True``, reuse an already-registered value instead of
-                raising ``ValueError``.
-
-        Returns:
-            The cached :class:`SupportedEnvType` instance for ``value``.
-
-        Raises:
-            ValueError: If ``value`` is empty, not a string, or already registered
-                when ``force=False``.
-        """
+    def _register(cls, value: str, force: bool = False) -> SupportedEnvType:
         if not isinstance(value, str) or not value.strip():
             raise ValueError(
                 f"Expected env_type to be a non-empty string, got {value!r}."
@@ -253,7 +246,7 @@ def register_env(
             "Expected supports_offload to be bool, got "
             f"{type(supports_offload).__name__}."
         )
-    if not force and (env_type in SupportedEnvType.envs or env_type in _ENV_REGISTRY):
+    if not force and env_type in _ENV_REGISTRY:
         raise ValueError(
             f"Env type {env_type!r} is already registered. "
             "Set force=True to override it."
@@ -269,7 +262,7 @@ def register_env(
     else:
         loader = env_cls_or_loader
 
-    env_kind = SupportedEnvType.register(env_type, force=force)
+    env_kind = SupportedEnvType._register(env_type, force=force)
     _ENV_REGISTRY[env_type] = EnvRegistration(
         env_type=env_type,
         loader=loader,
@@ -283,11 +276,24 @@ def register_env(
 def get_env_registration(
     env_type: str | SupportedEnvType,
 ) -> Optional[EnvRegistration]:
-    """Return the :class:`EnvRegistration` registered for ``env_type``, or ``None``."""
-    key = env_type.value if isinstance(env_type, SupportedEnvType) else env_type
-    if not isinstance(key, str):
+    """Return the :class:`EnvRegistration` registered for ``env_type``, or ``None``.
+
+    Loads ``RLINF_EXT_MODULE`` when set and resolves retired aliases through
+    :meth:`SupportedEnvType.get`.
+    """
+    _load_extension_module()
+    if isinstance(env_type, SupportedEnvType):
+        return _ENV_REGISTRY.get(env_type.value)
+    if not isinstance(env_type, str):
         return None
-    return _ENV_REGISTRY.get(key)
+    registration = _ENV_REGISTRY.get(env_type)
+    if registration is not None:
+        return registration
+    try:
+        resolved = SupportedEnvType.get(env_type)
+    except ValueError:
+        return None
+    return _ENV_REGISTRY.get(resolved.value)
 
 
 def get_env_cls(env_type: str | SupportedEnvType, env_cfg: Any = None) -> type:

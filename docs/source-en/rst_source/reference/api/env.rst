@@ -1,7 +1,7 @@
 Env Interface
 =============
 
-API reference for distributed env workers, registering and resolving env classes from ``env_type``, and real-world env wrappers. To add a new simulator, see :doc:`../../extending/new_env`.
+Look up RLinf's env worker, env registry and factory APIs, and real-world env wrapper. To add a new simulator, see :doc:`../../extending/new_env`.
 
 EnvWorker
 ---------
@@ -15,8 +15,7 @@ Env Registry and Factory
 ------------------------
 
 .. autoclass:: rlinf.envs.SupportedEnvType
-   :members:
-   :undoc-members:
+   :members: get
    :member-order: bysource
 
 .. autoclass:: rlinf.envs.EnvRegistration

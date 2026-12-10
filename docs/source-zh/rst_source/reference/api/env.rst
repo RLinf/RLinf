@@ -15,8 +15,7 @@ EnvWorker
 --------------
 
 .. autoclass:: rlinf.envs.SupportedEnvType
-   :members:
-   :undoc-members:
+   :members: get
    :member-order: bysource
 
 .. autoclass:: rlinf.envs.EnvRegistration

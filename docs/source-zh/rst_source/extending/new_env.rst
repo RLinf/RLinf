@@ -26,7 +26,7 @@
 
 在 ``rlinf/envs/sim/<name>/`` 下创建仿真器包并添加 ``__init__.py``。每个仿真环境类都继承自 ``gym.Env``，并在单个 worker stage 内管理 ``num_envs`` 个并行实例。
 
-下面的示例仅依赖 ``torch`` 和 ``gymnasium`` 实现了一个可直接运行的二维点位到达环境（PointReachEnv），完整展示了并行张量形状，可直接在 CPU 上运行验证。将其保存为 ``rlinf/envs/sim/point_reach/point_reach_env.py``：
+下面的示例仅依赖 ``torch`` 和 ``gymnasium`` 实现了一个可直接运行的二维点位到达环境（PointReachEnv），完整展示了并行张量形状，可直接在 CPU 上运行验证。将其保存为 ``rlinf/envs/sim/point_reach/point_reach_env.py``\ （或放在外部包中，如 ``my_pkg/point_reach_env.py``\ ）：
 
 .. code-block:: python
 
@@ -162,7 +162,7 @@
 3. 注册环境并适配动作格式
 -------------------------
 
-注册 ``env_type`` 后，Hydra 即可在配置中识别它，RLinf 也只在选中时才导入可选模拟器依赖。如果模拟器直接使用 policy 输出的动作，无需编写动作转换函数，RLinf 会原样传入。按代码存放位置选择注册方式：
+注册 ``env_type`` 后，RLinf 即可在配置中识别它，且只在选中时才导入可选模拟器依赖。如果模拟器直接使用 policy 输出的动作，无需编写动作转换函数，RLinf 会原样传入。按代码存放位置选择注册方式：
 
 .. tab-set::
 
@@ -218,6 +218,8 @@
 
 
          def _prepare_point_reach(*, raw_chunk_actions, action_scale=1.0, **_kwargs):
+             import numpy as np
+
              return np.clip(raw_chunk_actions * action_scale, -1.0, 1.0)
 
 

@@ -1748,3 +1748,276 @@ def test_register_env_via_ext_module_validate_cfg_and_env_worker(monkeypatch):
         SupportedEnvType.envs.pop(env_name, None)
         _ENV_REGISTRY["maniskill"] = prev_maniskill_reg
         _ENV_REGISTRY["robodojo"] = prev_robodojo_reg
+
+
+def test_builtin_env_hooks_aliases_and_unloaded_ext_module_overrides(
+    tmp_path, monkeypatch
+):
+    import sys
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from rlinf.config import validate_embodied_cfg
+    from rlinf.envs import (
+        _ENV_REGISTRY,
+        SupportedEnvType,
+        get_env_cls,
+        get_env_registration,
+    )
+    from rlinf.envs.action_utils import prepare_actions
+
+    expected_builtins = {
+        "maniskill",
+        "maniskill_rlt",
+        "libero",
+        "robotwin",
+        "robodojo",
+        "isaaclab",
+        "metaworld",
+        "behavior",
+        "calvin",
+        "robocasa",
+        "robocasa365",
+        "real",
+        "frankasim",
+        "habitat",
+        "world_model",
+        "genesis",
+        "embodichain",
+        "roboverse",
+        "geniesim",
+        "d4rl",
+        "mujoco_warp",
+        "diffusion",
+        "polaris",
+        "dexjoco",
+        "robolab",
+        "simple",
+        "g1_mimic",
+    }
+    assert set(SupportedEnvType.envs) == expected_builtins
+    assert set(_ENV_REGISTRY) == expected_builtins
+    assert hash(SupportedEnvType.LIBERO) == hash(SupportedEnvType("libero"))
+    assert SupportedEnvType.LIBERO != "libero"
+
+    # When RLINF_EXT_MODULE is unset, get_env_registration must not touch ray.
+    with monkeypatch.context() as mp:
+        mp.delenv("RLINF_EXT_MODULE", raising=False)
+        mp.setitem(sys.modules, "rlinf.scheduler.cluster", None)
+        assert get_env_registration("libero") is _ENV_REGISTRY["libero"]
+        with pytest.warns(DeprecationWarning, match="retired"):
+            assert get_env_registration("realworld") is _ENV_REGISTRY["real"]
+        with pytest.warns(DeprecationWarning, match="retired"):
+            assert get_env_registration("wan_wm") is _ENV_REGISTRY["world_model"]
+        assert get_env_registration("no_such_env_xyz") is None
+
+    import rlinf.config as config_module
+
+    monkeypatch.setattr(config_module, "Cluster", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        config_module,
+        "HybridComponentPlacement",
+        lambda *_args, **_kwargs: SimpleNamespace(get_world_size=lambda _role: 1),
+    )
+    monkeypatch.setattr(
+        config_module, "validate_rollout_cfg", lambda rollout, *_: rollout
+    )
+    monkeypatch.setattr(config_module, "validate_fsdp_cfg", lambda actor: actor)
+
+    # Built-in maniskill eval & only_eval config validation parity.
+    eval_ms_cfg = OmegaConf.create(
+        {
+            "cluster": {"component_placement": {}},
+            "runner": {"task_type": "embodied_eval", "only_eval": True},
+            "actor": {"model": {"model_type": "openvla"}},
+            "rollout": {
+                "rollout_backend": "huggingface",
+                "pipeline_stage_num": 1,
+                "model": {
+                    "model_type": "openvla",
+                    "policy_setup": "panda-ee-dpos",
+                    "add_value_head": False,
+                    "action_dim": 7,
+                    "num_action_chunks": 1,
+                },
+                "sampling_params": {"max_new_tokens": 8},
+            },
+            "env": {
+                "eval": {
+                    "env_type": "maniskill",
+                    "total_num_envs": 1,
+                    "group_size": 1,
+                    "enable_offload": False,
+                    "max_episode_steps": 8,
+                    "max_steps_per_rollout_epoch": 8,
+                    "use_fixed_reset_state_ids": True,
+                    "init_params": {"control_mode": None},
+                }
+            },
+            "algorithm": {
+                "loss_type": "actor_critic",
+                "adv_type": "gae",
+                "reward_type": "chunk_level",
+                "logprob_type": "chunk_level",
+                "loss_agg_func": "token-mean",
+                "n_chunk_steps": 1,
+                "n_eval_chunk_steps": 1,
+                "n_minibatches": 1,
+                "num_group_envs": 1,
+                "group_size": 1,
+            },
+        }
+    )
+    validate_embodied_cfg(eval_ms_cfg)
+    assert eval_ms_cfg.env.eval._reconfigure_on_full_reset is True
+    assert eval_ms_cfg.env.eval.init_params.control_mode == "pd_ee_delta_pos"
+
+    # Built-in behavior validation parity (r1pro_behavior accepted, others rejected).
+    behavior_cfg = OmegaConf.create(
+        {
+            "cluster": {"component_placement": {}},
+            "runner": {"task_type": "embodied_eval", "only_eval": True},
+            "actor": {"model": {"model_type": "openvla"}},
+            "rollout": {
+                "rollout_backend": "huggingface",
+                "pipeline_stage_num": 1,
+                "model": {
+                    "model_type": "openvla",
+                    "policy_setup": "panda-qpos",
+                    "add_value_head": False,
+                    "action_dim": 7,
+                    "num_action_chunks": 1,
+                },
+                "sampling_params": {"max_new_tokens": 8},
+            },
+            "env": {
+                "eval": {
+                    "env_type": "behavior",
+                    "total_num_envs": 1,
+                    "group_size": 1,
+                    "enable_offload": False,
+                    "max_episode_steps": 8,
+                    "max_steps_per_rollout_epoch": 8,
+                    "base_config_name": "r1pro_behavior",
+                }
+            },
+            "algorithm": {
+                "loss_type": "actor_critic",
+                "adv_type": "gae",
+                "reward_type": "chunk_level",
+                "logprob_type": "chunk_level",
+                "loss_agg_func": "token-mean",
+                "n_chunk_steps": 1,
+                "n_eval_chunk_steps": 1,
+                "n_minibatches": 1,
+                "num_group_envs": 1,
+                "group_size": 1,
+            },
+        }
+    )
+    validate_embodied_cfg(behavior_cfg)
+    behavior_cfg.env.eval.base_config_name = "franka"
+    with pytest.raises(AssertionError, match="r1pro_behavior"):
+        validate_embodied_cfg(behavior_cfg)
+
+    # Built-in robolab, world_model (wm_env_type), and unknown env_type action paths.
+    robolab_raw = np.array(
+        [
+            [[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8]],
+            [[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, -0.8]],
+        ],
+        dtype=np.float32,
+    )
+    robolab_openpi = prepare_actions(
+        raw_chunk_actions=robolab_raw,
+        env_type="robolab",
+        model_type="openpi",
+        num_action_chunks=1,
+        action_dim=7,
+    )
+    assert robolab_openpi[:, 0, -1].tolist() == pytest.approx([1.0, 0.0])
+    robolab_other = prepare_actions(
+        raw_chunk_actions=robolab_raw,
+        env_type="robolab",
+        model_type="mlp_policy",
+        num_action_chunks=1,
+        action_dim=7,
+    )
+    np.testing.assert_allclose(robolab_other, robolab_raw)
+
+    wm_raw = np.array([[[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.25]]], dtype=np.float32)
+    wm_out = prepare_actions(
+        raw_chunk_actions=wm_raw,
+        env_type="world_model",
+        wm_env_type="libero",
+        model_type="openvla",
+        num_action_chunks=1,
+        action_dim=7,
+    )
+    assert wm_out.shape == (1, 1, 7)
+
+    with pytest.raises(ValueError, match="Unsupported env_type"):
+        prepare_actions(
+            raw_chunk_actions=wm_raw,
+            env_type="unknown_env_xyz",
+            model_type="openvla",
+            num_action_chunks=1,
+            action_dim=7,
+        )
+
+    # Fresh unloaded RLINF_EXT_MODULE auto-loads on get_env_registration and
+    # prepare_actions, including force=True overrides of built-in environments.
+    ext_mod = "test_ext_unloaded_env_override_mod"
+    (tmp_path / f"{ext_mod}.py").write_text(
+        "\n".join(
+            [
+                "from rlinf.envs import get_env_registration, register_env",
+                "",
+                "class _OverrideLiberoEnv:",
+                "    pass",
+                "",
+                "class _BrandNewExtEnv:",
+                "    pass",
+                "",
+                "def _override_prepare(*, raw_chunk_actions, **_kwargs):",
+                "    return raw_chunk_actions + 42.0",
+                "",
+                "def register():",
+                "    # Re-entrant lookup inside register() must not recurse.",
+                "    assert get_env_registration('libero') is not None",
+                "    register_env(",
+                "        'libero',",
+                "        _OverrideLiberoEnv,",
+                "        prepare_actions=_override_prepare,",
+                "        force=True,",
+                "    )",
+                "    register_env('brand_new_ext_env', _BrandNewExtEnv)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    prev_libero = _ENV_REGISTRY["libero"]
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("RLINF_EXT_MODULE", ext_mod)
+    try:
+        # Calling prepare_actions first (without validate_embodied_cfg) loads the
+        # force=True built-in override instead of running the old built-in formatter.
+        out = prepare_actions(
+            raw_chunk_actions=np.zeros((1, 1, 7), dtype=np.float32),
+            env_type="libero",
+            model_type="openvla",
+            num_action_chunks=1,
+            action_dim=7,
+        )
+        np.testing.assert_allclose(out, np.full((1, 1, 7), 42.0, dtype=np.float32))
+        assert get_env_cls("libero").__name__ == "_OverrideLiberoEnv"
+        assert SupportedEnvType("brand_new_ext_env").value == "brand_new_ext_env"
+        assert get_env_registration("brand_new_ext_env") is not None
+    finally:
+        sys.modules.pop(ext_mod, None)
+        _ENV_REGISTRY["libero"] = prev_libero
+        _ENV_REGISTRY.pop("brand_new_ext_env", None)
+        SupportedEnvType.envs.pop("brand_new_ext_env", None)

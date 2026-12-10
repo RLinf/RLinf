@@ -26,7 +26,7 @@ At a Glance
 
 Place your simulator package under ``rlinf/envs/sim/<name>/`` with an ``__init__.py``. Every simulator wrapper inherits from ``gym.Env`` and manages ``num_envs`` parallel instances per worker stage.
 
-The example below implements a complete, runnable 2D point-reaching environment (PointReachEnv) using only ``torch`` and ``gymnasium`` so you can inspect the exact tensor shapes and run it on CPU. Save it as ``rlinf/envs/sim/point_reach/point_reach_env.py``:
+The example below implements a complete, runnable 2D point-reaching environment (PointReachEnv) using only ``torch`` and ``gymnasium`` so you can inspect the exact tensor shapes and run it on CPU. Save it as ``rlinf/envs/sim/point_reach/point_reach_env.py`` (or in your own package such as ``my_pkg/point_reach_env.py``):
 
 .. code-block:: python
 
@@ -162,7 +162,7 @@ If your GPU simulator shares devices with actor or rollout workers, support offl
 3. Register the Environment and Format Actions
 ----------------------------------------------
 
-Register your ``env_type`` so Hydra accepts it in configs and RLinf loads optional simulator dependencies only when selected. If your simulator uses policy actions directly, omit action formatting and RLinf passes them through unchanged. Choose how to host your code:
+Register your ``env_type`` so RLinf recognizes it in configs and loads optional simulator dependencies only when selected. If your simulator uses policy actions directly, omit action formatting and RLinf passes them through unchanged. Choose how to host your code:
 
 .. tab-set::
 
@@ -218,6 +218,8 @@ Register your ``env_type`` so Hydra accepts it in configs and RLinf loads option
 
 
          def _prepare_point_reach(*, raw_chunk_actions, action_scale=1.0, **_kwargs):
+             import numpy as np
+
              return np.clip(raw_chunk_actions * action_scale, -1.0, 1.0)
 
 
