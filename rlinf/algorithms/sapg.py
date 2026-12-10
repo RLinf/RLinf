@@ -243,6 +243,8 @@ def relabel_sapg_batch(
     leader_code: torch.Tensor,
     gamma: float,
     score_values: Callable[[torch.Tensor], torch.Tensor],
+    *,
+    replace_timeout_bootstrap: bool = False,
 ) -> None:
     """Append leader copies of selected follower transitions to a rollout.
 
@@ -261,9 +263,17 @@ def relabel_sapg_batch(
         torch.cat((leader_states, leader_next_states), dim=0)
     ).chunk(2, dim=0)
     dones = batch["dones"][1:, followers]
-    returns = sapg_one_step_returns(
-        batch["rewards"][:, followers], next_values, dones, gamma
-    )
+    rewards = batch["rewards"][:, followers]
+    if replace_timeout_bootstrap:
+        truncated = batch["truncations"][1:, followers].squeeze(-1)
+        if truncated.any():
+            behavior_codes = states[:, followers, -leader_code.numel() :]
+            behavior_next = torch.cat((raw_next_states, behavior_codes), dim=-1)
+            behavior_values = score_values(
+                behavior_next[truncated].unsqueeze(0)
+            ).squeeze(0)
+            rewards[truncated] += gamma * (next_values[truncated] - behavior_values)
+    returns = sapg_one_step_returns(rewards, next_values, dones, gamma)
 
     def append_selected(fields: dict) -> None:
         for key, value in fields.items():

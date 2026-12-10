@@ -478,9 +478,28 @@ class EnvWorker(Worker):
                         env_info[key] = infos["episode"][key].cpu()
         elif chunk_dones.any():
             if "final_info" in infos:
-                final_info = infos["final_info"]
-                for key in final_info["episode"]:
-                    env_info[key] = final_info["episode"][key][chunk_dones[:, -1]].cpu()
+                episode = infos["final_info"]["episode"]
+                finished = chunk_dones[:, -1]
+                for key, value in episode.items():
+                    env_info[key] = value[finished].cpu()
+                sapg = self.model_cfg.get("sapg")
+                if self.model_cfg.get("ppo_compat", False) and sapg is not None:
+                    blocks = sapg.num_blocks
+                    env_ids = torch.arange(finished.numel(), device=finished.device)
+                    # SAPG assigns block IDs by interleaving indices in the rollout batch.
+                    leader_finished = finished & (
+                        env_ids.remainder(blocks) == blocks - 1
+                    )
+                    if leader_finished.any():
+                        for key in (
+                            "return",
+                            "success_once",
+                            "success_count",
+                            "episode_len",
+                        ):
+                            env_info[f"leader_{key}"] = episode[key][
+                                leader_finished
+                            ].cpu()
 
         intervene_actions = (
             infos["intervene_action"] if "intervene_action" in infos else None

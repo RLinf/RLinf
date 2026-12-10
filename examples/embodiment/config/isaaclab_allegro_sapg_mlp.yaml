@@ -59,6 +59,7 @@ algorithm:
   # SAPG drives exploration through a per-block entropy term in the policy
   # loss, not a global entropy bonus, so the standard bonus stays 0.
   entropy_bonus: 0
+  adaptive_kl_threshold: 0.016
 
   clip_ratio_high: 0.2
   clip_ratio_low: 0.2

@@ -524,6 +524,7 @@ def compute_ppo_actor_critic_loss(**kwargs) -> tuple[torch.Tensor, dict]:
     return loss, metrics_data
 
 
+@register_policy_loss("ppo_gaussian")
 @register_policy_loss("sapg")
 def compute_sapg_actor_critic_loss(
     entropy: Optional[torch.Tensor] = None,

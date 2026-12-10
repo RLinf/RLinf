@@ -1521,7 +1521,12 @@ def _validate_sapg_train_cfg(
         * geometry.chunk_count(0)
     )
     global_batch = cfg.actor.global_batch_size
-    if global_batch < 1 or samples % global_batch:
+    allow_larger_last_batch = model_cfg.get("ppo_compat", False)
+    if (
+        global_batch < 1
+        or samples < global_batch
+        or (samples % global_batch and not allow_larger_last_batch)
+    ):
         raise ValueError(
             f"SAPG rollout has {samples} training samples after aggregation, expected "
             f"a positive actor.global_batch_size ({global_batch}) that divides it."

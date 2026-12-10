@@ -10,6 +10,7 @@ num_action_chunks: 1
 
 precision: "32"
 add_value_head: True
+ppo_compat: True
 
 is_lora: False
 lora_rank: 32
