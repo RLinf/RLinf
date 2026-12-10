@@ -46,6 +46,7 @@ from rlinf.hybrid_engines.fsdp.optim import (
     build_adamw,
     group_params_by_lr,
     validate_adam_mixed_precision,
+    warmup_optimizer_state,
 )
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
 from rlinf.hybrid_engines.fsdp.utils import (
@@ -57,10 +58,7 @@ from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Worker
 from rlinf.utils.attention import resolve_attn_implementation
 from rlinf.utils.logging import get_logger
-from rlinf.utils.utils import (
-    collect_param_names_need_sync,
-    warmup_optimizer_state,
-)
+from rlinf.utils.utils import collect_param_names_need_sync
 
 warnings.filterwarnings(
     "ignore",
@@ -657,24 +655,6 @@ class FSDPModelManager:
             self._cfg.optim.get("use_fp32_master_params", False)
         )
         use_streamed_adamw = bool(self._cfg.optim.get("streamed_adamw", False))
-        if use_streamed_adamw:
-            if optimizer_type == "muon":
-                raise ValueError(
-                    "optim.streamed_adamw=True cannot be combined with "
-                    "optim.optimizer='muon'."
-                )
-            if use_fp32_master_params:
-                raise ValueError(
-                    "optim.streamed_adamw=True cannot be combined with "
-                    "optim.use_fp32_master_params=True because StreamedAdamW "
-                    "already maintains host-resident FP32 master weights."
-                )
-            grad_scaler_cfg = self._cfg.fsdp_config.get("grad_scaler", None)
-            if grad_scaler_cfg is not None and grad_scaler_cfg.get("enabled", False):
-                raise ValueError(
-                    "optim.streamed_adamw=True cannot be combined with "
-                    "fsdp_config.grad_scaler.enabled=True."
-                )
 
         # Fused AdamW avoids a large foreach temp buffer during optimizer warmup
         # for NO_SHARD models. Sharded scalar parameters and StreamedAdamW cannot use this path.
@@ -763,9 +743,8 @@ class FSDPModelManager:
 
         # run optimizer empty step to initialize optimizer.state
         # to avoid KeyError during get_state_dict/set_state_dict
-        # in save/load_checkpoint calls (StreamedAdamW allocates pinned host state directly)
-        if not use_streamed_adamw:
-            warmup_optimizer_state(optimizer)
+        # in save/load_checkpoint calls
+        warmup_optimizer_state(optimizer)
         # Register model hooks after warmup and only on the full optimizer so
         # empty or critic-only warmup steps never trigger them.
         if not enable_critic_warmup and hasattr(model, "register_optimizer_hooks"):

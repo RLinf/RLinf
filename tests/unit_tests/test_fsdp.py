@@ -3581,10 +3581,13 @@ def test_composite_optimizer_shares_param_groups_and_checkpoint_roundtrip(monkey
     from torch.distributed.checkpoint.state_dict import StateDictOptions
 
     from rlinf.hybrid_engines.fsdp.muon import Muon
-    from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer, unwrap_optimizers
+    from rlinf.hybrid_engines.fsdp.optim import (
+        CompositeOptimizer,
+        unwrap_optimizers,
+        warmup_optimizer_state,
+    )
     from rlinf.hybrid_engines.fsdp.strategy.checkpoint import Checkpoint
     from rlinf.hybrid_engines.fsdp.utils import FSDPVersion, get_lr_scheduler
-    from rlinf.utils.utils import warmup_optimizer_state
 
     monkeypatch.setattr(
         Worker,
@@ -4004,9 +4007,9 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
         Replicate,
     )
     from rlinf.hybrid_engines.fsdp.muon import Muon, build_muon
+    from rlinf.hybrid_engines.fsdp.optim import warmup_optimizer_state
     from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
     from rlinf.hybrid_engines.fsdp.utils import apply_fsdp2_to_model
-    from rlinf.utils.utils import warmup_optimizer_state
 
     assert Replicate is not None
     Worker.torch_platform = SimpleNamespace(
@@ -5444,9 +5447,9 @@ def test_streamed_adamw_restore_host_state_handles_missing_step_and_device_bf16(
 
 
 def test_streamed_adamw_validation_and_chunk_budget():
-    from rlinf.hybrid_engines.fsdp.optim import StreamedAdamW
+    from rlinf.hybrid_engines.fsdp.optim import StreamedAdamW, warmup_optimizer_state
 
-    assert StreamedAdamW.CHUNK_BYTES == 256 << 20
+    assert StreamedAdamW.DEFAULT_CHUNK_BYTES == 256 << 20
     p = torch.nn.Parameter(torch.randn(8, dtype=torch.bfloat16))
     for bad_chunk_bytes in (0, -128, True, False):
         with pytest.raises(ValueError, match="chunk_bytes"):
@@ -5460,6 +5463,12 @@ def test_streamed_adamw_validation_and_chunk_budget():
         StreamedAdamW([p], fused=True)
     with pytest.raises(ValueError, match="multi-tensor"):
         StreamedAdamW([p], foreach=False)
+
+    # warmup_optimizer_state must preserve StreamedAdamW's pre-initialized host state without stepping.
+    opt_warmup = StreamedAdamW([p])
+    warmup_optimizer_state(opt_warmup)
+    assert float(opt_warmup.state[p]["step"].item()) == 0.0
+    assert opt_warmup.state[p]["exp_avg"].device.type == "cpu"
 
     # Non-contiguous parameters must produce contiguous host master copies.
     p_transposed = torch.nn.Parameter(torch.randn(8, 8, dtype=torch.bfloat16).t())
@@ -5480,7 +5489,8 @@ def test_streamed_adamw_validation_and_chunk_budget():
         torch.nn.Parameter(torch.randn(32, dtype=torch.bfloat16)) for _ in range(3)
     ]
     opt = StreamedAdamW(params, chunk_bytes=512)
-    chunks = opt.chunks(params)
+    assert opt.chunk_bytes == 512
+    chunks = opt._partition_chunks(params)
     assert [len(c) for c in chunks] == [1, 1, 1]
     p_extra = torch.nn.Parameter(torch.randn(4, dtype=torch.bfloat16))
     with pytest.raises(ValueError, match="capturable"):
@@ -5683,7 +5693,7 @@ def test_streamed_adamw_step_accel_multi_chunk_matches_fp32_adamw():
         streamed_adamw=True,
         streamed_adamw_chunk_bytes=512,
     )
-    assert len(opt.chunks(params)) > opt.SLOTS
+    assert len(opt._partition_chunks(params)) > opt.STAGING_SLOTS
 
     ref_opt = torch.optim.AdamW(
         [{"params": ref_params, "lr": 5e-4, "betas": (0.9, 0.95)}],
@@ -5890,13 +5900,8 @@ def test_fsdp_model_manager_streamed_adamw_ema_and_critic_warmup():
 
 
 def test_fsdp_streamed_adamw_rejects_conflicting_configs():
-    from unittest.mock import MagicMock
-
-    pytest.importorskip("transformers")
     from rlinf.config import validate_fsdp_cfg
-    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
-
-    model = torch.nn.Linear(4, 4, bias=False)
+    from rlinf.hybrid_engines.fsdp.optim import build_adamw
 
     def _make_cfg(
         *,
@@ -5941,22 +5946,26 @@ def test_fsdp_streamed_adamw_rejects_conflicting_configs():
         with pytest.raises(ValueError, match="streamed_adamw"):
             validate_fsdp_cfg(cfg)
 
-        mgr = FSDPModelManager.__new__(FSDPModelManager)
-        mgr._cfg = cfg
-        mgr._logger = MagicMock()
-        mgr.store_requires_grad_param_name = []
-        with pytest.raises(ValueError, match="streamed_adamw"):
-            mgr.build_optimizer(model)
-
     # FSDP1 requires use_orig_params=True so DCP save_checkpoint does not crash on pinned host state.
     with pytest.raises(ValueError, match="use_orig_params"):
         validate_fsdp_cfg(_make_cfg(strategy="fsdp", use_orig_params=False))
     validate_fsdp_cfg(_make_cfg(strategy="fsdp", use_orig_params=True))
     validate_fsdp_cfg(_make_cfg(strategy="fsdp2", use_orig_params=False))
 
-    # Boolean chunk_bytes must be rejected in config validation as well.
+    # Boolean and non-positive chunk_bytes must be rejected in config validation.
     for bad_chunk_bytes in (0, -1, True, False):
         with pytest.raises(ValueError, match="streamed_adamw_chunk_bytes"):
             validate_fsdp_cfg(
                 _make_cfg(extra_optim={"streamed_adamw_chunk_bytes": bad_chunk_bytes})
             )
+
+    # Direct build_adamw callers still reject conflicting master-weight flags.
+    param = torch.nn.Parameter(torch.randn(4, dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="streamed_adamw"):
+        build_adamw(
+            [param],
+            eps=1e-8,
+            weight_decay=0.01,
+            use_fp32_master_params=True,
+            streamed_adamw=True,
+        )

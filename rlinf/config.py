@@ -651,6 +651,44 @@ def validate_fp32_master_adamw_config(
         )
 
 
+def validate_streamed_adamw_config(
+    *,
+    optimizer: str = "adamw",
+    strategy: str,
+    use_orig_params: bool = False,
+    use_fp32_master_params: bool = False,
+    grad_scaler_enabled: bool = False,
+    chunk_bytes: Any = None,
+) -> None:
+    """Validate FSDP and optimizer settings supported by ``StreamedAdamW``."""
+    if str(optimizer).lower() == "muon":
+        raise ValueError(
+            "optim.streamed_adamw=True cannot be combined with optim.optimizer='muon'."
+        )
+    if str(strategy).lower() == "fsdp" and not use_orig_params:
+        raise ValueError(
+            "optim.streamed_adamw=True with fsdp_config.strategy=fsdp "
+            "requires fsdp_config.use_orig_params=True (or strategy=fsdp2)."
+        )
+    if use_fp32_master_params:
+        raise ValueError(
+            "optim.streamed_adamw=True cannot be combined with "
+            "optim.use_fp32_master_params=True because StreamedAdamW "
+            "already maintains host-resident FP32 master weights."
+        )
+    if grad_scaler_enabled:
+        raise ValueError(
+            "optim.streamed_adamw=True cannot be combined with "
+            "fsdp_config.grad_scaler.enabled=True."
+        )
+    if chunk_bytes is not None and (
+        isinstance(chunk_bytes, bool) or int(chunk_bytes) <= 0
+    ):
+        raise ValueError(
+            f"optim.streamed_adamw_chunk_bytes must be positive, got {chunk_bytes}."
+        )
+
+
 def validate_muon_config(
     *,
     strategy: str,
@@ -841,39 +879,17 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
                 "expected 'adam', 'adamw', or 'muon'."
             )
         if optim_cfg.get("streamed_adamw", False):
-            if optimizer_name == "muon":
-                raise ValueError(
-                    "optim.streamed_adamw=True cannot be combined with "
-                    "optim.optimizer='muon'."
-                )
-            if (
-                str(cfg.fsdp_config.strategy).lower() == "fsdp"
-                and not cfg.fsdp_config.use_orig_params
-            ):
-                raise ValueError(
-                    "optim.streamed_adamw=True with fsdp_config.strategy=fsdp "
-                    "requires fsdp_config.use_orig_params=True (or strategy=fsdp2)."
-                )
-            if optim_cfg.get("use_fp32_master_params", False):
-                raise ValueError(
-                    "optim.streamed_adamw=True cannot be combined with "
-                    "optim.use_fp32_master_params=True because StreamedAdamW "
-                    "already maintains host-resident FP32 master weights."
-                )
             grad_scaler_cfg = cfg.fsdp_config.get("grad_scaler", None) or {}
-            if grad_scaler_cfg.get("enabled", False):
-                raise ValueError(
-                    "optim.streamed_adamw=True cannot be combined with "
-                    "fsdp_config.grad_scaler.enabled=True."
-                )
-            chunk_bytes = optim_cfg.get("streamed_adamw_chunk_bytes", None)
-            if chunk_bytes is not None and (
-                isinstance(chunk_bytes, bool) or int(chunk_bytes) <= 0
-            ):
-                raise ValueError(
-                    "optim.streamed_adamw_chunk_bytes must be positive, "
-                    f"got {chunk_bytes}."
-                )
+            validate_streamed_adamw_config(
+                optimizer=optimizer_name,
+                strategy=cfg.fsdp_config.strategy,
+                use_orig_params=bool(cfg.fsdp_config.use_orig_params),
+                use_fp32_master_params=bool(
+                    optim_cfg.get("use_fp32_master_params", False)
+                ),
+                grad_scaler_enabled=bool(grad_scaler_cfg.get("enabled", False)),
+                chunk_bytes=optim_cfg.get("streamed_adamw_chunk_bytes", None),
+            )
         if optimizer_name == "muon":
             validate_muon_config(
                 strategy=cfg.fsdp_config.strategy,
