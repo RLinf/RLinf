@@ -61,7 +61,11 @@ class SAPGMLPPolicy(MLPPolicy):
         self, states: torch.Tensor, block_ids: torch.Tensor
     ) -> torch.Tensor:
         return torch.cat(
-            [states[..., : self.raw_obs_dim], self.block_embeddings[block_ids]], dim=-1
+            [
+                self._normalize_policy_obs(states[..., : self.raw_obs_dim]),
+                self.block_embeddings[block_ids],
+            ],
+            dim=-1,
         )
 
     def _action_parameters(
@@ -71,9 +75,13 @@ class SAPGMLPPolicy(MLPPolicy):
         features = self.backbone(self._conditioned_states(states, block_ids))
         return self.actor_mean(features), self.actor_logstd[block_ids]
 
-    def _predict_values(self, states: torch.Tensor) -> torch.Tensor:
+    def _predict_values(
+        self, states: torch.Tensor, *, normalized: bool = False
+    ) -> torch.Tensor:
         block_ids = sapg_block_ids(states, self.block_codes)
-        return super()._predict_values(self._conditioned_states(states, block_ids))
+        return self._value_prediction(
+            self._conditioned_states(states, block_ids), normalized=normalized
+        )
 
     def default_forward(self, *args, **kwargs):
         kwargs.setdefault("compute_action_means", kwargs.get("compute_logprobs", True))

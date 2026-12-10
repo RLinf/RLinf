@@ -26,6 +26,38 @@ from rlinf.models.embodiment.modules.utils import get_act_func, layer_init
 from rlinf.models.embodiment.modules.value_head import ValueHead
 
 
+class RunningMoments(nn.Module):
+    """Track per-feature population moments with checkpointed buffers."""
+
+    def __init__(self, size: int):
+        super().__init__()
+        self.register_buffer("mean", torch.zeros(size))
+        self.register_buffer("variance", torch.ones(size))
+        self.register_buffer("count", torch.ones((), dtype=torch.float64))
+
+    @torch.no_grad()
+    def update(self, samples: torch.Tensor) -> None:
+        samples = samples.to(self.mean)
+        variance, mean = torch.var_mean(samples, dim=0, correction=0)
+        count = samples.shape[0]
+        total = self.count + count
+        weight = (count / total).to(self.mean)
+        delta = mean - self.mean
+        self.variance.copy_(
+            (1 - weight) * self.variance
+            + weight * variance
+            + weight * (1 - weight) * delta.square()
+        )
+        self.mean.add_(weight * delta)
+        self.count.copy_(total)
+
+    def normalize(self, value: torch.Tensor) -> torch.Tensor:
+        return ((value - self.mean) * (self.variance + 1e-5).rsqrt()).clamp(-5, 5)
+
+    def denormalize(self, value: torch.Tensor) -> torch.Tensor:
+        return value.clamp(-5, 5) * (self.variance + 1e-5).sqrt() + self.mean
+
+
 class MLPPolicy(nn.Module, BasePolicy):
     def __init__(
         self,
@@ -44,6 +76,7 @@ class MLPPolicy(nn.Module, BasePolicy):
         self.action_dim = action_dim
         self.num_action_chunks = num_action_chunks
         self.torch_compile_enabled = False
+        self.ppo_compat = False
         # default setting
         self.independent_std = True
         self.final_tanh = False
@@ -201,6 +234,35 @@ class MLPPolicy(nn.Module, BasePolicy):
 
         return action, chunk_logprobs, None
 
+    def configure_ppo_compat(self, observation_dim: int) -> None:
+        """Use a shared ELU actor-critic and normalize its inputs and targets."""
+        self.ppo_compat = True
+        self.obs_stats = RunningMoments(observation_dim)
+        self.value_stats = RunningMoments(self.num_action_chunks)
+        self.backbone = nn.Sequential(
+            nn.Linear(self.obs_dim, 512),
+            nn.ELU(),
+            nn.Linear(512, 256),
+            nn.ELU(),
+            nn.Linear(256, 128),
+            nn.ELU(),
+        )
+        self.actor_mean = nn.Linear(128, self.num_action_chunks * self.action_dim)
+        self.value_head = nn.Linear(128, self.num_action_chunks)
+        with torch.no_grad():
+            self.actor_logstd.zero_()
+
+    def _normalize_policy_obs(self, states: torch.Tensor) -> torch.Tensor:
+        return self.obs_stats.normalize(states) if self.ppo_compat else states
+
+    def _value_prediction(
+        self, states: torch.Tensor, *, normalized: bool = False
+    ) -> torch.Tensor:
+        if self.ppo_compat:
+            values = self.value_head(self.backbone(states))
+            return values if normalized else self.value_stats.denormalize(values)
+        return self.value_head(states)
+
     def default_forward(
         self,
         forward_inputs,
@@ -208,32 +270,49 @@ class MLPPolicy(nn.Module, BasePolicy):
         compute_entropy=True,
         compute_values=True,
         compute_action_means=False,
+        compute_action_distribution=False,
+        normalized_values=False,
         **kwargs,
     ):
         states = forward_inputs["states"]
         output_dict = {}
-        if compute_logprobs or compute_entropy or compute_action_means:
+        if (
+            compute_logprobs
+            or compute_entropy
+            or compute_action_means
+            or compute_action_distribution
+        ):
             action_mean, action_logstd = self._action_parameters(states)
             probs = Normal(action_mean, torch.exp(action_logstd))
             if compute_logprobs:
                 output_dict["logprobs"] = probs.log_prob(forward_inputs["action"])
             if compute_entropy:
                 output_dict["entropy"] = probs.entropy()
-            if compute_action_means:
+            if compute_action_means or compute_action_distribution:
                 output_dict["action_means"] = action_mean
+            if compute_action_distribution:
+                output_dict["action_logstd"] = action_logstd
         if compute_values:
-            output_dict["values"] = self._predict_values(states)
+            output_dict["values"] = (
+                self._predict_values(states, normalized=True)
+                if normalized_values
+                else self._predict_values(states)
+            )
         return output_dict
 
-    def _predict_values(self, states: torch.Tensor) -> torch.Tensor:
+    def _predict_values(
+        self, states: torch.Tensor, *, normalized: bool = False
+    ) -> torch.Tensor:
         if not hasattr(self, "value_head"):
             raise NotImplementedError
-        return self.value_head(states)
+        return self._value_prediction(
+            self._normalize_policy_obs(states), normalized=normalized
+        )
 
     def _action_parameters(
         self, states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        feat = self.backbone(states)
+        feat = self.backbone(self._normalize_policy_obs(states))
         action_mean = self.actor_mean(feat)
         if self.independent_std:
             action_logstd = self.actor_logstd.expand_as(action_mean)
@@ -259,8 +338,12 @@ class MLPPolicy(nn.Module, BasePolicy):
         mode: str = "train",
         calculate_values: bool = True,
         use_rsample: bool = False,
+        distribution: dict[str, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         action_mean, action_logstd = self._sample_actions(states)
+        if distribution is not None:
+            distribution["old_action_mean"] = action_mean
+            distribution["old_action_logstd"] = action_logstd
 
         action_std = torch.exp(action_logstd)
         probs = Normal(action_mean, action_std)
@@ -312,11 +395,18 @@ class MLPPolicy(nn.Module, BasePolicy):
     ):
         env_obs = self._preprocess_action_obs(env_obs, mode)
 
+        forward_inputs = {}
         action, chunk_actions, chunk_logprobs, chunk_values = self._generate_actions(
-            env_obs["states"], mode=mode, calculate_values=calculate_values
+            env_obs["states"],
+            mode=mode,
+            calculate_values=calculate_values,
+            distribution=forward_inputs
+            if self.ppo_compat and mode == "train"
+            else None,
         )
-
-        forward_inputs = {"action": action, "model_action": action}
+        if self.ppo_compat:
+            chunk_actions = chunk_actions.clamp(-1, 1)
+        forward_inputs.update(action=action, model_action=action)
         if return_obs:
             forward_inputs["states"] = env_obs["states"]
 

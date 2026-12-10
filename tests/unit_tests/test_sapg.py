@@ -520,3 +520,75 @@ def test_dex_hand_retains_terminal_states_and_counts_actual_success(
     torch.testing.assert_close(
         episode["success_count"], torch.full((2,), success_count)
     )
+
+
+@pytest.mark.parametrize("model_type", ["mlp_policy", "sapg_mlp_policy"])
+def test_aligned_ppo_tracks_raw_actions_and_normalized_values(model_type):
+    from omegaconf import OmegaConf
+
+    from rlinf.models.embodiment.mlp_policy import get_model
+
+    cfg = OmegaConf.create(
+        {
+            "model_type": model_type,
+            "obs_dim": 3,
+            "action_dim": 2,
+            "num_action_chunks": 1,
+            "add_value_head": True,
+            "ppo_compat": True,
+            "sapg": {"num_blocks": 2, "embd_size": 16},
+        }
+    )
+    model = get_model(cfg)
+    obs = torch.full((12, 3), 10.0)
+    model.obs_stats.update(obs)
+    model.value_stats.update(torch.linspace(3.0, 5.0, 12).unsqueeze(-1))
+    with torch.no_grad():
+        model.actor_mean.weight.zero_()
+        model.actor_mean.bias.fill_(5.0)
+    commands, result = model.predict_action_batch({"states": obs}, mode="train")
+    inputs = result["forward_inputs"]
+    assert torch.any(inputs["action"] > 1.0)
+    assert commands.abs().max() <= 1.0
+
+    output = model(
+        forward_inputs=inputs, compute_action_distribution=True, normalized_values=True
+    )
+    torch.testing.assert_close(output["logprobs"], result["prev_logprobs"])
+    torch.testing.assert_close(output["action_means"], inputs["old_action_mean"])
+    torch.testing.assert_close(output["action_logstd"], inputs["old_action_logstd"])
+    torch.testing.assert_close(
+        model.value_stats.denormalize(output["values"]), result["prev_values"]
+    )
+    assert model.backbone[-2].out_features == 128
+    assert model.obs_stats.count.item() == 13
+
+
+def test_aligned_sapg_replaces_follower_timeout_bootstrap():
+    codes = build_sapg_exploration(2, 2, embd_size=4).embedding
+    states = torch.cat((torch.zeros(2, 1), codes), dim=-1).unsqueeze(0)
+    timeout = torch.tensor([[[False], [False]], [[True], [False]]])
+    batch = {
+        "forward_inputs": {"states": states},
+        "next_obs": {"states": torch.zeros(1, 2, 1)},
+        "dones": timeout,
+        "truncations": timeout.clone(),
+        "rewards": torch.tensor([[[2.98], [1.0]]]),
+        "prev_values": torch.zeros(2, 2, 1),
+        "returns": torch.zeros(1, 2, 1),
+        "advantages": torch.zeros(1, 2, 1),
+    }
+
+    def score_values(states):
+        return (2.0 + 6.0 * sapg_block_ids(states, codes)).unsqueeze(-1)
+
+    relabel_sapg_batch(
+        batch,
+        torch.tensor([0]),
+        codes[-1],
+        0.99,
+        score_values,
+        replace_timeout_bootstrap=True,
+    )
+    torch.testing.assert_close(batch["returns"][0, -1, 0], torch.tensor(8.92))
+    torch.testing.assert_close(batch["returns"][0, 0, 0], torch.tensor(0.0))

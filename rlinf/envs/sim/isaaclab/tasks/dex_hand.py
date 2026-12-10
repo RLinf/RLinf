@@ -162,6 +162,14 @@ class IsaaclabDexHandEnv(IsaaclabBaseEnv):
             )
             isaac_env_cfg = load_cfg_from_registry(task_id, "env_cfg_entry_point")
             isaac_env_cfg.sim.device = device
+            for name, capacity in self.cfg.init_params.get(
+                "physx_capacities", {}
+            ).items():
+                if not hasattr(isaac_env_cfg.sim.physx, name) or int(capacity) < 1:
+                    raise ValueError(
+                        f"Expected a positive PhysX capacity for {name!r}, got {capacity!r}."
+                    )
+                setattr(isaac_env_cfg.sim.physx, name, int(capacity))
             isaac_env_cfg.seed = self.seed
             isaac_env_cfg.scene.num_envs = self.cfg.init_params.num_envs
             isaac_env_cfg.episode_length_s = (

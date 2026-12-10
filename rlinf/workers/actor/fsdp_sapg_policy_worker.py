@@ -116,7 +116,12 @@ class EmbodiedSAPGFSDPActor(EmbodiedFSDPActor):
         )
         followers = sapg_follower_indices(block_ids, self._sapg_num_blocks, shifts)
         relabel_sapg_batch(
-            batch, followers, codes[-1], gamma, self._score_leader_values
+            batch,
+            followers,
+            codes[-1],
+            gamma,
+            self._score_leader_values,
+            replace_timeout_bootstrap=self._ppo_compat,
         )
 
     def _score_leader_values(self, states: torch.Tensor) -> torch.Tensor:
