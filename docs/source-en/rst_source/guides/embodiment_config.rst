@@ -122,9 +122,10 @@ algorithm
    * - ``algorithm.bootstrap_type``
      - How to bootstrap values at episode boundaries: ``standard`` bootstraps
        only on truncation; ``always`` bootstraps on truncation or termination;
-       ``none`` disables boundary bootstrapping. When omitted, PPO defaults to
-       ``standard`` when ``auto_reset`` is enabled and ``none`` when
-       ``auto_reset`` is disabled.
+       ``none`` disables boundary bootstrapping for PPO (SAC and
+       ``prefix_off_policy`` support ``standard`` and ``always``). When
+       omitted, PPO defaults to ``standard`` when ``auto_reset`` is enabled and
+       ``none`` when ``auto_reset`` is disabled.
    * - ``algorithm.kl_beta``
      - Weight of the KL penalty added to rewards.
    * - ``algorithm.entropy_bonus``

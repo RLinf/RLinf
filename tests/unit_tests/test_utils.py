@@ -4710,23 +4710,9 @@ def test_launchers_resolve_explicit_isaac_runtime(
         destination = staged / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text((repo / relative).read_text())
-        args = ["bench2dex", config]
+        invocations = [["bench2dex", config], [config]]
     else:
-        args = [config]
-    result = subprocess.run(
-        ["bash", str(staged / launcher), *args],
-        cwd=staged,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    captured = json.loads(capture.read_text())
-    assert captured["environment"] == expected
-    command = captured["argv"]
-    assert command[command.index("--config-name") + 1] == config
-    config_path = command[command.index("--config-path") + 1].rstrip("/")
+        invocations = [[config]]
     expected_path = (
         "evaluations/bench2dex"
         if launcher == "evaluations/run_eval.sh"
@@ -4736,4 +4722,20 @@ def test_launchers_resolve_explicit_isaac_runtime(
         if launcher.startswith("tests/")
         else "examples/embodiment/config"
     )
-    assert Path(config_path) == staged / expected_path
+    for args in invocations:
+        capture.unlink(missing_ok=True)
+        result = subprocess.run(
+            ["bash", str(staged / launcher), *args],
+            cwd=staged,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        captured = json.loads(capture.read_text())
+        assert captured["environment"] == expected
+        command = captured["argv"]
+        assert command[command.index("--config-name") + 1] == config
+        config_path = command[command.index("--config-path") + 1].rstrip("/")
+        assert Path(config_path) == staged / expected_path

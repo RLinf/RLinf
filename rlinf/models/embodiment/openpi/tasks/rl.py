@@ -113,7 +113,7 @@ class Pi0RL(EnvIO, Pi0):
         logger.info(
             "openpi[rl]: stochastic_step_range=%s",
             self._stochastic_step_range
-            if not (rl_cfg.joint_logprob or rl_cfg.is_nft)
+            if not (rl_cfg.joint_logprob or rl_cfg.is_nft or rl_cfg.rl_mode == "art")
             else None,
         )
 
@@ -495,7 +495,7 @@ class Pi0RL(EnvIO, Pi0):
 
         Prefer raw ``observation/*`` tensors (OpenPI path): re-run
         ``input_transform`` then ``preprocess_observation``. Fall back to the
-        older ``obs_image__*`` layout, assembling cameras in ``IMAGE_KEYS``
+        older ``obs_image__*`` layout, assembling cameras in ``self.image_keys``
         order rather than ``dict`` iteration order.
         """
         has_raw_obs = any(key.startswith("observation/") for key in forward_inputs)

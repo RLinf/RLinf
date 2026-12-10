@@ -26,6 +26,7 @@ import importlib
 import json
 import math
 import os
+import shlex
 import shutil
 import sys
 import tempfile
@@ -78,22 +79,28 @@ def launch_bench2dex_app(
         temp_kit_root = None
     else:
         kit_root = temp_kit_root = Path(tempfile.mkdtemp(prefix="bench2dex-kit-"))
-    sdk = importlib.util.find_spec("isaacsim")
-    sdk_root = Path(next(iter(sdk.submodule_search_locations))) / "kit"
-    for user_config in sdk_root.glob("data/Kit/*/*/user.config.json"):
-        target = kit_root / user_config.relative_to(sdk_root)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(user_config, target)
-
-    launcher_args = Namespace(
-        headless=True,
-        enable_cameras=True,
-        device=config.get("device", "cuda:0"),
-        renderer="RaytracedLighting",
-        kit_args=f"--portable-root {kit_root}",
-    )
-    configure_headless_camera_parity_experience(launcher_args, log_prefix="bench2dex")
     try:
+        sdk = importlib.util.find_spec("isaacsim")
+        if sdk is None or not sdk.submodule_search_locations:
+            raise RuntimeError(
+                "Could not locate installed isaacsim package for Bench2Dex kit config"
+            )
+        sdk_root = Path(next(iter(sdk.submodule_search_locations))) / "kit"
+        for user_config in sdk_root.glob("data/Kit/*/*/user.config.json"):
+            target = kit_root / user_config.relative_to(sdk_root)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(user_config, target)
+
+        launcher_args = Namespace(
+            headless=True,
+            enable_cameras=True,
+            device=config.get("device") or "cuda:0",
+            renderer="RaytracedLighting",
+            kit_args=f"--portable-root {shlex.quote(str(kit_root))}",
+        )
+        configure_headless_camera_parity_experience(
+            launcher_args, log_prefix="bench2dex"
+        )
         app = AppLauncher(launcher_args).app
     except BaseException:
         _remove_kit_root(temp_kit_root)
@@ -170,6 +177,8 @@ class Bench2DexRuntime:
     """Own and advance one independent scene and its application."""
 
     kit_root: Path | None = None
+    _mimic_count: int | None = None
+    _collect_cameras: dict | None = None
 
     def __init__(
         self,
@@ -198,23 +207,30 @@ class Bench2DexRuntime:
             if self.profile == "inv_cov"
             else base_seed
         )
-        start_episode = int(config.get("start_episode", 1))
-        if start_episode < 1:
+        raw_start_episode = config.get("start_episode")
+        start_episode = 1 if raw_start_episode is None else raw_start_episode
+        if (
+            isinstance(start_episode, bool)
+            or not isinstance(start_episode, int)
+            or start_episode < 1
+        ):
             raise ValueError("Bench2Dex start_episode must be one-indexed")
         self.episode_index = start_episode - 1 + shard
         self.episode_stride = shards
-        self.device = config.get("device", "cuda:0")
+        self.device = config.get("device") or "cuda:0"
         self.early_stop = bool(config.get("early_stop", True))
         self.runtime = self.camera_rig = self.contact_reader = self.tactile_rig = None
         self._last_transition = None
         self._closed = False
+        self._mimic_count = None
+        self._collect_cameras = None
         with spec.task_path.open() as stream:
             self.task = resolve_sample_paths(
                 yaml.safe_load(stream), str(spec.assets_path)
             )
         self._load_generalization_config()
         self.render_camera_names = tuple(
-            config["cameras"].get("render", spec.camera_names)
+            config["cameras"].get("render") or spec.camera_names
         )
         module_name, _ = ROBOT_SPAWNERS[spec.robot_key]
         spawner = importlib.import_module(f"robots.{module_name}")
@@ -244,8 +260,6 @@ class Bench2DexRuntime:
         with path.open() as stream:
             raw = yaml.safe_load(stream) or {}
         overrides = self.task.get("generalization_overrides")
-        if overrides:
-            raw = merge_scene_generalization_overrides(raw, overrides)
         raw = configure_profile(raw, self.profile)
         if overrides:
             raw = merge_scene_generalization_overrides(raw, overrides)
@@ -323,18 +337,15 @@ class Bench2DexRuntime:
             episode_index=self.current_episode_index,
         )
         self.base_seed = context.task_base_seed
-        self.episode_seed = int(
-            seed
-            if seed is not None
-            else episode.seed
-            if episode.seed is not None
-            else context.episode_seed
-        )
-        self.seed_policy = (
-            context.seed_policy
-            if episode.seed is None
-            else "explicit episode_manifest seed"
-        )
+        if seed is not None:
+            self.episode_seed = int(seed)
+            self.seed_policy = "explicit reset seed"
+        elif episode.seed is not None:
+            self.episode_seed = int(episode.seed)
+            self.seed_policy = "explicit episode_manifest seed"
+        else:
+            self.episode_seed = int(context.episode_seed)
+            self.seed_policy = context.seed_policy
         seed_everything(self.episode_seed)
         scene_sample = self._sample_scene(episode)
         sample = scene_generalization_sample_to_dict(scene_sample)
@@ -360,13 +371,16 @@ class Bench2DexRuntime:
         self.dof = get_active_dof_info_for_runtime(
             self.spec.robot_key, list(self.robot.data.joint_names)
         )
-        with (self.spec.source_path / "robots/active_dof_maps.yml").open() as stream:
-            mimic_count = yaml.safe_load(stream)["robots"][self.spec.robot_key].get(
-                "mimic_dof", 0
-            )
-        if len(self.dof.mimic_rules) != mimic_count:
+        if self._mimic_count is None:
+            with (
+                self.spec.source_path / "robots/active_dof_maps.yml"
+            ).open() as stream:
+                self._mimic_count = yaml.safe_load(stream)["robots"][
+                    self.spec.robot_key
+                ].get("mimic_dof", 0)
+        if len(self.dof.mimic_rules) != self._mimic_count:
             raise ValueError(
-                f"Missing mimic rules for {self.spec.robot_key}: expected {mimic_count}, got {len(self.dof.mimic_rules)}"
+                f"Missing mimic rules for {self.spec.robot_key}: expected {self._mimic_count}, got {len(self.dof.mimic_rules)}"
             )
         self.joint_limits = read_joint_limits(self.robot)
         metrics = copy.deepcopy(self.task["metrics"])
@@ -531,7 +545,12 @@ class Bench2DexRuntime:
                     maps = capture[field]
                     tactile[field] = np.stack(
                         [
-                            np.asarray(maps.get(site, np.zeros(shape)), dtype=dtype)
+                            np.asarray(
+                                np.zeros(shape, dtype=dtype)
+                                if maps.get(site) is None
+                                else maps[site],
+                                dtype=dtype,
+                            )
                             for site in sites
                         ]
                     ).copy()
@@ -542,14 +561,18 @@ class Bench2DexRuntime:
                 )
                 tactile["contact_mask"] = np.zeros((0, *shape), dtype=bool)
             tactile["valid"] = np.array(
-                [site in capture["tacmap"] for site in sites], dtype=bool
+                [capture["tacmap"].get(site) is not None for site in sites], dtype=bool
             )
             tactile["depth_valid"] = np.array(
-                [site in capture["distance_along_normal_m"] for site in sites],
+                [
+                    capture["distance_along_normal_m"].get(site) is not None
+                    for site in sites
+                ],
                 dtype=bool,
             )
             tactile["contact_valid"] = np.array(
-                [site in capture["contact_mask"] for site in sites], dtype=bool
+                [capture["contact_mask"].get(site) is not None for site in sites],
+                dtype=bool,
             )
             tactile["max_distance_m"] = np.float32(self.tactile_rig.max_distance)
             tactile["resolution_step"] = np.int64(self.tactile_rig.resolution_step)
@@ -604,10 +627,23 @@ class Bench2DexRuntime:
         )
         from utils.runtime_helpers import classify_interactive_objects
 
-        if env_ids is not None and list(np.asarray(env_ids.cpu()).reshape(-1)) != [0]:
-            raise ValueError("A Bench2Dex process contains only environment 0")
+        if env_ids is not None:
+            raw_ids = (
+                env_ids.detach().cpu().numpy()
+                if hasattr(env_ids, "detach")
+                else env_ids
+            )
+            flat_ids = list(np.asarray(raw_ids).reshape(-1))
+            if (
+                len(flat_ids) != 1
+                or isinstance(flat_ids[0], (bool, np.bool_))
+                or flat_ids[0] != 0
+            ):
+                raise ValueError("A Bench2Dex process contains only environment 0")
         if reset_state_id is not None and (
-            not isinstance(reset_state_id, (int, np.integer)) or reset_state_id < 0
+            isinstance(reset_state_id, (bool, np.bool_))
+            or not isinstance(reset_state_id, (int, np.integer))
+            or reset_state_id < 0
         ):
             raise ValueError(
                 f"Expected a nonnegative integer reset_state_id, got {reset_state_id!r}"
@@ -632,12 +668,16 @@ class Bench2DexRuntime:
         self.hooks = list(
             (self.runtime.get("robot_runtime") or {}).get("pre_step_hooks", [])
         )
-        collect = load_collect_config(
-            str(self.spec.collect_config), robot_key=self.spec.robot_key
-        )
-        cameras = {camera.camera_id: camera for camera in collect.cameras}
+        if self._collect_cameras is None:
+            collect = load_collect_config(
+                str(self.spec.collect_config), robot_key=self.spec.robot_key
+            )
+            self._collect_cameras = {
+                camera.camera_id: camera for camera in collect.cameras
+            }
+        cameras = self._collect_cameras
         render_names = tuple(
-            self.config["cameras"].get("render", self.spec.camera_names)
+            self.config["cameras"].get("render") or self.spec.camera_names
         )
         missing = set(self.spec.camera_names) - set(render_names)
         unknown = set(render_names) - set(cameras)
@@ -657,7 +697,7 @@ class Bench2DexRuntime:
             camera_generalization_sample=sample,
         )
         self.render_camera_names = tuple(self.camera_rig.camera_ids)
-        tactile_config = self.config.get("tactile", {})
+        tactile_config = self.config.get("tactile") or {}
         if tactile_config.get("enabled", False):
             from collector.tacmap_rig import TacMapRig, build_tacmap_raycast_targets
 

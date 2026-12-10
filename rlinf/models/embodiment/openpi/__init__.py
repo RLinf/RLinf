@@ -97,7 +97,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     action_env_dim = int(
         OmegaConf.select(model_cfg, "action_env_dim", default=cfg.action_dim)
     )
-    num_steps = int(resolve_num_steps(cfg))
+    num_steps = resolve_num_steps(cfg)
 
     pi0_kwargs = {
         "pi05": pi05,
@@ -121,6 +121,11 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         pi0_kwargs["max_token_len"] = int(max_token_len)
     image_keys = OmegaConf.select(model_cfg, "image_keys", default=None)
     if image_keys is not None:
+        if isinstance(image_keys, (str, bytes)):
+            raise ValueError(
+                "openpi.image_keys must be a sequence of camera names, "
+                f"got {image_keys!r}"
+            )
         pi0_kwargs["image_keys"] = tuple(image_keys)
     pi0_kwargs["short_memory"] = bool(
         OmegaConf.select(model_cfg, "short_memory", default=False)
@@ -392,8 +397,19 @@ def _resolve_action_horizon_and_chunk(cfg, model_cfg) -> tuple[int, int]:
 
 def resolve_num_steps(cfg: Any) -> int:
     """Read denoising steps, preferring ``openpi.num_steps`` over ``num_steps``."""
-    num_steps = cfg.openpi.get("num_steps")
-    return cfg.num_steps if num_steps is None else num_steps
+    openpi_cfg = (
+        cfg.get("openpi") if hasattr(cfg, "get") else getattr(cfg, "openpi", None)
+    )
+    num_steps = None if openpi_cfg is None else openpi_cfg.get("num_steps")
+    if num_steps is None:
+        num_steps = (
+            cfg.get("num_steps")
+            if hasattr(cfg, "get")
+            else getattr(cfg, "num_steps", None)
+        )
+    if isinstance(num_steps, bool) or not isinstance(num_steps, int) or num_steps < 1:
+        raise ValueError(f"Expected positive integer num_steps, got {num_steps!r}")
+    return num_steps
 
 
 def _require_config_name(model_cfg, task: str) -> str:

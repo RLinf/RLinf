@@ -16,7 +16,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import multiprocessing
+import multiprocessing.util
+import signal
+import sys
 import time
 import traceback
 from dataclasses import dataclass
@@ -45,11 +49,23 @@ class _WorkerFailure:
 
 _READY = "ready"
 _CLOSE_TIMEOUT_S = 10.0
+_TERMINATE_TIMEOUT_S = 5.0
 
 
-def _worker(parent: Connection, remote: Connection, env_fn: CloudpickleWrapper) -> None:
+def _set_parent_death_signal() -> None:
+    """Ask Linux to terminate this simulator child if its parent dies abruptly."""
+    if sys.platform != "linux":
+        return
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG = 1
+    except Exception:
+        pass
+
+
+def _worker(remote: Connection, env_fn: CloudpickleWrapper) -> None:
     """Run the standard subprocess protocol with one scene/app owner."""
-    parent.close()
+    _set_parent_death_signal()
     runtime = None
     command = "initialize"
     try:
@@ -73,6 +89,7 @@ def _worker(parent: Connection, remote: Connection, env_fn: CloudpickleWrapper) 
                 remote.send(getattr(runtime, data, None))
             elif command == "setattr":
                 setattr(runtime, data["key"], data["value"])
+                remote.send(None)
             elif command == "render":
                 render = getattr(runtime, "render", None)
                 remote.send(render(**data) if render is not None else None)
@@ -117,7 +134,7 @@ class Bench2DexSubprocEnvWorker(SubprocEnvWorker):
         self.buffer = None
         self.process = ctx.Process(
             target=_worker,
-            args=(self.parent_remote, self.child_remote, CloudpickleWrapper(env_fn)),
+            args=(self.child_remote, CloudpickleWrapper(env_fn)),
             daemon=True,
         )
         try:
@@ -136,6 +153,8 @@ class Bench2DexSubprocEnvWorker(SubprocEnvWorker):
             raise RuntimeError("Expected Bench2Dex subprocess ready acknowledgment")
 
     def _send(self, message: list) -> None:
+        if self.pending:
+            raise RuntimeError("Bench2Dex subprocess already has a pending request")
         try:
             self.parent_remote.send(message)
         except (BrokenPipeError, EOFError, OSError):
@@ -155,9 +174,10 @@ class Bench2DexSubprocEnvWorker(SubprocEnvWorker):
     def recv(self) -> Any:
         """Receive a transition or raise the simulator's original traceback."""
         try:
-            result = super().recv()
+            result = self.parent_remote.recv()
             self.pending = False
         except (EOFError, OSError) as exc:
+            self.pending = False
             self.process.join(timeout=0.1)
             raise RuntimeError(
                 f"Expected a Bench2Dex response; subprocess {self.process.pid} "
@@ -178,7 +198,6 @@ class Bench2DexSubprocEnvWorker(SubprocEnvWorker):
         self, actions: Any, *, capture_intermediate_observations: bool = True
     ) -> None:
         """Send a scene's complete action chunk without waiting for its result."""
-        self.is_reset = False
         self._send(["chunk_step", (actions, capture_intermediate_observations)])
 
     def reset(self, **kwargs: Any) -> tuple[dict, dict]:
@@ -188,6 +207,9 @@ class Bench2DexSubprocEnvWorker(SubprocEnvWorker):
 
     def get_env_attr(self, key: str) -> Any:
         return self._request("getattr", key)
+
+    def set_env_attr(self, key: str, value: Any) -> None:
+        self._request("setattr", {"key": key, "value": value})
 
     def render(self, **kwargs: Any) -> Any:
         return self._request("render", kwargs)
@@ -217,7 +239,7 @@ class Bench2DexSubprocEnvWorker(SubprocEnvWorker):
                     f"calling {stop.__name__}"
                 )
                 stop()
-                self.process.join(timeout=5)
+                self.process.join(timeout=_TERMINATE_TIMEOUT_S)
             if self.process.is_alive():
                 raise RuntimeError(
                     f"Expected Bench2Dex subprocess {self.process.pid} to exit "
@@ -231,11 +253,34 @@ class Bench2DexSubprocEnvWorker(SubprocEnvWorker):
         self.finish_close(time.monotonic() + _CLOSE_TIMEOUT_S)
 
 
+def _close_workers(workers: list[Bench2DexSubprocEnvWorker]) -> None:
+    """Close all open workers against one shared deadline."""
+    open_workers = [worker for worker in workers if not worker.is_closed]
+    for worker in open_workers:
+        worker.is_closed = True
+        worker.request_close()
+    deadline = time.monotonic() + _CLOSE_TIMEOUT_S
+    errors: list[BaseException] = []
+    for worker in open_workers:
+        try:
+            worker.finish_close(deadline)
+        except BaseException as exc:
+            errors.append(exc)
+    if errors:
+        raise errors[0]
+
+
 class Bench2DexVectorEnv(BaseVectorEnv):
     """Schedule scene chunks using the existing subprocess pool and lifecycle."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        self._finalizer = multiprocessing.util.Finalize(
+            self,
+            _close_workers,
+            args=(list(self.workers),),
+            exitpriority=10,
+        )
         try:
             for worker in self.workers:
                 worker.wait_ready()
@@ -247,19 +292,23 @@ class Bench2DexVectorEnv(BaseVectorEnv):
         """Close all children against one shared deadline."""
         self._assert_is_not_closed()
         self.is_closed = True
-        workers = [worker for worker in self.workers if not worker.is_closed]
-        for worker in workers:
-            worker.is_closed = True
-            worker.request_close()
-        deadline = time.monotonic() + _CLOSE_TIMEOUT_S
-        errors = []
-        for worker in workers:
-            try:
-                worker.finish_close(deadline)
-            except Exception as exc:
-                errors.append(exc)
-        if errors:
-            raise errors[0]
+        finalizer = getattr(self, "_finalizer", None)
+        if finalizer is not None:
+            finalizer.cancel()
+        _close_workers(self.workers)
+
+    def _validate_env_ids(self, ids: list) -> None:
+        if any(
+            isinstance(i, bool)
+            or not isinstance(i, (int, np.integer))
+            or not 0 <= int(i) < self.env_num
+            for i in ids
+        ):
+            raise ValueError(
+                f"Expected environment IDs in [0, {self.env_num}), got {ids}"
+            )
+        if self.is_async:
+            self._assert_id(ids)
 
     def reset(self, id=None, *, reset_state_ids=None, **kwargs: Any) -> tuple:
         """Reset selected scenes with an optional initial-state ID per scene."""
@@ -279,7 +328,7 @@ class Bench2DexVectorEnv(BaseVectorEnv):
                 "Expected one nonnegative integer reset_state_id per unique "
                 f"environment, got env_ids={ids}, reset_state_ids={reset_state_ids}"
             )
-        self._assert_id(ids)
+        self._validate_env_ids(ids)
         seed = kwargs.get("seed")
         if isinstance(seed, list):
             if len(seed) != len(ids):
@@ -314,7 +363,7 @@ class Bench2DexVectorEnv(BaseVectorEnv):
                 "Expected one chunk per unique environment ID, "
                 f"got {len(commands)} chunks and env_ids={ids}"
             )
-        self._assert_id(ids)
+        self._validate_env_ids(ids)
         for command, env_id in zip(commands, ids, strict=True):
             self.workers[env_id].send_chunk(
                 command,

@@ -835,6 +835,17 @@ def get_openpi_config(
                 f"Expected Bench2Dex data action_dim={action_env_dim}, got {config.data.action_dim}"
             )
         # Upstream Pi0Config describes token/state transforms, not runtime camera keys.
+        # Preserve registered non-default max_token_len (e.g. 280 for pi05_bench2dex)
+        # when runtime_model_config only carries the generic template default.
+        max_token_len = runtime_model_config.max_token_len
+        template_default = 200 if runtime_model_config.pi05 else 48
+        upstream_len = getattr(config.model, "max_token_len", None)
+        if (
+            upstream_len is not None
+            and upstream_len != template_default
+            and max_token_len == template_default
+        ):
+            max_token_len = upstream_len
         config = dataclasses.replace(
             config,
             data=dataclasses.replace(config.data, action_dim=action_env_dim),
@@ -842,7 +853,7 @@ def get_openpi_config(
                 config.model,
                 action_dim=runtime_model_config.action_dim,
                 action_horizon=runtime_model_config.action_horizon,
-                max_token_len=runtime_model_config.max_token_len,
+                max_token_len=max_token_len,
                 pi05=runtime_model_config.pi05,
                 discrete_state_input=runtime_model_config.discrete_state_input,
             ),

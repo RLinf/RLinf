@@ -1520,26 +1520,43 @@ def test_openpi_eval_requires_history():
         validate_embodied_cfg(cfg)
 
 
-class _OpenPiTestTokenizer:
-    def tokenize(self, prompt, state=None):
-        return np.zeros(4, dtype=np.int64), np.ones(4, dtype=np.bool_)
-
-
 @pytest.fixture
 def tiny_openpi_rl():
-    pytest.importorskip("openpi")
-    from openpi import transforms
-
+    from rlinf.models.embodiment.openpi.modules.utils import (
+        set_torch_compile,
+        torch_compile_enabled,
+    )
     from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
-    from rlinf.models.embodiment.openpi.policies.bench2dex_policy import (
-        IMAGE_KEYS as BENCH2DEX_IMAGE_KEYS,
-    )
-    from rlinf.models.embodiment.openpi.policies.bench2dex_policy import (
-        Bench2DexInputs,
-        Bench2DexOutputs,
-    )
     from rlinf.models.embodiment.openpi.rl_config import Pi0RLConfig
     from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL
+
+    bench2dex_image_keys = (
+        "base_0_rgb",
+        "base_1_rgb",
+        "left_wrist_0_rgb",
+        "right_wrist_0_rgb",
+    )
+
+    def _stub_input_transform(sample):
+        extra = np.asarray(sample["observation/extra_view_image"])
+        wrists = np.asarray(sample["observation/wrist_image"])
+        frames = (sample["observation/image"], extra[0], wrists[0], wrists[1])
+        return {
+            "image": {
+                key: np.asarray(frame, dtype=np.uint8)
+                for key, frame in zip(bench2dex_image_keys, frames, strict=True)
+            },
+            "image_mask": dict.fromkeys(bench2dex_image_keys, np.True_),
+            "state": np.asarray(sample["observation/state"], dtype=np.float32),
+            "tokenized_prompt": np.zeros(4, dtype=np.int64),
+            "tokenized_prompt_mask": np.ones(4, dtype=np.bool_),
+        }
+
+    def _stub_output_transform(sample):
+        return {"actions": np.asarray(sample["actions"], dtype=np.float32)[..., :2]}
+
+    compiled = torch_compile_enabled()
+    set_torch_compile(False)
 
     def build(**options):
         torch.manual_seed(7)
@@ -1566,7 +1583,7 @@ def tiny_openpi_rl():
             paligemma_variant="dummy",
             action_expert_variant="dummy",
             dtype="float32",
-            image_keys=BENCH2DEX_IMAGE_KEYS,
+            image_keys=bench2dex_image_keys,
         )
         # Allocate only the dummy experts and the small real vision encoder.
         with torch.device("meta"):
@@ -1583,10 +1600,8 @@ def tiny_openpi_rl():
             torch.nn.init.normal_(param, std=0.02)
         if model.rl_cfg.train_expert_only:
             model.freeze_vlm()
-        model.setup_transforms(
-            [Bench2DexInputs(2, 2), transforms.TokenizePrompt(_OpenPiTestTokenizer())],
-            [Bench2DexOutputs(2)],
-        )
+        model._input_transform_fn = _stub_input_transform
+        model._output_transform_fn = _stub_output_transform
         observation = {
             "main_images": torch.zeros(2, 224, 224, 3, dtype=torch.uint8),
             "extra_view_images": torch.zeros(2, 1, 224, 224, 3, dtype=torch.uint8),
@@ -1596,7 +1611,10 @@ def tiny_openpi_rl():
         }
         return model, observation
 
-    return build
+    try:
+        yield build
+    finally:
+        set_torch_compile(compiled)
 
 
 @pytest.mark.parametrize("bounds", [(0, 5), (2, 4), (9, 10)])
@@ -1605,13 +1623,17 @@ def test_openpi_rl_replays_the_selected_stochastic_transition(tiny_openpi_rl, bo
 
     model, env_obs = tiny_openpi_rl(stochastic_step_range=bounds)
     model.eval()
-    random.seed(3)
-    actions, sampled = model.predict_action_batch(
-        env_obs,
-        mode="train",
-        noise=torch.randn(2, 2, 2),
-        rng=torch.Generator().manual_seed(5),
-    )
+    saved_random_state = random.getstate()
+    try:
+        random.seed(3)
+        actions, sampled = model.predict_action_batch(
+            env_obs,
+            mode="train",
+            noise=torch.randn(2, 2, 2),
+            rng=torch.Generator().manual_seed(5),
+        )
+    finally:
+        random.setstate(saved_random_state)
     inputs = sampled["forward_inputs"]
     chains, indices = inputs["chains"], inputs["denoise_inds"]
     assert actions.shape == (2, 2, 2)
@@ -1914,6 +1936,69 @@ def test_openpi_rl_validation_preserves_root_interpolations_under_struct_mode():
         validate_openpi_rl_cfg(root_cfg.actor.model, mismatch_rollout)
 
 
+def test_openpi_rl_validation_handles_rollout_actor_interpolations_null_and_case():
+    from rlinf.config import validate_openpi_rl_cfg
+
+    root_cfg = OmegaConf.create(
+        {
+            "actor": {
+                "model": {
+                    "num_steps": 10,
+                    "openpi": {
+                        "task": "RL",
+                        "noise_method": "flow_noise",
+                        "noise_level": 0.3,
+                        "noise_logvar_range": [0.08, 0.16],
+                        "stochastic_step_range": [0, 5],
+                        "train_expert_only": True,
+                    },
+                }
+            },
+            "rollout": {
+                "model": {
+                    "num_steps": "${actor.model.num_steps}",
+                    "openpi": {
+                        "task": "${actor.model.openpi.task}",
+                        "stochastic_step_range": "${actor.model.openpi.stochastic_step_range}",
+                    },
+                }
+            },
+        }
+    )
+    OmegaConf.set_struct(root_cfg, True)
+    # Self-referential ${actor.model.*} interpolations in rollout.model must
+    # resolve cleanly without cycles.
+    validate_openpi_rl_cfg(root_cfg.actor.model, root_cfg.rollout.model)
+
+    null_openpi_rollout = OmegaConf.create({"openpi": None})
+    with pytest.raises(ValueError, match="rollout.model.openpi=None"):
+        validate_openpi_rl_cfg(root_cfg.actor.model, null_openpi_rollout)
+
+    logvar_mismatch = OmegaConf.create({"openpi": {"noise_logvar_range": [0.05, 0.20]}})
+    with pytest.raises(ValueError, match="openpi.noise_logvar_range"):
+        validate_openpi_rl_cfg(root_cfg.actor.model, logvar_mismatch)
+
+
+def test_pi0_config_rejects_invalid_image_keys_and_resolve_num_steps():
+    from rlinf.models.embodiment.openpi import resolve_num_steps
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    for bad_keys in ("base_0_rgb", (), ("",), ("base_0_rgb", "base_0_rgb"), (123,)):
+        with pytest.raises(ValueError, match="image_keys"):
+            Pi0Config(image_keys=bad_keys)
+
+    assert resolve_num_steps(OmegaConf.create({"num_steps": 5, "openpi": {}})) == 5
+    assert (
+        resolve_num_steps(
+            OmegaConf.create({"num_steps": 5, "openpi": {"num_steps": 8}})
+        )
+        == 8
+    )
+    for bad_steps in (None, True, 0, -1, 3.5):
+        with pytest.raises(ValueError, match="num_steps"):
+            resolve_num_steps(OmegaConf.create({"num_steps": bad_steps, "openpi": {}}))
+
+
 def test_openpi_rl_validation_skips_deepcopy_when_stochastic_step_range_unset(
     monkeypatch,
 ):
@@ -1972,7 +2057,13 @@ def test_validate_embodied_cfg_handles_missing_rollout_model_for_openpi(monkeypa
 
 def test_bench2dex_inputs_clips_out_of_range_float_images():
     pytest.importorskip("openpi")
-    from rlinf.models.embodiment.openpi.policies.bench2dex_policy import Bench2DexInputs
+    from openpi.shared import normalize
+
+    from rlinf.models.embodiment.openpi.policies.bench2dex_policy import (
+        Bench2DexInputs,
+        Bench2DexNormalize,
+        Bench2DexUnnormalize,
+    )
 
     inputs = Bench2DexInputs(action_dim=2, model_action_dim=2)
     frame = np.array([[[-0.2, 0.5, 1.3]]], dtype=np.float32)
@@ -1988,6 +2079,35 @@ def test_bench2dex_inputs_clips_out_of_range_float_images():
         assert image.dtype == np.uint8
         assert image[0, 0].tolist() == [0, 127, 255]
 
+    rgba = np.zeros((2, 2, 4), dtype=np.uint8)
+    with pytest.raises(ValueError, match="Expected RGB image"):
+        inputs(
+            {
+                "observation/image": rgba,
+                "observation/extra_view_image": frame[None, ...],
+                "observation/wrist_image": np.stack([frame, frame], axis=0),
+                "observation/state": np.zeros(2, dtype=np.float32),
+            }
+        )
+
+    # Bench2DexNormalize and Bench2DexUnnormalize must both preserve padded
+    # coordinates beyond stats width.
+    stats = {
+        "state": normalize.NormStats(
+            mean=np.zeros(2),
+            std=np.ones(2),
+            q01=np.array([-2.0, 1.0]),
+            q99=np.array([2.0, 1.0]),
+        )
+    }
+    norm = Bench2DexNormalize(stats, use_quantiles=True)
+    unnorm = Bench2DexUnnormalize(stats, use_quantiles=True)
+    padded = np.array([1.0, 1.25, 0.0, 7.0], dtype=np.float32)
+    encoded = norm({"state": padded})["state"]
+    assert encoded[2:].tolist() == [0.0, 7.0]
+    decoded = unnorm({"state": encoded})["state"]
+    np.testing.assert_allclose(decoded, padded, atol=1e-5)
+
 
 def test_bench2dex_dataconfig_clears_top_level_norm_stats_and_validates_keys(
     tmp_path,
@@ -1998,6 +2118,7 @@ def test_bench2dex_dataconfig_clears_top_level_norm_stats_and_validates_keys(
     from openpi.shared import normalize
     from openpi.training.config import AssetsConfig
 
+    from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
     from rlinf.models.embodiment.openpi.dataconfig.bench2dex_dataconfig import (
         Bench2DexDataConfig,
     )
@@ -2024,6 +2145,16 @@ def test_bench2dex_dataconfig_clears_top_level_norm_stats_and_validates_keys(
     with pytest.raises(ValueError, match="missing required key 'actions'"):
         factory.create(tmp_path, upstream_model)
 
+    bad_quantile = normalize.NormStats(
+        mean=np.zeros(2),
+        std=np.ones(2),
+        q01=np.zeros(3),
+        q99=np.ones(3),
+    )
+    normalize.save(stats_dir, {"state": bad_quantile, "actions": stat})
+    with pytest.raises(ValueError, match="quantile norm widths"):
+        factory.create(tmp_path, upstream_model)
+
     normalize.save(stats_dir, {"state": stat, "actions": stat})
     data_cfg = factory.create(tmp_path, upstream_model)
     assert data_cfg.norm_stats == {}
@@ -2039,6 +2170,22 @@ def test_bench2dex_dataconfig_clears_top_level_norm_stats_and_validates_keys(
         max_token_len=48,
         discrete_state_input=True,
     )
+    # Generic template default (200 for pi05) preserves pi05_bench2dex's 280.
+    resolved_default = get_openpi_config(
+        "pi05_bench2dex",
+        runtime_model_config=runtime_cfg,
+        action_env_dim=2,
+    )
+    assert resolved_default.model.max_token_len == 280
+    resolved_explicit = get_openpi_config(
+        "pi05_bench2dex",
+        runtime_model_config=Pi0Config(
+            pi05=True, action_dim=4, action_horizon=2, max_token_len=320
+        ),
+        action_env_dim=2,
+    )
+    assert resolved_explicit.model.max_token_len == 320
+
     in_t, out_t = build_openpi_transforms(
         "",
         "pi05_bench2dex",

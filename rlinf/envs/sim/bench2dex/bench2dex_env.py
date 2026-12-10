@@ -101,7 +101,17 @@ class Bench2DexEnv(gym.Env):
             tactile_cfg["sensor_map_dir"] = str(
                 Path(tactile_cfg["sensor_map_dir"]).expanduser().resolve()
             )
-        start_episode = int(params.get("start_episode", 1))
+        raw_start_episode = params.get("start_episode")
+        start_episode = 1 if raw_start_episode is None else raw_start_episode
+        if (
+            isinstance(start_episode, bool)
+            or not isinstance(start_episode, int)
+            or start_episode < 1
+        ):
+            raise ValueError(
+                "Bench2Dex start_episode must be one-indexed, "
+                f"got {raw_start_episode!r}"
+            )
         num_groups = num_envs // self.group_size
         self._initial_reset_state_id = start_episode - 1 + seed_offset * num_groups
         self._next_reset_state_id = self._initial_reset_state_id
@@ -142,24 +152,24 @@ class Bench2DexEnv(gym.Env):
             )
             for env_id in range(num_envs)
         ]
+        self._results_args = None
+        if self.is_eval and params.get("output_dir"):
+            if not params.get("policy_name"):
+                raise ValueError(
+                    "Bench2Dex evaluation with output_dir requires init_params.policy_name"
+                )
+            profile = normalize_profile(params.get("generalization_profile", "none"))
+            channel = {"cov_only": "cov", "inv_only": "inv"}.get(profile, profile)
+            self._results_args = (
+                spec.source_path,
+                Path(params["output_dir"]),
+                f"{params['policy_name']}:{channel}",
+                f"{seed_offset:06d}" if total_num_processes > 1 else None,
+            )
         if not cfg.get("enable_offload", False):
             self._start_envs()
-        if self.is_eval and params.get("output_dir"):
+        if self._results_args is not None:
             try:
-                if not params.get("policy_name"):
-                    raise ValueError(
-                        "Bench2Dex evaluation with output_dir requires init_params.policy_name"
-                    )
-                profile = normalize_profile(
-                    params.get("generalization_profile", "none")
-                )
-                channel = {"cov_only": "cov", "inv_only": "inv"}.get(profile, profile)
-                self._results_args = (
-                    spec.source_path,
-                    Path(params["output_dir"]),
-                    f"{params['policy_name']}:{channel}",
-                    f"{seed_offset:06d}" if total_num_processes > 1 else None,
-                )
                 self.results = self._make_results()
             except BaseException:
                 self.close()
@@ -231,7 +241,7 @@ class Bench2DexEnv(gym.Env):
             obs["tactile"] = {
                 "site_names": [list(tactile["site_names"])],
                 **{
-                    key: torch.as_tensor(value).unsqueeze(0).clone()
+                    key: torch.as_tensor(value).unsqueeze(0)
                     for key, value in tactile.items()
                     if key != "site_names"
                 },
@@ -261,28 +271,41 @@ class Bench2DexEnv(gym.Env):
             "episode_len": counts,
             "reward": totals / counts.clamp_min(1),
         }
-        # Unfinished scenes get typed placeholders; EnvWorker reads done rows only.
+        core_keys = frozenset(episode)
+        # During unmasked training (is_eval=False, auto_reset=False), EnvWorker
+        # records all rows of infos["episode"] without masking by done; omit
+        # optional terminal metrics until all scenes in the batch have finished
+        # so unfinished rows do not dilute logged averages with placeholders.
         finished = [item["metrics"] for item in raw if "metrics" in item]
-        for key in set().union(*finished):
-            values = [metrics.get(key) for metrics in finished]
-            if all(isinstance(value, bool) for value in values):
-                dtype, default = torch.bool, False
-            elif all(
-                isinstance(value, int) and not isinstance(value, bool)
-                for value in values
-            ):
-                dtype, default = torch.int64, 0
-            elif all(
-                isinstance(value, (int, float)) and not isinstance(value, bool)
-                for value in values
-            ):
-                dtype, default = torch.float32, 0.0
-            else:
-                continue
-            episode[key] = torch.tensor(
-                [item.get("metrics", {}).get(key, default) for item in raw],
-                dtype=dtype,
-            )
+        emit_terminal_metrics = bool(finished) and (
+            len(finished) == len(raw) or self.is_eval or self.auto_reset
+        )
+        if emit_terminal_metrics:
+            for key in sorted(set().union(*finished)):
+                if key in core_keys:
+                    continue
+                values = [metrics.get(key) for metrics in finished]
+                if all(isinstance(value, bool) for value in values):
+                    dtype, default = torch.bool, False
+                elif all(
+                    isinstance(value, int) and not isinstance(value, bool)
+                    for value in values
+                ):
+                    dtype, default = torch.int64, 0
+                elif all(
+                    isinstance(value, (int, float)) and not isinstance(value, bool)
+                    for value in values
+                ):
+                    dtype, default = torch.float32, 0.0
+                else:
+                    continue
+                tensor = torch.tensor(
+                    [item.get("metrics", {}).get(key, default) for item in raw],
+                    dtype=dtype,
+                )
+                if key == "success_reward_return":
+                    tensor = tensor.to(torch.float32) * self.reward_coef
+                episode[key] = tensor
         info["episode"] = episode
         return info
 
@@ -298,12 +321,21 @@ class Bench2DexEnv(gym.Env):
         if (
             not ids
             or len(set(ids)) != len(ids)
-            or any(not isinstance(i, int) or not 0 <= i < self.num_envs for i in ids)
+            or any(
+                isinstance(i, bool)
+                or not isinstance(i, int)
+                or not 0 <= i < self.num_envs
+                for i in ids
+            )
         ):
             raise ValueError(
                 f"Expected unique env_ids in [0,{self.num_envs}), got {ids}"
             )
-        if self.is_eval and self._round_episodes_completed >= self._episodes_per_round:
+        if (
+            self.is_eval
+            and len(ids) == self.num_envs
+            and self._round_episodes_completed >= self._episodes_per_round
+        ):
             self._round_episodes_completed = 0
             self._eval_round += 1
             if self.results is not None:
@@ -348,7 +380,9 @@ class Bench2DexEnv(gym.Env):
         return self._execute_chunk(actions, auto_reset=self.auto_reset)
 
     def _execute_chunk(self, actions, *, auto_reset: bool) -> tuple:
-        positions = torch.as_tensor(actions).detach().cpu().numpy()
+        positions = (
+            torch.as_tensor(actions).detach().to(dtype=torch.float32).cpu().numpy()
+        )
         width = self.spec["action_dim"]
         if (
             positions.ndim != 3

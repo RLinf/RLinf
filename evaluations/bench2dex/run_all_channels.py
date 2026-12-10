@@ -67,7 +67,8 @@ def channel_command(
         "bench2dex",
         config,
         *overrides,
-        r"cluster.component_placement={env\, rollout:"
+        "~cluster.component_placement",
+        r"+cluster.component_placement={env\, rollout:"
         + ("0" if num_gpus == 1 else f"0-{num_gpus - 1}")
         + "}",
         f"runner.logger.log_path={output}",
@@ -217,19 +218,32 @@ def evaluate_channel(
             if directories
             else None
         )
-    except ValueError as exc:
+    except (ValueError, KeyError, OSError) as exc:
         logger.error(f"Invalid Bench2Dex results: {exc}")
         status, summary = "failed", None
-    if summary is None or summary["metadata"]["n_episodes"] != args.num_episodes:
+    metadata = summary.get("metadata") if isinstance(summary, dict) else None
+    if (
+        not isinstance(metadata, dict)
+        or metadata.get("n_episodes") != args.num_episodes
+    ):
         status = "failed"
     return status, summary
+
+
+def _nonempty_path(value: str) -> Path:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("anchor directory path must be non-empty")
+    return Path(value)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config_name")
+    env_anchor_dir = (os.environ.get("BENCH2DEX_ANCHOR_DIR") or "").strip()
     parser.add_argument(
-        "--anchor-dir", default=os.environ.get("BENCH2DEX_ANCHOR_DIR"), type=Path
+        "--anchor-dir",
+        default=Path(env_anchor_dir) if env_anchor_dir else None,
+        type=_nonempty_path,
     )
     parser.add_argument("--num-episodes", default=50, type=int)
     parser.add_argument("--num-envs", default=1, type=int)
@@ -300,19 +314,29 @@ def main() -> None:
             status, summary = evaluate_channel(
                 repo, args, channel, output, env, overrides, Path(source).resolve()
             )
-            metadata = summary["metadata"] if summary else {}
-            rate = (
-                summary["core_metrics"]["completion"]["success_rate"]
-                if summary
+            raw_metadata = (
+                summary.get("metadata") if isinstance(summary, dict) else None
+            )
+            metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
+            core_metrics = (
+                summary.get("core_metrics") if isinstance(summary, dict) else None
+            )
+            completion = (
+                core_metrics.get("completion")
+                if isinstance(core_metrics, dict)
                 else None
             )
+            rate = (
+                completion.get("success_rate") if isinstance(completion, dict) else None
+            )
             episodes = metadata.get("n_episodes")
+            successes = metadata.get("successes")
             writer.writerow(
                 [
                     channel,
                     status,
-                    episodes,
-                    metadata.get("successes"),
+                    episodes if episodes is not None else "-",
+                    successes if successes is not None else "-",
                     f"{rate:.6f}" if rate is not None else "-",
                     f"{rate * 100:.2f}%" if rate is not None else "-",
                     str(channel_dir),

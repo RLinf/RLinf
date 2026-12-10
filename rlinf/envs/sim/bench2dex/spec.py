@@ -116,8 +116,8 @@ class Bench2DexSpec:
             int(dof["full_dof"]),
             collect,
             cameras["main"],
-            tuple(cameras.get("extra", [])),
-            tuple(cameras.get("wrist", [])),
+            tuple(cameras.get("extra") or ()),
+            tuple(cameras.get("wrist") or ()),
             dt,
             decimation,
             int(budget),
@@ -176,7 +176,7 @@ def load_episodes(config: dict) -> list[Bench2DexEpisode]:
     if profile == "inv_cov":
         return [Bench2DexEpisode(None)]
     manifest = config.get("episode_manifest")
-    if config.get("anchor_dir") and not manifest:
+    if (manifest is None or manifest == "") and config.get("anchor_dir"):
         return _anchor_pool(config["anchor_dir"])
     if isinstance(manifest, list):
         entries = manifest
@@ -229,6 +229,17 @@ def validate_bench2dex_env_cfg(
         OmegaConf.to_container(env_cfg.init_params, resolve=True),
         fallback_control_steps=env_cfg.get("max_episode_steps"),
     )
+    raw_start_episode = env_cfg.init_params.get("start_episode", 1)
+    start_episode = 1 if raw_start_episode is None else raw_start_episode
+    if (
+        isinstance(start_episode, bool)
+        or not isinstance(start_episode, int)
+        or start_episode < 1
+    ):
+        raise ValueError(
+            "Bench2Dex start_episode must be a positive integer, "
+            f"got {raw_start_episode!r}"
+        )
     if cfg.rollout.pipeline_stage_num != 1:
         raise ValueError("Bench2Dex requires pipeline_stage_num=1")
     if (
@@ -268,13 +279,14 @@ def validate_bench2dex_env_cfg(
             "Bench2Dex uses ignore_terminations=false; select early_stop in init_params"
         )
     if env_cfg.get("skip_intermediate_renders", False):
+        reward_cfg = cfg.get("reward") or {}
         needs_per_action_observations = (
             OmegaConf.select(env_cfg, "video_cfg.save_video", default=False)
             or OmegaConf.select(env_cfg, "data_collection.enabled", default=False)
             or OmegaConf.select(env_cfg, "init_params.tactile.enabled", default=False)
             or (
-                cfg.get("reward", {}).get("use_reward_model", False)
-                and not cfg.get("reward", {}).get("standalone_realworld", False)
+                reward_cfg.get("use_reward_model", False)
+                and not reward_cfg.get("standalone_realworld", False)
             )
         )
         if needs_per_action_observations:
@@ -325,10 +337,11 @@ def validate_bench2dex_env_cfg(
             raise ValueError(
                 "Bench2Dex GRPO rollout must cover the task control-step budget"
             )
+    env_action_dim = (
+        env_model_cfg.get("action_dim") if env_model_cfg is not None else None
+    )
     effective_action_dim = int(
-        env_model_cfg.get("action_dim", model_cfg.action_dim)
-        if env_model_cfg is not None
-        else model_cfg.action_dim
+        model_cfg.action_dim if env_action_dim is None else env_action_dim
     )
     if effective_action_dim != spec.action_dim:
         raise ValueError(
@@ -340,10 +353,13 @@ def validate_bench2dex_env_cfg(
         raise ValueError(
             "env.max_episode_steps must match the Bench2Dex task control-step budget"
         )
-    if env_cfg.max_steps_per_rollout_epoch < spec.max_control_steps and split == "eval":
-        raise ValueError(
-            "Bench2Dex evaluation rollout must cover the task control-step budget"
-        )
+    if split == "eval":
+        if env_cfg.auto_reset:
+            raise ValueError("Bench2Dex evaluation requires auto_reset=false")
+        if env_cfg.max_steps_per_rollout_epoch < spec.max_control_steps:
+            raise ValueError(
+                "Bench2Dex evaluation rollout must cover the task control-step budget"
+            )
     chunk_length = int(model_cfg.num_action_chunks)
     if chunk_length < 1:
         raise ValueError(
@@ -370,10 +386,11 @@ def validate_bench2dex_env_cfg(
                 f"Expected Bench2Dex execution chunk <= action_horizon "
                 f"{horizon}, got {chunk_length}"
             )
+        env_config_name = (
+            env_model_cfg.get("config_name") if env_model_cfg is not None else None
+        )
         effective_config_name = (
-            env_model_cfg.get("config_name", model_cfg.openpi.config_name)
-            if env_model_cfg is not None
-            else model_cfg.openpi.config_name
+            model_cfg.openpi.config_name if env_config_name is None else env_config_name
         )
         if effective_config_name != "pi05_bench2dex":
             raise ValueError("Bench2Dex OpenPI requires config_name=pi05_bench2dex")

@@ -265,7 +265,7 @@ The four-channel evaluation runner sweeps the following generalization channels:
       * - ``env.train.init_params.task`` / ``env.train.init_params.embodiment``
         - Select the Bench2Dex scene name and robot embodiment (mirror on ``env.eval`` when validating).
       * - ``env.train.init_params.anchor_dir``
-        - Path to the task's HDF5 scene anchors.
+        - Path to the task's HDF5 scene anchors for replay channels (``none``, ``cov``, ``inv``; not used by ``inv_cov``). When adapting a Task22 config that defines ``episode_manifest``, also pass ``env.train.init_params.episode_manifest=null`` (mirror on ``env.eval`` when validating).
       * - ``actor.model.action_dim`` / ``actor.model.openpi.model_action_dim``
         - Number of active robot joints controlled by the policy.
       * - ``env.train.max_episode_steps`` / ``env.train.max_steps_per_rollout_epoch``
@@ -279,7 +279,7 @@ The four-channel evaluation runner sweeps the following generalization channels:
 
    - **Missing dex2bench_dataset/textures at startup**: Set ``BENCH2DEX_ASSETS_PATH`` to the parent directory containing ``dex2bench_dataset/``, not ``dex2bench_dataset/`` itself.
    - **Offload rollout-budget error**: When ``env.train.enable_offload=true`` (or ``env.eval.enable_offload=true``), that split's ``max_steps_per_rollout_epoch`` must cover the full episode (``max_episode_steps``) with ``auto_reset=false``. Keep the full rollout budget for quick checks, or disable that split's offload.
-   - **Blank or missing videos**: Set ``env.train.skip_intermediate_renders=false`` (or ``env.eval.skip_intermediate_renders=false``) whenever video recording is enabled.
+   - **Startup error when recording videos**: Enabling video recording fails startup validation unless ``env.train.skip_intermediate_renders=false`` (or ``env.eval.skip_intermediate_renders=false``) is set.
 
 Visualization and Results
 -------------------------

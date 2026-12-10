@@ -2700,6 +2700,7 @@ install_openpi_model() {
             use_opencv_gui_wheel
             ;;
         bench2dex)
+            check_bench2dex_prereqs
             create_and_sync_venv
             install_common_embodied_deps
             local index_args=()
@@ -3695,6 +3696,9 @@ install_env_only() {
         # The distributed ARX5 SDK contains CPython 3.12 extensions.
         PYTHON_VERSION="3.12"
     fi
+    if [ "$ENV_NAME" = "bench2dex" ]; then
+        check_bench2dex_prereqs
+    fi
     create_and_sync_venv
     SKIP_ROS=${SKIP_ROS:-0}
     # A robot host trains in its env venv, so it takes the same embodied extra,
@@ -4154,15 +4158,27 @@ install_robolab_env() {
     uv pip install openpi-client
 }
 
-install_bench2dex_env() {
+check_bench2dex_prereqs() {
     if [[ "$PYTHON_VERSION" != 3.11* || "$PLATFORM" != "nvidia" ]]; then
         echo "Bench2Dex uses Isaac Sim 5.1.0: select --python 3.11.14 --platform nvidia." >&2
         exit 1
     fi
-    local isaaclab_dir bench2dex_dir current caller_checkout=0
+}
+
+install_bench2dex_env() {
+    check_bench2dex_prereqs
+    local isaaclab_dir bench2dex_dir bench2dex_abs default_bench2dex_dir current caller_checkout=0
     local revision="fd90dcc625b66c2e535a8b25bcf75bc81c7b080d"
-    # Only an existing BENCH2DEX_PATH is caller-managed; clones made here are pinned.
-    [ -n "${BENCH2DEX_PATH:-}" ] && [ -d "$BENCH2DEX_PATH" ] && caller_checkout=1
+    default_bench2dex_dir="$(realpath "$VENV_DIR")/bench2dex"
+    # Only a caller-provided BENCH2DEX_PATH outside the venv clone is caller-managed;
+    # re-running inside an activated venv still pins the venv-managed clone.
+    if [ -n "${BENCH2DEX_PATH:-}" ] && [ -d "$BENCH2DEX_PATH" ]; then
+        local resolved_caller_dir
+        resolved_caller_dir=$(realpath "$BENCH2DEX_PATH")
+        if [ "$resolved_caller_dir" != "$default_bench2dex_dir" ]; then
+            caller_checkout=1
+        fi
+    fi
     isaaclab_dir=$(clone_or_reuse_repo BENCH2DEX_ISAACLAB_PATH "$VENV_DIR/isaaclab" https://github.com/isaac-sim/IsaacLab.git -b v2.3.0 --depth 1)
     bench2dex_dir=$(clone_or_reuse_repo BENCH2DEX_PATH "$VENV_DIR/bench2dex" https://github.com/Bench2Dex/Bench2Dex.git -b main)
     if [ "$caller_checkout" -eq 0 ]; then
@@ -4189,8 +4205,11 @@ install_bench2dex_env() {
     if ! grep -q '^export OMNI_KIT_ACCEPT_EULA=' "$VENV_DIR/bin/activate" 2>/dev/null; then
         echo "export OMNI_KIT_ACCEPT_EULA=YES" >> "$VENV_DIR/bin/activate"
     fi
+    bench2dex_abs=$(realpath "$bench2dex_dir")
+    local escaped_bench2dex_dir
+    printf -v escaped_bench2dex_dir '%q' "$bench2dex_abs"
     if ! grep -q '^export BENCH2DEX_PATH=' "$VENV_DIR/bin/activate" 2>/dev/null; then
-        printf '\nexport BENCH2DEX_PATH="${BENCH2DEX_PATH:-%s}"\n' "$bench2dex_dir" >> "$VENV_DIR/bin/activate"
+        printf '\nexport BENCH2DEX_PATH=${BENCH2DEX_PATH:-%s}\n' "$escaped_bench2dex_dir" >> "$VENV_DIR/bin/activate"
     fi
 }
 

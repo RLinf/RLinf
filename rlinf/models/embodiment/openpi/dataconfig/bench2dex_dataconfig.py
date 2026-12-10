@@ -46,18 +46,28 @@ class Bench2DexDataConfig(DataConfigFactory):
         base = self.create_base_config(assets_dirs, model_config)
         if base.norm_stats is None:
             raise ValueError("Bench2Dex requires the checkpoint's norm_stats.json")
+        allowed_widths = (self.action_dim, model_config.action_dim)
         for key in ("state", "actions"):
             if key not in base.norm_stats:
                 raise ValueError(
                     f"Bench2Dex norm_stats.json is missing required key {key!r}"
                 )
             stats = base.norm_stats[key]
-            if len(stats.mean) not in (self.action_dim, model_config.action_dim):
+            if len(stats.mean) not in allowed_widths:
                 raise ValueError(
                     f"{key} norm width {len(stats.mean)} does not match environment/model dimensions"
                 )
             if stats.q01 is None or stats.q99 is None:
                 raise ValueError(f"Bench2Dex {key} normalization requires q01 and q99")
+            if (
+                len(stats.q01) not in allowed_widths
+                or len(stats.q99) not in allowed_widths
+                or len(stats.q01) != len(stats.q99)
+            ):
+                raise ValueError(
+                    f"{key} quantile norm widths ({len(stats.q01)}, {len(stats.q99)}) "
+                    "do not match environment/model dimensions"
+                )
         model_transforms = ModelTransformFactory()(model_config)
         # Normalize real joints with either D- or M-wide checkpoint stats, then
         # pad once before tokenizing state. Padding coordinates stay zero.

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Sequence
 
 import torch
 
@@ -47,10 +48,20 @@ class Pi0Config:
     image_keys: tuple[str, ...] = model.IMAGE_KEYS
 
     def __post_init__(self):
-        if not self.image_keys or len(set(self.image_keys)) != len(self.image_keys):
-            raise ValueError(
-                f"image_keys must be nonempty and unique, got {self.image_keys}"
+        if (
+            isinstance(self.image_keys, (str, bytes))
+            or not isinstance(self.image_keys, Sequence)
+            or not self.image_keys
+            or any(
+                not isinstance(key, str) or not key.strip() for key in self.image_keys
             )
+            or len(set(self.image_keys)) != len(self.image_keys)
+        ):
+            raise ValueError(
+                "image_keys must be a nonempty sequence of unique non-empty strings, "
+                f"got {self.image_keys!r}"
+            )
+        object.__setattr__(self, "image_keys", tuple(self.image_keys))
         if self.pi05 and self.max_token_len == 48:
             object.__setattr__(self, "max_token_len", 200)
         if self.discrete_state_input is None:

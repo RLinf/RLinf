@@ -216,9 +216,9 @@ class Pi0(model.BaseModel):
         input_mask = []
         ar_mask = []
 
-        # Embed images through SigLIP in IMAGE_KEYS order (not dict iteration
-        # order). Official OpenPI preprocess rebuilds cameras this way, then
-        # concatenates ``list(observation.images.values())``.
+        # Embed images through SigLIP in self.image_keys order (not dict
+        # iteration order). Official OpenPI preprocess rebuilds cameras this
+        # way, then concatenates ``list(observation.images.values())``.
         image_names = [name for name in self.image_keys if name in obs.images]
         image_names.extend(name for name in obs.images if name not in self.image_keys)
         current_only_by_camera = {}

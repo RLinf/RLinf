@@ -265,13 +265,13 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
       * - ``env.train.init_params.task`` / ``env.train.init_params.embodiment``
         - 选择 Bench2Dex 场景名和机器人构型（开启验证时同步设置 ``env.eval``）。
       * - ``env.train.init_params.anchor_dir``
-        - 指向该任务的 HDF5 场景锚点目录。
+        - 指向目标任务的 HDF5 场景锚点目录，用于 ``none``、``cov``、``inv`` 回放通道（``inv_cov`` 通道不使用）。若基于配置了 ``episode_manifest`` 的 Task22 配置修改，还需同时传入 ``env.train.init_params.episode_manifest=null``\ （开启验证时同步设置 ``env.eval``）。
       * - ``actor.model.action_dim`` / ``actor.model.openpi.model_action_dim``
         - 设置为 policy 控制的机器人受控关节数。
       * - ``env.train.max_episode_steps`` / ``env.train.max_steps_per_rollout_epoch``
         - 分别为任务控制步上限（须与任务定义一致），以及按 ``actor.model.num_action_chunks`` 向上取整后的单轮 rollout 步数上限。
       * - ``env.train.skip_intermediate_renders`` / ``env.eval.skip_intermediate_renders``
-        - 开启 ``env.train.video_cfg.save_video=true`` 或 ``env.eval.video_cfg.save_video=true`` 录制视频时，需将其设为 ``false``。
+        - 开启 ``env.train.video_cfg.save_video=true`` 或 ``env.eval.video_cfg.save_video=true`` 录制视频时，需把这项设为 ``false``。
 
    调整 GPU 分配见 :doc:`Placement </rst_source/concepts/placement>`，恢复已保存的训练见 :doc:`断点续训 </rst_source/guides/resume>`。
 
@@ -279,7 +279,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
 
    - **启动时报找不到 dex2bench_dataset/textures**：``BENCH2DEX_ASSETS_PATH`` 须指向包含 ``dex2bench_dataset/`` 的父目录，而不是 ``dex2bench_dataset/`` 本身。
    - **开启 offload 时报 rollout 步数不足**：设置 ``env.train.enable_offload=true``\ （或 ``env.eval.enable_offload=true``）时，对应训练或验证配置的 ``max_steps_per_rollout_epoch`` 必须覆盖完整回合（``max_episode_steps``）且 ``auto_reset=false``。快速验证时请保留完整步数，或关闭对应的 offload。
-   - **录制视频为空或缺失**：开启视频录制时，须将 ``env.train.skip_intermediate_renders`` 或 ``env.eval.skip_intermediate_renders`` 设为 ``false``。
+   - **开启视频录制时启动校验报错**：启用视频录制前，须把 ``env.train.skip_intermediate_renders`` 或 ``env.eval.skip_intermediate_renders`` 设为 ``false``，否则启动校验会报错。
 
 可视化与结果
 ------------

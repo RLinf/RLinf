@@ -7938,10 +7938,21 @@ def test_openpi_model_overrides_shared_between_sft_and_eval(monkeypatch):
         assets_dirs="assets",
         data=_FakeDataFactory(),
     )
+
+    class _FakeNormalize:
+        def __init__(self, stats, use_quantiles=False):
+            self.stats = stats
+            self.use_quantiles = use_quantiles
+
+    class _FakeUnnormalize:
+        def __init__(self, stats, use_quantiles=False):
+            self.stats = stats
+            self.use_quantiles = use_quantiles
+
     fake_transforms = types.ModuleType("openpi.transforms")
     fake_transforms.InjectDefaultPrompt = lambda x: ("inject", x)
-    fake_transforms.Normalize = lambda stats, use_quantiles=False: ("norm", stats)
-    fake_transforms.Unnormalize = lambda stats, use_quantiles=False: ("unnorm", stats)
+    fake_transforms.Normalize = _FakeNormalize
+    fake_transforms.Unnormalize = _FakeUnnormalize
     fake_openpi = types.ModuleType("openpi")
     fake_openpi.__path__ = []
     fake_openpi.transforms = fake_transforms
@@ -7953,7 +7964,7 @@ def test_openpi_model_overrides_shared_between_sft_and_eval(monkeypatch):
         sys.modules, "rlinf.models.embodiment.openpi.dataconfig", fake_dataconfig
     )
 
-    build_openpi_transforms(
+    in_t, out_t = build_openpi_transforms(
         model_path="/tmp/fake",
         config_name="pi05_libero",
         data_kwargs={"norm_stats_path": "/tmp/norm_stats.json"},
@@ -7962,9 +7973,45 @@ def test_openpi_model_overrides_shared_between_sft_and_eval(monkeypatch):
     assert len(seen_models) == 1
     assert seen_models[0].discrete_state_input is False
     assert seen_models[0].max_token_len == 128
+    assert sum(isinstance(t, _FakeNormalize) for t in in_t) == 1
+    assert sum(isinstance(t, _FakeUnnormalize) for t in out_t) == 1
+
+    # 4. Data-owned normalizers (e.g. Bench2DexDataConfig) are not duplicated.
+    class _DataOwnedFactory:
+        def create(self, assets_dirs, model_config):
+            return types.SimpleNamespace(
+                norm_stats={"state": {}},
+                use_quantile_norm=True,
+                data_transforms=types.SimpleNamespace(
+                    inputs=[_FakeNormalize({"state": {}}, use_quantiles=True)],
+                    outputs=[_FakeUnnormalize({"state": {}}, use_quantiles=True)],
+                ),
+                model_transforms=types.SimpleNamespace(inputs=[], outputs=[]),
+            )
+
+    fake_train_cfg.data = _DataOwnedFactory()
+    in_owned, out_owned = build_openpi_transforms(
+        model_path="/tmp/fake",
+        config_name="pi05_bench2dex",
+        data_kwargs={"norm_stats_path": "/tmp/norm_stats.json"},
+    )
+    assert sum(isinstance(t, _FakeNormalize) for t in in_owned) == 1
+    assert sum(isinstance(t, _FakeUnnormalize) for t in out_owned) == 1
 
 
-def test_embodied_runner_waits_for_env_offload_before_training():
+@pytest.mark.parametrize(
+    "train_env_cfg",
+    [
+        {"enable_offload": True},
+        {
+            "envs": {
+                "env_a": {"enable_offload": False},
+                "env_b": {"enable_offload": True},
+            }
+        },
+    ],
+)
+def test_embodied_runner_waits_for_env_offload_before_training(train_env_cfg):
     from contextlib import nullcontext
 
     from rlinf.runners.embodied_runner import EmbodiedRunner
@@ -7994,9 +8041,7 @@ def test_embodied_runner_waits_for_env_offload_before_training():
         return Handle()
 
     runner = object.__new__(EmbodiedRunner)
-    runner.cfg = OmegaConf.create(
-        {"runner": {}, "env": {"train": {"enable_offload": True}}}
-    )
+    runner.cfg = OmegaConf.create({"runner": {}, "env": {"train": train_env_cfg}})
     runner.actor = SimpleNamespace(
         set_global_step=ready,
         recv_rollout_trajectories=ready,

@@ -121,7 +121,7 @@ jobs:
           # Pure-CPU, dataset, and mock-robotics suites run on unit-tests-cpu and unit-tests-cuda.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agentic_tokenizer.py|test_ckpt_convertor.py|test_data.py|test_geniesim_env.py|test_real_env.py|test_robot_autoconfig.py|test_robotics.py)
+                  test_agentic_tokenizer.py|test_bench2dex.py|test_ckpt_convertor.py|test_data.py|test_geniesim_env.py|test_real_env.py|test_robot_autoconfig.py|test_robotics.py)
                       continue
                       ;;
               esac
@@ -168,7 +168,7 @@ jobs:
           # Pure-CPU, dataset, and mock-robotics suites run on unit-tests-cpu and unit-tests-cuda.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agentic_tokenizer.py|test_ckpt_convertor.py|test_data.py|test_geniesim_env.py|test_real_env.py|test_robot_autoconfig.py|test_robotics.py)
+                  test_agentic_tokenizer.py|test_bench2dex.py|test_ckpt_convertor.py|test_data.py|test_geniesim_env.py|test_real_env.py|test_robot_autoconfig.py|test_robotics.py)
                       continue
                       ;;
               esac
@@ -227,7 +227,7 @@ jobs:
           # Pure-CPU, dataset, and mock-robotics suites run on unit-tests-cpu and unit-tests-cuda.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agentic_tokenizer.py|test_ckpt_convertor.py|test_data.py|test_geniesim_env.py|test_real_env.py|test_robot_autoconfig.py|test_robotics.py)
+                  test_agentic_tokenizer.py|test_bench2dex.py|test_ckpt_convertor.py|test_data.py|test_geniesim_env.py|test_real_env.py|test_robot_autoconfig.py|test_robotics.py)
                       continue
                       ;;
               esac

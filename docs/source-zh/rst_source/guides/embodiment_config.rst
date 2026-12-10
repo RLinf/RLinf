@@ -114,7 +114,7 @@ algorithm
    * - ``algorithm.loss_agg_func``
      - token 损失的聚合方式（例如 ``token-mean``）。
    * - ``algorithm.bootstrap_type``
-     - 在 episode 边界如何自举价值：``standard`` 仅对截断（truncation）自举；``always`` 对截断和终止（termination）都自举；``none`` 关闭边界自举。未配置时，PPO 在启用 ``auto_reset`` 时默认 ``standard``，在关闭 ``auto_reset`` 时默认 ``none``。
+     - 在 episode 边界如何自举价值：``standard`` 仅对截断（truncation）自举；``always`` 对截断和终止（termination）都自举；``none`` 用于 PPO，关闭边界自举（SAC 和 ``prefix_off_policy`` 支持 ``standard`` 与 ``always``）。未配置时，PPO 在启用 ``auto_reset`` 时默认 ``standard``，在关闭 ``auto_reset`` 时默认 ``none``。
    * - ``algorithm.kl_beta``
      - 加入奖励的 KL 惩罚权重。
    * - ``algorithm.entropy_bonus``

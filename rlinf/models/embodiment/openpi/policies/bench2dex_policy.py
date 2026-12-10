@@ -32,14 +32,20 @@ class Bench2DexNormalize(transforms.Normalize):
     def _normalize_quantile(self, x, stats: transforms.NormStats):
         assert stats.q01 is not None
         assert stats.q99 is not None
-        q01, q99 = stats.q01[..., : x.shape[-1]], stats.q99[..., : x.shape[-1]]
+        dim = min(stats.q01.shape[-1], x.shape[-1])
+        values = x[..., :dim]
+        q01, q99 = stats.q01[..., :dim], stats.q99[..., :dim]
         value_range = q99 - q01
         near_constant = value_range < _QUANTILE_RANGE_EPS
         center = (q99 + q01) / 2.0
         safe_range = np.where(near_constant, 1.0, value_range)
-        scaled = (x - q01) / (safe_range + 1e-6) * 2.0 - 1.0
-        normalized = np.where(near_constant, x - center, scaled)
-        return np.clip(normalized, -1.0, 1.0)
+        scaled = (values - q01) / (safe_range + 1e-6) * 2.0 - 1.0
+        normalized = np.clip(
+            np.where(near_constant, values - center, scaled), -1.0, 1.0
+        )
+        if dim < x.shape[-1]:
+            return np.concatenate([normalized, x[..., dim:]], axis=-1)
+        return normalized
 
 
 class Bench2DexUnnormalize(transforms.Unnormalize):
@@ -106,6 +112,8 @@ class Bench2DexInputs(transforms.DataTransformFn):
                 raise ValueError(f"Expected RGB image, got {key}: {frame.shape}")
             if frame.shape[0] == 3 and frame.shape[-1] != 3:
                 frame = frame.transpose(1, 2, 0)
+            if frame.shape[-1] != 3:
+                raise ValueError(f"Expected RGB image, got {key}: {frame.shape}")
             if np.issubdtype(frame.dtype, np.floating):
                 frame = np.clip(255.0 * frame, 0.0, 255.0).astype(np.uint8)
             images[key] = frame
