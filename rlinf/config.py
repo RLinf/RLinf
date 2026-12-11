@@ -29,7 +29,7 @@ from omegaconf.dictconfig import DictConfig
 
 # Register built-in physical robots before parsing cluster hardware configs.
 import rlinf.robotics.robots  # noqa: F401
-from rlinf.envs import SupportedEnvType
+from rlinf.envs import SupportedEnvType, get_env_registration
 from rlinf.envs.layout import EnvLayout, EnvSpec, resolve_env_worker_interpreter
 from rlinf.scheduler.cluster import Cluster, load_user_extension_module
 from rlinf.utils.fsdp_config import validate_fsdp_wrapper_config
@@ -1811,6 +1811,7 @@ def validate_refl_cfg(cfg: DictConfig) -> None:
 
 
 def validate_embodied_cfg(cfg):
+    load_user_extension_module()
     only_eval = (
         cfg.runner.get("only_eval", False)
         or cfg.runner.get("task_type") == "embodied_eval"
@@ -1878,23 +1879,6 @@ def validate_embodied_cfg(cfg):
                     "rollout.model.openpi.short_memory=True requires "
                     f"{env_path}.short_memory; got no environment history configuration."
                 )
-    for split in ("train", "eval"):
-        for env_path, env_cfg in EnvLayout.env_cfgs(
-            cfg.get("env", {}).get(split), f"env.{split}"
-        ).items():
-            if env_cfg.get("env_type") != "world_model":
-                continue
-            for env_key, model_key in (
-                ("chunk", "num_action_chunks"),
-                ("action_dim", "action_dim"),
-            ):
-                env_value = env_cfg.get(env_key)
-                model_value = model_cfg.get(model_key)
-                if env_value is not None and env_value != model_value:
-                    raise ValueError(
-                        f"Expected {env_path}.{env_key} to equal the policy's "
-                        f"{model_key} ({model_value}), got {env_value}."
-                    )
     if model_type == SupportedModel.PSI0:
         assert cfg.rollout.pipeline_stage_num == 1, (
             "Psi0 SIMPLE requires rollout.pipeline_stage_num=1: "
@@ -2231,6 +2215,24 @@ def validate_embodied_cfg(cfg):
             "reuse across environments."
         )
 
+    # Validate registered env hooks and offload capabilities before touching Cluster().
+    with open_dict(cfg):
+        env_block = cfg.get("env", None) or {}
+        env_cfgs = {
+            **EnvLayout.env_cfgs(env_block.get("train", None), "env.train"),
+            **EnvLayout.env_cfgs(env_block.get("eval", None), "env.eval"),
+        }
+        for env_path, env_cfg in env_cfgs.items():
+            env_type = SupportedEnvType(env_cfg.env_type)
+            registration = get_env_registration(env_type)
+            if registration is not None and not registration.supports_offload:
+                assert not env_cfg.get("enable_offload", False), (
+                    f"{env_path}.enable_offload must be false for {env_type.value}; "
+                    "this environment does not support offload suspend/resume."
+                )
+            if registration is not None and registration.validate_cfg is not None:
+                registration.validate_cfg(cfg, env_path, env_cfg)
+
     # process num-envs
     component_placement = HybridComponentPlacement(cfg, Cluster())
     stage_num = cfg.rollout.pipeline_stage_num
@@ -2538,53 +2540,6 @@ def validate_embodied_cfg(cfg):
         ) and not any(
             env_cfg.get("enable_offload", False) for env_cfg in train_env_cfgs.values()
         )
-        eval_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("eval", None), "env.eval")
-        terminal_offload_envs = {
-            SupportedEnvType.ROBODOJO,
-            SupportedEnvType.ROBOLAB,
-        }
-        for env_path, env_cfg in {**train_env_cfgs, **eval_env_cfgs}.items():
-            env_type = SupportedEnvType(env_cfg.env_type)
-            if env_type in terminal_offload_envs:
-                assert not env_cfg.get("enable_offload", False), (
-                    f"{env_path}.enable_offload must be false for {env_type.value}; "
-                    "its Isaac simulator lifecycle does not support suspend/resume."
-                )
-        for env_cfg in eval_env_cfgs.values():
-            if SupportedEnvType(env_cfg.env_type) == SupportedEnvType.MANISKILL:
-                with open_dict(env_cfg):
-                    env_cfg._reconfigure_on_full_reset = (
-                        env_cfg.use_fixed_reset_state_ids
-                    )
-
-        def get_robot_control_mode(robot: str):
-            if robot == "panda-qpos":
-                return "pd_joint_delta_pos"
-            elif robot == "panda-ee-dpos":
-                return "pd_ee_delta_pos"
-            elif robot == "panda-ee-target-dpos":  # for GSEnv
-                return "pd_ee_target_delta_pose"
-            elif "google_robot_static" in robot:
-                return "arm_pd_ee_delta_pose_align_interpolate_by_planner_gripper_pd_joint_target_delta_pos_interpolate_by_planner"
-            elif "widowx" in robot:
-                return "arm_pd_ee_target_delta_pose_align2_gripper_pd_joint_pos"
-            elif "panda" in robot:
-                return "pd_ee_body_target_delta_pose_real_root_frame"
-            else:
-                raise NotImplementedError(f"Robot {robot} not supported")
-
-        env_cfgs = {**train_env_cfgs, **eval_env_cfgs}
-        for env_path, env_cfg in env_cfgs.items():
-            env_type = SupportedEnvType(env_cfg.env_type)
-            if env_type == SupportedEnvType.MANISKILL:
-                env_cfg.init_params.control_mode = get_robot_control_mode(
-                    model_cfg.policy_setup
-                )
-            elif env_type == SupportedEnvType.BEHAVIOR:
-                assert env_cfg.base_config_name == "r1pro_behavior", (
-                    f"Only r1pro_behavior is supported for omnigibson, got "
-                    f"{env_path}.base_config_name={env_cfg.base_config_name!r}"
-                )
 
     if model_type == SupportedModel.SUPERMIMIC:
         from rlinf.algorithms.supermimic.validate import (

@@ -104,7 +104,9 @@ Each public method enters the rollout-training loop in this order:
 - ``forward(forward_type=ForwardType.DEFAULT, **kwargs)`` is the dispatch entry point called by training workers. ``BasePolicy.forward`` routes ``ForwardType.DEFAULT`` to ``default_forward`` and ``ForwardType.REFL`` to ``refl_forward``. Override ``forward`` if your policy also handles ``ForwardType.SFT`` or ``ForwardType.SAC``.
 - ``default_forward(forward_inputs, **kwargs)`` runs under autograd during PPO or GRPO updates. It reads the tensors cached in ``forward_inputs`` (for iterative or diffusion policies, keys such as ``chains``, ``denoise_inds``, ``tokenized_prompt``, and ``model_action``) and returns ``logprobs``, ``values``, and ``entropy`` for the configured loss.
 
-You can pick any keys inside ``forward_inputs`` as long as ``predict_action_batch`` stores everything ``default_forward`` needs. Perform model-specific action post-processing inside ``predict_action_batch`` so returned ``actions`` are directly executable by the environment instead of adding a new branch to ``prepare_actions`` in ``rlinf/envs/action_utils.py``.
+You can pick any keys inside ``forward_inputs`` as long as ``predict_action_batch`` stores everything ``default_forward`` needs.
+
+Perform model-specific action post-processing inside ``predict_action_batch`` so returned ``actions`` are directly executable by the environment; env-specific formatting belongs in ``register_env(..., prepare_actions=...)``.
 
 Before registering the model, run a local CPU round-trip check that verifies output shapes, log-probability parity between rollout and training, and gradient flow:
 

@@ -1,7 +1,7 @@
 Env Interface
 =============
 
-Use these environment APIs when launching simulator or real-world environment workers, resolving an environment class from ``env_type``, or implementing custom embodied tasks. To integrate a new simulator, see :doc:`../../extending/new_env`.
+Look up RLinf's env worker, env registry and factory APIs, and real-world env wrapper. To add a new simulator, see :doc:`../../extending/new_env`.
 
 EnvWorker
 ---------
@@ -11,13 +11,20 @@ EnvWorker
    :members:
    :member-order: bysource
 
-Environment Factory
--------------------
+Env Registry and Factory
+------------------------
 
 .. autoclass:: rlinf.envs.SupportedEnvType
-   :members:
-   :undoc-members:
+   :members: get
    :member-order: bysource
+
+.. autoclass:: rlinf.envs.EnvRegistration
+   :members:
+   :member-order: bysource
+
+.. autofunction:: rlinf.envs.register_env
+
+.. autofunction:: rlinf.envs.get_env_registration
 
 .. autofunction:: rlinf.envs.get_env_cls
 

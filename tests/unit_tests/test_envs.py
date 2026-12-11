@@ -1327,3 +1327,874 @@ def test_robodojo_and_robolab_reject_enable_offload(monkeypatch, config_name, en
         AssertionError, match=f"enable_offload must be false for {env_type}"
     ):
         validate_embodied_cfg(eval_offload_cfg)
+
+
+def test_supported_env_type_preserves_builtin_identity_aliases_and_pickle():
+    import dataclasses
+    import pickle
+
+    from rlinf.envs import EnvRegistration, SupportedEnvType, get_env_registration
+
+    for member in list(SupportedEnvType.envs.values()):
+        assert SupportedEnvType(member.value) is member
+        assert SupportedEnvType(member) is member
+        assert pickle.loads(pickle.dumps(member)) is member
+        reg = get_env_registration(member)
+        assert isinstance(reg, EnvRegistration)
+        assert reg.env_type == member.value
+
+    assert get_env_registration("robodojo").supports_offload is False
+    assert get_env_registration("robolab").supports_offload is False
+    assert get_env_registration("libero").supports_offload is True
+    assert get_env_registration("maniskill").validate_cfg is not None
+    assert get_env_registration("behavior").validate_cfg is not None
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        SupportedEnvType.LIBERO.value = "other"
+
+    with pytest.warns(DeprecationWarning, match="'realworld' is retired"):
+        resolved_real = SupportedEnvType("realworld")
+    assert resolved_real is SupportedEnvType.REAL
+    assert SupportedEnvType.REAL.value == "real"
+
+    with pytest.warns(DeprecationWarning, match="'wan_wm' is retired"):
+        resolved_wm = SupportedEnvType("wan_wm")
+    assert resolved_wm is SupportedEnvType.WORLD_MODEL
+    assert SupportedEnvType.WORLD_MODEL.value == "world_model"
+
+    with pytest.raises(ValueError, match="Unsupported env_type 'no_such_env'"):
+        SupportedEnvType("no_such_env")
+    with pytest.raises(ValueError, match="Unsupported env_type ''"):
+        SupportedEnvType("")
+
+
+def test_register_env_class_lazy_loader_and_override():
+    from rlinf.envs import (
+        _ENV_REGISTRY,
+        SupportedEnvType,
+        get_env_cls,
+        get_env_registration,
+        register_env,
+    )
+
+    class _DirectEnv:
+        pass
+
+    class _AltEnv:
+        pass
+
+    class _EvalVariantEnv:
+        pass
+
+    loader_calls: list[Any] = []
+
+    def _lazy_loader(env_cfg):
+        loader_calls.append(env_cfg)
+        if env_cfg is not None and env_cfg.get("eval_variant", False):
+            return _EvalVariantEnv
+        return _AltEnv
+
+    direct_name = "test_direct_registered_env"
+    lazy_name = "test_lazy_registered_env"
+    prev_libero_reg = _ENV_REGISTRY["libero"]
+
+    try:
+        token = register_env(direct_name, _DirectEnv)
+        assert token is SupportedEnvType(direct_name)
+        assert token.value == direct_name
+        assert get_env_cls(direct_name) is _DirectEnv
+        assert get_env_registration(direct_name).env_type == direct_name
+
+        # Duplicate registration without force=True fails for custom and built-in envs.
+        with pytest.raises(ValueError, match="already registered"):
+            register_env(direct_name, _AltEnv)
+        with pytest.raises(ValueError, match="already registered"):
+            register_env("libero", _AltEnv)
+
+        # Invalid arguments fail before mutating the registry.
+        with pytest.raises(ValueError, match="non-empty string"):
+            register_env("   ", _DirectEnv)
+        with pytest.raises(TypeError, match="env_cls_or_loader"):
+            register_env("test_bad_loader", "not_callable")
+        with pytest.raises(TypeError, match="prepare_actions"):
+            register_env("test_bad_action_hook", _DirectEnv, prepare_actions=123)
+        with pytest.raises(TypeError, match="validate_cfg"):
+            register_env("test_bad_validator", _DirectEnv, validate_cfg=123)
+        with pytest.raises(TypeError, match="supports_offload"):
+            register_env("test_bad_offload", _DirectEnv, supports_offload="no")
+        for bad_name in (
+            "test_bad_loader",
+            "test_bad_action_hook",
+            "test_bad_validator",
+            "test_bad_offload",
+        ):
+            assert bad_name not in SupportedEnvType.envs
+            assert bad_name not in _ENV_REGISTRY
+
+        # Lazy loader is not called at registration time and receives env_cfg on lookup.
+        register_env(lazy_name, _lazy_loader)
+        assert loader_calls == []
+        assert (
+            get_env_cls(lazy_name, OmegaConf.create({"eval_variant": False})) is _AltEnv
+        )
+        assert (
+            get_env_cls(lazy_name, OmegaConf.create({"eval_variant": True}))
+            is _EvalVariantEnv
+        )
+        assert len(loader_calls) == 2
+
+        # force=True replaces the registration while preserving SupportedEnvType identity.
+        replaced = register_env(direct_name, _AltEnv, force=True)
+        assert replaced is token
+        assert get_env_cls(direct_name) is _AltEnv
+
+        # force=True replaces a built-in entry cleanly (class, hooks, and capabilities).
+        libero_token = register_env("libero", _DirectEnv, force=True)
+        assert libero_token is SupportedEnvType.LIBERO
+        assert get_env_cls("libero") is _DirectEnv
+        assert get_env_registration("libero").prepare_actions is None
+    finally:
+        for name in (direct_name, lazy_name):
+            _ENV_REGISTRY.pop(name, None)
+            SupportedEnvType.envs.pop(name, None)
+        _ENV_REGISTRY["libero"] = prev_libero_reg
+
+
+def test_register_env_prepare_actions_hook_and_passthrough():
+    from rlinf.envs import _ENV_REGISTRY, SupportedEnvType, register_env
+    from rlinf.envs.action_utils import prepare_actions
+
+    class _DummyEnv:
+        pass
+
+    captured: dict[str, Any] = {}
+
+    def _custom_prepare_actions(
+        *,
+        raw_chunk_actions,
+        model_type,
+        num_action_chunks,
+        action_dim,
+        action_scale,
+        policy,
+        wm_env_type,
+        env_cfg,
+    ):
+        captured.update(
+            {
+                "is_ndarray": isinstance(raw_chunk_actions, np.ndarray),
+                "model_type": model_type,
+                "num_action_chunks": num_action_chunks,
+                "action_dim": action_dim,
+                "action_scale": action_scale,
+                "policy": policy,
+                "wm_env_type": wm_env_type,
+                "env_cfg": env_cfg,
+            }
+        )
+        return raw_chunk_actions * action_scale + 1.0
+
+    passthrough_name = "test_passthrough_env"
+    hook_name = "test_custom_actions_env"
+    prev_simple_reg = _ENV_REGISTRY["simple"]
+
+    try:
+        register_env(passthrough_name, _DummyEnv)
+        raw_tensor = torch.tensor([[1.0, -2.0]], dtype=torch.float32)
+        out_passthrough = prepare_actions(
+            raw_chunk_actions=raw_tensor,
+            env_type=passthrough_name,
+            model_type="openpi",
+            num_action_chunks=1,
+            action_dim=2,
+        )
+        assert isinstance(out_passthrough, np.ndarray)
+        np.testing.assert_allclose(out_passthrough, np.array([[1.0, -2.0]]))
+
+        register_env(hook_name, _DummyEnv, prepare_actions=_custom_prepare_actions)
+        env_cfg = OmegaConf.create({"env_type": hook_name, "gain": 2.0})
+        out_hook = prepare_actions(
+            raw_chunk_actions=raw_tensor,
+            env_type=hook_name,
+            model_type="openpi",
+            num_action_chunks=4,
+            action_dim=2,
+            action_scale=2.5,
+            policy="custom_policy",
+            env_cfg=env_cfg,
+        )
+        np.testing.assert_allclose(out_hook, np.array([[3.5, -4.0]]))
+        assert captured == {
+            "is_ndarray": True,
+            "model_type": "openpi",
+            "num_action_chunks": 4,
+            "action_dim": 2,
+            "action_scale": 2.5,
+            "policy": "custom_policy",
+            "wm_env_type": None,
+            "env_cfg": env_cfg,
+        }
+
+        # Built-in simple validates shape through the unified registry; a force=True
+        # override replaces the built-in entry (including prepare_actions).
+        raw_2d = np.zeros((2, 3), dtype=np.float32)
+        with pytest.raises(ValueError, match=r"SIMPLE expects actions shaped"):
+            prepare_actions(
+                raw_chunk_actions=raw_2d,
+                env_type="simple",
+                model_type="openpi",
+                num_action_chunks=1,
+                action_dim=3,
+            )
+        register_env("simple", _DummyEnv, force=True)
+        assert (
+            prepare_actions(
+                raw_chunk_actions=raw_2d,
+                env_type="simple",
+                model_type="openpi",
+                num_action_chunks=1,
+                action_dim=3,
+            )
+            is raw_2d
+        )
+
+        # Built-in world_model forwards wm_env_type cleanly.
+        wm_raw = np.ones((1, 2, 7), dtype=np.float32)
+        assert (
+            prepare_actions(
+                raw_chunk_actions=wm_raw,
+                env_type="world_model",
+                model_type="openpi",
+                num_action_chunks=2,
+                action_dim=7,
+                wm_env_type="robotwin",
+            )
+            is wm_raw
+        )
+        with pytest.raises(NotImplementedError, match="Env type unknown_wm"):
+            prepare_actions(
+                raw_chunk_actions=wm_raw,
+                env_type="world_model",
+                model_type="openpi",
+                num_action_chunks=2,
+                action_dim=7,
+                wm_env_type="unknown_wm",
+            )
+    finally:
+        for name in (passthrough_name, hook_name):
+            _ENV_REGISTRY.pop(name, None)
+            SupportedEnvType.envs.pop(name, None)
+        _ENV_REGISTRY["simple"] = prev_simple_reg
+
+
+def test_register_env_via_ext_module_validate_cfg_and_env_worker(monkeypatch):
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    import rlinf.config as config_module
+    from rlinf.envs import _ENV_REGISTRY, SupportedEnvType, register_env
+
+    ext_name = "_test_rlinf_ext_custom_env"
+    env_name = "test_ext_custom_sim"
+    created: list[tuple[str, int, int, int]] = []
+    validated_paths: list[str] = []
+
+    class _ExtSimEnv:
+        def __init__(self, cfg, num_envs, seed_offset, total_num_processes, **_):
+            created.append((cfg.env_type, num_envs, seed_offset, total_num_processes))
+
+    def _validate_ext_env_cfg(_cfg, env_path, env_cfg):
+        validated_paths.append(env_path)
+        dt = float(env_cfg.get("dt", 0.0))
+        assert dt > 0.0, f"Expected positive {env_path}.dt, got {dt}."
+
+    ext_mod = types.ModuleType(ext_name)
+
+    def _register():
+        register_env(
+            env_name,
+            lambda _env_cfg: _ExtSimEnv,
+            validate_cfg=_validate_ext_env_cfg,
+            supports_offload=False,
+        )
+
+    ext_mod.register = _register
+    monkeypatch.setitem(sys.modules, ext_name, ext_mod)
+    monkeypatch.setenv("RLINF_EXT_MODULE", ext_name)
+    monkeypatch.setattr(config_module, "Cluster", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        config_module,
+        "HybridComponentPlacement",
+        lambda *_args, **_kwargs: SimpleNamespace(get_world_size=lambda _role: 1),
+    )
+    monkeypatch.setattr(
+        config_module, "validate_rollout_cfg", lambda rollout, *_: rollout
+    )
+    monkeypatch.setattr(config_module, "validate_fsdp_cfg", lambda actor: actor)
+
+    def _make_cfg(
+        *,
+        target_env: str = env_name,
+        enable_offload: bool = False,
+        dt: float = 0.02,
+        extra_env: dict[str, Any] | None = None,
+    ):
+        train_env = _env(
+            target_env,
+            2,
+            max_episode_steps=8,
+            max_steps_per_rollout_epoch=8,
+            enable_offload=enable_offload,
+            dt=dt,
+            **(extra_env or {}),
+        )
+        return OmegaConf.create(
+            {
+                "runner": {
+                    "task_type": "embodied",
+                    "only_eval": False,
+                    "val_check_interval": -1,
+                },
+                "actor": {
+                    "training_backend": "fsdp",
+                    "global_batch_size": 1,
+                    "micro_batch_size": 1,
+                    "model": {
+                        "model_type": "openvla",
+                        "policy_setup": "panda-qpos",
+                        "add_value_head": True,
+                        "action_dim": 7,
+                        "num_action_chunks": 1,
+                    },
+                },
+                "rollout": {
+                    "rollout_backend": "huggingface",
+                    "pipeline_stage_num": 1,
+                    "model": {"model_type": "openvla"},
+                    "sampling_params": {"max_new_tokens": 8},
+                },
+                "env": {"train": train_env},
+                "algorithm": {
+                    "loss_type": "actor_critic",
+                    "adv_type": "gae",
+                    "reward_type": "chunk_level",
+                    "logprob_type": "chunk_level",
+                    "loss_agg_func": "token-mean",
+                    "n_chunk_steps": 1,
+                    "n_eval_chunk_steps": 1,
+                    "n_minibatches": 1,
+                    "num_group_envs": 1,
+                    "group_size": 1,
+                },
+            }
+        )
+
+    prev_maniskill_reg = _ENV_REGISTRY["maniskill"]
+    prev_robodojo_reg = _ENV_REGISTRY["robodojo"]
+
+    try:
+        # validate_embodied_cfg loads RLINF_EXT_MODULE and invokes env hooks.
+        validate_embodied_cfg(_make_cfg(enable_offload=False, dt=0.02))
+        assert validated_paths == ["env.train"]
+
+        with pytest.raises(
+            AssertionError, match=f"enable_offload must be false for {env_name}"
+        ):
+            validate_embodied_cfg(_make_cfg(enable_offload=True, dt=0.02))
+
+        with pytest.raises(AssertionError, match=r"Expected positive env\.train\.dt"):
+            validate_embodied_cfg(_make_cfg(enable_offload=False, dt=-0.1))
+
+        # Built-in maniskill validation runs through the unified registry, and a
+        # force=True override replaces both built-in config hooks and offload rules.
+        ms_cfg = _make_cfg(
+            target_env="maniskill",
+            extra_env={"init_params": {"control_mode": None}},
+        )
+        validate_embodied_cfg(ms_cfg)
+        assert ms_cfg.env.train.init_params.control_mode == "pd_joint_delta_pos"
+
+        register_env("maniskill", _ExtSimEnv, force=True)
+        ms_override_cfg = _make_cfg(
+            target_env="maniskill",
+            extra_env={"init_params": {"control_mode": "custom_mode"}},
+        )
+        validate_embodied_cfg(ms_override_cfg)
+        assert ms_override_cfg.env.train.init_params.control_mode == "custom_mode"
+
+        # Built-in robodojo rejects offload; overriding with supports_offload=True replaces it.
+        with pytest.raises(
+            AssertionError, match=r"enable_offload must be false for robodojo"
+        ):
+            validate_embodied_cfg(_make_cfg(target_env="robodojo", enable_offload=True))
+        register_env("robodojo", _ExtSimEnv, supports_offload=True, force=True)
+        validate_embodied_cfg(_make_cfg(target_env="robodojo", enable_offload=True))
+
+        # EnvWorker resolves the registered env through real get_env_cls.
+        mode_cfg = OmegaConf.create(_env(env_name, 4, dt=0.02))
+        worker = object.__new__(EnvWorker)
+        worker.cfg = OmegaConf.create({"env": {}})
+        worker.stage_num = 2
+        worker._worker_info = None
+        worker.train_assignment = EnvLayout(mode_cfg, 2, "env.train").assign(1)
+        envs = worker._setup_env_and_wrappers(
+            worker.train_assignment, num_envs_per_stage=1, insert_delay=False
+        )
+        assert all(isinstance(env, _ExtSimEnv) for env in envs)
+        assert created == [(env_name, 1, 2, 4), (env_name, 1, 3, 4)]
+    finally:
+        import rlinf.envs as envs_mod
+
+        envs_mod._LOADED_EXT_CACHE = None
+        _ENV_REGISTRY.pop(env_name, None)
+        SupportedEnvType.envs.pop(env_name, None)
+        _ENV_REGISTRY["maniskill"] = prev_maniskill_reg
+        _ENV_REGISTRY["robodojo"] = prev_robodojo_reg
+
+
+def _make_embodied_eval_cfg(
+    env_cfg: dict, *, policy_setup: str = "panda-ee-dpos"
+) -> OmegaConf:
+    return OmegaConf.create(
+        {
+            "cluster": {"component_placement": {}},
+            "runner": {"task_type": "embodied_eval", "only_eval": True},
+            "actor": {"model": {"model_type": "openvla"}},
+            "rollout": {
+                "rollout_backend": "huggingface",
+                "pipeline_stage_num": 1,
+                "model": {
+                    "model_type": "openvla",
+                    "policy_setup": policy_setup,
+                    "add_value_head": False,
+                    "action_dim": 7,
+                    "num_action_chunks": 1,
+                },
+                "sampling_params": {"max_new_tokens": 8},
+            },
+            "env": {"eval": env_cfg},
+            "algorithm": {
+                "loss_type": "actor_critic",
+                "adv_type": "gae",
+                "reward_type": "chunk_level",
+                "logprob_type": "chunk_level",
+                "loss_agg_func": "token-mean",
+                "n_chunk_steps": 1,
+                "n_eval_chunk_steps": 1,
+                "n_minibatches": 1,
+                "num_group_envs": 1,
+                "group_size": 1,
+            },
+        }
+    )
+
+
+def _stub_embodied_cfg_cluster(monkeypatch):
+    from types import SimpleNamespace
+
+    import rlinf.config as config_module
+
+    def _stub_cluster(*args, **kwargs):
+        return None
+
+    def _stub_placement(*_args, **_kwargs):
+        return SimpleNamespace(get_world_size=lambda _role: 1)
+
+    def _stub_validate_rollout(rollout, *_args):
+        return rollout
+
+    def _stub_validate_fsdp(actor):
+        return actor
+
+    monkeypatch.setattr(config_module, "Cluster", _stub_cluster)
+    monkeypatch.setattr(config_module, "HybridComponentPlacement", _stub_placement)
+    monkeypatch.setattr(config_module, "validate_rollout_cfg", _stub_validate_rollout)
+    monkeypatch.setattr(config_module, "validate_fsdp_cfg", _stub_validate_fsdp)
+
+
+def test_builtin_env_registry_aliases_and_zero_ray_import(monkeypatch):
+    import sys
+
+    from rlinf.envs import (
+        _ENV_REGISTRY,
+        SupportedEnvType,
+        get_env_registration,
+    )
+
+    expected_builtins = {
+        "maniskill",
+        "maniskill_rlt",
+        "libero",
+        "robotwin",
+        "robodojo",
+        "isaaclab",
+        "metaworld",
+        "behavior",
+        "calvin",
+        "robocasa",
+        "robocasa365",
+        "real",
+        "frankasim",
+        "habitat",
+        "world_model",
+        "genesis",
+        "embodichain",
+        "roboverse",
+        "geniesim",
+        "d4rl",
+        "mujoco_warp",
+        "diffusion",
+        "polaris",
+        "dexjoco",
+        "robolab",
+        "simple",
+        "g1_mimic",
+    }
+    assert set(SupportedEnvType.envs) == expected_builtins
+    assert set(_ENV_REGISTRY) == expected_builtins
+    assert hash(SupportedEnvType.LIBERO) == hash(SupportedEnvType("libero"))
+    assert SupportedEnvType.LIBERO != "libero"
+
+    # When RLINF_EXT_MODULE is unset, get_env_registration must not touch ray.
+    with monkeypatch.context() as mp:
+        mp.delenv("RLINF_EXT_MODULE", raising=False)
+        mp.setitem(sys.modules, "rlinf.scheduler.cluster", None)
+        assert get_env_registration("libero") is _ENV_REGISTRY["libero"]
+        with pytest.warns(DeprecationWarning, match="retired"):
+            assert get_env_registration("realworld") is _ENV_REGISTRY["real"]
+        with pytest.warns(DeprecationWarning, match="retired"):
+            assert get_env_registration("wan_wm") is _ENV_REGISTRY["world_model"]
+        assert get_env_registration("no_such_env_xyz") is None
+
+
+def test_builtin_env_validate_cfg_and_action_hooks(monkeypatch):
+    import numpy as np
+
+    from rlinf.config import validate_embodied_cfg
+    from rlinf.envs import _ENV_REGISTRY, register_env
+    from rlinf.envs.action_utils import prepare_actions
+
+    _stub_embodied_cfg_cluster(monkeypatch)
+
+    # Built-in maniskill eval & only_eval config validation parity.
+    eval_ms_cfg = _make_embodied_eval_cfg(
+        {
+            "env_type": "maniskill",
+            "total_num_envs": 1,
+            "group_size": 1,
+            "enable_offload": False,
+            "max_episode_steps": 8,
+            "max_steps_per_rollout_epoch": 8,
+            "use_fixed_reset_state_ids": True,
+            "init_params": {"control_mode": None},
+        }
+    )
+    validate_embodied_cfg(eval_ms_cfg)
+    assert eval_ms_cfg.env.eval._reconfigure_on_full_reset is True
+    assert eval_ms_cfg.env.eval.init_params.control_mode == "pd_ee_delta_pos"
+
+    # Built-in behavior validation parity (r1pro_behavior accepted, others rejected).
+    behavior_cfg = _make_embodied_eval_cfg(
+        {
+            "env_type": "behavior",
+            "total_num_envs": 1,
+            "group_size": 1,
+            "enable_offload": False,
+            "max_episode_steps": 8,
+            "max_steps_per_rollout_epoch": 8,
+            "base_config_name": "r1pro_behavior",
+        },
+        policy_setup="panda-qpos",
+    )
+    validate_embodied_cfg(behavior_cfg)
+    behavior_cfg.env.eval.base_config_name = "franka"
+    with pytest.raises(AssertionError, match="r1pro_behavior"):
+        validate_embodied_cfg(behavior_cfg)
+
+    # Built-in world_model validation (including retired alias) + force=True override.
+    wm_cfg = _make_embodied_eval_cfg(
+        {
+            "env_type": "world_model",
+            "total_num_envs": 1,
+            "group_size": 1,
+            "enable_offload": False,
+            "max_episode_steps": 8,
+            "max_steps_per_rollout_epoch": 8,
+            "chunk": 4,
+            "action_dim": 7,
+        }
+    )
+    with pytest.raises(ValueError, match="env.eval.chunk"):
+        validate_embodied_cfg(wm_cfg)
+
+    wm_alias_cfg = _make_embodied_eval_cfg(
+        {
+            "env_type": "wan_wm",
+            "total_num_envs": 1,
+            "group_size": 1,
+            "enable_offload": False,
+            "max_episode_steps": 8,
+            "max_steps_per_rollout_epoch": 8,
+            "chunk": 4,
+            "action_dim": 7,
+        }
+    )
+    with (
+        pytest.warns(DeprecationWarning, match="retired"),
+        pytest.raises(ValueError, match="env.eval.chunk"),
+    ):
+        validate_embodied_cfg(wm_alias_cfg)
+
+    prev_wm = _ENV_REGISTRY["world_model"]
+    try:
+
+        class _CustomWorldModelEnv:
+            pass
+
+        register_env("world_model", _CustomWorldModelEnv, validate_cfg=None, force=True)
+        validate_embodied_cfg(wm_cfg)
+    finally:
+        _ENV_REGISTRY["world_model"] = prev_wm
+
+    # Built-in robolab, world_model (wm_env_type), and unknown env_type action paths.
+    robolab_raw = np.array(
+        [
+            [[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8]],
+            [[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, -0.8]],
+        ],
+        dtype=np.float32,
+    )
+    robolab_openpi = prepare_actions(
+        raw_chunk_actions=robolab_raw,
+        env_type="robolab",
+        model_type="openpi",
+        num_action_chunks=1,
+        action_dim=7,
+    )
+    assert robolab_openpi[:, 0, -1].tolist() == pytest.approx([1.0, 0.0])
+    robolab_other = prepare_actions(
+        raw_chunk_actions=robolab_raw,
+        env_type="robolab",
+        model_type="mlp_policy",
+        num_action_chunks=1,
+        action_dim=7,
+    )
+    np.testing.assert_allclose(robolab_other, robolab_raw)
+
+    wm_raw = np.array([[[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.25]]], dtype=np.float32)
+    wm_out = prepare_actions(
+        raw_chunk_actions=wm_raw,
+        env_type="world_model",
+        wm_env_type="libero",
+        model_type="openvla",
+        num_action_chunks=1,
+        action_dim=7,
+    )
+    assert wm_out.shape == (1, 1, 7)
+
+    with pytest.raises(ValueError, match="Unsupported env_type"):
+        prepare_actions(
+            raw_chunk_actions=wm_raw,
+            env_type="unknown_env_xyz",
+            model_type="openvla",
+            num_action_chunks=1,
+            action_dim=7,
+        )
+
+
+def test_unloaded_ext_module_override_concurrency_and_cache(tmp_path, monkeypatch):
+    import sys
+    import threading
+
+    import numpy as np
+
+    import rlinf.envs as envs_mod
+    from rlinf.config import validate_embodied_cfg
+    from rlinf.envs import (
+        _ENV_REGISTRY,
+        SupportedEnvType,
+        get_env_cls,
+        get_env_registration,
+    )
+    from rlinf.envs.action_utils import prepare_actions
+
+    ext_mod = "test_ext_unloaded_env_override_mod"
+    (tmp_path / f"{ext_mod}.py").write_text(
+        "\n".join(
+            [
+                "from rlinf.envs import get_env_registration, register_env",
+                "",
+                "REGISTER_CALLS = 0",
+                "",
+                "class _OverrideLiberoEnv:",
+                "    pass",
+                "",
+                "class _BrandNewExtEnv:",
+                "    pass",
+                "",
+                "def _override_prepare(*, raw_chunk_actions, **_kwargs):",
+                "    return raw_chunk_actions + 42.0",
+                "",
+                "def register():",
+                "    global REGISTER_CALLS",
+                "    REGISTER_CALLS += 1",
+                "    assert get_env_registration('libero') is not None",
+                "    register_env(",
+                "        'libero',",
+                "        _OverrideLiberoEnv,",
+                "        prepare_actions=_override_prepare,",
+                "        force=True,",
+                "    )",
+                "    register_env('brand_new_ext_env', _BrandNewExtEnv)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Concurrent multi-threaded extension load + cache invalidation test.
+    concurrent_mod = "test_ext_concurrent_env_mod"
+    (tmp_path / f"{concurrent_mod}.py").write_text(
+        "\n".join(
+            [
+                "import threading",
+                "from rlinf.envs import get_env_registration, register_env",
+                "",
+                "ENTERED = threading.Event()",
+                "RELEASE = threading.Event()",
+                "CALLS = 0",
+                "",
+                "class _ConcurrentEnv:",
+                "    pass",
+                "",
+                "def register():",
+                "    global CALLS",
+                "    CALLS += 1",
+                "    # Re-entrant lookup while register() is active must not populate cache early.",
+                "    assert get_env_registration('libero') is not None",
+                "    ENTERED.set()",
+                "    assert RELEASE.wait(timeout=5.0)",
+                "    register_env('concurrent_ext_env', _ConcurrentEnv)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    prev_libero = _ENV_REGISTRY["libero"]
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("RLINF_EXT_MODULE", ext_mod)
+    _stub_embodied_cfg_cluster(monkeypatch)
+    try:
+        # Calling prepare_actions first loads force=True override and caches the module.
+        out = prepare_actions(
+            raw_chunk_actions=np.zeros((1, 1, 7), dtype=np.float32),
+            env_type="libero",
+            model_type="openvla",
+            num_action_chunks=1,
+            action_dim=7,
+        )
+        np.testing.assert_allclose(out, np.full((1, 1, 7), 42.0, dtype=np.float32))
+        assert sys.modules[ext_mod].REGISTER_CALLS == 1
+        assert envs_mod._LOADED_EXT_CACHE == (ext_mod, sys.modules[ext_mod])
+        assert get_env_cls("libero").__name__ == "_OverrideLiberoEnv"
+        assert SupportedEnvType("brand_new_ext_env").value == "brand_new_ext_env"
+
+        # Fast path avoids re-importing once cached; switching module invalidates cache.
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "rlinf.scheduler.cluster.utils", None)
+            assert get_env_registration("brand_new_ext_env") is not None
+
+        # Switch to concurrent_mod and verify Thread B waits for Thread A's register().
+        monkeypatch.setenv("RLINF_EXT_MODULE", concurrent_mod)
+        mod_obj = __import__(concurrent_mod)
+        results = {}
+        b_entering = threading.Event()
+
+        def _worker_a():
+            results["a"] = get_env_registration("concurrent_ext_env")
+
+        def _worker_b():
+            assert mod_obj.ENTERED.wait(timeout=5.0)
+            b_entering.set()
+            results["b"] = get_env_registration("concurrent_ext_env")
+
+        thread_a = threading.Thread(target=_worker_a)
+        thread_b = threading.Thread(target=_worker_b)
+        thread_a.start()
+        thread_b.start()
+        assert mod_obj.ENTERED.wait(timeout=5.0)
+        assert b_entering.wait(timeout=5.0)
+        mod_obj.RELEASE.set()
+        thread_a.join(timeout=5.0)
+        thread_b.join(timeout=5.0)
+        assert not thread_a.is_alive() and not thread_b.is_alive()
+        assert mod_obj.CALLS == 1
+        assert results["a"] is not None and results["b"] is results["a"]
+
+        # A module whose register() raises must not poison _LOADED_EXT_CACHE.
+        broken_mod = "test_ext_broken_env_mod"
+        (tmp_path / f"{broken_mod}.py").write_text(
+            "def register():\n    raise RuntimeError('broken ext')\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("RLINF_EXT_MODULE", broken_mod)
+        envs_mod._LOADED_EXT_CACHE = None
+        assert get_env_registration("libero") is not None
+        assert envs_mod._LOADED_EXT_CACHE is None
+
+        # Production startup order: validate_embodied_cfg calls load_user_extension_module()
+        # first while register() does a re-entrant lookup without force=True.
+        startup_mod = "test_ext_startup_order_env_mod"
+        (tmp_path / f"{startup_mod}.py").write_text(
+            "\n".join(
+                [
+                    "from rlinf.envs import get_env_registration, register_env",
+                    "",
+                    "CALLS = 0",
+                    "",
+                    "class _StartupEnv:",
+                    "    pass",
+                    "",
+                    "def register():",
+                    "    global CALLS",
+                    "    CALLS += 1",
+                    "    assert get_env_registration('libero') is not None",
+                    "    register_env('startup_order_ext_env', _StartupEnv)",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("RLINF_EXT_MODULE", startup_mod)
+        startup_cfg = _make_embodied_eval_cfg(
+            {
+                "env_type": "startup_order_ext_env",
+                "total_num_envs": 1,
+                "group_size": 1,
+                "enable_offload": False,
+                "max_episode_steps": 8,
+                "max_steps_per_rollout_epoch": 8,
+            }
+        )
+        validate_embodied_cfg(startup_cfg)
+        assert sys.modules[startup_mod].CALLS == 1
+        assert get_env_cls("startup_order_ext_env").__name__ == "_StartupEnv"
+    finally:
+        for mod_name in (
+            ext_mod,
+            concurrent_mod,
+            "test_ext_broken_env_mod",
+            "test_ext_startup_order_env_mod",
+        ):
+            sys.modules.pop(mod_name, None)
+        envs_mod._LOADED_EXT_CACHE = None
+        _ENV_REGISTRY["libero"] = prev_libero
+        for env_name in (
+            "brand_new_ext_env",
+            "concurrent_ext_env",
+            "startup_order_ext_env",
+        ):
+            _ENV_REGISTRY.pop(env_name, None)
+            SupportedEnvType.envs.pop(env_name, None)

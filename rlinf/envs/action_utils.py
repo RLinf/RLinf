@@ -17,7 +17,7 @@ import torch
 from scipy.spatial.transform import Rotation as R
 
 from rlinf.config import SupportedModel
-from rlinf.envs import SupportedEnvType
+from rlinf.envs import SupportedEnvType, get_env_registration
 
 
 def _is_openpi_family(model_type) -> bool:
@@ -380,6 +380,13 @@ def prepare_actions_for_dexjoco(
     return chunk_actions
 
 
+def prepare_actions_for_robolab(raw_chunk_actions, model_type) -> np.ndarray:
+    chunk_actions = np.asarray(raw_chunk_actions, dtype=np.float32).copy()
+    if _is_openpi_family(model_type):
+        chunk_actions[..., -1] = (chunk_actions[..., -1] > 0.5).astype(np.float32)
+    return chunk_actions
+
+
 def prepare_actions_for_simple(raw_chunk_actions) -> np.ndarray:
     """Validate the fixed SIMPLE high-level action chunk without changing it."""
     from rlinf.envs.sim.simple.utils import SIMPLE_ACTION_CHUNK_SHAPE
@@ -413,122 +420,17 @@ def prepare_actions(
             raw_chunk_actions = raw_chunk_actions.float()
         raw_chunk_actions = raw_chunk_actions.numpy()
 
-    env_type = SupportedEnvType(env_type)
-    if env_type == SupportedEnvType.LIBERO:
-        chunk_actions = prepare_actions_for_libero(
+    resolved_env_type = SupportedEnvType(env_type)
+    registration = get_env_registration(resolved_env_type)
+    if registration is not None and registration.prepare_actions is not None:
+        return registration.prepare_actions(
             raw_chunk_actions=raw_chunk_actions,
             model_type=model_type,
-        )
-    elif env_type == SupportedEnvType.WORLD_MODEL:
-        # TODO: Implement prepare_actions_for_opensora_wm
-        if wm_env_type == "libero":
-            chunk_actions = prepare_actions_for_libero(
-                raw_chunk_actions=raw_chunk_actions,
-                model_type=model_type,
-            )
-        elif wm_env_type == "robotwin":
-            # Joint angles, as the simulator takes them; a backend trained on another
-            # action space converts them itself.
-            chunk_actions = raw_chunk_actions
-        else:
-            raise NotImplementedError(f"Env type {wm_env_type} not implemented")
-    elif (
-        env_type == SupportedEnvType.MANISKILL
-        or env_type == SupportedEnvType.MANISKILL_RLT
-    ):
-        chunk_actions = prepare_actions_for_maniskill(
-            raw_chunk_actions=raw_chunk_actions,
             num_action_chunks=num_action_chunks,
             action_dim=action_dim,
             action_scale=action_scale,
             policy=policy,
-        )
-    elif env_type in (
-        SupportedEnvType.ROBOTWIN,
-        SupportedEnvType.ROBODOJO,
-        SupportedEnvType.EMBODICHAIN,
-    ):
-        chunk_actions = raw_chunk_actions
-    elif env_type == SupportedEnvType.METAWORLD:
-        chunk_actions = prepare_actions_for_metaworld(
-            raw_chunk_actions=raw_chunk_actions,
-            model_type=model_type,
-        )
-    elif env_type == SupportedEnvType.CALVIN:
-        chunk_actions = prepare_actions_for_calvin(
-            raw_chunk_actions=raw_chunk_actions,
-            model_type=model_type,
-        )
-    elif env_type == SupportedEnvType.BEHAVIOR:
-        chunk_actions = raw_chunk_actions
-    elif env_type == SupportedEnvType.ISAACLAB:
-        chunk_actions = prepare_actions_for_isaaclab(
-            raw_chunk_actions=raw_chunk_actions,
-            model_type=model_type,
-        )
-    elif env_type == SupportedEnvType.ROBOCASA365:
-        chunk_actions = prepare_actions_for_robocasa(
-            raw_chunk_actions=raw_chunk_actions,
-            action_dim=action_dim,
-            model_type=model_type,
+            wm_env_type=wm_env_type,
             env_cfg=env_cfg,
         )
-    elif env_type == SupportedEnvType.ROBOCASA:
-        chunk_actions = prepare_actions_for_robocasa(
-            raw_chunk_actions=raw_chunk_actions,
-            action_dim=action_dim,
-            action_space=policy,
-        )
-    elif env_type == SupportedEnvType.REAL:
-        chunk_actions = raw_chunk_actions
-    elif env_type == SupportedEnvType.GENESIS:
-        chunk_actions = prepare_actions_for_genesis(
-            raw_chunk_actions=raw_chunk_actions,
-            model_type=model_type,
-        )
-    elif env_type == SupportedEnvType.FRANKASIM:
-        chunk_actions = prepare_actions_for_mujoco(
-            raw_chunk_actions=raw_chunk_actions,
-            model_type=model_type,
-        )
-    elif env_type == SupportedEnvType.D4RL:
-        chunk_actions = prepare_actions_for_d4rl(
-            raw_chunk_actions=raw_chunk_actions,
-            action_dim=action_dim,
-            model_type=model_type,
-        )
-    elif env_type == SupportedEnvType.MUJOCO_WARP:
-        # Continuous locomotion actions; the env clamps them to the actuator
-        # control range.
-        chunk_actions = raw_chunk_actions
-    elif env_type == SupportedEnvType.ROBOVERSE:
-        chunk_actions = prepare_actions_for_roboverse(
-            raw_chunk_actions=raw_chunk_actions,
-            model_type=model_type,
-        )
-    elif env_type == SupportedEnvType.GENIESIM:
-        # GenieSim consumes the policy's chunk unchanged: the model-side
-        # transforms live in its OpenPI policy and the joint-layout mapping
-        # happens on the simulator server.
-        chunk_actions = raw_chunk_actions
-    elif env_type == SupportedEnvType.DIFFUSION:
-        chunk_actions = raw_chunk_actions
-    elif env_type == SupportedEnvType.POLARIS:
-        chunk_actions = prepare_actions_for_polaris(
-            raw_chunk_actions=raw_chunk_actions,
-            model_type=model_type,
-        )
-    elif env_type == SupportedEnvType.DEXJOCO:
-        chunk_actions = prepare_actions_for_dexjoco(
-            raw_chunk_actions=raw_chunk_actions,
-        )
-    elif env_type == SupportedEnvType.ROBOLAB:
-        chunk_actions = np.asarray(raw_chunk_actions, dtype=np.float32).copy()
-        if _is_openpi_family(model_type):
-            chunk_actions[..., -1] = (chunk_actions[..., -1] > 0.5).astype(np.float32)
-    elif env_type == SupportedEnvType.SIMPLE:
-        chunk_actions = prepare_actions_for_simple(raw_chunk_actions)
-    else:
-        chunk_actions = raw_chunk_actions
-
-    return chunk_actions
+    return raw_chunk_actions

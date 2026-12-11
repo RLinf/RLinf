@@ -76,7 +76,9 @@ def without_http_proxies():
             os.environ.pop("no_proxy", None)
 
 
+_EXT_MODULE_LOCK = threading.RLock()
 _LOADED_EXT_MODULES: weakref.WeakSet[types.ModuleType] = weakref.WeakSet()
+_LOADING_EXT_MODULES: weakref.WeakSet[types.ModuleType] = weakref.WeakSet()
 
 
 def load_user_extension_module(logger: Optional[logging.Logger] = None) -> None:
@@ -88,30 +90,35 @@ def load_user_extension_module(logger: Optional[logging.Logger] = None) -> None:
         return
 
     log = logger or logging.getLogger(__name__)
-    try:
-        ext_module = importlib.import_module(ext_module_name)
-        if ext_module in _LOADED_EXT_MODULES:
-            return
-        if hasattr(ext_module, "register"):
-            ext_module.register()
-            log.debug(
-                "Loaded extension module '%s' and called register()",
-                ext_module_name,
-            )
-        else:
+    with _EXT_MODULE_LOCK:
+        try:
+            ext_module = importlib.import_module(ext_module_name)
+            if ext_module in _LOADED_EXT_MODULES or ext_module in _LOADING_EXT_MODULES:
+                return
+            _LOADING_EXT_MODULES.add(ext_module)
+            try:
+                if hasattr(ext_module, "register"):
+                    ext_module.register()
+                    log.debug(
+                        "Loaded extension module '%s' and called register()",
+                        ext_module_name,
+                    )
+                else:
+                    log.warning(
+                        "Extension module '%s' has no register() function",
+                        ext_module_name,
+                    )
+                _LOADED_EXT_MODULES.add(ext_module)
+            finally:
+                _LOADING_EXT_MODULES.discard(ext_module)
+        except ImportError as e:
             log.warning(
-                "Extension module '%s' has no register() function",
+                "Failed to import extension module '%s': %s",
                 ext_module_name,
+                e,
             )
-        _LOADED_EXT_MODULES.add(ext_module)
-    except ImportError as e:
-        log.warning(
-            "Failed to import extension module '%s': %s",
-            ext_module_name,
-            e,
-        )
-    except Exception:
-        log.exception("Error loading extension module '%s'", ext_module_name)
+        except Exception:
+            log.exception("Error loading extension module '%s'", ext_module_name)
 
 
 class DistributedRayLogCollector:

@@ -1,7 +1,7 @@
 Simulator Env
 =============
 
-Wrap a vectorized simulator as a ``gym.Env``, register its environment type, map policy actions to its action space, and verify the interface locally on CPU. Once registered, any embodied RL config can select the environment through ``env.train.env_type`` or ``env.eval.env_type``.
+Wrap a vectorized simulator as a ``gym.Env`` and register it so any embodied RL config can select it with ``env.train.env_type`` or ``env.eval.env_type``.
 
 At a Glance
 -----------
@@ -13,20 +13,20 @@ At a Glance
    * - Item
      - Details
    * - Files to create/edit
-     - ``rlinf/envs/sim/<name>/``, ``rlinf/envs/__init__.py``, ``rlinf/envs/action_utils.py``, ``examples/embodiment/config/env/<name>.yaml``
+     - ``rlinf/envs/sim/<name>/`` (or an external package) and ``examples/embodiment/config/env/<name>.yaml``
    * - Extension point
-     - ``SupportedEnvType`` and ``get_env_cls()`` in ``rlinf/envs/__init__.py``
+     - ``register_env`` + ``RLINF_EXT_MODULE`` (out-of-tree), or ``rlinf/envs/__init__.py`` (in-tree)
    * - Required interface
      - ``gym.Env`` with ``reset``, ``step``, ``num_envs``, ``total_num_group_envs``, and ``device``
    * - Local CPU verification
-     - Run reset and step on the pure-PyTorch example environment directly on CPU without launching Ray
+     - Verify registration, ``reset``, and ``step`` on the example env without launching Ray
 
 1. Implement a Vectorized Environment
 -------------------------------------
 
-Place your simulator package under ``rlinf/envs/sim/<name>/`` with an ``__init__.py``. Every simulator wrapper inherits from ``gym.Env`` and manages ``num_envs`` parallel instances per worker stage.
+Place your simulator package under ``rlinf/envs/sim/<name>/`` with an ``__init__.py`` (or in an external package). Every simulator wrapper inherits from ``gym.Env`` and manages ``num_envs`` parallel instances per worker stage.
 
-The example below implements a complete, runnable 2D point-reaching environment (PointReachEnv) using only ``torch`` and ``gymnasium`` so you can inspect the exact tensor shapes and run it on CPU. Save it as ``rlinf/envs/sim/point_reach/point_reach_env.py``:
+The example below implements a complete, runnable 2D point-reaching environment (PointReachEnv) using only ``torch`` and ``gymnasium`` so you can inspect the exact tensor shapes and run it on CPU. Save it as ``rlinf/envs/sim/point_reach/point_reach_env.py`` (or in your own package such as ``my_pkg/point_reach_env.py``):
 
 .. code-block:: python
 
@@ -162,50 +162,76 @@ If your GPU simulator shares devices with actor or rollout workers, support offl
 3. Register the Environment and Format Actions
 ----------------------------------------------
 
-Register the environment in ``rlinf/envs/__init__.py`` by adding a ``SupportedEnvType`` member and a lazy-import branch inside ``get_env_cls()``. Keep the import inside the ``elif`` branch so optional simulator packages are loaded only when selected:
+Register your ``env_type`` so RLinf recognizes it in configs and loads optional simulator dependencies only when selected. ``register_env`` accepts either a ``gym.Env`` subclass directly or a lazy ``loader(env_cfg)`` callable.
 
-.. code-block:: python
+If your simulator uses policy actions directly, omit ``prepare_actions`` and RLinf passes actions through unchanged. Choose how to host your code:
 
-   class SupportedEnvType(Enum):
-       ...
-       POINT_REACH = "point_reach"
+.. tab-set::
 
+   .. tab-item:: In-Tree (Inside RLinf)
+      :sync: ext-in-tree
 
-   def get_env_cls(env_type: str, env_cfg=None):
-       env_type = SupportedEnvType(env_type)
-       ...
-       elif env_type == SupportedEnvType.POINT_REACH:
-           from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
+      Register the environment in ``_register_builtin_envs`` inside ``rlinf/envs/__init__.py`` with a lazy loader and optional action formatter (add any shared helper to ``rlinf/envs/action_utils.py``):
 
-           return PointReachEnv
+      .. code-block:: python
 
-Next, check ``prepare_actions()`` in ``rlinf/envs/action_utils.py``. If your simulator consumes the policy's action tensor directly, the default ``else`` branch passes ``raw_chunk_actions`` through unchanged. If your simulator needs rescaling, gripper binarization, or coordinate remapping, add a branch for your ``SupportedEnvType``:
+         def _load_point_reach(_env_cfg):
+             from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
 
-.. code-block:: python
-
-   def prepare_actions_for_point_reach(raw_chunk_actions, action_scale: float):
-       return np.clip(raw_chunk_actions * action_scale, -1.0, 1.0)
+             return PointReachEnv
 
 
-   def prepare_actions(
-       raw_chunk_actions,
-       env_type: str,
-       model_type: str,
-       num_action_chunks,
-       action_dim,
-       action_scale: float = 1.0,
-       policy: str = "widowx_bridge",
-       wm_env_type=None,
-       env_cfg=None,
-   ):
-       ...
-       elif env_type == SupportedEnvType.POINT_REACH:
-           chunk_actions = prepare_actions_for_point_reach(
-               raw_chunk_actions=raw_chunk_actions,
-               action_scale=action_scale,
-           )
-       ...
-       return chunk_actions
+         def _prepare_point_reach(*, raw_chunk_actions, action_scale=1.0, **_kwargs):
+             import numpy as np
+
+             return np.clip(raw_chunk_actions * action_scale, -1.0, 1.0)
+
+
+         SupportedEnvType.POINT_REACH = register_env(
+             "point_reach",
+             _load_point_reach,
+             prepare_actions=_prepare_point_reach,
+             force=True,
+         )
+
+   .. tab-item:: Out-of-Tree (External Repo)
+      :sync: ext-out-of-tree
+
+      Install your package (``pip install -e .``) or add its parent directory to ``PYTHONPATH``, then define a ``register()`` hook so RLinf registers the env before validating configs or creating env workers (see :ref:`out-of-tree-extensions`):
+
+      .. code-block:: python
+
+         # my_pkg/rlinf_ext.py
+         import numpy as np
+
+         from rlinf.envs import register_env
+
+
+         def load_point_reach(env_cfg):
+             from my_pkg.point_reach_env import PointReachEnv
+
+             return PointReachEnv
+
+
+         def prepare_point_reach_actions(raw_chunk_actions, action_scale=1.0, **_kwargs):
+             return np.clip(raw_chunk_actions * action_scale, -1.0, 1.0)
+
+
+         def register():
+             register_env(
+                 "point_reach",
+                 load_point_reach,
+                 prepare_actions=prepare_point_reach_actions,
+             )
+
+      Export the module path before launching:
+
+      .. code-block:: bash
+
+         export PYTHONPATH="/path/to/ext_parent:${PYTHONPATH}"
+         export RLINF_EXT_MODULE=my_pkg.rlinf_ext
+
+Pass ``supports_offload=False`` if your simulator cannot suspend and resume, ``validate_cfg`` for custom config checks, or ``force=True`` to override a built-in env (see :doc:`../reference/api/env`).
 
 4. Add a Hydra Configuration Preset
 -----------------------------------
@@ -226,17 +252,38 @@ Create a Hydra preset at ``examples/embodiment/config/env/point_reach.yaml`` wit
      save_video: false
      video_base_dir: ${runner.logger.log_path}/video/train
 
+Reference the preset in an embodied RL YAML defaults list (``- env/point_reach@env.train``) or override it on the command line (export ``RLINF_EXT_MODULE`` first for out-of-tree envs):
+
+.. code-block:: bash
+
+   RLINF_EXT_MODULE=my_pkg.rlinf_ext bash examples/embodiment/run_embodiment.sh <config_name> env@env.train=point_reach
+
 5. Verify Locally on CPU
 ------------------------
 
-Before launching a full Ray training job, verify ``reset``, ``step``, tensor shapes, dtypes, and required properties directly on CPU:
+Run this script before launching Ray to verify registration, ``prepare_actions``, ``reset``, and ``step``. If you already exported ``RLINF_EXT_MODULE``, you can omit the inline ``register_env`` call below:
 
 .. code-block:: python
 
+   import numpy as np
    import torch
    from omegaconf import OmegaConf
 
-   from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
+   from rlinf.envs import SupportedEnvType, get_env_cls, register_env
+   from rlinf.envs.action_utils import prepare_actions
+   from rlinf.envs.sim.point_reach.point_reach_env import (  # or from my_pkg.point_reach_env
+       PointReachEnv,
+   )
+
+   register_env(
+       "point_reach",
+       PointReachEnv,
+       prepare_actions=lambda raw_chunk_actions, action_scale=1.0, **_kwargs: np.clip(
+           raw_chunk_actions * action_scale, -1.0, 1.0
+       ),
+       force=True,
+   )
+   assert SupportedEnvType("point_reach").value == "point_reach"
 
    cfg = OmegaConf.create(
        {
@@ -247,13 +294,23 @@ Before launching a full Ray training job, verify ``reset``, ``step``, tensor sha
            "seed": 42,
        }
    )
-   env = PointReachEnv(cfg, num_envs=cfg.total_num_envs)
+   env_cls = get_env_cls(cfg.env_type, cfg)
+   env = env_cls(cfg, num_envs=cfg.total_num_envs)
 
    obs, info = env.reset(seed=42)
    assert obs["states"].shape == (8, 4) and info == {}
 
-   actions = torch.zeros(env.num_envs, 2)
-   next_obs, reward, terminated, truncated, step_info = env.step(actions)
+   raw_chunk = np.full((env.num_envs, 1, 2), 2.0, dtype=np.float32)
+   prepared = prepare_actions(
+       raw_chunk_actions=raw_chunk,
+       env_type=cfg.env_type,
+       model_type="mlp_policy",
+       num_action_chunks=1,
+       action_dim=2,
+   )
+   assert np.allclose(prepared, 1.0)
+
+   next_obs, reward, terminated, truncated, step_info = env.step(prepared[:, 0])
    assert next_obs["states"].shape == (8, 4)
    assert reward.shape == (8,) and reward.dtype == torch.float32
    assert terminated.shape == (8,) and terminated.dtype == torch.bool
@@ -261,3 +318,9 @@ Before launching a full Ray training job, verify ``reset``, ``step``, tensor sha
    assert "distance" in step_info and "success" in step_info
    assert env.total_num_group_envs == 2 and env.device == torch.device("cpu")
    print("PointReachEnv check passed:", env.num_envs, env.device)
+
+Expected output:
+
+.. code-block:: text
+
+   PointReachEnv check passed: 8 cpu
