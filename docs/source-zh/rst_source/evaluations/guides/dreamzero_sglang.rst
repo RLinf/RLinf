@@ -32,7 +32,7 @@ DreamZero SGLang 评测
 安装与运行
 ----------
 
-DreamZero SGLang 评测需要 CUDA 13.0 及以上版本和 1–8 张 NVIDIA 80 GB GPU。国内镜像加速（``--use-mirror``、``HF_ENDPOINT``）与 Docker 镜像见 :doc:`安装 </rst_source/start/installation>`。
+DreamZero SGLang 评测需要 CUDA 13.0 及以上版本和 1–8 张 NVIDIA 80 GB GPU。``rlinf-cli`` 安装、国内镜像加速（``--use-mirror``、``HF_ENDPOINT``）与 Docker 镜像见 :doc:`安装 </rst_source/start/installation>`。
 
 .. tab-set::
 
@@ -45,7 +45,8 @@ DreamZero SGLang 评测需要 CUDA 13.0 及以上版本和 1–8 张 NVIDIA 80 G
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git ./RLinf-dreamzero && cd ./RLinf-dreamzero
-         bash requirements/install.sh embodied --env libero --model dreamzero --venv .venv-dreamzero && source .venv-dreamzero/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env libero --model dreamzero --venv .venv-dreamzero && source .venv-dreamzero/bin/activate
 
       拉取支持 DreamZero 推理服务的 SGLang 分支（`sgl-project/sglang#30679 <https://github.com/sgl-project/sglang/pull/30679>`_）并安装 ``diffusion`` extra：
 
@@ -71,12 +72,12 @@ DreamZero SGLang 评测需要 CUDA 13.0 及以上版本和 1–8 张 NVIDIA 80 G
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang \
+         rlinf eval libero_spatial_dreamzero_eval_sglang --venv .venv-dreamzero \
            rollout.model.model_path=./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
 
 .. dropdown:: 生成自定义 ``metadata.json``
 
-   官方权重已包含 ``experiment_cfg/metadata.json``。如果待测权重缺少这个文件，可从 LIBERO 数据集生成并在 ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml`` 中将 ``rollout.model.metadata_json_path`` 设为 ``./assets/metadata.json``：
+   官方权重已包含 ``experiment_cfg/metadata.json``。如果待测权重缺少这个文件，可从 LIBERO 数据集生成并在 ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml`` 中将 ``rollout.model.metadata_json_path`` 设为 ``./assets/metadata.json``\ （或在调用 ``rlinf eval`` 时传入 ``rollout.model.metadata_json_path=./assets/metadata.json``）：
 
    .. code-block:: bash
 

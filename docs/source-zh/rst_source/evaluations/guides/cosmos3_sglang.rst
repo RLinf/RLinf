@@ -32,7 +32,7 @@ Cosmos3 SGLang 评测
 安装与运行
 ----------
 
-评测需要 4–8 张 NVIDIA A800 / A100 80 GB GPU 以及导出的 ``model_diffusers`` 目录（见 :ref:`导出 Checkpoint <cosmos3-checkpoint-conversion>`）；Hugging Face Tab 还需准备本地 ``Wan2.2_VAE.pth`` 权重文件。导出时已将 tokenizer 与 processor 复制到 ``model_diffusers`` 目录内，本地资源就绪后即可离线运行评测。国内镜像加速（``--use-mirror``、``HF_ENDPOINT``）与 Docker 镜像见 :doc:`安装 </rst_source/start/installation>`。
+评测需要 4–8 张 NVIDIA A800 / A100 80 GB GPU 以及导出的 ``model_diffusers`` 目录（见 :ref:`导出 Checkpoint <cosmos3-checkpoint-conversion>`）；Hugging Face Tab 还需准备本地 ``Wan2.2_VAE.pth`` 权重文件。导出时已将 tokenizer 与 processor 复制到 ``model_diffusers`` 目录内，本地资源就绪后即可离线运行评测。``rlinf-cli`` 安装、国内镜像加速（``--use-mirror``、``HF_ENDPOINT``）与 Docker 镜像见 :doc:`安装 </rst_source/start/installation>`。
 
 .. tab-set::
 
@@ -44,7 +44,8 @@ Cosmos3 SGLang 评测
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
          # 可选：取消下一行注释可跳过下载 Git LFS 演示媒体大文件（assets/、*.mp4、*.png 等，本地仅保留 LFS 指针文件）以加快克隆；评测仅需读取 JSON 动作统计文件，不受影响
          # export GIT_LFS_SKIP_SMUDGE=1
          git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
@@ -55,7 +56,7 @@ Cosmos3 SGLang 评测
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_edge_eval_sglang \
+         rlinf eval libero_spatial_cosmos3_edge_eval_sglang --venv .venv-sglang \
            rollout.model.model_path=./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers \
            rollout.model.action_stats_path=./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
@@ -67,7 +68,8 @@ Cosmos3 SGLang 评测
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
          # 可选：取消下一行注释可跳过下载 Git LFS 演示媒体大文件（assets/、*.mp4、*.png 等，本地仅保留 LFS 指针文件）以加快克隆；评测仅需读取 JSON 动作统计文件，不受影响
          # export GIT_LFS_SKIP_SMUDGE=1
          git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
@@ -78,7 +80,7 @@ Cosmos3 SGLang 评测
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_nano_eval_sglang \
+         rlinf eval libero_spatial_cosmos3_nano_eval_sglang --venv .venv-sglang \
            rollout.model.model_path=./assets/cosmos3-nano-policy-liberoall-5k/model_diffusers \
            rollout.model.action_stats_path=./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
@@ -90,7 +92,8 @@ Cosmos3 SGLang 评测
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --model cosmos3 --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model cosmos3 --env libero && source .venv/bin/activate
 
       **2. 下载 Wan 2.2 VAE**
 
@@ -108,7 +111,7 @@ Cosmos3 SGLang 评测
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_nano_eval_hf \
+         rlinf eval libero_spatial_cosmos3_nano_eval_hf \
            rollout.model.model_path=./assets/cosmos3-nano-policy-liberoall-5k/model_diffusers \
            rollout.model.wan_vae_path=./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth \
            rollout.model.action_stats_path=./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
@@ -212,7 +215,7 @@ Cosmos3 SGLang 评测
    * - 本地请求被代理拦截（SGLang Tab）
      - 启动前导出 ``NO_PROXY=127.0.0.1,localhost``。
    * - LIBERO 渲染报错
-     - ``run_eval.sh`` 默认使用 EGL；无 EGL 时导出 ``MUJOCO_GL=osmesa`` 与 ``PYOPENGL_PLATFORM=osmesa``。
+     - ``rlinf eval`` 默认使用 EGL；无 EGL 时导出 ``MUJOCO_GL=osmesa`` 与 ``PYOPENGL_PLATFORM=osmesa``。
    * - 异常退出后 GPU 未释放
      - 用 ``nvidia-smi`` 检查残留进程；独占机器上执行 ``ray stop`` 清理（共享机器上先执行 ``ray status`` 确认无他人任务，因为 ``ray stop`` 会影响整机）。
 

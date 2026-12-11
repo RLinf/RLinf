@@ -3,20 +3,21 @@ Installation & Hardware
 
 .. important::
 
-   **Want to run a specific task? You do not need to read this page.** Every model, simulator, real-robot, and Agent & LLM recipe includes its own complete install and launch commands — go straight to that recipe, or start with :doc:`Quickstart <vla>` for your first single-GPU run. Use this page only as a reference for ``install.sh`` options, prebuilt Docker images, regional mirrors, and GPU/cluster requirements.
+   **Want to run a specific task? You do not need to read this page.** Every model, simulator, real-robot, and Agent & LLM recipe includes its own complete install and launch commands — go straight to that recipe, or start with :doc:`Quickstart <vla>` for your first single-GPU run. Use this page as a reference for ``rlinf install`` options, multiple virtual environments, prebuilt Docker images, regional mirrors, and GPU/cluster requirements.
 
-Install RLinf into a local ``uv`` virtual environment with ``requirements/install.sh``, or pull a prebuilt image from Docker Hub. Each virtual environment holds one model-and-environment stack; pass ``--venv <dir>`` to keep multiple stacks side by side.
+Install the zero-dependency ``rlinf-cli`` launcher once, then use ``rlinf install`` (backed by ``requirements/install.sh``) to create a local ``uv`` virtual environment, or pull a prebuilt image from Docker Hub. Each virtual environment holds one model-and-environment stack; pass ``--venv <dir>`` to keep multiple stacks side by side.
 
 Setup
 -----
 
-Clone the repository first:
+Clone the repository and install ``rlinf-cli`` once:
 
 .. code-block:: bash
 
    git clone https://github.com/RLinf/RLinf.git && cd RLinf
+   pip install rlinf-cli          # or: uv tool install rlinf-cli / pip install ./cli
 
-Then pick your target stack below:
+Then pick your target stack below (or run ``rlinf install --list`` to inspect all supported targets, models, environments, engines, and platforms):
 
 .. tab-set::
 
@@ -27,8 +28,7 @@ Then pick your target stack below:
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero
-         source .venv/bin/activate
+         rlinf install embodied --model openpi --env maniskill_libero
 
    .. tab-item:: Real-World Robot
       :sync: realworld
@@ -38,20 +38,17 @@ Then pick your target stack below:
       .. code-block:: bash
 
          # Robot controller node (driver + sensors)
-         bash requirements/install.sh embodied --env franka
-         source .venv/bin/activate
+         rlinf install embodied --env franka
 
          # GPU / training node (or single workstation with both GPU and robot)
-         bash requirements/install.sh embodied --model openpi --env franka
-         source .venv/bin/activate
+         rlinf install embodied --model openpi --env franka
 
    .. tab-item:: Agent & LLM
       :sync: agentic
 
       .. code-block:: bash
 
-         bash requirements/install.sh agentic --engine sglang
-         source .venv/bin/activate
+         rlinf install agentic --engine sglang
 
    .. tab-item:: Prebuilt Docker
       :sync: docker
@@ -78,11 +75,19 @@ Then pick your target stack below:
 
       .. code-block:: bash
 
-         bash requirements/install.sh docs --venv .docs-venv
+         rlinf install docs --venv .docs-venv
 
 .. tip::
 
-   **Mainland China mirror:** append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
+   **No manual activation for rlinf commands:** ``rlinf`` detects ``.venv`` automatically (or uses ``--venv <dir>``) and loads its ``bin/activate`` exports.
+
+   **Shell hook for other tools:** interactive ``rlinf install`` runs install a shell hook (bash, zsh, fish, pwsh) so ``rlinf use <venv>`` activates environments in your current shell. Reload your shell once and run ``rlinf use .venv``—or run ``source .venv/bin/activate``—before running standalone tools such as ``hf`` or Python (see :doc:`../reference/cli`).
+
+   **Mainland China mirror:** append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
+
+   **Where to install rlinf-cli:** on Debian/Ubuntu 24.04+ (PEP 668 externally managed Python), use ``uv tool install rlinf-cli`` (or ``pipx install rlinf-cli``). Install ``rlinf-cli`` globally or in a separate tool environment rather than inside ``.venv``, because ``rlinf install`` recreates ``.venv``. Before a release or on an air-gapped host, install from the checkout with ``pip install ./cli`` (or ``uv tool install ./cli``).
+
+   **Without rlinf-cli:** every ``rlinf install ...`` command also works directly via ``bash requirements/install.sh ...``.
 
 Supported Models, Environments, and Platforms
 ---------------------------------------------
@@ -104,7 +109,7 @@ Pass any of the values below to ``--model``, ``--env``, ``--engine``, or ``--pla
    * - ``--env`` (:doc:`World Models <../examples/world_model_index>`)
      - ``opensora``, ``wan``
    * - ``--env`` (:doc:`Real Robots <../examples/real_world_index>`)
-     - ``arx5``, ``dosw1``, ``dummy``, ``franka``, ``franka-ros``, ``gim_arm``, ``lekiwi``, ``piper``, ``so101``, ``xsquare_turtle2``, ``yam`` (Robbyant R2 uses RFrame and ROS 2 rather than an ``install.sh --env`` target; see :doc:`../examples/embodied/r2`)
+     - ``arx5``, ``dosw1``, ``dummy``, ``franka``, ``franka-ros``, ``gim_arm``, ``lekiwi``, ``piper``, ``so101``, ``ur5e``, ``xsquare_turtle2``, ``yam`` (Robbyant R2 uses RFrame and ROS 2 rather than an ``rlinf install --env`` target; see :doc:`../examples/embodied/r2`)
    * - ``--engine``
      - ``sglang`` (default for ``agentic``; also ``embodied`` with ``--env libero`` or ``maniskill_libero``, optionally ``--model cosmos3``), ``vllm`` (``agentic``), ``phyai`` (``embodied`` with ``--model openpi --env libero``)
    * - ``--platform``
@@ -129,7 +134,7 @@ Pass any of the values below to ``--model``, ``--env``, ``--engine``, or ``--pla
       * - ``--no-flash-attn`` / ``--no-apex``
         - Skip ``flash-attn`` or ``apex`` builds when not needed or on hosts without a matching CUDA toolchain.
 
-   Run ``bash requirements/install.sh --help`` for all version-override flags.
+   Run ``rlinf install --help`` (or ``rlinf install --list``) for all version-override and target flags.
 
 .. _hardware-and-software-requirements:
 

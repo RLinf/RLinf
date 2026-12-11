@@ -32,7 +32,7 @@ Evaluate exported Cosmos3-Edge or Cosmos3-Nano ``model_diffusers`` directories o
 Setup and Run
 -------------
 
-Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_diffusers`` directory (:ref:`Export Checkpoint <cosmos3-checkpoint-conversion>`); the Hugging Face tab also loads a local ``Wan2.2_VAE.pth`` file. Once local assets are prepared, evaluation runs offline because checkpoint export bundles the tokenizer and processor inside ``model_diffusers``. See :doc:`Installation </rst_source/start/installation>` for regional mirror flags (``--use-mirror`` and ``HF_ENDPOINT``) and Docker Hub images.
+Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_diffusers`` directory (:ref:`Export Checkpoint <cosmos3-checkpoint-conversion>`); the Hugging Face tab also loads a local ``Wan2.2_VAE.pth`` file. Once local assets are prepared, evaluation runs offline because checkpoint export bundles the tokenizer and processor inside ``model_diffusers``. See :doc:`Installation </rst_source/start/installation>` for ``rlinf-cli`` setup, regional mirror flags (``--use-mirror`` and ``HF_ENDPOINT``), and Docker Hub images.
 
 .. tab-set::
 
@@ -44,7 +44,8 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
          # Optional: uncomment to skip downloading Git LFS demo media (assets/, *.mp4, *.png) and keep LFS pointer files locally for a faster clone; evaluation only reads the JSON action stats
          # export GIT_LFS_SKIP_SMUDGE=1
          git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
@@ -55,7 +56,7 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_edge_eval_sglang \
+         rlinf eval libero_spatial_cosmos3_edge_eval_sglang --venv .venv-sglang \
            rollout.model.model_path=./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers \
            rollout.model.action_stats_path=./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
@@ -67,7 +68,8 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
          # Optional: uncomment to skip downloading Git LFS demo media (assets/, *.mp4, *.png) and keep LFS pointer files locally for a faster clone; evaluation only reads the JSON action stats
          # export GIT_LFS_SKIP_SMUDGE=1
          git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
@@ -78,7 +80,7 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_nano_eval_sglang \
+         rlinf eval libero_spatial_cosmos3_nano_eval_sglang --venv .venv-sglang \
            rollout.model.model_path=./assets/cosmos3-nano-policy-liberoall-5k/model_diffusers \
            rollout.model.action_stats_path=./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
@@ -90,7 +92,8 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --model cosmos3 --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model cosmos3 --env libero && source .venv/bin/activate
 
       **2. Download Wan 2.2 VAE**
 
@@ -108,7 +111,7 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_nano_eval_hf \
+         rlinf eval libero_spatial_cosmos3_nano_eval_hf \
            rollout.model.model_path=./assets/cosmos3-nano-policy-liberoall-5k/model_diffusers \
            rollout.model.wan_vae_path=./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth \
            rollout.model.action_stats_path=./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
@@ -212,7 +215,7 @@ Troubleshooting
    * - Local requests are intercepted by a proxy (SGLang tabs)
      - Export ``NO_PROXY=127.0.0.1,localhost`` before launching.
    * - LIBERO rendering fails
-     - ``run_eval.sh`` uses EGL by default; on hosts without EGL, export ``MUJOCO_GL=osmesa`` and ``PYOPENGL_PLATFORM=osmesa``.
+     - ``rlinf eval`` uses EGL by default; on hosts without EGL, export ``MUJOCO_GL=osmesa`` and ``PYOPENGL_PLATFORM=osmesa``.
    * - GPUs remain occupied after an aborted run
      - Check ``nvidia-smi`` for leftover processes; on a dedicated host run ``ray stop`` (check ``ray status`` first on shared hosts because ``ray stop`` is machine-wide).
 

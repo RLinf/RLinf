@@ -32,7 +32,7 @@ Evaluate a Diffusers-format DreamZero checkpoint on LIBERO-Spatial with the SGLa
 Setup and Run
 -------------
 
-DreamZero SGLang evaluation requires CUDA 13.0 or later and 1–8× NVIDIA 80 GB GPUs. See :doc:`Installation </rst_source/start/installation>` for regional mirror flags (``--use-mirror`` and ``HF_ENDPOINT``) and Docker Hub images.
+DreamZero SGLang evaluation requires CUDA 13.0 or later and 1–8× NVIDIA 80 GB GPUs. See :doc:`Installation </rst_source/start/installation>` for ``rlinf-cli`` setup, regional mirror flags (``--use-mirror`` and ``HF_ENDPOINT``), and Docker Hub images.
 
 .. tab-set::
 
@@ -45,7 +45,8 @@ DreamZero SGLang evaluation requires CUDA 13.0 or later and 1–8× NVIDIA 80 GB
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git ./RLinf-dreamzero && cd ./RLinf-dreamzero
-         bash requirements/install.sh embodied --env libero --model dreamzero --venv .venv-dreamzero && source .venv-dreamzero/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env libero --model dreamzero --venv .venv-dreamzero && source .venv-dreamzero/bin/activate
 
       Install the SGLang branch tracking DreamZero serving (`sgl-project/sglang#30679 <https://github.com/sgl-project/sglang/pull/30679>`_) with the ``diffusion`` extra:
 
@@ -71,12 +72,12 @@ DreamZero SGLang evaluation requires CUDA 13.0 or later and 1–8× NVIDIA 80 GB
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang \
+         rlinf eval libero_spatial_dreamzero_eval_sglang --venv .venv-dreamzero \
            rollout.model.model_path=./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
 
 .. dropdown:: Generate Custom ``metadata.json``
 
-   The published checkpoint includes ``experiment_cfg/metadata.json``. If your checkpoint omits it, generate one from the LIBERO dataset and set ``rollout.model.metadata_json_path: ./assets/metadata.json`` in ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``:
+   The published checkpoint includes ``experiment_cfg/metadata.json``. If your checkpoint omits it, generate one from the LIBERO dataset and set ``rollout.model.metadata_json_path: ./assets/metadata.json`` in ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml`` (or pass ``rollout.model.metadata_json_path=./assets/metadata.json`` to ``rlinf eval``):
 
    .. code-block:: bash
 

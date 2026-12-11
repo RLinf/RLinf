@@ -355,7 +355,7 @@ HTTP 收发与重试由 ``SessionServerWorker`` 统一管理。按需实现以�
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero your_model_eval_sglang
+   rlinf eval libero/your_model_eval_sglang
 
 第二部分：Cosmos3 与 DreamZero 示例
 -----------------------------------

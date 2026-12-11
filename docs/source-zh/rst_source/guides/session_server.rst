@@ -63,7 +63,7 @@ Agentic 任务启动校验要求满足以下条件：
 
 .. code-block:: bash
 
-   bash examples/agent/searchr1/run_train.sh train_qwen2.5_async_session_server \
+   rlinf train searchr1/train_qwen2.5_async_session_server \
      'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=0.0.0.0:8000
@@ -72,7 +72,7 @@ Agentic 任务启动校验要求满足以下条件：
 
 .. code-block:: bash
 
-   bash examples/agent/searchr1/run_train.sh train_qwen2.5_fsdp_async_session_server \
+   rlinf train searchr1/train_qwen2.5_fsdp_async_session_server \
      'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=localhost:8000

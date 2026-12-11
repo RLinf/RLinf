@@ -355,7 +355,7 @@ Then update ``rollout.model.model_path`` in ``evaluations/libero/your_model_eval
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero your_model_eval_sglang
+   rlinf eval libero/your_model_eval_sglang
 
 Part Two: Cosmos3 and DreamZero Examples
 ----------------------------------------

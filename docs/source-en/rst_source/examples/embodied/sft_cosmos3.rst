@@ -29,7 +29,7 @@ Overview
 
       4–8× A800 / A100 80 GB GPU
 
-| **You will:** install ``.venv`` → convert base weights to a DCP base checkpoint → download LIBERO data → run ``run_vla_sft.sh`` → export a ``model_diffusers`` directory.
+| **You will:** install ``.venv`` → convert base weights to a DCP base checkpoint → download LIBERO data → run ``rlinf train`` → export a ``model_diffusers`` directory.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · Cosmos3 DCP base checkpoint · Wan2.2 VAE · LIBERO LeRobot v3 dataset.
 
 Setup and Run
@@ -37,7 +37,7 @@ Setup and Run
 
 .. include:: _setup_common.rst
 
-Running ``install.sh`` clones the validated ``NVIDIA/cosmos-framework`` revision into ``.venv/cosmos-framework``, which includes the LIBERO action statistics file (``libero_native_frame_wise_relative_rot6d.json``). Export ``COSMOS_FRAMEWORK_PATH`` before installation to reuse a local checkout.
+Running ``rlinf install`` clones the validated ``NVIDIA/cosmos-framework`` revision into ``.venv/cosmos-framework``, which includes the LIBERO action statistics file (``libero_native_frame_wise_relative_rot6d.json``). Export ``COSMOS_FRAMEWORK_PATH`` before installation to reuse a local checkout.
 
 .. tab-set::
 
@@ -47,8 +47,10 @@ Running ``install.sh`` clones the validated ``NVIDIA/cosmos-framework`` revision
 
       .. code-block:: bash
 
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          unset PYTHONPATH
-         bash requirements/install.sh embodied --model cosmos3 --env libero && source .venv/bin/activate
+         rlinf install embodied --model cosmos3 --env libero && source .venv/bin/activate
 
       **2. Download and Convert Base Weights**
 
@@ -110,7 +112,7 @@ Running ``install.sh`` clones the validated ``NVIDIA/cosmos-framework`` revision
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh libero_sft_cosmos3_edge
+         rlinf train libero_sft_cosmos3_edge
 
    .. tab-item:: Cosmos3-Nano
 
@@ -118,8 +120,10 @@ Running ``install.sh`` clones the validated ``NVIDIA/cosmos-framework`` revision
 
       .. code-block:: bash
 
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          unset PYTHONPATH
-         bash requirements/install.sh embodied --model cosmos3 --env libero && source .venv/bin/activate
+         rlinf install embodied --model cosmos3 --env libero && source .venv/bin/activate
 
       **2. Download and Convert Base Weights**
 
@@ -170,7 +174,7 @@ Running ``install.sh`` clones the validated ``NVIDIA/cosmos-framework`` revision
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh libero_sft_cosmos3
+         rlinf train libero_sft_cosmos3
 
 .. warning::
 

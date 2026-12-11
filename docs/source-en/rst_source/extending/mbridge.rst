@@ -22,7 +22,7 @@ At a Glance
    * - Item
      - Details
    * - Requirements
-     - Python 3.12 via ``bash requirements/install.sh agentic`` (installs ``megatron-bridge`` 0.5.0, ``nvidia-modelopt`` 0.45.0, and Megatron-LM ``core_r0.18.0``)
+     - Python 3.12 via ``rlinf install agentic`` (installs ``megatron-bridge`` 0.5.0, ``nvidia-modelopt`` 0.45.0, and Megatron-LM ``core_r0.18.0``)
    * - Key YAML toggles
      - ``actor.training_backend: megatron``, ``actor.megatron.mbridge: True``, and ``actor.megatron.use_hf_ckpt: True``
    * - Supported tasks
@@ -39,27 +39,28 @@ Upstream resources:
 Environment Setup
 -----------------
 
-MBridge uses RLinf's agentic environment. ``install.sh`` installs
+MBridge uses RLinf's agentic environment. ``rlinf install`` installs
 Megatron-Bridge and the matching Megatron-LM together with it, so there is no
 need to clone extra repositories or set ``PYTHONPATH``:
 
 .. code-block:: bash
 
-   bash requirements/install.sh agentic && source .venv/bin/activate
+   pip install rlinf-cli
+   rlinf install agentic && source .venv/bin/activate
    python -c "from megatron.bridge import AutoBridge; print('Megatron-Bridge OK')"
 
 This creates a Python 3.12 virtual environment, installs ``megatron-bridge``
 0.5.0 and ``nvidia-modelopt`` 0.45.0, and clones Megatron-LM ``core_r0.18.0``
 into the virtual environment directory, which ``.venv/bin/activate`` adds to
 ``PYTHONPATH``. To reuse an existing Megatron-LM checkout, set
-``MEGATRON_PATH=<megatron_dir>`` before installing; ``install.sh`` reuses
+``MEGATRON_PATH=<megatron_dir>`` before installing; ``rlinf install`` reuses
 that directory as is without switching branches, so verify it is on
 ``core_r0.18.0``.
 
 .. note::
 
    Megatron-Bridge requires Python 3.12. If you pass a lower version with
-   ``--python``, ``install.sh`` skips Megatron-Bridge with a WARNING and the
+   ``--python``, ``rlinf install`` skips Megatron-Bridge with a WARNING and the
    import check above fails. The virtual environment in the reasoning image
    uses Python 3.11 and omits ``megatron.bridge``; install the environment with
    the commands above to use MBridge.
@@ -178,7 +179,7 @@ For VLM SFT training:
 
 .. code-block:: bash
 
-   bash examples/sft/run_vlm_sft.sh qwen2_5_vl_megatron_sft_vlm
+   rlinf train qwen2_5_vl_megatron_sft_vlm
 
 Path Differences
 ~~~~~~~~~~~~~~~~

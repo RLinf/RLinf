@@ -43,9 +43,11 @@ from rlinf.hybrid_engines.fsdp import (
 from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 from rlinf.hybrid_engines.fsdp.muon import build_muon
 from rlinf.hybrid_engines.fsdp.optim import (
+    StreamedAdamW,
     build_adamw,
     group_params_by_lr,
     validate_adam_mixed_precision,
+    warmup_optimizer_state,
 )
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
 from rlinf.hybrid_engines.fsdp.utils import (
@@ -57,10 +59,7 @@ from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Worker
 from rlinf.utils.attention import resolve_attn_implementation
 from rlinf.utils.logging import get_logger
-from rlinf.utils.utils import (
-    collect_param_names_need_sync,
-    warmup_optimizer_state,
-)
+from rlinf.utils.utils import collect_param_names_need_sync
 
 warnings.filterwarnings(
     "ignore",
@@ -87,7 +86,9 @@ class FSDPModelManager:
         self._cfg = cfg
         self._logger = get_logger()
         self.torch_dtype = torch_dtype_from_precision(self._cfg.model.precision)
-        if self._cfg.get("optim", {}).get("use_fp32_master_params", False):
+        if self._cfg.get("optim", {}).get(
+            "use_fp32_master_params", False
+        ) or self._cfg.get("optim", {}).get("streamed_adamw", False):
             self._logger.info(
                 "[FSDP] Using AdamW with FP32 optimizer state and master weights "
                 "while preserving model parameter dtypes."
@@ -408,6 +409,13 @@ class FSDPModelManager:
         self._strategy.load_checkpoint(
             self.model, self.optimizer, self.lr_scheduler, load_path
         )
+        if isinstance(self.optimizer, StreamedAdamW):
+            self.optimizer.restore_host_state()
+            if (
+                Worker.torch_platform is not None
+                and Worker.torch_platform.is_available()
+            ):
+                Worker.torch_platform.empty_cache()
         if self.ema is not None:
             self.ema.load_checkpoint(self.model, load_path)
 
@@ -480,6 +488,9 @@ class FSDPModelManager:
         """
         Offload optimizer states to CPU.
         """
+        if isinstance(self.optimizer, StreamedAdamW):
+            self.is_optimizer_offloaded = True
+            return
         self._strategy.offload_optimizer(self.optimizer)
         self.is_optimizer_offloaded = True
 
@@ -490,6 +501,9 @@ class FSDPModelManager:
         Args:
             device_id: the target device id to load optimizer states.
         """
+        if isinstance(self.optimizer, StreamedAdamW):
+            self.is_optimizer_offloaded = False
+            return
         self._strategy.onload_optimizer(self.optimizer, device_id)
         self.is_optimizer_offloaded = False
 
@@ -641,22 +655,26 @@ class FSDPModelManager:
         use_fp32_master_params = bool(
             self._cfg.optim.get("use_fp32_master_params", False)
         )
+        use_streamed_adamw = bool(self._cfg.optim.get("streamed_adamw", False))
 
         # Fused AdamW avoids a large foreach temp buffer during optimizer warmup
-        # for NO_SHARD models. Sharded scalar parameters cannot use this path.
+        # for NO_SHARD models. Sharded scalar parameters and StreamedAdamW cannot use this path.
         all_params = [*params_actor, *params_critic]
         use_fused_adamw = (
             not use_fp32_master_params
+            and not use_streamed_adamw
             and self._cfg.fsdp_config.get("sharding_strategy", "full_shard")
             == "no_shard"
             and Worker.torch_device_type == "cuda"
+            and Worker.torch_platform is not None
             and Worker.torch_platform.is_available()
             and not any(p.dim() == 0 for p in all_params)
         )
 
         if optimizer_type in ("adam", "adamw"):
             validate_adam_mixed_precision(
-                model, use_fp32_master_params=use_fp32_master_params
+                model,
+                use_fp32_master_params=use_fp32_master_params or use_streamed_adamw,
             )
             param_groups = group_params_by_lr(
                 list(zip(actor_params_names, params_actor)),
@@ -684,6 +702,10 @@ class FSDPModelManager:
                 eps=adam_eps,
                 weight_decay=weight_decay,
                 use_fp32_master_params=use_fp32_master_params,
+                streamed_adamw=use_streamed_adamw,
+                streamed_adamw_chunk_bytes=self._cfg.optim.get(
+                    "streamed_adamw_chunk_bytes", None
+                ),
                 fused=use_fused_adamw,
             )
         elif optimizer_type == "muon":

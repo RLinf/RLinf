@@ -40,7 +40,7 @@ Train an MLP policy with PPO/SAC/GRPO on low-dimensional state across ManiSkill,
 
       1 node · GPUs
 
-| **You'll do:** install the target simulator → pick a config → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install the target simulator → pick a config → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · the target simulator's dependencies.
 
 Tasks
@@ -103,7 +103,8 @@ No pretrained checkpoint is needed; the MLP policy trains from scratch.
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env maniskill_libero && source .venv/bin/activate
 
       **2. Launch**
 
@@ -129,13 +130,13 @@ No pretrained checkpoint is needed; the MLP policy trains from scratch.
       .. code-block:: bash
 
          # ManiSkill (PPO-MLP)
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp
+         rlinf train maniskill_ppo_mlp
 
          # ManiSkill (SAC-MLP)
-         bash examples/embodiment/run_embodiment.sh maniskill_sac_mlp
+         rlinf train maniskill_sac_mlp
 
          # LIBERO-Spatial (GRPO-MLP)
-         bash examples/embodiment/run_embodiment.sh libero_spatial_0_grpo_mlp
+         rlinf train libero_spatial_0_grpo_mlp
 
    .. tab-item:: Franka-Sim
 
@@ -144,7 +145,8 @@ No pretrained checkpoint is needed; the MLP policy trains from scratch.
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env frankasim && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env frankasim && source .venv/bin/activate
 
       **2. Launch**
 
@@ -163,7 +165,7 @@ No pretrained checkpoint is needed; the MLP policy trains from scratch.
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh frankasim_ppo_mlp
+         rlinf train frankasim_ppo_mlp
 
 .. note::
 

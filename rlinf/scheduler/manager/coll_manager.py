@@ -15,7 +15,7 @@
 from typing import Optional
 
 from .manager import Manager
-from .worker_manager import WorkerInfo
+from .worker_manager import WorkerAddress, WorkerInfo
 
 
 class CollectiveGroupInfo:
@@ -63,27 +63,30 @@ class CollectiveManager(Manager):
 
     def __init__(self):
         """Initialize the CollectiveManager."""
+        super().__init__()
         self._name_info_map: dict[str, CollectiveGroupInfo] = {}
+        self._group_epoch_map: dict[str, int] = {}
+        self._group_barrier_members: dict[tuple[str, int], set[str]] = {}
 
     def register_collective_group(self, group_info: CollectiveGroupInfo):
-        """Create a collective group with the given name and workers.
+        """Create or overwrite a collective group with the given name.
+
+        If a group with the same name already exists but has different
+        workers (e.g. after a worker was replaced by a new incarnation),
+        the old entry is silently overwritten.  This avoids the need for
+        callers to race an explicit unregister before re-registering.
 
         Args:
             group_info (CollectiveGroupInfo): The collective group information to register.
 
-        Raises:
-            ValueError: If the collective group already exists with a different configuration.
-
         """
-        if (
-            group_info.group_name in self._name_info_map
-            and group_info != self._name_info_map[group_info.group_name]
-        ):
-            raise ValueError(
-                f"Collective group {group_info.group_name} already exists but tried to register a different group, old one is {self._name_info_map[group_info.group_name]}, new one is {group_info}."
-            )
-
-        self._name_info_map[group_info.group_name] = group_info
+        group_name = group_info.group_name
+        existing = self._name_info_map.get(group_name)
+        current_epoch = self._group_epoch_map.setdefault(group_name, 0)
+        has_stale_barrier = (group_name, current_epoch) in self._group_barrier_members
+        self._name_info_map[group_name] = group_info
+        if (existing is not None and existing != group_info) or has_stale_barrier:
+            self.advance_collective_group_epoch(group_name)
 
     def get_collective_group(self, group_name: str) -> Optional[CollectiveGroupInfo]:
         """Get the collective group information by name.
@@ -127,14 +130,126 @@ class CollectiveManager(Manager):
             return self._name_info_map[group_name].master_port
         return None
 
-    def reset_master_port_info(self, group_name: str):
+    def reset_master_port_info(
+        self, group_name: str, expected_port: Optional[int] = None
+    ):
         """Reset the master port for a collective group.
 
         Args:
             group_name (str): The name of the collective group.
+            expected_port (Optional[int]): When provided, only clear the stored
+                port if it still matches this value so a late cleanup cannot
+                wipe a port published by a newer epoch.
 
         """
         if group_name in self._name_info_map:
-            self._name_info_map[group_name].master_port = None
-        else:
-            raise ValueError(f"Collective group {group_name} does not exist.")
+            if (
+                expected_port is None
+                or self._name_info_map[group_name].master_port == expected_port
+            ):
+                self._name_info_map[group_name].master_port = None
+
+    def unregister_collective_group(self, group_name: str):
+        """Remove a collective group by name."""
+        self._name_info_map.pop(group_name, None)
+        self._group_epoch_map[group_name] = self._group_epoch_map.get(group_name, 0) + 1
+        for key in list(self._group_barrier_members.keys()):
+            if key[0] == group_name:
+                self._group_barrier_members.pop(key, None)
+
+    def unregister_collective_group_if_stale(
+        self,
+        group_name: str,
+        dead_worker_address: "WorkerAddress",
+        dead_unique_id: str,
+    ) -> bool:
+        """Atomically unregister a collective group only if it still contains the dead incarnation.
+
+        This avoids the TOCTOU race where a new group has already been
+        registered under the same name by a replacement worker.
+
+        Returns:
+            True if the group was removed, False if it was skipped (already
+            replaced or not found).
+        """
+        group_info = self._name_info_map.get(group_name)
+        if group_info is None:
+            return False
+
+        matched = next(
+            (wi for wi in group_info.workers if wi.address == dead_worker_address),
+            None,
+        )
+        if matched is None:
+            return False
+
+        # If the group's worker has a different (newer) unique_id, the group
+        # has already been replaced — do not remove it.
+        if matched.unique_id and matched.unique_id != dead_unique_id:
+            return False
+
+        self.unregister_collective_group(group_name)
+        return True
+
+    def unregister_collective_groups_by_worker_group(
+        self, worker_group_name: str
+    ) -> int:
+        """Remove all collective groups containing workers from a worker group.
+
+        Args:
+            worker_group_name (str): Root worker group name.
+
+        Returns:
+            int: Number of removed collective groups.
+        """
+        removed = 0
+        group_names = list(self._name_info_map.keys())
+        for group_name in group_names:
+            group_info = self._name_info_map[group_name]
+            if any(
+                worker.address.root_group_name == worker_group_name
+                for worker in group_info.workers
+            ):
+                self.unregister_collective_group(group_name)
+                removed += 1
+        return removed
+
+    def get_collective_group_epoch(self, group_name: str) -> int:
+        """Get reconnect epoch for a collective group."""
+        return self._group_epoch_map.get(group_name, 0)
+
+    def advance_collective_group_epoch(self, group_name: str) -> int:
+        """Advance reconnect epoch and clear ALL of the group's barrier state."""
+        new_epoch = self._group_epoch_map.get(group_name, 0) + 1
+        self._group_epoch_map[group_name] = new_epoch
+        for key in list(self._group_barrier_members.keys()):
+            if key[0] == group_name:
+                self._group_barrier_members.pop(key, None)
+        return new_epoch
+
+    def join_collective_group_barrier(
+        self, group_name: str, epoch: int, worker_name: str
+    ) -> int:
+        """Join a reconnect barrier and return current joined member count."""
+        key = (group_name, epoch)
+        members = self._group_barrier_members.setdefault(key, set())
+        members.add(worker_name)
+        return len(members)
+
+    def get_collective_group_barrier_count(self, group_name: str, epoch: int) -> int:
+        """Get number of joined workers for a reconnect barrier."""
+        return len(self._group_barrier_members.get((group_name, epoch), set()))
+
+    def get_related_worker_groups(self, worker_group_name: str) -> list[str]:
+        """Get worker groups related to collective groups containing the given worker group."""
+        related_worker_groups: set[str] = set()
+        for group_info in self._name_info_map.values():
+            contains_target = any(
+                worker.address.root_group_name == worker_group_name
+                for worker in group_info.workers
+            )
+            if contains_target:
+                related_worker_groups.update(
+                    worker.address.root_group_name for worker in group_info.workers
+                )
+        return sorted(related_worker_groups)

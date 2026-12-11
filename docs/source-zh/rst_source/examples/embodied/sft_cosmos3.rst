@@ -29,7 +29,7 @@ Cosmos3 监督微调
 
       4–8 张 A800 / A100 80 GB GPU
 
-| **你将完成：** 安装 ``.venv`` → 将基座权重转为 DCP 基座权重 → 下载 LIBERO 数据 → 运行 ``run_vla_sft.sh`` → 导出 ``model_diffusers`` 目录。
+| **你将完成：** 安装 ``.venv`` → 将基座权重转为 DCP 基座权重 → 下载 LIBERO 数据 → 运行 ``rlinf train`` → 导出 ``model_diffusers`` 目录。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · Cosmos3 DCP 基座权重 · Wan2.2 VAE · LIBERO LeRobot v3 数据集。
 
 安装与运行
@@ -37,7 +37,7 @@ Cosmos3 监督微调
 
 .. include:: _setup_common.rst
 
-执行 ``install.sh`` 会自动把已验证版本的 ``NVIDIA/cosmos-framework`` 克隆到 ``.venv/cosmos-framework``，其中包含 LIBERO 动作统计文件（``libero_native_frame_wise_relative_rot6d.json``）。如需复用本地目录，可在安装前导出 ``COSMOS_FRAMEWORK_PATH``。
+执行 ``rlinf install`` 会自动把已验证版本的 ``NVIDIA/cosmos-framework`` 克隆到 ``.venv/cosmos-framework``，其中包含 LIBERO 动作统计文件（``libero_native_frame_wise_relative_rot6d.json``）。如需复用本地目录，可在安装前导出 ``COSMOS_FRAMEWORK_PATH``。
 
 .. tab-set::
 
@@ -47,8 +47,10 @@ Cosmos3 监督微调
 
       .. code-block:: bash
 
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          unset PYTHONPATH
-         bash requirements/install.sh embodied --model cosmos3 --env libero && source .venv/bin/activate
+         rlinf install embodied --model cosmos3 --env libero && source .venv/bin/activate
 
       **2. 下载并转换基座权重**
 
@@ -110,7 +112,7 @@ Cosmos3 监督微调
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh libero_sft_cosmos3_edge
+         rlinf train libero_sft_cosmos3_edge
 
    .. tab-item:: Cosmos3-Nano
 
@@ -118,8 +120,10 @@ Cosmos3 监督微调
 
       .. code-block:: bash
 
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          unset PYTHONPATH
-         bash requirements/install.sh embodied --model cosmos3 --env libero && source .venv/bin/activate
+         rlinf install embodied --model cosmos3 --env libero && source .venv/bin/activate
 
       **2. 下载并转换基座权重**
 
@@ -170,7 +174,7 @@ Cosmos3 监督微调
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh libero_sft_cosmos3
+         rlinf train libero_sft_cosmos3
 
 .. warning::
 
