@@ -2650,23 +2650,29 @@ def _ensure_embodied_sglang_stubs(monkeypatch):
                 monkeypatch.setattr(parent, attr, mod, raising=False)
         return mod
 
+    use_real_mmgen = False
     if _has_module("sglang.multimodal_gen.runtime.managers.scheduler"):
-        client_module = importlib.import_module(
-            "sglang.multimodal_gen.runtime.scheduler_client"
-        )
-        distributed = importlib.import_module(
-            "sglang.multimodal_gen.runtime.distributed"
-        )
-        launch_mod = importlib.import_module(
-            "sglang.multimodal_gen.runtime.launch_server"
-        )
-        http_server = importlib.import_module(
-            "sglang.multimodal_gen.runtime.entrypoints.http_server"
-        )
-    else:
+        try:
+            client_module = importlib.import_module(
+                "sglang.multimodal_gen.runtime.scheduler_client"
+            )
+            distributed = importlib.import_module(
+                "sglang.multimodal_gen.runtime.distributed"
+            )
+            launch_mod = importlib.import_module(
+                "sglang.multimodal_gen.runtime.launch_server"
+            )
+            http_server = importlib.import_module(
+                "sglang.multimodal_gen.runtime.entrypoints.http_server"
+            )
+            use_real_mmgen = True
+        except (ImportError, ModuleNotFoundError):
+            use_real_mmgen = False
+
+    if not use_real_mmgen:
         installed_stub = True
+        _ensure_pkg("sglang")
         for pkg in (
-            "sglang",
             "sglang.multimodal_gen",
             "sglang.multimodal_gen.runtime",
             "sglang.multimodal_gen.runtime.managers",
@@ -2674,7 +2680,12 @@ def _ensure_embodied_sglang_stubs(monkeypatch):
             "sglang.multimodal_gen.runtime.loader",
             "sglang.multimodal_gen.runtime.entrypoints",
         ):
-            _ensure_pkg(pkg)
+            mod = types.ModuleType(pkg)
+            mod.__path__ = []
+            monkeypatch.setitem(sys.modules, pkg, mod)
+            parent_name, attr = pkg.rsplit(".", 1)
+            parent = _ensure_pkg(parent_name)
+            monkeypatch.setattr(parent, attr, mod, raising=False)
 
         sched_mod = types.ModuleType("sglang.multimodal_gen.runtime.managers.scheduler")
 
@@ -2786,7 +2797,7 @@ def test_embodied_control_reaches_all_dp_replicas(
     )
 
     request = (
-        TaskMethodInput("init_rlinf_worker")
+        TaskMethodInput(method_name="init_rlinf_worker")
         if request_type == "init"
         else SyncHFWeightInput()
     )
@@ -3564,7 +3575,16 @@ def test_embodied_sglang_backend_sets_keep_alive_for_router(
 
     asyncio.run(backend.initialize())
 
-    expected = {"SGLANG_TIMEOUT_KEEP_ALIVE": "120"} if session_enabled else None
+    if not session_enabled:
+        expected = None
+    elif server_type == "srt":
+        expected = {
+            "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
+            "REQUEST_TIMEOUT": "30",
+            "SGLANG_MM_AVOID_RETOKENIZE": "1",
+        }
+    else:
+        expected = {"SGLANG_TIMEOUT_KEEP_ALIVE": "120"}
     assert captured["extra_env"] == expected
     assert captured["bind_host"] == expected_bind
     expected_adv = None if expected_bind == "0.0.0.0" else "127.0.0.1"
@@ -4739,8 +4759,9 @@ class TestMegatronSGLangWeightSync:
         from rlinf.workers.rollout.sglang import sglang_worker
         from rlinf.workers.rollout.sglang_server_args import get_server_args_fields
 
+        real_fields = set(get_server_args_fields(ServerArgs))
         if legacy_fields:
-            reduced_fields = set(get_server_args_fields(ServerArgs))
+            reduced_fields = set(real_fields)
             for name in ("mm_enable_dp_encoder", "mamba_scheduler_strategy"):
                 reduced_fields.discard(name)
             monkeypatch.setattr(
@@ -4761,6 +4782,8 @@ class TestMegatronSGLangWeightSync:
             "speculative_num_draft_tokens": 8,
             "speculative_eagle_topk": 2,
         }
+        if not legacy_fields:
+            options = {k: v for k, v in options.items() if k in real_fields}
         if model_type == "qwen3_5" and training_backend == "megatron":
             options["speculative_draft_model_path"] = "/unused/checkpoint"
         worker = sglang_args_worker(
@@ -5022,15 +5045,19 @@ class TestMegatronSGLangWeightSync:
         sglang_args_worker,
         monkeypatch,
     ):
+        from sglang.srt.server_args import ServerArgs
+
         from rlinf.workers.rollout.sglang import sglang_worker
         from rlinf.workers.rollout.sglang_server_args import get_server_args_fields
 
-        fields = set(get_server_args_fields(sglang_worker.ServerArgs))
+        fields = set(get_server_args_fields(ServerArgs))
         if has_draft_load_format:
             fields.add("speculative_draft_load_format")
         else:
             fields.discard("speculative_draft_load_format")
-        monkeypatch.setattr(sglang_worker, "_SERVER_ARGS_FIELDS", fields)
+        monkeypatch.setattr(
+            sglang_worker, "get_server_args_fields", lambda _cls: fields
+        )
 
         worker = sglang_args_worker(
             model_type=model_type,
@@ -5229,17 +5256,21 @@ class TestMegatronSGLangWeightSync:
     def test_sglang_version_dependent_defaults_skipped_when_unset(
         self, sglang_args_worker, monkeypatch
     ):
+        from sglang.srt.server_args import ServerArgs
+
         from rlinf.workers.rollout.sglang import sglang_worker
         from rlinf.workers.rollout.sglang_server_args import get_server_args_fields
 
-        reduced_fields = set(get_server_args_fields(sglang_worker.ServerArgs))
+        reduced_fields = set(get_server_args_fields(ServerArgs))
         for name in (
             "moe_dp_size",
             "moe_a2a_backend",
             "enable_deterministic_inference",
         ):
             reduced_fields.discard(name)
-        monkeypatch.setattr(sglang_worker, "_SERVER_ARGS_FIELDS", reduced_fields)
+        monkeypatch.setattr(
+            sglang_worker, "get_server_args_fields", lambda _cls: reduced_fields
+        )
 
         worker = sglang_args_worker(model_type="qwen3_5", training_backend="fsdp")
         args = worker._build_server_args()
@@ -5314,6 +5345,8 @@ class TestMegatronSGLangWeightSync:
     def test_sglang_rl_speculative_guards_allow_unbiased_and_missing_backup_fails(
         self, sglang_args_worker, monkeypatch
     ):
+        from sglang.srt.server_args import ServerArgs
+
         from rlinf.workers.rollout.sglang import sglang_worker
         from rlinf.workers.rollout.sglang_server_args import get_server_args_fields
 
@@ -5333,9 +5366,11 @@ class TestMegatronSGLangWeightSync:
         assert args["enable_weights_cpu_backup"] is True
         assert args["enable_draft_weights_cpu_backup"] is False
 
-        reduced_fields = set(get_server_args_fields(sglang_worker.ServerArgs))
+        reduced_fields = set(get_server_args_fields(ServerArgs))
         reduced_fields.discard("enable_draft_weights_cpu_backup")
-        monkeypatch.setattr(sglang_worker, "_SERVER_ARGS_FIELDS", reduced_fields)
+        monkeypatch.setattr(
+            sglang_worker, "get_server_args_fields", lambda _cls: reduced_fields
+        )
         worker_no_backup = sglang_args_worker(
             model_type="qwen3_5",
             training_backend="fsdp",

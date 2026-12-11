@@ -356,7 +356,8 @@ class FSDPActor(FSDPModelManager, Worker):
         rollout_dtype = None
         if self._cfg.get("sync_precision", None) is not None:
             rollout_dtype = torch_dtype_from_precision(self._cfg.sync_precision)
-        rollout_cfg = self.cfg.get("rollout", None)
+        full_cfg = getattr(self, "cfg", None)
+        rollout_cfg = full_cfg.get("rollout", None) if full_cfg is not None else None
         fp32_modules = tuple(
             str(name)
             for name in (

@@ -666,7 +666,7 @@ class TestSessionServerConfig:
         cfg = OmegaConf.create(
             {
                 "cluster": {"auto_scheduler": False},
-                "runner": {"async_mode": True},
+                "runner": {"async_mode": True, "task_type": "reasoning"},
                 "reward": {"reward_type": "searchr1"},
                 "actor": {"training_backend": "megatron"},
                 "rollout": {

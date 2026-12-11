@@ -266,6 +266,7 @@ class SGLangServerBackend(RolloutBackend):
             sglang_cfg,
             session_server_enabled=session_server_enabled,
             engine_keep_alive_s=engine_keep_alive_s,
+            server_type=self._server_type,
         )
         expose_to_router = (
             session_server_enabled and self._server_type == "srt"

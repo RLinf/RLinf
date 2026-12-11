@@ -309,6 +309,7 @@ def resolve_extra_env(
     *,
     session_server_enabled: bool = False,
     engine_keep_alive_s: Optional[int] = None,
+    server_type: str = "srt",
 ) -> Optional[dict[str, str]]:
     """Build subprocess environment overrides for ``SGLangServerProcess``.
 
@@ -317,6 +318,7 @@ def resolve_extra_env(
         session_server_enabled: Whether ``session_server.enable`` is active.
         engine_keep_alive_s: Keep-alive seconds when ``session_server_enabled``
             is true.
+        server_type: Native server runtime, ``"srt"`` or ``"embodied"``.
 
     Returns:
         Environment overrides to apply inside the spawned server child, or
@@ -334,16 +336,17 @@ def resolve_extra_env(
                 "engine_keep_alive_s is required when session_server_enabled is true."
             )
         resolved_env[_SESSION_MANAGED_ENV_KEY] = str(engine_keep_alive_s)
-        # SGLang's get_image_bytes() defaults REQUEST_TIMEOUT to 3 s, which can
-        # time out on a rare /media/<sha256> fallback fetch if the session
-        # server is briefly busy parsing a large response or running GC.
-        resolved_env.setdefault(
-            _MEDIA_REQUEST_TIMEOUT_ENV_KEY, _DEFAULT_SESSION_MEDIA_REQUEST_TIMEOUT_S
-        )
-        # Preserve caller-supplied token IDs (TITO multimodal mode) even if
-        # SGLang's uncached multimodal preprocessing fallback executes instead
-        # of the cached compose_image_artifacts fast path.
-        resolved_env.setdefault(_MM_AVOID_RETOKENIZE_ENV_KEY, "1")
+        if server_type == "srt":
+            # SGLang's get_image_bytes() defaults REQUEST_TIMEOUT to 3 s, which can
+            # time out on a rare /media/<sha256> fallback fetch if the session
+            # server is briefly busy parsing a large response or running GC.
+            resolved_env.setdefault(
+                _MEDIA_REQUEST_TIMEOUT_ENV_KEY, _DEFAULT_SESSION_MEDIA_REQUEST_TIMEOUT_S
+            )
+            # Preserve caller-supplied token IDs (TITO multimodal mode) even if
+            # SGLang's uncached multimodal preprocessing fallback executes instead
+            # of the cached compose_image_artifacts fast path.
+            resolved_env.setdefault(_MM_AVOID_RETOKENIZE_ENV_KEY, "1")
     return resolved_env or None
 
 

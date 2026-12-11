@@ -244,8 +244,9 @@ class SessionServerWorker(Worker):
 
     async def get_metrics(self) -> dict[str, int | float]:
         """Drain per-step counters and attach instantaneous gauges."""
-        if self._agentic_entry is not None:
-            self._agentic_entry.expire_discard_records()
+        agentic_entry = getattr(self, "_agentic_entry", None)
+        if agentic_entry is not None:
+            agentic_entry.expire_discard_records()
         metrics = dict(self._metrics)
         for key, value in self._metrics.items():
             self._metrics[key] = 0.0 if isinstance(value, float) else 0
@@ -255,12 +256,12 @@ class SessionServerWorker(Worker):
             else 0
         )
         metrics["session_server/pending_payload_bytes"] = pending
-        if self._agentic_entry is not None:
+        if agentic_entry is not None:
             metrics["session_server/retained_history_bytes"] = (
-                self._agentic_entry.retained_history_bytes
+                agentic_entry.retained_history_bytes
             )
             metrics["session_server/media_store_bytes"] = (
-                self._agentic_entry.media_store_bytes
+                agentic_entry.media_store_bytes
             )
         return metrics
 
@@ -825,8 +826,9 @@ class SessionServerWorker(Worker):
             if first_error is None:
                 first_error = exc
 
-        if self._agentic_entry is not None:
-            self._agentic_entry.clear_media_and_history()
+        agentic_entry = getattr(self, "_agentic_entry", None)
+        if agentic_entry is not None:
+            agentic_entry.clear_media_and_history()
 
         if first_error is not None:
             raise first_error
