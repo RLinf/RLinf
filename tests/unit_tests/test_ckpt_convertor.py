@@ -1108,3 +1108,148 @@ def test_qwen35_ffn_validation_uses_its_target_tp(dp_attention, ffn_size):
             Qwen35Convertor(cfg)
     else:
         Qwen35Convertor(cfg)
+
+
+def test_coalesced_all_gather_dict_batches_by_dtype(monkeypatch):
+    from rlinf.utils.resharding.utils import coalesced_all_gather_dict
+
+    calls = []
+
+    def fake_all_gather_into_tensor(recv_buf, send_buf, group=None):
+        calls.append((tuple(recv_buf.shape), send_buf.dtype))
+        recv_buf[0].copy_(send_buf)
+        recv_buf[1].copy_(send_buf + 10)
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(
+        torch.distributed, "all_gather_into_tensor", fake_all_gather_into_tensor
+    )
+
+    params = {
+        "e0.fc1": torch.arange(6, dtype=torch.bfloat16).reshape(2, 3),
+        "e0.fc2": torch.arange(4, dtype=torch.bfloat16).reshape(4),
+        "e0.scale": torch.tensor([1.5, 2.5], dtype=torch.float32),
+    }
+    gathered = coalesced_all_gather_dict(params, group="fake_ep")
+
+    assert len(calls) == 2, f"Expected 1 call per dtype (2), got {len(calls)}"
+    for key, val in params.items():
+        assert len(gathered[key]) == 2
+        _assert_tensor_bits_equal(gathered[key][0], val)
+        _assert_tensor_bits_equal(gathered[key][1], val + 10)
+
+
+def test_ep_gather_is_identity_skips_all_gather(monkeypatch):
+    from megatron.core import parallel_state
+
+    from rlinf.utils.resharding.mcore_weight_reshard import MegatronCoreWeightReshard
+    from rlinf.utils.resharding.reshard_config import ReshardConfig
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("all_gather must not run when ep_gather_is_identity=True")
+
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", fail_if_called)
+    monkeypatch.setattr(torch.distributed, "all_gather", fail_if_called)
+    monkeypatch.setattr(
+        parallel_state, "get_pipeline_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(
+        parallel_state, "get_pipeline_model_parallel_group", lambda: None
+    )
+    monkeypatch.setattr(
+        parallel_state, "get_virtual_pipeline_model_parallel_world_size", lambda: None
+    )
+    monkeypatch.setattr(
+        parallel_state, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_group", lambda: None)
+    monkeypatch.setattr(
+        parallel_state, "get_expert_model_parallel_world_size", lambda: 4
+    )
+    monkeypatch.setattr(parallel_state, "get_expert_model_parallel_rank", lambda: 2)
+    monkeypatch.setattr(
+        parallel_state, "get_expert_model_parallel_group", lambda: "fake_ep"
+    )
+    monkeypatch.setattr(
+        parallel_state, "get_expert_tensor_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(
+        parallel_state, "get_expert_tensor_parallel_group", lambda: None
+    )
+    monkeypatch.setattr(
+        "rlinf.utils.resharding.mcore_weight_reshard._layer_offset",
+        lambda config, vp_stage: 0,
+    )
+
+    model_cfg = SimpleNamespace(
+        num_moe_experts=8,
+        num_attention_heads=4,
+        num_query_groups=2,
+        kv_channels=4,
+        hidden_size=16,
+        moe_ffn_hidden_size=8,
+        ffn_hidden_size=8,
+        gated_linear_unit=True,
+        add_qkv_bias=False,
+    )
+    cfg = ReshardConfig(
+        model_type="qwen3_moe",
+        model_config=model_cfg,
+        reshard_tp_size=1,
+        reshard_pp_size=1,
+        mg_ep_size=4,
+        mg_tpe_size=1,
+        rollout_ep_size=4,
+        convert_fn=lambda x: x,
+    )
+    resharder = MegatronCoreWeightReshard(cfg)
+    resharder.set_ep_gather_is_identity(True)
+
+    w0 = torch.randn(4, 4, dtype=torch.bfloat16)
+    w1 = torch.randn(4, 4, dtype=torch.bfloat16)
+    bucket = {
+        "decoder.layers.0.mlp.experts.local_experts.0.linear_fc1.weight": w0,
+        "decoder.layers.0.mlp.experts.local_experts.1.linear_fc1.weight": w1,
+    }
+    full_sd = resharder.gather_full_model(bucket)
+    # ep_rank=2 with experts_per_chunk=2 -> global experts 4 and 5 only.
+    assert set(full_sd.keys()) == {
+        "decoder.layers.0.mlp.experts.local_experts.4.linear_fc1.weight",
+        "decoder.layers.0.mlp.experts.local_experts.5.linear_fc1.weight",
+    }
+    narrowed = resharder.narrow_to_target(full_sd, dst_tp_rank=0, dst_ep_rank=2)
+    _assert_tensor_bits_equal(
+        narrowed["decoder.layers.0.mlp.experts.local_experts.4.linear_fc1.weight"], w0
+    )
+    _assert_tensor_bits_equal(
+        narrowed["decoder.layers.0.mlp.experts.local_experts.5.linear_fc1.weight"], w1
+    )
+
+
+def test_pack_and_unpack_ipc_state_dict_roundtrip(monkeypatch):
+    from rlinf.utils.resharding import utils as reshard_utils
+
+    # Replace reduce_tensor with an in-process stub so this runs on CPU.
+    def fake_reduce_tensor(tensor):
+        cloned = tensor.clone()
+        return (lambda t, *_args: t, (cloned, 0, 0, 0, 0, 0, 0))
+
+    monkeypatch.setattr(reshard_utils, "reduce_tensor", fake_reduce_tensor)
+
+    src = {
+        "a": torch.arange(6, dtype=torch.bfloat16).reshape(2, 3),
+        "b": torch.arange(8, dtype=torch.bfloat16).reshape(4, 2),
+        "c": torch.tensor([1.25, -2.5], dtype=torch.float32),
+    }
+    packed_payload, flat_buffers = reshard_utils.pack_ipc_state_dict(src)
+    assert len(flat_buffers) == 2
+    assert len(packed_payload[reshard_utils.PACKED_IPC_KEY]) == 2
+
+    named_weights, backing = reshard_utils.unpack_ipc_state_dict(
+        packed_payload, device=0
+    )
+    assert len(backing) == 2
+    rebuilt = dict(named_weights)
+    assert set(rebuilt.keys()) == set(src.keys())
+    for key, expected in src.items():
+        _assert_tensor_bits_equal(rebuilt[key], expected)

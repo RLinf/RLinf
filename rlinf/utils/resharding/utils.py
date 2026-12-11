@@ -15,9 +15,10 @@
 
 import math
 from functools import partial
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import torch
+from torch.multiprocessing.reductions import reduce_tensor
 
 from rlinf.config import SupportedModel
 from rlinf.scheduler import Worker
@@ -90,6 +91,129 @@ def all_gather_tensor(tensor, dim, group):
     gathered = [torch.zeros_like(tensor) for _ in range(world_size)]
     torch.distributed.all_gather(gathered, tensor, group=group)
     return torch.cat(gathered, dim=dim)
+
+
+def coalesced_all_gather_dict(
+    params: dict[str, torch.Tensor],
+    group: torch.distributed.ProcessGroup,
+) -> dict[str, list[torch.Tensor]]:
+    """All-gather a parameter dict across ``group`` using one flat buffer per dtype.
+
+    All ranks in ``group`` must pass identical keys, shapes, and dtypes in the
+    same order. Returns ``{key: [rank_0_tensor, ..., rank_{W-1}_tensor]}``,
+    where each value is a view into the gathered flat buffer.
+    """
+    if not params:
+        return {}
+
+    world_size = torch.distributed.get_world_size(group)
+    dtype_groups: dict[torch.dtype, list[tuple[str, torch.Tensor]]] = {}
+    for key, val in params.items():
+        dtype_groups.setdefault(val.dtype, []).append((key, val))
+
+    gathered_by_key: dict[str, list[torch.Tensor]] = {}
+    for dtype, entries in dtype_groups.items():
+        shapes = [t.shape for _, t in entries]
+        numels = [t.numel() for _, t in entries]
+        total_numel = sum(numels)
+        device = entries[0][1].device
+
+        send_buf = torch.empty(total_numel, dtype=dtype, device=device)
+        offset = 0
+        for (_, tensor), numel in zip(entries, numels):
+            send_buf[offset : offset + numel].copy_(tensor.reshape(-1))
+            offset += numel
+
+        recv_buf = torch.empty((world_size, total_numel), dtype=dtype, device=device)
+        torch.distributed.all_gather_into_tensor(recv_buf, send_buf, group=group)
+
+        offset = 0
+        for (key, _), shape, numel in zip(entries, shapes, numels):
+            gathered_by_key[key] = [
+                recv_buf[rank_idx, offset : offset + numel].view(shape)
+                for rank_idx in range(world_size)
+            ]
+            offset += numel
+
+    return gathered_by_key
+
+
+PACKED_IPC_KEY = "__rlinf_packed_ipc__"
+
+
+def pack_ipc_state_dict(
+    tensor_dict: dict[str, torch.Tensor],
+) -> tuple[dict[str, Any], list[torch.Tensor]]:
+    """Pack a GPU state dict into one CUDA IPC handle per dtype.
+
+    Returns ``(payload, flat_buffers)``. The caller must keep ``flat_buffers``
+    alive until the peer has finished reading the IPC handles.
+    """
+    if not tensor_dict:
+        return {PACKED_IPC_KEY: []}, []
+
+    dtype_groups: dict[torch.dtype, list[tuple[str, torch.Tensor]]] = {}
+    for name, tensor in tensor_dict.items():
+        dtype_groups.setdefault(tensor.dtype, []).append((name, tensor))
+
+    flat_buffers: list[torch.Tensor] = []
+    entries_meta: list[list[tuple[str, tuple[int, ...], int, int]]] = []
+    for dtype, group in dtype_groups.items():
+        numels = [t.numel() for _, t in group]
+        total_numel = sum(numels)
+        device = group[0][1].device
+        flat = torch.empty(total_numel, dtype=dtype, device=device)
+        meta: list[tuple[str, tuple[int, ...], int, int]] = []
+        offset = 0
+        for (name, tensor), numel in zip(group, numels):
+            if numel > 0:
+                flat[offset : offset + numel].copy_(tensor.reshape(-1))
+            meta.append((name, tuple(tensor.shape), offset, numel))
+            offset += numel
+        flat_buffers.append(flat)
+        entries_meta.append(meta)
+
+    # Ensure flat buffer copies complete on the producer stream before the
+    # consumer process opens and reads the exported IPC memory.
+    if Worker.torch_platform is not None and Worker.torch_platform.is_available():
+        Worker.torch_platform.current_stream().synchronize()
+
+    packed = [
+        (reduce_tensor(flat), meta) for flat, meta in zip(flat_buffers, entries_meta)
+    ]
+    return {PACKED_IPC_KEY: packed}, flat_buffers
+
+
+def unpack_ipc_state_dict(
+    state_dict: dict[str, Any],
+    device: int,
+) -> tuple[list[tuple[str, torch.Tensor]], list[torch.Tensor]]:
+    """Open IPC handles from either a packed or legacy per-tensor state dict.
+
+    Returns ``(named_weights, backing_tensors)``. Keep ``backing_tensors`` alive
+    until ``model.load_weights(named_weights)`` finishes so IPC handles stay
+    mapped while views are read.
+    """
+    if PACKED_IPC_KEY in state_dict:
+        named_weights: list[tuple[str, torch.Tensor]] = []
+        backing_tensors: list[torch.Tensor] = []
+        for handle, meta in state_dict[PACKED_IPC_KEY]:
+            func, args = handle
+            list_args = list(args)
+            list_args[6] = device
+            flat = func(*list_args)
+            backing_tensors.append(flat)
+            for name, shape, offset, numel in meta:
+                named_weights.append((name, flat[offset : offset + numel].view(shape)))
+        return named_weights, backing_tensors
+
+    named_weights = []
+    for name, handle in state_dict.items():
+        func, args = handle
+        list_args = list(args)
+        list_args[6] = device
+        named_weights.append((name, func(*list_args)))
+    return named_weights, []
 
 
 def reshard_tensor_by_rank(tensor, dim, rank, world_size):

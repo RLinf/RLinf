@@ -21,7 +21,6 @@ from megatron.core import parallel_state
 from megatron.training.training import unwrap_model
 from megatron.training.utils import average_losses_across_data_parallel_group
 from omegaconf import DictConfig
-from torch.multiprocessing.reductions import reduce_tensor
 
 from rlinf.algorithms.registry import policy_loss
 from rlinf.algorithms.utils import (
@@ -41,6 +40,7 @@ from rlinf.utils.placement import (
 )
 from rlinf.utils.resharding.mcore_weight_reshard import MegatronCoreWeightReshard
 from rlinf.utils.resharding.reshard_config import ReshardConfig
+from rlinf.utils.resharding.utils import pack_ipc_state_dict
 from rlinf.utils.utils import retrieve_model_state_dict_in_cpu
 from rlinf.workers.megatron_worker import MegatronWorker
 from rlinf.workers.rollout.utils import (
@@ -136,6 +136,9 @@ class MegatronActor(MegatronWorker):
             mg_ep_size=self.role_cfg.model.expert_model_parallel_size,
             mg_tpe_size=self.role_cfg.model.expert_tensor_parallel_size,
             moe_grouped_gemm=self.role_cfg.model.get("moe_grouped_gemm", None),
+            bucket_capacity=self.role_cfg.get(
+                "sync_bucket_capacity", 256 * 1024 * 1024
+            ),
             rollout_ep_size=_rollout_ep,
             rollout_moe_dense_tp_size=_rollout_moe_dense_tp,
             rollout_full_tp_size=_rollout_tp,
@@ -450,6 +453,33 @@ class MegatronActor(MegatronWorker):
             bool(tp_gather_is_identity.item())
         )
 
+        # Mirror tp_gather_is_identity for expert-parallel sync: skip EP
+        # all_gather when every EP rank sends only to a single aligned rollout
+        # EP rank with matching ep_size and no expert tensor parallelism.
+        if isinstance(self.dst_ep_rank, list):
+            dst_ep_rank_scalar = self.dst_ep_rank[0] if self.dst_ep_rank else None
+        else:
+            dst_ep_rank_scalar = self.dst_ep_rank
+        ep_size = parallel_state.get_expert_model_parallel_world_size()
+        ep_local_ok = (
+            ep_size > 1
+            and self.num_weight_targets == 1
+            and self.rollout_weights_reshard.config.rollout_ep_size == ep_size
+            and parallel_state.get_expert_tensor_parallel_world_size() == 1
+            and dst_ep_rank_scalar == parallel_state.get_expert_model_parallel_rank()
+        )
+        ep_gather_is_identity = torch.tensor(
+            [1 if ep_local_ok else 0], device=self.torch_platform.current_device()
+        )
+        torch.distributed.all_reduce(
+            ep_gather_is_identity,
+            op=torch.distributed.ReduceOp.MIN,
+            group=parallel_state.get_expert_model_parallel_group(),
+        )
+        self.rollout_weights_reshard.set_ep_gather_is_identity(
+            bool(ep_gather_is_identity.item())
+        )
+
     def divide_model_to_bucket(self):
         model_bucket_list = self.rollout_weights_reshard.divide_model_to_bucket(
             self.model
@@ -492,6 +522,7 @@ class MegatronActor(MegatronWorker):
         # prev_full_sd keeps it alive until the next bucket's wait.
         send_handles = []
         prev_full_sd = None
+        prev_ipc_buffers = None
         for bucket_idx, bucket_weight in enumerate(model_bucket_list):
             for send_handle in send_handles:
                 send_handle.wait()
@@ -502,6 +533,7 @@ class MegatronActor(MegatronWorker):
             # PP groups, which a rank with no rollout target still belongs to.
             # Only the narrow and the send depend on having a target.
             full_sd = self.rollout_weights_reshard.gather_full_model(bucket_weight)
+            curr_ipc_buffers = None
             if self.num_weight_targets > 0:
                 if self.rollout_sync_mode == RolloutSyncMode.COLLOCATED:
                     buffer = self.rollout_weights_reshard.narrow_to_target(
@@ -511,20 +543,17 @@ class MegatronActor(MegatronWorker):
                         dst_lm_head_rank=self.dst_lm_head_rank,
                         dst_shared_rank=self.dst_shared_rank,
                     )
-                    buffer = {k: reduce_tensor(v) for k, v in buffer.items()}
+                    packed_buffer, curr_ipc_buffers = pack_ipc_state_dict(buffer)
                     if bucket_idx == 0:
-                        buffer["bucket_length"] = torch.tensor(
-                            [len(model_bucket_list)],
-                            device=torch.cuda.current_device(),
-                        )
+                        packed_buffer["bucket_length"] = len(model_bucket_list)
                     send_handle = self.send(
-                        buffer,
+                        packed_buffer,
                         self.rollout_group_name,
                         self._weight_dst_rank_in_rollout,
                         async_op=True,
                     )
                     send_handles.append(send_handle)
-                    del buffer
+                    del buffer, packed_buffer
                 else:
                     # Disaggregate: narrow and send per target.
                     for target_idx in range(self.num_weight_targets):
@@ -538,7 +567,7 @@ class MegatronActor(MegatronWorker):
                         if bucket_idx == 0:
                             buffer["bucket_length"] = torch.tensor(
                                 [len(model_bucket_list)],
-                                device=torch.cuda.current_device(),
+                                device=self.torch_platform.current_device(),
                             )
                         send_handle = self.send(
                             buffer,
@@ -554,12 +583,13 @@ class MegatronActor(MegatronWorker):
                 # no target has no send to anchor, so it skips this anchor
                 # and the del below frees its bucket right away.
                 prev_full_sd = full_sd
+                prev_ipc_buffers = curr_ipc_buffers
             del full_sd
 
         for send_handle in send_handles:
             send_handle.wait()
         # Release the last bucket's full_sd, now that its sends are done.
-        del send_handles, prev_full_sd
+        del send_handles, prev_full_sd, prev_ipc_buffers
 
         if (
             self.placement_mode == PlacementMode.COLLOCATED
