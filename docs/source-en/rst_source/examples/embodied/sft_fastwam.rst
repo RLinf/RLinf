@@ -41,7 +41,7 @@ Fine-tune FastWAM on the four LIBERO suites with FSDP SFT and run closed-loop ev
 
       1 node · 4–8 GPUs
 
-| **You'll do:** install → download LIBERO data & Wan backbones → preprocess embeddings → launch ``run_vla_sft.sh`` or ``run_eval.sh``.
+| **You'll do:** install → download LIBERO data & Wan backbones → preprocess embeddings → launch ``rlinf train`` or ``rlinf eval``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · LIBERO LeRobot datasets and Wan2.2 / Wan2.1 checkpoints (steps below).
 
 Setup and Run
@@ -58,7 +58,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model fastwam && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model fastwam && source .venv/bin/activate
 
       **2. Download Data and Wan Components**
 
@@ -116,7 +117,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh libero_sft_fastwam
+         rlinf train libero_sft_fastwam
 
    .. tab-item:: Evaluation (LIBERO)
 
@@ -125,7 +126,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model fastwam --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model fastwam --env libero && source .venv/bin/activate
          hf download yuanty/fastwam libero_uncond_2cam224.pt libero_uncond_2cam224_dataset_stats.json --local-dir ./fastwam
 
       **2. Set paths** in ``examples/embodiment/config/model/fastwam.yaml``:
@@ -139,10 +141,10 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_fastwam_eval
-         bash evaluations/run_eval.sh libero libero_object_fastwam_eval
-         bash evaluations/run_eval.sh libero libero_goal_fastwam_eval
-         bash evaluations/run_eval.sh libero libero_10_fastwam_eval
+         rlinf eval libero_spatial_fastwam_eval
+         rlinf eval libero_object_fastwam_eval
+         rlinf eval libero_goal_fastwam_eval
+         rlinf eval libero_10_fastwam_eval
 
       .. list-table::
          :header-rows: 1

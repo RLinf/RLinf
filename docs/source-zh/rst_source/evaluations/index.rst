@@ -30,7 +30,7 @@ RLinf 提供统一的具身智能评测入口，支持在仿真或真机环境�
 支持的评测基准
 --------------
 
-下表汇总了 ``evaluations/`` 中可通过 ``evaluations/run_eval.sh`` 直接启动的具身评测基准。
+下表汇总了 ``evaluations/`` 中可通过 ``rlinf eval`` 直接启动的具身评测基准。
 
 .. list-table::
    :header-rows: 1
@@ -122,7 +122,9 @@ SGLang 服务评测指南
 
 .. note::
 
-   **配置回退：** 若 ``evaluations/<benchmark>/<config>.yaml`` 不存在，``run_eval.sh`` 仅对 ``examples/embodiment/config/`` 中已定义 ``rollout.model``\ （含 ``model_type`` 与 ``num_action_chunks``）的评测就绪配置生效。若要评测只定义了 ``actor.model`` 的训练配置，请按 :doc:`reference/configuration` 将模型预设重绑定到 ``@rollout.model``。标准 LIBERO、LIBERO-PRO 与 LIBERO-PLUS 通过环境变量切换（见 :doc:`guides/libero`）。
+   **配置回退：** 若 ``evaluations/<benchmark>/<config>.yaml`` 不存在，``rlinf eval`` 仅对 ``examples/embodiment/config/`` 中已定义 ``rollout.model`` 的评测就绪配置生效。
+
+   若要评测只定义了 ``actor.model`` 的训练配置，请按 :doc:`reference/configuration` 将模型预设重绑定到 ``@rollout.model``。标准 LIBERO、LIBERO-PRO 与 LIBERO-PLUS 通过环境变量切换（见 :doc:`guides/libero`）。
 
 评测架构
 --------
@@ -152,6 +154,8 @@ SGLang 服务评测指南
         - BEHAVIOR-1K 家居任务评测配置。
       * - ``evaluations/bench2dex/``
         - Bench2Dex Task22 与 Task64 评测配置（单通道通过 ``evaluations/run_eval.sh`` 运行，四通道批量评测通过 ``evaluations/bench2dex/run_all_channels.py`` 运行）。
+      * - ``evaluations/dexjoco/``
+        - DexJoCo 灵巧操作评测配置。
       * - ``evaluations/geniesim/``
         - GenieSim 服务化仿真评测配置。
       * - ``evaluations/libero/``
@@ -191,7 +195,7 @@ SGLang 服务评测指南
       :link: reference/cli
       :link-type: doc
 
-      ``run_eval.sh`` 用法与 Hydra 覆盖。
+      ``rlinf eval`` 用法与 Hydra 覆盖。
 
    .. grid-item-card:: 模型
       :link: reference/models

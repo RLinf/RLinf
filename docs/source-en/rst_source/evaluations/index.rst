@@ -30,7 +30,7 @@ Get Started
 Supported Benchmarks
 --------------------
 
-The matrix below covers benchmarks with ready-to-run configs under ``evaluations/`` launched via ``evaluations/run_eval.sh``.
+The matrix below covers benchmarks with ready-to-run configs under ``evaluations/`` launched via ``rlinf eval``.
 
 .. list-table::
    :header-rows: 1
@@ -122,7 +122,9 @@ Dedicated guides for world-action models served through RLinf's SGLang embodied 
 
 .. note::
 
-   **Config fallback:** If ``evaluations/<benchmark>/<config>.yaml`` does not exist, ``run_eval.sh`` falls back to ``examples/embodiment/config/`` for eval-ready configs that define ``rollout.model`` (with ``model_type`` and ``num_action_chunks``). To evaluate a training-only config that defines only ``actor.model``, rebind ``@rollout.model`` per :doc:`reference/configuration`. Standard LIBERO, LIBERO-PRO, and LIBERO-PLUS are switched via environment variables (see :doc:`guides/libero`).
+   **Config fallback:** If ``evaluations/<benchmark>/<config>.yaml`` does not exist, ``rlinf eval`` falls back to ``examples/embodiment/config/`` for eval-ready configs defining ``rollout.model``.
+
+   To evaluate a training-only config that defines only ``actor.model``, rebind the model preset to ``@rollout.model`` per :doc:`reference/configuration`. Standard LIBERO, LIBERO-PRO, and LIBERO-PLUS are switched via environment variables (see :doc:`guides/libero`).
 
 Evaluation Architecture
 -----------------------
@@ -152,6 +154,8 @@ The evaluation runner coordinates env workers and rollout workers over channels 
         - BEHAVIOR-1K household evaluation configs.
       * - ``evaluations/bench2dex/``
         - Bench2Dex Task22 and Task64 configs (single-channel runs via ``evaluations/run_eval.sh``; four-channel batch evaluation via ``evaluations/bench2dex/run_all_channels.py``).
+      * - ``evaluations/dexjoco/``
+        - DexJoCo dexterous manipulation evaluation configs.
       * - ``evaluations/geniesim/``
         - GenieSim server-backed evaluation configs.
       * - ``evaluations/libero/``
@@ -191,7 +195,7 @@ Reference
       :link: reference/cli
       :link-type: doc
 
-      ``run_eval.sh`` usage and Hydra overrides.
+      ``rlinf eval`` usage and Hydra overrides.
 
    .. grid-item-card:: Models
       :link: reference/models

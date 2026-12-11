@@ -61,7 +61,7 @@ RealWorld 评测
 安装与运行
 ----------
 
-中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
+中国大陆用户在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
 
 .. tab-set::
 
@@ -74,13 +74,14 @@ RealWorld 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **2. 在 GPU head 节点启动评测**
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh realworld realworld_pnp_eval \
+         rlinf eval realworld_pnp_eval \
            rollout.model.model_path=./pi0-model \
            runner.ckpt_path=./full_weights.pt
 
@@ -93,13 +94,14 @@ RealWorld 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **2. 启动评测**
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh realworld realworld_eval \
+         rlinf eval realworld_eval \
            rollout.model.model_path=./pi0-sft-model
 
    .. tab-item:: 单机双臂 RTC（π₀.₅）
@@ -111,13 +113,14 @@ RealWorld 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **2. 启动评测**
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh realworld realworld_dual_franka_pi05_RTC \
+         rlinf eval realworld_dual_franka_pi05_RTC \
            rollout.model.model_path=./pi05-dual-franka
 
 .. _realworld-eval-config:

@@ -34,24 +34,27 @@ RLinf 是一个灵活且可扩展的开源框架，专为具身智能和智能�
 
 ## 快速开始
 
-使用 `requirements/install.sh` 本地安装（如需保留多套模型与环境组合，追加 `--venv <dir>`；也可前往 [Docker Hub](https://hub.docker.com/r/rlinf/rlinf) 拉取预构建镜像）：
+先安装轻量级 `rlinf-cli` 启动器，再用 `rlinf` 创建环境并启动训练（保留多套模型与环境组合时追加 `--venv <dir>`；预构建镜像见 [Docker Hub](https://hub.docker.com/r/rlinf/rlinf)）：
 
 ```bash
 git clone https://github.com/RLinf/RLinf.git && cd RLinf
-bash requirements/install.sh embodied --env maniskill_libero && source .venv/bin/activate
-bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp
+pip install rlinf-cli
+rlinf install embodied --env maniskill_libero
+rlinf train maniskill_ppo_mlp
 ```
 
-上述命令会在单张 GPU 上启动 ManiSkill3 PPO MLP 训练。接下来可以阅读 [快速熟悉 RLinf](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/start/walkthrough.html) 了解框架与仓库结构，或直接浏览 [具身示例](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/index.html) 与 [智能体示例](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/agentic/index.html)。
+上述命令会在单张 GPU 上启动 ManiSkill3 PPO MLP 训练，`rlinf` 会自动识别 `.venv` 并加载其环境变量，无需手动 `source .venv/bin/activate`。运行 `rlinf list` 可浏览配方，`rlinf doctor` 可检查本地环境。接下来可以阅读 [快速熟悉 RLinf](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/start/walkthrough.html) 了解框架与仓库结构，或直接浏览 [具身示例](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/index.html) 与 [智能体示例](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/agentic/index.html)。
 
 ## 最新动态
 
 - [2026/12] 🔥 RLinf 接入 [Bench2Dex](https://github.com/Bench2Dex/Bench2Dex) 灵巧手操作基准，支持在 Isaac Sim 并行环境中用 PPO、异步 PPO 和 GRPO 训练 π₀.₅ policy 并执行四通道泛化评测；Task64 在 4 卡 16 环境下评测吞吐达官方单卡实现的 4.59×–5.78×，Task22 固定场景 PPO 独立评测成功率达 100%。文档：[Bench2Dex](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/bench2dex.html)。
+- [2026/12] 🔥 RLinf 支持运行期弹性扩缩容与容错：训练中途可动态增减 worker、加入新 Ray 节点，worker、通信组或数据通道崩溃后也能自动恢复，无需重启作业。文档：[弹性扩缩容与容错指南](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/guides/elastic_scaling.html)、[弹性扩缩容与容错原理](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/concepts/elastic_scaling.html)。
+- [2026/12] 🔥 RLinf 推出 `rlinf` 命令行工具（`pip install rlinf-cli`），用统一命令管理环境、浏览配方，并启动训练、评测与数据采集。文档：[CLI 参考](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/reference/cli.html)。
+- [2026/12] 🔥 RLinf 支持 UR5e 笛卡尔空间演示数据采集、OpenPI π₀.₅ 监督微调和真机评测。文档：[UR5e](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/ur5e.html)。
 - [2026/12] 🔥 RLinf 支持用 FSDP2 在 LIBERO 上全参数微调 OpenWAM。文档：[OpenWAM SFT](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/sft_openwam.html)。
 - [2026/12] 🔥 RLinf 支持在 LIBERO 上用 DiffusionART 训练 OpenPI π₀，提供自然锚点和状态聚类两种分组方式。使用自然锚点分组训练单任务，第 50 轮 Object 0 达 99.3% ± 1.2%，LIBERO Spatial 10 个任务中有 8 个达到 86.0%–100.0%；Spatial 全部 10 个任务联合训练第 200 轮，自然锚点达到 74.0%（峰值 75.0%），状态聚类达到 72.6%（峰值 77.6%）。文档：[LIBERO DiffusionART](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/diffusion_art.html#diffusion-art-libero)。
 - [2026/12] 🔥 RLinf 支持在 RoboDojo 和 RoboLab 上用 PPO 训练 OpenPI π₀.₅。文档：[RoboDojo](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/robodojo.html)、[RoboLab](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/robolab.html)。
 - [2026/12] 🔥 RLinf 支持双臂 ARX X5 的监督微调与真机评估：基于 20 维双臂 TCP rotation-6D 动作（action horizon 20）训练 OpenPI π₀.₅，并可用 Pico 打分评估，支持单工作站或两节点 Ray 集群。文档：[ARX X5](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/arx5.html)。
-- [2026/11] 🔥 RLinf 支持 UR5e 笛卡尔空间演示数据采集、OpenPI π₀.₅ 监督微调和真机评测。文档：[UR5e](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/ur5e.html)。
 - [2026/11] 🔥 RLinf 支持 SuperMimic，在 MuJoCo Warp 中用可微世界模型训练 Unitree G1 全身动作跟踪 policy，并集成多卡 FSDP2、CUDAGraph 与 bf16 混合精度优化。在 NVIDIA A800 上，相较官方单卡实现（0.515 秒/更新），RLinf 单卡吞吐提升至 **1.34 倍**（0.383 秒/更新），4 卡提升至 **2.27 倍**（0.227 秒/更新，约 23 分钟完成 6000 次更新）；在 40 条 LAFAN1 片段上性能与论文对齐，归一化回报达 **0.856**（论文为 0.82）且 **0** 摔倒。文档：[SuperMimic](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/supermimic.html)。
 - [2026/11] 🔥 RLinf 新增 FlexRLT，可直接用冻结 VLA 的特征训练小型 actor 和 critic，并分别选择特征表示、网络、AC/TD3 算法及 STEAM 门控。文档：[FlexRLT](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/flexrlt.html)。
 - [2026/11] 🔥 RLinf 支持在 [DexJoCo](https://github.com/brave-eai/dexjoco) 灵巧操作基准上用 SFT 和 PPO 训练 CNN 和 π₀.₅ policy。PPO 将 π₀.₅ 在 `water_plant` 上的成功率从 SFT 后的 78.1% 提升至 98.4%。文档：[基于 DexJoCo 的强化学习训练](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/dexjoco.html)。
@@ -168,6 +171,8 @@ bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp
 RLinf具有高度灵活性，可支持多种强化学习训练工作流（PPO、GRPO、SAC等），同时隐藏了分布式编程的复杂性。用户无需修改代码即可轻松将强化学习训练扩展至大量GPU节点，满足强化学习训练日益增长的计算需求。
 
 这种高灵活性使 RLinf 能够探索更高效的调度与执行模式。在具身强化学习中，混合执行模式的吞吐量可达现有框架的 **2.434** 倍。
+
+RLinf 同时支持[运行期弹性扩缩容与容错](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/guides/elastic_scaling.html)：训练中途可动态增减 GPU 和节点，单个 worker 或数据通道故障后自动恢复，无需重启整个作业。
 
 ### 训练与 Rollout 引擎
 

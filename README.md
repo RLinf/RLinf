@@ -35,24 +35,27 @@ RLinf is a flexible and scalable open-source RL infrastructure designed for Embo
 
 ## Quick Start
 
-Install locally with `requirements/install.sh` (pass `--venv <dir>` when keeping separate model/env stacks, or pull a prebuilt image from [Docker Hub](https://hub.docker.com/r/rlinf/rlinf)):
+Install the lightweight `rlinf-cli` launcher once, then use `rlinf` to create environments (pass `--venv <dir>` to keep multiple stacks side by side) and launch runs (prebuilt images are on [Docker Hub](https://hub.docker.com/r/rlinf/rlinf)):
 
 ```bash
 git clone https://github.com/RLinf/RLinf.git && cd RLinf
-bash requirements/install.sh embodied --env maniskill_libero && source .venv/bin/activate
-bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp
+pip install rlinf-cli
+rlinf install embodied --env maniskill_libero
+rlinf train maniskill_ppo_mlp
 ```
 
-That launches ManiSkill3 PPO MLP training on one GPU. Next, read the [RLinf Walkthrough](https://rlinf.readthedocs.io/en/latest/rst_source/start/walkthrough.html) for a visual tour of the framework and repo layout, or browse the [Embodied Examples](https://rlinf.readthedocs.io/en/latest/rst_source/examples/index.html) and [Agentic Examples](https://rlinf.readthedocs.io/en/latest/rst_source/examples/agentic/index.html).
+That launches ManiSkill3 PPO MLP training on one GPU — `rlinf` detects `.venv` automatically with no manual `source .venv/bin/activate`. Run `rlinf list` to browse recipes or `rlinf doctor` to check your environment. Next, read the [RLinf Walkthrough](https://rlinf.readthedocs.io/en/latest/rst_source/start/walkthrough.html) for a visual tour of the framework and repo layout, or browse the [Embodied Examples](https://rlinf.readthedocs.io/en/latest/rst_source/examples/index.html) and [Agentic Examples](https://rlinf.readthedocs.io/en/latest/rst_source/examples/agentic/index.html).
 
 ## What's NEW!
 
 - [2026/12] 🔥 RLinf supports [Bench2Dex](https://github.com/Bench2Dex/Bench2Dex) for parallel π₀.₅ dexterous manipulation training (PPO, Async PPO, GRPO) and four-channel generalization evaluation in Isaac Sim, reaching 4.59×–5.78× evaluation throughput on Task64 with 4 GPUs (16 envs) over the single-GPU reference and 100% evaluation success on fixed-scene Task22 PPO. Doc: [Bench2Dex](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/bench2dex.html).
+- [2026/12] 🔥 RLinf supports runtime elastic scaling and fault tolerance: scale worker groups up or down during a run, add Ray nodes without restarting training, and recover crashed workers, collectives, and channels automatically. Docs: [Elastic Scaling and Fault Tolerance Guide](https://rlinf.readthedocs.io/en/latest/rst_source/guides/elastic_scaling.html), [Elastic Scaling and Fault Tolerance Concepts](https://rlinf.readthedocs.io/en/latest/rst_source/concepts/elastic_scaling.html).
+- [2026/12] 🔥 Introducing the `rlinf` CLI (`pip install rlinf-cli`): manage environments, browse recipes, and launch training, evaluation, or data collection from one command. Doc: [CLI Reference](https://rlinf.readthedocs.io/en/latest/rst_source/reference/cli.html).
+- [2026/12] 🔥 RLinf supports UR5e Cartesian-space demonstration collection, OpenPI π₀.₅ supervised fine-tuning, and real-world evaluation. Doc: [UR5e](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/ur5e.html).
 - [2026/12] 🔥 RLinf supports full-parameter OpenWAM SFT on LIBERO with FSDP2. Doc: [OpenWAM SFT](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/sft_openwam.html).
 - [2026/12] 🔥 RLinf supports DiffusionART for OpenPI π₀ on LIBERO with natural-anchor and state-cluster grouping. With natural-anchor grouping at round 50, single-task Object 0 reaches 99.3% ± 1.2% and 8 of 10 LIBERO Spatial tasks reach 86.0%–100.0%; on joint ten-task Spatial training at round 200, natural anchor reaches 74.0% (peak 75.0%) and state clusters reach 72.6% (peak 77.6%). Doc: [DiffusionART on LIBERO](https://rlinf.readthedocs.io/en/latest/rst_source/examples/diffusion_art.html#diffusion-art-libero).
 - [2026/12] 🔥 RLinf supports PPO training on RoboDojo and RoboLab with OpenPI π₀.₅. Docs: [RoboDojo](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/robodojo.html), [RoboLab](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/robolab.html).
 - [2026/12] 🔥 RLinf supports SFT and real-robot evaluation for dual-arm ARX X5 with OpenPI π₀.₅: training on 20-D dual-arm TCP rotation-6D actions (action horizon 20), and PICO-scored evaluation on a single workstation or a two-node Ray cluster. Doc: [ARX X5](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/arx5.html).
-- [2026/11] 🔥 RLinf supports UR5e Cartesian-space demonstration collection, OpenPI π₀.₅ supervised fine-tuning, and real-world evaluation. Doc: [UR5e](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/ur5e.html).
 - [2026/11] 🔥 RLinf supports SuperMimic for Unitree G1 whole-body motion tracking with a differentiable world model in MuJoCo Warp, including multi-GPU FSDP2 scaling, CUDA graphs, and bf16 mixed precision. On NVIDIA A800, it reaches **1.34×** throughput on 1 GPU (0.383 s vs. 0.515 s/update) and **2.27×** on 4 GPUs (0.227 s/update, 6000 updates in ~23 min) over the official single-GPU code, and reaches **0.856** normalized return on 40 LAFAN1 clips (paper: 0.82) with **0** falls. Doc: [SuperMimic](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/supermimic.html).
 - [2026/11] 🔥 RLinf supports FlexRLT: train a compact actor-critic from frozen VLA features, with configurable heads, AC/TD3 updates, and STEAM routing. Doc: [FlexRLT](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/flexrlt.html).
 - [2026/11] 🔥 RLinf supports SFT and PPO for CNN and π₀.₅ policies on the [DexJoCo](https://github.com/brave-eai/dexjoco) dexterous manipulation benchmark. PPO raises the π₀.₅ success rate on `water_plant` from 78.1% after SFT to 98.4%. Doc: [RL with DexJoCo](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/dexjoco.html).
@@ -169,6 +172,8 @@ That launches ManiSkill3 PPO MLP training on one GPU. Next, read the [RLinf Walk
 RLinf has high flexibility to support diverse RL training workflows (PPO, GRPO, SAC and so on), while hiding the complexity of distributed programming. Users can easily scale RL training to a large number of GPU nodes without modifying code, meeting the increasing demand of computation for RL training.
 
 The high flexibility allows RLinf to explore more efficient scheduling and execution. The hybrid execution mode for embodied RL achieves up to **2.434×** throughput compared to existing frameworks.
+
+RLinf also supports [runtime elastic scaling and fault tolerance](https://rlinf.readthedocs.io/en/latest/rst_source/guides/elastic_scaling.html): jobs can add or remove GPUs and nodes mid-run and recover from worker or channel crashes without restarting training.
 
 ### Training and Inference Engines
 

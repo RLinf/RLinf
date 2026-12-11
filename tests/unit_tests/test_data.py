@@ -4087,7 +4087,7 @@ def test_multistep_rollout_decoupled_eval_service_stops_and_cancels_inflight_get
         worker._timer_metrics = {}
         worker._world_size = 2
         worker._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
-        worker._manager_proxy = None
+        worker._worker_manager = None
         worker.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
         worker.env_decoupled_mode = True
         worker.enable_offload = True
@@ -4226,7 +4226,7 @@ def test_decoupled_step_caps_receive_so_odd_shares_never_overshoot(monkeypatch):
     rollout.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
     rollout._world_size = 3
     rollout._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
-    rollout._manager_proxy = None
+    rollout._worker_manager = None
     rollout.batch_router = {"policy": []}
     rollout.train_batch_size = 32
     rollout.rollout_queue_size = 2
@@ -4368,7 +4368,7 @@ def test_decoupled_two_rollout_ranks_isolate_steps_and_deliver_finals(monkeypatc
         worker._rank = rank
         worker._world_size = 2
         worker._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
-        worker._manager_proxy = None
+        worker._worker_manager = None
         worker.batch_router = {"policy": []}
         worker.train_batch_size = 2
         worker.rollout_queue_size = 1
@@ -4481,7 +4481,7 @@ def test_decoupled_nonzero_resume_syncs_step_through_async_runners(monkeypatch):
     rollout.hf_model = SimpleNamespace()
     rollout._world_size = 1
     rollout._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
-    rollout._manager_proxy = None
+    rollout._worker_manager = None
     rollout.batch_router = {"policy": []}
     rollout.train_batch_size = 1
     rollout.rollout_queue_size = 1
@@ -4631,7 +4631,7 @@ def test_decoupled_gather_returns_a_partial_batch_at_the_deadline():
     rollout.batch_router = {"policy": []}
     rollout._world_size = 2
     rollout._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
-    rollout._manager_proxy = None
+    rollout._worker_manager = None
     channel = _PartialGatherChannel()
 
     async def _gather():
@@ -6762,7 +6762,7 @@ def test_env_receives_actions_and_feedback_in_both_modes(
     env._supplied_actions = {3: supplied_actions} if mode == "eval" else {}
     env._rank, env._world_size = 0, 1
     env._worker_address = SimpleNamespace(root_group_name="EnvGroup")
-    env._manager_proxy = SimpleNamespace(
+    env._worker_manager = SimpleNamespace(
         get_worker_info=lambda _address: SimpleNamespace(group_world_size=rollout_ranks)
     )
     env.batch_router = {}
@@ -8664,7 +8664,10 @@ def test_collect_launcher_sigint(tmp_path):
                 import ray
 
                 import rlinf.envs.real as real
-                from rlinf.scheduler.worker.worker_group import WorkerGroupFuncResult
+                from rlinf.scheduler.worker.worker_group import (
+                    WorkerGroup,
+                    WorkerGroupFuncResult,
+                )
 
                 real.RealWorldEnv = object
                 from examples.embodiment.collect_real_data import DataCollector, _run_collection
@@ -8720,10 +8723,19 @@ def test_collect_launcher_sigint(tmp_path):
                     )
                     try:
                         actor = SimulatedCollector.remote()
+                        group = WorkerGroup(DataCollector, (), {})
 
                         def handle(method):
                             return WorkerGroupFuncResult(
-                                None, [method.remote()], "collection", "test"
+                                group,
+                                {0: method.remote()},
+                                "collection",
+                                "test",
+                                [0],
+                                (),
+                                {},
+                                0,
+                                0,
                             )
 
                         _run_collection(

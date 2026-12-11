@@ -197,7 +197,7 @@ LLM 推理任务的配置与具身任务的配置有相似之处。
 
 .. code-block:: bash
 
-   bash examples/agent/searchr1/run_train.sh train_qwen2.5_ppo
+   rlinf train searchr1/train_qwen2.5_ppo
 
 4. 注意事项
 -----------

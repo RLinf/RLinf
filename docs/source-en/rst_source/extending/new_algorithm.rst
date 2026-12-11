@@ -342,11 +342,11 @@ Choose whether to add your algorithm inside the RLinf repository or load it from
       .. code-block:: bash
 
          # Embodied
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp \
+         rlinf train maniskill_ppo_mlp \
            algorithm.adv_type=centered_reward algorithm.loss_type=clipped_pg
 
          # Reasoning / LLM (prefix keys absent from the base YAML with +)
-         bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-grpo-fsdp \
+         rlinf train qwen2.5-1.5b-grpo-fsdp \
            algorithm.loss_type=gspo_example \
            algorithm.loss_agg_func=seq-mean-token-sum-norm \
            +algorithm.loss_agg_norm_constant=1024
@@ -367,11 +367,11 @@ Choose whether to add your algorithm inside the RLinf repository or load it from
 
          export RLINF_EXT_MODULE=my_pkg.rlinf_ext
          # Embodied
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp \
+         rlinf train maniskill_ppo_mlp \
            algorithm.adv_type=centered_reward algorithm.loss_type=clipped_pg
 
          # Reasoning / LLM (prefix keys absent from the base YAML with +)
-         bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-grpo-fsdp \
+         rlinf train qwen2.5-1.5b-grpo-fsdp \
            algorithm.loss_type=gspo_example \
            algorithm.loss_agg_func=seq-mean-token-sum-norm \
            +algorithm.loss_agg_norm_constant=1024

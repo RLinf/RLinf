@@ -85,8 +85,9 @@ RoboDojo 支持 Linux x86_64 与 NVIDIA CUDA GPU（暂不支持纯 CPU、macOS �
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          export ROBODOJO_ASSETS_ROOT=$PWD/data/robodojo
-         bash requirements/install.sh embodied --model openpi --env robodojo && source .venv/bin/activate
+         rlinf install embodied --model openpi --env robodojo && source .venv/bin/activate
 
       **2. 下载资源与模型**
 
@@ -133,7 +134,7 @@ RoboDojo 支持 Linux x86_64 与 NVIDIA CUDA GPU（暂不支持纯 CPU、macOS �
       .. code-block:: bash
 
          export ROBODOJO_ASSETS_ROOT=$PWD/data/robodojo
-         bash examples/embodiment/run_embodiment.sh \
+         rlinf train \
            robodojo_put_bottles_into_dustbin_ppo_openpi_pi05 \
            actor.model.model_path="$ROBODOJO_ASSETS_ROOT/ckpt/RoboDojo/Pi_05_robodojo_arx_x5"
 
@@ -142,8 +143,7 @@ RoboDojo 支持 Linux x86_64 与 NVIDIA CUDA GPU（暂不支持纯 CPU、macOS �
       .. code-block:: bash
 
          export ROBODOJO_ASSETS_ROOT=$PWD/data/robodojo
-         bash evaluations/run_eval.sh robodojo \
-           robodojo_put_bottles_into_dustbin_pi05_eval \
+         rlinf eval robodojo_put_bottles_into_dustbin_pi05_eval \
            rollout.model.model_path="$ROBODOJO_ASSETS_ROOT/ckpt/RoboDojo/Pi_05_robodojo_arx_x5"
 
       日志与 TensorBoard 事件写入 ``logs/<timestamp>-<config_name>/``。
@@ -160,8 +160,9 @@ RoboDojo 支持 Linux x86_64 与 NVIDIA CUDA GPU（暂不支持纯 CPU、macOS �
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          export ROBODOJO_ASSETS_ROOT=$PWD/data/robodojo
-         bash requirements/install.sh embodied --env robodojo && source .venv/bin/activate
+         rlinf install embodied --env robodojo && source .venv/bin/activate
 
       **2. 下载资源**
 
