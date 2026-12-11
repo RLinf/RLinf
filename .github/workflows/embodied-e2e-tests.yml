@@ -2085,13 +2085,13 @@ jobs:
       - name: Create Bench2Dex OpenPI environment
         timeout-minutes: 90
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export BENCH2DEX_PATH=/workspace/dataset/bench2dex/Bench2Dex
           export BENCH2DEX_ISAACLAB_PATH=/workspace/dataset/bench2dex/isaaclab
-          bash requirements/install.sh embodied --model openpi --env bench2dex
+          python3 -m rlinf.cli install embodied --model openpi --env bench2dex
 
       - name: Bench2Dex synchronous PPO test
         timeout-minutes: 30

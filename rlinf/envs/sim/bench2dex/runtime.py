@@ -743,20 +743,47 @@ class Bench2DexRuntime:
                 break
         return transitions
 
+    @staticmethod
+    def _detach_camera_annotators(camera_rig) -> None:
+        """Detach Replicator annotators while their OmniGraph nodes still exist."""
+        for cam_id, cam in list(camera_rig._cameras.items()):
+            render_paths = list(getattr(cam, "_render_product_paths", None) or [])
+            registry = getattr(cam, "_rep_registry", None)
+            if not registry:
+                continue
+            for annotators in list(registry.values()):
+                for annotator, render_path in zip(list(annotators), render_paths):
+                    try:
+                        annotator.detach([render_path])
+                    except Exception as exc:
+                        get_logger().debug(
+                            "Failed to detach Bench2Dex camera annotator %s: %s",
+                            cam_id,
+                            exc,
+                        )
+            registry.clear()
+
     def _clear_scene(self) -> None:
-        rigs = (self.camera_rig, self.contact_reader)
-        has_camera_rig = self.camera_rig is not None
+        camera_rig = self.camera_rig
+        contact_reader = self.contact_reader
         self.camera_rig = self.contact_reader = None
         try:
-            if has_camera_rig:
-                # Replicator registers CameraRig HydraTextures in the default
-                # context; clear them before CameraRig.close() deletes the prims.
-                import omni.replicator.core as rep
+            if camera_rig is not None:
+                # Detach Replicator annotators before destroying default-context
+                # HydraTextures so SyntheticData._activatedNodePaths is cleared
+                # while OmniGraph nodes still exist, then let CameraRig.close()
+                # remove the remaining USD prims and caches.
+                try:
+                    self._detach_camera_annotators(camera_rig)
+                finally:
+                    import omni.replicator.core as rep
 
-                rep.vp_manager.destroy_hydra_textures()
+                    rep.vp_manager.destroy_hydra_textures()
         finally:
             try:
-                _close_all(rig for rig in rigs if rig is not None)
+                _close_all(
+                    rig for rig in (camera_rig, contact_reader) if rig is not None
+                )
             finally:
                 self._clear_scene_prims()
 

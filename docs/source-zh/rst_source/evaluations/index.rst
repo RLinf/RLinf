@@ -153,7 +153,7 @@ SGLang 服务评测指南
       * - ``evaluations/behavior/``
         - BEHAVIOR-1K 家居任务评测配置。
       * - ``evaluations/bench2dex/``
-        - Bench2Dex Task22 与 Task64 评测配置（单通道通过 ``evaluations/run_eval.sh`` 运行，四通道批量评测通过 ``evaluations/bench2dex/run_all_channels.py`` 运行）。
+        - Bench2Dex Task22 与 Task64 评测配置（单通道通过 ``rlinf eval`` 运行，四通道批量评测通过 ``evaluations/bench2dex/run_all_channels.py`` 运行）。
       * - ``evaluations/dexjoco/``
         - DexJoCo 灵巧操作评测配置。
       * - ``evaluations/geniesim/``

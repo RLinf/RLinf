@@ -1968,7 +1968,7 @@ def test_bench2dex_run_all_channels_multi_chunk_and_fail_fast(tmp_path, monkeypa
     assert tsv_lines[2].startswith("cov\tfailed\t")
 
 
-def test_bench2dex_clear_scene_destroys_default_hydra_textures_before_camera_close(
+def test_bench2dex_clear_scene_detaches_annotators_then_destroys_hydra_textures(
     monkeypatch,
 ):
     import sys
@@ -1992,9 +1992,19 @@ def test_bench2dex_clear_scene_destroys_default_hydra_textures_before_camera_clo
     monkeypatch.setitem(sys.modules, "omni.replicator", rep_pkg)
     monkeypatch.setitem(sys.modules, "omni.replicator.core", rep_core)
 
+    annotator = types.SimpleNamespace(
+        detach=lambda paths: events.append(("annotator.detach", list(paths)))
+    )
+    registry = {"rgb": [annotator]}
+    cam = types.SimpleNamespace(
+        _render_product_paths=["/Render/OmniverseKit/HydraTextures/Replicator"],
+        _rep_registry=registry,
+    )
+
     rt = object.__new__(Bench2DexRuntime)
     rt.camera_rig = types.SimpleNamespace(
-        close=lambda: events.append(("camera_rig.close",))
+        _cameras={"cam0": cam},
+        close=lambda: events.append(("camera_rig.close",)),
     )
     rt.contact_reader = types.SimpleNamespace(
         close=lambda: events.append(("contact_reader.close",))
@@ -2002,7 +2012,9 @@ def test_bench2dex_clear_scene_destroys_default_hydra_textures_before_camera_clo
     rt.runtime = None
     rt._clear_scene()
 
+    assert registry == {}
     assert events == [
+        ("annotator.detach", ["/Render/OmniverseKit/HydraTextures/Replicator"]),
         ("destroy_hydra_textures", (), {}),
         ("camera_rig.close",),
         ("contact_reader.close",),

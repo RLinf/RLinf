@@ -153,7 +153,7 @@ The evaluation runner coordinates env workers and rollout workers over channels 
       * - ``evaluations/behavior/``
         - BEHAVIOR-1K household evaluation configs.
       * - ``evaluations/bench2dex/``
-        - Bench2Dex Task22 and Task64 configs (single-channel runs via ``evaluations/run_eval.sh``; four-channel batch evaluation via ``evaluations/bench2dex/run_all_channels.py``).
+        - Bench2Dex Task22 and Task64 configs (single-channel runs via ``rlinf eval``; four-channel batch evaluation via ``evaluations/bench2dex/run_all_channels.py``).
       * - ``evaluations/dexjoco/``
         - DexJoCo dexterous manipulation evaluation configs.
       * - ``evaluations/geniesim/``

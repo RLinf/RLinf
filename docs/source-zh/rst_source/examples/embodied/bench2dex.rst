@@ -85,8 +85,8 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env bench2dex
-         source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env bench2dex && source .venv/bin/activate
 
       激活 ``.venv`` 会自动导出 ``BENCH2DEX_PATH``\ （Bench2Dex 源码目录）和 Isaac Sim EULA 环境变量。
 
@@ -130,7 +130,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
          export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
          export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/22_tool_box_loading/origin-generalization"
          export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task22"
-         bash examples/embodiment/run_embodiment.sh bench2dex_task22_critic_warmup_openpi_pi05 \
+         rlinf train bench2dex_task22_critic_warmup_openpi_pi05 \
            runner.logger.log_path="$PWD/results/task22-warmup"
 
       预热会在 ``./results/task22-warmup/`` 下写入 TensorBoard 日志和第 10 轮 checkpoint。预热结束后，用 ``runner.ckpt_path`` 加载本地保存的 ``full_weights.pt`` 启动 PPO，训练会重新初始化优化器：
@@ -140,7 +140,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
          export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
          export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/22_tool_box_loading/origin-generalization"
          export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task22"
-         bash examples/embodiment/run_embodiment.sh bench2dex_task22_ppo_openpi_pi05 \
+         rlinf train bench2dex_task22_ppo_openpi_pi05 \
            runner.ckpt_path="$PWD/results/task22-warmup/bench2dex_task22_critic_warmup_openpi_pi05/checkpoints/global_step_10/actor/model_state_dict/full_weights.pt"
 
       PPO 共运行 190 轮，每 10 轮验证并保存一次 checkpoint。日志与 checkpoint 写入 ``./logs/``，可在 TensorBoard 中确认 ``env/success_once`` 和 ``eval/success_once`` 正常更新。
@@ -168,8 +168,8 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env bench2dex
-         source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env bench2dex && source .venv/bin/activate
 
       激活 ``.venv`` 会自动导出 ``BENCH2DEX_PATH``\ （Bench2Dex 源码目录）和 Isaac Sim EULA 环境变量。
 
@@ -211,7 +211,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
          export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
          export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/64_sports_ball_cup_sort/origin-generalization"
          export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task64"
-         bash examples/embodiment/run_embodiment.sh bench2dex_task64_ppo_openpi_pi05 \
+         rlinf train bench2dex_task64_ppo_openpi_pi05 \
            runner.logger.log_path="$PWD/results/task64-ppo"
 
       PPO 会在 ``./results/task64-ppo/`` 下写入 TensorBoard 日志与 checkpoint（模型权重位于 ``./results/task64-ppo/bench2dex_task64_ppo_openpi_pi05/checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``），可在 TensorBoard 中确认 rollout 正常推进并查看 ``env/success_once``。
@@ -229,14 +229,14 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
            bench2dex_task64_openpi_pi05_eval --output-root ./results/task64-eval \
            --gpu-id 0,1,2,3 --num-envs 16 --num-episodes 50
 
-评测转换后的基础权重无需额外覆盖模型配置。由于 RL 训练产出的 ``full_weights.pt`` 不包含归一化统计文件，评测训练 checkpoint 时须按下例同时指定权重路径和基础 ``norm_stats.json``，既可追加给 ``run_all_channels``，也可通过 ``evaluations/run_eval.sh`` 评测单个通道：
+评测转换后的基础权重无需额外覆盖模型配置。由于 RL 训练产出的 ``full_weights.pt`` 不包含归一化统计文件，评测训练 checkpoint 时须按下例同时指定权重路径和基础 ``norm_stats.json``，既可追加给 ``run_all_channels``，也可通过 ``rlinf eval`` 评测单个通道：
 
 .. code-block:: bash
 
    export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
    export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/64_sports_ball_cup_sort/origin-generalization"
    export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task64"
-   bash evaluations/run_eval.sh bench2dex bench2dex_task64_openpi_pi05_eval \
+   rlinf eval bench2dex_task64_openpi_pi05_eval \
      rollout.model.model_path="$PWD/results/task64-ppo/bench2dex_task64_ppo_openpi_pi05/checkpoints/global_step_40/actor/model_state_dict/full_weights.pt" \
      +rollout.model.openpi_data.norm_stats_path="$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json"
 
@@ -259,7 +259,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
 
 .. dropdown:: 其他训练配置（异步 PPO 与 GRPO）
 
-   异步 PPO 使用 ``examples/embodiment/run_async.sh``，GRPO 使用 ``examples/embodiment/run_embodiment.sh``，传入下表对应的配置名即可切换算法。这些配置复用对应任务标签页导出的环境变量，直接从 ``$BENCH2DEX_PI05_PATH`` 启动，无需 critic 预热 checkpoint：
+   异步 PPO 使用 ``rlinf train --async <配置名>``，GRPO 使用 ``rlinf train <配置名>``，传入下表对应的配置名即可切换算法。这些配置复用对应任务标签页导出的环境变量，直接从 ``$BENCH2DEX_PI05_PATH`` 启动，无需 critic 预热 checkpoint：
 
    .. list-table::
       :header-rows: 1

@@ -85,8 +85,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env bench2dex
-         source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env bench2dex && source .venv/bin/activate
 
       Activating ``.venv`` automatically exports ``BENCH2DEX_PATH`` (the cloned Bench2Dex checkout) and the Isaac Sim EULA flags.
 
@@ -130,7 +130,7 @@ Setup and Run
          export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
          export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/22_tool_box_loading/origin-generalization"
          export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task22"
-         bash examples/embodiment/run_embodiment.sh bench2dex_task22_critic_warmup_openpi_pi05 \
+         rlinf train bench2dex_task22_critic_warmup_openpi_pi05 \
            runner.logger.log_path="$PWD/results/task22-warmup"
 
       Warmup writes TensorBoard logs and the step-10 checkpoint under ``./results/task22-warmup/``. After warmup completes, start PPO from the saved local ``full_weights.pt`` with a fresh optimizer:
@@ -140,7 +140,7 @@ Setup and Run
          export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
          export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/22_tool_box_loading/origin-generalization"
          export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task22"
-         bash examples/embodiment/run_embodiment.sh bench2dex_task22_ppo_openpi_pi05 \
+         rlinf train bench2dex_task22_ppo_openpi_pi05 \
            runner.ckpt_path="$PWD/results/task22-warmup/bench2dex_task22_critic_warmup_openpi_pi05/checkpoints/global_step_10/actor/model_state_dict/full_weights.pt"
 
       PPO runs for 190 epochs, validating and saving a checkpoint every 10 epochs. Logs and checkpoints go to ``./logs/``; confirm ``env/success_once`` and ``eval/success_once`` update in TensorBoard.
@@ -168,8 +168,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env bench2dex
-         source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env bench2dex && source .venv/bin/activate
 
       Activating ``.venv`` automatically exports ``BENCH2DEX_PATH`` (the cloned Bench2Dex checkout) and the Isaac Sim EULA flags.
 
@@ -211,7 +211,7 @@ Setup and Run
          export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
          export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/64_sports_ball_cup_sort/origin-generalization"
          export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task64"
-         bash examples/embodiment/run_embodiment.sh bench2dex_task64_ppo_openpi_pi05 \
+         rlinf train bench2dex_task64_ppo_openpi_pi05 \
            runner.logger.log_path="$PWD/results/task64-ppo"
 
       PPO writes TensorBoard logs and checkpoints under ``./results/task64-ppo/`` (model weights at ``./results/task64-ppo/bench2dex_task64_ppo_openpi_pi05/checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``); confirm rollouts start and ``env/success_once`` updates in TensorBoard.
@@ -229,14 +229,14 @@ Setup and Run
            bench2dex_task64_openpi_pi05_eval --output-root ./results/task64-eval \
            --gpu-id 0,1,2,3 --num-envs 16 --num-episodes 50
 
-Evaluating the converted base checkpoint needs no model overrides. Because an RL training checkpoint (``full_weights.pt``) does not bundle normalization statistics, pass both the checkpoint path and the base ``norm_stats.json`` as shown below, either to ``run_all_channels`` or to ``evaluations/run_eval.sh`` for a single channel:
+Evaluating the converted base checkpoint needs no model overrides. Because an RL training checkpoint (``full_weights.pt``) does not bundle normalization statistics, pass both the checkpoint path and the base ``norm_stats.json`` as shown below, either to ``run_all_channels`` or to ``rlinf eval`` for a single channel:
 
 .. code-block:: bash
 
    export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
    export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/64_sports_ball_cup_sort/origin-generalization"
    export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task64"
-   bash evaluations/run_eval.sh bench2dex bench2dex_task64_openpi_pi05_eval \
+   rlinf eval bench2dex_task64_openpi_pi05_eval \
      rollout.model.model_path="$PWD/results/task64-ppo/bench2dex_task64_ppo_openpi_pi05/checkpoints/global_step_40/actor/model_state_dict/full_weights.pt" \
      +rollout.model.openpi_data.norm_stats_path="$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json"
 
@@ -259,7 +259,7 @@ The four-channel evaluation runner sweeps the following generalization channels:
 
 .. dropdown:: Other training configs (Async PPO & GRPO)
 
-   Replace the config name in the launch command to run asynchronous PPO (via ``examples/embodiment/run_async.sh``) or GRPO (via ``examples/embodiment/run_embodiment.sh``). These configs reuse the exported environment variables from their task tab and start directly from ``$BENCH2DEX_PI05_PATH`` without a critic warmup checkpoint:
+   Replace the config name in the launch command to run asynchronous PPO (via ``rlinf train --async <config>``) or GRPO (via ``rlinf train <config>``). These configs reuse the exported environment variables from their task tab and start directly from ``$BENCH2DEX_PI05_PATH`` without a critic warmup checkpoint:
 
    .. list-table::
       :header-rows: 1
