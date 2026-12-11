@@ -1985,14 +1985,7 @@ class CollectiveGroup:
 
     def _sync_and_check_abort(self, device: torch.device) -> None:
         """Synchronize the device stream and verify the active process group was not aborted."""
-        from .multi_channel_pg import MCProcessGroupError
-
-        mc_group = self._mc_group
-        if mc_group is None:
-            raise MCProcessGroupError(
-                f"Collective group {self._group_name} was reset before stream sync."
-            )
-        mc_group.sync_and_check_abort(device)
+        self._get_ready_mc_group().sync_and_check_abort(device)
 
     def abort_local(self, reason: str) -> None:
         """Abort a locally stalled init or active process group without touching peer state."""

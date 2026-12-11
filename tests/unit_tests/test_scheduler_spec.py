@@ -4853,6 +4853,34 @@ class TestSchedulerRuntimeVerification:
         res_term._schedule_replay_on_recovered_ranks([0])
         assert res_term._pending_replay_refs == {}
         assert res_term._func_retry_counts[0] == 0
+        assert 0 in res_term._terminal_ranks
+
+        # Same cancellation race when rank was ONLY in _ranks_waiting_for_replay
+        # (dispatched during pending recovery, _failed_ranks empty): must transition
+        # to _terminal_ranks instead of stranding wait().
+        res_wait_only = object.__new__(WorkerGroupFuncResult)
+        res_wait_only._worker_group = wg_ex
+        res_wait_only._call_id = "call-ar3-wait-only-cancel"
+        res_wait_only._target_ranks = [0]
+        res_wait_only._max_restarts = 2
+        res_wait_only._max_func_retries = 2
+        res_wait_only._restart_counts = {0: 0}
+        res_wait_only._func_retry_counts = {0: 0}
+        res_wait_only._state_lock = threading.RLock()
+        res_wait_only._replay_condition = threading.Condition(res_wait_only._state_lock)
+        res_wait_only._pending_replay_refs = {}
+        res_wait_only._ranks_waiting_for_replay = {0}
+        res_wait_only._failed_ranks = set()
+        res_wait_only._resolved_ranks = set()
+        res_wait_only._terminal_ranks = set()
+        res_wait_only._cancelled_ranks = set()
+        res_wait_only._schedule_on_ranks = lambda ranks: (
+            res_wait_only._mark_ranks_terminal_forced(ranks),
+            {0: object()},
+        )[1]
+        res_wait_only._schedule_replay_on_recovered_ranks([0])
+        assert res_wait_only._pending_replay_refs == {}
+        assert 0 in res_wait_only._terminal_ranks
 
         spec = SchedulerSpec()
         assert spec.consume_trace_file(trace_path) > 0

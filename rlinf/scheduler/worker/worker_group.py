@@ -326,8 +326,8 @@ class WorkerGroup(Generic[WorkerClsType]):
             while rank_set & self._recovering_ranks:
                 self._recovery_condition.wait(timeout=0.1)
             self._pending_recovery_ranks.difference_update(rank_set)
-        for result in self._snapshot_inflight_results():
-            result._mark_ranks_terminal_forced(sorted(rank_set))
+            for result in self._snapshot_inflight_results():
+                result._mark_ranks_terminal_forced(sorted(rank_set))
         return cancelled_pending
 
     def _recover_inflight_ranks(self, ranks: list[int]) -> bool:
@@ -1012,6 +1012,16 @@ class WorkerGroup(Generic[WorkerClsType]):
 
                 ranks_to_remove = sorted(requested_ranks & active_ranks)
                 sorted_requested = sorted(requested_ranks)
+                with self._recovery_condition:
+                    if requested_ranks & (
+                        self._recovering_ranks | self._pending_recovery_ranks
+                    ) or not requested_ranks.issubset(self._cancelled_recovery_ranks):
+                        # A concurrent scale_up cleared _cancelled_recovery_ranks or
+                        # a failure re-entered recovery/pending on requested_ranks
+                        # before we took _membership_lock; cancel again.
+                        continue
+                    newly_claimed = set(ranks_to_remove) - self._scaling_ranks
+                    self._scaling_ranks.update(newly_claimed)
                 if not ranks_to_remove:
                     for result in self._snapshot_inflight_results():
                         result._mark_ranks_terminal_forced(sorted_requested)
@@ -1019,18 +1029,6 @@ class WorkerGroup(Generic[WorkerClsType]):
                         f"Scale-down for worker group {self._worker_group_name} had nothing left to remove after sync."
                     )
                     return self
-                with self._recovery_condition:
-                    if set(ranks_to_remove) & (
-                        self._recovering_ranks | self._pending_recovery_ranks
-                    ) or not set(ranks_to_remove).issubset(
-                        self._cancelled_recovery_ranks
-                    ):
-                        # A concurrent scale_up cleared _cancelled_recovery_ranks or
-                        # a failure re-entered recovery/pending on ranks_to_remove
-                        # before we took _membership_lock; cancel again.
-                        continue
-                    newly_claimed = set(ranks_to_remove) - self._scaling_ranks
-                    self._scaling_ranks.update(newly_claimed)
                 try:
                     # Mark inflight calls cancelled before teardown so even if
                     # update_state raises after killing workers, a subsequent
@@ -2181,6 +2179,22 @@ class WorkerGroupFuncResult:
         # Resubmit the same logical function only on the ranks that just came back.
         replay_refs = self._schedule_on_ranks(replayable_ranks)
         with self._replay_condition:
+            for rank in replayable_ranks:
+                if (
+                    rank in self._cancelled_ranks
+                    and rank not in self._resolved_ranks
+                    and rank not in self._terminal_ranks
+                ):
+                    # Cancelled while popped from _ranks_waiting_for_replay for
+                    # _schedule_on_ranks: transition to terminal so wait() never hangs.
+                    self._failed_ranks.discard(rank)
+                    self._terminal_ranks.add(rank)
+                    emit_scheduler_trace(
+                        "ar_rank_terminal",
+                        call_id=self._call_id,
+                        group_name=self._worker_group._worker_group_name,
+                        rank=rank,
+                    )
             accepted_refs: dict[int, ray.remote_function.RemoteFunction] = {}
             for rank, ref in replay_refs.items():
                 if (
