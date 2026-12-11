@@ -136,6 +136,69 @@ Multi-Node Deployment
 
    Export the same ``NCCL_IB_HCA`` value in both the shell running ``ray start`` and the shell launching ``train.py``. RLinf propagates the ``train.py`` process environment to workers.
 
+.. _dynamic-rollout-scaling:
+
+Dynamic Rollout Scaling
+-----------------------
+
+When generation is the bottleneck, you can add rollout instances onto idle GPUs or newly joined Ray nodes—or remove instances when you need GPUs back—without restarting training or interrupting active traffic. Dynamic scaling works whenever the session server and shared SGLang router are enabled.
+
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/dynamic_rollout_scaling_en.svg
+   :align: center
+   :width: 100%
+   :class: no-dark-invert
+   :alt: Zero-downtime dynamic rollout scaling architecture showing control-plane scale requests and elastic worker group, background SGLang warmup alongside uninterrupted active rollout pool and SGLang router, and atomic promotion at the actor weight-sync window
+
+   Zero-downtime scale-out and scale-in flow across the control plane, rollout serving pool, and actor weight-sync window.
+
+How Scaling Works
+~~~~~~~~~~~~~~~~~
+
+Scale-out runs in two phases so active inference never waits for model loading:
+
+1. **Background warmup.** After checking that the requested GPUs are free and buffer limits are valid, the runner scales up the rollout worker group and boots SGLang in the background while training and generation continue. If warmup fails (for example due to out-of-memory), only the new workers are rolled back and training keeps running.
+2. **Atomic promotion at weight sync.** Once warmup finishes, the runner promotes the new instances inside the next weight-sync window: it pauses only the existing active pool, appends the new shards to the least-loaded actor ranks without disturbing existing P2P links, pushes the updated policy weights to both existing and new instances, and resumes the active pool.
+3. **Router activation and capacity update.** After the new instances hold the latest weight version, the runner registers their URLs with the shared SGLang router and applies any requested admission-limit updates on the rollout buffer so new prompt groups flow to the expanded pool immediately.
+
+Scale-in runs symmetrically at the next weight-sync boundary: the runner unregisters the target URLs from the router first, drains or aborts remaining requests, detaches their weight-sync targets from the actor, stops and removes the workers, and releases those GPUs for later reuse. At least one active rollout instance always remains.
+
+Enable and Trigger Scaling
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Enable the control file in your asynchronous session-server YAML config:
+
+.. code-block:: yaml
+
+   runner:
+     enable_dynamic_rollout_scaling: true
+     # Optional: override the default path under <output_dir>/<experiment_name>/rollout_scale_control.json
+     rollout_scale_control_file: ./logs/my_run/rollout_scale_control.json
+
+While training runs, submit scale-out, scale-in, or status commands against the same control file:
+
+.. code-block:: bash
+
+   # Add one TP2 rollout instance on idle GPUs 2 and 3 and raise in-flight capacity
+   python -m rlinf.elastic.rollout_scaler scale-out \
+     --control-file ./logs/my_run/rollout_scale_control.json \
+     --gpus 2,3 --max-inflight 24
+
+   # Add two TP2 instances on newly joined Ray nodes (discovered automatically)
+   python -m rlinf.elastic.rollout_scaler scale-out \
+     --control-file ./logs/my_run/rollout_scale_control.json \
+     --gpus 8,9 --gpus 10,11
+
+   # Drain and remove instance 2 at the next step boundary
+   python -m rlinf.elastic.rollout_scaler scale-in \
+     --control-file ./logs/my_run/rollout_scale_control.json \
+     --instances 2 --drain-timeout 30 --max-inflight 16
+
+   # Inspect active instances, pending warmups, and request history
+   python -m rlinf.elastic.rollout_scaler status \
+     --control-file ./logs/my_run/rollout_scale_control.json
+
+Each ``--gpus`` flag gives the comma-separated global GPU ranks for one new rollout process and must match the rollout process GPU width. Newly joined Ray nodes are discovered automatically by the cluster node manager.
+
 Monitoring and Reference
 ------------------------
 
@@ -164,6 +227,8 @@ Reported every step under ``rollout/session_server/`` (counts/times are per-step
      - Queued payload data. ``payload_queued_groups`` should track ``rollout/buffer/size``; a growing gap indicates leaked payloads.
    * - ``chat_reasoning_responses``, ``chat_tool_call_responses``, ``chat_tool_call_parse_failed``
      - Chat completions responses with parsed reasoning, tool calls, or unparseable tool-call blocks.
+   * - ``rollout/active_instances``
+     - Number of active rollout instances serving traffic at each step (changes after dynamic scale-out or scale-in).
 
 Verify Assembly
 ~~~~~~~~~~~~~~~

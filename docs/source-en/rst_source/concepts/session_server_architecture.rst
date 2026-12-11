@@ -102,5 +102,6 @@ Where to Go Next
 ----------------
 
 - **Configure and tune runs:** See :doc:`Agentic Workflows <../guides/agent-workflows/index>` for :doc:`Async Agentic RL <../guides/async_agentic>` and :doc:`Session Server <../guides/session_server>`.
+- **Scale rollout capacity live:** See :ref:`Dynamic Rollout Scaling <dynamic-rollout-scaling>` to add or remove rollout instances without restarting training.
 - **Implement a new agent task:** Follow :doc:`Add an Agent <../extending/agents/index>` to build a white-box agent loop or connect a black-box OpenAI API agent.
 - **Browse end-to-end recipes:** Start from :doc:`Agentic RL <../examples/agentic/agents/index>` for runnable multi-turn agent configurations.

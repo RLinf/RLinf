@@ -255,6 +255,9 @@ configuration generates about 250k tokens per step at about 2000 tok/s, which
 puts a floor of roughly 125–140 s on the step, while training needs only about
 85 s. To go faster you have to change the GPU split between the actor and the
 rollout, giving the rollout more capacity or generating with a smaller model.
+With the session server enabled, you can also add rollout instances onto idle
+GPUs or newly joined Ray nodes without restarting training; see
+:ref:`Dynamic Rollout Scaling <dynamic-rollout-scaling>`.
 
 Limitations
 -----------

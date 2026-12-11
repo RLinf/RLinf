@@ -288,6 +288,61 @@ def instance_ids_to_entry_process_ranks(dst, placement):
     ]
 
 
+def assign_rollout_targets_to_actors(
+    *,
+    actor_world_size: int,
+    current_target_counts: dict[int, int],
+    new_instance_entry_ranks: dict[int, int],
+    rollout_tp_size: int,
+) -> tuple[dict[int, list[tuple[int, int]]], dict[int, dict[int, int]]]:
+    """Assign newly scaled-out rollout TP ranks to actor ranks without moving existing ones.
+
+    Uses greedy least-loaded assignment over ``range(actor_world_size)`` (breaking
+    ties by lowest actor rank) so weight-sync fan-out stays balanced while leaving
+    every already-running rollout instance's source actor rank and NCCL
+    communicators completely untouched.
+
+    Args:
+        actor_world_size: Total number of actor worker ranks.
+        current_target_counts: Mapping ``actor_rank -> current number of rollout
+            targets`` already assigned to that actor rank.
+        new_instance_entry_ranks: Mapping ``model_instance_id -> entry_process_rank``
+            for each newly added rollout model instance.
+        rollout_tp_size: Number of TP ranks (scheduler child workers) per model
+            instance.
+
+    Returns:
+        ``(actor_additions, actor_weight_rank_by_instance)`` where:
+        - ``actor_additions`` maps ``actor_rank -> list[(entry_process_rank, tp_rank)]``
+          to append on each actor rank.
+        - ``actor_weight_rank_by_instance`` maps ``model_instance_id -> {tp_rank: actor_rank}``
+          to hand to the newly initialized SGLang schedulers.
+    """
+    if actor_world_size <= 0:
+        raise ValueError(f"actor_world_size must be positive, got {actor_world_size}.")
+    if rollout_tp_size <= 0:
+        raise ValueError(f"rollout_tp_size must be positive, got {rollout_tp_size}.")
+
+    counts = {
+        rank: int(current_target_counts.get(rank, 0))
+        for rank in range(actor_world_size)
+    }
+    actor_additions: dict[int, list[tuple[int, int]]] = {}
+    actor_weight_rank_by_instance: dict[int, dict[int, int]] = {}
+
+    for instance_id in sorted(new_instance_entry_ranks):
+        entry_rank = int(new_instance_entry_ranks[instance_id])
+        tp_to_actor: dict[int, int] = {}
+        for tp_rank in range(rollout_tp_size):
+            actor_rank = min(range(actor_world_size), key=lambda r: (counts[r], r))
+            counts[actor_rank] += 1
+            actor_additions.setdefault(actor_rank, []).append((entry_rank, tp_rank))
+            tp_to_actor[tp_rank] = actor_rank
+        actor_weight_rank_by_instance[int(instance_id)] = tp_to_actor
+
+    return actor_additions, actor_weight_rank_by_instance
+
+
 SUPPORTED_LLM_ROLLOUT_BACKENDS = ["vllm", "sglang"]
 
 

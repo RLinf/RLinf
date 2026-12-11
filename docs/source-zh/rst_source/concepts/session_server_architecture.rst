@@ -102,5 +102,6 @@ Runner 按四个阶段编排 session server 的生命周期：
 ------
 
 - **开启与调优训练：** 查阅 :doc:`Agentic 工作流 <../guides/agent-workflows/index>` 中的 :doc:`异步 Agent RL <../guides/async_agentic>` 与 :doc:`Session Server <../guides/session_server>`。
+- **在线扩缩容 Rollout：** 参阅 :ref:`动态扩缩容 Rollout <dynamic-rollout-scaling>`，在不重启训练的情况下热增删 rollout 实例。
 - **编写新任务代码：** 参考 :doc:`新增 Agent <../extending/agents/index>`，实现白盒 Agent Loop 或接入 OpenAI API 黑盒 Agent。
 - **查看可运行配方：** 前往 :doc:`Agent 训练 <../examples/agentic/agents/index>` 浏览完整多轮 Agent 配置。
