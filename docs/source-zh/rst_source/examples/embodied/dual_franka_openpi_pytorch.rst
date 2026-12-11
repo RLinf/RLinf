@@ -56,15 +56,17 @@
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          export LIBFRANKA_VERSION=0.19.0
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       **训练节点**\ （远端 GPU 服务器）：安装 OpenPI PyTorch 依赖。
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **在** ``node 0`` **完成硬件自检**\ （启动 Ray 前）：为脚踏授予权限（将 ``event12`` 替换为实际设备编号），核对相机 USB-3 速率（``lsusb -t`` 显示 ``5000M``），并验证两台 GELLO 主手输出。
 
@@ -108,8 +110,8 @@
 
       .. code-block:: bash
 
-         bash examples/embodiment/collect_data.sh \
-             realworld_collect_data_gello_joint_dual_franka 2>&1 | tee logs/collect.log
+         rlinf collect realworld_collect_data_gello_joint_dual_franka \
+           2>&1 | tee logs/collect.log
 
       在另一终端运行 ``python -m toolkits.realworld_check.collect_monitor logs/collect.log`` 监控进度。脚踏按键：``a`` 开始录制（录制中再按中止并丢弃缓存），``b`` 递增 ``segment_id``，``c`` 标记成功并写入 LeRobot shard。需要续采时，设置 ``data_collection.resume: true`` 并保持相同的 ``data_collection.save_dir``。
 
@@ -149,7 +151,7 @@
              --config-name pi05_dualfranka_tcp_rot6d \
              --repo-id "$SFT_REPO_ID"
 
-         bash examples/sft/run_vla_sft.sh realworld_sft_openpi_dual_franka_tcp_rot6d
+         rlinf train realworld_sft_openpi_dual_franka_tcp_rot6d
 
       Checkpoint 保存在 ``<log_path>/checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``。
 
@@ -192,10 +194,10 @@
       .. code-block:: bash
 
          # 双节点部署
-         bash evaluations/run_eval.sh realworld_eval_dual_franka
+         rlinf eval realworld_eval_dual_franka
 
          # 单工作站 RTC 部署
-         bash evaluations/run_eval.sh realworld_dual_franka_pi05_RTC
+         rlinf eval realworld_dual_franka_pi05_RTC
 
       复位后在键盘或脚踏上按 ``a`` 启动 policy（``b`` 标记失败并复位，``c`` 标记成功并复位）。
 

@@ -286,7 +286,7 @@ Prepare the models, data, and launch-argument array from the :doc:`SD3 recipe </
 
    export PYTHONPATH="<ext_dir>:$PYTHONPATH"
    export RLINF_EXT_MODULE=my_refl_ext
-   bash examples/diffusion/run_diffusion.sh sd3_refl_imagereward \
+   rlinf train sd3_refl_imagereward \
      "${REFL_ARGS[@]}" \
      actor.refl_reward_model.type=custom_image_reward
 

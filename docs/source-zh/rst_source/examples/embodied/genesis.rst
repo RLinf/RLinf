@@ -37,7 +37,7 @@ Genesis 强化学习
 
       1 节点 · 1 GPU
 
-| **你将完成：** 安装 → 可选下载 ResNet → 启动 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装 → 可选下载 ResNet → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 安装步骤中的 Genesis 依赖。
 
 任务
@@ -84,7 +84,8 @@ Genesis 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env genesis && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env genesis && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -114,15 +115,15 @@ Genesis 强化学习
 
       .. include:: _model_path.rst
 
-      使用 ``run_embodiment.sh`` 启动训练：
+      使用 ``rlinf train`` 启动训练：
 
       .. code-block:: bash
 
          # 状态观测 MLP + PPO
-         bash examples/embodiment/run_embodiment.sh genesis_cubepick_ppo_mlp
+         rlinf train genesis_cubepick_ppo_mlp
 
          # 视觉 CNN + PPO
-         bash examples/embodiment/run_embodiment.sh genesis_cubepick_ppo_cnn actor.model.model_path=$PWD/RLinf-ResNet10-pretrained
+         rlinf train genesis_cubepick_ppo_cnn actor.model.model_path=$PWD/RLinf-ResNet10-pretrained
 
       .. dropdown:: 进阶配置（可选）
 

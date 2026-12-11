@@ -86,6 +86,7 @@ The line rules report only the lines the change adds (to `install.sh`, `tests/e2
 | `install/ci-timeout` | major | a test step (`tests/e2e_tests/` or `pytest`) with no `timeout-minutes` on the step or job |
 | `install/ci-runner-call` | major | a missing e2e runner script or config, CLI path overrides (`checkpoint_dir=...`, `model_path=...`), or manual `test -d`/`test -f` path guards in an e2e step |
 | `install/ci-shell-pattern` | minor | `set -u` / `set -euo pipefail` in an e2e test step |
+| `install/ci-checker-coverage` | major | an `install.sh` invocation in a CI test workflow that `check_e2e_workflows` fails to parse or validate |
 
 Some hits are sanctioned: a `torch` pin installed from `~` inside `pushd ~ … popd`, a clone that a later `git checkout <hash>` in the same function pins, a multi-repo build such as the Franka catkin workspace, and an edit to a cloned repo's `pyproject.toml` after `cd` into it. Keep such a line and say why in the PR.
 
