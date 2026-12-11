@@ -245,7 +245,7 @@ class FSDPActor(FSDPModelManager, Worker):
 
     def get_rollout_weight_dst_ranks(self) -> list[tuple[int, int]]:
         """Return the rollout ``(entry_process_rank, tp_rank)`` targets assigned to this rank."""
-        if not self._component_placement.is_disaggregated:
+        if not self.is_disaggregated:
             return (
                 [self._weight_dst_rank_in_rollout]
                 if self._weight_dst_rank_in_rollout is not None
@@ -258,7 +258,7 @@ class FSDPActor(FSDPModelManager, Worker):
         targets_by_actor_rank: dict[int, list[tuple[int, int]]],
     ) -> list[tuple[int, int]]:
         """Append dynamically scaled-out rollout weight-sync targets for this actor rank."""
-        assert self._component_placement.is_disaggregated, (
+        assert self.is_disaggregated, (
             "Dynamic rollout weight targets are only supported in disaggregated mode."
         )
         additions = targets_by_actor_rank.get(self._rank, [])
@@ -279,17 +279,22 @@ class FSDPActor(FSDPModelManager, Worker):
         targets: list[tuple[int, int]],
     ) -> list[tuple[int, int]]:
         """Remove dynamically scaled-in rollout weight-sync targets from this actor rank."""
-        assert self._component_placement.is_disaggregated, (
+        assert self.is_disaggregated, (
             "Dynamic rollout weight targets are only supported in disaggregated mode."
         )
         to_remove = {(int(t[0]), int(t[1])) for t in targets}
+        removed_here = [
+            (int(t[0]), int(t[1]))
+            for t in self._weight_dst_rank_in_rollout
+            if (int(t[0]), int(t[1])) in to_remove
+        ]
         self._weight_dst_rank_in_rollout = [
             t
             for t in self._weight_dst_rank_in_rollout
             if (int(t[0]), int(t[1])) not in to_remove
         ]
         self.log_info(
-            f"Actor rank {self._rank} updated rollout weight targets (-{len(to_remove)}): "
+            f"Actor rank {self._rank} updated rollout weight targets (-{len(removed_here)}): "
             f"{self._weight_dst_rank_in_rollout}"
         )
         return list(self._weight_dst_rank_in_rollout)

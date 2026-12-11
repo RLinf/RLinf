@@ -23,8 +23,9 @@ from omegaconf.dictconfig import DictConfig
 from torch.utils.data import Dataset
 from tqdm import tqdm
 
+from rlinf.elastic import RolloutScaler, RolloutScaleRequest
+from rlinf.elastic.rollout_scaler import without_failover
 from rlinf.runners.agent_runner import AgentRunner
-from rlinf.runners.rollout_scaler import RolloutScaler, RolloutScaleRequest
 from rlinf.scheduler import Channel, Cluster
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.metric_utils import aggregate_agent_metrics
@@ -141,11 +142,10 @@ class AsyncAgentRunner(AgentRunner):
             self.global_steps,
         )
         # Dynamic rollout scaling controller (enabled whenever the HTTP router
-        # or direct session-server path is active; watches an optional
-        # out-of-band control file when configured and also exposes direct
-        # programmatic scale-out / scale-in).
+        # path is active; watches an optional out-of-band control file when
+        # configured and also exposes direct programmatic scale-out / scale-in).
         self._rollout_scaler: Optional[RolloutScaler] = None
-        if self._session_router is not None or self._session_server is not None:
+        if self._session_router is not None:
             control_file = cfg.runner.get("rollout_scale_control_file", None)
             if control_file is None and cfg.runner.get(
                 "enable_dynamic_rollout_scaling", False
@@ -166,7 +166,6 @@ class AsyncAgentRunner(AgentRunner):
         hardware_ranks: list[list[int]],
         *,
         node_group: Optional[str | list[str]] = None,
-        refresh_nodes: bool = False,
         max_inflight_groups: Optional[int] = None,
         max_buffered_groups: Optional[int] = None,
         request_id: Optional[str] = None,
@@ -186,7 +185,6 @@ class AsyncAgentRunner(AgentRunner):
             "action": "scale_out",
             "hardware_ranks": hardware_ranks,
             "node_group": node_group,
-            "refresh_nodes": refresh_nodes,
             "max_inflight_groups": max_inflight_groups,
             "max_buffered_groups": max_buffered_groups,
         }
@@ -296,20 +294,39 @@ class AsyncAgentRunner(AgentRunner):
                     self.pause_mode
                 ).wait()
 
+        actor_targets_added = False
+        actor_sync_handle: Optional[Handle] = None
         try:
             if ready_scale_outs:
                 merged_additions = scaler.merge_actor_additions(ready_scale_outs)
-                self.actor.add_rollout_weight_dst_ranks(merged_additions).wait()
+                with without_failover(self.actor):
+                    self.actor.add_rollout_weight_dst_ranks(merged_additions).wait()
+                actor_targets_added = True
 
             with self.timer("sync/transfer"):
-                self.actor.sync_model_to_rollout()
-                self._rollout_target(sync_target_ids).sync_model_from_actor(
-                    version=version
-                ).wait()
+                if ready_scale_outs:
+                    with without_failover(self.actor):
+                        actor_sync_handle = self.actor.sync_model_to_rollout()
+                    with without_failover(self.rollout):
+                        rollout_sync_handle = self._rollout_target(
+                            sync_target_ids
+                        ).sync_model_from_actor(version=version)
+                else:
+                    actor_sync_handle = self.actor.sync_model_to_rollout()
+                    rollout_sync_handle = self._rollout_target(
+                        sync_target_ids
+                    ).sync_model_from_actor(version=version)
+                rollout_sync_handle.wait()
+                actor_sync_handle.wait()
                 self.actor.del_reshard_state_dict().wait()
         except BaseException as exc:
             if ready_scale_outs and scaler is not None:
-                scaler.rollback_promoted_scale_outs(ready_scale_outs, exc)
+                detach_actor = actor_targets_added and (
+                    actor_sync_handle is None or actor_sync_handle.done()
+                )
+                scaler.rollback_promoted_scale_outs(
+                    ready_scale_outs, exc, detach_actor=detach_actor
+                )
             raise
 
         if pause_generation and (pause_target_ids is None or pause_target_ids):
