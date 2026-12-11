@@ -32,7 +32,7 @@ ManiSkill OOD 评测用于检验 VLA policy 在分布外（Out-of-Distribution�
 安装与运行
 ----------
 
-中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
+中国大陆用户在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
 
 .. tab-set::
 
@@ -43,7 +43,8 @@ ManiSkill OOD 评测用于检验 VLA policy 在分布外（Out-of-Distribution�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载资产与模型权重**
 
@@ -57,7 +58,7 @@ ManiSkill OOD 评测用于检验 VLA policy 在分布外（Out-of-Distribution�
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh maniskill maniskill_ood_openvlaoft_eval \
+         rlinf eval maniskill_ood_openvlaoft_eval \
            rollout.model.model_path=./Openvla-oft-SFT-libero10-trajall \
            rollout.model.lora_path=./RLinf-OpenVLAOFT-ManiSkill-Base-Lora
 
@@ -70,7 +71,8 @@ ManiSkill OOD 评测用于检验 VLA policy 在分布外（Out-of-Distribution�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载资产与模型权重**
 
@@ -209,7 +211,7 @@ ManiSkill OOD 评测用于检验 VLA policy 在分布外（Out-of-Distribution�
 
    .. code-block:: bash
 
-      bash evaluations/run_eval.sh maniskill maniskill_ood_openvlaoft_eval \
+      rlinf eval maniskill_ood_openvlaoft_eval \
         env.eval.init_params.id=PutOnPlateInScene25VisionImage-v1 \
         env.eval.init_params.obj_set=test \
         env.eval.total_num_envs=32 \

@@ -1,52 +1,49 @@
-CLI 参考
+评测 CLI
 ========
 
-在仓库根目录激活虚拟环境后，使用 ``evaluations/run_eval.sh`` 启动评测。支持以下三种调用形式：
+在仓库根目录使用 ``rlinf eval`` 启动评测（全部 ``rlinf`` 子命令见 :doc:`../../reference/cli`）。支持以下调用形式：
 
-- **显式指定 benchmark：** ``bash evaluations/run_eval.sh <benchmark> <config_name> [hydra_overrides...]``
-- **自动推断 benchmark：** ``bash evaluations/run_eval.sh <config_name> [hydra_overrides...]``
+- **按配方名启动：** ``rlinf eval <config_name> [hydra_overrides...]``
+- **显式指定 benchmark：** ``rlinf eval <benchmark>/<config_name> [hydra_overrides...]``\ （或 ``rlinf eval --benchmark <benchmark> <config_name>``）
+- **本地 YAML 文件：** ``rlinf eval path/to/config.yaml [hydra_overrides...]``
 - **ManiSkill OOD 批量模式：** ``bash evaluations/run_eval.sh mani-ood [config_name]``\ （需先导出 ``EVAL_NAME``、``CKPT_PATH``、``TOTAL_NUM_ENVS`` 与 ``EVAL_ROLLOUT_EPOCH``）
 
-显式指定 benchmark
-------------------
+按配方名或 benchmark 启动
+-------------------------
 
-依次传入 ``evaluations/`` 下的 benchmark 目录名与 YAML 配置名（不带 ``.yaml`` 后缀）。该形式加载 ``evaluations/<benchmark>/`` 下的评测配置，或回退加载 ``examples/embodiment/config/`` 中已定义 ``rollout.model`` 的评测就绪配置：
-
-.. code-block:: bash
-
-   source .venv/bin/activate
-   bash evaluations/run_eval.sh libero libero_spatial_openpi_pi05_eval
-   bash evaluations/run_eval.sh robotwin robotwin_place_empty_cup_openvlaoft_eval
-   bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval
-   bash evaluations/run_eval.sh robolab robolab_pi05_droid_jointpos
-   bash evaluations/run_eval.sh simple simple_psi0_eval
-
-自动推断 benchmark
-------------------
-
-配置名以受支持的 benchmark 前缀开头时，可省略 benchmark 参数，直接按 ``<config_name> [hydra_overrides...]`` 调用：
+传入 ``evaluations/<benchmark>/`` 下任意配置名即可（运行 ``rlinf list --mode eval`` 查看全部评测配方）。``rlinf eval`` 自动识别 ``.venv``\ （或通过 ``--venv <dir>`` 指定目录）：
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero_spatial_openpi_pi05_eval
+   rlinf eval libero_spatial_openpi_pi05_eval
+   rlinf eval robotwin_place_empty_cup_openvlaoft_eval
+   rlinf eval behavior_openpi_pi05_eval
+   rlinf eval robolab_pi05_droid_jointpos
+   rlinf eval simple_psi0_eval
 
-Hydra 参数覆盖
---------------
-
-在配置名后追加 Hydra 键值覆盖项，无需修改 YAML 即可替换模型路径、权重或并行规模：
+跨 benchmark 消歧时可显式写为 ``<benchmark>/<config_name>``\ ：
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero libero_spatial_openpi_pi05_eval \
+   rlinf eval libero/libero_spatial_openpi_pi05_eval
+
+Hydra 参数覆盖与预检
+--------------------
+
+在配方名后追加 Hydra 键值覆盖项，无需修改 YAML 即可替换模型路径、权重或并行规模。传入 ``--check`` 可在不启动 Ray 的情况下校验配置，``--dry-run`` 可预览完整启动命令：
+
+.. code-block:: bash
+
+   rlinf eval libero_spatial_openpi_pi05_eval \
      rollout.model.model_path=./RLinf-Pi05-LIBERO-SFT \
      env.eval.total_num_envs=128 \
      env.eval.max_steps_per_rollout_epoch=960 \
      runner.ckpt_path=./checkpoints/full_weights.pt
 
-支持的 benchmark 前缀
+支持的 benchmark 子组
 ---------------------
 
-``evaluations/run_eval.sh`` 根据配置名前缀自动推断 benchmark（下划线 ``_`` 与连字符 ``-`` 均匹配）：
+``rlinf eval`` 自动发现 ``evaluations/<benchmark>/`` 下的配置并应用对应 benchmark 的运行环境变量默认值：
 
 .. list-table::
    :header-rows: 1
@@ -61,6 +58,9 @@ Hydra 参数覆盖
    * - ``calvin_*`` / ``calvin-*``
      - ``calvin``
      - CALVIN（配置回退）
+   * - ``dexjoco_*`` / ``dexjoco-*``
+     - ``dexjoco``
+     - DexJoCo
    * - ``geniesim_*`` / ``geniesim-*``
      - ``geniesim``
      - GenieSim
@@ -107,7 +107,7 @@ Hydra 参数覆盖
 Benchmark 环境变量
 ------------------
 
-``run_eval.sh`` 会自动读取下列可选环境变量，并按需配置 ``PYTHONPATH``：
+``rlinf eval`` 会自动读取下列可选环境变量，并按需配置 ``PYTHONPATH``：
 
 .. list-table::
    :header-rows: 1
@@ -132,7 +132,9 @@ Benchmark 环境变量
 配置回退
 --------
 
-若 ``evaluations/<benchmark>/<config>.yaml`` 不存在，``run_eval.sh`` 会回退查找 ``examples/embodiment/config/<config>.yaml``。配置回退仅适用于已定义 ``rollout.model``\ （含 ``model_type`` 与 ``num_action_chunks``）的评测就绪配置；只定义了 ``actor.model`` 的训练配置无法通过校验，须按 :doc:`configuration` 改写。显式指定 ``<benchmark> <config_name> [hydra_overrides...]``\ （只要 ``evaluations/<benchmark>/`` 目录存在）与自动推断 ``<config_name> [hydra_overrides...]``\ （使用受支持前缀）两种形式均支持该回退。
+若 ``evaluations/<benchmark>/<config>.yaml`` 不存在，``rlinf eval`` 会回退查找 ``examples/embodiment/config/<config>.yaml``，且仅对已定义 ``rollout.model`` 的评测就绪配置生效。
+
+只定义了 ``actor.model`` 的训练配置无法通过校验，须按 :doc:`configuration` 改写。显式 ``<benchmark>/<config_name>``\ （或 ``--benchmark <benchmark> <config_name>``）与直接传入 ``<config_name>`` 均支持该回退。
 
 各 benchmark 的完整启动示例见对应指南：
 
@@ -151,7 +153,7 @@ Benchmark 环境变量
 直接调用 Python
 ---------------
 
-也可直接调用 ``evaluations/eval_embodied_agent.py``\ （``run_eval.sh`` 在此基础上封装了路径、日志目录与仿真环境变量导出）：
+也可直接调用 ``evaluations/eval_embodied_agent.py``\ （``rlinf eval`` 与 ``run_eval.sh`` 在此基础上封装了路径、日志目录与仿真环境变量导出）：
 
 .. code-block:: bash
 

@@ -17,11 +17,26 @@ from typing import Callable, Optional
 import torch
 
 from rlinf.algorithms.registry import register_policy_loss
-from rlinf.algorithms.utils import apply_importance_sampling_correction, huber_loss
+from rlinf.algorithms.utils import (
+    apply_importance_sampling_correction,
+    huber_loss,
+    resolve_clip_ratio_c,
+)
 from rlinf.utils.metric_utils import (
     compute_critic_explained_variance_stats,
 )
 from rlinf.utils.utils import masked_mean, masked_mean_ratio, masked_reduce
+
+
+def _aggregate_loss(
+    values: torch.Tensor,
+    loss_mask: Optional[torch.Tensor],
+    loss_agg_func: Callable[..., torch.Tensor],
+    loss_mask_ratio: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    if loss_mask_ratio is not None:
+        return masked_mean_ratio(values, loss_mask, loss_mask_ratio)
+    return loss_agg_func(values, loss_mask)
 
 
 def compute_decoupled_ppo_actor_loss(
@@ -39,9 +54,12 @@ def compute_decoupled_ppo_actor_loss(
     loss_mask_ratio: Optional[torch.Tensor] = None,
     critic_warmup: Optional[bool] = False,
     behave_weight_threshold: Optional[float] = None,
+    clip_log_ratio_min: Optional[float] = None,
+    clip_log_ratio_max: Optional[float] = None,
     **kwargs,
 ) -> tuple[torch.Tensor, dict]:
     """Compute actor loss for decoupled PPO with optional proximal policy anchor."""
+    clip_ratio_c = resolve_clip_ratio_c(clip_ratio_c)
     assert logprobs.dtype == torch.float32, (
         "logprobs must be float32 to keep numerical stability"
     )
@@ -54,9 +72,6 @@ def compute_decoupled_ppo_actor_loss(
 
     if loss_mask is None:
         loss_mask = torch.ones_like(logprobs).bool()
-
-    if loss_mask_ratio is not None:
-        loss_agg_func = masked_mean_ratio
 
     if proximal_logprobs is None:
         if versions is None or current_version is None:
@@ -85,9 +100,12 @@ def compute_decoupled_ppo_actor_loss(
         "proximal_logprobs must be float32 to keep numerical stability"
     )
 
-    proximal_ratio = torch.where(
-        loss_mask, torch.exp(logprobs - proximal_logprobs), 0.0
-    )
+    log_ratio = torch.where(loss_mask, logprobs - proximal_logprobs, 0.0)
+    if clip_log_ratio_min is not None:
+        log_ratio = torch.clamp(log_ratio, min=clip_log_ratio_min)
+    if clip_log_ratio_max is not None:
+        log_ratio = torch.clamp(log_ratio, max=clip_log_ratio_max)
+    proximal_ratio = torch.where(loss_mask, torch.exp(log_ratio), 0.0)
     clipped_proximal_ratio = torch.clamp(
         proximal_ratio, 1.0 - clip_ratio_low, 1.0 + clip_ratio_high
     )
@@ -97,7 +115,6 @@ def compute_decoupled_ppo_actor_loss(
     pg_loss = torch.max(pg_loss1, pg_loss2)
 
     if clip_ratio_c is not None:
-        assert clip_ratio_c > 1.0, clip_ratio_c
         pg_loss3 = torch.sign(advantages) * clip_ratio_c * advantages
         dual_clip_mask = pg_loss3.detach() < pg_loss.detach()
         pg_loss = torch.min(pg_loss, pg_loss3)
@@ -111,7 +128,9 @@ def compute_decoupled_ppo_actor_loss(
         else loss_mask
     )
 
-    pg_loss = loss_agg_func(pg_loss * behav_weight, behav_mask, loss_mask_ratio)
+    pg_loss = _aggregate_loss(
+        pg_loss * behav_weight, behav_mask, loss_agg_func, loss_mask_ratio
+    )
     if critic_warmup:
         pg_loss = torch.tensor(0.0, device=pg_loss.device)
 
@@ -137,10 +156,9 @@ def compute_decoupled_ppo_actor_loss(
     with torch.no_grad():
         clip_fraction = masked_mean((pg_loss1 < pg_loss2).float(), metric_mask)
         dual_clip_fraction = masked_mean(dual_clip_mask.float(), metric_mask)
-        proximal_logratio = logprobs - proximal_logprobs
-        proximal_approx_kl = -masked_mean(proximal_logratio, metric_mask)
+        proximal_approx_kl = -masked_mean(log_ratio.detach(), metric_mask)
         actor_kl = masked_mean(
-            (proximal_ratio.detach() - 1.0) - proximal_logratio,
+            (proximal_ratio.detach() - 1.0) - log_ratio.detach(),
             metric_mask,
         )
         behav_approx_kl = -masked_mean(
@@ -192,6 +210,7 @@ def compute_ppo_actor_loss(
     log_logprob_diagnostics: bool = False,
     rollout_logprobs: Optional[torch.Tensor] = None,
     importance_sampling_clip: Optional[float] = None,
+    importance_sampling_fix: Optional[bool] = None,
     **kwargs,
 ) -> tuple[torch.Tensor, dict]:
     """
@@ -213,15 +232,24 @@ def compute_ppo_actor_loss(
             the rollout behavior policy. Defaults to None.
         importance_sampling_clip (Optional[float], optional): Upper bound for the
             actor-to-rollout importance-sampling ratio. Defaults to None.
+        importance_sampling_fix (Optional[bool], optional): Whether to apply
+            rollout-to-actor importance-sampling correction. When omitted (``None``),
+            enabled whenever ``rollout_logprobs`` is provided.
 
     Returns:
         Tuple[torch.Tensor, Dict]: (actor_loss, metrics_dict)
     """
+    clip_ratio_c = resolve_clip_ratio_c(clip_ratio_c)
+    apply_importance_sampling = (
+        rollout_logprobs is not None
+        if importance_sampling_fix is None
+        else bool(importance_sampling_fix)
+    )
     # Optional diagnostics use the full path to keep metric keys consistent across DP.
     if (
         fast_path_zero_loss_mask
         and not log_logprob_diagnostics
-        and rollout_logprobs is None
+        and not apply_importance_sampling
         and loss_mask is not None
         and not loss_mask.any()
     ):
@@ -235,10 +263,8 @@ def compute_ppo_actor_loss(
             "actor/approx_kl": torch.tensor(0.0, device=logprobs.device),
             "actor/kl": torch.tensor(0.0, device=logprobs.device),
             "actor/clip_fraction": torch.tensor(0.0, device=logprobs.device),
+            "actor/dual_clip_fraction": torch.tensor(0.0, device=logprobs.device),
         }
-
-    if loss_mask_ratio is not None:
-        loss_agg_func = masked_mean_ratio
 
     if loss_mask is None:
         loss_mask = torch.ones_like(logprobs).bool()
@@ -254,7 +280,11 @@ def compute_ppo_actor_loss(
     )
 
     importance_sampling_metrics = {}
-    if rollout_logprobs is not None:
+    if apply_importance_sampling:
+        if rollout_logprobs is None:
+            raise ValueError(
+                "rollout_logprobs is required when importance_sampling_fix is True"
+            )
         assert rollout_logprobs.dtype == torch.float32, (
             "rollout_logprobs must be float32 to keep numerical stability"
         )
@@ -262,37 +292,55 @@ def compute_ppo_actor_loss(
             raise ValueError(
                 "importance_sampling_clip is required with rollout_logprobs"
             )
+        if old_logprobs.shape != rollout_logprobs.shape:
+            raise ValueError(
+                "Expected old_logprobs and rollout_logprobs to have the same "
+                f"shape, got {tuple(old_logprobs.shape)} and "
+                f"{tuple(rollout_logprobs.shape)}."
+            )
+        importance_sampling_mask = loss_mask.bool()
+        if importance_sampling_mask.shape != old_logprobs.shape:
+            importance_sampling_mask = torch.broadcast_to(
+                importance_sampling_mask, old_logprobs.shape
+            )
+        masked_old_logprobs = torch.where(importance_sampling_mask, old_logprobs, 0.0)
+        masked_rollout_logprobs = torch.where(
+            importance_sampling_mask, rollout_logprobs, 0.0
+        )
         advantages, importance_sampling_weight, log_importance_ratio = (
             apply_importance_sampling_correction(
                 advantages,
-                old_logprobs,
-                rollout_logprobs,
+                masked_old_logprobs,
+                masked_rollout_logprobs,
                 importance_sampling_clip,
             )
         )
 
-        importance_sampling_mask = loss_mask
-        if importance_sampling_mask.shape != importance_sampling_weight.shape:
-            importance_sampling_mask = torch.broadcast_to(
-                importance_sampling_mask, importance_sampling_weight.shape
-            )
         valid_weight = torch.where(
             importance_sampling_mask, importance_sampling_weight.detach(), 0.0
         )
+        valid_log_ratio = torch.where(
+            importance_sampling_mask, log_importance_ratio.detach(), 0.0
+        )
+        max_weight = (
+            valid_weight.max()
+            if valid_weight.numel() > 0
+            else valid_weight.new_zeros(())
+        )
         importance_sampling_metrics = {
             "actor/importance_sampling_weight": masked_mean(
-                importance_sampling_weight.detach(), importance_sampling_mask
+                valid_weight, importance_sampling_mask
             ),
-            "actor/importance_sampling_weight_max": valid_weight.max(),
+            "actor/importance_sampling_weight_max": max_weight,
             "actor/importance_sampling_clip_fraction": masked_mean(
-                (importance_sampling_weight > importance_sampling_clip).float(),
+                (valid_weight > importance_sampling_clip).float(),
                 importance_sampling_mask,
             ),
             "actor/behav_approx_kl": -masked_mean(
-                log_importance_ratio.detach(), importance_sampling_mask
+                valid_log_ratio, importance_sampling_mask
             ),
             "actor/recomputed_logprob_abs_diff": masked_mean(
-                log_importance_ratio.detach().abs(), importance_sampling_mask
+                valid_log_ratio.abs(), importance_sampling_mask
             ),
         }
 
@@ -313,17 +361,18 @@ def compute_ppo_actor_loss(
 
     policy_loss = torch.max(policy_loss1, policy_loss2)
     if clip_ratio_c is not None:
-        assert clip_ratio_c > 1.0, "clip_ratio_c must be greater than 1.0"
         policy_loss3 = torch.sign(advantages) * clip_ratio_c * advantages
         dual_clip_mask = policy_loss3.detach() < policy_loss.detach()
         policy_loss = torch.min(policy_loss, policy_loss3)
     else:
         dual_clip_mask = torch.zeros_like(clip_mask)
 
-    metric_policy_loss_abs = loss_agg_func(
-        policy_loss.abs(), loss_mask, loss_mask_ratio
+    metric_policy_loss_abs = _aggregate_loss(
+        policy_loss.abs(), loss_mask, loss_agg_func, loss_mask_ratio
     )
-    policy_loss = loss_agg_func(policy_loss, loss_mask, loss_mask_ratio)
+    policy_loss = _aggregate_loss(
+        policy_loss, loss_mask, loss_agg_func, loss_mask_ratio
+    )
 
     clip_mask = policy_loss1.detach() < policy_loss2.detach()
     dual_clip_mask = (dual_clip_mask * loss_mask).bool()
@@ -367,6 +416,9 @@ def compute_ppo_actor_loss(
         "actor/approx_kl": approx_kl.detach(),
         "actor/kl": kl.detach(),
         "actor/clip_fraction": clip_fraction.detach(),
+        "actor/dual_clip_fraction": masked_mean(
+            dual_clip_mask.float(), loss_mask_for_metrics
+        ),
     }
     if log_logprob_diagnostics:
         with torch.no_grad():
@@ -444,10 +496,6 @@ def compute_ppo_critic_loss(
     Returns:
         Tuple[torch.Tensor, Dict]: (critic_loss, metrics_dict)
     """
-    loss_agg_func = masked_mean
-    if loss_mask_ratio is not None:
-        loss_agg_func = masked_mean_ratio
-
     value_pred_clipped = prev_values + (values - prev_values).clamp(
         -value_clip, value_clip
     )  # [bsz, ] | [bsz, chunk-step]
@@ -467,7 +515,7 @@ def compute_ppo_critic_loss(
             f"Expected value_loss_type in ('huber', 'mse'), got {value_loss_type!r}."
         )
     value_loss = torch.max(value_loss_original, value_loss_clipped)
-    value_loss = loss_agg_func(value_loss, loss_mask, loss_mask_ratio)
+    value_loss = _aggregate_loss(value_loss, loss_mask, masked_mean, loss_mask_ratio)
 
     # Measure the update *before* clipping: ``value_pred_clipped - prev_values``
     # is a clamp to +/- ``value_clip`` by construction, so comparing it against
@@ -499,7 +547,7 @@ def compute_ppo_critic_loss(
     return value_loss, metrics_data
 
 
-@register_policy_loss("decoupled_actor_critic")
+@register_policy_loss("decoupled_actor_critic", requires_value_head=True)
 def compute_decoupled_ppo_actor_critic_loss(
     value_loss_coef: float = 1.0, **kwargs
 ) -> tuple[torch.Tensor, dict]:
@@ -514,7 +562,9 @@ def compute_decoupled_ppo_actor_critic_loss(
     return loss, metrics_data
 
 
-@register_policy_loss("actor_critic")
+@register_policy_loss(
+    "actor_critic", requires_value_head=True, supports_importance_sampling_fix=True
+)
 def compute_ppo_actor_critic_loss(
     value_loss_coef: float = 1.0, **kwargs
 ) -> tuple[torch.Tensor, dict]:
@@ -625,7 +675,7 @@ def compute_opd_actor_loss(
     return policy_loss, metrics_data
 
 
-@register_policy_loss("actor")
+@register_policy_loss("actor", supports_importance_sampling_fix=True)
 def compute_grpo_actor_loss_fn(**kwargs) -> tuple[torch.Tensor, dict]:
     """
     Compute actor loss for Group Relative Policy Optimization (GRPO).

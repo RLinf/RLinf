@@ -60,11 +60,34 @@ class ManagerProxy:
                 self._manager_proxy = manager_proxy
 
             def __call__(self, *args, **kwargs):
-                return ray.get(
-                    getattr(self._manager_proxy._manager, self._func_name).remote(
-                        *args, **kwargs
+                timeout = kwargs.pop("_manager_call_timeout", None)
+                try:
+                    return ray.get(
+                        getattr(self._manager_proxy._manager, self._func_name).remote(
+                            *args, **kwargs
+                        ),
+                        timeout=timeout,
                     )
-                )
+                except ray.exceptions.GetTimeoutError:
+                    raise
+                except Exception as e:
+                    message = str(e)
+                    if (
+                        "Can't find actor" not in message
+                        and "ActorDiedError" not in message
+                    ):
+                        raise
+
+                    # Manager actor may be restarted or replaced; reconnect once.
+                    self._manager_proxy._manager = (
+                        self._manager_proxy._wait_for_manager_actor(no_wait=True)
+                    )
+                    return ray.get(
+                        getattr(self._manager_proxy._manager, self._func_name).remote(
+                            *args, **kwargs
+                        ),
+                        timeout=timeout,
+                    )
 
         for func in sched_fun_list:
             setattr(self, func, ProxyMethod(func, self))
@@ -99,17 +122,16 @@ class Manager:
     PID = None
     ENV_LIST = ["RAY_ADDRESS", "CLUSTER_NAMESPACE"]
 
-    def __new__(cls, *args, **kwargs):
-        """Sync namespace before any subclass-specific ``__init__`` runs."""
-        cls.sync_cluster_namespace()
-        return super().__new__(cls)
-
     @classmethod
     def sync_cluster_namespace(cls) -> None:
         """Keep ``Cluster.NAMESPACE`` aligned with the runtime environment."""
         namespace = os.environ.get("CLUSTER_NAMESPACE")
         if namespace:
             Cluster.NAMESPACE = namespace
+
+    def __init__(self):
+        """Initialize manager process state shared by all subclasses."""
+        self.sync_cluster_namespace()
 
     @classmethod
     def get_proxy(cls: type[ManagerClsType], no_wait: bool = False) -> ManagerClsType:
