@@ -237,7 +237,8 @@ Reference SFT configs under ``examples/sft/config/``:
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robotwin --platform iluvatar
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env robotwin --platform iluvatar
          source .venv/bin/activate
 
       **2. Download the dataset and compute normalization stats**
@@ -272,13 +273,13 @@ Reference SFT configs under ``examples/sft/config/``:
 
       **4. Launch**
 
-      The config uses GPUs ``0-7``. On fewer GPUs, change the placement and keep the global batch divisible by the micro batch times the GPU count.
+      Update ``data.train_data_paths`` (dataset directory) and ``actor.model.model_path`` (converted checkpoint directory) in ``examples/sft/config/robotwin_adjust_bottle_sft_openpi_pi05.yaml``.
+
+      If fewer than 8 GPUs are available, adjust ``cluster.component_placement`` and keep ``global_batch_size`` divisible by ``micro_batch_size × GPUs``. Then launch training:
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh robotwin_adjust_bottle_sft_openpi_pi05 \
-           data.train_data_paths="${ROBOTWIN_DATA_DIR}" \
-           actor.model.model_path=./pi05_base_openpi
+         rlinf train robotwin_adjust_bottle_sft_openpi_pi05
 
    .. tab-item:: Custom LeRobot Dataset
       :sync: custom-lerobot

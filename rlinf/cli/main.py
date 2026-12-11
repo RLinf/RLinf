@@ -154,7 +154,7 @@ class RLinfCLI:
         )
         install_parser.add_argument(
             "--platform",
-            help="Hardware platform (nvidia, amd, ascend, musa, kunlun, biren, metax).",
+            help="Hardware platform (nvidia, amd, ascend, musa, kunlun, biren, metax, iluvatar).",
         )
         install_parser.add_argument(
             "--python",

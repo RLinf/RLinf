@@ -228,21 +228,22 @@ OpenPI 监督微调
    .. tab-item:: 天数智芯 CoreX
       :sync: iluvatar
 
-      OpenPI SFT 已在 1 台机器的 8 张天数智芯 BI-V150 上验证，训练的是 RoboTwin ``adjust_bottle``\ 上的 π₀.₅。``robotwin_adjust_bottle_sft_openpi_pi05.yaml`` 把这次训练放在 GPU ``0-7`` 上。其他 RoboTwin 任务、π₀ 和 RL 在这批卡上尚未验证。
+      OpenPI π₀.₅ SFT 已在单机 8 卡天数智芯 BI-V150 上完成 RoboTwin ``adjust_bottle`` 任务验证，默认配置 ``robotwin_adjust_bottle_sft_openpi_pi05.yaml`` 使用 GPU ``0-7``。其余 RoboTwin 任务、π₀ 以及 RL 训练暂未在天数智芯平台上验证。
 
       **1. 安装环境**
 
-      在已经带有天数智芯 CoreX PyTorch 的宿主机或容器里执行。``--platform iluvatar`` 会保留这套 PyTorch。
+      请在已预装天数智芯 CoreX PyTorch 的宿主机或容器中执行安装，``--platform iluvatar`` 会直接复用环境中的 PyTorch。
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robotwin --platform iluvatar
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env robotwin --platform iluvatar
          source .venv/bin/activate
 
       **2. 下载数据集并计算归一化统计**
 
-      统计和训练使用同一个 ``pi05_aloha_robotwin``。
+      下载数据集，并使用与训练一致的 ``--config-name pi05_aloha_robotwin`` 计算归一化统计文件：
 
       .. code-block:: bash
 
@@ -255,7 +256,7 @@ OpenPI 监督微调
 
       **3. 转换 π₀.₅ 权重**
 
-      下载 ``pi05_base``，转换时加上 ``--action-horizon 50``。
+      下载官方 ``pi05_base`` JAX 权重，并按 ``--action-horizon 50`` 转换为 FP32 权重：
 
       .. code-block:: bash
 
@@ -272,13 +273,13 @@ OpenPI 监督微调
 
       **4. 启动训练**
 
-      默认使用 GPU ``0-7``。卡数更少时，覆盖 ``cluster.component_placement``，并让 ``global_batch_size`` 能被 ``micro_batch_size`` 乘以卡数整除。
+      先在 ``examples/sft/config/robotwin_adjust_bottle_sft_openpi_pi05.yaml`` 中将 ``data.train_data_paths`` 和 ``actor.model.model_path`` 分别修改为上述数据集目录和转换后的权重目录。
+
+      若可用卡数少于 8 张，请覆盖 ``cluster.component_placement`` 调整卡数，并保证 ``global_batch_size`` 为 ``micro_batch_size × 卡数`` 的整数倍。随后启动训练：
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh robotwin_adjust_bottle_sft_openpi_pi05 \
-           data.train_data_paths="${ROBOTWIN_DATA_DIR}" \
-           actor.model.model_path=./pi05_base_openpi
+         rlinf train robotwin_adjust_bottle_sft_openpi_pi05
 
    .. tab-item:: 自定义 LeRobot 数据集
       :sync: custom-lerobot

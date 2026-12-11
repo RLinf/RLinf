@@ -113,7 +113,7 @@
    * - ``--engine``
      - ``sglang``\ （``agentic`` 默认）、``vllm``\ （``agentic``）、``phyai``\ （``embodied`` 搭配 ``--model openpi --env libero``）
    * - ``--platform``
-     - ``nvidia``\ （默认）、``amd``、``ascend``、``musa``、``kunlun``、``biren``、``metax``、``iluvatar``\ （``iluvatar`` 沿用已安装的天数智芯 CoreX PyTorch；Intel XPU 使用 PyTorch XPU 环境，没有 ``--platform`` 取值，详见 :ref:`硬件支持矩阵 <model-hardware-support>`）
+     - ``nvidia``\ （默认）、``amd``、``ascend``、``musa``、``kunlun``、``biren``、``metax``、``iluvatar``\ （``iluvatar`` 复用已安装的天数智芯 CoreX PyTorch；Intel XPU 使用 PyTorch XPU 环境，暂不通过 ``--platform`` 选项安装，详见 :ref:`硬件支持矩阵 <model-hardware-support>`）
 
 .. dropdown:: 更多安装参数（可选）
 
