@@ -607,6 +607,13 @@ def build_policy_loss_kwargs(
     if importance_sampling_clip is None:
         importance_sampling_clip = algorithm_cfg.get("importance_sampling_clip", None)
 
+    log_logprob_diagnostics = bool(
+        extra_kwargs.pop(
+            "log_logprob_diagnostics",
+            algorithm_cfg.get("log_logprob_diagnostics", False),
+        )
+    )
+
     kwargs: dict[str, Any] = {
         **extra_kwargs,
         "task_type": task_type,
@@ -625,6 +632,7 @@ def build_policy_loss_kwargs(
         "importance_sampling_fix": importance_sampling_fix,
         "importance_sampling_clip": importance_sampling_clip,
         "fast_path_zero_loss_mask": fast_path_zero_loss_mask,
+        "log_logprob_diagnostics": log_logprob_diagnostics,
         "algorithm_cfg": algorithm_cfg,
     }
     if loss_agg_func is not None:
