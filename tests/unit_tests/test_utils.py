@@ -5166,3 +5166,451 @@ def test_all_reduce_dict_emulates_avg_on_gloo(tmp_path):
         nprocs=2,
         join=True,
     )
+
+
+def test_reinforce_policy_loss_and_score_centering_math():
+    import torch.nn.functional as F
+
+    import rlinf.algorithms.losses  # noqa: F401
+    from rlinf.algorithms.registry import get_loss_agg_func, policy_loss
+    from rlinf.algorithms.score_centering import (
+        build_score_centering_kwargs,
+        gather_train_head_logprobs,
+        score_centering_correction,
+    )
+
+    torch.manual_seed(0)
+    # 1. On-policy heads produce exact zero correction and exact zero gradient from centering.
+    train_lp = torch.log_softmax(torch.randn(5, 4), dim=-1).requires_grad_(True)
+    corr_on, s_mass, t_mass = score_centering_correction(train_lp, train_lp.detach())
+    assert torch.allclose(corr_on, torch.zeros_like(corr_on), atol=1e-6)
+    assert torch.allclose(s_mass, t_mass, atol=1e-6)
+    corr_on.sum().backward()
+    assert torch.allclose(train_lp.grad, torch.zeros_like(train_lp), atol=1e-6)
+
+    # 2. Off-policy heads yield closed-form residual * train_head_log_probs and live gradients.
+    train_lp2 = torch.log_softmax(torch.randn(4, 3), dim=-1).requires_grad_(True)
+    sampler_lp = torch.log_softmax(torch.randn(4, 3), dim=-1)
+    corr_off, _, _ = score_centering_correction(train_lp2, sampler_lp)
+    with torch.no_grad():
+        p_t = train_lp2.to(torch.float64).exp()
+        p_s = sampler_lp.to(torch.float64).exp()
+        t_tail = (1.0 - p_t.sum(-1)).clamp_min(0.0)
+        s_tail = (1.0 - p_s.sum(-1)).clamp_min(0.0)
+        rho = torch.where(
+            t_tail > 1e-6,
+            (s_tail / t_tail.clamp_min(1e-6)).clamp(max=10.0),
+            torch.ones_like(t_tail),
+        )
+        expected_residual = (p_s - rho.unsqueeze(-1) * p_t).to(torch.float32)
+        expected_corr = (expected_residual * train_lp2).sum(-1)
+    assert torch.allclose(corr_off, expected_corr, atol=1e-6)
+    corr_off.sum().backward()
+    assert torch.allclose(train_lp2.grad, expected_residual, atol=1e-6)
+
+    # 3. Peaked trainer tokens (trainer_tail <= eps) and extreme tail ratios stay bounded
+    # without FP32 catastrophic cancellation in logsumexp backward.
+    peaked_logits = torch.tensor([[10.0, 9.152702, -30.0]], requires_grad=True)
+    peaked_train_lp = F.log_softmax(peaked_logits, dim=-1)[:, :2]
+    peaked_sampler_lp = torch.tensor([[0.6, 0.3]]).log()
+    corr_peak, _, _ = score_centering_correction(peaked_train_lp, peaked_sampler_lp)
+    assert torch.isfinite(corr_peak).all()
+    assert float(corr_peak.abs().item()) < 5.0
+    corr_peak.sum().backward()
+    assert torch.isfinite(peaked_logits.grad).all()
+    assert peaked_logits.grad[0, 0].item() < 0.0
+
+    # Zero residual with -inf head log-prob stays finite (0.0) in forward & backward.
+    inf_train_lp = torch.tensor([[0.0, float("-inf")]], requires_grad=True)
+    inf_sampler_lp = torch.tensor([[0.0, float("-inf")]])
+    corr_inf, _, _ = score_centering_correction(inf_train_lp, inf_sampler_lp)
+    assert torch.isfinite(corr_inf).all()
+    assert corr_inf.item() == pytest.approx(0.0)
+    corr_inf.sum().backward()
+    assert torch.isfinite(inf_train_lp.grad).all()
+    assert torch.allclose(inf_train_lp.grad, torch.zeros_like(inf_train_lp))
+
+    # 4. Registered REINFORCE policy loss works across all LOSS_AGG_REGISTRY aggregators
+    # and custom 2-argument callables.
+    lp_full = torch.randn(2, 5, requires_grad=True)
+    adv_full = torch.tensor([[1.0, -0.5, 0.25, 0.0, 0.0], [0.5, 0.5, -1.0, 2.0, -0.25]])
+    mask_full = torch.tensor(
+        [
+            [False, True, True, False, False],
+            [False, True, True, True, True],
+        ]
+    )
+    for agg_name in (
+        "token-mean",
+        "seq-mean-token-mean",
+        "seq-mean-token-sum",
+        "seq-mean-token-sum-norm",
+    ):
+        agg_fn = get_loss_agg_func(
+            agg_name,
+            default_norm_constant=5 if agg_name == "seq-mean-token-sum-norm" else None,
+        )
+        loss_val, metrics_val = policy_loss(
+            loss_type="reinforce",
+            task_type="reasoning",
+            logprobs=lp_full,
+            advantages=adv_full,
+            loss_mask=mask_full,
+            loss_agg_func=agg_fn,
+        )
+        assert torch.isfinite(loss_val)
+        assert metrics_val["actor/ratio"].item() == pytest.approx(1.0)
+        assert metrics_val["actor/clip_fraction"].item() == pytest.approx(0.0)
+
+    custom_loss, _ = policy_loss(
+        loss_type="REINFORCE",
+        task_type="reasoning",
+        logprobs=lp_full,
+        advantages=adv_full,
+        loss_mask=mask_full,
+        loss_agg_func=lambda vals, mask: (vals * mask).sum(),
+    )
+    assert torch.allclose(
+        custom_loss, (-adv_full * lp_full * mask_full).sum(), atol=1e-6
+    )
+
+    from rlinf.utils.utils import masked_mean_ratio
+
+    emb_lp = torch.tensor([[-1.0, -2.0], [-3.0, -4.0]], requires_grad=True)
+    emb_adv = torch.ones_like(emb_lp)
+    emb_mask = torch.ones_like(emb_lp, dtype=torch.bool)
+    emb_ratio = torch.tensor([[2.0, 2.0], [0.5, 0.5]])
+    emb_loss, emb_metrics = policy_loss(
+        loss_type="reinforce",
+        task_type="embodied",
+        logprobs=emb_lp,
+        old_logprobs=emb_lp.detach(),
+        advantages=emb_adv,
+        loss_mask=emb_mask,
+        loss_mask_ratio=emb_ratio,
+    )
+    expected_emb = masked_mean_ratio(-emb_adv * emb_lp, emb_mask, emb_ratio)
+    assert torch.allclose(emb_loss, expected_emb, atol=1e-6)
+    assert emb_loss.item() == pytest.approx(3.875)
+    assert emb_metrics["actor/policy_loss"] == pytest.approx(3.875)
+
+    # 5. gather_train_head_logprobs matches log_softmax.gather in padded, packed, and
+    # chunked modes, and handles 0-response rows gracefully.
+    vocab = 11
+    lengths = [2, 4, 6]
+    padded_logits = torch.randn(3, 6, vocab, requires_grad=True)
+    packed_logits = (
+        torch.cat(
+            [padded_logits[0, :2], padded_logits[1, :4], padded_logits[2, :6]], dim=0
+        )
+        .unsqueeze(0)
+        .detach()
+        .requires_grad_(True)
+    )
+    masks = [
+        torch.tensor([False, False]),
+        torch.tensor([False, False, True, True]),
+        torch.tensor([False, False, False, True, True, True]),
+    ]
+    topk_ids = [
+        torch.zeros((0, 3), dtype=torch.long),
+        torch.tensor([[1, 3, 5], [2, 4, 6]]),
+        torch.tensor([[0, 2, 7], [3, 8, 9], [1, 4, 10]]),
+    ]
+    heads_padded = gather_train_head_logprobs(
+        padded_logits, masks, topk_ids, lengths=lengths, packed=False, chunk_size=2
+    )
+    heads_packed = gather_train_head_logprobs(
+        packed_logits, masks, topk_ids, lengths=lengths, packed=True, chunk_size=2
+    )
+    assert heads_padded[0].shape == (0, 3)
+    assert heads_packed[0].shape == (0, 3)
+    for row_idx in (1, 2):
+        resp_pos = masks[row_idx].nonzero(as_tuple=False).flatten()
+        ref = F.log_softmax(padded_logits[row_idx, resp_pos - 1], dim=-1).gather(
+            -1, topk_ids[row_idx]
+        )
+        assert torch.allclose(heads_padded[row_idx], ref, atol=1e-6)
+        assert torch.allclose(heads_packed[row_idx], ref, atol=1e-6)
+
+    # 6. build_score_centering_kwargs skips resp_pos == 0 and validates row count & shape.
+    pos0_mask = torch.tensor([[True, True, False, False, False]])
+    pos0_out = build_score_centering_kwargs(
+        lp_full[:1],
+        pos0_mask,
+        [torch.tensor([[0.0, 0.0, 0.0], [-0.5, -1.2, -2.0]])],
+        [torch.tensor([[-0.5, -1.0, -2.0], [-0.5, -1.2, -2.0]])],
+        device="cpu",
+    )
+    assert pos0_out["sc_train_head_mass"][0, 0].item() == pytest.approx(0.0)
+    assert pos0_out["sc_correction"][0, 0].item() == pytest.approx(0.0)
+    assert pos0_out["sc_correction"][0, 1].item() == pytest.approx(0.0, abs=1e-6)
+
+    with pytest.raises(RuntimeError, match="rollout_topk_ids"):
+        build_score_centering_kwargs(
+            lp_full,
+            mask_full,
+            None,
+            [torch.zeros(2, 3), torch.zeros(4, 3)],
+            device="cpu",
+        )
+    with pytest.raises(ValueError, match="row count mismatch"):
+        build_score_centering_kwargs(
+            lp_full,
+            mask_full,
+            [torch.zeros(2, 3)],
+            [torch.zeros(2, 3)],
+            device="cpu",
+        )
+    with pytest.raises(ValueError, match="head shape mismatch"):
+        build_score_centering_kwargs(
+            lp_full,
+            mask_full,
+            [torch.zeros(2, 3), torch.zeros(4, 3)],
+            [torch.zeros(2, 1), torch.zeros(4, 3)],
+            device="cpu",
+        )
+
+    # On CUDA, CPU rollout_topk_logprobs must be moved to device before indexing by CUDA valid mask.
+    if torch.cuda.is_available():
+        cuda_dev = torch.device("cuda:0")
+        cuda_out = build_score_centering_kwargs(
+            lp_full[:1].to(cuda_dev),
+            pos0_mask.to(cuda_dev),
+            [torch.tensor([[0.0, 0.0, 0.0], [-0.5, -1.2, -2.0]], device=cuda_dev)],
+            [torch.tensor([[-0.5, -1.0, -2.0], [-0.5, -1.2, -2.0]], device="cpu")],
+            device=cuda_dev,
+        )
+        assert cuda_out["sc_correction"].device == cuda_dev
+        assert cuda_out["sc_correction"][0, 1].item() == pytest.approx(0.0, abs=1e-6)
+
+
+def test_validate_score_centering_cfg(monkeypatch):
+    from omegaconf import OmegaConf
+
+    import rlinf.config as cfg_mod
+    import rlinf.workers.agent.agent_loop as agent_loop_mod
+    from rlinf.config import validate_reasoning_cfg, validate_score_centering_cfg
+    from rlinf.scheduler import Worker
+    from rlinf.workers.agent.agent_loop import AgentLoopWorker
+
+    def _make_cfg(**overrides):
+        base = {
+            "runner": {"task_type": "reasoning"},
+            "actor": {"training_backend": "fsdp"},
+            "agentloop": {"is_dynamic_rollout_batch": True},
+            "algorithm": {
+                "score_centering": True,
+                "loss_type": "reinforce",
+                "loss_agg_func": "token-mean",
+                "use_valid_token_scale": True,
+                "importance_sampling_fix": False,
+                "sampling_params": {
+                    "temperature": 1.0,
+                    "do_sample": True,
+                    "use_greedy": False,
+                    "top_p": 1.0,
+                    "top_k": -1,
+                    "min_p": 0.0,
+                    "repetition_penalty": 1.0,
+                },
+            },
+            "session_server": {"enable": False},
+        }
+        cfg = OmegaConf.create(base)
+        for key, value in overrides.items():
+            OmegaConf.update(cfg, key, value, merge=True)
+        return cfg
+
+    # Disabled score_centering passes; unified _validate_loss_agg_cfg accepts
+    # case-insensitive token-mean valid-token scaling and rejects other aggregators.
+    cfg_disabled = _make_cfg(
+        **{
+            "algorithm.score_centering": False,
+            "algorithm.loss_type": "actor",
+            "algorithm.loss_agg_func": "TOKEN-MEAN",
+        }
+    )
+    assert validate_score_centering_cfg(cfg_disabled) is not None
+    cfg_mod._validate_loss_agg_cfg(cfg_disabled.algorithm, task_type="reasoning")
+
+    # Semantically valid score_centering configs pass all earlier checks and fail fast
+    # on the unwired rollout producer guard regardless of session_server.enable.
+    for valid_overrides in (
+        {},
+        {"algorithm.loss_type": "REINFORCE"},
+        {"session_server.enable": True},
+        {
+            "algorithm.sampling_params.top_p": None,
+            "algorithm.sampling_params.top_k": None,
+            "algorithm.sampling_params.min_p": None,
+            "algorithm.sampling_params.repetition_penalty": None,
+        },
+    ):
+        with pytest.raises(ValueError, match="no rollout worker"):
+            validate_score_centering_cfg(_make_cfg(**valid_overrides))
+
+    with pytest.raises(ValueError, match="algorithm.loss_type='reinforce'"):
+        validate_score_centering_cfg(_make_cfg(**{"algorithm.loss_type": "actor"}))
+
+    with pytest.raises(ValueError, match="importance_sampling_fix"):
+        validate_score_centering_cfg(
+            _make_cfg(**{"algorithm.importance_sampling_fix": True})
+        )
+
+    with pytest.raises(ValueError, match="embodied"):
+        validate_score_centering_cfg(_make_cfg(**{"runner.task_type": "embodied"}))
+
+    with pytest.raises(ValueError, match="training_backend='fsdp'"):
+        validate_score_centering_cfg(
+            _make_cfg(**{"actor.training_backend": "megatron"})
+        )
+
+    with pytest.raises(ValueError, match="is_dynamic_rollout_batch=True"):
+        validate_score_centering_cfg(
+            _make_cfg(**{"agentloop.is_dynamic_rollout_batch": False})
+        )
+
+    with pytest.raises(ValueError, match="loss_agg_func='token-mean'"):
+        cfg_mod._validate_loss_agg_cfg(
+            _make_cfg(
+                **{
+                    "algorithm.score_centering": False,
+                    "algorithm.use_valid_token_scale": True,
+                    "algorithm.loss_agg_func": "seq-mean-token-mean",
+                }
+            ).algorithm,
+            task_type="reasoning",
+        )
+
+    for bad_temp in (0.0, -0.5, None, True, False, float("nan"), float("inf"), "1.0"):
+        with pytest.raises(ValueError, match="temperature"):
+            validate_score_centering_cfg(
+                _make_cfg(**{"algorithm.sampling_params.temperature": bad_temp})
+            )
+
+    for key, bad_val in (
+        ("algorithm.sampling_params.do_sample", False),
+        ("algorithm.sampling_params.use_greedy", True),
+        ("algorithm.sampling_params.top_p", 0.9),
+        ("algorithm.sampling_params.top_p", True),
+        ("algorithm.sampling_params.top_k", 50),
+        ("algorithm.sampling_params.top_k", True),
+        ("algorithm.sampling_params.min_p", 0.05),
+        ("algorithm.sampling_params.repetition_penalty", 1.1),
+    ):
+        with pytest.raises(ValueError, match="full-support"):
+            validate_score_centering_cfg(_make_cfg(**{key: bad_val}))
+
+    # validate_reasoning_cfg allows logprob-free REINFORCE only for MAFSDPActor
+    # (fsdp + is_dynamic_rollout_batch=True), rejecting other actors.
+    monkeypatch.setattr(cfg_mod, "validate_rollout_cfg", lambda rollout, *_: rollout)
+
+    def _make_reasoning_cfg(backend: str, is_dynamic: bool):
+        return OmegaConf.create(
+            {
+                "runner": {"task_type": "reasoning", "seq_length": 64},
+                "data": {"max_prompt_length": 16, "rollout_batch_size": 2},
+                "rollout": {"return_logprobs": False},
+                "actor": {"training_backend": backend},
+                "agentloop": {"is_dynamic_rollout_batch": is_dynamic},
+                "algorithm": {
+                    "adv_type": "grpo_dynamic",
+                    "loss_type": "reinforce",
+                    "group_size": 2,
+                    "recompute_logprobs": False,
+                },
+            }
+        )
+
+    assert validate_reasoning_cfg(_make_reasoning_cfg("fsdp", True)) is not None
+    for backend, is_dynamic in (
+        ("fsdp", False),
+        ("megatron", False),
+        ("megatron", True),
+    ):
+        with pytest.raises(AssertionError, match="prev_logprobs"):
+            validate_reasoning_cfg(_make_reasoning_cfg(backend, is_dynamic))
+
+    # AgentLoopWorker honors explicit rollout.return_logprobs=False even when
+    # algorithm.recompute_logprobs=False, falling back to not recompute_logprobs if absent.
+    with monkeypatch.context() as mp:
+        mp.setattr(Worker, "__init__", lambda self: None)
+        mp.setattr(agent_loop_mod, "hf_tokenizer", lambda *a, **kw: None)
+
+        def _make_agent_cfg(return_logprobs):
+            rollout_cfg = {
+                "model": {"model_path": "dummy", "trust_remote_code": False},
+            }
+            if return_logprobs is not None:
+                rollout_cfg["return_logprobs"] = return_logprobs
+            return OmegaConf.create(
+                {
+                    "runner": {"task_type": "reasoning"},
+                    "agentloop": {
+                        "print_outputs": False,
+                        "is_dynamic_rollout_batch": False,
+                    },
+                    "algorithm": {"recompute_logprobs": False},
+                    "rollout": rollout_cfg,
+                }
+            )
+
+        for val, expected in ((False, False), (True, True), (None, True)):
+            worker = object.__new__(AgentLoopWorker)
+            AgentLoopWorker.__init__(worker, _make_agent_cfg(val), None)
+            assert worker.return_logprobs is expected
+
+    # validate_searchr1_cfg allows logprob-free REINFORCE for MAFSDPActor while
+    # still rejecting mismatches (both True, non-REINFORCE, or non-FSDP).
+    with monkeypatch.context() as mp:
+        from types import SimpleNamespace
+
+        mp.setattr(cfg_mod, "Cluster", lambda: object())
+        mp.setattr(
+            cfg_mod,
+            "ModelParallelComponentPlacement",
+            lambda *a, **kw: SimpleNamespace(is_collocated=True),
+        )
+
+        def _make_searchr1_cfg(
+            *,
+            backend: str = "fsdp",
+            loss_type: str = "reinforce",
+            recompute_logprobs: bool = False,
+            return_logprobs: bool = False,
+        ):
+            return OmegaConf.create(
+                {
+                    "runner": {"task_type": "reasoning"},
+                    "actor": {"training_backend": backend},
+                    "agentloop": {
+                        "is_dynamic_rollout_batch": True,
+                        "agentic_tokenizer": "default",
+                    },
+                    "algorithm": {
+                        "adv_type": "grpo_dynamic",
+                        "loss_type": loss_type,
+                        "recompute_logprobs": recompute_logprobs,
+                    },
+                    "rollout": {"return_logprobs": return_logprobs},
+                    "reward": {"reward_type": "searchr1"},
+                    "critic": {"use_critic_model": False},
+                    "data": {},
+                }
+            )
+
+        assert cfg_mod.validate_searchr1_cfg(_make_searchr1_cfg()) is not None
+        assert (
+            cfg_mod.validate_searchr1_cfg(_make_searchr1_cfg(loss_type="REINFORCE"))
+            is not None
+        )
+        for bad_kwargs in (
+            {"recompute_logprobs": True, "return_logprobs": True},
+            {"loss_type": "actor"},
+            {"backend": "megatron"},
+        ):
+            with pytest.raises(
+                ValueError, match="SearchR1 requires rollout.return_logprobs"
+            ):
+                cfg_mod.validate_searchr1_cfg(_make_searchr1_cfg(**bad_kwargs))

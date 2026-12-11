@@ -2831,8 +2831,25 @@ def _validate_steam_ensemble_cfg(actor_cfg: DictConfig) -> None:
         model_cfg.ensemble_size = ensemble_size
 
 
+def _is_ma_fsdp_reinforce(cfg: DictConfig) -> bool:
+    """Return True when ``cfg`` uses MAFSDPActor with REINFORCE policy loss."""
+    loss_type = OmegaConf.select(cfg, "algorithm.loss_type", default=None)
+    return (
+        isinstance(loss_type, str)
+        and loss_type.lower() == "reinforce"
+        and OmegaConf.select(cfg, "actor.training_backend", default=None) == "fsdp"
+        and bool(
+            OmegaConf.select(cfg, "agentloop.is_dynamic_rollout_batch", default=False)
+        )
+    )
+
+
 def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
-    assert cfg.algorithm.recompute_logprobs or cfg.rollout.return_logprobs, (
+    assert (
+        _is_ma_fsdp_reinforce(cfg)
+        or cfg.algorithm.recompute_logprobs
+        or cfg.rollout.return_logprobs
+    ), (
         "One of `algorithm.recompute_logprobs` or `rollout.return_logprobs` must be True to compute `prev_logprobs`."
     )
 
@@ -2952,8 +2969,10 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
         cfg.agentloop.setdefault("truncate_response", True)
     if not cfg.agentloop.get("is_dynamic_rollout_batch", False):
         raise ValueError("SearchR1 requires agentloop.is_dynamic_rollout_batch=True.")
-    expect_rollout_logprobs = not cfg.algorithm.recompute_logprobs
-    if cfg.rollout.get("return_logprobs", False) != expect_rollout_logprobs:
+    recompute = bool(cfg.algorithm.recompute_logprobs)
+    return_lp = bool(cfg.rollout.get("return_logprobs", False))
+    allow_no_logprobs = _is_ma_fsdp_reinforce(cfg) and not recompute and not return_lp
+    if not allow_no_logprobs and return_lp != (not recompute):
         raise ValueError(
             "SearchR1 requires rollout.return_logprobs == "
             "not algorithm.recompute_logprobs "
@@ -3464,6 +3483,122 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
     return cfg
 
 
+def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
+    """Validate algorithm score-centering settings."""
+    if not bool(OmegaConf.select(cfg, "algorithm.score_centering", default=False)):
+        return cfg
+
+    backend = OmegaConf.select(cfg, "actor.training_backend", default=None)
+    is_dynamic = OmegaConf.select(
+        cfg, "agentloop.is_dynamic_rollout_batch", default=None
+    )
+
+    loss_type = OmegaConf.select(cfg, "algorithm.loss_type", default=None)
+    if not isinstance(loss_type, str) or loss_type.lower() != "reinforce":
+        raise ValueError(
+            "algorithm.score_centering=True requires "
+            f"algorithm.loss_type='reinforce', found {loss_type!r}."
+        )
+    if bool(OmegaConf.select(cfg, "algorithm.importance_sampling_fix", default=False)):
+        raise ValueError(
+            "algorithm.score_centering=True cannot be combined with "
+            "algorithm.importance_sampling_fix=True."
+        )
+    task_type = OmegaConf.select(cfg, "runner.task_type", default=None)
+    if task_type == "embodied":
+        raise ValueError(
+            "algorithm.score_centering=True is not supported for "
+            "runner.task_type='embodied'."
+        )
+    if backend is not None and backend != "fsdp":
+        raise ValueError(
+            "algorithm.score_centering=True requires "
+            f"actor.training_backend='fsdp', found {backend!r}."
+        )
+    if (
+        OmegaConf.select(cfg, "actor", default=None) is not None
+        or is_dynamic is not None
+    ) and not bool(is_dynamic):
+        raise ValueError(
+            "algorithm.score_centering=True requires "
+            "agentloop.is_dynamic_rollout_batch=True (MAFSDPActor)."
+        )
+
+    sampling_cfg = (
+        OmegaConf.select(cfg, "algorithm.sampling_params", default=None) or {}
+    )
+    raw_temp = sampling_cfg.get("temperature", 1.0)
+    if (
+        isinstance(raw_temp, bool)
+        or not isinstance(raw_temp, (int, float))
+        or not math.isfinite(float(raw_temp))
+        or float(raw_temp) <= 0.0
+    ):
+        raise ValueError(
+            "algorithm.score_centering=True requires stochastic full-support "
+            f"sampling (temperature > 0), found temperature={raw_temp!r}."
+        )
+    do_sample = sampling_cfg.get("do_sample", True)
+    if do_sample is False:
+        raise ValueError(
+            "algorithm.score_centering=True requires stochastic full-support "
+            "sampling (do_sample=True), found do_sample=False."
+        )
+    use_greedy = sampling_cfg.get("use_greedy", False)
+    if use_greedy is True:
+        raise ValueError(
+            "algorithm.score_centering=True requires stochastic full-support "
+            "sampling (use_greedy=False), found use_greedy=True."
+        )
+    raw_top_p = sampling_cfg.get("top_p", 1.0)
+    if raw_top_p is not None and (
+        isinstance(raw_top_p, bool)
+        or not isinstance(raw_top_p, (int, float))
+        or not math.isfinite(float(raw_top_p))
+        or float(raw_top_p) != 1.0
+    ):
+        raise ValueError(
+            "algorithm.score_centering=True requires full-support "
+            f"sampling (top_p=1.0), found top_p={raw_top_p!r}."
+        )
+    raw_top_k = sampling_cfg.get("top_k", -1)
+    if raw_top_k is not None and (
+        isinstance(raw_top_k, bool) or not isinstance(raw_top_k, int) or raw_top_k != -1
+    ):
+        raise ValueError(
+            "algorithm.score_centering=True requires full-support "
+            f"sampling (top_k=-1), found top_k={raw_top_k!r}."
+        )
+    raw_min_p = sampling_cfg.get("min_p", None)
+    if raw_min_p is not None and (
+        isinstance(raw_min_p, bool)
+        or not isinstance(raw_min_p, (int, float))
+        or not math.isfinite(float(raw_min_p))
+        or float(raw_min_p) != 0.0
+    ):
+        raise ValueError(
+            "algorithm.score_centering=True requires full-support "
+            f"sampling (min_p=0.0 or null), found min_p={raw_min_p!r}."
+        )
+    raw_rep_pen = sampling_cfg.get("repetition_penalty", None)
+    if raw_rep_pen is not None and (
+        isinstance(raw_rep_pen, bool)
+        or not isinstance(raw_rep_pen, (int, float))
+        or not math.isfinite(float(raw_rep_pen))
+        or float(raw_rep_pen) != 1.0
+    ):
+        raise ValueError(
+            "algorithm.score_centering=True requires full-support "
+            "sampling (repetition_penalty=1.0 or null), "
+            f"found repetition_penalty={raw_rep_pen!r}."
+        )
+    raise ValueError(
+        "algorithm.score_centering=True is not yet wired end-to-end: no "
+        "rollout worker or session_server currently populates "
+        "rollout_topk_ids / rollout_topk_logprobs."
+    )
+
+
 def validate_reasoning_eval_cfg(cfg: DictConfig) -> DictConfig:
     session_cfg = cfg.get("session_server", None)
     if session_cfg is not None and session_cfg.get("enable", False):
@@ -3899,6 +4034,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
 
     cfg = validate_async_agent_cfg(cfg)
     cfg = validate_session_server_cfg(cfg)
+    cfg = validate_score_centering_cfg(cfg)
     return cfg
 
 
