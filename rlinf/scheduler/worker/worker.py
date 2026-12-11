@@ -2348,11 +2348,11 @@ class Worker(metaclass=WorkerMeta):
         self, worker_addresses: list[WorkerAddress]
     ) -> bool:
         """Return True if any peer in ``worker_addresses`` is dead and does not have auto-recovery enabled."""
-        worker_manager = getattr(self, "_worker_manager", None)
+        worker_manager = self._worker_manager
         if worker_manager is None:
             return False
         for address in worker_addresses:
-            if address == getattr(self, "_worker_address", None):
+            if address == self._worker_address:
                 continue
             try:
                 info = worker_manager.get_worker_info(address)
@@ -2360,7 +2360,7 @@ class Worker(metaclass=WorkerMeta):
                 continue
             if info is None:
                 continue
-            if getattr(info, "auto_recovery", False):
+            if info.auto_recovery:
                 continue
             if not info.alive:
                 return True
@@ -2549,12 +2549,10 @@ class Worker(metaclass=WorkerMeta):
                     )
                     if not pinned:
                         continue
-                abort_fn = getattr(group, "abort_for_dead_peer", None)
-                if abort_fn is not None:
-                    try:
-                        abort_fn(dead_worker_address, dead_unique_id)
-                    except Exception:
-                        pass
+                try:
+                    group.abort_for_dead_peer(dead_worker_address, dead_unique_id)
+                except Exception:
+                    pass
 
         with self._comm_lock:
             # Skip duplicate notifications for the same (peer, incarnation).

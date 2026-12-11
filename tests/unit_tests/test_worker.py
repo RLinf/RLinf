@@ -1167,6 +1167,8 @@ class TestCollectiveRaceGuards:
     def test_run_collective_op_with_retry_waits_for_comm_lock(self):
         worker = object.__new__(Worker)
         worker._comm_lock = threading.RLock()
+        worker._worker_manager = None
+        worker._worker_address = WorkerAddress("self_group", 0)
         worker._collective = mock.Mock()
         worker._collective._get_group_name.return_value = "cg-peer"
         worker.log_warning = mock.Mock()

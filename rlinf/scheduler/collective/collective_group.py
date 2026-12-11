@@ -557,8 +557,7 @@ class CollectiveGroup:
         def _should_retry_collective(_error: Exception) -> bool:
             if retry_on_peer_death or worker is None:
                 return True
-            check_dead = getattr(worker, "_has_non_recoverable_dead_peer", None)
-            if check_dead is not None and check_dead(worker_addresses):
+            if worker._has_non_recoverable_dead_peer(worker_addresses):
                 _self_dispatch_on_retry(_error, 1)
                 return False
             return True
@@ -1647,7 +1646,7 @@ class CollectiveGroup:
             epoch=self._initialized_epoch,
         )
         mc_group = self._mc_group
-        if mc_group is not None and hasattr(mc_group, "abort"):
+        if mc_group is not None:
             mc_group.abort(reason=f"peer {dead_worker_address.get_name()} died")
         for sub_group in list(self._ipc_sub_groups.values()):
             if sub_group is not None:
@@ -1686,11 +1685,7 @@ class CollectiveGroup:
         # blocked inside NCCL unblocks immediately instead of stalling drain_timeout.
         self._aborted_event.set()
         mc_group_to_abort = self._mc_group
-        if (
-            peer_dead
-            and mc_group_to_abort is not None
-            and hasattr(mc_group_to_abort, "abort")
-        ):
+        if peer_dead and mc_group_to_abort is not None:
             mc_group_to_abort.abort(reason="reset_on_failure")
 
         send_replay_batches: list[list[CollectiveWorkQueue.WorkQueueItem]] = []

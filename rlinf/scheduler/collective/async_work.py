@@ -473,9 +473,9 @@ class AsyncCollWork(AsyncWork):
             raise MCProcessGroupError(
                 f"Async collective work failed: {error}"
             ) from error
-        if self._mc_group is not None and getattr(self._mc_group, "is_aborted", False):
+        if self._mc_group is not None and self._mc_group.is_aborted:
             raise MCProcessGroupError(
-                f"Async collective work aborted: {getattr(self._mc_group, '_abort_reason', 'peer dead')}"
+                f"Async collective work aborted: {self._mc_group.abort_reason or 'peer dead'}"
             )
 
     def then(self, func: Callable, *args, **kwargs) -> "AsyncFuncWork":

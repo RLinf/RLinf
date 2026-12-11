@@ -304,9 +304,7 @@ def get_group_info(
         ValueError: If the worker group is not registered.
     """
     info = manager_proxy.get_worker_info(WorkerAddress(group_name, ranks=0))
-    if (info is None or not getattr(info, "alive", True)) and hasattr(
-        manager_proxy, "get_group_ranks"
-    ):
+    if info is None or not info.alive:
         alive_ranks = manager_proxy.get_group_ranks(group_name)
         if alive_ranks:
             alive_info = manager_proxy.get_worker_info(

@@ -150,7 +150,7 @@ class Collective:
                 fail_fast_on_dead
                 and worker_info is not None
                 and not worker_info.alive
-                and not getattr(worker_info, "auto_recovery", False)
+                and not worker_info.auto_recovery
             ):
                 raise MCProcessGroupError(
                     f"Peer worker {worker_address.get_name()} is dead and auto-recovery is disabled."
@@ -236,11 +236,7 @@ class Collective:
                         )
                     except GetTimeoutError:
                         continue
-                    if (
-                        wi is not None
-                        and not wi.alive
-                        and not getattr(wi, "auto_recovery", False)
-                    ):
+                    if wi is not None and not wi.alive and not wi.auto_recovery:
                         raise MCProcessGroupError(
                             f"Peer worker {addr.get_name()} in collective group "
                             f"{group_name} is dead and auto-recovery is disabled."

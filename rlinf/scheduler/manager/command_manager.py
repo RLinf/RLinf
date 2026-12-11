@@ -64,13 +64,13 @@ class CommandManager(Manager):
         requester_address: Optional[WorkerAddress] = None,
     ):
         """Enqueue a command for the specified worker address."""
-        target_unique_id = getattr(cmd, "target_unique_id", None)
+        target_unique_id = cmd.target_unique_id
         rejected_response = None
         async with self._lock:
             if target_unique_id is not None:
                 current_uid = self._active_unique_ids.get(worker_address)
                 if current_uid != target_unique_id:
-                    if not getattr(cmd, "no_return", False):
+                    if not cmd.no_return:
                         from ..worker.worker import WorkerCMDResponse
 
                         resp_queue = self._get_response_queue(cmd.id)
@@ -80,7 +80,7 @@ class CommandManager(Manager):
                                 id=cmd.id,
                                 worker_address=worker_address.get_name(),
                                 rank=worker_address.rank,
-                                function_name=getattr(cmd, "function_name", ""),
+                                function_name=cmd.function_name,
                                 success=False,
                                 error=(
                                     f"Target worker {worker_address.get_name()} "
@@ -95,22 +95,22 @@ class CommandManager(Manager):
             else:
                 queue = self._get_request_queue(worker_address)
 
-            if queue is not None and not getattr(cmd, "no_return", False):
+            if queue is not None and not cmd.no_return:
                 if requester_address is not None:
                     self._request_owner_map[cmd.id] = requester_address
                 self._pending_targets_map.setdefault(worker_address, []).append(
-                    (cmd.id, getattr(cmd, "function_name", ""))
+                    (cmd.id, cmd.function_name)
                 )
 
         if rejected_response is not None:
             emit_scheduler_trace(
                 "cmd_rejected",
                 addr=worker_address.get_name(),
-                req_id=getattr(cmd, "id", None),
+                req_id=cmd.id,
                 target_unique_id=target_unique_id,
                 active_unique_id=current_uid,
-                no_return=getattr(cmd, "no_return", False),
-                function_name=getattr(cmd, "function_name", ""),
+                no_return=cmd.no_return,
+                function_name=cmd.function_name,
             )
             resp_queue, response = rejected_response
             await resp_queue.put(response)
@@ -119,21 +119,21 @@ class CommandManager(Manager):
             emit_scheduler_trace(
                 "cmd_enqueued",
                 addr=worker_address.get_name(),
-                req_id=getattr(cmd, "id", None),
+                req_id=cmd.id,
                 target_unique_id=target_unique_id,
-                no_return=getattr(cmd, "no_return", False),
-                function_name=getattr(cmd, "function_name", ""),
+                no_return=cmd.no_return,
+                function_name=cmd.function_name,
             )
             await queue.put(cmd)
         elif target_unique_id is not None:
             emit_scheduler_trace(
                 "cmd_rejected",
                 addr=worker_address.get_name(),
-                req_id=getattr(cmd, "id", None),
+                req_id=cmd.id,
                 target_unique_id=target_unique_id,
                 active_unique_id=current_uid,
-                no_return=getattr(cmd, "no_return", False),
-                function_name=getattr(cmd, "function_name", ""),
+                no_return=cmd.no_return,
+                function_name=cmd.function_name,
             )
 
     async def get_command(
@@ -157,7 +157,7 @@ class CommandManager(Manager):
 
     async def put_response(self, request_id: str, response: Any):
         """Enqueue a response for the specified request id."""
-        resp_addr_name = getattr(response, "worker_address", None)
+        resp_addr_name = response.worker_address
         async with self._lock:
             queue = self._get_response_queue(request_id)
             if resp_addr_name is not None:
@@ -175,7 +175,7 @@ class CommandManager(Manager):
             "cmd_response",
             req_id=request_id,
             addr=resp_addr_name,
-            success=getattr(response, "success", True),
+            success=response.success,
         )
 
     async def get_response(self, request_id: str, nowait: bool = False) -> Any:

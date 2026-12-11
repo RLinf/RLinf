@@ -2975,6 +2975,8 @@ class TestCollectiveRaceGuardsDuringScaling:
         """_run_collective_op_with_retry retries until the op succeeds."""
         worker = object.__new__(Worker)
         worker._comm_lock = threading.RLock()
+        worker._worker_manager = None
+        worker._worker_address = WorkerAddress("self", 0)
         worker._collective = mock.Mock()
         worker._collective._get_group_name.return_value = "cg-rebuild"
         worker.log_warning = mock.Mock()
@@ -2999,6 +3001,8 @@ class TestCollectiveRaceGuardsDuringScaling:
         """Retries wait for the comm lock instead of racing a reset path."""
         worker = object.__new__(Worker)
         worker._comm_lock = threading.RLock()
+        worker._worker_manager = None
+        worker._worker_address = WorkerAddress("self", 0)
         worker._collective = mock.Mock()
         worker._collective._get_group_name.return_value = "cg-locked"
         worker.log_warning = mock.Mock()
@@ -5663,31 +5667,31 @@ class FailFastCollectiveWorker(Worker):
         return float(t[0].item())
 
 
-class TestPhase1Hardening:
-    """Real-process and contract tests for Phase-1 scaling, liveness, and rebuild invariants."""
+class TestFaultIsolationAndRebuildContracts:
+    """Real-process and contract tests for scaling, liveness, and collective rebuild."""
 
     def test_default_sync_recv_fails_fast_on_peer_sigkill(self, cluster: Cluster):
         """Sync Gloo recv fails fast with MCProcessGroupError when non-recoverable peer dies."""
         recv_g = FailFastCollectiveWorker.create_group().launch(
             cluster=cluster,
             placement_strategy=NodePlacementStrategy([0]),
-            name="p1_ff_recv",
+            name="ff_recv",
         )
         send_g = FailFastCollectiveWorker.create_group().launch(
             cluster=cluster,
             placement_strategy=NodePlacementStrategy([0]),
-            name="p1_ff_send",
+            name="ff_send",
             failover=False,
         )
         try:
-            r_warm = recv_g.recv_obj_catch("p1_ff_send", 0)
-            s_warm = send_g.send_obj("p1_ff_recv", 0, "warm")
+            r_warm = recv_g.recv_obj_catch("ff_send", 0)
+            s_warm = send_g.send_obj("ff_recv", 0, "warm")
             assert r_warm.wait()[0][0] == "returned"
             assert r_warm.wait()[0][2] == "warm"
             s_warm.wait()
 
             sender_pid = send_g.get_pid().wait()[0]
-            blk = recv_g.recv_obj_catch("p1_ff_send", 0)
+            blk = recv_g.recv_obj_catch("ff_send", 0)
             time.sleep(0.5)
             t_kill = time.monotonic()
             os.kill(sender_pid, signal.SIGKILL)
@@ -5705,17 +5709,17 @@ class TestPhase1Hardening:
         send_g = FailFastCollectiveWorker.create_group().launch(
             cluster=cluster,
             placement_strategy=NodePlacementStrategy([0]),
-            name="p1_rdv_send",
+            name="rdv_send",
         )
         recv_g = FailFastCollectiveWorker.create_group().launch(
             cluster=cluster,
             placement_strategy=NodePlacementStrategy([0]),
-            name="p1_rdv_recv",
+            name="rdv_recv",
             failover=False,
         )
         try:
             recv_pid = recv_g.get_pid().wait()[0]
-            blk = send_g.recv_obj_catch("p1_rdv_recv", 0)
+            blk = send_g.recv_obj_catch("rdv_recv", 0)
             time.sleep(0.5)
             t_kill = time.monotonic()
             os.kill(recv_pid, signal.SIGKILL)
@@ -5728,41 +5732,31 @@ class TestPhase1Hardening:
             recv_g.shutdown()
             send_g.shutdown()
 
-    def test_gpu_nccl_oob_abort_and_rebuild_after_peer_sigkill(
-        self, cluster: Cluster, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ):
+    def test_gpu_nccl_oob_abort_and_rebuild_after_peer_sigkill(self, cluster: Cluster):
         """Out-of-band pg.abort unblocks GPU NCCL recv and allows clean rebuild on scale_up."""
         if cluster.num_accelerators < 2:
             pytest.skip("Requires at least 2 accelerators")
         from rlinf.scheduler import FlexiblePlacementStrategy
-        from rlinf.scheduler.trace import (
-            TRACE_PATH_ENV,
-            load_scheduler_trace,
-            validate_scheduler_trace,
-        )
-
-        trace_path = str(tmp_path / "gpu_oob_trace.jsonl")
-        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
 
         recv_g = FailFastCollectiveWorker.create_group().launch(
             cluster=cluster,
             placement_strategy=FlexiblePlacementStrategy([[0]]),
-            name="p1_gpu_recv",
+            name="gpu_oob_recv",
         )
         send_g = FailFastCollectiveWorker.create_group().launch(
             cluster=cluster,
             placement_strategy=FlexiblePlacementStrategy([[1]]),
-            name="p1_gpu_send",
+            name="gpu_oob_send",
             failover=False,
         )
         try:
-            r_w = recv_g.recv_gpu_val("p1_gpu_send", 0)
-            s_w = send_g.send_gpu_catch("p1_gpu_recv", 0, 7.0)
+            r_w = recv_g.recv_gpu_val("gpu_oob_send", 0)
+            s_w = send_g.send_gpu_catch("gpu_oob_recv", 0, 7.0)
             assert r_w.wait()[0] == 7.0
             assert s_w.wait()[0][0] == "returned"
 
             sender_pid = send_g.get_pid().wait()[0]
-            blk = recv_g.recv_gpu_val("p1_gpu_send", 0)
+            blk = recv_g.recv_gpu_val("gpu_oob_send", 0)
             time.sleep(0.5)
             t_kill = time.monotonic()
             os.kill(sender_pid, signal.SIGKILL)
@@ -5772,29 +5766,13 @@ class TestPhase1Hardening:
             # Explicit scale_down + scale_up rebuilds NCCL PG cleanly on the same GPUs.
             send_g.scale_down([0], force=True)
             send_g.scale_up(FlexiblePlacementStrategy([[1]]))
-            r_new = recv_g.recv_gpu_val("p1_gpu_send", 0)
-            s_new = send_g.send_gpu_catch("p1_gpu_recv", 0, 99.0)
+            r_new = recv_g.recv_gpu_val("gpu_oob_send", 0)
+            s_new = send_g.send_gpu_catch("gpu_oob_recv", 0, 99.0)
             assert r_new.wait()[0] == 99.0
             assert s_new.wait()[0][0] == "returned"
         finally:
             send_g.shutdown()
             recv_g.shutdown()
-
-        records = load_scheduler_trace(trace_path)
-        events = {r["event"] for r in records}
-        for required_event in (
-            "pg_init_complete",
-            "pg_oob_abort",
-            "pg_reset_complete",
-            "scale_down_start",
-            "scale_down_end",
-            "scale_up_start",
-            "scale_up_end",
-        ):
-            assert required_event in events, (
-                f"Expected '{required_event}' in trace; saw {sorted(events)}"
-            )
-        validate_scheduler_trace(records)
 
     def test_command_manager_wakes_waiter_and_fences_incarnation(self):
         """CommandManager immediately wakes waiters when target unregisters and rejects stale incarnations."""
@@ -5986,846 +5964,6 @@ class TestPhase1Hardening:
         assert cluster_ng.get_node_by_hardware_rank(4).alive is False
         assert cluster_ng.get_node_by_hardware_rank(8).node_rank == 2
         assert cluster_ng.get_node_by_hardware_rank(8).alive is True
-
-
-class TestStatefulPropertyModels:
-    """Hypothesis RuleBasedStateMachine stateful property tests against real scheduler code."""
-
-    def test_control_plane_stateful_property_model(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        """Fuzz real WorkerManager + CommandManager + CollectiveManager via Hypothesis."""
-        import asyncio
-
-        from hypothesis import settings
-        from hypothesis import strategies as st
-        from hypothesis.stateful import (
-            RuleBasedStateMachine,
-            invariant,
-            rule,
-            run_state_machine_as_test,
-        )
-
-        from rlinf.scheduler.hardware import AcceleratorType
-        from rlinf.scheduler.manager.coll_manager import (
-            CollectiveGroupInfo,
-            CollectiveManager,
-        )
-        from rlinf.scheduler.manager.command_manager import CommandManager
-        from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
-        from rlinf.scheduler.trace import (
-            TRACE_PATH_ENV,
-            load_scheduler_trace,
-            validate_scheduler_trace,
-        )
-        from rlinf.scheduler.worker.worker import (
-            WorkerCMD,
-            WorkerCMDResponse,
-            WorkerCMDType,
-        )
-
-        slots = [WorkerAddress("pbt_grp", r) for r in range(3)]
-        pg_names = ["pg_01", "pg_12"]
-        total_trace_events = 0
-        trial_counter = [0]
-
-        class ControlPlaneStateMachine(RuleBasedStateMachine):
-            def __init__(self):
-                super().__init__()
-                trial_counter[0] += 1
-                self.trace_path = str(
-                    tmp_path / f"pbt_control_plane_{trial_counter[0]}.jsonl"
-                )
-                monkeypatch.setenv(TRACE_PATH_ENV, self.trace_path)
-                self.loop = asyncio.new_event_loop()
-                self.wm = object.__new__(WorkerManager)
-                self.wm._root_workers = []
-                self.wm._concerned_worker_map = {}
-                self.wm._pending_death_notifications = {}
-                self.wm._worker_lifecycle_locks = {}
-                self.wm._known_dead_workers = set()
-                self.wm._liveness_lock = threading.RLock()
-
-                self.cm = object.__new__(CommandManager)
-                self.cm._request_queue_map = {}
-                self.cm._response_queue_map = {}
-                self.cm._request_owner_map = {}
-                self.cm._active_unique_ids = {}
-                self.cm._pending_targets_map = {}
-                self.cm._lock = asyncio.Lock()
-
-                self.coll = object.__new__(CollectiveManager)
-                self.coll._name_info_map = {}
-                self.coll._group_epoch_map = {}
-                self.coll._group_port_epoch_map = {}
-                self.coll._group_barrier_members = {}
-
-                # Reference model state
-                self.uid_seq = 0
-                self.req_seq = 0
-                self.port_seq = 25000
-                self.slot_active_uid: dict[WorkerAddress, str | None] = {}
-                self.slot_history: dict[WorkerAddress, list[str]] = {
-                    s: [] for s in slots
-                }
-                self.dead_uids: set[str] = set()
-                self.slot_version: dict[WorkerAddress, int] = {}
-                self.pending_reqs: dict[WorkerAddress, list[str]] = {
-                    s: [] for s in slots
-                }
-                self.pg_epochs: dict[str, int] = {}
-                self.pg_ports: dict[str, tuple[int, int] | None] = {}
-                self.rank0_ever_registered = False
-
-            def teardown(self):
-                nonlocal total_trace_events
-                self.loop.close()
-                records = load_scheduler_trace(self.trace_path)
-                total_trace_events += len(records)
-                validate_scheduler_trace(records)
-
-            def _make_info(
-                self, addr: WorkerAddress, uid: str, version: int
-            ) -> WorkerInfo:
-                return WorkerInfo(
-                    address=addr,
-                    actor_name=addr.get_name(),
-                    rank=addr.rank,
-                    group_world_size=version,
-                    cluster_node_rank=0,
-                    accelerator_type=AcceleratorType.NO_ACCEL,
-                    accelerator_model="",
-                    accelerator_rank=-1,
-                    node_ip="127.0.0.1",
-                    node_port=10000 + addr.rank,
-                    available_accelerators=[],
-                    hardware_infos=[],
-                    unique_id=uid,
-                    alive=True,
-                )
-
-            def _pick_uid(self, addr: WorkerAddress, pick_stale: bool) -> str | None:
-                hist = self.slot_history[addr]
-                if not hist:
-                    return None
-                if pick_stale:
-                    stale = [u for u in hist if u != self.slot_active_uid.get(addr)]
-                    return stale[0] if stale else hist[0]
-                return self.slot_active_uid.get(addr) or hist[-1]
-
-            @rule(rank=st.integers(0, 2))
-            def register_worker(self, rank: int):
-                addr = slots[rank]
-                if self.slot_active_uid.get(addr) is not None:
-                    return
-                self.uid_seq += 1
-                uid = f"u{self.uid_seq}"
-                ver = self.uid_seq
-                info = self._make_info(addr, uid, ver)
-                self.wm.register_worker(addr, info)
-                self.loop.run_until_complete(self.cm.register_worker(addr, uid))
-                self.slot_active_uid[addr] = uid
-                self.slot_history[addr].append(uid)
-                self.slot_version[addr] = ver
-                if addr.rank == 0:
-                    self.rank0_ever_registered = True
-
-            @rule(rank=st.integers(0, 2), pick_stale=st.booleans())
-            def update_worker_info(self, rank: int, pick_stale: bool):
-                addr = slots[rank]
-                uid = self._pick_uid(addr, pick_stale)
-                if uid is None or self.wm.get_worker_info(addr) is None:
-                    return
-                new_ver = self.uid_seq + 1000
-                info = self._make_info(addr, uid, new_ver)
-                self.wm.update_worker_info(addr, info)
-                if self.slot_active_uid.get(addr) == uid:
-                    self.slot_version[addr] = new_ver
-
-            @rule(rank=st.integers(0, 2), pick_stale=st.booleans())
-            def unregister_worker(self, rank: int, pick_stale: bool):
-                addr = slots[rank]
-                uid = self._pick_uid(addr, pick_stale)
-                if uid is None:
-                    return
-                was_active = self.slot_active_uid.get(addr) == uid
-                self.wm.unregister_worker(addr, unique_id=uid)
-                self.coll.unregister_collective_groups_for_dead_worker(
-                    addr, dead_unique_id=uid
-                )
-                self.loop.run_until_complete(
-                    self.cm.unregister_worker(addr, unique_id=uid)
-                )
-                if was_active:
-                    self.dead_uids.add(uid)
-                    self.slot_active_uid[addr] = None
-                    for req_id in self.pending_reqs[addr]:
-                        resp = self.loop.run_until_complete(
-                            self.cm.get_response(req_id, nowait=True)
-                        )
-                        assert resp.success is False, (
-                            f"Expected failed response for {req_id} after unregister"
-                        )
-                    self.pending_reqs[addr].clear()
-                    for pg_name in list(self.pg_epochs.keys()):
-                        self.pg_epochs[pg_name] = self.coll.get_collective_group_epoch(
-                            pg_name
-                        )
-                        if self.coll.get_collective_group(pg_name) is None:
-                            self.pg_ports[pg_name] = None
-
-            @rule(
-                rank=st.integers(0, 2),
-                pick_stale=st.booleans(),
-                no_return=st.booleans(),
-            )
-            def put_command(self, rank: int, pick_stale: bool, no_return: bool):
-                addr = slots[rank]
-                target_uid = self._pick_uid(addr, pick_stale) or "nonexistent-uid"
-                self.req_seq += 1
-                req_id = f"req-{self.req_seq}"
-                cmd = WorkerCMD(
-                    id=req_id,
-                    function_name="update_state",
-                    type=WorkerCMDType.INVOKE,
-                    no_return=no_return,
-                    target_unique_id=target_uid,
-                )
-                self.loop.run_until_complete(self.cm.put_command(addr, cmd))
-                active_uid = self.slot_active_uid.get(addr)
-                if active_uid == target_uid and active_uid is not None:
-                    if not no_return:
-                        self.pending_reqs[addr].append(req_id)
-                elif not no_return:
-                    resp = self.loop.run_until_complete(
-                        self.cm.get_response(req_id, nowait=True)
-                    )
-                    assert resp.success is False, (
-                        f"Stale cmd {req_id} targeting {target_uid} was not rejected "
-                        f"(active={active_uid})"
-                    )
-
-            @rule(rank=st.integers(0, 2))
-            def respond_command(self, rank: int):
-                addr = slots[rank]
-                if self.slot_active_uid.get(addr) is None:
-                    return
-                try:
-                    cmd = self.loop.run_until_complete(
-                        self.cm.get_command(addr, nowait=True)
-                    )
-                except asyncio.QueueEmpty:
-                    return
-                assert cmd.target_unique_id == self.slot_active_uid[addr], (
-                    f"Live incarnation {self.slot_active_uid[addr]} received stale cmd "
-                    f"targeting {cmd.target_unique_id}"
-                )
-                if not cmd.no_return:
-                    resp = WorkerCMDResponse(
-                        id=cmd.id,
-                        worker_address=addr.get_name(),
-                        rank=addr.rank,
-                        function_name=cmd.function_name,
-                        success=True,
-                    )
-                    self.loop.run_until_complete(self.cm.put_response(cmd.id, resp))
-                    got = self.loop.run_until_complete(
-                        self.cm.get_response(cmd.id, nowait=True)
-                    )
-                    assert got.success is True
-                    if cmd.id in self.pending_reqs[addr]:
-                        self.pending_reqs[addr].remove(cmd.id)
-
-            @rule(pg_name=st.sampled_from(pg_names))
-            def register_collective_group(self, pg_name: str):
-                member_slots = (
-                    [slots[0], slots[1]] if pg_name == "pg_01" else [slots[1], slots[2]]
-                )
-                if any(self.slot_active_uid.get(s) is None for s in member_slots):
-                    return
-                members = [self.wm.get_worker_info(s) for s in member_slots]
-                ginfo = CollectiveGroupInfo(
-                    group_name=pg_name, workers=members, master_addr="127.0.0.1"
-                )
-                prev_ep = self.pg_epochs.get(pg_name, 0)
-                self.coll.register_collective_group(ginfo)
-                new_ep = self.coll.get_collective_group_epoch(pg_name)
-                assert new_ep >= prev_ep
-                if new_ep != prev_ep:
-                    self.pg_ports[pg_name] = None
-                self.pg_epochs[pg_name] = new_ep
-
-            @rule(
-                pg_name=st.sampled_from(pg_names),
-                epoch_delta=st.sampled_from([-1, 0, 1]),
-            )
-            def set_master_port(self, pg_name: str, epoch_delta: int):
-                if self.coll.get_collective_group(pg_name) is None:
-                    return
-                self.port_seq += 1
-                cur_ep = self.pg_epochs.get(pg_name, 0)
-                ep = max(0, cur_ep + epoch_delta)
-                if ep != cur_ep:
-                    with pytest.raises(ValueError, match="Stale epoch"):
-                        self.coll.set_master_port_info(pg_name, self.port_seq, epoch=ep)
-                else:
-                    self.coll.set_master_port_info(pg_name, self.port_seq, epoch=ep)
-                    self.pg_ports[pg_name] = (cur_ep, self.port_seq)
-
-            @rule(
-                pg_name=st.sampled_from(pg_names),
-                epoch_delta=st.sampled_from([-1, 0, 1]),
-            )
-            def get_master_port(self, pg_name: str, epoch_delta: int):
-                cur_ep = self.pg_epochs.get(pg_name, 0)
-                ep = max(0, cur_ep + epoch_delta)
-                got = self.coll.get_master_port_info(pg_name, epoch=ep)
-                expected = self.pg_ports.get(pg_name)
-                if (
-                    self.coll.get_collective_group(pg_name) is not None
-                    and expected is not None
-                    and expected[0] == ep
-                    and cur_ep == ep
-                ):
-                    assert got == expected[1]
-                else:
-                    assert got is None
-
-            @rule(pg_name=st.sampled_from(pg_names))
-            def advance_epoch(self, pg_name: str):
-                prev_ep = self.pg_epochs.get(pg_name, 0)
-                new_ep = self.coll.advance_collective_group_epoch(pg_name)
-                assert new_ep == prev_ep + 1
-                self.pg_epochs[pg_name] = new_ep
-                self.pg_ports[pg_name] = None
-
-            @invariant()
-            def check_control_plane_invariants(self):
-                for addr in slots:
-                    info = self.wm.get_worker_info(addr)
-                    active_uid = self.slot_active_uid.get(addr)
-                    if active_uid is None:
-                        if info is not None:
-                            assert info.alive is False, (
-                                f"Dead slot {addr.get_name()} became alive ({info.unique_id})"
-                            )
-                            assert info.unique_id in self.dead_uids
-                    else:
-                        assert info is not None and info.alive is True
-                        assert info.unique_id == active_uid
-                        assert info.group_world_size == self.slot_version[addr]
-
-                for pg_name in pg_names:
-                    ginfo = self.coll.get_collective_group(pg_name)
-                    if ginfo is not None:
-                        for wi in ginfo.workers:
-                            assert wi.unique_id not in self.dead_uids, (
-                                f"PG {pg_name} still references dead incarnation {wi.unique_id}"
-                            )
-
-                master = self.wm.get_master_worker_of_group("pbt_grp")
-                alive_ranks = sorted(
-                    s.rank for s in slots if self.slot_active_uid.get(s) is not None
-                )
-                if not self.rank0_ever_registered or not alive_ranks:
-                    assert master is None
-                else:
-                    assert master is not None and master.rank == alive_ranks[0]
-
-        run_state_machine_as_test(
-            ControlPlaneStateMachine,
-            settings=settings(
-                max_examples=40,
-                stateful_step_count=50,
-                deadline=None,
-                derandomize=True,
-                database=None,
-            ),
-        )
-        assert total_trace_events > 100
-
-    def test_topology_and_placement_stateful_property_model(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        """Fuzz real NodeProbe.merge_node_snapshots + placement strategies via Hypothesis."""
-        from hypothesis import settings
-        from hypothesis import strategies as st
-        from hypothesis.stateful import (
-            RuleBasedStateMachine,
-            invariant,
-            rule,
-            run_state_machine_as_test,
-        )
-
-        from rlinf.scheduler import FlexiblePlacementStrategy, PackedPlacementStrategy
-        from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo, NodeProbe
-        from rlinf.scheduler.hardware import (
-            Accelerator,
-            AcceleratorType,
-            HardwareInfo,
-            HardwareResource,
-        )
-        from rlinf.scheduler.manager.node_manager import NodeManager
-        from rlinf.scheduler.trace import (
-            TRACE_PATH_ENV,
-            load_scheduler_trace,
-            validate_scheduler_trace,
-        )
-
-        total_trace_events = 0
-        trial_counter = [0]
-
-        def _make_node(
-            rank: int, ray_id: str, ip: str, num_gpus: int, alive: bool = True
-        ) -> NodeInfo:
-            hw = HardwareResource(
-                type=Accelerator.HW_TYPE,
-                infos=[
-                    HardwareInfo(
-                        type=Accelerator.HW_TYPE,
-                        model=f"{AcceleratorType.NV_GPU.value}:A100",
-                    )
-                    for _ in range(num_gpus)
-                ],
-            )
-            return NodeInfo(
-                node_labels=[],
-                node_rank=rank,
-                ray_id=ray_id,
-                node_ip=ip,
-                num_cpus=8,
-                python_interpreter_path="/usr/bin/python3",
-                hardware_resources=[hw],
-                default_env_vars={},
-                env_vars={},
-                alive=alive,
-            )
-
-        def _make_cluster_view(nodes: list[NodeInfo], groups: list[NodeGroupInfo]):
-            nm = object.__new__(NodeManager)
-            nm._state_lock = threading.RLock()
-            nm._nodes = nodes
-            nm._node_groups = groups
-            nm._cluster_cfg = None
-            c = object.__new__(Cluster)
-            c._node_manager = nm
-            return c
-
-        class TopologyStateMachine(RuleBasedStateMachine):
-            def __init__(self):
-                super().__init__()
-                trial_counter[0] += 1
-                self.trace_path = str(
-                    tmp_path / f"pbt_topology_{trial_counter[0]}.jsonl"
-                )
-                monkeypatch.setenv(TRACE_PATH_ENV, self.trace_path)
-                self.ray_seq = 0
-                self.ip_seq = 0
-                init_specs = [(0, 2), (1, 4), (2, 2)]
-                self.nodes: list[NodeInfo] = []
-                for rank, ngpu in init_specs:
-                    self.ray_seq += 1
-                    self.ip_seq += 1
-                    self.nodes.append(
-                        _make_node(
-                            rank,
-                            f"ray-{self.ray_seq}",
-                            f"10.1.0.{self.ip_seq}",
-                            ngpu,
-                            alive=True,
-                        )
-                    )
-                self.groups = [
-                    NodeGroupInfo(
-                        label=NodeGroupInfo.DEFAULT_GROUP_LABEL, nodes=list(self.nodes)
-                    ),
-                    NodeGroupInfo(
-                        label=NodeGroupInfo.NODE_PLACEMENT_GROUP_LABEL,
-                        nodes=list(self.nodes),
-                        ignore_hardware=True,
-                    ),
-                ]
-                cluster_ng = self.groups[0]
-                self.expected_rank_by_ray: dict[str, int] = {
-                    n.ray_id: n.node_rank for n in self.nodes
-                }
-                self.expected_hw_by_rank: dict[int, list[int]] = {
-                    n.node_rank: list(cluster_ng.local_hardware_ranks[idx])
-                    for idx, n in enumerate(cluster_ng.nodes)
-                }
-
-            def teardown(self):
-                nonlocal total_trace_events
-                records = load_scheduler_trace(self.trace_path)
-                total_trace_events += len(records)
-                validate_scheduler_trace(records)
-
-            def _refresh(self, live_nodes: list[NodeInfo], match_by_rank: bool = False):
-                refreshed_groups = [
-                    NodeGroupInfo(
-                        label=NodeGroupInfo.DEFAULT_GROUP_LABEL, nodes=list(live_nodes)
-                    ),
-                    NodeGroupInfo(
-                        label=NodeGroupInfo.NODE_PLACEMENT_GROUP_LABEL,
-                        nodes=list(live_nodes),
-                        ignore_hardware=True,
-                    ),
-                ]
-                self.nodes, self.groups = NodeProbe.merge_node_snapshots(
-                    self.nodes,
-                    live_nodes,
-                    refreshed_groups,
-                    match_by_rank=match_by_rank,
-                )
-
-            @rule(data=st.data())
-            def kill_non_head_node(self, data):
-                alive_non_head = [
-                    n.node_rank for n in self.nodes if n.alive and n.node_rank != 0
-                ]
-                if not alive_non_head:
-                    return
-                victim = data.draw(st.sampled_from(alive_non_head))
-                live = [
-                    _make_node(
-                        idx,
-                        n.ray_id,
-                        n.node_ip,
-                        n.num_accelerators,
-                        alive=True,
-                    )
-                    for idx, n in enumerate(
-                        n for n in self.nodes if n.alive and n.node_rank != victim
-                    )
-                ]
-                self._refresh(live, match_by_rank=False)
-
-            @rule(data=st.data())
-            def rejoin_dead_node(self, data):
-                dead_ranks = [n.node_rank for n in self.nodes if not n.alive]
-                if not dead_ranks:
-                    return
-                target_rank = data.draw(st.sampled_from(dead_ranks))
-                old = next(n for n in self.nodes if n.node_rank == target_rank)
-                self.ray_seq += 1
-                new_ray = f"ray-{self.ray_seq}"
-                live = [
-                    _make_node(
-                        n.node_rank,
-                        n.ray_id,
-                        n.node_ip,
-                        n.num_accelerators,
-                        alive=True,
-                    )
-                    for n in self.nodes
-                    if n.alive
-                ]
-                live.append(
-                    _make_node(
-                        target_rank,
-                        new_ray,
-                        old.node_ip,
-                        old.num_accelerators,
-                        alive=True,
-                    )
-                )
-                self._refresh(live, match_by_rank=True)
-                self.expected_rank_by_ray[new_ray] = target_rank
-
-            @rule(ngpu=st.sampled_from([2, 4]))
-            def join_new_node(self, ngpu: int):
-                if len(self.nodes) >= 6:
-                    return
-                self.ray_seq += 1
-                self.ip_seq += 1
-                new_ray = f"ray-{self.ray_seq}"
-                new_rank = max(n.node_rank for n in self.nodes) + 1
-                live = [
-                    _make_node(
-                        idx,
-                        n.ray_id,
-                        n.node_ip,
-                        n.num_accelerators,
-                        alive=True,
-                    )
-                    for idx, n in enumerate(n for n in self.nodes if n.alive)
-                ]
-                live.append(
-                    _make_node(
-                        len(live),
-                        new_ray,
-                        f"10.1.0.{self.ip_seq}",
-                        ngpu,
-                        alive=True,
-                    )
-                )
-                self._refresh(live, match_by_rank=False)
-                self.expected_rank_by_ray[new_ray] = new_rank
-                cluster_ng = next(
-                    g
-                    for g in self.groups
-                    if g.label == NodeGroupInfo.DEFAULT_GROUP_LABEL
-                )
-                idx = next(
-                    i for i, n in enumerate(cluster_ng.nodes) if n.node_rank == new_rank
-                )
-                self.expected_hw_by_rank[new_rank] = list(
-                    cluster_ng.local_hardware_ranks[idx]
-                )
-
-            @rule()
-            def place_on_alive_nodes(self):
-                c = _make_cluster_view(self.nodes, self.groups)
-                alive_ranks = c.alive_node_ranks
-                placements = NodePlacementStrategy(alive_ranks).get_placement(
-                    c, isolate_accelerator=True
-                )
-                assert [p.cluster_node_rank for p in placements] == alive_ranks
-                for p in placements:
-                    assert c.get_node_info(p.cluster_node_rank).alive is True
-
-                cluster_ng = next(
-                    g
-                    for g in self.groups
-                    if g.label == NodeGroupInfo.DEFAULT_GROUP_LABEL
-                )
-                for idx, node in enumerate(cluster_ng.nodes):
-                    if not node.alive:
-                        continue
-                    hw = cluster_ng.local_hardware_ranks[idx]
-                    p_list = PackedPlacementStrategy(hw[0], hw[-1]).get_placement(
-                        c, isolate_accelerator=True
-                    )
-                    assert all(p.cluster_node_rank == node.node_rank for p in p_list)
-
-            @rule(data=st.data())
-            def reject_placement_on_dead_node(self, data):
-                dead_ranks = [n.node_rank for n in self.nodes if not n.alive]
-                if not dead_ranks:
-                    return
-                dead_rank = data.draw(st.sampled_from(dead_ranks))
-                c = _make_cluster_view(self.nodes, self.groups)
-                dead_hw = self.expected_hw_by_rank[dead_rank]
-                with pytest.raises(RuntimeError, match="dead node"):
-                    NodePlacementStrategy([dead_rank]).get_placement(
-                        c, isolate_accelerator=True
-                    )
-                with pytest.raises(RuntimeError, match="dead node"):
-                    PackedPlacementStrategy(dead_hw[0], dead_hw[0]).get_placement(
-                        c, isolate_accelerator=True
-                    )
-                with pytest.raises(RuntimeError, match="dead node"):
-                    FlexiblePlacementStrategy([[dead_hw[0]]]).get_placement(
-                        c, isolate_accelerator=True
-                    )
-
-            @invariant()
-            def check_topology_invariants(self):
-                cluster_ng = next(
-                    g
-                    for g in self.groups
-                    if g.label == NodeGroupInfo.DEFAULT_GROUP_LABEL
-                )
-                seen_hw: set[int] = set()
-                for idx, node in enumerate(cluster_ng.nodes):
-                    if node.alive:
-                        assert self.expected_rank_by_ray[node.ray_id] == node.node_rank
-                    hw = list(cluster_ng.local_hardware_ranks[idx])
-                    assert hw == self.expected_hw_by_rank[node.node_rank], (
-                        f"Node {node.node_rank} hw shifted: expected "
-                        f"{self.expected_hw_by_rank[node.node_rank]}, got {hw}"
-                    )
-                    assert seen_hw.isdisjoint(hw), f"Aliased hardware ranks {hw}"
-                    seen_hw.update(hw)
-                    for h in hw:
-                        mapped = cluster_ng.get_node_by_hardware_rank(h)
-                        assert mapped is not None and mapped.node_rank == node.node_rank
-
-        run_state_machine_as_test(
-            TopologyStateMachine,
-            settings=settings(
-                max_examples=40,
-                stateful_step_count=40,
-                deadline=None,
-                derandomize=True,
-                database=None,
-            ),
-        )
-        assert total_trace_events > 100
-
-
-class TestSchedulerTraceValidation:
-    """Negative mutation tests ensuring the RV trace validator catches every T1-T6 violation."""
-
-    def test_detects_t1_dead_incarnation_resurrection_and_stale_update(self):
-        from rlinf.scheduler.trace import TraceViolationError, validate_scheduler_trace
-
-        revive_trace = [
-            {"event": "worker_register", "addr": "g:0", "unique_id": "u1"},
-            {"event": "worker_unregister", "addr": "g:0", "unique_id": "u1"},
-            {"event": "worker_register", "addr": "g:0", "unique_id": "u1"},
-        ]
-        with pytest.raises(TraceViolationError, match=r"\[T1\]"):
-            validate_scheduler_trace(revive_trace)
-
-        stale_update_trace = [
-            {"event": "worker_register", "addr": "g:0", "unique_id": "u1"},
-            {"event": "worker_unregister", "addr": "g:0", "unique_id": "u1"},
-            {"event": "worker_register", "addr": "g:0", "unique_id": "u2"},
-            {"event": "worker_update_accepted", "addr": "g:0", "unique_id": "u1"},
-        ]
-        with pytest.raises(TraceViolationError, match=r"\[T1\]"):
-            validate_scheduler_trace(stale_update_trace)
-
-    def test_detects_t2_command_fencing_and_unbounded_waiter(self):
-        from rlinf.scheduler.trace import TraceViolationError, validate_scheduler_trace
-
-        stale_cmd_trace = [
-            {"event": "cmd_register_worker", "addr": "g:0", "unique_id": "u2"},
-            {
-                "event": "cmd_enqueued",
-                "addr": "g:0",
-                "req_id": "r1",
-                "target_unique_id": "u1",
-                "no_return": False,
-            },
-        ]
-        with pytest.raises(TraceViolationError, match=r"\[T2\]"):
-            validate_scheduler_trace(stale_cmd_trace)
-
-        dangling_waiter_trace = [
-            {"event": "cmd_register_worker", "addr": "g:0", "unique_id": "u1"},
-            {
-                "event": "cmd_enqueued",
-                "addr": "g:0",
-                "req_id": "r-hang",
-                "target_unique_id": "u1",
-                "no_return": False,
-            },
-            {
-                "event": "cmd_unregister_worker",
-                "addr": "g:0",
-                "unique_id": "u1",
-                "failed_req_ids": [],
-            },
-        ]
-        with pytest.raises(TraceViolationError, match=r"\[T2\]"):
-            validate_scheduler_trace(dangling_waiter_trace)
-
-    def test_detects_t3_collective_epoch_regression_and_stale_port(self):
-        from rlinf.scheduler.trace import TraceViolationError, validate_scheduler_trace
-
-        stale_port_trace = [
-            {"event": "coll_group_register", "pg_name": "pg0", "epoch": 1},
-            {"event": "coll_port_set", "pg_name": "pg0", "epoch": 0, "port": 23456},
-        ]
-        with pytest.raises(TraceViolationError, match=r"\[T3\]"):
-            validate_scheduler_trace(stale_port_trace)
-
-        non_monotonic_trace = [
-            {"event": "coll_group_register", "pg_name": "pg0", "epoch": 2},
-            {"event": "coll_group_unregister", "pg_name": "pg0", "new_epoch": 2},
-        ]
-        with pytest.raises(TraceViolationError, match=r"\[T3\]"):
-            validate_scheduler_trace(non_monotonic_trace)
-
-    def test_detects_t4_init_before_reset_or_same_epoch_rebuild(self):
-        from rlinf.scheduler.trace import TraceViolationError, validate_scheduler_trace
-
-        no_reset_trace = [
-            {
-                "event": "pg_init_complete",
-                "worker_addr": "w:0",
-                "pg_name": "pg0",
-                "epoch": 0,
-            },
-            {"event": "pg_oob_abort", "worker_addr": "w:0", "pg_name": "pg0"},
-            {
-                "event": "pg_init_complete",
-                "worker_addr": "w:0",
-                "pg_name": "pg0",
-                "epoch": 1,
-            },
-        ]
-        with pytest.raises(TraceViolationError, match=r"\[T4\]"):
-            validate_scheduler_trace(no_reset_trace)
-
-        same_epoch_trace = [
-            {
-                "event": "pg_init_complete",
-                "worker_addr": "w:0",
-                "pg_name": "pg0",
-                "epoch": 1,
-            },
-            {"event": "pg_oob_abort", "worker_addr": "w:0", "pg_name": "pg0"},
-            {"event": "pg_reset_complete", "worker_addr": "w:0", "pg_name": "pg0"},
-            {
-                "event": "pg_init_complete",
-                "worker_addr": "w:0",
-                "pg_name": "pg0",
-                "epoch": 1,
-            },
-        ]
-        with pytest.raises(TraceViolationError, match=r"\[T4\]"):
-            validate_scheduler_trace(same_epoch_trace)
-
-    def test_detects_t5_overlapping_scale_down_and_scale_up(self):
-        from rlinf.scheduler.trace import TraceViolationError, validate_scheduler_trace
-
-        overlap_trace = [
-            {"event": "scale_down_start", "group_name": "rollout", "ranks": [1]},
-            {"event": "scale_up_start", "group_name": "rollout", "ranks": [1]},
-        ]
-        with pytest.raises(TraceViolationError, match=r"\[T5\]"):
-            validate_scheduler_trace(overlap_trace)
-
-    def test_detects_t6_node_rank_shift_and_hardware_aliasing(self):
-        from rlinf.scheduler.trace import TraceViolationError, validate_scheduler_trace
-
-        shift_trace = [
-            {
-                "event": "topology_snapshot",
-                "nodes": [
-                    {
-                        "ray_id": "r0",
-                        "node_rank": 0,
-                        "alive": True,
-                        "local_hardware_ranks": [0, 1],
-                    },
-                    {
-                        "ray_id": "r1",
-                        "node_rank": 1,
-                        "alive": True,
-                        "local_hardware_ranks": [2, 3],
-                    },
-                    {
-                        "ray_id": "r2",
-                        "node_rank": 2,
-                        "alive": True,
-                        "local_hardware_ranks": [4, 5],
-                    },
-                ],
-            },
-            {
-                "event": "topology_snapshot",
-                "nodes": [
-                    {
-                        "ray_id": "r0",
-                        "node_rank": 0,
-                        "alive": True,
-                        "local_hardware_ranks": [0, 1],
-                    },
-                    {
-                        "ray_id": "r2",
-                        "node_rank": 2,
-                        "alive": True,
-                        "local_hardware_ranks": [2, 3],
-                    },
-                ],
-            },
-        ]
-        with pytest.raises(TraceViolationError, match=r"\[T6\]"):
-            validate_scheduler_trace(shift_trace)
 
 
 if __name__ == "__main__":

@@ -363,6 +363,11 @@ class MultiChannelProcessGroup:
         """Whether this process group has been aborted out-of-band."""
         return self._aborted
 
+    @property
+    def abort_reason(self) -> Optional[str]:
+        """Reason recorded when this process group was aborted."""
+        return self._abort_reason
+
     def abort(self, reason: str = "peer dead") -> None:
         """Abort accelerator CCL process groups out-of-band without blocking on peers."""
         with self._abort_lock:

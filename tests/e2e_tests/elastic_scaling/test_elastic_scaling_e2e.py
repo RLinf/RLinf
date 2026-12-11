@@ -45,10 +45,10 @@ from rlinf.scheduler import (
     Worker,
     WorkerGroupFuncExecutionError,
 )
+from rlinf.scheduler.spec import validate_scheduler_trace
 from rlinf.scheduler.trace import (
     TRACE_PATH_ENV,
     load_scheduler_trace,
-    validate_scheduler_trace,
 )
 
 

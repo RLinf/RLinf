@@ -659,12 +659,14 @@ class WorkerGroup(Generic[WorkerClsType]):
                 "scale_up_start",
                 group_name=self._worker_group_name,
                 ranks=list(target_ranks),
+                target_node_ranks=[p.cluster_node_rank for p in placements],
             )
             self._launch_placements(placements)
             emit_scheduler_trace(
                 "scale_up_end",
                 group_name=self._worker_group_name,
                 ranks=list(target_ranks),
+                active_ranks=self._active_ranks(),
             )
             Worker.logger.info(
                 f"Scaled up worker group {self._worker_group_name} to active ranks {self._active_ranks()}."
@@ -767,6 +769,7 @@ class WorkerGroup(Generic[WorkerClsType]):
                 "scale_down_end",
                 group_name=self._worker_group_name,
                 ranks=sorted(ranks),
+                remaining_ranks=self._active_ranks(),
                 force=force,
             )
 
@@ -991,6 +994,11 @@ class WorkerGroup(Generic[WorkerClsType]):
             self.update_state(None if sync_all_workers else launched_ranks)
         except Exception:
             self._scale_down_if_active(launched_ranks, force=True)
+            emit_scheduler_trace(
+                "scale_up_rollback",
+                group_name=self._worker_group_name,
+                ranks=list(launched_ranks),
+            )
             raise
 
     def _recover_failed_workers(self, failed_ranks: list[int]) -> list[int]:
