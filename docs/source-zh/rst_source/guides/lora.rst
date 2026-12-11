@@ -41,7 +41,7 @@ LoRA 微调
 - ``lora_rank``：低秩矩阵的秩（常用 ``8``–``64``）；``is_lora: False`` 时忽略。
 - ``lora_path``：已有 LoRA 权重路径，留空（``null``）表示从头初始化新 adapter。
 - ``lora_target_scope``：未设置时，RLinf 默认注入视觉、投影及 LLM 注意力与 MLP 层（``proj``、``qkv``、``fc1``–``fc3``、``out_proj``、``q_proj``/``k_proj``/``v_proj``/``o_proj``、``gate_proj``/``up_proj``/``down_proj``、``lm_head``）；设为 ``"all_linear"`` 可适配全部线性层。
-- ``lora_target_modules``：可选，填写模块名列表或正则字符串以指定要注入 LoRA 的层。设置后优先于 ``lora_target_scope`` 和默认模块列表，正则用法见 ``examples/sft/config/qwen3_8_27b_rpent_sft.yaml``。
+- ``lora_target_modules``：可选，填写模块名列表或正则字符串以指定要注入 LoRA 的层。设置后优先于 ``lora_target_scope`` 和默认模块列表，正则用法见 ``examples/sft/config/qwen3_8_27b_rpent_sft_vlm.yaml``。
 
 预合并已有 LoRA Adapter
 -----------------------

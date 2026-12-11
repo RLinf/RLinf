@@ -41,7 +41,7 @@ Enable LoRA in the ``actor.model`` section of an embodied FSDP YAML:
 - ``lora_rank``: rank of the low-rank matrices (typically ``8``–``64``). Ignored when ``is_lora: False``.
 - ``lora_path``: path to an existing LoRA adapter to resume training from; leave ``null`` to initialize a new adapter.
 - ``lora_target_scope``: when unset, RLinf injects LoRA into standard vision, projection, and LLM attention/MLP modules (``proj``, ``qkv``, ``fc1``–``fc3``, ``out_proj``, ``q_proj``/``k_proj``/``v_proj``/``o_proj``, ``gate_proj``/``up_proj``/``down_proj``, ``lm_head``). Set ``lora_target_scope: "all_linear"`` to target all linear layers.
-- ``lora_target_modules``: optional list of module names or regex string selecting the layers to adapt. When set, it overrides ``lora_target_scope`` and the default module list (see ``examples/sft/config/qwen3_8_27b_rpent_sft.yaml`` for a regex example).
+- ``lora_target_modules``: optional list of module names or regex string selecting the layers to adapt. When set, it overrides ``lora_target_scope`` and the default module list (see ``examples/sft/config/qwen3_8_27b_rpent_sft_vlm.yaml`` for a regex example).
 
 Pre-Merge Existing LoRA Adapters
 --------------------------------

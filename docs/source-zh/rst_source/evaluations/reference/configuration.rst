@@ -132,7 +132,7 @@ env.eval 字段说明
 从训练配置派生
 --------------
 
-``examples/embodiment/config/`` 中的纯训练配置通常将模型预设绑定到 ``@actor.model``，而 ``rollout.model`` 缺少 ``model_type`` 和 ``num_action_chunks``，直接交给 ``run_eval.sh`` 会触发校验失败。将训练 YAML 复制到 ``evaluations/<benchmark>/``，删除 ``algorithm`` 与 ``actor``，把模型预设从 ``@actor.model`` 重绑定到 ``@rollout.model``，并开启评测模式：
+``examples/embodiment/config/`` 中的纯训练配置通常将模型预设绑定到 ``@actor.model``，而 ``rollout.model`` 缺少 ``model_type`` 和 ``num_action_chunks``，直接交给 ``rlinf eval`` 会触发校验失败。将训练 YAML 复制到 ``evaluations/<benchmark>/``，删除 ``algorithm`` 与 ``actor``，把模型预设从 ``@actor.model`` 重绑定到 ``@rollout.model``，并开启评测模式：
 
 .. code-block:: yaml
 
@@ -150,4 +150,4 @@ env.eval 字段说明
 配置回退
 --------
 
-若 ``evaluations/<benchmark>/<config>.yaml`` 不存在，``run_eval.sh`` 仅对 ``examples/embodiment/config/`` 中已定义 ``rollout.model``\ （含 ``model_type`` 与 ``num_action_chunks``）的评测就绪配置生效。详见 :doc:`cli`。
+若 ``evaluations/<benchmark>/<config>.yaml`` 不存在，``rlinf eval`` 仅对 ``examples/embodiment/config/`` 中已定义 ``rollout.model`` 的评测就绪配置生效。详见 :doc:`cli`。

@@ -6,12 +6,12 @@
 1. 从启动命令看仓库结构
 -----------------------
 
-RLinf 的日常使用统一遵循同一种模式：用启动脚本指定一份 Hydra YAML 配置，按需在命令行覆盖参数，结果统一落盘在 ``logs/`` 下。
+RLinf 的日常使用统一遵循同一种模式：用 ``rlinf`` 子命令（``rlinf train``、``rlinf eval`` 或 ``rlinf collect``）指定一份配方名，按需在命令行覆盖 Hydra 参数，结果统一落盘在 ``logs/`` 下。
 
 .. raw:: html
 
    <div style="margin: 1rem 0 1.25rem 0;">
-     <svg viewBox="0 0 920 198" width="100%" role="img" aria-label="RLinf 启动命令与仓库目录对应关系：examples/evaluations、rlinf、logs 与 toolkits/requirements" style="display:block;max-width:920px;margin:0 auto;background:transparent;font-family:var(--pst-font-family-base,Inter,sans-serif);">
+     <svg viewBox="0 0 920 198" width="100%" role="img" aria-label="rlinf CLI 启动命令与仓库目录对应关系：examples/evaluations、rlinf、logs 与 toolkits/requirements" style="display:block;max-width:920px;margin:0 auto;background:transparent;font-family:var(--pst-font-family-base,Inter,sans-serif);">
        <defs>
          <marker id="w3-pur-zh" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
            <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--pst-color-primary, #6d28d9)"/>
@@ -20,23 +20,22 @@ RLinf 的日常使用统一遵循同一种模式：用启动脚本指定一份 H
 
        <!-- Command bar -->
        <rect x="16" y="10" width="888" height="44" rx="10" fill="var(--rlinf-code-bg, #f8fafc)" stroke="var(--rlinf-border-strong, #cbd5e1)" stroke-width="1.5"/>
-       <text x="36" y="37" font-family="var(--pst-font-family-monospace,monospace)" font-size="13" fill="var(--pst-color-text-muted, #64748b)">bash</text>
-       <rect x="78" y="18" width="322" height="28" rx="6" fill="rgba(124,58,237,0.12)"/>
-       <text x="239" y="37" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="12.5" font-weight="700" fill="var(--pst-color-primary, #6d28d9)">examples/embodiment/run_embodiment.sh</text>
-       <rect x="410" y="18" width="166" height="28" rx="6" fill="rgba(59,130,246,0.12)"/>
-       <text x="493" y="37" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="12.5" font-weight="700" fill="#3b82f6">maniskill_ppo_mlp</text>
-       <rect x="586" y="18" width="300" height="28" rx="6" fill="rgba(16,185,129,0.12)"/>
-       <text x="736" y="37" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="12.5" font-weight="700" fill="#10b981">actor.model.model_path=...</text>
+       <rect x="44" y="18" width="176" height="28" rx="6" fill="rgba(124,58,237,0.12)"/>
+       <text x="132" y="37" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="13" font-weight="700" fill="var(--pst-color-primary, #6d28d9)">rlinf train</text>
+       <rect x="236" y="18" width="236" height="28" rx="6" fill="rgba(59,130,246,0.12)"/>
+       <text x="354" y="37" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="13" font-weight="700" fill="#3b82f6">maniskill_ppo_mlp</text>
+       <rect x="488" y="18" width="388" height="28" rx="6" fill="rgba(16,185,129,0.12)"/>
+       <text x="682" y="37" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="13" font-weight="700" fill="#10b981">env.train.total_num_envs=64</text>
 
        <!-- Command part captions -->
-       <text x="239" y="72" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-primary, #6d28d9)">▲ 启动脚本</text>
-       <text x="493" y="72" text-anchor="middle" font-size="10.5" font-weight="600" fill="#3b82f6">▲ YAML 配置名</text>
-       <text x="736" y="72" text-anchor="middle" font-size="10.5" font-weight="600" fill="#10b981">▲ 命令行覆盖参数</text>
+       <text x="132" y="72" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-primary, #6d28d9)">▲ 统一 CLI（train / eval / collect）</text>
+       <text x="354" y="72" text-anchor="middle" font-size="10.5" font-weight="600" fill="#3b82f6">▲ 配方名（或本地 YAML）</text>
+       <text x="682" y="72" text-anchor="middle" font-size="10.5" font-weight="600" fill="#10b981">▲ 命令行覆盖参数</text>
 
        <!-- 4 Folder cards -->
        <rect x="16" y="96" width="206" height="86" rx="12" fill="var(--rlinf-surface, #ffffff)" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1.6"/>
        <text x="32" y="124" font-size="13" font-weight="700" fill="var(--pst-color-primary, #6d28d9)">examples/ · evaluations/</text>
-       <text x="32" y="146" font-size="11.5" fill="var(--pst-color-text-muted, #64748b)">启动脚本与 Hydra YAML</text>
+       <text x="32" y="146" font-size="11.5" fill="var(--pst-color-text-muted, #64748b)">配方与 Hydra YAML</text>
        <text x="32" y="166" font-size="11" fill="var(--pst-color-text-muted, #64748b)">训练配方与独立评测</text>
 
        <line x1="222" y1="139" x2="244" y2="139" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1.8" marker-end="url(#w3-pur-zh)"/>

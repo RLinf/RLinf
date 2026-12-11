@@ -42,7 +42,7 @@ ManiSkill 强化学习
 
       NVIDIA CUDA · AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA（取决于模型）
 
-| **你将完成：** 安装依赖 → 下载资产与基座模型 → 运行 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装依赖 → 下载资产与基座模型 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · ManiSkill 资产与基座检查点（见下文步骤）。
 
 任务
@@ -104,7 +104,8 @@ ManiSkill 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openvla --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载资源与模型**
 
@@ -134,7 +135,7 @@ ManiSkill 强化学习
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openvla \
+         rlinf train maniskill_ppo_openvla \
            actor.model.model_path=./openvla-7b-rlvla-warmup
 
       .. dropdown:: 进阶配置（可选）
@@ -167,7 +168,8 @@ ManiSkill 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载资源与模型**
 
@@ -198,7 +200,7 @@ ManiSkill 强化学习
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openvlaoft \
+         rlinf train maniskill_ppo_openvlaoft \
            actor.model.model_path=./RLinf-OpenVLAOFT-ManiSkill-Base-Main \
            actor.model.lora_path=./RLinf-OpenVLAOFT-ManiSkill-Base-Lora
 

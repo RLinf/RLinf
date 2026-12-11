@@ -32,7 +32,7 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
 安装与运行
 ----------
 
-中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
+中国大陆用户在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
 
 .. tab-set::
 
@@ -43,7 +43,8 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env robotwin && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin && (cd ../RoboTwin && bash script/_download_assets.sh)
 
       **2. 下载模型**
@@ -58,7 +59,7 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
          export ROBOT_PLATFORM=ALOHA
-         bash evaluations/run_eval.sh robotwin robotwin_place_empty_cup_openvlaoft_eval \
+         rlinf eval robotwin_place_empty_cup_openvlaoft_eval \
            rollout.model.model_path=./RLinf-OpenVLAOFT-RoboTwin-SFT-place_empty_cup \
            env.eval.assets_path="${ROBOTWIN_PATH}"
 
@@ -69,7 +70,8 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robotwin && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin && (cd ../RoboTwin && bash script/_download_assets.sh)
 
       **2. 下载模型**
@@ -83,7 +85,7 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
       .. code-block:: bash
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
-         bash evaluations/run_eval.sh robotwin robotwin_adjust_bottle_openpi_pi05_eval \
+         rlinf eval robotwin_adjust_bottle_openpi_pi05_eval \
            rollout.model.model_path=./RLinf-Pi05-RoboTwin-SFT-adjust_bottle \
            env.eval.assets_path="${ROBOTWIN_PATH}"
 
@@ -94,7 +96,8 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robotwin && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin && (cd ../RoboTwin && bash script/_download_assets.sh)
 
       **2. 下载模型**
@@ -108,7 +111,7 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
       .. code-block:: bash
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
-         bash evaluations/run_eval.sh robotwin robotwin_adjust_bottle_openpi_eval \
+         rlinf eval robotwin_adjust_bottle_openpi_eval \
            rollout.model.model_path=./RLinf-Pi0-RoboTwin-SFT-adjust_bottle \
            env.eval.assets_path="${ROBOTWIN_PATH}"
 
@@ -119,7 +122,8 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model lingbotvla --env robotwin && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model lingbotvla --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin && (cd ../RoboTwin && bash script/_download_assets.sh)
 
       **2. 下载基座权重、SFT 权重与 Qwen2.5-VL 骨干**
@@ -138,7 +142,7 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
          export LINGBOT_VLA_PATH="$(python -c "import lingbotvla, os; print(os.path.dirname(lingbotvla.__path__[0]))")"
-         bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvla_eval \
+         rlinf eval robotwin_click_bell_lingbotvla_eval \
            rollout.model.model_path=./lingbot-vla-4b-posttrain-robotwin \
            rollout.model.tokenizer_path=./Qwen2.5-VL-3B-Instruct \
            rollout.model.lingbotvla.config_path=./lingbot-vla-4b \
@@ -153,7 +157,8 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model lingbotvlav2 --env robotwin && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model lingbotvlav2 --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin && (cd ../RoboTwin && bash script/_download_assets.sh)
 
       **2. 下载 RoboTwin 权重与 Qwen3-VL 骨干**
@@ -169,7 +174,7 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
          export ROBOTWIN_ASSETS_PATH="${ROBOTWIN_PATH}"
-         bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_eval \
+         rlinf eval robotwin_click_bell_lingbotvlav2_eval \
            rollout.model.model_path=./lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt \
            rollout.model.tokenizer_path=./Qwen3-VL-4B-Instruct \
            rollout.model.lingbotvlav2.training_config_path=./lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml \
@@ -182,7 +187,11 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
 
    **显存与全种子覆盖：** 默认配置使用 ``total_num_envs: 128`` 与 ``use_fixed_reset_state_ids: True``，每轮约覆盖 150–320 条任务种子中的 128 条。内存或显存受限时可调小 ``env.eval.total_num_envs``\ （或开启 ``env.enable_offload: True`` 与 ``rollout.enable_offload: True``）；如需覆盖全部种子，将 ``use_fixed_reset_state_ids`` 设为 ``False`` 并配合 ``auto_reset: True`` 与更大的 ``max_steps_per_rollout_epoch``\ （详见 :ref:`评测配置详解 <robotwin-eval-config>`）。
 
-在 AMD ROCm 上安装需加 ``--platform amd``，并在任务配置中设 ``planner_backend: mplib``\ （详见 :ref:`在不同硬件后端上运行 <robotwin-hardware>`）。``run_eval.sh`` 会将 ``ROBOTWIN_PATH`` 加入 ``PYTHONPATH``，``env.eval.assets_path`` 指向 ``assets/`` 的父目录。RLinf 默认使用 ``0.01 m`` 相机近裁剪面，避免 SAPIEN 3.0.1 在腕部视角裁掉夹爪手指（可通过 ``env.eval.camera_near`` 修改，设为 ``null`` 沿用 RoboTwin 默认 ``0.1 m``）。
+在 AMD ROCm 上安装需加 ``--platform amd``，并在任务配置中设 ``planner_backend: mplib``\ （详见 :ref:`在不同硬件后端上运行 <robotwin-hardware>`）。
+
+``rlinf eval`` 会将 ``ROBOTWIN_PATH`` 加入 ``PYTHONPATH``，``env.eval.assets_path`` 指向资产目录的父目录。
+
+RLinf 默认使用 0.01 m 相机近裁剪面，避免 SAPIEN 3.0.1 在腕部视角裁掉夹爪手指（可通过 ``env.eval.camera_near`` 修改，设为 ``null`` 沿用 RoboTwin 默认 0.1 m）。
 
 .. dropdown:: 示例配置
 
@@ -217,7 +226,7 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
         - ``click_bell``
         - LingbotVLA 2.0
 
-   若 ``evaluations/robotwin/<config>.yaml`` 不存在，``run_eval.sh`` 仅对 ``examples/embodiment/config/`` 中已定义 ``rollout.model``\ （含 ``model_type`` 与 ``num_action_chunks``）的评测就绪配置生效。内置 ``eval_seeds.json`` 覆盖 **22 个任务**，若要评测纯训练配置请按 :doc:`../reference/configuration` 改写为评测 YAML。
+   若 ``evaluations/robotwin/<config>.yaml`` 不存在，``rlinf eval`` 仅对 ``examples/embodiment/config/`` 中已定义 ``rollout.model`` 的评测就绪配置生效。内置 ``eval_seeds.json`` 覆盖 **22 个任务**，若要评测纯训练配置请按 :doc:`../reference/configuration` 改写为评测 YAML。
 
 .. _robotwin-eval-config:
 
@@ -303,12 +312,12 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
 
    .. code-block:: bash
 
-      bash evaluations/run_eval.sh robotwin robotwin_adjust_bottle_openpi_eval \
+      rlinf eval robotwin_adjust_bottle_openpi_eval \
         env.eval.total_num_envs=64 \
         rollout.model.model_path=./RLinf-Pi0-RoboTwin-SFT-adjust_bottle \
         env.eval.assets_path="${ROBOTWIN_PATH}"
 
-      bash evaluations/run_eval.sh robotwin robotwin_place_empty_cup_openvlaoft_eval \
+      rlinf eval robotwin_place_empty_cup_openvlaoft_eval \
         rollout.model.model_path=./RLinf-OpenVLAOFT-RoboTwin-SFT-place_empty_cup \
         runner.ckpt_path=./logs/checkpoints/global_step_100/actor/model_state_dict/full_weights.pt \
         env.eval.assets_path="${ROBOTWIN_PATH}"
@@ -329,7 +338,7 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
    * - 现象
      - 处理
    * - 导入时找不到 ``ROBOTWIN_PATH``
-     - 将 ``ROBOTWIN_PATH`` 导出为 RoboTwin 仓库根目录（``RLinf_support`` 分支）；``run_eval.sh`` 仅在该变量已设置时将其加入 ``PYTHONPATH``。
+     - 将 ``ROBOTWIN_PATH`` 导出为 RoboTwin 仓库根目录（``RLinf_support`` 分支）；``rlinf eval`` 仅在该变量已设置时将其加入 ``PYTHONPATH``。
    * - 启动失败或场景缺失
      - 将 ``env.eval.assets_path``\ （LingbotVLA 2.0 使用 ``ROBOTWIN_ASSETS_PATH``）指向 ``assets/`` 的父目录；OpenVLA-OFT 还须导出 ``ROBOT_PLATFORM=ALOHA``。
    * - GPU 显存不足
@@ -337,4 +346,4 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
    * - 种子覆盖不完整
      - 默认 128 并行 + ``use_fixed_reset_state_ids: True`` 只覆盖部分种子，详见 :ref:`评测配置详解 <robotwin-eval-config>`。
    * - EGL 渲染报错
-     - ``run_eval.sh`` 默认使用 EGL 渲染；机器不支持 EGL 时执行 ``export MUJOCO_GL=osmesa`` 与 ``export PYOPENGL_PLATFORM=osmesa``。
+     - ``rlinf eval`` 默认使用 EGL 渲染；机器不支持 EGL 时执行 ``export MUJOCO_GL=osmesa`` 与 ``export PYOPENGL_PLATFORM=osmesa``。

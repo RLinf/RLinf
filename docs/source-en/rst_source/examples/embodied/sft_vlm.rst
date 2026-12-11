@@ -12,7 +12,7 @@ Run supervised fine-tuning for vision-language models with RLinf: **full-paramet
 Overview
 --------
 
-Both workflows run FSDP supervised fine-tuning through ``examples/sft/run_vlm_sft.sh``; select a tab below for setup and configuration.
+Both workflows run FSDP supervised fine-tuning through ``rlinf train``; select a tab below for setup and configuration.
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -37,7 +37,7 @@ Both workflows run FSDP supervised fine-tuning through ``examples/sft/run_vlm_sf
 
       1–2 nodes · GPUs
 
-| **You'll do:** install the environment → prepare weights and data (Robo2VLM or RPent JSONL) → launch ``run_vlm_sft.sh`` → monitor loss/eval metrics and export to HuggingFace.
+| **You'll do:** install the environment → prepare weights and data (Robo2VLM or RPent JSONL) → launch ``rlinf train`` → monitor loss/eval metrics and export to HuggingFace.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · Qwen-VL or Qwen3.8-27B weights · Robo2VLM or RPent dataset.
 
 Setup and Run
@@ -56,7 +56,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic --engine sglang && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install agentic --engine sglang && source .venv/bin/activate
          hf download Qwen/Qwen2.5-VL-3B-Instruct --local-dir ./Qwen2.5-VL-3B-Instruct
          hf download keplerccc/Robo2VLM-1 --repo-type dataset --local-dir ./Robo2VLM-1
 
@@ -88,11 +89,11 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/sft/run_vlm_sft.sh qwen2_5_vl_sft_vlm
+         rlinf train qwen2_5_vl_sft_vlm
 
    .. tab-item:: Qwen3.8-27B (RPent)
 
-      Fine-tune Qwen3.8-27B (``qwen3_5`` architecture) on multi-turn `RPent <https://github.com/RLinf/RPent>`_ planner data with ``examples/sft/config/qwen3_8_27b_rpent_sft.yaml``. Loss applies only to the target assistant reply and tool calls. See the `RPent Data Flywheel guide <https://github.com/RLinf/RPent/blob/main/docs/source-en/rst_source/guides/flywheel.rst>`_ for trajectory collection and data export. LoRA SFT is verified on 4 × A800 80 GB GPUs; 27B full-parameter SFT requires more GPUs.
+      Fine-tune Qwen3.8-27B (``qwen3_5`` architecture) on multi-turn `RPent <https://github.com/RLinf/RPent>`_ planner data with ``examples/sft/config/qwen3_8_27b_rpent_sft_vlm.yaml``. Loss applies only to the target assistant reply and tool calls. See the `RPent Data Flywheel guide <https://github.com/RLinf/RPent/blob/main/docs/source-en/rst_source/guides/flywheel.rst>`_ for trajectory collection and data export. LoRA SFT is verified on 4 × A800 80 GB GPUs; 27B full-parameter SFT requires more GPUs.
 
       **1. Install**
 
@@ -101,7 +102,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic --engine sglang && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install agentic --engine sglang && source .venv/bin/activate
 
       **2. Download and Prepare Data**
 
@@ -157,10 +159,10 @@ Setup and Run
          export QWEN3_8_MODEL_PATH=./Qwen3.8-27B
 
          # Full-parameter SFT (default)
-         bash examples/sft/run_vlm_sft.sh qwen3_8_27b_rpent_sft
+         rlinf train qwen3_8_27b_rpent_sft_vlm
 
          # LoRA SFT (rank 16 on language-model attention and MLP layers)
-         bash examples/sft/run_vlm_sft.sh qwen3_8_27b_rpent_sft actor.model.is_lora=true
+         rlinf train qwen3_8_27b_rpent_sft_vlm actor.model.is_lora=true
 
       After training, export or merge the checkpoint under *Checkpoint conversion (FSDP to HuggingFace)* below, then evaluate the planner in RPent / RoboTwin.
 

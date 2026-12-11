@@ -120,7 +120,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env mujoco_warp && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env mujoco_warp && source .venv/bin/activate
 
       The installer pins ``mujoco-warp==3.17.0`` and ``warp-lang==1.16.0``. This verified combination works with CUDA 12 drivers and avoids resolving CUDA 13-only Warp wheels during driverless Docker builds.
 
@@ -143,13 +144,13 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh mujoco_warp_ppo_mlp
+         rlinf train mujoco_warp_ppo_mlp
 
       Override both env task names and the actor dimensions to train another task (see the Tasks table for dimension pairs):
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh mujoco_warp_ppo_mlp \
+         rlinf train mujoco_warp_ppo_mlp \
              env.train.task_name=humanoid env.eval.task_name=humanoid \
              actor.model.obs_dim=45 actor.model.action_dim=17
 
@@ -164,7 +165,7 @@ Launch TensorBoard from the repository root:
 
    tensorboard --logdir ../results --port 6006
 
-Watch ``eval/env/return`` for the mean evaluation episode return and ``env/return`` for training episode returns. See :doc:`Training metrics <../../reference/metrics>` for the shared metric definitions. For standalone checkpoint evaluation, run ``run_embodiment.sh`` with ``runner.only_eval=true`` and ``runner.ckpt_path=/path/to/checkpoint``.
+Watch ``eval/env/return`` for the mean evaluation episode return and ``env/return`` for training episode returns. See :doc:`Training metrics <../../reference/metrics>` for the shared metric definitions. For standalone checkpoint evaluation, run ``rlinf train`` with ``runner.only_eval=true`` and ``runner.ckpt_path=/path/to/checkpoint``.
 
 .. list-table::
    :header-rows: 1
@@ -181,7 +182,7 @@ Video recording is disabled by default. Enable it for evaluation with:
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh mujoco_warp_ppo_mlp \
+   rlinf train mujoco_warp_ppo_mlp \
        env.eval.video_cfg.save_video=true
 
 Evaluation videos are written under the run's ``video/eval`` directory. MJWarp still runs the physics. The environment copies each world's ``qpos``, ``qvel``, and ``ctrl`` into native MuJoCo and renders RGB frames; the video wrapper writes those frames to MP4. Recording adds device-to-host synchronization and per-world rendering, so leave it off for throughput runs. Use ``render_width`` and ``render_height`` for the per-world resolution, and ``video_cfg.fps`` to override the default control frequency.

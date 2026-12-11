@@ -39,7 +39,7 @@ DAgger
 
       Sync · Async
 
-| **你将完成：** 安装 → 设置学生/专家检查点 → 运行 ``run_embodiment.sh``\ （或 ``run_async.sh``）→ 观察 ``env/success_once``。
+| **你将完成：** 安装 → 设置学生/专家检查点 → 运行 ``rlinf train``\ （或加 ``--async``）→ 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 学生与专家检查点（见下文步骤）。
 
 支持的配置
@@ -106,7 +106,8 @@ DAgger 工作原理
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
          hf download RLinf/RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT --local-dir ./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT
 
       在 ``examples/embodiment/config/libero_spatial_dagger_openpi.yaml``\ （在线 LeRobot 对应 ``libero_spatial_dagger_openpi_lerobot.yaml``）中填写学生和专家路径（rollout 会自动沿用 ``actor.model.model_path``）：
@@ -126,12 +127,12 @@ DAgger 工作原理
       .. code-block:: bash
 
          # 同步模式
-         bash examples/embodiment/run_embodiment.sh libero_spatial_dagger_openpi
-         bash examples/embodiment/run_embodiment.sh libero_spatial_dagger_openpi_lerobot
+         rlinf train libero_spatial_dagger_openpi
+         rlinf train libero_spatial_dagger_openpi_lerobot
 
          # 异步模式
-         bash examples/embodiment/run_async.sh libero_spatial_dagger_openpi
-         bash examples/embodiment/run_async.sh libero_spatial_dagger_openpi_lerobot
+         rlinf train --async libero_spatial_dagger_openpi
+         rlinf train --async libero_spatial_dagger_openpi_lerobot
 
    .. tab-item:: RoboTwin（Pi0）
       :sync: robotwin
@@ -141,7 +142,8 @@ DAgger 工作原理
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robotwin && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env robotwin && source .venv/bin/activate
          hf download RLinf/RLinf-Pi0-RoboTwin-SFT-adjust_bottle --local-dir ./RLinf-Pi0-RoboTwin-SFT-adjust_bottle
 
       在 ``examples/embodiment/config/robotwin_adjust_bottle_dagger_openpi.yaml`` 中填写学生模型、专家模型和 RoboTwin 资产路径：
@@ -167,8 +169,8 @@ DAgger 工作原理
       .. code-block:: bash
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
-         # 同步模式（异步模式换为 run_async.sh）
-         bash examples/embodiment/run_embodiment.sh robotwin_adjust_bottle_dagger_openpi
+         # 同步模式（异步模式追加 --async）
+         rlinf train robotwin_adjust_bottle_dagger_openpi
 
    .. tab-item:: ManiSkill（MLP）
       :sync: maniskill
@@ -178,7 +180,8 @@ DAgger 工作原理
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       在 ``examples/embodiment/config/maniskill_dagger_mlp.yaml`` 中配置专家 checkpoint（可来自 :doc:`mlp` 的 PPO 训练结果）和可选学生 warm start：
 
@@ -192,8 +195,8 @@ DAgger 工作原理
 
       .. code-block:: bash
 
-         # 同步模式（异步模式换为 run_async.sh）
-         bash examples/embodiment/run_embodiment.sh maniskill_dagger_mlp
+         # 同步模式（异步模式追加 --async）
+         rlinf train maniskill_dagger_mlp
 
 .. dropdown:: 在线 LeRobot DAgger
 

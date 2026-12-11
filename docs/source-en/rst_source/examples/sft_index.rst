@@ -1,7 +1,7 @@
 SFT & Imitation
 ===============
 
-Pick this section to cold-start a VLA, WAM, or VLM checkpoint with supervised fine-tuning or online imitation learning. After SFT, continue to :doc:`vla_wam_index` or :doc:`simulators_index` for RL fine-tuning.
+Pick this section to cold-start a VLA, WAM, or VLM checkpoint with supervised fine-tuning or online imitation learning. For π₀ and π₀.₅ SFT, see :doc:`OpenPI SFT <embodied/sft_openpi>`. After SFT, continue to :doc:`vla_wam_index` or :doc:`simulators_index` for RL fine-tuning.
 
 .. grid:: 1 2 3 3
    :gutter: 3
@@ -38,13 +38,13 @@ Pick this section to cold-start a VLA, WAM, or VLM checkpoint with supervised fi
 
       Evaluate FastWAM on LIBERO and run full-parameter FSDP SFT.
 
-   .. grid-item-card:: OpenPI SFT
-      :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/pi0_icon.jpg
-      :img-alt: OpenPI supervised fine-tuning
-      :link: embodied/sft_openpi
+   .. grid-item-card:: OpenWAM SFT
+      :img-top: https://raw.githubusercontent.com/OpenWAM-Official/OpenWAM/main/assets/repo_images/teaser.jpg
+      :img-alt: OpenWAM overview
+      :link: embodied/sft_openwam
       :link-type: doc
 
-      Run full-parameter or LoRA SFT on π₀ and π₀.₅ across LIBERO, Franka, BEHAVIOR-1K, RoboTwin, and custom LeRobot datasets.
+      Fine-tune OpenWAM on LIBERO with joint video and action loss, then export it for evaluation.
 
    .. grid-item-card:: Qwen-VL SFT
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/release_0.2/qwen2_5_sft_vlm.png
@@ -62,5 +62,5 @@ Pick this section to cold-start a VLA, WAM, or VLM checkpoint with supervised fi
    DAgger <embodied/dagger>
    DreamZero <embodied/sft_dreamzero>
    FastWAM <embodied/sft_fastwam>
-   OpenPI <embodied/sft_openpi>
+   OpenWAM <embodied/sft_openwam>
    Qwen-VL <embodied/sft_vlm>

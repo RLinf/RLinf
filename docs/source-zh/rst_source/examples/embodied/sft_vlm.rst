@@ -12,7 +12,7 @@ Qwen-VL 监督微调
 概览
 ----------------------------------------
 
-两个流程均使用 FSDP 并通过 ``examples/sft/run_vlm_sft.sh`` 启动，按下方标签页完成环境配置与训练。
+两个流程均使用 FSDP 并通过 ``rlinf train`` 启动，按下方标签页完成环境配置与训练。
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -37,7 +37,7 @@ Qwen-VL 监督微调
 
       1–2 节点 · GPU
 
-| **你将完成：**\ 安装环境 → 准备模型权重与数据（Robo2VLM 或 RPent JSONL）→ 启动 ``run_vlm_sft.sh`` → 观察 loss 与指标并导出 HuggingFace 权重。
+| **你将完成：**\ 安装环境 → 准备模型权重与数据（Robo2VLM 或 RPent JSONL）→ 启动 ``rlinf train`` → 观察 loss 与指标并导出 HuggingFace 权重。
 | **前置条件：**\ :doc:`安装 </rst_source/start/installation>` · Qwen-VL 或 Qwen3.8-27B 权重 · Robo2VLM 或 RPent 数据集。
 
 安装与运行
@@ -56,7 +56,8 @@ Qwen-VL 监督微调
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic --engine sglang && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install agentic --engine sglang && source .venv/bin/activate
          hf download Qwen/Qwen2.5-VL-3B-Instruct --local-dir ./Qwen2.5-VL-3B-Instruct
          hf download keplerccc/Robo2VLM-1 --repo-type dataset --local-dir ./Robo2VLM-1
 
@@ -88,11 +89,11 @@ Qwen-VL 监督微调
 
       .. code-block:: bash
 
-         bash examples/sft/run_vlm_sft.sh qwen2_5_vl_sft_vlm
+         rlinf train qwen2_5_vl_sft_vlm
 
    .. tab-item:: Qwen3.8-27B（RPent）
 
-      使用 ``examples/sft/config/qwen3_8_27b_rpent_sft.yaml`` 在 `RPent <https://github.com/RLinf/RPent>`_ 多轮规划数据上微调 Qwen3.8-27B（``qwen3_5`` 架构），仅对目标 assistant 回复与工具调用计算 loss。轨迹采集与数据导出见 `RPent 数据飞轮文档 <https://github.com/RLinf/RPent/blob/main/docs/source-zh/rst_source/guides/flywheel.rst>`_\ 。LoRA 微调已在 4 × A800 80 GB GPU 上验证，27B 全量微调需要更多 GPU。
+      使用 ``examples/sft/config/qwen3_8_27b_rpent_sft_vlm.yaml`` 在 `RPent <https://github.com/RLinf/RPent>`_ 多轮规划数据上微调 Qwen3.8-27B（``qwen3_5`` 架构），仅对目标 assistant 回复与工具调用计算 loss。轨迹采集与数据导出见 `RPent 数据飞轮文档 <https://github.com/RLinf/RPent/blob/main/docs/source-zh/rst_source/guides/flywheel.rst>`_\ 。LoRA 微调已在 4 × A800 80 GB GPU 上验证，27B 全量微调需要更多 GPU。
 
       **1. 安装环境**
 
@@ -101,7 +102,8 @@ Qwen-VL 监督微调
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic --engine sglang && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install agentic --engine sglang && source .venv/bin/activate
 
       **2. 下载权重并准备数据**
 
@@ -157,10 +159,10 @@ Qwen-VL 监督微调
          export QWEN3_8_MODEL_PATH=./Qwen3.8-27B
 
          # 全量监督微调（默认）
-         bash examples/sft/run_vlm_sft.sh qwen3_8_27b_rpent_sft
+         rlinf train qwen3_8_27b_rpent_sft_vlm
 
          # LoRA 监督微调（语言模型注意力与 MLP 层，rank 16）
-         bash examples/sft/run_vlm_sft.sh qwen3_8_27b_rpent_sft actor.model.is_lora=true
+         rlinf train qwen3_8_27b_rpent_sft_vlm actor.model.is_lora=true
 
       训练完成后，按下方“检查点转换（FSDP 转 HuggingFace）”导出或合并权重，再到 RPent / RoboTwin 环境中评测规划效果。
 

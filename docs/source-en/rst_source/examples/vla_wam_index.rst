@@ -26,15 +26,15 @@ Model recipes default to NVIDIA CUDA. AMD ROCm, Huawei Ascend CANN, Moore Thread
    * - :doc:`LingbotVLA 1.0 <embodied/lingbotvla>`
      - :ref:`AMD ROCm <robotwin-hardware>`
      - :ref:`RoboTwin <robotwin-hardware>`
+   * - :doc:`OpenPI <embodied/openpi_index>`
+     - :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <pi0-hardware>` · Intel XPU · Kunlunxin XPU · MetaX MACA · Biren SUPA
+     - LIBERO (AMD, Ascend, MUSA, Intel, Kunlunxin, MetaX) · ManiSkill (AMD, Ascend, MUSA, Intel) · :ref:`RoboTwin on ROCm <robotwin-hardware>` · :doc:`SFT <embodied/sft_openpi>` (Biren SUPA)
    * - :doc:`OpenVLA <embodied/maniskill>`
      - AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA · MetaX MACA
      - ManiSkill
    * - :doc:`OpenVLA-OFT <embodied/openvla_oft>`
      - :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <openvla-oft-hardware>` · Kunlunxin XPU
      - LIBERO · ManiSkill (AMD, Ascend, MUSA) · :ref:`RoboTwin on ROCm <robotwin-hardware>` · :ref:`Wan world model <wan-hardware>` (Ascend, MUSA, ROCm, Kunlunxin)
-   * - :doc:`π₀ / π₀.₅ (OpenPI) <embodied/pi0>`
-     - :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <pi0-hardware>` · Intel XPU · Kunlunxin XPU · MetaX MACA · Biren SUPA
-     - LIBERO (AMD, Ascend, MUSA, Intel, Kunlunxin, MetaX) · ManiSkill (AMD, Ascend, MUSA, Intel) · :ref:`RoboTwin on ROCm <robotwin-hardware>` · :doc:`SFT <embodied/sft_openpi>` (Biren SUPA)
    * - :doc:`StarVLA (QwenOFT) <embodied/starvla>`
      - :ref:`Huawei Ascend CANN <starvla-hardware>`
      - LIBERO
@@ -103,6 +103,14 @@ Open a model page for the full workflow and its supported environments.
 
       Evaluate the official MolmoAct2-LIBERO checkpoint across LIBERO suites.
 
+   .. grid-item-card:: OpenPI
+      :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/pi0_icon.jpg
+      :img-alt: OpenPI models
+      :link: embodied/openpi_index
+      :link-type: doc
+
+      Full-parameter SFT, online RL (Flow-SDE / Flow-Noise PPO & GRPO), and visual short-memory training for π₀ and π₀.₅ across simulators and real robots.
+
    .. grid-item-card:: OpenVLA-OFT
       :img-top: https://openvla-oft.github.io/static/images/libero_task_performance_results.png
       :img-alt: OpenVLA-OFT results
@@ -110,14 +118,6 @@ Open a model page for the full workflow and its supported environments.
       :link-type: doc
 
       Train OpenVLA-OFT on LIBERO and ManiSkill across NVIDIA CUDA, AMD ROCm, Huawei Ascend CANN, and Moore Threads MUSA.
-
-   .. grid-item-card:: π₀ / π₀.₅ (OpenPI)
-      :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/pi0_icon.jpg
-      :img-alt: OpenPI π₀ and π₀.₅ models
-      :link: embodied/pi0
-      :link-type: doc
-
-      Fine-tune π₀ and π₀.₅ with Flow-SDE or Flow-Noise PPO across LIBERO, ManiSkill, RoboTwin, CALVIN, and MetaWorld.
 
    .. grid-item-card:: π₀-FAST
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/pi0_icon.jpg
@@ -154,8 +154,8 @@ Open a model page for the full workflow and its supported environments.
    LingbotVLA <embodied/lingbotvla_index>
    MLP <embodied/mlp>
    MolmoAct2 (Eval Only) <embodied/molmoact2>
+   OpenPI <embodied/openpi_index>
    OpenVLA-OFT <embodied/openvla_oft>
-   π₀ / π₀.₅ <embodied/pi0>
    π₀-FAST <embodied/pi0_fast>
    Psi0 <embodied/psi0>
    StarVLA <embodied/starvla>
