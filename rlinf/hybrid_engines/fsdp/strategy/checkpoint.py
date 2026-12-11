@@ -26,6 +26,10 @@ from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 
 from rlinf.hybrid_engines.fsdp import FSDP, DTensor, FSDPModule
+from rlinf.hybrid_engines.fsdp.optim import (
+    collect_composite_optimizers,
+    unwrap_optimizers,
+)
 from rlinf.hybrid_engines.fsdp.utils import FSDPVersion, to_local_if_dtensor
 from rlinf.utils.logging import get_logger
 from rlinf.utils.utils import get_rng_state, set_rng_state
@@ -44,7 +48,13 @@ class Checkpoint(Stateful):
         checkpoint_format: str = "dcp",
     ):
         self.model = model
-        self.optimizers = optimizers
+        is_single_optimizer = isinstance(optimizers, Optimizer)
+        raw_optimizers = (optimizers,) if is_single_optimizer else tuple(optimizers)
+        self._composite_optimizers = collect_composite_optimizers(raw_optimizers)
+        unwrapped = unwrap_optimizers(raw_optimizers)
+        self.optimizers = (
+            unwrapped[0] if is_single_optimizer and len(unwrapped) == 1 else unwrapped
+        )
         self.lr_schedulers = (
             (lr_schedulers,)
             if isinstance(lr_schedulers, LRScheduler)
@@ -64,7 +74,17 @@ class Checkpoint(Stateful):
         if isinstance(self.optimizers, Optimizer):
             self.optimizers.load_state_dict(optim_state_dicts)
         else:
-            for opt, opt_sd in zip(self.optimizers, optim_state_dicts):
+            if not isinstance(optim_state_dicts, (list, tuple)):
+                raise ValueError(
+                    f"Expected a sequence of {len(self.optimizers)} optimizer "
+                    f"state_dicts, got {type(optim_state_dicts).__name__}."
+                )
+            if len(self.optimizers) != len(optim_state_dicts):
+                raise ValueError(
+                    f"Expected {len(self.optimizers)} optimizer state_dicts, "
+                    f"got {len(optim_state_dicts)}."
+                )
+            for opt, opt_sd in zip(self.optimizers, optim_state_dicts, strict=True):
                 opt.load_state_dict(opt_sd)
 
     def _has_dtensor(self) -> bool:
@@ -185,6 +205,11 @@ class Checkpoint(Stateful):
                 optim_state_dict=state.get("optimizers", state.get("optim")),
                 options=self.opts,
             )
+
+        # Rebind composite optimizer param_groups after sub-optimizer loads so
+        # restored LR schedulers mutate the active group dictionaries.
+        for composite in self._composite_optimizers:
+            composite.sync_param_groups()
 
         # lr schedulers
         if "lr_schedulers" in state:

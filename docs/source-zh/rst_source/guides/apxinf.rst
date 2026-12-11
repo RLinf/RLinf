@@ -34,7 +34,8 @@ ApxInf 具身评测后端
 
 .. code-block:: bash
 
-   bash requirements/install.sh embodied --model openpi --env libero && source .venv/bin/activate
+   pip install rlinf-cli
+   rlinf install embodied --model openpi --env libero && source .venv/bin/activate
 
 递归克隆 APXinf-robo，并将 ApxInf CUDA binding、ApxInf Python 前端和 APXinf-robo wrapper 安装到当前环境：
 
@@ -81,7 +82,7 @@ CUDA 构建默认面向构建机器上检测到的 GPU。如需部署到其他�
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero libero_10_apxinf_pi05_eval
+   rlinf eval libero_10_apxinf_pi05_eval
 
 默认配置使用 10 个并行环境和 10 个 rollout epoch，对 LIBERO-10 的每个任务评测 10 个 reset state，共 100 条轨迹。终端会输出 ``eval/success_once``；评测协议和结果位置见 :doc:`LIBERO 评测 <../evaluations/guides/libero>`。
 

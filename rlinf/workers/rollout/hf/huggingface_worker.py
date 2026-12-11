@@ -422,7 +422,7 @@ class MultiStepRolloutWorker(Worker):
             merge_batches,
         )
 
-        world_size = get_group_world_size(self._manager_proxy, group_name)
+        world_size = get_group_world_size(self._worker_manager, group_name)
         plan = decoupled_build_recv_plan(
             src_group_name=group_name,
             dst_group_name=self.worker_address.root_group_name,
@@ -642,6 +642,7 @@ class MultiStepRolloutWorker(Worker):
             SupportedModel.GR00T_N1D7,
             SupportedModel.ABOT_M0,
             SupportedModel.DREAMZERO,
+            SupportedModel.OPENWAM,
             SupportedModel.CNN_POLICY,
             SupportedModel.CFG_MODEL,
             SupportedModel.MOLMOACT2,

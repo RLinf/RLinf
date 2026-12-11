@@ -17,7 +17,7 @@ LIBERO is a robotic manipulation simulation benchmark built on robosuite (MuJoCo
    .. grid-item-card:: Models
       :text-align: center
 
-      OpenPI · OpenVLA-OFT · FastWAM · MolmoAct2 · StarVLA · Evo-1 · π₀-FAST · DreamZero · Cosmos3
+      OpenPI · OpenVLA-OFT · FastWAM · MolmoAct2 · StarVLA · Evo-1 · π₀-FAST · DreamZero · Cosmos3 · OpenWAM
 
    .. grid-item-card:: Config Dir
       :text-align: center
@@ -27,12 +27,12 @@ LIBERO is a robotic manipulation simulation benchmark built on robosuite (MuJoCo
    .. grid-item-card:: Related Training
       :text-align: center
 
-      :doc:`LIBERO <../../examples/embodied/libero>` · :doc:`FastWAM <../../examples/embodied/sft_fastwam>` · :doc:`DreamZero <../../examples/embodied/sft_dreamzero>`
+      :doc:`LIBERO <../../examples/embodied/libero>` · :doc:`FastWAM <../../examples/embodied/sft_fastwam>` · :doc:`DreamZero <../../examples/embodied/sft_dreamzero>` · :doc:`OpenWAM <../../examples/embodied/sft_openwam>`
 
 Setup and Run
 -------------
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
 
 .. tab-set::
 
@@ -43,7 +43,8 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -55,7 +56,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_openpi_pi05_eval \
+         rlinf eval libero_spatial_openpi_pi05_eval \
            rollout.model.model_path=./RLinf-Pi05-LIBERO-SFT
 
       Swap the config name for ``libero_object_openpi_pi05_eval``, ``libero_goal_openpi_eval`` (π₀), or ``libero_10_openpi_pi05_eval`` to evaluate other suites.
@@ -67,7 +68,8 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -79,7 +81,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_10_openvlaoft_eval \
+         rlinf eval libero_10_openvlaoft_eval \
            rollout.model.model_path=./Openvla-oft-SFT-libero10-trajall
 
       Swap the config name for ``libero_object_openvlaoft_eval`` or ``libero_goal_openvlaoft_eval`` for other suites.
@@ -91,7 +93,8 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model fastwam --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model fastwam --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -103,7 +106,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_fastwam_eval \
+         rlinf eval libero_spatial_fastwam_eval \
            rollout.model.model_path=./fastwam/libero_uncond_2cam224.pt \
            rollout.model.dataset_stats_path=./fastwam/libero_uncond_2cam224_dataset_stats.json
 
@@ -116,7 +119,8 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model molmoact2 --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model molmoact2 --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -128,7 +132,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_10_molmoact2_eval \
+         rlinf eval libero_10_molmoact2_eval \
            rollout.model.model_path=./MolmoAct2-LIBERO
 
       Swap the config name for ``libero_spatial_molmoact2_eval``, ``libero_object_molmoact2_eval``, or ``libero_goal_molmoact2_eval`` (see :doc:`../../examples/embodied/molmoact2`).
@@ -140,7 +144,8 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model starvla --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model starvla --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -155,7 +160,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_starvla_eval \
+         rlinf eval libero_spatial_starvla_eval \
            rollout.model.model_path=./Qwen2.5-VL-OFT-LIBERO-4in1
 
    .. tab-item:: π₀-FAST
@@ -165,7 +170,8 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         UV_TORCH_BACKEND=cu128 bash requirements/install.sh embodied \
+         pip install rlinf-cli
+         UV_TORCH_BACKEND=cu128 rlinf install embodied \
            --model pi0_fast --env libero \
            --python 3.12.12 --torch 2.11.0 --no-flash-attn && source .venv/bin/activate
 
@@ -187,7 +193,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_10_pi0_fast_eval \
+         rlinf eval libero_10_pi0_fast_eval \
            rollout.model.model_path=./pi0fast-libero \
            rollout.model.pi0_fast.text_tokenizer_name=./paligemma-3b-pt-224 \
            rollout.model.pi0_fast.action_tokenizer_name=./tokenizer-lib-mean
@@ -201,7 +207,8 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model dreamzero --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model dreamzero --env libero && source .venv/bin/activate
          git clone https://github.com/RLinf/dreamzero.git ../dreamzero
 
       **2. Download Checkpoints, WAN2.2 Components, and Generate LIBERO Metadata**
@@ -225,7 +232,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          export DREAMZERO_PATH="$(realpath ../dreamzero)"
-         bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval \
+         rlinf eval libero_spatial_dreamzero_eval \
            runner.ckpt_path=./RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Step18000/model.pt \
            rollout.model.metadata_json_path=./libero_metadata.json
 
@@ -238,7 +245,8 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env libero && source .venv/bin/activate
          git clone --recursive https://github.com/RLinf/APXinf-robo.git ../APXinf-robo
          (cd ../APXinf-robo && pip install maturin && \
            CARGO_TARGET_DIR=target/wheel maturin build --release --features cuda \
@@ -260,13 +268,57 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          export APXINF_PI05_MODEL_DIR="$(pwd)/pi05_libero_base"
-         bash evaluations/run_eval.sh libero libero_10_apxinf_pi05_eval
+         rlinf eval libero_10_apxinf_pi05_eval
 
       Requires Linux with an NVIDIA GPU, CUDA toolkit, and Rust toolchain; see :ref:`ApxInf Backend <apxinf-backend>` and :doc:`../../guides/apxinf`.
 
+   .. tab-item:: OpenWAM
+
+      **1. Install**
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install embodied --model openwam --env libero && source .venv/bin/activate
+
+      **2. Download**
+
+      .. code-block:: bash
+
+         hf download OpenWAM/OpenWAM-Alpha-Sim-LIBERO --local-dir ./OpenWAM-Alpha-Sim-LIBERO
+
+      **3. Evaluate (LIBERO-Spatial)**
+
+      .. code-block:: bash
+
+         rlinf eval libero/libero_spatial_openwam_eval \
+           rollout.model.model_path=./OpenWAM-Alpha-Sim-LIBERO
+
+      The default runs only three episodes, using three GPUs for one environment each and a fourth GPU for inference. Use Full OpenWAM Coverage below for a suite score. Keep the 30 settling steps, 10 executed actions per prediction, and 600-step episode budget. Use ``libero_object_openwam_eval``, ``libero_goal_openwam_eval``, or ``libero_10_openwam_eval`` for the other suites; Long uses 700 steps.
+
+      To evaluate a fine-tuned model, export it using :doc:`OpenWAM SFT <../../examples/embodied/sft_openwam>` and pass the exported directory as ``rollout.model.model_path``.
+
+      .. _openwam-libero-full-coverage:
+
+      .. dropdown:: Full OpenWAM Coverage
+
+         On eight GPUs, use four environment workers and four rollout workers to cover all 500 task/initial-state pairs in one evaluation:
+
+         .. code-block:: bash
+
+            rlinf eval libero/libero_spatial_openwam_eval \
+              rollout.model.model_path=./OpenWAM-Alpha-Sim-LIBERO \
+              cluster.component_placement.env=0-3 \
+              cluster.component_placement.rollout=4-7 \
+              env.eval.total_num_envs=4 \
+              env.eval.max_steps_per_rollout_epoch=75000
+
+         Each environment runs 125 episodes with the preset's ordered initial states. Use the same budget for Object and Goal; for Long, select ``libero_10_openwam_eval`` and set ``env.eval.max_steps_per_rollout_epoch=87500``. Compare checkpoints with identical settings and initial states.
+
 .. note::
 
-   **Host RAM & full-suite coverage:** Each LIBERO env holds ~2 GiB of host RAM, so configs defaulting to ``total_num_envs=500`` need ~1 TiB RAM. On standard hosts, lower ``env.eval.total_num_envs`` and raise ``env.eval.max_steps_per_rollout_epoch`` together (for example ``env.eval.total_num_envs=128 env.eval.max_steps_per_rollout_epoch=960`` on ``libero_spatial``) so ``auto_reset`` still covers all 500 states (see :ref:`Evaluation Configuration <libero-eval-config>`).
+   **Host RAM & full-suite coverage:** Each LIBERO env holds ~2 GiB of host RAM, so configs using ``total_num_envs=500`` need ~1 TiB RAM. On smaller hosts, lower ``env.eval.total_num_envs`` and raise ``env.eval.max_steps_per_rollout_epoch`` together so ``auto_reset`` still covers all 500 states (see :ref:`Evaluation Configuration <libero-eval-config>`).
 
 With ``--env libero``, ``install.sh`` clones LIBERO into ``.venv/libero`` (or reuses ``LIBERO_PATH``) and adds it to ``PYTHONPATH`` in ``.venv/bin/activate``. For SGLang serving, see :doc:`dreamzero_sglang` and :doc:`cosmos3_sglang`; to overlap inference latency with action-chunk execution, see :doc:`RTC <../../guides/rtc>`.
 
@@ -353,6 +405,18 @@ With ``--env libero``, ``install.sh`` clones LIBERO into ``.venv/libero`` (or re
       * - ``libero_mem_openpi_pi05_eval.yaml``
         - LIBERO-Mem (``libero_mem``)
         - π₀.₅ (Short Memory)
+      * - ``libero_spatial_openwam_eval.yaml``
+        - Spatial
+        - OpenWAM
+      * - ``libero_object_openwam_eval.yaml``
+        - Object
+        - OpenWAM
+      * - ``libero_goal_openwam_eval.yaml``
+        - Goal
+        - OpenWAM
+      * - ``libero_10_openwam_eval.yaml``
+        - Long (``libero_10``)
+        - OpenWAM
 
 .. _apxinf-backend:
 
@@ -363,7 +427,7 @@ With ``--env libero``, ``install.sh`` clones LIBERO into ``.venv/libero`` (or re
    .. code-block:: bash
 
       export APXINF_PI05_MODEL_DIR="$(pwd)/pi05_libero_base"
-      bash evaluations/run_eval.sh libero libero_10_apxinf_pi05_eval
+      rlinf eval libero_10_apxinf_pi05_eval
 
    This config keeps the native OpenPI contract: two oriented LIBERO images, an 8-D state, a state-free π₀.₅ prompt, 5 flow steps, a 10-action horizon, and execution of the first 5 actions. Set ``rollout.model.apxinf.noise_source=observation`` and pass an explicit ``[B,10,32]`` noise tensor for paired parity tests. The default 10 envs × 10 rollout epochs evaluate 10 reset states per LIBERO-10 task (100 trajectories total). For full build and backend details, see :doc:`../../guides/apxinf`.
 
@@ -458,7 +522,7 @@ With ``--env libero``, ``install.sh`` clones LIBERO into ``.venv/libero`` (or re
 
       export LIBERO_TYPE=pro
       export LIBERO_PERTURBATION=all
-      bash evaluations/run_eval.sh libero libero_10_openvlaoft_eval \
+      rlinf eval libero_10_openvlaoft_eval \
         rollout.model.model_path=./Openvla-oft-SFT-libero10-trajall
 
    **LIBERO-PLUS**
@@ -467,7 +531,7 @@ With ``--env libero``, ``install.sh`` clones LIBERO into ``.venv/libero`` (or re
 
       export LIBERO_TYPE=plus
       export LIBERO_SUFFIX=all
-      bash evaluations/run_eval.sh libero libero_10_openvlaoft_eval \
+      rlinf eval libero_10_openvlaoft_eval \
         rollout.model.model_path=./Openvla-oft-SFT-libero10-trajall
 
    **Adjust parallel scale**
@@ -477,7 +541,7 @@ With ``--env libero``, ``install.sh`` clones LIBERO into ``.venv/libero`` (or re
    .. code-block:: bash
 
       # max_steps_per_rollout_epoch = ceil(500 / 128) * 240 = 960
-      bash evaluations/run_eval.sh libero libero_spatial_openpi_pi05_eval \
+      rlinf eval libero_spatial_openpi_pi05_eval \
         env.eval.total_num_envs=128 \
         env.eval.max_steps_per_rollout_epoch=960 \
         rollout.model.model_path=./RLinf-Pi05-LIBERO-SFT
@@ -494,7 +558,7 @@ The terminal prints ``eval/success_once``; logs and videos go to ``logs/<timesta
    * - Symptom
      - Fix
    * - EGL rendering errors on headless hosts
-     - ``run_eval.sh`` uses EGL by default; on hosts without EGL, export ``MUJOCO_GL=osmesa`` and ``PYOPENGL_PLATFORM=osmesa``.
+     - ``rlinf eval`` uses EGL by default; on hosts without EGL, export ``MUJOCO_GL=osmesa`` and ``PYOPENGL_PLATFORM=osmesa``.
    * - Incomplete test-set coverage
      - Coordinate ``total_num_envs``, ``auto_reset``, and ``max_steps_per_rollout_epoch`` per :ref:`Evaluation Configuration <libero-eval-config>`.
    * - Host RAM exhaustion with 500 envs

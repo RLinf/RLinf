@@ -81,7 +81,7 @@ def make_megatron_inference(base_class, trainer_role):
             self.ref_policy_state_dict = ref_policy_state_dict
 
             train_world_size = get_group_world_size(
-                self._manager_proxy, self._train_group_name
+                self._worker_manager, self._train_group_name
             )
             self._weight_sync_train_src_rank = self._rank % train_world_size
 

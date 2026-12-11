@@ -32,7 +32,7 @@ PolaRiS 是基于 Isaac Sim 5.1.0 的桌面操作仿真平台，提供 TapeIntoC
 安装与运行
 ----------
 
-先按 :doc:`../../examples/embodied/polaris` 安装 Isaac Sim 5.1.0，并在每个新终端中执行其 ``setup_conda_env.sh``。中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
+先按 :doc:`../../examples/embodied/polaris` 安装 Isaac Sim 5.1.0，并在每个新终端中执行其 ``setup_conda_env.sh``。中国大陆用户在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
 
 .. tab-set::
 
@@ -43,7 +43,8 @@ PolaRiS 是基于 Isaac Sim 5.1.0 的桌面操作仿真平台，提供 TapeIntoC
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env polaris && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env polaris && source .venv/bin/activate
 
       **2. 下载场景与模型**
 
@@ -57,7 +58,7 @@ PolaRiS 是基于 Isaac Sim 5.1.0 的桌面操作仿真平台，提供 TapeIntoC
       .. code-block:: bash
 
          export POLARIS_DATA_PATH="$(pwd)/PolaRiS-Hub"
-         bash evaluations/run_eval.sh polaris polaris_tapeintocontainer_openpi_pi05_eval \
+         rlinf eval polaris_tapeintocontainer_openpi_pi05_eval \
            rollout.model.model_path=./RLinf-Pi05-Polaris-droid_jointpos
 
    .. tab-item:: OpenPI π₀（MoveLatteCup）
@@ -67,7 +68,8 @@ PolaRiS 是基于 Isaac Sim 5.1.0 的桌面操作仿真平台，提供 TapeIntoC
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env polaris && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env polaris && source .venv/bin/activate
 
       **2. 下载场景与模型**
 
@@ -81,7 +83,7 @@ PolaRiS 是基于 Isaac Sim 5.1.0 的桌面操作仿真平台，提供 TapeIntoC
       .. code-block:: bash
 
          export POLARIS_DATA_PATH="$(pwd)/PolaRiS-Hub"
-         bash evaluations/run_eval.sh polaris polaris_movelattecup_openpi_eval \
+         rlinf eval polaris_movelattecup_openpi_eval \
            rollout.model.model_path=./RLinf-Pi0-Polaris-droid_jointpos
 
 .. dropdown:: 示例配置与覆盖参数
@@ -122,10 +124,10 @@ PolaRiS 是基于 Isaac Sim 5.1.0 的桌面操作仿真平台，提供 TapeIntoC
    * - 现象
      - 处理
    * - 找不到场景资产
-     - 将 ``POLARIS_DATA_PATH`` 导出为 ``PolaRiS-Hub`` 根目录，``run_eval.sh`` 会自动读取。
+     - 将 ``POLARIS_DATA_PATH`` 导出为 ``PolaRiS-Hub`` 根目录，``rlinf eval`` 会自动读取。
    * - checkpoint 格式不匹配
      - 若使用 JAX checkpoint，先按 :doc:`../../examples/embodied/polaris` 转换为 PyTorch 格式。
    * - Isaac Sim 导入或启动报错
-     - 安装 Isaac Sim 5.1.0，并在每个新终端激活 ``.venv`` 与运行 ``run_eval.sh`` 前执行其 ``setup_conda_env.sh``。
+     - 安装 Isaac Sim 5.1.0，并在每个新终端激活 ``.venv`` 与运行 ``rlinf eval`` 前执行其 ``setup_conda_env.sh``。
    * - 步数校验失败
      - 将 ``max_steps_per_rollout_epoch`` 设为 ``rollout.model.num_action_chunks`` 的整数倍（π₀.₅ 为 15，π₀ 为 8）。

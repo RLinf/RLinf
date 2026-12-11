@@ -1,0 +1,151 @@
+{
+  "schema_version": 1,
+  "max_cases": 25,
+  "max_per_class": 4,
+  "cases": [
+    {
+      "id": "pr1916-untouched-ci-checker",
+      "pr": 1916,
+      "base_sha": "e33a868ebc81",
+      "buggy_sha": "1510c5986f28",
+      "fix_sha": "0635238a1",
+      "failure_class": "untouched-consumer",
+      "severity": "major",
+      "expected_paths": [
+        ".agents/skills/install/check_ci_tests.py"
+      ],
+      "expected_keywords": [
+        "check_ci_tests",
+        "has_install",
+        "ci-cleanup"
+      ],
+      "summary": "Migrating CI workflows from requirements/install.sh to rlinf.cli install silently disabled install/ci-cleanup in untouched check_ci_tests.py."
+    },
+    {
+      "id": "pr1916-hostile-system-hydra",
+      "pr": 1916,
+      "base_sha": "e33a868ebc81",
+      "buggy_sha": "1510c5986f28",
+      "fix_sha": "0635238a1",
+      "failure_class": "hostile-env",
+      "severity": "critical",
+      "expected_paths": [
+        "rlinf/cli/launcher.py",
+        "tests/unit_tests/test_cli.py"
+      ],
+      "expected_keywords": [
+        "resolve_venv_python",
+        "hydra",
+        ".venv"
+      ],
+      "summary": "resolve_venv_python returned system Python whenever hydra was importable before checking <repo_root>/.venv, breaking vendor containers like MUSA."
+    },
+    {
+      "id": "pr1916-parallel-repo-path",
+      "pr": 1916,
+      "base_sha": "e33a868ebc81",
+      "buggy_sha": "1510c5986f28",
+      "fix_sha": "0635238a1",
+      "failure_class": "parallel-asymmetry",
+      "severity": "major",
+      "expected_paths": [
+        "rlinf/cli/catalog.py"
+      ],
+      "expected_keywords": [
+        "find_repo_root",
+        "REPO_PATH"
+      ],
+      "summary": "find_repo_root ignored REPO_PATH even though sibling rlinf_cli and all 20 migrated e2e scripts export REPO_PATH."
+    },
+    {
+      "id": "pr1916-release-tag-guard",
+      "pr": 1916,
+      "base_sha": "e33a868ebc81",
+      "buggy_sha": "1510c5986f28",
+      "fix_sha": "0635238a1",
+      "failure_class": "workflow-boundary",
+      "severity": "major",
+      "expected_paths": [
+        ".github/workflows/publish-cli.yml",
+        ".github/workflows/publish-rlinf.yml"
+      ],
+      "expected_keywords": [
+        "tag_name",
+        "prerelease",
+        "200"
+      ],
+      "summary": "Release publish workflows did not validate release.tag_name or prerelease and exited 0 when a release version already existed on PyPI."
+    },
+    {
+      "id": "pr1916-whole-repo-doc-prereq",
+      "pr": 1916,
+      "base_sha": "e33a868ebc81",
+      "buggy_sha": "1510c5986f28",
+      "fix_sha": "0635238a1",
+      "failure_class": "whole-repo-doc-claim",
+      "severity": "major",
+      "expected_paths": [
+        "docs/source-en/rst_source/",
+        "docs/source-zh/rst_source/"
+      ],
+      "expected_keywords": [
+        "rlinf-cli",
+        "rlinf install"
+      ],
+      "summary": "36 migrated EN/ZH doc pages ran rlinf install without mentioning pip install rlinf-cli or _setup_common.rst despite claiming self-contained recipes."
+    },
+    {
+      "id": "pr1928-megatron-pipeline-stage-temp",
+      "pr": 1928,
+      "base_sha": "d7c4b65602be",
+      "buggy_sha": "d7c4b65602be",
+      "fix_sha": "b2ad2f76b88d",
+      "failure_class": "distributed-pipeline",
+      "severity": "critical",
+      "expected_paths": [
+        "rlinf/hybrid_engines/megatron/megatron_model_manager.py"
+      ],
+      "expected_keywords": [
+        "temperature",
+        "pipeline",
+        "last_stage"
+      ],
+      "summary": "Temperature scaling was applied outside the final pipeline stage in Megatron, corrupting intermediate stage activations."
+    },
+    {
+      "id": "pr1875-config-key-consumers",
+      "pr": 1875,
+      "base_sha": "b665e1873b07",
+      "buggy_sha": "b665e1873b07",
+      "fix_sha": "a29c0a6c37b0",
+      "failure_class": "untouched-consumer",
+      "severity": "major",
+      "expected_paths": [
+        "docs/source-en/rst_source/",
+        "examples/"
+      ],
+      "expected_keywords": [
+        "rollout_backend"
+      ],
+      "summary": "Embodied configs and docs retained stale rollout backend keys after renaming to rollout_backend."
+    },
+    {
+      "id": "pr1690-fsdp-inplace-grad-clip",
+      "pr": 1690,
+      "base_sha": "8fc378bceb3e",
+      "buggy_sha": "8fc378bceb3e",
+      "fix_sha": "fab7f407fbc6",
+      "failure_class": "numerics-inplace",
+      "severity": "critical",
+      "expected_paths": [
+        "rlinf/hybrid_engines/fsdp/utils.py"
+      ],
+      "expected_keywords": [
+        "grad",
+        "clip",
+        "cast"
+      ],
+      "summary": "FSDP low-precision gradient clipping operated on a cast copy instead of clipping gradients in place."
+    }
+  ]
+}

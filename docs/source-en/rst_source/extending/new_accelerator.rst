@@ -188,7 +188,7 @@ At cluster startup, ``Accelerator.enumerate()`` calls ``get_num_devices()`` on e
 3. Wire the Installer Platform Flag
 -----------------------------------
 
-To let users build environments with ``bash requirements/install.sh <target> --platform <name>``, add three hooks to ``requirements/install.sh``:
+To let users build environments with ``rlinf install <target> --platform <name>``, add three hooks to ``requirements/install.sh``:
 
 1. Append your platform name to ``SUPPORTED_PLATFORMS``.
 2. Define ``configure_<platform>()`` and add a matching ``case`` branch inside ``configure_platform()``. Platforms that run inside a vendor base container reuse the image's PyTorch stack through ``configure_vendor_torch_platform`` and ``PLATFORM_VENDOR_DISTS``; wheel-index platforms set ``PLATFORM_TORCH_INDEX`` and ``PLATFORM_TORCH_PACKAGES`` instead.
