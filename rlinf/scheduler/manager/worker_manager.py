@@ -409,6 +409,12 @@ class WorkerManager(Manager):
                         watcher_address, []
                     )
                     pending.append((dead_worker_address, dead_unique_id))
+                    emit_scheduler_trace(
+                        "wm_death_notify_deferred",
+                        watcher_addr=watcher_address.get_name(),
+                        dead_addr=dead_worker_address.get_name(),
+                        dead_unique_id=dead_unique_id,
+                    )
 
         if len(alive_watcher_addresses) == 0:
             return None
@@ -493,6 +499,11 @@ class WorkerManager(Manager):
 
         from ..worker import Worker
 
+        emit_scheduler_trace(
+            "wm_death_notify_flushed",
+            watcher_addr=watcher_address.get_name(),
+            count=len(pending),
+        )
         for dead_address, dead_unique_id in pending:
             Worker.dispatch_worker_cmd(
                 function_name="on_concerned_worker_death",
@@ -502,6 +513,7 @@ class WorkerManager(Manager):
                     "dead_unique_id": dead_unique_id,
                 },
                 no_return=True,
+                target_unique_ids={watcher_address: watcher_info.unique_id},
             )
 
     def _get_worker_lifecycle_lock(

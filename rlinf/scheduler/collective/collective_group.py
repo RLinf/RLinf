@@ -191,17 +191,23 @@ class CollectiveWorkQueue:
         work: AsyncFuncWork,
         comm_id: int,
         event: Optional[torch.Event] = None,
-    ):
-        """Enqueue a work to the queue."""
+    ) -> bool:
+        """Enqueue a work to the queue.
+
+        Returns:
+            bool: True if the work was accepted, or False if the queue is
+                already shutting down (caller must route or fail the work).
+        """
         with self._lock:
             if self._shutting_down:
-                self._logger.warning(
-                    f"Work queue is shutting down, dropping work with comm_id {comm_id}"
+                self._logger.debug(
+                    f"Work queue is shutting down, deferring work with comm_id {comm_id}"
                 )
-                return
+                return False
             self._work_done = False
             work._should_abort_retry = lambda: self.shutting_down
             self._work_queue.put((work, comm_id, event))
+            return True
 
     def discard_and_shutdown(
         self,
@@ -391,6 +397,9 @@ class CollectiveGroup:
         self._state_trace_lock = threading.Lock()
         self._aborted_event = threading.Event()
         self._initialized_epoch: Optional[int] = None
+        self._pending_reset_enqueues: dict[
+            tuple[str, int], list[CollectiveWorkQueue.WorkQueueItem]
+        ] = {}
         # Lazily populated sub-groups for the hybrid broadcast path.
         # IPC sub-groups: one per (src_rank, same_device_dst_rank) pair.
         self._ipc_sub_groups: dict[tuple[int, int], "CollectiveGroup"] = {}
@@ -456,7 +465,12 @@ class CollectiveGroup:
         return func(work, **kwargs)
 
     def _watch_work(
-        self, work: AsyncFuncWork, direction: Optional[str], comm_id: int
+        self,
+        work: AsyncFuncWork,
+        direction: Optional[str],
+        comm_id: int,
+        *,
+        is_async: bool = False,
     ) -> None:
         """Log this work's failure, and record it as its direction's failure.
 
@@ -467,6 +481,7 @@ class CollectiveGroup:
         chain's failure. ``direction`` is None for broadcast work, which is
         logged but does not fail its group.
         """
+        trace_dir = direction or "broadcast"
 
         def _record(future) -> None:
             from .multi_channel_pg import MCProcessGroupError
@@ -474,6 +489,15 @@ class CollectiveGroup:
             try:
                 future.wait()
             except Exception as exc:
+                if is_async:
+                    emit_scheduler_trace(
+                        "wq_settle",
+                        worker_addr=self._cur_worker_address.get_name(),
+                        pg_name=self._group_name,
+                        direction=trace_dir,
+                        comm_id=comm_id,
+                        status="failed",
+                    )
                 if direction is None:
                     self._logger.error(
                         f"collective broadcast {comm_id} failed in group "
@@ -498,11 +522,57 @@ class CollectiveGroup:
                 )
                 if self._direction_failures[direction] is None:
                     self._direction_failures[direction] = exc
+            else:
+                if is_async:
+                    emit_scheduler_trace(
+                        "wq_settle",
+                        worker_addr=self._cur_worker_address.get_name(),
+                        pg_name=self._group_name,
+                        direction=trace_dir,
+                        comm_id=comm_id,
+                        status="ok",
+                    )
 
         work.add_done_callback(_record)
 
+    def _enqueue_async_work(
+        self,
+        queue_attr: str,
+        direction: str,
+        work: AsyncFuncWork,
+        comm_id: int,
+        event: Optional[torch.Event],
+    ) -> None:
+        """Enqueue async work safely across concurrent ``reset_on_failure`` swaps."""
+        from .multi_channel_pg import MCProcessGroupError
+
+        index = comm_id % CollectiveGroup.POOL_SIZE
+        emit_scheduler_trace(
+            "wq_enqueue",
+            worker_addr=self._cur_worker_address.get_name(),
+            pg_name=self._group_name,
+            direction=direction,
+            comm_id=comm_id,
+        )
+        shut_down = False
+        with self._lock:
+            queues = getattr(self, queue_attr)
+            if not queues:
+                shut_down = True
+            elif not queues[index].enqueue(work, comm_id, event):
+                self._pending_reset_enqueues.setdefault((queue_attr, index), []).append(
+                    (work, comm_id, event)
+                )
+        if shut_down and not work.done():
+            work._fail_done(
+                MCProcessGroupError(
+                    f"Collective group {self._group_name} was shut down before "
+                    f"async {direction} {comm_id} could run."
+                )
+            )
+
     def _late_replay_handler(
-        self, queue_attr: str, index: int
+        self, queue_attr: str, index: int, direction: str
     ) -> Callable[[list[CollectiveWorkQueue.WorkQueueItem]], None]:
         """Build the sink that replays one queue's late work after a reset.
 
@@ -511,24 +581,71 @@ class CollectiveGroup:
         """
 
         def replay(items: list[CollectiveWorkQueue.WorkQueueItem]) -> None:
-            work_queue = getattr(self, queue_attr)[index]
-            for work, comm_id, event in items:
-                work_queue.enqueue(work, comm_id, event)
-            self._logger.warning(
-                f"Replayed {len(items)} work item(s) onto {queue_attr}[{index}] of "
-                f"group {self._group_name} after its thread left a stale collective"
-            )
+            from .multi_channel_pg import MCProcessGroupError
+
+            sorted_items = sorted(items, key=lambda item: item[1])
+            failed_items: list[CollectiveWorkQueue.WorkQueueItem] = []
+            requeued_ids: list[int] = []
+            with self._lock:
+                queues = getattr(self, queue_attr)
+                if not queues:
+                    failed_items = sorted_items
+                else:
+                    work_queue = queues[index]
+                    for work, comm_id, event in sorted_items:
+                        if work_queue.enqueue(work, comm_id, event):
+                            requeued_ids.append(comm_id)
+                        else:
+                            self._pending_reset_enqueues.setdefault(
+                                (queue_attr, index), []
+                            ).append((work, comm_id, event))
+                            requeued_ids.append(comm_id)
+            if requeued_ids:
+                emit_scheduler_trace(
+                    "wq_requeue",
+                    worker_addr=self._cur_worker_address.get_name(),
+                    pg_name=self._group_name,
+                    direction=direction,
+                    comm_ids=requeued_ids,
+                )
+                self._logger.warning(
+                    f"Replayed {len(requeued_ids)} work item(s) onto {queue_attr}[{index}] of "
+                    f"group {self._group_name} after its thread left a stale collective"
+                )
+            for work, comm_id, _ in failed_items:
+                if not work.done():
+                    work._fail_done(
+                        MCProcessGroupError(
+                            f"Collective group {self._group_name} was shut down "
+                            f"before late async {direction} {comm_id} could replay."
+                        )
+                    )
 
         return replay
 
-    @staticmethod
     def _requeue_saved_work(
+        self,
+        queue_attr: str,
+        direction: str,
         work_queues: list[CollectiveWorkQueue],
         replay_batches: list[list[CollectiveWorkQueue.WorkQueueItem]],
     ) -> None:
-        """Replay saved work items onto freshly created work queues."""
-        for work_queue, replay_items in zip(work_queues, replay_batches, strict=True):
-            for work, comm_id, event in replay_items:
+        """Replay drained and concurrently enqueued work items in ``comm_id`` order."""
+        for index, (work_queue, replay_items) in enumerate(
+            zip(work_queues, replay_batches, strict=True)
+        ):
+            pending_items = self._pending_reset_enqueues.pop((queue_attr, index), [])
+            merged = sorted(replay_items + pending_items, key=lambda item: item[1])
+            if not merged:
+                continue
+            emit_scheduler_trace(
+                "wq_requeue",
+                worker_addr=self._cur_worker_address.get_name(),
+                pg_name=self._group_name,
+                direction=direction,
+                comm_ids=[cid for _, cid, _ in merged],
+            )
+            for work, comm_id, event in merged:
                 work_queue.enqueue(work, comm_id, event)
 
     def _async_retry_kwargs(
@@ -626,7 +743,7 @@ class CollectiveGroup:
             pass_self=True,
             **self._async_retry_kwargs("send", async_op, options),
         )
-        self._watch_work(send_work, "send", send_comm_id)
+        self._watch_work(send_work, "send", send_comm_id, is_async=async_op)
 
         # Capture CUDA event of the main stream if sending accelerator tensors
         if tensor_data.has_accel_tensor:
@@ -637,11 +754,15 @@ class CollectiveGroup:
 
         # Put the send work into queue if the work is async
         # Otherwise, wait for all enqueued works to finish and call the send work synchronously
-        work_queue = self._send_work_queues[send_comm_id % CollectiveGroup.POOL_SIZE]
         if async_op:
-            work_queue.enqueue(send_work, send_comm_id, send_event)
+            self._enqueue_async_work(
+                "_send_work_queues", "send", send_work, send_comm_id, send_event
+            )
             return send_work
         else:
+            work_queue = self._send_work_queues[
+                send_comm_id % CollectiveGroup.POOL_SIZE
+            ]
             while not work_queue.done:
                 continue
             send_work(None)
@@ -763,7 +884,7 @@ class CollectiveGroup:
             pass_self=True,
             **self._async_retry_kwargs("recv", async_op, options),
         )
-        self._watch_work(recv_work, "recv", recv_comm_id)
+        self._watch_work(recv_work, "recv", recv_comm_id, is_async=async_op)
 
         if self._worker.has_accelerator and Worker.torch_platform.is_initialized():
             recv_event = Worker.torch_platform.Event()
@@ -771,11 +892,15 @@ class CollectiveGroup:
         else:
             recv_event = None
 
-        work_queue = self._recv_work_queues[recv_comm_id % CollectiveGroup.POOL_SIZE]
         if async_op:
-            work_queue.enqueue(recv_work, recv_comm_id, recv_event)
+            self._enqueue_async_work(
+                "_recv_work_queues", "recv", recv_work, recv_comm_id, recv_event
+            )
             return recv_work
         else:
+            work_queue = self._recv_work_queues[
+                recv_comm_id % CollectiveGroup.POOL_SIZE
+            ]
             while not work_queue.done:
                 continue
             recv_work(None)
@@ -853,7 +978,7 @@ class CollectiveGroup:
             pass_self=True,
             **self._async_retry_kwargs("send_tensor", async_op, options),
         )
-        self._watch_work(send_work, "send", send_comm_id)
+        self._watch_work(send_work, "send", send_comm_id, is_async=async_op)
 
         if tensor_data.has_accel_tensor:
             send_event = Worker.torch_platform.Event()
@@ -861,11 +986,15 @@ class CollectiveGroup:
         else:
             send_event = None
 
-        work_queue = self._send_work_queues[send_comm_id % CollectiveGroup.POOL_SIZE]
         if async_op:
-            work_queue.enqueue(send_work, send_comm_id, send_event)
+            self._enqueue_async_work(
+                "_send_work_queues", "send", send_work, send_comm_id, send_event
+            )
             return send_work
         else:
+            work_queue = self._send_work_queues[
+                send_comm_id % CollectiveGroup.POOL_SIZE
+            ]
             while not work_queue.done:
                 continue
             send_work(None)
@@ -932,7 +1061,7 @@ class CollectiveGroup:
             pass_self=True,
             **self._async_retry_kwargs("recv_tensor", async_op, options),
         )
-        self._watch_work(recv_work, "recv", recv_comm_id)
+        self._watch_work(recv_work, "recv", recv_comm_id, is_async=async_op)
 
         if self._worker.has_accelerator and Worker.torch_platform.is_initialized():
             recv_event = Worker.torch_platform.Event()
@@ -940,11 +1069,15 @@ class CollectiveGroup:
         else:
             recv_event = None
 
-        work_queue = self._recv_work_queues[recv_comm_id % CollectiveGroup.POOL_SIZE]
         if async_op:
-            work_queue.enqueue(recv_work, recv_comm_id, recv_event)
+            self._enqueue_async_work(
+                "_recv_work_queues", "recv", recv_work, recv_comm_id, recv_event
+            )
             return recv_work
         else:
+            work_queue = self._recv_work_queues[
+                recv_comm_id % CollectiveGroup.POOL_SIZE
+            ]
             while not work_queue.done:
                 continue
             recv_work(None)
@@ -984,7 +1117,7 @@ class CollectiveGroup:
             pass_self=True,
             **self._async_retry_kwargs("broadcast", async_op, options),
         )
-        self._watch_work(broadcast_work, None, broadcast_comm_id)
+        self._watch_work(broadcast_work, None, broadcast_comm_id, is_async=async_op)
 
         if self._worker.has_accelerator and Worker.torch_platform.is_initialized():
             broadcast_event = Worker.torch_platform.Event()
@@ -992,13 +1125,19 @@ class CollectiveGroup:
         else:
             broadcast_event = None
 
-        work_queue = self.collective_work_queues[
-            broadcast_comm_id % CollectiveGroup.POOL_SIZE
-        ]
         if async_op:
-            work_queue.enqueue(broadcast_work, broadcast_comm_id, broadcast_event)
+            self._enqueue_async_work(
+                "collective_work_queues",
+                "broadcast",
+                broadcast_work,
+                broadcast_comm_id,
+                broadcast_event,
+            )
             return broadcast_work
         else:
+            work_queue = self.collective_work_queues[
+                broadcast_comm_id % CollectiveGroup.POOL_SIZE
+            ]
             while not work_queue.done:
                 continue
             broadcast_work(None)
@@ -1716,7 +1855,7 @@ class CollectiveGroup:
         for i, wq in enumerate(self._send_work_queues):
             shutdown_complete, replay_items = wq.discard_and_shutdown(
                 timeout=drain_timeout,
-                on_late_replay=self._late_replay_handler("_send_work_queues", i)
+                on_late_replay=self._late_replay_handler("_send_work_queues", i, "send")
                 if recreate_queues
                 else None,
             )
@@ -1729,7 +1868,7 @@ class CollectiveGroup:
         for i, wq in enumerate(self._recv_work_queues):
             shutdown_complete, replay_items = wq.discard_and_shutdown(
                 timeout=drain_timeout,
-                on_late_replay=self._late_replay_handler("_recv_work_queues", i)
+                on_late_replay=self._late_replay_handler("_recv_work_queues", i, "recv")
                 if recreate_queues
                 else None,
             )
@@ -1742,7 +1881,9 @@ class CollectiveGroup:
         for i, wq in enumerate(self.collective_work_queues):
             shutdown_complete, replay_items = wq.discard_and_shutdown(
                 timeout=drain_timeout,
-                on_late_replay=self._late_replay_handler("collective_work_queues", i)
+                on_late_replay=self._late_replay_handler(
+                    "collective_work_queues", i, "broadcast"
+                )
                 if recreate_queues
                 else None,
             )
@@ -1753,6 +1894,7 @@ class CollectiveGroup:
             broadcast_replay_batches.append(replay_items)
 
         sub_groups_to_reset: list["CollectiveGroup"] = []
+        shutdown_dropped_works: list[tuple[str, CollectiveWorkQueue.WorkQueueItem]] = []
         with self._lock:
             if self._mc_group is not None:
                 self._mc_group.shutdown(peer_dead=peer_dead)
@@ -1767,15 +1909,59 @@ class CollectiveGroup:
             self._diff_dev_broadcast_sub_groups.clear()
             if recreate_queues:
                 self._reset_work_queues()
-                self._requeue_saved_work(self._send_work_queues, send_replay_batches)
-                self._requeue_saved_work(self._recv_work_queues, recv_replay_batches)
                 self._requeue_saved_work(
-                    self.collective_work_queues, broadcast_replay_batches
+                    "_send_work_queues",
+                    "send",
+                    self._send_work_queues,
+                    send_replay_batches,
+                )
+                self._requeue_saved_work(
+                    "_recv_work_queues",
+                    "recv",
+                    self._recv_work_queues,
+                    recv_replay_batches,
+                )
+                self._requeue_saved_work(
+                    "collective_work_queues",
+                    "broadcast",
+                    self.collective_work_queues,
+                    broadcast_replay_batches,
                 )
             else:
+                for direction, batches in (
+                    ("send", send_replay_batches),
+                    ("recv", recv_replay_batches),
+                    ("broadcast", broadcast_replay_batches),
+                ):
+                    for batch in batches:
+                        for item in batch:
+                            shutdown_dropped_works.append((direction, item))
+                for (q_attr, _), items in list(self._pending_reset_enqueues.items()):
+                    direction = (
+                        "send"
+                        if q_attr == "_send_work_queues"
+                        else "recv"
+                        if q_attr == "_recv_work_queues"
+                        else "broadcast"
+                    )
+                    for item in items:
+                        shutdown_dropped_works.append((direction, item))
+                self._pending_reset_enqueues.clear()
                 self._send_work_queues = []
                 self._recv_work_queues = []
                 self.collective_work_queues = []
+
+        if shutdown_dropped_works:
+            from .multi_channel_pg import MCProcessGroupError
+
+            for direction, (work, comm_id, _) in shutdown_dropped_works:
+                if not work.done():
+                    work._fail_done(
+                        MCProcessGroupError(
+                            f"Collective group {self._group_name} was shut down "
+                            f"before async {direction} {comm_id} completed."
+                        )
+                    )
 
         for sub_group in sub_groups_to_reset:
             if sub_group is not None and sub_group is not self:
@@ -1794,6 +1980,12 @@ class CollectiveGroup:
             worker_addr=self._cur_worker_address.get_name(),
             peer_dead=peer_dead,
         )
+        if not recreate_queues:
+            emit_scheduler_trace(
+                "pg_shutdown_complete",
+                pg_name=self._group_name,
+                worker_addr=self._cur_worker_address.get_name(),
+            )
         self._logger.debug(f"Collective group {self._group_name} reset complete")
 
     # How often (in iterations of the 1ms-sleep rendezvous loops) to check

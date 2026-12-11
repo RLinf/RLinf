@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import itertools
 import threading
 import time
 import traceback
@@ -24,6 +25,7 @@ import ray.actor
 import torch.distributed as dist
 from torch.futures import Future
 
+from ..trace import emit_scheduler_trace
 from ..worker import Worker
 
 
@@ -476,6 +478,8 @@ class AsyncCollWork(AsyncWork):
         except MCProcessGroupError:
             raise
         except Exception as error:
+            if self._mc_group is not None:
+                self._mc_group.abort(reason=f"async collective failed: {error}")
             raise MCProcessGroupError(
                 f"Async collective work failed: {error}"
             ) from error
@@ -539,6 +543,7 @@ class AsyncChannelWork(AsyncWork):
     # Pool for error/retry handling; _on_remote_done runs on Ray's IO thread where ray.get deadlocks.
     _retry_executor: Optional[ThreadPoolExecutor] = None
     _retry_executor_lock: threading.Lock = threading.Lock()
+    _work_id_counter = itertools.count(1)
 
     @classmethod
     def _get_retry_executor(cls) -> ThreadPoolExecutor:
@@ -579,6 +584,7 @@ class AsyncChannelWork(AsyncWork):
             **kwargs: Keyword arguments to pass to the method.
         """
         self._channel_key = f"{channel_name}:{channel_key}"
+        self._work_id = f"ch-{next(AsyncChannelWork._work_id_counter)}"
         self._channel_actor = channel_actor
         self._channel_actor_getter = channel_actor_getter
         self._on_retry = on_retry
@@ -593,6 +599,12 @@ class AsyncChannelWork(AsyncWork):
         if self._ordered:
             # Enqueue the operation
             with AsyncChannelWork.lock:
+                emit_scheduler_trace(
+                    "ch_work_enqueue",
+                    channel_key=self._channel_key,
+                    work_id=self._work_id,
+                    ordered=True,
+                )
                 last_fut = AsyncChannelWork.last_future_per_key.get(self._channel_key)
                 # Recorded before the call is issued: a call that has already
                 # finished runs _complete right here, and _complete removes the
@@ -603,6 +615,12 @@ class AsyncChannelWork(AsyncWork):
                 else:
                     last_fut.then(lambda _: self._execute())
         else:
+            emit_scheduler_trace(
+                "ch_work_enqueue",
+                channel_key=self._channel_key,
+                work_id=self._work_id,
+                ordered=False,
+            )
             self._execute()
 
     @staticmethod
@@ -626,15 +644,29 @@ class AsyncChannelWork(AsyncWork):
         ):
             del AsyncChannelWork.last_future_per_key[self._channel_key]
 
-    def _settle_result(self, result: Any) -> None:
+    def _settle_result(self, result: Any, *, status: str = "ok") -> None:
         with AsyncChannelWork.lock:
             if not self._future.done():
+                emit_scheduler_trace(
+                    "ch_work_settle",
+                    channel_key=self._channel_key,
+                    work_id=self._work_id,
+                    ordered=self._ordered,
+                    status=status,
+                )
                 self._future.set_result(result)
             self._cleanup_key_entry()
 
     def _settle_exception(self, exc: Exception) -> None:
         with AsyncChannelWork.lock:
             if not self._future.done():
+                emit_scheduler_trace(
+                    "ch_work_settle",
+                    channel_key=self._channel_key,
+                    work_id=self._work_id,
+                    ordered=self._ordered,
+                    status="failed",
+                )
                 self._future.set_exception(exc)
             self._cleanup_key_entry()
 
@@ -698,13 +730,18 @@ class AsyncChannelWork(AsyncWork):
                 self._on_retry()
             if self._future.done():
                 return
+            emit_scheduler_trace(
+                "ch_work_retry",
+                channel_key=self._channel_key,
+                work_id=self._work_id,
+            )
             self._execute()
         except Exception as retry_error:
             self._settle_exception(retry_error)
 
     def cancel(self) -> None:
         """Mark this channel RPC work settled so late actor errors do not retry."""
-        self._settle_result(None)
+        self._settle_result(None, status="cancelled")
 
     def fail(self, exc: Exception) -> None:
         """Fail this work with ``exc`` while its future is still pending.

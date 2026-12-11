@@ -2512,7 +2512,8 @@ class Worker(metaclass=WorkerMeta):
                 )
 
         # A surviving peer may have reset and advanced the group epoch after a
-        # transient init/transport failure without dying; reset locally to rejoin.
+        # transient init/transport failure without dying, or a local transport
+        # failure may have poisoned _mc_group before peer death became visible.
         initialized_epoch = group._initialized_epoch
         if not dead_peers and initialized_epoch is not None:
             try:
@@ -2523,13 +2524,22 @@ class Worker(metaclass=WorkerMeta):
                 )
             except Exception:
                 current_epoch = initialized_epoch
-            if current_epoch != initialized_epoch:
+            mc_group = group._mc_group
+            mc_aborted = mc_group is not None and mc_group.is_aborted
+            if current_epoch != initialized_epoch or mc_aborted:
                 with self._comm_lock:
                     current_group = self._collective._name_group_map.get(group_name)
                     if (
                         current_group is group
                         and current_group._initialized_epoch == initialized_epoch
                     ):
+                        if current_epoch == initialized_epoch and mc_aborted:
+                            try:
+                                self._collective._coll_manager.advance_collective_group_epoch(
+                                    group_name
+                                )
+                            except Exception:
+                                pass
                         current_group.reset_on_failure(peer_dead=True)
 
         return {"group_name": group_name, "dead_peers": dead_peers}

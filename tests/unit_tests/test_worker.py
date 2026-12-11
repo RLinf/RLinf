@@ -403,6 +403,7 @@ class TestWorkerGroup:
         mock_wm.get_worker_info.return_value = types.SimpleNamespace(
             unique_id="test_uid"
         )
+        mock_wm.unregister_worker.return_value = ("req-shutdown-1", 2)
 
         with (
             mock.patch("ray.get", return_value=None),
@@ -410,7 +411,7 @@ class TestWorkerGroup:
             mock.patch.object(
                 Worker, "check_worker_alive", side_effect=[True, True, False]
             ) as alive_mock,
-            mock.patch.object(WorkerGroup, "_unregister_worker") as unregister_mock,
+            mock.patch.object(Worker, "wait_for_cmd_responses") as wait_cmd_mock,
             mock.patch("time.sleep", return_value=None),
             mock.patch(
                 "rlinf.scheduler.manager.WorkerManager.get_proxy",
@@ -421,9 +422,12 @@ class TestWorkerGroup:
 
         kill_mock.assert_called_once_with(worker)
         alive_mock.assert_called_with("shutdown_wait_group:1")
-        unregister_mock.assert_called_once_with(
-            1, unique_id="test_uid", wait_for_watchers=True
+        mock_wm.unregister_worker.assert_called_once_with(
+            WorkerAddress("shutdown_wait_group", 1),
+            unique_id="test_uid",
+            return_notify_request=True,
         )
+        wait_cmd_mock.assert_called_once_with("req-shutdown-1", 2, timeout_s=5.0)
 
     def test_shutdown_worker_kills_actor_when_shutdown_rpc_times_out(self):
         worker_group = object.__new__(WorkerGroup)
@@ -436,6 +440,7 @@ class TestWorkerGroup:
         mock_wm.get_worker_info.return_value = types.SimpleNamespace(
             unique_id="timeout_uid"
         )
+        mock_wm.unregister_worker.return_value = None
 
         with (
             mock.patch(
@@ -443,7 +448,6 @@ class TestWorkerGroup:
             ) as get_mock,
             mock.patch("ray.kill") as kill_mock,
             mock.patch.object(Worker, "check_worker_alive", return_value=False),
-            mock.patch.object(WorkerGroup, "_unregister_worker") as unregister_mock,
             mock.patch(
                 "rlinf.scheduler.manager.WorkerManager.get_proxy",
                 return_value=mock_wm,
@@ -455,8 +459,10 @@ class TestWorkerGroup:
             "shutdown-hanging", timeout=WorkerGroup.SHUTDOWN_RPC_TIMEOUT_S
         )
         kill_mock.assert_called_once_with(worker)
-        unregister_mock.assert_called_once_with(
-            0, unique_id="timeout_uid", wait_for_watchers=True
+        mock_wm.unregister_worker.assert_called_once_with(
+            WorkerAddress("shutdown_timeout_group", 0),
+            unique_id="timeout_uid",
+            return_notify_request=True,
         )
 
     def test_worker_group_communication_after_scale_transitions(self, cluster: Cluster):

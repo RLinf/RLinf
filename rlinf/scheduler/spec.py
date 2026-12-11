@@ -64,6 +64,22 @@ class LinkState:
     aborted_pending_reset: bool = False
 
 
+@dataclass
+class AutoRecoveryCallState:
+    """Per-call auto-recovery and replay lifecycle state (``AR-1``..``AR-4``)."""
+
+    group_name: str
+    target_ranks: set[int]
+    max_restarts: int
+    max_func_retries: int
+    restart_counts: dict[int, int] = field(default_factory=dict)
+    func_retry_counts: dict[int, int] = field(default_factory=dict)
+    active_replay_ranks: set[int] = field(default_factory=set)
+    resolved_ranks: set[int] = field(default_factory=set)
+    terminal_ranks: set[int] = field(default_factory=set)
+    completed: bool = False
+
+
 class SchedulerSpec:
     """Single-step executable specification for elastic scaling and fault tolerance.
 
@@ -85,6 +101,19 @@ class SchedulerSpec:
       - ``NT-1`` / ``NT-3`` (topology slot immutability): surviving nodes never
         shift ``node_rank`` or ``local_hardware_ranks``, dead node slots stay
         reserved, and hardware ranks never alias across nodes (``T6``).
+      - ``AR-1``..``AR-4`` (auto-recovery & concurrent replay): single-owner
+        recovery per ``(group_name, rank)``, no recovery after shutdown,
+        strict ``max_restarts`` / ``max_func_retries`` budget conservation, no
+        duplicate replay or replay of resolved/terminal ranks, and no leaked
+        ``pending_recovery_ranks``.
+      - ``CO-1``..``CO-3`` (async queue replay & bilateral death handling):
+        replayed async comm IDs stay strictly ordered and unsettled, async work
+        is never silently dropped on reset/shutdown, and deferred death
+        notifications flush cleanly when watchers return.
+      - ``CH-1``..``CH-3`` (channel auto-recovery & ordered work chain):
+        single-owner channel rank recovery with close exclusivity, strict FIFO
+        settlement for ordered ``AsyncChannelWork`` per key without post-settle
+        retries, and no recovered channel actor after ``ch_close``.
     - **Protocol refinement invariants**:
       - ``T1`` (incarnation terminality): dead ``unique_id``s never revive and
         stale incarnations never overwrite active ``WorkerInfo``.
@@ -102,7 +131,17 @@ class SchedulerSpec:
         self.nodes: dict[int, NodeSlotState] = {}
         self.scaling_down_slots: set[tuple[str, int]] = set()
         self.scaling_up_slots: set[tuple[str, int]] = set()
+        self.recovering_slots: set[tuple[str, int]] = set()
+        self.shutdown_groups: set[str] = set()
+        self.ar_calls: dict[str, AutoRecoveryCallState] = {}
         self.links: dict[tuple[str, str], LinkState] = {}
+        self.wq_inflight: dict[tuple[str, str, str], set[int]] = {}
+        self.wq_settled: dict[tuple[str, str, str], set[int]] = {}
+        self.wm_deferred_death_counts: dict[str, int] = {}
+        self.ch_recovering_ranks: set[tuple[str, int]] = set()
+        self.ch_closed_names: set[str] = set()
+        self.ch_ordered_queues: dict[str, list[str]] = {}
+        self.ch_settled_works: set[str] = set()
 
         # Protocol refinement layer state
         self.wm_active_uid: dict[str, str] = {}
@@ -533,6 +572,442 @@ class SchedulerSpec:
             )
         self.seen_node_ranks.update(snapshot_ranks)
 
+    # --- Auto-recovery & concurrent replay actions: AR-1..AR-4 ---
+
+    def _on_group_shutdown(self, idx: int, rec: dict[str, Any]) -> None:
+        group_name = rec.get("group_name")
+        if group_name is None:
+            return
+        self.shutdown_groups.add(group_name)
+        pending = list(rec.get("pending_recovery_ranks") or [])
+        if pending:
+            self._fail(
+                "AR-4",
+                idx,
+                f"Group {group_name} shut down with leaked pending_recovery_ranks={pending}.",
+                rec,
+            )
+
+    def _on_ar_call_start(self, idx: int, rec: dict[str, Any]) -> None:
+        del idx
+        call_id = rec.get("call_id")
+        group_name = rec.get("group_name")
+        if call_id is None or group_name is None:
+            return
+        self.ar_calls[call_id] = AutoRecoveryCallState(
+            group_name=group_name,
+            target_ranks=set(rec.get("target_ranks") or []),
+            max_restarts=int(rec.get("max_restarts", 0)),
+            max_func_retries=int(rec.get("max_func_retries", 0)),
+        )
+
+    def _on_ar_recovery_start(self, idx: int, rec: dict[str, Any]) -> None:
+        group_name = rec.get("group_name")
+        ranks = list(rec.get("ranks") or [])
+        if group_name is None:
+            return
+        if group_name in self.shutdown_groups:
+            self._fail(
+                "AR-1",
+                idx,
+                f"Auto-recovery started for shut-down group {group_name} ranks={ranks}.",
+                rec,
+            )
+        for rank in ranks:
+            slot = (group_name, rank)
+            if slot in self.recovering_slots:
+                self._fail(
+                    "AR-1",
+                    idx,
+                    f"Concurrent duplicate recovery started for {group_name}:{rank}.",
+                    rec,
+                )
+            self.recovering_slots.add(slot)
+
+    def _on_ar_recovery_end(self, idx: int, rec: dict[str, Any]) -> None:
+        group_name = rec.get("group_name")
+        ranks = list(rec.get("ranks") or [])
+        recovered = set(rec.get("recovered_ranks") or [])
+        pending = set(rec.get("pending_recovery_ranks") or [])
+        if group_name is None:
+            return
+        leaked = sorted(recovered & pending)
+        if leaked:
+            self._fail(
+                "AR-4",
+                idx,
+                f"Recovered ranks {leaked} remained in pending_recovery_ranks for {group_name}.",
+                rec,
+            )
+        for rank in ranks:
+            self.recovering_slots.discard((group_name, rank))
+
+    def _on_ar_budget_spent(self, idx: int, rec: dict[str, Any]) -> None:
+        call_id = rec.get("call_id")
+        rank = rec.get("rank")
+        restart_count = rec.get("restart_count")
+        max_restarts = rec.get("max_restarts")
+        if call_id is None or rank is None or restart_count is None:
+            return
+        call = self.ar_calls.get(call_id)
+        if call is None:
+            return
+        if rank in call.resolved_ranks:
+            self._fail(
+                "AR-3",
+                idx,
+                f"Call {call_id} spent restart budget on already-resolved rank {rank}.",
+                rec,
+            )
+        if rank in call.terminal_ranks:
+            self._fail(
+                "AR-3",
+                idx,
+                f"Call {call_id} spent restart budget on terminal rank {rank}.",
+                rec,
+            )
+        prev = call.restart_counts.get(rank, 0)
+        if restart_count <= prev:
+            self._fail(
+                "AR-2",
+                idx,
+                f"Call {call_id} rank {rank} restart_count failed to strictly increase "
+                f"({prev} -> {restart_count}).",
+                rec,
+            )
+        limit = call.max_restarts if max_restarts is None else int(max_restarts)
+        if limit >= 0 and restart_count > limit:
+            self._fail(
+                "AR-2",
+                idx,
+                f"Call {call_id} rank {rank} exceeded max_restarts "
+                f"({restart_count} > {limit}).",
+                rec,
+            )
+        call.restart_counts[rank] = int(restart_count)
+
+    def _on_ar_replay_scheduled(self, idx: int, rec: dict[str, Any]) -> None:
+        call_id = rec.get("call_id")
+        rank = rec.get("rank")
+        retry_count = rec.get("func_retry_count")
+        max_retries = rec.get("max_func_retries")
+        if call_id is None or rank is None or retry_count is None:
+            return
+        call = self.ar_calls.get(call_id)
+        if call is None:
+            return
+        if rank in call.resolved_ranks:
+            self._fail(
+                "AR-3",
+                idx,
+                f"Call {call_id} scheduled replay on already-resolved rank {rank}.",
+                rec,
+            )
+        if rank in call.terminal_ranks:
+            self._fail(
+                "AR-3",
+                idx,
+                f"Call {call_id} scheduled replay on terminal rank {rank}.",
+                rec,
+            )
+        if rank in call.active_replay_ranks:
+            self._fail(
+                "AR-3",
+                idx,
+                f"Call {call_id} scheduled duplicate concurrent replay on rank {rank}.",
+                rec,
+            )
+        prev = call.func_retry_counts.get(rank, 0)
+        if retry_count <= prev:
+            self._fail(
+                "AR-2",
+                idx,
+                f"Call {call_id} rank {rank} func_retry_count failed to strictly increase "
+                f"({prev} -> {retry_count}).",
+                rec,
+            )
+        limit = call.max_func_retries if max_retries is None else int(max_retries)
+        if limit >= 0 and retry_count > limit:
+            self._fail(
+                "AR-2",
+                idx,
+                f"Call {call_id} rank {rank} exceeded max_func_retries "
+                f"({retry_count} > {limit}).",
+                rec,
+            )
+        call.func_retry_counts[rank] = int(retry_count)
+        call.active_replay_ranks.add(rank)
+
+    def _on_ar_replay_failed(self, idx: int, rec: dict[str, Any]) -> None:
+        del idx
+        call_id = rec.get("call_id")
+        rank = rec.get("rank")
+        if call_id is None or rank is None:
+            return
+        call = self.ar_calls.get(call_id)
+        if call is not None:
+            call.active_replay_ranks.discard(rank)
+
+    def _on_ar_rank_resolved(self, idx: int, rec: dict[str, Any]) -> None:
+        call_id = rec.get("call_id")
+        rank = rec.get("rank")
+        if call_id is None or rank is None:
+            return
+        call = self.ar_calls.get(call_id)
+        if call is None:
+            return
+        if rank in call.terminal_ranks:
+            self._fail(
+                "AR-3",
+                idx,
+                f"Call {call_id} resolved rank {rank} after it was marked terminal.",
+                rec,
+            )
+        call.active_replay_ranks.discard(rank)
+        call.resolved_ranks.add(rank)
+
+    def _on_ar_rank_terminal(self, idx: int, rec: dict[str, Any]) -> None:
+        call_id = rec.get("call_id")
+        rank = rec.get("rank")
+        if call_id is None or rank is None:
+            return
+        call = self.ar_calls.get(call_id)
+        if call is None:
+            return
+        if rank in call.resolved_ranks:
+            self._fail(
+                "AR-3",
+                idx,
+                f"Call {call_id} marked already-resolved rank {rank} terminal.",
+                rec,
+            )
+        call.active_replay_ranks.discard(rank)
+        call.terminal_ranks.add(rank)
+
+    def _on_ar_call_end(self, idx: int, rec: dict[str, Any]) -> None:
+        del idx
+        call_id = rec.get("call_id")
+        if call_id is None:
+            return
+        call = self.ar_calls.get(call_id)
+        if call is not None:
+            call.completed = True
+
+    # --- Async queue replay & bilateral death actions: CO-1..CO-3 ---
+
+    def _on_wq_enqueue(self, idx: int, rec: dict[str, Any]) -> None:
+        worker_addr = rec.get("worker_addr", "")
+        pg_name = rec.get("pg_name", "")
+        direction = rec.get("direction", "")
+        comm_id = rec.get("comm_id")
+        if comm_id is None:
+            return
+        key = (worker_addr, pg_name, direction)
+        inflight = self.wq_inflight.setdefault(key, set())
+        settled = self.wq_settled.setdefault(key, set())
+        if comm_id in settled:
+            self._fail(
+                "CO-1",
+                idx,
+                f"Re-enqueued already-settled async work {direction}:{comm_id} on {worker_addr}/{pg_name}.",
+                rec,
+            )
+        inflight.add(int(comm_id))
+
+    def _on_wq_requeue(self, idx: int, rec: dict[str, Any]) -> None:
+        worker_addr = rec.get("worker_addr", "")
+        pg_name = rec.get("pg_name", "")
+        direction = rec.get("direction", "")
+        comm_ids = [int(c) for c in (rec.get("comm_ids") or [])]
+        if not comm_ids:
+            return
+        if comm_ids != sorted(set(comm_ids)):
+            self._fail(
+                "CO-1",
+                idx,
+                f"Requeued async work IDs out of order or duplicated on "
+                f"{worker_addr}/{pg_name}/{direction}: {comm_ids}.",
+                rec,
+            )
+        key = (worker_addr, pg_name, direction)
+        inflight = self.wq_inflight.setdefault(key, set())
+        settled = self.wq_settled.setdefault(key, set())
+        for cid in comm_ids:
+            if cid in settled:
+                self._fail(
+                    "CO-1",
+                    idx,
+                    f"Requeued already-settled async work {direction}:{cid} on {worker_addr}/{pg_name}.",
+                    rec,
+                )
+            elif cid not in inflight:
+                self._fail(
+                    "CO-1",
+                    idx,
+                    f"Requeued unknown async work {direction}:{cid} on {worker_addr}/{pg_name}.",
+                    rec,
+                )
+
+    def _on_wq_settle(self, idx: int, rec: dict[str, Any]) -> None:
+        worker_addr = rec.get("worker_addr", "")
+        pg_name = rec.get("pg_name", "")
+        direction = rec.get("direction", "")
+        comm_id = rec.get("comm_id")
+        if comm_id is None:
+            return
+        cid = int(comm_id)
+        key = (worker_addr, pg_name, direction)
+        inflight = self.wq_inflight.setdefault(key, set())
+        settled = self.wq_settled.setdefault(key, set())
+        if cid in settled:
+            self._fail(
+                "CO-2",
+                idx,
+                f"Async work {direction}:{cid} settled twice on {worker_addr}/{pg_name}.",
+                rec,
+            )
+        inflight.discard(cid)
+        settled.add(cid)
+
+    def _on_pg_shutdown_complete(self, idx: int, rec: dict[str, Any]) -> None:
+        worker_addr = rec.get("worker_addr", "")
+        pg_name = rec.get("pg_name", "")
+        for (w_addr, pg, direction), inflight in list(self.wq_inflight.items()):
+            if w_addr == worker_addr and pg == pg_name and inflight:
+                self._fail(
+                    "CO-2",
+                    idx,
+                    f"PG shutdown on {worker_addr}/{pg_name} left unsettled async "
+                    f"{direction} work(s): {sorted(inflight)}.",
+                    rec,
+                )
+
+    def _on_wm_death_notify_deferred(self, idx: int, rec: dict[str, Any]) -> None:
+        del idx
+        watcher = rec.get("watcher_addr")
+        if watcher is None:
+            return
+        self.wm_deferred_death_counts[watcher] = (
+            self.wm_deferred_death_counts.get(watcher, 0) + 1
+        )
+
+    def _on_wm_death_notify_flushed(self, idx: int, rec: dict[str, Any]) -> None:
+        watcher = rec.get("watcher_addr")
+        count = int(rec.get("count", 0))
+        if watcher is None:
+            return
+        pending = self.wm_deferred_death_counts.get(watcher, 0)
+        if count > pending:
+            self._fail(
+                "CO-3",
+                idx,
+                f"Flushed {count} death notifications for {watcher}, exceeding deferred count {pending}.",
+                rec,
+            )
+        self.wm_deferred_death_counts[watcher] = max(0, pending - count)
+
+    # --- Channel auto-recovery & ordered work actions: CH-1..CH-3 ---
+
+    def _on_ch_recovery_start(self, idx: int, rec: dict[str, Any]) -> None:
+        ch_name = rec.get("channel_name")
+        rank = rec.get("rank")
+        if ch_name is None or rank is None:
+            return
+        if ch_name in self.ch_closed_names:
+            self._fail(
+                "CH-1",
+                idx,
+                f"Channel {ch_name} started recovery for rank {rank} after close.",
+                rec,
+            )
+        slot = (ch_name, int(rank))
+        if slot in self.ch_recovering_ranks:
+            self._fail(
+                "CH-1",
+                idx,
+                f"Concurrent duplicate channel recovery started for {ch_name}:{rank}.",
+                rec,
+            )
+        self.ch_recovering_ranks.add(slot)
+
+    def _on_ch_recovery_end(self, idx: int, rec: dict[str, Any]) -> None:
+        ch_name = rec.get("channel_name")
+        rank = rec.get("rank")
+        recovered = bool(rec.get("recovered", False))
+        if ch_name is None or rank is None:
+            return
+        if recovered and ch_name in self.ch_closed_names:
+            self._fail(
+                "CH-3",
+                idx,
+                f"Channel {ch_name} recovered rank {rank} after close (zombie actor).",
+                rec,
+            )
+        self.ch_recovering_ranks.discard((ch_name, int(rank)))
+
+    def _on_ch_close(self, idx: int, rec: dict[str, Any]) -> None:
+        ch_name = rec.get("channel_name")
+        if ch_name is None:
+            return
+        recovering = list(rec.get("recovering_ranks") or [])
+        if recovering:
+            self._fail(
+                "CH-1",
+                idx,
+                f"Channel {ch_name} closed while ranks {recovering} were still recovering.",
+                rec,
+            )
+        self.ch_closed_names.add(ch_name)
+
+    def _on_ch_work_enqueue(self, idx: int, rec: dict[str, Any]) -> None:
+        del idx
+        key = rec.get("channel_key")
+        work_id = rec.get("work_id")
+        ordered = bool(rec.get("ordered", False))
+        if key is None or work_id is None:
+            return
+        if ordered:
+            self.ch_ordered_queues.setdefault(key, []).append(work_id)
+
+    def _on_ch_work_retry(self, idx: int, rec: dict[str, Any]) -> None:
+        work_id = rec.get("work_id")
+        if work_id is None:
+            return
+        if work_id in self.ch_settled_works:
+            self._fail(
+                "CH-2",
+                idx,
+                f"Channel work {work_id} retried after already settling.",
+                rec,
+            )
+
+    def _on_ch_work_settle(self, idx: int, rec: dict[str, Any]) -> None:
+        key = rec.get("channel_key")
+        work_id = rec.get("work_id")
+        ordered = bool(rec.get("ordered", False))
+        if work_id is None:
+            return
+        if work_id in self.ch_settled_works:
+            self._fail(
+                "CH-2",
+                idx,
+                f"Channel work {work_id} settled twice.",
+                rec,
+            )
+        if ordered and key is not None:
+            queue = self.ch_ordered_queues.get(key, [])
+            if queue and queue[0] != work_id:
+                self._fail(
+                    "CH-2",
+                    idx,
+                    f"Ordered channel work {work_id} on {key} settled out of FIFO order "
+                    f"(expected head {queue[0]}).",
+                    rec,
+                )
+            if work_id in queue:
+                queue.remove(work_id)
+        self.ch_settled_works.add(work_id)
+
     _EVENT_HANDLERS: dict[
         str, Callable[["SchedulerSpec", int, dict[str, Any]], None]
     ] = {
@@ -552,12 +1027,34 @@ class SchedulerSpec:
         "pg_oob_abort": _on_pg_oob_abort,
         "pg_reset_complete": _on_pg_reset_complete,
         "pg_init_complete": _on_pg_init_complete,
+        "pg_shutdown_complete": _on_pg_shutdown_complete,
         "scale_down_start": _on_scale_down_start,
         "scale_down_end": _on_scale_down_end,
         "scale_down_rollback": _on_scale_down_rollback,
         "scale_up_start": _on_scale_up_start,
         "scale_up_end": _on_scale_up_end,
         "scale_up_rollback": _on_scale_up_rollback,
+        "group_shutdown": _on_group_shutdown,
+        "ar_call_start": _on_ar_call_start,
+        "ar_recovery_start": _on_ar_recovery_start,
+        "ar_recovery_end": _on_ar_recovery_end,
+        "ar_budget_spent": _on_ar_budget_spent,
+        "ar_replay_scheduled": _on_ar_replay_scheduled,
+        "ar_replay_failed": _on_ar_replay_failed,
+        "ar_rank_resolved": _on_ar_rank_resolved,
+        "ar_rank_terminal": _on_ar_rank_terminal,
+        "ar_call_end": _on_ar_call_end,
+        "wq_enqueue": _on_wq_enqueue,
+        "wq_requeue": _on_wq_requeue,
+        "wq_settle": _on_wq_settle,
+        "wm_death_notify_deferred": _on_wm_death_notify_deferred,
+        "wm_death_notify_flushed": _on_wm_death_notify_flushed,
+        "ch_recovery_start": _on_ch_recovery_start,
+        "ch_recovery_end": _on_ch_recovery_end,
+        "ch_close": _on_ch_close,
+        "ch_work_enqueue": _on_ch_work_enqueue,
+        "ch_work_retry": _on_ch_work_retry,
+        "ch_work_settle": _on_ch_work_settle,
         "topology_snapshot": _on_topology_snapshot,
     }
 

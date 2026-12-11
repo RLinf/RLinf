@@ -14,6 +14,7 @@
 
 import asyncio
 import threading
+import time
 import uuid
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -33,6 +34,7 @@ from ..collective import (
     PeerCommunicationError,
 )
 from ..placement import NodePlacementStrategy
+from ..trace import emit_scheduler_trace
 from ..worker import Worker, WorkerGroup
 from .hooks import ChannelContext
 
@@ -352,6 +354,7 @@ class Channel:
         self._recovery_thread: threading.Thread | None = None
         self._recovery_stop_event: threading.Event | None = None
         self._recovery_condition = threading.Condition()
+        self._actors_lock = threading.RLock()
         self._recovering_channel_ranks: set[int] = set()
         if is_owner and auto_recovery and self._local_channel is None:
             self._start_recovery_thread()
@@ -363,11 +366,11 @@ class Channel:
                 Channel.local_channel_map.pop(self._local_channel_id, None)
             return
 
-        self._closed = True
         with self._recovery_condition:
+            self._closed = True
+            if self._recovery_stop_event is not None:
+                self._recovery_stop_event.set()
             self._recovery_condition.notify_all()
-        if self._recovery_stop_event is not None:
-            self._recovery_stop_event.set()
         recovery_thread = self._recovery_thread
         if (
             recovery_thread is not None
@@ -376,11 +379,22 @@ class Channel:
         ):
             recovery_thread.join(timeout=10.0)
         self._recovery_thread = None
+        with self._recovery_condition:
+            deadline = time.monotonic() + 5.0
+            while self._recovering_channel_ranks and time.monotonic() < deadline:
+                self._recovery_condition.wait(timeout=0.1)
+            still_recovering = sorted(self._recovering_channel_ranks)
 
         if self._is_owner and self._channel_worker_group is not None:
             self._channel_worker_group.shutdown()
-            self._channel_actors_by_rank.clear()
-            self._main_channel_worker_actor = None
+            with self._actors_lock:
+                self._channel_actors_by_rank.clear()
+                self._main_channel_worker_actor = None
+        emit_scheduler_trace(
+            "ch_close",
+            channel_name=self._channel_name,
+            recovering_ranks=still_recovering,
+        )
 
     @property
     def is_local(self):
@@ -417,7 +431,10 @@ class Channel:
 
     def _get_channel_actor(self, rank: int) -> ray.actor.ActorHandle:
         """Get the actor handle for a channel rank, falling back to the main actor."""
-        return self._channel_actors_by_rank.get(rank, self._main_channel_worker_actor)
+        with self._actors_lock:
+            return self._channel_actors_by_rank.get(
+                rank, self._main_channel_worker_actor
+            )
 
     @staticmethod
     def _is_recoverable_actor_error(error: Exception) -> bool:
@@ -446,27 +463,32 @@ class Channel:
                 )
                 if worker_info is None or not worker_info.alive:
                     continue
-                live_actors[rank] = ray.get_actor(
-                    worker_info.actor_name, namespace=Cluster.NAMESPACE
-                )
+                try:
+                    live_actors[rank] = ray.get_actor(
+                        worker_info.actor_name, namespace=Cluster.NAMESPACE
+                    )
+                except Exception:
+                    continue
             if live_actors:
-                self._channel_actors_by_rank = live_actors
-                self._main_channel_worker_actor = self._channel_actors_by_rank.get(
-                    0,
-                    next(iter(self._channel_actors_by_rank.values())),
-                )
+                with self._actors_lock:
+                    self._channel_actors_by_rank = live_actors
+                    self._main_channel_worker_actor = self._channel_actors_by_rank.get(
+                        0,
+                        next(iter(self._channel_actors_by_rank.values())),
+                    )
                 return
         except Exception:
             # Manager may lag during recovery; fall back to WorkerGroup snapshot.
             pass
-        self._channel_actors_by_rank = {
-            worker.rank: worker.worker
-            for worker in self._channel_worker_group.worker_info_list
-        }
-        self._main_channel_worker_actor = self._channel_actors_by_rank.get(
-            0,
-            next(iter(self._channel_actors_by_rank.values()), None),
-        )
+        with self._actors_lock:
+            self._channel_actors_by_rank = {
+                worker.rank: worker.worker
+                for worker in self._channel_worker_group.worker_info_list
+            }
+            self._main_channel_worker_actor = self._channel_actors_by_rank.get(
+                0,
+                next(iter(self._channel_actors_by_rank.values()), None),
+            )
 
     def _is_channel_rank_alive(self, rank: int) -> bool:
         """Return whether the current channel worker incarnation is alive."""
@@ -524,20 +546,43 @@ class Channel:
         if self._channel_worker_group is None:
             raise RuntimeError(f"Channel {self._channel_name} has no worker group.")
         with self._recovery_condition:
-            if rank in self._recovering_channel_ranks:
+            if (
+                self._closed
+                or (
+                    self._recovery_stop_event is not None
+                    and self._recovery_stop_event.is_set()
+                )
+                or rank in self._recovering_channel_ranks
+            ):
                 return
             self._recovering_channel_ranks.add(rank)
+            emit_scheduler_trace(
+                "ch_recovery_start",
+                channel_name=self._channel_name,
+                rank=rank,
+            )
             self._recovery_condition.notify_all()
+        recovered = False
         try:
             self._channel_worker_group._scale_down_if_active([rank], force=True)
+            if self._closed or (
+                self._recovery_stop_event is not None
+                and self._recovery_stop_event.is_set()
+            ):
+                return
             recovered_ranks = self._channel_worker_group._recover_failed_workers([rank])
             if rank not in recovered_ranks:
                 Worker.logger.warning(
                     f"Channel {self._channel_name} failed to recover rank {rank}."
                 )
                 return
+            if self._closed:
+                # Close raced with actor launch: tear down the newly created actor immediately.
+                self._channel_worker_group._scale_down_if_active([rank], force=True)
+                return
             self._refresh_channel_actors()
             AsyncChannelCommWork.clear_peer_failure((self._channel_name, rank))
+            recovered = True
             Worker.logger.info(f"Channel {self._channel_name} recovered rank {rank}.")
         except Exception as error:
             Worker.logger.debug(
@@ -546,6 +591,12 @@ class Channel:
         finally:
             with self._recovery_condition:
                 self._recovering_channel_ranks.discard(rank)
+                emit_scheduler_trace(
+                    "ch_recovery_end",
+                    channel_name=self._channel_name,
+                    rank=rank,
+                    recovered=recovered,
+                )
                 self._recovery_condition.notify_all()
 
     def _wait_for_channel_actor(self, rank: int) -> ray.actor.ActorHandle:
@@ -1153,6 +1204,7 @@ class Channel:
         state["_recovery_thread"] = None
         state["_recovery_stop_event"] = None
         state["_recovery_condition"] = None
+        state["_actors_lock"] = None
         state["_recovering_channel_ranks"] = set()
         return state
 
@@ -1163,6 +1215,7 @@ class Channel:
         self._recovery_thread = None
         self._recovery_stop_event = None
         self._recovery_condition = threading.Condition()
+        self._actors_lock = threading.RLock()
         self._recovering_channel_ranks = set()
         # Set local channel
         if self._local_channel_id is not None and self._local_channel is not None:

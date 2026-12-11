@@ -141,6 +141,70 @@ class ElasticProbeWorker(Worker):
         except Exception as exc:
             return ("raised", time.monotonic() - t0, type(exc).__name__, str(exc))
 
+    def recv_gpu_async_val(self, src_group: str, src_rank: int) -> float:
+        dev = torch.device(
+            f"{self.torch_device_type}:{self.torch_platform.current_device()}"
+        )
+        tensor = torch.empty((1024,), dtype=torch.float32, device=dev)
+        work = self.recv_tensor(
+            tensor, src_group_name=src_group, src_rank=src_rank, async_op=True
+        )
+        work.wait()
+        return float(tensor[0].item())
+
+    def send_gpu_crash_once_or_send(
+        self, dst_group: str, dst_rank: int, marker_path: str, val: float
+    ):
+        # First incarnation crashes via SIGKILL after letting peer block in NCCL recv;
+        # auto-recovered replacement sends the expected value cleanly.
+        try:
+            fd = os.open(marker_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            fd = None
+        if fd is not None:
+            os.close(fd)
+            time.sleep(0.4)
+            os.kill(os.getpid(), signal.SIGKILL)
+        dev = torch.device(
+            f"{self.torch_device_type}:{self.torch_platform.current_device()}"
+        )
+        tensor = torch.full((1024,), val, dtype=torch.float32, device=dev)
+        self.send_tensor(
+            tensor, dst_group_name=dst_group, dst_rank=dst_rank, async_op=False
+        )
+        return ("sent", os.getpid(), val)
+
+    def crash_once_or_tag(self, marker_path: str, tag: str):
+        if self._rank == 1:
+            try:
+                fd = os.open(marker_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except FileExistsError:
+                fd = None
+            if fd is not None:
+                os.close(fd)
+                time.sleep(0.15)
+                os.kill(os.getpid(), signal.SIGKILL)
+        time.sleep(0.1)
+        return (self._rank, os.getpid(), tag)
+
+    def fail_on_rank_one(self, tag: str):
+        if self._rank == 1:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return (self._rank, os.getpid(), tag)
+
+    def broadcast_catch(self, group_name: str, ranks: list[int], payload):
+        t0 = time.monotonic()
+        try:
+            out = self.broadcast(
+                object=payload if self._rank == 0 else None,
+                groups=[(group_name, ranks)],
+                src=(group_name, 0),
+                async_op=False,
+            )
+            return ("returned", time.monotonic() - t0, out)
+        except Exception as exc:
+            return ("raised", time.monotonic() - t0, type(exc).__name__, str(exc))
+
 
 class TestSchedulerSpecModels:
     """Hypothesis RuleBasedStateMachine tests backed by the single SchedulerSpec."""
@@ -1218,6 +1282,1086 @@ class TestSchedulerRuntimeVerification:
         ):
             assert required_event in events, (
                 f"Expected '{required_event}' in trace; saw {sorted(events)}"
+            )
+        validate_scheduler_trace(all_records)
+
+    def test_auto_recovery_budget_and_concurrent_replay_stateful_model(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Hypothesis RuleBasedStateMachine fuzzing real WorkerGroup auto-recovery and concurrent replay."""
+        from rlinf.scheduler.worker.worker_group import (
+            WorkerGroup,
+            WorkerGroupFuncResult,
+        )
+
+        trial = [0]
+        total_events = 0
+
+        class AutoRecoveryStateMachine(RuleBasedStateMachine):
+            def __init__(self):
+                super().__init__()
+                trial[0] += 1
+                self.trace_path = str(tmp_path / f"ar_model_{trial[0]}.jsonl")
+                monkeypatch.setenv(TRACE_PATH_ENV, self.trace_path)
+                self.spec = SchedulerSpec()
+
+                self.wg = object.__new__(WorkerGroup)
+                self.wg._worker_group_name = f"ar_grp_{trial[0]}"
+                self.wg._membership_lock = threading.RLock()
+                self.wg._inflight_results_lock = threading.RLock()
+                self.wg._recovery_condition = threading.Condition()
+                self.wg._inflight_results = {}
+                self.wg._recovering_ranks = set()
+                self.wg._pending_recovery_ranks = set()
+                self.wg._cancelled_recovery_ranks = set()
+                self.wg._is_shut_down = False
+                self.wg._workers = [
+                    WorkerGroup.WorkerRank(rank=r, worker=f"actor-r{r}-v0")
+                    for r in range(3)
+                ]
+                self.version = {0: 0, 1: 0, 2: 0}
+                self.recoverable_on_next: set[int] = {0, 1, 2}
+
+                def _fake_recover(ranks: list[int]) -> list[int]:
+                    recovered: list[int] = []
+                    with self.wg._membership_lock:
+                        active = {w.rank for w in self.wg._workers}
+                        for r in ranks:
+                            if r in active:
+                                recovered.append(r)
+                            elif r in self.recoverable_on_next:
+                                self.version[r] += 1
+                                self.wg._workers.append(
+                                    WorkerGroup.WorkerRank(
+                                        rank=r, worker=f"actor-r{r}-v{self.version[r]}"
+                                    )
+                                )
+                                recovered.append(r)
+                    return sorted(recovered)
+
+                self.wg._recover_failed_workers = _fake_recover
+                self.calls: list[WorkerGroupFuncResult] = []
+                self.next_ref = 0
+
+            def _make_call(
+                self,
+                target_ranks: list[int],
+                max_restarts: int,
+                max_func_retries: int,
+            ) -> WorkerGroupFuncResult:
+                res = object.__new__(WorkerGroupFuncResult)
+                res._worker_group = self.wg
+                res._call_id = f"call-{len(self.calls)}"
+                res._func_name = "step"
+                res._cls_name = "ModelWorker"
+                res._target_ranks = list(target_ranks)
+                res._args = ()
+                res._kwargs = {}
+                res._max_restarts = max_restarts
+                res._max_func_retries = max_func_retries
+                res._failover = False
+                res._restart_counts = dict.fromkeys(target_ranks, 0)
+                res._func_retry_counts = dict.fromkeys(target_ranks, 0)
+                res._last_errors = {}
+                res._failure_exception = None
+                res._wait_done = False
+                res._done_event = threading.Event()
+                res._state_lock = threading.RLock()
+                res._pending_replay_refs = {}
+                res._failed_ranks = set()
+                res._resolved_ranks = set()
+                res._terminal_ranks = set()
+                res._replay_condition = threading.Condition(res._state_lock)
+                active = set(self.wg._active_ranks())
+                res._ranks_waiting_for_replay = {
+                    r for r in target_ranks if r not in active
+                }
+                res._remote_results_by_rank = {
+                    r: f"init-{r}" for r in target_ranks if r in active
+                }
+                res._dispatched_workers_by_rank = {}
+
+                def _sched(ranks: list[int]) -> dict[int, str]:
+                    out: dict[int, str] = {}
+                    active_map = self.wg._rank_to_worker()
+                    for r in ranks:
+                        if r in active_map:
+                            self.next_ref += 1
+                            out[r] = f"replay-{self.next_ref}"
+                    return out
+
+                res._schedule_on_ranks = _sched
+                from rlinf.scheduler.trace import emit_scheduler_trace
+
+                emit_scheduler_trace(
+                    "ar_call_start",
+                    call_id=res._call_id,
+                    group_name=self.wg._worker_group_name,
+                    target_ranks=list(target_ranks),
+                    max_restarts=max_restarts,
+                    max_func_retries=max_func_retries,
+                    failover=False,
+                )
+                self.wg._register_inflight_result(res)
+                self.calls.append(res)
+                return res
+
+            def _sync(self) -> None:
+                nonlocal total_events
+                total_events += self.spec.consume_trace_file(self.trace_path)
+
+            @rule(
+                max_restarts=st.sampled_from([1, 2, 3]),
+                max_func_retries=st.sampled_from([1, 2, 3]),
+            )
+            def submit_call(self, max_restarts: int, max_func_retries: int):
+                if len(self.calls) >= 4 or self.wg._is_shut_down:
+                    return
+                with self.wg._membership_lock:
+                    ranks = sorted(
+                        set(self.wg._active_ranks())
+                        | self.wg._snapshot_pending_recovery_ranks()
+                    )
+                if not ranks:
+                    return
+                self._make_call(ranks, max_restarts, max_func_retries)
+                self._sync()
+
+            @rule(rank=st.sampled_from([0, 1, 2]), data=st.data())
+            def fail_rank_on_call(self, rank: int, data):
+                live_calls = [
+                    c
+                    for c in self.calls
+                    if not c._wait_done
+                    and rank in c._target_ranks
+                    and rank not in c._resolved_ranks
+                    and rank not in c._terminal_ranks
+                ]
+                if not live_calls:
+                    return
+                call = data.draw(st.sampled_from(live_calls))
+                with call._state_lock:
+                    call._pending_replay_refs.pop(rank, None)
+                    call._failed_ranks.add(rank)
+                    from rlinf.scheduler.trace import emit_scheduler_trace
+
+                    emit_scheduler_trace(
+                        "ar_replay_failed",
+                        call_id=call._call_id,
+                        group_name=self.wg._worker_group_name,
+                        rank=rank,
+                    )
+                with self.wg._membership_lock:
+                    self.wg._workers = [w for w in self.wg._workers if w.rank != rank]
+                self.wg._mark_ranks_pending_recovery([rank])
+                self._sync()
+
+            @rule(rank=st.sampled_from([0, 1, 2]), data=st.data())
+            def resolve_rank_on_call(self, rank: int, data):
+                live_calls = [
+                    c
+                    for c in self.calls
+                    if not c._wait_done
+                    and rank in c._target_ranks
+                    and rank not in c._resolved_ranks
+                    and rank not in c._terminal_ranks
+                    and (
+                        rank in c._pending_replay_refs
+                        or (
+                            rank not in c._failed_ranks
+                            and rank not in c._ranks_waiting_for_replay
+                        )
+                    )
+                ]
+                if not live_calls:
+                    return
+                call = data.draw(st.sampled_from(live_calls))
+                with call._state_lock:
+                    call._pending_replay_refs.pop(rank, None)
+                    call._resolved_ranks.add(rank)
+                    call._failed_ranks.discard(rank)
+                    from rlinf.scheduler.trace import emit_scheduler_trace
+
+                    emit_scheduler_trace(
+                        "ar_rank_resolved",
+                        call_id=call._call_id,
+                        group_name=self.wg._worker_group_name,
+                        rank=rank,
+                    )
+                self._sync()
+
+            @rule(
+                ranks=st.lists(
+                    st.sampled_from([0, 1, 2]), min_size=1, max_size=3, unique=True
+                ),
+                allow_relaunch=st.booleans(),
+            )
+            def trigger_recovery(self, ranks: list[int], allow_relaunch: bool):
+                self.recoverable_on_next = {0, 1, 2} if allow_relaunch else set()
+                self.wg._recover_inflight_ranks(ranks)
+                # Consume any queued replay refs as if _wait_for_results picked them up.
+                for call in self.calls:
+                    with call._state_lock:
+                        call._pending_replay_refs.clear()
+                self._sync()
+
+            @rule(rank=st.sampled_from([0, 1, 2]))
+            def explicit_cancel_scale_down(self, rank: int):
+                self.wg._cancel_and_wait_recovery([rank])
+                with self.wg._membership_lock:
+                    self.wg._workers = [w for w in self.wg._workers if w.rank != rank]
+                assert rank not in self.wg._snapshot_pending_recovery_ranks()
+                self._sync()
+
+            @rule()
+            def shutdown_group(self):
+                if self.wg._is_shut_down or len(self.calls) < 2:
+                    return
+                with self.wg._recovery_condition:
+                    self.wg._is_shut_down = True
+                    self.wg._pending_recovery_ranks.clear()
+                    pending = sorted(self.wg._pending_recovery_ranks)
+                for call in self.wg._snapshot_inflight_results():
+                    call._mark_ranks_terminal_forced(list(call._target_ranks))
+                from rlinf.scheduler.trace import emit_scheduler_trace
+
+                emit_scheduler_trace(
+                    "group_shutdown",
+                    group_name=self.wg._worker_group_name,
+                    pending_recovery_ranks=pending,
+                )
+                self._sync()
+
+            @invariant()
+            def check_ar_invariants(self):
+                self._sync()
+                for call in self.calls:
+                    with call._state_lock:
+                        assert not (call._resolved_ranks & call._terminal_ranks)
+                        for r in call._target_ranks:
+                            assert call._restart_counts[r] <= call._max_restarts
+                            assert call._func_retry_counts[r] <= call._max_func_retries
+                if self.wg._is_shut_down:
+                    assert not self.wg._snapshot_pending_recovery_ranks()
+
+        run_state_machine_as_test(
+            AutoRecoveryStateMachine,
+            settings=settings(
+                max_examples=40,
+                stateful_step_count=25,
+                deadline=None,
+                derandomize=True,
+                database=None,
+            ),
+        )
+        assert total_events > 100
+
+    def test_async_work_queue_reset_replay_stateful_model(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Hypothesis RuleBasedStateMachine fuzzing real CollectiveGroup async queue reset/replay."""
+        import logging
+
+        from rlinf.scheduler.collective.async_work import AsyncFuncWork
+        from rlinf.scheduler.collective.collective_group import CollectiveGroup
+        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
+
+        trial = [0]
+        total_events = 0
+
+        class AsyncQueueStateMachine(RuleBasedStateMachine):
+            def __init__(self):
+                super().__init__()
+                trial[0] += 1
+                self.trace_path = str(tmp_path / f"wq_model_{trial[0]}.jsonl")
+                monkeypatch.setenv(TRACE_PATH_ENV, self.trace_path)
+                self.spec = SchedulerSpec()
+
+                self.cg = object.__new__(CollectiveGroup)
+                self.cg._group_name = f"cg_wq_{trial[0]}"
+                self.cg._cur_worker_address = WorkerAddress("wq_w", 0)
+                self.cg._worker = None
+                self.cg._logger = logging.getLogger(self.cg._group_name)
+                self.cg._lock = threading.Lock()
+                self.cg._init_lock = threading.Lock()
+                self.cg._state_trace_lock = threading.Lock()
+                self.cg._aborted_event = threading.Event()
+                self.cg._initialized_epoch = None
+                self.cg._mc_group = None
+                self.cg._group_info = None
+                self.cg._ipc_sub_groups = {}
+                self.cg._diff_dev_broadcast_sub_groups = {}
+                self.cg._pending_reset_enqueues = {}
+                self.cg._reset_work_queues()
+
+                self.next_comm_id = 0
+                self.allow_succeed = threading.Event()
+                self.works: list[tuple[int, AsyncFuncWork]] = []
+                self.is_shutdown = False
+
+            def _sync(self) -> None:
+                nonlocal total_events
+                total_events += self.spec.consume_trace_file(self.trace_path)
+
+            @rule()
+            def enqueue_retryable_work(self):
+                if len(self.works) >= 6:
+                    return
+                cid = self.next_comm_id
+                self.next_comm_id += 1
+                allow = self.allow_succeed
+
+                def _op():
+                    if not allow.is_set():
+                        raise MCProcessGroupError("transient transport failure")
+                    return cid
+
+                work = AsyncFuncWork(
+                    _op,
+                    should_retry=True,
+                    retry_exception=MCProcessGroupError,
+                    retry_time=0.005,
+                )
+                self.cg._watch_work(work, "send", cid, is_async=True)
+                self.cg._enqueue_async_work(
+                    "_send_work_queues", "send", work, cid, None
+                )
+                self.works.append((cid, work))
+                self._sync()
+
+            @rule()
+            def toggle_transport_health(self):
+                if self.allow_succeed.is_set():
+                    self.allow_succeed.clear()
+                else:
+                    self.allow_succeed.set()
+
+            @rule()
+            def reset_with_recreate(self):
+                if self.is_shutdown:
+                    return
+                self.cg.reset_on_failure(
+                    drain_timeout=2.0, peer_dead=True, recreate_queues=True
+                )
+                self._sync()
+
+            def teardown(self):
+                if not self.is_shutdown:
+                    self.is_shutdown = True
+                    self.cg.reset_on_failure(
+                        drain_timeout=2.0, peer_dead=True, recreate_queues=False
+                    )
+                # Every enqueued work MUST settle (either ok or MCProcessGroupError), never hang.
+                for _, work in self.works:
+                    assert work.done(), "AsyncFuncWork was stranded after PG shutdown!"
+                    try:
+                        work.wait()
+                    except MCProcessGroupError:
+                        pass
+                self._sync()
+
+        run_state_machine_as_test(
+            AsyncQueueStateMachine,
+            settings=settings(
+                max_examples=12,
+                stateful_step_count=8,
+                deadline=None,
+                derandomize=True,
+                database=None,
+            ),
+        )
+        assert total_events > 20
+
+    def test_detects_ar_and_co_invariant_violations(self):
+        """Negative mutation tests for AR-1..AR-4 and CO-1..CO-3."""
+        # AR-1: recovery after group_shutdown
+        with pytest.raises(SpecViolationError, match=r"\[AR-1\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "group_shutdown",
+                        "group_name": "g",
+                        "pending_recovery_ranks": [],
+                    },
+                    {"event": "ar_recovery_start", "group_name": "g", "ranks": [1]},
+                ]
+            )
+
+        # AR-2: budget overflow
+        with pytest.raises(SpecViolationError, match=r"\[AR-2\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "ar_call_start",
+                        "call_id": "c1",
+                        "group_name": "g",
+                        "target_ranks": [1],
+                        "max_restarts": 1,
+                        "max_func_retries": 1,
+                    },
+                    {
+                        "event": "ar_budget_spent",
+                        "call_id": "c1",
+                        "group_name": "g",
+                        "rank": 1,
+                        "restart_count": 1,
+                        "max_restarts": 1,
+                    },
+                    {
+                        "event": "ar_budget_spent",
+                        "call_id": "c1",
+                        "group_name": "g",
+                        "rank": 1,
+                        "restart_count": 2,
+                        "max_restarts": 1,
+                    },
+                ]
+            )
+
+        # AR-3: duplicate concurrent replay on same rank
+        with pytest.raises(SpecViolationError, match=r"\[AR-3\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "ar_call_start",
+                        "call_id": "c1",
+                        "group_name": "g",
+                        "target_ranks": [1],
+                        "max_restarts": 2,
+                        "max_func_retries": 2,
+                    },
+                    {
+                        "event": "ar_replay_scheduled",
+                        "call_id": "c1",
+                        "group_name": "g",
+                        "rank": 1,
+                        "func_retry_count": 1,
+                        "max_func_retries": 2,
+                    },
+                    {
+                        "event": "ar_replay_scheduled",
+                        "call_id": "c1",
+                        "group_name": "g",
+                        "rank": 1,
+                        "func_retry_count": 2,
+                        "max_func_retries": 2,
+                    },
+                ]
+            )
+
+        # AR-4: leaked pending_recovery_ranks on ar_recovery_end
+        with pytest.raises(SpecViolationError, match=r"\[AR-4\]"):
+            validate_scheduler_trace(
+                [
+                    {"event": "ar_recovery_start", "group_name": "g", "ranks": [1]},
+                    {
+                        "event": "ar_recovery_end",
+                        "group_name": "g",
+                        "ranks": [1],
+                        "recovered_ranks": [1],
+                        "pending_recovery_ranks": [1],
+                    },
+                ]
+            )
+
+        # CO-1: out-of-order async requeue
+        with pytest.raises(SpecViolationError, match=r"\[CO-1\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "wq_enqueue",
+                        "worker_addr": "w:0",
+                        "pg_name": "pg",
+                        "direction": "send",
+                        "comm_id": 0,
+                    },
+                    {
+                        "event": "wq_enqueue",
+                        "worker_addr": "w:0",
+                        "pg_name": "pg",
+                        "direction": "send",
+                        "comm_id": 1,
+                    },
+                    {
+                        "event": "wq_requeue",
+                        "worker_addr": "w:0",
+                        "pg_name": "pg",
+                        "direction": "send",
+                        "comm_ids": [1, 0],
+                    },
+                ]
+            )
+
+        # CO-2: unsettled async work on PG shutdown
+        with pytest.raises(SpecViolationError, match=r"\[CO-2\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "wq_enqueue",
+                        "worker_addr": "w:0",
+                        "pg_name": "pg",
+                        "direction": "send",
+                        "comm_id": 0,
+                    },
+                    {
+                        "event": "pg_shutdown_complete",
+                        "worker_addr": "w:0",
+                        "pg_name": "pg",
+                    },
+                ]
+            )
+
+        # CO-3: over-flushing deferred death notifications
+        with pytest.raises(SpecViolationError, match=r"\[CO-3\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "wm_death_notify_deferred",
+                        "watcher_addr": "w:0",
+                        "dead_addr": "p:0",
+                        "dead_unique_id": "u1",
+                    },
+                    {
+                        "event": "wm_death_notify_flushed",
+                        "watcher_addr": "w:0",
+                        "count": 2,
+                    },
+                ]
+            )
+
+    def test_live_concurrent_auto_recovery_and_budget_exhaustion_rv(
+        self, cluster: Cluster, cluster_trace_path: str, tmp_path: Path
+    ):
+        """Real Ray concurrent multi-call recovery, dead-placement budget exhaustion, and cancel."""
+        from rlinf.scheduler import WorkerGroupFuncExecutionError
+
+        start_idx = len(load_scheduler_trace(cluster_trace_path))
+        grp = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name="rv_ar_concurrent",
+            max_restarts=2,
+            max_func_retries=2,
+            failover=False,
+        )
+        try:
+            # 1. Two concurrent calls share recovery when rank 1 crashes once.
+            marker = str(tmp_path / "crash_once_r1.flag")
+            orig_pid1 = grp.execute_on(1).get_pid().wait()[0]
+            call_a = grp.crash_once_or_tag(marker, "call-a")
+            call_b = grp.crash_once_or_tag(marker, "call-b")
+            res_a = call_a.wait()
+            res_b = call_b.wait()
+            assert [r[0] for r in res_a] == [0, 1]
+            assert [r[0] for r in res_b] == [0, 1]
+            assert res_a[1][1] != orig_pid1
+            assert res_b[1][1] == res_a[1][1]
+            assert not grp._snapshot_pending_recovery_ranks()
+
+            # 2. Unrecoverable placement (simulating dead node): concurrent calls must
+            # exhaust max_restarts=2 in bounded time instead of spinning forever.
+            grp._placements_by_rank.pop(1, None)
+            t0 = time.monotonic()
+            c1 = grp.fail_on_rank_one("dead-1")
+            time.sleep(0.2)
+            c2 = grp.fail_on_rank_one("dead-2")
+            with pytest.raises(WorkerGroupFuncExecutionError) as exc1:
+                c1.wait()
+            with pytest.raises(WorkerGroupFuncExecutionError) as exc2:
+                c2.wait()
+            assert time.monotonic() - t0 < 15.0
+            assert 1 in exc1.value.failed_ranks
+            assert 1 in exc2.value.failed_ranks
+            assert not grp._snapshot_pending_recovery_ranks()
+        finally:
+            grp.shutdown()
+
+        all_records = load_scheduler_trace(cluster_trace_path)
+        new_events = {r["event"] for r in all_records[start_idx:]}
+        for required in (
+            "ar_call_start",
+            "ar_recovery_start",
+            "ar_recovery_end",
+            "ar_budget_spent",
+            "ar_replay_scheduled",
+            "ar_rank_resolved",
+            "ar_rank_terminal",
+            "group_shutdown",
+        ):
+            assert required in new_events, (
+                f"Expected '{required}' in live auto-recovery trace; saw {sorted(new_events)}"
+            )
+        validate_scheduler_trace(all_records)
+
+    def test_live_bilateral_simultaneous_crash_and_rebuild_rv(
+        self, cluster: Cluster, cluster_trace_path: str
+    ):
+        """Simultaneous SIGKILL of both peers buffers/flushes deferred death notices and rebuilds."""
+        start_idx = len(load_scheduler_trace(cluster_trace_path))
+        grp_a = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name="rv_bilat_a",
+            failover=False,
+        )
+        grp_b = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name="rv_bilat_b",
+            failover=False,
+        )
+        try:
+            r_w = grp_a.recv_obj_catch("rv_bilat_b", 0)
+            s_w = grp_b.send_obj("rv_bilat_a", 0, "warm")
+            assert r_w.wait()[0][2] == "warm"
+            s_w.wait()
+
+            pid_a = grp_a.get_pid().wait()[0]
+            pid_b = grp_b.get_pid().wait()[0]
+            os.kill(pid_a, signal.SIGKILL)
+            os.kill(pid_b, signal.SIGKILL)
+
+            wm = WorkerManager.get_proxy()
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                ia = wm.get_worker_info(WorkerAddress("rv_bilat_a", 0))
+                ib = wm.get_worker_info(WorkerAddress("rv_bilat_b", 0))
+                if ia is not None and not ia.alive and ib is not None and not ib.alive:
+                    break
+                time.sleep(0.05)
+
+            grp_a.scale_down([0], force=True)
+            grp_b.scale_down([0], force=True)
+            grp_a.scale_up(NodePlacementStrategy([0]))
+            grp_b.scale_up(NodePlacementStrategy([0]))
+
+            r_new = grp_a.recv_obj_catch("rv_bilat_b", 0)
+            s_new = grp_b.send_obj("rv_bilat_a", 0, "recovered-both")
+            got = r_new.wait()[0]
+            s_new.wait()
+            assert got[0] == "returned" and got[2] == "recovered-both", (
+                f"Bilateral rebuild failed: {got}"
+            )
+        finally:
+            grp_b.shutdown()
+            grp_a.shutdown()
+
+        all_records = load_scheduler_trace(cluster_trace_path)
+        new_events = {r["event"] for r in all_records[start_idx:]}
+        assert "wm_death_notify_deferred" in new_events, (
+            f"Expected deferred death notification on bilateral crash; saw {sorted(new_events)}"
+        )
+        validate_scheduler_trace(all_records)
+
+    def test_live_async_gpu_nccl_auto_recovery_reconnect_rv(
+        self, cluster: Cluster, cluster_trace_path: str, tmp_path: Path
+    ):
+        """Async GPU NCCL recv automatically aborts, replays, and reconnects when auto_recovery peer crashes."""
+        if cluster.num_accelerators < 2:
+            pytest.skip("Requires at least 2 accelerators")
+        if Worker.torch_device_type != "cuda" or not hasattr(
+            torch.distributed.ProcessGroupNCCL, "abort"
+        ):
+            pytest.skip("Requires CUDA/ROCm ProcessGroupNCCL.abort() support")
+
+        start_idx = len(load_scheduler_trace(cluster_trace_path))
+        recv_g = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=FlexiblePlacementStrategy([[0]]),
+            name="rv_ar_gpu_recv",
+        )
+        send_g = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=FlexiblePlacementStrategy([[1]]),
+            name="rv_ar_gpu_send",
+            max_restarts=2,
+            max_func_retries=2,
+            failover=False,
+        )
+        try:
+            r_w = recv_g.recv_gpu_async_val("rv_ar_gpu_send", 0)
+            s_w = send_g.send_gpu_catch("rv_ar_gpu_recv", 0, 7.0)
+            assert r_w.wait()[0] == 7.0
+            assert s_w.wait()[0][0] == "returned"
+
+            marker = str(tmp_path / "gpu_ar_crash_once.flag")
+            orig_pid = send_g.get_pid().wait()[0]
+            r_rec = recv_g.recv_gpu_async_val("rv_ar_gpu_send", 0)
+            s_rec = send_g.send_gpu_crash_once_or_send(
+                "rv_ar_gpu_recv", 0, marker, 88.0
+            )
+            val = r_rec.wait()[0]
+            send_res = s_rec.wait()[0]
+            assert val == 88.0, f"Expected auto-recovered GPU value 88.0, got {val}"
+            assert send_res[0] == "sent" and send_res[1] != orig_pid
+        finally:
+            send_g.shutdown()
+            recv_g.shutdown()
+
+        all_records = load_scheduler_trace(cluster_trace_path)
+        events = {r["event"] for r in all_records[start_idx:]}
+        for required in (
+            "ar_recovery_start",
+            "ar_recovery_end",
+            "ar_replay_scheduled",
+            "wq_enqueue",
+            "wq_requeue",
+            "wq_settle",
+            "pg_oob_abort",
+            "pg_reset_complete",
+            "pg_init_complete",
+            "pg_shutdown_complete",
+        ):
+            assert required in events, (
+                f"Expected '{required}' in async GPU auto-recovery trace; saw {sorted(events)}"
+            )
+        validate_scheduler_trace(all_records)
+
+    def test_channel_ordered_work_and_close_stateful_model(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Hypothesis RuleBasedStateMachine fuzzing AsyncChannelWork FIFO retries and Channel close."""
+        from concurrent.futures import Future as ConcurrentFuture
+
+        from rlinf.scheduler.channel.channel import Channel
+        from rlinf.scheduler.collective.async_work import AsyncChannelWork
+
+        trial = [0]
+        total_events = 0
+
+        class _FakeRemoteMethod:
+            def __init__(self, actor, name):
+                self._actor = actor
+                self._name = name
+
+            def remote(self, *args, **kwargs):
+                fut = ConcurrentFuture()
+                val = kwargs.get("val", args[0] if args else None)
+                if self._actor.fail_once and not self._actor.failed_once:
+                    self._actor.failed_once = True
+                    fut.set_exception(RuntimeError("The actor is dead"))
+                else:
+                    fut.set_result((self._actor.version, val))
+
+                class _Ref:
+                    def future(self_ref):
+                        return fut
+
+                return _Ref()
+
+        class _FakeActor:
+            def __init__(self, version: int, fail_once: bool = False):
+                self.version = version
+                self.fail_once = fail_once
+                self.failed_once = False
+
+            def put_via_ray(self):
+                return None
+
+            def __getattr__(self, name):
+                return _FakeRemoteMethod(self, name)
+
+        class ChannelWorkStateMachine(RuleBasedStateMachine):
+            def __init__(self):
+                super().__init__()
+                trial[0] += 1
+                self.trace_path = str(tmp_path / f"ch_model_{trial[0]}.jsonl")
+                monkeypatch.setenv(TRACE_PATH_ENV, self.trace_path)
+                self.spec = SchedulerSpec()
+                self.ch_name = f"ch_model_{trial[0]}"
+                self.actor_version = 1
+                self.actor = _FakeActor(self.actor_version, fail_once=False)
+                self.works: list[tuple[int, AsyncChannelWork]] = []
+                self.seq = 0
+                self.closed = False
+
+                self.ch = object.__new__(Channel)
+                self.ch._channel_name = self.ch_name
+                self.ch._local_channel = None
+                self.ch._local_channel_id = None
+                self.ch._is_owner = False
+                self.ch._channel_worker_group = None
+                self.ch._closed = False
+                self.ch._recovery_thread = None
+                self.ch._recovery_stop_event = threading.Event()
+                self.ch._recovery_condition = threading.Condition()
+                self.ch._actors_lock = threading.RLock()
+                self.ch._recovering_channel_ranks = set()
+                self.ch._channel_actors_by_rank = {0: self.actor}
+                self.ch._main_channel_worker_actor = self.actor
+
+            def _sync(self) -> None:
+                nonlocal total_events
+                total_events += self.spec.consume_trace_file(self.trace_path)
+
+            def _refresh_actor(self):
+                self.actor_version += 1
+                self.actor = _FakeActor(self.actor_version, fail_once=False)
+                return self.actor
+
+            @rule(transient_crash=st.booleans())
+            def enqueue_ordered_put(self, transient_crash: bool):
+                if len(self.works) >= 6:
+                    return
+                idx = self.seq
+                self.seq += 1
+                actor = _FakeActor(self.actor_version, fail_once=transient_crash)
+                work = AsyncChannelWork(
+                    channel_name=self.ch_name,
+                    channel_key="k0",
+                    channel_actor=actor,
+                    method="op",
+                    channel_actor_getter=self._refresh_actor,
+                    retry_interval_s=0.005,
+                    ordered=True,
+                    val=idx,
+                )
+                self.works.append((idx, work))
+                self._sync()
+
+            @rule()
+            def wait_all_works(self):
+                for idx, w in self.works:
+                    res = w.wait()
+                    assert res[1] == idx
+                self._sync()
+
+            @rule()
+            def close_channel(self):
+                if self.closed or len(self.works) < 1:
+                    return
+                self.closed = True
+                self.ch.close()
+                self._sync()
+
+            def teardown(self):
+                for idx, w in self.works:
+                    res = w.wait()
+                    assert res[1] == idx
+                if not self.closed:
+                    self.ch.close()
+                self._sync()
+
+        run_state_machine_as_test(
+            ChannelWorkStateMachine,
+            settings=settings(
+                max_examples=20,
+                stateful_step_count=10,
+                deadline=None,
+                derandomize=True,
+                database=None,
+            ),
+        )
+        assert total_events > 40
+
+    def test_detects_ch_invariant_violations(self):
+        """Negative mutation tests for CH-1, CH-2, and CH-3."""
+        # CH-1: recovery started after channel close
+        with pytest.raises(SpecViolationError, match=r"\[CH-1\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "ch_close",
+                        "channel_name": "ch0",
+                        "recovering_ranks": [],
+                    },
+                    {"event": "ch_recovery_start", "channel_name": "ch0", "rank": 0},
+                ]
+            )
+
+        # CH-1: channel closed while recovery still active
+        with pytest.raises(SpecViolationError, match=r"\[CH-1\]"):
+            validate_scheduler_trace(
+                [
+                    {"event": "ch_recovery_start", "channel_name": "ch0", "rank": 0},
+                    {
+                        "event": "ch_close",
+                        "channel_name": "ch0",
+                        "recovering_ranks": [0],
+                    },
+                ]
+            )
+
+        # CH-2: ordered AsyncChannelWork settled out of FIFO order
+        with pytest.raises(SpecViolationError, match=r"\[CH-2\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "ch_work_enqueue",
+                        "channel_key": "ch0:k",
+                        "work_id": "w1",
+                        "ordered": True,
+                    },
+                    {
+                        "event": "ch_work_enqueue",
+                        "channel_key": "ch0:k",
+                        "work_id": "w2",
+                        "ordered": True,
+                    },
+                    {
+                        "event": "ch_work_settle",
+                        "channel_key": "ch0:k",
+                        "work_id": "w2",
+                        "ordered": True,
+                        "status": "ok",
+                    },
+                ]
+            )
+
+        # CH-2: retry after work already settled
+        with pytest.raises(SpecViolationError, match=r"\[CH-2\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "ch_work_enqueue",
+                        "channel_key": "ch0:k",
+                        "work_id": "w1",
+                        "ordered": True,
+                    },
+                    {
+                        "event": "ch_work_settle",
+                        "channel_key": "ch0:k",
+                        "work_id": "w1",
+                        "ordered": True,
+                        "status": "ok",
+                    },
+                    {
+                        "event": "ch_work_retry",
+                        "channel_key": "ch0:k",
+                        "work_id": "w1",
+                    },
+                ]
+            )
+
+        # CH-3: recovered channel actor after close
+        with pytest.raises(SpecViolationError, match=r"\[CH-3\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "ch_close",
+                        "channel_name": "ch0",
+                        "recovering_ranks": [],
+                    },
+                    {
+                        "event": "ch_recovery_end",
+                        "channel_name": "ch0",
+                        "rank": 0,
+                        "recovered": True,
+                    },
+                ]
+            )
+
+    def test_live_channel_auto_recovery_and_fail_fast_rv(
+        self, cluster: Cluster, cluster_trace_path: str
+    ):
+        """Real Ray Channel auto-recovery preserves FIFO ordering and default fail-fast raises."""
+        import ray
+
+        from rlinf.scheduler import Channel
+
+        start_idx = len(load_scheduler_trace(cluster_trace_path))
+
+        # 1. auto_recovery=True: SIGKILL channel worker, verify ordered puts recover cleanly.
+        ch_rec = Channel.create(
+            name="rv_ch_recover", maxsize=0, distributed=False, auto_recovery=True
+        )
+        try:
+            ch_rec.put("warm", key="k")
+            assert ch_rec.get(key="k") == "warm"
+
+            actor_handle = ch_rec._get_channel_actor(0)
+            ray.kill(actor_handle)
+
+            # Enqueue ordered async puts across crash + owner recovery.
+            works = [ch_rec.put(f"item-{i}", key="k", async_op=True) for i in range(4)]
+            for w in works:
+                w.wait()
+            got = [ch_rec.get(key="k") for _ in range(4)]
+            assert got == [f"item-{i}" for i in range(4)]
+        finally:
+            ch_rec.close()
+
+        # 2. auto_recovery=False (default): SIGKILL channel worker fails fast on put.
+        ch_ff = Channel.create(
+            name="rv_ch_failfast", maxsize=0, distributed=False, auto_recovery=False
+        )
+        try:
+            ch_ff.put("init", key="k")
+            assert ch_ff.get(key="k") == "init"
+            ray.kill(ch_ff._get_channel_actor(0))
+            time.sleep(0.3)
+            with pytest.raises(Exception):
+                ch_ff.put("should-fail", key="k")
+        finally:
+            ch_ff.close()
+
+        all_records = load_scheduler_trace(cluster_trace_path)
+        events = {r["event"] for r in all_records[start_idx:]}
+        for required in (
+            "ch_recovery_start",
+            "ch_recovery_end",
+            "ch_close",
+            "ch_work_enqueue",
+            "ch_work_settle",
+        ):
+            assert required in events, (
+                f"Expected '{required}' in channel RV trace; saw {sorted(events)}"
+            )
+        validate_scheduler_trace(all_records)
+
+    def test_live_n_rank_broadcast_partial_failure_and_rebuild_rv(
+        self, cluster: Cluster, cluster_trace_path: str
+    ):
+        """3-rank broadcast fails fast when rank 2 dies and rebuilds cleanly after scale_down/up."""
+        start_idx = len(load_scheduler_trace(cluster_trace_path))
+        bcast_g = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0, 0]),
+            name="rv_bcast3",
+            failover=False,
+        )
+        try:
+            warm = bcast_g.broadcast_catch("rv_bcast3", [0, 1, 2], {"step": 1}).wait()
+            assert all(r[0] == "returned" and r[2] == {"step": 1} for r in warm)
+
+            pid2 = bcast_g.execute_on(2).get_pid().wait()[0]
+            blk = bcast_g.execute_on(0, 1).broadcast_catch(
+                "rv_bcast3", [0, 1, 2], {"step": 2}
+            )
+            time.sleep(0.3)
+            t_kill = time.monotonic()
+            os.kill(pid2, signal.SIGKILL)
+            res = blk.wait()
+            dt = time.monotonic() - t_kill
+            assert dt < 10.0, f"3-rank broadcast did not fail fast: took {dt:.2f}s"
+            assert all(
+                r[0] == "raised" and r[2] == "MCProcessGroupError" for r in res
+            ), f"Expected MCProcessGroupError on surviving ranks 0 and 1, got {res}"
+
+            bcast_g.scale_down([2], force=True)
+            bcast_g.scale_up(NodePlacementStrategy([0]))
+            rebuilt = bcast_g.broadcast_catch(
+                "rv_bcast3", [0, 1, 2], {"step": 3}
+            ).wait()
+            assert all(r[0] == "returned" and r[2] == {"step": 3} for r in rebuilt), (
+                f"3-rank broadcast rebuild failed: {rebuilt}"
+            )
+        finally:
+            bcast_g.shutdown()
+
+        all_records = load_scheduler_trace(cluster_trace_path)
+        events = {r["event"] for r in all_records[start_idx:]}
+        for required in (
+            "pg_oob_abort",
+            "pg_reset_complete",
+            "pg_init_complete",
+            "scale_down_start",
+            "scale_down_end",
+            "scale_up_start",
+            "scale_up_end",
+        ):
+            assert required in events, (
+                f"Expected '{required}' in 3-rank broadcast RV trace; saw {sorted(events)}"
             )
         validate_scheduler_trace(all_records)
 

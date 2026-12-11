@@ -2123,15 +2123,26 @@ def multi_channel_group(
     monkeypatch.setattr(distributed_c10d, "get_group_rank", lambda group, rank: rank)
     monkeypatch.setattr(dist, "_get_process_group_name", lambda group: "test-group")
 
+    from rlinf.scheduler.hardware import AcceleratorType
+
     logger = logging.getLogger(__name__)
     caplog.set_level(logging.ERROR, logger=logger.name)
-    process_group = object.__new__(MultiChannelProcessGroup)
-    process_group._cur_rank = 1
-    process_group._peer_rank = 0
-    process_group._num_channels = 1
+    group_info = SimpleNamespace(
+        workers=[
+            SimpleNamespace(
+                accelerator_type=AcceleratorType.NO_ACCEL,
+                accelerator_model=None,
+            )
+        ]
+    )
+    process_group = MultiChannelProcessGroup(
+        cur_rank=1,
+        num_channels=1,
+        group_info=group_info,
+        logger=logger,
+    )
     process_group._is_initialized = True
     process_group._no_accel_ccl = False
-    process_group._logger = logger
     return process_group
 
 

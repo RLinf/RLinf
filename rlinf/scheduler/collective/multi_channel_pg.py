@@ -805,6 +805,9 @@ class MultiChannelProcessGroup:
             pg_name = dist._get_process_group_name(group)
             msg = f"Broadcast failed on ProcessGroup {pg_name} rank {self._cur_rank} with error: {error}. Args - tensor: {tensor}, src: {src}, group: {group}, async_op: {async_op}."
             self._logger.error(msg)
+            # Poison this MultiChannelProcessGroup so no retry can send again on a
+            # half-completed Gloo/NCCL stream and corrupt a peer's framing.
+            self.abort(reason=f"broadcast failed: {error}")
             # The retry machinery keys on this type to reissue the op while a dead
             # peer is replaced; re-raising the original instead makes it hang.
             raise MCProcessGroupError(msg) from error
