@@ -1154,6 +1154,313 @@ def test_attn_implementation_survives_a_probe_that_raises(monkeypatch):
     assert resolve_attn_implementation("flash_attention_2") == "sdpa"
 
 
+def test_ascend_worker_registers_attention_and_mask():
+    from transformers import AttentionInterface, AttentionMaskInterface
+    from transformers.masking_utils import flash_attention_mask
+
+    from rlinf.hybrid_engines.fsdp.ascend_attention import (
+        ascend_fusion_attention_forward,
+    )
+    from rlinf.scheduler.hardware.accelerators.ascend_npu import AscendNPUManager
+
+    AscendNPUManager.setup_worker_torch()
+    assert AttentionInterface()["ascend_fusion"] is ascend_fusion_attention_forward
+    assert AttentionMaskInterface()["ascend_fusion"] is flash_attention_mask
+
+
+def test_ascend_registration_preserves_legacy_transformers(monkeypatch):
+    from rlinf.hybrid_engines.fsdp.ascend_attention import (
+        register_ascend_fusion_attention,
+    )
+
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace())
+    register_ascend_fusion_attention()
+
+
+def test_ascend_worker_setup_tolerates_missing_transformers(monkeypatch):
+    from rlinf.scheduler.hardware.accelerators.ascend_npu import AscendNPUManager
+
+    monkeypatch.setitem(sys.modules, "transformers", None)
+    AscendNPUManager.setup_worker_torch()
+
+
+def test_get_current_device_handles_cpu_and_accelerator_platforms(monkeypatch):
+    from rlinf.scheduler import Worker
+    from rlinf.utils.utils import get_current_device
+
+    monkeypatch.setattr(Worker, "torch_device_type", None)
+    assert get_current_device() == torch.device("cpu")
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cuda")
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+    assert get_current_device() == torch.device("cpu")
+
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(current_device=lambda: 2),
+    )
+    assert get_current_device() == torch.device("cuda", 2)
+
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(current_device=lambda: torch.device("cpu")),
+    )
+    assert get_current_device() == torch.device("cpu")
+
+
+def test_ascend_attention_rejects_unsupported_options_and_mismatches():
+    from rlinf.hybrid_engines.fsdp.ascend_attention import (
+        ascend_fusion_attention_forward,
+    )
+
+    q = torch.ones(1, 2, 4, 8, dtype=torch.bfloat16)
+    k = torch.ones(1, 2, 4, 8, dtype=torch.bfloat16)
+    v = torch.ones(1, 2, 4, 8, dtype=torch.bfloat16)
+    positions = torch.tensor([[0, 1, 0, 1]])
+
+    with pytest.raises(ValueError, match="causal"):
+        ascend_fusion_attention_forward(
+            None, q, k, v, None, position_ids=positions, is_causal=False
+        )
+
+    with pytest.raises(ValueError, match="softcap"):
+        ascend_fusion_attention_forward(
+            None, q, k, v, None, position_ids=positions, softcap=30.0
+        )
+
+    with pytest.raises(ValueError, match="matching FP16 or BF16"):
+        ascend_fusion_attention_forward(
+            None, q, k.float(), v, None, position_ids=positions
+        )
+
+    with pytest.raises(ValueError, match="matching FP16 or BF16"):
+        ascend_fusion_attention_forward(
+            None, q, k, v.to(torch.float16), None, position_ids=positions
+        )
+
+    with pytest.raises(ValueError, match="position_ids length"):
+        ascend_fusion_attention_forward(
+            None, q, k, v, None, position_ids=torch.tensor([[0, 1, 2]])
+        )
+
+    with pytest.raises(ValueError, match="matching query/key/value sequence lengths"):
+        ascend_fusion_attention_forward(
+            None,
+            q,
+            torch.ones(1, 2, 3, 8, dtype=torch.bfloat16),
+            torch.ones(1, 2, 3, 8, dtype=torch.bfloat16),
+            None,
+            position_ids=positions,
+        )
+
+
+def test_validate_cfg_ascend_fusion_requirements(monkeypatch):
+    from omegaconf import OmegaConf
+
+    import rlinf.config as cfg_mod
+    from rlinf.scheduler import AcceleratorType
+
+    def _patch_cluster(component_accels):
+        monkeypatch.setattr(cfg_mod, "Cluster", lambda *args, **kwargs: object())
+        monkeypatch.setattr(
+            cfg_mod,
+            "HybridComponentPlacement",
+            lambda *_args, **_kwargs: SimpleNamespace(
+                components=list(component_accels.keys()),
+                get_world_size=lambda _role: 1,
+                get_strategy=lambda role: SimpleNamespace(
+                    get_placement=lambda _cluster: [
+                        SimpleNamespace(accelerator_type=component_accels[role])
+                    ]
+                ),
+            ),
+        )
+        monkeypatch.setattr(
+            cfg_mod, "validate_rollout_cfg", lambda rollout, *_: rollout
+        )
+        monkeypatch.setattr(cfg_mod, "validate_fsdp_cfg", lambda comp: comp)
+
+    def _make_cfg(
+        *,
+        task_type: str = "reasoning",
+        actor_attn: str = "ascend_fusion",
+        param_dtype="bf16",
+        amp_enabled: bool = False,
+        amp_precision: str = "fp16",
+        model_precision: str = "fp32",
+        strategy: str = "fsdp2",
+        variable_seq_lengths: bool = True,
+        enable_dynamic_batch_size: bool = False,
+        is_dynamic_rollout_batch: bool = False,
+        inference_cfg=None,
+    ):
+        raw = {
+            "runner": {
+                "task_type": task_type,
+                "seq_length": 64,
+                "enable_dynamic_batch_size": enable_dynamic_batch_size,
+                "logger": {"log_path": "/tmp/rlinf-test", "experiment_name": "exp"},
+            },
+            "cluster": {"num_nodes": 1, "component_placement": {}},
+            "data": {"max_prompt_length": 16, "rollout_batch_size": 2},
+            "rollout": {"return_logprobs": True},
+            "actor": {
+                "training_backend": "fsdp",
+                "global_batch_size": 2,
+                "micro_batch_size": 1,
+                "model": {
+                    "precision": model_precision,
+                    "attn_implementation": actor_attn,
+                    "variable_seq_lengths": variable_seq_lengths,
+                },
+                "fsdp_config": {
+                    "strategy": strategy,
+                    "mixed_precision": {
+                        "param_dtype": param_dtype,
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "fp32",
+                    },
+                    "amp_autocast": {
+                        "enabled": amp_enabled,
+                        "precision": amp_precision,
+                    },
+                },
+            },
+            "algorithm": {
+                "adv_type": "raw",
+                "loss_type": "actor",
+                "loss_agg_func": "token-mean",
+                "group_size": 1,
+                "recompute_logprobs": False,
+            },
+        }
+        if is_dynamic_rollout_batch:
+            raw["agentloop"] = {"is_dynamic_rollout_batch": True}
+        if inference_cfg is not None:
+            raw["inference"] = inference_cfg
+        return OmegaConf.create(raw)
+
+    _patch_cluster({"actor": AcceleratorType.NPU, "inference": AcceleratorType.NPU})
+
+    # Valid reasoning FSDP2 configs pass with mixed_precision or amp_autocast.
+    cfg_mod.validate_cfg(_make_cfg())
+    cfg_mod.validate_cfg(
+        _make_cfg(param_dtype=None, amp_enabled=True, amp_precision="fp16")
+    )
+
+    # Non-packing task types are rejected.
+    monkeypatch.setattr(cfg_mod, "validate_sft_cfg", lambda cfg: cfg)
+    monkeypatch.setattr(cfg_mod, "validate_offline_cfg", lambda cfg: cfg)
+    monkeypatch.setattr(cfg_mod, "validate_embodied_cfg", lambda cfg: cfg)
+    for bad_task in ("embodied", "sft", "offline"):
+        with pytest.raises(ValueError, match="reasoning and coding_online_rl"):
+            cfg_mod.validate_cfg(_make_cfg(task_type=bad_task))
+
+    # FP32 compute precision is rejected.
+    with pytest.raises(ValueError, match="FP16 or BF16 compute precision"):
+        cfg_mod.validate_cfg(_make_cfg(param_dtype="fp32"))
+    with pytest.raises(ValueError, match="FP16 or BF16 compute precision"):
+        cfg_mod.validate_cfg(_make_cfg(param_dtype=None, model_precision="fp32"))
+
+    # Multi-agent dynamic rollout batch requires enable_dynamic_batch_size.
+    with pytest.raises(ValueError, match="runner.enable_dynamic_batch_size=True"):
+        cfg_mod.validate_cfg(_make_cfg(is_dynamic_rollout_batch=True))
+
+    # Disaggregated FSDPInference with ascend_fusion is validated.
+    good_inference = {
+        "model": {"precision": "fp32", "attn_implementation": "ascend_fusion"},
+        "fsdp_config": {
+            "strategy": "fsdp2",
+            "mixed_precision": {"param_dtype": "bf16"},
+            "amp_autocast": {"enabled": False, "precision": "fp16"},
+        },
+    }
+    cfg_mod.validate_cfg(_make_cfg(actor_attn="sdpa", inference_cfg=good_inference))
+
+    bad_inf_precision = copy.deepcopy(good_inference)
+    bad_inf_precision["fsdp_config"]["mixed_precision"]["param_dtype"] = "fp32"
+    with pytest.raises(ValueError, match="inference.model.attn_implementation"):
+        cfg_mod.validate_cfg(
+            _make_cfg(actor_attn="sdpa", inference_cfg=bad_inf_precision)
+        )
+
+    _patch_cluster({"actor": AcceleratorType.NPU, "inference": AcceleratorType.NV_GPU})
+    with pytest.raises(ValueError, match="every inference worker to run on an NPU"):
+        cfg_mod.validate_cfg(_make_cfg(actor_attn="sdpa", inference_cfg=good_inference))
+
+
+@pytest.mark.parametrize("mode", ["normal", "inference", "capture"])
+def test_ascend_attention_reuses_live_metadata_and_tracks_writes(monkeypatch, mode):
+    """The kernel receives fresh boundaries after a packed input changes."""
+    from rlinf.hybrid_engines.fsdp.ascend_attention import (
+        ascend_fusion_attention_forward,
+    )
+    from rlinf.scheduler import Worker
+
+    boundaries = []
+    masks = []
+
+    def fusion_attention(query, key, value, **kwargs):
+        boundaries.append(kwargs["actual_seq_qlen"])
+        masks.append(kwargs["atten_mask"])
+        return (query,)
+
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(npu_fusion_attention=fusion_attention)
+    )
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(is_current_stream_capturing=lambda: mode == "capture"),
+    )
+    context = torch.inference_mode if mode == "inference" else nullcontext
+    with context():
+        positions = torch.tensor([[0, 1, 0, 1]])
+        for dtype in (torch.float16, torch.bfloat16):
+            query = torch.ones(1, 2, 4, 8, dtype=dtype)
+            ascend_fusion_attention_forward(
+                None, query, query, query, None, position_ids=positions
+            )
+        positions[0, 1] = 0
+        ascend_fusion_attention_forward(
+            None, query, query, query, None, position_ids=positions
+        )
+        positions = torch.tensor([[0, 1, 2, 3]])
+        ascend_fusion_attention_forward(
+            None, query, query, query, None, position_ids=positions
+        )
+    assert boundaries == [(2, 4), (2, 4), (1, 2, 4), (4,)]
+    assert (boundaries[0] is boundaries[1]) == (mode == "normal")
+    assert all(mask is masks[0] for mask in masks)
+
+
+def test_dynamic_iterator_keeps_gloo_collectives_on_cpu(tmp_path, monkeypatch):
+    from rlinf.scheduler import Worker
+    from rlinf.utils.data_iter_utils import get_iterator_dynamic
+
+    # Gloo must not query the host's accelerator when choosing collective storage.
+    def accelerator_device():
+        raise AssertionError("Gloo must use CPU collectives")
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cuda")
+    monkeypatch.setattr(
+        Worker, "torch_platform", SimpleNamespace(current_device=accelerator_device)
+    )
+    dist.init_process_group(
+        "gloo", init_method=(tmp_path / "dynamic-gloo").as_uri(), rank=0, world_size=1
+    )
+    try:
+        batch = {"attention_mask": torch.tensor([[1, 1, 0], [1, 1, 1]])}
+        iterator, partitions, count = get_iterator_dynamic(batch, max_tokens_per_mbs=3)
+        assert count == 2
+        assert sorted(index for part in partitions for index in part) == [0, 1]
+        assert len(list(iterator)) == 2
+    finally:
+        dist.destroy_process_group()
+
+
 def test_attn_implementation_passes_through_non_flash_choices(monkeypatch):
     from rlinf.utils.attention import resolve_attn_implementation
 
@@ -3062,6 +3369,58 @@ class TestMegatronModelConfig:
                 AssertionError, match="load_mtp|mtp_loss_scaling_factor"
             ):
                 validate_megatron_cfg(cfg)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_ascend_attention_matches_separate_causal_sequences(dtype, monkeypatch):
+    """Check packed NPU outputs and gradients against independent CPU attention."""
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("Ascend NPU required")
+    from rlinf.hybrid_engines.fsdp.ascend_attention import (
+        ascend_fusion_attention_forward,
+    )
+    from rlinf.scheduler import Worker
+
+    monkeypatch.setattr(Worker, "torch_platform", torch.npu)
+    generator = torch.Generator().manual_seed(1591)
+    reference = [
+        torch.randn(1, heads, 7, 64, generator=generator)
+        .to(dtype)
+        .float()
+        .requires_grad_()
+        for heads in (4, 2, 2)
+    ]
+    inputs = [
+        tensor.detach().to(device="npu", dtype=dtype).requires_grad_()
+        for tensor in reference
+    ]
+    positions = torch.tensor([[0, 1, 2, 0, 1, 2, 3]], device="npu")
+    output, _ = ascend_fusion_attention_forward(
+        None, *inputs, None, position_ids=positions
+    )
+    expected = torch.cat(
+        [
+            torch.nn.functional.scaled_dot_product_attention(
+                reference[0][:, :, start:end],
+                reference[1][:, :, start:end].repeat_interleave(2, dim=1),
+                reference[2][:, :, start:end].repeat_interleave(2, dim=1),
+                is_causal=True,
+            )
+            for start, end in ((0, 3), (3, 7))
+        ],
+        dim=2,
+    ).transpose(1, 2)
+    tolerance = 0.02 if dtype == torch.bfloat16 else 0.003
+    torch.testing.assert_close(
+        output.float().cpu(), expected, atol=tolerance, rtol=tolerance
+    )
+    output.float().square().mean().backward()
+    expected.square().mean().backward()
+    for actual, ref in zip(inputs, reference):
+        torch.testing.assert_close(
+            actual.grad.float().cpu(), ref.grad, atol=tolerance / 100, rtol=tolerance
+        )
 
 
 def test_policy_loss_spec_and_case_insensitive_lookup():

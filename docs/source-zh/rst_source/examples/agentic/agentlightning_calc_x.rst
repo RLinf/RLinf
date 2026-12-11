@@ -27,10 +27,12 @@ AgentLightning 强化学习
    .. grid-item-card:: 硬件
       :text-align: center
 
-      单节点 · 至少 1 张 40 GB GPU
+      单节点 · 至少 1 张 40 GB GPU · :ref:`昇腾 <calc-x-hardware>`
 
 | **你将完成：** 安装 Agent Lightning 依赖 → 下载模型与 ``calc_x`` 数据集 → 运行 ``rlinf train``。
 | **前置条件：** :doc:`安装与硬件参考 </rst_source/start/installation>` · 从 Google Drive 获取的 ``calc_x`` parquet 数据集。
+
+.. _calc-x-hardware:
 
 安装与运行
 ----------
@@ -39,7 +41,8 @@ AgentLightning 强化学习
 
 .. tab-set::
 
-   .. tab-item:: Qwen2.5-1.5B-Instruct
+   .. tab-item:: NVIDIA CUDA
+      :sync: cuda
 
       **1. 安装环境**
 
@@ -90,6 +93,8 @@ AgentLightning 强化学习
            data.train_data_paths='["./calc_x/train.parquet"]' \
            data.val_data_paths='["./calc_x/test.parquet"]'
 
+      使用 FSDP2 训练时，将配置名替换为 ``qwen2.5-1.5b-enginehttp-multiturn-fsdp``，模型和数据路径参数保持一致。
+
       .. dropdown:: 独立评测与 YAML 配置（可选）
 
          如需直接修改配置文件而非命令行传参，在对应 YAML 中填写 ``rollout.model.model_path``、``data.train_data_paths`` 和 ``data.val_data_paths`` 后，仅传配方名运行 ``rlinf train`` 即可。
@@ -108,10 +113,52 @@ AgentLightning 强化学习
               rollout.model.model_path=./Qwen2.5-1.5B-Instruct \
               data.val_data_paths='["./calc_x/test.parquet"]'
 
+   .. tab-item:: 华为昇腾 CANN（实验性）
+      :sync: ascend
+
+      **1. 安装环境**
+
+      .. include:: _ascend_agentic.rst
+
+      在已激活的环境中安装计算器工作流依赖：
+
+      .. code-block:: bash
+
+         UV_TORCH_BACKEND=cpu uv pip install --no-config \
+           --override requirements/agentic/sglang_0.5.12.post1_npu_overrides.txt \
+           -r requirements/agentic/agentlightning_npu.txt
+
+      在单台昇腾主机上使用所有可见 NPU 训练。共用昇腾 agentic 环境已在 8 张昇腾 910B3（每张 64 GB）上通过 Search-R1 验证；``calc_x`` 的最低显存要求和收敛效果尚未验证。
+
+      **2. 下载模型与数据**
+
+      下载基础模型，并从 `Google Drive <https://drive.google.com/file/d/1FQMyKLLd6hP9dw9rfZn1EZOWNvKaDsqw/view>`_ 下载解压 ``calc_x`` 数据集（含 ``train.parquet`` 与 ``test.parquet``）至 ``./calc_x/``：
+
+      .. code-block:: bash
+
+         hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir ./Qwen2.5-1.5B-Instruct
+
+      **3. 启动训练**
+
+      配置多进程共享单张 NPU 所需的 HCCL 环境变量，并在仓库根目录启动训练（结果保存在 ``./results``）：
+
+      .. code-block:: bash
+
+         export HCCL_INTRA_ROCE_ENABLE=1
+         export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
+         export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
+         bash examples/agent/agentlightning/calc_x/run_calc_x.sh qwen2.5-1.5b-enginehttp-multiturn-fsdp_ascend \
+           rollout.model.model_path=./Qwen2.5-1.5B-Instruct \
+           data.train_data_paths='["./calc_x/train.parquet"]' \
+           data.val_data_paths='["./calc_x/test.parquet"]' \
+           runner.output_dir=./results
+
+      确认 rollout 后正常完成 actor 更新，且 reward 与梯度范数均为有限值。
+
 可视化与结果
 ------------
 
-运行 ``tensorboard --logdir ../results`` 查看训练曲线；更多指标与 W&B/SwanLab 配置见 :doc:`训练指标 </rst_source/reference/metrics>`。
+查看训练曲线时，上述昇腾命令对应的 TensorBoard 启动命令为 ``tensorboard --logdir ./results``，CUDA 命令则对应 ``tensorboard --logdir ../results``。更多指标定义与 W&B/SwanLab 配置见 :doc:`训练指标 </rst_source/reference/metrics>`。
 
 以下为一次 ``calc_x`` 运行的指标曲线示例（结果会随配置与随机种子变化）：
 

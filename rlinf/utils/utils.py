@@ -33,6 +33,16 @@ from rlinf.scheduler import Worker
 from rlinf.utils.metric_utils import compute_loss_mask
 
 
+def get_current_device() -> torch.device:
+    """Return the worker's assigned accelerator device, or CPU without one."""
+    if Worker.torch_device_type in (None, "cpu"):
+        return torch.device("cpu")
+    current = Worker.torch_platform.current_device()
+    if isinstance(current, (str, torch.device)):
+        return torch.device(current)
+    return torch.device(Worker.torch_device_type, current)
+
+
 def clear_memory(sync=True):
     if sync:
         Worker.torch_platform.synchronize()

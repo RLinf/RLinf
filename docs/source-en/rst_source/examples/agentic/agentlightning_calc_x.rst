@@ -27,10 +27,12 @@ Overview
    .. grid-item-card:: Hardware
       :text-align: center
 
-      1 node · ≥ 1×40 GB GPU
+      1 node · ≥ 1×40 GB GPU · :ref:`Ascend <calc-x-hardware>`
 
 | **What you'll do:** install Agent Lightning deps → download model and ``calc_x`` dataset → launch ``rlinf train``.
 | **Prerequisites:** :doc:`Installation & Hardware </rst_source/start/installation>` · ``calc_x`` parquet files from Google Drive.
+
+.. _calc-x-hardware:
 
 Setup and Run
 -------------
@@ -39,7 +41,8 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
 .. tab-set::
 
-   .. tab-item:: Qwen2.5-1.5B-Instruct
+   .. tab-item:: NVIDIA CUDA
+      :sync: cuda
 
       **1. Install**
 
@@ -90,6 +93,8 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
            data.train_data_paths='["./calc_x/train.parquet"]' \
            data.val_data_paths='["./calc_x/test.parquet"]'
 
+      For FSDP2 training, use ``qwen2.5-1.5b-enginehttp-multiturn-fsdp`` as the configuration name with the same model and data overrides.
+
       .. dropdown:: Standalone evaluation and YAML configuration (optional)
 
          To persist paths directly in the YAML instead of passing CLI overrides, update ``rollout.model.model_path``, ``data.train_data_paths``, and ``data.val_data_paths``, then run ``rlinf train`` with the recipe name alone.
@@ -108,10 +113,52 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
               rollout.model.model_path=./Qwen2.5-1.5B-Instruct \
               data.val_data_paths='["./calc_x/test.parquet"]'
 
+   .. tab-item:: Huawei Ascend CANN (Experimental)
+      :sync: ascend
+
+      **1. Install**
+
+      .. include:: _ascend_agentic.rst
+
+      Install the calculator workflow dependencies in the active environment:
+
+      .. code-block:: bash
+
+         UV_TORCH_BACKEND=cpu uv pip install --no-config \
+           --override requirements/agentic/sglang_0.5.12.post1_npu_overrides.txt \
+           -r requirements/agentic/agentlightning_npu.txt
+
+      Training runs on one Ascend node using all visible NPUs. The shared Ascend agentic runtime is verified on 8×910B3 (64 GB each) with Search-R1; minimum NPU memory and convergence for ``calc_x`` remain unverified.
+
+      **2. Download**
+
+      Download the base model, then download and extract the ``calc_x`` dataset (``train.parquet`` and ``test.parquet``) from `Google Drive <https://drive.google.com/file/d/1FQMyKLLd6hP9dw9rfZn1EZOWNvKaDsqw/view>`_ into ``./calc_x/``:
+
+      .. code-block:: bash
+
+         hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir ./Qwen2.5-1.5B-Instruct
+
+      **3. Launch**
+
+      Export the HCCL settings for multi-process NPU sharing and launch from the repository root (results save to ``./results``):
+
+      .. code-block:: bash
+
+         export HCCL_INTRA_ROCE_ENABLE=1
+         export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
+         export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
+         bash examples/agent/agentlightning/calc_x/run_calc_x.sh qwen2.5-1.5b-enginehttp-multiturn-fsdp_ascend \
+           rollout.model.model_path=./Qwen2.5-1.5B-Instruct \
+           data.train_data_paths='["./calc_x/train.parquet"]' \
+           data.val_data_paths='["./calc_x/test.parquet"]' \
+           runner.output_dir=./results
+
+      Confirm that rollout is followed by actor updates with finite reward and gradient-norm metrics.
+
 Visualization and Results
 -------------------------
 
-Track reward and training progress in TensorBoard (``tensorboard --logdir ../results``), or see :doc:`Training metrics </rst_source/reference/metrics>` for W&B/SwanLab and metric definitions.
+To view training curves in TensorBoard, run ``tensorboard --logdir ./results`` for the Ascend command above or ``tensorboard --logdir ../results`` for the CUDA commands. See :doc:`Training metrics </rst_source/reference/metrics>` for W&B/SwanLab configuration and metric definitions.
 
 Example metric curves from a ``calc_x`` run (curves vary by config and random seed):
 

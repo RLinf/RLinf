@@ -27,7 +27,7 @@ Overview
    .. grid-item-card:: Hardware
       :text-align: center
 
-      8×H100 · 8×A100 · 2×8 A100
+      8×H100 · 8×A100 · 2×8 A100 · :ref:`Ascend <searchr1-hardware>`
 
 | **What you'll do:** start the local Wiki-2018 retriever → install & download → launch ``rlinf train`` → monitor reward and step time.
 | **Prerequisites:** :doc:`Installation & Hardware </rst_source/start/installation>` · :doc:`Multi-node guide </rst_source/guides/multi_node>` (2-node runs) · :doc:`Async Agentic RL </rst_source/guides/async_agentic>` (async tuning).
@@ -36,6 +36,8 @@ Overview
 .. _searchr1-retriever:
 .. _searchr1-glm:
 .. _searchr1-async:
+
+.. _searchr1-hardware:
 
 Setup and Run
 -------------
@@ -238,6 +240,41 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
          **Resume:** checkpoints save the dataloader position to ``data/data.pt`` and skip prompts already issued before saving (192 on the default Qwen config: 128 in-flight/buffered + 64 prefetched).
 
          **Limitations:** requires a Megatron or FSDP actor, multi-turn agent loop, SGLang server backend, and disaggregated placement; uses rollout logprobs directly (``algorithm.recompute_logprobs: False``); monitor ``dropped_groups`` when enabling ``reject_equal_reward`` (``max_dropped_groups_per_step`` defaults to 10 × batch size).
+
+   .. tab-item:: Huawei Ascend CANN (Experimental)
+      :sync: ascend
+
+      **1. Install**
+
+      .. include:: ../_ascend_agentic.rst
+
+      Use one node with 8 Ascend 910B3 NPUs (64 GB each). The verified configuration uses a rollout batch of 32 and runs three training steps; convergence and the default batch of 512 remain unverified.
+
+      **2. Download and Prepare Retrieval**
+
+      Download the model and training data:
+
+      .. code-block:: bash
+
+         hf download Qwen/Qwen2.5-3B-Instruct --local-dir ./Qwen2.5-3B-Instruct
+         hf download --repo-type dataset RLinf/Search-R1-Data --local-dir ./Search-R1-Data
+
+      Follow :ref:`the local retriever setup <searchr1-retriever>` to deploy Qdrant retrieval on a separate host with NVIDIA GPUs or Ascend NPUs, or use an existing endpoint reachable from the training workers.
+
+      **3. Launch**
+
+      Launch ``examples/agent/searchr1/config/train_qwen2.5_ascend.yaml`` from the repository root, replacing ``<server_ip>:8000`` with your retriever address:
+
+      .. code-block:: bash
+
+         bash examples/agent/searchr1/run_train_ascend.sh train_qwen2.5_ascend \
+           rollout.model.model_path=./Qwen2.5-3B-Instruct \
+           'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
+           tools.search.server_addr=<server_ip>:8000
+
+      .. note::
+
+         To run the verified three-step check on 8×910B3 before full training, append ``data.rollout_batch_size=32 runner.max_steps=3 runner.val_check_interval=-1 runner.save_interval=-1``. A passing check completes three rollout/training steps and six actor updates with finite reward and gradient-norm metrics; check memory use for your batch size before removing the step limit.
 
 Visualization and Results
 -------------------------

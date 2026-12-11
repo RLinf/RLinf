@@ -176,6 +176,7 @@ jobs:
               - 'tests/unit_tests/test_agentic_tokenizer.py'
               - 'tests/unit_tests/mock_sglang_server.py'
               - '.github/workflows/agent-e2e-tests.yml'
+              - '.github/scripts/ascend_ci_workspace.sh'
             sft_filter: &sft
               - *shared
               - 'rlinf/workers/sft/**'
