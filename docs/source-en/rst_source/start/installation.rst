@@ -111,7 +111,7 @@ Pass any of the values below to ``--model``, ``--env``, ``--engine``, or ``--pla
    * - ``--env`` (:doc:`Real Robots <../examples/real_world_index>`)
      - ``arx5``, ``dosw1``, ``dummy``, ``franka``, ``franka-ros``, ``gim_arm``, ``lekiwi``, ``piper``, ``so101``, ``ur5e``, ``xsquare_turtle2``, ``yam`` (Robbyant R2 uses RFrame and ROS 2 rather than an ``rlinf install --env`` target; see :doc:`../examples/embodied/r2`)
    * - ``--engine``
-     - ``sglang`` (default for ``agentic``), ``vllm`` (``agentic``), ``phyai`` (``embodied`` with ``--model openpi --env libero``)
+     - ``sglang`` (default for ``agentic``), ``vllm`` (``agentic``), ``phyai`` (``embodied`` with ``--model openpi --env libero``), ``duort`` (``embodied`` with ``--model openpi``; see :doc:`../guides/rollout-engines/duort`)
    * - ``--platform``
      - ``nvidia`` (default), ``amd``, ``ascend``, ``musa``, ``kunlun``, ``biren``, ``metax`` (Intel XPU uses a PyTorch XPU environment rather than a ``--platform`` flag; see :ref:`the hardware matrix <model-hardware-support>`)
 

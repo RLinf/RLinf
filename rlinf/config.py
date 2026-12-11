@@ -2120,6 +2120,117 @@ def validate_embodied_cfg(cfg):
                 "Expected a finite, non-negative actor.model.openpi.noise_level "
                 f"for PhyAI training, got {noise_level}."
             )
+    elif rollout_backend == "duort":
+        assert model_type == SupportedModel.OPENPI, (
+            "Expected model_type='openpi' for rollout_backend='duort', "
+            f"got {model_cfg.model_type!r}."
+        )
+        openpi_cfg = model_cfg.get("openpi", {})
+        assert model_cfg.get("pi05", True), (
+            "Expected model.pi05=True for rollout_backend='duort', "
+            f"got {model_cfg.get('pi05')!r}."
+        )
+        assert not model_cfg.get("is_lora", False), (
+            "Expected model.is_lora=False for rollout_backend='duort', "
+            f"got {model_cfg.get('is_lora')!r}."
+        )
+        for flag in ("is_nft", "short_memory", "use_rlt", "rtc_enabled", "pcd"):
+            assert not openpi_cfg.get(flag, False), (
+                f"Expected model.openpi.{flag}=False for rollout_backend='duort', "
+                f"got {openpi_cfg.get(flag)!r}."
+            )
+        assert openpi_cfg.get("config_name", ""), (
+            "Expected a non-empty model.openpi.config_name for "
+            f"rollout_backend='duort', got {openpi_cfg.get('config_name')!r}."
+        )
+        for field, expected in (
+            ("paligemma_variant", "gemma_2b"),
+            ("action_expert_variant", "gemma_300m"),
+        ):
+            configured = openpi_cfg.get(field, expected)
+            assert configured == expected, (
+                f"Expected model.openpi.{field}={expected!r} for "
+                f"rollout_backend='duort', got {configured!r}."
+            )
+        num_images = openpi_cfg.get("num_images_in_input", 3)
+        assert 1 <= num_images <= 3, (
+            "Expected model.openpi.num_images_in_input in [1, 3] for "
+            f"rollout_backend='duort', got {num_images}."
+        )
+        action_chunk = openpi_cfg.get("action_chunk", model_cfg.num_action_chunks)
+        assert action_chunk == model_cfg.num_action_chunks, (
+            "Expected model.openpi.action_chunk to match model.num_action_chunks "
+            f"({model_cfg.num_action_chunks}), got {action_chunk}."
+        )
+        action_env_dim = openpi_cfg.get("action_env_dim", model_cfg.action_dim)
+        assert action_env_dim == model_cfg.action_dim, (
+            "Expected model.openpi.action_env_dim to match model.action_dim "
+            f"({model_cfg.action_dim}), got {action_env_dim}."
+        )
+        duort_cfg = cfg.rollout.get("duort", {})
+        fast_precision = duort_cfg.get("fast_precision", "bf16")
+        assert fast_precision in {"bf16", "fp8"}, (
+            "Expected rollout.duort.fast_precision in {'bf16', 'fp8'}, "
+            f"got {fast_precision!r}."
+        )
+        max_batch_size = duort_cfg.get("max_batch_size")
+        if max_batch_size is not None:
+            assert (
+                isinstance(max_batch_size, int)
+                and not isinstance(max_batch_size, bool)
+                and max_batch_size > 0
+            ), (
+                "Expected positive int or None for rollout.duort.max_batch_size, "
+                f"got {max_batch_size!r}."
+            )
+        fast_rate_hz = float(duort_cfg.get("fast_rate_hz", 20.0))
+        deadline_ms = float(duort_cfg.get("deadline_ms", 35.0))
+        assert fast_rate_hz > 0 and 0 < deadline_ms <= 1000.0 / fast_rate_hz, (
+            "Expected fast_rate_hz > 0 and 0 < deadline_ms <= 1000 / fast_rate_hz, "
+            f"got fast_rate_hz={fast_rate_hz}, deadline_ms={deadline_ms}."
+        )
+        if cfg.runner.get("rtc", {}).get("enabled", False):
+            rtc_eval = (
+                bool(cfg.runner.get("only_eval", False))
+                and cfg.runner.get("task_type") == "embodied_eval"
+            )
+            assert rtc_eval, (
+                "runner.rtc.enabled=True for rollout_backend='duort' requires "
+                "runner.only_eval=True and runner.task_type='embodied_eval'."
+            )
+        if not only_eval:
+            loss_type = algorithm_cfg.get("loss_type")
+            assert loss_type in {"actor", "actor_critic"}, (
+                "Expected algorithm.loss_type in {'actor', 'actor_critic'} for "
+                f"rollout_backend='duort', got {loss_type!r}."
+            )
+            assert algorithm_cfg.get("adv_type") != "opd", (
+                "Expected algorithm.adv_type != 'opd' for "
+                f"rollout_backend='duort', got {algorithm_cfg.get('adv_type')!r}."
+            )
+            assert cfg.weight_syncer.get("type") == "bucket", (
+                "Expected weight_syncer.type='bucket' for "
+                f"rollout_backend='duort', got {cfg.weight_syncer.get('type')!r}."
+            )
+            if model_cfg.get("add_value_head", False):
+                assert openpi_cfg.get("value_after_vlm", False), (
+                    "Expected actor.model.openpi.value_after_vlm=True for "
+                    "DuoRT training with add_value_head=True."
+                )
+                assert openpi_cfg.get("value_vlm_mode", "mean_token") == "mean_token", (
+                    "Expected actor.model.openpi.value_vlm_mode='mean_token' "
+                    "for DuoRT training."
+                )
+            noise_method = openpi_cfg.get("noise_method", "flow_ode")
+            assert noise_method in {"flow_ode", "flow_sde"}, (
+                "Expected actor.model.openpi.noise_method in "
+                f"{{'flow_ode', 'flow_sde'}}, got {noise_method!r}."
+            )
+            noise_level = float(openpi_cfg.get("noise_level", 0.0))
+            assert math.isfinite(noise_level) and noise_level >= 0, (
+                "Expected a finite, non-negative actor.model.openpi.noise_level, "
+                f"got {noise_level}."
+            )
     with open_dict(cfg):
         cfg.runner.val_check_interval = cfg.runner.get("val_check_interval", -1)
     enable_eval = cfg.runner.val_check_interval > 0 or only_eval

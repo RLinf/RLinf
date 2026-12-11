@@ -26,7 +26,7 @@ Where Are You in Your Run?
      - Async Agentic RL admission & staleness tuning, session server data plane, OpenAI chat endpoint
      - :doc:`Agentic Workflows <agent-workflows/index>`
    * - Switch or serve a dedicated rollout engine
-     - SGLang & vLLM versions, SGLang server, HTTP inference client, PhyAI, ApxInf
+     - SGLang & vLLM versions, SGLang server, HTTP inference client, PhyAI, DuoRT, ApxInf
      - :doc:`Rollout Backends <rollout-engines/index>`
 
 .. grid:: 1 2 2 2
@@ -60,6 +60,6 @@ Where Are You in Your Run?
       :link: rollout-engines/index
       :link-type: doc
 
-      Choose SGLang or vLLM versions, run SGLang servers and HTTP clients, or accelerate embodied rollout with PhyAI and ApxInf.
+      Choose SGLang or vLLM versions, run SGLang servers and HTTP clients, or accelerate embodied rollout with PhyAI, DuoRT, and ApxInf.
 
 Looking for teleoperation, data collection, or two-node robot launch? See :doc:`Real-World Workflows <../examples/real_world_workflows_index>`.

@@ -1,0 +1,15 @@
+# Default runtime configuration for the DuoRT dual-system rollout backend.
+#
+# For on-policy PPO / Flow-GRPO training, keep fast_precision='bf16' so rollout
+# transition likelihoods stay aligned with the BF16 FSDP actor. Switch to 'fp8'
+# on Ada/Hopper GPUs for high-throughput evaluation or off-policy data collection.
+
+max_batch_size: null
+slow_batch_size: 8
+max_slice_ms: null
+fast_precision: bf16
+slow_rate_hz: 5.0
+fast_rate_hz: 20.0
+deadline_ms: 35.0
+compile_fast: True
+rtc_async_slow: False

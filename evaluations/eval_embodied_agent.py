@@ -106,6 +106,24 @@ def main(cfg) -> None:
             name=cfg.rollout.group_name,
             placement_strategy=rollout_placement,
         )
+    elif rollout_backend == "duort":
+        from rlinf.workers.rollout.duort import (
+            DuoRTRolloutWorker,
+            RTCDuoRTRolloutWorker,
+        )
+
+        if cfg.runner.get("rtc", {}).get("enabled", False):
+            from rlinf.workers.env.rtc_env_worker import RTCEnvWorker
+
+            env_worker_cls = RTCEnvWorker
+            duort_worker_cls = RTCDuoRTRolloutWorker
+        else:
+            duort_worker_cls = DuoRTRolloutWorker
+        rollout_group = duort_worker_cls.create_group(cfg).launch(
+            cluster,
+            name=cfg.rollout.group_name,
+            placement_strategy=rollout_placement,
+        )
     else:
         raise ValueError(f"Unsupported rollout backend: {rollout_backend}")
     # Create env worker group

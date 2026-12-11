@@ -161,6 +161,10 @@ def main(cfg) -> None:
         from rlinf.workers.rollout.phyai import PhyAIRolloutWorker
 
         rollout_worker_cls = PhyAIRolloutWorker
+    elif rollout_backend == "duort":
+        from rlinf.workers.rollout.duort import DuoRTRolloutWorker
+
+        rollout_worker_cls = DuoRTRolloutWorker
     elif rollout_backend == "huggingface" and cfg.algorithm.loss_type == "supermimic":
         from rlinf.workers.rollout.hf.supermimic_rollout_worker import (
             SuperMimicRolloutWorker,
@@ -185,7 +189,7 @@ def main(cfg) -> None:
             rollout_worker_cls = MultiStepRolloutWorker
     else:
         raise ValueError(
-            "Expected rollout.rollout_backend 'huggingface' or 'phyai' for "
+            "Expected rollout.rollout_backend 'huggingface', 'phyai', or 'duort' for "
             f"embodied training, got {rollout_backend!r}."
         )
     rollout_group = rollout_worker_cls.create_group(cfg).launch(
