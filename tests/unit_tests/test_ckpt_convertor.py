@@ -1197,7 +1197,7 @@ def test_load_model_for_conversion_and_hf_auto_model_resolution(monkeypatch):
     assert called == ["image_text"]
     assert builtin_model.kind == "image_text"
 
-    # 3. trust_remote_code=False ignores auto_map and falls back to AutoModelForCausalLM.
+    # 3. trust_remote_code=False ignores auto_map; explicit None defaults to True.
     class _IgnoredRemoteConfig:
         auto_map = {"AutoModelForImageTextToText": "modeling_custom.CustomVLM"}
 
@@ -1212,30 +1212,63 @@ def test_load_model_for_conversion_and_hf_auto_model_resolution(monkeypatch):
     assert called == ["causal"]
     assert no_remote_model.kwargs["trust_remote_code"] is False
 
-    # 4. transformers >= 5 (AutoModelForVision2Seq removed): dynamic module resolution fallback.
+    called.clear()
+    null_remote_cfg = OmegaConf.create({**model_cfg, "trust_remote_code": None})
+    null_remote_model = _load_model_for_conversion(null_remote_cfg)
+    assert called == ["image_text"]
+    assert null_remote_model.kwargs["trust_remote_code"] is True
+
+    # 4. transformers >= 5 (AutoModelForVision2Seq removed): dynamic module resolution
+    # must win over AutoModel when both exist in auto_map, and instantiate directly in
+    # target dtype without leaking default dtype.
+    observed_init_dtypes: list[torch.dtype] = []
+
     class _DynVision2Seq(torch.nn.Module):
         def __init__(self, config):
             super().__init__()
+            observed_init_dtypes.append(torch.get_default_dtype())
             self.config = config
-            self.weight = torch.nn.Parameter(torch.ones(2, 2, dtype=torch.float32))
+            self.weight = torch.nn.Parameter(torch.ones(2, 2))
 
-    class _LegacyV2SConfig:
-        auto_map = {"AutoModelForVision2Seq": "modeling_custom.CustomVision2Seq"}
+    class _LegacyV2SWithBaseConfig:
+        auto_map = {
+            "AutoModel": "modeling_custom.CustomBaseModel",
+            "AutoModelForVision2Seq": "modeling_custom.CustomVision2Seq",
+        }
+
+    class _NullV2SEntryConfig:
+        auto_map = {
+            "AutoModelForVision2Seq": None,
+            "AutoModelForCausalLM": "modeling_custom.CustomCausal",
+        }
 
     monkeypatch.setattr(transformers, "AutoModelForVision2Seq", None, raising=False)
     monkeypatch.setattr(
         transformers.AutoConfig,
         "from_pretrained",
-        staticmethod(lambda path, trust_remote_code=True: _LegacyV2SConfig()),
+        staticmethod(lambda path, trust_remote_code=True: _LegacyV2SWithBaseConfig()),
     )
     monkeypatch.setattr(
         dyn_mod,
         "get_class_from_dynamic_module",
         lambda class_ref, model_path: _DynVision2Seq,
     )
+    prev_default = torch.get_default_dtype()
     dyn_model = _load_model_for_conversion(model_cfg)
     assert isinstance(dyn_model, _DynVision2Seq)
+    assert observed_init_dtypes == [torch.bfloat16]
     assert dyn_model.weight.dtype == torch.bfloat16
+    assert torch.get_default_dtype() == prev_default
+
+    called.clear()
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        staticmethod(lambda path, trust_remote_code=True: _NullV2SEntryConfig()),
+    )
+    null_entry_model = _load_model_for_conversion(model_cfg)
+    assert called == ["causal"]
+    assert null_entry_model.kind == "causal"
 
     # 5. HF fallback rejects is_lora=True cleanly instead of crashing on merge_and_unload.
     lora_cfg = OmegaConf.create({**model_cfg, "is_lora": True})

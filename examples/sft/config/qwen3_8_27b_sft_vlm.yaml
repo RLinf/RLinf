@@ -69,6 +69,7 @@ actor:
     model_type: "qwen3_8"
     precision: "bf16"
     model_path: "/path/to/Qwen3.8-27B" # https://huggingface.co/Qwen/Qwen3.8-27B
+    is_lora: False
     trust_remote_code: True
 
   optim:

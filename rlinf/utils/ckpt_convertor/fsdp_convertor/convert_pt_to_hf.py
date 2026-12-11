@@ -354,7 +354,10 @@ def _load_model_for_conversion(model_cfg: DictConfig):
 
     from transformers import AutoConfig
 
-    trust_remote_code = bool(model_cfg.get("trust_remote_code", True))
+    raw_trust_remote_code = model_cfg.get("trust_remote_code", None)
+    trust_remote_code = (
+        True if raw_trust_remote_code is None else bool(raw_trust_remote_code)
+    )
     hf_config = AutoConfig.from_pretrained(
         model_cfg.model_path, trust_remote_code=trust_remote_code
     )
@@ -370,7 +373,13 @@ def _load_model_for_conversion(model_cfg: DictConfig):
             torch_dtype=dtype,
             trust_remote_code=trust_remote_code,
         )
-    model = auto_model_cls(hf_config)
+    prev_dtype = torch.get_default_dtype()
+    if dtype is not None:
+        torch.set_default_dtype(dtype)
+    try:
+        model = auto_model_cls(hf_config)
+    finally:
+        torch.set_default_dtype(prev_dtype)
     if dtype is not None:
         model = model.to(dtype=dtype)
     return model

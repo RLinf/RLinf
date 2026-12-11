@@ -15,17 +15,12 @@
 import json
 import logging
 import os
-from contextlib import nullcontext
 from typing import Any
 
 import torch
 from omegaconf import DictConfig
 
 from rlinf.config import SupportedModel
-from rlinf.hybrid_engines.fsdp.activation_offload import (
-    PinnedActivationPool,
-    activation_cpu_offload_context,
-)
 from rlinf.hybrid_engines.fsdp.fp32_head import (
     forward_chunked_fp32_ce_loss,
     resolve_chunked_fp32_lm_head,
@@ -44,42 +39,22 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         SupportedModel.QWEN3_5,
         SupportedModel.QWEN3_8,
     )
+    _fp32_head_resolved: bool = False
+    _fp32_lm_head: torch.nn.Linear | None = None
 
     def __init__(self, cfg: DictConfig):
-        self._eval_mode = str(cfg.actor.get("eval_mode", "generate")).lower()
-        if self._eval_mode not in ("loss", "generate"):
-            raise ValueError(
-                f"Unsupported actor.eval_mode={self._eval_mode!r}; "
-                "expected 'loss' or 'generate'."
-            )
-        fsdp_cfg = cfg.actor.get("fsdp_config", {})
-        self._activation_cpu_offload = bool(
-            fsdp_cfg.get("activation_cpu_offload", False)
+        raw_eval_mode = cfg.actor.get("eval_mode", None)
+        self._eval_mode = (
+            "generate" if raw_eval_mode is None else str(raw_eval_mode)
+        ).lower()
+        raw_eval_max_new_tokens = cfg.actor.get("eval_max_new_tokens", None)
+        self._eval_max_new_tokens = (
+            128 if raw_eval_max_new_tokens is None else int(raw_eval_max_new_tokens)
         )
-        fsdp_strategy = str(fsdp_cfg.get("strategy", "fsdp"))
-        if self._activation_cpu_offload and fsdp_strategy != "fsdp2":
-            raise ValueError(
-                "actor.fsdp_config.activation_cpu_offload=True requires "
-                f"strategy='fsdp2', got {fsdp_strategy!r}."
-            )
         self._use_fp32_head = bool(cfg.actor.get("use_fp32_head", False))
-        self._eval_max_new_tokens = int(cfg.actor.get("eval_max_new_tokens", 128))
-        self._activation_offload_pool: PinnedActivationPool | None = None
+        self._fp32_head_resolved = False
+        self._fp32_lm_head = None
         super().__init__(cfg)
-
-    def _clear_activation_offload_pool(self) -> None:
-        if self._activation_offload_pool is not None:
-            self._activation_offload_pool.clear()
-
-    def _activation_offload_context(self):
-        if not (self._activation_cpu_offload and torch.is_grad_enabled()):
-            return nullcontext()
-        if self._activation_offload_pool is None:
-            self._activation_offload_pool = PinnedActivationPool()
-        return activation_cpu_offload_context(
-            enabled=True,
-            pinned_pool=self._activation_offload_pool,
-        )
 
     def _prepare_multi_modal_inputs(
         self, raw_mm: dict[str, Any] | None
@@ -107,12 +82,7 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         with open(os.path.join(save_path, "data_state.json"), "w") as f:
             json.dump(state, f)
 
-    def offload_param_and_grad(self, offload_grad: bool = False) -> None:
-        self._clear_activation_offload_pool()
-        super().offload_param_and_grad(offload_grad=offload_grad)
-
     def save_checkpoint(self, save_path: str, step: int = 0):
-        self._clear_activation_offload_pool()
         super().save_checkpoint(save_path, step)
         if self._rank == 0:
             self._save_data_state(save_path)
@@ -152,9 +122,11 @@ class FSDPVlmSftWorker(FSDPSftWorker):
     def build_tokenizer(self):
         from transformers import AutoTokenizer
 
+        raw_trust = self.cfg.actor.model.get("trust_remote_code", None)
+        trust_remote_code = True if raw_trust is None else bool(raw_trust)
         tokenizer = AutoTokenizer.from_pretrained(
             self.cfg.actor.model.model_path,
-            trust_remote_code=self.cfg.actor.model.get("trust_remote_code", True),
+            trust_remote_code=trust_remote_code,
         )
         # set the padding side to left for the tokenizer, QWEN 2.5 VL just use left padding
         tokenizer.padding_side = "left"
@@ -228,11 +200,11 @@ class FSDPVlmSftWorker(FSDPSftWorker):
             )
 
     def run_eval(self):
+        self.clear_activation_offload_pool()
         if self._eval_mode != "loss":
             return super().run_eval()
 
         assert self.eval_data_loader is not None, "eval_data_loader is not set"
-        self._clear_activation_offload_pool()
         eval_data_iter = iter(self.eval_data_loader)
         with self.worker_timer():
             self.model.eval()
@@ -251,8 +223,14 @@ class FSDPVlmSftWorker(FSDPSftWorker):
                 },
                 op=torch.distributed.ReduceOp.SUM,
             )
+            if reduced["valid_tokens"] <= 0.0:
+                self.log_warning(
+                    "VLM SFT eval_mode='loss' found zero valid target tokens across "
+                    "the evaluation split; reporting eval_loss=nan."
+                )
+                return {"eval_loss": float("nan")}
             return {
-                "eval_loss": reduced["loss_sum"] / max(1.0, reduced["valid_tokens"]),
+                "eval_loss": reduced["loss_sum"] / reduced["valid_tokens"],
             }
 
     def get_eval_model_output(self, batch: dict[str, Any]):
@@ -304,6 +282,20 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         # eval model return the correct number of answers
         return correct
 
+    def _get_fp32_lm_head(self) -> torch.nn.Linear | None:
+        if not self._use_fp32_head:
+            return None
+        if not self._fp32_head_resolved:
+            self._fp32_lm_head = resolve_chunked_fp32_lm_head(self.model)
+            self._fp32_head_resolved = True
+            if self._fp32_lm_head is None:
+                self.log_warning(
+                    "actor.use_fp32_head=True was requested, but the model's "
+                    "output head is not eligible for chunked FP32 CE; falling "
+                    "back to standard full-logit loss."
+                )
+        return self._fp32_lm_head
+
     def _forward_train_loss(self, batch: dict[str, Any]) -> tuple[torch.Tensor, int]:
         input_ids = batch["prompt"].to(self.device)
         attention_mask = batch["attention_mask"].to(self.device, dtype=torch.long)
@@ -317,10 +309,8 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         labels = labels.masked_fill(label_mask, -100)
         valid_tokens = int((labels[:, 1:] != -100).sum().item())
 
-        lm_head = (
-            resolve_chunked_fp32_lm_head(self.model) if self._use_fp32_head else None
-        )
-        with self.amp_context, self._activation_offload_context():
+        lm_head = self._get_fp32_lm_head()
+        with self.amp_context, self.activation_offload_context():
             if lm_head is not None:
                 loss = forward_chunked_fp32_ce_loss(
                     self.model,

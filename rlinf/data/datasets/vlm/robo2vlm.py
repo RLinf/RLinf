@@ -126,8 +126,12 @@ class Robo2VLMSFTDataset(Robo2VLMDataset):
     ) -> None:
         super().__init__(data_paths, config, tokenizer, eval_dataset)
         self.apply_chat_template = config.data.apply_chat_template
-        self.eval_mode = str(config.actor.get("eval_mode", "generate")).lower()
-        self.trust_remote_code = bool(config.actor.model.get("trust_remote_code", True))
+        raw_eval_mode = config.actor.get("eval_mode", None)
+        self.eval_mode = (
+            "generate" if raw_eval_mode is None else str(raw_eval_mode)
+        ).lower()
+        raw_trust = config.actor.model.get("trust_remote_code", None)
+        self.trust_remote_code = True if raw_trust is None else bool(raw_trust)
 
     def _process_raw_record(self, raw: dict[str, Any], idx: int) -> DatasetItem:
         images = self.get_image_list(raw)
@@ -306,33 +310,24 @@ class Robo2VLMSFTDataset(Robo2VLMDataset):
             # for generate eval mode, feed only the prompt without the assistant answer
             input_ids = label_prompt_inputs.pop("input_ids")
             attention_mask = label_prompt_inputs.pop("attention_mask")
+            label_prompt_inputs.pop("token_type_ids", None)
             label_mask = attention_mask
         else:
             # for train or loss-eval mode, keep the full prompt + answer with prompt masked
             input_ids = prompt_inputs.pop("input_ids")
             attention_mask = prompt_inputs.pop("attention_mask")
-            label_ids_raw = label_prompt_inputs.pop("input_ids", None)
+            prompt_inputs.pop("token_type_ids", None)
+            label_ids = label_prompt_inputs.pop("input_ids")
             label_attn = label_prompt_inputs.pop("attention_mask")
-            prompt_ids_flat = (
-                input_ids.reshape(-1)
-                if isinstance(input_ids, torch.Tensor)
-                else torch.as_tensor(input_ids, dtype=torch.long).reshape(-1)
-            )
-            if label_ids_raw is not None:
-                label_ids_flat = (
-                    label_ids_raw.reshape(-1)
-                    if isinstance(label_ids_raw, torch.Tensor)
-                    else torch.as_tensor(label_ids_raw, dtype=torch.long).reshape(-1)
-                )
-                limit = min(int(prompt_ids_flat.numel()), int(label_ids_flat.numel()))
-                prefix_len = 0
-                while prefix_len < limit and int(prompt_ids_flat[prefix_len]) == int(
-                    label_ids_flat[prefix_len]
-                ):
-                    prefix_len += 1
-                label_mask = torch.ones((1, prefix_len), dtype=label_attn.dtype)
-            else:
-                label_mask = label_attn[..., : int(prompt_ids_flat.numel())]
+            prompt_ids_flat = input_ids.reshape(-1)
+            label_ids_flat = label_ids.reshape(-1)
+            limit = min(int(prompt_ids_flat.numel()), int(label_ids_flat.numel()))
+            prefix_len = 0
+            while prefix_len < limit and int(prompt_ids_flat[prefix_len]) == int(
+                label_ids_flat[prefix_len]
+            ):
+                prefix_len += 1
+            label_mask = torch.ones((1, prefix_len), dtype=label_attn.dtype)
 
         if isinstance(input_ids, torch.Tensor):
             if input_ids.dim() == 2 and input_ids.size(0) == 1:

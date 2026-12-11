@@ -845,6 +845,15 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
                 "fsdp_config.strategy='fsdp2' (FSDP1 FlatParameter views would be "
                 f"offloaded as activations); got strategy={cfg.fsdp_config.strategy!r}."
             )
+        if (
+            bool(cfg.get("use_fp32_head", False))
+            and cfg.fsdp_config.strategy == "fsdp"
+            and not cfg.fsdp_config.use_orig_params
+        ):
+            raise ValueError(
+                "actor.use_fp32_head=True with fsdp_config.strategy='fsdp' "
+                "requires fsdp_config.use_orig_params=True (or strategy='fsdp2')."
+            )
 
         assert cfg.fsdp_config.backward_prefetch in [
             None,
@@ -2760,6 +2769,24 @@ def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
                     f"Unsupported actor.eval_mode={eval_mode!r}; "
                     "expected 'loss' or 'generate'."
                 )
+            if normalized_eval_mode == "loss" and (
+                cfg.actor.get("training_backend", "fsdp") != "fsdp"
+                or cfg.data.get("type", None) != "vlm"
+            ):
+                raise ValueError(
+                    "actor.eval_mode='loss' is only supported for FSDP VLM SFT "
+                    f"(got training_backend={cfg.actor.get('training_backend')!r}, "
+                    f"data.type={cfg.data.get('type', None)!r})."
+                )
+        if bool(cfg.actor.get("use_fp32_head", False)) and (
+            cfg.actor.get("training_backend", "fsdp") != "fsdp"
+            or cfg.data.get("type", None) != "vlm"
+        ):
+            raise ValueError(
+                "actor.use_fp32_head=True is only supported for FSDP VLM SFT "
+                f"(got training_backend={cfg.actor.get('training_backend')!r}, "
+                f"data.type={cfg.data.get('type', None)!r})."
+            )
 
         model_type = cfg.actor.model.get("model_type", None)
         if SupportedModel(model_type) == SupportedModel.OPENPI:
@@ -3866,6 +3893,15 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
             f"actor.global_batch_size ({cfg.actor.global_batch_size}) must be divisible by (actor.micro_batch_size ({cfg.actor.micro_batch_size}) * actor_world_size ({actor_world_size}))"
         )
         cfg.actor = validate_fsdp_cfg(cfg.actor)
+        if cfg.actor.fsdp_config.activation_cpu_offload and not (
+            cfg.runner.task_type == "sft" and cfg.data.get("type", None) == "vlm"
+        ):
+            raise ValueError(
+                "actor.fsdp_config.activation_cpu_offload=True is only supported "
+                "for FSDP VLM SFT (runner.task_type='sft', data.type='vlm'); "
+                f"got task_type={cfg.runner.task_type!r}, "
+                f"data.type={cfg.data.get('type', None)!r}."
+            )
 
     if cfg.get("critic", None) is not None:
         if cfg.critic.use_critic_model and cfg.critic.training_backend == "megatron":
@@ -3881,6 +3917,10 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
             )
         elif cfg.critic.use_critic_model and cfg.critic.training_backend == "fsdp":
             cfg.critic = validate_fsdp_cfg(cfg.critic)
+            if cfg.critic.fsdp_config.activation_cpu_offload:
+                raise ValueError(
+                    "critic.fsdp_config.activation_cpu_offload=True is not supported."
+                )
 
     if cfg.runner.task_type == "reasoning":
         cfg = validate_searchr1_cfg(cfg)

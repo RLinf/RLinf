@@ -659,12 +659,24 @@ def tag_vlm_subtree(model, is_vlm: bool):
 
 
 def resolve_hf_auto_model_class(
-    hf_config,
+    hf_config: object,
     *,
     model_path: Optional[str] = None,
     trust_remote_code: bool = True,
-):
-    """Resolve the HuggingFace AutoModel (or dynamic remote-code) class for ``hf_config``."""
+) -> type:
+    """Resolve the HuggingFace AutoModel or remote-code class for ``hf_config``.
+
+    Args:
+        hf_config: Loaded HuggingFace model configuration object.
+        model_path: Optional checkpoint path or Hub repo ID used to load
+            dynamic remote-code classes when ``auto_map`` references an
+            ``AutoModel*`` class absent from the installed ``transformers``.
+        trust_remote_code: Whether remote-code ``auto_map`` entries may be
+            resolved.
+
+    Returns:
+        HuggingFace ``AutoModel*`` or concrete ``PreTrainedModel`` class.
+    """
     import transformers
 
     auto_image_text = getattr(transformers, "AutoModelForImageTextToText", None)
@@ -680,16 +692,17 @@ def resolve_hf_auto_model_class(
             ("AutoModelForCausalLM", auto_causal_lm),
             ("AutoModel", auto_model),
         ):
-            if candidate is not None and key in auto_map:
+            class_ref = auto_map.get(key)
+            if not class_ref:
+                continue
+            if candidate is not None:
                 return candidate
-        if "AutoModelForVision2Seq" in auto_map and model_path is not None:
-            from transformers.dynamic_module_utils import (
-                get_class_from_dynamic_module,
-            )
+            if model_path is not None:
+                from transformers.dynamic_module_utils import (
+                    get_class_from_dynamic_module,
+                )
 
-            return get_class_from_dynamic_module(
-                auto_map["AutoModelForVision2Seq"], model_path
-            )
+                return get_class_from_dynamic_module(class_ref, model_path)
 
     for candidate in (auto_image_text, auto_vision2seq):
         if candidate is not None and type(hf_config) in candidate._model_mapping.keys():

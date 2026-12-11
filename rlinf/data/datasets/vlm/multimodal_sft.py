@@ -51,10 +51,28 @@ _SHAREGPT_ROLE_MAP = {
     "tool": "tool",
 }
 _IMAGE_BEARING_ROLES = ("user", "tool")
+_INLINE_IMAGE_KEYS = ("image", "image_url", "bytes", "path", "url")
 _MASK_PROBE_SENTINELS = (
     "__RLINF_ASST_PROBE_ALPHA_918273__",
     "++QXZW_ASST_PROBE_BETA_645312++",
 )
+
+
+def _is_nonempty_image_value(val: Any) -> bool:
+    if val is None:
+        return False
+    if isinstance(val, (str, bytes, bytearray, memoryview)):
+        return len(val) > 0
+    return True
+
+
+def _extract_inline_image(item: dict[str, Any]) -> Any:
+    """Return the inline image payload from an image content block, or None."""
+    for key in _INLINE_IMAGE_KEYS:
+        val = item.get(key)
+        if _is_nonempty_image_value(val):
+            return val
+    return None
 
 
 def _extract_image_entries(value: Any) -> list[Any]:
@@ -77,8 +95,8 @@ def _is_image_block(item: Any) -> bool:
     """Return True if a multimodal content block represents an image entry."""
     return isinstance(item, dict) and (
         item.get("type") in ("image", "image_url")
-        or item.get("image") is not None
-        or item.get("image_url") is not None
+        or _is_nonempty_image_value(item.get("image"))
+        or _is_nonempty_image_value(item.get("image_url"))
     )
 
 
@@ -112,10 +130,9 @@ def _load_pil_image(
             return img.convert("RGB")
     if isinstance(image, dict):
         for key in ("bytes", "path", "url"):
-            if image.get(key) is not None:
-                return _load_pil_image(
-                    image[key], data_root=data_root, record_dir=record_dir
-                )
+            val = image.get(key)
+            if _is_nonempty_image_value(val):
+                return _load_pil_image(val, data_root=data_root, record_dir=record_dir)
     if isinstance(image, str):
         if image.startswith("data:") and ";base64," in image:
             raw_bytes = base64.b64decode(image.split(";base64,", 1)[1])
@@ -132,8 +149,11 @@ def _load_pil_image(
     if isinstance(image, np.ndarray):
         arr = image
         if arr.dtype != np.uint8:
-            scale = 255.0 if arr.size > 0 and float(arr.max()) <= 1.0 else 1.0
-            arr = np.clip(arr * scale, 0.0, 255.0).astype(np.uint8)
+            if np.issubdtype(arr.dtype, np.floating):
+                scale = 255.0 if arr.size > 0 and float(arr.max()) <= 1.0 else 1.0
+                arr = np.clip(arr * scale, 0.0, 255.0).astype(np.uint8)
+            else:
+                arr = np.clip(arr, 0, 255).astype(np.uint8)
         return Image.fromarray(arr).convert("RGB")
     raise ValueError(
         f"Unsupported image type {type(image).__name__} in MultimodalSFTDataset."
@@ -204,31 +224,36 @@ def _format_assistant_message(
 ) -> dict[str, Any]:
     """Normalize an assistant turn into block-list content + optional reasoning."""
     norm_msg: dict[str, Any] = {
-        k: v for k, v in msg.items() if k not in ("content", reasoning_key)
+        k: v
+        for k, v in msg.items()
+        if k not in ("content", reasoning_key, "reasoning_content")
     }
     norm_msg["role"] = "assistant"
-    text = _extract_text_from_content(msg.get("content"))
+    raw_text = _extract_text_from_content(msg.get("content"))
+    stripped_text, inline_reasoning = _extract_thinking_from_text(raw_text)
     raw_reasoning = msg.get(reasoning_key)
     reasoning = (
-        str(raw_reasoning)
+        str(raw_reasoning).strip()
         if raw_reasoning is not None and str(raw_reasoning).strip()
         else None
     )
-
     if supports_reasoning_field:
-        if reasoning is None:
-            text, extracted = _extract_thinking_from_text(text)
-            if extracted is not None:
-                reasoning = extracted
+        if reasoning is None and inline_reasoning:
+            reasoning = inline_reasoning
+        text = stripped_text if inline_reasoning is not None else raw_text
         norm_msg["content"] = [{"type": "text", "text": text}]
         if reasoning is not None:
             norm_msg["reasoning_content"] = reasoning
         return norm_msg
 
-    # Template does not render ``reasoning_content``: preserve <think> inline.
+    # Template does not render ``reasoning_content``: preserve <think> inline
+    # without duplicating an existing leading <think> block.
     if reasoning is not None:
+        base_text = stripped_text if inline_reasoning is not None else raw_text
         think_prefix = f"<think>\n{reasoning}\n</think>"
-        text = f"{think_prefix}\n{text}" if text else think_prefix
+        text = f"{think_prefix}\n{base_text}" if base_text else think_prefix
+    else:
+        text = raw_text
     norm_msg["content"] = [{"type": "text", "text": text}]
     return norm_msg
 
@@ -333,8 +358,12 @@ class MultimodalSFTDataset(VLMBaseDataset):
         self.data_root = config.data.get("data_root", None)
         self.enable_thinking = config.data.get("enable_thinking", None)
         self.reasoning_effort = config.data.get("reasoning_effort", None)
-        self.eval_mode = str(config.actor.get("eval_mode", "generate")).lower()
-        self.trust_remote_code = bool(config.actor.model.get("trust_remote_code", True))
+        raw_eval_mode = config.actor.get("eval_mode", None)
+        self.eval_mode = (
+            "generate" if raw_eval_mode is None else str(raw_eval_mode)
+        ).lower()
+        raw_trust = config.actor.model.get("trust_remote_code", None)
+        self.trust_remote_code = True if raw_trust is None else bool(raw_trust)
         super().__init__(data_paths, config, tokenizer, eval_dataset)
 
     def __getitem__(self, idx: int) -> SftDatasetItem:
@@ -452,7 +481,15 @@ class MultimodalSFTDataset(VLMBaseDataset):
                     val = turn.get("content")
                 msg: dict[str, Any] = {
                     "role": role,
-                    "content": "" if val is None else str(val),
+                    "content": (
+                        ""
+                        if val is None
+                        else (
+                            val
+                            if isinstance(val, (list, tuple, np.ndarray))
+                            else str(val)
+                        )
+                    ),
                 }
                 if turn.get(self.reasoning_key) is not None:
                     msg[self.reasoning_key] = turn[self.reasoning_key]
@@ -499,6 +536,7 @@ class MultimodalSFTDataset(VLMBaseDataset):
         if (
             isinstance(choices, (list, tuple))
             and isinstance(response, (int, np.integer))
+            and not isinstance(response, bool)
             and 0 <= int(response) < len(choices)
         ):
             response_str = f"{chr(65 + int(response))}. {choices[int(response)]}"
@@ -534,7 +572,7 @@ class MultimodalSFTDataset(VLMBaseDataset):
                 for item in content:
                     if _is_image_block(item):
                         has_inline_slot = True
-                        if item.get("image") is None and item.get("image_url") is None:
+                        if _extract_inline_image(item) is None:
                             needs_top_level_queue = True
                     elif (
                         isinstance(item, dict)
@@ -595,9 +633,7 @@ class MultimodalSFTDataset(VLMBaseDataset):
                         blocks.append({"type": "image", "image": pil_img})
                 for item in content:
                     if _is_image_block(item):
-                        raw_img = item.get("image")
-                        if raw_img is None:
-                            raw_img = item.get("image_url")
+                        raw_img = _extract_inline_image(item)
                         if raw_img is None:
                             if not image_queue:
                                 raise ValueError(
@@ -636,6 +672,12 @@ class MultimodalSFTDataset(VLMBaseDataset):
             norm_msg["content"] = blocks or [{"type": "text", "text": ""}]
             messages.append(norm_msg)
 
+        if image_queue:
+            raise ValueError(
+                f"Found {len(image_queue)} unconsumed top-level image(s) with no "
+                "matching <image> placeholder or user/tool image slot."
+            )
+
         if self.system_prompt and (not messages or messages[0].get("role") != "system"):
             messages.insert(
                 0,
@@ -665,7 +707,9 @@ class MultimodalSFTDataset(VLMBaseDataset):
                 return_tensors="pt",
                 **template_kwargs,
             )
-            if isinstance(out, dict) or hasattr(out, "keys"):
+            if (isinstance(out, dict) or hasattr(out, "keys")) and (
+                not images or "pixel_values" in out or "pixel_values_videos" in out
+            ):
                 return dict(out)
         except TypeError as exc:
             logger.debug("Falling back to two-step processor encoding: %s", exc)
@@ -680,10 +724,15 @@ class MultimodalSFTDataset(VLMBaseDataset):
             "text": [rendered],
             "return_tensors": "pt",
             "padding": True,
+            "add_special_tokens": False,
         }
         if images:
             proc_kwargs["images"] = images
-        return dict(processor(**proc_kwargs))
+        try:
+            return dict(processor(**proc_kwargs))
+        except TypeError:
+            proc_kwargs.pop("add_special_tokens", None)
+            return dict(processor(**proc_kwargs))
 
     def _compute_label_mask(
         self,
@@ -756,14 +805,21 @@ class MultimodalSFTDataset(VLMBaseDataset):
             # last_query_index and thinking-template conditionals stay identical.
             raw_asst = [False] * len(raw_ids)
             stop_ids = self._turn_stop_token_ids()
+            probe_with_reasoning = (
+                self._template_supports_reasoning_content()
+                and self.enable_thinking is not False
+            )
             for idx in asst_indices:
                 probes: list[list[int]] = []
-                for sentinel in _MASK_PROBE_SENTINELS:
+                for probe_i, sentinel in enumerate(_MASK_PROBE_SENTINELS):
                     probe_msgs = list(messages)
-                    probe_msgs[idx] = {
+                    probe_msg: dict[str, Any] = {
                         "role": "assistant",
                         "content": [{"type": "text", "text": sentinel}],
                     }
+                    if probe_with_reasoning and probe_i == 0:
+                        probe_msg["reasoning_content"] = sentinel
+                    probe_msgs[idx] = probe_msg
                     probes.append(_tokenize(probe_msgs))
                 prefix = min(_longest_common_prefix_len(raw_ids, p) for p in probes)
                 suffix = min(
@@ -857,9 +913,14 @@ class MultimodalSFTDataset(VLMBaseDataset):
             ),
             None,
         )
-        answer = (
+        raw_answer = (
             _extract_text_from_content(messages[last_assistant_idx].get("content"))
             if last_assistant_idx is not None
+            else None
+        )
+        answer = (
+            _extract_thinking_from_text(raw_answer)[0]
+            if raw_answer is not None
             else None
         )
 
@@ -886,6 +947,7 @@ class MultimodalSFTDataset(VLMBaseDataset):
                 encoded.pop("attention_mask").reshape(-1).to(dtype=torch.long)
             )
             encoded.pop("assistant_masks", None)
+            encoded.pop("token_type_ids", None)
             label_mask = attention_mask.to(dtype=torch.bool)
             multi_modal_inputs = {k: v for k, v in encoded.items() if v is not None}
             return SftDatasetItem(
@@ -909,6 +971,7 @@ class MultimodalSFTDataset(VLMBaseDataset):
         input_ids = encoded.pop("input_ids").reshape(-1).to(dtype=torch.long)
         attention_mask = encoded.pop("attention_mask").reshape(-1).to(dtype=torch.long)
         encoded.pop("assistant_masks", None)
+        encoded.pop("token_type_ids", None)
 
         label_mask = self._compute_label_mask(messages, input_ids)
         multi_modal_inputs = {k: v for k, v in encoded.items() if v is not None}
