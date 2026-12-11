@@ -9477,6 +9477,29 @@ def test_glove_policy_takeover_uses_feedback_limits_and_rate():
     )
 
 
+def test_glove_policy_takeover_without_a_glove_frame_holds_the_measured_pose():
+    from rlinf.robotics.parts.teleop import Glove
+
+    glove = Glove(release_behavior="policy")
+    glove.on_reset({"hand_state": np.full(6, 0.2)})
+
+    def reading(angles, connected=True):
+        return {"angles": np.full(6, angles), "connected": connected, "generation": 1}
+
+    teleop = {"hand_driving": True, "hand_state": np.full(6, 0.2)}
+    glove.action(reading(0.5), teleop)
+    np.testing.assert_allclose(glove.action(reading(0.6), teleop).parts["hand"], 0.3)
+    assert glove.action(reading(0.6), {"hand_driving": False}).parts == {}
+    # The policy moved the hand to 0.8; the glove drops out before takeover.
+    lost = {"hand_driving": True, "hand_state": np.full(6, 0.8)}
+    held = glove.action(reading(0.6, connected=False), lost)
+    assert held.driving
+    np.testing.assert_allclose(held.parts["hand"], 0.8)
+    # A fresh frame then re-zeroes against the measured pose.
+    np.testing.assert_allclose(glove.action(reading(0.1), lost).parts["hand"], 0.8)
+    np.testing.assert_allclose(glove.action(reading(0.2), lost).parts["hand"], 0.9)
+
+
 def test_spacemouse_toggle_counts_taps_and_disarms_after_reset_and_reconnect():
     from rlinf.robotics.parts.teleop import SpaceMouse
 

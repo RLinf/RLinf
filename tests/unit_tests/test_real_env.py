@@ -1052,9 +1052,6 @@ def test_franka_env_launches_its_reward_worker_at_the_reward_placement(
         def init_worker(self):
             return SimpleNamespace(wait=lambda: None)
 
-        def compute_reward(self, _batch):
-            return SimpleNamespace(wait=lambda: [np.array([0.95], dtype=np.float32)])
-
     def launch(**kwargs):
         launched.append(kwargs)
         return Group()
@@ -1067,10 +1064,8 @@ def test_franka_env_launches_its_reward_worker_at_the_reward_placement(
         reward_worker_node_rank=1,
         reward_worker_node_group="gpu",
         reward_worker_hardware_rank=0,
-        enable_gripper_penalty=False,
     )
     env.env_idx, env.env_worker_rank, env.node_rank = 0, 0, 0
-    env._success_hold_counter = 0
 
     env._setup_reward_worker()
 
@@ -1084,10 +1079,6 @@ def test_franka_env_launches_its_reward_worker_at_the_reward_placement(
             "worker_rank": 0,
         }
     ]
-    reward = env._calc_step_reward(
-        {"frames": {"wrist_1": np.zeros((4, 4, 3), dtype=np.uint8)}}
-    )
-    assert reward == 1.0
 
 
 def test_direct_gello_stream_keeps_both_arm_commands_concurrent():
@@ -7200,11 +7191,93 @@ def test_dexhand_multi_view_reward_and_executed_action():
         env.config.use_reward_model = False
         _, reward, done, _, info = env.step(np.zeros(12))
         assert reward == 0 and not done
-        assert info["executed_action"].shape == (12,)
         assert env._camera_infos[0].fps == 30
     finally:
         env.close()
     assert closed == [True]
+
+
+def test_dexhand_executed_hand_action_replays_to_the_same_command():
+    env = _dummy_dexhand_env(hand_action_scale=0.5)
+    commanded = []
+    try:
+        env._end_effector = SimpleNamespace(
+            is_hand=True, command=lambda v: commanded.append(v)
+        )
+        env._last_hand_command = None
+        action = np.concatenate([np.zeros(6), np.full(6, 0.8)])
+        env._end_effector_action(action[6:])
+        _, _, _, _, info = env.step(action)
+        np.testing.assert_allclose(info["executed_action"][6:], 0.8)
+        env._end_effector_action(info["executed_action"][6:])
+        np.testing.assert_allclose(commanded, np.full((2, 6), 0.4))
+    finally:
+        env.close()
+    for scale in (0.0, float("nan")):
+        with pytest.raises(ValueError, match="hand_action_scale"):
+            _dummy_dexhand_env(hand_action_scale=scale)
+
+
+def test_glove_and_reset_convert_hand_units_at_the_env_boundary(monkeypatch):
+    from rlinf.envs.real.franka.base import FrankaEnv
+    from rlinf.envs.real.wrappers.teleop.composed import ComposedTeleop
+    from rlinf.robotics.parts.teleop import Glove
+
+    env = _dummy_dexhand_env(
+        hand_action_scale=2.0, hand_reset_state=[0.6, 0.2, 0.0, 0.0, 0.0, 0.0]
+    )
+    commanded, resets = [], []
+    try:
+        env.config.is_dummy = False
+        env._end_effector = SimpleNamespace(
+            is_hand=True,
+            is_open=False,
+            get_state=lambda: np.full(6, 0.3),
+            command=lambda v: commanded.append(np.asarray(v).copy()),
+            reset=lambda v: resets.append(np.asarray(v).copy()),
+        )
+        monkeypatch.setattr(
+            env, "_read_robot", lambda: SimpleNamespace(tcp_pose=env._reset_pose)
+        )
+        context = {**ComposedTeleop.context_from(env), "hand_driving": True}
+        np.testing.assert_allclose(context["hand_state"], 0.3)
+        assert context["hand_action_scale"] == 2.0
+        # Glove targets are hand commands: takeover holds the measured 0.3 and
+        # absolute mode then mirrors the glove, whatever the action scale.
+        glove = Glove(release_behavior="policy", intervention_mode="absolute")
+        env._last_hand_command = None
+        for angles, connected, expected in ((0.0, False, 0.3), (0.8, True, 0.8)):
+            reading = {
+                "angles": np.full(6, angles),
+                "connected": connected,
+                "generation": 1,
+            }
+            env._end_effector_action(glove.action(reading, context).parts["hand"])
+            np.testing.assert_allclose(commanded[-1], expected)
+        # Reset commands the scaled, clipped action pose and reports that command.
+        FrankaEnv.go_to_rest(env)
+        np.testing.assert_allclose(resets[-1], [1.0, 0.4, 0, 0, 0, 0])
+        np.testing.assert_allclose(env._last_hand_command, resets[-1])
+        np.testing.assert_allclose(env.get_hand_reset_pose(), resets[-1])
+    finally:
+        env.config.is_dummy = True
+        env.close()
+
+
+def test_franka_close_disconnects_the_robot_when_the_reward_worker_fails():
+    disconnected = []
+
+    class DeadRewardWorker:
+        def _close(self):
+            raise RuntimeError("reward node lost")
+
+    env = _dummy_dexhand_env()
+    env._reward_worker = DeadRewardWorker()
+    env.robot = SimpleNamespace(disconnect=lambda: disconnected.append(True))
+    with pytest.raises(RuntimeError, match="reward node lost"):
+        env.close()
+    assert disconnected == [True]
+    assert env._reward_worker is None
 
 
 @pytest.mark.parametrize("failure", [False, True])

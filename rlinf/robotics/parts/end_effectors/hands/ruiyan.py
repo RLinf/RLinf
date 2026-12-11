@@ -134,7 +134,7 @@ class RuiyanHand(BaseHand):
         ):
             if settings.pop("command_interval_s") != 0.001:
                 raise RuntimeError(
-                    "This RuiyanHandDriver requires an upgrade to set command_interval_s"
+                    "Setting command_interval_s requires RLinf-dexterous-hands>=0.2.0"
                 )
         self._driver = RuiyanHandDriver(**settings)
         try:
@@ -144,7 +144,7 @@ class RuiyanHand(BaseHand):
                 if "feedback_valid" not in state:
                     raise RuntimeError(
                         "require_feedback needs RLinf-dexterous-hands>=0.2.0; "
-                        'run: pip install -U "RLinf-dexterous-hands>=0.2.0"'
+                        'run: uv pip install "RLinf-dexterous-hands>=0.2.0"'
                     )
                 deadline = time.monotonic() + 1.0
                 while not self._driver.get_detailed_state()["feedback_valid"]:

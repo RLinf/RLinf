@@ -82,6 +82,7 @@ class ComposedTeleop(TeleopDevice):
         ("gripper_open", "get_gripper_open"),
         ("hand_reset_pose", "get_hand_reset_pose"),
         ("hand_state", "get_hand_state"),
+        ("hand_action_scale", "get_hand_action_scale"),
     )
 
     @classmethod

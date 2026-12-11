@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import copy
+import math
 import time
 from dataclasses import dataclass, field
 from itertools import cycle
@@ -151,15 +152,27 @@ class FrankaEnvConfig:
 
     # Target hand pose used for dense-reward success criteria (6-D).
     hand_target_state: np.ndarray = field(default_factory=lambda: np.zeros(6))
-    # Default hand pose after ``reset()`` (6-D).
+    # Default hand pose after ``reset()`` (6-D), in hand action units.
     hand_reset_state: np.ndarray = field(default_factory=lambda: np.zeros(6))
-    # Hand action scale (for continuous hand control).
+    # Hand command = hand action * hand_action_scale. Policy actions,
+    # ``hand_reset_state`` and ``executed_action`` use action units; the driver,
+    # measured feedback and the glove use normalized command units.
     hand_action_scale: float = 1.0
-    # Max per-step change for hand joints (set to inf to disable).
+    # Max per-step change for hand joints in command units (inf disables it).
     hand_max_delta_per_step: float = float("inf")
 
     def __post_init__(self) -> None:
         """Convert list fields from YAML/Hydra to numpy arrays."""
+        if (
+            isinstance(self.hand_action_scale, bool)
+            or not isinstance(self.hand_action_scale, (int, float))
+            or not math.isfinite(self.hand_action_scale)
+            or self.hand_action_scale <= 0
+        ):
+            raise ValueError(
+                "hand_action_scale must be a finite positive number, "
+                f"got {self.hand_action_scale!r}"
+            )
         if (
             isinstance(self.camera_fps, bool)
             or not isinstance(self.camera_fps, int)
@@ -436,7 +449,9 @@ class FrankaEnv(gym.Env):
         reward *= self.config.reward_scale
         executed = action.copy()
         if self._is_hand and self._last_hand_command is not None:
-            executed[6:] = self._last_hand_command
+            # Record the hand target in action units so replaying it reproduces
+            # the same (rate-limited, clipped) hardware command.
+            executed[6:] = self._last_hand_command / self.config.hand_action_scale
         return observation, reward, terminated, truncated, {"executed_action": executed}
 
     @property
@@ -452,19 +467,29 @@ class FrankaEnv(gym.Env):
         """Return the action scale ``[pos_scale, ori_scale, gripper_scale]``."""
         return self.config.action_scale
 
-    def get_hand_reset_pose(self) -> Optional[np.ndarray]:
-        """Return the dexterous-hand pose applied during reset."""
+    def get_hand_action_scale(self) -> Optional[float]:
+        """Return the factor from hand action units to hand command units."""
         if not self._is_hand:
             return None
-        return np.asarray(self.config.hand_reset_state, dtype=np.float64)
+        return float(self.config.hand_action_scale)
+
+    def _hand_reset_command(self) -> np.ndarray:
+        reset = np.asarray(self.config.hand_reset_state, dtype=np.float64)
+        return np.clip(reset * self.config.hand_action_scale, 0.0, 1.0)
+
+    def get_hand_reset_pose(self) -> Optional[np.ndarray]:
+        """Return the dexterous-hand reset pose in command units."""
+        if not self._is_hand:
+            return None
+        return self._hand_reset_command()
 
     def get_hand_state(self) -> Optional[np.ndarray]:
-        """Return measured hand feedback for teleoperation takeover."""
+        """Return measured hand feedback in command units for takeover."""
         if not self._is_hand:
             return None
         if self.config.is_dummy:
-            return self.config.hand_reset_state.copy()
-        return self._end_effector.get_state()
+            return self._hand_reset_command()
+        return np.asarray(self._end_effector.get_state(), dtype=np.float64)
 
     def get_gripper_open(self) -> bool:
         """Return whether the gripper is currently open."""
@@ -655,11 +680,9 @@ class FrankaEnv(gym.Env):
 
         # Reset dexterous hands; individual tasks remain responsible for grippers.
         if self._is_hand:
-            self._end_effector.reset(np.asarray(self.config.hand_reset_state))
-            self._last_hand_command = (
-                np.array(self.config.hand_reset_state, dtype=np.float64)
-                * self.config.hand_action_scale
-            )
+            command = self._hand_reset_command()
+            self._end_effector.reset(command)
+            self._last_hand_command = command.copy()
 
     @property
     def _ee_interface(self) -> EndEffector | type[EndEffector]:
@@ -861,12 +884,15 @@ class FrankaEnv(gym.Env):
             self.camera_player.stop()
         if not self.config.is_dummy and hasattr(self, "_cameras"):
             self._close_cameras()
-        if self._reward_worker is not None:
-            self._reward_worker._close()
-            self._reward_worker = None
-        if self.robot is not None:
-            self.robot.disconnect()
-        super().close()
+        reward_worker, self._reward_worker = self._reward_worker, None
+        try:
+            if reward_worker is not None:
+                reward_worker._close()
+        finally:
+            # A failed reward node must not leave the robot connected.
+            if self.robot is not None:
+                self.robot.disconnect()
+            super().close()
 
     def _close_cameras(self) -> None:
         """Drop the camera references; the robot closes what it opened."""

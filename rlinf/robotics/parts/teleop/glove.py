@@ -40,7 +40,7 @@ def _require_dexhand_pipeline() -> None:
             raise
         raise ImportError(
             f"The glove pipeline requires {_DEXHAND_REQUIREMENT}; "
-            f'run: pip install -U "{_DEXHAND_REQUIREMENT}"'
+            f'run: uv pip install "{_DEXHAND_REQUIREMENT}"'
         ) from error
 
 
@@ -55,6 +55,8 @@ class Glove(TeleopDevice):
     bounds. ``max_delta_per_step`` limits each command change. ``release_behavior``
     selects a held command or policy control. Takeover after policy control uses
     measured ``hand_state``; relative takeover starts with zero glove delta.
+    Targets, limits, ``hand_state`` and ``hand_reset_pose`` are normalized hand
+    commands; the emitted action is divided by context ``hand_action_scale``.
 
     Acquisition runs in ``rlinf_dexhand``'s ``GloveExpert``, which keeps the
     last valid target across dropped frames and reopens the port after a
@@ -126,6 +128,7 @@ class Glove(TeleopDevice):
         self._base = self._commanded.copy()
         self._rebaseline = False
         self._generation: Optional[int] = None
+        self._was_active = False
 
     @classmethod
     def from_config(
@@ -222,6 +225,7 @@ class Glove(TeleopDevice):
         self._base = self._commanded.copy()
         self._baseline = None
         self._rebaseline = False
+        self._was_active = False
 
     @staticmethod
     def _feedback(value: Any) -> np.ndarray:
@@ -229,6 +233,14 @@ class Glove(TeleopDevice):
         if measured.shape != (6,) or not np.isfinite(measured).all():
             raise ValueError("Expected six finite measured hand positions")
         return measured.copy()
+
+    def _measured(self, context: Mapping[str, Any]) -> np.ndarray:
+        if "hand_state" not in context:
+            raise ValueError(
+                "Policy takeover requires measured 'hand_state' in context, "
+                f"got keys {sorted(context)}"
+            )
+        return self._feedback(context["hand_state"])
 
     def rebaseline(self) -> None:
         """Re-zero the next glove sample against the current hand command."""
@@ -246,6 +258,12 @@ class Glove(TeleopDevice):
             # A cached or post-reconnect sample is not operator motion.
             self._baseline = None
         self._generation = generation
+        if not self.APPLIES_WHILE_IDLE and active and not self._was_active:
+            # The policy may have moved the hand since the last takeover, so
+            # start from the measured pose even if the glove has no frame yet.
+            self._commanded = self._measured(context)
+            self._base = self._commanded.copy()
+        self._was_active = active
         if active and connected:
             if (
                 self._rebaseline
@@ -253,12 +271,7 @@ class Glove(TeleopDevice):
                 or context.get("hand_rebaseline", False)
             ):
                 if not self.APPLIES_WHILE_IDLE:
-                    if "hand_state" not in context:
-                        raise ValueError(
-                            "Policy takeover requires measured 'hand_state' in context, "
-                            f"got keys {sorted(context)}"
-                        )
-                    self._commanded = self._feedback(context["hand_state"])
+                    self._commanded = self._measured(context)
                 self._baseline = angles.copy()
                 self._base = self._commanded.copy()
                 self._rebaseline = False
@@ -276,4 +289,6 @@ class Glove(TeleopDevice):
             self._baseline = None
             if not self.APPLIES_WHILE_IDLE:
                 return TeleopAction(parts={}, driving=False)
-        return TeleopAction(parts={"hand": self._commanded.copy()}, driving=active)
+        # The env multiplies hand actions by hand_action_scale.
+        scale = float(context.get("hand_action_scale") or 1.0)
+        return TeleopAction(parts={"hand": self._commanded / scale}, driving=active)
