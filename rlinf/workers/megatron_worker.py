@@ -95,6 +95,82 @@ except ImportError:
 
 
 # base model for MegatronActor and MegatronCritic
+def reduce_megatron_metrics(
+    forward_outputs: list[dict[str, torch.Tensor]],
+    dp_group: Optional[torch.distributed.ProcessGroup] = None,
+) -> dict[str, float]:
+    """Aggregate per-microbatch metrics and reduce once across the DP group.
+
+    Regular metrics are averaged across microbatches and DP ranks; critic
+    explained-variance sufficient statistics are summed across both and folded
+    into ``CRITIC_EXPLAINED_VARIANCE_KEY`` after reduction.
+    """
+    if not forward_outputs:
+        return {}
+
+    keys = sorted(forward_outputs[0].keys())
+    has_explained_variance_stats = any(
+        key in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS for key in keys
+    )
+    sum_keys: list[str] = []
+    mean_keys: list[str] = []
+    for key in keys:
+        if key in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS:
+            sum_keys.append(key)
+        elif key == CRITIC_EXPLAINED_VARIANCE_KEY and has_explained_variance_stats:
+            continue
+        else:
+            mean_keys.append(key)
+
+    ordered_keys = sum_keys + mean_keys
+    if not ordered_keys:
+        return {}
+
+    local_values: list[torch.Tensor] = []
+    for key in sum_keys:
+        local_values.append(
+            torch.stack([mb[key] for mb in forward_outputs]).sum().reshape(())
+        )
+    for key in mean_keys:
+        local_values.append(
+            torch.stack([mb[key] for mb in forward_outputs]).mean().reshape(())
+        )
+
+    packed = torch.stack(
+        [v.to(dtype=torch.float32) for v in local_values], dim=0
+    ).contiguous()
+
+    dp_world_size = 1
+    if dp_group is not None and torch.distributed.is_initialized():
+        dp_world_size = torch.distributed.get_world_size(group=dp_group)
+        if dp_world_size > 1:
+            torch.distributed.all_reduce(
+                packed, op=torch.distributed.ReduceOp.SUM, group=dp_group
+            )
+
+    if dp_world_size > 1 and mean_keys:
+        packed[len(sum_keys) :] /= dp_world_size
+
+    host_values = packed.cpu().tolist()
+    outputs: dict[str, float] = {}
+    explained_variance_stats: dict[str, torch.Tensor] = {}
+    for idx, key in enumerate(ordered_keys):
+        if idx < len(sum_keys):
+            explained_variance_stats[key] = torch.tensor(
+                host_values[idx], dtype=torch.float32
+            )
+        else:
+            outputs[key] = host_values[idx]
+
+    if explained_variance_stats:
+        outputs[CRITIC_EXPLAINED_VARIANCE_KEY] = (
+            compute_critic_explained_variance_from_stats(explained_variance_stats)
+            .cpu()
+            .item()
+        )
+    return outputs
+
+
 class MegatronWorker(MegatronModelManager, Worker):
     """The class for running the actor/critic training using Megatron."""
 
@@ -452,7 +528,6 @@ class MegatronWorker(MegatronModelManager, Worker):
             batch (Dict[str, torch.Tensor]): The input batch for the forward pass.
             forward_only (bool): If True, only run the forward pass without backpropagation.
         """
-        clear_memory()
         if self.enable_dynamic_batch_size:
             # Enable dynamic batch sizing
             batch_iter, total_seqlen, num_microbatches, self.dbs_indices = (
@@ -512,7 +587,6 @@ class MegatronWorker(MegatronModelManager, Worker):
         Args:
             batch_iterator (Iterator): The input batch iterator for the forward pass.
         """
-        clear_memory()
         assert not self.enable_dynamic_batch_size, (
             "Dynamic batch size is not supported in pipeline mode."
         )
@@ -569,36 +643,10 @@ class MegatronWorker(MegatronModelManager, Worker):
                 outputs = outputs[revert_indices]
             outputs = broadcast_tensor_within_pp(outputs)
         else:
-            outputs = {}
-            if forward_outputs:
-                keys = forward_outputs[0].keys()
-                explained_variance_stats = {}
-                has_explained_variance_stats = any(
-                    key in keys for key in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS
-                )
-                for key in keys:
-                    if key in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS:
-                        explained_variance_stats[key] = torch.stack(
-                            [loss_reduced[key] for loss_reduced in forward_outputs]
-                        ).sum()
-                        continue
-                    if (
-                        key == CRITIC_EXPLAINED_VARIANCE_KEY
-                        and has_explained_variance_stats
-                    ):
-                        continue
-                    metric_mean = torch.stack(
-                        [loss_reduced[key] for loss_reduced in forward_outputs]
-                    ).mean()
-                    outputs[key] = metric_mean.cpu().item()
-                if explained_variance_stats:
-                    outputs[CRITIC_EXPLAINED_VARIANCE_KEY] = (
-                        compute_critic_explained_variance_from_stats(
-                            explained_variance_stats
-                        )
-                        .cpu()
-                        .item()
-                    )
+            outputs = reduce_megatron_metrics(
+                forward_outputs,
+                dp_group=parallel_state.get_data_parallel_group(),
+            )
             output_list = [outputs]
             torch.distributed.broadcast_object_list(output_list, get_last_rank())
             outputs = output_list[0]
@@ -1529,7 +1577,6 @@ class DynamicMegatronBatchMixin:
             batch (dict): Real-length token rows and per-sequence metadata.
             forward_only (bool): If True, only run the forward pass without backpropagation.
         """
-        clear_memory()
         row_count = len(batch["input_ids"])
         if forward_only:
             vpp_size = parallel_state.get_virtual_pipeline_model_parallel_world_size()

@@ -19,7 +19,6 @@ import torch.distributed
 from megatron.core import parallel_state
 from megatron.core.num_microbatches_calculator import get_num_microbatches
 from megatron.training.training import unwrap_model
-from megatron.training.utils import average_losses_across_data_parallel_group
 from omegaconf import DictConfig
 
 import rlinf.algorithms  # noqa: F401
@@ -58,7 +57,6 @@ from rlinf.utils.distributed import (
     vocab_parallel_log_probs_from_logits,
 )
 from rlinf.utils.metric_utils import (
-    CRITIC_EXPLAINED_VARIANCE_STAT_KEYS,
     compute_dp_staleness_metrics,
 )
 from rlinf.utils.placement import (
@@ -306,9 +304,10 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                         * parallel_state.get_data_parallel_world_size()
                         * self.num_microbatches
                     )
-                    loss *= loss_scale.item()
+                    loss = loss * loss_scale.detach()
 
-                # add to log
+                # add to log; DP reduction is batched once per minibatch in
+                # MegatronWorker._process_fwd_bwd_outputs.
                 metrics_data.update(
                     {
                         "actor/final_loss": loss.detach(),
@@ -316,21 +315,9 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                         "actor/kl_loss": kl_loss.detach(),
                     }
                 )
-
-                for k in sorted(metrics_data.keys()):
-                    v = metrics_data[k]
-                    if v is None:
-                        continue
-                    if k in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS:
-                        v = v.detach().clone()
-                        torch.distributed.all_reduce(
-                            v,
-                            op=torch.distributed.ReduceOp.SUM,
-                            group=parallel_state.get_data_parallel_group(),
-                        )
-                        metrics_data[k] = v
-                    else:
-                        metrics_data[k] = average_losses_across_data_parallel_group([v])
+                metrics_data = {
+                    k: v.detach() for k, v in metrics_data.items() if v is not None
+                }
 
                 return loss, metrics_data
 
