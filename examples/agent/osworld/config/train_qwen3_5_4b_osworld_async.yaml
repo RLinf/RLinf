@@ -1,0 +1,326 @@
+# OSWorld visual desktop GRPO training on Qwen3.5-4B driving an official
+# OSWorld agent (e.g. ``OSWorld/mm_agents/qwen:QwenAgent``) over RLinf's
+# unified multimodal Session Server ``/v1/chat/completions`` endpoint
+# (single-node 8xA100-80GB disaggregated async layout).
+#
+# Layout:
+#   - Actor (MAMegatronActor, CP=2): GPUs 0-1
+#   - Rollout (6 x SGLang server, TP=1): GPUs 2-7
+#   - External OSWorld Docker KVM Warm Pool HTTP service: tools.osworld.server_url
+
+defaults:
+  - override hydra/job_logging: stdout
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor: 0-1
+    rollout,reward: 2-7
+
+runner:
+  task_type: reasoning
+  logger:
+    log_path: ${runner.output_dir}/${runner.experiment_name}
+    project_name: rlinf
+    experiment_name: ${runner.experiment_name}
+    logger_backends: ["tensorboard"]
+
+  max_epochs: 100
+  max_steps: 10
+
+  val_check_interval: -1
+  save_interval: -1
+
+  seq_length: 73728
+
+  enable_dynamic_batch_size: True
+  # split_dynamic_batch_size multiplies max_tokens_per_mbs by cp_world_size (2),
+  # so 36864 per CP rank caps each microbatch at 73728 total tokens (= seq_length).
+  max_tokens_per_mbs: 36864
+
+  resume_dir: null
+  experiment_name: osworld-grpo-qwen3.5-4b
+  output_dir: ../results
+
+  async_mode: True
+
+algorithm:
+  group_size: 4
+  n_minibatches: 1
+  training_batch_size_per_gpu: 1
+  rollout_batch_size_per_gpu: null
+  logprob_forward_micro_batch_size: 4
+  val_rollout_batch_size_per_gpu: 1
+
+  recompute_logprobs: False
+  shuffle_rollout: False
+
+  loss_type: actor
+  loss_agg_func: "token-mean"
+  kl_beta: 0.0
+  kl_penalty_type: low_var_kl
+  ratio_clip_eps: 0.2
+  entropy_bonus: 0.0
+  calculate_entropy: False
+  clip_ratio_c: null
+  clip_ratio_low: 0.2
+  clip_ratio_high: 0.28
+
+  adv_type: grpo_dynamic
+  loss_scales: ["group_level", "agent_level", "turn_level"]
+  advantage_mode: trajectory
+  normalize_advantages: False
+  early_stop_imp_ratio: 5.0
+  use_valid_token_scale: False
+
+  down_sampling:
+    do_down_sampling: True
+    down_sampling_config:
+      reject_equal_reward: True
+
+  sampling_params:
+    do_sample: True
+    temperature: 1.0
+    top_k: 20
+    top_p: 0.95
+    presence_penalty: 0.0
+    repetition_penalty: 1.0
+    max_new_tokens: 4096
+    min_new_tokens: 1
+
+data:
+  type: math
+  max_prompt_length: 512
+  filter_prompt_by_length: False
+  rollout_batch_size: 4
+  val_rollout_batch_size: null
+  num_workers: 1
+  prompt_key: prompt
+  answer_key: answer
+  apply_chat_template: False
+  shuffle: True
+  validation_shuffle: False
+  seed: 1234
+  osworld:
+    examples_dir: /path/to/OSWorld/evaluation_examples/examples
+    train_manifest_path: /path/to/OSWorld/evaluation_examples/test_small.json
+    val_manifest_path: null
+    exclude_proxy: True
+    domains: null
+    max_train_tasks: null
+    max_val_tasks: null
+
+agentloop:
+  group_name: "AgentLoopGroup"
+  toolcall_parser: null
+  agentic_tokenizer: qwen35
+  task_name: "osworld"
+  osworld_tool_worker_name: "osworld"
+  official_agent_repo: /path/to/OSWorld
+  agent_class: mm_agents.qwen:QwenAgent
+  max_turns: 50
+  image_max: 20
+  fold_size: 10
+  history_n: 100
+  coordinate_type: "relative"
+  enable_thinking: False
+  max_consecutive_parse_errors: 3
+  agent_kwargs: {}
+  print_outputs: False
+  is_dynamic_rollout_batch: True
+  max_actor_accept_staleness: 3
+
+rollout_buffer:
+  max_inflight_groups: 5
+  max_buffered_groups: 8
+  max_dropped_groups_per_step: 40
+
+tools:
+  osworld:
+    server_url: http://127.0.0.1:18080
+    start_timeout_s: 600.0
+    step_timeout_s: 60.0
+    evaluate_timeout_s: 120.0
+    close_timeout_s: 30.0
+    step_pause_s: 2.0
+    max_connections: 128
+
+session_server:
+  enable: True
+  num_servers: 1
+  payload_shards: 2
+  payload_spill_dir: /dev/shm/rlinf_osworld_spill
+  payload_memory_high_watermark_bytes: 8589934592
+  payload_spill_shared_fs: True
+  merge_continuous_turns: auto
+  suppress_visual_special_tokens: True
+  generate_timeout_s: 600.0
+  verify_assembly: False
+  chat_template_kwargs:
+    enable_thinking: ${agentloop.enable_thinking}
+
+rollout:
+  group_name: "RolloutGroup"
+  gpu_memory_utilization: 0.50
+  model:
+    model_path: /path/to/Qwen3.5-4B
+    model_type: qwen3_5
+    precision: ${actor.model.precision}
+  enforce_eager: False
+  distributed_executor_backend: mp
+  disable_log_stats: False
+  detokenize: False
+  padding: null
+  eos: null
+  return_logprobs: ${not:${algorithm.recompute_logprobs}}
+
+  rollout_backend: sglang
+  sglang:
+    backend_type: server
+    attention_backend: triton
+    decode_log_interval: 500000
+    use_torch_compile: False
+    torch_compile_max_bs: 32
+    align_multimodal_inputs: True
+    tool_call_parser: qwen3_coder
+    max_mamba_cache_size: 64
+
+  router:
+    policy: manual
+
+  tensor_parallel_size: 1
+  pipeline_parallel_size: 1
+  max_running_requests: 32
+  cuda_graph_max_bs: 32
+
+  pause_mode: retract
+
+  validate_weight_first_sync: True
+  validate_weight: False
+  validate_save_dir: null
+  print_outputs: False
+
+reward:
+  group_name: "RewardGroup"
+  use_reward_model: False
+  reward_type: null
+  reward_scale: 1.0
+
+actor:
+  group_name: "ActorGroup"
+  training_backend: megatron
+  enable_dp_load_balance: True
+  calculate_flops: False
+  seed: 1234
+
+  pack_traj: False
+  mcore_gpt: True
+  spec_name: decoder_gpt
+
+  offload_optimizer: False
+  offload_weight: False
+  offload_grad: False
+
+  model:
+    model_type: qwen3_5
+    precision: bf16
+    seq_length: ${runner.seq_length}
+    encoder_seq_length: ${runner.seq_length}
+    megatron_checkpoint: null
+
+    activation: swiglu
+    normalization: rmsnorm
+    add_bias_linear: False
+    position_embedding_type: rope
+
+    tensor_model_parallel_size: 1
+    pipeline_model_parallel_size: 1
+    context_parallel_size: 2
+    sequence_parallel: False
+    attention_backend: flash
+
+    recompute_method: uniform
+    recompute_granularity: full
+    recompute_num_layers: 1
+    lm_head_chunk_size: 1024
+
+    apply_rope_fusion: False
+    bias_dropout_fusion: False
+    persist_layer_norm: False
+    bias_activation_fusion: False
+    attention_softmax_in_fp32: True
+    batch_p2p_comm: False
+    variable_seq_lengths: True
+    gradient_accumulation_fusion: False
+    moe_token_dispatcher_type: alltoall
+    use_cpu_initialization: False
+
+    freeze_vision_model: False
+    freeze_vision_projection: False
+
+  optim:
+    optimizer: adam
+    lr: 1.0e-06
+    adam_beta1: 0.9
+    adam_beta2: 0.95
+    adam_eps: 1.0e-05
+    min_lr: 0.0
+    weight_decay: 0.01
+    clip_grad: 0.8
+
+    use_distributed_optimizer: True
+    overlap_grad_reduce: False
+    overlap_param_gather: False
+    optimizer_enable_pin: False
+    overlap_param_gather_with_optimizer_step: False
+
+    bf16: True
+    fp16: False
+    optimizer_cpu_offload: True
+    optimizer_offload_fraction: 1.0
+
+  lr_sched:
+    lr_warmup_fraction: null
+    lr_warmup_init: 1.0e-06
+    lr_warmup_iters: 0
+    max_lr: 1.0e-06
+    min_lr: 0.0
+    lr_decay_style: constant
+    lr_decay_iters: 1000
+
+  tokenizer:
+    tokenizer_model: ${rollout.model.model_path}
+    use_fast: False
+    trust_remote_code: True
+    padding_side: "right"
+
+  megatron:
+    ddp_bucket_size: null
+    distributed_backend: nccl
+    distributed_timeout_minutes: 30
+    ckpt_format: torch
+    use_dist_ckpt: False
+    tp_comm_bootstrap_backend: nccl
+    tp_comm_overlap_cfg: null
+    mbridge: True
+    use_hf_ckpt: True
+    use_profiler: False
+    ckpt_convertor:
+      hf_model_path: ${rollout.model.model_path}
+
+inference:
+  model_type: ${rollout.model.model_type}
+  group_name: "InferenceGroup"
+  load_from_actor: True
+  model:
+    tensor_model_parallel_size: 1
+    pipeline_model_parallel_size: 1
+    sequence_parallel: False
+
+critic:
+  use_critic_model: False
