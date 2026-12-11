@@ -56,7 +56,7 @@
      - ✓
      - ✓
      - ✓
-     - DAgger
+     - ✓（DAgger）
      - :doc:`ARX X5 指南 <embodied/arx5>`
    * - Dexmal DOS-W1
      - ✓

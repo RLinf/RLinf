@@ -123,10 +123,6 @@ env:
       step_frequency: 30
       task_description: ${oc.env:ARX5_TASK_DESCRIPTION}
       max_step: 0.05
-    pico_reward_wrapper: eval
-    pico:
-      zmq_addr: tcp://127.0.0.1:5555
-      max_stale_s: 0.2
     data_collection:
       enabled: false
 rollout:

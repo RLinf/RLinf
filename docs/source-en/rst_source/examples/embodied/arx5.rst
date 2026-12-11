@@ -54,7 +54,7 @@ Observation and Action
    * - Reward
      - PICO ``X`` ends an episode with reward ``1`` (saves in collection, scores success in evaluation and DAgger); PICO ``A`` ends with reward ``0`` (discards in collection, scores failure in evaluation and DAgger).
    * - Prompt
-     - ``env.eval.override_cfg.task_description`` for collection and evaluation; ``env.train.override_cfg.task_description`` for DAgger training. Use the SFT task description.
+     - Use one task description throughout collection, SFT, evaluation, and DAgger. Set ``env.eval.override_cfg.task_description`` for collection; Tabs 4 and 5 use ``ARX5_TASK_DESCRIPTION`` for evaluation and DAgger.
 
 Hardware and Safety
 -------------------
@@ -69,7 +69,9 @@ Follow the `ARX5_beta instructions <https://github.com/ARXroboticsX/ARX5_beta/bl
 
 .. dropdown:: Two-node Ray cluster setup (two-host evaluation and DAgger)
 
-   Skip this block for single-workstation collection or evaluation. For two-host evaluation or online DAgger (``cluster.num_nodes: 2``, rank 0 GPU host, rank 1 robot host), use the same RLinf revision on both hosts, activate ``.venv`` on both, export ``ARX5_beta`` on ``PYTHONPATH`` on the robot host, replace the example IPs and SDK path, and start Ray:
+   Evaluation defaults to one node; DAgger defaults to two. Follow this setup for two-host evaluation or DAgger, with the GPU host as rank 0 and the robot host as rank 1.
+
+   Use the same RLinf revision and activate ``.venv`` on both hosts. Add ``ARX5_beta`` to ``PYTHONPATH`` on the robot host, replace the example IPs and SDK path, and start Ray:
 
    .. code-block:: bash
 
@@ -103,7 +105,7 @@ Setup and Run
          bash requirements/install.sh embodied --env arx5 && source .venv/bin/activate
          export PYTHONPATH="/path/to/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"
 
-      **Identify stable V4L2 camera paths** and update ``examples/embodiment/config/collect_data_dual_arx5.yaml`` with your CAN interfaces, camera paths, and any needed clockwise ``camera_rotations`` (``0`` / ``90`` / ``180`` / ``270``):
+      **Identify stable V4L2 camera paths** and update ``examples/embodiment/config/collect_data_dual_arx5.yaml`` with your CAN interfaces, camera paths, and any needed clockwise ``camera_rotations`` (0 / 90 / 180 / 270):
 
       .. code-block:: bash
 
@@ -221,7 +223,7 @@ Setup and Run
 
       Single-workstation runs require the ``--env arx5 --model openpi`` environment from Tab 3 with ``ARX5_beta`` on ``PYTHONPATH``.
 
-      For two-host evaluation (Tabs 1 and 3), set ``cluster.num_nodes: 2`` and move the ``arx5`` node group (``node_ranks: 1``) and hardware config (``node_rank: 1``) to rank 1 in the eval YAML (see :doc:`../../guides/realworld_robot`). Start the two-node Ray cluster from the dropdown above, then launch from the GPU host.
+      For two-host evaluation (Tabs 1 and 3), set ``cluster.num_nodes: 2`` and move the ``arx5`` node group (``node_ranks: 1``) and hardware config (``node_rank: 1``) to rank 1 in the eval YAML (see :doc:`../../guides/realworld_robot`). Start the two-node Ray cluster from the “Two-node Ray cluster setup” dropdown under Hardware and Safety, then launch from the GPU host.
 
       Point ``ARX5_SFT_CHECKPOINT`` to the checkpoint step you want to evaluate (replace ``global_step_30000`` with your chosen step), match ``ARX5_NORM_STATS`` and ``ARX5_TASK_DESCRIPTION`` to training, and launch:
 
@@ -240,11 +242,11 @@ Setup and Run
 
       **1. Start the two-node Ray cluster**
 
-      DAgger defaults to ``cluster.num_nodes: 2`` (rank 0 GPU host with ``--env arx5 --model openpi``, rank 1 robot host with ``--env arx5``). The default placement uses one GPU for training and inference (80 GB GPU memory recommended); the robot host connects the arms, cameras, and PICO and needs no GPU. Start the two-node Ray cluster from the dropdown above and confirm ``ray status`` lists both nodes.
+      DAgger defaults to ``cluster.num_nodes: 2`` (rank 0 GPU host with ``--env arx5 --model openpi``, rank 1 robot host with ``--env arx5``). The default placement uses one GPU for training and inference (80 GB GPU memory recommended); the robot host connects the arms, cameras, and PICO and needs no GPU. Start the two-node Ray cluster from the “Two-node Ray cluster setup” dropdown under Hardware and Safety and confirm ``ray status`` lists both nodes.
 
       **2. Configure and launch DAgger**
 
-      Set the CAN ports, camera paths, and ``camera_rotations`` in ``examples/embodiment/config/realworld_dual_arx5_dagger_openpi.yaml``. Match the checkpoint, normalization statistics, and task description to SFT. For state-conditioned π₀.₅, pass ``actor.model.openpi.discrete_state_input=true`` to the launch command below.
+      Set the CAN ports, camera paths, and ``camera_rotations`` in ``examples/embodiment/config/realworld_dual_arx5_dagger_openpi.yaml``. Match the checkpoint, normalization statistics, and task description to SFT. If the SFT model uses state, append ``actor.model.openpi.discrete_state_input=true`` to the command below; inference inherits this setting.
 
       On the GPU host, replace the example paths and prompt with those of your SFT run:
 
@@ -259,6 +261,8 @@ Setup and Run
 
       After reset and automatic PICO calibration (press **Y** to recalibrate), press **B** to start. Hold a controller's grip button to take over its arm; while holding it, squeeze the trigger to close the gripper or release the trigger to open it. Release the grip button to return control to the model.
 
+      When switching hands, hold the other grip button before releasing the first. Taking over after releasing both can wait for a policy response.
+
       Press **X** for success or **A** for failure. Each episode ends with reset and waits for **B** again. Press Ctrl+C to stop and wait for both arms to park before exiting.
 
       The launcher creates ``logs/<timestamp>-realworld_dual_arx5_dagger_openpi/`` as ``<log_dir>``. If you override it with ``RLINF_LOG_DIR``, choose a separate directory for each run. On the GPU host, find:
@@ -270,37 +274,18 @@ Setup and Run
 
          Completed episodes flush every 1,000 action steps rather than immediately after **X** or while waiting for **B**, and flushing can briefly pause arm control. Before pressing Ctrl+C, confirm the episodes you need appear in ``<log_dir>/online_lerobot/``; unflushed episodes may be lost.
 
-      .. dropdown:: Smooth intervention and episode filtering
+      Only successful episodes with at least 20 human-intervened steps are retained. Training uses action chunks whose non-padding frames are all human-intervened. It starts at 2,000 eligible samples and syncs weights and saves a checkpoint every 20 training steps. The sample count, ``train/lerobot_dataset/logical_samples``, counts action windows rather than raw collected frames.
 
-         Smooth intervention is enabled by default with ``env.train.smooth_intervene: true`` and requires ``runner.enable_decoupled_mode: false``. Keeping the grip button held through the end of an action chunk skips the next model inference. Briefly overlap the grip buttons when switching hands; taking over after releasing both can wait for a policy response.
+      .. dropdown:: Smooth intervention settings
 
-         By default, only successful episodes with at least 20 human-intervened steps are retained, and training uses action chunks whose non-padding frames are all human-intervened.
-
-      .. dropdown:: Training settings
-
-         .. list-table::
-            :header-rows: 1
-            :widths: 55 45
-
-            * - Setting
-              - Default and meaning
-            * - ``actor.micro_batch_size`` / ``actor.global_batch_size``
-              - 8 samples per GPU micro-batch / 256 samples per optimizer update, accumulated across micro-batches and GPUs
-            * - ``actor.optim.lr`` / ``actor.optim.lr_warmup_steps``
-              - 5e-5 / 80; constant learning rate after warmup
-            * - ``algorithm.dagger.online_lerobot.min_frames``
-              - Start training at 2,000 eligible samples
-            * - ``algorithm.dagger.online_lerobot.rolling_lerobot_window_size``
-              - Keep the latest 30,000 training samples
-            * - ``runner.weight_sync_interval`` / ``runner.save_interval``
-              - Sync weights and save a checkpoint every 20 training steps
+         Smooth intervention is enabled by default with ``env.train.smooth_intervene: true`` and requires ``runner.enable_decoupled_mode: false``. Keeping the grip button held through the end of an action chunk skips the next model inference.
 
 Results and Troubleshooting
 ---------------------------
 
-Merged datasets write to ``$RUN/lerobot_merged`` and per-frame images, metadata, and MP4 previews write to ``$RUN/formatted_samples``. Inspect the exported MP4 videos before training to verify camera orientation and task quality. Monitor SFT and DAgger with ``tensorboard --logdir ./logs --port 6006``, and see :doc:`../../reference/metrics` and :doc:`../../evaluations/guides/realworld` for metric definitions and standalone evaluation options.
+Merged datasets write to ``$RUN/lerobot_merged`` and per-frame images, metadata, and MP4 previews write to ``$RUN/formatted_samples``. Inspect the exported MP4 videos before training to verify camera orientation and task quality. Monitor SFT and DAgger with ``tensorboard --logdir ./logs --port 6006``, and see :doc:`../../reference/metrics` and :doc:`../../evaluations/guides/realworld` for shared training metrics and standalone evaluation options.
 
-For DAgger, check ``train/dagger/actor_loss`` and ``train/lerobot_dataset/logical_samples`` to track training and eligible samples.
+For DAgger, ``train/dagger/actor_loss`` measures how well the model fits human corrections. ``train/lerobot_dataset/logical_samples`` counts the action windows eligible for training; use it to check whether the training threshold has been reached.
 
 .. list-table::
    :header-rows: 1
@@ -313,6 +298,6 @@ For DAgger, check ``train/dagger/actor_loss`` and ``train/lerobot_dataset/logica
    * - ``ModuleNotFoundError: No module named 'bimanual'``
      - Export ``PYTHONPATH="/path/to/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"`` before launching collection or evaluation (and before ``ray start`` on the robot host).
    * - Camera view appears rotated or upside down
-     - Set clockwise ``camera_rotations`` (``0`` / ``90`` / ``180`` / ``270``) for that view in your active YAML config (for example, ``collect_data_dual_arx5.yaml`` or ``realworld_dual_arx5_dagger_openpi.yaml``).
+     - Set clockwise ``camera_rotations`` (0 / 90 / 180 / 270) for that view in your active YAML config (for example, ``collect_data_dual_arx5.yaml`` or ``realworld_dual_arx5_dagger_openpi.yaml``).
    * - CAN interface fails to open or arms stay unresponsive
      - Re-run ``ARX_CAN_doctor`` from ``ARX5_beta`` and verify ``can1`` and ``can3`` are up and match ``left_can_port`` / ``right_can_port``.

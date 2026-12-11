@@ -130,7 +130,8 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
 
     def _cooperative_stop_targets(self) -> tuple[bool, bool]:
         targets = self.env.cooperative_stop_targets().wait()
-        return any(train for train, _ in targets), any(eval_ for _, eval_ in targets)
+        train = bool(targets) and all(train for train, _ in targets)
+        return train, train and all(eval_ for _, eval_ in targets)
 
     def _close_envs_safely(
         self,
@@ -143,7 +144,7 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
             return False
         on_main = threading.current_thread() is threading.main_thread()
         previous = signal.signal(signal.SIGINT, signal.SIG_IGN) if on_main else None
-        cooperative = True
+        cooperative = close_train
         closed_any = False
         try:
             if close_train:
@@ -157,9 +158,9 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
                     cooperative = False
             if close_eval:
                 try:
-                    self.env.close_eval_envs().wait()
-                    if not close_train:
-                        closed_any = True
+                    results = self.env.close_eval_envs().wait()
+                    if not results or any(r is False for r in results):
+                        cooperative = False
                 except Exception:
                     self.logger.exception("Failed to close evaluation environments.")
                     cooperative = False

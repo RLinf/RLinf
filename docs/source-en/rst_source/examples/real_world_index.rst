@@ -56,7 +56,7 @@ Compare what each robot guide covers before choosing a platform.
      - ✓
      - ✓
      - ✓
-     - DAgger
+     - ✓ (DAgger)
      - :doc:`ARX X5 Guide <embodied/arx5>`
    * - Dexmal DOS-W1
      - ✓

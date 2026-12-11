@@ -6760,6 +6760,8 @@ def test_arx5_eval_worker_closes_resources_after_result_or_error(monkeypatch, fa
     from robot_mocks.sdks import arx5
 
     from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.envs.real.env import RealWorldEnv
+    from rlinf.envs.real.venv import NoAutoResetSyncVectorEnv
     from rlinf.robotics import DualARX5Config
     from rlinf.workers.env.env_worker import EnvWorker
 
@@ -6771,7 +6773,10 @@ def test_arx5_eval_worker_closes_resources_after_result_or_error(monkeypatch, fa
     # Only the scheduler constructor is bypassed; cleanup runs on a real env
     # and real drivers backed by the external SDK fake.
     worker = object.__new__(EnvWorker)
-    worker.eval_env_list = [base]
+    wrapped = object.__new__(RealWorldEnv)
+    wrapped.env = NoAutoResetSyncVectorEnv([lambda: base])
+    worker.eval_env_list = [wrapped]
+    worker._setup_future = worker._eval_stop_task = None
     worker.should_stop = False
     worker._logger = logging.getLogger("arx5-cleanup-test")
     worker._stacklevel = 1
@@ -7091,3 +7096,20 @@ def test_data_collector_stop_propagates_teardown_exception():
 
     with pytest.raises(RuntimeError, match="park failed"):
         asyncio.run(run_and_stop())
+
+
+def test_task_stop_capability_does_not_run_hardware_setup(monkeypatch):
+    import rlinf.envs.real as real
+    from rlinf.envs.real.env import RealWorldEnv
+    from rlinf.envs.real.registry import task_supports_cooperative_stop
+
+    setup = Mock()
+    monkeypatch.setattr(real, "_setup_done", False)
+    monkeypatch.setattr(RealWorldEnv, "realworld_setup", setup)
+    assert task_supports_cooperative_stop("DualARX5TCPEnv-v1")
+    assert not task_supports_cooperative_stop("SO101ReachEnv-v1")
+    assert not task_supports_cooperative_stop("PiperReachEnv-v1")
+    setup.assert_not_called()
+    real.load_tasks()
+    real.load_tasks()
+    setup.assert_called_once()

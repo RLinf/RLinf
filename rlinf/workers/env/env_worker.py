@@ -89,6 +89,8 @@ class EnvWorker(Worker):
         self.eval_video_cnt = 0
         self.should_stop = False
         self._eval_future = None
+        self._setup_future = None
+        self._eval_stop_task = None
 
         self.env_list = []
         self.eval_env_list = []
@@ -1605,8 +1607,20 @@ class EnvWorker(Worker):
             return None
         return finalize_fn(self.cfg, env_results, step=step)
 
-    async def close_eval_envs(self) -> None:
+    async def close_eval_envs(self) -> bool | None:
         self.should_stop = True
+        if self._setup_future is not None:
+            await asyncio.shield(self._setup_future)
+        if not self.eval_env_list:
+            return None
+        if not self.supports_cooperative_stop():
+            return False
+        if self._eval_stop_task is None:
+            self._eval_stop_task = asyncio.create_task(self._stop_eval())
+        await asyncio.shield(self._eval_stop_task)
+        return True
+
+    async def _stop_eval(self):
         self.log_info("Closing evaluation environments.")
         await self._close_envs(self.eval_env_list, (self._eval_future,))
         self.log_info("Evaluation environments closed.")

@@ -41,27 +41,26 @@ class AsyncEnvWorker(EnvWorker):
         )
 
     def cooperative_stop_targets(self) -> tuple[bool, bool]:
-        """Return ``(train, eval)`` cooperative-stop flags for this worker.
-
-        Before ``_setup_envs()`` builds env instances, falls back to whether
-        each enabled env assignment is a real-world env so simulators never
-        block interrupt cleanup under ``SIG_IGN``.
-        """
+        """Return the training and evaluation tasks' stop capabilities."""
         if self._envs_ready:
-            return self._can_stop_train(), self.supports_cooperative_stop()
-        train = (
-            self.enable_train
-            and self.train_assignment is not None
-            and SupportedEnvType(self.train_assignment.cfg.env_type)
-            is SupportedEnvType.REAL
-        )
-        eval_ = (
-            self.enable_eval
-            and self.eval_assignment is not None
-            and SupportedEnvType(self.eval_assignment.cfg.env_type)
-            is SupportedEnvType.REAL
-        )
-        return train, eval_
+            train, eval_ = self._can_stop_train(), self.supports_cooperative_stop()
+            if (self.enable_train and not train) or (self.enable_eval and not eval_):
+                return False, False
+            return train, eval_
+        targets = []
+        for assignment in (self.train_assignment, self.eval_assignment):
+            capable = False
+            if (
+                assignment is not None
+                and SupportedEnvType(assignment.cfg.env_type) is SupportedEnvType.REAL
+            ):
+                from rlinf.envs.real.registry import task_supports_cooperative_stop
+
+                capable = task_supports_cooperative_stop(assignment.cfg.init_params.id)
+            if assignment is not None and not capable:
+                return False, False
+            targets.append(capable)
+        return tuple(targets)
 
     def _call_stoppable(self, func, args, kwargs):
         try:
@@ -87,7 +86,14 @@ class AsyncEnvWorker(EnvWorker):
         await self._sync_setup_barrier(async_op=True).async_wait()
         if self._train_stop_requested or self.should_stop:
             return
-        self._setup_envs()
+        train, eval_ = self.cooperative_stop_targets()
+        if (not self.enable_train or train) and (not self.enable_eval or eval_):
+            self._setup_future = asyncio.get_running_loop().run_in_executor(
+                None, self._setup_envs
+            )
+            await asyncio.shield(self._setup_future)
+        else:
+            self._setup_envs()
         self._envs_ready = True
         await asyncio.sleep(0)
         if self._train_stop_requested or self._train_stop_task is not None:
@@ -170,6 +176,8 @@ class AsyncEnvWorker(EnvWorker):
 
     async def close_train_envs(self) -> bool | None:
         self._train_stop_requested = True
+        if self._setup_future is not None:
+            await asyncio.shield(self._setup_future)
         if not self.env_list:
             return None
         if not self._can_stop_train():

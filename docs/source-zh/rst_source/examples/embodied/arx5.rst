@@ -54,7 +54,7 @@ ARX X5
    * - 奖励
      - 按 PICO ``X`` 以 reward ``1`` 结束回合（采集时保存，评估与 DAgger 中记为成功）；按 PICO ``A`` 以 reward ``0`` 结束回合（采集时丢弃，评估与 DAgger 中记为失败）。
    * - 提示词
-     - 采集与评估使用 ``env.eval.override_cfg.task_description``\ ，DAgger 训练使用 ``env.train.override_cfg.task_description``\ ，均需与 SFT 的任务描述一致。
+     - 采集、SFT、评估与 DAgger 使用同一任务描述。采集时填写 ``env.eval.override_cfg.task_description``\ ；标签页 4、5 用 ``ARX5_TASK_DESCRIPTION`` 设置评估与 DAgger 的任务描述。
 
 硬件与安全准备
 --------------
@@ -69,7 +69,9 @@ ARX X5
 
 .. dropdown:: 双节点 Ray 集群启动（双机评估与 DAgger 共用）
 
-   单机采集或单机评估无需执行此步骤。双机评估与在线 DAgger 默认使用双节点（``cluster.num_nodes: 2``\ ：rank 0 为 GPU 主机，rank 1 为控制主机），两台主机使用相同版本的 RLinf，激活 ``.venv`` 后在控制主机将 ``ARX5_beta`` 加入 ``PYTHONPATH``\ ，替换示例 IP 与 SDK 路径再启动 Ray：
+   评估配置默认使用单节点，DAgger 默认使用双节点。双机评估或 DAgger 按此步骤启动：rank 0 为 GPU 主机，rank 1 为控制主机。
+
+   两台主机使用相同版本的 RLinf 并激活 ``.venv``\ 。在控制主机将 ``ARX5_beta`` 加入 ``PYTHONPATH``\ ，替换示例 IP 与 SDK 路径后启动 Ray：
 
    .. code-block:: bash
 
@@ -103,7 +105,7 @@ ARX X5
          bash requirements/install.sh embodied --env arx5 && source .venv/bin/activate
          export PYTHONPATH="/path/to/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"
 
-      **查询稳定的 V4L2 相机路径**\ ，并在 ``examples/embodiment/config/collect_data_dual_arx5.yaml`` 中填写 CAN 接口、三路相机路径以及按视角顺时针旋转角度 ``camera_rotations``\ （``0`` / ``90`` / ``180`` / ``270``）：
+      **查询稳定的 V4L2 相机路径**\ ，并在 ``examples/embodiment/config/collect_data_dual_arx5.yaml`` 中填写 CAN 接口、三路相机路径以及按视角顺时针旋转角度 ``camera_rotations``\ （0 / 90 / 180 / 270）：
 
       .. code-block:: bash
 
@@ -221,7 +223,7 @@ ARX X5
 
       单机评估需要同时具备标签页 3 的 ``--env arx5 --model openpi`` 环境，并将 ``ARX5_beta`` 加入 ``PYTHONPATH``\ 。
 
-      如果按标签页 1 与标签页 3 分两台主机部署，先在评估 YAML 中设置 ``cluster.num_nodes: 2``\ ，并将 ``arx5`` 节点组（``node_ranks: 1``\ ）与硬件配置（``node_rank: 1``\ ）改到 rank 1（详见 :doc:`../../guides/realworld_robot`\ ）。随后按上方“双节点 Ray 集群启动”拉起集群，再在 GPU 主机执行下方评估命令。
+      如果按标签页 1 与标签页 3 分两台主机部署，先在评估 YAML 中设置 ``cluster.num_nodes: 2``\ ，并将 ``arx5`` 节点组（``node_ranks: 1``\ ）与硬件配置（``node_rank: 1``\ ）改到 rank 1（详见 :doc:`../../guides/realworld_robot`\ ）。随后按“硬件与安全准备”中的“双节点 Ray 集群启动”拉起集群，再在 GPU 主机执行下方评估命令。
 
       将 ``ARX5_SFT_CHECKPOINT`` 指向目标 checkpoint（将 ``global_step_30000`` 替换为要评估的步数），保持 ``ARX5_NORM_STATS`` 与 ``ARX5_TASK_DESCRIPTION`` 与训练一致后启动评估：
 
@@ -240,11 +242,11 @@ ARX X5
 
       **1. 启动双节点 Ray 集群**
 
-      DAgger 默认使用双节点（``cluster.num_nodes: 2``\ ：rank 0 为安装了 ``--env arx5 --model openpi`` 的 GPU 主机，rank 1 为安装了 ``--env arx5`` 的控制主机）。默认用一张 GPU 同时训练和推理，推荐 80 GB 显存；控制主机连接双臂、相机与 PICO，不需要 GPU。按上方“双节点 Ray 集群启动”拉起集群，并执行 ``ray status`` 确认两个节点在线。
+      DAgger 默认使用双节点（``cluster.num_nodes: 2``\ ：rank 0 为安装了 ``--env arx5 --model openpi`` 的 GPU 主机，rank 1 为安装了 ``--env arx5`` 的控制主机）。默认用一张 GPU 同时训练和推理，推荐 80 GB 显存；控制主机连接双臂、相机与 PICO，不需要 GPU。按“硬件与安全准备”中的“双节点 Ray 集群启动”拉起集群，并执行 ``ray status`` 确认两个节点在线。
 
       **2. 配置并启动 DAgger**
 
-      在 ``examples/embodiment/config/realworld_dual_arx5_dagger_openpi.yaml`` 中填写 CAN 接口、相机路径和 ``camera_rotations``\ 。checkpoint、归一化统计和任务描述需与 SFT 一致。使用离散状态输入 π₀.₅ 时，在下方启动命令中追加 ``actor.model.openpi.discrete_state_input=true``\ 。
+      在 ``examples/embodiment/config/realworld_dual_arx5_dagger_openpi.yaml`` 中填写 CAN 接口、相机路径和 ``camera_rotations``\ 。checkpoint、归一化统计和任务描述需与 SFT 一致。如果 SFT 模型使用 state，在下方命令中追加 ``actor.model.openpi.discrete_state_input=true``\ ，推理端会沿用该设置。
 
       在 GPU 主机执行，将示例路径和任务描述替换为对应的 SFT 配置：
 
@@ -259,6 +261,8 @@ ARX X5
 
       双臂复位并自动完成 PICO 校准后（按 **Y** 可重新校准），按 **B** 开始。按住手柄的握持键接管对应机械臂；接管期间，按下扳机键闭合夹爪，松开扳机键打开夹爪。松开握持键后交回模型控制。
 
+      左右手切换接管时，先按住另一侧握持键，再松开原手柄。两手都松开后再接管，可能需要等待模型返回动作。
+
       按 **X** 标记成功，按 **A** 标记失败。每个回合结束后，双臂复位并等待再次按 **B**\ 。按 Ctrl+C 停止，等待双臂回位再退出。
 
       启动脚本自动创建 ``logs/<timestamp>-realworld_dual_arx5_dagger_openpi/`` 作为 ``<log_dir>``\ 。如果用 ``RLINF_LOG_DIR`` 指定目录，每轮实验需使用不同目录。在 GPU 主机查看：
@@ -270,37 +274,18 @@ ARX X5
 
          已完成回合每采集 1,000 步回传一轮，按 **X** 或等待再次按 **B** 时不会立即回传，回传期间控制可能短暂暂停。按 Ctrl+C 退出前，先确认所需回合已写入 ``<log_dir>/online_lerobot/``\ ，尚未回传的回合可能丢失。
 
-      .. dropdown:: 持续接管与样本过滤
+      默认只保留成功且至少包含 20 步人工接管的回合，训练只使用非 padding 帧全部由人工接管的动作块。累积 2,000 个合格训练样本后开始训练，每 20 个训练步同步权重并保存 checkpoint。样本数见 ``train/lerobot_dataset/logical_samples``\ ，它按动作窗口计数，不等于采集的原始帧数。
 
-         默认开启持续接管（``env.train.smooth_intervene: true``\ ），需保持 ``runner.enable_decoupled_mode: false``\ 。接管持续到动作块末尾时，会跳过下一次模型推理。左右手切换接管时，先按住另一侧手柄的握持键，再松开原手柄（短暂同时按住）；两手都松开后再接管，可能需要等待模型返回动作。
+      .. dropdown:: 持续接管设置
 
-         默认只保留成功且至少包含 20 步人工接管的回合，训练只使用非 padding 帧全部由人工接管的动作块。
-
-      .. dropdown:: 训练参数
-
-         .. list-table::
-            :header-rows: 1
-            :widths: 55 45
-
-            * - 配置项
-              - 默认值与含义
-            * - ``actor.micro_batch_size`` / ``actor.global_batch_size``
-              - 8 / 256；每张 GPU 每个 micro-batch 处理 8 个样本，通过梯度累积和多卡汇总，每次优化器更新共用 256 个样本
-            * - ``actor.optim.lr`` / ``actor.optim.lr_warmup_steps``
-              - 5e-5 / 80；预热后学习率恒定
-            * - ``algorithm.dagger.online_lerobot.min_frames``
-              - 达到 2,000 个有效训练样本后开始训练
-            * - ``algorithm.dagger.online_lerobot.rolling_lerobot_window_size``
-              - 保留最近 30,000 个训练样本
-            * - ``runner.weight_sync_interval`` / ``runner.save_interval``
-              - 每 20 个训练步同步权重并保存 checkpoint
+         默认开启持续接管（``env.train.smooth_intervene: true``\ ），需保持 ``runner.enable_decoupled_mode: false``\ 。接管持续到动作块末尾时，会跳过下一次模型推理。
 
 结果与常见问题
 --------------
 
-合并后的数据集保存在 ``$RUN/lerobot_merged``\ ，逐帧图像、元数据与 MP4 预览保存在 ``$RUN/formatted_samples``\ 。训练前先抽查导出的 MP4 视频，确认相机朝向与示教质量。SFT 与 DAgger 可用 ``tensorboard --logdir ./logs --port 6006`` 查看曲线，指标说明与独立评估选项见 :doc:`../../reference/metrics` 和 :doc:`../../evaluations/guides/realworld`。
+合并后的数据集保存在 ``$RUN/lerobot_merged``\ ，逐帧图像、元数据与 MP4 预览保存在 ``$RUN/formatted_samples``\ 。训练前先抽查导出的 MP4 视频，确认相机朝向与示教质量。SFT 与 DAgger 可用 ``tensorboard --logdir ./logs --port 6006`` 查看曲线，通用训练指标见 :doc:`../../reference/metrics`\ ，独立评估选项见 :doc:`../../evaluations/guides/realworld`\ 。
 
-DAgger 可查看 ``train/dagger/actor_loss`` 和 ``train/lerobot_dataset/logical_samples``\ ，确认训练进度和有效样本数。
+DAgger 的 ``train/dagger/actor_loss`` 是模型学习人工纠正动作的训练 loss；``train/lerobot_dataset/logical_samples`` 是当前可用于训练的动作窗口数，可用来判断是否达到开训门槛。
 
 .. list-table::
    :header-rows: 1
@@ -313,6 +298,6 @@ DAgger 可查看 ``train/dagger/actor_loss`` 和 ``train/lerobot_dataset/logical
    * - 报错找不到 ``bimanual`` 模块
      - 在启动采集或评估前（以及控制主机执行 ``ray start`` 前）导出 ``PYTHONPATH="/path/to/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"``。
    * - 录制画面倒置或侧偏
-     - 在对应配置文件（如 ``collect_data_dual_arx5.yaml`` 或 ``realworld_dual_arx5_dagger_openpi.yaml``\ ）中为该视角设置顺时针 ``camera_rotations``\ （``0`` / ``90`` / ``180`` / ``270``）。
+     - 在对应配置文件（如 ``collect_data_dual_arx5.yaml`` 或 ``realworld_dual_arx5_dagger_openpi.yaml``\ ）中为该视角设置顺时针 ``camera_rotations``\ （0 / 90 / 180 / 270）。
    * - CAN 接口打开失败或机械臂无响应
      - 重新运行 ``ARX5_beta`` 的 ``ARX_CAN_doctor``，确认 ``can1`` 与 ``can3`` 已启动且与配置中的 ``left_can_port`` / ``right_can_port`` 一致。

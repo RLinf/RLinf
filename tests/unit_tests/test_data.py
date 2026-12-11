@@ -4332,6 +4332,7 @@ def test_async_env_stop_waits_for_blocking_hardware_before_close(operation):
         worker._interact_task = None
         worker._env_future = None
         worker._train_stop_task = None
+        worker._setup_future = worker._eval_stop_task = None
         worker._train_stop_requested = False
         worker.log_info = lambda message: None
         if operation == "reset":
@@ -4516,7 +4517,9 @@ def test_async_runner_skips_non_cooperative_close_and_closes_eval_envs():
         cooperative_stop_targets=lambda: SimpleNamespace(wait=lambda: [(True, True)]),
         close_train_envs=lambda: SimpleNamespace(wait=lambda: [True]),
         close_eval_envs=lambda: SimpleNamespace(
-            wait=lambda: eval_closed_sigint.append(signal.getsignal(signal.SIGINT))
+            wait=lambda: (
+                eval_closed_sigint.append(signal.getsignal(signal.SIGINT)) or [True]
+            )
         ),
     )
     runner.run()
@@ -4552,6 +4555,7 @@ def test_async_env_initialization_and_concurrent_close_wait_for_hardware():
         device = Device()
         worker = object.__new__(AsyncEnvWorker)
         worker._interact_task = worker._env_future = worker._train_stop_task = None
+        worker._setup_future = worker._eval_stop_task = None
         worker._train_stop_requested = False
         worker.should_stop = False
         worker._envs_ready = False
@@ -4562,7 +4566,7 @@ def test_async_env_initialization_and_concurrent_close_wait_for_hardware():
         worker.enable_train, worker.enable_eval = True, False
         worker.stage_num = worker.train_num_envs_per_stage = 1
         worker.train_assignment = SimpleNamespace(
-            cfg=OmegaConf.create({"auto_reset": True})
+            cfg=OmegaConf.create({"env_type": "maniskill", "auto_reset": True})
         )
         worker.eval_assignment = None
         worker.train_enable_offload = False
@@ -4616,6 +4620,7 @@ def test_async_env_unexpected_interrupt_becomes_runtime_error_and_allows_close()
         worker = object.__new__(AsyncEnvWorker)
         worker.env_list = [device]
         worker._interact_task = worker._env_future = worker._train_stop_task = None
+        worker._setup_future = worker._eval_stop_task = None
         worker._train_stop_requested = False
         worker.log_info = Mock()
 
@@ -4704,6 +4709,7 @@ def test_async_env_close_ignores_prior_interact_failure():
         worker._timer_metrics = {}
         worker.env_list = [device]
         worker._interact_task = worker._env_future = worker._train_stop_task = None
+        worker._setup_future = worker._eval_stop_task = None
         worker._train_stop_requested = False
         worker.log_info = Mock()
         worker._run_interact_once = AsyncMock(side_effect=RuntimeError("boom"))
@@ -4740,6 +4746,7 @@ def test_async_env_close_prevents_init_hardware_reset(timing):
         device = Device()
         worker = object.__new__(AsyncEnvWorker)
         worker._interact_task = worker._env_future = worker._train_stop_task = None
+        worker._setup_future = worker._eval_stop_task = None
         worker._train_stop_requested = False
         worker.should_stop = False
         worker._envs_ready = False
@@ -4752,7 +4759,7 @@ def test_async_env_close_prevents_init_hardware_reset(timing):
         worker.enable_train, worker.enable_eval = True, False
         worker.stage_num = worker.train_num_envs_per_stage = 1
         worker.train_assignment = SimpleNamespace(
-            cfg=OmegaConf.create({"auto_reset": True})
+            cfg=OmegaConf.create({"env_type": "maniskill", "auto_reset": True})
         )
         worker.eval_assignment = None
         worker.train_enable_offload = False
@@ -4801,6 +4808,7 @@ def test_async_env_multi_rank_init_barrier_and_cooperative_targets():
         def make_worker(env_type: str):
             worker = object.__new__(AsyncEnvWorker)
             worker._interact_task = worker._env_future = worker._train_stop_task = None
+            worker._setup_future = worker._eval_stop_task = None
             worker._train_stop_requested = False
             worker.should_stop = False
             worker._envs_ready = False
@@ -4815,7 +4823,13 @@ def test_async_env_multi_rank_init_barrier_and_cooperative_targets():
             worker.enable_train, worker.enable_eval = True, False
             worker.stage_num = worker.train_num_envs_per_stage = 1
             worker.train_assignment = SimpleNamespace(
-                cfg=OmegaConf.create({"env_type": env_type, "auto_reset": False})
+                cfg=OmegaConf.create(
+                    {
+                        "env_type": env_type,
+                        "auto_reset": False,
+                        "init_params": {"id": "DualARX5TCPEnv-v1"},
+                    }
+                )
             )
             worker.eval_assignment = None
             worker.train_enable_offload = False
@@ -4828,6 +4842,14 @@ def test_async_env_multi_rank_init_barrier_and_cooperative_targets():
         sim_worker = make_worker("maniskill")
         assert sim_worker.cooperative_stop_targets() == (False, False)
 
+        unsupported = make_worker("real")
+        unsupported.train_assignment.cfg.init_params.id = "SO101ReachEnv-v1"
+        assert unsupported.cooperative_stop_targets() == (False, False)
+        mixed = make_worker("real")
+        mixed.enable_eval = True
+        mixed.eval_assignment = unsupported.train_assignment
+        assert mixed.cooperative_stop_targets() == (False, False)
+
         rank0, rank1 = make_worker("real"), make_worker("real")
         assert rank0.cooperative_stop_targets() == (True, False)
         assert await rank0.close_train_envs() is None
@@ -4836,6 +4858,110 @@ def test_async_env_multi_rank_init_barrier_and_cooperative_targets():
         rank1._setup_env_and_wrappers.assert_called_once()
         # Non-cooperative real env reports (False, False) once setup finishes.
         assert rank1.cooperative_stop_targets() == (False, False)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "targets",
+    [[(True, False), (False, False)], [(False, True)], [(True, True), (True, False)]],
+)
+def test_async_runner_only_closes_uniform_cooperative_targets(targets):
+    runner = object.__new__(AsyncEmbodiedRunner)
+    runner.env = SimpleNamespace(
+        cooperative_stop_targets=lambda: SimpleNamespace(wait=lambda: targets)
+    )
+    assert runner._cooperative_stop_targets() == (
+        (True, False) if all(t for t, _ in targets) else (False, False)
+    )
+
+
+@pytest.mark.parametrize("results", [[False], [None], [True]])
+def test_async_runner_eval_close_cannot_replace_training_close(results):
+    runner = object.__new__(AsyncEmbodiedRunner)
+    runner.logger = Mock()
+    runner.metric_logger = SimpleNamespace(finish=Mock())
+    runner.env = SimpleNamespace(
+        close_eval_envs=lambda: SimpleNamespace(wait=lambda: results)
+    )
+    assert not runner._close_envs_safely(close_train=False, close_eval=True)
+    runner.metric_logger.finish.assert_not_called()
+
+
+def test_async_env_setup_stop_and_eval_close_are_cooperative():
+    class Device:
+        supports_cooperative_stop = True
+
+        def __init__(self):
+            self.stops = self.closes = 0
+
+        def request_stop(self):
+            self.stops += 1
+
+        def close(self):
+            self.closes += 1
+
+    async def run():
+        worker = object.__new__(AsyncEnvWorker)
+        worker._interact_task = worker._env_future = worker._train_stop_task = None
+        worker._setup_future = worker._eval_future = worker._eval_stop_task = None
+        worker._train_stop_requested = worker._envs_ready = worker.should_stop = False
+        worker.env_list, worker.eval_env_list = [], []
+        worker.enable_train, worker.enable_eval = True, True
+        cfg = OmegaConf.create(
+            {"env_type": "real", "init_params": {"id": "DualARX5TCPEnv-v1"}}
+        )
+        worker.train_assignment = worker.eval_assignment = SimpleNamespace(cfg=cfg)
+        worker._group_name, worker._world_size = "test", 1
+        worker.broadcast = Mock(return_value=SimpleNamespace(async_wait=AsyncMock()))
+        worker.log_info = Mock()
+        worker._init_env = Mock()
+        entered, release = threading.Event(), threading.Event()
+        train, evaluation = Device(), Device()
+
+        def setup():
+            entered.set()
+            assert release.wait(3)
+            worker.env_list, worker.eval_env_list = [train], [evaluation]
+
+        worker._setup_envs = setup
+        init = asyncio.create_task(worker.init_worker())
+        assert await asyncio.to_thread(entered.wait, 2)
+        stop = asyncio.create_task(worker.close_train_envs())
+        closes = [asyncio.create_task(worker.close_eval_envs()) for _ in range(2)]
+        await asyncio.sleep(0)
+        assert worker._train_stop_requested and worker.should_stop
+        assert not stop.done() and not any(c.done() for c in closes)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(init, stop, *closes), 2)
+        assert await worker.close_eval_envs()
+        assert (train.stops, train.closes, evaluation.stops, evaluation.closes) == (
+            1,
+            1,
+            1,
+            1,
+        )
+        worker._init_env.assert_not_called()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "capable, expected", [(None, None), (False, False), (True, True)]
+)
+def test_eval_close_respects_capability(capable, expected):
+    async def run():
+        worker = object.__new__(EnvWorker)
+        worker._setup_future = worker._eval_future = worker._eval_stop_task = None
+        worker.log_info = Mock()
+        device = SimpleNamespace(
+            supports_cooperative_stop=capable, request_stop=Mock(), close=Mock()
+        )
+        worker.eval_env_list = [] if capable is None else [device]
+        assert await worker.close_eval_envs() is expected
+        assert await worker.close_eval_envs() is expected
+        assert device.close.call_count == int(capable is True)
+        assert device.request_stop.call_count == int(capable is True)
 
     asyncio.run(run())
 
