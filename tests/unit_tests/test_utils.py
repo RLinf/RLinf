@@ -4635,3 +4635,123 @@ def test_megatron_actor_init_resolves_optional_clip_ratio_c(monkeypatch):
 
     with pytest.raises(ValueError, match="clip_ratio_c"):
         MegatronActor(_make_cfg(clip_ratio_c=1.0), placement=None)
+
+
+def test_seqlen_balanced_partitions_quadratic_weight():
+    from rlinf.utils.data_iter_utils import get_seqlen_balanced_partitions
+
+    # 2 long sequences (4096) and 8 short sequences (1024).
+    # Pure linear balancing allows placing both 4096 on one rank (sum=8192)
+    # vs eight 1024 on the other (sum=8192); quadratic weighting splits the two
+    # 4096 sequences across the two ranks to balance O(L^2) attention cost.
+    seqlens = [4096, 4096] + [1024] * 8
+    parts = get_seqlen_balanced_partitions(
+        seqlens, k_partitions=2, equal_size=True, quadratic_weight=1.0 / 4096.0
+    )
+    assert len(parts) == 2
+    assert len(parts[0]) == 5 and len(parts[1]) == 5
+    long_counts = [sum(1 for i in p if seqlens[i] == 4096) for p in parts]
+    assert long_counts == [1, 1]
+
+
+def _run_dp_balance_all_to_all_worker(rank, world_size, store_path, out_path):
+    from datetime import timedelta
+
+    from rlinf.utils.data_iter_utils import get_seqlen_balanced_partitions
+    from rlinf.utils.distributed import RolloutDataBalance
+
+    torch.set_num_threads(1)
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=store_path,
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        # Rank 0 holds 4 long rows; Rank 1 holds 4 short rows.
+        lengths = [6, 5, 4, 3] if rank == 0 else [2, 2, 1, 1]
+        mask = torch.zeros((4, 6), dtype=torch.int64)
+        for row, length in enumerate(lengths):
+            mask[row, :length] = 1
+        row_ids = torch.arange(rank * 4, (rank + 1) * 4, dtype=torch.int64)
+        batch = {
+            "attention_mask": mask,
+            "row_id": row_ids,
+            "values": row_ids.float().unsqueeze(1).repeat(1, 3),
+        }
+        balanced = RolloutDataBalance.from_rollout_batches(
+            rollout_batches=batch,
+            dp_world_size=world_size,
+            dp_rank=rank,
+            dp_group=torch.distributed.group.WORLD,
+            partitioning_tool=get_seqlen_balanced_partitions,
+        )
+        torch.save(
+            {
+                "row_id": balanced["row_id"].cpu(),
+                "token_sum": int(balanced["attention_mask"].sum().item()),
+                "values": balanced["values"].cpu(),
+            },
+            f"{out_path}.{rank}.pt",
+        )
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_rollout_data_balance_all_to_all_gloo(tmp_path):
+    import torch.multiprocessing as mp
+
+    store_path = f"file://{tmp_path / 'store'}"
+    out_prefix = str(tmp_path / "rank")
+    mp.spawn(
+        _run_dp_balance_all_to_all_worker,
+        args=(2, store_path, out_prefix),
+        nprocs=2,
+        join=True,
+    )
+    r0 = torch.load(f"{out_prefix}.0.pt")
+    r1 = torch.load(f"{out_prefix}.1.pt")
+    all_ids = sorted(r0["row_id"].tolist() + r1["row_id"].tolist())
+    assert all_ids == list(range(8))
+    assert r0["token_sum"] == 12 and r1["token_sum"] == 12
+    for res in (r0, r1):
+        expected_vals = res["row_id"].float().unsqueeze(1).repeat(1, 3)
+        assert torch.equal(res["values"], expected_vals)
+
+
+def test_get_iterator_dynamic_validates_indices_before_materializing(monkeypatch):
+    from rlinf.utils.data_iter_utils import get_iterator_dynamic
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda group: "gloo")
+    monkeypatch.setattr(
+        torch.distributed, "all_reduce", lambda tensor, op=None, group=None: None
+    )
+
+    # Dict batch and list batch both validate purely on seq_len_list before slicing.
+    lengths = [5, 4, 4, 3, 2, 2]
+    mask = torch.zeros((len(lengths), 5), dtype=torch.int64)
+    for row, length in enumerate(lengths):
+        mask[row, :length] = 1
+    ids = torch.arange(len(lengths)).unsqueeze(1).repeat(1, 5)
+
+    dict_iter, dict_parts, n_dict = get_iterator_dynamic(
+        {"input_ids": ids, "attention_mask": mask},
+        max_tokens_per_mbs=7,
+    )
+    dict_mbs = list(dict_iter)
+    assert len(dict_mbs) == n_dict == len(dict_parts)
+    for mb, part in zip(dict_mbs, dict_parts, strict=True):
+        assert int(mb["attention_mask"].sum().item()) <= 7
+        assert torch.equal(mb["input_ids"], ids[part])
+
+    list_iter, list_parts, n_list = get_iterator_dynamic(
+        [ids, mask],
+        max_tokens_per_mbs=7,
+    )
+    list_mbs = list(list_iter)
+    assert len(list_mbs) == n_list == len(list_parts)
+    for mb, part in zip(list_mbs, list_parts, strict=True):
+        assert int(mb[1].sum().item()) <= 7
+        assert torch.equal(mb[0], ids[part])

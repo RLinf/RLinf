@@ -397,7 +397,10 @@ def karmarkar_karp(seqlen_list: list[int], k_partitions: int, equal_size: bool):
 
 
 def get_seqlen_balanced_partitions(
-    seqlen_list: list[int], k_partitions: int, equal_size: bool
+    seqlen_list: list[int],
+    k_partitions: int,
+    equal_size: bool,
+    quadratic_weight: float = 0.0,
 ):
     """get order of seq lengths to make partitions balanced, this is
         used in balacing sum of seqlength across dp ranks and microbatches
@@ -410,12 +413,18 @@ def get_seqlen_balanced_partitions(
             if True, number of items in each partitions must be equal.
             if False, only consider balancing the sum, each partition can have
             variable number of items
+        quadratic_weight (float):
+            optional weight ``b`` for quadratic attention cost ``L + b * L^2``.
+            Defaults to 0.0 (purely linear token-sum balancing).
     Returns:
         partitions (List[List[int]]):
             return k_partitions list containing the index of items.
     """
     assert len(seqlen_list) >= k_partitions, (
         f"number of items:[{len(seqlen_list)}] < k_partitions:[{k_partitions}]"
+    )
+    assert quadratic_weight >= 0.0, (
+        f"quadratic_weight must be non-negative, got {quadratic_weight}"
     )
 
     def _check_and_sort_partitions(partitions):
@@ -430,8 +439,16 @@ def get_seqlen_balanced_partitions(
         assert seen_idx == set(range(len(seqlen_list)))
         return sorted_partitions
 
+    if quadratic_weight > 0.0:
+        cost_list = [
+            int(round(length + quadratic_weight * length * length))
+            for length in seqlen_list
+        ]
+    else:
+        cost_list = seqlen_list
+
     partitions = karmarkar_karp(
-        seqlen_list=seqlen_list, k_partitions=k_partitions, equal_size=equal_size
+        seqlen_list=cost_list, k_partitions=k_partitions, equal_size=equal_size
     )
     return _check_and_sort_partitions(partitions)
 
@@ -555,42 +572,35 @@ def get_iterator_dynamic(
 
         valid_max_token = 0
         while valid_max_token == 0:
-            # Use get_seqlen_balanced_partitions for partitioning
+            # Validate token budgets purely on index sums before slicing/stacking tensors.
             partitions = get_seqlen_balanced_partitions(
                 seqlen_list=seq_len_list,
                 k_partitions=num_micro_batches,
                 equal_size=False,
             )
-
-            # Create microbatches
-            valid_max_token = 1
-            microbatches = []
-            for partition in partitions:
-                curr_batch = {}
-                for key, value in batch.items():
-                    if isinstance(value, torch.Tensor):
-                        curr_batch[key] = torch.stack([value[idx] for idx in partition])
-                    elif isinstance(value, list):
-                        curr_batch[key] = [value[idx] for idx in partition]
-                    else:
-                        continue
-                microbatches.append(curr_batch)
-                token_count = sum(seq_len_list[idx] for idx in partition)
-                if token_count > max_tokens_per_mbs:
-                    valid_max_token = 0
-                    # print(
-                    #     "[Warning] get_iterator_dynamic: "
-                    #     f"max len > max_tokens_per_mbs in dict batch! "
-                    #     f"prompt_lengths: {curr_batch['prompt_lengths'].tolist()}, "
-                    #     f"response_lengths: {curr_batch['response_lengths'].tolist()}, "
-                    #     f"max_tokens_per_mbs: {max_tokens_per_mbs}"
-                    # )
-                    break
+            valid_max_token = int(
+                all(
+                    sum(seq_len_list[idx] for idx in partition) <= max_tokens_per_mbs
+                    for partition in partitions
+                )
+            )
             valid_max_token = torch.tensor([valid_max_token], device=collective_device)
             dist.all_reduce(valid_max_token, op=dist.ReduceOp.MIN, group=dp_group)
             valid_max_token = valid_max_token.cpu().item()
             if valid_max_token == 0:
                 num_micro_batches += 1
+
+        microbatches = []
+        for partition in partitions:
+            curr_batch = {}
+            for key, value in batch.items():
+                if isinstance(value, torch.Tensor):
+                    curr_batch[key] = value[partition]
+                elif isinstance(value, list):
+                    curr_batch[key] = [value[idx] for idx in partition]
+                else:
+                    continue
+            microbatches.append(curr_batch)
     else:
         # Handle list of tensors
         if not batch:
@@ -609,7 +619,6 @@ def get_iterator_dynamic(
         num_micro_batches = len(
             get_seqlen_BFD_partitions(seq_len_list, max_tokens_per_mbs)
         )
-        # num_micro_batches = min(len(seq_len_effective), ceildiv(total_seqlen, max_tokens_per_mbs))
         if min_num_micro_batch is not None:
             # used to support pp
             num_micro_batches = max(min_num_micro_batch, num_micro_batches)
@@ -624,8 +633,6 @@ def get_iterator_dynamic(
                 num_micro_batches, num_batches_divided_by
             )
 
-        seq_len_list = seq_len_effective.tolist()
-
         valid_max_token = 0
         while valid_max_token == 0:
             partitions = get_seqlen_balanced_partitions(
@@ -633,43 +640,31 @@ def get_iterator_dynamic(
                 k_partitions=num_micro_batches,
                 equal_size=False,
             )
-
-            valid_max_token = 1
-            microbatches = []
-            for partition in partitions:
-                curr_batch = []
-                for item in batch:
-                    if torch.is_tensor(item):
-                        curr_batch.append(torch.stack([item[idx] for idx in partition]))
-                    elif isinstance(item, list):
-                        if isinstance(item[0], torch.Tensor):
-                            curr_batch.append([item[idx] for idx in partition])
-                        else:
-                            curr_batch.append([item[idx] for idx in partition])
-                    elif item is None:
-                        curr_batch.append(None)
-                    else:
-                        raise ValueError(f"Unsupported item type: {type(item)}")
-                microbatches.append(curr_batch)
-                if (
-                    sum(curr_batch["prompt_lengths"])
-                    + sum(curr_batch["response_lengths"])
-                    > max_tokens_per_mbs
-                ):
-                    valid_max_token = 0
-                    # print(
-                    #     "[Warning] get_iterator_dynamic: "
-                    #     f"max len > max_tokens_per_mbs in iterator batch! "
-                    #     f"prompt_lengths: {curr_batch['prompt_lengths'].tolist()}, "
-                    #     f"response_lengths: {curr_batch['response_lengths'].tolist()}, "
-                    #     f"max_tokens_per_mbs: {max_tokens_per_mbs}"
-                    # )
-                    break
+            valid_max_token = int(
+                all(
+                    sum(seq_len_list[idx] for idx in partition) <= max_tokens_per_mbs
+                    for partition in partitions
+                )
+            )
             valid_max_token = torch.tensor([valid_max_token], device=collective_device)
             dist.all_reduce(valid_max_token, op=dist.ReduceOp.MIN, group=dp_group)
             valid_max_token = valid_max_token.cpu().item()
             if valid_max_token == 0:
                 num_micro_batches += 1
+
+        microbatches = []
+        for partition in partitions:
+            curr_batch = []
+            for item in batch:
+                if torch.is_tensor(item):
+                    curr_batch.append(item[partition])
+                elif isinstance(item, list):
+                    curr_batch.append([item[idx] for idx in partition])
+                elif item is None:
+                    curr_batch.append(None)
+                else:
+                    raise ValueError(f"Unsupported item type: {type(item)}")
+            microbatches.append(curr_batch)
     n_micro_batch = len(microbatches)
     return itertools.chain(microbatches), partitions, n_micro_batch
 

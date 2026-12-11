@@ -3907,8 +3907,15 @@ def build_transformer_config(cfg) -> "TransformerConfig":
 
     tp_comm_overlap = cfg.get("tp_comm_overlap", False)
 
-    if not cfg.get("fp8", False):
+    fp8_cfg = cfg.get("fp8", False)
+    if not fp8_cfg:
         fp8 = None
+    elif isinstance(fp8_cfg, str):
+        if fp8_cfg not in ("e4m3", "hybrid"):
+            raise ValueError(
+                f"fp8 must be 'e4m3' or 'hybrid' when passed as a string, got {fp8_cfg!r}."
+            )
+        fp8 = fp8_cfg
     elif cfg.get("fp8_e4m3", False):
         fp8 = "e4m3"
     elif cfg.get("fp8_hybrid", False):
@@ -3955,10 +3962,12 @@ def build_transformer_config(cfg) -> "TransformerConfig":
 
     apply_rope_fusion = cfg.get("apply_rope_fusion", False)
 
-    # TODO: need to check if recompute APIs are matching up properly
     recompute_granularity = cfg.get("recompute_granularity", None)
     recompute_method = cfg.get("recompute_method", None)
     recompute_num_layers = cfg.get("recompute_num_layers", None)
+    recompute_modules = cfg.get("recompute_modules", None)
+    if recompute_modules is not None:
+        recompute_modules = list(recompute_modules)
 
     tp_only_amax_red = cfg.get("tp_only_amax_red", False)
 
@@ -3991,6 +4000,7 @@ def build_transformer_config(cfg) -> "TransformerConfig":
         "recompute_granularity": recompute_granularity,
         "recompute_method": recompute_method,
         "recompute_num_layers": recompute_num_layers,
+        "recompute_modules": recompute_modules,
         "distribute_saved_activations": False,  # not currently used in NeMo
         "fp8": fp8,
         "tp_comm_overlap": tp_comm_overlap,
