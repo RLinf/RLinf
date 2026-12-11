@@ -37,9 +37,10 @@ from rlinf.data.storage.lerobot import resolve_lerobot_repo_id
 from rlinf.data.storage.replay import EnvReplayBuffer, TrajectoryReplayBuffer
 from rlinf.envs.layout import EnvSpec
 from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+from rlinf.hybrid_engines.fsdp.utils import AdaptiveKLLRScheduler
 from rlinf.hybrid_engines.weight_syncer import WeightSyncer
 from rlinf.models import get_model
-from rlinf.models.embodiment.base_policy import ForwardType
+from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 from rlinf.scheduler import Channel, Cluster, Worker
 from rlinf.utils.distributed import (
     all_reduce_dict,
@@ -944,6 +945,49 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             )
         return loss
 
+    def _update_obs_normalizers(self) -> None:
+        """Update running observation normalizers from the rows the loss uses.
+
+        Rows masked out of the loss (post-termination padding, filtered
+        groups) are dropped. Every rank calls the update even with zero rows
+        left, because the normalizer all-reduces its statistics.
+        """
+        policy = getattr(self.model, "module", self.model)
+        if (
+            not isinstance(policy, BasePolicy)
+            or type(policy).update_obs_normalizer is BasePolicy.update_obs_normalizer
+        ):
+            return
+        for pool in self.rollout_batches:
+            forward_inputs = pool.get("forward_inputs")
+            if forward_inputs is None:
+                continue
+            loss_mask = pool.get("loss_mask")
+            if loss_mask is not None:
+                valid_rows = loss_mask.reshape(loss_mask.shape[0], -1).any(dim=-1)
+                forward_inputs = select_nested_rows(forward_inputs, valid_rows)
+            policy.update_obs_normalizer(forward_inputs)
+
+    def _step_adaptive_kl(self, metrics: dict[str, list], kl_start_idx: int) -> None:
+        """Step an adaptive-KL scheduler with the mean ``actor/kl`` of one global batch.
+
+        Args:
+            metrics: Metrics accumulated so far in this training round.
+            kl_start_idx: Length of ``metrics["actor/kl"]`` before the global batch.
+        """
+        if not isinstance(self.lr_scheduler, AdaptiveKLLRScheduler):
+            return
+        batch_kls = metrics.get("actor/kl", [])[kl_start_idx:]
+        assert batch_kls, (
+            "lr_scheduler adaptive_kl expects the policy loss to report actor/kl, "
+            f"but loss_type {self.cfg.algorithm.loss_type!r} reported none."
+        )
+        reduced_kl = all_reduce_dict(
+            {"actor/kl": float(np.mean(batch_kls))},
+            op=torch.distributed.ReduceOp.AVG,
+        )["actor/kl"]
+        self.lr_scheduler.step_kl(reduced_kl)
+
     @Worker.timer("run_training")
     def run_training(self) -> None:
         """
@@ -972,6 +1016,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 global_batch_rows = sum(
                     batch["prev_logprobs"].shape[0] for _, batch in micro_batch_entries
                 )
+                kl_start_idx = len(metrics.get("actor/kl", []))
                 self.optimizer.zero_grad()
                 for idx, (env_name, batch) in enumerate(micro_batch_entries):
                     self.train_micro_batch(
@@ -987,9 +1032,12 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
                 self.torch_platform.empty_cache()
 
+                self._step_adaptive_kl(metrics, kl_start_idx)
                 grad_norm, lr_list = self.optimizer_step()
                 data = self.build_optimizer_step_metrics(grad_norm, lr_list)
                 append_to_dict(metrics, data)
+        # Update normalizers after training so PPO ratios match rollout stats.
+        self._update_obs_normalizers()
         # put LR scheduler step here
         self.lr_scheduler.step()
         self.optimizer.zero_grad()
@@ -1111,6 +1159,8 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             prev_values=prev_values,
             value_clip=self.cfg.algorithm.get("value_clip", None),
             huber_delta=self.cfg.algorithm.get("huber_delta", None),
+            value_loss_coef=self.cfg.algorithm.get("value_loss_coef", 1.0),
+            value_loss_type=self.cfg.algorithm.get("value_loss_type", "huber"),
             loss_mask_ratio=loss_mask_ratio,
             critic_warmup=self.optimizer_steps < self.critic_warmup_steps,
             logprob_mask=output_dict.get("logprob_mask", None),

@@ -70,6 +70,9 @@ Hydra 参数覆盖与预检
    * - ``maniskill_*`` / ``maniskill-*``
      - ``maniskill``
      - 另支持 ``mani-ood`` 批量模式
+   * - ``mjlab_*`` / ``mjlab-*``
+     - ``mjlab``
+     - mjlab (Microduck)
    * - ``metaworld_*`` / ``metaworld-*``
      - ``metaworld``
      - MetaWorld（配置回退）

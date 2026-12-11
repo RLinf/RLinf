@@ -108,6 +108,12 @@ For model-centric workflows (π₀ / π₀.₅, GR00T, …), see :doc:`vla_wam_i
 
       Fine-tune π₀, π₀.₅, and OpenVLA-OFT with PPO or GRPO across MT50 and ML45 tasks.
 
+   .. grid-item-card:: mjlab (Microduck)
+      :link: embodied/mjlab_microduck
+      :link-type: doc
+
+      Train asymmetric MLP policies with PPO on Microduck bipedal locomotion and trick tasks in mjlab.
+
    .. grid-item-card:: MuJoCo Warp
       :img-top: https://raw.githubusercontent.com/google-deepmind/mujoco_warp/main/benchmarks/humanoid/rollout_three_humanoids.webp
       :img-alt: MuJoCo Warp locomotion
@@ -195,6 +201,7 @@ For model-centric workflows (π₀ / π₀.₅, GR00T, …), see :doc:`vla_wam_i
    LIBERO <embodied/libero>
    ManiSkill <embodied/maniskill>
    MetaWorld <embodied/metaworld>
+   mjlab (Microduck) <embodied/mjlab_microduck>
    MuJoCo Warp <embodied/mujoco_warp>
    PolaRiS <embodied/polaris>
    Real-World Simulator <embodied/real_simulator>

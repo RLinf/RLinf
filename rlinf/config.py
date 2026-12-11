@@ -2185,6 +2185,14 @@ def validate_embodied_cfg(cfg):
                 f"actor.model.add_value_head must be True. "
                 f"Current value: {add_value_head}"
             )
+        # Only the on-policy embodied actors update running observation
+        # statistics; other actors would normalize with the initial buffers.
+        obs_norm_loss_types = ("actor", "actor_critic", "decoupled_actor_critic")
+        if cfg.actor.model.get("obs_normalization", False):
+            assert loss_type in obs_norm_loss_types, (
+                "actor.model.obs_normalization=True expects algorithm.loss_type in "
+                f"{obs_norm_loss_types}, got {loss_type!r}."
+            )
 
     # MolmoAct2 caches an action queue per batch index inside the LeRobot policy.
     # Pipeline stages hand the same indices to different environments on
