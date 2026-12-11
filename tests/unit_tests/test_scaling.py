@@ -3899,11 +3899,12 @@ class TestFailureRecoveryConcurrency:
         watcher_addr = WorkerAddress("watcher", 0)
         dead_addr = WorkerAddress("peer", 0)
 
-        manager = object.__new__(WorkerManager)
+        manager = WorkerManager(start_liveness_thread=False)
         manager._concerned_worker_map = {dead_addr: {watcher_addr}}
-        manager._liveness_lock = threading.RLock()
 
-        watcher_info = mock.Mock(alive=True, actor_name="watcher-actor")
+        watcher_info = mock.Mock(
+            alive=True, actor_name="watcher-actor", unique_id="w-1", generation=1
+        )
         with (
             mock.patch.object(
                 WorkerManager, "get_worker_info", return_value=watcher_info
@@ -3936,9 +3937,8 @@ class TestFailureRecoveryConcurrency:
         """Absence of watchers does not dispatch and does not error."""
         from rlinf.scheduler.manager.worker_manager import WorkerManager
 
-        manager = object.__new__(WorkerManager)
+        manager = WorkerManager(start_liveness_thread=False)
         manager._concerned_worker_map = {}
-        manager._liveness_lock = threading.RLock()
 
         with mock.patch(
             "rlinf.scheduler.worker.Worker.dispatch_worker_cmd"
@@ -3957,8 +3957,7 @@ class TestFailureRecoveryConcurrency:
         other_watcher = WorkerAddress("watcher_other", 0)
         peer_addr = WorkerAddress("peer", 0)
 
-        manager = object.__new__(WorkerManager)
-        manager._liveness_lock = threading.RLock()
+        manager = WorkerManager(start_liveness_thread=False)
         manager._concerned_worker_map = {
             peer_addr: {watcher_addr, other_watcher},
         }
@@ -3986,13 +3985,13 @@ class TestFailureRecoveryConcurrency:
         watcher_addr = WorkerAddress("watcher", 0)
         dead_addr = WorkerAddress("peer", 0)
 
-        manager = object.__new__(WorkerManager)
-        manager._liveness_lock = threading.RLock()
+        manager = WorkerManager(start_liveness_thread=False)
         manager._concerned_worker_map = {dead_addr: {watcher_addr}}
-        manager._pending_death_notifications = {}
 
         # Watcher is currently down (alive=False).
-        watcher_info = mock.Mock(alive=False, actor_name="watcher-actor")
+        watcher_info = mock.Mock(
+            alive=False, actor_name="watcher-actor", unique_id="w-1", generation=1
+        )
         with (
             mock.patch.object(
                 WorkerManager, "get_worker_info", return_value=watcher_info
@@ -4009,8 +4008,8 @@ class TestFailureRecoveryConcurrency:
 
         dispatch_mock.assert_not_called()
         assert manager._pending_death_notifications[watcher_addr] == [
-            (dead_addr, "uid-1"),
-            (dead_addr, "uid-2"),
+            (dead_addr, "uid-1", None),
+            (dead_addr, "uid-2", None),
         ]
 
     def test_notify_buffers_death_when_watcher_actor_is_dead(self):
@@ -4020,12 +4019,12 @@ class TestFailureRecoveryConcurrency:
         watcher_addr = WorkerAddress("watcher", 0)
         dead_addr = WorkerAddress("peer", 0)
 
-        manager = object.__new__(WorkerManager)
-        manager._liveness_lock = threading.RLock()
+        manager = WorkerManager(start_liveness_thread=False)
         manager._concerned_worker_map = {dead_addr: {watcher_addr}}
-        manager._pending_death_notifications = {}
 
-        watcher_info = mock.Mock(alive=True, actor_name="watcher-actor")
+        watcher_info = mock.Mock(
+            alive=True, actor_name="watcher-actor", unique_id="w-1", generation=1
+        )
         with (
             mock.patch.object(
                 WorkerManager, "get_worker_info", return_value=watcher_info
@@ -4041,7 +4040,7 @@ class TestFailureRecoveryConcurrency:
 
         dispatch_mock.assert_not_called()
         assert manager._pending_death_notifications[watcher_addr] == [
-            (dead_addr, "uid-1")
+            (dead_addr, "uid-1", None)
         ]
 
     def test_notify_does_not_buffer_when_watcher_is_alive(self):
@@ -4051,12 +4050,12 @@ class TestFailureRecoveryConcurrency:
         watcher_addr = WorkerAddress("watcher", 0)
         dead_addr = WorkerAddress("peer", 0)
 
-        manager = object.__new__(WorkerManager)
-        manager._liveness_lock = threading.RLock()
+        manager = WorkerManager(start_liveness_thread=False)
         manager._concerned_worker_map = {dead_addr: {watcher_addr}}
-        manager._pending_death_notifications = {}
 
-        watcher_info = mock.Mock(alive=True, actor_name="watcher-actor")
+        watcher_info = mock.Mock(
+            alive=True, actor_name="watcher-actor", unique_id="w-1", generation=1
+        )
         with (
             mock.patch.object(
                 WorkerManager, "get_worker_info", return_value=watcher_info
@@ -4081,17 +4080,16 @@ class TestFailureRecoveryConcurrency:
         watcher_addr = WorkerAddress("watcher", 0)
         dead_addr = WorkerAddress("peer", 0)
 
-        manager = object.__new__(WorkerManager)
-        manager._liveness_lock = threading.RLock()
+        manager = WorkerManager(start_liveness_thread=False)
         manager._concerned_worker_map = {dead_addr: {watcher_addr}}
         manager._pending_death_notifications = {
-            watcher_addr: [(dead_addr, "uid-before-restart")]
+            watcher_addr: [(dead_addr, "uid-before-restart", 1)]
         }
 
         manager.unregister_concerned_worker(watcher_addr)
 
         assert manager._pending_death_notifications[watcher_addr] == [
-            (dead_addr, "uid-before-restart")
+            (dead_addr, "uid-before-restart", 1)
         ]
 
     def test_register_concerned_workers_flushes_missed_deaths(self):
@@ -4104,17 +4102,17 @@ class TestFailureRecoveryConcurrency:
         watcher_addr = WorkerAddress("watcher", 0)
         dead_addr = WorkerAddress("peer", 0)
 
-        manager = object.__new__(WorkerManager)
-        manager._liveness_lock = threading.RLock()
-        manager._concerned_worker_map = {}
+        manager = WorkerManager(start_liveness_thread=False)
         manager._pending_death_notifications = {
             watcher_addr: [
-                (dead_addr, "uid-1"),
-                (dead_addr, "uid-2"),
+                (dead_addr, "uid-1", 1),
+                (dead_addr, "uid-2", 2),
             ]
         }
 
-        watcher_info = mock.Mock(alive=True, actor_name="watcher-actor")
+        watcher_info = mock.Mock(
+            alive=True, actor_name="watcher-actor", unique_id="w-1", generation=1
+        )
         with (
             mock.patch.object(
                 WorkerManager, "get_worker_info", return_value=watcher_info
@@ -4149,12 +4147,12 @@ class TestFailureRecoveryConcurrency:
         watcher_addr = WorkerAddress("watcher", 0)
         dead_addr = WorkerAddress("peer", 0)
 
-        manager = object.__new__(WorkerManager)
-        manager._liveness_lock = threading.RLock()
-        manager._concerned_worker_map = {}
-        manager._pending_death_notifications = {watcher_addr: [(dead_addr, "uid-1")]}
+        manager = WorkerManager(start_liveness_thread=False)
+        manager._pending_death_notifications = {watcher_addr: [(dead_addr, "uid-1", 1)]}
 
-        watcher_info = mock.Mock(alive=False, actor_name="watcher-actor")
+        watcher_info = mock.Mock(
+            alive=False, actor_name="watcher-actor", unique_id="w-1", generation=1
+        )
         with (
             mock.patch.object(
                 WorkerManager, "get_worker_info", return_value=watcher_info
@@ -4170,7 +4168,7 @@ class TestFailureRecoveryConcurrency:
 
         dispatch_mock.assert_not_called()
         assert manager._pending_death_notifications[watcher_addr] == [
-            (dead_addr, "uid-1")
+            (dead_addr, "uid-1", 1)
         ]
 
     def test_flush_restores_buffer_if_watcher_actor_is_dead(self):
@@ -4180,12 +4178,12 @@ class TestFailureRecoveryConcurrency:
         watcher_addr = WorkerAddress("watcher", 0)
         dead_addr = WorkerAddress("peer", 0)
 
-        manager = object.__new__(WorkerManager)
-        manager._liveness_lock = threading.RLock()
-        manager._concerned_worker_map = {}
-        manager._pending_death_notifications = {watcher_addr: [(dead_addr, "uid-1")]}
+        manager = WorkerManager(start_liveness_thread=False)
+        manager._pending_death_notifications = {watcher_addr: [(dead_addr, "uid-1", 1)]}
 
-        watcher_info = mock.Mock(alive=True, actor_name="watcher-actor")
+        watcher_info = mock.Mock(
+            alive=True, actor_name="watcher-actor", unique_id="w-1", generation=1
+        )
         with (
             mock.patch.object(
                 WorkerManager, "get_worker_info", return_value=watcher_info
@@ -4201,7 +4199,7 @@ class TestFailureRecoveryConcurrency:
 
         dispatch_mock.assert_not_called()
         assert manager._pending_death_notifications[watcher_addr] == [
-            (dead_addr, "uid-1")
+            (dead_addr, "uid-1", 1)
         ]
 
 
@@ -5925,13 +5923,7 @@ class TestFaultIsolationAndRebuildContracts:
         from rlinf.scheduler.manager.command_manager import CommandManager
         from rlinf.scheduler.worker.worker import WorkerCMD, WorkerCMDType
 
-        cm = object.__new__(CommandManager)
-        cm._request_queue_map = {}
-        cm._response_queue_map = {}
-        cm._request_owner_map = {}
-        cm._active_unique_ids = {}
-        cm._pending_targets_map = {}
-        cm._lock = asyncio.Lock()
+        cm = CommandManager()
 
         addr = WorkerAddress("cm_grp", 0)
 
@@ -5972,13 +5964,7 @@ class TestFaultIsolationAndRebuildContracts:
         from rlinf.scheduler.hardware import AcceleratorType
         from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
 
-        wm = object.__new__(WorkerManager)
-        wm._root_workers = []
-        wm._concerned_worker_map = {}
-        wm._pending_death_notifications = {}
-        wm._worker_lifecycle_locks = {}
-        wm._known_dead_workers = set()
-        wm._liveness_lock = threading.RLock()
+        wm = WorkerManager(start_liveness_thread=False)
 
         addr = WorkerAddress("wm_fence_grp", 0)
         info_u1 = WorkerInfo(

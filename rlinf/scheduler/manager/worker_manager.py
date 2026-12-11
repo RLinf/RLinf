@@ -196,6 +196,9 @@ class WorkerInfo:
     auto_recovery: bool = False
     """Whether the owner of this worker automatically restarts crashed ranks."""
 
+    generation: int = 0
+    """Monotonic per-address slot generation assigned by WorkerManager on registration."""
+
     def __hash__(self):
         """Hash function for WorkerInfo."""
         return self.address.__hash__()
@@ -307,7 +310,7 @@ class WorkerManager(Manager):
     MANAGER_NAME = "WorkerManager"
     manager = None
 
-    def __init__(self):
+    def __init__(self, *, start_liveness_thread: bool = True):
         """Initialize the WorkerManager."""
         super().__init__()
         WorkerManager.manager = self
@@ -321,18 +324,22 @@ class WorkerManager(Manager):
         # own ``unregister_concerned_worker`` so a restarted incarnation can
         # still consume the deaths it missed.
         self._pending_death_notifications: dict[
-            WorkerAddress, list[tuple[WorkerAddress, str | None]]
+            WorkerAddress, list[tuple[WorkerAddress, str | None, int | None]]
         ] = {}
+        self._slot_generations: dict[WorkerAddress, int] = {}
+        self._fenced_generations: dict[WorkerAddress, int] = {}
         self._worker_lifecycle_locks: dict[WorkerAddress, threading.RLock] = {}
         self._known_dead_workers: set[WorkerAddress] = set()
         self._liveness_lock = threading.RLock()
         self._liveness_stop_event = threading.Event()
-        self._liveness_thread = threading.Thread(
-            target=self._run_liveness_check_loop,
-            name="worker-manager-liveness-check",
-            daemon=True,
-        )
-        self._liveness_thread.start()
+        self._liveness_thread: threading.Thread | None = None
+        if start_liveness_thread:
+            self._liveness_thread = threading.Thread(
+                target=self._run_liveness_check_loop,
+                name="worker-manager-liveness-check",
+                daemon=True,
+            )
+            self._liveness_thread.start()
 
     def _iter_all_worker_infos(self) -> list[WorkerInfo]:
         infos: list[WorkerInfo] = []
@@ -356,6 +363,7 @@ class WorkerManager(Manager):
         self,
         dead_worker_address: WorkerAddress,
         dead_unique_id: str | None = None,
+        dead_generation: int | None = None,
         return_request_info: bool = False,
     ) -> tuple[str, int] | None:
         # Read without removing: the watcher is subscribed to the ADDRESS, not
@@ -373,6 +381,7 @@ class WorkerManager(Manager):
 
         alive_watcher_addresses: list[WorkerAddress] = []
         alive_watcher_uids: dict[WorkerAddress, str | None] = {}
+        alive_watcher_gens: dict[WorkerAddress, int | None] = {}
         deferred_watcher_addresses: list[WorkerAddress] = []
         for watcher_address in watcher_addresses:
             watcher_info = self.get_worker_info(watcher_address)
@@ -401,6 +410,9 @@ class WorkerManager(Manager):
                 continue
             alive_watcher_addresses.append(watcher_address)
             alive_watcher_uids[watcher_address] = watcher_info.unique_id
+            alive_watcher_gens[watcher_address] = (
+                watcher_info.generation if watcher_info.generation > 0 else None
+            )
 
         if deferred_watcher_addresses:
             with self._liveness_lock:
@@ -408,12 +420,15 @@ class WorkerManager(Manager):
                     pending = self._pending_death_notifications.setdefault(
                         watcher_address, []
                     )
-                    pending.append((dead_worker_address, dead_unique_id))
+                    pending.append(
+                        (dead_worker_address, dead_unique_id, dead_generation)
+                    )
                     emit_scheduler_trace(
                         "wm_death_notify_deferred",
                         watcher_addr=watcher_address.get_name(),
                         dead_addr=dead_worker_address.get_name(),
                         dead_unique_id=dead_unique_id,
+                        dead_generation=dead_generation,
                     )
 
         if len(alive_watcher_addresses) == 0:
@@ -439,10 +454,12 @@ class WorkerManager(Manager):
                     kwargs={
                         "dead_worker_address": dead_worker_address,
                         "dead_unique_id": dead_unique_id,
+                        "dead_generation": dead_generation,
                     },
                     type=WorkerCMDType.INVOKE,
                     no_return=False,
                     target_unique_id=alive_watcher_uids.get(watcher_address),
+                    target_generation=alive_watcher_gens.get(watcher_address),
                 )
                 cmd_manager.put_command(watcher_address, cmd, requester_address=None)
             return (request_id, len(alive_watcher_addresses))
@@ -453,8 +470,11 @@ class WorkerManager(Manager):
             kwargs={
                 "dead_worker_address": dead_worker_address,
                 "dead_unique_id": dead_unique_id,
+                "dead_generation": dead_generation,
             },
             no_return=True,
+            target_unique_ids=alive_watcher_uids,
+            target_generations=alive_watcher_gens,
         )
         return None
 
@@ -504,16 +524,19 @@ class WorkerManager(Manager):
             watcher_addr=watcher_address.get_name(),
             count=len(pending),
         )
-        for dead_address, dead_unique_id in pending:
+        watcher_gen = watcher_info.generation if watcher_info.generation > 0 else None
+        for dead_address, dead_unique_id, dead_generation in pending:
             Worker.dispatch_worker_cmd(
                 function_name="on_concerned_worker_death",
                 worker_addresses=[watcher_address],
                 kwargs={
                     "dead_worker_address": dead_address,
                     "dead_unique_id": dead_unique_id,
+                    "dead_generation": dead_generation,
                 },
                 no_return=True,
                 target_unique_ids={watcher_address: watcher_info.unique_id},
+                target_generations={watcher_address: watcher_gen},
             )
 
     def _get_worker_lifecycle_lock(
@@ -552,12 +575,29 @@ class WorkerManager(Manager):
 
             time.sleep(0.5)
 
-    def register_worker(self, worker_address: WorkerAddress, worker_info: WorkerInfo):
-        """Register a new worker in the worker manager.
+    def get_min_valid_generation(self, worker_address: WorkerAddress) -> int:
+        """Return the minimum generation still valid for ``worker_address``.
+
+        When generation ``g`` is active, returns ``g``. Once ``g`` is
+        unregistered, returns ``g + 1`` so generation ``g`` is fenced before
+        any replacement registers.
+        """
+        with self._liveness_lock:
+            fenced = self._fenced_generations.get(worker_address, 0)
+            active = self._slot_generations.get(worker_address, 0)
+            return max(fenced + 1, active) if fenced > 0 else active
+
+    def register_worker(
+        self, worker_address: WorkerAddress, worker_info: WorkerInfo
+    ) -> int:
+        """Register a new worker in the worker manager and assign a monotonic generation.
 
         Args:
             worker_address (WorkerAddress): The address of the worker to register.
             worker_info (WorkerInfo): The information about the worker to register.
+
+        Returns:
+            int: The strictly increasing slot generation assigned to this incarnation.
 
         """
         worker_info.alive = True
@@ -565,6 +605,9 @@ class WorkerManager(Manager):
         with lifecycle_lock:
             with self._liveness_lock:
                 self._known_dead_workers.discard(worker_address)
+                new_generation = self._slot_generations.get(worker_address, 0) + 1
+                self._slot_generations[worker_address] = new_generation
+                worker_info.generation = new_generation
                 # Find the parent node or create a new root node if no parent is specified
                 parent_address = worker_address.get_parent_address()
                 rank = worker_address.rank
@@ -600,8 +643,13 @@ class WorkerManager(Manager):
                 from .command_manager import CommandManager
 
                 try:
-                    CommandManager.get_proxy(no_wait=True).register_worker(
-                        worker_address, worker_info.unique_id
+                    # Sync so CommandManager already knows (unique_id, generation)
+                    # before callers can dispatch fenced commands (e.g. scale_up -> update_state).
+                    # CommandManager never calls back into WorkerManager, so this cannot deadlock.
+                    CommandManager.get_proxy().register_worker(
+                        worker_address,
+                        worker_info.unique_id,
+                        generation=new_generation,
                     )
                 except Exception:
                     pass
@@ -611,7 +659,9 @@ class WorkerManager(Manager):
                 group_name=worker_address.root_group_name,
                 rank=worker_address.rank,
                 unique_id=worker_info.unique_id,
+                generation=new_generation,
             )
+            return new_generation
 
     def get_worker_info(self, worker_address: WorkerAddress) -> WorkerInfo | None:
         """Get the worker information by its address.
@@ -655,7 +705,24 @@ class WorkerManager(Manager):
                                 addr=worker_address.get_name(),
                                 unique_id=worker_info.unique_id,
                                 current_unique_id=current.unique_id,
+                                generation=worker_info.generation,
+                                current_generation=current.generation,
                                 reason="dead",
+                            )
+                            return
+                        if (
+                            worker_info.generation > 0
+                            and current.generation > 0
+                            and worker_info.generation < current.generation
+                        ):
+                            emit_scheduler_trace(
+                                "worker_update_rejected",
+                                addr=worker_address.get_name(),
+                                unique_id=worker_info.unique_id,
+                                current_unique_id=current.unique_id,
+                                generation=worker_info.generation,
+                                current_generation=current.generation,
+                                reason="stale_generation",
                             )
                             return
                         if (
@@ -668,14 +735,19 @@ class WorkerManager(Manager):
                                 addr=worker_address.get_name(),
                                 unique_id=worker_info.unique_id,
                                 current_unique_id=current.unique_id,
+                                generation=worker_info.generation,
+                                current_generation=current.generation,
                                 reason="stale_unique_id",
                             )
                             return
+                        if worker_info.generation == 0 and current.generation > 0:
+                            worker_info.generation = current.generation
                         node._worker_info = worker_info
                         emit_scheduler_trace(
                             "worker_update_accepted",
                             addr=worker_address.get_name(),
                             unique_id=worker_info.unique_id,
+                            generation=worker_info.generation,
                         )
                         return
                 raise ValueError(f"Worker {worker_address.get_name()} not found.")
@@ -684,6 +756,7 @@ class WorkerManager(Manager):
         self,
         worker_address: WorkerAddress,
         unique_id: str | None = None,
+        generation: int | None = None,
         return_notify_request: bool = False,
     ) -> tuple[str, int] | None:
         """Mark a worker as dead in the worker manager.
@@ -700,6 +773,8 @@ class WorkerManager(Manager):
                 dead.  When provided, the unregister is skipped if the current
                 incarnation at this address has a different ID (i.e. a newer
                 replacement has already been spawned).
+            generation (int | None): Optional monotonic slot generation of the
+                incarnation being marked dead; stale generations are ignored.
             return_notify_request (bool): When True, enqueue death notifications
                 with ``no_return=False`` and return ``(request_id, count)`` so the
                 caller can wait outside this single-threaded manager actor.
@@ -707,6 +782,7 @@ class WorkerManager(Manager):
         should_notify = False
         should_cleanup_commands = False
         dead_unique_id: str | None = unique_id
+        dead_generation: int | None = generation
         live_descendants: list[tuple[WorkerAddress, str | None]] = []
         lifecycle_lock = self._get_worker_lifecycle_lock(worker_address)
         with lifecycle_lock:
@@ -720,14 +796,31 @@ class WorkerManager(Manager):
                             and node._worker_info.unique_id != unique_id
                         ):
                             return
-                        # Already marked dead for this incarnation.
                         if (
-                            unique_id is not None
-                            and node._worker_info.unique_id == unique_id
-                            and not node._worker_info.alive
+                            generation is not None
+                            and node._worker_info.generation > 0
+                            and node._worker_info.generation != generation
                         ):
                             return
+                        # Already marked dead for this incarnation.
+                        if (
+                            (
+                                unique_id is not None
+                                and node._worker_info.unique_id == unique_id
+                            )
+                            or (
+                                generation is not None
+                                and node._worker_info.generation == generation
+                            )
+                        ) and not node._worker_info.alive:
+                            return
                         dead_unique_id = node._worker_info.unique_id
+                        if node._worker_info.generation > 0:
+                            dead_generation = node._worker_info.generation
+                            self._fenced_generations[worker_address] = max(
+                                self._fenced_generations.get(worker_address, 0),
+                                dead_generation,
+                            )
                         node._worker_info.alive = False
 
                         def _collect_live_descendants(parent: WorkerNode) -> None:
@@ -756,6 +849,7 @@ class WorkerManager(Manager):
                 group_name=worker_address.root_group_name,
                 rank=worker_address.rank,
                 unique_id=dead_unique_id,
+                generation=dead_generation,
             )
             if should_cleanup_commands:
                 import ray
@@ -774,7 +868,9 @@ class WorkerManager(Manager):
                         pass
                     try:
                         CommandManager.get_proxy(no_wait=True).unregister_worker(
-                            worker_address, unique_id=dead_unique_id
+                            worker_address,
+                            unique_id=dead_unique_id,
+                            generation=dead_generation,
                         )
                     except Exception:
                         pass
@@ -783,6 +879,7 @@ class WorkerManager(Manager):
                 notify_request = self._notify_concerned_workers(
                     worker_address,
                     dead_unique_id=dead_unique_id,
+                    dead_generation=dead_generation,
                     return_request_info=return_notify_request,
                 )
 

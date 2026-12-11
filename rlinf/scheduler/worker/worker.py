@@ -72,6 +72,7 @@ class WorkerCMD:
     type: WorkerCMDType = WorkerCMDType.INVOKE
     no_return: bool = False
     target_unique_id: Optional[str] = None
+    target_generation: Optional[int] = None
 
 
 @dataclass
@@ -454,6 +455,8 @@ class Worker(metaclass=WorkerMeta):
         # Unique incarnation ID – distinguishes this actor from a previous
         # actor spawned at the same WorkerAddress after scale-down/up.
         self._unique_id = uuid.uuid4().hex[:8]
+        # Monotonic per-address slot generation assigned by WorkerManager.
+        self._generation: int = 0
         self._auto_recovery = (
             bool(auto_recovery)
             if auto_recovery is not None
@@ -573,6 +576,11 @@ class Worker(metaclass=WorkerMeta):
     def worker_info(self) -> "WorkerInfo":
         """Get the WorkerInfo of the worker."""
         return self._worker_info
+
+    @property
+    def generation(self) -> int:
+        """Return the monotonic slot generation assigned to this worker."""
+        return self._generation
 
     @property
     def manager_proxy(self):
@@ -996,6 +1004,7 @@ class Worker(metaclass=WorkerMeta):
         request_id: Optional[str] = None,
         no_return: bool = False,
         target_unique_ids: Optional[dict[WorkerAddress, str | None]] = None,
+        target_generations: Optional[dict[WorkerAddress, int | None]] = None,
         wait_timeout_s: Optional[float] = None,
     ) -> list[WorkerCMDResponse]:
         """Send a worker command through the global command manager."""
@@ -1027,6 +1036,11 @@ class Worker(metaclass=WorkerMeta):
                     if target_unique_ids is not None
                     else None
                 )
+                target_gen = (
+                    target_generations.get(worker_address)
+                    if target_generations is not None
+                    else None
+                )
                 request_message = WorkerCMD(
                     id=request_id,
                     function_name=function_name,
@@ -1035,6 +1049,7 @@ class Worker(metaclass=WorkerMeta):
                     type=WorkerCMDType.INVOKE,
                     no_return=no_return,
                     target_unique_id=target_uid,
+                    target_generation=target_gen,
                 )
                 command_manager.put_command(
                     worker_address,
@@ -1681,6 +1696,10 @@ class Worker(metaclass=WorkerMeta):
         """Return the unique incarnation ID for this worker."""
         return self._unique_id
 
+    def get_generation(self) -> int:
+        """Return the monotonic per-address slot generation for this worker."""
+        return self._generation
+
     def get_parent_rank(self) -> int:
         """Get the rank of the parent worker in the WorkerAddress.
 
@@ -1945,6 +1964,10 @@ class Worker(metaclass=WorkerMeta):
             if (
                 cmd.target_unique_id is not None
                 and cmd.target_unique_id != self._unique_id
+            ) or (
+                cmd.target_generation is not None
+                and self._generation > 0
+                and cmd.target_generation != self._generation
             ):
                 if cmd.no_return:
                     return None
@@ -1956,8 +1979,9 @@ class Worker(metaclass=WorkerMeta):
                     success=False,
                     error=(
                         f"Command '{cmd.function_name}' targeted incarnation "
-                        f"{cmd.target_unique_id}, but active incarnation is "
-                        f"{self._unique_id}."
+                        f"({cmd.target_unique_id}, gen={cmd.target_generation}), "
+                        f"but active incarnation is "
+                        f"({self._unique_id}, gen={self._generation})."
                     ),
                 )
 
@@ -2114,9 +2138,12 @@ class Worker(metaclass=WorkerMeta):
             or Worker.PID != os.getpid()
         ):
             self._worker_manager = WorkerManager.get_proxy()
-            self._worker_manager.register_worker(
+            assigned_generation = self._worker_manager.register_worker(
                 self._worker_address, self._worker_info
             )
+            if isinstance(assigned_generation, int):
+                self._generation = assigned_generation
+                self._worker_info.generation = assigned_generation
             self._collective = Collective(self)
 
             Worker.PID = os.getpid()
@@ -2548,8 +2575,10 @@ class Worker(metaclass=WorkerMeta):
         self,
         dead_worker_address: WorkerAddress,
         dead_unique_id: str | None = None,
+        dead_generation: int | None = None,
     ) -> dict[str, Any]:
         """Handle notifications when a concerned worker has died."""
+        del dead_generation
         # Phase A (out-of-band, without _comm_lock): abort any stalled NCCL/rendezvous
         # collective referencing the dead peer so a main thread holding _comm_lock
         # unblocks promptly instead of starving this handler.
@@ -2709,6 +2738,7 @@ class Worker(metaclass=WorkerMeta):
             hardware_infos=self.hardware_infos,
             unique_id=self._unique_id,
             auto_recovery=self._auto_recovery,
+            generation=self._generation,
         )
 
     def _is_ready(self):

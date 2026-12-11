@@ -152,6 +152,10 @@ class ElasticProbeWorker(Worker):
         work.wait()
         return float(tensor[0].item())
 
+    def channel_put(self, channel, item, key: str = "k") -> int:
+        channel.put(item, key=key)
+        return self.generation
+
     def send_gpu_crash_once_or_send(
         self, dst_group: str, dst_rank: int, marker_path: str, val: float
     ):
@@ -228,27 +232,9 @@ class TestSchedulerSpecModels:
                 monkeypatch.setenv(TRACE_PATH_ENV, self.trace_path)
                 self.spec = SchedulerSpec()
                 self.loop = asyncio.new_event_loop()
-                self.wm = object.__new__(WorkerManager)
-                self.wm._root_workers = []
-                self.wm._concerned_worker_map = {}
-                self.wm._pending_death_notifications = {}
-                self.wm._worker_lifecycle_locks = {}
-                self.wm._known_dead_workers = set()
-                self.wm._liveness_lock = threading.RLock()
-
-                self.cm = object.__new__(CommandManager)
-                self.cm._request_queue_map = {}
-                self.cm._response_queue_map = {}
-                self.cm._request_owner_map = {}
-                self.cm._active_unique_ids = {}
-                self.cm._pending_targets_map = {}
-                self.cm._lock = asyncio.Lock()
-
-                self.coll = object.__new__(CollectiveManager)
-                self.coll._name_info_map = {}
-                self.coll._group_epoch_map = {}
-                self.coll._group_port_epoch_map = {}
-                self.coll._group_barrier_members = {}
+                self.wm = WorkerManager(start_liveness_thread=False)
+                self.cm = CommandManager()
+                self.coll = CollectiveManager()
 
                 self.uid_seq = 0
                 self.req_seq = 0
@@ -304,11 +290,30 @@ class TestSchedulerSpecModels:
                 uid = f"u{self.uid_seq}"
                 ver = self.uid_seq
                 info = self._make_info(addr, uid, ver)
-                self.wm.register_worker(addr, info)
-                self.loop.run_until_complete(self.cm.register_worker(addr, uid))
+                gen = self.wm.register_worker(addr, info)
+                assert gen == info.generation and gen >= 1
+                self.loop.run_until_complete(
+                    self.cm.register_worker(addr, uid, generation=gen)
+                )
                 self.slot_version[addr] = ver
                 if addr.rank == 0:
                     self.rank0_ever_registered = True
+                self._sync_spec()
+
+            @rule(rank=st.integers(0, 2))
+            def out_of_order_stale_cmd_register(self, rank: int):
+                """Simulate an out-of-order async CommandManager.register_worker from an older generation."""
+                addr = slots[rank]
+                name = addr.get_name()
+                min_gen = self.spec.cmd_min_valid_gen.get(name, 0)
+                if min_gen <= 1:
+                    return
+                stale_gen = min_gen - 1
+                self.loop.run_until_complete(
+                    self.cm.register_worker(
+                        addr, f"stale-ooo-{stale_gen}", generation=stale_gen
+                    )
+                )
                 self._sync_spec()
 
             @rule(rank=st.integers(0, 2), pick_stale=st.booleans())
@@ -319,8 +324,18 @@ class TestSchedulerSpecModels:
                     return
                 new_ver = self.uid_seq + 1000
                 info = self._make_info(addr, uid, new_ver)
+                active_gen = self.spec.wm_slot_gen.get(addr.get_name(), 0)
+                if pick_stale and active_gen > 1:
+                    info.generation = active_gen - 1
+                elif (
+                    active_gen > 0
+                    and self.spec.wm_active_uid.get(addr.get_name()) == uid
+                ):
+                    info.generation = active_gen
                 self.wm.update_worker_info(addr, info)
-                if self.spec.wm_active_uid.get(addr.get_name()) == uid:
+                if self.spec.wm_active_uid.get(addr.get_name()) == uid and not (
+                    pick_stale and active_gen > 1
+                ):
                     self.slot_version[addr] = new_ver
                 self._sync_spec()
 
@@ -332,13 +347,16 @@ class TestSchedulerSpecModels:
                     return
                 name = addr.get_name()
                 was_active = self.spec.wm_active_uid.get(name) == uid
+                active_gen = self.spec.wm_slot_gen.get(name) if was_active else None
                 pending_before = list(self.spec.cmd_pending_reqs.get(name, set()))
                 self.wm.unregister_worker(addr, unique_id=uid)
                 self.coll.unregister_collective_groups_for_dead_worker(
                     addr, dead_unique_id=uid
                 )
                 self.loop.run_until_complete(
-                    self.cm.unregister_worker(addr, unique_id=uid)
+                    self.cm.unregister_worker(
+                        addr, unique_id=uid, generation=active_gen
+                    )
                 )
                 if was_active:
                     for req_id in pending_before:
@@ -357,7 +375,18 @@ class TestSchedulerSpecModels:
             )
             def put_command(self, rank: int, pick_stale: bool, no_return: bool):
                 addr = slots[rank]
+                name = addr.get_name()
                 target_uid = self._pick_uid(addr, pick_stale) or "nonexistent-uid"
+                active_uid = self.spec.wm_active_uid.get(name)
+                active_gen = self.spec.cmd_active_gen.get(name)
+                if active_uid == target_uid and active_gen is not None:
+                    target_gen = (
+                        active_gen - 1
+                        if (pick_stale and active_gen > 1)
+                        else active_gen
+                    )
+                else:
+                    target_gen = 1 if pick_stale else active_gen
                 self.req_seq += 1
                 req_id = f"req-{self.req_seq}"
                 cmd = WorkerCMD(
@@ -366,17 +395,20 @@ class TestSchedulerSpecModels:
                     type=WorkerCMDType.INVOKE,
                     no_return=no_return,
                     target_unique_id=target_uid,
+                    target_generation=target_gen,
                 )
                 self.loop.run_until_complete(self.cm.put_command(addr, cmd))
-                active_uid = self.spec.wm_active_uid.get(addr.get_name())
-                if not (active_uid == target_uid and active_uid is not None):
+                gen_ok = target_gen is None or (
+                    active_gen is not None and target_gen == active_gen
+                )
+                if not (active_uid == target_uid and active_uid is not None and gen_ok):
                     if not no_return:
                         resp = self.loop.run_until_complete(
                             self.cm.get_response(req_id, nowait=True)
                         )
                         assert resp.success is False, (
-                            f"Stale cmd {req_id} targeting {target_uid} was not rejected "
-                            f"(active={active_uid})"
+                            f"Stale cmd {req_id} targeting ({target_uid}, gen={target_gen}) "
+                            f"was not rejected (active={active_uid}, gen={active_gen})"
                         )
                 self._sync_spec()
 
@@ -1078,13 +1110,7 @@ class TestSchedulerRuntimeVerification:
         """Timed-out requests cleared by CommandManager.cleanup_request satisfy T2."""
         trace_path = str(tmp_path / "cmd_cleanup.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
-        cm = object.__new__(CommandManager)
-        cm._request_queue_map = {}
-        cm._response_queue_map = {}
-        cm._request_owner_map = {}
-        cm._active_unique_ids = {}
-        cm._pending_targets_map = {}
-        cm._lock = asyncio.Lock()
+        cm = CommandManager()
 
         addr = WorkerAddress("cleanup_grp", 0)
 
@@ -2362,6 +2388,243 @@ class TestSchedulerRuntimeVerification:
         ):
             assert required in events, (
                 f"Expected '{required}' in 3-rank broadcast RV trace; saw {sorted(events)}"
+            )
+        validate_scheduler_trace(all_records)
+
+    def test_detects_gen_invariant_violations(self):
+        """Negative mutation tests: GEN-1..GEN-3 catch non-monotonic and fenced violations."""
+        # GEN-1: non-monotonic generation on register
+        with pytest.raises(SpecViolationError, match=r"\[GEN-1\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "worker_register",
+                        "addr": "g:0",
+                        "unique_id": "u1",
+                        "generation": 2,
+                    },
+                    {
+                        "event": "worker_register",
+                        "addr": "g:0",
+                        "unique_id": "u2",
+                        "generation": 2,
+                    },
+                ]
+            )
+        # GEN-2: out-of-order CommandManager registration below fenced floor
+        with pytest.raises(SpecViolationError, match=r"\[GEN-2\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "cmd_register_worker",
+                        "addr": "g:0",
+                        "unique_id": "u1",
+                        "generation": 1,
+                    },
+                    {
+                        "event": "cmd_unregister_worker",
+                        "addr": "g:0",
+                        "unique_id": "u1",
+                        "generation": 1,
+                        "failed_req_ids": [],
+                    },
+                    {
+                        "event": "cmd_register_worker",
+                        "addr": "g:0",
+                        "unique_id": "u2",
+                        "generation": 1,
+                    },
+                ]
+            )
+        # GEN-2: enqueueing command for fenced generation
+        with pytest.raises(SpecViolationError, match=r"\[GEN-2\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "cmd_register_worker",
+                        "addr": "g:0",
+                        "unique_id": "u2",
+                        "generation": 2,
+                    },
+                    {
+                        "event": "cmd_enqueued",
+                        "addr": "g:0",
+                        "req_id": "r1",
+                        "target_generation": 1,
+                        "no_return": True,
+                    },
+                ]
+            )
+        # GEN-3: accepting channel put from fenced sender generation
+        with pytest.raises(SpecViolationError, match=r"\[GEN-3\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "ch_sender_fenced",
+                        "channel_name": "ch0",
+                        "sender_addr": "g:0",
+                        "min_valid_generation": 2,
+                    },
+                    {
+                        "event": "ch_put_accepted",
+                        "channel_name": "ch0",
+                        "sender_addr": "g:0",
+                        "sender_generation": 1,
+                    },
+                ]
+            )
+
+    def test_live_generation_fencing_control_and_channel_rv(
+        self, cluster: Cluster, cluster_trace_path: str
+    ):
+        """Real Ray workers verify monotonic generation and zombie fencing on control + Channel."""
+        import ray
+
+        from rlinf.scheduler import Channel
+        from rlinf.scheduler.channel import StaleGenerationError
+        from rlinf.scheduler.manager import CommandManager, WorkerManager
+
+        start_idx = len(load_scheduler_trace(cluster_trace_path))
+        ch = Channel.create(
+            name="rv_gen_ch", maxsize=0, distributed=False, auto_recovery=True
+        )
+        group = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name="rv_gen_prod",
+            failover=False,
+        )
+        addr = WorkerAddress("rv_gen_prod", 0)
+        wm = WorkerManager.get_proxy()
+        cm = CommandManager.get_proxy()
+        try:
+            gen1 = group.execute_on(0).channel_put(ch, "from-gen-1", "k").wait()[0]
+            assert gen1 == 1, f"Expected first slot generation 1, got {gen1}"
+            assert ch.get(key="k") == "from-gen-1"
+
+            # Scale down gen 1: WorkerManager fences gen 1 (min_valid=2) and pushes
+            # on_concerned_worker_death(dead_generation=1) to ChannelWorker.
+            group.scale_down([0], force=False)
+            assert wm.get_min_valid_generation(addr) == 2
+
+            # Late/zombie Channel put from gen 1 must be rejected immediately.
+            ch_actor = ch._get_channel_actor(0)
+            with pytest.raises(Exception) as exc_info:
+                ray.get(
+                    ch_actor.put_via_ray.remote(
+                        item="zombie-gen-1",
+                        weight=0,
+                        key="k",
+                        src_addr=addr,
+                        src_generation=1,
+                    )
+                )
+            assert "StaleGenerationError" in repr(exc_info.value) or isinstance(
+                exc_info.value, StaleGenerationError
+            )
+            assert ch.empty(key="k")
+
+            # Scale up replacement at rank 0 -> strictly higher generation 2.
+            group.scale_up(NodePlacementStrategy([0]))
+            gen2 = group.execute_on(0).channel_put(ch, "from-gen-2", "k").wait()[0]
+            assert gen2 == 2, f"Expected replacement slot generation 2, got {gen2}"
+            assert ch.get(key="k") == "from-gen-2"
+
+            # Out-of-order stale CommandManager.register_worker(gen=1) must be ignored,
+            # and commands targeting gen 1 must be rejected while gen 2 stays active.
+            cm.register_worker(addr, "stale-ooo-uid", generation=1)
+            stale_resps = Worker.dispatch_worker_cmd(
+                function_name="update_state",
+                worker_addresses=[addr],
+                kwargs={"world_size": 1},
+                target_generations={addr: 1},
+                wait_timeout_s=5.0,
+            )
+            assert len(stale_resps) == 1 and stale_resps[0].success is False
+
+            valid_resps = Worker.dispatch_worker_cmd(
+                function_name="update_state",
+                worker_addresses=[addr],
+                kwargs={"world_size": 1},
+                target_generations={addr: 2},
+                wait_timeout_s=5.0,
+            )
+            assert len(valid_resps) == 1 and valid_resps[0].success is True
+
+            # Zombie put from gen 1 is STILL fenced after gen 2 is active.
+            with pytest.raises(Exception) as exc_info2:
+                ray.get(
+                    ch_actor.put_via_ray.remote(
+                        item="zombie-after-gen-2",
+                        weight=0,
+                        key="k",
+                        src_addr=addr,
+                        src_generation=1,
+                    )
+                )
+            assert "StaleGenerationError" in repr(exc_info2.value) or isinstance(
+                exc_info2.value, StaleGenerationError
+            )
+            assert ch.empty(key="k")
+
+            # Kill and auto-recover ChannelWorker itself: the fresh replacement
+            # actor starts with a cold cache and must seed min_valid_generation
+            # from WorkerManager so a zombie gen-1 put is STILL rejected.
+            old_ch_actor = ch._get_channel_actor(0)
+            ray.kill(old_ch_actor, no_restart=True)
+            deadline = time.monotonic() + 15.0
+            new_ch_actor = old_ch_actor
+            while time.monotonic() < deadline:
+                ch._refresh_channel_actors()
+                candidate = ch._get_channel_actor(0)
+                if (
+                    candidate is not None
+                    and candidate != old_ch_actor
+                    and ch._is_channel_rank_alive(0)
+                ):
+                    new_ch_actor = candidate
+                    break
+                time.sleep(0.1)
+            assert new_ch_actor != old_ch_actor, "ChannelWorker did not recover"
+            with pytest.raises(Exception) as exc_info3:
+                ray.get(
+                    new_ch_actor.put_via_ray.remote(
+                        item="zombie-after-channel-restart",
+                        weight=0,
+                        key="k",
+                        src_addr=addr,
+                        src_generation=1,
+                    )
+                )
+            assert "StaleGenerationError" in repr(exc_info3.value) or isinstance(
+                exc_info3.value, StaleGenerationError
+            )
+            assert ch.empty(key="k")
+            # Active gen 2 still puts cleanly onto the recovered ChannelWorker.
+            gen2_after = (
+                group.execute_on(0)
+                .channel_put(ch, "from-gen-2-after-ch-restart", "k")
+                .wait()[0]
+            )
+            assert gen2_after == 2
+            assert ch.get(key="k") == "from-gen-2-after-ch-restart"
+        finally:
+            group.shutdown()
+            ch.close()
+
+        all_records = load_scheduler_trace(cluster_trace_path)
+        events = {r["event"] for r in all_records[start_idx:]}
+        for required in (
+            "worker_register",
+            "worker_unregister",
+            "ch_sender_fenced",
+            "ch_put_accepted",
+            "ch_put_fenced",
+            "cmd_register_rejected",
+            "cmd_rejected",
+        ):
+            assert required in events, (
+                f"Expected '{required}' in generation-fencing RV trace; saw {sorted(events)}"
             )
         validate_scheduler_trace(all_records)
 

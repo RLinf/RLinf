@@ -14,9 +14,11 @@
 
 import asyncio
 import gc
+import threading
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Optional
 
+from ..trace import emit_scheduler_trace
 from ..worker import Worker, WorkerAddress
 from .channel import DEFAULT_KEY, _QueueEmptySentinel
 from .hooks import (
@@ -25,6 +27,10 @@ from .hooks import (
     resolve_collector,
     resolve_dispatcher,
 )
+
+
+class StaleGenerationError(RuntimeError):
+    """Raised when a channel write arrives from a fenced worker generation."""
 
 
 @dataclass(order=True)
@@ -327,8 +333,83 @@ class ChannelWorker(Worker):
         # Private per-consumer queues, only used when the dispatcher deals.
         self._deals = self._dispatcher.deals
         self._consumer_queues: dict[str, dict[str, PeekQueue]] = {}
+        self._generation_fence_lock = threading.Lock()
+        self._min_valid_generation_by_sender: dict[WorkerAddress, int] = {}
 
         self._mem_cleaner_task = asyncio.create_task(self._mem_cleaner())
+
+    def fence_sender(self, src_addr: WorkerAddress, min_valid_generation: int) -> int:
+        """Advance the minimum valid generation for ``src_addr`` monotonically."""
+        with self._generation_fence_lock:
+            prev = self._min_valid_generation_by_sender.get(src_addr, 0)
+            new_min = max(prev, min_valid_generation)
+            self._min_valid_generation_by_sender[src_addr] = new_min
+        emit_scheduler_trace(
+            "ch_sender_fenced",
+            channel_name=self._group_name,
+            sender_addr=src_addr.get_name(),
+            min_valid_generation=new_min,
+        )
+        return new_min
+
+    def _validate_sender_generation(
+        self,
+        src_addr: Optional[WorkerAddress],
+        src_generation: Optional[int],
+        *,
+        accept: bool,
+    ) -> None:
+        """Reject writes from fenced generations and advance sender high-water mark."""
+        if src_addr is None or src_generation is None or src_generation <= 0:
+            return
+        with self._generation_fence_lock:
+            is_cold = src_addr not in self._min_valid_generation_by_sender
+        if is_cold and self._worker_manager is not None:
+            try:
+                seeded_min = self._worker_manager.get_min_valid_generation(src_addr)
+            except Exception:
+                seeded_min = 0
+            if isinstance(seeded_min, int) and seeded_min > 0:
+                self.fence_sender(src_addr, seeded_min)
+        with self._generation_fence_lock:
+            min_valid = self._min_valid_generation_by_sender.get(src_addr, 0)
+            if src_generation < min_valid:
+                emit_scheduler_trace(
+                    "ch_put_fenced",
+                    channel_name=self._group_name,
+                    sender_addr=src_addr.get_name(),
+                    sender_generation=src_generation,
+                    min_valid_generation=min_valid,
+                )
+                raise StaleGenerationError(
+                    f"Channel {self._group_name} rejected stale put from "
+                    f"{src_addr.get_name()} (generation={src_generation} < "
+                    f"min_valid={min_valid})."
+                )
+            if src_generation > min_valid:
+                self._min_valid_generation_by_sender[src_addr] = src_generation
+        if accept:
+            emit_scheduler_trace(
+                "ch_put_accepted",
+                channel_name=self._group_name,
+                sender_addr=src_addr.get_name(),
+                sender_generation=src_generation,
+            )
+
+    def on_concerned_worker_death(
+        self,
+        dead_worker_address: WorkerAddress,
+        dead_unique_id: str | None = None,
+        dead_generation: int | None = None,
+    ) -> dict[str, Any]:
+        """Fence the dead sender's generation before tearing down its collective links."""
+        if dead_generation is not None and dead_generation > 0:
+            self.fence_sender(dead_worker_address, dead_generation + 1)
+        return super().on_concerned_worker_death(
+            dead_worker_address=dead_worker_address,
+            dead_unique_id=dead_unique_id,
+            dead_generation=dead_generation,
+        )
 
     def _consumer_queue(self, key: Any, consumer: str) -> PeekQueue:
         """Return the private queue holding ``key`` items dealt to ``consumer``."""
@@ -524,6 +605,7 @@ class ChannelWorker(Worker):
         self,
         src_addr: WorkerAddress,
         nowait: bool = False,
+        src_generation: Optional[int] = None,
     ):
         """Put an item into the channel queue.
 
@@ -531,8 +613,10 @@ class ChannelWorker(Worker):
             src_addr (WorkerAddress): The address of the source worker.
             When a key is given, the channel will put the item in the queue associated with that key.
             nowait (bool): If True, directly raise asyncio.QueueFull if the queue is full. Defaults to False.
+            src_generation (Optional[int]): Monotonic slot generation of ``src_addr`` for zombie fencing.
 
         """
+        self._validate_sender_generation(src_addr, src_generation, accept=False)
         try:
             item, (key, weight) = await self.recv(
                 src_addr.root_group_name, src_addr.rank_path, async_op=True
@@ -540,6 +624,8 @@ class ChannelWorker(Worker):
         except BaseException as exc:
             self.log_warning(f"Channel put recv from {src_addr} failed: {exc}")
             return
+        # Re-check after recv in case a death notification fenced src_addr mid-transfer.
+        self._validate_sender_generation(src_addr, src_generation, accept=True)
         for out_key, out_item in iter_collected(self._collector, item, key):
             await self._enqueue(out_key, out_item, weight, nowait=nowait)
 
@@ -549,6 +635,8 @@ class ChannelWorker(Worker):
         weight: int,
         key: Any = DEFAULT_KEY,
         nowait: bool = False,
+        src_addr: Optional[WorkerAddress] = None,
+        src_generation: Optional[int] = None,
     ):
         """Put an item into the channel queue via Ray's communication. Useful when there is no worker.
 
@@ -558,8 +646,11 @@ class ChannelWorker(Worker):
             key (Any): The key to get the item from. A unique identifier for a specific set of items.
             When a key is given, the channel will put the item in the queue associated with that key.
             nowait (bool): If True, directly raise asyncio.QueueFull if the queue is full. Defaults to False.
+            src_addr (Optional[WorkerAddress]): Optional sender address for generation fencing.
+            src_generation (Optional[int]): Optional monotonic slot generation of ``src_addr``.
 
         """
+        self._validate_sender_generation(src_addr, src_generation, accept=True)
         for out_key, out_item in iter_collected(self._collector, item, key):
             await self._enqueue(out_key, out_item, weight, nowait=nowait)
 

@@ -739,6 +739,20 @@ class Channel:
 
         send_work.add_done_callback(_record)
 
+    def fence_sender(self, src_addr: Any, min_valid_generation: int) -> None:
+        """Advance the minimum valid generation accepted from ``src_addr`` on all channel ranks."""
+        if self._local_channel is not None:
+            return
+        with self._actors_lock:
+            ranks = sorted(self._channel_actors_by_rank.keys())
+        for rank in ranks:
+            self._call_channel_actor(
+                rank,
+                "fence_sender",
+                src_addr=src_addr,
+                min_valid_generation=min_valid_generation,
+            )
+
     def put(
         self,
         item: Any,
@@ -768,9 +782,11 @@ class Channel:
         # First run async put to avoid send blocking put
         if self._current_worker is not None:
             # Inside a worker, use send/recv
-            put_kwargs = {
+            put_kwargs: dict[str, Any] = {
                 "src_addr": self._current_worker.worker_address,
             }
+            if self._current_worker.generation > 0:
+                put_kwargs["src_generation"] = self._current_worker.generation
             current_send_work: list[Optional[AsyncWork]] = [None]
 
             def _resend_if_completed() -> None:
@@ -852,10 +868,12 @@ class Channel:
         target_actor = self._get_channel_actor(target_rank)
 
         if self._current_worker is not None:
-            put_kwargs = {
+            put_kwargs: dict[str, Any] = {
                 "src_addr": self._current_worker.worker_address,
                 "nowait": True,
             }
+            if self._current_worker.generation > 0:
+                put_kwargs["src_generation"] = self._current_worker.generation
             current_send_work: list[Optional[AsyncWork]] = [None]
 
             def _resend_if_completed() -> None:

@@ -1037,6 +1037,7 @@ class WorkerGroup(Generic[WorkerClsType]):
                 for worker_info in workers
             ]
             target_unique_ids: dict[WorkerAddress, str | None] = {}
+            target_generations: dict[WorkerAddress, int | None] = {}
             if self._cluster is not None:
                 wm = WorkerManager.get_proxy()
                 for addr in worker_addresses:
@@ -1047,11 +1048,15 @@ class WorkerGroup(Generic[WorkerClsType]):
                             f"in group {self._worker_group_name}."
                         )
                     target_unique_ids[addr] = info.unique_id
+                    target_generations[addr] = (
+                        info.generation if info.generation > 0 else None
+                    )
             responses = Worker.dispatch_worker_cmd(
                 function_name="update_state",
                 worker_addresses=worker_addresses,
                 kwargs={"world_size": world_size},
                 target_unique_ids=target_unique_ids or None,
+                target_generations=target_generations or None,
             )
             failed = [response for response in responses if not response.success]
             if failed:

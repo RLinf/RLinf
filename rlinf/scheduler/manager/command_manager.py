@@ -32,20 +32,40 @@ class CommandManager(Manager):
         self._response_queue_map: dict[str, asyncio.Queue[Any]] = {}
         self._request_owner_map: dict[str, WorkerAddress] = {}
         self._active_unique_ids: dict[WorkerAddress, str] = {}
+        self._active_generations: dict[WorkerAddress, int] = {}
+        self._min_valid_generations: dict[WorkerAddress, int] = {}
         self._pending_targets_map: dict[WorkerAddress, list[tuple[str, str]]] = {}
         self._lock = asyncio.Lock()
 
     async def register_worker(
-        self, worker_address: WorkerAddress, unique_id: Optional[str]
+        self,
+        worker_address: WorkerAddress,
+        unique_id: Optional[str],
+        generation: Optional[int] = None,
     ):
-        """Record the active incarnation ID for a registered worker address."""
+        """Record the active incarnation ID and monotonic generation for a worker address."""
         async with self._lock:
+            if generation is not None:
+                min_gen = self._min_valid_generations.get(worker_address, 0)
+                if generation < min_gen:
+                    emit_scheduler_trace(
+                        "cmd_register_rejected",
+                        addr=worker_address.get_name(),
+                        unique_id=unique_id,
+                        generation=generation,
+                        min_valid_generation=min_gen,
+                    )
+                    return
+                self._active_generations[worker_address] = generation
+                self._min_valid_generations[worker_address] = generation
             if unique_id is not None:
                 self._active_unique_ids[worker_address] = unique_id
+            if unique_id is not None or generation is not None:
                 emit_scheduler_trace(
                     "cmd_register_worker",
                     addr=worker_address.get_name(),
                     unique_id=unique_id,
+                    generation=generation,
                 )
 
     def _get_request_queue(self, worker_address: WorkerAddress) -> asyncio.Queue[Any]:
@@ -64,33 +84,40 @@ class CommandManager(Manager):
     ):
         """Enqueue a command for the specified worker address."""
         target_unique_id = cmd.target_unique_id
+        target_generation = cmd.target_generation
         rejected_response = None
         async with self._lock:
-            if target_unique_id is not None:
-                current_uid = self._active_unique_ids.get(worker_address)
-                if current_uid != target_unique_id:
-                    if not cmd.no_return:
-                        from ..worker.worker import WorkerCMDResponse
+            current_uid = self._active_unique_ids.get(worker_address)
+            current_gen = self._active_generations.get(worker_address)
+            min_valid_gen = self._min_valid_generations.get(worker_address, 0)
+            uid_mismatch = (
+                target_unique_id is not None and current_uid != target_unique_id
+            )
+            gen_mismatch = target_generation is not None and (
+                target_generation < min_valid_gen or current_gen != target_generation
+            )
+            if uid_mismatch or gen_mismatch:
+                if not cmd.no_return:
+                    from ..worker.worker import WorkerCMDResponse
 
-                        resp_queue = self._get_response_queue(cmd.id)
-                        rejected_response = (
-                            resp_queue,
-                            WorkerCMDResponse(
-                                id=cmd.id,
-                                worker_address=worker_address.get_name(),
-                                rank=worker_address.rank,
-                                function_name=cmd.function_name,
-                                success=False,
-                                error=(
-                                    f"Target worker {worker_address.get_name()} "
-                                    f"incarnation {target_unique_id} is no longer active "
-                                    f"(current={current_uid})."
-                                ),
+                    resp_queue = self._get_response_queue(cmd.id)
+                    rejected_response = (
+                        resp_queue,
+                        WorkerCMDResponse(
+                            id=cmd.id,
+                            worker_address=worker_address.get_name(),
+                            rank=worker_address.rank,
+                            function_name=cmd.function_name,
+                            success=False,
+                            error=(
+                                f"Target worker {worker_address.get_name()} "
+                                f"incarnation ({target_unique_id}, gen={target_generation}) "
+                                f"is no longer active "
+                                f"(current={current_uid}, gen={current_gen}, min_gen={min_valid_gen})."
                             ),
-                        )
-                    queue = None
-                else:
-                    queue = self._get_request_queue(worker_address)
+                        ),
+                    )
+                queue = None
             else:
                 queue = self._get_request_queue(worker_address)
 
@@ -102,7 +129,8 @@ class CommandManager(Manager):
                 )
 
             if rejected_response is not None or (
-                queue is None and target_unique_id is not None
+                queue is None
+                and (target_unique_id is not None or target_generation is not None)
             ):
                 emit_scheduler_trace(
                     "cmd_rejected",
@@ -110,6 +138,8 @@ class CommandManager(Manager):
                     req_id=cmd.id,
                     target_unique_id=target_unique_id,
                     active_unique_id=current_uid,
+                    target_generation=target_generation,
+                    active_generation=current_gen,
                     no_return=cmd.no_return,
                     function_name=cmd.function_name,
                 )
@@ -119,6 +149,7 @@ class CommandManager(Manager):
                     addr=worker_address.get_name(),
                     req_id=cmd.id,
                     target_unique_id=target_unique_id,
+                    target_generation=target_generation,
                     no_return=cmd.no_return,
                     function_name=cmd.function_name,
                 )
@@ -208,7 +239,10 @@ class CommandManager(Manager):
                 )
 
     async def unregister_worker(
-        self, worker_address: WorkerAddress, unique_id: Optional[str] = None
+        self,
+        worker_address: WorkerAddress,
+        unique_id: Optional[str] = None,
+        generation: Optional[int] = None,
     ):
         """Drop command state owned by or targeted at the removed worker."""
         failure_notifications: list[tuple[asyncio.Queue[Any], Any]] = []
@@ -217,7 +251,23 @@ class CommandManager(Manager):
                 current_uid = self._active_unique_ids.get(worker_address)
                 if current_uid is not None and current_uid != unique_id:
                     return
+            if generation is not None:
+                current_gen = self._active_generations.get(worker_address)
+                if current_gen is not None and generation < current_gen:
+                    return
+                self._min_valid_generations[worker_address] = max(
+                    self._min_valid_generations.get(worker_address, 0),
+                    generation + 1,
+                )
+            else:
+                current_gen = self._active_generations.get(worker_address)
+                if current_gen is not None:
+                    self._min_valid_generations[worker_address] = max(
+                        self._min_valid_generations.get(worker_address, 0),
+                        current_gen + 1,
+                    )
             self._active_unique_ids.pop(worker_address, None)
+            self._active_generations.pop(worker_address, None)
             self._request_queue_map.pop(worker_address, None)
 
             pending_targets = self._pending_targets_map.pop(worker_address, [])
@@ -263,6 +313,7 @@ class CommandManager(Manager):
                 "cmd_unregister_worker",
                 addr=worker_address.get_name(),
                 unique_id=unique_id,
+                generation=generation,
                 failed_req_ids=[resp.id for _, resp in failure_notifications],
             )
         for resp_queue, response in failure_notifications:

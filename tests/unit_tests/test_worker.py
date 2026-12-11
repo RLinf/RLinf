@@ -1083,13 +1083,7 @@ class TestCollectiveRaceGuards:
         from rlinf.scheduler.hardware import AcceleratorType
         from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
 
-        wm = object.__new__(WorkerManager)
-        wm._root_workers = []
-        wm._concerned_worker_map = {}
-        wm._pending_death_notifications = {}
-        wm._worker_lifecycle_locks = {}
-        wm._known_dead_workers = set()
-        wm._liveness_lock = threading.RLock()
+        wm = WorkerManager(start_liveness_thread=False)
 
         def _make_info(addr: WorkerAddress, actor_name: str, uid: str) -> WorkerInfo:
             return WorkerInfo(
@@ -1124,12 +1118,21 @@ class TestCollectiveRaceGuards:
 
         dispatched: list[dict] = []
 
-        def fake_dispatch(function_name, worker_addresses, kwargs, no_return=False):
+        def fake_dispatch(
+            function_name,
+            worker_addresses,
+            kwargs,
+            no_return=False,
+            target_unique_ids=None,
+            target_generations=None,
+        ):
             dispatched.append(
                 {
                     "function_name": function_name,
                     "worker_addresses": worker_addresses,
                     "kwargs": kwargs,
+                    "target_unique_ids": target_unique_ids,
+                    "target_generations": target_generations,
                 }
             )
 
@@ -1151,7 +1154,10 @@ class TestCollectiveRaceGuards:
         assert dispatched[0]["kwargs"] == {
             "dead_worker_address": child_addr,
             "dead_unique_id": "c-uid",
+            "dead_generation": 1,
         }
+        assert dispatched[0]["target_unique_ids"] == {watcher_addr: "a-uid"}
+        assert dispatched[0]["target_generations"] == {watcher_addr: 1}
 
     def test_worker_address_normalizes_sequence_ranks(self):
         """Tuple and list rank paths compare equal and share map lookups."""

@@ -123,6 +123,17 @@ class SchedulerSpec:
       - ``T3`` (collective epoch & port isolation): collective epochs are
         monotonic (strictly advancing on unregister/advance) and master ports
         are published only for the group's active epoch.
+      - ``GEN-1`` (monotonic slot generation): ``WorkerManager`` assigns
+        strictly increasing integer generations per logical address, advances
+        the fenced generation floor on unregister, and rejects stale-generation
+        updates.
+      - ``GEN-2`` (control-plane generation fencing): ``CommandManager``
+        rejects out-of-order registrations below ``min_valid_generation`` and
+        never enqueues commands targeting a fenced or superseded generation.
+      - ``GEN-3`` (data-plane channel generation fencing): once a sender slot
+        is fenced at ``min_valid_generation`` or observed at a higher
+        generation, ``ChannelWorker`` never accepts a put from a lower
+        generation.
     """
 
     def __init__(self) -> None:
@@ -135,22 +146,28 @@ class SchedulerSpec:
         self.shutdown_groups: set[str] = set()
         self.ar_calls: dict[str, AutoRecoveryCallState] = {}
         self.links: dict[tuple[str, str], LinkState] = {}
-        self.wq_inflight: dict[tuple[str, str, str], set[int]] = {}
-        self.wq_settled: dict[tuple[str, str, str], set[int]] = {}
+        self.wq_inflight: dict[tuple[Any, str, str, str], set[int]] = {}
+        self.wq_settled: dict[tuple[Any, str, str, str], set[int]] = {}
         self.wm_deferred_death_counts: dict[str, int] = {}
         self.ch_recovering_ranks: set[tuple[str, int]] = set()
         self.ch_closed_names: set[str] = set()
-        self.ch_ordered_queues: dict[str, list[str]] = {}
-        self.ch_settled_works: set[str] = set()
+        self.ch_ordered_queues: dict[tuple[Any, str], list[str]] = {}
+        self.ch_settled_works: set[tuple[Any, str]] = set()
 
         # Protocol refinement layer state
         self.wm_active_uid: dict[str, str] = {}
         self.wm_seen_uids: dict[str, set[str]] = {}
         self.wm_dead_uids: set[str] = set()
+        self.wm_slot_gen: dict[str, int] = {}
+        self.wm_min_valid_gen: dict[str, int] = {}
 
         self.cmd_active_uid: dict[str, str] = {}
         self.cmd_dead_uids: set[str] = set()
+        self.cmd_active_gen: dict[str, int] = {}
+        self.cmd_min_valid_gen: dict[str, int] = {}
         self.cmd_pending_reqs: dict[str, set[str]] = {}
+
+        self.ch_min_valid_gen: dict[tuple[str, str], int] = {}
 
         self.coll_epoch: dict[str, int] = {}
         self.coll_port_by_epoch: dict[str, tuple[int, int]] = {}
@@ -174,6 +191,7 @@ class SchedulerSpec:
     def _on_worker_register(self, idx: int, rec: dict[str, Any]) -> None:
         addr = rec.get("addr")
         uid = rec.get("unique_id")
+        gen = rec.get("generation")
         if addr is None or uid is None:
             return
         if uid in self.wm_dead_uids:
@@ -194,12 +212,26 @@ class SchedulerSpec:
                 f"(active={self.wm_active_uid.get(addr)}).",
                 rec,
             )
+        if isinstance(gen, int) and gen > 0:
+            prev_gen = self.wm_slot_gen.get(addr, 0)
+            min_gen = self.wm_min_valid_gen.get(addr, 0)
+            if gen <= prev_gen or gen < min_gen:
+                self._fail(
+                    "GEN-1",
+                    idx,
+                    f"Worker {addr} registered non-monotonic generation {gen} "
+                    f"(prev={prev_gen}, min_valid={min_gen}).",
+                    rec,
+                )
+            self.wm_slot_gen[addr] = max(prev_gen, gen)
+            self.wm_min_valid_gen[addr] = max(min_gen, gen)
         self.wm_active_uid[addr] = uid
         self.wm_seen_uids.setdefault(addr, set()).add(uid)
 
     def _on_worker_update_accepted(self, idx: int, rec: dict[str, Any]) -> None:
         addr = rec.get("addr")
         uid = rec.get("unique_id")
+        gen = rec.get("generation")
         if addr is None or uid is None:
             return
         if uid in self.wm_dead_uids:
@@ -217,23 +249,54 @@ class SchedulerSpec:
                 f"Stale incarnation {uid} overwrote active {active} at {addr}.",
                 rec,
             )
+        if isinstance(gen, int) and gen > 0:
+            min_gen = self.wm_min_valid_gen.get(addr, 0)
+            active_gen = self.wm_slot_gen.get(addr)
+            if gen < min_gen or (active_gen is not None and gen != active_gen):
+                self._fail(
+                    "GEN-1",
+                    idx,
+                    f"Stale generation {gen} accepted update_worker_info at {addr} "
+                    f"(active={active_gen}, min_valid={min_gen}).",
+                    rec,
+                )
 
     def _on_worker_unregister(self, idx: int, rec: dict[str, Any]) -> None:
         del idx
         addr = rec.get("addr")
         uid = rec.get("unique_id")
+        gen = rec.get("generation")
+        if addr is not None and isinstance(gen, int) and gen > 0:
+            self.wm_min_valid_gen[addr] = max(
+                self.wm_min_valid_gen.get(addr, 0), gen + 1
+            )
         if uid is None:
             return
         self.wm_dead_uids.add(uid)
         if addr is not None and self.wm_active_uid.get(addr) == uid:
             self.wm_active_uid.pop(addr, None)
 
-    # --- Protocol refinement actions: T2 (CommandManager) ---
+    # --- Protocol refinement actions: T2 / GEN-2 (CommandManager) ---
 
     def _on_cmd_register_worker(self, idx: int, rec: dict[str, Any]) -> None:
         addr = rec.get("addr")
         uid = rec.get("unique_id")
-        if addr is None or uid is None:
+        gen = rec.get("generation")
+        if addr is None:
+            return
+        if isinstance(gen, int) and gen > 0:
+            min_gen = self.cmd_min_valid_gen.get(addr, 0)
+            if gen < min_gen:
+                self._fail(
+                    "GEN-2",
+                    idx,
+                    f"CommandManager accepted out-of-order generation {gen} at {addr} "
+                    f"(min_valid={min_gen}).",
+                    rec,
+                )
+            self.cmd_active_gen[addr] = max(self.cmd_active_gen.get(addr, 0), gen)
+            self.cmd_min_valid_gen[addr] = max(min_gen, gen)
+        if uid is None:
             return
         if uid in self.cmd_dead_uids:
             self._fail(
@@ -248,6 +311,7 @@ class SchedulerSpec:
         addr = rec.get("addr")
         req_id = rec.get("req_id")
         target_uid = rec.get("target_unique_id")
+        target_gen = rec.get("target_generation")
         no_return = rec.get("no_return", False)
         if addr is not None and target_uid is not None:
             if target_uid in self.cmd_dead_uids:
@@ -264,6 +328,19 @@ class SchedulerSpec:
                     idx,
                     f"Command {req_id} enqueued for stale incarnation {target_uid} "
                     f"at {addr} (active={active}).",
+                    rec,
+                )
+        if addr is not None and isinstance(target_gen, int):
+            min_gen = self.cmd_min_valid_gen.get(addr, 0)
+            active_gen = self.cmd_active_gen.get(addr)
+            if target_gen < min_gen or (
+                active_gen is not None and active_gen != target_gen
+            ):
+                self._fail(
+                    "GEN-2",
+                    idx,
+                    f"Command {req_id} enqueued for stale generation {target_gen} "
+                    f"at {addr} (active={active_gen}, min_valid={min_gen}).",
                     rec,
                 )
         if addr is not None and not no_return and req_id is not None:
@@ -296,6 +373,7 @@ class SchedulerSpec:
     def _on_cmd_unregister_worker(self, idx: int, rec: dict[str, Any]) -> None:
         addr = rec.get("addr")
         uid = rec.get("unique_id")
+        gen = rec.get("generation")
         if addr is None:
             return
         pending = self.cmd_pending_reqs.get(addr, set())
@@ -310,6 +388,18 @@ class SchedulerSpec:
                 rec,
             )
         self.cmd_pending_reqs.pop(addr, None)
+        if isinstance(gen, int) and gen > 0:
+            self.cmd_min_valid_gen[addr] = max(
+                self.cmd_min_valid_gen.get(addr, 0), gen + 1
+            )
+            if self.cmd_active_gen.get(addr) == gen:
+                self.cmd_active_gen.pop(addr, None)
+        else:
+            active_gen = self.cmd_active_gen.pop(addr, None)
+            if active_gen is not None:
+                self.cmd_min_valid_gen[addr] = max(
+                    self.cmd_min_valid_gen.get(addr, 0), active_gen + 1
+                )
         if uid is not None:
             self.cmd_dead_uids.add(uid)
             if self.cmd_active_uid.get(addr) == uid:
@@ -796,13 +886,14 @@ class SchedulerSpec:
     # --- Async queue replay & bilateral death actions: CO-1..CO-3 ---
 
     def _on_wq_enqueue(self, idx: int, rec: dict[str, Any]) -> None:
+        pid = rec.get("pid")
         worker_addr = rec.get("worker_addr", "")
         pg_name = rec.get("pg_name", "")
         direction = rec.get("direction", "")
         comm_id = rec.get("comm_id")
         if comm_id is None:
             return
-        key = (worker_addr, pg_name, direction)
+        key = (pid, worker_addr, pg_name, direction)
         inflight = self.wq_inflight.setdefault(key, set())
         settled = self.wq_settled.setdefault(key, set())
         if comm_id in settled:
@@ -815,6 +906,7 @@ class SchedulerSpec:
         inflight.add(int(comm_id))
 
     def _on_wq_requeue(self, idx: int, rec: dict[str, Any]) -> None:
+        pid = rec.get("pid")
         worker_addr = rec.get("worker_addr", "")
         pg_name = rec.get("pg_name", "")
         direction = rec.get("direction", "")
@@ -829,7 +921,7 @@ class SchedulerSpec:
                 f"{worker_addr}/{pg_name}/{direction}: {comm_ids}.",
                 rec,
             )
-        key = (worker_addr, pg_name, direction)
+        key = (pid, worker_addr, pg_name, direction)
         inflight = self.wq_inflight.setdefault(key, set())
         settled = self.wq_settled.setdefault(key, set())
         for cid in comm_ids:
@@ -849,6 +941,7 @@ class SchedulerSpec:
                 )
 
     def _on_wq_settle(self, idx: int, rec: dict[str, Any]) -> None:
+        pid = rec.get("pid")
         worker_addr = rec.get("worker_addr", "")
         pg_name = rec.get("pg_name", "")
         direction = rec.get("direction", "")
@@ -856,7 +949,7 @@ class SchedulerSpec:
         if comm_id is None:
             return
         cid = int(comm_id)
-        key = (worker_addr, pg_name, direction)
+        key = (pid, worker_addr, pg_name, direction)
         inflight = self.wq_inflight.setdefault(key, set())
         settled = self.wq_settled.setdefault(key, set())
         if cid in settled:
@@ -870,10 +963,13 @@ class SchedulerSpec:
         settled.add(cid)
 
     def _on_pg_shutdown_complete(self, idx: int, rec: dict[str, Any]) -> None:
+        pid = rec.get("pid")
         worker_addr = rec.get("worker_addr", "")
         pg_name = rec.get("pg_name", "")
-        for (w_addr, pg, direction), inflight in list(self.wq_inflight.items()):
-            if w_addr == worker_addr and pg == pg_name and inflight:
+        for (rec_pid, w_addr, pg, direction), inflight in list(
+            self.wq_inflight.items()
+        ):
+            if rec_pid == pid and w_addr == worker_addr and pg == pg_name and inflight:
                 self._fail(
                     "CO-2",
                     idx,
@@ -961,19 +1057,21 @@ class SchedulerSpec:
 
     def _on_ch_work_enqueue(self, idx: int, rec: dict[str, Any]) -> None:
         del idx
+        pid = rec.get("pid")
         key = rec.get("channel_key")
         work_id = rec.get("work_id")
         ordered = bool(rec.get("ordered", False))
         if key is None or work_id is None:
             return
         if ordered:
-            self.ch_ordered_queues.setdefault(key, []).append(work_id)
+            self.ch_ordered_queues.setdefault((pid, key), []).append(work_id)
 
     def _on_ch_work_retry(self, idx: int, rec: dict[str, Any]) -> None:
+        pid = rec.get("pid")
         work_id = rec.get("work_id")
         if work_id is None:
             return
-        if work_id in self.ch_settled_works:
+        if (pid, work_id) in self.ch_settled_works:
             self._fail(
                 "CH-2",
                 idx,
@@ -982,12 +1080,13 @@ class SchedulerSpec:
             )
 
     def _on_ch_work_settle(self, idx: int, rec: dict[str, Any]) -> None:
+        pid = rec.get("pid")
         key = rec.get("channel_key")
         work_id = rec.get("work_id")
         ordered = bool(rec.get("ordered", False))
         if work_id is None:
             return
-        if work_id in self.ch_settled_works:
+        if (pid, work_id) in self.ch_settled_works:
             self._fail(
                 "CH-2",
                 idx,
@@ -995,7 +1094,7 @@ class SchedulerSpec:
                 rec,
             )
         if ordered and key is not None:
-            queue = self.ch_ordered_queues.get(key, [])
+            queue = self.ch_ordered_queues.get((pid, key), [])
             if queue and queue[0] != work_id:
                 self._fail(
                     "CH-2",
@@ -1006,7 +1105,67 @@ class SchedulerSpec:
                 )
             if work_id in queue:
                 queue.remove(work_id)
-        self.ch_settled_works.add(work_id)
+        self.ch_settled_works.add((pid, work_id))
+
+    # --- Data-plane generation fencing actions: GEN-3 (ChannelWorker) ---
+
+    def _on_ch_sender_fenced(self, idx: int, rec: dict[str, Any]) -> None:
+        channel_name = rec.get("channel_name")
+        sender_addr = rec.get("sender_addr")
+        new_min = rec.get("min_valid_generation")
+        if channel_name is None or sender_addr is None or not isinstance(new_min, int):
+            return
+        key = (channel_name, sender_addr)
+        prev = self.ch_min_valid_gen.get(key, 0)
+        if new_min < prev:
+            self._fail(
+                "GEN-3",
+                idx,
+                f"Channel {channel_name} sender fence regressed for {sender_addr} "
+                f"(prev={prev}, new={new_min}).",
+                rec,
+            )
+        self.ch_min_valid_gen[key] = max(prev, new_min)
+
+    def _on_ch_put_accepted(self, idx: int, rec: dict[str, Any]) -> None:
+        channel_name = rec.get("channel_name")
+        sender_addr = rec.get("sender_addr")
+        gen = rec.get("sender_generation")
+        if channel_name is None or sender_addr is None or not isinstance(gen, int):
+            return
+        key = (channel_name, sender_addr)
+        min_valid = self.ch_min_valid_gen.get(key, 0)
+        if gen < min_valid:
+            self._fail(
+                "GEN-3",
+                idx,
+                f"Channel {channel_name} accepted fenced put from {sender_addr} "
+                f"(gen={gen} < min_valid={min_valid}).",
+                rec,
+            )
+        else:
+            self.ch_min_valid_gen[key] = max(min_valid, gen)
+
+    def _on_ch_put_fenced(self, idx: int, rec: dict[str, Any]) -> None:
+        channel_name = rec.get("channel_name")
+        sender_addr = rec.get("sender_addr")
+        gen = rec.get("sender_generation")
+        min_valid = rec.get("min_valid_generation")
+        if (
+            channel_name is None
+            or sender_addr is None
+            or not isinstance(gen, int)
+            or not isinstance(min_valid, int)
+        ):
+            return
+        if gen >= min_valid:
+            self._fail(
+                "GEN-3",
+                idx,
+                f"Channel {channel_name} rejected non-stale put from {sender_addr} "
+                f"(gen={gen} >= min_valid={min_valid}).",
+                rec,
+            )
 
     _EVENT_HANDLERS: dict[
         str, Callable[["SchedulerSpec", int, dict[str, Any]], None]
@@ -1055,6 +1214,9 @@ class SchedulerSpec:
         "ch_work_enqueue": _on_ch_work_enqueue,
         "ch_work_retry": _on_ch_work_retry,
         "ch_work_settle": _on_ch_work_settle,
+        "ch_sender_fenced": _on_ch_sender_fenced,
+        "ch_put_accepted": _on_ch_put_accepted,
+        "ch_put_fenced": _on_ch_put_fenced,
         "topology_snapshot": _on_topology_snapshot,
     }
 

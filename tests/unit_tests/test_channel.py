@@ -2898,6 +2898,7 @@ def _put_channel(send_work):
     send_work(None)
     channel._current_worker = SimpleNamespace(
         worker_address=WorkerAddress("Worker", ranks=0),
+        generation=0,
         send=lambda *args, **kwargs: send_work,
     )
     channel._get_channel_rank_by_key = lambda key: 0
