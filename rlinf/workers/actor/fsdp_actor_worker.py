@@ -14,7 +14,7 @@
 
 import time
 from functools import partial
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 from omegaconf import DictConfig
@@ -55,13 +55,18 @@ from rlinf.utils.distributed import (
 from rlinf.utils.metric_utils import (
     CRITIC_EXPLAINED_VARIANCE_KEY,
     append_to_dict,
+    attach_token_weighted_metrics,
     compute_critic_explained_variance_from_stats,
+    finalize_token_weighted_metrics,
     pop_critic_explained_variance_stats,
+    pop_token_weighted_metrics,
 )
 from rlinf.utils.placement import (
     ModelParallelComponentPlacement,
 )
 from rlinf.utils.utils import (
+    MicrobatchLossContext,
+    build_worker_microbatch_loss_context,
     clear_memory,
     compute_entropy_from_logits,
     compute_logprobs_from_logits,
@@ -89,7 +94,10 @@ def compute_rollout_train_kl(
     Returns:
         Masked mean of abs(recomputed_logprobs - rollout_logprobs), or None if keys are missing.
     """
-    if "rollout_logprobs" not in m_batch or "recomputed_logprobs" not in m_batch:
+    if (
+        m_batch.get("rollout_logprobs") is None
+        or m_batch.get("recomputed_logprobs") is None
+    ):
         return None
     rollout_logprobs = m_batch["rollout_logprobs"]
     recomputed_logprobs = m_batch["recomputed_logprobs"]
@@ -507,7 +515,7 @@ class FSDPActor(FSDPModelManager, Worker):
             if self.enable_dynamic_batch_size or self.variable_seq_lengths:
                 entropy = unpack_sequences(
                     entropy, idx_starts, idx_ends, max_seq_len_unpack, pad_val=0
-                )[:, -self.response_len :]
+                )[:, -self.response_len - 1 : -1]
 
             return logprobs, entropy
 
@@ -662,11 +670,68 @@ class FSDPActor(FSDPModelManager, Worker):
         """Return the response-token mask used by FSDP losses and metrics."""
         return m_batch["response_mask"][:, -self.response_len :]
 
+    def _preserve_row_mean(self) -> bool:
+        """Whether ``token-mean`` batches normalize per sequence."""
+        return False
+
+    def _build_microbatch_loss_context(
+        self,
+        batch: Optional[DynamicActorBatch | dict[str, torch.Tensor]],
+        num_microbatches: int,
+    ) -> MicrobatchLossContext:
+        """Build the stateless loss normalization context for one FSDP minibatch."""
+        return build_worker_microbatch_loss_context(
+            algorithm_cfg=self.cfg.algorithm,
+            loss_agg_func=self.loss_agg_func,
+            batch=batch,
+            num_microbatches=num_microbatches,
+            enable_dynamic_batch_size=self.enable_dynamic_batch_size,
+            dp_size=torch.distributed.get_world_size(),
+            pipeline_tokens_per_mbs=(
+                self.response_len * self.micro_batch_size if batch is None else None
+            ),
+            get_response_mask=self.get_response_loss_mask,
+            preserve_row_mean=self._preserve_row_mean(),
+            torch_platform=self.torch_platform,
+        )
+
+    def _scale_and_backward_microbatch(
+        self,
+        loss: torch.Tensor,
+        mbs_metrics_data: dict[str, torch.Tensor],
+        loss_mask: torch.Tensor,
+        loss_ctx: Optional[MicrobatchLossContext],
+        backward_ctx: Any,
+        *,
+        m_batch: Optional[dict[str, Any]] = None,
+    ) -> dict[str, torch.Tensor]:
+        """Scale microbatch loss/metrics, attach token weights, and run backward."""
+        if m_batch is not None:
+            with torch.no_grad():
+                rollout_train_kl = compute_rollout_train_kl(m_batch, loss_mask)
+            if rollout_train_kl is not None:
+                mbs_metrics_data["actor/rollout_train_kl"] = rollout_train_kl.detach()
+        if loss_ctx is not None:
+            loss = loss_ctx.scale_loss_and_metrics(loss, mbs_metrics_data, loss_mask)
+            if loss_ctx.weight_token_metrics:
+                attach_token_weighted_metrics(mbs_metrics_data, loss_mask)
+
+        # scale loss for gradient accumulation and backprop
+        final_loss_metric = loss.detach()
+        loss = loss / self.gradient_accumulation
+        with backward_ctx:
+            self.grad_scaler.scale(loss).backward()
+
+        mbs_metrics_data["actor/final_loss"] = final_loss_metric
+        return mbs_metrics_data
+
     def forward_backward_batch(
         self,
         idx: int,
         m_batch: dict[str, torch.Tensor],
         micro_batch_cnt: int,
+        *,
+        loss_ctx: Optional[MicrobatchLossContext] = None,
     ) -> dict[str, torch.Tensor]:
         """Run forward, loss computation, and backward for one micro-batch."""
         backward_ctx = self.before_micro_batch(
@@ -702,11 +767,15 @@ class FSDPActor(FSDPModelManager, Worker):
                     "importance_sampling_fix requires both rollout_logprobs and recomputed_logprobs"
                 )
 
+        loss_agg_func = (
+            loss_ctx.agg_func if loss_ctx is not None else self.loss_agg_func
+        )
+
         loss, mbs_metrics_data = policy_loss(
             **build_policy_loss_kwargs(
                 task_type=self.task_type,
                 algorithm_cfg=self.cfg.algorithm,
-                loss_agg_func=self.loss_agg_func,
+                loss_agg_func=loss_agg_func,
                 logprobs=logprobs,
                 old_logprobs=old_logprobs,
                 advantages=advantages,
@@ -716,39 +785,38 @@ class FSDPActor(FSDPModelManager, Worker):
             )
         )
 
-        entropy_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
+        entropy_loss = torch.tensor(0.0, device=loss.device)
         if self.calculate_entropy:
-            entropy_loss = self.loss_agg_func(entropy, loss_mask)
+            entropy_loss = loss_agg_func(entropy, loss_mask)
             if self.calculate_entropy_loss:
                 loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 
-        kl_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
+        kl_loss = torch.tensor(0.0, device=loss.device)
         if self.kl_beta > 0 and ref_logprobs is not None:
             kld = kl_penalty(logprobs, ref_logprobs, self.kl_penalty_type)
-            kl_loss = self.loss_agg_func(kld, loss_mask)
+            kl_loss = loss_agg_func(kld, loss_mask)
             loss = loss + kl_loss * self.kl_beta
-
-        # add to log
-        # scale loss for gradient accumulation and backprop
-        final_loss_metric = loss.detach()
-        loss = loss / self.gradient_accumulation
-        with backward_ctx:
-            self.grad_scaler.scale(loss).backward()
 
         mbs_metrics_data.update(
             {
-                "actor/final_loss": final_loss_metric,
                 "actor/entropy_loss": entropy_loss.detach(),
                 "actor/kl_loss": kl_loss.detach(),
             }
         )
-
-        return mbs_metrics_data
+        return self._scale_and_backward_microbatch(
+            loss=loss,
+            mbs_metrics_data=mbs_metrics_data,
+            loss_mask=loss_mask,
+            loss_ctx=loss_ctx,
+            backward_ctx=backward_ctx,
+            m_batch=m_batch,
+        )
 
     @Worker.timer("training_step")
     def training_step(
         self, batch: DynamicActorBatch | dict[str, torch.Tensor] | BatchResizingIterator
     ) -> tuple[dict[str, torch.Tensor], float, list[float]]:
+        loss_ctx: Optional[MicrobatchLossContext] = None
         if isinstance(batch, dict):
             global_batch_size = len(batch["input_ids"])
             assert global_batch_size % self.micro_batch_size == 0, (
@@ -761,6 +829,7 @@ class FSDPActor(FSDPModelManager, Worker):
                 split_num=global_batch_size // self.micro_batch_size,
             )
             self.gradient_accumulation = micro_batch_cnt
+            loss_ctx = self._build_microbatch_loss_context(batch, micro_batch_cnt)
         else:
             global_batch_size = self.total_batch_size_per_dp // self.n_mini_batches
             micro_batch_cnt = global_batch_size // self.micro_batch_size
@@ -771,6 +840,7 @@ class FSDPActor(FSDPModelManager, Worker):
                     yield next(batch)
 
             micro_batches_iter = iterator_wrapper()
+            loss_ctx = self._build_microbatch_loss_context(None, micro_batch_cnt)
         self.optimizer.zero_grad()
         mbs_metrics_list = {}
         for idx, m_batch in enumerate(micro_batches_iter):
@@ -778,6 +848,7 @@ class FSDPActor(FSDPModelManager, Worker):
                 idx,
                 m_batch,
                 micro_batch_cnt,
+                loss_ctx=loss_ctx,
             )
             append_to_dict(mbs_metrics_list, mbs_metrics_data)
 
@@ -786,22 +857,22 @@ class FSDPActor(FSDPModelManager, Worker):
         if self.lr_sched_sync_with_optim:
             self.lr_scheduler.step()
 
-        # display the degree of mismatch between training and rollout
-        loss_mask = self.get_response_loss_mask(m_batch)
-        rollout_train_kl = compute_rollout_train_kl(m_batch, loss_mask)
-
         # aggregate metrics across micro-batches
         explained_variance_stats = pop_critic_explained_variance_stats(mbs_metrics_list)
+        token_weighted_metrics = pop_token_weighted_metrics(mbs_metrics_list)
         mean_metric_dict = {
             key: torch.mean(torch.stack(value))
             for key, value in mbs_metrics_list.items()
         }
-        if rollout_train_kl is not None:
-            mean_metric_dict["actor/rollout_train_kl"] = rollout_train_kl
 
         mean_metric_dict = all_reduce_dict(
             mean_metric_dict, op=torch.distributed.ReduceOp.AVG
         )
+        if token_weighted_metrics:
+            reduced_weighted = all_reduce_dict(
+                token_weighted_metrics, op=torch.distributed.ReduceOp.SUM
+            )
+            mean_metric_dict.update(finalize_token_weighted_metrics(reduced_weighted))
         if explained_variance_stats:
             reduced_stats = all_reduce_dict(
                 explained_variance_stats, op=torch.distributed.ReduceOp.SUM
