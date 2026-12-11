@@ -122,7 +122,8 @@ VR 链路最多涉及三类节点角色。publisher 与 RLinf env worker 在同�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       .. warning::
 
@@ -173,7 +174,7 @@ VR 链路最多涉及三类节点角色。publisher 与 RLinf env worker 在同�
 
       .. code-block:: bash
 
-         bash examples/embodiment/collect_data.sh realworld_collect_data_pico
+         rlinf collect realworld_collect_data_pico
 
       .. warning::
 

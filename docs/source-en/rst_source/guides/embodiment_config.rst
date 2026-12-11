@@ -88,7 +88,7 @@ algorithm
     entropy_bonus: 0.0
     clip_ratio_low: 0.2
     clip_ratio_high: 0.28
-    clip_ratio_c: 3.0
+    clip_ratio_c: null
     value_clip: 0.2
     huber_delta: 10.0
 
@@ -129,7 +129,8 @@ algorithm
    * - ``algorithm.clip_ratio_low`` / ``clip_ratio_high``
      - Lower/upper PPO clipping bounds for the importance ratio (asymmetric clip).
    * - ``algorithm.clip_ratio_c``
-     - Dual-clip constant for the pessimistic PPO bound.
+     - Dual-clip constant for the pessimistic PPO bound (``null`` or omitted disables
+       dual-clip; set a finite number ``> 1.0``, e.g. ``3.0``, to enable it).
    * - ``algorithm.value_clip``
      - Value-function clipping threshold (PPO value loss).
    * - ``algorithm.huber_delta``

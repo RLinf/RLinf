@@ -35,7 +35,7 @@ SFT 的 ``num_frames`` 和 ``stride`` 放在 ``data.short_memory`` 下，评测�
 
 .. code-block:: bash
 
-   bash examples/sft/run_vla_sft.sh libero_mem_sft_openpi_pi05 \
+   rlinf train libero_mem_sft_openpi_pi05 \
      actor.model.model_path=./RLinf-Pi05-LIBERO-SFT \
      actor.model.openpi_data.norm_stats_path="$PWD/assets/pi05_libero_mem/CollisionCode/libero_mem_lerobot_v2.1/norm_stats.json"
 
@@ -45,7 +45,7 @@ SFT 的 ``num_frames`` 和 ``stride`` 放在 ``data.short_memory`` 下，评测�
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero libero_mem_openpi_pi05_eval \
+   rlinf eval libero_mem_openpi_pi05_eval \
      rollout.model.model_path=./logs/checkpoints/global_step_1000/actor \
      rollout.model.openpi_data.norm_stats_path="$PWD/assets/pi05_libero_mem/CollisionCode/libero_mem_lerobot_v2.1/norm_stats.json"
 
