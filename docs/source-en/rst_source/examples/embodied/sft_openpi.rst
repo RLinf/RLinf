@@ -37,7 +37,7 @@ Fine-tune official OpenPI π₀ / π₀.₅ base weights in FP32 with BF16 compu
 
       1+ GPUs (80 GB recommended; 48 GB with ``gradient_checkpointing``)
 
-| **You'll do:** install → download LeRobot v2.0/v2.1 dataset & compute ``norm_stats.json`` → convert official JAX base weights to FP32 → launch ``run_vla_sft.sh`` → evaluate directly.
+| **You'll do:** install → download LeRobot v2.0/v2.1 dataset & compute ``norm_stats.json`` → convert official JAX base weights to FP32 → launch ``rlinf train`` → evaluate directly.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · ``gsutil`` (or ``gcloud``) for downloading official JAX checkpoints · a LeRobot v2.0 / v2.1 dataset (JSONL metadata + ``data/``; LeRobot v3.0 Parquet metadata is not supported directly).
 
 Setup and Run
@@ -98,7 +98,8 @@ Reference SFT configs under ``examples/sft/config/``:
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero
          source .venv/bin/activate
 
       **2. Download dataset and compute normalization stats**
@@ -143,13 +144,13 @@ Reference SFT configs under ``examples/sft/config/``:
       .. code-block:: bash
 
          # π₀.₅ (FP32 master weights, openpi_cosine, EMA=0.999 enabled by default)
-         bash examples/sft/run_vla_sft.sh libero_sft_openpi_pi05 \
+         rlinf train libero_sft_openpi_pi05 \
            data.train_data_paths="${LIBERO_DATA_DIR}" \
            actor.model.model_path=./pi05_base_openpi \
            actor.model.openpi_data.norm_stats_path="${LIBERO_DATA_DIR}/norm_stats.json"
 
          # π₀
-         bash examples/sft/run_vla_sft.sh libero_sft_openpi \
+         rlinf train libero_sft_openpi \
            data.train_data_paths="${LIBERO_DATA_DIR}" \
            actor.model.model_path=./pi0_base_openpi
 
@@ -161,7 +162,8 @@ Reference SFT configs under ``examples/sft/config/``:
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env behavior
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env behavior
          source .venv/bin/activate
 
       **2. Download dataset and prepare FP32 base weights**
@@ -180,7 +182,7 @@ Reference SFT configs under ``examples/sft/config/``:
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh behavior_sft_openpi_pi05 \
+         rlinf train behavior_sft_openpi_pi05 \
            data.train_data_paths="${BEHAVIOR_DATA_DIR}" \
            data.behavior_dataset_root="${BEHAVIOR_DATA_DIR}" \
            actor.model.model_path=./pi05_base_openpi \
@@ -196,7 +198,8 @@ Reference SFT configs under ``examples/sft/config/``:
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robotwin
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env robotwin
          source .venv/bin/activate
 
       **2. Download dataset**
@@ -214,7 +217,7 @@ Reference SFT configs under ``examples/sft/config/``:
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh robotwin_adjust_bottle_sft_openpi \
+         rlinf train robotwin_adjust_bottle_sft_openpi \
            data.train_data_paths=./robotwin-adjust-bottle-data \
            actor.model.model_path=./pi0_base_openpi
 
@@ -228,7 +231,8 @@ Reference SFT configs under ``examples/sft/config/``:
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero
          source .venv/bin/activate
 
       **2. Register data config and compute normalization stats**
@@ -246,7 +250,7 @@ Reference SFT configs under ``examples/sft/config/``:
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh custom_sft_openpi \
+         rlinf train custom_sft_openpi \
            data.train_data_paths="${CUSTOM_DATA_DIR}" \
            actor.model.model_path=./pi0_base_openpi \
            +actor.model.openpi_data.norm_stats_path="${CUSTOM_DATA_DIR}/norm_stats.json"
@@ -312,11 +316,11 @@ Visualization and Results
 
 - **Monitor training**: Run ``tensorboard --logdir ./logs --port 6006`` to track ``train/loss``, ``train/grad_norm``, and ``train/learning_rate`` (see :doc:`Training metrics <../../reference/metrics>`).
 - **Evaluate SFT checkpoints directly**: OpenPI evaluation loads ``./logs/<timestamp>-<config>/<experiment_name>/checkpoints/global_step_<N>`` directly (resolving ``full_weights.pt``, i.e. EMA weights when enabled) without converting to ``model.safetensors``.
-- **Match training metadata**: Keep ``openpi.task: eval`` and match ``config_name``, action chunk length, and ``discrete_state_input`` to training (for example, LIBERO π₀.₅ SFT trains with ``discrete_state_input: False`). Pass normalization stats with ``++rollout.model.openpi_data.norm_stats_path=...`` so Hydra accepts the override even when the eval YAML omits the block:
+- **Match training metadata**: Keep ``openpi.task: eval`` and match ``config_name``, action chunk length, and ``discrete_state_input`` to training (for example, LIBERO π₀.₅ SFT trains with ``discrete_state_input: False``). Pass normalization stats with ``++rollout.model.openpi_data.norm_stats_path=...`` so Hydra accepts the override even when the eval YAML omits the block:
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero libero_spatial_openpi_pi05_eval \
+   rlinf eval libero/libero_spatial_openpi_pi05_eval \
      rollout.model.model_path=./logs/<timestamp>-libero_sft_openpi_pi05/<experiment_name>/checkpoints/global_step_30000 \
      ++rollout.model.openpi.discrete_state_input=False \
      ++rollout.model.openpi_data.norm_stats_path="${LIBERO_DATA_DIR}/norm_stats.json"
@@ -337,6 +341,8 @@ To export a standalone OpenPI deployment directory, inspect ``python -m rlinf.ut
         - Real-world Franka
       * - ``pi05_dualarx5_tcp_rot6d``
         - Real-world Dual ARX X5
+      * - ``pi05_ur5e``
+        - Real-world UR5e
       * - ``pi05_yam_joint``
         - Real-world Dual YAM
       * - ``pi05_so101_joint``
@@ -355,3 +361,5 @@ To export a standalone OpenPI deployment directory, inspect ``python -m rlinf.ut
         - CALVIN
       * - ``pi05_dexjoco``
         - DexJoCo WaterPlant
+      * - ``pi0_custom``
+        - Custom LeRobot

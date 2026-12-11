@@ -208,7 +208,7 @@ Export ``RLINF_EXT_MODULE`` so every Ray worker loads your registrations, then l
 .. code-block:: bash
 
    export RLINF_EXT_MODULE=flexrlt_ext
-   bash examples/embodiment/run_embodiment.sh my_flexrlt_custom
+   rlinf train my_flexrlt_custom
 
 EXPO Extension Hooks
 --------------------

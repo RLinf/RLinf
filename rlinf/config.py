@@ -651,6 +651,44 @@ def validate_fp32_master_adamw_config(
         )
 
 
+def validate_streamed_adamw_config(
+    *,
+    optimizer: str = "adamw",
+    strategy: str,
+    use_orig_params: bool = False,
+    use_fp32_master_params: bool = False,
+    grad_scaler_enabled: bool = False,
+    chunk_bytes: Any = None,
+) -> None:
+    """Validate FSDP and optimizer settings supported by ``StreamedAdamW``."""
+    if str(optimizer).lower() == "muon":
+        raise ValueError(
+            "optim.streamed_adamw=True cannot be combined with optim.optimizer='muon'."
+        )
+    if str(strategy).lower() == "fsdp" and not use_orig_params:
+        raise ValueError(
+            "optim.streamed_adamw=True with fsdp_config.strategy=fsdp "
+            "requires fsdp_config.use_orig_params=True (or strategy=fsdp2)."
+        )
+    if use_fp32_master_params:
+        raise ValueError(
+            "optim.streamed_adamw=True cannot be combined with "
+            "optim.use_fp32_master_params=True because StreamedAdamW "
+            "already maintains host-resident FP32 master weights."
+        )
+    if grad_scaler_enabled:
+        raise ValueError(
+            "optim.streamed_adamw=True cannot be combined with "
+            "fsdp_config.grad_scaler.enabled=True."
+        )
+    if chunk_bytes is not None and (
+        isinstance(chunk_bytes, bool) or int(chunk_bytes) <= 0
+    ):
+        raise ValueError(
+            f"optim.streamed_adamw_chunk_bytes must be positive, got {chunk_bytes}."
+        )
+
+
 def validate_muon_config(
     *,
     strategy: str,
@@ -839,6 +877,18 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
             raise ValueError(
                 f"Unsupported optim.optimizer {raw_optimizer!r}; "
                 "expected 'adam', 'adamw', or 'muon'."
+            )
+        if optim_cfg.get("streamed_adamw", False):
+            grad_scaler_cfg = cfg.fsdp_config.get("grad_scaler", None) or {}
+            validate_streamed_adamw_config(
+                optimizer=optimizer_name,
+                strategy=cfg.fsdp_config.strategy,
+                use_orig_params=bool(cfg.fsdp_config.use_orig_params),
+                use_fp32_master_params=bool(
+                    optim_cfg.get("use_fp32_master_params", False)
+                ),
+                grad_scaler_enabled=bool(grad_scaler_cfg.get("enabled", False)),
+                chunk_bytes=optim_cfg.get("streamed_adamw_chunk_bytes", None),
             )
         if optimizer_name == "muon":
             validate_muon_config(
@@ -3574,10 +3624,18 @@ def _validate_importance_sampling_cfg(
     )
 
 
-def _validate_loss_agg_cfg(algorithm_cfg: DictConfig) -> None:
-    """Validate ``algorithm.loss_agg_func`` and ``loss_agg_norm_constant``."""
+def _validate_loss_agg_cfg(
+    algorithm_cfg: DictConfig,
+    critic_cfg: Optional[DictConfig] = None,
+    task_type: Optional[str] = None,
+) -> None:
+    """Validate ``algorithm.loss_agg_func``, ``loss_agg_norm_constant``, and loss scaling."""
     from rlinf.algorithms.registry import get_loss_agg_func
-    from rlinf.utils.utils import validate_positive_norm_constant
+    from rlinf.utils.utils import (
+        masked_mean,
+        validate_positive_norm_constant,
+        validate_valid_token_scale_cfg,
+    )
 
     norm_constant = algorithm_cfg.get("loss_agg_norm_constant", None)
     if norm_constant is not None:
@@ -3585,10 +3643,29 @@ def _validate_loss_agg_cfg(algorithm_cfg: DictConfig) -> None:
             norm_constant, "algorithm.loss_agg_norm_constant"
         )
 
+    use_valid_token_scale = validate_valid_token_scale_cfg(algorithm_cfg)
+    if use_valid_token_scale and task_type == "embodied":
+        raise ValueError(
+            "algorithm.use_valid_token_scale=True is not supported for "
+            "runner.task_type='embodied'."
+        )
+    if (critic_cfg or {}).get("use_critic_model", False) and algorithm_cfg.get(
+        "loss_scales"
+    ):
+        raise ValueError(
+            "critic.use_critic_model=True cannot be combined with "
+            f"non-empty algorithm.loss_scales={algorithm_cfg.get('loss_scales')!r}."
+        )
+
     loss_agg_func = algorithm_cfg.get("loss_agg_func", None)
     if loss_agg_func is not None:
         load_user_extension_module()
-        get_loss_agg_func(loss_agg_func, algorithm_cfg=algorithm_cfg)
+        resolved = get_loss_agg_func(loss_agg_func, algorithm_cfg=algorithm_cfg)
+        if use_valid_token_scale and resolved is not masked_mean:
+            raise ValueError(
+                "algorithm.use_valid_token_scale=True requires "
+                f"algorithm.loss_agg_func='token-mean', got {loss_agg_func!r}."
+            )
 
 
 def _validate_ppo_clip_cfg(algorithm_cfg: DictConfig) -> None:
@@ -3733,7 +3810,11 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
                 f"got {cfg.algorithm.group_size}."
             )
         if cfg.runner.task_type != "offline" and cfg.get("algorithm", None) is not None:
-            _validate_loss_agg_cfg(cfg.algorithm)
+            _validate_loss_agg_cfg(
+                cfg.algorithm,
+                cfg.get("critic", None),
+                task_type=cfg.runner.task_type,
+            )
 
     assert cfg.actor.training_backend in SUPPORTED_TRAINING_BACKENDS, (
         f"Unsupported training_backend {cfg.actor.training_backend}. Supported training backends are {SUPPORTED_TRAINING_BACKENDS}."

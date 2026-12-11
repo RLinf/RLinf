@@ -37,7 +37,7 @@ OpenPI 监督微调
 
       1 张及以上 GPU（推荐 80 GB；开启 ``gradient_checkpointing`` 可用 48 GB）
 
-| **你将完成：** 安装环境 → 下载 LeRobot v2.0/v2.1 数据集并计算 ``norm_stats.json`` → 将官方 JAX 基座权重转为 FP32 → 启动 ``run_vla_sft.sh`` → 直接评测。
+| **你将完成：** 安装环境 → 下载 LeRobot v2.0/v2.1 数据集并计算 ``norm_stats.json`` → 将官方 JAX 基座权重转为 FP32 → 启动 ``rlinf train`` → 直接评测。
 | **前置条件：** :doc:`安装指南 </rst_source/start/installation>` · ``gsutil``\ （或 ``gcloud``，用于拉取官方 JAX checkpoint）· LeRobot v2.0 / v2.1 格式数据集（JSONL 元数据 + ``data/``；暂不直接支持 LeRobot v3.0 Parquet 元数据）。
 
 安装与运行
@@ -98,7 +98,8 @@ OpenPI 监督微调
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero
          source .venv/bin/activate
 
       **2. 下载数据集并计算归一化统计**
@@ -143,13 +144,13 @@ OpenPI 监督微调
       .. code-block:: bash
 
          # π₀.₅（默认开启 FP32 主权重、openpi_cosine 与 EMA=0.999）
-         bash examples/sft/run_vla_sft.sh libero_sft_openpi_pi05 \
+         rlinf train libero_sft_openpi_pi05 \
            data.train_data_paths="${LIBERO_DATA_DIR}" \
            actor.model.model_path=./pi05_base_openpi \
            actor.model.openpi_data.norm_stats_path="${LIBERO_DATA_DIR}/norm_stats.json"
 
          # π₀
-         bash examples/sft/run_vla_sft.sh libero_sft_openpi \
+         rlinf train libero_sft_openpi \
            data.train_data_paths="${LIBERO_DATA_DIR}" \
            actor.model.model_path=./pi0_base_openpi
 
@@ -161,7 +162,8 @@ OpenPI 监督微调
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env behavior
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env behavior
          source .venv/bin/activate
 
       **2. 下载数据集并准备 FP32 基座权重**
@@ -180,7 +182,7 @@ OpenPI 监督微调
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh behavior_sft_openpi_pi05 \
+         rlinf train behavior_sft_openpi_pi05 \
            data.train_data_paths="${BEHAVIOR_DATA_DIR}" \
            data.behavior_dataset_root="${BEHAVIOR_DATA_DIR}" \
            actor.model.model_path=./pi05_base_openpi \
@@ -196,7 +198,8 @@ OpenPI 监督微调
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robotwin
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env robotwin
          source .venv/bin/activate
 
       **2. 下载数据集**
@@ -214,7 +217,7 @@ OpenPI 监督微调
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh robotwin_adjust_bottle_sft_openpi \
+         rlinf train robotwin_adjust_bottle_sft_openpi \
            data.train_data_paths=./robotwin-adjust-bottle-data \
            actor.model.model_path=./pi0_base_openpi
 
@@ -228,7 +231,8 @@ OpenPI 监督微调
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero
          source .venv/bin/activate
 
       **2. 注册数据配置并计算归一化统计**
@@ -246,7 +250,7 @@ OpenPI 监督微调
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh custom_sft_openpi \
+         rlinf train custom_sft_openpi \
            data.train_data_paths="${CUSTOM_DATA_DIR}" \
            actor.model.model_path=./pi0_base_openpi \
            +actor.model.openpi_data.norm_stats_path="${CUSTOM_DATA_DIR}/norm_stats.json"
@@ -316,7 +320,7 @@ JAX 对齐与收敛关键配置
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero libero_spatial_openpi_pi05_eval \
+   rlinf eval libero/libero_spatial_openpi_pi05_eval \
      rollout.model.model_path=./logs/<timestamp>-libero_sft_openpi_pi05/<experiment_name>/checkpoints/global_step_30000 \
      ++rollout.model.openpi.discrete_state_input=False \
      ++rollout.model.openpi_data.norm_stats_path="${LIBERO_DATA_DIR}/norm_stats.json"
@@ -337,6 +341,8 @@ JAX 对齐与收敛关键配置
         - 真机 Franka
       * - ``pi05_dualarx5_tcp_rot6d``
         - 真机双臂 ARX X5
+      * - ``pi05_ur5e``
+        - 真机 UR5e
       * - ``pi05_yam_joint``
         - 真机双臂 YAM
       * - ``pi05_so101_joint``
@@ -355,3 +361,5 @@ JAX 对齐与收敛关键配置
         - CALVIN
       * - ``pi05_dexjoco``
         - DexJoCo WaterPlant
+      * - ``pi0_custom``
+        - 自定义 LeRobot

@@ -72,7 +72,8 @@ Setup and Run
    .. code-block:: bash
 
       git clone https://github.com/RLinf/RLinf.git && cd RLinf
-      bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+      pip install rlinf-cli
+      rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
 For the EXPO update rule, see :doc:`the algorithm reference <../../reference/algorithms/expo>`.
 
@@ -108,7 +109,7 @@ For the EXPO update rule, see :doc:`the algorithm reference <../../reference/alg
       .. code-block:: bash
 
          CKPT_ROOT="$(pwd)/data/steam_peg"
-         bash examples/embodiment/run_embodiment.sh maniskill_prefix_stage2_td3_mlp_steam \
+         rlinf train maniskill_prefix_stage2_td3_mlp_steam \
            rollout.prefix_feature_model.model_path="$CKPT_ROOT/maniskill_rlt_stage1_sft_openpi_pi05/checkpoints/global_step_1000/actor" \
            rollout.expert_model.model_path="$CKPT_ROOT/maniskill_rlt_stage1_sft_openpi_pi05/checkpoints/global_step_3000/actor" \
            rollout.routing_gate.model.model_path="$CKPT_ROOT/rlt_steam_value_model_sft/checkpoints/global_step_5000/actor" \
@@ -122,7 +123,7 @@ For the EXPO update rule, see :doc:`the algorithm reference <../../reference/alg
 
          .. code-block:: bash
 
-            bash examples/embodiment/run_embodiment.sh maniskill_prefix_stage2_td3_mlp_steam_calibration
+            rlinf train maniskill_prefix_stage2_td3_mlp_steam_calibration
             TRACE_DIR=$(ls -d "$(pwd)"/logs/*-maniskill_prefix_stage2_td3_mlp_steam_calibration/maniskill_prefix_stage2_td3_mlp_steam_calibration/gate_calibration | tail -n 1)
             python toolkits/rlt/calibrate_steam_gates.py "$TRACE_DIR" \
               --phase-head-output "$(pwd)/data/steam_peg/steam_phase_head.pt" \
@@ -157,7 +158,7 @@ For the EXPO update rule, see :doc:`the algorithm reference <../../reference/alg
            --action-dim 32 --action-horizon 10 --max-token-len 200
 
          SFT=maniskill_peg_preinsert_eef_sft_openpi_pi05
-         bash examples/sft/run_vla_sft.sh "$SFT" \
+         rlinf train "$SFT" \
            "data.train_data_paths=[{dataset_path:$DATASET,weight:1.0}]" \
            actor.model.model_path="$PWD/pi05_base_openpi" \
            actor.model.openpi_data.repo_id="$DATASET" \
@@ -176,7 +177,7 @@ For the EXPO update rule, see :doc:`the algorithm reference <../../reference/alg
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh maniskill "$CONFIG" \
+         rlinf eval "maniskill/$CONFIG" \
            algorithm.num_candidates=1 algorithm.num_edits=0 \
            rollout.prefix_feature_model.model_path="$FEATURE" \
            rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS"
@@ -185,7 +186,7 @@ For the EXPO update rule, see :doc:`the algorithm reference <../../reference/alg
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_async.sh "$CONFIG" \
+         rlinf train "$CONFIG" \
            rollout.prefix_feature_model.model_path="$FEATURE" \
            rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
            runner.logger.log_path="$PWD/logs/expo"
@@ -196,7 +197,7 @@ For the EXPO update rule, see :doc:`the algorithm reference <../../reference/alg
 
          ACTOR="$PWD/logs/expo/$CONFIG/checkpoints/global_step_50/actor"
          python -m toolkits.rlt.export_expo_checkpoint "$ACTOR"
-         bash evaluations/run_eval.sh maniskill "$CONFIG" \
+         rlinf eval "maniskill/$CONFIG" \
            rollout.prefix_feature_model.model_path="$FEATURE" \
            rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
            runner.ckpt_path="$ACTOR/expo_eval.pt"
@@ -217,7 +218,7 @@ For the EXPO update rule, see :doc:`the algorithm reference <../../reference/alg
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_async.sh "$CONFIG" \
+         rlinf train "$CONFIG" \
            rollout.prefix_feature_model.model_path="$FEATURE" \
            rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
            runner.logger.log_path="$PWD/logs/expo"
@@ -228,7 +229,7 @@ For the EXPO update rule, see :doc:`the algorithm reference <../../reference/alg
 
          ACTOR="$PWD/logs/expo/$CONFIG/checkpoints/global_step_50/actor"
          python -m toolkits.rlt.export_expo_checkpoint "$ACTOR"
-         bash evaluations/run_eval.sh maniskill "$CONFIG" \
+         rlinf eval "maniskill/$CONFIG" \
            rollout.prefix_feature_model.model_path="$FEATURE" \
            rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
            runner.ckpt_path="$ACTOR/expo_eval.pt"
