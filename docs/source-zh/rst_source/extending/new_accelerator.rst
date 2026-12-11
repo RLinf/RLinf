@@ -183,7 +183,7 @@ worker 启动时，已注册的后端通过 ``AcceleratorUtil.get_torch_platform
 3. 接入安装脚本的平台参数
 -------------------------
 
-如需支持通过 ``bash requirements/install.sh <target> --platform <name>`` 创建虚拟环境，在 ``requirements/install.sh`` 中补充三处钩子：
+如需支持通过 ``rlinf install <target> --platform <name>`` 创建虚拟环境，在 ``requirements/install.sh`` 中补充三处钩子：
 
 1. 将平台名加入 ``SUPPORTED_PLATFORMS``。
 2. 定义 ``configure_<platform>()`` 并在 ``configure_platform()`` 中添加 ``case`` 分支。依赖厂商基础镜像的平台可直接复用 ``configure_vendor_torch_platform`` 与 ``PLATFORM_VENDOR_DISTS``；从独立 wheel 源安装则配置 ``PLATFORM_TORCH_INDEX`` 与 ``PLATFORM_TORCH_PACKAGES``。

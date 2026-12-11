@@ -145,7 +145,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/diffusion/run_diffusion.sh sd3_refl_imagereward
+         rlinf train sd3_refl_imagereward
 
 The default ``algorithm.refl_pre_loss_weight=0.0`` trains with the reward loss
 alone. The run evaluates and saves a checkpoint every 10 steps, and reports
@@ -273,7 +273,7 @@ Use ``0.1`` for the other comparison run. Launch each run with:
 
 .. code-block:: bash
 
-   bash examples/diffusion/run_diffusion.sh sd3_refl_imagereward
+   rlinf train sd3_refl_imagereward
 
 Each step has eight supervised updates and eight reward updates. Start with an
 Lpre weight of ``0.01``. In the results below, this run scores higher than the

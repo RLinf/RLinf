@@ -31,7 +31,8 @@ Install and download
 .. code-block:: bash
 
    # Install dependencies
-   bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+   pip install rlinf-cli
+   rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
    # Download model
    hf download RLinf/RLinf-Pi05-LIBERO-SFT --local-dir ./RLinf-Pi05-LIBERO-SFT
@@ -40,13 +41,13 @@ Run RTC evaluation
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero_spatial_eval_pi05_RTC
+   rlinf eval libero_spatial_eval_pi05_RTC
 
 Enable / disable RTC via ``runner.rtc.enabled`` in the YAML (default ``True``):
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero_spatial_eval_pi05_RTC \
+   rlinf eval libero_spatial_eval_pi05_RTC \
        'runner.rtc.enabled=True'
 
 .. note::
@@ -129,13 +130,13 @@ Control node installation
 
 .. code-block:: bash
 
-   bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+   rlinf install embodied --env franka && source .venv/bin/activate
 
 Training node installation
 
 .. code-block:: bash
 
-   bash requirements/install.sh embodied --model openpi --env franka && source .venv/bin/activate
+   rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
 Download model
 
@@ -165,7 +166,7 @@ Launch evaluation on the training node
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh realworld_pnp_eval_pi05_sft_RTC
+   rlinf eval realworld_pnp_eval_pi05_sft_RTC
 
 Results
 ~~~~~~~

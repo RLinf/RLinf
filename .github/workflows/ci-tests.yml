@@ -65,6 +65,7 @@ jobs:
               - '.github/workflows/docker-build.yml'
             shared_filter: &shared
               - *install
+              - 'rlinf/cli/**'
               - 'rlinf/data/**'
               - 'rlinf/algorithms/**'
               - 'rlinf/scheduler/**'
@@ -214,6 +215,7 @@ jobs:
             unit_test_filter: &unit
               - 'examples/agent/tools/search_local_server_qdrant/**'
               - *shared
+              - 'cli/**'
               - 'rlinf/workers/actor/fsdp_prefix_off_policy_worker.py'
               - 'rlinf/workers/sft/fsdp_steam_sft_worker.py'
               - 'rlinf/models/embodiment/mlp_policy/**'
@@ -274,6 +276,7 @@ jobs:
               - *agent
               - 'tests/e2e_tests/auto_placement/**'
               - 'tests/e2e_tests/dynamic_scheduler/**'
+              - 'tests/e2e_tests/elastic_scaling/**'
               - '.github/workflows/scheduler-tests.yml'
             checked_files_filter:
               - *install

@@ -342,11 +342,11 @@ LLM 与 agent actor 支持 ``token-mean``、\ ``seq-mean-token-sum``、\ ``seq-m
       .. code-block:: bash
 
          # 具身任务
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp \
+         rlinf train maniskill_ppo_mlp \
            algorithm.adv_type=centered_reward algorithm.loss_type=clipped_pg
 
          # 推理 / LLM 任务（基础 YAML 中未声明的配置项需加 + 前缀）
-         bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-grpo-fsdp \
+         rlinf train qwen2.5-1.5b-grpo-fsdp \
            algorithm.loss_type=gspo_example \
            algorithm.loss_agg_func=seq-mean-token-sum-norm \
            +algorithm.loss_agg_norm_constant=1024
@@ -367,11 +367,11 @@ LLM 与 agent actor 支持 ``token-mean``、\ ``seq-mean-token-sum``、\ ``seq-m
 
          export RLINF_EXT_MODULE=my_pkg.rlinf_ext
          # 具身任务
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp \
+         rlinf train maniskill_ppo_mlp \
            algorithm.adv_type=centered_reward algorithm.loss_type=clipped_pg
 
          # 推理 / LLM 任务（基础 YAML 中未声明的配置项需加 + 前缀）
-         bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-grpo-fsdp \
+         rlinf train qwen2.5-1.5b-grpo-fsdp \
            algorithm.loss_type=gspo_example \
            algorithm.loss_agg_func=seq-mean-token-sum-norm \
            +algorithm.loss_agg_norm_constant=1024
