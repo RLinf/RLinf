@@ -273,13 +273,13 @@ Reference SFT configs under ``examples/sft/config/``:
 
       **4. Launch**
 
-      Update ``data.train_data_paths`` (dataset directory) and ``actor.model.model_path`` (converted checkpoint directory) in ``examples/sft/config/robotwin_adjust_bottle_sft_openpi_pi05.yaml``.
-
-      If fewer than 8 GPUs are available, adjust ``cluster.component_placement`` and keep ``global_batch_size`` divisible by ``micro_batch_size × GPUs``. Then launch training:
+      If fewer than 8 GPUs are available, override ``cluster.component_placement`` and keep ``global_batch_size`` divisible by ``micro_batch_size × GPUs``:
 
       .. code-block:: bash
 
-         rlinf train robotwin_adjust_bottle_sft_openpi_pi05
+         rlinf train robotwin_adjust_bottle_sft_openpi_pi05 \
+           data.train_data_paths="${ROBOTWIN_DATA_DIR}" \
+           actor.model.model_path=./pi05_base_openpi
 
    .. tab-item:: Custom LeRobot Dataset
       :sync: custom-lerobot

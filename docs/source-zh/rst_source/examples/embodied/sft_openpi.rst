@@ -273,13 +273,13 @@ OpenPI 监督微调
 
       **4. 启动训练**
 
-      先在 ``examples/sft/config/robotwin_adjust_bottle_sft_openpi_pi05.yaml`` 中将 ``data.train_data_paths`` 和 ``actor.model.model_path`` 分别修改为上述数据集目录和转换后的权重目录。
-
-      若可用卡数少于 8 张，请覆盖 ``cluster.component_placement`` 调整卡数，并保证 ``global_batch_size`` 为 ``micro_batch_size × 卡数`` 的整数倍。随后启动训练：
+      若可用卡数少于 8 张，请覆盖 ``cluster.component_placement`` 调整卡数，并保证 ``global_batch_size`` 为 ``micro_batch_size × 卡数`` 的整数倍：
 
       .. code-block:: bash
 
-         rlinf train robotwin_adjust_bottle_sft_openpi_pi05
+         rlinf train robotwin_adjust_bottle_sft_openpi_pi05 \
+           data.train_data_paths="${ROBOTWIN_DATA_DIR}" \
+           actor.model.model_path=./pi05_base_openpi
 
    .. tab-item:: 自定义 LeRobot 数据集
       :sync: custom-lerobot
