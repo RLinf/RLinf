@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import threading
 import time
 from typing import Optional
 
@@ -102,13 +103,22 @@ class Collective:
         if group is not None:
             group.reset_on_failure(peer_dead=peer_dead)
 
-    def reset_all_local_groups(self, peer_dead: bool = False):
+    def reset_all_local_groups(
+        self, peer_dead: bool = False, recreate_queues: bool = True
+    ):
         """Reset all local collective-groups in place."""
         for group in list(self._name_group_map.values()):
             if group is not None:
-                group.reset_on_failure(peer_dead=peer_dead)
+                group.reset_on_failure(
+                    peer_dead=peer_dead, recreate_queues=recreate_queues
+                )
 
-    def _get_worker_info_safe(self, worker_address: WorkerAddress) -> WorkerInfo:
+    def _get_worker_info_safe(
+        self,
+        worker_address: WorkerAddress,
+        abort_event: Optional["threading.Event"] = None,
+        fail_fast_on_dead: bool = True,
+    ) -> WorkerInfo:
         """Busy wait for a LIVE worker info to be available.
 
         Dead workers are kept in the manager tree with ``alive=False`` so peers
@@ -122,6 +132,10 @@ class Collective:
         deadline = time.monotonic() + Cluster.GROUP_MEMBERSHIP_WAIT_TIMEOUT_S
         count = 0
         while True:
+            if abort_event is not None and abort_event.is_set():
+                raise MCProcessGroupError(
+                    f"Aborted waiting for worker {worker_address.get_name()} to be ready."
+                )
             try:
                 worker_info = self._worker_manager.get_worker_info(
                     worker_address,
@@ -132,6 +146,15 @@ class Collective:
                 worker_info = None
             if worker_info is not None and worker_info.alive:
                 return worker_info
+            if (
+                fail_fast_on_dead
+                and worker_info is not None
+                and not worker_info.alive
+                and not getattr(worker_info, "auto_recovery", False)
+            ):
+                raise MCProcessGroupError(
+                    f"Peer worker {worker_address.get_name()} is dead and auto-recovery is disabled."
+                )
             if time.monotonic() > deadline:
                 raise MCProcessGroupError(
                     f"Timed out waiting for worker {worker_address.get_name()} "
@@ -175,7 +198,13 @@ class Collective:
                 return False
         return True
 
-    def _get_group_info_safe(self, group_name: str) -> CollectiveGroupInfo:
+    def _get_group_info_safe(
+        self,
+        group_name: str,
+        abort_event: Optional["threading.Event"] = None,
+        worker_addresses: Optional[list[WorkerAddress]] = None,
+        fail_fast_on_dead: bool = True,
+    ) -> CollectiveGroupInfo:
         """Busy wait for a FRESH group info to be available.
 
         Non-None is not sufficient; see ``_group_info_is_fresh`` for why.
@@ -185,6 +214,10 @@ class Collective:
         deadline = time.monotonic() + Cluster.GROUP_MEMBERSHIP_WAIT_TIMEOUT_S
         count = 0
         while True:
+            if abort_event is not None and abort_event.is_set():
+                raise MCProcessGroupError(
+                    f"Aborted waiting for collective group {group_name} to be ready."
+                )
             try:
                 group_info = self._coll_manager.get_collective_group(
                     group_name,
@@ -194,6 +227,24 @@ class Collective:
                 group_info = None
             if group_info is not None and self._group_info_is_fresh(group_info):
                 return group_info
+            if fail_fast_on_dead and worker_addresses is not None and count % 50 == 0:
+                for addr in worker_addresses:
+                    try:
+                        wi = self._worker_manager.get_worker_info(
+                            addr,
+                            _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,
+                        )
+                    except GetTimeoutError:
+                        continue
+                    if (
+                        wi is not None
+                        and not wi.alive
+                        and not getattr(wi, "auto_recovery", False)
+                    ):
+                        raise MCProcessGroupError(
+                            f"Peer worker {addr.get_name()} in collective group "
+                            f"{group_name} is dead and auto-recovery is disabled."
+                        )
             if time.monotonic() > deadline:
                 raise MCProcessGroupError(
                     f"Timed out waiting for collective group {group_name} to be "

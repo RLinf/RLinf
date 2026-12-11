@@ -45,6 +45,11 @@ from rlinf.scheduler import (
     Worker,
     WorkerGroupFuncExecutionError,
 )
+from rlinf.scheduler.trace import (
+    TRACE_PATH_ENV,
+    load_scheduler_trace,
+    validate_scheduler_trace,
+)
 
 
 def _alloc_free_ports(count: int) -> list[int]:
@@ -329,9 +334,12 @@ def test_single_node_elastic_scaling_and_fault_recovery_e2e() -> None:
     """Single-node E2E: repeated scaling, multi-rank crashes, channel recovery, and failover=False."""
     orig_ray_init = ray.init
     orig_ray_address = os.environ.get("RAY_ADDRESS")
+    orig_trace_path = os.environ.get(TRACE_PATH_ENV)
     with tempfile.TemporaryDirectory(prefix="rsn-") as tmpdir:
         crash_dir = os.path.join(tmpdir, "crashes")
         os.makedirs(crash_dir, exist_ok=True)
+        trace_path = os.path.join(tmpdir, "scheduler_trace.jsonl")
+        os.environ[TRACE_PATH_ENV] = trace_path
 
         def isolated_ray_init(*args, **kwargs):
             kwargs["address"] = "local"
@@ -522,6 +530,22 @@ def test_single_node_elastic_scaling_and_fault_recovery_e2e() -> None:
             assert sorted(r for r, _, _, _ in stuck.whoami().wait()) == [0]
 
             channel.close()
+            records = load_scheduler_trace(trace_path)
+            events = {r["event"] for r in records}
+            for required in (
+                "worker_register",
+                "worker_unregister",
+                "coll_group_register",
+                "scale_down_start",
+                "scale_down_end",
+                "scale_up_start",
+                "scale_up_end",
+                "topology_snapshot",
+            ):
+                assert required in events, (
+                    f"Single-node E2E trace missing '{required}'; saw {sorted(events)}"
+                )
+            validate_scheduler_trace(records)
         finally:
             ray.init = orig_ray_init
             if ray.is_initialized():
@@ -530,15 +554,22 @@ def test_single_node_elastic_scaling_and_fault_recovery_e2e() -> None:
                 os.environ.pop("RAY_ADDRESS", None)
             else:
                 os.environ["RAY_ADDRESS"] = orig_ray_address
+            if orig_trace_path is None:
+                os.environ.pop(TRACE_PATH_ENV, None)
+            else:
+                os.environ[TRACE_PATH_ENV] = orig_trace_path
 
 
 def test_multi_node_dynamic_join_node_death_and_rejoin_e2e() -> None:
     """Multi-node E2E: 2-node start, dynamic node 2 join, worker crash, node 1 SIGKILL, and rejoin."""
     orig_ray_address = os.environ.get("RAY_ADDRESS")
+    orig_trace_path = os.environ.get(TRACE_PATH_ENV)
     procs: dict[str, tuple[subprocess.Popen, object]] = {}
     with tempfile.TemporaryDirectory(prefix="rmn-") as tmp_root:
         crash_dir = os.path.join(tmp_root, "crashes")
         os.makedirs(crash_dir, exist_ok=True)
+        trace_path = os.path.join(tmp_root, "scheduler_trace.jsonl")
+        os.environ[TRACE_PATH_ENV] = trace_path
         try:
             # 1. Start 2-node Ray cluster (head=node 0, worker=node 1).
             p0, head_addr, l0 = _start_ray_node(tmp_root, 0, num_cpus=4, num_gpus=1)
@@ -737,6 +768,20 @@ def test_multi_node_dynamic_join_node_death_and_rejoin_e2e() -> None:
 
             channel.close()
             surviving_ch.close()
+            records = load_scheduler_trace(trace_path)
+            events = {r["event"] for r in records}
+            for required in (
+                "worker_register",
+                "worker_unregister",
+                "coll_group_register",
+                "scale_up_start",
+                "scale_up_end",
+                "topology_snapshot",
+            ):
+                assert required in events, (
+                    f"Multi-node E2E trace missing '{required}'; saw {sorted(events)}"
+                )
+            validate_scheduler_trace(records)
         except Exception:
             for name in sorted(os.listdir(tmp_root)):
                 node_log = os.path.join(tmp_root, name, "ray.log")
@@ -754,3 +799,7 @@ def test_multi_node_dynamic_join_node_death_and_rejoin_e2e() -> None:
                 os.environ.pop("RAY_ADDRESS", None)
             else:
                 os.environ["RAY_ADDRESS"] = orig_ray_address
+            if orig_trace_path is None:
+                os.environ.pop(TRACE_PATH_ENV, None)
+            else:
+                os.environ[TRACE_PATH_ENV] = orig_trace_path

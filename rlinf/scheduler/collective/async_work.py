@@ -298,9 +298,13 @@ class AsyncFuncWork(AsyncWork):
         """Return whether the work should retry after the given error."""
         if not self._should_retry:
             return False
-        if self._retry_exception is None:
-            return True
-        return isinstance(error, self._retry_exception)
+        if self._retry_exception is not None and not isinstance(
+            error, self._retry_exception
+        ):
+            return False
+        if callable(self._should_retry):
+            return bool(self._should_retry(error))
+        return True
 
     def _reset_for_retry(self) -> None:
         """Reset transient state so the work can be executed again."""
@@ -431,17 +435,21 @@ class AsyncCollWork(AsyncWork):
     def __init__(
         self,
         works: list[dist.Work] | dist.Work,
+        mc_group: Any = None,
     ):
         """Initialize the AsyncCollWork with a list of dist.Work objects.
 
         Args:
             works (List[dist.Work]): The list of dist.Work objects to wrap.
+            mc_group (Any): Optional owning MultiChannelProcessGroup used to
+                detect out-of-band aborts after ``work.wait()``.
 
         """
         super().__init__()
         if not isinstance(works, list):
             works = [works]
         self._works = works
+        self._mc_group = mc_group
         self._next_work = None
         self._futures = [work.get_future() for work in works]
 
@@ -454,8 +462,21 @@ class AsyncCollWork(AsyncWork):
 
     def wait(self):
         """Wait for the work to complete."""
-        for work in self._works:
-            work.wait()
+        from .multi_channel_pg import MCProcessGroupError
+
+        try:
+            for work in self._works:
+                work.wait()
+        except MCProcessGroupError:
+            raise
+        except Exception as error:
+            raise MCProcessGroupError(
+                f"Async collective work failed: {error}"
+            ) from error
+        if self._mc_group is not None and getattr(self._mc_group, "is_aborted", False):
+            raise MCProcessGroupError(
+                f"Async collective work aborted: {getattr(self._mc_group, '_abort_reason', 'peer dead')}"
+            )
 
     def then(self, func: Callable, *args, **kwargs) -> "AsyncFuncWork":
         """Set a callback function to be called when the work is completed.

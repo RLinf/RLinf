@@ -35,6 +35,7 @@ from ..placement import (
     Placement,
     PlacementStrategy,
 )
+from ..trace import emit_scheduler_trace
 from .worker import (
     Worker,
     WorkerAddress,
@@ -305,8 +306,11 @@ class WorkerGroup(Generic[WorkerClsType]):
         with self._membership_lock:
             return sorted(worker_info.rank for worker_info in self._workers)
 
-    def sync_worker_state(self) -> list[int]:
+    def sync_worker_state(self, force: bool = False) -> list[int]:
         """Sync worker liveness from WorkerManager and prune dead local workers.
+
+        Args:
+            force: Forwarded to ``_scale_down_impl`` when pruning dead ranks.
 
         Returns:
             list[int]: Ranks removed locally because WorkerManager explicitly
@@ -328,10 +332,14 @@ class WorkerGroup(Generic[WorkerClsType]):
                     dead_ranks.append(worker_info.rank)
 
             if dead_ranks:
-                self._scale_down_impl(dead_ranks)
+                self._scale_down_impl(dead_ranks, force=force)
             return dead_ranks
 
-    def _wait_for_worker_up(self, expected_ranks: Optional[list[int]] = None) -> None:
+    def _wait_for_worker_up(
+        self,
+        expected_ranks: Optional[list[int]] = None,
+        probe_actors: bool = True,
+    ) -> None:
         """Wait until WorkerManager matches the local worker-group state.
 
         Raises:
@@ -362,20 +370,29 @@ class WorkerGroup(Generic[WorkerClsType]):
                     for worker_info in self._workers
                     if worker_info.rank in expected_ranks
                 ]
-            actor_name_refs = [
-                worker_info.worker.get_actor_name.remote()
-                for worker_info in expected_workers
-            ]
-            actor_names = ray.get(actor_name_refs)
-            expected_actor_names = {
-                worker_info.rank: actor_name
-                for worker_info, actor_name in zip(
-                    expected_workers, actor_names, strict=True
-                )
-            }
-            expected_worker_handles = {
-                worker_info.rank: worker_info.worker for worker_info in expected_workers
-            }
+            if probe_actors:
+                actor_name_refs = [
+                    worker_info.worker.get_actor_name.remote()
+                    for worker_info in expected_workers
+                ]
+                actor_names = ray.get(actor_name_refs)
+                expected_actor_names = {
+                    worker_info.rank: actor_name
+                    for worker_info, actor_name in zip(
+                        expected_workers, actor_names, strict=True
+                    )
+                }
+                expected_worker_handles = {
+                    worker_info.rank: worker_info.worker
+                    for worker_info in expected_workers
+                }
+            else:
+                expected_actor_names = {
+                    worker_info.rank: WorkerAddress.from_parent_name_rank(
+                        self._worker_group_name, worker_info.rank
+                    ).get_name()
+                    for worker_info in expected_workers
+                }
 
         count = 0
         while True:
@@ -638,7 +655,17 @@ class WorkerGroup(Generic[WorkerClsType]):
                     )
 
             self._placement_strategy = placement_strategy
+            emit_scheduler_trace(
+                "scale_up_start",
+                group_name=self._worker_group_name,
+                ranks=list(target_ranks),
+            )
             self._launch_placements(placements)
+            emit_scheduler_trace(
+                "scale_up_end",
+                group_name=self._worker_group_name,
+                ranks=list(target_ranks),
+            )
             Worker.logger.info(
                 f"Scaled up worker group {self._worker_group_name} to active ranks {self._active_ranks()}."
             )
@@ -666,7 +693,7 @@ class WorkerGroup(Generic[WorkerClsType]):
             )
             requested_ranks = set(ranks)
             pre_sync_active_ranks = set(self._active_ranks())
-            synced_dead_ranks = set(self.sync_worker_state())
+            synced_dead_ranks = set(self.sync_worker_state(force=force))
             if synced_dead_ranks:
                 Worker.logger.info(
                     f"Worker group {self._worker_group_name} pruned dead ranks before scale-down: {sorted(synced_dead_ranks)}."
@@ -718,6 +745,12 @@ class WorkerGroup(Generic[WorkerClsType]):
                 may be busy running in-flight functions.
         """
         with self._membership_lock:
+            emit_scheduler_trace(
+                "scale_down_start",
+                group_name=self._worker_group_name,
+                ranks=sorted(ranks),
+                force=force,
+            )
             rank_set = set(ranks)
             remaining_workers: list[WorkerGroup.WorkerRank] = []
             for worker_info in self._workers:
@@ -729,7 +762,13 @@ class WorkerGroup(Generic[WorkerClsType]):
             self._workers = remaining_workers
             if not force:
                 self.update_state()
-                self._wait_for_worker_up()
+                self._wait_for_worker_up(probe_actors=False)
+            emit_scheduler_trace(
+                "scale_down_end",
+                group_name=self._worker_group_name,
+                ranks=sorted(ranks),
+                force=force,
+            )
 
     def _scale_down_if_active(
         self,
@@ -768,7 +807,12 @@ class WorkerGroup(Generic[WorkerClsType]):
             self._scale_down_impl(ranks_to_remove, force=force)
             return ranks_to_remove
 
-    def _unregister_worker(self, rank: int, unique_id: str | None = None):
+    def _unregister_worker(
+        self,
+        rank: int,
+        unique_id: str | None = None,
+        wait_for_watchers: bool = False,
+    ):
         from ..manager import WorkerManager
 
         worker_manager = WorkerManager.get_proxy()
@@ -781,7 +825,14 @@ class WorkerGroup(Generic[WorkerClsType]):
             info = worker_manager.get_worker_info(worker_address)
             if info is not None:
                 unique_id = info.unique_id
-        worker_manager.unregister_worker(worker_address, unique_id=unique_id)
+        notify_request = worker_manager.unregister_worker(
+            worker_address,
+            unique_id=unique_id,
+            return_notify_request=wait_for_watchers,
+        )
+        if wait_for_watchers and isinstance(notify_request, tuple):
+            request_id, count = notify_request
+            Worker.wait_for_cmd_responses(request_id, count, timeout_s=5.0)
 
     def _shutdown_worker(
         self, worker_info: "WorkerGroup.WorkerRank", force: bool = False
@@ -839,13 +890,15 @@ class WorkerGroup(Generic[WorkerClsType]):
         if ray.is_initialized():
             while time.monotonic() - start_time < 30:
                 try:
-                    ray.get_actor(actor_name)
+                    ray.get_actor(actor_name, namespace=Cluster.NAMESPACE)
                 except ValueError:
                     break
                 except Exception:
                     break
                 time.sleep(0.01)
-        self._unregister_worker(worker_info.rank, unique_id=unique_id)
+        self._unregister_worker(
+            worker_info.rank, unique_id=unique_id, wait_for_watchers=True
+        )
 
     def update_state(self, ranks: Optional[list[int]] = None):
         """Refresh worker-group state after membership changes.
@@ -868,14 +921,27 @@ class WorkerGroup(Generic[WorkerClsType]):
             self._world_size = world_size
             self._group_size = world_size
         if world_size > 0 and workers:
+            from ..manager import WorkerManager
+
             worker_addresses = [
                 WorkerAddress(self._worker_group_name, worker_info.rank)
                 for worker_info in workers
             ]
+            target_unique_ids: dict[WorkerAddress, str | None] = {}
+            if self._cluster is not None:
+                try:
+                    wm = WorkerManager.get_proxy()
+                    for addr in worker_addresses:
+                        info = wm.get_worker_info(addr)
+                        if info is not None and info.alive:
+                            target_unique_ids[addr] = info.unique_id
+                except Exception:
+                    target_unique_ids = {}
             responses = Worker.dispatch_worker_cmd(
                 function_name="update_state",
                 worker_addresses=worker_addresses,
                 kwargs={"world_size": world_size},
+                target_unique_ids=target_unique_ids or None,
             )
             failed = [response for response in responses if not response.success]
             if failed:
@@ -1014,6 +1080,7 @@ class WorkerGroup(Generic[WorkerClsType]):
                 "LOCAL_ACCELERATOR_RANK": str(placement.local_accelerator_rank),
                 "NODE_LOCAL_RANK": str(placement.local_rank),
                 "NODE_LOCAL_WORLD_SIZE": str(placement.local_world_size),
+                "RLINF_AUTO_RECOVERY": "1" if self._max_restarts != 0 else "0",
                 "RAY_ACTOR": str(1),
                 "CLUSTER_NAMESPACE": Cluster.NAMESPACE,
                 "CATCH_SYSTEM_FAILURE": "1"

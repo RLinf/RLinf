@@ -421,7 +421,9 @@ class TestWorkerGroup:
 
         kill_mock.assert_called_once_with(worker)
         alive_mock.assert_called_with("shutdown_wait_group:1")
-        unregister_mock.assert_called_once_with(1, unique_id="test_uid")
+        unregister_mock.assert_called_once_with(
+            1, unique_id="test_uid", wait_for_watchers=True
+        )
 
     def test_shutdown_worker_kills_actor_when_shutdown_rpc_times_out(self):
         worker_group = object.__new__(WorkerGroup)
@@ -453,7 +455,9 @@ class TestWorkerGroup:
             "shutdown-hanging", timeout=WorkerGroup.SHUTDOWN_RPC_TIMEOUT_S
         )
         kill_mock.assert_called_once_with(worker)
-        unregister_mock.assert_called_once_with(0, unique_id="timeout_uid")
+        unregister_mock.assert_called_once_with(
+            0, unique_id="timeout_uid", wait_for_watchers=True
+        )
 
     def test_worker_group_communication_after_scale_transitions(self, cluster: Cluster):
         """Verify point-to-point communication survives scale transitions."""

@@ -20,6 +20,7 @@ import ray
 from ray._private import worker
 
 from ..cluster import Cluster
+from ..trace import TRACE_PATH_ENV
 
 ManagerClsType = TypeVar("ManagerClsType")
 
@@ -120,7 +121,7 @@ class Manager:
     MANAGER_NAME = ""
     proxy: ManagerProxy = None
     PID = None
-    ENV_LIST = ["RAY_ADDRESS", "CLUSTER_NAMESPACE"]
+    ENV_LIST = ["RAY_ADDRESS", "CLUSTER_NAMESPACE", TRACE_PATH_ENV]
 
     @classmethod
     def sync_cluster_namespace(cls) -> None:

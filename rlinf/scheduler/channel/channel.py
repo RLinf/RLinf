@@ -215,11 +215,9 @@ class Channel:
             )
             return channel
 
-        # Launch one replica per node
+        # Launch one replica per alive node
         if distributed:
-            placement = NodePlacementStrategy(
-                node_ranks=list(range(cluster.num_alive_nodes))
-            )
+            placement = NodePlacementStrategy(node_ranks=cluster.alive_node_ranks)
         else:
             if node_rank is None:
                 # Producer first: the collector runs here, so items are reduced

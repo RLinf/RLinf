@@ -622,6 +622,12 @@ class Cluster:
         return sum(1 for node in nodes if node.alive)
 
     @property
+    def alive_node_ranks(self) -> list[int]:
+        """Get sorted global node ranks of currently alive nodes."""
+        nodes, _, _ = self._get_node_state_from_manager()
+        return sorted(node.node_rank for node in nodes if node.alive)
+
+    @property
     def num_nodes(self):
         """Get the number of nodes in the cluster. Alive and dead."""
         return len(self._nodes)
@@ -936,6 +942,9 @@ class Cluster:
             for key, value in merged_env_vars.items()
             if key in explicit_env_keys or node.default_env_vars.get(key) != value
         }
+        trace_path = os.environ.get("RLINF_SCHEDULER_TRACE_PATH")
+        if trace_path:
+            runtime_env_vars["RLINF_SCHEDULER_TRACE_PATH"] = trace_path
         runtime_env_worker = Cluster._combine_ray_runtime_env(
             Cluster._job_code_sync_fragment_for_child_runtime_env(
                 self._ray_code_sync_fragment

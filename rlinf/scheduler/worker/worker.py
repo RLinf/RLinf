@@ -71,6 +71,7 @@ class WorkerCMD:
     kwargs: dict[str, Any] = field(default_factory=dict)
     type: WorkerCMDType = WorkerCMDType.INVOKE
     no_return: bool = False
+    target_unique_id: Optional[str] = None
 
 
 @dataclass
@@ -696,6 +697,9 @@ class Worker(metaclass=WorkerMeta):
                 options=options,
                 piggyback_payload=piggyback_payload,
             ),
+            retry_on_peer_death=bool(
+                options is not None and options.retry_on_peer_death
+            ),
         )
 
     def recv(
@@ -730,6 +734,9 @@ class Worker(metaclass=WorkerMeta):
             worker_addresses=[self._worker_address, src_addr],
             operation=lambda: self._get_collective_group(src_addr).recv(
                 async_op=async_op, options=options
+            ),
+            retry_on_peer_death=bool(
+                options is not None and options.retry_on_peer_death
             ),
         )
 
@@ -769,6 +776,9 @@ class Worker(metaclass=WorkerMeta):
             operation=lambda: self._get_collective_group(dst_addr).send_tensor(
                 tensor=tensor, async_op=async_op, options=options
             ),
+            retry_on_peer_death=bool(
+                options is not None and options.retry_on_peer_death
+            ),
         )
 
     def recv_tensor(
@@ -806,6 +816,9 @@ class Worker(metaclass=WorkerMeta):
             worker_addresses=[self._worker_address, src_addr],
             operation=lambda: self._get_collective_group(src_addr).recv_tensor(
                 tensor=tensor, async_op=async_op, options=options
+            ),
+            retry_on_peer_death=bool(
+                options is not None and options.retry_on_peer_death
             ),
         )
 
@@ -906,6 +919,9 @@ class Worker(metaclass=WorkerMeta):
                 async_op=async_op,
                 options=options,
             ),
+            retry_on_peer_death=bool(
+                options is not None and options.retry_on_peer_death
+            ),
         )
 
     def create_channel(
@@ -972,18 +988,12 @@ class Worker(metaclass=WorkerMeta):
         kwargs: Optional[dict[str, Any]] = None,
         request_id: Optional[str] = None,
         no_return: bool = False,
+        target_unique_ids: Optional[dict[WorkerAddress, str | None]] = None,
+        wait_timeout_s: Optional[float] = None,
     ) -> list[WorkerCMDResponse]:
         """Send a worker command through the global command manager."""
         kwargs = kwargs or {}
         request_id = request_id or uuid.uuid4().hex
-        request_message = WorkerCMD(
-            id=request_id,
-            function_name=function_name,
-            args=tuple(args),
-            kwargs=kwargs,
-            type=WorkerCMDType.INVOKE,
-            no_return=no_return,
-        )
 
         current_worker = Worker.current_worker
         requester_address = (
@@ -1005,6 +1015,20 @@ class Worker(metaclass=WorkerMeta):
         if len(worker_addresses) > 0:
             command_manager = cls.get_cmd_manager()
             for worker_address in worker_addresses:
+                target_uid = (
+                    target_unique_ids.get(worker_address)
+                    if target_unique_ids is not None
+                    else None
+                )
+                request_message = WorkerCMD(
+                    id=request_id,
+                    function_name=function_name,
+                    args=tuple(args),
+                    kwargs=kwargs,
+                    type=WorkerCMDType.INVOKE,
+                    no_return=no_return,
+                    target_unique_id=target_uid,
+                )
                 command_manager.put_command(
                     worker_address,
                     request_message,
@@ -1014,11 +1038,25 @@ class Worker(metaclass=WorkerMeta):
         if not no_return:
             responses: list[WorkerCMDResponse] = []
             if len(worker_addresses) > 0:
-                responses = [
-                    cls._wait_for_cmd_response(request_id)
-                    for _ in range(len(worker_addresses))
-                ]
-                command_manager.cleanup_request(request_id)
+                deadline = (
+                    time.monotonic() + wait_timeout_s
+                    if wait_timeout_s is not None
+                    else None
+                )
+                try:
+                    for _ in range(len(worker_addresses)):
+                        remaining = (
+                            max(0.0, deadline - time.monotonic())
+                            if deadline is not None
+                            else None
+                        )
+                        responses.append(
+                            cls._wait_for_cmd_response(request_id, timeout_s=remaining)
+                        )
+                except TimeoutError:
+                    pass
+                finally:
+                    command_manager.cleanup_request(request_id)
             return sorted(responses, key=lambda response: response.rank)
         return None
 
@@ -1792,15 +1830,29 @@ class Worker(metaclass=WorkerMeta):
 
             return len(actors) > 0
         except Exception:
-            # Fall back to GCS named-actor lookup when the Ray State API /
+            # Fall back to direct GCS actor state when the Ray State API /
             # dashboard is unavailable (e.g., --include-dashboard=false).
+            # ray.get_actor() still returns a handle for a SIGKILLed actor while
+            # its owner holds a reference, so check the GCS actor state table.
             try:
-                ray.get_actor(name=worker_name, namespace=Cluster.NAMESPACE)
-                return True
+                handle = ray.get_actor(name=worker_name, namespace=Cluster.NAMESPACE)
             except ValueError:
                 return False
             except Exception:
                 return True
+            actor_id_obj = getattr(handle, "_actor_id", None)
+            if actor_id_obj is not None and hasattr(actor_id_obj, "hex"):
+                try:
+                    actor_id_hex = actor_id_obj.hex()
+                    if isinstance(actor_id_hex, str) and actor_id_hex:
+                        import ray._private.state as ray_state
+
+                        actor_info = ray_state.actors(actor_id=actor_id_hex)
+                        if isinstance(actor_info, dict) and "State" in actor_info:
+                            return actor_info["State"] != "DEAD"
+                except Exception:
+                    pass
+            return True
 
     def _check_initialized(self):
         """Check if the Worker has been initialized.
@@ -1827,13 +1879,52 @@ class Worker(metaclass=WorkerMeta):
         self._worker_manager.update_worker_info(self._worker_address, self._worker_info)
 
     @classmethod
-    def _wait_for_cmd_response(cls, request_id: str) -> WorkerCMDResponse:
+    def wait_for_cmd_responses(
+        cls,
+        request_id: str,
+        count: int,
+        timeout_s: Optional[float] = None,
+    ) -> list[WorkerCMDResponse]:
+        """Wait for up to ``count`` responses for ``request_id`` and clean up."""
+        responses: list[WorkerCMDResponse] = []
+        if count <= 0:
+            return responses
+        command_manager = cls.get_cmd_manager()
+        deadline = time.monotonic() + timeout_s if timeout_s is not None else None
+        try:
+            for _ in range(count):
+                remaining = (
+                    max(0.0, deadline - time.monotonic())
+                    if deadline is not None
+                    else None
+                )
+                responses.append(
+                    cls._wait_for_cmd_response(request_id, timeout_s=remaining)
+                )
+        except TimeoutError:
+            pass
+        finally:
+            try:
+                command_manager.cleanup_request(request_id)
+            except Exception:
+                pass
+        return sorted(responses, key=lambda response: response.rank)
+
+    @classmethod
+    def _wait_for_cmd_response(
+        cls, request_id: str, timeout_s: Optional[float] = None
+    ) -> WorkerCMDResponse:
         """Poll the command manager until one response is available."""
         command_manager = cls.get_cmd_manager()
+        deadline = time.monotonic() + timeout_s if timeout_s is not None else None
         while True:
             try:
                 return command_manager.get_response(request_id, nowait=True)
             except asyncio.QueueEmpty:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out waiting for command response {request_id} after {timeout_s}s."
+                    )
                 time.sleep(0.01)
 
     def _run_cmd_dispatcher(self):
@@ -1843,6 +1934,25 @@ class Worker(metaclass=WorkerMeta):
             """Execute a side-channel command and return its result."""
             if cmd.type == WorkerCMDType.SHUTDOWN:
                 return None
+
+            if (
+                cmd.target_unique_id is not None
+                and cmd.target_unique_id != self._unique_id
+            ):
+                if cmd.no_return:
+                    return None
+                return WorkerCMDResponse(
+                    id=cmd.id,
+                    worker_address=self._worker_address.get_name(),
+                    rank=self._rank,
+                    function_name=cmd.function_name,
+                    success=False,
+                    error=(
+                        f"Command '{cmd.function_name}' targeted incarnation "
+                        f"{cmd.target_unique_id}, but active incarnation is "
+                        f"{self._unique_id}."
+                    ),
+                )
 
             try:
                 public_methods = self.get_public_worker_methods()
@@ -1972,7 +2082,9 @@ class Worker(metaclass=WorkerMeta):
                 # Peers are not simultaneously entering collective teardown, so
                 # force-abort local NCCL communicators instead of blocking in
                 # ncclCommDestroy.
-                self._collective.reset_all_local_groups(peer_dead=True)
+                self._collective.reset_all_local_groups(
+                    peer_dead=True, recreate_queues=False
+                )
             except Exception:
                 self.log_warning(
                     f"Failed to clear collective groups during shutdown:\n{traceback.format_exc()}"
@@ -2232,15 +2344,46 @@ class Worker(metaclass=WorkerMeta):
         except Exception as e:
             warnings.warn(f"Failed to enable ptrace from any same-UID process: {e}")
 
+    def _has_non_recoverable_dead_peer(
+        self, worker_addresses: list[WorkerAddress]
+    ) -> bool:
+        """Return True if any peer in ``worker_addresses`` is dead and does not have auto-recovery enabled."""
+        worker_manager = getattr(self, "_worker_manager", None)
+        if worker_manager is None:
+            return False
+        for address in worker_addresses:
+            if address == getattr(self, "_worker_address", None):
+                continue
+            try:
+                info = worker_manager.get_worker_info(address)
+            except Exception:
+                continue
+            if info is None:
+                continue
+            if getattr(info, "auto_recovery", False):
+                continue
+            if not info.alive:
+                return True
+            if info.actor_name:
+                try:
+                    if not Worker.check_worker_alive(info.actor_name):
+                        return True
+                except Exception:
+                    pass
+        return False
+
     def _run_collective_op_with_retry(
         self,
         worker_addresses: list[WorkerAddress],
         operation: Callable[[], Any],
+        retry_on_peer_death: bool = False,
     ) -> Any:
-        """Run a collective op, retrying until another path restores the group.
+        """Run a collective op, retrying only while peers are recoverable or alive.
 
-        On each failure, self-dispatches a peer-liveness check so a dead peer
-        is detected without waiting for WorkerManager's scan.
+        When a peer dies and does not have auto-recovery enabled (and
+        ``retry_on_peer_death`` is False), cleans up local collective state and
+        fails fast by re-raising ``MCProcessGroupError`` instead of retrying
+        indefinitely.
         """
         from ..collective import MCProcessGroupError
 
@@ -2257,6 +2400,15 @@ class Worker(metaclass=WorkerMeta):
             except MCProcessGroupError as error:
                 retry_count += 1
                 elapsed_s = time.monotonic() - start_time
+                if not retry_on_peer_death and self._has_non_recoverable_dead_peer(
+                    worker_addresses
+                ):
+                    self.log_warning(
+                        f"Collective communication failed on {group_name} because a peer is dead "
+                        f"without auto-recovery; failing fast: {error}"
+                    )
+                    self._self_dispatch_dead_peer_check(group_name)
+                    raise
                 if retry_count == 1 or elapsed_s >= next_warn_after_s:
                     self.log_warning(
                         f"Collective communication failed on {group_name} with error {error}; retrying until recovery "
@@ -2375,6 +2527,35 @@ class Worker(metaclass=WorkerMeta):
         dead_unique_id: str | None = None,
     ) -> dict[str, Any]:
         """Handle notifications when a concerned worker has died."""
+        # Phase A (out-of-band, without _comm_lock): abort any stalled NCCL/rendezvous
+        # collective referencing the dead peer so a main thread holding _comm_lock
+        # unblocks promptly instead of starving this handler.
+        already_handled_phase_a = (
+            self._handled_dead_unique_ids.get(dead_worker_address)
+            if dead_unique_id is not None
+            else None
+        )
+        for group in list(self._collective._name_group_map.values()):
+            if any(worker == dead_worker_address for worker in group._worker_addresses):
+                if (
+                    already_handled_phase_a is not None
+                    and dead_unique_id in already_handled_phase_a
+                ):
+                    group_info = group._group_info
+                    pinned = group_info is not None and any(
+                        wi.address == dead_worker_address
+                        and wi.unique_id == dead_unique_id
+                        for wi in group_info.workers
+                    )
+                    if not pinned:
+                        continue
+                abort_fn = getattr(group, "abort_for_dead_peer", None)
+                if abort_fn is not None:
+                    try:
+                        abort_fn(dead_worker_address, dead_unique_id)
+                    except Exception:
+                        pass
+
         with self._comm_lock:
             # Skip duplicate notifications for the same (peer, incarnation).
             if dead_unique_id is not None:
@@ -2506,6 +2687,7 @@ class Worker(metaclass=WorkerMeta):
             available_accelerators=self.global_accelerator_ids,
             hardware_infos=self.hardware_infos,
             unique_id=self._unique_id,
+            auto_recovery=os.environ.get("RLINF_AUTO_RECOVERY", "0") == "1",
         )
 
     def _is_ready(self):

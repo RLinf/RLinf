@@ -41,6 +41,7 @@ from ..manager import (
     NetEmulationManager,
     WorkerInfo,
 )
+from ..trace import emit_scheduler_trace
 from ..worker import Worker, WorkerAddress
 from .async_work import (
     AsyncFuncWork,
@@ -121,6 +122,12 @@ class CollectiveGroupOptions:
     (default), the ring algorithm is still auto-selected when all receivers
     share the same root WorkerGroup (a common pattern, e.g. actor -> all
     rollout ranks)."""
+
+    retry_on_peer_death: bool = False
+    """If True, keep retrying collective operations when a peer dies or is
+    scaled down until a replacement incarnation registers. When False (default),
+    collective operations fail fast with MCProcessGroupError unless the peer
+    has auto-recovery enabled."""
 
     def is_empty_options(self) -> bool:
         """Check if the options are empty."""
@@ -381,6 +388,7 @@ class CollectiveGroup:
         self._logger = logging.getLogger(cur_worker_address.get_name())
         self._lock = threading.Lock()
         self._init_lock = threading.Lock()
+        self._aborted_event = threading.Event()
         self._initialized_epoch: Optional[int] = None
         # Lazily populated sub-groups for the hybrid broadcast path.
         # IPC sub-groups: one per (src_rank, same_device_dst_rank) pair.
@@ -522,7 +530,12 @@ class CollectiveGroup:
             for work, comm_id, event in replay_items:
                 work_queue.enqueue(work, comm_id, event)
 
-    def _async_retry_kwargs(self, action: str, async_op: bool) -> dict[str, Any]:
+    def _async_retry_kwargs(
+        self,
+        action: str,
+        async_op: bool,
+        options: Optional[CollectiveGroupOptions] = None,
+    ) -> dict[str, Any]:
         """Build retry settings for queue-backed async collective work."""
         from .multi_channel_pg import MCProcessGroupError
 
@@ -530,6 +543,8 @@ class CollectiveGroup:
             return {}
         worker = self._worker
         group_name = self._group_name
+        worker_addresses = self._worker_addresses
+        retry_on_peer_death = bool(options is not None and options.retry_on_peer_death)
 
         def _self_dispatch_on_retry(_error: Exception, _retry_count: int) -> None:
             if worker is None:
@@ -539,8 +554,17 @@ class CollectiveGroup:
                 return
             self_dispatch(group_name)
 
+        def _should_retry_collective(_error: Exception) -> bool:
+            if retry_on_peer_death or worker is None:
+                return True
+            check_dead = getattr(worker, "_has_non_recoverable_dead_peer", None)
+            if check_dead is not None and check_dead(worker_addresses):
+                _self_dispatch_on_retry(_error, 1)
+                return False
+            return True
+
         return {
-            "should_retry": True,
+            "should_retry": _should_retry_collective,
             "retry_msg": (f"Collective {action} failed in group {self._group_name}"),
             "retry_exception": MCProcessGroupError,
             "retry_time": 0.01,
@@ -600,7 +624,7 @@ class CollectiveGroup:
             options=options,
             piggyback_payload=piggyback_payload,
             pass_self=True,
-            **self._async_retry_kwargs("send", async_op),
+            **self._async_retry_kwargs("send", async_op, options),
         )
         self._watch_work(send_work, "send", send_comm_id)
 
@@ -737,7 +761,7 @@ class CollectiveGroup:
             current_device=current_device,
             options=options,
             pass_self=True,
-            **self._async_retry_kwargs("recv", async_op),
+            **self._async_retry_kwargs("recv", async_op, options),
         )
         self._watch_work(recv_work, "recv", recv_comm_id)
 
@@ -827,7 +851,7 @@ class CollectiveGroup:
             tensor_data=tensor_data,
             options=options,
             pass_self=True,
-            **self._async_retry_kwargs("send_tensor", async_op),
+            **self._async_retry_kwargs("send_tensor", async_op, options),
         )
         self._watch_work(send_work, "send", send_comm_id)
 
@@ -906,7 +930,7 @@ class CollectiveGroup:
             comm_id=recv_comm_id,
             options=options,
             pass_self=True,
-            **self._async_retry_kwargs("recv_tensor", async_op),
+            **self._async_retry_kwargs("recv_tensor", async_op, options),
         )
         self._watch_work(recv_work, "recv", recv_comm_id)
 
@@ -958,7 +982,7 @@ class CollectiveGroup:
             current_device=current_device,
             options=options,
             pass_self=True,
-            **self._async_retry_kwargs("broadcast", async_op),
+            **self._async_retry_kwargs("broadcast", async_op, options),
         )
         self._watch_work(broadcast_work, None, broadcast_comm_id)
 
@@ -1536,14 +1560,19 @@ class CollectiveGroup:
         if remaining > 0:
             time.sleep(remaining)
 
-    def _init_group(self):
+    def _init_group(self, fail_fast_on_dead: bool = True):
+        self._aborted_event.clear()
         if self._group_info is None:
             master_worker_address = self._worker_addresses[0]
             if self._cur_worker_address == master_worker_address:
                 # Create the group if I'm the master worker
                 workers: list[WorkerInfo] = []
                 for address in self._worker_addresses:
-                    worker_info = self._collective._get_worker_info_safe(address)
+                    worker_info = self._collective._get_worker_info_safe(
+                        address,
+                        abort_event=self._aborted_event,
+                        fail_fast_on_dead=fail_fast_on_dead,
+                    )
                     workers.append(worker_info)
 
                 master_addr = workers[0].node_ip
@@ -1560,7 +1589,12 @@ class CollectiveGroup:
                 )
             else:
                 # Wait for the master worker to create the group
-                group_info = self._collective._get_group_info_safe(self._group_name)
+                group_info = self._collective._get_group_info_safe(
+                    self._group_name,
+                    abort_event=self._aborted_event,
+                    worker_addresses=self._worker_addresses,
+                    fail_fast_on_dead=fail_fast_on_dead,
+                )
                 self._logger.debug(
                     f"Collective group {self._group_name} found with workers: {[worker.get_name() for worker in self._worker_addresses]}"
                 )
@@ -1584,25 +1618,80 @@ class CollectiveGroup:
                 logger=self._logger,
             )
 
-    def reset_on_failure(self, drain_timeout: float = 5.0, peer_dead: bool = False):
+    def abort_for_dead_peer(
+        self,
+        dead_worker_address: WorkerAddress,
+        dead_unique_id: Optional[str] = None,
+    ) -> bool:
+        """Out-of-band abort to unblock stalled sync/async collectives without waiting on ``_comm_lock``."""
+        group_info = self._group_info
+        if group_info is None:
+            return False
+        if dead_unique_id is not None:
+            matched = next(
+                (w for w in group_info.workers if w.address == dead_worker_address),
+                None,
+            )
+            if matched is None or (
+                matched.unique_id and matched.unique_id != dead_unique_id
+            ):
+                return False
+
+        self._aborted_event.set()
+        emit_scheduler_trace(
+            "pg_oob_abort",
+            pg_name=self._group_name,
+            worker_addr=self._cur_worker_address.get_name(),
+            dead_addr=dead_worker_address.get_name(),
+            dead_unique_id=dead_unique_id,
+            epoch=self._initialized_epoch,
+        )
+        mc_group = self._mc_group
+        if mc_group is not None and hasattr(mc_group, "abort"):
+            mc_group.abort(reason=f"peer {dead_worker_address.get_name()} died")
+        for sub_group in list(self._ipc_sub_groups.values()):
+            if sub_group is not None:
+                sub_group.abort_for_dead_peer(dead_worker_address, dead_unique_id)
+        for sub_group, _ in list(self._diff_dev_broadcast_sub_groups.values()):
+            if sub_group is not None:
+                sub_group.abort_for_dead_peer(dead_worker_address, dead_unique_id)
+        return True
+
+    def reset_on_failure(
+        self,
+        drain_timeout: float = 5.0,
+        peer_dead: bool = False,
+        recreate_queues: bool = True,
+    ):
         """Cleanup local process-group state so this group can be recreated.
 
-        This method discards queued async work, shuts down the per-queue worker
-        threads so no stale collective work can run on the failed group, shuts
-        down the underlying process group, and resets internal state including
-        comm_id iterators so the group can be safely reinitialized.
+        This method aborts any stalled process groups first so blocked queue
+        threads unblock immediately, drains and shuts down the per-queue worker
+        threads, shuts down the underlying process group, and resets internal
+        state so the group can be safely reinitialized.
 
         Args:
             drain_timeout: Maximum seconds to wait for each work queue thread to
                 exit. If a queue doesn't exit in time, a warning is logged but
                 reset continues.
             peer_dead: When True the peer process is known to be unreachable.
-                ``dist.destroy_process_group`` is a collective operation that
-                requires all ranks to participate; calling it when the peer is
-                dead hangs indefinitely.  Setting this flag skips the clean
-                shutdown and just abandons the local state.
+                ``dist.destroy_process_group`` is skipped for accelerator CCL
+                backends and local state is force-aborted instead.
+            recreate_queues: When False (e.g. during final Worker shutdown),
+                do not spawn replacement queue threads after draining.
         """
         self._logger.debug(f"Resetting collective group {self._group_name} on failure")
+
+        # Abort stalled PGs BEFORE joining work queues so any queue thread
+        # blocked inside NCCL unblocks immediately instead of stalling drain_timeout.
+        self._aborted_event.set()
+        mc_group_to_abort = self._mc_group
+        if (
+            peer_dead
+            and mc_group_to_abort is not None
+            and hasattr(mc_group_to_abort, "abort")
+        ):
+            mc_group_to_abort.abort(reason="reset_on_failure")
 
         send_replay_batches: list[list[CollectiveWorkQueue.WorkQueueItem]] = []
         recv_replay_batches: list[list[CollectiveWorkQueue.WorkQueueItem]] = []
@@ -1611,7 +1700,9 @@ class CollectiveGroup:
         for i, wq in enumerate(self._send_work_queues):
             shutdown_complete, replay_items = wq.discard_and_shutdown(
                 timeout=drain_timeout,
-                on_late_replay=self._late_replay_handler("_send_work_queues", i),
+                on_late_replay=self._late_replay_handler("_send_work_queues", i)
+                if recreate_queues
+                else None,
             )
             if not shutdown_complete:
                 self._logger.warning(
@@ -1622,7 +1713,9 @@ class CollectiveGroup:
         for i, wq in enumerate(self._recv_work_queues):
             shutdown_complete, replay_items = wq.discard_and_shutdown(
                 timeout=drain_timeout,
-                on_late_replay=self._late_replay_handler("_recv_work_queues", i),
+                on_late_replay=self._late_replay_handler("_recv_work_queues", i)
+                if recreate_queues
+                else None,
             )
             if not shutdown_complete:
                 self._logger.warning(
@@ -1633,7 +1726,9 @@ class CollectiveGroup:
         for i, wq in enumerate(self.collective_work_queues):
             shutdown_complete, replay_items = wq.discard_and_shutdown(
                 timeout=drain_timeout,
-                on_late_replay=self._late_replay_handler("collective_work_queues", i),
+                on_late_replay=self._late_replay_handler("collective_work_queues", i)
+                if recreate_queues
+                else None,
             )
             if not shutdown_complete:
                 self._logger.warning(
@@ -1641,21 +1736,48 @@ class CollectiveGroup:
                 )
             broadcast_replay_batches.append(replay_items)
 
+        sub_groups_to_reset: list["CollectiveGroup"] = []
         with self._lock:
-            if self._mc_group is not None and self._mc_group.is_initialized:
+            if self._mc_group is not None:
                 self._mc_group.shutdown(peer_dead=peer_dead)
             self._mc_group = None
             self._group_info = None
             self._initialized_epoch = None
+            sub_groups_to_reset.extend(self._ipc_sub_groups.values())
+            sub_groups_to_reset.extend(
+                sg for sg, _ in self._diff_dev_broadcast_sub_groups.values()
+            )
             self._ipc_sub_groups.clear()
             self._diff_dev_broadcast_sub_groups.clear()
-            self._reset_work_queues()
-            self._requeue_saved_work(self._send_work_queues, send_replay_batches)
-            self._requeue_saved_work(self._recv_work_queues, recv_replay_batches)
-            self._requeue_saved_work(
-                self.collective_work_queues, broadcast_replay_batches
-            )
+            if recreate_queues:
+                self._reset_work_queues()
+                self._requeue_saved_work(self._send_work_queues, send_replay_batches)
+                self._requeue_saved_work(self._recv_work_queues, recv_replay_batches)
+                self._requeue_saved_work(
+                    self.collective_work_queues, broadcast_replay_batches
+                )
+            else:
+                self._send_work_queues = []
+                self._recv_work_queues = []
+                self.collective_work_queues = []
 
+        for sub_group in sub_groups_to_reset:
+            if sub_group is not None and sub_group is not self:
+                try:
+                    sub_group.reset_on_failure(
+                        drain_timeout=drain_timeout,
+                        peer_dead=peer_dead,
+                        recreate_queues=recreate_queues,
+                    )
+                except Exception:
+                    pass
+
+        emit_scheduler_trace(
+            "pg_reset_complete",
+            pg_name=self._group_name,
+            worker_addr=self._cur_worker_address.get_name(),
+            peer_dead=peer_dead,
+        )
         self._logger.debug(f"Collective group {self._group_name} reset complete")
 
     # How often (in iterations of the 1ms-sleep rendezvous loops) to check
@@ -1688,6 +1810,12 @@ class CollectiveGroup:
             mc_group.shutdown(peer_dead=peer_dead)
         except Exception:
             pass
+        emit_scheduler_trace(
+            "pg_reset_complete",
+            pg_name=self._group_name,
+            worker_addr=self._cur_worker_address.get_name(),
+            peer_dead=peer_dead,
+        )
 
     def _raise_if_rendezvous_should_abort(self, barrier_epoch: int) -> None:
         """Escape hatch for ``_init_process_group``'s rendezvous loops.
@@ -1708,6 +1836,15 @@ class CollectiveGroup:
         """
         from .multi_channel_pg import MCProcessGroupError
 
+        if self._aborted_event.is_set():
+            stale_group_name = self._group_info.group_name
+            self._group_info = None
+            self._mc_group = None
+            self._initialized_epoch = None
+            raise MCProcessGroupError(
+                f"Collective group {stale_group_name} was aborted during rendezvous"
+            )
+
         current_epoch = self._coll_manager.get_collective_group_epoch(
             self._group_info.group_name
         )
@@ -1725,10 +1862,20 @@ class CollectiveGroup:
             if address == self._cur_worker_address:
                 continue
             info = self._collective._worker_manager.get_worker_info(address)
-            if info is None or not info.alive:
+            actor_alive = True
+            if info is not None and info.alive and info.actor_name:
+                try:
+                    actor_alive = Worker.check_worker_alive(info.actor_name)
+                except Exception:
+                    actor_alive = True
+            if info is None or not info.alive or not actor_alive:
+                stale_group_name = self._group_info.group_name
+                self._group_info = None
+                self._mc_group = None
+                self._initialized_epoch = None
                 raise MCProcessGroupError(
                     f"Peer {address.get_name()} became unreachable during "
-                    f"rendezvous of collective group {self._group_info.group_name}"
+                    f"rendezvous of collective group {stale_group_name}"
                 )
             # New incarnation: stale port causes an infinite spin without this check.
             recorded = next(
@@ -1771,8 +1918,11 @@ class CollectiveGroup:
         # Serialize local init across concurrent queue threads without holding
         # self._lock across blocking store/PG init so reset_on_failure cannot deadlock.
         with self._init_lock:
+            fail_fast_on_dead = not bool(
+                options is not None and options.retry_on_peer_death
+            )
             with self._lock:
-                self._init_group()
+                self._init_group(fail_fast_on_dead=fail_fast_on_dead)
                 if self._mc_group.is_initialized:
                     return
 
@@ -1813,7 +1963,9 @@ class CollectiveGroup:
                         master_port = store.port
                         try:
                             self._coll_manager.set_master_port_info(
-                                self._group_info.group_name, master_port
+                                self._group_info.group_name,
+                                master_port,
+                                epoch=barrier_epoch,
                             )
                         except ValueError as error:
                             # Another rank unregistered this group concurrently while
@@ -1859,7 +2011,7 @@ class CollectiveGroup:
                         count = 0
                         while master_port is None:
                             master_port = self._coll_manager.get_master_port_info(
-                                self._group_info.group_name
+                                self._group_info.group_name, epoch=barrier_epoch
                             )
                             if master_port is not None:
                                 break
@@ -1881,7 +2033,9 @@ class CollectiveGroup:
                 except BaseException:
                     if rank0_published_master_port:
                         self._coll_manager.reset_master_port_info(
-                            rendezvous_group_name, expected_port=master_port
+                            rendezvous_group_name,
+                            expected_port=master_port,
+                            epoch=barrier_epoch,
                         )
                     raise
 
@@ -1933,7 +2087,9 @@ class CollectiveGroup:
             finally:
                 if rank0_published_master_port:
                     self._coll_manager.reset_master_port_info(
-                        init_group_name, expected_port=master_port
+                        init_group_name,
+                        expected_port=master_port,
+                        epoch=barrier_epoch,
                     )
             orphaned = False
             with self._lock:
@@ -1951,6 +2107,12 @@ class CollectiveGroup:
                     "initialization; retrying"
                 )
 
+            emit_scheduler_trace(
+                "pg_init_complete",
+                pg_name=init_group_name,
+                worker_addr=self._cur_worker_address.get_name(),
+                epoch=barrier_epoch,
+            )
             self._logger.debug(
                 f"Process group {init_group_name} initialized successfully."
             )

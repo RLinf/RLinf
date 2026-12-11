@@ -14,6 +14,7 @@
 
 import asyncio
 import gc
+import os
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -314,6 +315,8 @@ class ChannelWorker(Worker):
             auto_recovery (bool): Whether the channel owner restarts crashed channel actors.
 
         """
+        if auto_recovery:
+            os.environ["RLINF_AUTO_RECOVERY"] = "1"
         super().__init__()
         self._auto_recovery = auto_recovery
         self._queue_map: dict[str, PeekQueue] = {}

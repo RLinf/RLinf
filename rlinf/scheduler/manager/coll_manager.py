@@ -14,6 +14,7 @@
 
 from typing import Optional
 
+from ..trace import emit_scheduler_trace
 from .manager import Manager
 from .worker_manager import WorkerAddress, WorkerInfo
 
@@ -66,6 +67,7 @@ class CollectiveManager(Manager):
         super().__init__()
         self._name_info_map: dict[str, CollectiveGroupInfo] = {}
         self._group_epoch_map: dict[str, int] = {}
+        self._group_port_epoch_map: dict[str, int] = {}
         self._group_barrier_members: dict[tuple[str, int], set[str]] = {}
 
     def register_collective_group(self, group_info: CollectiveGroupInfo):
@@ -87,6 +89,14 @@ class CollectiveManager(Manager):
         self._name_info_map[group_name] = group_info
         if (existing is not None and existing != group_info) or has_stale_barrier:
             self.advance_collective_group_epoch(group_name)
+        emit_scheduler_trace(
+            "coll_group_register",
+            pg_name=group_name,
+            epoch=self._group_epoch_map.get(group_name, 0),
+            members=[
+                [wi.address.get_name(), wi.unique_id] for wi in group_info.workers
+            ],
+        )
 
     def get_collective_group(self, group_name: str) -> Optional[CollectiveGroupInfo]:
         """Get the collective group information by name.
@@ -103,35 +113,71 @@ class CollectiveManager(Manager):
 
         return self._name_info_map[group_name]
 
-    def set_master_port_info(self, group_name: str, master_port: int):
+    def set_master_port_info(
+        self, group_name: str, master_port: int, epoch: Optional[int] = None
+    ):
         """Set the master port for a collective group.
 
         Args:
             group_name (str): The name of the collective group.
             master_port (int): The master port to set.
+            epoch (Optional[int]): When provided, reject writes for stale epochs.
 
         """
-        if group_name in self._name_info_map:
-            self._name_info_map[group_name].master_port = master_port
-        else:
+        if group_name not in self._name_info_map:
             raise ValueError(f"Collective group {group_name} does not exist.")
+        current_epoch = self._group_epoch_map.get(group_name, 0)
+        if epoch is not None and epoch != current_epoch:
+            emit_scheduler_trace(
+                "coll_port_rejected",
+                pg_name=group_name,
+                op="set",
+                epoch=epoch,
+                active_epoch=current_epoch,
+            )
+            raise ValueError(
+                f"Stale epoch {epoch} for collective group {group_name} "
+                f"(current epoch is {current_epoch})."
+            )
+        self._name_info_map[group_name].master_port = master_port
+        self._group_port_epoch_map[group_name] = current_epoch
+        emit_scheduler_trace(
+            "coll_port_set",
+            pg_name=group_name,
+            epoch=current_epoch,
+            port=master_port,
+        )
 
-    def get_master_port_info(self, group_name: str) -> Optional[int]:
+    def get_master_port_info(
+        self, group_name: str, epoch: Optional[int] = None
+    ) -> Optional[int]:
         """Get the master port for a collective group.
 
         Args:
             group_name (str): The name of the collective group.
+            epoch (Optional[int]): When provided, only return a port published
+                for this exact epoch.
 
         Returns:
             Optional[int]: The master port if set, otherwise None.
 
         """
-        if group_name in self._name_info_map:
-            return self._name_info_map[group_name].master_port
-        return None
+        if group_name not in self._name_info_map:
+            return None
+        if epoch is not None:
+            current_epoch = self._group_epoch_map.get(group_name, 0)
+            if (
+                current_epoch != epoch
+                or self._group_port_epoch_map.get(group_name) != epoch
+            ):
+                return None
+        return self._name_info_map[group_name].master_port
 
     def reset_master_port_info(
-        self, group_name: str, expected_port: Optional[int] = None
+        self,
+        group_name: str,
+        expected_port: Optional[int] = None,
+        epoch: Optional[int] = None,
     ):
         """Reset the master port for a collective group.
 
@@ -140,22 +186,37 @@ class CollectiveManager(Manager):
             expected_port (Optional[int]): When provided, only clear the stored
                 port if it still matches this value so a late cleanup cannot
                 wipe a port published by a newer epoch.
+            epoch (Optional[int]): When provided, only clear if the stored port
+                belongs to this epoch.
 
         """
         if group_name in self._name_info_map:
+            if (
+                epoch is not None
+                and self._group_port_epoch_map.get(group_name) != epoch
+            ):
+                return
             if (
                 expected_port is None
                 or self._name_info_map[group_name].master_port == expected_port
             ):
                 self._name_info_map[group_name].master_port = None
+                self._group_port_epoch_map.pop(group_name, None)
 
     def unregister_collective_group(self, group_name: str):
         """Remove a collective group by name."""
         self._name_info_map.pop(group_name, None)
-        self._group_epoch_map[group_name] = self._group_epoch_map.get(group_name, 0) + 1
+        self._group_port_epoch_map.pop(group_name, None)
+        new_epoch = self._group_epoch_map.get(group_name, 0) + 1
+        self._group_epoch_map[group_name] = new_epoch
         for key in list(self._group_barrier_members.keys()):
             if key[0] == group_name:
                 self._group_barrier_members.pop(key, None)
+        emit_scheduler_trace(
+            "coll_group_unregister",
+            pg_name=group_name,
+            new_epoch=new_epoch,
+        )
 
     def unregister_collective_group_if_stale(
         self,
@@ -214,6 +275,28 @@ class CollectiveManager(Manager):
                 removed += 1
         return removed
 
+    def unregister_collective_groups_for_dead_worker(
+        self,
+        dead_worker_address: "WorkerAddress",
+        dead_unique_id: Optional[str] = None,
+    ) -> int:
+        """Atomically unregister all collective groups referencing a dead worker incarnation."""
+        removed = 0
+        for group_name in list(self._name_info_map.keys()):
+            if dead_unique_id is not None:
+                if self.unregister_collective_group_if_stale(
+                    group_name, dead_worker_address, dead_unique_id
+                ):
+                    removed += 1
+            else:
+                group_info = self._name_info_map.get(group_name)
+                if group_info is not None and any(
+                    wi.address == dead_worker_address for wi in group_info.workers
+                ):
+                    self.unregister_collective_group(group_name)
+                    removed += 1
+        return removed
+
     def get_collective_group_epoch(self, group_name: str) -> int:
         """Get reconnect epoch for a collective group."""
         return self._group_epoch_map.get(group_name, 0)
@@ -222,9 +305,17 @@ class CollectiveManager(Manager):
         """Advance reconnect epoch and clear ALL of the group's barrier state."""
         new_epoch = self._group_epoch_map.get(group_name, 0) + 1
         self._group_epoch_map[group_name] = new_epoch
+        self._group_port_epoch_map.pop(group_name, None)
+        if group_name in self._name_info_map:
+            self._name_info_map[group_name].master_port = None
         for key in list(self._group_barrier_members.keys()):
             if key[0] == group_name:
                 self._group_barrier_members.pop(key, None)
+        emit_scheduler_trace(
+            "coll_epoch_advance",
+            pg_name=group_name,
+            new_epoch=new_epoch,
+        )
         return new_epoch
 
     def join_collective_group_barrier(

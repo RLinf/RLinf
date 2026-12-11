@@ -19,6 +19,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from ..hardware import AcceleratorType, HardwareInfo
+from ..trace import emit_scheduler_trace
 from .manager import Manager
 
 
@@ -192,6 +193,9 @@ class WorkerInfo:
     is scaled down or detected dead, instead of removing the entry from the
     manager, so that other workers can still look up the last-known info."""
 
+    auto_recovery: bool = False
+    """Whether the owner of this worker automatically restarts crashed ranks."""
+
     def __hash__(self):
         """Hash function for WorkerInfo."""
         return self.address.__hash__()
@@ -352,7 +356,8 @@ class WorkerManager(Manager):
         self,
         dead_worker_address: WorkerAddress,
         dead_unique_id: str | None = None,
-    ):
+        return_request_info: bool = False,
+    ) -> tuple[str, int] | None:
         # Read without removing: the watcher is subscribed to the ADDRESS, not
         # to a specific incarnation, so its interest must survive across
         # restarts.  Popping here lost deaths of a replacement that died
@@ -404,9 +409,34 @@ class WorkerManager(Manager):
                     pending.append((dead_worker_address, dead_unique_id))
 
         if len(alive_watcher_addresses) == 0:
-            return
+            return None
 
         from ..worker import Worker
+
+        if return_request_info:
+            # Enqueue commands with no_return=False WITHOUT waiting inside this
+            # single-threaded WorkerManager actor (waiting here would deadlock if
+            # a watcher calls back into WorkerManager during death handling).
+            import uuid
+
+            from ..worker.worker import WorkerCMD, WorkerCMDType
+
+            request_id = uuid.uuid4().hex
+            cmd = WorkerCMD(
+                id=request_id,
+                function_name="on_concerned_worker_death",
+                args=(),
+                kwargs={
+                    "dead_worker_address": dead_worker_address,
+                    "dead_unique_id": dead_unique_id,
+                },
+                type=WorkerCMDType.INVOKE,
+                no_return=False,
+            )
+            cmd_manager = Worker.get_cmd_manager()
+            for watcher_address in alive_watcher_addresses:
+                cmd_manager.put_command(watcher_address, cmd, requester_address=None)
+            return (request_id, len(alive_watcher_addresses))
 
         Worker.dispatch_worker_cmd(
             function_name="on_concerned_worker_death",
@@ -417,6 +447,7 @@ class WorkerManager(Manager):
             },
             no_return=True,
         )
+        return None
 
     def _flush_pending_death_notifications(
         self, watcher_address: WorkerAddress
@@ -489,13 +520,6 @@ class WorkerManager(Manager):
                     and info.actor_name
                     and info.address not in self._known_dead_workers
                 ]
-                dead_candidates = [
-                    (info.address, info.actor_name, info.unique_id)
-                    for info in self._iter_all_worker_infos()
-                    if not info.alive
-                    and info.actor_name
-                    and info.address in self._known_dead_workers
-                ]
 
             confirmed_dead: list[tuple[WorkerAddress, str | None]] = []
             for address, actor_name, unique_id in candidates:
@@ -508,22 +532,8 @@ class WorkerManager(Manager):
                     continue
                 confirmed_dead.append((address, unique_id))
 
-            revived: list[tuple[WorkerAddress, str | None]] = []
-            for address, actor_name, unique_id in dead_candidates:
-                if self._liveness_stop_event.is_set():
-                    break
-                try:
-                    if not self._is_worker_actor_alive(actor_name):
-                        continue
-                except Exception:
-                    continue
-                revived.append((address, unique_id))
-
             for address, unique_id in confirmed_dead:
                 self.unregister_worker(address, unique_id=unique_id)
-
-            for address, unique_id in revived:
-                self._revive_worker(address, unique_id=unique_id)
 
             time.sleep(0.5)
 
@@ -543,52 +553,50 @@ class WorkerManager(Manager):
                 # Find the parent node or create a new root node if no parent is specified
                 parent_address = worker_address.get_parent_address()
                 rank = worker_address.rank
+                inserted = False
                 if parent_address is None:
                     self._root_workers.append(WorkerNode(parent_address, worker_info))
+                    inserted = True
                 else:
                     for root in self._root_workers:
                         existing_node = WorkerNode.find_node(root, worker_address)
                         if existing_node is not None:
                             existing_node._worker_info = worker_info
-                            return
+                            inserted = True
+                            break
                         node = WorkerNode.find_node(root, parent_address)
                         if node is not None:
                             node.add_child(rank, worker_info)
-                            return
+                            inserted = True
+                            break
 
-                    # Create a new root node if the parent is not found
-                    root = WorkerNode(parent_address)
-                    assert len(root._nodes) == 0, (
-                        f"Root node {root._worker_address.get_name()} already has children."
+                    if not inserted:
+                        # Create a new root node if the parent is not found
+                        root = WorkerNode(parent_address)
+                        assert len(root._nodes) == 0, (
+                            f"Root node {root._worker_address.get_name()} already has children."
+                        )
+                        root.add_child(rank, worker_info)
+                        self._root_workers.append(root)
+
+            import ray
+
+            if ray.is_initialized():
+                from .command_manager import CommandManager
+
+                try:
+                    CommandManager.get_proxy(no_wait=True).register_worker(
+                        worker_address, worker_info.unique_id
                     )
-                    root.add_child(rank, worker_info)
-                    self._root_workers.append(root)
-
-    def _revive_worker(
-        self, worker_address: WorkerAddress, unique_id: str | None = None
-    ) -> None:
-        """Clear a false-positive death: mark a still-alive worker alive again.
-
-        Only revives the same incarnation that was marked dead (matched by
-        ``unique_id``); a genuine replacement is handled by ``register_worker``.
-        """
-        lifecycle_lock = self._get_worker_lifecycle_lock(worker_address)
-        with lifecycle_lock:
-            with self._liveness_lock:
-                for root in self._root_workers:
-                    node = WorkerNode.find_node(root, worker_address)
-                    if node is not None and node._worker_info is not None:
-                        # Skip if a newer incarnation already occupies this address.
-                        if (
-                            unique_id is not None
-                            and node._worker_info.unique_id != unique_id
-                        ):
-                            return
-                        node._worker_info.alive = True
-                        self._known_dead_workers.discard(worker_address)
-                        return
-                # No node anymore; just drop the stale marker.
-                self._known_dead_workers.discard(worker_address)
+                except Exception:
+                    pass
+            emit_scheduler_trace(
+                "worker_register",
+                addr=worker_address.get_name(),
+                group_name=worker_address.root_group_name,
+                rank=worker_address.rank,
+                unique_id=worker_info.unique_id,
+            )
 
     def get_worker_info(self, worker_address: WorkerAddress) -> WorkerInfo | None:
         """Get the worker information by its address.
@@ -610,20 +618,59 @@ class WorkerManager(Manager):
     def update_worker_info(
         self, worker_address: WorkerAddress, worker_info: WorkerInfo
     ):
-        """Update worker information by its address."""
-        with self._liveness_lock:
-            for root in self._root_workers:
-                node = WorkerNode.find_node(root, worker_address)
-                if node is not None:
-                    node._worker_info = worker_info
-                    return
-            raise ValueError(f"Worker {worker_address.get_name()} not found.")
+        """Update worker information for the currently active incarnation."""
+        lifecycle_lock = self._get_worker_lifecycle_lock(worker_address)
+        with lifecycle_lock:
+            with self._liveness_lock:
+                for root in self._root_workers:
+                    node = WorkerNode.find_node(root, worker_address)
+                    if node is not None:
+                        current = node._worker_info
+                        if current is None:
+                            node._worker_info = worker_info
+                            emit_scheduler_trace(
+                                "worker_update_accepted",
+                                addr=worker_address.get_name(),
+                                unique_id=worker_info.unique_id,
+                            )
+                            return
+                        if not current.alive:
+                            emit_scheduler_trace(
+                                "worker_update_rejected",
+                                addr=worker_address.get_name(),
+                                unique_id=worker_info.unique_id,
+                                current_unique_id=current.unique_id,
+                                reason="dead",
+                            )
+                            return
+                        if (
+                            worker_info.unique_id is not None
+                            and current.unique_id is not None
+                            and current.unique_id != worker_info.unique_id
+                        ):
+                            emit_scheduler_trace(
+                                "worker_update_rejected",
+                                addr=worker_address.get_name(),
+                                unique_id=worker_info.unique_id,
+                                current_unique_id=current.unique_id,
+                                reason="stale_unique_id",
+                            )
+                            return
+                        node._worker_info = worker_info
+                        emit_scheduler_trace(
+                            "worker_update_accepted",
+                            addr=worker_address.get_name(),
+                            unique_id=worker_info.unique_id,
+                        )
+                        return
+                raise ValueError(f"Worker {worker_address.get_name()} not found.")
 
     def unregister_worker(
         self,
         worker_address: WorkerAddress,
         unique_id: str | None = None,
-    ):
+        return_notify_request: bool = False,
+    ) -> tuple[str, int] | None:
         """Mark a worker as dead in the worker manager.
 
         The worker node is kept in the tree (with ``alive=False``) so that
@@ -638,6 +685,9 @@ class WorkerManager(Manager):
                 dead.  When provided, the unregister is skipped if the current
                 incarnation at this address has a different ID (i.e. a newer
                 replacement has already been spawned).
+            return_notify_request (bool): When True, enqueue death notifications
+                with ``no_return=False`` and return ``(request_id, count)`` so the
+                caller can wait outside this single-threaded manager actor.
         """
         should_notify = False
         should_cleanup_commands = False
@@ -685,20 +735,45 @@ class WorkerManager(Manager):
                 should_notify = worker_address in self._concerned_worker_map
                 should_cleanup_commands = True
                 self.unregister_concerned_worker(worker_address)
+            emit_scheduler_trace(
+                "worker_unregister",
+                addr=worker_address.get_name(),
+                group_name=worker_address.root_group_name,
+                rank=worker_address.rank,
+                unique_id=dead_unique_id,
+            )
             if should_cleanup_commands:
-                from .command_manager import CommandManager
+                import ray
 
-                try:
-                    CommandManager.get_proxy().unregister_worker(worker_address)
-                except Exception:
-                    pass
+                if ray.is_initialized():
+                    from .coll_manager import CollectiveManager
+                    from .command_manager import CommandManager
+
+                    try:
+                        CollectiveManager.get_proxy(
+                            no_wait=True
+                        ).unregister_collective_groups_for_dead_worker(
+                            worker_address, dead_unique_id=dead_unique_id
+                        )
+                    except Exception:
+                        pass
+                    try:
+                        CommandManager.get_proxy(no_wait=True).unregister_worker(
+                            worker_address, unique_id=dead_unique_id
+                        )
+                    except Exception:
+                        pass
+            notify_request: tuple[str, int] | None = None
             if should_notify:
-                self._notify_concerned_workers(
-                    worker_address, dead_unique_id=dead_unique_id
+                notify_request = self._notify_concerned_workers(
+                    worker_address,
+                    dead_unique_id=dead_unique_id,
+                    return_request_info=return_notify_request,
                 )
 
         for child_address, child_unique_id in live_descendants:
             self.unregister_worker(child_address, unique_id=child_unique_id)
+        return notify_request
 
     def register_concerned_workers(
         self, watcher_worker: WorkerAddress, concerned_workers: list[WorkerAddress]
@@ -813,11 +888,17 @@ class WorkerManager(Manager):
             info = info_for_rank(0)
             if info is None:
                 return None
-            rank = 0
-            while True:
-                if info.alive:
-                    return info
-                rank += 1
-                info = info_for_rank(rank)
-                if info is None:
-                    return None
+            if info.alive:
+                return info
+
+            # Rank 0 already registered and is now dead; pick the lowest-rank
+            # surviving root worker even if there are rank gaps.
+            alive_nodes = sorted(
+                (
+                    node._worker_info
+                    for node in group_root._nodes
+                    if node._worker_info is not None and node._worker_info.alive
+                ),
+                key=lambda item: item.address.rank,
+            )
+            return alive_nodes[0] if alive_nodes else None
