@@ -397,20 +397,40 @@ class AsyncAgentRunner(AgentRunner):
         self,
         actor_handle: Handle,
         watched_handles: list[Handle],
+        *,
+        transient_handles: Optional[list[Handle]] = None,
     ):
         """Wait for the actor while watching the resident loops for death.
 
         If the agent loop or a rollout serverless loop exits (normally or
         with an error) while the actor is still waiting for data, the actor
         would hang forever - poll them and surface the failure immediately.
+        ``transient_handles`` (such as ``release_batch``) are expected to finish
+        normally; their exceptions are surfaced immediately via ``wait()``.
         """
+        pending_transient = list(transient_handles or ())
         while not actor_handle.done():
             for handle in watched_handles:
                 if handle.done():
                     handle.wait()
+                    raise RuntimeError(
+                        f"Watched resident worker "
+                        f"({getattr(handle, '_func_name', 'unknown')}) exited "
+                        "unexpectedly while waiting for actor training."
+                    )
+            still_running: list[Handle] = []
+            for handle in pending_transient:
+                if handle.done():
+                    handle.wait()
+                else:
+                    still_running.append(handle)
+            pending_transient = still_running
             self._poll_rollout_scaling()
             time.sleep(0.1)
-        return actor_handle.wait()
+        result = actor_handle.wait()
+        for handle in pending_transient:
+            handle.wait()
+        return result
 
     def get_agent_metrics(self) -> dict:
         """Drain and aggregate the agent metrics accumulated since the last call.
@@ -472,9 +492,12 @@ class AsyncAgentRunner(AgentRunner):
             start_step=self.global_steps,
         ).wait()
 
+    def _load_dataloader_checkpoint(self):
+        """Override base dataloader restore: the buffer worker owns the live dataloader."""
+        self._load_buffer_checkpoint()
+
     def init_actor_critic_workers(self):
         super().init_actor_critic_workers()
-        self._load_buffer_checkpoint()
 
     def run(self):
         if self.global_steps >= self.max_steps:
@@ -527,6 +550,8 @@ class AsyncAgentRunner(AgentRunner):
 
         agent_handle: Optional[Handle] = None
         buffer_handle: Optional[Handle] = None
+        stopped_residents = False
+        stopped_rollouts = False
         try:
             agent_handle = self.agent_loop.run_agentloop_rollout_continuously(
                 input_channel=self.dataloader_channel,
@@ -542,9 +567,12 @@ class AsyncAgentRunner(AgentRunner):
             while self.global_steps < self.max_steps:
                 with self.timer("step"):
                     # The buffer worker releases the oldest finished
-                    # groups as soon as they form a batch; no need to
-                    # wait for the release to land.
-                    self.rollout_buffer.release_batch(version=self.global_steps)
+                    # groups as soon as they form a batch; poll its handle
+                    # inside _wait_actor so any drop-limit or channel error
+                    # surfaces immediately instead of stalling the actor.
+                    release_handle = self.rollout_buffer.release_batch(
+                        version=self.global_steps
+                    )
 
                     actor_handle: Handle = self.actor.run_training(
                         input_channel=self.rollout_channel,
@@ -563,7 +591,11 @@ class AsyncAgentRunner(AgentRunner):
                             buffer_handle,
                             *self._session_serve_handles,
                         ]
-                    metrics = self._wait_actor(actor_handle, watched_handles)
+                    metrics = self._wait_actor(
+                        actor_handle,
+                        watched_handles,
+                        transient_handles=[release_handle],
+                    )
                     actor_wait_time = time.perf_counter() - step_start
 
                     actor_rollout_metrics = metrics[0][0]
@@ -748,19 +780,28 @@ class AsyncAgentRunner(AgentRunner):
             # Normal exit: stop the buffer worker and the agent loop,
             # confirm both have exited, then stop the rollout engines.
             self._stop_resident_workers(agent_handle, buffer_handle)
+            stopped_residents = True
             self._stop_rollouts()
+            stopped_rollouts = True
         finally:
-            # Failure path: stop the resident workers again (a repeated
-            # stop is harmless) and tear the servers down. On failures
-            # these calls may themselves raise; wrap them so the original
-            # error stays the one that surfaces.
-            try:
-                self._stop_resident_workers(agent_handle, buffer_handle)
-            except Exception as e:
-                logging.error(f"Stopping the resident workers failed: {e}")
+            # Failure path: stop any resident workers and rollout/session
+            # servers not yet torn down. On failures these calls may
+            # themselves raise; wrap them so the original error surfaces.
+            if not stopped_residents:
+                try:
+                    self._stop_resident_workers(agent_handle, buffer_handle)
+                except Exception as e:
+                    logging.error(f"Stopping the resident workers failed: {e}")
+            if not stopped_rollouts:
+                try:
+                    self._stop_rollouts()
+                except Exception as e:
+                    logging.error(f"Stopping rollouts failed: {e}")
             for tool_worker in self.tool_workers:
                 try:
-                    tool_worker.stop_server()
+                    stop_handle = tool_worker.stop_server()
+                    if stop_handle is not None and hasattr(stop_handle, "wait"):
+                        stop_handle.wait()
                 except Exception as e:
                     logging.error(f"Stopping a tool server failed: {e}")
             try:

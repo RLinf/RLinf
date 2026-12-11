@@ -172,13 +172,24 @@ def _get_active_ranks(worker_group: Any) -> list[int]:
 
 @contextmanager
 def without_failover(worker_group: Any):
-    """Temporarily disable driver failover on ``worker_group`` for a recoverable RPC."""
+    """Temporarily disable driver failover and rank pruning for recoverable RPCs.
+
+    On real :class:`WorkerGroup` instances, disables ``fail_fast`` so remote
+    exceptions surface directly from ``.wait()`` without sending ``SIGUSR1``
+    or silently pruning live actors/routers/buffers. Also toggles
+    ``set_failover_mode`` for compatibility with lightweight group stubs.
+    """
     prev_failover = getattr(worker_group, "_failover", True)
+    prev_fail_fast = getattr(worker_group, "_default_fail_fast", True)
+    if hasattr(worker_group, "set_fail_fast_mode"):
+        worker_group.set_fail_fast_mode(False)
     if hasattr(worker_group, "set_failover_mode"):
         worker_group.set_failover_mode(False)
     try:
         yield worker_group
     finally:
+        if hasattr(worker_group, "set_fail_fast_mode"):
+            worker_group.set_fail_fast_mode(prev_fail_fast)
         if hasattr(worker_group, "set_failover_mode"):
             worker_group.set_failover_mode(prev_failover)
 

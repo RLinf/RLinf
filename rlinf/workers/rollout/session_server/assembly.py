@@ -273,6 +273,28 @@ def assemble_group_payload(
                     f"carry them"
                 )
                 rollout_logprobs.append(part.logprobs[:kept])
+            has_part_topk = part.topk_ids is not None and part.topk_logprobs is not None
+            assert (part.topk_ids is None) == (part.topk_logprobs is None), (
+                f"trajectory {traj_index} turn {part.turn_index} of group "
+                f"{payload.group_id} has mismatched topk_ids / topk_logprobs presence"
+            )
+            if has_part_topk:
+                if rollout_topk_ids is None:
+                    assert len(idx_to_traj) == 1, (
+                        f"group {payload.group_id} has inconsistent topk_ids "
+                        "presence across turns"
+                    )
+                    rollout_topk_ids = []
+                    rollout_topk_logprobs = []
+                assert rollout_topk_logprobs is not None
+                rollout_topk_ids.append(part.topk_ids[:kept])
+                rollout_topk_logprobs.append(part.topk_logprobs[:kept])
+            elif rollout_topk_ids is not None:
+                raise AssertionError(
+                    f"trajectory {traj_index} turn {part.turn_index} of group "
+                    f"{payload.group_id} is missing topk_ids / topk_logprobs "
+                    "while earlier turns carried them"
+                )
             is_end.append(ended[part.turn_index])
             rewards.append(finalize.rewards[traj_index])
             version_start.append(part.version_start)
@@ -370,6 +392,10 @@ def receive_rollout_result(
     channel: Channel,
     payload_channels: Optional[list[Channel]],
     cfg: DictConfig,
+    *,
+    processor: Any = None,
+    response_budget: Optional[int] = None,
+    pixel_dtype: Optional[str] = None,
 ) -> RolloutResult | DynamicRolloutResult:
     """Fetch one rollout result from ``channel``, assembling a GroupDelivery if needed.
 
@@ -389,7 +415,13 @@ def receive_rollout_result(
         and rollout_cfg.get("return_logprobs", None) is not None
         else not cfg.algorithm.recompute_logprobs
     )
-    assembled = assemble_group_payload(payload, return_logprobs)
+    assembled = assemble_group_payload(
+        payload,
+        return_logprobs,
+        processor=processor,
+        response_budget=response_budget,
+        pixel_dtype=pixel_dtype,
+    )
     assembled.group_id = result.group_id
     assembled.task_name = result.task_name
     verify = next(part.verify for part in payload.parts if part.last)

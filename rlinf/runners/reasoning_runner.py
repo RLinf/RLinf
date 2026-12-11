@@ -281,7 +281,10 @@ class ReasoningRunner:
             critic_checkpoint_path = os.path.join(self.cfg.runner.resume_dir, "critic")
             self.critic.load_checkpoint(critic_checkpoint_path).wait()
 
-        # load data
+        self._load_dataloader_checkpoint()
+
+    def _load_dataloader_checkpoint(self):
+        """Restore the driver dataloader state from ``resume_dir/data/data.pt``."""
         dataloader_local_path = os.path.join(self.cfg.runner.resume_dir, "data/data.pt")
         if os.path.exists(dataloader_local_path):
             dataloader_state_dict = torch.load(
@@ -296,8 +299,16 @@ class ReasoningRunner:
     def init_workers(self):
         if self.cfg.runner.resume_dir == "auto":
             checkpoints_dir = os.path.join(
-                self.cfg.runner.logger.log_path, "checkpoints"
+                self.cfg.runner.output_dir,
+                self.cfg.runner.experiment_name,
+                "checkpoints",
             )
+            if not os.path.exists(checkpoints_dir):
+                legacy_dir = os.path.join(
+                    self.cfg.runner.logger.log_path, "checkpoints"
+                )
+                if os.path.exists(legacy_dir):
+                    checkpoints_dir = legacy_dir
 
             checkpoint_steps = []
             if not os.path.exists(checkpoints_dir):

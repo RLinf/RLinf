@@ -7874,3 +7874,75 @@ def test_selective_gradient_checkpointing_ratios_and_safety():
     assert whole.llm.gradient_checkpointing is True
     assert whole.img.gradient_checkpointing is True
     assert mgr._logger.warning.called
+
+
+def test_fp32_head_zero_response_row_backward_and_non_float_sync_preserved():
+    from contextlib import nullcontext
+
+    from rlinf.hybrid_engines.fsdp.fp32_head import forward_chunked_fp32_head
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    class _ToyLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = nn.Embedding(16, 8)
+            self.lm_head = nn.Linear(8, 16, bias=False)
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+        def forward(self, input_ids, **_kwargs):
+            hidden = self.model(input_ids)
+            return (self.lm_head(hidden),)
+
+    model = _ToyLM()
+    empty_batch = {
+        "input_ids": [torch.tensor([1], dtype=torch.long)],
+        "response_mask": [torch.tensor([False], dtype=torch.bool)],
+        "rollout_topk_ids": [torch.zeros((0, 4), dtype=torch.long)],
+    }
+    lp_rows, ent_rows, head_rows = forward_chunked_fp32_head(
+        model,
+        empty_batch,
+        device=torch.device("cpu"),
+        temperature=1.0,
+        amp_context=nullcontext(),
+        activation_offload_context_fn=nullcontext,
+        collect_heads=True,
+    )
+    assert lp_rows[0].shape == (1,)
+    assert lp_rows[0].requires_grad is True
+    assert ent_rows[0].shape == (1,)
+    assert head_rows is not None and head_rows[0].shape == (0, 4)
+
+    lp_rows[0].sum().backward()
+    assert model.model.weight.grad is not None
+    assert model.lm_head.weight.grad is not None
+    assert model.model.weight.grad.abs().max().item() == 0.0
+    assert model.lm_head.weight.grad.abs().max().item() == 0.0
+
+    # send_hf_weights keeps integer buffers untouched even when matching fp32_modules.
+    sent_buffers: list[dict] = []
+
+    class _DummyHandle:
+        def wait(self):
+            return None
+
+    mgr = object.__new__(FSDPModelManager)
+    mgr.device = torch.device("cpu")
+    mgr.bucket_capacity = 1024 * 1024
+    mgr.send = lambda buf, *_a, **_kw: (sent_buffers.append(buf), _DummyHandle())[1]
+    mgr.send_hf_weights(
+        {
+            "model.visual.weight": torch.ones(2, 2, dtype=torch.bfloat16),
+            "model.visual.pos_idx": torch.tensor([0, 1], dtype=torch.int64),
+        },
+        dst_group_name="RolloutGroup",
+        dst_ranks=[(0, 0)],
+        dtype=torch.bfloat16,
+        cpu_offload=True,
+        fp32_modules=("visual",),
+    )
+    assert len(sent_buffers) == 1
+    assert sent_buffers[0]["model.visual.weight"].dtype == torch.float32
+    assert sent_buffers[0]["model.visual.pos_idx"].dtype == torch.int64

@@ -130,6 +130,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         # When False, exceptions in the immediately subsequent RPC surface through
         # wait() without killing the driver or silently pruning the rank.
         self._execution_fail_fast = True
+        self._default_fail_fast = True
         self._next_rank = 0
 
         self._data_io_ranks = None
@@ -178,6 +179,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         self._recovering_ranks = set()
         self._pending_recovery_ranks = set()
         self._execution_fail_fast = state.get("_execution_fail_fast", True)
+        self._default_fail_fast = state.get("_default_fail_fast", True)
         self._next_rank = state.get(
             "_next_rank",
             max((w.rank for w in self._workers), default=-1) + 1,
@@ -830,6 +832,15 @@ class WorkerGroup(Generic[WorkerClsType]):
         with self._membership_lock:
             self._failover = failover
 
+    def set_fail_fast_mode(self, fail_fast: bool):
+        """Set default fail-fast behavior for subsequent RPCs on this group.
+
+        When False, remote exceptions surface directly from ``.wait()`` without
+        sending ``SIGUSR1`` to the driver and without pruning failed ranks.
+        """
+        with self._membership_lock:
+            self._default_fail_fast = fail_fast
+
     def _scale_down_impl(self, ranks: list[int], force: bool = False) -> None:
         """Remove workers by rank without re-syncing liveness first.
 
@@ -962,7 +973,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         if ray.is_initialized():
             while time.monotonic() - start_time < 30:
                 try:
-                    ray.get_actor(actor_name)
+                    ray.get_actor(actor_name, namespace=Cluster.NAMESPACE)
                 except ValueError:
                     break
                 except Exception:
@@ -1480,7 +1491,9 @@ class WorkerGroupFunc:
                 )
 
                 execution_ranks = self._worker_group._execution_ranks
-                fail_fast = self._worker_group._execution_fail_fast
+                fail_fast = self._worker_group._execution_fail_fast and getattr(
+                    self._worker_group, "_default_fail_fast", True
+                )
                 if execution_ranks is None:
                     execution_ranks = sorted(
                         set(active_ranks) | set(pending_recovery_ranks)

@@ -227,7 +227,12 @@ class IncrementalEpisodeTokens:
         self.input_ids.extend(int(t) for t in response_ids)
         self.response_mask.extend([1] * count)
         self.response_positions.extend(range(start, start + count))
-        if token_logprobs is not None and len(token_logprobs) == count:
+        if token_logprobs is not None:
+            if len(token_logprobs) != count:
+                raise ValueError(
+                    "token_logprobs length must match response_ids length, got "
+                    f"{len(token_logprobs)} vs {count}."
+                )
             self.response_logprobs.extend(float(lp) for lp in token_logprobs)
         else:
             self.response_logprobs.extend([0.0] * count)

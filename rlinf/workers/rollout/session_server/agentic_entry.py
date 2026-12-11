@@ -825,10 +825,30 @@ class AgenticEntry:
             except ValueError as exc:
                 return None, (500, f"invalid engine top-K logprobs: {exc}")
             if self._return_logprob:
-                logprobs = token_lps if token_lps is not None else []
+                if len(output_ids) == 0 and token_lps is None:
+                    logprobs = []
+                elif token_lps is None or len(token_lps) != len(output_ids):
+                    return None, (
+                        500,
+                        "engine omitted or mismatched output_token_logprobs "
+                        f"(got {None if token_lps is None else len(token_lps)}, "
+                        f"expected {len(output_ids)})",
+                    )
+                else:
+                    logprobs = token_lps
         elif self._return_logprob:
-            token_logprobs = meta_info.get("output_token_logprobs") or []
-            logprobs = [float(item[0]) for item in token_logprobs]
+            token_logprobs = meta_info.get("output_token_logprobs")
+            if len(output_ids) == 0 and token_logprobs is None:
+                logprobs = []
+            elif token_logprobs is None or len(token_logprobs) != len(output_ids):
+                return None, (
+                    500,
+                    "engine omitted or mismatched output_token_logprobs "
+                    f"(got {None if token_logprobs is None else len(token_logprobs)}, "
+                    f"expected {len(output_ids)})",
+                )
+            else:
+                logprobs = [float(item[0]) for item in token_logprobs]
 
         output_text = result.get("text")
         raw_prompt_tokens = meta_info.get("prompt_tokens")

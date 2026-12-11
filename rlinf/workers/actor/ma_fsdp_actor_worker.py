@@ -320,15 +320,36 @@ class MAFSDPActor(FSDPActor):
         lengths = list(map(len, rows))
         idx_starts, idx_ends = [0] * len(rows), lengths
         multi_modal_inputs = {}
-        if "multi_modal_inputs" in m_batch:
-            valid_mm = [
-                inputs for inputs in m_batch["multi_modal_inputs"] if inputs is not None
-            ]
+        raw_mm_list = m_batch.get("multi_modal_inputs")
+        if raw_mm_list is not None:
+            valid_mm = [inputs for inputs in raw_mm_list if inputs is not None]
             if valid_mm:
-                for key in valid_mm[0]:
-                    multi_modal_inputs[key] = torch.cat(
-                        [inputs[key] for inputs in valid_mm], dim=0
-                    ).to(device)
+                all_mm_keys = list(
+                    dict.fromkeys(k for inputs in valid_mm for k in inputs)
+                )
+                for key in all_mm_keys:
+                    if key == "mm_token_type_ids":
+                        continue
+                    tensors = [inputs[key] for inputs in valid_mm if key in inputs]
+                    if tensors:
+                        multi_modal_inputs[key] = torch.cat(tensors, dim=0).to(device)
+                if "mm_token_type_ids" in all_mm_keys:
+                    mm_type_rows = [
+                        (
+                            inputs["mm_token_type_ids"].to(device)
+                            if inputs is not None and "mm_token_type_ids" in inputs
+                            else torch.zeros(length, dtype=torch.long, device=device)
+                        )
+                        for inputs, length in zip(raw_mm_list, lengths)
+                    ]
+                    if self.enable_dynamic_batch_size:
+                        multi_modal_inputs["mm_token_type_ids"] = torch.cat(
+                            mm_type_rows, dim=0
+                        ).unsqueeze(0)
+                    else:
+                        multi_modal_inputs["mm_token_type_ids"] = (
+                            batch_pad_to_fixed_len(mm_type_rows, max(lengths), 0)
+                        )
         if self.enable_dynamic_batch_size:
             input_ids, position_ids, attention_mask = pack_fsdp_input(
                 rows,
@@ -488,6 +509,7 @@ class MAFSDPActor(FSDPActor):
         device = self.torch_platform.current_device()
         can_use_fp32_head = (
             self._use_fp32_head
+            and not self.enable_dynamic_batch_size
             and hasattr(self.model, "model")
             and hasattr(self.model, "get_output_embeddings")
             and self.model.get_output_embeddings() is not None

@@ -498,6 +498,7 @@ class EmbodiedEnvToolWorker(ToolWorker):
         self._backend_factory = backend_factory
 
         self._sessions: dict[str, _ActiveEnvSession] = {}
+        self._cancelled_sessions: set[str] = set()
         self._idle_slots: list[_SubprocessEnvSlot] = []
         self._slot_counter = 0
         self._slots_lock = threading.Lock()
@@ -553,6 +554,13 @@ class EmbodiedEnvToolWorker(ToolWorker):
         self.output_channel = output_channel
 
     def start_server(self) -> None:
+        if self._backend_factory is None:
+            try:
+                from rlinf.envs.sim.libero.libero_env import _init_libero
+
+                _init_libero()
+            except Exception:
+                pass
         loop = asyncio.get_running_loop()
         self._worker_route_key = f"worker-{self._rank}"
         self._semaphore = asyncio.Semaphore(self._max_concurrent_envs)
@@ -645,6 +653,18 @@ class EmbodiedEnvToolWorker(ToolWorker):
         try:
             backend = self._create_backend(spec)
             initial_obs = await self._run_in_executor(backend.open)
+            if request.session_id in self._cancelled_sessions:
+                self._cancelled_sessions.discard(request.session_id)
+                try:
+                    await self._run_in_executor(backend.close)
+                except Exception:
+                    pass
+                if self._semaphore is not None:
+                    self._semaphore.release()
+                return ToolChannelResponse(
+                    success=False,
+                    result=f"session {request.session_id!r} cancelled before start completed",
+                )
             self._sessions[request.session_id] = _ActiveEnvSession(backend=backend)
             result = dict(initial_obs)
             if self._worker_route_key is not None:
@@ -694,7 +714,15 @@ class EmbodiedEnvToolWorker(ToolWorker):
     ) -> ToolChannelResponse:
         session = self._sessions.pop(request.session_id, None)
         if session is None:
+            # Record cancellation in case session_start is still opening in the
+            # executor; cap set size defensively against unbounded growth.
+            if len(self._cancelled_sessions) > max(
+                self._max_concurrent_envs * 16, 1024
+            ):
+                self._cancelled_sessions.clear()
+            self._cancelled_sessions.add(request.session_id)
             return ToolChannelResponse(success=True, result={"closed": False})
+        self._cancelled_sessions.discard(request.session_id)
         try:
             async with session.lock:
                 await self._run_in_executor(session.backend.close)

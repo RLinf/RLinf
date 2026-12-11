@@ -919,3 +919,142 @@ class TestSGLangContentHashHook:
             is_rl_weight_sync=True,
         )
         assert merged_override["trust_mm_content_hashes"] is False
+
+
+def test_non_multimodal_assembly_preserves_topk_without_return_logprobs():
+    from rlinf.workers.rollout.session_server.assembly import assemble_group_payload
+    from rlinf.workers.rollout.session_server.payload import GroupPayload, PayloadPart
+
+    payload = GroupPayload(
+        group_id=7,
+        parts=[
+            PayloadPart(
+                group_id=7,
+                traj_index=0,
+                turn_index=0,
+                input_ids=[1, 2],
+                output_ids=[3, 4, 5],
+                logprobs=None,
+                version_start=0,
+                weight_version=0,
+                finish_reason={"type": "stop"},
+                topk_ids=[[3, 6], [4, 7], [5, 8]],
+                topk_logprobs=[[-0.2, -1.5], [-0.3, -1.4], [-0.4, -1.3]],
+            ),
+            PayloadPart(
+                group_id=7,
+                traj_index=0,
+                turn_index=1,
+                input_ids=[],
+                output_ids=[],
+                logprobs=None,
+                version_start=0,
+                weight_version=0,
+                finish_reason={},
+                last=True,
+                rewards=[1.0],
+                verdicts={
+                    0: {
+                        "kept_lens": {0: 2},
+                        "continues_prev": {0: False},
+                        "is_end": {0: True},
+                    }
+                },
+            ),
+        ],
+    )
+    res = assemble_group_payload(payload, return_logprobs=False)
+    assert res.rollout_logprobs is None
+    assert res.rollout_topk_ids == [[[3, 6], [4, 7]]]
+    assert res.rollout_topk_logprobs == [[[-0.2, -1.5], [-0.3, -1.4]]]
+
+
+def test_vlm_agent_loop_cancel_during_session_start_closes_env_and_removes_key():
+    from rlinf.agents.embodied.env_tool_worker import EmbodiedEnvToolWorker
+    from rlinf.agents.embodied.vlm_agent_loop import EmbodiedVLMAgentLoopWorker
+    from rlinf.agents.tool_call.schema import ToolChannelResponse
+    from rlinf.workers.agent.agent_loop import SessionBinding
+
+    async def _run():
+        start_entered = asyncio.Event()
+        release_start = asyncio.Event()
+        tool_requests: list[tuple[str, str | None]] = []
+        removed_keys: list[str] = []
+
+        class _Done:
+            def __init__(self, value=None):
+                self._value = value
+
+            async def async_wait(self):
+                return self._value
+
+        class _FakeInputChannel:
+            def put(self, req, **kwargs):
+                tool_requests.append((req.request_type, kwargs.get("key")))
+                return _Done()
+
+        class _FakeOutputChannel:
+            def __init__(self):
+                self._calls = 0
+
+            def get(self, key, **_kwargs):
+                del key
+                self._calls += 1
+                call_idx = self._calls
+
+                class _Waiter:
+                    async def async_wait(self):
+                        if call_idx == 1:
+                            start_entered.set()
+                            await release_start.wait()
+                            return ToolChannelResponse(
+                                success=True,
+                                result={
+                                    "worker_route_key": "worker-0",
+                                    "instruction": "pick up bowl",
+                                    "state": {},
+                                    "image_data": [],
+                                    "done": False,
+                                },
+                            )
+                        return ToolChannelResponse(
+                            success=True, result={"closed": True}
+                        )
+
+                return _Waiter()
+
+            def remove_key(self, key, **_kwargs):
+                removed_keys.append(key)
+                return _Done()
+
+        agent = EmbodiedVLMAgentLoopWorker.__new__(EmbodiedVLMAgentLoopWorker)
+        agent.session_proxy = object()
+        agent.tokenizer = type("Tok", (), {"eos_token_id": 2})()
+        agent.tool_name_map = {EmbodiedEnvToolWorker.TOOL_NAME: "embodied_env"}
+        agent.tool_channel_info_map = {
+            "embodied_env": type("Info", (), {"input_channel": _FakeInputChannel()})()
+        }
+        agent.tool_worker_output_channel = _FakeOutputChannel()
+        agent.log_warning = lambda *_a, **_kw: None
+
+        binding = SessionBinding(
+            group_id=1,
+            traj_index=0,
+            session_id="sess-cancel-1",
+        )
+        task = asyncio.create_task(agent.run_session_trajectory(binding, [], {}))
+        await start_entered.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        release_start.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert tool_requests == [
+            ("session_start", None),
+            ("session_end", "worker-0"),
+        ]
+        assert len(removed_keys) == 1
+        assert removed_keys[0].startswith("sess-cancel-1-")
+
+    asyncio.run(_run())

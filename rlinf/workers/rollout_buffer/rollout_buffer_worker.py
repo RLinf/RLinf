@@ -725,9 +725,6 @@ class RolloutBufferWorker(Worker):
                 _PERSIST_FILE_SUFFIX
             ):
                 candidate_files.append(full_path)
-        if not candidate_files:
-            return
-
         restored = 0
         skipped_stale = 0
         skipped_equal_reward = 0

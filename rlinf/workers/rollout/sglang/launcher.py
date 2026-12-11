@@ -537,6 +537,8 @@ def _get_active_ranks(worker_group) -> list[int]:
 
 def _set_failover(worker_group, failover: bool) -> bool:
     prev = getattr(worker_group, "_failover", True)
+    if hasattr(worker_group, "set_fail_fast_mode"):
+        worker_group.set_fail_fast_mode(failover)
     if hasattr(worker_group, "set_failover_mode"):
         worker_group.set_failover_mode(failover)
     return prev

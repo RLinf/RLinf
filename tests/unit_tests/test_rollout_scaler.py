@@ -1060,3 +1060,59 @@ class TestRolloutScalerAndAsyncAgentRunner:
 
         with pytest.raises(ValueError, match="scale_out"):
             RolloutScaleRequest.from_dict({"action": "restart"})
+
+    def test_without_failover_toggles_fail_fast_and_wait_actor_detects_unexpected_exit(
+        self,
+    ):
+        from rlinf.elastic.rollout_scaler import without_failover
+
+        class _RealLikeGroup:
+            def __init__(self):
+                self._failover = True
+                self._default_fail_fast = True
+
+            def set_failover_mode(self, failover: bool):
+                self._failover = failover
+
+            def set_fail_fast_mode(self, fail_fast: bool):
+                self._default_fail_fast = fail_fast
+
+        grp = _RealLikeGroup()
+        with without_failover(grp):
+            assert grp._failover is False
+            assert grp._default_fail_fast is False
+        assert grp._failover is True
+        assert grp._default_fail_fast is True
+
+        # _wait_actor must fail loudly if a watched resident worker exits cleanly.
+        runner, _ = _build_runner_with_scaler()
+
+        class _NeverDone:
+            def done(self):
+                return False
+
+            def wait(self):
+                return None
+
+        class _ExitedCleanly:
+            _func_name = "run_continuously"
+
+            def done(self):
+                return True
+
+            def wait(self):
+                return [None]
+
+        with pytest.raises(RuntimeError, match="exited unexpectedly"):
+            runner._wait_actor(_NeverDone(), [_ExitedCleanly()])
+
+        # _wait_actor must also surface failures from transient handles (release_batch).
+        class _FailedTransient:
+            def done(self):
+                return True
+
+            def wait(self):
+                raise RuntimeError("drop limit exceeded")
+
+        with pytest.raises(RuntimeError, match="drop limit exceeded"):
+            runner._wait_actor(_NeverDone(), [], transient_handles=[_FailedTransient()])

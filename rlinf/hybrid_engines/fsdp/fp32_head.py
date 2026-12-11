@@ -189,6 +189,9 @@ def response_logprobs_from_hidden(
     log_probs = hidden.new_zeros(response_index.shape, dtype=torch.float32)
     entropy = hidden.new_zeros(response_index.shape, dtype=torch.float32)
     if not bool(valid.any()):
+        if torch.is_grad_enabled() and (hidden.requires_grad or weight.requires_grad):
+            zero_anchor = hidden.float().sum() * 0.0 + weight.float().sum() * 0.0
+            log_probs = log_probs + zero_anchor
         return log_probs, entropy
 
     batch_index = torch.arange(hidden.shape[0], device=hidden.device)[:, None]
@@ -238,6 +241,9 @@ def response_logprobs_and_heads_from_hidden(
         (*response_index.shape, k), dtype=torch.float32
     )
     if not bool(valid.any()):
+        if torch.is_grad_enabled() and (hidden.requires_grad or weight.requires_grad):
+            zero_anchor = hidden.float().sum() * 0.0 + weight.float().sum() * 0.0
+            log_probs = log_probs + zero_anchor
         return log_probs, entropy, train_head_log_probs
 
     batch_index = torch.arange(hidden.shape[0], device=hidden.device)[:, None]
@@ -318,9 +324,23 @@ def forward_chunked_fp32_head(
             lm_weight = lm_head.weight
             if resp_pos.numel() == 0:
                 sel_lp = hidden.new_zeros((1, 0), dtype=torch.float32)
+                if torch.is_grad_enabled() and (
+                    hidden.requires_grad or lm_weight.requires_grad
+                ):
+                    # Keep both backbone hidden states and lm_head.weight in the
+                    # autograd graph so all-masked / DP-padded rows still run
+                    # backward() with exact zero grads and trigger FSDP2 hooks.
+                    zero_anchor = (
+                        hidden.float().sum() * 0.0 + lm_weight.float().sum() * 0.0
+                    )
+                    sel_lp = sel_lp + zero_anchor
                 sel_ent = hidden.new_zeros((1, 0), dtype=torch.float32)
                 if train_head_rows is not None:
-                    k = int(topk_ids_list[idx].shape[-1])
+                    k = (
+                        int(topk_ids_list[idx].shape[-1])
+                        if topk_ids_list[idx].ndim == 2
+                        else 0
+                    )
                     return (
                         sel_lp,
                         sel_ent,
@@ -369,6 +389,8 @@ def forward_chunked_fp32_head(
         if resp_pos.numel() > 0:
             seq_lp[resp_pos] = sel_lp[0]
             seq_ent[resp_pos] = sel_ent[0]
+        elif sel_lp.requires_grad:
+            seq_lp = seq_lp + sel_lp.sum()
         if train_head_rows is not None and sel_head is not None:
             train_head_rows.append(sel_head[0])
 

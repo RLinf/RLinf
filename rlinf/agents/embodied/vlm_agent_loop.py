@@ -48,6 +48,17 @@ from rlinf.workers.agent.agent_loop import (
 )
 from rlinf.workers.rollout.session_server.proxy import SessionDiscardedError
 
+try:
+    from aiohttp import ClientError as _AiohttpClientError
+except ImportError:
+    _AiohttpClientError = ()  # type: ignore[assignment]
+
+_TRANSIENT_GENERATE_ERRORS: tuple[type[BaseException], ...] = (
+    (asyncio.TimeoutError, TimeoutError, OSError, _AiohttpClientError)
+    if _AiohttpClientError
+    else (asyncio.TimeoutError, TimeoutError, OSError)
+)
+
 
 class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
     """Async multi-turn VLM-as-Policy agent loop on top of SessionServer.
@@ -238,18 +249,23 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
 
         env_started = False
         env_route_key: Optional[str] = None
+        inflight_start_task: Optional[asyncio.Task[ToolChannelResponse]] = None
+        inflight_step_task: Optional[asyncio.Task[ToolChannelResponse]] = None
         kept_lens: dict[int, int] = {}
         is_end: dict[int, bool] = {}
         reward = 0.0
+        invalid_action = False
         episode_success = False
         episode_grasped = False
         episode_lifted = False
         stagnated = False
 
         try:
-            start_resp = await self._call_env_tool(
-                env_session_id, "session_start", spec
+            inflight_start_task = asyncio.create_task(
+                self._call_env_tool(env_session_id, "session_start", spec)
             )
+            start_resp = await asyncio.shield(inflight_start_task)
+            inflight_start_task = None
             if not start_resp.success:
                 raise GroupDiscarded(f"env_session_start_failed: {start_resp.result}")
             env_started = True
@@ -318,6 +334,15 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                         )
                         raise GroupDiscarded(f"generate_http_{exc.status}") from exc
                     raise
+                except _TRANSIENT_GENERATE_ERRORS as exc:
+                    self.log_warning(
+                        f"Discarding group {binding.group_id} "
+                        f"(traj {binding.traj_index}, turn {turn_index}) after "
+                        f"transient generate transport/timeout error: {exc!r}"
+                    )
+                    raise GroupDiscarded(
+                        f"generate_transport_error_{type(exc).__name__}"
+                    ) from exc
 
                 output_ids = list(gen_resp["output_ids"])
                 finish_reason = gen_resp.get("finish_reason") or {}
@@ -343,15 +368,20 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                     action = parse_action(parsed_text, self._schema)
                 except InvalidAction:
                     is_end[turn_index] = True
+                    invalid_action = True
                     reward = 0.0
                     break
 
-                step_resp = await self._call_env_tool(
-                    env_session_id,
-                    "execute",
-                    {"action": action},
-                    route_key=env_route_key,
+                inflight_step_task = asyncio.create_task(
+                    self._call_env_tool(
+                        env_session_id,
+                        "execute",
+                        {"action": action},
+                        route_key=env_route_key,
+                    )
                 )
+                step_resp = await asyncio.shield(inflight_step_task)
+                inflight_step_task = None
                 if not step_resp.success:
                     raise GroupDiscarded(f"env_step_failed: {step_resp.result}")
 
@@ -374,6 +404,30 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                     state = step_result["state"]
                     image_data = list(step_result["image_data"])
         finally:
+            if inflight_start_task is not None:
+                try:
+                    start_resp = await asyncio.wait_for(
+                        asyncio.shield(inflight_start_task), timeout=30.0
+                    )
+                    if start_resp.success:
+                        env_started = True
+                        if isinstance(start_resp.result, dict):
+                            env_route_key = start_resp.result.get("worker_route_key")
+                except Exception:
+                    inflight_start_task.cancel()
+                    inflight_start_task.add_done_callback(
+                        lambda t: None if t.cancelled() else t.exception()
+                    )
+            if inflight_step_task is not None:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(inflight_step_task), timeout=30.0
+                    )
+                except Exception:
+                    inflight_step_task.cancel()
+                    inflight_step_task.add_done_callback(
+                        lambda t: None if t.cancelled() else t.exception()
+                    )
             if env_started:
                 try:
                     await asyncio.wait_for(
@@ -390,30 +444,51 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                     self.log_warning(
                         f"Closing embodied_env session {env_session_id} failed: {exc!r}"
                     )
+            out_channel = getattr(self, "tool_worker_output_channel", None)
+            if out_channel is not None and hasattr(out_channel, "remove_key"):
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(
+                            out_channel.remove_key(
+                                env_session_id, async_op=True
+                            ).async_wait()
+                        ),
+                        timeout=5.0,
+                    )
+                except Exception:
+                    pass
 
         if not kept_lens:
             raise GroupDiscarded("embodied_episode_zero_turns")
 
+        num_turns = len(kept_lens)
         close_fields: dict[str, Any] = {"kept_lens": kept_lens, "is_end": is_end}
+        extra_fields_train: dict[str, list[float]] = {
+            "episode_success": [1.0 if episode_success else 0.0] * num_turns,
+        }
         if self._enable_milestone_verifier:
-            num_turns = len(kept_lens)
-            reward = compute_milestone_episode_reward(
-                success=episode_success,
-                grasped=episode_grasped,
-                lifted=episode_lifted,
-                num_turns=num_turns,
-                grasp_reward=self._grasp_reward,
-                lift_reward=self._lift_reward,
-                efficiency_alpha=self._efficiency_alpha,
-                efficiency_budget_turns=self._efficiency_budget_turns,
-            )
+            if invalid_action and not episode_success:
+                reward = 0.0
+            else:
+                reward = compute_milestone_episode_reward(
+                    success=episode_success,
+                    grasped=episode_grasped,
+                    lifted=episode_lifted,
+                    num_turns=num_turns,
+                    grasp_reward=self._grasp_reward,
+                    lift_reward=self._lift_reward,
+                    efficiency_alpha=self._efficiency_alpha,
+                    efficiency_budget_turns=self._efficiency_budget_turns,
+                )
             # SessionServer validates one value per trained turn at /close and
             # assembly takes values[-1] when merging a multimodal trajectory.
-            close_fields["extra_fields_train"] = {
-                "episode_success": [1.0 if episode_success else 0.0] * num_turns,
-                "milestone_grasped": [1.0 if episode_grasped else 0.0] * num_turns,
-                "milestone_lifted": [1.0 if episode_lifted else 0.0] * num_turns,
-                "stagnated": [1.0 if stagnated else 0.0] * num_turns,
-            }
+            extra_fields_train.update(
+                {
+                    "milestone_grasped": [1.0 if episode_grasped else 0.0] * num_turns,
+                    "milestone_lifted": [1.0 if episode_lifted else 0.0] * num_turns,
+                    "stagnated": [1.0 if stagnated else 0.0] * num_turns,
+                }
+            )
+        close_fields["extra_fields_train"] = extra_fields_train
 
         return None, close_fields, float(reward)

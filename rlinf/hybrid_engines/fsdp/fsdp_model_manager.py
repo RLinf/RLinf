@@ -987,7 +987,11 @@ class FSDPModelManager:
                     tensor = tensor.full_tensor()
                 if not dst_ranks:
                     continue
-                if fp32_modules and any(mod in name for mod in fp32_modules):
+                if (
+                    fp32_modules
+                    and tensor.is_floating_point()
+                    and any(mod in name for mod in fp32_modules)
+                ):
                     tensor = tensor.to(torch.float32)
                 elif dtype is not None and tensor.is_floating_point():
                     tensor = tensor.to(dtype)

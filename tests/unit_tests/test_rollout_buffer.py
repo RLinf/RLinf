@@ -1922,3 +1922,19 @@ def test_rollout_buffer_worker_update_capacity():
     assert result == (9, 6)
     assert worker.buffer.max_inflight_groups == 9
     assert worker.buffer.max_buffered_groups == 6
+
+
+def test_restore_prunes_orphan_payloads_when_no_meta_files_remain():
+    async def _run():
+        with tempfile.TemporaryDirectory() as persist_dir:
+            payloads_dir = os.path.join(persist_dir, "payloads")
+            os.makedirs(payloads_dir, exist_ok=True)
+            orphan = os.path.join(payloads_dir, "payload_orphan.pt")
+            with open(orphan, "wb") as f:
+                f.write(b"stale-bytes")
+            worker = _make_worker(rollout_batch_size=1, persist_dir=persist_dir)
+            await worker.set_loaded_versions({0: 0})
+            await worker._restore_persisted_groups()
+            assert not os.path.exists(orphan)
+
+    asyncio.run(_run())
