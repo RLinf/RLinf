@@ -5047,7 +5047,8 @@ def test_async_runner_eval_close_cannot_replace_training_close(results):
     runner.metric_logger.finish.assert_not_called()
 
 
-def test_async_env_setup_stop_and_eval_close_are_cooperative():
+@pytest.mark.parametrize("failure_timing", [None, "during_close", "before_close"])
+def test_async_env_setup_stop_and_eval_close_are_cooperative(failure_timing):
     class Device:
         supports_cooperative_stop = True
 
@@ -5077,22 +5078,36 @@ def test_async_env_setup_stop_and_eval_close_are_cooperative():
         worker._init_env = Mock()
         entered, release = threading.Event(), threading.Event()
         train, evaluation = Device(), Device()
+        setup_error = RuntimeError("setup failed after creating environments")
 
         def setup():
             entered.set()
             assert release.wait(3)
             worker.env_list, worker.eval_env_list = [train], [evaluation]
+            if failure_timing:
+                raise setup_error
 
         worker._setup_envs = setup
         init = asyncio.create_task(worker.init_worker())
         assert await asyncio.to_thread(entered.wait, 2)
+        if failure_timing == "before_close":
+            release.set()
+            with pytest.raises(RuntimeError) as exc:
+                await init
+            assert exc.value is setup_error
+            assert worker._setup_future is None
         stop = asyncio.create_task(worker.close_train_envs())
         closes = [asyncio.create_task(worker.close_eval_envs()) for _ in range(2)]
         await asyncio.sleep(0)
         assert worker._train_stop_requested and worker.should_stop
-        assert not stop.done() and not any(c.done() for c in closes)
+        if failure_timing != "before_close":
+            assert not stop.done() and not any(c.done() for c in closes)
         release.set()
-        await asyncio.wait_for(asyncio.gather(init, stop, *closes), 2)
+        results = await asyncio.wait_for(
+            asyncio.gather(init, stop, *closes, return_exceptions=True), 2
+        )
+        assert results == [setup_error if failure_timing else None, True, True, True]
+        assert worker._setup_future is None
         assert await worker.close_eval_envs()
         assert (train.stops, train.closes, evaluation.stops, evaluation.closes) == (
             1,

@@ -7046,11 +7046,14 @@ def test_env_worker_close_eval_envs_closes_all_stages_and_keeps_active_future():
 
     worker = object.__new__(EnvWorker)
     worker.eval_env_list = [
-        SimpleNamespace(close=fail_close),
-        SimpleNamespace(close=lambda: closed.append("stage1")),
+        SimpleNamespace(supports_cooperative_stop=True, close=fail_close),
+        SimpleNamespace(
+            supports_cooperative_stop=True, close=lambda: closed.append("stage1")
+        ),
     ]
     worker.should_stop = False
     worker._eval_future = None
+    worker._setup_future = worker._eval_stop_task = None
     worker._logger = logging.getLogger("eval-close-stages-test")
     worker._stacklevel = 1
 

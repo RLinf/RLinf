@@ -91,7 +91,11 @@ class AsyncEnvWorker(EnvWorker):
             self._setup_future = asyncio.get_running_loop().run_in_executor(
                 None, self._setup_envs
             )
-            await asyncio.shield(self._setup_future)
+            try:
+                await asyncio.shield(self._setup_future)
+            finally:
+                if self._setup_future.done():
+                    self._setup_future = None
         else:
             self._setup_envs()
         self._envs_ready = True
@@ -177,7 +181,7 @@ class AsyncEnvWorker(EnvWorker):
     async def close_train_envs(self) -> bool | None:
         self._train_stop_requested = True
         if self._setup_future is not None:
-            await asyncio.shield(self._setup_future)
+            await asyncio.wait([self._setup_future])
         if not self.env_list:
             return None
         if not self._can_stop_train():

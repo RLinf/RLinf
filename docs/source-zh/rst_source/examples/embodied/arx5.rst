@@ -248,7 +248,7 @@ ARX X5
 
       **2. 配置并启动 DAgger**
 
-      在 ``examples/embodiment/config/realworld_dual_arx5_dagger_openpi.yaml`` 中填写 CAN 接口、相机路径和 ``camera_rotations``\ 。checkpoint、归一化统计和任务描述需与 SFT 一致。如果 SFT 模型使用 state，在下方命令中追加 ``actor.model.openpi.discrete_state_input=true``\ ，推理端会沿用该设置。
+      在 GPU 主机的 ``examples/embodiment/config/realworld_dual_arx5_dagger_openpi.yaml`` 中填写 CAN 接口、相机路径和 ``camera_rotations``\ 。checkpoint、归一化统计和任务描述需与 SFT 一致。如果 SFT 开启了离散状态输入（``discrete_state_input=true``），在下方命令中追加 ``actor.model.openpi.discrete_state_input=true``\ ，推理端会沿用该设置。
 
       在 GPU 主机执行，将示例路径和任务描述替换为对应的 SFT 配置：
 
@@ -276,7 +276,7 @@ ARX X5
 
          已完成回合每采集 1,000 步回传一轮，按 **X** 或等待再次按 **B** 时不会立即回传，回传期间控制可能短暂暂停。按 Ctrl+C 退出前，先确认所需回合已写入 ``<log_dir>/online_lerobot/``\ ，尚未回传的回合可能丢失。
 
-      默认只保留成功且至少包含 20 步人工接管的回合，训练只使用非 padding 帧全部由人工接管的动作块。累积 2,000 个合格训练样本后开始训练，每 20 个训练步同步权重并保存 checkpoint。样本数见 ``train/lerobot_dataset/logical_samples``\ ，它按动作窗口计数，不等于采集的原始帧数。
+      默认只保留成功且至少包含 20 步人工接管的回合，训练只使用非 padding 帧全部由人工接管的动作块。累积 2,000 个合格训练样本后开始训练，每 20 个训练步同步权重并保存 checkpoint。
 
       .. dropdown:: 持续接管设置
 

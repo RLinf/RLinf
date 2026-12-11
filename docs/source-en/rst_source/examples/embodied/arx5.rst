@@ -248,7 +248,7 @@ Setup and Run
 
       **2. Configure and launch DAgger**
 
-      Set the CAN ports, camera paths, and ``camera_rotations`` in ``examples/embodiment/config/realworld_dual_arx5_dagger_openpi.yaml``. Match the checkpoint, normalization statistics, and task description to SFT. If the SFT model uses state, append ``actor.model.openpi.discrete_state_input=true`` to the command below; inference inherits this setting.
+      On the GPU host, set the CAN ports, camera paths, and ``camera_rotations`` in ``examples/embodiment/config/realworld_dual_arx5_dagger_openpi.yaml``. Match the checkpoint, normalization statistics, and task description to SFT. If SFT used ``discrete_state_input=true``, append ``actor.model.openpi.discrete_state_input=true`` to the command below; inference inherits this setting.
 
       On the GPU host, replace the example paths and prompt with those of your SFT run:
 
@@ -276,7 +276,7 @@ Setup and Run
 
          Completed episodes flush every 1,000 action steps rather than immediately after **X** or while waiting for **B**, and flushing can briefly pause arm control. Before pressing Ctrl+C, confirm the episodes you need appear in ``<log_dir>/online_lerobot/``; unflushed episodes may be lost.
 
-      Only successful episodes with at least 20 human-intervened steps are retained. Training uses action chunks whose non-padding frames are all human-intervened. It starts at 2,000 eligible samples and syncs weights and saves a checkpoint every 20 training steps. The sample count, ``train/lerobot_dataset/logical_samples``, counts action windows rather than raw collected frames.
+      Only successful episodes with at least 20 human-intervened steps are retained. Training uses action chunks whose non-padding frames are all human-intervened. It starts at 2,000 eligible samples and syncs weights and saves a checkpoint every 20 training steps.
 
       .. dropdown:: Smooth intervention settings
 

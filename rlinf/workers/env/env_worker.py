@@ -1610,7 +1610,7 @@ class EnvWorker(Worker):
     async def close_eval_envs(self) -> bool | None:
         self.should_stop = True
         if self._setup_future is not None:
-            await asyncio.shield(self._setup_future)
+            await asyncio.wait([self._setup_future])
         if not self.eval_env_list:
             return None
         if not self.supports_cooperative_stop():
