@@ -3,6 +3,8 @@
 
 动态调度（Dynamic Scheduling）在训练运行期根据系统各组件（actor / rollout / inference）的实时状态，秒级动态调整与迁移资源，以提升整体吞吐与资源利用率。它依托于 Megatron-LM 的在线扩缩容能力（秒级扩缩）与 SGLang/vLLM 的请求迁移功能，在不终止训练的前提下弹性重分配集群中的 GPU 资源。
 
+如需通用调度器层的运行期 worker 组扩缩容、动态加节点与故障容错能力，见 :doc:`elastic_scaling`。
+
 .. warning::
 
    **旧版环境前置要求**：动态调度依赖独立的 **Megatron-LM 0.11** 分支与外部预编译重分片包（``params_resharding_release``），不兼容默认 ``rlinf install agentic`` 环境（安装 Megatron-LM 0.18）。可运行的参考配置见 ``examples/reasoning/config/math/qwen2.5-1.5b-grpo-megatron-dynamic.yaml``\ （配好下方前置依赖后，运行 ``rlinf train qwen2.5-1.5b-grpo-megatron-dynamic`` 启动）。

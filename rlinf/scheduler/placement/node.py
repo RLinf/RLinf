@@ -82,12 +82,6 @@ class NodePlacementStrategy(PlacementStrategy):
             self._node_group_labels = [str(node_group_label)]
         self._placement_strategy = "NODE"
 
-        self._logger.info("")
-        self._logger.info(
-            f"Using node placement with node ranks: {self._node_ranks}, "
-            f"node groups: {self._node_group_labels or [NodeGroupInfo.NODE_PLACEMENT_GROUP_LABEL]}."
-        )
-
     def _resolve_node_groups(self, cluster: Cluster) -> list[NodeGroupInfo]:
         """Resolve user-specified node groups against the cluster."""
         if not self._node_group_labels:
@@ -114,12 +108,14 @@ class NodePlacementStrategy(PlacementStrategy):
         self,
         cluster: Cluster,
         isolate_accelerator: bool = True,
+        worker_group_name: Optional[str] = None,
     ) -> list[Placement]:
         """Generate a list of placements based on the node placement strategy.
 
         Args:
             cluster (Cluster): The cluster object containing information about the nodes and hardware.
             isolate_accelerator (bool): Whether accelerators not allocated to a worker will *not* be visible to the worker (by settings envs like CUDA_VISIBLE_DEVICES). Defaults to True.
+            worker_group_name (Optional[str]): Worker-group name used for placement logging.
 
         Returns:
             List[Placement]: A list of Placement objects representing the placements of processes.
@@ -127,6 +123,13 @@ class NodePlacementStrategy(PlacementStrategy):
         """
         placements: list[Placement] = []
         node_groups = self._resolve_node_groups(cluster)
+        log_prefix = self._format_worker_group_prefix(worker_group_name)
+
+        self._logger.info("")
+        self._logger.info(
+            f"{log_prefix}Using node placement with node ranks: {self._node_ranks}, "
+            f"node groups: {self._node_group_labels or [NodeGroupInfo.NODE_PLACEMENT_GROUP_LABEL]}."
+        )
 
         # Flatten node ranks in the order of the provided node groups
         flat_nodes: list[tuple[int, str]] = []
@@ -200,6 +203,8 @@ class NodePlacementStrategy(PlacementStrategy):
                 placement.cluster_node_rank
             ]
 
-        self._logger.info(f"Generated {len(placements)} placements: {placements}.")
+        self._logger.info(
+            f"{log_prefix}Generated {len(placements)} placements: {placements}."
+        )
 
         return placements

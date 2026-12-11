@@ -3646,10 +3646,18 @@ def _validate_importance_sampling_cfg(
     )
 
 
-def _validate_loss_agg_cfg(algorithm_cfg: DictConfig) -> None:
-    """Validate ``algorithm.loss_agg_func`` and ``loss_agg_norm_constant``."""
+def _validate_loss_agg_cfg(
+    algorithm_cfg: DictConfig,
+    critic_cfg: Optional[DictConfig] = None,
+    task_type: Optional[str] = None,
+) -> None:
+    """Validate ``algorithm.loss_agg_func``, ``loss_agg_norm_constant``, and loss scaling."""
     from rlinf.algorithms.registry import get_loss_agg_func
-    from rlinf.utils.utils import validate_positive_norm_constant
+    from rlinf.utils.utils import (
+        masked_mean,
+        validate_positive_norm_constant,
+        validate_valid_token_scale_cfg,
+    )
 
     norm_constant = algorithm_cfg.get("loss_agg_norm_constant", None)
     if norm_constant is not None:
@@ -3657,10 +3665,29 @@ def _validate_loss_agg_cfg(algorithm_cfg: DictConfig) -> None:
             norm_constant, "algorithm.loss_agg_norm_constant"
         )
 
+    use_valid_token_scale = validate_valid_token_scale_cfg(algorithm_cfg)
+    if use_valid_token_scale and task_type == "embodied":
+        raise ValueError(
+            "algorithm.use_valid_token_scale=True is not supported for "
+            "runner.task_type='embodied'."
+        )
+    if (critic_cfg or {}).get("use_critic_model", False) and algorithm_cfg.get(
+        "loss_scales"
+    ):
+        raise ValueError(
+            "critic.use_critic_model=True cannot be combined with "
+            f"non-empty algorithm.loss_scales={algorithm_cfg.get('loss_scales')!r}."
+        )
+
     loss_agg_func = algorithm_cfg.get("loss_agg_func", None)
     if loss_agg_func is not None:
         load_user_extension_module()
-        get_loss_agg_func(loss_agg_func, algorithm_cfg=algorithm_cfg)
+        resolved = get_loss_agg_func(loss_agg_func, algorithm_cfg=algorithm_cfg)
+        if use_valid_token_scale and resolved is not masked_mean:
+            raise ValueError(
+                "algorithm.use_valid_token_scale=True requires "
+                f"algorithm.loss_agg_func='token-mean', got {loss_agg_func!r}."
+            )
 
 
 def _validate_ppo_clip_cfg(algorithm_cfg: DictConfig) -> None:
@@ -3805,7 +3832,11 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
                 f"got {cfg.algorithm.group_size}."
             )
         if cfg.runner.task_type != "offline" and cfg.get("algorithm", None) is not None:
-            _validate_loss_agg_cfg(cfg.algorithm)
+            _validate_loss_agg_cfg(
+                cfg.algorithm,
+                cfg.get("critic", None),
+                task_type=cfg.runner.task_type,
+            )
 
     assert cfg.actor.training_backend in SUPPORTED_TRAINING_BACKENDS, (
         f"Unsupported training_backend {cfg.actor.training_backend}. Supported training backends are {SUPPORTED_TRAINING_BACKENDS}."
