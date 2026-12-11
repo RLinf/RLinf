@@ -69,6 +69,8 @@ evaluates both in-distribution (IND) and on out-of-distribution (OOD) settings:
    * - Execution (OOD)
      - Execution-time variations.
 
+For EEF preinsert and joint-action peg insertion with a frozen π₀.₅ policy, see :doc:`the FlexRLT examples <flexrlt>`.
+
 Observation and Action
 ~~~~~~~~~~~~~~~~~~~~~~~
 

@@ -220,7 +220,12 @@ jobs:
               - 'rlinf/workers/sft/fsdp_steam_sft_worker.py'
               - 'rlinf/models/embodiment/mlp_policy/**'
               - 'rlinf/models/embodiment/prefix_features.py'
+              - 'rlinf/models/embodiment/maniskill_eef.py'
+              - 'examples/embodiment/config/maniskill_prefix_expo*.yaml'
+              - 'examples/sft/config/maniskill_peg_preinsert_eef_sft_openpi_pi05.yaml'
               - 'toolkits/rlt/**'
+              - 'toolkits/lerobot/collect_maniskill_peg_preinsert.py'
+              - 'examples/embodiment/config/env/maniskill_peg_preinsert.yaml'
               - 'rlinf/robotics/**'
               - 'rlinf/models/embodiment/openpi/**'
               # Unit tests import env modules directly (robot task envs, the

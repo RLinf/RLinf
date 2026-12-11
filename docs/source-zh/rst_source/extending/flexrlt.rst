@@ -79,7 +79,19 @@ Rollout 期间，冻结 VLA 把原始观测编码为 ``{z_rl, proprio, ref_chunk
    .. tab-item:: 2. Actor / Critic 网络头
       :sync: flexrlt-ext-heads
 
-      继承 ``PrefixActorHead`` 或 ``PrefixCriticHead``，声明能力集合并注册 YAML 名称。内置网络头包括 ``fixed_std_mlp``\ （AC）、``deterministic_mlp``\ （TD3）、``multi_q_mlp`` 与 ``cross_q_mlp``。
+      继承 ``PrefixActorHead`` 或 ``PrefixCriticHead``，声明能力集合并注册 YAML 名称。
+
+      .. list-table:: 内置网络头
+         :header-rows: 1
+
+         * - Actor
+           - Critic
+         * - AC 使用 ``fixed_std_mlp``，TD3 使用 ``deterministic_mlp``
+           - ``multi_q_mlp`` 或 ``cross_q_mlp``
+         * - EXPO 使用 ``residual_mlp``
+           - ``multi_q_mlp``
+         * - 末端控制的 EXPO 使用 ``eef_rot6d_residual_mlp``
+           - ``eef_rot6d_multi_q_mlp``
 
       .. code-block:: python
 
@@ -198,6 +210,49 @@ Rollout 期间，冻结 VLA 把原始观测编码为 ``{z_rl, proprio, ref_chunk
    export RLINF_EXT_MODULE=flexrlt_ext
    rlinf train my_flexrlt_custom
 
+扩展 EXPO
+---------
+
+特征模型提供候选动作。算法负责选择动作，并声明训练和 rollout 需要哪些功能。
+
+.. list-table::
+   :header-rows: 1
+
+   * - 类
+     - 方法或开关
+     - 用途
+   * - ``OpenPiPrefixMixin``
+     - ``extract_prefix_obs(env_obs, *, num_candidates=None)``
+     - 返回形状为 ``[batch, proposals, steps, actions]`` 的候选动作，第一组用作参考动作块。
+   * - ``PrefixEXPOAlgorithm``
+     - ``predict_action_batch(model, obs, *, mode)``
+     - 给候选动作打分，返回选中的动作和 rollout 数据。
+   * - ``PrefixEXPOAlgorithm``
+     - ``alpha_loss(context, batch)``
+     - 返回用于更新熵温度的标量损失。
+   * - ``PrefixEXPOAlgorithm``
+     - ``rollout_state_dict(online, target)``
+     - 合并在线 actor 和目标 critic 的权重。
+   * - ``PrefixAlgorithmRequirements``
+     - ``trains_entropy_temperature``
+     - 使用 ``alpha_loss`` 学习熵温度时设为 ``True``。
+   * - ``PrefixAlgorithmRequirements``
+     - ``rollout_uses_target_critic``
+     - rollout 需要用目标 critic 给动作打分时设为 ``True``。
+
+在 CPU 上检查选出的权重：
+
+.. code-block:: bash
+
+   python - <<'PYTHON'
+   import torch
+   from rlinf.algorithms.prefix_off_policy.base import rollout_actor_target_critic
+   online = {"actor_head.bias": torch.ones(1), "q_head.bias": torch.zeros(1)}
+   target = {"q_head.bias": torch.ones(1)}
+   weights = rollout_actor_target_critic(online, target)
+   assert all(value.item() == 1 for value in weights.values())
+   PYTHON
+
 参考细则
 --------
 
@@ -222,9 +277,10 @@ Rollout 期间，冻结 VLA 把原始观测编码为 ``{z_rl, proprio, ref_chunk
       * - ``predict_action_batch(..., return_obs=True)``
         - Rollout：返回 ``[B, num_action_chunks, action_dim]`` 动作，并在 ``forward_inputs`` 中写入 ``action``、``z_rl``、``proprio``、``ref_chunk``。
 
-.. dropdown:: Prefix 池化方式与内置 AC / TD3 规则
+.. dropdown:: Prefix 池化方式与内置 AC / TD3 / EXPO 规则
 
    - **Prefix 池化**\ （与 ``openpi`` 同级配置）：``prefix.image_only: true``\ （默认）仅选图像 token；``prefix.pool`` 支持 ``masked_mean``\ （无 RLT 默认）、``mean``、``last`` 与 ``rlt_token``\ （Stage 1 token transformer）。
    - **内置 ``ac``**：随机 Actor（``fixed_std_mlp``）、在线下一步动作 bootstrap、``algorithm.actor_agg_q: q1``。
    - **内置 ``td3``**：确定性带噪 Actor（``deterministic_mlp``）、目标策略平滑（``target_policy_noise`` 默认 ``0.1``，``target_noise_clip`` 默认 ``0.5``），每 ``critic_actor_ratio``\ （默认 ``2``）次 Critic 更新同步更新一次 Actor 与目标网络。
    - 两者均取前两个 Q 头的最小值作为 Critic 目标（``algorithm.agg_q: min``），并使用 ``algorithm.entropy_tuning.alpha_type: fixed_alpha``。
+   - **EXPO** 的 actor 在给定范围内修正动作，目标 critic 给候选动作打分。详见 :doc:`../reference/algorithms/expo`。

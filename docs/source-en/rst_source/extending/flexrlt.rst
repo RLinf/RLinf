@@ -79,7 +79,19 @@ Pick the tab for the component you want to replace (save out-of-tree examples in
    .. tab-item:: 2. Actor & Critic Heads
       :sync: flexrlt-ext-heads
 
-      Subclass ``PrefixActorHead`` or ``PrefixCriticHead``, declare capabilities, and register each head under its YAML name. Built-in heads are ``fixed_std_mlp`` (AC), ``deterministic_mlp`` (TD3), ``multi_q_mlp``, and ``cross_q_mlp``.
+      Subclass ``PrefixActorHead`` or ``PrefixCriticHead``, declare capabilities, and register each head under its YAML name.
+
+      .. list-table:: Built-in heads
+         :header-rows: 1
+
+         * - Actor
+           - Critic
+         * - AC: ``fixed_std_mlp`` or TD3: ``deterministic_mlp``
+           - ``multi_q_mlp`` or ``cross_q_mlp``
+         * - EXPO: ``residual_mlp``
+           - ``multi_q_mlp``
+         * - EXPO with EEF rotations: ``eef_rot6d_residual_mlp``
+           - ``eef_rot6d_multi_q_mlp``
 
       .. code-block:: python
 
@@ -198,6 +210,49 @@ Export ``RLINF_EXT_MODULE`` so every Ray worker loads your registrations, then l
    export RLINF_EXT_MODULE=flexrlt_ext
    rlinf train my_flexrlt_custom
 
+EXPO Extension Hooks
+--------------------
+
+The feature model supplies the candidate actions. The algorithm selects an action and declares which features it needs for training and rollout.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Class
+     - Method or flag
+     - Contract
+   * - ``OpenPiPrefixMixin``
+     - ``extract_prefix_obs(env_obs, *, num_candidates=None)``
+     - Return candidates shaped ``[batch, proposals, steps, actions]``. The first is the reference chunk.
+   * - ``PrefixEXPOAlgorithm``
+     - ``predict_action_batch(model, obs, *, mode)``
+     - Rank proposals and return the selected actions and rollout data.
+   * - ``PrefixEXPOAlgorithm``
+     - ``alpha_loss(context, batch)``
+     - Return a scalar loss for the entropy temperature.
+   * - ``PrefixEXPOAlgorithm``
+     - ``rollout_state_dict(online, target)``
+     - Combine the online actor and target critic weights.
+   * - ``PrefixAlgorithmRequirements``
+     - ``trains_entropy_temperature``
+     - Set to ``True`` when the algorithm learns the temperature with ``alpha_loss``.
+   * - ``PrefixAlgorithmRequirements``
+     - ``rollout_uses_target_critic``
+     - Set to ``True`` when rollout needs the target critic to score actions.
+
+Check the weight selection on CPU:
+
+.. code-block:: bash
+
+   python - <<'PYTHON'
+   import torch
+   from rlinf.algorithms.prefix_off_policy.base import rollout_actor_target_critic
+   online = {"actor_head.bias": torch.ones(1), "q_head.bias": torch.zeros(1)}
+   target = {"q_head.bias": torch.ones(1)}
+   weights = rollout_actor_target_critic(online, target)
+   assert all(value.item() == 1 for value in weights.values())
+   PYTHON
+
 Reference Details
 -----------------
 
@@ -222,9 +277,10 @@ Reference Details
       * - ``predict_action_batch(..., return_obs=True)``
         - Rollout: return ``[B, num_action_chunks, action_dim]`` actions and place ``action``, ``z_rl``, ``proprio``, ``ref_chunk`` in ``forward_inputs``.
 
-.. dropdown:: Prefix pooling modes & built-in AC / TD3 rules
+.. dropdown:: Prefix pooling modes & built-in AC / TD3 / EXPO rules
 
    - **Prefix pooling** (set alongside ``openpi``): ``prefix.image_only: true`` (default) selects image tokens; ``prefix.pool`` accepts ``masked_mean`` (default without RLT), ``mean``, ``last``, or ``rlt_token`` (Stage 1 token transformer).
    - **Built-in ``ac``**: stochastic actor (``fixed_std_mlp``), online next-action bootstrap, ``algorithm.actor_agg_q: q1``.
    - **Built-in ``td3``**: deterministic actor with action noise (``deterministic_mlp``), target policy smoothing (``target_policy_noise`` default ``0.1``, ``target_noise_clip`` default ``0.5``), coupled actor + target updates every ``critic_actor_ratio`` (default ``2``) critic steps.
    - Both rules use minimum-of-first-two-Q critic targets (``algorithm.agg_q: min``) and ``algorithm.entropy_tuning.alpha_type: fixed_alpha``.
+   - **Built-in EXPO** uses a bounded stochastic actor, a learned temperature and target critics for selection. See :doc:`../reference/algorithms/expo`.

@@ -63,6 +63,10 @@ Reference SFT configs under ``examples/sft/config/``:
      - ``libero_sft_openpi.yaml``
      - ``model/pi0``
      - ``pi0_libero``
+   * - :ref:`ManiSkill EEF preinsert <maniskill-eef-preinsert>`
+     - ``maniskill_peg_preinsert_eef_sft_openpi_pi05.yaml``
+     - ``model/pi0_5``
+     - ``pi05_maniskill_eef_rot6d``
    * - BEHAVIOR-1K π₀.₅
      - ``behavior_sft_openpi_pi05.yaml``
      - ``model/pi0_5``
@@ -349,6 +353,8 @@ To export a standalone OpenPI deployment directory, inspect ``python -m rlinf.ut
         - BEHAVIOR-1K (streaming loader)
       * - ``pi0_maniskill`` · ``pi05_maniskill``
         - ManiSkill
+      * - ``pi05_maniskill_eef_rot6d``
+        - ManiSkill EEF preinsert (10D actions)
       * - ``pi05_metaworld``
         - MetaWorld
       * - ``pi05_calvin``

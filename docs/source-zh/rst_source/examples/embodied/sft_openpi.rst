@@ -63,6 +63,10 @@ OpenPI 监督微调
      - ``libero_sft_openpi.yaml``
      - ``model/pi0``
      - ``pi0_libero``
+   * - :ref:`ManiSkill 末端预插入 <maniskill-eef-preinsert>`
+     - ``maniskill_peg_preinsert_eef_sft_openpi_pi05.yaml``
+     - ``model/pi0_5``
+     - ``pi05_maniskill_eef_rot6d``
    * - BEHAVIOR-1K π₀.₅
      - ``behavior_sft_openpi_pi05.yaml``
      - ``model/pi0_5``
@@ -349,6 +353,8 @@ JAX 对齐与收敛关键配置
         - BEHAVIOR-1K（流式加载）
       * - ``pi0_maniskill`` · ``pi05_maniskill``
         - ManiSkill
+      * - ``pi05_maniskill_eef_rot6d``
+        - ManiSkill 末端预插入（10 维动作）
       * - ``pi05_metaworld``
         - MetaWorld
       * - ``pi05_calvin``

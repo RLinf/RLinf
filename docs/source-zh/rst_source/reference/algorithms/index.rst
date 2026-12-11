@@ -34,6 +34,12 @@
      - 否
      - 否
      - :doc:`Moonlight-16B <../../examples/agentic/math_reasoning/moonlight>`\ （``examples/reasoning/config/math/moonlight-16b-grpo-megatron.yaml``）、``examples/reasoning/config/vqa/qwen3-vl-2b-grpo-fsdp-geo3k.yaml``
+   * - :doc:`EXPO <expo>`
+     - Off-policy 残差 Actor-Critic
+     - 具身（ManiSkill）
+     - 是（Q 网络集成）
+     - 否
+     - :doc:`FlexRLT <../../examples/embodied/flexrlt>` · ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_async.yaml`` · ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_eef_preinsert_async.yaml``
    * - :doc:`GRPO <grpo>`
      - 无 critic 组内相对优化
      - 具身、推理、智能体、VQA
@@ -83,6 +89,7 @@
    Async PPO <async_ppo>
    CrossQ <crossq>
    DAPO <dapo>
+   EXPO <expo>
    GRPO <grpo>
    IQL <iql>
    PPO <ppo>
