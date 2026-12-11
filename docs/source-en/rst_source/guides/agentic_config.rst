@@ -8,6 +8,8 @@ configuration described in :doc:`basic_config`.
 runner
 ---------------
 
+Sequence lengths vary widely in reasoning and multi-turn agent training, so fixed micro-batches either waste GPU memory or trigger OOM. Set ``runner.enable_dynamic_batch_size: True`` and tune ``runner.max_tokens_per_mbs`` to fit GPU memory—RLinf packs variable-length sequences dynamically on both Megatron and FSDP without changing built-in loss objectives or monitoring metrics.
+
 .. code:: yaml
 
   runner:
@@ -21,10 +23,18 @@ runner
    * - Parameter
      - Description
    * - ``runner.enable_dynamic_batch_size``
-     - Whether to use dynamic batch size when training with Megatron.
+     - Pack variable-length sequences dynamically into micro-batches (supported by Megatron actors/critics and FSDP actors).
    * - ``runner.max_tokens_per_mbs``
-     - Upper limit of tokens in a Megatron micro-batch when dynamic batching is
-       enabled.
+     - Maximum number of tokens packed into one micro-batch when dynamic batching is enabled.
+
+.. dropdown:: Choosing Loss Weighting and Allowed Config Combinations
+
+   Dynamic batching is purely a memory and throughput optimization—switching it on does not change any built-in ``algorithm.loss_agg_func`` objective:
+
+   - **Single-turn actors and critics**: ``token-mean`` weights every valid token equally across the minibatch, while ``seq-mean-*`` weights each sequence equally. Set ``algorithm.loss_agg_func: "seq-mean-token-mean"`` if you want per-sequence GRPO weighting.
+   - **Multi-agent training**: When ``algorithm.loss_scales`` is configured, or when ``actor.pack_traj`` packs multiple turns into one sequence (without a critic model), RLinf keeps per-sequence and per-turn weights intact under dynamic batching.
+   - **Uniform token weights with trajectory packing**: To weight every action token equally even with ``actor.pack_traj: True``, leave ``algorithm.loss_scales`` empty and set ``algorithm.use_valid_token_scale: True``.
+   - **Unsupported combinations**: ``algorithm.use_valid_token_scale: True`` requires ``token-mean``, a non-embodied ``runner.task_type``, and empty ``algorithm.loss_scales``; enabling ``critic.use_critic_model`` also rejects non-empty loss scales.
 
 algorithm
 ---------------

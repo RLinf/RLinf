@@ -13,16 +13,15 @@
 # limitations under the License.
 
 import copy
+from typing import Optional
 
 import torch
-from megatron.core import parallel_state
 from megatron.training.training import unwrap_model
-from megatron.training.utils import average_losses_across_data_parallel_group
 from omegaconf import DictConfig
 
 from rlinf.algorithms.losses import compute_ppo_critic_loss
-from rlinf.utils.metric_utils import CRITIC_EXPLAINED_VARIANCE_STAT_KEYS
 from rlinf.utils.placement import ModelParallelComponentPlacement
+from rlinf.utils.utils import MicrobatchLossContext
 from rlinf.workers.megatron_worker import MegatronWorker
 
 
@@ -43,7 +42,7 @@ class MegatronCritic(MegatronWorker):
         values = infer_out
         rollout_result.values = values
 
-    def get_forward_step_func(self):
+    def get_forward_step_func(self, loss_ctx: Optional[MicrobatchLossContext] = None):
         """Acquire the forward step function for the model."""
 
         def forward_output_and_loss_func(dataloader_iter, model):
@@ -84,7 +83,7 @@ class MegatronCritic(MegatronWorker):
             def loss_func(output):
                 values = output[:, -response_len - 1 : -1].contiguous().squeeze(-1)
                 mask = batch["response_mask"][:, -response_len:]
-                return self._compute_value_loss(values, batch, mask)
+                return self._compute_value_loss(values, batch, mask, loss_ctx=loss_ctx)
 
             return output, loss_func
 
@@ -95,39 +94,24 @@ class MegatronCritic(MegatronWorker):
         values: torch.Tensor,
         batch: dict[str, torch.Tensor],
         mask: torch.Tensor,
+        loss_ctx: Optional[MicrobatchLossContext] = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute clipped value loss and reduce metrics across data parallel ranks."""
+        loss_agg_func = (
+            loss_ctx.agg_func if loss_ctx is not None else self.loss_agg_func
+        )
         loss, metrics_data = compute_ppo_critic_loss(
             values=values,
             returns=batch["returns"],
             prev_values=batch["values"],
             value_clip=self.value_clip,
             huber_delta=10000,
-            loss_agg_func=self.loss_agg_func,
+            loss_agg_func=loss_agg_func,
             loss_mask=mask,
         )
-        if self.cfg.algorithm.get("use_valid_token_scale", False):
-            loss_scale = (
-                mask.sum()
-                / self.global_valid_token
-                * parallel_state.get_data_parallel_world_size()
-                * self.num_microbatches
-            )
-            loss *= loss_scale.item()
+        loss = self._apply_microbatch_loss_scale(loss, metrics_data, mask, loss_ctx)
         metrics_data["critic/final_value_loss"] = loss.detach()
 
-        for k, v in metrics_data.items():
-            if v is None:
-                continue
-            if k in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS:
-                v = v.detach().clone()
-                torch.distributed.all_reduce(
-                    v,
-                    op=torch.distributed.ReduceOp.SUM,
-                    group=parallel_state.get_data_parallel_group(),
-                )
-                metrics_data[k] = v
-            else:
-                metrics_data[k] = average_losses_across_data_parallel_group([v])
+        self._reduce_microbatch_metrics(metrics_data, mask, loss_ctx)
 
         return loss, metrics_data
