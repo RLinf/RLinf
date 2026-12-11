@@ -980,6 +980,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         ranks: list[int],
         force: bool = False,
         expected_workers: Optional[dict[int, Any]] = None,
+        allow_recovering: bool = False,
     ) -> list[int]:
         """Atomically scale down ranks that are still locally active.
 
@@ -996,16 +997,25 @@ class WorkerGroup(Generic[WorkerClsType]):
                 is only shut down if the currently active actor handle still
                 matches ``expected_workers[rank]`` (prevents a stale error from
                 killing a newly recovered replacement actor).
+            allow_recovering: When False (default), skip ranks currently owned
+                by in-flight auto-recovery (``AR-6``); only rollback inside
+                ``_launch_placements`` sets True.
         """
         with self._membership_lock:
             active_ranks = set(self._active_ranks())
+            recovering_ranks = (
+                set() if allow_recovering else self._snapshot_recovering_ranks()
+            )
             rank_worker_map = self._rank_to_worker()
             ranks_to_remove = sorted(
                 rank
                 for rank in set(ranks) & active_ranks
-                if expected_workers is None
-                or rank not in expected_workers
-                or rank_worker_map.get(rank) == expected_workers[rank]
+                if rank not in recovering_ranks
+                and (
+                    expected_workers is None
+                    or rank not in expected_workers
+                    or rank_worker_map.get(rank) == expected_workers[rank]
+                )
             )
             if not ranks_to_remove:
                 return []
@@ -1228,7 +1238,9 @@ class WorkerGroup(Generic[WorkerClsType]):
                 group_name=self._worker_group_name,
                 ranks=list(launched_ranks),
             )
-            self._scale_down_if_active(launched_ranks, force=True)
+            self._scale_down_if_active(
+                launched_ranks, force=True, allow_recovering=True
+            )
             raise
 
     def _recover_failed_workers(self, failed_ranks: list[int]) -> list[int]:
@@ -2338,6 +2350,11 @@ class WorkerGroupFuncResult:
                             self._finalize_failure(sorted(terminal_ranks))
                             return
                         else:
+                            with self._worker_group._recovery_condition:
+                                while rank in self._worker_group._recovering_ranks:
+                                    self._worker_group._recovery_condition.wait(
+                                        timeout=0.1
+                                    )
                             removed = self._worker_group._scale_down_if_active(
                                 [rank],
                                 force=True,

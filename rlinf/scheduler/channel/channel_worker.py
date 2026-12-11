@@ -335,8 +335,37 @@ class ChannelWorker(Worker):
         self._consumer_queues: dict[str, dict[str, PeekQueue]] = {}
         self._generation_fence_lock = threading.Lock()
         self._min_valid_generation_by_sender: dict[WorkerAddress, int] = {}
+        self._inflight_put_recvs: dict[WorkerAddress, list[tuple[int, Any]]] = {}
 
         self._mem_cleaner_task = asyncio.create_task(self._mem_cleaner())
+
+    def _fail_fenced_put_recvs(
+        self, src_addr: WorkerAddress, min_valid_generation: int
+    ) -> None:
+        """Fail tracked in-flight put recvs from fenced generations so they cannot steal newer sends."""
+        to_fail: list[tuple[int, Any]] = []
+        with self._generation_fence_lock:
+            entries = self._inflight_put_recvs.get(src_addr)
+            if entries:
+                remaining: list[tuple[int, Any]] = []
+                for gen, recv_work in entries:
+                    if gen < min_valid_generation:
+                        to_fail.append((gen, recv_work))
+                    else:
+                        remaining.append((gen, recv_work))
+                if remaining:
+                    self._inflight_put_recvs[src_addr] = remaining
+                else:
+                    self._inflight_put_recvs.pop(src_addr, None)
+        for gen, recv_work in to_fail:
+            if not recv_work.done():
+                recv_work._fail_done(
+                    StaleGenerationError(
+                        f"Channel {self._group_name} fenced in-flight put recv from "
+                        f"{src_addr.get_name()} (generation={gen} < "
+                        f"min_valid={min_valid_generation})."
+                    )
+                )
 
     def _advance_sender_fence(
         self, src_addr: WorkerAddress, min_valid_generation: int
@@ -346,6 +375,7 @@ class ChannelWorker(Worker):
             prev = self._min_valid_generation_by_sender.get(src_addr, 0)
             new_min = max(prev, min_valid_generation)
             self._min_valid_generation_by_sender[src_addr] = new_min
+        self._fail_fenced_put_recvs(src_addr, new_min)
         emit_scheduler_trace(
             "ch_sender_fenced",
             channel_name=self._group_name,
@@ -425,6 +455,7 @@ class ChannelWorker(Worker):
                 seeded_min = 0
             if isinstance(seeded_min, int) and seeded_min > 0:
                 self.fence_sender(src_addr, seeded_min)
+        advanced_to: Optional[int] = None
         with self._generation_fence_lock:
             min_valid = self._min_valid_generation_by_sender.get(src_addr, 0)
             if src_generation < min_valid:
@@ -442,6 +473,9 @@ class ChannelWorker(Worker):
                 )
             if src_generation > min_valid:
                 self._min_valid_generation_by_sender[src_addr] = src_generation
+                advanced_to = src_generation
+        if advanced_to is not None:
+            self._fail_fenced_put_recvs(src_addr, advanced_to)
         if accept:
             emit_scheduler_trace(
                 "ch_put_accepted",
@@ -671,13 +705,48 @@ class ChannelWorker(Worker):
 
         """
         self._validate_sender_generation(src_addr, src_generation, accept=False)
+        recv_work = self.recv(
+            src_addr.root_group_name, src_addr.rank_path, async_op=True
+        )
+        tracked_entry: Optional[tuple[int, Any]] = None
+        if src_generation is not None and src_generation > 0:
+            fenced_min: Optional[int] = None
+            with self._generation_fence_lock:
+                min_valid = self._min_valid_generation_by_sender.get(src_addr, 0)
+                if src_generation < min_valid:
+                    fenced_min = min_valid
+                else:
+                    tracked_entry = (src_generation, recv_work)
+                    self._inflight_put_recvs.setdefault(src_addr, []).append(
+                        tracked_entry
+                    )
+            if fenced_min is not None:
+                err = StaleGenerationError(
+                    f"Channel {self._group_name} rejected stale put from "
+                    f"{src_addr.get_name()} (generation={src_generation} < "
+                    f"min_valid={fenced_min})."
+                )
+                if not recv_work.done():
+                    recv_work._fail_done(err)
+                raise err
         try:
-            item, (key, weight) = await self.recv(
-                src_addr.root_group_name, src_addr.rank_path, async_op=True
-            ).async_wait()
+            item, (key, weight) = await recv_work.async_wait()
+        except (StaleGenerationError, asyncio.CancelledError):
+            raise
         except BaseException as exc:
             self.log_warning(f"Channel put recv from {src_addr} failed: {exc}")
             return
+        finally:
+            if tracked_entry is not None:
+                with self._generation_fence_lock:
+                    entries = self._inflight_put_recvs.get(src_addr)
+                    if entries is not None:
+                        try:
+                            entries.remove(tracked_entry)
+                        except ValueError:
+                            pass
+                        if not entries:
+                            self._inflight_put_recvs.pop(src_addr, None)
         # Re-check after recv in case a death notification fenced src_addr mid-transfer.
         self._validate_sender_generation(src_addr, src_generation, accept=True)
         for out_key, out_item in iter_collected(self._collector, item, key):

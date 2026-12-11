@@ -1705,6 +1705,7 @@ class TestSchedulerRuntimeVerification:
                 self.cg._worker = None
                 self.cg._logger = logging.getLogger(self.cg._group_name)
                 self.cg._lock = threading.Lock()
+                self.cg._reset_lock = threading.Lock()
                 self.cg._queue_lock = threading.Lock()
                 self.cg._init_lock = threading.Lock()
                 self.cg._state_trace_lock = threading.Lock()
@@ -1782,6 +1783,15 @@ class TestSchedulerRuntimeVerification:
                     self.allow_succeed.clear()
                 else:
                     self.allow_succeed.set()
+
+            @rule()
+            def externally_fail_one_work(self):
+                """Simulate external cancellation (e.g. Channel fence) before reset_on_failure."""
+                for _, work in self.works:
+                    if not work.done():
+                        work._fail_done(MCProcessGroupError("external fence"))
+                        break
+                self._sync()
 
             @rule()
             def reset_with_recreate(self):
@@ -3149,6 +3159,7 @@ class TestSchedulerRuntimeVerification:
         cg._worker = None
         cg._logger = logging.getLogger("test_reset_order_t4")
         cg._lock = threading.Lock()
+        cg._reset_lock = threading.Lock()
         cg._queue_lock = threading.Lock()
         cg._init_lock = threading.Lock()
         cg._state_trace_lock = threading.Lock()
@@ -3293,6 +3304,7 @@ class TestSchedulerRuntimeVerification:
         cg._worker = None
         cg._logger = logging.getLogger("test_latch_lifecycle")
         cg._lock = threading.Lock()
+        cg._reset_lock = threading.Lock()
         cg._queue_lock = threading.Lock()
         cg._init_lock = threading.Lock()
         cg._state_trace_lock = threading.Lock()
@@ -3357,6 +3369,7 @@ class TestSchedulerRuntimeVerification:
         cg._worker = None
         cg._logger = logging.getLogger("test_drain_timeout")
         cg._lock = threading.Lock()
+        cg._reset_lock = threading.Lock()
         cg._queue_lock = threading.Lock()
         cg._init_lock = threading.Lock()
         cg._state_trace_lock = threading.Lock()
@@ -3412,6 +3425,7 @@ class TestSchedulerRuntimeVerification:
         cw._group_name = "ch_fence_order"
         cw._generation_fence_lock = threading.Lock()
         cw._min_valid_generation_by_sender = {}
+        cw._inflight_put_recvs = {}
         cw._comm_lock = threading.RLock()
 
         src_addr = WorkerAddress("prod", 0)
@@ -3528,6 +3542,277 @@ class TestSchedulerRuntimeVerification:
                     },
                 ]
             )
+
+    def test_channel_worker_fence_fails_stale_inflight_put_recv_without_stealing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Fencing gen 1 must fail its in-flight put recv so it cannot steal gen 2's item."""
+        from unittest import mock
+
+        from rlinf.scheduler.channel import StaleGenerationError
+        from rlinf.scheduler.channel.channel_worker import ChannelWorker
+        from rlinf.scheduler.channel.hooks import resolve_collector
+        from rlinf.scheduler.collective.async_work import AsyncFuncWork
+        from rlinf.scheduler.collective.collective_group import CollectiveGroup
+        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
+
+        trace_path = str(tmp_path / "channel_fence_inflight_recv.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        cg = CollectiveGroup.__new__(CollectiveGroup)
+        cg._group_name = "cg-ch-prod"
+        cg._cur_worker_address = WorkerAddress("ch", 0)
+        cg._worker_addresses = [WorkerAddress("ch", 0), WorkerAddress("prod", 0)]
+        cg._group_info = None
+        cg._mc_group = None
+        cg._initialized_epoch = None
+        cg._worker = None
+        cg._logger = logging.getLogger("test_ch_fence_recv")
+        cg._reset_lock = threading.Lock()
+        cg._lock = threading.Lock()
+        cg._queue_lock = threading.Lock()
+        cg._init_lock = threading.Lock()
+        cg._state_trace_lock = threading.Lock()
+        cg._aborted_event = threading.Event()
+        cg._shut_down = False
+        cg._resetting_count = 0
+        cg._pending_reset_enqueues = {}
+        cg._detached_work_queues = []
+        cg._ipc_sub_groups = {}
+        cg._diff_dev_broadcast_sub_groups = {}
+        cg._reset_work_queues()
+
+        cw = ChannelWorker.__new__(ChannelWorker)
+        cw._group_name = "ch_no_steal"
+        cw._generation_fence_lock = threading.Lock()
+        cw._min_valid_generation_by_sender = {}
+        cw._inflight_put_recvs = {}
+        cw._comm_lock = threading.RLock()
+        cw._worker_manager = None
+        cw._collective = None
+        cw._collector = resolve_collector(None)
+        cw._deals = False
+        cw._queue_map = {}
+        cw._consumer_queues = {}
+        cw._logger = logging.getLogger("test_ch_no_steal")
+
+        delivered: list[tuple[int, str]] = []
+        allow_deliver = threading.Event()
+        comm_counter = [0]
+
+        def _fake_recv(_grp, _rank, async_op=True):
+            assert async_op is True
+            cid = comm_counter[0]
+            comm_counter[0] += 1
+
+            def _recv_op():
+                if not allow_deliver.is_set():
+                    raise MCProcessGroupError("peer gen 1 died")
+                delivered.append((cid, "fresh-item"))
+                return ("fresh-item", ("k", 0))
+
+            w = AsyncFuncWork(
+                _recv_op,
+                should_retry=True,
+                retry_exception=MCProcessGroupError,
+                retry_time=0.005,
+            )
+            cg._watch_work(w, "recv", cid, is_async=True)
+            cg._enqueue_async_work("_recv_work_queues", "recv", w, cid, None)
+            return w
+
+        cw.recv = _fake_recv
+
+        async def _scenario() -> None:
+            src = WorkerAddress("prod", 0)
+            t1 = asyncio.create_task(cw.put(src, nowait=False, src_generation=1))
+            await asyncio.sleep(0.03)
+            # Fence gen 1 and reset recv queue; stale gen-1 recv must be failed and NOT requeued.
+            cw._advance_sender_fence(src, 2)
+            cg.reset_on_failure(drain_timeout=1.0, peer_dead=True, recreate_queues=True)
+
+            with pytest.raises(StaleGenerationError):
+                await t1
+
+            # Gen 2 put arrives and receives fresh-item cleanly (comm_id=1, never stolen by comm_id=0).
+            t2 = asyncio.create_task(cw.put(src, nowait=False, src_generation=2))
+            await asyncio.sleep(0.02)
+            allow_deliver.set()
+            await t2
+            assert delivered == [(1, "fresh-item")]
+            assert cw.qsize("k") == 1
+
+        try:
+            with mock.patch.object(cw, "maxsize", return_value=0):
+                asyncio.run(_scenario())
+        finally:
+            cg.reset_on_failure(
+                drain_timeout=1.0, peer_dead=True, recreate_queues=False
+            )
+
+        validate_scheduler_trace(load_scheduler_trace(trace_path))
+
+    def test_scale_down_if_active_skips_recovering_rank_and_preserves_ar6(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """_scale_down_if_active must not prune a rank owned by in-flight auto-recovery (AR-6)."""
+        from rlinf.scheduler.trace import emit_scheduler_trace
+        from rlinf.scheduler.worker.worker_group import WorkerGroup
+
+        trace_path = str(tmp_path / "ar6_scale_down_if_active.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        wg = object.__new__(WorkerGroup)
+        wg._worker_group_name = "ar6_guard_grp"
+        wg._membership_lock = threading.RLock()
+        wg._recovery_condition = threading.Condition()
+        wg._recovering_ranks = {0}
+        wg._workers = [WorkerGroup.WorkerRank(rank=0, worker="actor-v1")]
+
+        emit_scheduler_trace("ar_recovery_start", group_name="ar6_guard_grp", ranks=[0])
+        removed = wg._scale_down_if_active(
+            [0], force=True, expected_workers={0: "actor-v1"}
+        )
+        assert removed == []
+        assert wg._active_ranks() == [0]
+        emit_scheduler_trace(
+            "ar_recovery_end",
+            group_name="ar6_guard_grp",
+            ranks=[0],
+            recovered_ranks=[0],
+            pending_recovery_ranks=[],
+        )
+        validate_scheduler_trace(load_scheduler_trace(trace_path))
+
+    def test_concurrent_reset_and_shutdown_settles_all_works_co2(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Overlapping reset_on_failure(recreate=True) and final shutdown must satisfy CO-2."""
+        from rlinf.scheduler.collective.async_work import AsyncFuncWork
+        from rlinf.scheduler.collective.collective_group import CollectiveGroup
+        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
+
+        trace_path = str(tmp_path / "concurrent_reset_shutdown_co2.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        cg = CollectiveGroup.__new__(CollectiveGroup)
+        cg._group_name = "cg_conc_reset"
+        cg._cur_worker_address = WorkerAddress("w", 0)
+        cg._worker_addresses = [WorkerAddress("w", 0), WorkerAddress("w", 1)]
+        cg._group_info = None
+        cg._mc_group = None
+        cg._initialized_epoch = None
+        cg._worker = None
+        cg._logger = logging.getLogger("test_conc_reset")
+        cg._reset_lock = threading.Lock()
+        cg._lock = threading.Lock()
+        cg._queue_lock = threading.Lock()
+        cg._init_lock = threading.Lock()
+        cg._state_trace_lock = threading.Lock()
+        cg._aborted_event = threading.Event()
+        cg._shut_down = False
+        cg._resetting_count = 0
+        cg._pending_reset_enqueues = {}
+        cg._detached_work_queues = []
+        cg._ipc_sub_groups = {}
+        cg._diff_dev_broadcast_sub_groups = {}
+        cg._reset_work_queues()
+
+        works: list[AsyncFuncWork] = []
+        for cid in range(4):
+            w = AsyncFuncWork(
+                lambda: (_ for _ in ()).throw(MCProcessGroupError("transient")),
+                should_retry=True,
+                retry_exception=MCProcessGroupError,
+                retry_time=0.005,
+            )
+            cg._watch_work(w, "send", cid, is_async=True)
+            cg._enqueue_async_work("_send_work_queues", "send", w, cid, None)
+            works.append(w)
+
+        t_reset = threading.Thread(
+            target=cg.reset_on_failure,
+            kwargs={"drain_timeout": 0.5, "peer_dead": True, "recreate_queues": True},
+        )
+        t_shutdown = threading.Thread(
+            target=cg.reset_on_failure,
+            kwargs={"drain_timeout": 0.5, "peer_dead": True, "recreate_queues": False},
+        )
+        t_reset.start()
+        t_shutdown.start()
+        t_reset.join(timeout=5.0)
+        t_shutdown.join(timeout=5.0)
+
+        for w in works:
+            assert w.done(), (
+                "AsyncFuncWork left unsettled after concurrent reset+shutdown"
+            )
+        validate_scheduler_trace(load_scheduler_trace(trace_path))
+
+    def test_sync_and_check_abort_wraps_stream_error_and_liveness_forwards_gen(self):
+        """sync_and_check_abort wraps stream errors in MCProcessGroupError; liveness passes dead_generation."""
+        from unittest import mock
+
+        from rlinf.scheduler.collective.multi_channel_pg import (
+            MCProcessGroupError,
+            MultiChannelProcessGroup,
+        )
+
+        mc = MultiChannelProcessGroup.__new__(MultiChannelProcessGroup)
+        mc._group_name = "pg_stream_err"
+        mc._no_accel_ccl = False
+        mc._aborted = False
+        mc._abort_reason = None
+        mc._abort_lock = threading.Lock()
+        mc._send_accel_ccl_process_groups = []
+        mc._recv_accel_ccl_process_groups = []
+        mc._collective_accel_ccl_process_groups = []
+        mc._logger = logging.getLogger("test_stream_err")
+
+        bad_stream = mock.Mock()
+        bad_stream.synchronize.side_effect = RuntimeError(
+            "CUDA error: device-side assert"
+        )
+        with mock.patch.object(
+            Worker.torch_platform, "current_stream", return_value=bad_stream
+        ):
+            with pytest.raises(MCProcessGroupError, match="stream synchronize failed"):
+                mc.sync_and_check_abort(torch.device("cuda:0"))
+        assert mc.is_aborted
+
+        # Verify check_collective_group_liveness forwards peer generation to on_concerned_worker_death.
+        worker = Worker.__new__(Worker)
+        worker._comm_lock = threading.RLock()
+        worker._self_dispatch_lock = threading.Lock()
+        worker._self_dispatched_groups = set()
+        worker._worker_address = WorkerAddress("self", 0)
+        peer_addr = WorkerAddress("peer", 0)
+        fake_group = mock.Mock()
+        fake_group._initialized_epoch = 0
+        fake_group._mc_group.is_aborted = False
+        fake_group._group_info = mock.Mock(
+            workers=[
+                mock.Mock(
+                    address=worker._worker_address, unique_id="u-s", generation=1
+                ),
+                mock.Mock(address=peer_addr, unique_id="u-p", generation=3),
+            ]
+        )
+        worker._collective = mock.Mock(_name_group_map={"cg": fake_group})
+        worker._worker_manager = mock.Mock()
+        worker._worker_manager.get_worker_info.return_value = mock.Mock(
+            alive=False, actor_name="peer:0", unique_id="u-p"
+        )
+        recorded_calls: list[dict] = []
+        worker.on_concerned_worker_death = lambda **kw: recorded_calls.append(kw)
+        worker.check_collective_group_liveness("cg")
+        assert recorded_calls == [
+            {
+                "dead_worker_address": peer_addr,
+                "dead_unique_id": "u-p",
+                "dead_generation": 3,
+            }
+        ]
 
 
 if __name__ == "__main__":

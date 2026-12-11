@@ -4243,6 +4243,8 @@ class TestRendezvousAbortEscape:
         group._collective = mock.Mock()
         group._collective._worker_manager = mock.Mock()
         group._aborted_event = threading.Event()
+        group._reset_lock = threading.Lock()
+        group._queue_lock = threading.Lock()
         group._shut_down = False
         group._resetting_count = 0
         return group
@@ -4364,6 +4366,7 @@ class TestMasterPortLifecycleOnFailedInit:
         group._worker_addresses = worker_addresses
         group._rank = rank
         group._lock = threading.RLock()
+        group._reset_lock = threading.Lock()
         group._queue_lock = threading.Lock()
         group._init_lock = threading.Lock()
         group._state_trace_lock = threading.Lock()

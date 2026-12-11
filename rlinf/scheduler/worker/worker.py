@@ -2494,13 +2494,13 @@ class Worker(metaclass=WorkerMeta):
             return {"group_name": group_name, "dead_peers": []}
 
         peer_entries = [
-            (worker_info.address, worker_info.unique_id)
+            (worker_info.address, worker_info.unique_id, worker_info.generation)
             for worker_info in group_info.workers
             if worker_info.address != self._worker_address
         ]
 
         dead_peers: list[str] = []
-        for peer_address, recorded_unique_id in peer_entries:
+        for peer_address, recorded_unique_id, recorded_generation in peer_entries:
             try:
                 current_info = self._worker_manager.get_worker_info(peer_address)
             except Exception:
@@ -2531,6 +2531,7 @@ class Worker(metaclass=WorkerMeta):
                 self.on_concerned_worker_death(
                     dead_worker_address=peer_address,
                     dead_unique_id=recorded_unique_id,
+                    dead_generation=recorded_generation or None,
                 )
             except Exception:
                 self.log_warning(

@@ -754,7 +754,15 @@ class MultiChannelProcessGroup:
         if device.type != "cpu" and not self._no_accel_ccl:
             from ..worker import Worker
 
-            Worker.torch_platform.current_stream(device).synchronize()
+            try:
+                Worker.torch_platform.current_stream(device).synchronize()
+            except MCProcessGroupError:
+                raise
+            except Exception as error:
+                self.abort(reason=f"stream synchronize failed: {error}")
+                raise MCProcessGroupError(
+                    f"ProcessGroup {self._group_name} stream synchronize failed: {error}"
+                ) from error
         if self._aborted:
             raise MCProcessGroupError(
                 f"ProcessGroup {self._group_name} was aborted during transfer: {self._abort_reason}"

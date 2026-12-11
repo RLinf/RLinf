@@ -220,7 +220,10 @@ class CollectiveWorkQueue:
             while True:
                 try:
                     item = self._work_queue.get_nowait()
-                    if item[0] is not CollectiveWorkQueue._SHUTDOWN_SENTINEL:
+                    if (
+                        item[0] is not CollectiveWorkQueue._SHUTDOWN_SENTINEL
+                        and not item[0].done()
+                    ):
                         self._requeue_items.append(item)
                 except Empty:
                     break
@@ -290,29 +293,38 @@ class CollectiveWorkQueue:
     def _run_queue(self):
         try:
             while True:
-                self._lock.acquire()
-                lock_has_released = False
-                work: AsyncFuncWork
-                comm_id: int
-                event: Optional[torch.Event]
-                try:
-                    work, comm_id, event = self._work_queue.get(block=False)
-                except Empty:
-                    self._work_done = True
-                    lock_has_released = True
-                    self._lock.release()  # The blocking get should not hold the lock
-                    work, comm_id, event = self._work_queue.get()
-                if not lock_has_released:
-                    self._lock.release()
-
-                if work is CollectiveWorkQueue._SHUTDOWN_SENTINEL:
-                    return
-                if work.done():
-                    work = None
-                    continue
-
+                work: Optional[AsyncFuncWork] = None
+                comm_id: int = -1
+                event: Optional[torch.Event] = None
                 with self._lock:
-                    self._active_item = (work, comm_id, event)
+                    if self._shutting_down:
+                        return
+                    try:
+                        work, comm_id, event = self._work_queue.get(block=False)
+                    except Empty:
+                        self._work_done = True
+                        work = None
+                    else:
+                        if work is CollectiveWorkQueue._SHUTDOWN_SENTINEL:
+                            return
+                        if work.done():
+                            work = None
+                            continue
+                        self._active_item = (work, comm_id, event)
+
+                if work is None:
+                    work, comm_id, event = self._work_queue.get()
+                    if work is CollectiveWorkQueue._SHUTDOWN_SENTINEL:
+                        return
+                    with self._lock:
+                        if work.done():
+                            work = None
+                            continue
+                        if self._shutting_down:
+                            self._requeue_items.append((work, comm_id, event))
+                            return
+                        self._active_item = (work, comm_id, event)
+
                 try:
                     # Create CUDA stream if CUDA is initialized and not created yet
                     if (
@@ -428,6 +440,7 @@ class CollectiveGroup:
             else None
         )
         self._logger = logging.getLogger(cur_worker_address.get_name())
+        self._reset_lock = threading.Lock()
         self._lock = threading.Lock()
         self._queue_lock = threading.Lock()
         self._init_lock = threading.Lock()
@@ -623,7 +636,13 @@ class CollectiveGroup:
         def replay(items: list[CollectiveWorkQueue.WorkQueueItem]) -> None:
             from .multi_channel_pg import MCProcessGroupError
 
-            sorted_items = sorted(items, key=lambda item: item[1])
+            sorted_items = [
+                item
+                for item in sorted(items, key=lambda item: item[1])
+                if not item[0].done()
+            ]
+            if not sorted_items:
+                return
             failed_items: list[CollectiveWorkQueue.WorkQueueItem] = []
             requeued_ids: list[int] = []
             with self._queue_lock:
@@ -633,6 +652,8 @@ class CollectiveGroup:
                 else:
                     work_queue = queues[index]
                     for work, comm_id, event in sorted_items:
+                        if work.done():
+                            continue
                         if work_queue.enqueue(work, comm_id, event):
                             requeued_ids.append(comm_id)
                         else:
@@ -675,7 +696,13 @@ class CollectiveGroup:
             zip(work_queues, replay_batches, strict=True)
         ):
             pending_items = self._pending_reset_enqueues.pop((queue_attr, index), [])
-            merged = sorted(replay_items + pending_items, key=lambda item: item[1])
+            merged = [
+                item
+                for item in sorted(
+                    replay_items + pending_items, key=lambda item: item[1]
+                )
+                if not item[0].done()
+            ]
             if not merged:
                 continue
             emit_scheduler_trace(
@@ -1780,6 +1807,12 @@ class CollectiveGroup:
         if remaining > 0:
             time.sleep(remaining)
 
+    def _clear_abort_if_idle(self) -> None:
+        """Clear ``_aborted_event`` under ``_queue_lock`` only when no reset/shutdown is active."""
+        with self._queue_lock:
+            if not self._shut_down and self._resetting_count == 0:
+                self._aborted_event.clear()
+
     def _init_group(self, fail_fast_on_dead: bool = True):
         from .multi_channel_pg import MCProcessGroupError
 
@@ -1800,8 +1833,7 @@ class CollectiveGroup:
                     stale_mc.shutdown(peer_dead=True)
                 except Exception:
                     pass
-            if not self._shut_down and self._resetting_count == 0:
-                self._aborted_event.clear()
+            self._clear_abort_if_idle()
             emit_scheduler_trace(
                 "pg_reset_complete",
                 pg_name=self._group_name,
@@ -1814,8 +1846,7 @@ class CollectiveGroup:
                 # on_concerned_worker_death can acquire _lock / _comm_lock; if
                 # no reset/shutdown is active (standalone abort_local), consume
                 # the latch so the next retry does not livelock.
-                if not self._shut_down and self._resetting_count == 0:
-                    self._aborted_event.clear()
+                self._clear_abort_if_idle()
                 raise MCProcessGroupError(
                     f"Collective group {self._group_name} was aborted before init."
                 )
@@ -1954,190 +1985,212 @@ class CollectiveGroup:
             if not recreate_queues:
                 self._shut_down = True
             self._resetting_count += 1
-
-        try:
-            # Mark every queue shutting down BEFORE setting _aborted_event so a
-            # queue thread woken out of rendezvous/init immediately exits via
-            # AsyncWorkRetryInterrupted instead of looping into another retry.
-            for wq in (
+            early_queues = [
                 *self._send_work_queues,
                 *self._recv_work_queues,
                 *self.collective_work_queues,
-            ):
-                wq.begin_shutdown()
+            ]
 
-            # Abort stalled PGs BEFORE joining work queues so any queue thread
-            # blocked inside NCCL unblocks immediately instead of stalling drain_timeout.
+        try:
+            # Signal current queues and transports BEFORE waiting on _reset_lock so
+            # a concurrent shutdown immediately wakes any in-flight reset/init.
+            for wq in early_queues:
+                wq.begin_shutdown()
             self._aborted_event.set()
             mc_group_to_abort = self._mc_group
             if peer_dead and mc_group_to_abort is not None:
                 mc_group_to_abort.abort(reason="reset_on_failure")
 
-            send_replay_batches: list[list[CollectiveWorkQueue.WorkQueueItem]] = []
-            recv_replay_batches: list[list[CollectiveWorkQueue.WorkQueueItem]] = []
-            broadcast_replay_batches: list[list[CollectiveWorkQueue.WorkQueueItem]] = []
-            newly_detached: list[tuple[str, CollectiveWorkQueue]] = []
+            # Serialize queue drain/swap/shutdown across concurrent reset_on_failure
+            # callers (lock order: _reset_lock -> _lock -> _queue_lock -> wq._lock).
+            with self._reset_lock:
+                with self._queue_lock:
+                    send_queues = list(self._send_work_queues)
+                    recv_queues = list(self._recv_work_queues)
+                    coll_queues = list(self.collective_work_queues)
+                    effective_recreate = recreate_queues and not self._shut_down
 
-            for i, wq in enumerate(self._send_work_queues):
-                shutdown_complete, replay_items = wq.discard_and_shutdown(
-                    timeout=drain_timeout,
-                    on_late_replay=self._late_replay_handler(
-                        "_send_work_queues", i, "send"
-                    ),
-                    return_pending_on_timeout=not recreate_queues,
-                )
-                if not shutdown_complete:
-                    self._logger.warning(
-                        f"Send work queue {i} did not exit within {drain_timeout}s"
+                for wq in (*send_queues, *recv_queues, *coll_queues):
+                    wq.begin_shutdown()
+                self._aborted_event.set()
+                mc_group_to_abort = self._mc_group
+                if peer_dead and mc_group_to_abort is not None:
+                    mc_group_to_abort.abort(reason="reset_on_failure")
+
+                send_replay_batches: list[list[CollectiveWorkQueue.WorkQueueItem]] = []
+                recv_replay_batches: list[list[CollectiveWorkQueue.WorkQueueItem]] = []
+                broadcast_replay_batches: list[
+                    list[CollectiveWorkQueue.WorkQueueItem]
+                ] = []
+                newly_detached: list[tuple[str, CollectiveWorkQueue]] = []
+
+                for i, wq in enumerate(send_queues):
+                    shutdown_complete, replay_items = wq.discard_and_shutdown(
+                        timeout=drain_timeout,
+                        on_late_replay=self._late_replay_handler(
+                            "_send_work_queues", i, "send"
+                        ),
+                        return_pending_on_timeout=not effective_recreate,
                     )
-                    if recreate_queues:
-                        newly_detached.append(("send", wq))
-                send_replay_batches.append(replay_items)
+                    if not shutdown_complete:
+                        self._logger.warning(
+                            f"Send work queue {i} did not exit within {drain_timeout}s"
+                        )
+                        if effective_recreate:
+                            newly_detached.append(("send", wq))
+                    send_replay_batches.append(replay_items)
 
-            for i, wq in enumerate(self._recv_work_queues):
-                shutdown_complete, replay_items = wq.discard_and_shutdown(
-                    timeout=drain_timeout,
-                    on_late_replay=self._late_replay_handler(
-                        "_recv_work_queues", i, "recv"
-                    ),
-                    return_pending_on_timeout=not recreate_queues,
-                )
-                if not shutdown_complete:
-                    self._logger.warning(
-                        f"Recv work queue {i} did not exit within {drain_timeout}s"
+                for i, wq in enumerate(recv_queues):
+                    shutdown_complete, replay_items = wq.discard_and_shutdown(
+                        timeout=drain_timeout,
+                        on_late_replay=self._late_replay_handler(
+                            "_recv_work_queues", i, "recv"
+                        ),
+                        return_pending_on_timeout=not effective_recreate,
                     )
-                    if recreate_queues:
-                        newly_detached.append(("recv", wq))
-                recv_replay_batches.append(replay_items)
+                    if not shutdown_complete:
+                        self._logger.warning(
+                            f"Recv work queue {i} did not exit within {drain_timeout}s"
+                        )
+                        if effective_recreate:
+                            newly_detached.append(("recv", wq))
+                    recv_replay_batches.append(replay_items)
 
-            for i, wq in enumerate(self.collective_work_queues):
-                shutdown_complete, replay_items = wq.discard_and_shutdown(
-                    timeout=drain_timeout,
-                    on_late_replay=self._late_replay_handler(
-                        "collective_work_queues", i, "broadcast"
-                    ),
-                    return_pending_on_timeout=not recreate_queues,
-                )
-                if not shutdown_complete:
-                    self._logger.warning(
-                        f"Collective work queue {i} did not exit within {drain_timeout}s"
+                for i, wq in enumerate(coll_queues):
+                    shutdown_complete, replay_items = wq.discard_and_shutdown(
+                        timeout=drain_timeout,
+                        on_late_replay=self._late_replay_handler(
+                            "collective_work_queues", i, "broadcast"
+                        ),
+                        return_pending_on_timeout=not effective_recreate,
                     )
-                    if recreate_queues:
-                        newly_detached.append(("broadcast", wq))
-                broadcast_replay_batches.append(replay_items)
+                    if not shutdown_complete:
+                        self._logger.warning(
+                            f"Collective work queue {i} did not exit within {drain_timeout}s"
+                        )
+                        if effective_recreate:
+                            newly_detached.append(("broadcast", wq))
+                    broadcast_replay_batches.append(replay_items)
 
-            sub_groups_to_reset: list["CollectiveGroup"] = []
-            shutdown_dropped_works: list[
-                tuple[str, CollectiveWorkQueue.WorkQueueItem]
-            ] = []
-            with self._lock:
-                if self._mc_group is not None:
-                    self._mc_group.shutdown(peer_dead=peer_dead)
-                self._mc_group = None
-                self._group_info = None
-                self._initialized_epoch = None
-                if recreate_queues and not self._shut_down:
-                    self._aborted_event.clear()
-                sub_groups_to_reset.extend(self._ipc_sub_groups.values())
-                sub_groups_to_reset.extend(
-                    sg for sg, _ in self._diff_dev_broadcast_sub_groups.values()
-                )
-                self._ipc_sub_groups.clear()
-                self._diff_dev_broadcast_sub_groups.clear()
-                with self._state_trace_lock:
+                sub_groups_to_reset: list["CollectiveGroup"] = []
+                shutdown_dropped_works: list[
+                    tuple[str, CollectiveWorkQueue.WorkQueueItem]
+                ] = []
+                with self._lock:
+                    if self._mc_group is not None:
+                        self._mc_group.shutdown(peer_dead=peer_dead)
+                    self._mc_group = None
+                    self._group_info = None
+                    self._initialized_epoch = None
+                    sub_groups_to_reset.extend(self._ipc_sub_groups.values())
+                    sub_groups_to_reset.extend(
+                        sg for sg, _ in self._diff_dev_broadcast_sub_groups.values()
+                    )
+                    self._ipc_sub_groups.clear()
+                    self._diff_dev_broadcast_sub_groups.clear()
+                    with self._state_trace_lock:
+                        emit_scheduler_trace(
+                            "pg_reset_complete",
+                            pg_name=self._group_name,
+                            worker_addr=self._cur_worker_address.get_name(),
+                            peer_dead=peer_dead,
+                        )
+                    with self._queue_lock:
+                        if recreate_queues and not self._shut_down:
+                            if self._resetting_count == 1:
+                                self._aborted_event.clear()
+                            self._detached_work_queues = [
+                                (d, q)
+                                for d, q in self._detached_work_queues
+                                if not q._exited
+                            ]
+                            self._detached_work_queues.extend(newly_detached)
+                            self._reset_work_queues()
+                            self._requeue_saved_work(
+                                "_send_work_queues",
+                                "send",
+                                self._send_work_queues,
+                                send_replay_batches,
+                            )
+                            self._requeue_saved_work(
+                                "_recv_work_queues",
+                                "recv",
+                                self._recv_work_queues,
+                                recv_replay_batches,
+                            )
+                            self._requeue_saved_work(
+                                "collective_work_queues",
+                                "broadcast",
+                                self.collective_work_queues,
+                                broadcast_replay_batches,
+                            )
+                        else:
+                            for direction, batches in (
+                                ("send", send_replay_batches),
+                                ("recv", recv_replay_batches),
+                                ("broadcast", broadcast_replay_batches),
+                            ):
+                                for batch in batches:
+                                    for item in batch:
+                                        shutdown_dropped_works.append((direction, item))
+                            for direction, detached_wq in (
+                                *self._detached_work_queues,
+                                *newly_detached,
+                            ):
+                                for (
+                                    item
+                                ) in detached_wq.collect_unsettled_for_shutdown():
+                                    shutdown_dropped_works.append((direction, item))
+                            self._detached_work_queues.clear()
+                            for (q_attr, _), items in list(
+                                self._pending_reset_enqueues.items()
+                            ):
+                                direction = (
+                                    "send"
+                                    if q_attr == "_send_work_queues"
+                                    else "recv"
+                                    if q_attr == "_recv_work_queues"
+                                    else "broadcast"
+                                )
+                                for item in items:
+                                    shutdown_dropped_works.append((direction, item))
+                            self._pending_reset_enqueues.clear()
+                            self._send_work_queues = []
+                            self._recv_work_queues = []
+                            self.collective_work_queues = []
+
+                if shutdown_dropped_works:
+                    from .multi_channel_pg import MCProcessGroupError
+
+                    for direction, (work, comm_id, _) in shutdown_dropped_works:
+                        if not work.done():
+                            work._fail_done(
+                                MCProcessGroupError(
+                                    f"Collective group {self._group_name} was shut down "
+                                    f"before async {direction} {comm_id} completed."
+                                )
+                            )
+
+                for sub_group in sub_groups_to_reset:
+                    if sub_group is not None and sub_group is not self:
+                        try:
+                            sub_group.reset_on_failure(
+                                drain_timeout=drain_timeout,
+                                peer_dead=peer_dead,
+                                recreate_queues=recreate_queues,
+                            )
+                        except Exception:
+                            pass
+
+                if not recreate_queues:
                     emit_scheduler_trace(
-                        "pg_reset_complete",
+                        "pg_shutdown_complete",
                         pg_name=self._group_name,
                         worker_addr=self._cur_worker_address.get_name(),
-                        peer_dead=peer_dead,
                     )
-                with self._queue_lock:
-                    if recreate_queues and not self._shut_down:
-                        self._detached_work_queues = [
-                            (d, q)
-                            for d, q in self._detached_work_queues
-                            if not q._exited
-                        ]
-                        self._detached_work_queues.extend(newly_detached)
-                        self._reset_work_queues()
-                        self._requeue_saved_work(
-                            "_send_work_queues",
-                            "send",
-                            self._send_work_queues,
-                            send_replay_batches,
-                        )
-                        self._requeue_saved_work(
-                            "_recv_work_queues",
-                            "recv",
-                            self._recv_work_queues,
-                            recv_replay_batches,
-                        )
-                        self._requeue_saved_work(
-                            "collective_work_queues",
-                            "broadcast",
-                            self.collective_work_queues,
-                            broadcast_replay_batches,
-                        )
-                    else:
-                        for direction, batches in (
-                            ("send", send_replay_batches),
-                            ("recv", recv_replay_batches),
-                            ("broadcast", broadcast_replay_batches),
-                        ):
-                            for batch in batches:
-                                for item in batch:
-                                    shutdown_dropped_works.append((direction, item))
-                        for direction, detached_wq in self._detached_work_queues:
-                            for item in detached_wq.collect_unsettled_for_shutdown():
-                                shutdown_dropped_works.append((direction, item))
-                        self._detached_work_queues.clear()
-                        for (q_attr, _), items in list(
-                            self._pending_reset_enqueues.items()
-                        ):
-                            direction = (
-                                "send"
-                                if q_attr == "_send_work_queues"
-                                else "recv"
-                                if q_attr == "_recv_work_queues"
-                                else "broadcast"
-                            )
-                            for item in items:
-                                shutdown_dropped_works.append((direction, item))
-                        self._pending_reset_enqueues.clear()
-                        self._send_work_queues = []
-                        self._recv_work_queues = []
-                        self.collective_work_queues = []
-
-            if shutdown_dropped_works:
-                from .multi_channel_pg import MCProcessGroupError
-
-                for direction, (work, comm_id, _) in shutdown_dropped_works:
-                    if not work.done():
-                        work._fail_done(
-                            MCProcessGroupError(
-                                f"Collective group {self._group_name} was shut down "
-                                f"before async {direction} {comm_id} completed."
-                            )
-                        )
-
-            for sub_group in sub_groups_to_reset:
-                if sub_group is not None and sub_group is not self:
-                    try:
-                        sub_group.reset_on_failure(
-                            drain_timeout=drain_timeout,
-                            peer_dead=peer_dead,
-                            recreate_queues=recreate_queues,
-                        )
-                    except Exception:
-                        pass
-
-            if not recreate_queues:
-                emit_scheduler_trace(
-                    "pg_shutdown_complete",
-                    pg_name=self._group_name,
-                    worker_addr=self._cur_worker_address.get_name(),
+                self._logger.debug(
+                    f"Collective group {self._group_name} reset complete"
                 )
-            self._logger.debug(f"Collective group {self._group_name} reset complete")
         finally:
             with self._queue_lock:
                 self._resetting_count -= 1
@@ -2203,8 +2256,7 @@ class CollectiveGroup:
             self._group_info = None
             self._mc_group = None
             self._initialized_epoch = None
-            if not self._shut_down and self._resetting_count == 0:
-                self._aborted_event.clear()
+            self._clear_abort_if_idle()
             emit_scheduler_trace(
                 "pg_reset_complete",
                 pg_name=stale_group_name,
@@ -2476,8 +2528,7 @@ class CollectiveGroup:
                             self._mc_group = None
                             self._group_info = None
                             self._initialized_epoch = None
-                            if not self._shut_down and self._resetting_count == 0:
-                                self._aborted_event.clear()
+                            self._clear_abort_if_idle()
                     else:
                         self._initialized_epoch = barrier_epoch
                         emit_scheduler_trace(
