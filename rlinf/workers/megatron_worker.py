@@ -14,7 +14,7 @@
 
 import time
 from functools import partial
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 import torch
 import torch.distributed
@@ -25,6 +25,7 @@ from megatron.core.pipeline_parallel.schedules import get_forward_backward_func
 from megatron.core.transformer import TransformerConfig
 from megatron.training.global_vars import get_args
 from megatron.training.training import unwrap_model
+from megatron.training.utils import average_losses_across_data_parallel_group
 from omegaconf import DictConfig
 
 import rlinf.algorithms  # noqa: F401
@@ -68,8 +69,11 @@ from rlinf.utils.distributed import (
 from rlinf.utils.metric_utils import (
     CRITIC_EXPLAINED_VARIANCE_KEY,
     CRITIC_EXPLAINED_VARIANCE_STAT_KEYS,
+    TOKEN_METRIC_WEIGHT_KEY,
+    TOKEN_WEIGHTED_METRIC_KEYS,
+    attach_token_weighted_metrics,
     compute_critic_explained_variance_from_stats,
-    finalize_gspo_metrics,
+    finalize_token_weighted_metrics,
 )
 from rlinf.utils.placement import ModelParallelComponentPlacement, PlacementMode
 from rlinf.utils.resharding.mcore_weight_reshard import MegatronCoreWeightReshard
@@ -80,6 +84,8 @@ from rlinf.utils.train_utils import (
     set_train,
 )
 from rlinf.utils.utils import (
+    MicrobatchLossContext,
+    build_worker_microbatch_loss_context,
     clear_memory,
     configure_batch_sizes,
     cpu_dict,
@@ -446,6 +452,85 @@ class MegatronWorker(MegatronModelManager, Worker):
         else:
             return get_num_microbatches()
 
+    def _get_response_loss_mask(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+        """Return the response-token mask used to count valid minibatch tokens."""
+        return batch["response_mask"][:, -self.response_len :]
+
+    def _preserve_row_mean(self) -> bool:
+        """Whether ``token-mean`` batches normalize per sequence."""
+        return False
+
+    def _build_microbatch_loss_context(
+        self,
+        batch: Optional[dict[str, torch.Tensor] | DynamicActorBatch],
+        num_microbatches: int,
+        forward_only: bool,
+    ) -> Optional[MicrobatchLossContext]:
+        """Build the stateless loss normalization context for one minibatch."""
+        if forward_only:
+            return None
+        dp_size = parallel_state.get_data_parallel_world_size()
+        return build_worker_microbatch_loss_context(
+            algorithm_cfg=self.cfg.algorithm,
+            loss_agg_func=self.loss_agg_func,
+            batch=batch,
+            num_microbatches=num_microbatches,
+            enable_dynamic_batch_size=self.enable_dynamic_batch_size,
+            dp_size=dp_size,
+            dp_group=parallel_state.get_data_parallel_group() if dp_size > 1 else None,
+            pipeline_tokens_per_mbs=(
+                self.average_response_len * self.role_cfg.micro_batch_size
+                if batch is None
+                else None
+            ),
+            get_response_mask=self._get_response_loss_mask,
+            preserve_row_mean=self._preserve_row_mean(),
+            torch_platform=self.torch_platform,
+        )
+
+    def _apply_microbatch_loss_scale(
+        self,
+        loss: torch.Tensor,
+        metrics_data: dict[str, torch.Tensor],
+        mask: torch.Tensor,
+        loss_ctx: Optional[MicrobatchLossContext],
+    ) -> torch.Tensor:
+        """Apply microbatch loss scaling from ``loss_ctx`` when provided."""
+        if loss_ctx is not None:
+            return loss_ctx.scale_loss_and_metrics(loss, metrics_data, mask)
+        return loss
+
+    def _reduce_microbatch_metrics(
+        self,
+        metrics_data: dict[str, torch.Tensor],
+        mask: torch.Tensor,
+        loss_ctx: Optional[MicrobatchLossContext],
+    ) -> None:
+        """Reduce microbatch metrics across DP ranks, summing sufficient statistics."""
+        if loss_ctx is not None and loss_ctx.weight_token_metrics:
+            attach_token_weighted_metrics(metrics_data, mask)
+        has_token_weight = TOKEN_METRIC_WEIGHT_KEY in metrics_data
+        dp_group = parallel_state.get_data_parallel_group()
+        for k in sorted(metrics_data.keys()):
+            v = metrics_data[k]
+            if v is None:
+                continue
+            is_sum_stat = (
+                k in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS
+                or k == TOKEN_METRIC_WEIGHT_KEY
+                or (has_token_weight and k in TOKEN_WEIGHTED_METRIC_KEYS)
+            )
+            if is_sum_stat:
+                v = v.detach().clone()
+                torch.distributed.all_reduce(
+                    v,
+                    op=torch.distributed.ReduceOp.SUM,
+                    group=dp_group,
+                )
+                metrics_data[k] = v
+            else:
+                metrics_data[k] = average_losses_across_data_parallel_group([v])
+
     def run_forward_backward(self, batch: dict[str, torch.Tensor], forward_only=True):
         """Run the forward and backward pass on the model.
 
@@ -473,6 +558,9 @@ class MegatronWorker(MegatronModelManager, Worker):
         fwd_bwd_function = get_forward_backward_func()
         self.num_microbatches = num_microbatches
         self.return_loss = not forward_only
+        loss_ctx = self._build_microbatch_loss_context(
+            batch, num_microbatches, forward_only
+        )
 
         self.log_debug(f"{total_seqlen=}, {num_microbatches=}")
 
@@ -485,7 +573,7 @@ class MegatronWorker(MegatronModelManager, Worker):
             )
             forward_backward_record.start()
         forward_outputs = fwd_bwd_function(
-            forward_step_func=self.get_forward_step_func(),
+            forward_step_func=self.get_forward_step_func(loss_ctx),
             data_iterator=self.make_data_iterator_list(batch_iter),
             model=self.model,
             num_microbatches=num_microbatches,
@@ -525,6 +613,9 @@ class MegatronWorker(MegatronModelManager, Worker):
         fwd_bwd_function = get_forward_backward_func()
         self.num_microbatches = num_microbatches
         self.return_loss = not forward_only
+        loss_ctx = self._build_microbatch_loss_context(
+            None, num_microbatches, forward_only
+        )
 
         self.log_debug(f"{total_seqlen=}, {num_microbatches=}")
 
@@ -537,7 +628,7 @@ class MegatronWorker(MegatronModelManager, Worker):
             )
             forward_backward_record.start()
         forward_outputs = fwd_bwd_function(
-            forward_step_func=self.get_forward_step_func(),
+            forward_step_func=self.get_forward_step_func(loss_ctx),
             data_iterator=self.make_data_iterator_list(batch_iterator),
             model=self.model,
             num_microbatches=num_microbatches,
@@ -577,6 +668,8 @@ class MegatronWorker(MegatronModelManager, Worker):
                 has_explained_variance_stats = any(
                     key in keys for key in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS
                 )
+                token_weighted_metrics = {}
+                has_token_metric_weight = TOKEN_METRIC_WEIGHT_KEY in keys
                 for key in keys:
                     if key in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS:
                         explained_variance_stats[key] = torch.stack(
@@ -588,11 +681,22 @@ class MegatronWorker(MegatronModelManager, Worker):
                         and has_explained_variance_stats
                     ):
                         continue
+                    if has_token_metric_weight and (
+                        key == TOKEN_METRIC_WEIGHT_KEY
+                        or key in TOKEN_WEIGHTED_METRIC_KEYS
+                    ):
+                        token_weighted_metrics[key] = torch.stack(
+                            [loss_reduced[key] for loss_reduced in forward_outputs]
+                        ).sum()
+                        continue
                     metric_mean = torch.stack(
                         [loss_reduced[key] for loss_reduced in forward_outputs]
                     ).mean()
                     outputs[key] = metric_mean.cpu().item()
-                finalize_gspo_metrics(outputs)
+                if token_weighted_metrics:
+                    outputs.update(
+                        finalize_token_weighted_metrics(token_weighted_metrics)
+                    )
                 if explained_variance_stats:
                     outputs[CRITIC_EXPLAINED_VARIANCE_KEY] = (
                         compute_critic_explained_variance_from_stats(
@@ -651,22 +755,6 @@ class MegatronWorker(MegatronModelManager, Worker):
     def _training_setup(self):
         set_train(self)
         self.calc_num_microbatches()
-
-    def _setup_valid_token_scale(self, batch: Optional[dict[str, torch.Tensor]] = None):
-        if batch is None:
-            self.global_valid_token = (
-                self.average_response_len
-                * get_num_microbatches()
-                * self.role_cfg.micro_batch_size
-            )
-        else:
-            loss_mask = batch["response_mask"][:, -self.response_len :]
-            global_valid_token = loss_mask.to(dtype=torch.float32).sum().cuda()
-            torch.distributed.all_reduce(
-                global_valid_token, group=parallel_state.get_data_parallel_group()
-            )
-            self.global_valid_token = global_valid_token
-            return batch
 
     def _dp_load_balance(self, batch: dict[str, torch.Tensor]):
         if not self.do_down_sampling:
@@ -772,10 +860,6 @@ class MegatronWorker(MegatronModelManager, Worker):
                 group=parallel_state.get_data_parallel_group(),
             )
 
-        # Valid token scale
-        if self.cfg.algorithm.use_valid_token_scale:
-            self._setup_valid_token_scale(batch)
-
         if self.use_profiler:
             self.profiler.init_fwd_bwd_schedule(self.cfg.algorithm.n_minibatches)
 
@@ -861,10 +945,6 @@ class MegatronWorker(MegatronModelManager, Worker):
                 return batch
 
             train_batch_iterator.register_global_batch_handler(normalize_advantages)
-
-        # Valid token scale
-        if self.cfg.algorithm.use_valid_token_scale:
-            self._setup_valid_token_scale()
 
         # DP batch load balance
         assert not self.role_cfg.get("enable_dp_load_balance", False), (
@@ -1132,7 +1212,7 @@ class MegatronWorker(MegatronModelManager, Worker):
     # Inference
     def _setup_inference_weight_dst_ranks(self):
         inference_world_size = get_group_world_size(
-            self._manager_proxy, self.inference_cfg.group_name
+            self._worker_manager, self.inference_cfg.group_name
         )
         self._weight_dst_rank_in_inference = list(
             range(self._rank, inference_world_size, self._world_size)
@@ -1439,6 +1519,12 @@ class MegatronWorker(MegatronModelManager, Worker):
 class DynamicMegatronBatchMixin:
     """Shared real-length group transport and microbatch scheduling."""
 
+    def _get_response_loss_mask(
+        self, batch: DynamicActorBatch
+    ) -> Sequence[torch.Tensor]:
+        """Return the full ragged response-token mask for multi-agent minibatches."""
+        return batch["response_mask"]
+
     def _receive_rollout_result(
         self, channel: Channel
     ) -> RolloutResult | DynamicRolloutResult:
@@ -1580,6 +1666,9 @@ class DynamicMegatronBatchMixin:
         fwd_bwd_function = get_forward_backward_func()
         self.num_microbatches = num_microbatches
         self.return_loss = not forward_only
+        loss_ctx = self._build_microbatch_loss_context(
+            batch, num_microbatches, forward_only
+        )
 
         self.log_debug(f"{total_seqlen=}, {num_microbatches=}")
 
@@ -1592,7 +1681,7 @@ class DynamicMegatronBatchMixin:
             )
             forward_backward_record.start()
         forward_outputs = fwd_bwd_function(
-            forward_step_func=self.get_forward_step_func(),
+            forward_step_func=self.get_forward_step_func(loss_ctx),
             data_iterator=self.make_data_iterator_list(batch_iter),
             model=self.model,
             num_microbatches=num_microbatches,
