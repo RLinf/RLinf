@@ -143,11 +143,12 @@ class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
             await asyncio.sleep(0)
             metrics_data = self.update_one_epoch()
             append_to_dict(metrics, metrics_data)
-            self.update_step += 1
+            if not metrics_data.get("dagger/update_skipped", False):
+                self.update_step += 1
 
-        torch.cuda.synchronize()
+        self.torch_platform.synchronize()
         torch.distributed.barrier()
-        torch.cuda.empty_cache()
+        self.torch_platform.empty_cache()
         return self.process_train_metrics(metrics)
 
     async def stop(self):
