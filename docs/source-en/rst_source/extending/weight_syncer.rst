@@ -408,7 +408,7 @@ If you enable ``nvcomp_lz4``, you need:
 - ``nvidia-nvcomp-cu12`` installed in the runtime environment
 
 If you install embodied environments through
-``bash requirements/install.sh embodied ...``, this dependency is installed as
+``rlinf install embodied ...``, this dependency is installed as
 part of the common embodied requirements.
 
 

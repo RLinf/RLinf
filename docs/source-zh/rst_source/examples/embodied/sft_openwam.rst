@@ -49,7 +49,8 @@ OpenWAM 监督微调
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openwam --env libero
+         pip install rlinf-cli
+         rlinf install embodied --model openwam --env libero
          source .venv/bin/activate
 
       **2. 下载**
@@ -69,7 +70,7 @@ OpenWAM 监督微调
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh libero_sft_openwam \
+         rlinf train libero_sft_openwam \
            actor.model.model_path=./OpenWAM-Alpha-Sim-LIBERO \
            data.train_data_paths=./LIBERO \
            runner.logger.log_path=./logs/openwam-sft
@@ -100,7 +101,7 @@ OpenWAM 监督微调
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero libero_spatial_openwam_eval \
+   rlinf eval libero/libero_spatial_openwam_eval \
      rollout.model.model_path=./openwam-libero-step1000
 
 默认评估占用 4 张 GPU，运行 3 个 episode。评估各套件的全部任务和初始状态，参见 :ref:`OpenWAM 完整覆盖配置 <openwam-libero-full-coverage>`\。

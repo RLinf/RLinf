@@ -1130,7 +1130,7 @@ class MegatronWorker(MegatronModelManager, Worker):
     # Inference
     def _setup_inference_weight_dst_ranks(self):
         inference_world_size = get_group_world_size(
-            self._manager_proxy, self.inference_cfg.group_name
+            self._worker_manager, self.inference_cfg.group_name
         )
         self._weight_dst_rank_in_inference = list(
             range(self._rank, inference_world_size, self._world_size)

@@ -88,7 +88,8 @@
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model <model> --env <env> && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model <model> --env <env> && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -111,7 +112,7 @@
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh <config_name> actor.model.model_path=$PWD/<checkpoint>
+         rlinf train <config_name> actor.model.model_path=$PWD/<checkpoint>
 
       .. include:: _model_path.rst
 

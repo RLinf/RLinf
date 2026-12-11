@@ -44,7 +44,7 @@ Fine-tune OpenPI π₀.₅ on a RoboVerse task with two RGB views and sparse rew
 
       1 node · 4 GPUs
 
-| **You'll do:** install → download resources + model → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install → download resources + model → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · RoboVerse resources · an SFT checkpoint.
 
 Tasks
@@ -92,7 +92,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env roboverse && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env roboverse && source .venv/bin/activate
 
       **2. Download**
 
@@ -123,7 +124,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh roboverse_ppo_openpi_pi05
+         rlinf train roboverse_ppo_openpi_pi05
 
 For standalone evaluation, use the unified :doc:`Evaluation CLI
 <../../evaluations/reference/cli>` with config fallback and the same suffix,

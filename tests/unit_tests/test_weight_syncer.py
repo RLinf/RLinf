@@ -2811,7 +2811,7 @@ def _inference_sync_rank(process_rank, cases, queues, barrier, directory):
             worker.is_weight_offloaded = worker.is_grad_offloaded = False
             worker.mbridge = False
             worker.transformer_config = config
-            worker._manager_proxy = SimpleNamespace(
+            worker._worker_manager = SimpleNamespace(
                 get_worker_info=lambda address: SimpleNamespace(
                     group_world_size=target_world if sending else source_world
                 )

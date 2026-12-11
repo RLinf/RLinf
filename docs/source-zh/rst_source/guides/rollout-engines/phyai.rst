@@ -20,7 +20,8 @@ PhyAI 具身推理后端
 
 .. code-block:: bash
 
-   bash requirements/install.sh \
+   pip install rlinf-cli
+   rlinf install \
      --python 3.12 \
      --install-rlinf \
      embodied \
@@ -87,8 +88,7 @@ PPO 以产生数据的 policy 为基准衡量每次更新。如果这个基准�
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh \
-     libero_spatial_ppo_openpi_pi05_phyai
+   rlinf train libero_spatial_ppo_openpi_pi05_phyai
 
 该命令通过具身训练入口启动 FSDP actor、PhyAI rollout worker 和 LIBERO 环境 worker。每个训练 step 先由 PhyAI 收集 rollout，再由 actor 重新计算 log-probability 并更新参数，最后在下一轮 rollout 前把新权重同步到所有 PhyAI engine。
 
@@ -145,7 +145,7 @@ HTTP 服务评测使用 `LeRobot PI0.5 LIBERO checkpoint <https://huggingface.co
 .. code-block:: bash
 
    source .venv/bin/activate
-   bash evaluations/run_eval.sh libero libero_spatial_pi05_eval_phyai \
+   rlinf eval libero/libero_spatial_pi05_eval_phyai \
      rollout.phyai.checkpoint_dir=./pi05_libero_finetuned_v044 \
      rollout.phyai.tokenizer_dir=./paligemma-3b-pt-224
 
@@ -161,7 +161,7 @@ HTTP 服务评测使用 `LeRobot PI0.5 LIBERO checkpoint <https://huggingface.co
 .. code-block:: bash
 
    source .venv/bin/activate
-   bash evaluations/run_eval.sh libero libero_spatial_pi05_eval_phyai \
+   rlinf eval libero/libero_spatial_pi05_eval_phyai \
      rollout.phyai.gateway_url=http://127.0.0.1:30000
 
 此时模型路径和 tokenizer 由外部模型服务自行配置。注意保持模型服务的 ``server.model_name``、Gateway 的 ``--backend`` 参数以及 RLinf 的 ``rollout.phyai.model_name`` 一致（默认均为 ``pi05``）。独立部署方式见 `PhyAI 服务与 Gateway 文档 <https://phyai.mintlify.app/zh/deployment/server-gateway>`_。
