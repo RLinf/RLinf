@@ -1421,6 +1421,7 @@ class TestSchedulerRuntimeVerification:
                 self.wg._recovery_condition = threading.Condition()
                 self.wg._inflight_results = {}
                 self.wg._recovering_ranks = set()
+                self.wg._scaling_ranks = set()
                 self.wg._pending_recovery_ranks = set()
                 self.wg._cancelled_recovery_ranks = set()
                 self.wg._is_shut_down = False
@@ -3667,6 +3668,7 @@ class TestSchedulerRuntimeVerification:
         wg._membership_lock = threading.RLock()
         wg._recovery_condition = threading.Condition()
         wg._recovering_ranks = {0}
+        wg._scaling_ranks = set()
         wg._workers = [WorkerGroup.WorkerRank(rank=0, worker="actor-v1")]
 
         emit_scheduler_trace("ar_recovery_start", group_name="ar6_guard_grp", ranks=[0])
@@ -3813,6 +3815,186 @@ class TestSchedulerRuntimeVerification:
                 "dead_generation": 3,
             }
         ]
+
+    def test_channel_worker_put_comm_lock_closes_fence_toctou_window(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A delayed gen-1 put() must re-check fence under _comm_lock before calling recv()."""
+        from rlinf.scheduler.channel import StaleGenerationError
+        from rlinf.scheduler.channel.channel_worker import ChannelWorker
+        from rlinf.scheduler.channel.hooks import resolve_collector
+
+        trace_path = str(tmp_path / "ch_put_toctou.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        cw = ChannelWorker.__new__(ChannelWorker)
+        cw._group_name = "ch_toctou"
+        cw._generation_fence_lock = threading.Lock()
+        cw._min_valid_generation_by_sender = {}
+        cw._inflight_put_recvs = {}
+        cw._comm_lock = threading.RLock()
+        cw._worker_manager = None
+        cw._collective = None
+        cw._collector = resolve_collector(None)
+        cw._deals = False
+        cw._queue_map = {}
+        cw._consumer_queues = {}
+        cw._logger = logging.getLogger("test_ch_toctou")
+
+        src = WorkerAddress("prod", 0)
+        recv_called = [False]
+        cw.recv = lambda *_a, **_kw: recv_called.__setitem__(0, True)
+
+        orig_validate = cw._validate_sender_generation
+
+        def _validate_then_advance_fence(s_addr, s_gen, *, accept):
+            orig_validate(s_addr, s_gen, accept=accept)
+            if not accept:
+                # Simulate fence_sender advancing min_valid between initial validate and _comm_lock.
+                cw._advance_sender_fence(s_addr, 2)
+
+        cw._validate_sender_generation = _validate_then_advance_fence
+
+        with pytest.raises(StaleGenerationError):
+            asyncio.run(cw.put(src, nowait=False, src_generation=1))
+        assert not recv_called[0], "Fenced gen-1 put called self.recv() after fence!"
+        records = load_scheduler_trace(trace_path)
+        assert any(r["event"] == "ch_put_fenced" for r in records)
+        validate_scheduler_trace(records)
+
+    def test_worker_group_scaling_ranks_prevents_ar6_toctou_with_recovery(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """_recover_inflight_ranks must wait for _scaling_ranks so AR-6 cannot race."""
+        from rlinf.scheduler.worker.worker_group import (
+            WorkerGroup,
+            WorkerGroupFuncResult,
+        )
+
+        trace_path = str(tmp_path / "ar6_scaling_ranks.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        wg = object.__new__(WorkerGroup)
+        wg._worker_group_name = "ar6_toctou_grp"
+        wg._membership_lock = threading.RLock()
+        wg._inflight_results_lock = threading.RLock()
+        wg._recovery_condition = threading.Condition()
+        wg._inflight_results = {}
+        wg._recovering_ranks = set()
+        wg._scaling_ranks = set()
+        wg._pending_recovery_ranks = {0}
+        wg._cancelled_recovery_ranks = set()
+        wg._is_shut_down = False
+        wg._workers = [WorkerGroup.WorkerRank(rank=0, worker="actor-v0")]
+
+        res = object.__new__(WorkerGroupFuncResult)
+        res._call_id = "c_ar6"
+        res._worker_group = wg
+        res._target_ranks = [0]
+        res._max_restarts = 2
+        res._max_func_retries = 2
+        res._failover = False
+        res._on_error = None
+        res._restart_counts = {0: 0}
+        res._func_retry_counts = {0: 0}
+        res._state_lock = threading.RLock()
+        res._replay_condition = threading.Condition(res._state_lock)
+        res._pending_replay_refs = {}
+        res._ranks_waiting_for_replay = set()
+        res._failed_ranks = {0}
+        res._resolved_ranks = set()
+        res._terminal_ranks = set()
+        res._wait_done = False
+        res._schedule_on_ranks = lambda ranks: {r: f"ref-{r}" for r in ranks}
+        wg._register_inflight_result(res)
+
+        entered_shutdown_worker = threading.Event()
+        release_shutdown_worker = threading.Event()
+        wg._shutdown_worker = lambda _wi, force=False: (
+            entered_shutdown_worker.set(),
+            release_shutdown_worker.wait(timeout=2.0),
+        )
+        wg._recover_failed_workers = lambda ranks: (
+            wg._workers.append(WorkerGroup.WorkerRank(rank=0, worker="actor-v1")),
+            list(ranks),
+        )[1]
+
+        t_sd = threading.Thread(
+            target=wg._scale_down_if_active,
+            args=([0],),
+            kwargs={"force": True, "expected_workers": {0: "actor-v0"}},
+        )
+        t_rec = threading.Thread(target=wg._recover_inflight_ranks, args=([0],))
+
+        t_sd.start()
+        assert entered_shutdown_worker.wait(timeout=2.0)
+        t_rec.start()
+        time.sleep(0.05)
+        # While _scale_down_if_active is mid-flight, recovery must NOT have entered ar_recovery_start.
+        assert 0 not in wg._snapshot_recovering_ranks()
+        release_shutdown_worker.set()
+        t_sd.join(timeout=5.0)
+        t_rec.join(timeout=5.0)
+
+        records = load_scheduler_trace(trace_path)
+        events = [r["event"] for r in records]
+        assert events.index("scale_down_end") < events.index("ar_recovery_start")
+        validate_scheduler_trace(records)
+
+    def test_concurrent_reset_on_failure_clears_aborted_event_when_last_finishes(self):
+        """Two concurrent reset_on_failure(recreate_queues=True) calls must not leave _aborted_event set."""
+        from rlinf.scheduler.collective.collective_group import CollectiveGroup
+
+        cg = CollectiveGroup.__new__(CollectiveGroup)
+        cg._group_name = "cg_conc_clear"
+        cg._cur_worker_address = WorkerAddress("w", 0)
+        cg._worker_addresses = [WorkerAddress("w", 0), WorkerAddress("w", 1)]
+        cg._group_info = None
+        cg._mc_group = None
+        cg._initialized_epoch = None
+        cg._worker = None
+        cg._logger = logging.getLogger("test_conc_clear")
+        cg._reset_lock = threading.Lock()
+        cg._lock = threading.Lock()
+        cg._queue_lock = threading.Lock()
+        cg._init_lock = threading.Lock()
+        cg._state_trace_lock = threading.Lock()
+        cg._aborted_event = threading.Event()
+        cg._shut_down = False
+        cg._resetting_count = 0
+        cg._pending_reset_enqueues = {}
+        cg._detached_work_queues = []
+        cg._ipc_sub_groups = {}
+        cg._diff_dev_broadcast_sub_groups = {}
+        cg._reset_work_queues()
+
+        try:
+            t1 = threading.Thread(
+                target=cg.reset_on_failure,
+                kwargs={
+                    "drain_timeout": 0.5,
+                    "peer_dead": True,
+                    "recreate_queues": True,
+                },
+            )
+            t2 = threading.Thread(
+                target=cg.reset_on_failure,
+                kwargs={
+                    "drain_timeout": 0.5,
+                    "peer_dead": True,
+                    "recreate_queues": True,
+                },
+            )
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+            assert cg._resetting_count == 0
+            assert not cg._aborted_event.is_set()
+        finally:
+            cg.reset_on_failure(
+                drain_timeout=0.5, peer_dead=True, recreate_queues=False
+            )
 
 
 if __name__ == "__main__":

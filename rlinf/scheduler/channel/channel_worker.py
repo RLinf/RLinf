@@ -705,30 +705,59 @@ class ChannelWorker(Worker):
 
         """
         self._validate_sender_generation(src_addr, src_generation, accept=False)
-        recv_work = self.recv(
-            src_addr.root_group_name, src_addr.rank_path, async_op=True
-        )
         tracked_entry: Optional[tuple[int, Any]] = None
-        if src_generation is not None and src_generation > 0:
-            fenced_min: Optional[int] = None
-            with self._generation_fence_lock:
-                min_valid = self._min_valid_generation_by_sender.get(src_addr, 0)
-                if src_generation < min_valid:
-                    fenced_min = min_valid
-                else:
-                    tracked_entry = (src_generation, recv_work)
-                    self._inflight_put_recvs.setdefault(src_addr, []).append(
-                        tracked_entry
+        # Hold _comm_lock across fence re-check, async recv enqueue, and
+        # _inflight_put_recvs registration so a concurrent fence_sender /
+        # on_concerned_worker_death (which advances the fence before taking
+        # _comm_lock and resets the group under _comm_lock) cannot leave a
+        # stale-generation recv queued onto a replacement generation's link.
+        with self._comm_lock:
+            if src_generation is not None and src_generation > 0:
+                with self._generation_fence_lock:
+                    min_valid = self._min_valid_generation_by_sender.get(src_addr, 0)
+                    if src_generation < min_valid:
+                        emit_scheduler_trace(
+                            "ch_put_fenced",
+                            channel_name=self._group_name,
+                            sender_addr=src_addr.get_name(),
+                            sender_generation=src_generation,
+                            min_valid_generation=min_valid,
+                        )
+                        raise StaleGenerationError(
+                            f"Channel {self._group_name} rejected stale put from "
+                            f"{src_addr.get_name()} (generation={src_generation} < "
+                            f"min_valid={min_valid})."
+                        )
+            recv_work = self.recv(
+                src_addr.root_group_name, src_addr.rank_path, async_op=True
+            )
+            if src_generation is not None and src_generation > 0:
+                fenced_min: Optional[int] = None
+                with self._generation_fence_lock:
+                    min_valid = self._min_valid_generation_by_sender.get(src_addr, 0)
+                    if src_generation < min_valid:
+                        fenced_min = min_valid
+                    else:
+                        tracked_entry = (src_generation, recv_work)
+                        self._inflight_put_recvs.setdefault(src_addr, []).append(
+                            tracked_entry
+                        )
+                if fenced_min is not None:
+                    emit_scheduler_trace(
+                        "ch_put_fenced",
+                        channel_name=self._group_name,
+                        sender_addr=src_addr.get_name(),
+                        sender_generation=src_generation,
+                        min_valid_generation=fenced_min,
                     )
-            if fenced_min is not None:
-                err = StaleGenerationError(
-                    f"Channel {self._group_name} rejected stale put from "
-                    f"{src_addr.get_name()} (generation={src_generation} < "
-                    f"min_valid={fenced_min})."
-                )
-                if not recv_work.done():
-                    recv_work._fail_done(err)
-                raise err
+                    err = StaleGenerationError(
+                        f"Channel {self._group_name} rejected stale put from "
+                        f"{src_addr.get_name()} (generation={src_generation} < "
+                        f"min_valid={fenced_min})."
+                    )
+                    if not recv_work.done():
+                        recv_work._fail_done(err)
+                    raise err
         try:
             item, (key, weight) = await recv_work.async_wait()
         except (StaleGenerationError, asyncio.CancelledError):

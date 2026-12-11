@@ -1981,6 +1981,7 @@ class CollectiveGroup:
         """
         self._logger.debug(f"Resetting collective group {self._group_name} on failure")
 
+        resetting_decremented = False
         with self._queue_lock:
             if not recreate_queues:
                 self._shut_down = True
@@ -2096,8 +2097,10 @@ class CollectiveGroup:
                             peer_dead=peer_dead,
                         )
                     with self._queue_lock:
+                        self._resetting_count -= 1
+                        resetting_decremented = True
                         if recreate_queues and not self._shut_down:
-                            if self._resetting_count == 1:
+                            if self._resetting_count == 0:
                                 self._aborted_event.clear()
                             self._detached_work_queues = [
                                 (d, q)
@@ -2192,8 +2195,9 @@ class CollectiveGroup:
                     f"Collective group {self._group_name} reset complete"
                 )
         finally:
-            with self._queue_lock:
-                self._resetting_count -= 1
+            if not resetting_decremented:
+                with self._queue_lock:
+                    self._resetting_count -= 1
 
     # How often (in iterations of the 1ms-sleep rendezvous loops) to check
     # for external reasons to abort — peer death and epoch advance.  Each

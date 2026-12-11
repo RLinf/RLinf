@@ -169,6 +169,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         self._inflight_results: dict[str, "WorkerGroupFuncResult"] = {}
         self._recovery_condition = threading.Condition()
         self._recovering_ranks: set[int] = set()
+        self._scaling_ranks: set[int] = set()
         self._pending_recovery_ranks: set[int] = set()
         self._cancelled_recovery_ranks: set[int] = set()
         self._is_shut_down = False
@@ -184,6 +185,7 @@ class WorkerGroup(Generic[WorkerClsType]):
             "_http_server_thread",
             "_inflight_results",
             "_recovering_ranks",
+            "_scaling_ranks",
             "_pending_recovery_ranks",
             "_cancelled_recovery_ranks",
             "_is_shut_down",
@@ -201,6 +203,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         self._http_server_thread = None
         self._inflight_results = {}
         self._recovering_ranks = set()
+        self._scaling_ranks = set()
         self._pending_recovery_ranks = set()
         self._cancelled_recovery_ranks = set()
         self._is_shut_down = False
@@ -293,8 +296,10 @@ class WorkerGroup(Generic[WorkerClsType]):
                 self._pending_recovery_ranks.difference_update(requested_ranks)
                 shut_down_abort = True
             else:
-                # Only one recovery attempt should actively own a rank at a time.
-                while set(requested_ranks) & self._recovering_ranks:
+                # Only one recovery or scaling operation should actively own a rank at a time.
+                while set(requested_ranks) & (
+                    self._recovering_ranks | self._scaling_ranks
+                ):
                     self._recovery_condition.wait(timeout=0.1)
                 if self._is_shut_down:
                     self._pending_recovery_ranks.difference_update(requested_ranks)
@@ -438,7 +443,7 @@ class WorkerGroup(Generic[WorkerClsType]):
 
             worker_manager = WorkerManager.get_proxy()
             recovering_ranks = self._snapshot_recovering_ranks()
-            dead_ranks: list[int] = []
+            candidate_dead: list[int] = []
             for worker_info in self._workers:
                 if worker_info.rank in recovering_ranks:
                     continue
@@ -446,10 +451,25 @@ class WorkerGroup(Generic[WorkerClsType]):
                     WorkerAddress(self._worker_group_name, worker_info.rank)
                 )
                 if manager_info is not None and not manager_info.alive:
-                    dead_ranks.append(worker_info.rank)
+                    candidate_dead.append(worker_info.rank)
 
-            if dead_ranks:
+            if not candidate_dead:
+                return []
+            with self._recovery_condition:
+                dead_ranks = [
+                    r for r in candidate_dead if r not in self._recovering_ranks
+                ]
+                newly_claimed = set(dead_ranks) - self._scaling_ranks
+                self._scaling_ranks.update(newly_claimed)
+            if not dead_ranks:
+                return []
+            try:
                 self._scale_down_impl(dead_ranks, force=force)
+            finally:
+                if newly_claimed:
+                    with self._recovery_condition:
+                        self._scaling_ranks.difference_update(newly_claimed)
+                        self._recovery_condition.notify_all()
             return dead_ranks
 
     def _wait_for_worker_up(
@@ -828,37 +848,47 @@ class WorkerGroup(Generic[WorkerClsType]):
                 )
                 return []
 
-            target_ranks = self._resolve_scale_up_ranks(len(placements))
-            Worker.logger.info(
-                f"Worker group {self._worker_group_name} scale-up assigning target ranks {target_ranks}."
-            )
-            existing_ranks = set(self._active_ranks())
-            for placement, target_rank in zip(placements, target_ranks, strict=True):
-                placement.rank = target_rank
-                if placement.rank in existing_ranks:
-                    raise ValueError(
-                        f"Trying to scale up with duplicate rank {placement.rank} in group {self._worker_group_name}."
-                    )
-
-            self._placement_strategy = placement_strategy
             with self._recovery_condition:
+                target_ranks = self._resolve_scale_up_ranks(len(placements))
+                newly_claimed = set(target_ranks) - self._scaling_ranks
+                self._scaling_ranks.update(newly_claimed)
                 self._cancelled_recovery_ranks.difference_update(target_ranks)
-            emit_scheduler_trace(
-                "scale_up_start",
-                group_name=self._worker_group_name,
-                ranks=list(target_ranks),
-                target_node_ranks=[p.cluster_node_rank for p in placements],
-            )
-            self._launch_placements(placements)
-            emit_scheduler_trace(
-                "scale_up_end",
-                group_name=self._worker_group_name,
-                ranks=list(target_ranks),
-                active_ranks=self._active_ranks(),
-            )
-            Worker.logger.info(
-                f"Scaled up worker group {self._worker_group_name} to active ranks {self._active_ranks()}."
-            )
+            try:
+                Worker.logger.info(
+                    f"Worker group {self._worker_group_name} scale-up assigning target ranks {target_ranks}."
+                )
+                existing_ranks = set(self._active_ranks())
+                for placement, target_rank in zip(
+                    placements, target_ranks, strict=True
+                ):
+                    placement.rank = target_rank
+                    if placement.rank in existing_ranks:
+                        raise ValueError(
+                            f"Trying to scale up with duplicate rank {placement.rank} in group {self._worker_group_name}."
+                        )
+
+                self._placement_strategy = placement_strategy
+                emit_scheduler_trace(
+                    "scale_up_start",
+                    group_name=self._worker_group_name,
+                    ranks=list(target_ranks),
+                    target_node_ranks=[p.cluster_node_rank for p in placements],
+                )
+                self._launch_placements(placements)
+                emit_scheduler_trace(
+                    "scale_up_end",
+                    group_name=self._worker_group_name,
+                    ranks=list(target_ranks),
+                    active_ranks=self._active_ranks(),
+                )
+                Worker.logger.info(
+                    f"Scaled up worker group {self._worker_group_name} to active ranks {self._active_ranks()}."
+                )
+            finally:
+                if newly_claimed:
+                    with self._recovery_condition:
+                        self._scaling_ranks.difference_update(newly_claimed)
+                        self._recovery_condition.notify_all()
         return list(target_ranks)
 
     def scale_down(
@@ -1003,23 +1033,34 @@ class WorkerGroup(Generic[WorkerClsType]):
         """
         with self._membership_lock:
             active_ranks = set(self._active_ranks())
-            recovering_ranks = (
-                set() if allow_recovering else self._snapshot_recovering_ranks()
-            )
             rank_worker_map = self._rank_to_worker()
-            ranks_to_remove = sorted(
+            candidates = sorted(
                 rank
                 for rank in set(ranks) & active_ranks
-                if rank not in recovering_ranks
-                and (
-                    expected_workers is None
-                    or rank not in expected_workers
-                    or rank_worker_map.get(rank) == expected_workers[rank]
-                )
+                if expected_workers is None
+                or rank not in expected_workers
+                or rank_worker_map.get(rank) == expected_workers[rank]
             )
+            if not candidates:
+                return []
+            with self._recovery_condition:
+                recovering_ranks = (
+                    set() if allow_recovering else set(self._recovering_ranks)
+                )
+                ranks_to_remove = [
+                    rank for rank in candidates if rank not in recovering_ranks
+                ]
+                newly_claimed = set(ranks_to_remove) - self._scaling_ranks
+                self._scaling_ranks.update(newly_claimed)
             if not ranks_to_remove:
                 return []
-            self._scale_down_impl(ranks_to_remove, force=force)
+            try:
+                self._scale_down_impl(ranks_to_remove, force=force)
+            finally:
+                if newly_claimed:
+                    with self._recovery_condition:
+                        self._scaling_ranks.difference_update(newly_claimed)
+                        self._recovery_condition.notify_all()
             return ranks_to_remove
 
     def _unregister_worker(
