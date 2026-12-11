@@ -1776,6 +1776,59 @@ def validate_refl_cfg(cfg: DictConfig) -> None:
         )
 
 
+def validate_online_maniskill_env_cfg(cfg: DictConfig, only_eval: bool) -> None:
+    """Resolve and validate frame skipping for online ManiSkill training."""
+    eval_env = OmegaConf.select(cfg, "env.eval")
+    if (
+        eval_env is not None
+        and eval_env.get("env_type") == SupportedEnvType.MANISKILL.value
+        and eval_env.get("skip_intermediate_renders", False)
+    ):
+        raise ValueError(
+            "ManiSkill skip_intermediate_renders is supported in env.train only."
+        )
+
+    train_env = OmegaConf.select(cfg, "env.train")
+    if (
+        only_eval
+        or train_env is None
+        or train_env.get("env_type") != SupportedEnvType.MANISKILL.value
+    ):
+        return
+
+    if "skip_intermediate_renders" in train_env:
+        enabled = train_env.skip_intermediate_renders
+    else:
+        value = os.environ.get("RLINF_SKIP_INTERMEDIATE_RENDERS")
+        if value is None:
+            return
+        value = value.strip().lower()
+        if value not in {"true", "false", "1", "0"}:
+            raise ValueError(
+                "RLINF_SKIP_INTERMEDIATE_RENDERS must be true, false, 1, or 0."
+            )
+        enabled = value in {"true", "1"}
+        with open_dict(train_env):
+            train_env.skip_intermediate_renders = enabled
+
+    if not isinstance(enabled, bool):
+        raise ValueError("env.train.skip_intermediate_renders must be a boolean.")
+    if not enabled:
+        return
+    if OmegaConf.select(cfg, "algorithm.dagger.online_lerobot.enabled", default=False):
+        raise ValueError(
+            "algorithm.dagger.online_lerobot.enabled requires "
+            "env.train.skip_intermediate_renders=False for ManiSkill."
+        )
+    if OmegaConf.select(
+        train_env, "video_cfg.save_video", default=False
+    ) or OmegaConf.select(train_env, "data_collection.enabled", default=False):
+        raise ValueError(
+            "env.train.skip_intermediate_renders requires video and per-step "
+            "trajectory recording to be disabled."
+        )
+
+
 def validate_embodied_cfg(cfg):
     only_eval = (
         cfg.runner.get("only_eval", False)
@@ -2562,6 +2615,7 @@ def validate_embodied_cfg(cfg):
         if not only_eval:
             check_supermimic_placement(cfg, component_placement)
     validate_online_lerobot_env_cfg(cfg)
+    validate_online_maniskill_env_cfg(cfg, only_eval)
     validate_weight_sync_overlap_cfg(cfg)
     return cfg
 

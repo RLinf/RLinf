@@ -73,6 +73,7 @@ env:
     rollout_epoch: 1
     total_num_envs: 8
     auto_reset: True
+    skip_intermediate_renders: True
     use_fixed_reset_state_ids: False
     max_episode_steps: 5 # max episode steps for truncation
     max_steps_per_rollout_epoch: 5

@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import cv2
@@ -45,6 +47,7 @@ class PutOnPlateInScene25(BaseEnv):
 
     SUPPORTED_OBS_MODES = ["rgb+segmentation"]
     SUPPORTED_REWARD_MODES = ["none"]
+    _camera_capture_deferred = False
 
     obj_static_friction = 1.0
     obj_dynamic_friction = 1.0
@@ -752,7 +755,22 @@ class PutOnPlateInScene25(BaseEnv):
 
         return rgb_ret
 
+    @contextmanager
+    def defer_camera_capture(self) -> Iterator[None]:
+        """Reuse the previous camera data while collecting fresh task state."""
+        # 设置_camera_capture_deferred为True,跳过渲染，结束后将_camera_capture_deferred状态复原
+        previous = self._camera_capture_deferred
+        self._camera_capture_deferred = True
+        try:
+            yield
+        finally:
+            self._camera_capture_deferred = previous
+
     def _get_obs_sensor_data(self, apply_texture_transforms=True):
+        if self._camera_capture_deferred:
+            last_obs = getattr(self, "_last_obs", None)
+            if isinstance(last_obs, dict) and "sensor_data" in last_obs:
+                return last_obs["sensor_data"]
         sensor_obs = super()._get_obs_sensor_data(apply_texture_transforms)
         if (
             self.obs_mode_struct.visual.rgb

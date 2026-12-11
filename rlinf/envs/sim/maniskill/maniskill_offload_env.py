@@ -169,6 +169,10 @@ class _ManiskillEnvCore(ManiskillEnv, EnvOffloadMixin):
             self.fail_once = state["fail_once"].to(self.device)
             self.returns = state["returns"].to(self.device)
 
+        if self._defer_camera_capture is not None:
+            # The reset frame predates the restored state. Recapture at the next step.
+            self.env.unwrapped._last_obs = None
+
 
 def _maniskill_worker_main(
     cfg,
