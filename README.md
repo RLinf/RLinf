@@ -48,6 +48,7 @@ That launches ManiSkill3 PPO MLP training on one GPU — `rlinf` detects `.venv`
 
 ## What's NEW!
 
+- [2026/12] 🔥 RLinf supports the Tianji Marvin M6 dual-arm robot over ROS 2: both 7-DoF arms connect to a running ROS 2 driver, report joint state in the Marvin URDF's order and units, and run a dual-arm joint-reach environment for real-world rollouts. Doc: [Tianji Marvin M6](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/tianji.html).
 - [2026/12] 🔥 RLinf supports runtime elastic scaling and fault tolerance: scale worker groups up or down during a run, add Ray nodes without restarting training, and recover crashed workers, collectives, and channels automatically. Docs: [Elastic Scaling and Fault Tolerance Guide](https://rlinf.readthedocs.io/en/latest/rst_source/guides/elastic_scaling.html), [Elastic Scaling and Fault Tolerance Concepts](https://rlinf.readthedocs.io/en/latest/rst_source/concepts/elastic_scaling.html).
 - [2026/12] 🔥 Introducing the `rlinf` CLI (`pip install rlinf-cli`): manage environments, browse recipes, and launch training, evaluation, or data collection from one command. Doc: [CLI Reference](https://rlinf.readthedocs.io/en/latest/rst_source/reference/cli.html).
 - [2026/12] 🔥 RLinf supports UR5e Cartesian-space demonstration collection, OpenPI π₀.₅ supervised fine-tuning, and real-world evaluation. Doc: [UR5e](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/ur5e.html).
@@ -395,6 +396,7 @@ The components below cover simulators, real-world environments, and training alg
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/r2.html">Robbyant R2</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/lekiwi.html">LeKiwi</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/ur5e.html">UR5e</a> ✅</li>
+              <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/tianji.html">Tianji Marvin M6</a> ✅</li>
               <li>More...</li>
             </ul>
           </li>

@@ -92,6 +92,7 @@ class PicoEpisodeControlWrapper(gym.Wrapper):
         for button in self._drain_presses():
             if button == self.success_button:
                 reward = 1.0
+                info["success"] = True
                 terminated = True
                 event = "end_success"
                 self._running = False
@@ -99,6 +100,7 @@ class PicoEpisodeControlWrapper(gym.Wrapper):
                 break
             if button == self.failure_button:
                 reward = 0.0
+                info["success"] = False
                 terminated = True
                 event = "end_failure"
                 self._running = False

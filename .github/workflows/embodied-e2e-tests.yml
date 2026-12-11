@@ -170,6 +170,14 @@ jobs:
           source .venv/bin/activate
           bash tests/e2e_tests/embodied/run.sh realworld_xsquare_turtle2_mock_sac_cnn
 
+      - name: Tianji Reach SAC mock-robot test
+        timeout-minutes: 20
+        run: |
+          unset PYTHONPATH
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/embodied/run.sh tianji_mock_sac_mlp_reach
+
       - name: Clean up
         if: always()
         run: |
