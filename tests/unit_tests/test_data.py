@@ -29,7 +29,7 @@ import textwrap
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest import mock
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -3431,6 +3431,165 @@ def test_streaming_keeps_aborted_and_unfinished_takes_but_not_discards(tmp_path)
     assert takes == [(2, False), (2, True), (2, False)]
 
 
+def _ur_collection_data_env(monkeypatch):
+    """Open the public UR collection stack against caller-installed SDK fakes."""
+    from rlinf.envs.real.env import RealWorldEnv
+    from rlinf.envs.real.wrappers.episode import session
+    from rlinf.robotics import RobotInfo, UR5eConfig
+
+    keys = []
+
+    class Keyboard:
+        def __init__(self, device=None):
+            pass
+
+        def pop_pressed_keys(self):
+            pressed = keys.copy()
+            keys.clear()
+            return pressed
+
+    monkeypatch.setattr(session, "KeyboardListener", Keyboard)
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "examples/embodiment/config/env/realworld_ur5e_collect.yaml"
+    )
+    cfg = OmegaConf.load(path)
+    cfg.override_cfg.update(
+        {
+            "ee_pose_limit_min": [-0.5, -0.5, 0.0, -np.pi, -np.pi, -np.pi],
+            "ee_pose_limit_max": [0.5, 0.5, 0.8, np.pi, np.pi, np.pi],
+            "reset_ee_pose": [0.4, 0.05, 0.3, 0, 0, np.pi / 2],
+            "reset_duration": 0.001,
+            "step_frequency": 100.0,
+            "camera_names": {"MOCK0001": "main"},
+            "camera_crop_regions": {"MOCK0001": [0.0, 0.0, 1.0, 1.0]},
+            "image_size": [48, 64],
+            "task_description": "move the UR5e TCP",
+        }
+    )
+    hardware = UR5eConfig(
+        node_rank=0,
+        robot_ip="192.0.2.90",
+        gripper_type="robotiq",
+        gripper_connection="/dev/mock-ur-collection-data",
+        end_effector_config={"max_width": 0.085},
+        camera_serials=["MOCK0001"],
+        camera_type="orbbec",
+        camera_resolution=(64, 48),
+    )
+    worker = SimpleNamespace(
+        rank=0,
+        cluster_node_rank=None,
+        hardware_infos=[RobotInfo(type="UR5e", model="UR5e", config=hardware)],
+    )
+    env = RealWorldEnv(
+        cfg, num_envs=1, seed_offset=0, total_num_processes=1, worker_info=worker
+    )
+    return env, keys
+
+
+def test_ur_collection_writes_rgb_state_and_executed_actions_to_lerobot(
+    monkeypatch, tmp_path
+):
+    """The UR collection stack records its policy-facing RGB, state and actions."""
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.utils.pose import construct_adjoint_matrix
+
+    pytest.importorskip("lerobot")
+    try:
+        from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    except ModuleNotFoundError:
+        from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
+
+    with mocked_sdks() as made:
+        made["pyspacemouse"].twist = (0.25, 0, 0, 0, 0, 0)
+        env, keys = _ur_collection_data_env(monkeypatch)
+        collector = CollectEpisode(
+            env,
+            str(tmp_path),
+            export_format="lerobot_dataset",
+            robot_type="ur5e",
+            fps=10,
+            only_success=True,
+        )
+        expected_actions = []
+        try:
+            collector.reset()
+            keys.append("a")
+            start, *_ = collector.step(np.zeros((1, 7), dtype=np.float32))
+            for key in (None, None, "c"):
+                if key is not None:
+                    keys.append(key)
+                *_, info = collector.step(np.zeros((1, 7), dtype=np.float32))
+                expected_actions.append(info["intervene_action"][0].numpy())
+        finally:
+            collector.close()
+
+    [metadata] = list((tmp_path / "lerobot_dataset").rglob("meta/info.json"))
+    dataset = LeRobotDataset(
+        "ur5e_collection_test", root=metadata.parent.parent, download_videos=False
+    )
+    first = dataset[0]
+    assert len(dataset) == 3
+    assert first["state"].shape == (7,)
+    assert first["actions"].shape == (7,)
+    assert first["image"].shape == (3, 48, 64)
+    assert first["task"] == "move the UR5e TCP"
+    np.testing.assert_allclose(first["state"].numpy(), start["states"][0].numpy())
+    np.testing.assert_allclose(first["state"][1:].numpy(), np.zeros(6), atol=1e-6)
+    actions = np.stack(
+        [dataset[index]["actions"].numpy() for index in range(len(dataset))]
+    )
+    np.testing.assert_allclose(actions, expected_actions)
+    pose = np.array([0.4, 0.05, 0.3, 0, 0, np.sin(np.pi / 4), np.cos(np.pi / 4)])
+    relative_action = np.linalg.solve(
+        construct_adjoint_matrix(pose), [0, 0.25, 0, 0, 0, 0]
+    )
+    np.testing.assert_allclose(actions[:, :6], [relative_action] * 3, atol=1e-6)
+    np.testing.assert_allclose(
+        first["image"][:, 0, 0].numpy(), np.array([192, 96, 32]) / 255
+    )
+
+
+def test_ur_openpi_transforms_preserve_tcp_state_and_cartesian_delta_actions():
+    pytest.importorskip("openpi")
+    from openpi import transforms
+
+    from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
+
+    config = get_openpi_config("pi05_ur5e")
+    data = config.data.create(config.assets_dirs, config.model)
+    state = np.array([0.04, 0.01, -0.02, 0.03, 0.1, 0, -0.1], dtype=np.float32)
+    actions = np.tile(
+        np.array([0.25, -0.5, 0.1, 0.2, -0.1, 0.3, -1], dtype=np.float32),
+        (config.model.action_horizon, 1),
+    )
+    inputs = transforms.compose(
+        (*data.repack_transforms.inputs, *data.data_transforms.inputs)
+    )(
+        {
+            "image": np.zeros((48, 64, 3), dtype=np.uint8),
+            "state": state.copy(),
+            "actions": actions.copy(),
+            "prompt": "pick up the object",
+        }
+    )
+
+    np.testing.assert_array_equal(inputs["state"], state)
+    np.testing.assert_array_equal(inputs["actions"][:, :7], actions)
+    assert inputs["actions"].shape == (20, 32)
+    assert inputs["image_mask"] == {
+        "base_0_rgb": True,
+        "left_wrist_0_rgb": False,
+        "right_wrist_0_rgb": False,
+    }
+    output = transforms.compose(data.data_transforms.outputs)(
+        {"actions": inputs["actions"], "state": inputs["state"]}
+    )
+    np.testing.assert_array_equal(output["actions"], actions)
+
+
 def test_policy_input_compression_preserves_attached_env_parts(monkeypatch):
     """Trajectory requests remain lossless across split/compress/merge routing."""
     monkeypatch.setattr(
@@ -3561,7 +3720,7 @@ def test_multistep_rollout_decoupled_eval_service_stops_and_cancels_inflight_get
         worker._timer_metrics = {}
         worker._world_size = 2
         worker._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
-        worker._manager_proxy = None
+        worker._worker_manager = None
         worker.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
         worker.env_decoupled_mode = True
         worker.enable_offload = True
@@ -3700,7 +3859,7 @@ def test_decoupled_step_caps_receive_so_odd_shares_never_overshoot(monkeypatch):
     rollout.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
     rollout._world_size = 3
     rollout._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
-    rollout._manager_proxy = None
+    rollout._worker_manager = None
     rollout.batch_router = {"policy": []}
     rollout.train_batch_size = 32
     rollout.rollout_queue_size = 2
@@ -3842,7 +4001,7 @@ def test_decoupled_two_rollout_ranks_isolate_steps_and_deliver_finals(monkeypatc
         worker._rank = rank
         worker._world_size = 2
         worker._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
-        worker._manager_proxy = None
+        worker._worker_manager = None
         worker.batch_router = {"policy": []}
         worker.train_batch_size = 2
         worker.rollout_queue_size = 1
@@ -3955,7 +4114,7 @@ def test_decoupled_nonzero_resume_syncs_step_through_async_runners(monkeypatch):
     rollout.hf_model = SimpleNamespace()
     rollout._world_size = 1
     rollout._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
-    rollout._manager_proxy = None
+    rollout._worker_manager = None
     rollout.batch_router = {"policy": []}
     rollout.train_batch_size = 1
     rollout.rollout_queue_size = 1
@@ -4105,7 +4264,7 @@ def test_decoupled_gather_returns_a_partial_batch_at_the_deadline():
     rollout.batch_router = {"policy": []}
     rollout._world_size = 2
     rollout._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
-    rollout._manager_proxy = None
+    rollout._worker_manager = None
     channel = _PartialGatherChannel()
 
     async def _gather():
@@ -5963,6 +6122,221 @@ def test_reward_loaders_accept_one_batch_per_rank(tmp_path):
     assert len(val_loader) == 1
 
 
+# --- OpenWAM SFT data loader -----------------------------------------------
+
+
+def _openwam_fake_dataset_cfg(tmp_path, monkeypatch, lengths):
+    """Register a fake ``openwam.dataloader.registry.build_dataset``."""
+
+    class _FakeDataset(torch.utils.data.Dataset):
+        def __init__(self, root, length):
+            self.root = root
+            self.length = length
+
+        def __len__(self):
+            return self.length
+
+        def __getitem__(self, index):
+            return {"root": self.root, "index": index}
+
+    calls = []
+
+    def fake_build_dataset(dl_cfg, split):
+        calls.append((dl_cfg.dataset_dir, split))
+        return _FakeDataset(dl_cfg.dataset_dir, lengths[dl_cfg.dataset_dir])
+
+    registry = ModuleType("openwam.dataloader.registry")
+    registry.build_dataset = fake_build_dataset
+    monkeypatch.setitem(sys.modules, "openwam", ModuleType("openwam"))
+    monkeypatch.setitem(
+        sys.modules, "openwam.dataloader", ModuleType("openwam.dataloader")
+    )
+    monkeypatch.setitem(sys.modules, "openwam.dataloader.registry", registry)
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.yaml").write_text(
+        "dataloader:\n  type: libero\n  dataset_dir: /unused\n  num_frames: 33\n"
+    )
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "model": {"model_path": str(ckpt)},
+                "micro_batch_size": 2,
+                "seed": 3,
+            },
+            "data": {},
+        }
+    )
+    return cfg, calls
+
+
+def test_openwam_sft_dataloader_concatenates_multiple_datasets(tmp_path, monkeypatch):
+    """data.train_data_paths may list several native dataset roots."""
+    from rlinf.data.datasets.openwam.dataloader import build_openwam_sft_dataloader
+
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.yaml").write_text(
+        "dataloader:\n  type: libero\n  dataset_dir: /unused\n  num_frames: 33\n"
+    )
+
+    class _FakeDataset(torch.utils.data.Dataset):
+        def __init__(self, root, length):
+            self.root = root
+            self.length = length
+
+        def __len__(self):
+            return self.length
+
+        def __getitem__(self, index):
+            return {"root": self.root, "index": index}
+
+    calls = []
+
+    def fake_build_dataset(dl_cfg, split):
+        calls.append((dl_cfg.dataset_dir, split, dl_cfg.num_frames))
+        return _FakeDataset(dl_cfg.dataset_dir, {"/a": 3, "/b": 5}[dl_cfg.dataset_dir])
+
+    registry = ModuleType("openwam.dataloader.registry")
+    registry.build_dataset = fake_build_dataset
+    monkeypatch.setitem(sys.modules, "openwam", ModuleType("openwam"))
+    monkeypatch.setitem(
+        sys.modules, "openwam.dataloader", ModuleType("openwam.dataloader")
+    )
+    monkeypatch.setitem(sys.modules, "openwam.dataloader.registry", registry)
+
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "model": {"model_path": str(ckpt)},
+                "micro_batch_size": 2,
+                "seed": 3,
+            },
+            "data": {"openwam": {"num_frames": 9}},
+        }
+    )
+    loader, info = build_openwam_sft_dataloader(cfg, 1, 0, ["/a", "/b"])
+
+    assert calls == [("/a", "train", 9), ("/b", "train", 9)]
+    assert info["num_samples"] == 8
+    assert info["num_samples_per_dataset"] == {"/a": 3, "/b": 5}
+    assert info["dataset_dir"] == ["/a", "/b"]
+    roots = [sample["root"] for batch in loader for sample in batch]
+    assert sorted(roots) == ["/a"] * 3 + ["/b"] * 5
+
+    _, single = build_openwam_sft_dataloader(cfg, 1, 0, "/a")
+    assert single["dataset_dir"] == "/a" and single["num_samples"] == 3
+    with pytest.raises(ValueError, match="requires data.train_data_paths"):
+        build_openwam_sft_dataloader(cfg, 1, 0, [])
+
+
+def test_openwam_sft_dataloader_checkpoints_and_resumes_mid_epoch(
+    tmp_path, monkeypatch
+):
+    """A resumed loader continues the same shuffle epoch at the next unseen batch."""
+    pytest.importorskip("torchdata")
+    from torchdata.stateful_dataloader import StatefulDataLoader
+
+    from rlinf.data.datasets.common.epoch import forward_set_epoch
+    from rlinf.data.datasets.openwam.dataloader import build_openwam_sft_dataloader
+
+    cfg, _ = _openwam_fake_dataset_cfg(tmp_path, monkeypatch, {"/a": 10})
+    loader, _ = build_openwam_sft_dataloader(cfg, 1, 0, "/a")
+    assert isinstance(loader, StatefulDataLoader)
+
+    def indices(batch):
+        return [sample["index"] for sample in batch]
+
+    reference = []
+    for epoch in range(2):
+        forward_set_epoch(loader, epoch)
+        reference.append([indices(batch) for batch in loader])
+    assert len(reference[1]) == 5 and reference[0] != reference[1]
+
+    # Interrupt epoch 1 after two batches and resume in a fresh process' loader.
+    forward_set_epoch(loader, 1)
+    iterator = iter(loader)
+    consumed = [indices(next(iterator)) for _ in range(2)]
+    state = loader.state_dict()
+
+    resumed, _ = build_openwam_sft_dataloader(cfg, 1, 0, "/a")
+    forward_set_epoch(resumed, 1)
+    resumed.load_state_dict(state)
+    remaining = [indices(batch) for batch in resumed]
+    assert consumed + remaining == reference[1]
+    assert resumed.sampler.epoch == 1
+
+
+def test_openwam_sft_dataloader_places_mixture_sources_under_one_root(
+    tmp_path, monkeypatch
+):
+    """A mixture root maps to ``<root>/<name>`` per enabled source."""
+    pytest.importorskip("torchdata")
+    from rlinf.data.datasets.openwam.dataloader import build_openwam_sft_dataloader
+
+    class _FakeMixture(torch.utils.data.Dataset):
+        def __len__(self):
+            return 6
+
+        def __getitem__(self, index):
+            return {"index": index}
+
+    seen = []
+
+    def fake_build_dataset(dl_cfg, split):
+        seen.append((OmegaConf.to_container(dl_cfg.datasets), split))
+        return _FakeMixture()
+
+    registry = ModuleType("openwam.dataloader.registry")
+    registry.build_dataset = fake_build_dataset
+    monkeypatch.setitem(sys.modules, "openwam", ModuleType("openwam"))
+    monkeypatch.setitem(
+        sys.modules, "openwam.dataloader", ModuleType("openwam.dataloader")
+    )
+    monkeypatch.setitem(sys.modules, "openwam.dataloader.registry", registry)
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.yaml").write_text(
+        "dataloader:\n"
+        "  type: mixture\n"
+        "  datasets:\n"
+        "    robocoin: {enabled: true, dataset_dir: /train-host/robocoin}\n"
+        "    oxe_droid: {enabled: false, dataset_dir: /train-host/oxe_droid}\n"
+        "    libero: {enabled: true, dataset_dir: /train-host/libero}\n"
+    )
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "model": {"model_path": str(ckpt)},
+                "micro_batch_size": 2,
+                "seed": 3,
+            },
+            "data": {
+                "num_workers": 0,
+                "openwam": {
+                    "datasets": {"libero": {"dataset_dir": "/elsewhere/libero"}}
+                },
+            },
+        }
+    )
+
+    loader, info = build_openwam_sft_dataloader(cfg, 1, 0, "/root")
+    assert seen == [
+        (
+            {
+                "robocoin": {"enabled": True, "dataset_dir": "/root/robocoin"},
+                "oxe_droid": {"enabled": False, "dataset_dir": "/train-host/oxe_droid"},
+                "libero": {"enabled": True, "dataset_dir": "/elsewhere/libero"},
+            },
+            "train",
+        )
+    ]
+    assert info["dataset_type"] == "mixture"
+    assert len(loader) == 3
+    with pytest.raises(ValueError, match="exactly one data root"):
+        build_openwam_sft_dataloader(cfg, 1, 0, ["/a", "/b"])
+
+
 def test_action_payload_routes_feedback_and_preserves_plain_action_responses():
     from rlinf.envs.utils import RolloutInfoReceiver, get_rollout_info_receiver
 
@@ -6021,7 +6395,7 @@ def test_env_receives_actions_and_feedback_in_both_modes(
     env._supplied_actions = {3: supplied_actions} if mode == "eval" else {}
     env._rank, env._world_size = 0, 1
     env._worker_address = SimpleNamespace(root_group_name="EnvGroup")
-    env._manager_proxy = SimpleNamespace(
+    env._worker_manager = SimpleNamespace(
         get_worker_info=lambda _address: SimpleNamespace(group_world_size=rollout_ranks)
     )
     env.batch_router = {}
@@ -7764,7 +8138,10 @@ def test_collect_launcher_sigint(tmp_path):
                 import ray
 
                 import rlinf.envs.real as real
-                from rlinf.scheduler.worker.worker_group import WorkerGroupFuncResult
+                from rlinf.scheduler.worker.worker_group import (
+                    WorkerGroup,
+                    WorkerGroupFuncResult,
+                )
 
                 real.RealWorldEnv = object
                 from examples.embodiment.collect_real_data import DataCollector, _run_collection
@@ -7820,10 +8197,19 @@ def test_collect_launcher_sigint(tmp_path):
                     )
                     try:
                         actor = SimulatedCollector.remote()
+                        group = WorkerGroup(DataCollector, (), {})
 
                         def handle(method):
                             return WorkerGroupFuncResult(
-                                None, [method.remote()], "collection", "test"
+                                group,
+                                {0: method.remote()},
+                                "collection",
+                                "test",
+                                [0],
+                                (),
+                                {},
+                                0,
+                                0,
                             )
 
                         _run_collection(

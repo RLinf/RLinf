@@ -87,7 +87,8 @@ Evo-1 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model evo1 --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model evo1 --env libero && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -107,16 +108,16 @@ Evo-1 强化学习
 
          * - 流程
            - 配置文件
-           - 启动脚本
+           - 启动命令
          * - GRPO
            - ``examples/embodiment/config/libero_spatial_grpo_evo1.yaml``
-           - ``examples/embodiment/run_embodiment.sh``
+           - ``rlinf train libero_spatial_grpo_evo1``
          * - SFT
            - ``examples/sft/config/libero_sft_evo1.yaml``
-           - ``examples/sft/run_vla_sft.sh``
+           - ``rlinf train libero_sft_evo1``
          * - 独立评测
            - ``evaluations/libero/libero_spatial_evo1_eval.yaml``
-           - ``evaluations/run_eval.sh``
+           - ``rlinf eval libero_spatial_evo1_eval``
 
       .. include:: _model_path.rst
 
@@ -124,7 +125,7 @@ Evo-1 强化学习
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_grpo_evo1 actor.model.model_path=$PWD/Evo1_LIBERO
+         rlinf train libero_spatial_grpo_evo1 actor.model.model_path=$PWD/Evo1_LIBERO
 
       .. dropdown:: 进阶配置（可选）
 
@@ -139,13 +140,13 @@ Evo-1 强化学习
 
            .. code-block:: bash
 
-              bash examples/sft/run_vla_sft.sh libero_sft_evo1
+              rlinf train libero_sft_evo1
 
          - **独立评测**：使用独立评测脚本评测权重：
 
            .. code-block:: bash
 
-              bash evaluations/run_eval.sh libero libero_spatial_evo1_eval \
+              rlinf eval libero_spatial_evo1_eval \
                 rollout.model.model_path=$PWD/Evo1_LIBERO
 
          - **CUDA / Ascend Graph 捕获**：动作头算子下发成为 rollout 瓶颈时，可为确定性 rollout 路径启用 graph 捕获，并保持 rollout 模型常驻设备以复用已捕获的 graph（按实际输入 shape 和 dtype 延迟捕获，原地更新权重后 replay 仍生效；模型卸载时会释放 graph）：

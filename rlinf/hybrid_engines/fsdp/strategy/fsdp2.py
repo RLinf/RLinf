@@ -27,6 +27,7 @@ from rlinf.hybrid_engines.fsdp import (
     MixedPrecisionPolicy,
     OffloadPolicy,
 )
+from rlinf.hybrid_engines.fsdp.optim import unwrap_optimizers
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
 from rlinf.hybrid_engines.fsdp.utils import (
     FSDPVersion,
@@ -125,14 +126,15 @@ class FSDP2Strategy(FSDPStrategyBase):
         Args:
             - optimizer (Optimizer): The optimizer.
         """
-        for st in optimizer.state.values():
-            if not isinstance(st, dict):
-                continue
-            for k, v in list(st.items()):
-                if torch.is_tensor(v):
-                    if v.device.type != "cpu":
-                        st[k] = v.detach().to("cpu", non_blocking=True)
-                        del v
+        for opt in unwrap_optimizers(optimizer):
+            for st in opt.state.values():
+                if not isinstance(st, dict):
+                    continue
+                for k, v in list(st.items()):
+                    if torch.is_tensor(v):
+                        if v.device.type != "cpu":
+                            st[k] = v.detach().to("cpu", non_blocking=True)
+                            del v
         clear_memory()
 
     @torch.no_grad()
@@ -144,14 +146,15 @@ class FSDP2Strategy(FSDPStrategyBase):
             - optimizer (Optimizer): The optimizer.
             - device (torch.device): The target device.
         """
-        for st in optimizer.state.values():
-            if not isinstance(st, dict):
-                continue
-            for k, v in list(st.items()):
-                if torch.is_tensor(v):
-                    if v.device != device:
-                        st[k] = v.detach().to(device, non_blocking=True)
-                        del v
+        for opt in unwrap_optimizers(optimizer):
+            for st in opt.state.values():
+                if not isinstance(st, dict):
+                    continue
+                for k, v in list(st.items()):
+                    if torch.is_tensor(v):
+                        if v.device != device:
+                            st[k] = v.detach().to(device, non_blocking=True)
+                            del v
         clear_memory()
 
     def clip_grad_norm_(

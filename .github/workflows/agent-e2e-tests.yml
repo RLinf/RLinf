@@ -12,15 +12,15 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
           # One venv per engine: sglang and vllm pin the same kernel libraries to
           # different versions, so a shared venv breaks whichever is installed first.
-          bash requirements/install.sh agentic --engine sglang
-          bash requirements/install.sh agentic --venv .venv-vllm --engine vllm
+          python3 -m rlinf.cli install agentic --engine sglang
+          python3 -m rlinf.cli install agentic --venv .venv-vllm --engine vllm
 
       - name: Session server integration test
         # These files skip their cases that need fastapi or SGLang in the
@@ -118,12 +118,12 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          bash requirements/install.sh agentic
+          python3 -m rlinf.cli install agentic
           
       - name: Install dependencies
         run: |
@@ -161,12 +161,12 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          bash requirements/install.sh agentic
+          python3 -m rlinf.cli install agentic
 
       - name: PPO Megatron SGLang Collocated mode
         timeout-minutes: 20
@@ -204,12 +204,12 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          bash requirements/install.sh agentic
+          python3 -m rlinf.cli install agentic
 
       - name: Clone code-judge
         uses: actions/checkout@v5
@@ -296,12 +296,12 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          bash requirements/install.sh agentic
+          python3 -m rlinf.cli install agentic
 
       - name: Test Megatron actor scoring
         timeout-minutes: 10
@@ -357,12 +357,12 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          bash requirements/install.sh agentic
+          python3 -m rlinf.cli install agentic
 
       - name: Train with SGLang Megatron Collocated mode
         timeout-minutes: 20
@@ -405,15 +405,15 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
           # One venv per engine: sglang and vllm pin the same kernel libraries to
           # different versions, so a shared venv breaks whichever is installed first.
-          bash requirements/install.sh agentic --engine sglang
-          bash requirements/install.sh agentic --venv .venv-vllm --engine vllm
+          python3 -m rlinf.cli install agentic --engine sglang
+          python3 -m rlinf.cli install agentic --venv .venv-vllm --engine vllm
 
       - name: FSDP SGLang Collocated mode
         timeout-minutes: 20
@@ -472,12 +472,12 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          bash requirements/install.sh agentic --no-apex
+          python3 -m rlinf.cli install agentic --no-apex
 
       - name: FSDP SGLang Collocated mode
         timeout-minutes: 20
@@ -502,12 +502,12 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          bash requirements/install.sh agentic
+          python3 -m rlinf.cli install agentic
 
       - name: MoE sequential MLP Collocated mode 
         timeout-minutes: 20
@@ -602,12 +602,12 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          bash requirements/install.sh agentic
+          python3 -m rlinf.cli install agentic
 
       - name: Clone FUSCO
         uses: actions/checkout@v5
@@ -657,12 +657,12 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          bash requirements/install.sh agentic
+          python3 -m rlinf.cli install agentic
 
       - name: Test Megatron and SGLang weight sync on CPU
         timeout-minutes: 20

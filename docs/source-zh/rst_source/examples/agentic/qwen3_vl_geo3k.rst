@@ -29,13 +29,13 @@ Qwen3-VL 视觉推理（Geo3K）
 
       单机（1–8 张 GPU）
 
-| **你将完成：** 安装 Qwen3-VL 依赖 → 下载 Qwen3-VL-2B-Instruct 与 Geo3K 数据集 → 运行 ``run_main_grpo_vqa.sh`` → 观察 Reward 与熵曲线。
+| **你将完成：** 安装 Qwen3-VL 依赖 → 下载 Qwen3-VL-2B-Instruct 与 Geo3K 数据集 → 运行 ``rlinf train`` → 观察 Reward 与熵曲线。
 | **前置条件：** :doc:`安装与硬件参考 </rst_source/start/installation>` · ``torch >= 2.8.0``、``sglang == 0.5.4`` 与 ``transformers == 4.57.1``\ （下方命令自动安装）。
 
 安装与运行
 ----------
 
-中国大陆用户可在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。
+中国大陆用户可在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。
 
 .. tab-set::
 
@@ -48,7 +48,8 @@ Qwen3-VL 视觉推理（Geo3K）
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic \
+         pip install rlinf-cli
+         rlinf install agentic \
              --torch 2.8.0 \
              --sglang 0.5.4 \
              --transformers 4.57.1 \
@@ -69,7 +70,7 @@ Qwen3-VL 视觉推理（Geo3K）
 
       .. code-block:: bash
 
-         bash examples/reasoning/run_main_grpo_vqa.sh qwen3-vl-2b-grpo-fsdp-geo3k \
+         rlinf train qwen3-vl-2b-grpo-fsdp-geo3k \
            rollout.model.model_path=./Qwen3-VL-2B-Instruct \
            data.train_data_paths='["./geo3k/data/train-00000-of-00001.parquet"]' \
            data.val_data_paths='["./geo3k/data/validation-00000-of-00001.parquet"]'

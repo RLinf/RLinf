@@ -17,7 +17,7 @@ import os
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
 import torch
@@ -404,6 +404,43 @@ CRITIC_EXPLAINED_VARIANCE_STAT_KEYS = (
     CRITIC_EXPLAINED_VARIANCE_ERRORS_SUM_KEY,
     CRITIC_EXPLAINED_VARIANCE_ERRORS_SQ_SUM_KEY,
 )
+TOKEN_METRIC_WEIGHT_KEY = "_metric_token_weight"
+TOKEN_WEIGHTED_METRIC_EMPTY_DEFAULTS: dict[str, float] = {
+    "actor/logprob_finite_fraction": 1.0,
+}
+
+# Linear per-token mean metrics aggregated by valid-token weights across microbatches
+# and DP ranks. The four logprob_* mean diagnostics match exact finite-token means
+# whenever actor/logprob_finite_fraction == 1.0, while non-linear diagnostics
+# (actor/logprob_delta_{std,min,max}, actor/importance_sampling_weight_max) stay unweighted.
+TOKEN_WEIGHTED_METRIC_KEYS = frozenset(
+    {
+        "actor/ratio",
+        "actor/ratio_abs",
+        "actor/clipped_ratio",
+        "actor/dual_cliped_ratio",
+        "actor/approx_kl",
+        "actor/clip_fraction",
+        "actor/dual_clip_fraction",
+        "actor/proximal_ratio",
+        "actor/clipped_proximal_ratio",
+        "actor/proximal_approx_kl",
+        "actor/behav_clip_fraction",
+        "actor/behav_approx_kl",
+        "actor/importance_sampling_weight",
+        "actor/importance_sampling_clip_fraction",
+        "actor/recomputed_logprob_abs_diff",
+        "actor/rollout_train_kl",
+        "actor/logprob_delta_mean",
+        "actor/logprob_delta_abs",
+        "actor/logprob_new_mean",
+        "actor/logprob_old_mean",
+        "actor/logprob_finite_fraction",
+        "actor/opd_reward",
+        "actor/opd_reverse_kl",
+        "critic/value_clip_ratio",
+    }
+)
 
 
 def aggregate_agent_metrics(metrics_list: list[dict]) -> dict:
@@ -623,33 +660,102 @@ def compute_critic_explained_variance_from_stats(
     return 1 - errors_centered_sq_sum / returns_centered_sq_sum
 
 
+def _sum_metric_values(value: object) -> torch.Tensor:
+    if isinstance(value, list):
+        items = [item for item in value if item is not None]
+        if not items:
+            return torch.tensor(0.0)
+        device = next(
+            (item.device for item in items if isinstance(item, torch.Tensor)),
+            torch.device("cpu"),
+        )
+        tensors = [
+            item.detach().to(device=device, dtype=torch.float32)
+            if isinstance(item, torch.Tensor)
+            else torch.as_tensor(item, device=device, dtype=torch.float32)
+            for item in items
+        ]
+        return torch.stack(tensors).sum()
+    if isinstance(value, torch.Tensor):
+        return value.detach().float()
+    if value is None:
+        return torch.tensor(0.0)
+    return torch.as_tensor(value, dtype=torch.float32)
+
+
 def pop_critic_explained_variance_stats(
     metrics: dict[str, object],
 ) -> dict[str, torch.Tensor]:
     """Pop hidden critic explained-variance stats and sum list values."""
-
-    def sum_metric_values(value: object) -> torch.Tensor:
-        if isinstance(value, list):
-            if not value:
-                return torch.tensor(0.0)
-            tensors = [
-                item.detach()
-                if isinstance(item, torch.Tensor)
-                else torch.as_tensor(item)
-                for item in value
-            ]
-            return torch.stack([tensor.float() for tensor in tensors]).sum()
-        if isinstance(value, torch.Tensor):
-            return value.detach().float()
-        return torch.as_tensor(value, dtype=torch.float32)
-
     stats = {}
     for key in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS:
         if key in metrics:
-            stats[key] = sum_metric_values(metrics.pop(key))
+            stats[key] = _sum_metric_values(metrics.pop(key))
     if stats:
         metrics.pop(CRITIC_EXPLAINED_VARIANCE_KEY, None)
     return stats
+
+
+def attach_token_weighted_metrics(
+    metrics_data: dict[str, Any], mask: torch.Tensor
+) -> None:
+    """Convert microbatch token-mean metrics to token-weighted sums in-place."""
+    matched_keys = [
+        key for key in TOKEN_WEIGHTED_METRIC_KEYS if metrics_data.get(key) is not None
+    ]
+    if not matched_keys:
+        return
+    token_weight = mask.bool().sum().to(device=mask.device, dtype=torch.float32)
+    for key in matched_keys:
+        val = metrics_data[key]
+        tensor_val = (
+            val.detach().to(device=token_weight.device, dtype=torch.float32)
+            if isinstance(val, torch.Tensor)
+            else torch.as_tensor(val, device=token_weight.device, dtype=torch.float32)
+        )
+        metrics_data[key] = torch.where(
+            token_weight > 0.0,
+            tensor_val * token_weight,
+            token_weight.new_zeros(()),
+        )
+    metrics_data[TOKEN_METRIC_WEIGHT_KEY] = token_weight
+
+
+def pop_token_weighted_metrics(
+    metrics: dict[str, object],
+) -> dict[str, torch.Tensor]:
+    """Pop token-weighted metric sums and weight totals from microbatch lists."""
+    if TOKEN_METRIC_WEIGHT_KEY not in metrics:
+        return {}
+    stats = {
+        TOKEN_METRIC_WEIGHT_KEY: _sum_metric_values(
+            metrics.pop(TOKEN_METRIC_WEIGHT_KEY)
+        )
+    }
+    for key in list(metrics.keys()):
+        if key in TOKEN_WEIGHTED_METRIC_KEYS:
+            stats[key] = _sum_metric_values(metrics.pop(key))
+    return stats
+
+
+def finalize_token_weighted_metrics(
+    stats: dict[str, float | torch.Tensor],
+) -> dict[str, float]:
+    """Divide summed token-weighted metrics by the global valid token count."""
+    weight_val = stats.get(TOKEN_METRIC_WEIGHT_KEY, 0.0)
+    total_weight = (
+        float(weight_val.item())
+        if isinstance(weight_val, torch.Tensor)
+        else float(weight_val)
+    )
+    result: dict[str, float] = {}
+    for key, val in stats.items():
+        if key == TOKEN_METRIC_WEIGHT_KEY:
+            continue
+        num = float(val.item()) if isinstance(val, torch.Tensor) else float(val)
+        empty_default = TOKEN_WEIGHTED_METRIC_EMPTY_DEFAULTS.get(key, 0.0)
+        result[key] = num / total_weight if total_weight > 0.0 else empty_default
+    return result
 
 
 def _normalize_metric_shard(shard: object) -> torch.Tensor:

@@ -37,7 +37,7 @@ RLinf 支持使用四个 LIBERO suite 的 LeRobot 数据对 FastWAM 做 FSDP 监
 
       1 节点 · 4–8 GPU
 
-| **你将完成：** 安装环境 → 下载 LIBERO 数据与 Wan 组件 → 预处理 embedding → 启动 ``run_vla_sft.sh`` 或 ``run_eval.sh``。
+| **你将完成：** 安装环境 → 下载 LIBERO 数据与 Wan 组件 → 预处理 embedding → 运行 ``rlinf train`` 或 ``rlinf eval``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · LIBERO LeRobot 数据集与 Wan2.2 / Wan2.1 权重（见下文）。
 
 安装与运行
@@ -54,7 +54,8 @@ RLinf 支持使用四个 LIBERO suite 的 LeRobot 数据对 FastWAM 做 FSDP 监
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model fastwam && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model fastwam && source .venv/bin/activate
 
       **2. 下载数据与 Wan 组件**
 
@@ -112,7 +113,7 @@ RLinf 支持使用四个 LIBERO suite 的 LeRobot 数据对 FastWAM 做 FSDP 监
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh libero_sft_fastwam
+         rlinf train libero_sft_fastwam
 
    .. tab-item:: 评测（LIBERO）
 
@@ -121,7 +122,8 @@ RLinf 支持使用四个 LIBERO suite 的 LeRobot 数据对 FastWAM 做 FSDP 监
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model fastwam --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model fastwam --env libero && source .venv/bin/activate
          hf download yuanty/fastwam libero_uncond_2cam224.pt libero_uncond_2cam224_dataset_stats.json --local-dir ./fastwam
 
       **2. 在** ``examples/embodiment/config/model/fastwam.yaml`` **中设置路径：**
@@ -135,10 +137,10 @@ RLinf 支持使用四个 LIBERO suite 的 LeRobot 数据对 FastWAM 做 FSDP 监
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_fastwam_eval
-         bash evaluations/run_eval.sh libero libero_object_fastwam_eval
-         bash evaluations/run_eval.sh libero libero_goal_fastwam_eval
-         bash evaluations/run_eval.sh libero libero_10_fastwam_eval
+         rlinf eval libero_spatial_fastwam_eval
+         rlinf eval libero_object_fastwam_eval
+         rlinf eval libero_goal_fastwam_eval
+         rlinf eval libero_10_fastwam_eval
 
       .. list-table::
          :header-rows: 1

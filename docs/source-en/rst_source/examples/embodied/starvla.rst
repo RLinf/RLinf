@@ -40,7 +40,7 @@ Fine-tune StarVLA (QwenOFT) on LIBERO Spatial with GRPO.
 
       1 node · NVIDIA CUDA · :ref:`Huawei Ascend CANN <starvla-hardware>` (QwenOFT + LIBERO)
 
-| **You'll do:** install → download the StarVLA checkpoint + base VLM → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install → download the StarVLA checkpoint + base VLM → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a StarVLA LIBERO checkpoint and the Qwen2.5-VL base (steps below).
 
 Tasks
@@ -124,7 +124,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model starvla --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model starvla --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -145,7 +146,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_grpo_starvla
+         rlinf train libero_spatial_grpo_starvla
 
       For standalone evaluation, see the :doc:`LIBERO evaluation guide <../../evaluations/guides/libero>`.
 
@@ -166,7 +167,8 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform ascend embodied --model starvla --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model starvla --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -191,7 +193,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_grpo_starvla
+         rlinf train libero_spatial_grpo_starvla
 
       For Qwen2.5-VL checkpoints, you can reduce attention overhead by adding this option to the experiment configuration:
 
