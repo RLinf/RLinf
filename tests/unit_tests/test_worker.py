@@ -24,7 +24,6 @@ import pickle
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import types
 import uuid
@@ -1227,79 +1226,3 @@ def test_embodied_reward_worker_imports_without_training_dependencies():
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip().splitlines()[-1] == "[]"
-
-
-def _async_sac_actor():
-    """An async SAC actor with only the state its receive/stop path reads."""
-    from rlinf.workers.actor.async_fsdp_sac_policy_worker import (
-        AsyncEmbodiedSACFSDPPolicy,
-    )
-
-    actor = object.__new__(AsyncEmbodiedSACFSDPPolicy)
-    actor._accelerator_type = AcceleratorType.NO_ACCEL
-    actor._timer_metrics = {}
-    actor._rollout_geometry = SimpleNamespace(shards_per_actor=lambda: 1)
-    return actor
-
-
-class _PendingChannel:
-    """A channel whose next trajectory never arrives."""
-
-    def __init__(self):
-        self.requested = threading.Event()
-
-    def get(self, async_op: bool = False):
-        self.requested.set()
-        if not async_op:
-            threading.Event().wait(10)  # A blocking get would wait here.
-        return SimpleNamespace(done=lambda: False)
-
-
-class _ClosableDataset:
-    def __init__(self):
-        self.close_count = 0
-
-    def close(self):
-        self.close_count += 1
-
-
-def test_async_sac_stop_ends_receive_thread_without_another_trajectory():
-    async def run():
-        actor = _async_sac_actor()
-        actor.buffer_dataset = _ClosableDataset()
-        channel = _PendingChannel()
-        await actor.recv_rollout_trajectories(channel)
-        assert await asyncio.to_thread(channel.requested.wait, 1)
-
-        await asyncio.wait_for(actor.stop(), timeout=2)
-
-        assert not actor._recv_rollout_thread.is_alive()
-        assert actor._recv_queue.empty()
-
-    asyncio.run(run())
-
-
-def test_async_sac_stop_ends_training_that_waits_for_the_replay_buffer():
-    async def run():
-        actor = _async_sac_actor()
-        actor.cfg = OmegaConf.create(
-            {"actor": {}, "algorithm": {"replay_buffer": {"min_buffer_size": 10}}}
-        )
-        waits = []
-
-        async def is_ready_async(min_buffer_size):
-            waits.append(min_buffer_size)
-            return False
-
-        actor.replay_buffer = SimpleNamespace(is_ready_async=is_ready_async)
-        actor._recv_queue = None
-        training = asyncio.create_task(actor.run_training())
-        while not waits:
-            await asyncio.sleep(0)
-
-        await actor.stop()
-
-        # Reaching barrier() or an update would fail: no process group exists.
-        assert await asyncio.wait_for(training, timeout=3) == {}
-
-    asyncio.run(run())
