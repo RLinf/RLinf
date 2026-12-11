@@ -426,6 +426,8 @@ class CollectiveGroup:
         self._worker_addresses = worker_addresses
         self._cur_worker_address = cur_worker_address
         self._mc_group = None
+        self._rank: int = -1
+        self._peer_rank: int = -1
         self._worker = Worker.current_worker
         self._coll_manager = CollectiveManager.get_proxy()
         # The net emulation manager is only launched when cluster.net_emulation is
@@ -1902,8 +1904,6 @@ class CollectiveGroup:
                 )
 
         new_mc_group = self._mc_group
-        rank = self._rank
-        peer_rank = self._peer_rank
         if new_mc_group is None:
             rank = -1
             for i, worker in enumerate(group_info.workers):
@@ -1920,6 +1920,9 @@ class CollectiveGroup:
                 group_info=group_info,
                 logger=self._logger,
             )
+        else:
+            rank = self._rank
+            peer_rank = self._peer_rank
 
         aborted_during_init = False
         with self._state_trace_lock:
@@ -2265,13 +2268,13 @@ class CollectiveGroup:
                     self._group_info = None
                     self._initialized_epoch = None
                     should_advance_epoch = True
-                self._clear_abort_if_idle()
-                emit_scheduler_trace(
-                    "pg_reset_complete",
-                    pg_name=self._group_name,
-                    worker_addr=self._cur_worker_address.get_name(),
-                    peer_dead=peer_dead,
-                )
+                    self._clear_abort_if_idle()
+                    emit_scheduler_trace(
+                        "pg_reset_complete",
+                        pg_name=self._group_name,
+                        worker_addr=self._cur_worker_address.get_name(),
+                        peer_dead=peer_dead,
+                    )
         if should_advance_epoch:
             try:
                 self._coll_manager.advance_collective_group_epoch(

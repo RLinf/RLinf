@@ -195,6 +195,8 @@ class CommandManager(Manager):
                     from ..worker.worker import WorkerCMDResponse
 
                     resp_queue = self._get_response_queue(cmd.id)
+                    if requester_address is not None:
+                        self._request_owner_map[cmd.id] = requester_address
                     rejected_response = (
                         resp_queue,
                         WorkerCMDResponse(
@@ -291,13 +293,14 @@ class CommandManager(Manager):
                         if not pending:
                             self._pending_targets_map.pop(addr, None)
                         break
-            if (
+            if (resp_addr_name is not None and not matched_pending) or (
                 not matched_pending
                 and request_id not in self._response_queue_map
                 and request_id not in self._request_owner_map
             ):
-                # Requester timed out or died and cleaned up this request already;
-                # drop late response instead of recreating an orphaned queue.
+                # This target's pending entry was already settled (by unregister,
+                # supersede, cleanup, or an earlier response); drop the late
+                # duplicate so multi-target waiters never exit early or leak queues.
                 return
             queue = self._get_response_queue(request_id)
             emit_scheduler_trace(

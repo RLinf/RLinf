@@ -1940,20 +1940,20 @@ class WorkerGroupFunc:
                 )
                 dispatched_workers[rank] = worker
 
-        return WorkerGroupFuncResult(
-            self._worker_group,
-            refs_by_rank,
-            self._func_name,
-            self._worker_group._worker_cls.__name__,
-            list(target_ranks),
-            args,
-            kwargs,
-            effective_max_restarts,
-            effective_max_func_retries,
-            effective_failover,
-            dispatched_workers=dispatched_workers,
-            on_error=on_error,
-        )
+            return WorkerGroupFuncResult(
+                self._worker_group,
+                refs_by_rank,
+                self._func_name,
+                self._worker_group._worker_cls.__name__,
+                list(target_ranks),
+                args,
+                kwargs,
+                effective_max_restarts,
+                effective_max_func_retries,
+                effective_failover,
+                dispatched_workers=dispatched_workers,
+                on_error=on_error,
+            )
 
 
 class WorkerGroupFuncResult:

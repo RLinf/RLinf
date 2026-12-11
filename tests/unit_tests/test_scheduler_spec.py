@@ -4494,6 +4494,46 @@ class TestSchedulerRuntimeVerification:
             await cm.unregister_worker(addr, unique_id="uid-1", generation=1)
             assert cm._active_unique_ids[addr] == "uid-2"
 
+            # Multi-target command: late put_response from an already-unregistered target
+            # must be dropped so multi-target waiters never exit early on duplicate responses.
+            w0 = WorkerAddress("mt", 0)
+            w1 = WorkerAddress("mt", 1)
+            await cm.register_worker(w0, "mt-u0", generation=1)
+            await cm.register_worker(w1, "mt-u1", generation=1)
+            mt_cmd = WorkerCMD(id="req-mt-1", function_name="update_state")
+            await cm.put_command(w0, mt_cmd)
+            await cm.put_command(w1, mt_cmd)
+            await cm.unregister_worker(w1, unique_id="mt-u1", generation=1)
+            # Duplicate late ok response from w1 after unregister_worker already queued failure.
+            await cm.put_response(
+                "req-mt-1",
+                WorkerCMDResponse(
+                    id="req-mt-1",
+                    worker_address=w1.get_name(),
+                    rank=1,
+                    function_name="update_state",
+                    success=True,
+                ),
+            )
+            await cm.put_response(
+                "req-mt-1",
+                WorkerCMDResponse(
+                    id="req-mt-1",
+                    worker_address=w0.get_name(),
+                    rank=0,
+                    function_name="update_state",
+                    success=True,
+                ),
+            )
+            r1 = await asyncio.wait_for(cm.get_response("req-mt-1"), timeout=1.0)
+            r2 = await asyncio.wait_for(cm.get_response("req-mt-1"), timeout=1.0)
+            assert {r1.worker_address, r2.worker_address} == {
+                w0.get_name(),
+                w1.get_name(),
+            }
+            with pytest.raises(asyncio.QueueEmpty):
+                await cm.get_response("req-mt-1", nowait=True)
+
         asyncio.run(_check_cmd_supersede())
 
         # 2. CollectiveManager.advance_collective_group_epoch(expected_epoch=...)

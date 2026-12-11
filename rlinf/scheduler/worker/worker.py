@@ -2598,10 +2598,10 @@ class Worker(metaclass=WorkerMeta):
             and dead_unique_id in already_handled_phase_a
         ):
             still_pinned_phase_a = any(
-                group._group_info is not None
+                (group_info := group._group_info) is not None
                 and any(
                     wi.address == dead_worker_address and wi.unique_id == dead_unique_id
-                    for wi in group._group_info.workers
+                    for wi in group_info.workers
                 )
                 for group in list(self._collective._name_group_map.values())
             )
@@ -2624,11 +2624,11 @@ class Worker(metaclass=WorkerMeta):
                 if already_handled is not None and dead_unique_id in already_handled:
                     # The collective group is still pinned to the dead worker, so we should not skip reset
                     still_pinned = any(
-                        group._group_info is not None
+                        (group_info := group._group_info) is not None
                         and any(
                             worker_info.address == dead_worker_address
                             and worker_info.unique_id == dead_unique_id
-                            for worker_info in group._group_info.workers
+                            for worker_info in group_info.workers
                         )
                         for group in self._collective._name_group_map.values()
                     )
@@ -2643,11 +2643,12 @@ class Worker(metaclass=WorkerMeta):
                 if any(
                     worker == dead_worker_address for worker in group._worker_addresses
                 ):
-                    if dead_unique_id is not None and group._group_info is not None:
+                    group_info = group._group_info
+                    if dead_unique_id is not None and group_info is not None:
                         matched_worker_info = next(
                             (
                                 worker_info
-                                for worker_info in group._group_info.workers
+                                for worker_info in group_info.workers
                                 if worker_info.address == dead_worker_address
                             ),
                             None,
