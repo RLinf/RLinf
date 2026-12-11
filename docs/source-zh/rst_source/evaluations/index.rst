@@ -159,6 +159,8 @@ SGLang 服务评测指南
         - LIBERO 评测配置（Spatial、Object、Goal、10、Mem、RTC、ApxInf、SGLang）与自定义初始状态。
       * - ``evaluations/maniskill/``
         - ManiSkill 分布外（OOD）泛化评测配置。
+      * - ``evaluations/mjlab/``
+        - mjlab Microduck 运动任务评测配置。
       * - ``evaluations/polaris/``
         - PolaRiS 桌面操作评测配置。
       * - ``evaluations/realworld/``

@@ -76,7 +76,7 @@ class MLPPolicy(nn.Module, BasePolicy):
         )
         self.critic_obs_normalizer = (
             EmpiricalNormalization(self.critic_obs_dim, eps=obs_norm_eps)
-            if self.obs_normalization
+            if self.obs_normalization and (add_value_head or add_q_head)
             else nn.Identity()
         )
 
@@ -156,14 +156,25 @@ class MLPPolicy(nn.Module, BasePolicy):
         """Update running actor and critic observation normalizers once per batch."""
         if not self.obs_normalization:
             return
-        states = forward_inputs.get("states")
-        if states is not None:
-            self.actor_obs_normalizer.update(states)
-        critic_states = forward_inputs.get("critic_states")
-        if critic_states is None:
-            critic_states = states
+        states = forward_inputs["states"]
+        self.actor_obs_normalizer.update(states)
+        if isinstance(self.critic_obs_normalizer, EmpiricalNormalization):
+            self.critic_obs_normalizer.update(
+                self._critic_inputs(states, forward_inputs.get("critic_states"))
+            )
+
+    def _critic_inputs(
+        self, states: torch.Tensor, critic_states: torch.Tensor | None
+    ) -> torch.Tensor:
+        """Return the raw critic input; ``states`` stands in only when dims match."""
         if critic_states is not None:
-            self.critic_obs_normalizer.update(critic_states)
+            return critic_states
+        if self.critic_obs_dim != self.obs_dim:
+            raise ValueError(
+                f"Expected critic_states of dim {self.critic_obs_dim} because "
+                f"critic_obs_dim differs from obs_dim {self.obs_dim}, got None."
+            )
+        return states
 
     def _encode_actor_obs(self, states: torch.Tensor) -> torch.Tensor:
         return self.actor_obs_normalizer(states)
@@ -171,8 +182,7 @@ class MLPPolicy(nn.Module, BasePolicy):
     def _encode_critic_obs(
         self, states: torch.Tensor, critic_states: torch.Tensor | None = None
     ) -> torch.Tensor:
-        raw = states if critic_states is None else critic_states
-        return self.critic_obs_normalizer(raw)
+        return self.critic_obs_normalizer(self._critic_inputs(states, critic_states))
 
     def prepare_dagger_sft_batch(self, batch):
         """Prepare replay-buffer samples for DAgger SFT updates."""
@@ -536,9 +546,7 @@ class MLPPolicy(nn.Module, BasePolicy):
             graph_name = f"action_generation_{self.independent_std}_{self.final_tanh}_{mode}_{calculate_values}"
             inputs = {"states": states}
             if calculate_values and self.has_value_head:
-                inputs["critic_states"] = (
-                    states if critic_states is None else critic_states
-                )
+                inputs["critic_states"] = self._critic_inputs(states, critic_states)
             outputs = self.cuda_graph_manager.replay(graph_name, inputs=inputs)
             return (
                 outputs["action"],

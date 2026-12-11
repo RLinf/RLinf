@@ -1555,3 +1555,35 @@ def test_robodojo_and_robolab_reject_enable_offload(monkeypatch, config_name, en
         AssertionError, match=f"enable_offload must be false for {env_type}"
     ):
         validate_embodied_cfg(eval_offload_cfg)
+
+
+def test_mjlab_recipe_rejects_obs_normalization_outside_on_policy_losses(
+    monkeypatch,
+):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from hydra import compose, initialize_config_dir
+
+    import rlinf.config as config_module
+
+    root = Path(__file__).resolve().parents[2]
+    config_dir = root / "examples/embodiment/config"
+    monkeypatch.setenv("EMBODIED_PATH", str(config_dir.parent))
+    monkeypatch.setenv("REPO_PATH", str(root))
+    monkeypatch.setattr(config_module, "Cluster", lambda: None)
+    monkeypatch.setattr(
+        config_module,
+        "HybridComponentPlacement",
+        lambda _cfg, _cluster: SimpleNamespace(get_world_size=lambda _name: 1),
+    )
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        cfg = compose(config_name="mjlab_microduck_ppo_mlp")
+
+    assert cfg.actor.model.obs_normalization
+    validate_embodied_cfg(cfg)
+
+    sac_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+    sac_cfg.algorithm.loss_type = "embodied_sac"
+    with pytest.raises(AssertionError, match="obs_normalization=True expects"):
+        validate_embodied_cfg(sac_cfg)

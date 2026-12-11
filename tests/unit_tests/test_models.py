@@ -9354,6 +9354,18 @@ def test_mlp_policy_asymmetric_critic_elu_and_obs_normalization():
     assert out["entropy"].shape == (8, 14)
     assert out["values"].shape == (8, 1)
 
+    # An asymmetric critic needs its own observation group.
+    with pytest.raises(ValueError, match="critic_states"):
+        policy.predict_value_batch({"states": env_obs["states"]})
+    with pytest.raises(ValueError, match="critic_states"):
+        policy.update_obs_normalizer({"states": env_obs["states"]})
+
+    # Without a value or Q head there is no critic normalizer to keep in sync.
+    actor_only = get_model(OmegaConf.merge(cfg, {"add_value_head": False}))
+    assert isinstance(actor_only.critic_obs_normalizer, torch.nn.Identity)
+    actor_only.update_obs_normalizer({"states": env_obs["states"]})
+    assert int(actor_only.actor_obs_normalizer.count.item()) == 8
+
 
 def test_ppo_mse_critic_loss_and_adaptive_kl_scheduler():
     from rlinf.algorithms.losses import compute_ppo_actor_critic_loss

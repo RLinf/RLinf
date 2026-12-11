@@ -339,6 +339,7 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
                 global_batch_rows = sum(
                     batch["prev_logprobs"].shape[0] for _, batch in micro_batch_iter
                 )
+                kl_start_idx = len(metrics.get("actor/kl", []))
                 self.optimizer.zero_grad()
 
                 for mb_idx, (env_name, data) in enumerate(micro_batch_iter):
@@ -432,6 +433,10 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
                         ),
                         value_clip=self.cfg.algorithm.get("value_clip", None),
                         huber_delta=self.cfg.algorithm.get("huber_delta", None),
+                        value_loss_coef=self.cfg.algorithm.get("value_loss_coef", 1.0),
+                        value_loss_type=self.cfg.algorithm.get(
+                            "value_loss_type", "huber"
+                        ),
                         loss_mask_ratio=loss_mask_ratio,
                         critic_warmup=self.optimizer_steps < self.critic_warmup_steps,
                     )
@@ -464,10 +469,12 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
 
                 torch.cuda.empty_cache()
 
+                self._step_adaptive_kl(metrics, kl_start_idx)
                 grad_norm, lr_list = self.optimizer_step()
                 extra_metrics = self.build_optimizer_step_metrics(grad_norm, lr_list)
                 append_to_dict(metrics, extra_metrics)
 
+        self._update_obs_normalizers()
         self.lr_scheduler.step()
         self.optimizer.zero_grad()
         clear_memory()

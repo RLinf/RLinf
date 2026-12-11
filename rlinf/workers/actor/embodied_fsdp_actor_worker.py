@@ -946,14 +946,47 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         return loss
 
     def _update_obs_normalizers(self) -> None:
-        """Update running observation normalizers once per rollout batch."""
+        """Update running observation normalizers from the rows the loss uses.
+
+        Rows masked out of the loss (post-termination padding, filtered
+        groups) are dropped. Every rank calls the update even with zero rows
+        left, because the normalizer all-reduces its statistics.
+        """
         policy = getattr(self.model, "module", self.model)
-        if not isinstance(policy, BasePolicy):
+        if (
+            not isinstance(policy, BasePolicy)
+            or type(policy).update_obs_normalizer is BasePolicy.update_obs_normalizer
+        ):
             return
         for pool in self.rollout_batches:
             forward_inputs = pool.get("forward_inputs")
-            if forward_inputs is not None:
-                policy.update_obs_normalizer(forward_inputs)
+            if forward_inputs is None:
+                continue
+            loss_mask = pool.get("loss_mask")
+            if loss_mask is not None:
+                valid_rows = loss_mask.reshape(loss_mask.shape[0], -1).any(dim=-1)
+                forward_inputs = select_nested_rows(forward_inputs, valid_rows)
+            policy.update_obs_normalizer(forward_inputs)
+
+    def _step_adaptive_kl(self, metrics: dict[str, list], kl_start_idx: int) -> None:
+        """Step an adaptive-KL scheduler with the mean ``actor/kl`` of one global batch.
+
+        Args:
+            metrics: Metrics accumulated so far in this training round.
+            kl_start_idx: Length of ``metrics["actor/kl"]`` before the global batch.
+        """
+        if not isinstance(self.lr_scheduler, AdaptiveKLLRScheduler):
+            return
+        batch_kls = metrics.get("actor/kl", [])[kl_start_idx:]
+        assert batch_kls, (
+            "lr_scheduler adaptive_kl expects the policy loss to report actor/kl, "
+            f"but loss_type {self.cfg.algorithm.loss_type!r} reported none."
+        )
+        reduced_kl = all_reduce_dict(
+            {"actor/kl": float(np.mean(batch_kls))},
+            op=torch.distributed.ReduceOp.AVG,
+        )["actor/kl"]
+        self.lr_scheduler.step_kl(reduced_kl)
 
     @Worker.timer("run_training")
     def run_training(self) -> None:
@@ -977,7 +1010,6 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     metrics, self.recompute_prev_logprobs(pool, env_name=env_name)
                 )
         update_epoch = self.cfg.algorithm.get("update_epoch", 1)
-        is_adaptive_kl = isinstance(self.lr_scheduler, AdaptiveKLLRScheduler)
         for _ in range(update_epoch):
             # See PPO paper for details. https://arxiv.org/abs/1707.06347
             for micro_batch_entries in self._global_batch_entries():
@@ -1000,15 +1032,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
                 self.torch_platform.empty_cache()
 
-                if is_adaptive_kl:
-                    batch_kls = metrics.get("actor/kl", [])[kl_start_idx:]
-                    if batch_kls:
-                        reduced_kl = all_reduce_dict(
-                            {"actor/kl": float(np.mean(batch_kls))},
-                            op=torch.distributed.ReduceOp.AVG,
-                        )["actor/kl"]
-                        self.lr_scheduler.step_kl(reduced_kl)
-
+                self._step_adaptive_kl(metrics, kl_start_idx)
                 grad_norm, lr_list = self.optimizer_step()
                 data = self.build_optimizer_step_metrics(grad_norm, lr_list)
                 append_to_dict(metrics, data)

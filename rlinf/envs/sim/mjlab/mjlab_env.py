@@ -108,7 +108,10 @@ class MjlabEnv(gym.Env):
                 Worker.torch_platform is not None
                 and Worker.torch_platform.is_available()
             ):
-                device_str = f"{Worker.torch_device_type}:0"
+                device_str = (
+                    f"{Worker.torch_device_type}:"
+                    f"{Worker.torch_platform.current_device()}"
+                )
             else:
                 device_str = "cpu"
         else:

@@ -29,7 +29,7 @@ mjlab（Microduck）强化学习
 
       单节点 · 单张 NVIDIA GPU
 
-| **你将完成：**\ 安装 → 选择任务 → 启动训练 → 查看 ``eval/env/return``\ 。
+| **你将完成：**\ 安装 → 选择任务 → 启动训练 → 查看 ``eval/return``\ 。
 | **前置条件：**\ :doc:`安装 </rst_source/start/installation>` · 支持 CUDA 的 NVIDIA GPU（用于运行 MuJoCo Warp）。
 
 任务
@@ -136,7 +136,7 @@ mjlab（Microduck）强化学习
 
    tensorboard --logdir ./logs --port 6006
 
-在 TensorBoard 中查看 ``eval/env/return``\ 、\ ``env/return``\ 、\ ``env/episode_len`` 以及各项 ``Episode_Reward/*`` 指标。共享指标定义见 :doc:`训练指标 <../../reference/metrics>`\ 。
+在 TensorBoard 中查看 ``eval/return``\ 、\ ``env/return``\ 、\ ``env/episode_len`` 以及各项 ``Episode_Reward/*`` 指标。共享指标定义见 :doc:`训练指标 <../../reference/metrics>`\ 。
 
 训练期间每 ``runner.val_check_interval`` 步（默认 ``250``\ ）会自动执行一次评估。如需在训练期间录制评估视频，可在 ``examples/embodiment/config/mjlab_microduck_ppo_mlp.yaml`` 中将 ``env.eval.video_cfg.save_video`` 设为 ``True``\ ；测试训练吞吐时请关闭录像。
 

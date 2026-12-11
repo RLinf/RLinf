@@ -159,6 +159,8 @@ The evaluation runner coordinates env workers and rollout workers over channels 
         - LIBERO evaluation configs (Spatial, Object, Goal, 10, Mem, RTC, ApxInf, SGLang) and custom init states.
       * - ``evaluations/maniskill/``
         - ManiSkill out-of-distribution (OOD) evaluation configs.
+      * - ``evaluations/mjlab/``
+        - mjlab Microduck locomotion evaluation configs.
       * - ``evaluations/polaris/``
         - PolaRiS tabletop manipulation evaluation configs.
       * - ``evaluations/realworld/``

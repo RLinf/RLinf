@@ -70,6 +70,9 @@ Supported Benchmark Subgroups
    * - ``maniskill_*`` / ``maniskill-*``
      - ``maniskill``
      - Also supports ``mani-ood`` batch mode
+   * - ``mjlab_*`` / ``mjlab-*``
+     - ``mjlab``
+     - mjlab (Microduck)
    * - ``metaworld_*`` / ``metaworld-*``
      - ``metaworld``
      - MetaWorld (via config fallback)

@@ -29,7 +29,7 @@ Overview
 
       1 node · 1 NVIDIA GPU
 
-| **You'll do:** install → select a task → launch training → watch ``eval/env/return``.
+| **You'll do:** install → select a task → launch training → watch ``eval/return``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a CUDA-capable NVIDIA GPU for MuJoCo Warp.
 
 Tasks
@@ -136,7 +136,7 @@ Visualization and Results
 
    tensorboard --logdir ./logs --port 6006
 
-Track ``eval/env/return``, ``env/return``, ``env/episode_len``, and the ``Episode_Reward/*`` task terms in TensorBoard. See :doc:`Training metrics <../../reference/metrics>` for shared metric definitions.
+Track ``eval/return``, ``env/return``, ``env/episode_len``, and the ``Episode_Reward/*`` task terms in TensorBoard. See :doc:`Training metrics <../../reference/metrics>` for shared metric definitions.
 
 During training, periodic evaluation runs every ``runner.val_check_interval`` steps (default ``250``). To record evaluation videos during training, set ``env.eval.video_cfg.save_video: True`` in ``examples/embodiment/config/mjlab_microduck_ppo_mlp.yaml``. Keep recording disabled during throughput runs.
 
