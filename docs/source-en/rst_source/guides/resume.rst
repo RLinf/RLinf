@@ -112,6 +112,8 @@ redistribute shards for a different topology. Preserve every rank file and
 use the same launcher and configuration with ``runner.resume_dir`` as below;
 the worker selects the corresponding checkpoint format automatically.
 
+When resuming OpenPI SFT with the standard LeRobot loader, use the same dataset, batch size, number of ranks, and number of data loader workers. Each rank resumes with the next batch after the checkpoint. If an older checkpoint lacks a saved data position, the loader starts from the beginning.
+
 
 Resuming training
 -----------------

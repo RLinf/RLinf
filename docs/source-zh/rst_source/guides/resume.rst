@@ -87,6 +87,8 @@ DCP 将训练状态保存到一组分布式 checkpoint 文件（``.distcp``）�
 
 每个文件保存对应 rank 的模型分片、优化器状态、scheduler 状态和 RNG 状态。FSDP2 会将文件中的局部张量恢复到当前模型的分布式参数中，也支持各 rank 分片大小不等的参数。恢复时必须保持模型、FSDP 版本、world size、分片配置以及 rank 与分片的对应关系一致；``local_shard`` 不会为不同拓扑重新分配分片。请保留所有 rank 的文件，使用相同的启动脚本和配置，并按下文设置 ``runner.resume_dir``；worker 会自动选择对应的 checkpoint 格式。
 
+使用标准 LeRobot 加载器恢复 OpenPI SFT 时，沿用原任务的数据集、批大小、rank 数和数据加载进程数。各 rank 从 checkpoint 对应的下一批数据继续训练。如果旧 checkpoint 未记录数据读取进度，加载器会从头读取。
+
 
 恢复训练
 --------
