@@ -15,12 +15,14 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import multiprocessing as mp
 import os
 import signal
 import threading
 import time
+from collections.abc import Collection
 from contextlib import contextmanager
 from typing import Callable, Iterator, Optional
 
@@ -120,6 +122,7 @@ def _run_sglang_server(
     apply_rlinf_patch: bool = False,
     dist_init_addr: Optional[str] = None,
     extra_env: Optional[dict[str, str]] = None,
+    allowed_paths: Optional[tuple[str, ...]] = None,
     *,
     parent_pid: int,
 ) -> None:
@@ -188,10 +191,18 @@ def _run_sglang_server(
                 if apply_rlinf_patch:
                     from rlinf.hybrid_engines.sglang.common import embodied_scheduler
 
+                    app_factory = (
+                        functools.partial(
+                            embodied_scheduler.create_app,
+                            allowed_paths=allowed_paths,
+                        )
+                        if allowed_paths is not None
+                        else embodied_scheduler.create_app
+                    )
                     dispatch_launch(
                         server_args,
                         run_scheduler_process_func=embodied_scheduler.run_scheduler_process,
-                        app_factory=embodied_scheduler.create_app,
+                        app_factory=app_factory,
                     )
                 else:
                     dispatch_launch(server_args)
@@ -314,6 +325,7 @@ class SGLangServerProcess:
         advertise_host: Optional[str] = None,
         apply_rlinf_patch: bool = False,
         extra_env: Optional[dict[str, str]] = None,
+        allowed_paths: Optional[Collection[str]] = None,
         log_info: Callable[[str], None] = lambda msg: None,
         log_error: Callable[[str], None] = lambda msg: None,
     ):
@@ -348,6 +360,9 @@ class SGLangServerProcess:
         self._advertise_host = advertise_host
         self._apply_rlinf_patch = apply_rlinf_patch
         self._extra_env = dict(extra_env) if extra_env else None
+        self._allowed_paths = (
+            tuple(sorted(set(allowed_paths))) if allowed_paths is not None else None
+        )
         self._log_info = log_info
         self._log_error = log_error
 
@@ -422,6 +437,7 @@ class SGLangServerProcess:
                     "apply_rlinf_patch": self._apply_rlinf_patch,
                     "dist_init_addr": self._dist_init_addr,
                     "extra_env": self._extra_env,
+                    "allowed_paths": self._allowed_paths,
                     "parent_pid": os.getpid(),
                 },
                 daemon=False,

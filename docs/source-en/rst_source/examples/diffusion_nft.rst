@@ -215,10 +215,10 @@ current policy to a slowly updated reference over the first 70 updates.
      - Current recipes
      - Effect
    * - ``algorithm.group_size``
-     - ``24`` for images, ``8`` for video
-     - Number of candidates compared for each prompt.
+     - ``24`` (SD3), ``8`` (Wan2.2, Cosmos3-Edge)
+     - Number of candidates compared for each prompt or task reset.
    * - ``nft_beta``
-     - ``0.1``
+     - ``0.1`` (OCR), ``1.0`` (Cosmos3-Edge)
      - Scale of the positive/negative velocity perturbation.
    * - ``nft_target_space``
      - ``x0``
@@ -227,14 +227,14 @@ current policy to a slowly updated reference over the first 70 updates.
      - ``adaptive``
      - Normalizes energy using the detached mean absolute prediction error.
    * - ``nft_clip_ratio``
-     - ``0.1`` for Wan2.2
-     - Bounds the velocity update relative to the rollout/reference velocity.
+     - ``0.1`` (Wan2.2), ``0.0`` (Cosmos3-Edge)
+     - Bounds the velocity update relative to the rollout/reference velocity (``0.0`` disables clipping).
    * - ``nft_tau``
-     - Model-specific annealing schedule
+     - Annealing schedule (OCR), ``0.5`` (Cosmos3-Edge)
      - Controls how quickly rollout/reference weights follow the actor.
-   * - ``actor.model.*.use_lora``
-     - ``True``
-     - Trains parameter-efficient adapters instead of all model weights.
+   * - ``actor.model.*.use_lora`` / ``is_lora``
+     - ``True`` (SD3/Wan2.2), ``false`` (Cosmos3-Edge)
+     - Trains LoRA adapters for SD3/Wan2.2 or full action-policy parameters for Cosmos3-Edge.
 
 Expected Results
 ----------------
@@ -313,6 +313,8 @@ Running ``rlinf install`` clones the validated NVIDIA/cosmos-framework revision 
 
       .. code-block:: bash
 
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          unset PYTHONPATH
          rlinf install embodied --model cosmos3 --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
 
@@ -328,7 +330,7 @@ Running ``rlinf install`` clones the validated NVIDIA/cosmos-framework revision 
              wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
              action_stats_path: ./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
-      Run Diffusion-NFT on 4× NVIDIA A800 / A100 80 GB GPUs (collocated on ``0-3``):
+      Run Diffusion-NFT on 4× NVIDIA A800 / A100 80 GB GPUs (collocated on ``0-3``; logs and checkpoints save under ``logs/<timestamp>-libero_spatial_nft_cosmos3_edge_sglang/``):
 
       .. code-block:: bash
 
@@ -358,7 +360,7 @@ Running ``rlinf install`` clones the validated NVIDIA/cosmos-framework revision 
              wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
              action_stats_path: ./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
-      Run Diffusion-NFT with the Hugging Face rollout backend:
+      Run Diffusion-NFT with the Hugging Face rollout backend (logs and checkpoints save under ``logs/<timestamp>-libero_spatial_nft_cosmos3_edge_hf/``):
 
       .. code-block:: bash
 

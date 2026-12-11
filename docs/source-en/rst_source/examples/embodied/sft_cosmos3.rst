@@ -94,7 +94,7 @@ Running ``rlinf install`` clones the validated ``NVIDIA/cosmos-framework`` revis
 
       **4. Launch SFT**
 
-      Update the local paths in ``examples/sft/config/libero_sft_cosmos3_edge.yaml``:
+      Update the local paths in ``examples/sft/config/libero_sft_cosmos3_edge.yaml`` (the default ``micro_batch_size: 64`` / ``global_batch_size: 256`` targets 4 GPUs—set ``micro_batch_size: 32`` on 8 GPUs):
 
       .. code-block:: yaml
 
@@ -106,9 +106,8 @@ Running ``rlinf install`` clones the validated ``NVIDIA/cosmos-framework`` revis
              model_path: ./assets/Cosmos3-Edge-DCP-py311
              tokenizer_path: ./assets/Cosmos3-Edge
              wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
-             action_stats_path: ./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
-      Run Edge SFT from the repository root:
+      Run Edge SFT from the repository root (logs and checkpoints write under ``logs/<timestamp>-libero_sft_cosmos3_edge/``):
 
       .. code-block:: bash
 
@@ -168,9 +167,8 @@ Running ``rlinf install`` clones the validated ``NVIDIA/cosmos-framework`` revis
              model_path: ./assets/Cosmos3-Nano-DCP-py311
              tokenizer_path: ./assets/Qwen3-VL-8B-Instruct-tokenizer
              wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
-             action_stats_path: ./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
-      Run Nano SFT from the repository root:
+      Run Nano SFT from the repository root (logs and checkpoints write under ``logs/<timestamp>-libero_sft_cosmos3/``):
 
       .. code-block:: bash
 
@@ -196,14 +194,12 @@ Running ``rlinf install`` clones the validated ``NVIDIA/cosmos-framework`` revis
         - Local tokenizer directory (``./assets/Cosmos3-Edge`` for Edge; Qwen3-VL tokenizer directory for Nano).
       * - ``actor.model.wan_vae_path``
         - Path to ``Wan2.2_VAE.pth``.
-      * - ``actor.model.action_stats_path``
-        - Action statistics file (``libero_native_frame_wise_relative_rot6d.json``).
       * - ``actor.model.load_to_device``
         - Keep ``false`` so FSDP2 shards weights directly from CPU onto GPUs.
       * - ``actor.model.ema_enabled``
         - Enables Cosmos3 power-EMA (rate 0.1); set ``false`` if GPU memory is tight.
       * - ``actor.micro_batch_size`` / ``global_batch_size``
-        - Per-GPU micro-batch and global batch (Edge: 64 / 256; Nano: 32 / 2048).
+        - Per-GPU micro-batch and global batch (Edge: 64 / 256 on 4 GPUs, set ``actor.micro_batch_size=32`` on 8 GPUs; Nano: 32 / 2048).
       * - ``runner.max_steps`` / ``save_interval``
         - Total training steps and checkpoint cadence (Edge: 10000 / 1000; Nano: 5000 / 500).
 
@@ -236,12 +232,18 @@ SFT saves FSDP2 weights to ``logs/<timestamp>-<config>/<experiment_name>/checkpo
 
 .. code-block:: bash
 
+   # Cosmos3-Edge (using the downloaded HF snapshot as template)
    python -m toolkits.cosmos3.convert_checkpoint \
      --src ./logs/<timestamp>-libero_sft_cosmos3_edge/libero_sft_cosmos3_edge/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt \
      --base-model-path ./assets/Cosmos3-Edge \
      --out ./assets/cosmos3-edge-policy-liberoall-10k
 
-``convert_checkpoint`` validates all transformer keys and shapes, writes weights to ``<out>/model_diffusers``, and copies the tokenizer, VAE, scheduler, and config from ``--base-model-path``. Pass ``--use-ema-weights`` to export SFT EMA weights instead of online weights.
+   # Cosmos3-Nano (pass --base-model-path with a Diffusers template, or omit it with LIBERO_ROOT in a cosmos-framework export env)
+   python -m toolkits.cosmos3.convert_checkpoint \
+     --src ./logs/<timestamp>-libero_sft_cosmos3/libero_sft_cosmos3/checkpoints/global_step_5000/actor/model_state_dict/full_weights.pt \
+     --out ./assets/cosmos3-nano-policy-liberoall-5k
+
+``convert_checkpoint`` validates all transformer keys and shapes, writes weights to ``<out>/model_diffusers``, and copies the tokenizer, VAE, scheduler, and config from ``--base-model-path`` when a template is given. Pass ``--use-ema-weights`` to export SFT EMA weights instead of online weights.
 
 Choose an output directory that does not already exist and sits outside the base model directory. Without a local template, omit ``--base-model-path`` and set ``LIBERO_ROOT`` in a ``cosmos-framework`` export environment (transformers 4.57.x and diffusers 0.39.0).
 

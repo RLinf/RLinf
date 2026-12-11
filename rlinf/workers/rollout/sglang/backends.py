@@ -20,6 +20,7 @@ sglang HTTP server subprocess.
 """
 
 import asyncio
+from collections.abc import Collection
 from typing import TYPE_CHECKING, Callable, Optional
 
 import aiohttp
@@ -176,6 +177,7 @@ class SGLangServerBackend(RolloutBackend):
         server_type: str = "srt",
         expose_to_router: bool = False,
         apply_rlinf_patch: bool = True,
+        allowed_paths: Optional[Collection[str]] = None,
     ):
         super().__init__(server_args, rlinf_ctx)
         self._acquire_free_port = acquire_free_port
@@ -187,6 +189,7 @@ class SGLangServerBackend(RolloutBackend):
         self._server_type = server_type
         self._expose_to_router = expose_to_router
         self._apply_rlinf_patch = apply_rlinf_patch
+        self._allowed_paths = allowed_paths
         self._process: Optional[SGLangServerProcess] = None
         self._client: Optional[InferenceHTTPClient] = None
 
@@ -276,6 +279,7 @@ class SGLangServerBackend(RolloutBackend):
             advertise_host=None if expose_to_router else "127.0.0.1",
             apply_rlinf_patch=self._apply_rlinf_patch,
             extra_env=extra_env,
+            allowed_paths=self._allowed_paths,
             log_info=self._log_info,
             log_error=self._log_error,
         )
@@ -460,6 +464,7 @@ def make_backend(
     server_type: str = "srt",
     expose_to_router: bool = False,
     apply_rlinf_patch: bool = True,
+    allowed_paths: Optional[Collection[str]] = None,
 ) -> RolloutBackend:
     """Select a rollout backend implementation by config value.
 
@@ -510,5 +515,6 @@ def make_backend(
             server_type=server_type,
             expose_to_router=expose_to_router,
             apply_rlinf_patch=apply_rlinf_patch,
+            allowed_paths=allowed_paths,
         )
     raise ValueError(f"Unsupported rollout.sglang.backend_type: {backend_type!r}")

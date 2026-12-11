@@ -189,10 +189,10 @@ Diffusion-NFT
      - 当前配置
      - 作用
    * - ``algorithm.group_size``
-     - 图像 ``24``，视频 ``8``
-     - 每个 prompt 参与相对比较的候选数量。
+     - SD3 为 ``24``，Wan2.2 与 Cosmos3-Edge 为 ``8``
+     - 每个 prompt 或任务初始状态参与相对比较的候选数量。
    * - ``nft_beta``
-     - ``0.1``
+     - OCR 为 ``0.1``，Cosmos3-Edge 为 ``1.0``
      - 正负 velocity perturbation 的缩放系数。
    * - ``nft_target_space``
      - ``x0``
@@ -201,14 +201,14 @@ Diffusion-NFT
      - ``adaptive``
      - 使用停止梯度的平均绝对误差自适应归一化 energy。
    * - ``nft_clip_ratio``
-     - Wan2.2 使用 ``0.1``
-     - 限制 velocity update 相对 rollout/reference velocity 的幅度。
+     - Wan2.2 为 ``0.1``，Cosmos3-Edge 为 ``0.0``
+     - 限制 velocity update 相对 rollout/reference velocity 的幅度（``0.0`` 表示关闭裁剪）。
    * - ``nft_tau``
-     - 按模型设置退火区间
+     - OCR 为退火区间，Cosmos3-Edge 为 ``0.5``
      - 控制 rollout/reference 权重跟随 actor 的速度。
-   * - ``actor.model.*.use_lora``
-     - ``True``
-     - 只训练参数高效 adapter，而不是全部模型权重。
+   * - ``actor.model.*.use_lora`` / ``is_lora``
+     - SD3/Wan2.2 为 ``True``，Cosmos3-Edge 为 ``false``
+     - SD3/Wan2.2 训练 LoRA adapter，Cosmos3-Edge 训练全量动作策略参数。
 
 预期实验结果
 ------------
@@ -276,6 +276,8 @@ LIBERO-Spatial（Cosmos3-Edge）
 
       .. code-block:: bash
 
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          unset PYTHONPATH
          rlinf install embodied --model cosmos3 --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
 
@@ -291,7 +293,7 @@ LIBERO-Spatial（Cosmos3-Edge）
              wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
              action_stats_path: ./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
-      在 4 张 NVIDIA A800 / A100 80 GB GPU（``0-3`` 同卡部署）上启动训练：
+      在 4 张 NVIDIA A800 / A100 80 GB GPU（``0-3`` 同卡部署）上启动训练（日志与 checkpoint 默认保存在 ``logs/<timestamp>-libero_spatial_nft_cosmos3_edge_sglang/``）：
 
       .. code-block:: bash
 
@@ -321,7 +323,7 @@ LIBERO-Spatial（Cosmos3-Edge）
              wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
              action_stats_path: ./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
-      使用 Hugging Face rollout 后端启动训练：
+      使用 Hugging Face rollout 后端启动训练（日志与 checkpoint 默认保存在 ``logs/<timestamp>-libero_spatial_nft_cosmos3_edge_hf/``）：
 
       .. code-block:: bash
 

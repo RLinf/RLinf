@@ -29,13 +29,15 @@ import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Literal, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 import torch
 
-from rlinf.data.schema.embodied_types import PolicyInput
 from rlinf.scheduler.channel import Channel
 from rlinf.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from rlinf.data.schema.embodied_types import PolicyInput
 
 logger = get_logger()
 
@@ -128,14 +130,6 @@ class SessionProxy:
     @property
     def _bound_caller_rank(self) -> Optional[int]:
         return self._caller_rank if self._caller_bound else None
-
-    @property
-    def transport(self) -> Literal["http", "channel"]:
-        return self.endpoints[0].transport
-
-    @property
-    def num_servers(self) -> int:
-        return len(self.endpoints)
 
     @property
     def keepalive_timeout_s(self) -> float:

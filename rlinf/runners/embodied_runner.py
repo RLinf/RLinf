@@ -265,10 +265,12 @@ class EmbodiedRunner:
             raise
 
     def update_rollout_weights(self):
+        if self._session_rollout_offload:
+            self.rollout.reload_model().wait()
         rollout_handle: Handle = self.rollout.sync_model_from_actor()
         actor_handle: Handle = self.actor.sync_model_to_rollout()
-        actor_handle.wait()
         versions = rollout_handle.wait()
+        actor_handle.wait()
         if self.session_server is not None:
             self.session_server.set_loaded_versions(
                 {idx: int(version) for idx, version in enumerate(versions)}

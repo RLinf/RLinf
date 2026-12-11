@@ -59,20 +59,11 @@ rollout:
   enable_offload: False
   pipeline_stage_num: 1
 
-  router:
-    enable: false
-    group_name: SGLangRouterGroup
-    policy: round_robin
-    request_timeout_secs: 600
-    disable_retries: true
-    disable_health_check: true
-
   sglang:
     serving_mode: "embodied"
     backend_type: server
     seed: 1140
     tensor_parallel_size: 1
-    pipeline_parallel_size: 1
     launch_server: true
     server:
       model_path: ${rollout.model.model_path}

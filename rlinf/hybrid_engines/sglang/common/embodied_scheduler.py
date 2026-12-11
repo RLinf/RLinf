@@ -16,8 +16,7 @@
 
 import asyncio
 import gc
-import itertools
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 
 import torch
 from fastapi import HTTPException
@@ -47,7 +46,9 @@ class Scheduler(_Scheduler):
         self._rlinf_worker = None
         self._weights_ready = True
         self._sync_failed = False
-        self._offloaded_modules: dict[str, torch.device] = {}
+        self._offloaded_modules: dict[
+            str, torch.device | dict[tuple[str, str], torch.device]
+        ] = {}
         self._is_offloaded = False
         self.weight_syncer = None
         self.request_handlers.update(
@@ -211,6 +212,39 @@ class Scheduler(_Scheduler):
                 selected.append((tag, module))
         return selected
 
+    @staticmethod
+    def _move_tensor_to_device(
+        tensor: torch.Tensor, device: torch.device | str
+    ) -> torch.Tensor:
+        target = torch.device(device)
+        if tensor.device.type == "meta" or target.type == "meta":
+            return torch.empty_like(tensor, device=target)
+        return tensor.to(target)
+
+    @classmethod
+    def _move_selected_tensors(
+        cls,
+        module: torch.nn.Module,
+        tensor_devices: Mapping[tuple[str, str], torch.device],
+        target_device: torch.device | str | None = None,
+    ) -> None:
+        for (kind, qualname), saved_device in tensor_devices.items():
+            dest = saved_device if target_device is None else target_device
+            if kind == "param":
+                param = module.get_parameter(qualname)
+                param.data = cls._move_tensor_to_device(param.data, dest)
+                if param.grad is not None:
+                    param.grad = cls._move_tensor_to_device(param.grad, dest)
+            else:
+                if "." in qualname:
+                    parent_name, attr_name = qualname.rsplit(".", 1)
+                    parent = module.get_submodule(parent_name)
+                else:
+                    parent, attr_name = module, qualname
+                buf = parent._buffers.get(attr_name)
+                if buf is not None:
+                    parent._buffers[attr_name] = cls._move_tensor_to_device(buf, dest)
+
     def release_memory_occupation(
         self, tags: list[str] | None = None
     ) -> dict[str, list[str]]:
@@ -226,20 +260,30 @@ class Scheduler(_Scheduler):
                 for name, module in target_modules:
                     if name in self._offloaded_modules:
                         continue
-                    device = next(
-                        (
-                            tensor.device
-                            for tensor in itertools.chain(
-                                module.parameters(), module.buffers()
-                            )
-                            if tensor.device.type != "cpu"
-                        ),
-                        None,
-                    )
-                    if device is None:
+                    tensor_devices: dict[tuple[str, str], torch.device] = {}
+                    has_cpu_tensor = False
+                    for qualname, param in module.named_parameters(recurse=True):
+                        if param.device.type == "cpu":
+                            has_cpu_tensor = True
+                        else:
+                            tensor_devices[("param", qualname)] = param.device
+                    for qualname, buf in module.named_buffers(recurse=True):
+                        if buf.device.type == "cpu":
+                            has_cpu_tensor = True
+                        else:
+                            tensor_devices[("buffer", qualname)] = buf.device
+                    if not tensor_devices:
                         continue
-                    module.to("cpu")
-                    self._offloaded_modules[name] = device
+                    unique_devices = set(tensor_devices.values())
+                    if not has_cpu_tensor and len(unique_devices) == 1:
+                        device = next(iter(unique_devices))
+                        module.to("cpu")
+                        self._offloaded_modules[name] = device
+                    else:
+                        self._move_selected_tensors(
+                            module, tensor_devices, target_device="cpu"
+                        )
+                        self._offloaded_modules[name] = tensor_devices
                     moved = True
             if moved:
                 Worker.torch_platform.current_stream().synchronize()
@@ -277,8 +321,11 @@ class Scheduler(_Scheduler):
         resumed: list[str] = []
         try:
             for name in target_names:
-                device = self._offloaded_modules[name]
-                modules[name].to(device)
+                saved = self._offloaded_modules[name]
+                if isinstance(saved, torch.device):
+                    modules[name].to(saved)
+                else:
+                    self._move_selected_tensors(modules[name], saved)
                 self._offloaded_modules.pop(name)
                 resumed.append(name)
             if resumed:
@@ -312,17 +359,23 @@ class Scheduler(_Scheduler):
         version = None
         error = None
         try:
-            if self._is_offloaded:
-                self.resume_memory_occupation()
             if self.weight_syncer is not None:
+                if self._is_offloaded:
+                    self.resume_memory_occupation()
                 version = asyncio.run(self._sync_patch_weights())
             else:
-                self.weight_target.begin_sync(full=True)
+
+                def _prepare_full_weight_sync() -> None:
+                    if self._is_offloaded:
+                        self.resume_memory_occupation()
+                    self.weight_target.begin_sync(full=True)
+
                 version = receive_hf_weights(
                     self._rlinf_worker,
                     self._actor_group_name,
                     self.actor_weight_rank,
                     self.weight_target.load_state_dict,
+                    on_first_bucket=_prepare_full_weight_sync,
                 )
                 self.weight_target.finish_sync()
             if version is None:
@@ -409,16 +462,21 @@ class _SchedulerManager:
         )
 
 
-def create_app(server_args):
+def create_app(server_args, *, allowed_paths: Collection[str] | None = None):
     from sglang.multimodal_gen.runtime.entrypoints.http_server import (
         create_app as native_create_app,
     )
 
+    effective_paths = (
+        EMBODIED_WHITELISTED_PATHS
+        if allowed_paths is None
+        else (EMBODIED_WHITELISTED_PATHS | frozenset(allowed_paths))
+    )
     app = native_create_app(server_args)
     add_rlinf_routes(
         app,
         manager=_SchedulerManager(),
-        allowed_paths=EMBODIED_WHITELISTED_PATHS,
+        allowed_paths=effective_paths,
     )
     return app
 

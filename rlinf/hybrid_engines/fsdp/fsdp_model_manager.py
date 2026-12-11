@@ -888,13 +888,14 @@ class FSDPModelManager:
         dtype: torch.dtype | None = None,
         cpu_offload: bool = False,
         version: int | None = None,
+        rename_vlm_keys: bool = False,
     ) -> None:
         """Gather full parameter tensors and send buckets to rollout receivers.
 
         All FSDP ranks participate, including ranks with no send targets.
         The first bucket carries its count and an optional policy version.
         """
-        has_visual = any("visual." in name for name in state_dict)
+        has_visual = rename_vlm_keys and any("visual." in name for name in state_dict)
         buckets = self.divide_model_to_bucket(state_dict, has_visual)
         if not buckets:
             raise ValueError("Server weight synchronization requires nonempty state")

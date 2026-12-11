@@ -44,7 +44,7 @@ DreamZero SGLang evaluation requires CUDA 13.0 or later and 1–8× NVIDIA 80 GB
 
       .. code-block:: bash
 
-         git clone https://github.com/RLinf/RLinf.git ./RLinf-dreamzero && cd ./RLinf-dreamzero
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
          pip install rlinf-cli
          rlinf install embodied --env libero --model dreamzero --venv .venv-dreamzero && source .venv-dreamzero/bin/activate
 
@@ -68,7 +68,7 @@ DreamZero SGLang evaluation requires CUDA 13.0 or later and 1–8× NVIDIA 80 GB
 
       **3. Launch Evaluation**
 
-      Run evaluation from the repository root, passing your local checkpoint directory via Hydra CLI override:
+      Run evaluation from the repository root, passing your local checkpoint directory via Hydra CLI override (logs and videos write under ``logs/<timestamp>-libero_spatial_dreamzero_eval_sglang/``):
 
       .. code-block:: bash
 
@@ -113,14 +113,13 @@ DreamZero SGLang evaluation requires CUDA 13.0 or later and 1–8× NVIDIA 80 GB
       * - ``session_server.generate_timeout_s`` / ``http_max_retries``
         - Per-request HTTP timeout in seconds (``600``) and evaluation retry count (``5``).
 
-   For example, to run 2-GPU sequence parallelism per SGLang server (with TP and CFG at ``1``), update ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``:
+   For example, to run 2-GPU sequence parallelism per SGLang server (with TP and CFG at ``1``), pass the Hydra CLI override:
 
-   .. code-block:: yaml
+   .. code-block:: bash
 
-      rollout:
-        sglang:
-          server:
-            sp_degree: 2
+      rlinf eval libero_spatial_dreamzero_eval_sglang --venv .venv-dreamzero \
+        rollout.sglang.server.sp_degree=2 \
+        rollout.model.model_path=./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
 
 Results
 -------

@@ -307,9 +307,14 @@ def instance_ids_to_entry_process_ranks(dst, placement):
     ]
 
 
+from rlinf.config import (
+    AGENTIC_SESSION_TASK_TYPES,
+    EMBODIED_SESSION_TASK_TYPES,
+)
+
 SUPPORTED_LLM_ROLLOUT_BACKENDS = ["vllm", "sglang"]
-LLM_ROLLOUT_TASK_TYPES = ("reasoning", "reasoning_eval", "coding_online_rl")
-EMBODIED_ROLLOUT_TASK_TYPES = ("embodied", "embodied_eval")
+LLM_ROLLOUT_TASK_TYPES = (*AGENTIC_SESSION_TASK_TYPES, "reasoning_eval")
+EMBODIED_ROLLOUT_TASK_TYPES = EMBODIED_SESSION_TASK_TYPES
 
 
 def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
@@ -322,10 +327,12 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
         ValueError: The task type, rollout backend, serving mode, or execution
             mode is unsupported.
     """
-    task_type = cfg.runner.get("task_type")
+    runner_cfg = cfg.get("runner") or {}
+    rollout_cfg = cfg.get("rollout") or {}
+    task_type = runner_cfg.get("task_type")
 
     if task_type in LLM_ROLLOUT_TASK_TYPES:
-        rollout_backend = cfg.rollout.get("rollout_backend", None)
+        rollout_backend = rollout_cfg.get("rollout_backend", None)
         if rollout_backend is None:
             raise ValueError(
                 f"rollout_backend must be specified in the config. Support {', '.join(SUPPORTED_LLM_ROLLOUT_BACKENDS)}."
@@ -338,7 +345,8 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
             from rlinf.workers.rollout.vllm.vllm_worker import VLLMWorker
 
             return VLLMWorker
-        serving_mode = cfg.rollout.sglang.get("serving_mode", None)
+        sglang_cfg = rollout_cfg.get("sglang") or {}
+        serving_mode = sglang_cfg.get("serving_mode", None)
         if serving_mode == "worker_http":
             from rlinf.workers.rollout.sglang.sglang_agent_worker import (
                 SGLangAgentWorkerWithHTTPServer,
@@ -356,11 +364,11 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
 
     if task_type in EMBODIED_ROLLOUT_TASK_TYPES:
         only_eval = bool(
-            cfg.runner.get("only_eval", False) or task_type == "embodied_eval"
+            runner_cfg.get("only_eval", False) or task_type == "embodied_eval"
         )
-        rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
+        rollout_backend = rollout_cfg.get("rollout_backend", "huggingface")
 
-        if cfg.runner.get("rtc", {}).get("enabled", False):
+        if (runner_cfg.get("rtc") or {}).get("enabled", False):
             if not only_eval or rollout_backend != "huggingface":
                 raise ValueError(
                     "RTC requires huggingface embodied evaluation, got "
@@ -373,7 +381,7 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
             return RTCMultiStepRolloutWorker
 
         if rollout_backend == "huggingface":
-            loss_type = cfg.get("algorithm", {}).get("loss_type", None)
+            loss_type = (cfg.get("algorithm") or {}).get("loss_type", None)
             if loss_type == "supermimic":
                 from rlinf.workers.rollout.hf.supermimic_rollout_worker import (
                     SuperMimicRolloutWorker,
@@ -396,7 +404,9 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
 
             return MultiStepRolloutWorker
         if rollout_backend == "phyai":
-            serving_mode = cfg.rollout.get("phyai", {}).get("serving_mode", "engine")
+            serving_mode = (rollout_cfg.get("phyai") or {}).get(
+                "serving_mode", "engine"
+            )
             if serving_mode == "engine":
                 from rlinf.workers.rollout.phyai import PhyAIRolloutWorker
 
@@ -413,7 +423,8 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
                 f"Unsupported phyai serving_mode {serving_mode!r}; expected 'engine' or 'gateway'."
             )
         if rollout_backend == "sglang":
-            serving_mode = cfg.rollout.sglang.get("serving_mode")
+            sglang_cfg = rollout_cfg.get("sglang") or {}
+            serving_mode = sglang_cfg.get("serving_mode")
             if serving_mode not in (None, "embodied"):
                 raise ValueError(
                     "Expected sglang.serving_mode='embodied' or unset for embodied "

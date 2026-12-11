@@ -4759,6 +4759,177 @@ def test_cosmos3_validate_training_rejects_omitted_ema_enabled():
         Cosmos3SGLangAdapter.validate_training(cfg)
 
 
+def test_cosmos3_flow_sde_transition_and_action_model_cpu_paths(monkeypatch):
+    from types import SimpleNamespace
+
+    from rlinf.models.embodiment.base_policy import ForwardType
+    from rlinf.models.embodiment.cosmos3.cosmos3_action_model import (
+        Cosmos3ActionModel,
+        flow_sde_transition,
+    )
+    from rlinf.models.embodiment.cosmos3.cosmos3_policy import encode_prompts
+
+    x_t = torch.zeros(2, 4)
+    vel = torch.ones(2, 4)
+    mean, std = flow_sde_transition(
+        x_t, vel, torch.tensor([[1.0], [1.0]]), torch.tensor([[0.5], [0.5]]), 0.5
+    )
+    assert torch.isfinite(mean).all() and torch.isfinite(std).all()
+    assert (std > 0).all()
+    with pytest.raises(ValueError, match="strictly decrease"):
+        flow_sde_transition(
+            x_t, vel, torch.tensor([[0.5], [0.5]]), torch.tensor([[0.5], [0.5]]), 0.5
+        )
+
+    class _StubOmni(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1))
+            self.tensor_kwargs = {"device": torch.device("cpu"), "dtype": torch.float32}
+            self.tensor_kwargs_fp32 = {
+                "device": torch.device("cpu"),
+                "dtype": torch.float32,
+            }
+            self.config = SimpleNamespace(
+                ema=SimpleNamespace(enabled=False),
+                sound_gen=False,
+                max_action_dim=12,
+                rectified_flow_inference_config=SimpleNamespace(
+                    num_train_timesteps=1000
+                ),
+            )
+            self.input_video_key = "video"
+
+        def _encode_vision_item(self, state, *args, **kwargs):
+            return state
+
+        def _prepare_inference_data(self, batch, seed):
+            n = len(seed)
+            clean = SimpleNamespace(x0_tokens_action=[torch.zeros(2, 12)])
+            initial = [torch.zeros(28) for _ in range(n)]
+            reference = [torch.zeros(28) for _ in range(n)]
+            mask = [torch.cat([torch.ones(4), torch.zeros(24)]) for _ in range(n)]
+            return None, clean, None, None, initial, reference, mask, True
+
+        def _get_velocity(self, noise_x, **kwargs):
+            del kwargs
+            return [torch.full_like(x, 0.25) for x in noise_x]
+
+        def generate_samples_from_batch(self, batch, seed, **kwargs):
+            del batch, kwargs
+            actions = []
+            for _ in seed:
+                val = torch.zeros(2, 10)
+                val[:, 3] = 1.0
+                val[:, 7] = 1.0
+                actions.append(val)
+            return {"action": actions}
+
+    model_cfg = {
+        "num_action_chunks": 2,
+        "raw_action_dim": 10,
+        "action_dim": 7,
+        "num_inference_steps": 2,
+        "shift": 1.0,
+        "noise_level": 0.5,
+        "size": "16x16",
+        "action_normalization": "none",
+        "prompt_bytes": 32,
+    }
+    policy = Cosmos3ActionModel(_StubOmni(), model_cfg=model_cfg, ema_enabled=False)
+    monkeypatch.setattr(policy, "_build_batch", lambda images, prompts, device=None: {})
+
+    images = torch.zeros(2, 16, 16, 3, dtype=torch.uint8)
+    prompts = encode_prompts(["pick cup", "place cup"], width=32)
+
+    actions, replay = policy.sample_train_actions(images, prompts)
+    assert len(actions) == 2 and actions[0].shape == (2, 10)
+    assert replay["forward_inputs"]["nft_joint_x0"].shape == (2, 28)
+
+    nft_out = policy(
+        forward_type=ForwardType.NFT,
+        forward_inputs=replay["forward_inputs"],
+        nft_inputs={
+            "x_t": torch.zeros(2, 2, 10),
+            "timesteps": torch.tensor([0.5, 0.5]),
+        },
+    )
+    assert nft_out["v_theta"].shape == (2, 2, 10)
+    assert torch.allclose(nft_out["v_theta"], torch.full((2, 2, 10), 0.25))
+
+    eval_actions = policy.generate_eval_actions(images, prompts)
+    assert len(eval_actions) == 2 and eval_actions[0].shape == (2, 10)
+
+    env_obs = {
+        "main_images": torch.zeros(2, 16, 16, 3, dtype=torch.uint8),
+        "task_descriptions": ["pick cup", "place cup"],
+    }
+    pred_eval, eval_info = policy.predict_action_batch(env_obs, mode="eval")
+    assert pred_eval.shape == (2, 2, 7)
+    assert eval_info["forward_inputs"]["action"].shape == (2, 14)
+
+    pred_train, train_info = policy.predict_action_batch(env_obs, mode="train")
+    assert pred_train.shape == (2, 2, 7)
+    assert train_info["forward_inputs"]["nft_x0"].shape == (2, 2, 10)
+
+
+def test_cosmos3_load_diffusers_checkpoint_validates_action_and_target_keys(
+    tmp_path, monkeypatch
+):
+    from types import ModuleType, SimpleNamespace
+
+    from rlinf.models.embodiment.cosmos3.checkpoint_loader import (
+        _load_diffusers_checkpoint,
+    )
+
+    cf_pkg = ModuleType("cosmos_framework")
+    cf_pkg.__path__ = []  # type: ignore[attr-defined]
+    cf_inf = ModuleType("cosmos_framework.inference")
+    cf_inf.__path__ = []  # type: ignore[attr-defined]
+    cf_model = ModuleType("cosmos_framework.inference.model")
+
+    state = {"is_diffusers": False, "weight_map": {}, "loaded_keys": set()}
+
+    class _Planner:
+        def __init__(self, path):
+            del path
+
+        def _normalize_target_state_dict(self, sd):
+            return dict(sd)
+
+        def _build_remapped_state_dict(self, target_sd):
+            del target_sd
+            return ({}, set(state["loaded_keys"]))
+
+    cf_model._is_diffusers_checkpoint = lambda p: state["is_diffusers"]
+    cf_model._diffusers_weight_map = lambda p: state["weight_map"]
+    cf_model._DiffusersLoadPlanner = _Planner
+    cf_model._DiffusersHuggingFaceStorageReader = lambda p: object()
+
+    monkeypatch.setitem(sys.modules, "cosmos_framework", cf_pkg)
+    monkeypatch.setitem(sys.modules, "cosmos_framework.inference", cf_inf)
+    monkeypatch.setitem(sys.modules, "cosmos_framework.inference.model", cf_model)
+
+    dummy_model = SimpleNamespace(net=torch.nn.Linear(2, 2, bias=False))
+
+    with pytest.raises(ValueError, match="missing model_index.json"):
+        _load_diffusers_checkpoint(dummy_model, tmp_path)
+
+    state["is_diffusers"] = True
+    state["weight_map"] = {"transformer.weight": "shard.safetensors"}
+    with pytest.raises(ValueError, match="missing trained action weights"):
+        _load_diffusers_checkpoint(dummy_model, tmp_path)
+
+    state["weight_map"] = {
+        "transformer.action_modality_embed": "s",
+        "transformer.action_proj_in.fc.weight": "s",
+        "transformer.action_proj_out.fc.weight": "s",
+    }
+    state["loaded_keys"] = set()
+    with pytest.raises(ValueError, match="must cover every model tensor"):
+        _load_diffusers_checkpoint(dummy_model, tmp_path)
+
+
 # --- OpenWAM checkpoint export ---------------------------------------------
 
 

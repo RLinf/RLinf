@@ -44,6 +44,7 @@ Cosmos3 SGLang 评测
 
       .. code-block:: bash
 
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
          pip install rlinf-cli
          rlinf install embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
          # 可选：取消下一行注释可跳过下载 Git LFS 演示媒体大文件（assets/、*.mp4、*.png 等，本地仅保留 LFS 指针文件）以加快克隆；评测仅需读取 JSON 动作统计文件，不受影响
@@ -52,7 +53,7 @@ Cosmos3 SGLang 评测
 
       **2. 启动评测**
 
-      在仓库根目录通过 Hydra 命令行参数传入本地路径并启动评测：
+      在仓库根目录通过 Hydra 命令行参数传入本地路径并启动评测（日志与视频默认写入 ``logs/<timestamp>-libero_spatial_cosmos3_edge_eval_sglang/``）：
 
       .. code-block:: bash
 
@@ -68,6 +69,7 @@ Cosmos3 SGLang 评测
 
       .. code-block:: bash
 
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
          pip install rlinf-cli
          rlinf install embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
          # 可选：取消下一行注释可跳过下载 Git LFS 演示媒体大文件（assets/、*.mp4、*.png 等，本地仅保留 LFS 指针文件）以加快克隆；评测仅需读取 JSON 动作统计文件，不受影响
@@ -76,7 +78,7 @@ Cosmos3 SGLang 评测
 
       **2. 启动评测**
 
-      在仓库根目录通过 Hydra 命令行参数传入本地路径并启动评测：
+      在仓库根目录通过 Hydra 命令行参数传入本地路径并启动评测（日志与视频默认写入 ``logs/<timestamp>-libero_spatial_cosmos3_nano_eval_sglang/``）：
 
       .. code-block:: bash
 
@@ -92,6 +94,7 @@ Cosmos3 SGLang 评测
 
       .. code-block:: bash
 
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
          pip install rlinf-cli
          rlinf install embodied --model cosmos3 --env libero && source .venv/bin/activate
 
@@ -171,7 +174,7 @@ Cosmos3 SGLang 评测
      - 500
      - **98.0%**
 
-在 8 张 GPU 上运行 500 条 LIBERO-Spatial 轨迹（128 个并行环境）时，SGLang 合批推理与流水线并行的吞吐加速比如下：
+在 8 张 NVIDIA A800 80 GB GPU 上使用 **Cosmos3-Nano** 运行 500 条 LIBERO-Spatial 轨迹（128 个并行环境）时，SGLang 合批推理与流水线并行的吞吐加速比如下：
 
 .. list-table::
    :header-rows: 1

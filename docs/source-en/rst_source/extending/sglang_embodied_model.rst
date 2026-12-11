@@ -370,7 +370,7 @@ RLinf ships two built-in SGLang adapters registered lazily in ``rlinf/models/emb
      - Evaluation Path
      - RL Rollout and Weight Sync
    * - ``Cosmos3SGLangAdapter`` (``rlinf/models/embodiment/cosmos3/sglang_adapter.py``)
-     - Enables routing (``supports_router = True``), overrides ``request_groups`` to batch parallel environments by prompt up to ``batching_max_size``, and converts 10-D rot6d predictions to 7-D LIBERO actions using ``libero_native_frame_wise_relative_rot6d.json``.
+     - Declares router compatibility (``supports_router = True``; shipped LIBERO configs default to direct mode ``rollout.router.enable: false``), overrides ``request_groups`` to batch parallel environments by prompt up to ``batching_max_size``, and converts 10-D rot6d predictions to 7-D LIBERO actions using ``libero_native_frame_wise_relative_rot6d.json``.
      - Enables RL rollout (``supports_training = True``) on ``/rollout/generate``, implements ``map_weight_name`` / ``create_weight_target``, and syncs updates via ``weight_syncer/patch_syncer`` with ``session_server.http_max_retries: 0``.
    * - ``DreamZeroSGLangAdapter`` (``rlinf/models/embodiment/dreamzero/sglang_adapter.py``)
      - Disables routing (``supports_router = False``) so each server preserves per-slot KV caches across episode steps, sends msgpack payloads to ``/v1/actions/generations``, and normalizes actions on CPU via ``experiment_cfg/metadata.json``.

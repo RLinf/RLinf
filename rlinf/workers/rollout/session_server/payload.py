@@ -485,7 +485,6 @@ def create_payload_channels(
     num_shards: int = 1,
     producer: Any = None,
     node_rank: Optional[int] = None,
-    collector: Any = PayloadCollector,
 ) -> list[Channel]:
     """Create the payload channels that sit beside one session server.
 
@@ -504,7 +503,6 @@ def create_payload_channels(
             resolve the node when ``node_rank`` is None.
         node_rank: Explicit node for the channels; takes precedence over
             ``producer``.
-        collector: Channel collector class or registered collector name.
 
     Returns:
         The channels indexed by shard.
@@ -517,7 +515,7 @@ def create_payload_channels(
         channels.append(
             Channel.create(
                 name=shard_name,
-                collector=collector,
+                collector=PayloadCollector,
                 producers=None if producer is None else [producer],
                 node_rank=node_rank,
             )

@@ -423,6 +423,10 @@ validate_engine() {
                     echo "--engine sglang under target=embodied currently supports --model cosmos3 or no --model (got --model ${MODEL})." >&2
                     exit 1
                 fi
+                if [ -n "$SGLANG_VERSION" ] && [ "$SGLANG_VERSION" != "$EMBODIED_SGLANG_VERSION" ]; then
+                    echo "--engine sglang under target=embodied pins SGLang ${EMBODIED_SGLANG_VERSION} (got --sglang ${SGLANG_VERSION})." >&2
+                    exit 1
+                fi
                 case "$ENV_NAME" in
                     libero|maniskill_libero) ;;
                     *)
@@ -1693,13 +1697,19 @@ install_engine_requirements() {
     # resolution cannot silently downgrade torch/torchvision/triton.
     local constraint_file="" constraint_args=()
     constraint_file=$(mktemp)
-    python - <<'EOF' > "$constraint_file"
+    PLATFORM_TORCH_INDEX="${PLATFORM_TORCH_INDEX:-}" python - <<'EOF' > "$constraint_file"
 import importlib.metadata as md
+import os
+
+has_torch_index = bool(os.environ.get("PLATFORM_TORCH_INDEX"))
 for pkg in ("torch", "torchvision", "torchaudio", "torchcodec", "triton"):
     try:
-        print(f"{pkg}=={md.version(pkg)}")
+        ver = md.version(pkg)
     except md.PackageNotFoundError:
-        pass
+        continue
+    if not has_torch_index and "+" in ver:
+        continue
+    print(f"{pkg}=={ver}")
 EOF
     if [ -s "$constraint_file" ]; then
         constraint_args=(-c "$constraint_file")
@@ -3700,20 +3710,18 @@ install_qwen3_vl_model() {
 install_embodied_sglang_runtime() {
     local version="${SGLANG_VERSION:-$EMBODIED_SGLANG_VERSION}"
     install_sglang "$version" diffusion
-    if [ "$MODEL" = "cosmos3" ] || [ -z "$MODEL" ]; then
-        local sglang_path sglang_ref="${SGLANG_COSMOS3_GIT_REF:-cf565fafbcb833d7f156f08ff29bd9e5e65c2b3a}"
-        sglang_path=$(clone_or_reuse_repo SGLANG_COSMOS3_PATH "$VENV_DIR/sglang-cosmos3" \
-            "${GITHUB_PREFIX}https://github.com/FxxxxU/sglang.git" --filter=blob:none --no-checkout)
-        if [ -z "${SGLANG_COSMOS3_PATH:-}" ] || [ ! -d "$sglang_path/python" ]; then
-            if ! git -C "$sglang_path" cat-file -e "$sglang_ref^{commit}" 2>/dev/null; then
-                git -C "$sglang_path" fetch --depth 1 origin "$sglang_ref" >&2
-            fi
-            git -C "$sglang_path" checkout --detach "$sglang_ref" >&2
+    local sglang_path sglang_ref="${SGLANG_COSMOS3_GIT_REF:-cf565fafbcb833d7f156f08ff29bd9e5e65c2b3a}"
+    sglang_path=$(clone_or_reuse_repo SGLANG_COSMOS3_PATH "$VENV_DIR/sglang-cosmos3" \
+        "${GITHUB_PREFIX}https://github.com/FxxxxU/sglang.git" --filter=blob:none --no-checkout)
+    if [ -z "${SGLANG_COSMOS3_PATH:-}" ] || [ ! -d "$sglang_path/python" ]; then
+        if ! git -C "$sglang_path" cat-file -e "$sglang_ref^{commit}" 2>/dev/null; then
+            git -C "$sglang_path" fetch --depth 1 origin "$sglang_ref" >&2
         fi
-        uv pip install "setuptools>=61.0" "setuptools-scm>=8.0" wheel
-        SETUPTOOLS_SCM_PRETEND_VERSION="$version" SGLANG_BUILD_RUST_EXTS=none \
-            uv pip install --no-deps --no-build-isolation -e "$sglang_path/python"
+        git -C "$sglang_path" checkout --detach "$sglang_ref" >&2
     fi
+    uv pip install "setuptools>=61.0" "setuptools-scm>=8.0" wheel
+    SETUPTOOLS_SCM_PRETEND_VERSION="$version" SGLANG_BUILD_RUST_EXTS=none \
+        uv pip install --no-deps --no-build-isolation -e "$sglang_path/python"
     uv pip uninstall pynvml || true
 }
 

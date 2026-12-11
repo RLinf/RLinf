@@ -3286,7 +3286,7 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
     return cfg
 
 
-AGENTIC_SESSION_TASK_TYPES = ("reasoning", "agent", "agentic")
+AGENTIC_SESSION_TASK_TYPES = ("reasoning", "coding_online_rl")
 EMBODIED_SESSION_TASK_TYPES = ("embodied", "embodied_eval")
 
 _SESSION_SERVER_TASK_DEFAULTS: dict[str, dict[str, Any]] = {
@@ -3357,6 +3357,11 @@ def _coerce_cfg_float(
 
 
 def _validate_embodied_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -> None:
+    if bool(OmegaConf.select(cfg, "runner.enable_decoupled_mode", default=False)):
+        raise ValueError(
+            "Embodied SGLang rollout requires runner.enable_decoupled_mode=False, "
+            "found True."
+        )
     if cfg.session_server.transport != "channel":
         raise ValueError(
             "session_server.enable requires session_server.transport "
@@ -3745,6 +3750,57 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         raise ValueError(
             "session_server.num_servers must be >= 1 or None, "
             f"found {cfg.session_server.num_servers!r}."
+        )
+    if cfg.session_server.payload_shards < 1:
+        raise ValueError(
+            "session_server.payload_shards must be >= 1, "
+            f"found {cfg.session_server.payload_shards!r}."
+        )
+    if cfg.session_server.http_max_retries < 0:
+        raise ValueError(
+            "session_server.http_max_retries must be >= 0, "
+            f"found {cfg.session_server.http_max_retries!r}."
+        )
+    if (
+        not math.isfinite(cfg.session_server.http_retry_backoff_s)
+        or cfg.session_server.http_retry_backoff_s < 0
+    ):
+        raise ValueError(
+            "session_server.http_retry_backoff_s must be finite and >= 0, "
+            f"found {cfg.session_server.http_retry_backoff_s!r}."
+        )
+    if (
+        not math.isfinite(cfg.session_server.generate_timeout_s)
+        or cfg.session_server.generate_timeout_s <= 0
+    ):
+        raise ValueError(
+            "session_server.generate_timeout_s must be finite and > 0, "
+            f"found {cfg.session_server.generate_timeout_s!r}."
+        )
+    for task_name, task_settings in cfg.session_server.per_task.items():
+        task_timeout = _coerce_cfg_float(
+            task_settings,
+            "generate_timeout_s",
+            cfg.session_server.generate_timeout_s,
+            path=f"session_server.per_task.{task_name}",
+        )
+        if not math.isfinite(task_timeout) or task_timeout <= 0:
+            raise ValueError(
+                f"session_server.per_task.{task_name}.generate_timeout_s must be "
+                f"finite and > 0, found {task_timeout!r}."
+            )
+    if (
+        not math.isfinite(cfg.session_server.payload_put_timeout_s)
+        or cfg.session_server.payload_put_timeout_s <= 0
+    ):
+        raise ValueError(
+            "session_server.payload_put_timeout_s must be finite and > 0, "
+            f"found {cfg.session_server.payload_put_timeout_s!r}."
+        )
+    if cfg.session_server.max_pending_payload_bytes <= 0:
+        raise ValueError(
+            "session_server.max_pending_payload_bytes must be > 0, "
+            f"found {cfg.session_server.max_pending_payload_bytes!r}."
         )
     if (
         cfg.session_server.max_concurrent_requests is not None

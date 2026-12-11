@@ -103,6 +103,11 @@ class SGLangEmbodiedAdapter:
         """Map an actor key to serving state, or return None to exclude it."""
         raise NotImplementedError("Training adapters must implement map_weight_name()")
 
+    def request_groups(self, env_obs: dict[str, Any]) -> Optional[list[list[int]]]:
+        """Return optional index groups to split or batch one observation step."""
+        del env_obs
+        return None
+
     def prepare_request_context(
         self, env_obs: dict[str, Any], context: RequestContext
     ) -> RequestContext:

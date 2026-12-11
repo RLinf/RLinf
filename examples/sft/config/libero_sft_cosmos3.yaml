@@ -1,6 +1,7 @@
 defaults:
   - hybrid_engines/fsdp@actor.fsdp_config
   - model/cosmos3_nano@actor.model
+  - _self_
   - override hydra/job_logging: stdout
 
 hydra:
@@ -35,8 +36,6 @@ data:
   data_type: "libero_all"
   num_workers: 4
   prefetch_factor: 4
-  val_ratio: 0.01
-  seed: 0
 
 actor:
   group_name: "ActorGroup"
@@ -46,19 +45,14 @@ actor:
   seed: 42
 
   model:
-    precision: bf16
-    is_lora: false
-    # Keep model on CPU after build; FSDP2's fully_shard will shard it to GPU.
-    # OmniMoTModel builds net(bf16 ~27GB) + net_ema(fp32 ~54GB) = ~81GB; an
-    # eager model.to(device) would OOM a single 80GB GPU before fully_shard runs.
-    load_to_device: false
     # Cosmos3 power-EMA (rate=0.1); RLinf updates net_ema each optimizer step.
+    # Model stays on CPU after build (load_to_device=false in model/cosmos3.yaml)
+    # so FSDP2 shards net(bf16 ~27GB) + net_ema(fp32 ~54GB) without single-GPU OOM.
     ema_enabled: true
     model_path: /path/to/Cosmos3-Nano-DCP-py311
     # Qwen vocabulary only; model weights still come from model_path above.
     tokenizer_path: /path/to/Qwen3-VL-8B-Instruct-tokenizer
     wan_vae_path: /path/to/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
-    action_stats_path: /path/to/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
   optim:
     lr: 5.0e-05
@@ -73,11 +67,7 @@ actor:
 
   fsdp_config:
     strategy: "fsdp2"
-    use_orig_params: True
     gradient_checkpointing: False
-    limit_all_gathers: False
-    forward_prefetch: True
-    backward_prefetch: "pre"
     reshard_after_forward: False
     save_full_model_weights: True
     grad_scaler:

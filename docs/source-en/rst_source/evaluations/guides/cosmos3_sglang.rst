@@ -44,6 +44,7 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
       .. code-block:: bash
 
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
          pip install rlinf-cli
          rlinf install embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
          # Optional: uncomment to skip downloading Git LFS demo media (assets/, *.mp4, *.png) and keep LFS pointer files locally for a faster clone; evaluation only reads the JSON action stats
@@ -52,7 +53,7 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
       **2. Launch Evaluation**
 
-      Run evaluation from the repository root, passing your local paths via Hydra CLI overrides:
+      Run evaluation from the repository root, passing your local paths via Hydra CLI overrides (logs and videos write under ``logs/<timestamp>-libero_spatial_cosmos3_edge_eval_sglang/``):
 
       .. code-block:: bash
 
@@ -68,6 +69,7 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
       .. code-block:: bash
 
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
          pip install rlinf-cli
          rlinf install embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
          # Optional: uncomment to skip downloading Git LFS demo media (assets/, *.mp4, *.png) and keep LFS pointer files locally for a faster clone; evaluation only reads the JSON action stats
@@ -76,7 +78,7 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
       **2. Launch Evaluation**
 
-      Run evaluation from the repository root, passing your local paths via Hydra CLI overrides:
+      Run evaluation from the repository root, passing your local paths via Hydra CLI overrides (logs and videos write under ``logs/<timestamp>-libero_spatial_cosmos3_nano_eval_sglang/``):
 
       .. code-block:: bash
 
@@ -92,6 +94,7 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
       .. code-block:: bash
 
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
          pip install rlinf-cli
          rlinf install embodied --model cosmos3 --env libero && source .venv/bin/activate
 
@@ -171,7 +174,7 @@ Held-out LIBERO-Spatial accuracy (500 ordered trajectories, ``eval/success_once`
      - 500
      - **98.0%**
 
-SGLang batching and pipeline throughput speedup on 500 LIBERO-Spatial trajectories (128 parallel environments across 8 GPUs):
+SGLang batching and pipeline throughput speedup for **Cosmos3-Nano** on 500 LIBERO-Spatial trajectories (128 parallel environments across 8× NVIDIA A800 80 GB GPUs):
 
 .. list-table::
    :header-rows: 1

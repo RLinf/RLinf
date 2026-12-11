@@ -94,7 +94,7 @@ Cosmos3 监督微调
 
       **4. 启动 SFT**
 
-      在 ``examples/sft/config/libero_sft_cosmos3_edge.yaml`` 中填写本地路径：
+      在 ``examples/sft/config/libero_sft_cosmos3_edge.yaml`` 中填写本地路径（默认 ``micro_batch_size: 64`` / ``global_batch_size: 256`` 对应 4 卡，8 卡运行时请将 ``actor.micro_batch_size`` 改为 ``32``）：
 
       .. code-block:: yaml
 
@@ -106,9 +106,8 @@ Cosmos3 监督微调
              model_path: ./assets/Cosmos3-Edge-DCP-py311
              tokenizer_path: ./assets/Cosmos3-Edge
              wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
-             action_stats_path: ./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
-      在仓库根目录启动 Edge SFT：
+      在仓库根目录启动 Edge SFT（日志与 checkpoint 默认写入 ``logs/<timestamp>-libero_sft_cosmos3_edge/``）：
 
       .. code-block:: bash
 
@@ -168,9 +167,8 @@ Cosmos3 监督微调
              model_path: ./assets/Cosmos3-Nano-DCP-py311
              tokenizer_path: ./assets/Qwen3-VL-8B-Instruct-tokenizer
              wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
-             action_stats_path: ./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
-      在仓库根目录启动 Nano SFT：
+      在仓库根目录启动 Nano SFT（日志与 checkpoint 默认写入 ``logs/<timestamp>-libero_sft_cosmos3/``）：
 
       .. code-block:: bash
 
@@ -196,14 +194,12 @@ Cosmos3 监督微调
         - 本地 tokenizer 目录（Edge 指向 ``./assets/Cosmos3-Edge``，Nano 指向 Qwen3-VL tokenizer 目录）。
       * - ``actor.model.wan_vae_path``
         - ``Wan2.2_VAE.pth`` 权重文件路径。
-      * - ``actor.model.action_stats_path``
-        - 动作统计文件（``libero_native_frame_wise_relative_rot6d.json``）。
       * - ``actor.model.load_to_device``
         - 保持 ``false``，由 FSDP2 从 CPU 直接分片到 GPU。
       * - ``actor.model.ema_enabled``
         - 开启 Cosmos3 power-EMA（rate 为 0.1）；显存紧张时可设为 ``false``。
       * - ``actor.micro_batch_size`` / ``global_batch_size``
-        - 每卡微批与全局批大小（Edge：64 / 256；Nano：32 / 2048）。
+        - 每卡微批与全局批大小（Edge：4 卡默认 64 / 256，8 卡需设 ``actor.micro_batch_size=32``；Nano：32 / 2048）。
       * - ``runner.max_steps`` / ``save_interval``
         - 总训练步数与保存间隔（Edge：10000 / 1000；Nano：5000 / 500）。
 
@@ -236,12 +232,18 @@ SFT 将 FSDP2 权重保存在 ``logs/<timestamp>-<config>/<experiment_name>/chec
 
 .. code-block:: bash
 
+   # Cosmos3-Edge（使用已下载的 HF 快照作为模板）
    python -m toolkits.cosmos3.convert_checkpoint \
      --src ./logs/<timestamp>-libero_sft_cosmos3_edge/libero_sft_cosmos3_edge/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt \
      --base-model-path ./assets/Cosmos3-Edge \
      --out ./assets/cosmos3-edge-policy-liberoall-10k
 
-``convert_checkpoint`` 会校验全部 transformer 权重键名与形状，将权重写入 ``<out>/model_diffusers``，并从 ``--base-model-path`` 复制 tokenizer、VAE、scheduler 与配置文件。传入 ``--use-ema-weights`` 可改为导出 SFT EMA 权重。
+   # Cosmos3-Nano（如有 Diffusers 模板可加 --base-model-path；否则在 cosmos-framework 导出环境中设置 LIBERO_ROOT 直接导出）
+   python -m toolkits.cosmos3.convert_checkpoint \
+     --src ./logs/<timestamp>-libero_sft_cosmos3/libero_sft_cosmos3/checkpoints/global_step_5000/actor/model_state_dict/full_weights.pt \
+     --out ./assets/cosmos3-nano-policy-liberoall-5k
+
+``convert_checkpoint`` 会校验全部 transformer 权重键名与形状，将权重写入 ``<out>/model_diffusers``，并在提供模板时从 ``--base-model-path`` 复制 tokenizer、VAE、scheduler 与配置文件。传入 ``--use-ema-weights`` 可改为导出 SFT EMA 权重。
 
 输出目录不能已存在，且必须位于基座模型目录之外。如果没有本地模板，可在 ``cosmos-framework`` 导出环境（transformers 4.57.x 与 diffusers 0.39.0）中省略 ``--base-model-path`` 并设置 ``LIBERO_ROOT`` 直接导出。
 

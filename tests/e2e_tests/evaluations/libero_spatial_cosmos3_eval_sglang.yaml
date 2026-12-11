@@ -70,7 +70,6 @@ rollout:
     backend_type: server
     seed: ${rollout.model.seed}
     tensor_parallel_size: 1
-    pipeline_parallel_size: 1
     launch_server: true
     server:
       model_path: ${rollout.model.model_path}

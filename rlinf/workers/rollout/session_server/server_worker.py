@@ -82,10 +82,10 @@ class SessionServerWorker(Worker):
         """Create a :class:`SessionServerGroup` exposing :meth:`get_proxy`."""
         return SessionServerGroup(cls, args, kwargs)
 
-    def __init__(self, cfg: DictConfig, server_index: Optional[int] = None):
+    def __init__(self, cfg: DictConfig):
         super().__init__()
         self._cfg = cfg
-        self._server_index = self._rank if server_index is None else int(server_index)
+        self._server_index = self._rank
         self.task_type: str = resolve_session_task_type(cfg)
 
         if self.task_type == "agentic":

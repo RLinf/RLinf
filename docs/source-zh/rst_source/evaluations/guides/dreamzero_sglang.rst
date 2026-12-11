@@ -44,7 +44,7 @@ DreamZero SGLang 评测需要 CUDA 13.0 及以上版本和 1–8 张 NVIDIA 80 G
 
       .. code-block:: bash
 
-         git clone https://github.com/RLinf/RLinf.git ./RLinf-dreamzero && cd ./RLinf-dreamzero
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
          pip install rlinf-cli
          rlinf install embodied --env libero --model dreamzero --venv .venv-dreamzero && source .venv-dreamzero/bin/activate
 
@@ -68,7 +68,7 @@ DreamZero SGLang 评测需要 CUDA 13.0 及以上版本和 1–8 张 NVIDIA 80 G
 
       **3. 启动评测**
 
-      在仓库根目录通过 Hydra 命令行参数传入本地权重目录并启动评测：
+      在仓库根目录通过 Hydra 命令行参数传入本地权重目录并启动评测（日志与视频默认写入 ``logs/<timestamp>-libero_spatial_dreamzero_eval_sglang/``）：
 
       .. code-block:: bash
 
@@ -113,14 +113,13 @@ DreamZero SGLang 评测需要 CUDA 13.0 及以上版本和 1–8 张 NVIDIA 80 G
       * - ``session_server.generate_timeout_s`` / ``http_max_retries``
         - 单次 HTTP 请求超时秒数（``600``）与评测阶段重试次数（``5``）。
 
-   例如，每个 SGLang server 使用两卡序列并行（TP 与 CFG 保持为 ``1``）时，在 ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml`` 中修改：
+   例如，每个 SGLang server 使用两卡序列并行（TP 与 CFG 保持为 ``1``）时，通过 Hydra 命令行参数覆盖：
 
-   .. code-block:: yaml
+   .. code-block:: bash
 
-      rollout:
-        sglang:
-          server:
-            sp_degree: 2
+      rlinf eval libero_spatial_dreamzero_eval_sglang --venv .venv-dreamzero \
+        rollout.sglang.server.sp_degree=2 \
+        rollout.model.model_path=./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
 
 评测结果
 --------

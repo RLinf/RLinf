@@ -21,7 +21,7 @@ from typing import Any, Literal, Optional
 
 from omegaconf import DictConfig, OmegaConf
 
-from rlinf.config import torch_dtype_from_precision
+from rlinf.config import EMBODIED_SESSION_TASK_TYPES, torch_dtype_from_precision
 from rlinf.data.schema.reasoning_requests import RolloutRequest, SeqGroupInfo
 from rlinf.data.schema.reasoning_results import RolloutResult
 from rlinf.scheduler import Channel, ComponentPlacement, Worker
@@ -75,7 +75,7 @@ class SGLangWorker(Worker):
         )
         self._server_type: Literal["srt", "embodied"] = (
             "embodied"
-            if task_type in ("embodied", "embodied_eval") or serving_mode == "embodied"
+            if task_type in EMBODIED_SESSION_TASK_TYPES or serving_mode == "embodied"
             else "srt"
         )
 
@@ -415,8 +415,24 @@ class SGLangWorker(Worker):
             or int(self._cfg.cluster.get("num_nodes", 1)) > 1
             or self._cfg.cluster.get("node_groups") is not None
         )
+        allowed_paths: Optional[tuple[str, ...]] = None
+        if self._model_type:
+            from rlinf.models.embodiment.sglang_adapter import get_sglang_adapter_cls
+
+            adapter_cls = get_sglang_adapter_cls(self._model_type)
+            if adapter_cls is not None:
+                paths = {adapter_cls.endpoint_spec("eval").path}
+                if adapter_cls.supports_training:
+                    paths.add(adapter_cls.endpoint_spec("train").path)
+                allowed_paths = tuple(sorted(paths))
         backend_type = sglang_cfg.get("backend_type", "server")
-        return backend_type, server_args, expose_to_router, needs_rlinf_patch
+        return (
+            backend_type,
+            server_args,
+            expose_to_router,
+            needs_rlinf_patch,
+            allowed_paths,
+        )
 
     async def stop(self):
         """Stop the SGLang engine and finalize stats collectors."""
@@ -516,12 +532,14 @@ class SGLangWorker(Worker):
             server_args = self._build_server_args()
             expose_to_router = False
             apply_rlinf_patch = True
+            allowed_paths = None
         else:
             (
                 backend_type,
                 server_args,
                 expose_to_router,
                 apply_rlinf_patch,
+                allowed_paths,
             ) = self._prepare_embodied_server()
         self._backend_type = backend_type
         model_instance_id = self._placement.rollout_model_instance_id(self._rank)
@@ -569,6 +587,7 @@ class SGLangWorker(Worker):
             server_type=self._server_type,
             expose_to_router=expose_to_router,
             apply_rlinf_patch=apply_rlinf_patch,
+            allowed_paths=allowed_paths,
             **server_multi_node_kwargs,
         )
         if multi_node_server:
@@ -773,9 +792,16 @@ class SGLangWorker(Worker):
             raise RuntimeError("Standalone evaluation has no actor to synchronize")
         if not self._is_model_instance_entry:
             return None
-        if self.enable_offload or self._is_offloaded:
+        defer_embodied_resume = (
+            self._server_type == "embodied"
+            and self._cfg.get("weight_syncer") is None
+        )
+        if not defer_embodied_resume and (self.enable_offload or self._is_offloaded):
             await self.reload_model()
         result = await self._backend.sync_weights(pause_mode=self._pause_mode)
+        if defer_embodied_resume:
+            self._is_offloaded = False
+            self._fully_offloaded = False
         if isinstance(result, dict) and "version" in result:
             self._weight_version = int(result["version"])
         elif version is not None:

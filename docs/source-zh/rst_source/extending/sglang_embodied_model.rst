@@ -370,7 +370,7 @@ RLinf 在 ``rlinf/models/embodiment/sglang_adapter.py`` 中按需注册了两套
      - 评测路径
      - RL Rollout 与权重同步
    * - ``Cosmos3SGLangAdapter``\ （``rlinf/models/embodiment/cosmos3/sglang_adapter.py``）
-     - 开启路由（``supports_router = True``），覆写 ``request_groups`` 按 prompt 和 ``batching_max_size`` 合批并行环境，并用 ``libero_native_frame_wise_relative_rot6d.json`` 将 10 维 rot6d 预测转为 7 维 LIBERO 动作。
+     - 声明支持路由（``supports_router = True``；内置 LIBERO 配置默认直连 ``rollout.router.enable: false``），覆写 ``request_groups`` 按 prompt 和 ``batching_max_size`` 合批并行环境，并用 ``libero_native_frame_wise_relative_rot6d.json`` 将 10 维 rot6d 预测转为 7 维 LIBERO 动作。
      - 开启 RL rollout（``supports_training = True``）经 ``/rollout/generate`` 采样，实现 ``map_weight_name`` / ``create_weight_target``，并配合 ``weight_syncer/patch_syncer`` 与 ``session_server.http_max_retries: 0`` 在线同步权重。
    * - ``DreamZeroSGLangAdapter``\ （``rlinf/models/embodiment/dreamzero/sglang_adapter.py``）
      - 关闭路由（``supports_router = False``），让每个 server 在回合内保持各槽位 KV 缓存，经 msgpack 请求 ``/v1/actions/generations``，并在 CPU 侧按 ``experiment_cfg/metadata.json`` 做归一化。

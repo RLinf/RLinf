@@ -174,8 +174,7 @@ class EmbodiedEntry:
             caller_rank=caller_rank,
         )
 
-        request_groups_fn = getattr(self.adapter, "request_groups", None)
-        groups = request_groups_fn(env_obs) if request_groups_fn is not None else None
+        groups = self.adapter.request_groups(env_obs)
         if groups is not None and len(groups) > 0:
             batch_size = infer_obs_batch_size(env_obs)
             if len(groups) == 1 and groups[0] == list(range(batch_size)):
@@ -220,7 +219,7 @@ class EmbodiedEntry:
             num_shards = min(backend_count, batch_size)
             shards = [
                 chunk.tolist()
-                for chunk in torch.chunk(torch.arange(batch_size), num_shards)
+                for chunk in torch.tensor_split(torch.arange(batch_size), num_shards)
             ]
             prepared = []
             for shard_id, indices in enumerate(shards):
@@ -245,7 +244,7 @@ class EmbodiedEntry:
                     )
                 )
             outputs = await self._dispatch_prepared_requests(prepared, mode)
-            self._record_forward(time.perf_counter() - start_time, num_shards)
+            self._record_forward(time.perf_counter() - start_time, len(shards))
             order = [index for indices in shards for index in indices]
             actions = gather_env_rows([act for act, _ in outputs], order)
             info = gather_env_rows([meta for _, meta in outputs], order)

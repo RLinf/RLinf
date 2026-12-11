@@ -312,6 +312,7 @@ class FSDPActor(FSDPModelManager, Worker):
             targets,
             use_cuda_ipc=not self.is_disaggregated,
             dtype=rollout_dtype,
+            rename_vlm_keys=True,
         )
 
         if self.enable_offload:

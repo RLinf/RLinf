@@ -205,7 +205,7 @@ class InferenceHTTPClient:
                 timeout=aiohttp.ClientTimeout(total=5),
             ) as resp:
                 return resp.status == 200
-        except (aiohttp.ClientError, TimeoutError):
+        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError):
             return False
 
     async def async_release_memory_occupation(
@@ -505,7 +505,7 @@ class InferenceHTTPClient:
                                 )
                             return msgspec.msgpack.decode(await resp.read())
                         return await resp.json()
-            except (aiohttp.ClientError, TimeoutError):
+            except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError):
                 if is_last:
                     raise
                 should_retry = True

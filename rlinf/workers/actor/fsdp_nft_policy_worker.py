@@ -109,7 +109,7 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
             self.rollout_model_state_dict = init_nft_ema_state(
                 src,
                 self.param_names_need_sync,
-                use_fp32=self.cfg.algorithm.get("nft_ema_fp32", True),
+                use_fp32=self.cfg.algorithm.get("nft_ema_fp32", False),
             )
 
     def save_checkpoint(self, save_path: str, step: int = 0) -> None:

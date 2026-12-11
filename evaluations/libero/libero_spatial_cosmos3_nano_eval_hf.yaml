@@ -1,6 +1,7 @@
 defaults:
   - env/libero_spatial@env.eval
   - model/cosmos3_nano@rollout.model
+  - _self_
   - override hydra/job_logging: stdout
 
 hydra:
@@ -52,7 +53,6 @@ rollout:
   rollout_backend: "huggingface"
   enable_offload: False
   pipeline_stage_num: 1
-  return_logprobs: false
   model:
     model_path: /path/to/cosmos3-nano-policy-liberoall-5k
     checkpoint_format: diffusers
