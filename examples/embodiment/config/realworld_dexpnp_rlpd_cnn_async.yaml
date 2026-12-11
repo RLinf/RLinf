@@ -154,7 +154,7 @@ env:
       # Decoupled glove + retargeting + hand pipeline (also accepts a YAML file path).
       pipeline_config:
         glove:
-          type: psiglove_1 # or psiglove_2
+          type: psiglove_1 # for psiglove_2, use pipeline_config: builtin:psiglove_2_ruiyan_left
           side: left
           port: /path/to/glove_port # e.g. /dev/ttyACM0
           baudrate: 115200

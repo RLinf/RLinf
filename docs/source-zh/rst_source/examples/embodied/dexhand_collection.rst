@@ -102,7 +102,7 @@ Franka 灵巧手数据采集
       - 通过 SpaceMouse 旋钮、左键（按 ``left_button_mode`` 长按或点按切换）与数据手套在多个回合中覆盖失败过程与任务完成状态。
       - 正样本数达到 ``runner.num_success_frames``\ （默认 ``200``）后保存当前帧并立即停止。按 ``Ctrl+C`` 会在当前步完成后安全落盘已有帧。
 
-      每个回合保存至日志目录下的 ``raw_reward_episodes/``，采集结束后自动按回合切分为 ``train.pt`` 与 ``val.pt``。
+      脚本输出到带时间戳的运行目录 ``logs/<YYYYmmdd-HH:MM:SS>-dexhand_reward_model/``\ （下文记为 ``<reward_run_dir>``）。每个回合保存至 ``<reward_run_dir>/raw_episodes/``，采集结束后自动按回合切分为 ``<reward_run_dir>/train.pt`` 与 ``val.pt``。
 
       **2. 离线检查数据（可选）**
 
@@ -111,7 +111,7 @@ Franka 灵巧手数据采集
       .. code-block:: bash
 
          python -m toolkits.dexhand.review_classifier_data \
-           --input ./logs/dexhand_reward/raw_reward_episodes \
+           --input <reward_run_dir>/raw_episodes \
            --output-dir ./logs/reviewed_reward
 
       检查完成后，将一个或多个 ``camera_keys`` 与预处理元数据一致的 ``episode_*.pt`` 目录重新切分为 ``train.pt`` 与 ``val.pt``：
@@ -120,7 +120,7 @@ Franka 灵巧手数据采集
 
          python -m examples.reward.preprocess_reward_dataset \
            --raw-format labeled_frames \
-           --raw-data-path ./logs/reviewed_reward/review_20260101_000000 \
+           --raw-data-path ./logs/reviewed_reward/review_<timestamp> \
            --output-dir ./logs/processed_reward
 
       **3. 训练多视角 ResNet 奖励模型**
@@ -130,8 +130,10 @@ Franka 灵巧手数据采集
       .. code-block:: bash
 
          bash examples/reward/run_reward_training.sh dexhand_reward_training \
-           data.train_data_paths=./logs/processed_reward/train.pt \
-           data.val_data_paths=./logs/processed_reward/val.pt
+           data.train_data_paths=<reward_run_dir>/train.pt \
+           data.val_data_paths=<reward_run_dir>/val.pt
+
+      若已在第 2 步重新生成数据集，则改为传入 ``./logs/processed_reward/train.pt`` 与 ``val.pt``。训练输出到 ``logs/<YYYYmmdd-HH:MM:SS>-dexhand_reward_training/``\ （下文记为 ``<train_run_dir>``）。
 
       奖励模型用共享 ResNet 主干编码各相机视角，拼接特征后输出任务成功概率。部署时的相机顺序与图像预处理须与训练保持一致。
 
@@ -142,7 +144,7 @@ Franka 灵巧手数据采集
       .. code-block:: bash
 
          bash examples/embodiment/collect_data.sh realworld_collect_dexhand_data \
-           reward.model.model_path=./logs/reward_model/checkpoints/best_model/full_weights.pt
+           reward.model.model_path=<train_run_dir>/dexhand-reward-training/checkpoints/best_model/actor/model_state_dict/full_weights.pt
 
       奖励引导示教采集的关键运行特性如下：
 
@@ -197,7 +199,7 @@ Franka 灵巧手数据采集
 结果与常见问题
 --------------
 
-奖励采集输出位于运行日志目录下的 ``raw_reward_episodes/``、``train.pt`` 与 ``val.pt``；示教采集输出位于 ``demo_buffer/`` 与可选的 ``pickle_episode/``。
+奖励采集输出位于运行日志目录下的 ``raw_episodes/``、``train.pt`` 与 ``val.pt``；示教采集输出位于 ``demo_buffer/`` 与可选的 ``pickle_episode/``。
 
 在 TensorBoard（``tensorboard --logdir ./logs``）中查看训练指标（见 :doc:`训练指标 <../../reference/metrics>`），准备好示教与奖励权重后前往 :doc:`franka_dexhand` 启动在线 RLPD。
 

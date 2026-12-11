@@ -96,12 +96,13 @@ Setup and Run
 
       **1. Install**
 
-      Install the ``franka`` environment on both the Franka control node and the GPU training node. This installs the external ``RLinf-dexterous-hands[glove]>=0.2.0`` package:
+      Install the ``franka`` environment on both the Franka control node and the GPU training node, then upgrade the external hand and glove drivers to ``RLinf-dexterous-hands[glove]>=0.2.0``:
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         uv pip install "RLinf-dexterous-hands[glove]>=0.2.0"
 
       **2. Verify hardware and configure teleoperation**
 
@@ -140,14 +141,11 @@ Setup and Run
                - spacemouse: {left_button_mode: toggle}
                - glove
              glove_config:
-               pipeline_config:
-                 glove: {type: psiglove_2, side: left, port: /dev/ttyACM0, baudrate: 115200}
-                 retargeting: {type: channel_linear}
-                 hand: {type: ruiyanhand, side: left}
+               pipeline_config: builtin:psiglove_2_ruiyan_left
                release_behavior: policy
                intervention_mode: relative
 
-      ``pipeline_config`` also accepts a YAML file path or a bundled config such as ``builtin:psiglove_2_ruiyan_left``. Recalibrate ``retargeting.mapping_file`` when using a different glove.
+      ``builtin:psiglove_2_ruiyan_left`` is the bundled PSI glove (22-channel) to left Ruiyan hand pipeline. It opens ``/dev/ttyACM0`` and uses reference calibration measured on one glove. For another serial port or glove, set ``pipeline_config`` to your own YAML file path (or an inline mapping with ``glove``, ``retargeting`` and ``hand`` sections) and recalibrate ``retargeting.mapping_file``; a ``psiglove_2`` glove cannot use ``channel_linear`` without a ``mapping_file``.
 
       During teleoperation, the SpaceMouse puck drives 6-D arm motion and the data glove drives 6-D finger articulation:
 
@@ -228,6 +226,6 @@ Monitor ``env/success_once``, reward-model probabilities, and SAC losses in Tens
    * - Hand fingers do not follow the data glove
      - Engage the SpaceMouse left button (hold or toggle per ``left_button_mode``) and verify that ``glove_config.pipeline_config`` matches the glove type, hand side, and serial port. If measured feedback is reported missing or stale, check the hand serial wiring and motor IDs.
    * - Startup reports that ``RLinf-dexterous-hands>=0.2.0`` is required
-     - Run ``pip install -U "RLinf-dexterous-hands[glove]>=0.2.0"`` on the control node.
+     - Run ``uv pip install "RLinf-dexterous-hands[glove]>=0.2.0"`` on the control node.
    * - Reward model rejects checkpoint or reads the wrong camera view
      - Confirm ``reward.model.camera_keys`` matches the camera names and order recorded during reward training, and that every named camera is enabled in ``camera_serials``.

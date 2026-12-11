@@ -102,7 +102,7 @@ Setup and Run
       - Use the SpaceMouse puck, left button (hold or toggle per ``left_button_mode``), and data glove to drive the arm and fingers through both failures and task completions across multiple episodes.
       - Collection stops as soon as ``runner.num_success_frames`` (default ``200``) positive frames are recorded. Pressing ``Ctrl+C`` finishes the current step and flushes the partial episode.
 
-      Episodes are saved under ``raw_reward_episodes/`` in the run log directory and then split by episode into ``train.pt`` and ``val.pt``.
+      The script writes to a timestamped run directory, ``logs/<YYYYmmdd-HH:MM:SS>-dexhand_reward_model/`` (``<reward_run_dir>`` below). Episodes are saved under ``<reward_run_dir>/raw_episodes/`` and then split by episode into ``<reward_run_dir>/train.pt`` and ``val.pt``.
 
       **2. Review data offline (optional)**
 
@@ -111,7 +111,7 @@ Setup and Run
       .. code-block:: bash
 
          python -m toolkits.dexhand.review_classifier_data \
-           --input ./logs/dexhand_reward/raw_reward_episodes \
+           --input <reward_run_dir>/raw_episodes \
            --output-dir ./logs/reviewed_reward
 
       After reviewing, rebuild ``train.pt`` and ``val.pt`` from one or more ``episode_*.pt`` directories that share ``camera_keys`` and preprocessing metadata:
@@ -120,7 +120,7 @@ Setup and Run
 
          python -m examples.reward.preprocess_reward_dataset \
            --raw-format labeled_frames \
-           --raw-data-path ./logs/reviewed_reward/review_20260101_000000 \
+           --raw-data-path ./logs/reviewed_reward/review_<timestamp> \
            --output-dir ./logs/processed_reward
 
       **3. Train the multi-view ResNet reward model**
@@ -130,8 +130,10 @@ Setup and Run
       .. code-block:: bash
 
          bash examples/reward/run_reward_training.sh dexhand_reward_training \
-           data.train_data_paths=./logs/processed_reward/train.pt \
-           data.val_data_paths=./logs/processed_reward/val.pt
+           data.train_data_paths=<reward_run_dir>/train.pt \
+           data.val_data_paths=<reward_run_dir>/val.pt
+
+      If you rebuilt the splits in step 2, pass ``./logs/processed_reward/train.pt`` and ``val.pt`` instead. Training writes to ``logs/<YYYYmmdd-HH:MM:SS>-dexhand_reward_training/`` (``<train_run_dir>`` below).
 
       The reward model encodes each camera view with a shared ResNet backbone and concatenates the features to predict task success. Keep the camera order and image preprocessing identical between training and deployment.
 
@@ -142,7 +144,7 @@ Setup and Run
       .. code-block:: bash
 
          bash examples/embodiment/collect_data.sh realworld_collect_dexhand_data \
-           reward.model.model_path=./logs/reward_model/checkpoints/best_model/full_weights.pt
+           reward.model.model_path=<train_run_dir>/dexhand-reward-training/checkpoints/best_model/actor/model_state_dict/full_weights.pt
 
       Key runtime behaviors during reward-guided collection:
 
@@ -197,7 +199,7 @@ Setup and Run
 Results and Troubleshooting
 ---------------------------
 
-Reward runs save raw episodes under ``raw_reward_episodes/`` along with ``train.pt`` and ``val.pt``. Demonstration runs write replay buffers to ``demo_buffer/`` and optional episodes to ``pickle_episode/``.
+Reward runs save raw episodes under ``raw_episodes/`` along with ``train.pt`` and ``val.pt``. Demonstration runs write replay buffers to ``demo_buffer/`` and optional episodes to ``pickle_episode/``.
 
 Monitor training metrics in TensorBoard (``tensorboard --logdir ./logs``); see :doc:`Training metrics <../../reference/metrics>` for options, and continue to :doc:`franka_dexhand` for online RLPD training.
 

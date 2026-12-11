@@ -96,12 +96,13 @@ Franka 灵巧手
 
       **1. 安装依赖**
 
-      在 Franka 控制节点与 GPU 训练节点安装 ``franka`` 环境。安装脚本会自动拉取外部依赖包 ``RLinf-dexterous-hands[glove]>=0.2.0``：
+      在 Franka 控制节点与 GPU 训练节点安装 ``franka`` 环境，再将外部灵巧手与手套驱动包升级到 ``RLinf-dexterous-hands[glove]>=0.2.0``：
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         uv pip install "RLinf-dexterous-hands[glove]>=0.2.0"
 
       **2. 检查硬件并配置遥操作**
 
@@ -140,14 +141,11 @@ Franka 灵巧手
                - spacemouse: {left_button_mode: toggle}
                - glove
              glove_config:
-               pipeline_config:
-                 glove: {type: psiglove_2, side: left, port: /dev/ttyACM0, baudrate: 115200}
-                 retargeting: {type: channel_linear}
-                 hand: {type: ruiyanhand, side: left}
+               pipeline_config: builtin:psiglove_2_ruiyan_left
                release_behavior: policy
                intervention_mode: relative
 
-      ``pipeline_config`` 也可填外部 YAML 路径或内置配置（如 ``builtin:psiglove_2_ruiyan_left``）。换用其他手套时需重新标定 ``retargeting.mapping_file``。
+      ``builtin:psiglove_2_ruiyan_left`` 是随包提供的 PSI 手套（22 通道）驱动左手睿研灵巧手的配置，默认打开 ``/dev/ttyACM0``，标定值来自一只参考手套。换用其他串口或手套时，将 ``pipeline_config`` 改为自己的 YAML 文件路径（或包含 ``glove``、``retargeting``、``hand`` 三段的内联配置），并重新标定 ``retargeting.mapping_file``；``psiglove_2`` 手套使用 ``channel_linear`` 时必须提供 ``mapping_file``。
 
       遥操作中，SpaceMouse 旋钮控制机械臂 6 维笛卡尔运动，数据手套控制 6 维手指动作：
 
@@ -228,6 +226,6 @@ Franka 灵巧手
    * - 灵巧手手指不跟随数据手套动作
      - 触发 SpaceMouse 左键（按 ``left_button_mode`` 长按或点按切换），并检查 ``glove_config.pipeline_config`` 中的手套型号、左右手设置与串口是否正确；若提示实测反馈缺失或过期，检查灵巧手串口连线与电机 ID。
    * - 启动时提示需要 ``RLinf-dexterous-hands>=0.2.0``
-     - 在控制节点执行 ``pip install -U "RLinf-dexterous-hands[glove]>=0.2.0"``。
+     - 在控制节点执行 ``uv pip install "RLinf-dexterous-hands[glove]>=0.2.0"``。
    * - 奖励模型拒绝加载权重或读取视角错位
      - 确认 ``reward.model.camera_keys`` 与奖励训练时的相机名称及顺序完全一致，且所有目标相机均列在 ``camera_serials`` 中。

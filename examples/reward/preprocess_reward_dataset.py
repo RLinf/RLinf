@@ -23,7 +23,7 @@ Examples:
     # From SpaceMouse-labeled multi-view episode_*.pt directories:
     python examples/reward/preprocess_reward_dataset.py \
         --raw-format labeled_frames \
-        --raw-data-path logs/xxx/raw_reward_episodes \
+        --raw-data-path logs/xxx/raw_episodes \
         --output-dir logs/xxx/processed_reward_data
 """
 
