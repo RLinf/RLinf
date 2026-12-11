@@ -148,6 +148,51 @@ algorithm
 ``algorithm.group_size`` (responses per prompt; always > 1 for GRPO) is shared and
 documented in :doc:`basic_config`.
 
+Stop Actor Updates at a KL Target
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Reusing one rollout batch across multiple updates can move the policy too far in a single round. KL early stopping skips the remaining actor updates for that batch once the mean conditional KL reaches the target. Before the first optimizer step, the actor records the denoising transition distributions for a fixed set of action chunks. After each step, it compares the updated distributions with those recorded for the same transitions. The step that reaches the target still takes effect.
+
+Supported only for synchronous FSDP OpenPI PPO or GRPO (see :doc:`../examples/embodied/pi0` for OpenPI setup). The training config must set:
+
+- ``algorithm.reward_type: chunk_level`` and ``algorithm.logprob_type: chunk_level``
+- ``actor.model.openpi.noise_method: flow_sde`` and ``actor.model.openpi.noise_level > 0``
+- ``actor.model.openpi.joint_logprob: false`` and ``actor.model.openpi.is_nft: false``
+
+Add these keys to a matching config, such as ``examples/embodiment/config/libero_object_ppo_openpi.yaml``:
+
+.. code:: yaml
+
+  algorithm:
+    kl_stop:
+      enabled: true
+      target_kl: 0.05
+
+You can also pass them on the Hydra command line (the leading ``+`` is required when ``algorithm.kl_stop`` is absent from the base config):
+
+.. code:: bash
+
+  +algorithm.kl_stop.enabled=true +algorithm.kl_stop.target_kl=0.05
+
+.. list-table::
+   :header-rows: 1
+   :widths: 32 68
+
+   * - Parameter
+     - Description
+   * - ``algorithm.kl_stop.enabled``
+     - Enable KL early stopping across optimizer updates for each rollout batch. Off by default (``false``). When enabled, the actor still runs the configured update budget if there are no valid chunks to score.
+   * - ``algorithm.kl_stop.target_kl``
+     - Finite positive KL threshold at which the actor stops remaining updates for the current batch. Required when ``algorithm.kl_stop.enabled`` is ``true``.
+   * - ``algorithm.kl_stop.cache_prefix``
+     - Reuse the frozen VLM prefix attention KV cache across KL checks to avoid recomputing the prefix at the cost of GPU memory. Requires ``actor.model.openpi.train_expert_only: true`` and a dropout-free VLM; startup fails with a ``ValueError`` if any VLM parameter is trainable or uses dropout. Off by default (``false``).
+
+When enabled, the actor logs KL early-stopping metrics under ``train/actor/kl_stop/`` (see :doc:`../reference/metrics` for the full list):
+
+- ``train/actor/kl_stop/first_kl`` and ``train/actor/kl_stop/last_kl``: mean conditional KL after the first and last optimizer steps of the round.
+- ``train/actor/kl_stop/used_frac`` and ``train/actor/kl_stop/steps_used``: fraction and count of scheduled optimizer steps that ran.
+
+
 env
 ---------------
 

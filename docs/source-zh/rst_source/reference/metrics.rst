@@ -34,6 +34,24 @@ RLinf 通过 :doc:`MetricLogger <../guides/logger>` 在五个核心命名空间�
    * - ``train/actor/grad_norm``
      - 裁剪前 actor 梯度范数。
      - 频繁尖峰或 ``NaN`` 提示数值不稳定或奖励尺度异常。
+   * - ``train/actor/kl_stop/first_kl``
+     - 开启 ``algorithm.kl_stop.enabled`` 后，本轮第一次 optimizer step 后在探针样本上的平均条件 KL。
+     - 第一步就超过 ``algorithm.kl_stop.target_kl`` 说明单步更新过大，应调小 actor 学习率或放宽 ``target_kl``。
+   * - ``train/actor/kl_stop/last_kl``
+     - 本轮最后一次 optimizer step 后在探针样本上的平均条件 KL。
+     - 与 ``first_kl`` 对照观察整轮更新中 policy 的累计变化幅度。
+   * - ``train/actor/kl_stop/probe_count``
+     - 所有 actor rank 上参与 KL 测量的有效随机动作块总数。
+     - 为 ``0`` 说明本轮没有可测量的有效样本，早停不会触发。
+   * - ``train/actor/kl_stop/steps_used``
+     - 本轮实际执行的 optimizer step 步数。
+     - 长期为 ``1`` 说明第一步就触发早停；始终等于预算上限说明早停未触发。
+   * - ``train/actor/kl_stop/stopped``
+     - 本轮是否触发 KL 早停（触发为 ``1``，否则为 ``0``）。
+     - 长期为 ``0`` 说明 ``target_kl`` 高于常规更新漂移。
+   * - ``train/actor/kl_stop/used_frac``
+     - 本轮实际执行步数占计划预算的比例（``steps_used / step_budget``）。
+     - 低于 ``1.0`` 表示早停跳过了剩余更新。
    * - ``train/actor/lr``
      - 当前 actor 学习率。
      - 核对 warmup 与衰减曲线是否符合配置。

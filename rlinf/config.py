@@ -17,7 +17,7 @@ import importlib.util
 import logging
 import math
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional
@@ -1943,6 +1943,97 @@ def validate_embodied_cfg(cfg):
                 "Expected actor.fsdp_config.mixed_precision.cast_forward_inputs="
                 "false for LingBot-VLA V2, which keeps its SDE samples in fp32."
             )
+
+    if not only_eval:
+        raw_kl_stop = algorithm_cfg.get("kl_stop")
+        if raw_kl_stop is not None and not isinstance(raw_kl_stop, Mapping):
+            raise ValueError(
+                f"Expected mapping for algorithm.kl_stop, got {raw_kl_stop!r}."
+            )
+        kl_stop = raw_kl_stop or {}
+        unknown_keys = sorted(
+            set(kl_stop.keys()) - {"enabled", "target_kl", "cache_prefix"}
+        )
+        if unknown_keys:
+            raise ValueError(
+                "Unexpected keys in algorithm.kl_stop: "
+                f"{unknown_keys}; expected only "
+                "['cache_prefix', 'enabled', 'target_kl']."
+            )
+        kl_stop_enabled = kl_stop.get("enabled", False)
+        if not isinstance(kl_stop_enabled, bool):
+            raise ValueError(
+                f"Expected boolean algorithm.kl_stop.enabled, got {kl_stop_enabled!r}."
+            )
+        if kl_stop_enabled:
+            cache_prefix = kl_stop.get("cache_prefix", False)
+            if not isinstance(cache_prefix, bool):
+                raise ValueError(
+                    "Expected boolean algorithm.kl_stop.cache_prefix, "
+                    f"got {cache_prefix!r}."
+                )
+            target_kl = kl_stop.get("target_kl")
+            if type(target_kl) not in (int, float) or not 0 < target_kl < float("inf"):
+                raise ValueError(
+                    "Expected a finite positive algorithm.kl_stop.target_kl, "
+                    f"got {target_kl!r}."
+                )
+            raw_algorithm_envs = algorithm_cfg.get("envs")
+            if raw_algorithm_envs is not None and not isinstance(
+                raw_algorithm_envs, Mapping
+            ):
+                raise ValueError(
+                    f"Expected mapping for algorithm.envs, got {raw_algorithm_envs!r}."
+                )
+            env_algo_cfgs = [algorithm_cfg]
+            for env_name, env_overrides in (raw_algorithm_envs or {}).items():
+                if not isinstance(env_overrides, Mapping):
+                    raise ValueError(
+                        f"Expected mapping for algorithm.envs.{env_name}, "
+                        f"got {env_overrides!r}."
+                    )
+                env_algo_cfgs.append(env_overrides)
+            openpi_cfg = model_cfg.get("openpi")
+            has_openpi_cfg = isinstance(openpi_cfg, Mapping)
+            noise_level = openpi_cfg.get("noise_level", 0) if has_openpi_cfg else None
+            update_epoch = algorithm_cfg.get("update_epoch", 1)
+            task = openpi_cfg.get("task") if has_openpi_cfg else None
+            algo_modes_valid = all(
+                env_cfg.get("loss_type", algorithm_cfg.get("loss_type"))
+                in ("actor", "actor_critic")
+                and env_cfg.get("logprob_type", algorithm_cfg.get("logprob_type"))
+                == "chunk_level"
+                and env_cfg.get("reward_type", algorithm_cfg.get("reward_type"))
+                == "chunk_level"
+                for env_cfg in env_algo_cfgs
+            )
+            if not (
+                model_type == SupportedModel.OPENPI
+                and has_openpi_cfg
+                and isinstance(task, str)
+                and task.lower() == "rl"
+                and not openpi_cfg.get("is_nft", False)
+                and openpi_cfg.get("noise_method") == "flow_sde"
+                and type(noise_level) in (int, float)
+                and 0 < noise_level < float("inf")
+                and not openpi_cfg.get("joint_logprob", False)
+                and algo_modes_valid
+                and type(update_epoch) is int
+                and update_epoch >= 1
+                and not cfg.runner.get("use_training_pipeline", False)
+                and cfg.actor.training_backend == "fsdp"
+            ):
+                raise ValueError(
+                    "algorithm.kl_stop requires synchronous FSDP OpenPI "
+                    "PPO or GRPO (is_nft=False) with chunk-level rewards and "
+                    "logprobs, at least one update epoch, and single-step "
+                    "flow_sde with positive noise."
+                )
+            if cache_prefix and not openpi_cfg.get("train_expert_only", False):
+                raise ValueError(
+                    "algorithm.kl_stop.cache_prefix requires "
+                    "actor.model.openpi.train_expert_only=True."
+                )
 
     if not only_eval and algorithm_cfg.get("recompute_logprobs", False):
         # The actor-side recompute reshapes flat logprobs by ``action_dim`` for
