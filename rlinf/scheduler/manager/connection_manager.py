@@ -18,6 +18,7 @@ import dataclasses
 from typing import Optional
 
 from ..connection.spec import ConnectionSpec
+from ..trace import emit_scheduler_trace
 from .manager import Manager
 from .worker_manager import WorkerAddress
 
@@ -57,6 +58,12 @@ class ConnectionManager(Manager):
         elif spec.master_port is None:
             self._master_port_epochs.pop(name, None)
         spec.epoch = current_epoch
+        emit_scheduler_trace(
+            "coll_group_register",
+            pg_name=name,
+            epoch=current_epoch,
+            members=[[p.name, p.unique_id] for p in spec.peers],
+        )
         return spec
 
     def get_connection(self, name: str) -> Optional[ConnectionSpec]:
@@ -91,6 +98,11 @@ class ConnectionManager(Manager):
         for key in list(self._barrier_members.keys()):
             if key[0] == name:
                 self._barrier_members.pop(key, None)
+        emit_scheduler_trace(
+            "coll_epoch_advance",
+            pg_name=name,
+            new_epoch=new_epoch,
+        )
         return new_epoch
 
     def join_connection_barrier(self, name: str, epoch: int, worker_name: str) -> int:
@@ -106,7 +118,17 @@ class ConnectionManager(Manager):
     def unregister_connection(self, name: str) -> None:
         """Remove a registered connection, advance its epoch, and clear its barriers."""
         self._name_spec_map.pop(name, None)
-        self.advance_connection_epoch(name)
+        self._master_port_epochs.pop(name, None)
+        new_epoch = self._epochs.get(name, 0) + 1
+        self._epochs[name] = new_epoch
+        for key in list(self._barrier_members.keys()):
+            if key[0] == name:
+                self._barrier_members.pop(key, None)
+        emit_scheduler_trace(
+            "coll_group_unregister",
+            pg_name=name,
+            new_epoch=new_epoch,
+        )
 
     def unregister_connection_if_stale(
         self,
@@ -155,6 +177,30 @@ class ConnectionManager(Manager):
                 removed += 1
         return removed
 
+    def unregister_connections_for_dead_worker(
+        self,
+        dead_worker_address: WorkerAddress,
+        dead_unique_id: Optional[str] = None,
+    ) -> int:
+        """Atomically unregister all connections referencing a dead worker incarnation."""
+        removed = 0
+        for name in list(self._name_spec_map.keys()):
+            if dead_unique_id is not None:
+                if self.unregister_connection_if_stale(
+                    name, dead_worker_address, dead_unique_id
+                ):
+                    removed += 1
+            else:
+                spec = self._name_spec_map.get(name)
+                if spec is not None and any(
+                    peer.address == dead_worker_address
+                    or peer.name == dead_worker_address.get_name()
+                    for peer in spec.peers
+                ):
+                    self.unregister_connection(name)
+                    removed += 1
+        return removed
+
     def get_related_worker_groups(self, worker_group_name: str) -> list[str]:
         """Return sorted worker group names sharing a connection with ``worker_group_name``."""
         related: set[str] = set()
@@ -184,12 +230,25 @@ class ConnectionManager(Manager):
             raise ValueError(f"Connection {name!r} does not exist.")
         current_epoch = self._epochs.get(name, 0)
         if epoch is not None and current_epoch != epoch:
+            emit_scheduler_trace(
+                "coll_port_rejected",
+                pg_name=name,
+                op="set",
+                epoch=epoch,
+                active_epoch=current_epoch,
+            )
             raise ValueError(
                 f"Connection {name!r} epoch mismatch when setting master port "
                 f"(expected {epoch}, current {current_epoch})."
             )
         spec.master_port = master_port
-        self._master_port_epochs[name] = current_epoch if epoch is None else epoch
+        self._master_port_epochs[name] = current_epoch
+        emit_scheduler_trace(
+            "coll_port_set",
+            pg_name=name,
+            epoch=current_epoch,
+            port=master_port,
+        )
 
     def get_master_port(
         self,
@@ -200,23 +259,33 @@ class ConnectionManager(Manager):
         spec = self._name_spec_map.get(name)
         if spec is None or spec.master_port is None:
             return None
-        if (
-            expected_epoch is not None
-            and self._master_port_epochs.get(name) != expected_epoch
-        ):
-            return None
+        if expected_epoch is not None:
+            current_epoch = self._epochs.get(name, 0)
+            if (
+                current_epoch != expected_epoch
+                or self._master_port_epochs.get(name) != expected_epoch
+            ):
+                return None
         return spec.master_port
 
-    def reset_master_port(self, name: str, expected_port: Optional[int] = None) -> None:
+    def reset_master_port(
+        self,
+        name: str,
+        expected_port: Optional[int] = None,
+        epoch: Optional[int] = None,
+    ) -> None:
         """Clear the published master port for connection ``name`` if present.
 
-        When ``expected_port`` is provided, only clears the stored port if it
-        still matches so late cleanup cannot wipe a port published by a newer epoch.
+        When ``expected_port`` or ``epoch`` is provided, only clears the stored
+        port if it still matches so late cleanup cannot wipe a port published by
+        a newer epoch.
         """
         spec = self._name_spec_map.get(name)
-        if spec is not None and (
-            expected_port is None or spec.master_port == expected_port
-        ):
+        if spec is None:
+            return
+        if epoch is not None and self._master_port_epochs.get(name) != epoch:
+            return
+        if expected_port is None or spec.master_port == expected_port:
             spec.master_port = None
             self._master_port_epochs.pop(name, None)
 

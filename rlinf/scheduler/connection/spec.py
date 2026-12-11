@@ -49,6 +49,9 @@ class ConnectionOptions:
     use_ring_broadcast: bool = False
     """Force the broadcast tensor-list path to use the ring algorithm."""
 
+    retry_on_peer_death: bool = False
+    """Keep retrying connection operations when a peer dies until a replacement registers."""
+
     def is_empty_options(self) -> bool:
         """Return whether every option matches the default."""
         return self == ConnectionOptions()
@@ -85,7 +88,7 @@ class PeerSpec:
             global_accelerator_ids=tuple(
                 int(i) for i in (worker_info.available_accelerators or ())
             ),
-            unique_id=getattr(worker_info, "unique_id", None),
+            unique_id=worker_info.unique_id,
             address=worker_info.address,
             worker_info=worker_info,
         )

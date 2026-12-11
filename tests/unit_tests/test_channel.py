@@ -2215,6 +2215,11 @@ class TestPeerCommunicationFailure:
         group = Connection.__new__(Connection)
         group._name = name
         group._logger = logging.getLogger(f"test.{name}")
+        group._lock = threading.Lock()
+        group._closed = False
+        group._start_work_queues = True
+        group._rendezvous = None
+        group._cur_worker_address = None
         group._direction_failures = {"send": None, "recv": None}
         group._worker = None
         group._local_device = None
@@ -2904,6 +2909,7 @@ def _put_channel(send_work):
     send_work(None)
     channel._current_worker = SimpleNamespace(
         worker_address=WorkerAddress("Worker", ranks=0),
+        generation=0,
         send=lambda *args, **kwargs: send_work,
     )
     channel._get_channel_rank_by_key = lambda key: 0
@@ -2947,16 +2953,18 @@ def test_channel_close_stops_recovery_thread_and_shuts_down_owner_group():
     thread = threading.Thread(target=fake_loop, daemon=True)
     thread.start()
 
-    channel = Channel.__new__(Channel)
-    channel._local_channel = None
-    channel._local_channel_id = None
-    channel._is_owner = True
+    channel = Channel()
+    channel._initialize(
+        channel_name="test_close_owner",
+        channel_worker_group=worker_group,
+        channel_worker_actor=object(),
+        current_worker=None,
+        channel_actors={0: object()},
+        is_owner=True,
+        auto_recovery=False,
+    )
     channel._recovery_stop_event = stop_event
     channel._recovery_thread = thread
-    channel._recovery_condition = threading.Condition()
-    channel._channel_worker_group = worker_group
-    channel._channel_actors_by_rank = {0: object()}
-    channel._main_channel_worker_actor = object()
 
     channel.close()
     assert stop_event.is_set()
@@ -2965,15 +2973,15 @@ def test_channel_close_stops_recovery_thread_and_shuts_down_owner_group():
     assert channel._channel_actors_by_rank == {}
 
     # Non-owner connected handles must not shut down the shared worker group.
-    non_owner = Channel.__new__(Channel)
-    non_owner._local_channel = None
-    non_owner._local_channel_id = None
-    non_owner._is_owner = False
-    non_owner._recovery_stop_event = None
-    non_owner._recovery_thread = None
-    non_owner._recovery_condition = threading.Condition()
-    non_owner._channel_worker_group = Mock()
-    non_owner._channel_actors_by_rank = {0: object()}
-    non_owner._main_channel_worker_actor = object()
+    non_owner = Channel()
+    non_owner._initialize(
+        channel_name="test_close_non_owner",
+        channel_worker_group=Mock(),
+        channel_worker_actor=object(),
+        current_worker=None,
+        channel_actors={0: object()},
+        is_owner=False,
+        auto_recovery=False,
+    )
     non_owner.close()
     non_owner._channel_worker_group.shutdown.assert_not_called()

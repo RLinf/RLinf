@@ -152,21 +152,22 @@ class NodePlacementStrategy(PlacementStrategy):
             resolved_group_labels.append(label)
 
         for rank, cluster_node_rank in enumerate(cluster_node_ranks):
-            visible_devices = list(
-                range(cluster.get_node_info(cluster_node_rank).num_accelerators)
-            )
+            target_node = cluster.get_node_info(cluster_node_rank)
+            if not target_node.alive:
+                raise RuntimeError(
+                    f"Cannot place worker rank {rank} on dead node {cluster_node_rank}."
+                )
+            visible_devices = list(range(target_node.num_accelerators))
             visible_devices = [str(device) for device in visible_devices]
             placements.append(
                 Placement(
                     rank=rank,
                     cluster_node_rank=cluster_node_rank,
                     placement_node_rank=-1,
-                    accelerator_type=cluster.get_node_info(
-                        cluster_node_rank
-                    ).accelerator_type,
+                    accelerator_type=target_node.accelerator_type,
                     local_accelerator_rank=-1
                     if len(visible_devices) == 0
-                    else visible_devices[0],
+                    else int(visible_devices[0]),
                     local_rank=-1,
                     local_world_size=0,
                     visible_accelerators=visible_devices,

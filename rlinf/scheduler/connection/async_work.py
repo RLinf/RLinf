@@ -15,6 +15,7 @@
 """Asynchronous work handles and peer communication errors."""
 
 import asyncio
+import itertools
 import logging
 import sys
 import threading
@@ -26,6 +27,8 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, overload
 
 import torch.distributed as dist
 from torch.futures import Future
+
+from ..trace import emit_scheduler_trace
 
 if TYPE_CHECKING:
     import ray
@@ -270,9 +273,13 @@ class AsyncFuncWork(AsyncWork):
         """Return whether the work should retry after the given error."""
         if not self._should_retry:
             return False
-        if self._retry_exception is None:
-            return True
-        return isinstance(error, self._retry_exception)
+        if self._retry_exception is not None and not isinstance(
+            error, self._retry_exception
+        ):
+            return False
+        if callable(self._should_retry):
+            return bool(self._should_retry(error))
+        return True
 
     def _reset_for_retry(self) -> None:
         """Reset transient execution state while preserving chained ``.then()`` work."""
@@ -385,12 +392,24 @@ class AsyncCollWork(AsyncWork):
     def __init__(
         self,
         works: list[dist.Work] | dist.Work,
+        transport: Any = None,
+        sync_device: Any = None,
     ):
-        """Initialize the AsyncCollWork with one or more underlying work handles."""
+        """Initialize the AsyncCollWork with one or more underlying work handles.
+
+        Args:
+            works: One or more ``dist.Work`` / ``SocketDistWork`` handles.
+            transport: Optional owning :class:`Transport` used to detect
+                out-of-band aborts after ``work.wait()``.
+            sync_device: Optional accelerator device whose current stream must
+                be synchronized in ``wait()`` before checking abort state.
+        """
         super().__init__()
         if not isinstance(works, list):
             works = [works]
         self._works = works
+        self._transport = transport
+        self._sync_device = sync_device
         self._next_work = None
         self._futures = [work.get_future() for work in works]
 
@@ -400,8 +419,23 @@ class AsyncCollWork(AsyncWork):
 
     def wait(self):
         """Wait for the work to complete."""
-        for work in self._works:
-            work.wait()
+        from ..transport import AccelPlane, TransportError
+
+        try:
+            for work in self._works:
+                work.wait()
+            if self._sync_device is not None:
+                AccelPlane.sync_current_stream(self._sync_device)
+        except TransportError:
+            raise
+        except Exception as error:
+            if self._transport is not None:
+                self._transport.abort(reason=f"async collective failed: {error}")
+            raise TransportError(f"Async collective work failed: {error}") from error
+        if self._transport is not None and self._transport.is_aborted:
+            raise TransportError(
+                f"Async collective work aborted: {self._transport.abort_reason or 'peer dead'}"
+            )
 
     def then(self, func: Callable, *args, **kwargs) -> "AsyncFuncWork":
         """Register a callback to run after this work succeeds."""
@@ -442,6 +476,7 @@ class AsyncChannelWork(AsyncWork):
     # Pool for error/retry handling; _on_remote_done runs on Ray's IO thread where ray.get deadlocks.
     _retry_executor: Optional[ThreadPoolExecutor] = None
     _retry_executor_lock: threading.Lock = threading.Lock()
+    _work_id_counter = itertools.count(1)
 
     @classmethod
     def _get_retry_executor(cls) -> ThreadPoolExecutor:
@@ -482,6 +517,7 @@ class AsyncChannelWork(AsyncWork):
             **kwargs: Keyword arguments to pass to the method.
         """
         self._channel_key = f"{channel_name}:{channel_key}"
+        self._work_id = f"ch-{next(AsyncChannelWork._work_id_counter)}"
         self._channel_actor = channel_actor
         self._channel_actor_getter = channel_actor_getter
         self._on_retry = on_retry
@@ -496,6 +532,12 @@ class AsyncChannelWork(AsyncWork):
         if self._ordered:
             # Enqueue the operation
             with AsyncChannelWork.lock:
+                emit_scheduler_trace(
+                    "ch_work_enqueue",
+                    channel_key=self._channel_key,
+                    work_id=self._work_id,
+                    ordered=True,
+                )
                 last_fut = AsyncChannelWork.last_future_per_key.get(self._channel_key)
                 # Recorded before the call is issued: a call that has already
                 # finished runs _complete right here, and _complete removes the
@@ -506,6 +548,12 @@ class AsyncChannelWork(AsyncWork):
                 else:
                     last_fut.then(lambda _: self._execute())
         else:
+            emit_scheduler_trace(
+                "ch_work_enqueue",
+                channel_key=self._channel_key,
+                work_id=self._work_id,
+                ordered=False,
+            )
             self._execute()
 
     @staticmethod
@@ -535,15 +583,29 @@ class AsyncChannelWork(AsyncWork):
         ):
             del AsyncChannelWork.last_future_per_key[self._channel_key]
 
-    def _settle_result(self, result: Any) -> None:
+    def _settle_result(self, result: Any, *, status: str = "ok") -> None:
         with AsyncChannelWork.lock:
             if not self._future.done():
+                emit_scheduler_trace(
+                    "ch_work_settle",
+                    channel_key=self._channel_key,
+                    work_id=self._work_id,
+                    ordered=self._ordered,
+                    status=status,
+                )
                 self._future.set_result(result)
             self._cleanup_key_entry()
 
     def _settle_exception(self, exc: Exception) -> None:
         with AsyncChannelWork.lock:
             if not self._future.done():
+                emit_scheduler_trace(
+                    "ch_work_settle",
+                    channel_key=self._channel_key,
+                    work_id=self._work_id,
+                    ordered=self._ordered,
+                    status="failed",
+                )
                 self._future.set_exception(exc)
             self._cleanup_key_entry()
 
@@ -607,13 +669,18 @@ class AsyncChannelWork(AsyncWork):
                 self._on_retry()
             if self._future.done():
                 return
+            emit_scheduler_trace(
+                "ch_work_retry",
+                channel_key=self._channel_key,
+                work_id=self._work_id,
+            )
             self._execute()
         except Exception as retry_error:
             self._settle_exception(retry_error)
 
     def cancel(self) -> None:
         """Mark this channel RPC work settled so late actor errors do not retry."""
-        self._settle_result(None)
+        self._settle_result(None, status="cancelled")
 
     def fail(self, exc: Exception) -> None:
         """Fail this work with ``exc`` while its future is still pending.

@@ -39,16 +39,16 @@ The example below starts a two-worker group on GPUs 0 and 1, scales up onto GPU 
    )
    workers.setup().wait()
 
-   # Add a worker on GPU 2 (assigned rank 2) and initialize only that rank.
-   workers.scale_up(FlexiblePlacementStrategy([[2]]))
-   workers.execute_on(2).setup().wait()
+   # Add a worker on GPU 2 (returns the assigned rank list [2]) and initialize only that rank.
+   new_ranks = workers.scale_up(FlexiblePlacementStrategy([[2]]))
+   workers.execute_on(*new_ranks).setup().wait()
 
    # Remove rank 1 gracefully and release GPU 1.
    workers.scale_down([1])
 
-   # Reuses the lowest freed rank (rank 1).
-   workers.scale_up(FlexiblePlacementStrategy([[1]]))
-   workers.execute_on(1).setup().wait()
+   # Reuses the lowest freed rank (returns [1]).
+   reused_ranks = workers.scale_up(FlexiblePlacementStrategy([[1]]))
+   workers.execute_on(*reused_ranks).setup().wait()
 
 Choose between graceful and forced removal when scaling down:
 
@@ -135,6 +135,28 @@ By default (``failover=True``), an unrecoverable worker failure exits the driver
    except WorkerGroupFuncExecutionError:
        # Sync dead ranks and continue using surviving ranks, or scale up replacements.
        dead_ranks = workers.sync_worker_state()
+
+To handle an error on a single remote call without changing group-wide failover settings—or without pruning a healthy worker such as a router or buffer service—set a per-call error policy:
+
+- **Raise without pruning** (``on_error=ErrorPolicy.RAISE``): raises an execution error from ``.wait()`` while keeping both the driver and the target workers alive.
+- **Prune failed ranks** (``on_error=ErrorPolicy.PRUNE``): prunes failed ranks and returns ``None`` in their slots without raising.
+- **Fail fast** (``on_error=ErrorPolicy.FAILOVER``): exits the driver on unrecoverable failure for that call.
+
+.. code-block:: python
+
+   from rlinf.scheduler import ErrorPolicy, WorkerGroupFuncExecutionError
+
+   # Surface an RPC error to the caller without killing or pruning the target worker.
+   try:
+       workers.execute_on(*new_ranks, on_error=ErrorPolicy.RAISE).setup().wait()
+   except WorkerGroupFuncExecutionError:
+       workers.scale_down(new_ranks, force=True)
+
+   # Apply to all active ranks of a group (for example, a singleton router or buffer worker).
+   try:
+       workers.on_error(ErrorPolicy.RAISE).step(batch).wait()
+   except WorkerGroupFuncExecutionError:
+       pass
 
 Next Steps
 ----------

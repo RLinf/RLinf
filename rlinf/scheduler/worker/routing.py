@@ -304,6 +304,14 @@ def get_group_info(
         ValueError: If the worker group is not registered.
     """
     info = manager_proxy.get_worker_info(WorkerAddress(group_name, ranks=0))
+    if info is None or not info.alive:
+        alive_ranks = manager_proxy.get_group_ranks(group_name)
+        if alive_ranks:
+            alive_info = manager_proxy.get_worker_info(
+                WorkerAddress(group_name, ranks=alive_ranks[0])
+            )
+            if alive_info is not None:
+                return alive_info
     if info is None:
         raise ValueError(f"Worker group '{group_name}' is not registered.")
     return info

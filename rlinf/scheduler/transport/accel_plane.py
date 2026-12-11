@@ -394,6 +394,7 @@ class AccelPlane:
         self._state_lock = threading.Lock()
         self._initialized = False
         self._closed = False
+        self._aborted = False
 
         self._send_groups: list[dist.ProcessGroup | None] = [
             None for _ in range(num_channels)
@@ -418,16 +419,20 @@ class AccelPlane:
 
     def ensure_initialized(self) -> None:
         """Lazily create multi-channel CCL process groups on first accelerator transfer."""
+        if self._closed or self._aborted:
+            raise RuntimeError(
+                f"AccelPlane for group {self._group_name} is closed or aborted."
+            )
         if self._initialized:
             return
         with self._init_lock:
             with self._state_lock:
+                if self._closed or self._aborted:
+                    raise RuntimeError(
+                        f"AccelPlane for group {self._group_name} is closed or aborted."
+                    )
                 if self._initialized:
                     return
-                if self._closed:
-                    raise RuntimeError(
-                        f"AccelPlane for group {self._group_name} is closed."
-                    )
                 store = self._store
             if self._ccl_backend is None:
                 raise RuntimeError(
@@ -520,7 +525,7 @@ class AccelPlane:
                 send_groups, recv_groups = recv_groups, send_groups
 
             with self._state_lock:
-                if self._closed:
+                if self._closed or self._aborted:
                     closed_during_init = True
                 else:
                     closed_during_init = False
@@ -534,7 +539,7 @@ class AccelPlane:
                 for pg in reversed(created):
                     self._force_unregister_process_group(pg, device_type)
                 raise RuntimeError(
-                    f"AccelPlane for group {self._group_name} was closed during init."
+                    f"AccelPlane for group {self._group_name} was closed or aborted during init."
                 )
 
     def send(
@@ -593,6 +598,10 @@ class AccelPlane:
     ) -> dist.Work | None:
         if group is None:
             raise ValueError("CCL ProcessGroup must be initialized before broadcast.")
+        if self._closed or self._aborted:
+            raise RuntimeError(
+                f"AccelPlane for group {self._group_name} is closed or aborted."
+            )
         try:
             from torch.distributed.distributed_c10d import (
                 BroadcastOptions,
@@ -616,6 +625,12 @@ class AccelPlane:
                 return work
             if work is not None:
                 work.wait()
+            if tensor.device.type != "cpu":
+                # ProcessGroupNCCL returns work=None for asyncOp=False and only
+                # enqueues a CUDA stream wait without blocking the host CPU.
+                # Synchronize so out-of-band pg.abort() wakes and is caught by
+                # Transport._aborted instead of returning uninitialized data.
+                self.sync_current_stream(tensor.device)
             return None
         except Exception as error:
             pg_name = dist._get_process_group_name(group)
@@ -623,6 +638,29 @@ class AccelPlane:
                 f"CCL broadcast failed on ProcessGroup {pg_name} rank {self._rank}: {error}."
             )
             raise
+
+    def abort(self) -> None:
+        """Abort created CCL process groups out-of-band without blocking on peers."""
+        with self._state_lock:
+            self._aborted = True
+            groups = list(self._created_groups)
+        device_type = (
+            AcceleratorUtil.get_device_type(self._accel_type)
+            if self._accel_type != AcceleratorType.NO_ACCEL
+            else None
+        )
+        for pg in groups:
+            try:
+                abort_fn = getattr(pg, "abort", None)
+                if callable(abort_fn):
+                    abort_fn()
+                elif device_type is not None and hasattr(pg, "_get_backend"):
+                    backend = pg._get_backend(torch.device(device_type))
+                    backend_abort = getattr(backend, "abort", None)
+                    if callable(backend_abort):
+                        backend_abort()
+            except Exception:
+                pass
 
     def shutdown(self, *, peer_dead: bool = False) -> None:
         """Tear down all created CCL process groups idempotently.

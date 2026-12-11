@@ -2210,15 +2210,28 @@ def transport_with_failing_accel(
     transport._num_channels = 1
     transport._group_name = "test-group"
     transport._is_initialized = True
+    transport._aborted = False
+    transport._abort_reason = None
+    transport._abort_lock = threading.Lock()
     transport._no_accel_ccl = False
     transport._logger = logger
-    transport._cpu_plane = SimpleNamespace(recv_channels=[None])
-    plane = object.__new__(AccelPlane)
-    plane._rank = 1
-    plane._peer_rank = 0
+    from datetime import timedelta
+
+    from rlinf.scheduler.hardware import AcceleratorType
+
+    transport._cpu_plane = SimpleNamespace(recv_channels=[None], abort=lambda: None)
+    plane = AccelPlane(
+        rank=1,
+        world_size=2,
+        num_channels=1,
+        group_name="test-group",
+        accel_type=AcceleratorType.NV_GPU,
+        ccl_backend="nccl",
+        store=None,
+        timeout=timedelta(seconds=5),
+        logger=logger,
+    )
     plane._initialized = True
-    plane._logger = logger
-    plane._recv_groups = [None]
     transport._accel_plane = plane
     return transport
 

@@ -22,6 +22,7 @@ Zero Ray and zero ``aiohttp`` dependencies. Owns one :class:`CPUTensorGroup`
 from __future__ import annotations
 
 import logging
+import threading
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -116,6 +117,9 @@ class Transport:
         self._cpu_plane: CPUTensorGroup | None = None
         self._accel_plane: AccelPlane | None = None
         self._store: dist.Store | None = None
+        self._aborted = False
+        self._abort_reason: str | None = None
+        self._abort_lock = threading.Lock()
 
     @property
     def is_initialized(self) -> bool:
@@ -123,10 +127,34 @@ class Transport:
         return self._is_initialized
 
     @property
+    def is_aborted(self) -> bool:
+        """Return whether this transport has been aborted out-of-band."""
+        return self._aborted
+
+    @property
+    def abort_reason(self) -> str | None:
+        """Return the reason recorded when this transport was aborted."""
+        return self._abort_reason
+
+    @property
     def is_broken(self) -> bool:
-        """Return whether the underlying CPU transport has permanently failed sockets."""
+        """Return whether the underlying transport was aborted or has failed sockets."""
         cpu_plane = self._cpu_plane
-        return cpu_plane is not None and cpu_plane.is_broken
+        return self._aborted or (cpu_plane is not None and cpu_plane.is_broken)
+
+    def abort(self, reason: str = "peer dead") -> None:
+        """Abort accelerator CCL and CPU sockets out-of-band without blocking on peers."""
+        with self._abort_lock:
+            if self._aborted:
+                return
+            self._aborted = True
+            self._abort_reason = reason
+            accel_plane = self._accel_plane
+            cpu_plane = self._cpu_plane
+        if accel_plane is not None:
+            accel_plane.abort()
+        if cpu_plane is not None:
+            cpu_plane.abort()
 
     @property
     def has_accel_ccl(self) -> bool:
@@ -202,6 +230,10 @@ class Transport:
         self._is_initialized = True
 
     def _validate_channel(self, channel_id: int) -> None:
+        if self._aborted:
+            raise TransportError(
+                f"Transport {self._group_name} was aborted: {self._abort_reason}"
+            )
         if not self._is_initialized or self._cpu_plane is None:
             raise TransportError(f"Transport {self._group_name} is not initialized.")
         if channel_id < 0 or channel_id >= self._num_channels:
@@ -223,21 +255,32 @@ class Transport:
                 data, dst_rank=self._peer_rank, sync_ack=sync_ack
             )
         except Exception as exc:
+            self.abort(reason=f"send_bytes failed: {exc}")
             raise TransportError(
                 f"Transport send_bytes failed on {self._group_name}: {exc}"
             ) from exc
+        if self._aborted:
+            raise TransportError(
+                f"Transport {self._group_name} was aborted during send_bytes: {self._abort_reason}"
+            )
 
     def recv_bytes(self, channel_id: int = 0) -> bytearray:
         """Receive a variable-length byte frame from the peer on ``channel_id``."""
         self._validate_channel(channel_id)
         try:
-            return self._cpu_plane.recv_channels[channel_id].recv_bytes(
+            result = self._cpu_plane.recv_channels[channel_id].recv_bytes(
                 src_rank=self._peer_rank
             )
         except Exception as exc:
+            self.abort(reason=f"recv_bytes failed: {exc}")
             raise TransportError(
                 f"Transport recv_bytes failed on {self._group_name}: {exc}"
             ) from exc
+        if self._aborted:
+            raise TransportError(
+                f"Transport {self._group_name} was aborted during recv_bytes: {self._abort_reason}"
+            )
+        return result
 
     def send(
         self,
@@ -252,11 +295,17 @@ class Transport:
         is_accel = device != self.CPU
         if is_accel and not self._no_accel_ccl:
             try:
-                return self._accel_plane.send(tensor, channel_id, async_op=async_op)
+                work = self._accel_plane.send(tensor, channel_id, async_op=async_op)
             except Exception as exc:
+                self.abort(reason=f"accel send failed: {exc}")
                 raise TransportError(
                     f"Transport accel send failed on {self._group_name}: {exc}"
                 ) from exc
+            if not async_op and self._aborted:
+                raise TransportError(
+                    f"Transport {self._group_name} was aborted during accel send: {self._abort_reason}"
+                )
+            return work
 
         wire_tensor = (
             AccelPlane.stage_to_pinned_cpu(tensor)
@@ -264,16 +313,22 @@ class Transport:
             else tensor
         )
         try:
-            return self._cpu_plane.send_channels[channel_id].broadcast(
+            work = self._cpu_plane.send_channels[channel_id].broadcast(
                 wire_tensor,
                 src=self._rank,
                 async_op=async_op,
                 sync_ack=sync_ack,
             )
         except Exception as exc:
+            self.abort(reason=f"CPU send failed: {exc}")
             raise TransportError(
                 f"Transport CPU send failed on {self._group_name}: {exc}"
             ) from exc
+        if not async_op and self._aborted:
+            raise TransportError(
+                f"Transport {self._group_name} was aborted during CPU send: {self._abort_reason}"
+            )
+        return work
 
     def recv(
         self,
@@ -293,11 +348,16 @@ class Transport:
         if is_accel and not self._no_accel_ccl:
             try:
                 work = self._accel_plane.recv(tensor, channel_id, async_op=async_op)
-                return work, tensor
             except Exception as exc:
+                self.abort(reason=f"accel recv failed: {exc}")
                 raise TransportError(
                     f"Transport accel recv failed on {self._group_name}: {exc}"
                 ) from exc
+            if not async_op and self._aborted:
+                raise TransportError(
+                    f"Transport {self._group_name} was aborted during accel recv: {self._abort_reason}"
+                )
+            return work, tensor
 
         recv_tensor = (
             AccelPlane.empty_pinned(tensor.shape, tensor.dtype, tensor.device.type)
@@ -311,9 +371,14 @@ class Transport:
                 async_op=async_op,
             )
         except Exception as exc:
+            self.abort(reason=f"CPU recv failed: {exc}")
             raise TransportError(
                 f"Transport CPU recv failed on {self._group_name}: {exc}"
             ) from exc
+        if not async_op and self._aborted:
+            raise TransportError(
+                f"Transport {self._group_name} was aborted during CPU recv: {self._abort_reason}"
+            )
         if not async_op and is_accel and self._no_accel_ccl:
             tensor.copy_(recv_tensor, non_blocking=True)
         return work, recv_tensor
@@ -335,11 +400,16 @@ class Transport:
                 work = self._accel_plane.broadcast(
                     tensor, channel_id, src=src, async_op=async_op
                 )
-                return work, tensor
             except Exception as exc:
+                self.abort(reason=f"accel broadcast failed: {exc}")
                 raise TransportError(
                     f"Transport accel broadcast failed on {self._group_name}: {exc}"
                 ) from exc
+            if not async_op and self._aborted:
+                raise TransportError(
+                    f"Transport {self._group_name} was aborted during accel broadcast: {self._abort_reason}"
+                )
+            return work, tensor
 
         broadcast_tensor = tensor
         if is_accel and self._no_accel_ccl:
@@ -357,9 +427,14 @@ class Transport:
                 sync_ack=sync_ack,
             )
         except Exception as exc:
+            self.abort(reason=f"CPU broadcast failed: {exc}")
             raise TransportError(
                 f"Transport CPU broadcast failed on {self._group_name}: {exc}"
             ) from exc
+        if not async_op and self._aborted:
+            raise TransportError(
+                f"Transport {self._group_name} was aborted during CPU broadcast: {self._abort_reason}"
+            )
         if not async_op and is_accel and self._no_accel_ccl and self._rank != src:
             tensor.copy_(broadcast_tensor, non_blocking=True)
         return work, broadcast_tensor
@@ -378,6 +453,10 @@ class Transport:
 
     def shutdown(self, *, peer_dead: bool = False) -> None:
         """Tear down CPU and accelerator planes idempotently."""
+        with self._abort_lock:
+            self._aborted = True
+            if self._abort_reason is None:
+                self._abort_reason = "peer dead" if peer_dead else "shutdown"
         self._is_initialized = False
         if self._cpu_plane is not None:
             self._cpu_plane.close()

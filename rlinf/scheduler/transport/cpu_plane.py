@@ -444,6 +444,7 @@ class CPUTensorGroup:
         self._shm_pool_bytes = shm_pool_bytes
         self._host_id = SocketStreamIO.get_host_id()
         self._closed = False
+        self._resources_closed = False
 
         self._lock = threading.Lock()
         self._incoming_cond = threading.Condition(self._lock)
@@ -1221,8 +1222,8 @@ class CPUTensorGroup:
                 )
             step *= 2
 
-    def close(self) -> None:
-        """Close all sockets, worker threads, and shared-memory mappings idempotently."""
+    def abort(self) -> None:
+        """Unblock all pending socket I/O immediately without joining threads."""
         if self._closed:
             return
         self._closed = True
@@ -1240,6 +1241,13 @@ class CPUTensorGroup:
                 sock.shutdown(socket.SHUT_RDWR)
             with contextlib.suppress(OSError):
                 sock.close()
+
+    def close(self) -> None:
+        """Close all sockets, worker threads, and shared-memory mappings idempotently."""
+        if self._resources_closed:
+            return
+        self._resources_closed = True
+        self.abort()
 
         for ch in (*self.send_channels, *self.recv_channels, *self.collective_channels):
             ch.close()

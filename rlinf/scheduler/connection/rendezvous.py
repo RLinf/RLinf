@@ -22,6 +22,7 @@ epoch barriers, and master ports through :class:`ConnectionManager` and
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from datetime import timedelta
@@ -121,11 +122,15 @@ class ClusterRendezvous:
         if conn is not None:
             conn.reset_on_failure(peer_dead=peer_dead)
 
-    def reset_all_local_connections(self, *, peer_dead: bool = False) -> None:
+    def reset_all_local_connections(
+        self, *, peer_dead: bool = False, recreate_queues: bool = True
+    ) -> None:
         """Reset every cached local connection in place."""
         for conn in list(self._name_conn_map.values()):
             if conn is not None:
-                conn.reset_on_failure(peer_dead=peer_dead)
+                conn.reset_on_failure(
+                    peer_dead=peer_dead, recreate_queues=recreate_queues
+                )
 
     def close_all_local_connections(self, *, peer_dead: bool = True) -> None:
         """Permanently close and remove every cached local connection on worker shutdown."""
@@ -168,6 +173,9 @@ class ClusterRendezvous:
         self,
         name: str,
         worker_addresses: list[WorkerAddress],
+        *,
+        abort_event: Optional[threading.Event] = None,
+        fail_fast_on_dead: bool = True,
     ) -> ConnectionSpec:
         """Resolve or register a fresh :class:`ConnectionSpec` for ``worker_addresses``.
 
@@ -182,7 +190,11 @@ class ClusterRendezvous:
         if self._cur_worker_address == master_address:
             peers: list[PeerSpec] = []
             for idx, addr in enumerate(worker_addresses):
-                info = self._wait_worker_info(addr)
+                info = self._wait_worker_info(
+                    addr,
+                    abort_event=abort_event,
+                    fail_fast_on_dead=fail_fast_on_dead,
+                )
                 peers.append(PeerSpec.from_worker_info(idx, info))
             spec = ConnectionSpec(
                 name=name,
@@ -195,7 +207,12 @@ class ClusterRendezvous:
             )
             return spec
 
-        spec = self._wait_spec(name)
+        spec = self._wait_spec(
+            name,
+            abort_event=abort_event,
+            worker_addresses=worker_addresses,
+            fail_fast_on_dead=fail_fast_on_dead,
+        )
         self._logger.debug(
             f"Connection {name} discovered with peers: {[p.name for p in spec.peers]}"
         )
@@ -207,8 +224,16 @@ class ClusterRendezvous:
         barrier_epoch: int,
         worker_addresses: list[WorkerAddress],
         on_stale_reset: Callable[[], None],
+        *,
+        abort_event: Optional[threading.Event] = None,
     ) -> None:
-        """Abort rendezvous loops on epoch advance, peer death, or peer incarnation change."""
+        """Abort rendezvous loops on out-of-band abort, epoch advance, peer death, or incarnation change."""
+        if abort_event is not None and abort_event.is_set():
+            on_stale_reset()
+            raise TransportError(
+                f"Connection {spec.name} was aborted during rendezvous"
+            )
+
         current_epoch = self._conn_manager.get_connection_epoch(spec.name)
         if current_epoch != barrier_epoch:
             on_stale_reset()
@@ -217,11 +242,20 @@ class ClusterRendezvous:
                 f"(epoch {barrier_epoch} -> {current_epoch})"
             )
 
+        from ..worker import Worker
+
         for address in worker_addresses:
             if address == self._cur_worker_address:
                 continue
             info = self._worker_manager.get_worker_info(address)
-            if info is None or not info.alive:
+            actor_alive = True
+            if info is not None and info.alive and info.actor_name:
+                try:
+                    actor_alive = Worker.check_worker_alive(info.actor_name)
+                except Exception:
+                    actor_alive = True
+            if info is None or not info.alive or not actor_alive:
+                on_stale_reset()
                 raise TransportError(
                     f"Peer {address.get_name()} became unreachable during "
                     f"rendezvous of connection {spec.name}"
@@ -259,6 +293,8 @@ class ClusterRendezvous:
         rank: int,
         worker_addresses: list[WorkerAddress],
         on_stale_reset: Callable[[], None],
+        *,
+        abort_event: Optional[threading.Event] = None,
     ) -> tuple[int, Optional[dist.Store], int, bool]:
         """Run epoch barrier and master-port publication before blocking store connect.
 
@@ -326,7 +362,11 @@ class ClusterRendezvous:
                 count += 1
                 if count % self.RENDEZVOUS_ABORT_CHECK_INTERVAL == 0:
                     self.raise_if_rendezvous_should_abort(
-                        spec, barrier_epoch, worker_addresses, on_stale_reset
+                        spec,
+                        barrier_epoch,
+                        worker_addresses,
+                        on_stale_reset,
+                        abort_event=abort_event,
                     )
                 if count % Cluster.TIMEOUT_WARN_TIME == 0:
                     self._logger.warning(
@@ -356,7 +396,11 @@ class ClusterRendezvous:
                     count += 1
                     if count % self.RENDEZVOUS_ABORT_CHECK_INTERVAL == 0:
                         self.raise_if_rendezvous_should_abort(
-                            spec, barrier_epoch, worker_addresses, on_stale_reset
+                            spec,
+                            barrier_epoch,
+                            worker_addresses,
+                            on_stale_reset,
+                            abort_event=abort_event,
                         )
                     if count % Cluster.TIMEOUT_WARN_TIME == 0:
                         self._logger.warning(
@@ -374,7 +418,7 @@ class ClusterRendezvous:
         except BaseException:
             if rank0_published_master_port:
                 self._conn_manager.reset_master_port(
-                    spec.name, expected_port=master_port
+                    spec.name, expected_port=master_port, epoch=barrier_epoch
                 )
             raise
 
@@ -400,9 +444,16 @@ class ClusterRendezvous:
         store.wait(["__rlinf_init_ready__"], connect_timeout)
         return store
 
-    def reset_master_port(self, name: str, expected_port: Optional[int] = None) -> None:
+    def reset_master_port(
+        self,
+        name: str,
+        expected_port: Optional[int] = None,
+        epoch: Optional[int] = None,
+    ) -> None:
         """Conditionally clear the published master port for ``name``."""
-        self._conn_manager.reset_master_port(name, expected_port=expected_port)
+        self._conn_manager.reset_master_port(
+            name, expected_port=expected_port, epoch=epoch
+        )
 
     def advance_epoch(self, name: str, expected_epoch: Optional[int] = None) -> None:
         """Advance the connection epoch to force peers to resynchronize."""
@@ -416,11 +467,21 @@ class ClusterRendezvous:
         except Exception:
             pass
 
-    def _wait_worker_info(self, worker_address: WorkerAddress) -> WorkerInfo:
+    def _wait_worker_info(
+        self,
+        worker_address: WorkerAddress,
+        *,
+        abort_event: Optional[threading.Event] = None,
+        fail_fast_on_dead: bool = True,
+    ) -> WorkerInfo:
         """Wait for a LIVE :class:`WorkerInfo` with a bounded deadline."""
         deadline = time.monotonic() + Cluster.GROUP_MEMBERSHIP_WAIT_TIMEOUT_S
         count = 0
         while True:
+            if abort_event is not None and abort_event.is_set():
+                raise TransportError(
+                    f"Aborted waiting for worker {worker_address.get_name()} to be ready."
+                )
             try:
                 worker_info = self._worker_manager.get_worker_info(
                     worker_address,
@@ -430,6 +491,15 @@ class ClusterRendezvous:
                 worker_info = None
             if worker_info is not None and worker_info.alive:
                 return worker_info
+            if (
+                fail_fast_on_dead
+                and worker_info is not None
+                and not worker_info.alive
+                and not worker_info.auto_recovery
+            ):
+                raise TransportError(
+                    f"Peer worker {worker_address.get_name()} is dead and auto-recovery is disabled."
+                )
             if time.monotonic() > deadline:
                 raise TransportError(
                     f"Timed out waiting for worker {worker_address.get_name()} "
@@ -443,11 +513,22 @@ class ClusterRendezvous:
                     f"Waited {count / 1000} seconds for worker {worker_address.get_name()} to be ready..."
                 )
 
-    def _wait_spec(self, name: str) -> ConnectionSpec:
+    def _wait_spec(
+        self,
+        name: str,
+        *,
+        abort_event: Optional[threading.Event] = None,
+        worker_addresses: Optional[list[WorkerAddress]] = None,
+        fail_fast_on_dead: bool = True,
+    ) -> ConnectionSpec:
         """Wait for a FRESH :class:`ConnectionSpec` with a bounded deadline."""
         deadline = time.monotonic() + Cluster.GROUP_MEMBERSHIP_WAIT_TIMEOUT_S
         count = 0
         while True:
+            if abort_event is not None and abort_event.is_set():
+                raise TransportError(
+                    f"Aborted waiting for connection {name} to be ready."
+                )
             try:
                 spec = self._conn_manager.get_connection(
                     name,
@@ -457,6 +538,20 @@ class ClusterRendezvous:
                 spec = None
             if spec is not None and self.spec_is_fresh(spec):
                 return spec
+            if fail_fast_on_dead and worker_addresses is not None and count % 50 == 0:
+                for addr in worker_addresses:
+                    try:
+                        wi = self._worker_manager.get_worker_info(
+                            addr,
+                            _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,
+                        )
+                    except GetTimeoutError:
+                        continue
+                    if wi is not None and not wi.alive and not wi.auto_recovery:
+                        raise TransportError(
+                            f"Peer worker {addr.get_name()} in connection "
+                            f"{name} is dead and auto-recovery is disabled."
+                        )
             if time.monotonic() > deadline:
                 raise TransportError(
                     f"Timed out waiting for connection {name} to be ready "

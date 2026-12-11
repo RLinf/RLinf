@@ -43,6 +43,7 @@ It prints findings in the shared format of [README.md](../README.md#findings):
 | `code/init` | major | a directory under `rlinf/` with Python files and no `__init__.py` |
 | `code/license` | major or minor | a new Python file without `# Copyright <year> The RLinf Authors.` (major), or with a year other than the current one (minor) |
 | `code/ci-filter` | major | a changed file that CI's `filter-coverage-test` would reject |
+| `code/defensive-attr-probe` | major or minor | an added `hasattr` or 3-arg `getattr(..., default)` in `rlinf/` product code (`major` when probing `self`, `minor` otherwise — reserve for optional external/runtime-version APIs, never to appease mocks/stubs) |
 | `code/test-layout` | minor | a new file in `tests/unit_tests/` |
 
 Then go through what a script cannot decide, for every changed function, compared with its version on `main`. [mistakes.md](mistakes.md) lists the concrete forms these take:
