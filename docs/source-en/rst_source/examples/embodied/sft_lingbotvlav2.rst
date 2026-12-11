@@ -161,8 +161,32 @@ Visualization and Results
 
 Launch TensorBoard with ``tensorboard --logdir ./logs --port 6006`` to track ``train/l1_loss`` (action loss) and ``train/loss`` (total loss).
 
-As a parity reference on RoboTwin Click Alarmclock (10,000 full-parameter updates, global batch size 256), upstream LingbotVLA 2.0 and RLinf matched closely: the mean absolute difference across per-update ``train/l1_loss`` was 0.000293, and the final 1,000-step mean was 0.006710 (upstream) vs. 0.006748 (RLinf).
+The default walkthrough uses Click Bell. For comparison with the existing Click Alarmclock reference, a run at ``007dffe`` used the same training entry and recipe with the Alarmclock data manifest: 8 GPUs, 32 samples per GPU, global batch size 256, seed 42, Muon, and 10,000 updates. Training saved a checkpoint at update 100 and resumed to a total of 10,000 updates, with the scheduler horizon fixed at 10,000 throughout. The run completed with exit code 0 and finite action and total losses at all 10,000 updates.
 
-`View the 10,000-step action and total loss curves <https://github.com/user-attachments/assets/9bd526bf-bf38-4d35-a573-1f63d34b652f>`__.
+The table reports means over updates 9,001–10,000. The reference curves come from earlier runs; the current RLinf curve converges with lower training loss. Across all 10,000 updates, the action-loss MAE against the RLinf reference is 0.002289 and the total-loss MAE is 0.002297.
 
-Offline CUDA replay of both Step 10000 checkpoints across four recorded RoboTwin episodes measured an action MAE of 0.00451 over 399 valid frames.
+.. list-table:: Final 1,000-update mean loss
+   :header-rows: 1
+   :widths: 50 25 25
+
+   * - Run
+     - Action loss
+     - Total loss
+   * - RLinf (``007dffe``)
+     - 0.005918
+     - 0.007775
+   * - RLinf reference
+     - 0.006748
+     - 0.008609
+   * - Upstream reference
+     - 0.006710
+     - 0.008571
+
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/6301b36457b63ca53effcd661a4cb386df9eacb7/pic/lingbotvlav2_sft_alarmclock_10000_007dffe.png
+   :align: center
+   :width: 100%
+   :alt: Click Alarmclock action and total loss over 10,000 updates, comparing RLinf at 007dffe with historical RLinf and upstream runs.
+
+   Click Alarmclock action loss (top) and total loss (bottom). Lines show trailing 100-update means; the faint blue trace shows the current RLinf per-update loss. The vertical range is 0–0.15, so early values above 0.15 are clipped.
+
+These training curves measure optimization behavior. Use Step 5 with the matching task to measure closed-loop task success.
