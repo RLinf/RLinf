@@ -16,7 +16,8 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from typing import Any, Optional, Union
 
 from rlinf.utils.logging import get_logger
@@ -24,6 +25,65 @@ from rlinf.utils.logging import get_logger
 logger = get_logger()
 
 _GLOBAL_STEP_DIR_RE = re.compile(r"^global_step_(\d+)$")
+TEMPORARY_CHECKPOINT_MARKER = ".temporary"
+
+
+def is_temporary_checkpoint(checkpoint_dir: str) -> bool:
+    """Return whether ``checkpoint_dir`` is marked as a temporary checkpoint."""
+    return os.path.exists(os.path.join(checkpoint_dir, TEMPORARY_CHECKPOINT_MARKER))
+
+
+def mark_temporary_checkpoint(checkpoint_dir: str, is_temporary: bool) -> None:
+    """Create or clear the temporary marker file in ``checkpoint_dir``."""
+    marker_path = os.path.join(checkpoint_dir, TEMPORARY_CHECKPOINT_MARKER)
+    if is_temporary:
+        os.makedirs(checkpoint_dir, exist_ok=True)
+        with open(marker_path, "w"):
+            pass
+    elif os.path.exists(marker_path):
+        os.remove(marker_path)
+
+
+def cleanup_temporary_checkpoints(
+    checkpoints_dir: str,
+    before_step: int,
+) -> list[str]:
+    """Delete temporary ``global_step_<N>`` directories strictly older than ``before_step``.
+
+    Called only after a newer temporary or permanent checkpoint at ``before_step``
+    has completed, leaving permanent checkpoints untouched.
+
+    Args:
+        checkpoints_dir: Path to the ``checkpoints`` directory.
+        before_step: Step number of the newly completed checkpoint.
+
+    Returns:
+        List of deleted temporary checkpoint directory paths.
+    """
+    if not os.path.isdir(checkpoints_dir):
+        return []
+
+    deleted_paths: list[str] = []
+    for entry in os.scandir(checkpoints_dir):
+        if not entry.is_dir(follow_symlinks=False):
+            continue
+        match = _GLOBAL_STEP_DIR_RE.match(entry.name)
+        if match is None:
+            continue
+        step_num = int(match.group(1))
+        if step_num >= before_step or not is_temporary_checkpoint(entry.path):
+            continue
+        try:
+            shutil.rmtree(entry.path)
+            deleted_paths.append(entry.path)
+            logger.info(
+                f"Removed superseded temporary checkpoint global_step_{step_num} "
+                f"at {entry.path} after global_step_{before_step} completed."
+            )
+        except OSError as exc:
+            logger.warning(f"Failed to remove temporary checkpoint {entry.path}: {exc}")
+
+    return deleted_paths
 
 
 def safe_is_divisible(a, b):
@@ -122,6 +182,8 @@ def cleanup_old_checkpoints(
     for entry in os.scandir(checkpoints_dir):
         if not entry.is_dir(follow_symlinks=False):
             continue
+        if is_temporary_checkpoint(entry.path):
+            continue
         match = _GLOBAL_STEP_DIR_RE.match(entry.name)
         if match is not None:
             step_dirs.append((int(match.group(1)), entry.path))
@@ -154,6 +216,153 @@ def cleanup_old_checkpoints(
             logger.warning(f"Failed to remove old checkpoint {path}: {exc}")
 
     return deleted_paths
+
+
+@dataclass
+class _PendingCheckpoint:
+    """Deferred completion callback and pruning for async checkpoints."""
+
+    workers: list[Any]
+    checkpoints_dir: str
+    max_ckpt_to_keep: Optional[int]
+    keep_steps: set[int]
+    step: Optional[int] = None
+    is_temporary: bool = False
+    on_complete: Optional[Callable[[], None]] = None
+    prune: bool = True
+
+    def poll(self) -> bool:
+        """Commit and return True if every async worker has finished writing."""
+        for worker in self.workers:
+            results = worker.poll_async_checkpoint().wait()
+            if not all(results):
+                return False
+        self.commit()
+        return True
+
+    def finalize(self, terminate: bool = False) -> None:
+        """Block until every worker finishes writing, then commit."""
+        for worker in self.workers:
+            worker.finalize_async_checkpoint(blocking=True, terminate=terminate).wait()
+        self.commit()
+
+    def commit(self) -> None:
+        """Publish completion markers and prune superseded checkpoints."""
+        if self.on_complete is not None:
+            self.on_complete()
+        if self.step is not None:
+            cleanup_temporary_checkpoints(
+                self.checkpoints_dir,
+                before_step=self.step,
+            )
+        if self.prune and not self.is_temporary:
+            cleanup_old_checkpoints(
+                self.checkpoints_dir,
+                self.max_ckpt_to_keep,
+                keep_steps=self.keep_steps,
+            )
+
+
+class CheckpointManager:
+    """Coordinate sync and async checkpoint completion, pruning, and shutdown."""
+
+    def __init__(
+        self,
+        max_ckpt_to_keep: Optional[int] = None,
+        enable_per_step_save: bool = False,
+    ) -> None:
+        self.max_ckpt_to_keep = max_ckpt_to_keep
+        self.enable_per_step_save = enable_per_step_save
+        self._pending: Optional[_PendingCheckpoint] = None
+        self._async_workers: list[Any] = []
+
+    @staticmethod
+    def is_async_save_result(save_results: Any) -> bool:
+        """Return whether a worker-group ``save_checkpoint`` call left async writes running."""
+        return isinstance(save_results, (list, tuple)) and any(
+            bool(result) for result in save_results
+        )
+
+    @property
+    def has_pending(self) -> bool:
+        """Return whether an async checkpoint save is currently in flight."""
+        return self._pending is not None
+
+    def poll(self) -> bool:
+        """Poll any pending async checkpoint and commit it once all ranks finish."""
+        if self._pending is None:
+            return True
+        if self._pending.poll():
+            self._pending = None
+            return True
+        return False
+
+    def finalize(self) -> None:
+        """Block until any pending async checkpoint finishes and commits."""
+        if self._pending is None:
+            return
+        pending = self._pending
+        self._pending = None
+        pending.finalize(terminate=False)
+
+    def close(self) -> None:
+        """Finalize pending saves and terminate async worker queues."""
+        terminated_ids: set[int] = set()
+        if self._pending is not None:
+            pending = self._pending
+            self._pending = None
+            pending.finalize(terminate=True)
+            terminated_ids.update(id(worker) for worker in pending.workers)
+        for worker in self._async_workers:
+            if id(worker) not in terminated_ids:
+                worker.finalize_async_checkpoint(blocking=True, terminate=True).wait()
+        self._async_workers.clear()
+
+    def maybe_save(self, save_model: bool, save_fn: Callable[[bool], None]) -> None:
+        """Poll any pending save, then trigger a permanent or temporary save."""
+        self.poll()
+        if save_model:
+            save_fn(False)
+        elif self.enable_per_step_save:
+            save_fn(True)
+
+    def register_save(
+        self,
+        *,
+        checkpoints_dir: str,
+        step: Optional[int],
+        is_temporary: bool = False,
+        async_workers: Iterable[Any] = (),
+        on_complete: Optional[Callable[[], None]] = None,
+        prune: bool = True,
+        keep_steps: Optional[set[int]] = None,
+    ) -> None:
+        """Register a completed or in-flight save for commit and cleanup."""
+        workers = list(async_workers)
+        resolved_keep_steps = (
+            set(keep_steps)
+            if keep_steps is not None
+            else ({step} if step is not None else set())
+        )
+        pending = _PendingCheckpoint(
+            workers=workers,
+            checkpoints_dir=checkpoints_dir,
+            max_ckpt_to_keep=self.max_ckpt_to_keep,
+            keep_steps=resolved_keep_steps,
+            step=step,
+            is_temporary=is_temporary,
+            on_complete=on_complete,
+            prune=prune,
+        )
+        if not workers:
+            pending.commit()
+            return
+        known_ids = {id(worker) for worker in self._async_workers}
+        for worker in workers:
+            if id(worker) not in known_ids:
+                self._async_workers.append(worker)
+                known_ids.add(id(worker))
+        self._pending = pending
 
 
 class EarlyStopController:

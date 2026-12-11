@@ -241,19 +241,20 @@ class AgentLightningRLinfRunner(ReasoningRunner):
                         run_time_exceeded=run_time_exceeded,
                     )
 
-                    if save_model:
-                        self._save_checkpoint()
+                    self._maybe_save_checkpoint(save_model)
 
                     if is_train_end:
                         logging.info(
                             f"Step limit given by max_steps={self.max_steps} reached. Stopping run"
                         )
+                        self._checkpoint_manager.close()
                         return
 
                     if run_time_exceeded:
                         logging.info(
                             f"Time limit given by run_timer={self.run_timer} reached. Stopping run"
                         )
+                        self._checkpoint_manager.close()
                         return
 
                 time_metrics = self.timer.consume_durations()
@@ -300,6 +301,7 @@ class AgentLightningRLinfRunner(ReasoningRunner):
                 global_pbar.set_postfix(logging_metrics, refresh=False)
                 global_pbar.update(1)
 
+        self._checkpoint_manager.close()
         # Stop HTTP servers on all rollout workers
         if hasattr(self.rollout, "http_server_stop"):
             self.rollout.http_server_stop().wait()

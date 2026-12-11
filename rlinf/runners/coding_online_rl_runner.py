@@ -26,7 +26,11 @@ from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
 from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.placement import ModelParallelComponentPlacement
-from rlinf.utils.runner_utils import check_progress, cleanup_old_checkpoints
+from rlinf.utils.runner_utils import (
+    CheckpointManager,
+    check_progress,
+    mark_temporary_checkpoint,
+)
 from rlinf.utils.timers import Timer
 from rlinf.workers.actor.megatron_actor_worker import MegatronActor
 from rlinf.workers.inference.megatron_inference_worker import MegatronInference
@@ -78,6 +82,10 @@ class CodingOnlineRLRunner:
         assert self.recompute_logprobs, "online rl must recompute logprobs"
         self.consumed_samples = 0
         self.global_steps = 0
+        self._checkpoint_manager = CheckpointManager(
+            max_ckpt_to_keep=self.cfg.runner.get("max_ckpt_to_keep", None),
+            enable_per_step_save=self.cfg.runner.get("enable_per_step_save", False),
+        )
 
         # Build dataloader and compute `max_steps`
         self.max_steps = self.cfg.runner.get("max_steps", -self.global_steps)
@@ -170,20 +178,26 @@ class CodingOnlineRLRunner:
 
         return flops_metrics
 
-    def _save_checkpoint(self):
+    def _save_checkpoint(self, is_temporary: bool = False):
+        self._checkpoint_manager.finalize()
         base_output_dir = os.path.join(
             self.cfg.runner.output_dir,
             self.cfg.runner.experiment_name,
             f"checkpoints/global_step_{self.global_steps}",
         )
+        mark_temporary_checkpoint(base_output_dir, is_temporary)
         actor_save_path = os.path.join(base_output_dir, "actor")
 
         # actor
-        self.actor.save_checkpoint(actor_save_path, self.global_steps).wait()
-        cleanup_old_checkpoints(
-            os.path.dirname(base_output_dir),
-            self.cfg.runner.get("max_ckpt_to_keep", None),
-            keep_steps={self.global_steps},
+        actor_results = self.actor.save_checkpoint(
+            actor_save_path, self.global_steps, is_temporary=is_temporary
+        ).wait()
+        is_async = CheckpointManager.is_async_save_result(actor_results)
+        self._checkpoint_manager.register_save(
+            checkpoints_dir=os.path.dirname(base_output_dir),
+            step=self.global_steps,
+            is_temporary=is_temporary,
+            async_workers=[self.actor] if is_async else (),
         )
 
     def _sync_weights(self):
@@ -249,19 +263,23 @@ class CodingOnlineRLRunner:
                     run_time_exceeded=run_time_exceeded,
                 )
 
-                if save_model:
-                    self._save_checkpoint()
+                self._checkpoint_manager.maybe_save(
+                    save_model,
+                    lambda is_temp: self._save_checkpoint(is_temporary=is_temp),
+                )
 
                 if is_train_end:
                     logging.info(
                         f"Step limit given by max_steps={self.max_steps} reached. Stopping run"
                     )
+                    self._checkpoint_manager.close()
                     return
 
                 if run_time_exceeded:
                     logging.info(
                         f"Time limit given by run_timer={self.run_timer} reached. Stopping run"
                     )
+                    self._checkpoint_manager.close()
                     return
 
                 # To ensure the router server is paused (old requests are finished and new requests are paused).
@@ -309,6 +327,7 @@ class CodingOnlineRLRunner:
             global_pbar.set_postfix(logging_metrics, refresh=False)
             global_pbar.update(1)
 
+        self._checkpoint_manager.close()
         self.server_rollout.stop()
         self.online_router.server_stop()
         self.server_rollout.server_stop()

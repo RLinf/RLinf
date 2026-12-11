@@ -902,14 +902,8 @@ class FSDPActor(FSDPModelManager, Worker):
         return batch
 
     @Worker.timer("run_training")
-    def run_training(
-        self, input_channel: Channel, do_offload=False
-    ) -> tuple[dict, list]:
+    def run_training(self, input_channel: Channel) -> tuple[dict, list]:
         # Get all batches for this DP
-        assert not do_offload, (
-            "do_offload argument of run_inference/run_training is not supported in FSDP for now"
-        )
-
         if self.is_pipeline:
             return self.run_training_pipeline(input_channel)
 

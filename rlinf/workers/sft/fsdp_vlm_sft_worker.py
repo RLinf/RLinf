@@ -38,10 +38,13 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         with open(os.path.join(save_path, "data_state.json"), "w") as f:
             json.dump(state, f)
 
-    def save_checkpoint(self, save_path: str, step: int = 0):
-        super().save_checkpoint(save_path, step)
+    def save_checkpoint(
+        self, save_path: str, step: int = 0, is_temporary: bool = False
+    ) -> bool:
+        is_async = super().save_checkpoint(save_path, step, is_temporary=is_temporary)
         if self._rank == 0:
             self._save_data_state(save_path)
+        return is_async
 
     def _load_data_state(self, load_path: str):
         path = os.path.join(load_path, "data_state.json")

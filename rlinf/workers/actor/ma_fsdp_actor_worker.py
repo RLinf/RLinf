@@ -445,14 +445,9 @@ class MAFSDPActor(FSDPActor):
     def run_training(
         self,
         input_channel: Channel,
-        do_offload: bool = False,
         version: Optional[int] = None,
         payload_channels: Optional[list[Channel]] = None,
     ) -> tuple[dict, list]:
-        assert not do_offload, (
-            "do_offload argument of run_inference/run_training is not supported in FSDP for now"
-        )
-
         self._payload_channels = payload_channels
         try:
             global_batch, rollout_results = self.get_step_batch(input_channel)

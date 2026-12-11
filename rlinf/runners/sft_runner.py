@@ -24,9 +24,10 @@ from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
 from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.runner_utils import (
+    CheckpointManager,
     EarlyStopController,
     check_progress,
-    cleanup_old_checkpoints,
+    mark_temporary_checkpoint,
 )
 
 if TYPE_CHECKING:
@@ -52,6 +53,10 @@ class SFTRunner:
         self.consumed_samples = 0
         # the step here is GRPO step
         self.global_step = 0
+        self._checkpoint_manager = CheckpointManager(
+            max_ckpt_to_keep=self.cfg.runner.get("max_ckpt_to_keep", None),
+            enable_per_step_save=self.cfg.runner.get("enable_per_step_save", False),
+        )
         early_stop_cfg = cfg.runner.get("early_stop", None)
         self.early_stop = (
             EarlyStopController(early_stop_cfg) if early_stop_cfg is not None else None
@@ -107,8 +112,10 @@ class SFTRunner:
                     run_time_exceeded=False,
                 )
 
-                if save_model:
-                    self._save_checkpoint()
+                self._checkpoint_manager.maybe_save(
+                    save_model,
+                    lambda is_temp: self._save_checkpoint(is_temporary=is_temp),
+                )
 
                 should_stop = False
                 if eval_model:
@@ -152,6 +159,7 @@ class SFTRunner:
             if should_stop:
                 break
 
+        self._checkpoint_manager.close()
         if self.early_stop is not None and self.early_stop.best_val_acc > 0:
             logger.info(
                 f"Early stopping triggered! Best val_acc: {self.early_stop.best_val_acc:.4f}"
@@ -181,31 +189,41 @@ class SFTRunner:
         logger.info(f"Eval metrics: {evaluate_metrics}")
         self.metric_logger.finish()
 
-    def _save_checkpoint(self, is_best: bool = False) -> None:
+    def _save_checkpoint(
+        self, is_best: bool = False, is_temporary: bool = False
+    ) -> None:
+        self._checkpoint_manager.finalize()
         checkpoint_root = os.path.join(
             self.cfg.runner.logger.log_path,
             self.cfg.runner.logger.experiment_name,
         )
         if is_best:
             base_output_dir = os.path.join(checkpoint_root, "checkpoints/best_model")
+            is_temporary = False
         else:
             base_output_dir = os.path.join(
                 checkpoint_root,
                 f"checkpoints/global_step_{self.global_step}",
             )
+            mark_temporary_checkpoint(base_output_dir, is_temporary)
         actor_save_path = os.path.join(base_output_dir, "actor")
         os.makedirs(actor_save_path, exist_ok=True)
-        self.actor.save_checkpoint(actor_save_path, self.global_step).wait()
+        actor_results = self.actor.save_checkpoint(
+            actor_save_path, self.global_step, is_temporary=is_temporary
+        ).wait()
+        is_async = CheckpointManager.is_async_save_result(actor_results)
         if is_best and self.early_stop is not None:
             logger.info(
                 f"Saved best model (val_acc={self.early_stop.best_val_acc:.4f}) to {base_output_dir}"
             )
-        if not is_best:
-            cleanup_old_checkpoints(
-                os.path.dirname(base_output_dir),
-                self.cfg.runner.get("max_ckpt_to_keep", None),
-                keep_steps={self.global_step},
-            )
+        self._checkpoint_manager.register_save(
+            checkpoints_dir=os.path.dirname(base_output_dir),
+            step=None if is_best else self.global_step,
+            is_temporary=is_temporary,
+            async_workers=[self.actor] if is_async else (),
+            prune=not is_best,
+            keep_steps={self.global_step},
+        )
 
     def set_max_steps(self) -> None:
         self.num_steps_per_epoch = self.actor.get_max_steps_per_epoch().wait()[0]

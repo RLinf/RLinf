@@ -704,6 +704,14 @@ class TestCheckpoint:
             assert os.path.isfile(os.path.join(tmp_dir, "data.pt"))
             assert not os.path.exists(os.path.join(tmp_dir, "data.pt.tmp"))
 
+    def test_save_checkpoint_publish_false_leaves_tmp_only(self):
+        """Deferred publish writes data.pt.tmp without creating data.pt."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            worker = self._make_worker(_cfg(rollout_batch_size=4))
+            asyncio.run(worker.save_checkpoint(tmp_dir, publish=False))
+            assert os.path.isfile(os.path.join(tmp_dir, "data.pt.tmp"))
+            assert not os.path.exists(os.path.join(tmp_dir, "data.pt"))
+
     def test_missing_state_warns(self):
         """Without data.pt the dataset restarts, with a warning."""
         with tempfile.TemporaryDirectory() as tmp_dir:

@@ -31,9 +31,10 @@ from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
 from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.runner_utils import (
+    CheckpointManager,
     check_progress,
-    cleanup_old_checkpoints,
     local_mkdir_safe,
+    mark_temporary_checkpoint,
 )
 from rlinf.utils.timers import Timer
 
@@ -143,6 +144,10 @@ class ReasoningRunner:
         self.recompute_logprobs = self.cfg.algorithm.recompute_logprobs
         self.consumed_samples = 0
         self.global_steps = 0
+        self._checkpoint_manager = CheckpointManager(
+            max_ckpt_to_keep=self.cfg.runner.get("max_ckpt_to_keep", None),
+            enable_per_step_save=self.cfg.runner.get("enable_per_step_save", False),
+        )
 
         # Build dataloader and compute `max_steps`
         self._build_dataloader(train_dataset, val_dataset)
@@ -381,21 +386,38 @@ class ReasoningRunner:
             return False
         return os.path.isfile(os.path.join(checkpoint_dir, "data", "data.pt"))
 
-    def _save_checkpoint(self):
+    def _maybe_save_checkpoint(self, save_model: bool) -> None:
+        """Poll any pending async save, then trigger permanent or temporary save."""
+        self._checkpoint_manager.maybe_save(
+            save_model, lambda is_temp: self._save_checkpoint(is_temporary=is_temp)
+        )
+
+    def _save_checkpoint(self, is_temporary: bool = False):
+        self._checkpoint_manager.finalize()
         base_output_dir = os.path.join(
             self.cfg.runner.output_dir,
             self.cfg.runner.experiment_name,
             f"checkpoints/global_step_{self.global_steps}",
         )
+        mark_temporary_checkpoint(base_output_dir, is_temporary)
 
+        async_workers = []
         # actor
         actor_save_path = os.path.join(base_output_dir, "actor")
-        self.actor.save_checkpoint(actor_save_path, self.global_steps).wait()
+        actor_results = self.actor.save_checkpoint(
+            actor_save_path, self.global_steps, is_temporary=is_temporary
+        ).wait()
+        if CheckpointManager.is_async_save_result(actor_results):
+            async_workers.append(self.actor)
 
         # critic
         if self.critic:
             critic_save_path = os.path.join(base_output_dir, "critic")
-            self.critic.save_checkpoint(critic_save_path, self.global_steps).wait()
+            critic_results = self.critic.save_checkpoint(
+                critic_save_path, self.global_steps, is_temporary=is_temporary
+            ).wait()
+            if CheckpointManager.is_async_save_result(critic_results):
+                async_workers.append(self.critic)
 
         # data
         data_save_path = os.path.join(base_output_dir, "data")
@@ -407,16 +429,19 @@ class ReasoningRunner:
         # data.pt behind, which auto resume reads as a complete checkpoint.
         try:
             torch.save(dataloader_state_dict, dataloader_tmp_path)
-            os.replace(dataloader_tmp_path, dataloader_local_path)
         except BaseException:
             if os.path.exists(dataloader_tmp_path):
                 os.remove(dataloader_tmp_path)
             raise
 
-        cleanup_old_checkpoints(
-            os.path.dirname(base_output_dir),
-            self.cfg.runner.get("max_ckpt_to_keep", None),
-            keep_steps={self.global_steps},
+        self._checkpoint_manager.register_save(
+            checkpoints_dir=os.path.dirname(base_output_dir),
+            step=self.global_steps,
+            is_temporary=is_temporary,
+            async_workers=async_workers,
+            on_complete=lambda tmp=dataloader_tmp_path, final=dataloader_local_path: (
+                os.replace(tmp, final)
+            ),
         )
 
     def _set_max_steps(self):
@@ -570,19 +595,25 @@ class ReasoningRunner:
                             actor_training_input_channel = training_input_channel
 
                     # Critic training
+                    critic_training_metrics = None
                     if self.critic:
                         critic_train_handle: Handle = self.critic.run_training(
                             input_channel=critic_training_input_channel,
                             output_channel=critic_training_output_channel,
                             compute_rollout_metrics=False,
                         )
+                        if not self.is_pipeline:
+                            critic_metrics = critic_train_handle.wait()
+                            _, critic_training_metrics = critic_metrics[0]
+                            if self.component_placement.is_collocated:
+                                self.critic.offload_weight_and_optimizer().wait()
                     else:
                         critic_train_handle = None
 
                     # actor training
                     if not critic_warmup:
                         actor_handle: Handle = self.actor.run_training(
-                            input_channel=actor_training_input_channel, do_offload=False
+                            input_channel=actor_training_input_channel
                         )
                     else:
                         actor_handle = None
@@ -590,8 +621,7 @@ class ReasoningRunner:
                     actor_metrics = None
                     if actor_handle:
                         actor_metrics = actor_handle.wait()
-                    critic_training_metrics = None
-                    if critic_train_handle is not None:
+                    if critic_train_handle is not None and self.is_pipeline:
                         critic_metrics = critic_train_handle.wait()
                         _, critic_training_metrics = critic_metrics[0]
 
@@ -636,13 +666,13 @@ class ReasoningRunner:
                     else:
                         critic_inference_duration = None
 
-                    if save_model:
-                        self._save_checkpoint()
+                    self._maybe_save_checkpoint(save_model)
 
                     if is_train_end:
                         logging.info(
                             f"Step limit given by max_steps={self.max_steps} reached. Stopping run"
                         )
+                        self._checkpoint_manager.close()
                         self._stop_rollouts()
                         return
 
@@ -650,6 +680,7 @@ class ReasoningRunner:
                         logging.info(
                             f"Time limit given by run_timer={self.run_timer} reached. Stopping run"
                         )
+                        self._checkpoint_manager.close()
                         self._stop_rollouts()
                         return
 
@@ -708,5 +739,6 @@ class ReasoningRunner:
                 global_pbar.set_postfix(logging_metrics, refresh=False)
                 global_pbar.update(1)
 
+        self._checkpoint_manager.close()
         self._stop_rollouts()
         self.metric_logger.finish()

@@ -733,8 +733,12 @@ class RolloutBufferWorker(Worker):
     async def get_metrics(self) -> dict:
         return self.buffer.get_step_metrics()
 
-    async def save_checkpoint(self, path: str):
-        """Write the dataloader state to `path/data.pt` atomically."""
+    async def save_checkpoint(self, path: str, publish: bool = True):
+        """Write the dataloader state to `path/data.pt` atomically.
+
+        When ``publish`` is False, writes only ``data.pt.tmp`` so an async
+        actor checkpoint can publish ``data.pt`` once its weights land on disk.
+        """
         if self._pending_fetch is not None:
             await self._pending_fetch
         state_dict = self.buffer.dataloader.state_dict()
@@ -764,7 +768,8 @@ class RolloutBufferWorker(Worker):
         tmp_path = f"{local_path}.tmp"
         try:
             torch.save(state_dict, tmp_path)
-            os.replace(tmp_path, local_path)
+            if publish:
+                os.replace(tmp_path, local_path)
         except BaseException:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)

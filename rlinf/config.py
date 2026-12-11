@@ -984,6 +984,11 @@ def validate_megatron_cfg(cfg: DictConfig) -> DictConfig:
 
         cfg.megatron.moe_use_upcycling = cfg.megatron.get("moe_use_upcycling", False)
         cfg.megatron.async_save = cfg.megatron.get("async_save", False)
+        cfg.megatron.async_strategy = cfg.megatron.get("async_strategy", "mcore")
+        assert cfg.megatron.async_strategy in ("mcore", "nvrx"), (
+            f"Expected megatron.async_strategy to be 'mcore' or 'nvrx', "
+            f"got {cfg.megatron.async_strategy!r}."
+        )
         cfg.megatron.use_dist_ckpt = cfg.megatron.get("use_dist_ckpt", False)
         cfg.megatron.no_load_optim = cfg.megatron.get("no_load_optim", False)
         cfg.megatron.no_load_rng = cfg.megatron.get("no_load_rng", False)
@@ -992,7 +997,38 @@ def validate_megatron_cfg(cfg: DictConfig) -> DictConfig:
         cfg.megatron.ckpt_fully_parallel_save = cfg.megatron.get(
             "ckpt_fully_parallel_save", False
         )
+        cfg.megatron.ckpt_fully_parallel_save_process_group = cfg.megatron.get(
+            "ckpt_fully_parallel_save_process_group", "dp"
+        )
+        assert cfg.megatron.ckpt_fully_parallel_save_process_group in (
+            "dp",
+            "ep_dp",
+        ), (
+            "Expected megatron.ckpt_fully_parallel_save_process_group to be "
+            f"'dp' or 'ep_dp', got {cfg.megatron.ckpt_fully_parallel_save_process_group!r}."
+        )
+        cfg.megatron.ckpt_fully_parallel_load_process_group = cfg.megatron.get(
+            "ckpt_fully_parallel_load_process_group", "dp"
+        )
+        cfg.megatron.ckpt_fully_parallel_load_exchange_algo = cfg.megatron.get(
+            "ckpt_fully_parallel_load_exchange_algo", "broadcast"
+        )
+        cfg.megatron.dist_ckpt_strictness = cfg.megatron.get(
+            "dist_ckpt_strictness", "assume_ok_unexpected"
+        )
         cfg.megatron.ckpt_format = cfg.megatron.get("ckpt_format", "torch")
+        if cfg.megatron.async_save:
+            assert cfg.megatron.use_dist_ckpt and cfg.megatron.ckpt_format in (
+                "torch_dist",
+                "torch_dcp",
+                "fsdp_dtensor",
+            ), (
+                "megatron.async_save requires megatron.use_dist_ckpt=True and "
+                "megatron.ckpt_format in ('torch_dist', 'torch_dcp', 'fsdp_dtensor'), "
+                f"got use_dist_ckpt={cfg.megatron.use_dist_ckpt!r}, "
+                f"ckpt_format={cfg.megatron.ckpt_format!r}."
+            )
+        cfg.megatron.save_hf_ckpt = cfg.megatron.get("save_hf_ckpt", True)
         cfg.megatron.ckpt_convert_format = cfg.megatron.get(
             "ckpt_convert_format", None
         )  # choices=[None, 'torch', 'torch_dist', 'zarr']
@@ -3644,6 +3680,13 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
                     f"got {max_ckpt_to_keep!r}."
                 )
         cfg.runner.max_ckpt_to_keep = max_ckpt_to_keep
+        enable_per_step_save = cfg.runner.get("enable_per_step_save", False)
+        if not isinstance(enable_per_step_save, bool):
+            raise ValueError(
+                "runner.enable_per_step_save must be a boolean, "
+                f"got {enable_per_step_save!r}."
+            )
+        cfg.runner.enable_per_step_save = enable_per_step_save
         profiling_cfg = cfg.cluster.get("profiling", None)
         if profiling_cfg is not None and bool(profiling_cfg.get("enabled", True)):
             if not profiling_cfg.get("output_dir", None):

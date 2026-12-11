@@ -292,8 +292,7 @@ class AgentRunner(ReasoningRunner):
                             run_time_exceeded=run_time_exceeded,
                         )
 
-                        if save_model:
-                            self._save_checkpoint()
+                        self._maybe_save_checkpoint(save_model)
 
                     time_metrics = self.timer.consume_durations()
                     time_metrics.update(training_times)
@@ -330,9 +329,11 @@ class AgentRunner(ReasoningRunner):
                     global_pbar.update(1)
 
                     if is_train_end or run_time_exceeded:
+                        self._checkpoint_manager.close()
                         self._stop_rollouts()
                         return
 
+            self._checkpoint_manager.close()
             self._stop_rollouts()
         finally:
             for tool_worker in self.tool_workers:

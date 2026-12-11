@@ -226,13 +226,34 @@ class MegatronWorker(MegatronModelManager, Worker):
             self.onload_megatron_optimizer()
 
     def _offload_weight_and_optimizer(self):
+        self.offload_weight_and_optimizer()
+
+    def offload_weight_and_optimizer(
+        self,
+        offload_weight: bool = True,
+        offload_optimizer: bool = True,
+        offload_grad: bool = True,
+    ) -> None:
+        """Offload configured model weights, gradients, and optimizer states to CPU."""
         if not self.is_running:
             return
         with self.device_lock:
-            if self.offload_weight:
-                self.offload_model_weights_and_grad(offload_grad=self.offload_grad)
-            if self.offload_optimizer:
+            if offload_weight or offload_grad:
+                self.offload_model_weights_and_grad(
+                    offload_grad=offload_grad and self.offload_grad,
+                    offload_weight=offload_weight and self.offload_weight,
+                )
+            if offload_optimizer and self.offload_optimizer:
                 self.offload_megatron_optimizer()
+
+    def _should_use_cpu_offload_buffer(self) -> tuple[bool, bool]:
+        """Reuse RLinf's CPU offload buffers only when this worker offloads to CPU."""
+        if (
+            self.placement_mode == PlacementMode.COLLOCATED
+            or self.use_pre_process_policy
+        ):
+            return bool(self.offload_weight), bool(self.offload_optimizer)
+        return False, False
 
     # will be overrided in subclasses
     def init_worker_customize(self):
@@ -273,9 +294,12 @@ class MegatronWorker(MegatronModelManager, Worker):
             )
             self._setup_inference_weight_dst_ranks()
 
-        # offload weights and optimizers after initialization if offload is enabled
-        # this is necessary if actor and critic are colocated
-        self._offload_weight_and_optimizer()
+        # Offload after init only when GPUs are shared with rollout or critic.
+        if (
+            self.placement_mode == PlacementMode.COLLOCATED
+            or self.use_pre_process_policy
+        ):
+            self.offload_weight_and_optimizer()
         torch.distributed.barrier()
 
     def get_batch(
@@ -701,7 +725,6 @@ class MegatronWorker(MegatronModelManager, Worker):
         self,
         input_channel: Channel,
         output_channel: Channel | None = None,
-        do_offload: bool = True,
         compute_rollout_metrics: bool = True,
     ):
         """Run the training loop."""
@@ -807,10 +830,6 @@ class MegatronWorker(MegatronModelManager, Worker):
 
         if output_channel is not None:
             self.put_result(rollout_result, output_channel)
-
-        if do_offload:
-            # this is training, so we offload both weights and optimizer states
-            self._offload_weight_and_optimizer()
 
         return rollout_metrics, training_metrics_list
 
@@ -1107,6 +1126,7 @@ class MegatronWorker(MegatronModelManager, Worker):
             self.is_running = True
         else:
             self.is_running = False
+        self._cpu_staging.invalidate()
 
     def broadcast_obj(self, obj):
         parallel_state.global_barrier_by_gloo()

@@ -410,13 +410,31 @@ class FSDPModelManager:
         if self.ema is not None:
             self.ema.load_checkpoint(self.model, load_path)
 
-    def save_checkpoint(self, save_path: str, step: int = 0) -> None:
+    def poll_async_checkpoint(self) -> bool:
+        """Return True because FSDP checkpoints finish synchronously."""
+        return True
+
+    def finalize_async_checkpoint(
+        self, blocking: bool = True, terminate: bool = False
+    ) -> bool:
+        """Return True because FSDP checkpoints finish synchronously."""
+        return True
+
+    def save_checkpoint(
+        self, save_path: str, step: int = 0, is_temporary: bool = False
+    ) -> bool:
         """
         Save checkpoint to local path.
         Every rank will save its own model and optim shard.
 
         Args:
             save_path: the directory to save checkpoint.
+            step: current training step.
+            is_temporary: whether this checkpoint is a temporary per-step save
+                (skips exporting full unsharded weights).
+
+        Returns:
+            False because FSDP checkpoints complete synchronously.
         """
         restore_weight_offload = self.is_weight_offloaded
         restore_optimizer_offload = self.is_optimizer_offloaded
@@ -427,8 +445,9 @@ class FSDPModelManager:
             self.load_optimizer(self.device)
 
         try:
-            save_full_model_weights = self._cfg.fsdp_config.get(
-                "save_full_model_weights", True
+            save_full_model_weights = (
+                self._cfg.fsdp_config.get("save_full_model_weights", True)
+                and not is_temporary
             )
             self._strategy.save_checkpoint(
                 self.model,
@@ -449,6 +468,7 @@ class FSDPModelManager:
                 self.offload_param_and_grad()
             if restore_optimizer_offload:
                 self.offload_optimizer()
+        return False
 
     def offload_param_and_grad(self, offload_grad: bool = False) -> None:
         """
