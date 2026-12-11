@@ -4833,9 +4833,27 @@ def test_count_valid_tokens_and_microbatch_loss_context_modes():
 
     assert _ctx(seq_mean_token_mean, global_valid_tokens=_fail).mode == "packed_row_sum"
     assert (
-        _ctx(seq_mean_token_mean, dyn=False, global_valid_tokens=_fail).mode
+        build_microbatch_loss_context(
+            seq_mean_token_mean,
+            enable_dynamic_batch_size=False,
+            num_microbatches=4,
+            num_rows=4,
+            global_valid_tokens=_fail,
+        ).mode
         == "passthrough"
     )
+    static_seq_ctx = _ctx(seq_mean_token_mean, dyn=False, global_valid_tokens=_fail)
+    assert static_seq_ctx.mode == "packed_row_sum"
+    # Static mbs=2 under seq-mean-token-mean with a padded row matches mbs=1 (1.75).
+    pad_vals = torch.tensor([[1.0], [2.0], [4.0], [999.0]])
+    pad_mask = torch.tensor([[True], [True], [True], [False]])
+    mb_losses = [
+        static_seq_ctx.scale_loss_and_metrics(
+            static_seq_ctx.agg_func(pad_vals[s], pad_mask[s]), {}, pad_mask[s]
+        )
+        for s in (slice(0, 2), slice(2, 4))
+    ]
+    assert torch.stack(mb_losses).mean().item() == pytest.approx(1.75)
     assert (
         build_microbatch_loss_context(
             masked_mean,
@@ -4852,17 +4870,18 @@ def test_count_valid_tokens_and_microbatch_loss_context_modes():
         == "packed_row_sum"
     )
     assert _ctx(dyn=False, num_rows=0, global_valid_tokens=_fail).mode == "passthrough"
-    assert (
-        build_microbatch_loss_context(
-            masked_mean,
-            enable_dynamic_batch_size=False,
-            num_microbatches=1,
-            num_rows=4,
-            global_valid_tokens=_fail,
-            dp_world_size=1,
-        ).mode
-        == "passthrough"
-    )
+    for dyn_1mb in (False, True):
+        assert (
+            build_microbatch_loss_context(
+                masked_mean,
+                enable_dynamic_batch_size=dyn_1mb,
+                num_microbatches=1,
+                num_rows=4,
+                global_valid_tokens=_fail,
+                dp_world_size=1,
+            ).mode
+            == "passthrough"
+        )
     with pytest.raises(ValueError, match="token-mean"):
         _ctx(seq_mean_token_mean, use_valid_token_scale=True, global_valid_tokens=_fail)
 

@@ -659,8 +659,9 @@ class MicrobatchLossContext:
 
     - ``"packed_row_sum"``: reduce each sequence independently via
       :func:`get_packed_row_sum_agg_func` and rescale loss and loss metrics by
-      ``num_microbatches / num_rows`` (matches ``mbs=1`` across both dynamic
-      packing and static ``micro_batch_size > 1`` when ``preserve_row_mean=True``).
+      ``num_microbatches / num_rows`` (matches ``mbs=1`` across dynamic packing
+      and static ``micro_batch_size > 1`` for ``seq-mean-*`` or
+      ``preserve_row_mean=True``).
     - ``"token_mean"``: rescale loss and loss metrics by
       ``mask.bool().sum() / global_valid_tokens * dp_world_size * num_microbatches``
       so ``token-mean`` objectives stay unbiased and invariant across static
@@ -771,26 +772,28 @@ def build_microbatch_loss_context(
             dp_world_size=dp_world_size,
             weight_token_metrics=weight_token_metrics,
         )
-    if (
-        num_rows > 0
-        and (num_microbatches > 1 or dp_world_size > 1)
-        and loss_agg_func is masked_mean
-        and not preserve_row_mean
-    ):
+    if num_rows > 0 and loss_agg_func is masked_mean and not preserve_row_mean:
+        if num_microbatches > 1 or dp_world_size > 1:
+            return MicrobatchLossContext(
+                agg_func=loss_agg_func,
+                mode="token_mean",
+                num_microbatches=num_microbatches,
+                num_rows=num_rows,
+                global_valid_tokens=_resolve_global_valid_tokens(
+                    global_valid_tokens, "Token-mean normalization"
+                ),
+                dp_world_size=dp_world_size,
+                weight_token_metrics=weight_token_metrics,
+            )
         return MicrobatchLossContext(
             agg_func=loss_agg_func,
-            mode="token_mean",
+            mode="passthrough",
             num_microbatches=num_microbatches,
             num_rows=num_rows,
-            global_valid_tokens=_resolve_global_valid_tokens(
-                global_valid_tokens, "Token-mean normalization"
-            ),
             dp_world_size=dp_world_size,
             weight_token_metrics=weight_token_metrics,
         )
-    if (
-        enable_dynamic_batch_size or (preserve_row_mean and num_rows > num_microbatches)
-    ) and num_rows > 0:
+    if (enable_dynamic_batch_size or num_rows > num_microbatches) and num_rows > 0:
         packed_agg_func = get_packed_row_sum_agg_func(loss_agg_func)
         if packed_agg_func is not None:
             return MicrobatchLossContext(

@@ -3798,17 +3798,24 @@ def test_megatron_single_turn_actor_dynamic_batch(
     pytest.importorskip("megatron.training")
     base_weight, st_batch = _default_st_megatron_case()
 
-    def _run(dynamic: bool, mbs: int):
+    def _run(
+        dynamic: bool,
+        mbs: int,
+        *,
+        batch_data: dict = st_batch,
+        max_tokens_per_mbs: int = 18,
+    ):
         actor, model = _make_single_turn_megatron_actor(
             base_weight,
             agg_name,
             dynamic,
             mbs,
+            max_tokens_per_mbs=max_tokens_per_mbs,
             use_valid_token_scale=use_valid_token_scale,
             calculate_entropy=True,
             kl_beta=0.1,
         )
-        m = actor.run_forward_backward(_clone_batch(st_batch), forward_only=False)
+        m = actor.run_forward_backward(_clone_batch(batch_data), forward_only=False)
         return m, model.output_layer.weight.grad, actor.num_microbatches
 
     with _megatron_single_rank_env(tmp_path, "st_actor_pg"):
@@ -3821,6 +3828,22 @@ def test_megatron_single_turn_actor_dynamic_batch(
         if agg_name == "token-mean" and dyn_mbs == 1 and not use_valid_token_scale:
             full_m, full_g, _ = _run(False, 4)
             _assert_mg_parity(ref_m, full_m, ref_g, full_g, _MG_ACTOR_METRIC_KEYS)
+            # Single-DP dynamic batch packing into 1 MB must stay token-mean.
+            dyn1_m, dyn1_g, dyn1_cnt = _run(True, 1, max_tokens_per_mbs=100)
+            assert dyn1_cnt == 1
+            _assert_mg_parity(dyn1_m, full_m, dyn1_g, full_g, _MG_ACTOR_METRIC_KEYS)
+        if agg_name == "seq-mean-token-mean":
+            # Static mbs=2 with a padded empty row must match static mbs=1.
+            padded_batch = _clone_batch(st_batch)
+            padded_batch["response_mask"][3] = False
+            pad_ref_m, pad_ref_g, _ = _run(False, 1, batch_data=padded_batch)
+            pad_mbs2_m, pad_mbs2_g, pad_mbs2_cnt = _run(
+                False, 2, batch_data=padded_batch
+            )
+            assert pad_mbs2_cnt == 2
+            _assert_mg_parity(
+                pad_mbs2_m, pad_ref_m, pad_mbs2_g, pad_ref_g, _MG_ACTOR_METRIC_KEYS
+            )
 
 
 @pytest.mark.parametrize(

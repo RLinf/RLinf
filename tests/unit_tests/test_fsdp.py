@@ -6489,6 +6489,29 @@ def test_fsdp_actor_dynamic_batch_normalization(
             )
             full_m = full_actor.training_step(copy.deepcopy(batch))
             _assert_fsdp_parity(ref_m, full_m, ref_grads, full_grads, st_keys)
+            # Single-DP dynamic batch packing into 1 MB must stay token-mean.
+            dyn1_actor, dyn1_grads = _make_single_turn_fsdp_actor(
+                True, 1, aggregation, False, base_state, max_tokens_per_mbs=100
+            )
+            dyn1_m = dyn1_actor.training_step(copy.deepcopy(batch))
+            assert dyn1_actor.gradient_accumulation == 1
+            _assert_fsdp_parity(dyn1_m, full_m, dyn1_grads, full_grads, st_keys)
+        if aggregation == "seq-mean-token-mean":
+            # Static mbs=2 with a padded empty row must match static mbs=1.
+            padded_batch = copy.deepcopy(batch)
+            padded_batch["response_mask"][3] = False
+            pad_ref_actor, pad_ref_grads = _make_single_turn_fsdp_actor(
+                False, 1, aggregation, False, base_state
+            )
+            pad_mbs2_actor, pad_mbs2_grads = _make_single_turn_fsdp_actor(
+                False, 2, aggregation, False, base_state
+            )
+            pad_ref_m = pad_ref_actor.training_step(copy.deepcopy(padded_batch))
+            pad_mbs2_m = pad_mbs2_actor.training_step(copy.deepcopy(padded_batch))
+            assert pad_mbs2_actor.gradient_accumulation == 2
+            _assert_fsdp_parity(
+                pad_mbs2_m, pad_ref_m, pad_mbs2_grads, pad_ref_grads, st_keys
+            )
 
 
 def test_fsdp_actor_pipeline_iterator_loss_ctx(tmp_path, monkeypatch):
