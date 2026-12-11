@@ -279,28 +279,29 @@ class VLMBaseDataset(Dataset):
 
     def _eager_load_all(self) -> None:
         merged: list[dict[str, Any]] = []
+        indices: list[tuple[str, str, int]] = []
         for path in tqdm(self.data_paths, desc="Loading dataset files", unit="file"):
             fmt = os.path.splitext(path)[1].lower()
+            loaded: list[dict[str, Any]] = []
             if fmt == ".jsonl":
                 with open(path, "r", encoding="utf-8") as f:
-                    merged.extend(json.loads(l) for l in f)
+                    loaded = [json.loads(line) for line in f if line.strip()]
             elif fmt == ".json":
                 with open(path, "r", encoding="utf-8") as f:
                     content = json.load(f)
-                    if isinstance(content, list):
-                        merged.extend(content)
-                    else:
-                        merged.append(content)
+                    loaded = content if isinstance(content, list) else [content]
             elif fmt == ".parquet":
                 try:
-                    merged.extend(pd.read_parquet(path).to_dict(orient="records"))
+                    loaded = pd.read_parquet(path).to_dict(orient="records")
                 except Exception as e:
                     raise RuntimeError(f"Failed to load parquet eagerly: {path}: {e}")
             else:
                 logger.warning(f"Unsupported format {fmt} for path {path}, skipping.")
+            start = len(merged)
+            merged.extend(loaded)
+            indices.extend((path, "eager", start + i) for i in range(len(loaded)))
         self._records = merged
-        # Build indices for consistency
-        self._indices = [("", "eager", i) for i in range(len(self._records))]
+        self._indices = indices
 
     def _build_parquet_rg_bounds(self, pf, path: str) -> list[tuple[int, int, int]]:
         """Build and cache row-group boundaries for a parquet file."""
@@ -324,7 +325,8 @@ class VLMBaseDataset(Dataset):
                 with open(path, "rb") as fb:
                     pos = 0
                     for line in fb:
-                        offsets.append(pos)
+                        if line.strip():
+                            offsets.append(pos)
                         pos += len(line)
                 self._indices.extend((path, "jsonl", off) for off in offsets)
             elif fmt == ".json":

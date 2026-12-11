@@ -8265,3 +8265,1252 @@ def test_collect_launcher_sigint(tmp_path):
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)
             proc.wait(timeout=10)
+
+
+def _supervised_spans(label_mask: torch.Tensor) -> list[tuple[int, int]]:
+    """Return contiguous (start, end) spans where label_mask is False (supervised)."""
+    sup = (~label_mask).tolist()
+    spans: list[tuple[int, int]] = []
+    start: int | None = None
+    for idx, flag in enumerate(sup):
+        if flag and start is None:
+            start = idx
+        elif not flag and start is not None:
+            spans.append((start, idx))
+            start = None
+    if start is not None:
+        spans.append((start, len(sup)))
+    return spans
+
+
+class _FakeVlmSftTokenizer:
+    eos_token_id = 2
+    pad_token_id = 0
+    bos_token_id = 1
+
+    def __init__(
+        self,
+        *,
+        emit_assistant_masks: bool = True,
+        supports_reasoning_content: bool = True,
+        supports_last_query_thinking: bool = False,
+        always_emit_think_after_last_query: bool = False,
+        chat_template_dict: bool = False,
+        add_bos_token: bool = False,
+    ):
+        self.emit_assistant_masks = emit_assistant_masks
+        self.supports_last_query_thinking = supports_last_query_thinking
+        self.always_emit_think_after_last_query = always_emit_think_after_last_query
+        self.add_bos_token = add_bos_token
+        tmpl = (
+            "{{ message.reasoning_content }}"
+            if supports_reasoning_content
+            else "{{ message.content }}"
+        )
+        self.chat_template = {"default": tmpl} if chat_template_dict else tmpl
+
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+        toks = [10 + (ord(ch) % 50) for ch in text]
+        if add_special_tokens and self.add_bos_token:
+            return [self.bos_token_id] + toks
+        return toks
+
+    def convert_tokens_to_ids(self, token: str) -> int:
+        if token == "<|image_pad|>":
+            return 248056
+        if token == "<|im_end|>":
+            return self.eos_token_id
+        return -1
+
+    def apply_chat_template(
+        self,
+        messages,
+        tokenize: bool = False,
+        add_generation_prompt: bool = False,
+        return_dict: bool = False,
+        return_assistant_tokens_mask: bool = False,
+        **kwargs,
+    ):
+        ids: list[int] = []
+        asst_mask: list[int] = []
+        tmpl = self.chat_template
+        tmpl_str = tmpl["default"] if isinstance(tmpl, dict) else tmpl
+        last_query_idx = -1
+        for i, msg in enumerate(messages):
+            if msg["role"] == "user":
+                last_query_idx = i
+
+        for i, msg in enumerate(messages):
+            role = msg["role"]
+            content = msg.get("content", "")
+            ids.append(100 if role == "user" else (101 if role == "assistant" else 102))
+            asst_mask.append(0)
+            if role == "assistant":
+                reasoning = msg.get("reasoning_content", "")
+                if "reasoning_content" in tmpl_str and (
+                    reasoning
+                    or (self.always_emit_think_after_last_query and i > last_query_idx)
+                ):
+                    # Mimic Qwen3 / Qwen3.5 templates: only render reasoning after last_query_index.
+                    if not self.supports_last_query_thinking or i > last_query_idx:
+                        r_toks = (
+                            [103]
+                            + self.encode(reasoning, add_special_tokens=False)
+                            + [104]
+                            if (
+                                self.supports_last_query_thinking
+                                or self.always_emit_think_after_last_query
+                            )
+                            else self.encode(reasoning, add_special_tokens=False)
+                        )
+                        ids.extend(r_toks)
+                        asst_mask.extend([1] * len(r_toks))
+                text = (
+                    content
+                    if isinstance(content, str)
+                    else "".join(
+                        c.get("text", "") for c in content if isinstance(c, dict)
+                    )
+                )
+                t_toks = self.encode(text, add_special_tokens=False) + [
+                    self.eos_token_id
+                ]
+                ids.extend(t_toks)
+                asst_mask.extend([1] * len(t_toks))
+            else:
+                if isinstance(content, list):
+                    for item in content:
+                        if item.get("type") == "image":
+                            ids.append(248056)
+                            asst_mask.append(0)
+                        elif "text" in item:
+                            t_toks = self.encode(item["text"], add_special_tokens=False)
+                            ids.extend(t_toks)
+                            asst_mask.extend([0] * len(t_toks))
+                else:
+                    t_toks = self.encode(str(content), add_special_tokens=False)
+                    ids.extend(t_toks)
+                    asst_mask.extend([0] * len(t_toks))
+        if add_generation_prompt:
+            ids.append(101)
+            asst_mask.append(0)
+            if self.supports_last_query_thinking and kwargs.get(
+                "enable_thinking", True
+            ):
+                # Mimic Qwen3/3.5 generation prompt appending <think>\n (token 103).
+                ids.append(103)
+                asst_mask.append(0)
+        if not return_dict:
+            return ids
+        out = {"input_ids": ids}
+        if return_assistant_tokens_mask and self.emit_assistant_masks:
+            out["assistant_masks"] = asst_mask
+        return out
+
+
+class _FakeVlmSftProcessor:
+    """Minimal processor mimicking HF ProcessorMixin with 1->4 image pad expansion."""
+
+    image_token_id = 248056
+
+    def __init__(
+        self,
+        *,
+        emit_assistant_masks: bool = True,
+        supports_reasoning_content: bool = True,
+        supports_last_query_thinking: bool = False,
+        always_emit_think_after_last_query: bool = False,
+        chat_template_dict: bool = False,
+        require_block_content: bool = True,
+        emit_mm_token_type_ids: bool = True,
+        emit_token_type_ids: bool = True,
+        force_two_step: bool = False,
+        drop_vision_in_single_step: bool = False,
+        add_bos_token: bool = False,
+    ):
+        self.tokenizer = _FakeVlmSftTokenizer(
+            emit_assistant_masks=emit_assistant_masks,
+            supports_reasoning_content=supports_reasoning_content,
+            supports_last_query_thinking=supports_last_query_thinking,
+            always_emit_think_after_last_query=always_emit_think_after_last_query,
+            chat_template_dict=chat_template_dict,
+            add_bos_token=add_bos_token,
+        )
+        self.chat_template = self.tokenizer.chat_template
+        self.emit_assistant_masks = emit_assistant_masks
+        self.require_block_content = require_block_content
+        self.emit_mm_token_type_ids = emit_mm_token_type_ids
+        self.emit_token_type_ids = emit_token_type_ids
+        self.force_two_step = force_two_step
+        self.drop_vision_in_single_step = drop_vision_in_single_step
+        self.calls: list[dict] = []
+        self.two_step_calls: list[dict] = []
+
+    def apply_chat_template(
+        self,
+        messages,
+        tokenize: bool = False,
+        add_generation_prompt: bool = False,
+        return_dict: bool = False,
+        return_tensors: str | None = None,
+        return_assistant_tokens_mask: bool = False,
+        **kwargs,
+    ):
+        if tokenize and self.force_two_step:
+            raise TypeError("return_dict/tokenize unsupported in legacy processor")
+        self.calls.append(
+            {
+                "messages": messages,
+                "tokenize": tokenize,
+                "add_generation_prompt": add_generation_prompt,
+                "return_assistant_tokens_mask": return_assistant_tokens_mask,
+                "kwargs": kwargs,
+            }
+        )
+        if (
+            isinstance(messages, list)
+            and len(messages) == 1
+            and isinstance(messages[0], (list, tuple))
+        ):
+            text = self._render_text(list(messages[0]), add_generation_prompt)
+            return [text]
+
+        if not tokenize:
+            return self._render_text(messages, add_generation_prompt)
+
+        # Mimic transformers ProcessorMixin scanning content_block["type"].
+        if self.require_block_content:
+            for msg in messages:
+                for block in msg["content"]:
+                    _ = block["type"]
+
+        raw = self.tokenizer.apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=add_generation_prompt,
+            return_dict=True,
+            return_assistant_tokens_mask=return_assistant_tokens_mask,
+            **kwargs,
+        )
+        raw_ids = raw["input_ids"]
+        images = [
+            item["image"]
+            for msg in messages
+            if isinstance(msg.get("content"), list)
+            for item in msg["content"]
+            if isinstance(item, dict) and item.get("type") == "image"
+        ]
+        # Post-expansion: expand each 248056 placeholder into 4 vision pad tokens.
+        ids: list[int] = []
+        mm_types: list[int] = []
+        for tok in raw_ids:
+            if tok == self.image_token_id:
+                ids.extend([self.image_token_id] * 4)
+                mm_types.extend([1] * 4)
+            else:
+                ids.append(tok)
+                mm_types.append(0)
+
+        out = {
+            "input_ids": torch.tensor([ids], dtype=torch.long),
+            "attention_mask": torch.ones((1, len(ids)), dtype=torch.long),
+        }
+        if self.emit_mm_token_type_ids:
+            out["mm_token_type_ids"] = torch.tensor([mm_types], dtype=torch.long)
+        if self.emit_token_type_ids:
+            # Mimic HF Qwen3VLProcessor emitting token_type_ids on return_dict=True.
+            out["token_type_ids"] = torch.zeros((1, len(ids)), dtype=torch.long)
+        if images and not self.drop_vision_in_single_step:
+            out["pixel_values"] = torch.randn(4 * len(images), 16)
+            out["image_grid_thw"] = torch.tensor(
+                [[1, 2, 2] for _ in images], dtype=torch.long
+            )
+        if return_assistant_tokens_mask and self.emit_assistant_masks:
+            # Deliberately mimic transformers 5.6.1 bug if caller relies on it with images.
+            out["assistant_masks"] = torch.tensor(
+                [raw["assistant_masks"] + [0] * (len(ids) - len(raw_ids))],
+                dtype=torch.long,
+            )
+        return out
+
+    def _render_text(self, messages: list[dict], add_generation_prompt: bool) -> str:
+        raw_ids = self.tokenizer.apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=add_generation_prompt,
+            return_dict=False,
+        )
+        return ",".join(str(tok) for tok in raw_ids)
+
+    def __call__(
+        self,
+        text,
+        images=None,
+        return_tensors="pt",
+        padding=True,
+        add_special_tokens: bool = True,
+    ):
+        self.two_step_calls.append(
+            {"text": text, "images": images, "add_special_tokens": add_special_tokens}
+        )
+        s = text[0]
+        raw_ids = [int(tok) for tok in s.split(",") if tok]
+        ids: list[int] = (
+            [self.tokenizer.bos_token_id]
+            if (add_special_tokens and self.tokenizer.add_bos_token)
+            else []
+        )
+        mm_types: list[int] = [0] * len(ids)
+        for tok in raw_ids:
+            if tok == self.image_token_id:
+                ids.extend([self.image_token_id] * 4)
+                mm_types.extend([1] * 4)
+            else:
+                ids.append(tok)
+                mm_types.append(0)
+        out = {
+            "input_ids": torch.tensor([ids], dtype=torch.long),
+            "attention_mask": torch.ones((1, len(ids)), dtype=torch.long),
+        }
+        if self.emit_mm_token_type_ids:
+            out["mm_token_type_ids"] = torch.tensor([mm_types], dtype=torch.long)
+        if self.emit_token_type_ids:
+            out["token_type_ids"] = torch.zeros((1, len(ids)), dtype=torch.long)
+        if images:
+            out["pixel_values"] = torch.randn(4 * len(images), 16)
+            out["image_grid_thw"] = torch.tensor(
+                [[1, 2, 2] for _ in images], dtype=torch.long
+            )
+        return out
+
+
+def _make_vlm_sft_cfg(
+    data_path: str | list[str],
+    *,
+    eval_mode: str = "loss",
+    max_prompt_length: int = 2048,
+):
+    return OmegaConf.create(
+        {
+            "data": {
+                "type": "vlm",
+                "dataset_name": "multimodal_sft",
+                "use_chat_template": True,
+                "train_data_paths": data_path,
+                "data_root": None,
+                "prompt_key": "prompt",
+                "response_key": "response",
+                "answer_key": "answer",
+                "choice_key": "choices",
+                "image_keys": ["images", "image"],
+                "enable_thinking": True,
+                "reasoning_effort": "low",
+                "max_prompt_length": max_prompt_length,
+                "lazy_loading": True,
+            },
+            "actor": {
+                "eval_mode": eval_mode,
+                "model": {
+                    "model_type": "qwen3_8",
+                    "model_path": "/nonexistent/qwen3_8",
+                    "trust_remote_code": True,
+                },
+            },
+        }
+    )
+
+
+def test_multimodal_sft_dataset_supports_multiturn_sharegpt_and_qa(tmp_path):
+    from rlinf.data.datasets.vlm import MultimodalSFTDataset, collate_fn
+
+    img1_path = tmp_path / "cam1.png"
+    img2_path = tmp_path / "cam2.png"
+    Image.new("RGB", (32, 32), color=(255, 0, 0)).save(img1_path)
+    Image.new("RGB", (32, 32), color=(0, 255, 0)).save(img2_path)
+
+    records = [
+        {
+            "messages": [
+                {"role": "system", "content": "Be precise."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "image": "cam1.png"},
+                        {"type": "text", "text": "Step 1?"},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": "Move left.",
+                    "reasoning_content": "Target is left.",
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "image": str(img2_path)},
+                        {"type": "text", "text": "Step 2?"},
+                    ],
+                },
+                {"role": "assistant", "content": "Grasp."},
+            ]
+        },
+        {
+            "conversations": [
+                {"from": "human", "value": "<image>\nWhat color?"},
+                {"from": "gpt", "value": "<think>Look closely</think>\nRed"},
+            ],
+            "images": ["cam1.png"],
+        },
+        {
+            "prompt": "Pick one.",
+            "choices": ["cube", "mug"],
+            "response": 1,
+        },
+    ]
+    jsonl_path = tmp_path / "train.jsonl"
+    jsonl_path.write_text("\n".join(json.dumps(r) for r in records) + "\n\n")
+
+    cfg = _make_vlm_sft_cfg(str(jsonl_path))
+    tok = _FakeVlmSftTokenizer()
+    ds = MultimodalSFTDataset(str(jsonl_path), cfg, tok, eval_dataset=False)
+    proc = _FakeVlmSftProcessor(emit_assistant_masks=True)
+    ds._processor = proc
+
+    items = [ds[0], ds[1], ds[2]]
+    assert len(items) == 3
+
+    # Verify thinking kwargs were forwarded and PIL objects are NOT stored on SftDatasetItem.
+    assert proc.calls[0]["kwargs"]["enable_thinking"] is True
+    assert proc.calls[0]["kwargs"]["reasoning_effort"] == "low"
+    for it in items:
+        assert it.image_data is None
+        assert it.prompt_text is None
+
+    # Multi-turn item supervises BOTH assistant turns with exact token IDs and zero image_pad supervision.
+    assert items[0].multi_modal_inputs["image_grid_thw"].shape == (2, 3)
+    assert items[0].multi_modal_inputs["pixel_values"].shape == (8, 16)
+    img_positions = items[0].prompt == _FakeVlmSftProcessor.image_token_id
+    assert int(img_positions.sum().item()) == 8
+    assert bool(items[0].label_mask[img_positions].all())
+    assert items[0].answer == "Grasp."
+
+    spans = _supervised_spans(items[0].label_mask)
+    assert len(spans) == 2
+    assert items[0].prompt[spans[0][0] : spans[0][1]].tolist() == (
+        tok.encode("Target is left.") + tok.encode("Move left.") + [tok.eos_token_id]
+    )
+    assert items[0].prompt[spans[1][0] : spans[1][1]].tolist() == (
+        tok.encode("Grasp.") + [tok.eos_token_id]
+    )
+
+    # ShareGPT and QA choices+index formatting.
+    assert items[1].multi_modal_inputs["image_grid_thw"].shape == (1, 3)
+    assert items[1].answer == "Red"
+    assert items[2].answer == "B. mug"
+    assert "pixel_values" not in items[2].multi_modal_inputs
+
+    # Exercise collate_fn mixed-modal mm_token_type_ids when text-only sample omits it.
+    items[2].multi_modal_inputs.pop("mm_token_type_ids", None)
+    batch = collate_fn(items)
+    assert batch["prompt"].shape[0] == 3
+    assert batch["attention_mask"].shape == batch["prompt"].shape
+    assert batch["label_mask"].shape == batch["prompt"].shape
+    assert (
+        batch["multi_modal_inputs"]["mm_token_type_ids"].shape == batch["prompt"].shape
+    )
+    assert int(batch["multi_modal_inputs"]["mm_token_type_ids"][2].sum().item()) == 0
+    assert len(batch["multi_modal_inputs"]["pixel_values"]) == 2
+    assert batch["multi_modal_inputs"]["image_grid_thw"].shape == (3, 3)
+
+
+def test_multimodal_sft_multiturn_masks_without_generation_tags_and_thinking_template(
+    tmp_path,
+):
+    from rlinf.data.datasets.vlm import MultimodalSFTDataset
+
+    img1 = tmp_path / "img1.png"
+    img2 = tmp_path / "img2.png"
+    Image.new("RGB", (16, 16), color=(10, 20, 30)).save(img1)
+    Image.new("RGB", (16, 16), color=(30, 20, 10)).save(img2)
+
+    record = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": "img1.png"},
+                    {"type": "text", "text": "T1"},
+                ],
+            },
+            {"role": "assistant", "content": "<think>Think 1</think>\nMove left."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": "img2.png"},
+                    {"type": "text", "text": "T2"},
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": "Grasp.",
+                "reasoning_content": "Think 2",
+            },
+        ]
+    }
+    jsonl_path = tmp_path / "qwen3vl.jsonl"
+    jsonl_path.write_text(json.dumps(record) + "\n")
+    cfg = _make_vlm_sft_cfg(str(jsonl_path))
+
+    # 1. Qwen2.5-VL / Qwen3-VL: no {% generation %} and no reasoning_content support.
+    tok_plain = _FakeVlmSftTokenizer(
+        emit_assistant_masks=False, supports_reasoning_content=False
+    )
+    ds_plain = MultimodalSFTDataset(str(jsonl_path), cfg, tok_plain, eval_dataset=False)
+    proc_plain = _FakeVlmSftProcessor(
+        emit_assistant_masks=False, supports_reasoning_content=False
+    )
+    ds_plain._processor = proc_plain
+    item_plain = ds_plain[0]
+
+    sent_msgs = proc_plain.calls[0]["messages"]
+    assert "<think>Think 1</think>" in sent_msgs[1]["content"][0]["text"]
+    assert "reasoning_content" not in sent_msgs[1]
+    assert sent_msgs[3]["content"][0]["text"] == "<think>\nThink 2\n</think>\nGrasp."
+    assert "reasoning_content" not in sent_msgs[3]
+
+    img_positions = item_plain.prompt == _FakeVlmSftProcessor.image_token_id
+    assert bool(item_plain.label_mask[img_positions].all())
+    spans_plain = _supervised_spans(item_plain.label_mask)
+    assert len(spans_plain) == 2
+    assert item_plain.prompt[spans_plain[0][0] : spans_plain[0][1]].tolist() == (
+        tok_plain.encode("<think>Think 1</think>\nMove left.")
+        + [tok_plain.eos_token_id]
+    )
+    assert item_plain.prompt[spans_plain[1][0] : spans_plain[1][1]].tolist() == (
+        tok_plain.encode("<think>\nThink 2\n</think>\nGrasp.")
+        + [tok_plain.eos_token_id]
+    )
+
+    # 2. Qwen3 / Qwen3.5 thinking template with last_query_index and NO {% generation %} tags:
+    # earlier turn omits <think>, final turn renders <think>...</think>, and BOTH must be supervised.
+    tok_think = _FakeVlmSftTokenizer(
+        emit_assistant_masks=False,
+        supports_reasoning_content=True,
+        supports_last_query_thinking=True,
+    )
+    ds_think = MultimodalSFTDataset(str(jsonl_path), cfg, tok_think, eval_dataset=False)
+    proc_think = _FakeVlmSftProcessor(
+        emit_assistant_masks=False,
+        supports_reasoning_content=True,
+        supports_last_query_thinking=True,
+    )
+    ds_think._processor = proc_think
+    item_think = ds_think[0]
+
+    spans_think = _supervised_spans(item_think.label_mask)
+    assert len(spans_think) == 2
+    assert item_think.prompt[spans_think[0][0] : spans_think[0][1]].tolist() == (
+        tok_think.encode("Move left.") + [tok_think.eos_token_id]
+    )
+    assert item_think.prompt[spans_think[1][0] : spans_think[1][1]].tolist() == (
+        [103]
+        + tok_think.encode("Think 2")
+        + [104]
+        + tok_think.encode("Grasp.")
+        + [tok_think.eos_token_id]
+    )
+
+    # 3. Direct-answer turn on a Qwen3.5-style template that always emits <think></think>
+    # after last_query_index: supervise </think> + answer when enable_thinking=True, and
+    # only answer when enable_thinking=False.
+    direct_path = tmp_path / "direct.jsonl"
+    direct_path.write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {"role": "user", "content": "Say yes."},
+                    {"role": "assistant", "content": "yes"},
+                ]
+            }
+        )
+        + "\n"
+    )
+    for enable_thinking, expected_tokens in (
+        (True, [104] + tok_think.encode("yes") + [tok_think.eos_token_id]),
+        (False, tok_think.encode("yes") + [tok_think.eos_token_id]),
+    ):
+        cfg_dir = _make_vlm_sft_cfg(str(direct_path))
+        cfg_dir.data.enable_thinking = enable_thinking
+        tok_always = _FakeVlmSftTokenizer(
+            emit_assistant_masks=False,
+            supports_reasoning_content=True,
+            always_emit_think_after_last_query=True,
+        )
+        ds_always = MultimodalSFTDataset(
+            str(direct_path), cfg_dir, tok_always, eval_dataset=False
+        )
+        ds_always._processor = _FakeVlmSftProcessor(
+            emit_assistant_masks=False,
+            supports_reasoning_content=True,
+            always_emit_think_after_last_query=True,
+        )
+        it_direct = ds_always[0]
+        spans_direct = _supervised_spans(it_direct.label_mask)
+        assert len(spans_direct) == 1
+        assert (
+            it_direct.prompt[spans_direct[0][0] : spans_direct[0][1]].tolist()
+            == expected_tokens
+        )
+
+    # 4. eval_mode="generate" strips <think>...</think> from item.answer even when
+    # supports_reasoning_content=False (matching vlm_extract_answer).
+    from rlinf.workers.sft.utils import vlm_extract_answer, vlm_normalize_text
+
+    cfg_gen_plain = _make_vlm_sft_cfg(str(jsonl_path), eval_mode="generate")
+    ds_gen_plain = MultimodalSFTDataset(
+        str(jsonl_path), cfg_gen_plain, tok_plain, eval_dataset=True
+    )
+    ds_gen_plain._processor = _FakeVlmSftProcessor(
+        emit_assistant_masks=False, supports_reasoning_content=False
+    )
+    gen_plain_item = ds_gen_plain[0]
+    assert gen_plain_item.answer == "Grasp."
+    assert vlm_normalize_text(
+        vlm_extract_answer("<think>\nThink 2\n</think>\nGrasp.<|im_end|>", "qwen3_vl")
+    ) == vlm_normalize_text(gen_plain_item.answer)
+
+
+def test_multimodal_sft_parquet_arrow_structs_images_and_assistant_edge_cases(
+    tmp_path, monkeypatch
+):
+    import base64
+    from io import BytesIO
+
+    from rlinf.data.datasets.vlm import MultimodalSFTDataset
+
+    data_root = tmp_path / "dataset_root"
+    cwd_dir = tmp_path / "cwd_dir"
+    data_root.mkdir()
+    cwd_dir.mkdir()
+    img_root_path = data_root / "cam1.png"
+    img_cwd_path = cwd_dir / "cam1.png"
+    Image.new("RGB", (16, 16), color=(255, 0, 0)).save(img_root_path)
+    Image.new("RGB", (16, 16), color=(0, 0, 255)).save(img_cwd_path)
+
+    buf = BytesIO()
+    Image.new("RGB", (8, 8), color=(0, 255, 0)).save(buf, format="PNG")
+    data_uri = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode(
+        "ascii"
+    )
+
+    # 1. Arrow/Parquet unified struct schema: text block carries {"image": None} and image_url block carries {"image": None}.
+    arrow_record = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image",
+                        "image": "cam1.png",
+                        "image_url": None,
+                        "text": None,
+                    },
+                    {
+                        "type": "image_url",
+                        "image": None,
+                        "image_url": data_uri,
+                        "text": None,
+                    },
+                    {
+                        "type": "text",
+                        "image": None,
+                        "image_url": None,
+                        "text": "What color?",
+                    },
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": None,
+                "reasoning_content": "Check cameras.",
+                "tool_calls": [{"name": "inspect", "arguments": "{}"}],
+            },
+        ],
+        "images": ["cam1.png"],
+    }
+    # 2. Top-level images with block-list user content (<image> tag inside text block) & ShareGPT None 'from'.
+    block_list_record = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "<image>\nDescribe."}],
+            },
+            {"role": "assistant", "content": "Red."},
+        ],
+        "images": ["cam1.png"],
+    }
+    sharegpt_parquet_record = {
+        "conversations": [
+            {"from": None, "role": "human", "value": "Hi"},
+            {"from": "gpt", "role": None, "value": "Hello"},
+        ]
+    }
+    jsonl_path = tmp_path / "edge.jsonl"
+    jsonl_path.write_text(
+        "\n".join(
+            json.dumps(r)
+            for r in (arrow_record, block_list_record, sharegpt_parquet_record)
+        )
+        + "\n"
+    )
+
+    monkeypatch.chdir(cwd_dir)
+    opened_paths: list[str] = []
+    real_open = Image.open
+
+    def _tracking_open(fp, *args, **kwargs):
+        if isinstance(fp, (str, os.PathLike)):
+            opened_paths.append(str(fp))
+        return real_open(fp, *args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", _tracking_open)
+
+    cfg = _make_vlm_sft_cfg(str(jsonl_path))
+    cfg.data.data_root = str(data_root)
+    tok = _FakeVlmSftTokenizer(chat_template_dict=True)
+    ds = MultimodalSFTDataset(str(jsonl_path), cfg, tok, eval_dataset=False)
+    proc = _FakeVlmSftProcessor(emit_assistant_masks=True, chat_template_dict=True)
+    ds._processor = proc
+
+    item0 = ds[0]
+    # Only inline cam1.png was opened (avoiding top-level double read) AND resolved from data_root, not CWD.
+    assert opened_paths == [str(img_root_path)]
+    assert item0.multi_modal_inputs["image_grid_thw"].shape == (2, 3)
+    sent_asst = proc.calls[0]["messages"][1]
+    assert sent_asst["content"] == [{"type": "text", "text": ""}]
+    assert sent_asst["tool_calls"] == [{"name": "inspect", "arguments": "{}"}]
+    assert item0.answer == ""
+
+    item1 = ds[1]
+    assert item1.multi_modal_inputs["image_grid_thw"].shape == (1, 3)
+    assert int((item1.prompt == _FakeVlmSftProcessor.image_token_id).sum()) == 4
+
+    item2 = ds[2]
+    assert item2.answer == "Hello"
+
+    # 3. Direct np.ndarray RGB image and multi-key image_keys do not crash or drop second camera.
+    cfg_multi = _make_vlm_sft_cfg(str(jsonl_path))
+    cfg_multi.data.image_keys = ["cam_left", "cam_right"]
+    ds_multi = MultimodalSFTDataset(str(jsonl_path), cfg_multi, tok, eval_dataset=False)
+    ds_multi._processor = _FakeVlmSftProcessor(emit_assistant_masks=True)
+    rgb = np.zeros((16, 16, 3), dtype=np.uint8)
+    item_rgb = ds_multi._process_raw_record(
+        {
+            "prompt": "Two cameras.",
+            "response": "ok",
+            "cam_left": rgb,
+            "cam_right": str(img_root_path),
+        },
+        idx=0,
+    )
+    assert item_rgb.multi_modal_inputs["image_grid_thw"].shape == (2, 3)
+
+    # 4. HF standard inline path/url blocks, empty bytes dict fallback, int32 ndarray,
+    # duplicate <think> dedup, empty <think>, custom reasoning_key, ShareGPT list, bool QA,
+    # and unconsumed top-level image rejection.
+    hf_inline_item = ds._process_raw_record(
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "path": "cam1.png"},
+                        {"type": "image", "url": data_uri},
+                        {"type": "text", "text": "Both inline."},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Step A",
+                    "content": "<think>Step A</think>\nFinal A",
+                },
+            ]
+        },
+        idx=10,
+    )
+    assert hf_inline_item.multi_modal_inputs["image_grid_thw"].shape == (2, 3)
+    assert "token_type_ids" not in hf_inline_item.multi_modal_inputs
+    last_sent_asst = proc.calls[-1]["messages"][1]
+    assert last_sent_asst["reasoning_content"] == "Step A"
+    assert last_sent_asst["content"] == [{"type": "text", "text": "Final A"}]
+
+    empty_think_item = ds._process_raw_record(
+        {
+            "messages": [
+                {"role": "user", "content": "Empty think."},
+                {"role": "assistant", "content": "<think>\n\n</think>\nDirect."},
+            ]
+        },
+        idx=11,
+    )
+    assert "reasoning_content" not in proc.calls[-1]["messages"][1]
+    assert empty_think_item.answer == "Direct."
+
+    cfg_custom_rk = _make_vlm_sft_cfg(str(jsonl_path))
+    cfg_custom_rk.data.reasoning_key = "thought"
+    ds_rk = MultimodalSFTDataset(
+        str(jsonl_path), cfg_custom_rk, tok, eval_dataset=False
+    )
+    proc_rk = _FakeVlmSftProcessor(emit_assistant_masks=True)
+    ds_rk._processor = proc_rk
+    ds_rk._process_raw_record(
+        {
+            "messages": [
+                {"role": "user", "content": "Custom key."},
+                {
+                    "role": "assistant",
+                    "thought": "New thought",
+                    "reasoning_content": "Stale thought",
+                    "content": "Done",
+                },
+            ]
+        },
+        idx=12,
+    )
+    assert proc_rk.calls[-1]["messages"][1]["reasoning_content"] == "New thought"
+
+    # ShareGPT structured list content, QA bool response, empty bytes dict -> path, int32 array.
+    sg_item = ds._process_raw_record(
+        {
+            "conversations": [
+                {
+                    "from": "human",
+                    "value": [
+                        {
+                            "type": "image",
+                            "image": {"bytes": b"", "path": str(img_root_path)},
+                        },
+                        {"type": "text", "text": "Structured ShareGPT."},
+                    ],
+                },
+                {"from": "gpt", "value": "Seen."},
+            ]
+        },
+        idx=13,
+    )
+    assert sg_item.multi_modal_inputs["image_grid_thw"].shape == (1, 3)
+
+    bool_item = ds._process_raw_record(
+        {
+            "prompt": "Is mug red?",
+            "choices": ["No", "Yes"],
+            "response": True,
+            "image": np.ones((8, 8, 3), dtype=np.int32),
+        },
+        idx=14,
+    )
+    assert bool_item.answer == "True"
+    sent_int_img = proc.calls[-1]["messages"][0]["content"][0]["image"]
+    assert sent_int_img.getpixel((0, 0)) == (1, 1, 1)
+
+    with pytest.raises(ValueError, match="unconsumed top-level image"):
+        ds._process_raw_record(
+            {
+                "messages": [
+                    {"role": "user", "content": "<image> only one slot"},
+                    {"role": "assistant", "content": "ok"},
+                ],
+                "images": ["cam1.png", "cam1.png"],
+            },
+            idx=15,
+        )
+
+    # 5. Real .parquet file round-trip (when pyarrow is available).
+    try:
+        import pandas as pd
+    except ImportError:
+        pd = None
+    if pd is not None:
+        try:
+            pq_path = tmp_path / "real.parquet"
+            pd.DataFrame(
+                [
+                    {
+                        "prompt": "Parquet QA",
+                        "response": "Yes",
+                        "image": {"bytes": buf.getvalue(), "path": None},
+                    }
+                ]
+            ).to_parquet(pq_path)
+            cfg_pq = _make_vlm_sft_cfg(str(pq_path))
+            ds_pq = MultimodalSFTDataset(str(pq_path), cfg_pq, tok, eval_dataset=False)
+            ds_pq._processor = _FakeVlmSftProcessor(emit_assistant_masks=True)
+            pq_item = ds_pq[0]
+            assert pq_item.answer == "Yes"
+            assert pq_item.multi_modal_inputs["image_grid_thw"].shape == (1, 3)
+        except ImportError:
+            pass
+
+
+def test_multimodal_sft_image_placeholder_roles_eval_modes_and_two_step(tmp_path):
+    from rlinf.data.datasets.vlm import MultimodalSFTDataset
+
+    img = tmp_path / "obs.png"
+    Image.new("RGB", (16, 16), color=(0, 128, 255)).save(img)
+
+    rec_tool = {
+        "messages": [
+            {"role": "system", "content": "Images appear as <image> tags."},
+            {"role": "user", "content": "Inspect camera."},
+            {"role": "tool", "content": "Camera output: <image>", "tool_call_id": "c1"},
+            {"role": "assistant", "content": "Done."},
+        ],
+        "images": ["obs.png"],
+    }
+    rec_asst = {
+        "messages": [
+            {"role": "user", "content": "Describe it."},
+            {"role": "assistant", "content": "The <image> shows blue."},
+        ],
+        "images": ["obs.png"],
+    }
+    jsonl_path = tmp_path / "roles.jsonl"
+    jsonl_path.write_text(json.dumps(rec_tool) + "\n" + json.dumps(rec_asst) + "\n")
+
+    cfg = _make_vlm_sft_cfg(str(jsonl_path), eval_mode="loss")
+    ds = MultimodalSFTDataset(
+        str(jsonl_path), cfg, _FakeVlmSftTokenizer(), eval_dataset=False
+    )
+    proc = _FakeVlmSftProcessor(emit_assistant_masks=True)
+    ds._processor = proc
+
+    item_tool = ds[0]
+    sent_tool = proc.calls[0]["messages"]
+    assert sent_tool[0]["content"] == [
+        {"type": "text", "text": "Images appear as <image> tags."}
+    ]
+    assert sent_tool[2]["tool_call_id"] == "c1"
+    assert any(b.get("type") == "image" for b in sent_tool[2]["content"])
+    assert int((item_tool.prompt == _FakeVlmSftProcessor.image_token_id).sum()) == 4
+    assert "pixel_values" in item_tool.multi_modal_inputs
+
+    item_asst = ds[1]
+    assert int((item_asst.prompt == _FakeVlmSftProcessor.image_token_id).sum()) == 4
+    assert "pixel_values" in item_asst.multi_modal_inputs
+
+    # eval_dataset=True in generate mode emits prompt-only with add_generation_prompt=True.
+    cfg_gen = _make_vlm_sft_cfg(str(jsonl_path), eval_mode="generate")
+    ds_gen = MultimodalSFTDataset(
+        str(jsonl_path), cfg_gen, _FakeVlmSftTokenizer(), eval_dataset=True
+    )
+    proc_gen = _FakeVlmSftProcessor(emit_assistant_masks=True)
+    ds_gen._processor = proc_gen
+    gen_item = ds_gen[0]
+    assert proc_gen.calls[0]["add_generation_prompt"] is True
+    assert gen_item.answer == "Done."
+    assert bool(gen_item.label_mask.all())
+
+    # eval_dataset=True in loss mode supervises assistant tokens.
+    ds_eval_loss = MultimodalSFTDataset(
+        str(jsonl_path), cfg, _FakeVlmSftTokenizer(), eval_dataset=True
+    )
+    ds_eval_loss._processor = _FakeVlmSftProcessor(emit_assistant_masks=True)
+    loss_item = ds_eval_loss[0]
+    assert len(_supervised_spans(loss_item.label_mask)) == 1
+
+    # Two-step processor fallback in BOTH train (with BOS tokenizer alignment) and generate modes,
+    # plus fallback when single-step omits pixel_values despite images being present.
+    for force_two_step, drop_vision in ((True, False), (False, True)):
+        tok_bos = _FakeVlmSftTokenizer(emit_assistant_masks=True, add_bos_token=True)
+        ds_legacy = MultimodalSFTDataset(
+            str(jsonl_path), cfg, tok_bos, eval_dataset=False
+        )
+        proc_legacy = _FakeVlmSftProcessor(
+            emit_assistant_masks=True,
+            force_two_step=force_two_step,
+            drop_vision_in_single_step=drop_vision,
+            add_bos_token=True,
+        )
+        ds_legacy._processor = proc_legacy
+        legacy_item = ds_legacy[0]
+        assert legacy_item.prompt.numel() > 0
+        assert "pixel_values" in legacy_item.multi_modal_inputs
+        assert "token_type_ids" not in legacy_item.multi_modal_inputs
+        assert len(_supervised_spans(legacy_item.label_mask)) == 1
+        assert proc_legacy.two_step_calls[-1]["add_special_tokens"] is False
+
+    # Explicit null eval_mode and trust_remote_code fall back cleanly to defaults.
+    cfg_null = _make_vlm_sft_cfg(str(jsonl_path))
+    cfg_null.actor.eval_mode = None
+    cfg_null.actor.model.trust_remote_code = None
+    ds_null = MultimodalSFTDataset(
+        str(jsonl_path), cfg_null, _FakeVlmSftTokenizer(), eval_dataset=True
+    )
+    assert ds_null.eval_mode == "generate"
+    assert ds_null.trust_remote_code is True
+
+
+def test_multimodal_sft_safe_truncate_and_eager_multifile(tmp_path):
+    from rlinf.data.datasets.vlm import MultimodalSFTDataset
+
+    dir_a = tmp_path / "split_a"
+    dir_b = tmp_path / "split_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    Image.new("RGB", (8, 8), color=(255, 0, 0)).save(dir_a / "a.png")
+    Image.new("RGB", (8, 8), color=(0, 255, 0)).save(dir_b / "b.png")
+    file_a = dir_a / "a.jsonl"
+    file_b = dir_b / "b.jsonl"
+    file_a.write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image", "image": "a.png"},
+                            {"type": "text", "text": "q_a"},
+                        ],
+                    },
+                    {"role": "assistant", "content": "long_answer_text_1234567890"},
+                ]
+            }
+        )
+        + "\n\n"
+    )
+    file_b.write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image", "image": "b.png"},
+                            {"type": "text", "text": "q_b"},
+                        ],
+                    },
+                    {"role": "assistant", "content": "ans_b"},
+                ]
+            }
+        )
+        + "\n"
+    )
+
+    # 1. Eager multi-file loading resolves relative image paths per source file & skips blank lines.
+    cfg = _make_vlm_sft_cfg([str(file_a), str(file_b)])
+    cfg.data.lazy_loading = False
+    ds = MultimodalSFTDataset(
+        [str(file_a), str(file_b)], cfg, _FakeVlmSftTokenizer(), eval_dataset=False
+    )
+    ds._processor = _FakeVlmSftProcessor(emit_assistant_masks=True)
+    assert len(ds) == 2
+    full_item = ds[0]
+    assert full_item.prompt.numel() > 15 and ds[1].prompt.numel() > 0
+
+    # 2. _safe_truncate with mm_token_type_ids: cuts safely past vision tokens, skips when cutting vision tokens.
+    cfg_safe = _make_vlm_sft_cfg([str(file_a)], max_prompt_length=12)
+    ds_safe = MultimodalSFTDataset([str(file_a)], cfg_safe, _FakeVlmSftTokenizer())
+    ds_safe._processor = _FakeVlmSftProcessor(emit_assistant_masks=True)
+    safe_item = ds_safe[0]
+    assert safe_item.prompt.numel() == 12
+    assert safe_item.multi_modal_inputs["mm_token_type_ids"].numel() == 12
+
+    cfg_cut_vis = _make_vlm_sft_cfg([str(file_a)], max_prompt_length=3)
+    ds_cut_vis = MultimodalSFTDataset(
+        [str(file_a)], cfg_cut_vis, _FakeVlmSftTokenizer()
+    )
+    ds_cut_vis._processor = _FakeVlmSftProcessor(emit_assistant_masks=True)
+    kept_item = ds_cut_vis[0]
+    assert kept_item.prompt.numel() == full_item.prompt.numel()
+
+    # 3. Without mm_token_type_ids (transformers 4.x): uses _vision_pad_token_ids() to safely truncate tail text,
+    # and skips when vision pad tokens lie past cutoff.
+    ds_no_mm_safe = MultimodalSFTDataset(
+        [str(file_a)], cfg_safe, _FakeVlmSftTokenizer()
+    )
+    ds_no_mm_safe._processor = _FakeVlmSftProcessor(
+        emit_assistant_masks=True, emit_mm_token_type_ids=False
+    )
+    assert ds_no_mm_safe[0].prompt.numel() == 12
+
+    ds_no_mm_skip = MultimodalSFTDataset(
+        [str(file_a)], cfg_cut_vis, _FakeVlmSftTokenizer()
+    )
+    ds_no_mm_skip._processor = _FakeVlmSftProcessor(
+        emit_assistant_masks=True, emit_mm_token_type_ids=False
+    )
+    assert ds_no_mm_skip[0].prompt.numel() == full_item.prompt.numel()
+
+
+def test_robo2vlm_sft_eval_modes_and_generation_prompt(tmp_path):
+    import io
+
+    from rlinf.data.datasets.vlm.robo2vlm import Robo2VLMSFTDataset
+
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), color=(0, 0, 255)).save(buf, format="PNG")
+    img_path = tmp_path / "r.png"
+    img_path.write_bytes(buf.getvalue())
+    jsonl_path = tmp_path / "robo.jsonl"
+    jsonl_path.write_text(
+        json.dumps(
+            {
+                "question": "Pick object?",
+                "choices": ["cube", "mug"],
+                "correct_answer": "A",
+                "image": str(img_path),
+            }
+        )
+        + "\n"
+    )
+
+    for eval_dataset, eval_mode in (
+        (False, "loss"),
+        (True, "loss"),
+        (True, "generate"),
+    ):
+        cfg = _make_vlm_sft_cfg(str(jsonl_path), eval_mode=eval_mode)
+        cfg.data.dataset_name = "robo2vlmsft"
+        cfg.data.apply_chat_template = True
+        cfg.data.prompt_key = "question"
+        cfg.data.choice_key = "choices"
+        cfg.data.answer_key = "correct_answer"
+        cfg.data.image_keys = ["image"]
+        ds = Robo2VLMSFTDataset(
+            str(jsonl_path), cfg, _FakeVlmSftTokenizer(), eval_dataset=eval_dataset
+        )
+        proc = _FakeVlmSftProcessor()
+        ds._processor = proc
+
+        item = ds[0]
+        assert item.answer == "A. cube"
+        assert len(proc.calls) == 2
+        assert proc.calls[0]["add_generation_prompt"] is False
+        assert proc.calls[1]["add_generation_prompt"] is True
+        if eval_dataset and eval_mode == "generate":
+            assert item.label_mask.reshape(-1).numel() == item.prompt.numel()
+        else:
+            assert item.label_mask.reshape(-1).numel() < item.prompt.numel()
+
+    # Thinking template emitting extra <think>\n on add_generation_prompt=True must not overrun prompt or mask answer.
+    cfg_think = _make_vlm_sft_cfg(str(jsonl_path), eval_mode="loss")
+    cfg_think.data.dataset_name = "robo2vlmsft"
+    cfg_think.data.apply_chat_template = True
+    cfg_think.data.prompt_key = "question"
+    cfg_think.data.choice_key = "choices"
+    cfg_think.data.answer_key = "correct_answer"
+    cfg_think.data.image_keys = ["image"]
+    ds_think = Robo2VLMSFTDataset(
+        str(jsonl_path), cfg_think, _FakeVlmSftTokenizer(), eval_dataset=False
+    )
+    ds_think._processor = _FakeVlmSftProcessor(supports_last_query_thinking=True)
+    think_item = ds_think[0]
+    assert think_item.label_mask.reshape(-1).numel() < think_item.prompt.numel()
+
+
+def test_multimodal_sft_handles_transformers_v5_batch_encoding_return_dict_default(
+    tmp_path,
+):
+    """Regression test for transformers >= 5 where apply_chat_template defaults to return_dict=True."""
+    from collections import UserDict
+
+    from rlinf.data.datasets.vlm import MultimodalSFTDataset
+
+    class _EncodingStub:
+        pass
+
+    class _FakeBatchEncoding(UserDict):
+        """Mimics transformers.BatchEncoding whose integer index yields tokenizers.Encoding."""
+
+        def __getitem__(self, key):
+            if isinstance(key, int):
+                return _EncodingStub()
+            return super().__getitem__(key)
+
+    class _V5DefaultReturnDictTokenizer(_FakeVlmSftTokenizer):
+        def apply_chat_template(
+            self,
+            messages,
+            tokenize: bool = False,
+            add_generation_prompt: bool = False,
+            return_dict: bool = True,
+            return_assistant_tokens_mask: bool = False,
+            **kwargs,
+        ):
+            out = super().apply_chat_template(
+                messages,
+                tokenize=tokenize,
+                add_generation_prompt=add_generation_prompt,
+                return_dict=return_dict,
+                return_assistant_tokens_mask=return_assistant_tokens_mask,
+                **kwargs,
+            )
+            return _FakeBatchEncoding(out) if isinstance(out, dict) else out
+
+    class _AlwaysMappingTokenizer(_FakeVlmSftTokenizer):
+        """Tokenizer that rejects assistant masks and always returns BatchEncoding."""
+
+        def apply_chat_template(
+            self,
+            messages,
+            tokenize: bool = False,
+            add_generation_prompt: bool = False,
+            return_dict: bool = True,
+            return_assistant_tokens_mask: bool = False,
+            **kwargs,
+        ):
+            if return_assistant_tokens_mask:
+                raise ValueError("Template does not define {% generation %} tags.")
+            out = super().apply_chat_template(
+                messages,
+                tokenize=tokenize,
+                add_generation_prompt=add_generation_prompt,
+                return_dict=True,
+                return_assistant_tokens_mask=False,
+                **kwargs,
+            )
+            return _FakeBatchEncoding(out)
+
+    img1 = tmp_path / "v5_img1.png"
+    img2 = tmp_path / "v5_img2.png"
+    Image.new("RGB", (16, 16), color=(10, 20, 30)).save(img1)
+    Image.new("RGB", (16, 16), color=(30, 20, 10)).save(img2)
+
+    record = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": "v5_img1.png"},
+                    {"type": "text", "text": "Step 1"},
+                ],
+            },
+            {"role": "assistant", "content": "Move left."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": "v5_img2.png"},
+                    {"type": "text", "text": "Step 2"},
+                ],
+            },
+            {"role": "assistant", "content": "Grasp."},
+        ]
+    }
+    jsonl_path = tmp_path / "v5.jsonl"
+    jsonl_path.write_text(json.dumps(record) + "\n")
+
+    cfg = _make_vlm_sft_cfg(str(jsonl_path))
+    for tok_cls in (_V5DefaultReturnDictTokenizer, _AlwaysMappingTokenizer):
+        tok = tok_cls(emit_assistant_masks=False, supports_reasoning_content=False)
+        ds = MultimodalSFTDataset(str(jsonl_path), cfg, tok, eval_dataset=False)
+        proc = _FakeVlmSftProcessor(
+            emit_assistant_masks=False, supports_reasoning_content=False
+        )
+        proc.tokenizer = tok
+        ds._processor = proc
+
+        item = ds[0]
+        img_positions = item.prompt == _FakeVlmSftProcessor.image_token_id
+        assert int(img_positions.sum().item()) == 8
+        assert bool(item.label_mask[img_positions].all())
+        assert len(_supervised_spans(item.label_mask)) == 2

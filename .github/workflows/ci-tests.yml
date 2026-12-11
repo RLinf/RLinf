@@ -218,6 +218,7 @@ jobs:
               - 'cli/**'
               - 'rlinf/workers/actor/fsdp_prefix_off_policy_worker.py'
               - 'rlinf/workers/sft/fsdp_steam_sft_worker.py'
+              - 'examples/sft/config/qwen3_8_27b_sft_vlm.yaml'
               - 'rlinf/models/embodiment/mlp_policy/**'
               - 'rlinf/models/embodiment/prefix_features.py'
               - 'toolkits/rlt/**'

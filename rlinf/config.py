@@ -141,6 +141,7 @@ SupportedModel.WAN22_TI2V_5B = SupportedModel.register("wan22_ti2v_5b", force=Tr
 SupportedModel.QWEN2_5_VL_SFT = SupportedModel.register("qwen2.5_vl", force=True)
 SupportedModel.QWEN3_VL_SFT = SupportedModel.register("qwen3_vl", force=True)
 SupportedModel.QWEN3_VL_MOE_SFT = SupportedModel.register("qwen3_vl_moe", force=True)
+SupportedModel.QWEN3_8 = SupportedModel.register("qwen3_8", force=True)
 SupportedModel.GR00T_N1D6 = SupportedModel.register("gr00t_n1d6", force=True)
 SupportedModel.DEEPSEEK_V3 = SupportedModel.register("deepseek_v3", force=True)
 # GLM-4.7-Flash: MLA (DeepSeek-V3-style) + GLM MoE + MTP, via Megatron-Bridge
@@ -832,6 +833,27 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         cfg.fsdp_config.enable_gradient_accumulation = cfg.fsdp_config.get(
             "enable_gradient_accumulation", False
         )
+        cfg.fsdp_config.activation_cpu_offload = bool(
+            cfg.fsdp_config.get("activation_cpu_offload", False)
+        )
+        if (
+            cfg.fsdp_config.activation_cpu_offload
+            and cfg.fsdp_config.strategy != "fsdp2"
+        ):
+            raise ValueError(
+                "fsdp_config.activation_cpu_offload=True requires "
+                "fsdp_config.strategy='fsdp2' (FSDP1 FlatParameter views would be "
+                f"offloaded as activations); got strategy={cfg.fsdp_config.strategy!r}."
+            )
+        if (
+            bool(cfg.get("use_fp32_head", False))
+            and cfg.fsdp_config.strategy == "fsdp"
+            and not cfg.fsdp_config.use_orig_params
+        ):
+            raise ValueError(
+                "actor.use_fp32_head=True with fsdp_config.strategy='fsdp' "
+                "requires fsdp_config.use_orig_params=True (or strategy='fsdp2')."
+            )
 
         assert cfg.fsdp_config.backward_prefetch in [
             None,
@@ -2739,6 +2761,33 @@ def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
             # set the val_check_interval to -1 if there is no eval data or is not set
             cfg.runner.val_check_interval = cfg.runner.get("val_check_interval", -1)
 
+        eval_mode = cfg.actor.get("eval_mode", None)
+        if eval_mode is not None:
+            normalized_eval_mode = str(eval_mode).lower()
+            if normalized_eval_mode not in ("loss", "generate"):
+                raise ValueError(
+                    f"Unsupported actor.eval_mode={eval_mode!r}; "
+                    "expected 'loss' or 'generate'."
+                )
+            if normalized_eval_mode == "loss" and (
+                cfg.actor.get("training_backend", "fsdp") != "fsdp"
+                or cfg.data.get("type", None) != "vlm"
+            ):
+                raise ValueError(
+                    "actor.eval_mode='loss' is only supported for FSDP VLM SFT "
+                    f"(got training_backend={cfg.actor.get('training_backend')!r}, "
+                    f"data.type={cfg.data.get('type', None)!r})."
+                )
+        if bool(cfg.actor.get("use_fp32_head", False)) and (
+            cfg.actor.get("training_backend", "fsdp") != "fsdp"
+            or cfg.data.get("type", None) != "vlm"
+        ):
+            raise ValueError(
+                "actor.use_fp32_head=True is only supported for FSDP VLM SFT "
+                f"(got training_backend={cfg.actor.get('training_backend')!r}, "
+                f"data.type={cfg.data.get('type', None)!r})."
+            )
+
         model_type = cfg.actor.model.get("model_type", None)
         if SupportedModel(model_type) == SupportedModel.OPENPI:
             openpi_cfg = cfg.actor.model.openpi
@@ -3844,6 +3893,15 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
             f"actor.global_batch_size ({cfg.actor.global_batch_size}) must be divisible by (actor.micro_batch_size ({cfg.actor.micro_batch_size}) * actor_world_size ({actor_world_size}))"
         )
         cfg.actor = validate_fsdp_cfg(cfg.actor)
+        if cfg.actor.fsdp_config.activation_cpu_offload and not (
+            cfg.runner.task_type == "sft" and cfg.data.get("type", None) == "vlm"
+        ):
+            raise ValueError(
+                "actor.fsdp_config.activation_cpu_offload=True is only supported "
+                "for FSDP VLM SFT (runner.task_type='sft', data.type='vlm'); "
+                f"got task_type={cfg.runner.task_type!r}, "
+                f"data.type={cfg.data.get('type', None)!r}."
+            )
 
     if cfg.get("critic", None) is not None:
         if cfg.critic.use_critic_model and cfg.critic.training_backend == "megatron":
@@ -3859,6 +3917,10 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
             )
         elif cfg.critic.use_critic_model and cfg.critic.training_backend == "fsdp":
             cfg.critic = validate_fsdp_cfg(cfg.critic)
+            if cfg.critic.fsdp_config.activation_cpu_offload:
+                raise ValueError(
+                    "critic.fsdp_config.activation_cpu_offload=True is not supported."
+                )
 
     if cfg.runner.task_type == "reasoning":
         cfg = validate_searchr1_cfg(cfg)
