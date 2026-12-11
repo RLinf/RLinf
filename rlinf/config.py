@@ -329,6 +329,29 @@ def _inherit_rollout_model_path(
                 rollout_model.model_path = actor_model_path
 
 
+def align_multimodal_inputs_enabled(cfg: DictConfig | dict | None) -> bool:
+    """Read the opt-in flag for aligned multi-turn multimodal rollout/training."""
+    if cfg is None:
+        return False
+    key = "align_multimodal_inputs"
+    enabled = cfg.get(key, False)
+    if type(enabled) is not bool:
+        raise ValueError(f"rollout.sglang.{key} must be a boolean, got {enabled!r}.")
+    return enabled
+
+
+def rollout_aligns_multimodal_inputs(cfg: DictConfig | dict | None) -> bool:
+    """Whether the rollout config enables aligned multi-turn multimodal inputs."""
+    if cfg is None:
+        return False
+    rollout = cfg.get("rollout")
+    if rollout is None:
+        return False
+    if rollout.get("rollout_backend", "sglang") != "sglang":
+        return False
+    return align_multimodal_inputs_enabled(rollout.get("sglang"))
+
+
 def _validate_megatron_mtp_cfg(cfg: DictConfig) -> None:
     if cfg.model.get("model_type") != SupportedModel.QWEN3_5.value:
         return
@@ -373,6 +396,11 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
             f"backend_type=server; the server backend is only implemented for "
             f"the default serving worker (leave serving_mode unset)."
         )
+        if align_multimodal_inputs_enabled(cfg) and serving_mode is not None:
+            raise ValueError(
+                "Aligned multimodal rollouts require the default SGLang rollout worker, "
+                f"got rollout.sglang.serving_mode={serving_mode!r}."
+            )
         return cfg
 
     def validate_vllm_cfg(cfg):
@@ -3239,6 +3267,43 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         session_cfg.max_pending_payload_bytes = int(
             session_cfg.get("max_pending_payload_bytes", 512 * 1024 * 1024)
         )
+        spill_dir = session_cfg.get("payload_spill_dir", None)
+        if spill_dir is not None and (not isinstance(spill_dir, str) or not spill_dir):
+            raise ValueError(
+                "session_server.payload_spill_dir must be a non-empty path string "
+                f"or None, found {spill_dir!r}."
+            )
+        session_cfg.payload_spill_dir = spill_dir
+        watermark = session_cfg.get(
+            "payload_memory_high_watermark_bytes", 8 * 1024 * 1024 * 1024
+        )
+        if (
+            isinstance(watermark, bool)
+            or not isinstance(watermark, int)
+            or watermark < 0
+        ):
+            raise ValueError(
+                "session_server.payload_memory_high_watermark_bytes must be a "
+                f"non-negative int, found {watermark!r}."
+            )
+        session_cfg.payload_memory_high_watermark_bytes = watermark
+        session_cfg.payload_spill_shared_fs = bool(
+            session_cfg.get("payload_spill_shared_fs", True)
+        )
+        merge_turns = session_cfg.get("merge_continuous_turns", "auto")
+        if merge_turns != "auto" and type(merge_turns) is not bool:
+            raise ValueError(
+                "session_server.merge_continuous_turns must be 'auto' or a bool, "
+                f"found {merge_turns!r}."
+            )
+        session_cfg.merge_continuous_turns = merge_turns
+        suppress_visual = session_cfg.get("suppress_visual_special_tokens", None)
+        if suppress_visual is not None and type(suppress_visual) is not bool:
+            raise ValueError(
+                "session_server.suppress_visual_special_tokens must be None or a "
+                f"bool, found {suppress_visual!r}."
+            )
+        session_cfg.suppress_visual_special_tokens = suppress_visual
         session_cfg.generate_timeout_s = float(
             session_cfg.get("generate_timeout_s", 600.0)
         )
@@ -3700,6 +3765,59 @@ def _validate_ppo_clip_cfg(algorithm_cfg: DictConfig) -> None:
         )
 
 
+def validate_multimodal_model_arch(cfg: DictConfig, actor_hf_config: object) -> None:
+    """Verify aligned multimodal rollout only runs on supported VLM architectures."""
+    if not rollout_aligns_multimodal_inputs(cfg):
+        return
+    from rlinf.utils.multimodal_image import SUPPORTED_ALIGNED_VLM_ARCHITECTURES
+
+    architectures = list(getattr(actor_hf_config, "architectures", None) or [])
+    if not any(arch in SUPPORTED_ALIGNED_VLM_ARCHITECTURES for arch in architectures):
+        supported = ", ".join(sorted(SUPPORTED_ALIGNED_VLM_ARCHITECTURES))
+        raise ValueError(
+            "rollout.sglang.align_multimodal_inputs=True only supports "
+            f"architectures [{supported}], got {architectures!r}."
+        )
+
+
+def validate_multimodal_learner_cfg(
+    cfg: DictConfig, actor_hf_config: object | None = None
+) -> None:
+    """Validate aligned multimodal rollout and Megatron-Bridge learner constraints."""
+    rollout = cfg.get("rollout")
+    align_enabled = (
+        align_multimodal_inputs_enabled(rollout.get("sglang"))
+        if rollout is not None
+        else False
+    )
+    if not align_enabled:
+        return
+    if rollout.get("rollout_backend", "sglang") != "sglang":
+        raise ValueError(
+            "rollout.sglang.align_multimodal_inputs=True requires "
+            f"rollout.rollout_backend='sglang', got {rollout.get('rollout_backend')!r}."
+        )
+    learners = [("actor", cfg.get("actor"))]
+    critic = cfg.get("critic")
+    if critic is not None and critic.get("use_critic_model", False):
+        learners.append(("critic", critic))
+    for role, learner in learners:
+        megatron = (learner or {}).get("megatron") or {}
+        if (learner or {}).get("training_backend") != "megatron" or not megatron.get(
+            "mbridge", False
+        ):
+            raise ValueError(
+                "rollout.sglang.align_multimodal_inputs=True requires "
+                f"{role} to use Megatron with megatron.mbridge=True."
+            )
+    if not OmegaConf.select(cfg, "agentloop.is_dynamic_rollout_batch", default=False):
+        raise ValueError(
+            "Aligned multimodal rollouts require agentloop.is_dynamic_rollout_batch=True."
+        )
+    if actor_hf_config is not None:
+        validate_multimodal_model_arch(cfg, actor_hf_config)
+
+
 def validate_cfg(cfg: DictConfig) -> DictConfig:
     load_user_extension_module()
     OmegaConf.set_struct(cfg, True)
@@ -3757,6 +3875,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         f"task_type must be one of {SUPPORTED_TASK_TYPE}"
     )
     _validate_lm_head_chunk_size(cfg)
+    validate_multimodal_learner_cfg(cfg)
     actor_hf_config = None
     if OmegaConf.select(
         cfg, "actor.training_backend"
@@ -3778,7 +3897,13 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
             actor_hf_path, trust_remote_code=True
         )
         _resolve_megatron_model_type(cfg.actor.model, actor_hf_config)
+        if (
+            cfg.runner.task_type != "sft"
+            and OmegaConf.select(cfg, "rollout.model") is not None
+        ):
+            _resolve_megatron_model_type(cfg.rollout.model, actor_hf_config)
         _validate_megatron_mtp_cfg(cfg.actor)
+        validate_multimodal_model_arch(cfg, actor_hf_config)
 
     if cfg.runner.task_type == "embodied":
         cfg = validate_embodied_cfg(cfg)
@@ -4066,6 +4191,17 @@ def build_transformer_config(cfg) -> "TransformerConfig":
                 model_parallel_config, field.name
             )
 
+    if isinstance(transformer_config_dict.get("attention_backend"), str):
+        from megatron.core.transformer.enums import AttnBackend
+
+        backend = transformer_config_dict["attention_backend"]
+        try:
+            transformer_config_dict["attention_backend"] = AttnBackend[backend]
+        except KeyError as error:
+            valid = ", ".join(AttnBackend.__members__)
+            raise ValueError(
+                f"Unknown Megatron attention backend {backend!r}; expected one of: {valid}."
+            ) from error
     transformer_config = TransformerConfig(**transformer_config_dict)
 
     # pass mcore customization configs directly to mcore

@@ -2239,6 +2239,7 @@ def test_multi_turn_fsdp_receive_and_advantages_use_shared_rows(
         "low_var_kl",
     )
     actor._timer_metrics = {}
+    actor._mm_assembly_cache = {}
     if local:
         channel = Channel()
         channel._initialize(

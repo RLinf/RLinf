@@ -77,19 +77,50 @@ class UnderreportedTruncation(ValueError):
     """
 
 
+def _multimodal_prefix_matches(
+    previous_input_len: int,
+    image_hashes: Optional[list[str]],
+    image_spans: Optional[list[list[int]]],
+    previous_image_hashes: Optional[list[str]],
+    previous_image_spans: Optional[list[list[int]]],
+) -> bool:
+    """Verify that the previous turn's images are an exact prefix of this turn's images."""
+    prev_hashes = previous_image_hashes or []
+    cur_hashes = image_hashes or []
+    prev_spans = previous_image_spans or []
+    cur_spans = image_spans or []
+    if not prev_hashes and not cur_hashes:
+        return True
+    if len(cur_hashes) < len(prev_hashes) or len(cur_spans) < len(prev_spans):
+        return False
+    if cur_hashes[: len(prev_hashes)] != prev_hashes:
+        return False
+    if cur_spans[: len(prev_spans)] != prev_spans:
+        return False
+    for start, _end in cur_spans[len(prev_spans) :]:
+        if start < previous_input_len:
+            return False
+    return True
+
+
 def new_turn_record(
     input_ids: list[int],
     previous_input: Optional[list[int]],
     previous_output: Optional[list[int]],
     prev_kept_len: Optional[int],
+    *,
+    image_hashes: Optional[list[str]] = None,
+    image_spans: Optional[list[list[int]]] = None,
+    previous_image_hashes: Optional[list[str]] = None,
+    previous_image_spans: Optional[list[list[int]]] = None,
 ) -> TurnRecord:
     """The turn's prefix bookkeeping, classified now where possible.
 
     The lcp with the previous turn's input+output is computed against the
     ids still held for the previous turn. A break inside the previous
-    input is a history rewrite and classifies immediately — the record's
-    ``continues_prev`` comes back False, for the caller to count — and with
-    a declared ``prev_kept_len`` the classification completes now too.
+    input — or a mismatch in the previous turn's image hashes or spans — is
+    a history rewrite and classifies immediately: the record's
+    ``continues_prev`` comes back False, for the caller to count.
     """
     if previous_input is None:
         return TurnRecord(
@@ -106,7 +137,13 @@ def new_turn_record(
         lcp=lcp,
         declared_prev_kept_len=prev_kept_len,
     )
-    if lcp < len(previous_input):
+    if lcp < len(previous_input) or not _multimodal_prefix_matches(
+        len(previous_input),
+        image_hashes,
+        image_spans,
+        previous_image_hashes,
+        previous_image_spans,
+    ):
         record.continues_prev = False
     return record
 

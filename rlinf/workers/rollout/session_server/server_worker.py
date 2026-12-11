@@ -27,7 +27,10 @@ cover every trajectory is finalized: its payload is completed, then its
 """
 
 import asyncio
+import base64
 import copy
+import hashlib
+import json
 import os
 import time
 import uuid
@@ -79,6 +82,30 @@ _SESSION_BUSY = (
 # Bounded history of groups whose completion metadata was sent; guards a
 # straggler abort from producing a second record for the buffer worker.
 _REPORTED_HISTORY_LIMIT = 4096
+_VISUAL_TOKEN_SUPPRESS_BIAS = -100.0
+
+
+def _decode_image_payload_bytes(image: Any) -> bytes:
+    """Decode an inline image payload (bytes, data URL, or base64 string) to raw bytes."""
+    if isinstance(image, (bytes, bytearray)):
+        return bytes(image)
+    if not isinstance(image, str):
+        raise ValueError(
+            f"Session server image_data entries must be bytes or base64 strings, "
+            f"got {type(image).__name__}."
+        )
+    payload = image
+    if payload.startswith("data:"):
+        header, sep, body = payload.partition(",")
+        if not sep or ";base64" not in header:
+            raise ValueError("Session server data: image URLs must be base64-encoded.")
+        payload = body
+    try:
+        return base64.b64decode(payload, validate=True)
+    except Exception as exc:
+        raise ValueError(
+            "Session server image_data string must be valid base64 or a base64 data URL."
+        ) from exc
 
 
 @dataclass
@@ -99,6 +126,8 @@ class _SessionState:
     turns: list[TurnRecord] = field(default_factory=list)
     last_input: Optional[list[int]] = None
     last_output: Optional[list[int]] = None
+    last_image_hashes: Optional[list[str]] = None
+    last_image_spans: Optional[list[list[int]]] = None
     extra_fields_train: dict = field(default_factory=dict)
     not_training_turns: set = field(default_factory=set)
     # "chat" once this session is driven through the chat entry; None for
@@ -156,6 +185,9 @@ class _GroupState:
     reported: bool = False
     write_failed: bool = False
     pending_settles: list[asyncio.Task] = field(default_factory=list)
+    # SHA-256 hex digests of image blobs already emitted into a PayloadPart for
+    # this group so each unique image is transferred once per group.
+    seen_image_hashes: set[str] = field(default_factory=set)
 
 
 class SessionServerWorker(Worker):
@@ -202,6 +234,18 @@ class SessionServerWorker(Worker):
         # result, the generate responses carry logprobs, and the finalize
         # part carries both sides' sampling params.
         self._verify_assembly = bool(session_server_cfg.verify_assembly)
+        self._align_multimodal_inputs = bool(
+            cfg.rollout.get("sglang", {}).get("align_multimodal_inputs", False)
+            if cfg.get("rollout", None) is not None
+            else False
+        )
+        suppress_cfg = session_server_cfg.get("suppress_visual_special_tokens", None)
+        self._suppress_visual_special_tokens = (
+            self._align_multimodal_inputs
+            if suppress_cfg is None
+            else bool(suppress_cfg)
+        )
+        self._visual_logit_bias: dict[str, float] = {}
 
         self._groups: dict[int, _GroupState] = {}
         self._sessions: dict[str, _SessionState] = {}
@@ -329,10 +373,24 @@ class SessionServerWorker(Worker):
         from rlinf.models.tokenization.hf import hf_tokenizer
 
         model_path = self._cfg.rollout.model.model_path
-        tokenizer = hf_tokenizer(
-            model_path,
-            trust_remote_code=self._cfg.rollout.model.get("trust_remote_code", False),
-        )
+        trust_remote_code = self._cfg.rollout.model.get("trust_remote_code", False)
+        processor = None
+        if self._align_multimodal_inputs:
+            from transformers import AutoProcessor
+
+            processor = AutoProcessor.from_pretrained(
+                model_path,
+                trust_remote_code=trust_remote_code,
+            )
+            tokenizer = getattr(processor, "tokenizer", None) or hf_tokenizer(
+                model_path,
+                trust_remote_code=trust_remote_code,
+            )
+        else:
+            tokenizer = hf_tokenizer(
+                model_path,
+                trust_remote_code=trust_remote_code,
+            )
         self._chat_entry = ChatCompletions(
             get_agentic_tokenizer(
                 tokenizer,
@@ -340,10 +398,36 @@ class SessionServerWorker(Worker):
                 chat_template_kwargs=dict(self._chat_template_kwargs),
             ),
             os.path.basename(str(model_path)),
+            processor=processor,
         )
         self.log_info(
-            f"Session server {self._server_index} chat entry ready (family {family})"
+            f"Session server {self._server_index} chat entry ready "
+            f"(family {family}, multimodal={processor is not None})"
         )
+
+    def _setup_visual_logit_bias(self) -> None:
+        """Load visual special token IDs once for SGLang sampling-time suppression."""
+        self._visual_logit_bias = {}
+        if not self._suppress_visual_special_tokens:
+            return
+        from transformers import AutoConfig
+
+        from rlinf.utils.multimodal import get_visual_special_token_ids
+
+        model_path = self._cfg.rollout.model.model_path
+        model_config = AutoConfig.from_pretrained(
+            model_path,
+            trust_remote_code=self._cfg.rollout.model.get("trust_remote_code", False),
+        )
+        token_ids = get_visual_special_token_ids(model_config)
+        self._visual_logit_bias = {
+            str(token_id): _VISUAL_TOKEN_SUPPRESS_BIAS for token_id in token_ids
+        }
+        if self._visual_logit_bias:
+            self.log_info(
+                f"Session server {self._server_index} suppressing visual special "
+                f"token IDs via logit_bias: {token_ids}"
+            )
 
     async def serve(
         self,
@@ -375,6 +459,7 @@ class SessionServerWorker(Worker):
             # Load the chat entry's tokenizer now, so a bad model path or chat
             # template fails at startup instead of on the first chat request.
             self._setup_chat()
+            self._setup_visual_logit_bias()
             self._router_client = InferenceHTTPClient(router_url, keepalive_timeout=4.0)
             self._agent_output_channel = agent_output_channel
             self._payload_writer = PayloadWriter(
@@ -733,14 +818,86 @@ class SessionServerWorker(Worker):
 
         group = self._groups[session.group_id]
         version_start = min(self._loaded_versions)
-        turn = new_turn_record(
-            input_ids, session.last_input, session.last_output, prev_kept_len
-        )
 
         forwarded = dict(body_fields or {})
         forwarded["input_ids"] = input_ids
         forwarded["sampling_params"] = self._merged_sampling_params(sampling_overrides)
         forwarded["return_logprob"] = self._return_logprob
+
+        raw_image_data = forwarded.get("image_data")
+        custom_params = forwarded["sampling_params"].get("custom_params") or {}
+        from rlinf.utils.multimodal_image import IMAGE_SPANS_PARAM
+
+        raw_image_spans = (
+            custom_params.get(IMAGE_SPANS_PARAM)
+            if isinstance(custom_params, dict)
+            else None
+        )
+        image_bytes_list: list[bytes] = []
+        image_hashes: Optional[list[str]] = None
+        image_spans: Optional[list[list[int]]] = None
+        if raw_image_data is not None:
+            if not isinstance(raw_image_data, list):
+                return None, (400, "image_data must be a list when provided")
+            try:
+                image_bytes_list = [
+                    _decode_image_payload_bytes(item) for item in raw_image_data
+                ]
+            except ValueError as exc:
+                return None, (400, str(exc))
+            if image_bytes_list:
+                image_hashes = [
+                    hashlib.sha256(blob).hexdigest() for blob in image_bytes_list
+                ]
+                # Ensure forwarded image_data is JSON-serializable for the router
+                # even when an internal caller (such as _chat_completions) passed
+                # raw bytes.
+                forwarded["image_data"] = [
+                    base64.b64encode(item).decode("ascii")
+                    if isinstance(item, (bytes, bytearray))
+                    else item
+                    for item in raw_image_data
+                ]
+        if raw_image_spans is not None:
+            if not isinstance(raw_image_spans, list) or any(
+                not isinstance(span, list)
+                or len(span) != 2
+                or any(type(bound) is not int for bound in span)
+                for span in raw_image_spans
+            ):
+                return None, (
+                    400,
+                    f"{IMAGE_SPANS_PARAM} must be a list of [start, end] integer spans",
+                )
+            if len(raw_image_spans) != len(image_bytes_list):
+                return None, (
+                    400,
+                    f"{IMAGE_SPANS_PARAM} count ({len(raw_image_spans)}) must match "
+                    f"image_data count ({len(image_bytes_list)})",
+                )
+            image_spans = [list(span) for span in raw_image_spans]
+            # sglang-router strips sampling_params.custom_params; mirror spans
+            # into GenerateRequest.custom_labels so AlignedQwenVLProcessor sees them.
+            forwarded_labels = dict(forwarded.get("custom_labels") or {})
+            forwarded_labels[IMAGE_SPANS_PARAM] = json.dumps(image_spans)
+            forwarded["custom_labels"] = forwarded_labels
+        elif image_bytes_list and self._align_multimodal_inputs:
+            return None, (
+                400,
+                f"image_data requires {IMAGE_SPANS_PARAM} when "
+                "rollout.sglang.align_multimodal_inputs is enabled",
+            )
+
+        turn = new_turn_record(
+            input_ids,
+            session.last_input,
+            session.last_output,
+            prev_kept_len,
+            image_hashes=image_hashes,
+            image_spans=image_spans,
+            previous_image_hashes=session.last_image_hashes,
+            previous_image_spans=session.last_image_spans,
+        )
 
         try:
             result = await self._forward_generate(
@@ -799,6 +956,13 @@ class SessionServerWorker(Worker):
             token_logprobs = meta_info.get("output_token_logprobs") or []
             logprobs = [float(item[0]) for item in token_logprobs]
 
+        new_images: dict[str, bytes] = {}
+        if image_hashes is not None:
+            for img_hash, img_bytes in zip(image_hashes, image_bytes_list):
+                if img_hash not in group.seen_image_hashes:
+                    group.seen_image_hashes.add(img_hash)
+                    new_images[img_hash] = img_bytes
+
         turn.output_len = len(output_ids)
         part = PayloadPart(
             group_id=session.group_id,
@@ -811,6 +975,9 @@ class SessionServerWorker(Worker):
             weight_version=weight_version,
             finish_reason=dict(finish_reason),
             prev_kept_len=prev_kept_len,
+            image_hashes=image_hashes,
+            image_spans=image_spans,
+            new_images=new_images or None,
         )
         await self._emit_part(session, part)
         if group.discard_reason is not None:
@@ -827,6 +994,10 @@ class SessionServerWorker(Worker):
             self._metrics["session_server/prefix_rewritten"] += 1
         session.last_input = list(input_ids)
         session.last_output = list(output_ids)
+        session.last_image_hashes = list(image_hashes) if image_hashes else None
+        session.last_image_spans = (
+            [list(span) for span in image_spans] if image_spans else None
+        )
         if self._verify_assembly:
             turn.merged_sampling_params = forwarded["sampling_params"]
         group.num_gen_tokens += len(output_ids)
@@ -852,6 +1023,12 @@ class SessionServerWorker(Worker):
         params = copy.deepcopy(self._sampling_params)
         if isinstance(overrides, dict):
             params.update(overrides)
+        if self._visual_logit_bias:
+            merged_bias = dict(self._visual_logit_bias)
+            caller_bias = params.get("logit_bias")
+            if isinstance(caller_bias, dict):
+                merged_bias.update(caller_bias)
+            params["logit_bias"] = merged_bias
         return params
 
     async def _forward_generate(
@@ -942,12 +1119,15 @@ class SessionServerWorker(Worker):
                 session.entry = "chat"
             messages = body["messages"]
             tools = body.get("tools")
-            rendered = self._chat_entry.render(
-                session.chat,
-                (session.last_input or []) + (session.last_output or []),
-                messages,
-                tools,
-            )
+            try:
+                rendered = self._chat_entry.render(
+                    session.chat,
+                    (session.last_input or []) + (session.last_output or []),
+                    messages,
+                    tools,
+                )
+            except ValueError as exc:
+                return self._openai_error(400, str(exc), "invalid_request")
             # A turn's prompt and answer together have to fit in the length
             # the actor trains on. A chat client cannot know that limit, so
             # the entry holds it: the answer gets whatever room the prompt
@@ -962,10 +1142,39 @@ class SessionServerWorker(Worker):
                     "context_length_exceeded",
                 )
             overrides = self._chat_entry.sampling_overrides(body)
+            configured_max_new = int(self._sampling_params["max_new_tokens"])
+            requested_max_new = int(
+                self._merged_sampling_params(overrides)["max_new_tokens"]
+            )
             overrides["max_new_tokens"] = min(
-                int(self._merged_sampling_params(overrides)["max_new_tokens"]),
+                configured_max_new,
+                requested_max_new,
                 max_len - len(rendered.input_ids),
             )
+            if (
+                not self._cfg.rollout.get("detokenize", True)
+                and "stop_token_ids" not in overrides
+                and not self._sampling_params.get("stop_token_ids")
+            ):
+                default_stop_ids = self._chat_entry.default_stop_token_ids()
+                if default_stop_ids:
+                    overrides["stop_token_ids"] = default_stop_ids
+            body_fields: Optional[dict] = None
+            if rendered.image_bytes:
+                body_fields = {
+                    "image_data": [
+                        base64.b64encode(blob).decode("ascii")
+                        for blob in rendered.image_bytes
+                    ]
+                }
+                if rendered.image_spans:
+                    from rlinf.utils.multimodal_image import IMAGE_SPANS_PARAM
+
+                    custom = dict(overrides.get("custom_params") or {})
+                    custom[IMAGE_SPANS_PARAM] = [
+                        list(span) for span in rendered.image_spans
+                    ]
+                    overrides["custom_params"] = custom
             if rendered.rollback:
                 self._roll_back_last_turn(session)
             # Captured before the forward: this is where a later retry of
@@ -977,12 +1186,23 @@ class SessionServerWorker(Worker):
                 last_input=session.last_input,
                 last_output=session.last_output,
                 tools=session.chat.tools if session.chat is not None else tools,
+                last_image_hashes=(
+                    list(session.last_image_hashes)
+                    if session.last_image_hashes
+                    else None
+                ),
+                last_image_spans=(
+                    [list(span) for span in session.last_image_spans]
+                    if session.last_image_spans
+                    else None
+                ),
             )
             result, error = await self._generate_core(
                 session,
                 list(rendered.input_ids),
                 overrides,
                 None,
+                body_fields,
             )
             if error is not None:
                 return self._openai_error(*error, "generation_failed")
@@ -1011,6 +1231,14 @@ class SessionServerWorker(Worker):
                 messages=[*rendered.messages, parsed.message],
                 tools=tools,
                 checkpoint=checkpoint,
+                image_hashes=(
+                    list(rendered.image_hashes) if rendered.image_hashes else None
+                ),
+                image_spans=(
+                    [list(span) for span in rendered.image_spans]
+                    if rendered.image_spans
+                    else None
+                ),
             )
             response = self._chat_entry.response_body(
                 body, parsed, result, rendered.input_ids
@@ -1057,12 +1285,32 @@ class SessionServerWorker(Worker):
             messages=list(checkpoint.messages),
             tools=checkpoint.tools,
             checkpoint=None,
+            image_hashes=(
+                list(checkpoint.last_image_hashes)
+                if checkpoint.last_image_hashes
+                else None
+            ),
+            image_spans=(
+                [list(span) for span in checkpoint.last_image_spans]
+                if checkpoint.last_image_spans
+                else None
+            ),
         )
         session.last_input = (
             None if checkpoint.last_input is None else list(checkpoint.last_input)
         )
         session.last_output = (
             None if checkpoint.last_output is None else list(checkpoint.last_output)
+        )
+        session.last_image_hashes = (
+            None
+            if checkpoint.last_image_hashes is None
+            else list(checkpoint.last_image_hashes)
+        )
+        session.last_image_spans = (
+            None
+            if checkpoint.last_image_spans is None
+            else [list(span) for span in checkpoint.last_image_spans]
         )
 
     # ------------------------------------------------------------------
@@ -1438,9 +1686,12 @@ class SessionServerWorker(Worker):
             session.turns.clear()
             session.last_input = None
             session.last_output = None
+            session.last_image_hashes = None
+            session.last_image_spans = None
             session.chat = None
             session.extra_fields_train.clear()
             session.not_training_turns.clear()
+        group.seen_image_hashes.clear()
         group.verify_result = None
         if reason == _WRITE_FAILED:
             self._metrics["session_server/payload_write_failed"] += 1

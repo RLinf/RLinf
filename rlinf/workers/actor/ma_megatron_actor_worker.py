@@ -40,10 +40,10 @@ from rlinf.data.schema.reasoning_results import (
     DynamicRolloutResult,
     RolloutResult,
 )
+from rlinf.hybrid_engines.megatron.multimodal_inputs import build_ragged_model_inputs
 from rlinf.hybrid_engines.megatron.utils import (
     align_next_token_scores,
     postprocess_ragged_seqs,
-    prepare_ragged_model_inputs,
     preprocess_ragged_seqs,
 )
 from rlinf.scheduler import Channel
@@ -89,6 +89,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         # Set by run_training for the duration of get_step_batch and read by
         # _receive_rollout_result.
         self._payload_channels: Optional[list[Channel]] = None
+        self._mm_assembly_cache: dict = {}
         self.is_dynamic_rollout_batch = self.cfg.agentloop.is_dynamic_rollout_batch
         assert self.is_dynamic_rollout_batch
         if self.cfg.algorithm.get("importance_sampling_fix", False):
@@ -144,7 +145,12 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         the groups across data-parallel ranks and broadcasts them to the
         model-parallel ranks.
         """
-        return receive_rollout_result(channel, self._payload_channels, self.cfg)
+        return receive_rollout_result(
+            channel,
+            self._payload_channels,
+            self.cfg,
+            processor_cache=self._mm_assembly_cache,
+        )
 
     def _restore_source_normalization(
         self, batch: DynamicActorBatch, scale_context: dict
@@ -173,9 +179,9 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             label_mask, _ = preprocess_ragged_seqs(
                 [torch.arange(n, device=rows[0].device) < n - 1 for n in lengths]
             )
-            input_ids, attention_mask, position_ids, packed_params = (
-                prepare_ragged_model_inputs(rows, model)
-            )
+            module = unwrap_model(model)
+            model_inputs = build_ragged_model_inputs(batch, module, rows)
+            packed_params = model_inputs["packed_seq_params"]
 
             def logits_processor(logits, label, label_mask):
                 assert logits.shape[:2] == label.shape[:2]
@@ -210,23 +216,20 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 )
             output = self.custom_forward(
                 model,
-                input_ids,
-                attention_mask,
-                position_ids,
+                **model_inputs,
                 sequence_parallel=self.transformer_config.sequence_parallel,
                 logits_processor=logits_processor,
                 logits_processor_args=logits_processor_args,
                 mtp_labels=label if train_mtp else None,
                 mtp_loss_mask=mtp_mask,
                 temperature=self.cfg.algorithm.sampling_params.temperature,
-                packed_seq_params=packed_params,
                 lm_head_chunk_size=self.lm_head_chunk_size,
                 calculate_entropy=(
                     self.calculate_entropy if self.lm_head_chunk_size else False
                 ),
             )
 
-            if unwrap_model(model).post_process:
+            if module.post_process:
                 output_rows = {
                     key: postprocess_ragged_seqs(value, packed_params, lengths)
                     for key, value in output.items()
@@ -243,7 +246,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     )
                 width = self.cfg.actor.model.encoder_seq_length
                 output = DynamicRolloutResult.materialize_actor_batch(
-                    output_rows, width, 0, input_ids.device
+                    output_rows, width, 0, rows[0].device
                 )
                 batch = DynamicRolloutResult.materialize_actor_batch(
                     {
@@ -260,7 +263,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     },
                     width,
                     self.tokenizer.eos_token_id,
-                    input_ids.device,
+                    rows[0].device,
                 )
 
             if not self.return_loss:

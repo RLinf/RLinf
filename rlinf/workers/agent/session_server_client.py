@@ -22,7 +22,9 @@ itself.
 """
 
 import asyncio
+import base64
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -170,6 +172,9 @@ class SessionServerClient:
         session_id: str,
         input_ids: list[int],
         sampling_params: Optional[dict] = None,
+        image_data: Optional[Sequence[bytes | str]] = None,
+        image_spans: Optional[Sequence[Sequence[int]]] = None,
+        logit_bias: Optional[dict[str, float]] = None,
     ) -> dict:
         """Run one generate call; returns the server's response dict.
 
@@ -178,8 +183,32 @@ class SessionServerClient:
         unconditionally.
         """
         body: dict[str, Any] = {"input_ids": input_ids}
-        if sampling_params is not None:
-            body["sampling_params"] = sampling_params
+        merged_sampling = dict(sampling_params) if sampling_params is not None else None
+        if image_spans is not None:
+            from rlinf.utils.multimodal_image import IMAGE_SPANS_PARAM
+
+            if merged_sampling is None:
+                merged_sampling = {}
+            custom = dict(merged_sampling.get("custom_params") or {})
+            custom[IMAGE_SPANS_PARAM] = [list(span) for span in image_spans]
+            merged_sampling["custom_params"] = custom
+        if logit_bias is not None:
+            if merged_sampling is None:
+                merged_sampling = {}
+            bias = dict(merged_sampling.get("logit_bias") or {})
+            for token_key, value in logit_bias.items():
+                bias.setdefault(str(token_key), float(value))
+            merged_sampling["logit_bias"] = bias
+        if merged_sampling is not None:
+            body["sampling_params"] = merged_sampling
+        if image_data:
+            encoded: list[Any] = []
+            for item in image_data:
+                if isinstance(item, (bytes, bytearray)):
+                    encoded.append(base64.b64encode(item).decode("ascii"))
+                else:
+                    encoded.append(item)
+            body["image_data"] = encoded
         resp = await self._checked_post(
             group_id,
             f"/sessions/{session_id}/generate",

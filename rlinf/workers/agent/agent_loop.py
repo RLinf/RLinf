@@ -17,7 +17,9 @@ import contextvars
 import copy
 import json
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -83,6 +85,8 @@ class AgentLoopOutput:
     """
     version_start: Optional[int] = None
     version_end: Optional[int] = None
+    """Captured multimodal inputs aligned with this turn's prompt."""
+    multi_modal_inputs: Optional[dict[str, Any]] = None
 
 
 @dataclass
@@ -213,17 +217,43 @@ class AgentLoopWorker(Worker):
             # check; training reads them from the payload.
             self.return_logprobs = self.return_logprobs and self._verify_assembly
 
+    @cached_property
+    def processor(self):
+        """Lazily load the HuggingFace multimodal processor matching rollout.model."""
+        from transformers import AutoProcessor
+
+        return AutoProcessor.from_pretrained(
+            self.cfg.rollout.model.model_path,
+            trust_remote_code=self.cfg.rollout.model.trust_remote_code,
+        )
+
     async def generate(
         self,
         prompt_ids: list[int],
         sampling_params: Optional[dict] = None,
         rollout_name: Optional[str] = None,
+        image_data: Optional[Sequence[bytes | str]] = None,
+        image_spans: Optional[Sequence[Sequence[int]]] = None,
+        logit_bias: Optional[dict[str, float]] = None,
     ):
+        """Sample one turn; optional image inputs, spans, and logit_bias ride with the request."""
+        multimodal: dict[str, Any] = {}
+        if image_spans is not None:
+            multimodal["image_spans"] = image_spans
+        if image_data:
+            multimodal["image_data"] = image_data
+        effective_sampling = sampling_params
+        if logit_bias is not None:
+            effective_sampling = dict(sampling_params or {})
+            merged_bias = dict(effective_sampling.get("logit_bias") or {})
+            for token_key, value in logit_bias.items():
+                merged_bias.setdefault(str(token_key), float(value))
+            effective_sampling["logit_bias"] = merged_bias
         if rollout_name is not None:
             # Solid targets are frozen models outside the training loop;
             # they never enter a session and produce no payload.
             return await self._generate_on_solid_channel(
-                prompt_ids, sampling_params, rollout_name
+                prompt_ids, effective_sampling, rollout_name, **multimodal
             )
         if self.session_server_client is not None:
             binding = self._session_binding.get()
@@ -232,11 +262,22 @@ class AgentLoopWorker(Worker):
                 "bound to this task; the group runner binds one per "
                 "trajectory"
             )
-            return await self._generate_on_session(binding, prompt_ids, sampling_params)
-        return await self._generate_on_channel(prompt_ids, sampling_params)
+            return await self._generate_on_session(
+                binding,
+                prompt_ids,
+                effective_sampling,
+                image_data=image_data,
+                image_spans=image_spans,
+            )
+        return await self._generate_on_channel(
+            prompt_ids, effective_sampling, **multimodal
+        )
 
     async def _generate_on_channel(
-        self, prompt_ids: list[int], sampling_params: Optional[dict]
+        self,
+        prompt_ids: list[int],
+        sampling_params: Optional[dict],
+        **multimodal: Any,
     ):
         channel_key = uuid4().hex
         await self.generate_input_channel.put(
@@ -244,6 +285,7 @@ class AgentLoopWorker(Worker):
                 "channel_key": channel_key,
                 "prompt_ids": prompt_ids,
                 "sampling_params": sampling_params,
+                **multimodal,
             },
             async_op=True,
         ).async_wait()
@@ -261,6 +303,7 @@ class AgentLoopWorker(Worker):
         prompt_ids: list[int],
         sampling_params: Optional[dict],
         rollout_name: str,
+        **multimodal: Any,
     ):
         channel_key = uuid4().hex
         input_channel = self.solid_generate_input_channels[rollout_name]
@@ -269,6 +312,7 @@ class AgentLoopWorker(Worker):
                 "channel_key": channel_key,
                 "prompt_ids": prompt_ids,
                 "sampling_params": sampling_params,
+                **multimodal,
             },
             async_op=True,
         ).async_wait()
@@ -284,10 +328,17 @@ class AgentLoopWorker(Worker):
         binding: SessionBinding,
         prompt_ids: list[int],
         sampling_params: Optional[dict],
+        image_data: Optional[Sequence[bytes | str]] = None,
+        image_spans: Optional[Sequence[Sequence[int]]] = None,
     ):
         try:
             result = await self.session_server_client.generate(
-                binding.group_id, binding.session_id, prompt_ids, sampling_params
+                binding.group_id,
+                binding.session_id,
+                prompt_ids,
+                sampling_params,
+                image_data=image_data,
+                image_spans=image_spans,
             )
         except SessionDiscardedError as exc:
             # Same meaning as the channel path's error report: the group
@@ -600,6 +651,7 @@ class AgentLoopWorker(Worker):
             ]
         is_end = [True for _ in task_results]
         answers = [answer] * len(task_results)
+        images = [r.multi_modal_inputs for r in task_results]
         return RolloutResult(
             num_sequence=len(task_results),
             group_size=len(task_results),
@@ -611,6 +663,7 @@ class AgentLoopWorker(Worker):
             response_texts=response_texts,
             is_end=is_end,
             answers=answers,
+            multi_modal_inputs=images if any(images) else None,
             response_mask=response_mask,
             rollout_logprobs=response_logprobs,
         )
@@ -1190,6 +1243,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         rollout_logprobs = None
         if self.return_logprobs:
             rollout_logprobs = []
+        images = []
         is_end = []
         rewards = []
         version_start = []
@@ -1212,6 +1266,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                         single_turn_output.response_ids
                     ), "response_logprobs should have the same length as response_ids"
                     rollout_logprobs.append(single_turn_output.response_logprobs)
+                images.append(single_turn_output.multi_modal_inputs)
                 is_end.append(single_turn_output.is_end)
                 rewards.append(single_turn_output.reward_score)
                 version_start.append(single_turn_output.version_start)
@@ -1238,6 +1293,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             response_lengths=response_lengths,
             input_ids=input_ids,
             rollout_logprobs=rollout_logprobs,
+            multi_modal_inputs=images if any(images) else None,
             is_end=is_end,
             rewards=rewards,
             version_start=version_start,

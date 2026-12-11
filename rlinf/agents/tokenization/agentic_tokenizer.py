@@ -137,8 +137,12 @@ class AgenticTokenizer:
         override this in its subclass. Goes through self.apply_chat_template
         so the class's registered chat_template_kwargs apply.
         """
+        # Include a dummy user query before the dummy assistant message so
+        # templates that locate the last non-tool user query (e.g. Qwen3.5)
+        # can render appended tool/tool_response messages cleanly.
         base = [
             {"role": "system", "content": "dummy"},
+            {"role": "user", "content": "dummy"},
             {"role": "assistant", "content": " "},
         ]
         without_tool_ids = self.apply_chat_template(
@@ -158,6 +162,16 @@ class AgenticTokenizer:
                 "model's subclass."
             )
         return list(with_tool_ids[len(without_tool_ids) :])
+
+    def stop_token_ids(self) -> list[int]:
+        """Explicit end-of-turn stop token IDs for tokenizer-less serving.
+
+        Returns an empty list by default so families whose engine config already
+        carries all end-of-turn stop tokens keep their existing sampling params
+        unchanged. Subclasses whose checkpoints omit a chat turn closer from
+        ``config.json`` (for example ``<|im_end|>`` on Qwen3.5) override this.
+        """
+        return []
 
     def build_native_tool_response(
         self, prefix_ids: list[int], tool_messages: list[dict]
@@ -261,6 +275,31 @@ class QwenAgenticTokenizer(AgenticTokenizer):
             prefix = prefix + self.tokenizer.encode("\n", add_special_tokens=False)
         return prefix + incremental
 
+    def stop_token_ids(self) -> list[int]:
+        """Return Qwen end-of-turn stop token IDs safe under skip_tokenizer_init."""
+        candidates = (
+            self.maybe_token_id("<|im_end|>"),
+            getattr(self.tokenizer, "eos_token_id", None),
+            self.maybe_token_id("<|endoftext|>"),
+        )
+        stop_ids: list[int] = []
+        for token_id in candidates:
+            if (
+                isinstance(token_id, int)
+                and not isinstance(token_id, bool)
+                and token_id >= 0
+                and token_id not in stop_ids
+            ):
+                stop_ids.append(token_id)
+        return stop_ids
+
+
+class Qwen35AgenticTokenizer(QwenAgenticTokenizer):
+    """Qwen3.5 subclass using XML tool-call parsing (``qwen3_coder``)."""
+
+    reasoning_parser = "qwen3"
+    tool_call_parser = "qwen3_coder"
+
 
 class GLMAgenticTokenizer(AgenticTokenizer):
     """GLM-4.7-Flash subclass.
@@ -302,12 +341,14 @@ class AgenticTokenizerType(str, Enum):
 
     DEFAULT = "default"
     QWEN = "qwen"
+    QWEN35 = "qwen35"
     GLM47 = "glm47"
 
 
 AGENTIC_TOKENIZER_REGISTRY: dict[AgenticTokenizerType, type[AgenticTokenizer]] = {
     AgenticTokenizerType.DEFAULT: AgenticTokenizer,
     AgenticTokenizerType.QWEN: QwenAgenticTokenizer,
+    AgenticTokenizerType.QWEN35: Qwen35AgenticTokenizer,
     AgenticTokenizerType.GLM47: GLMAgenticTokenizer,
 }
 
@@ -342,6 +383,7 @@ def agentic_tokenizer_tool_call_parser(tokenizer_type: str = "default") -> str |
 __all__ = [
     "AgenticTokenizer",
     "QwenAgenticTokenizer",
+    "Qwen35AgenticTokenizer",
     "GLMAgenticTokenizer",
     "AgenticTokenizerType",
     "get_agentic_tokenizer",

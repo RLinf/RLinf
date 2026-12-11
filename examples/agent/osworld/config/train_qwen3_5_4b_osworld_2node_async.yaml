@@ -1,0 +1,76 @@
+# 2-node 16xA100-80GB disaggregated async OSWorld GRPO training on Qwen3.5-4B
+# driving an official OSWorld agent (``OSWorld/mm_agents/qwen:QwenAgent``) over
+# RLinf's unified multimodal Session Server ``/v1/chat/completions`` endpoint.
+#
+# Layout:
+#   - Node 0 (GPUs 0-7): 8 x SGLang Rollout (TP=1) + SessionServer
+#       + SGLangRouter + 8 x OSWorldAgentLoopWorker + OSWorldEnvToolWorker
+#       + RolloutBuffer
+#   - Node 1 (GPUs 8-15): 8 x MAMegatronActor (DP=2, CP=4, TP=1)
+#   - External Ubuntu KVM Warm Pools: comma-separated URLs in tools.osworld.server_url
+
+defaults:
+  - train_qwen3_5_4b_osworld_async
+  - _self_
+
+cluster:
+  num_nodes: 2
+  component_placement:
+    rollout,reward: 0-7
+    actor: 8-15
+
+runner:
+  max_epochs: 1000
+  max_steps: 50
+  val_check_interval: -1
+  save_interval: 10
+  # 72K sequence length with CP=4 and max_tokens_per_mbs=18432 caps each
+  # microbatch at 73728 total tokens while keeping Actor VRAM well under 65 GiB.
+  seq_length: 73728
+  max_tokens_per_mbs: 18432
+  experiment_name: osworld-grpo-qwen3.5-4b-2node
+
+algorithm:
+  group_size: 8
+
+data:
+  rollout_batch_size: 8
+
+agentloop:
+  enable_thinking: False
+  max_turns: 50
+  max_actor_accept_staleness: 3
+
+rollout:
+  gpu_memory_utilization: 0.75
+  sglang:
+    max_mamba_cache_size: 192
+
+rollout_buffer:
+  max_inflight_groups: 24
+  max_buffered_groups: 24
+  max_dropped_groups_per_step: 120
+
+session_server:
+  num_servers: 1
+  payload_shards: 2
+  # Must be a shared filesystem across node 0 (SessionServer) and node 1 (Actor).
+  payload_spill_dir: /path/to/shared/rlinf_osworld_spill
+  payload_memory_high_watermark_bytes: 34359738368
+  payload_spill_shared_fs: True
+  generate_timeout_s: 1200.0
+
+tools:
+  osworld:
+    server_url: "http://127.0.0.1:18080"
+    start_timeout_s: 900.0
+    max_connections: 256
+
+actor:
+  model:
+    tensor_model_parallel_size: 1
+    pipeline_model_parallel_size: 1
+    context_parallel_size: 4
+  optim:
+    optimizer_cpu_offload: True
+    optimizer_offload_fraction: 1.0

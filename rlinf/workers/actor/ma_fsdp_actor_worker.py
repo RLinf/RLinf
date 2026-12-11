@@ -87,6 +87,7 @@ class MAFSDPActor(FSDPActor):
         # Set by run_training for the duration of get_step_batch and read by
         # _receive_rollout_result.
         self._payload_channels: Optional[list[Channel]] = None
+        self._mm_assembly_cache: dict = {}
         self.is_dynamic_rollout_batch = self.cfg.agentloop.is_dynamic_rollout_batch
         assert self.is_dynamic_rollout_batch, (
             "MAFSDPActor requires agentloop.is_dynamic_rollout_batch=True"
@@ -125,7 +126,12 @@ class MAFSDPActor(FSDPActor):
         self, channel: Channel
     ) -> RolloutResult | DynamicRolloutResult:
         """Fetch one rollout result, assembling delivered groups when needed."""
-        return receive_rollout_result(channel, self._payload_channels, self.cfg)
+        return receive_rollout_result(
+            channel,
+            self._payload_channels,
+            self.cfg,
+            processor_cache=self._mm_assembly_cache,
+        )
 
     def _get_num_rollout_results_per_dp(self) -> int:
         """Count question groups; each group can contain a different turn count."""
@@ -198,10 +204,11 @@ class MAFSDPActor(FSDPActor):
         idx_starts, idx_ends = [0] * len(rows), lengths
         multi_modal_inputs = {}
         if "multi_modal_inputs" in m_batch:
-            for key in m_batch["multi_modal_inputs"][0]:
-                multi_modal_inputs[key] = torch.cat(
-                    [inputs[key] for inputs in m_batch["multi_modal_inputs"]], dim=0
-                ).to(device)
+            from rlinf.utils.multimodal import collate_fsdp_multimodal_inputs
+
+            multi_modal_inputs = collate_fsdp_multimodal_inputs(
+                m_batch["multi_modal_inputs"], device
+            )
         if self.enable_dynamic_batch_size:
             input_ids, position_ids, attention_mask = pack_fsdp_input(
                 rows,
