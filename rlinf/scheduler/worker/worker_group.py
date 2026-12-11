@@ -382,7 +382,8 @@ class WorkerGroup(Generic[WorkerClsType]):
                         rank
                         for rank in needed_ranks
                         if any(
-                            result._can_attempt_recovery(rank)
+                            result._still_needs_recovery(rank)
+                            and result._can_attempt_recovery(rank)
                             for result in inflight_results
                         )
                     ]
@@ -1037,9 +1038,12 @@ class WorkerGroup(Generic[WorkerClsType]):
                     newly_claimed = set(ranks_to_remove) - self._scaling_ranks
                     self._scaling_ranks.update(newly_claimed)
                 try:
-                    self._scale_down_impl(ranks_to_remove, force=force)
+                    # Mark inflight calls cancelled before teardown so even if
+                    # update_state raises after killing workers, a subsequent
+                    # scale_up cannot cause late failures to replay onto new actors.
                     for result in self._snapshot_inflight_results():
                         result._mark_ranks_terminal_forced(sorted_requested)
+                    self._scale_down_impl(ranks_to_remove, force=force)
                     Worker.logger.info(
                         f"Scaled down worker group {self._worker_group_name}; removed ranks {ranks_to_remove}, remaining active ranks {self._active_ranks()}."
                     )
@@ -2127,11 +2131,12 @@ class WorkerGroupFuncResult:
 
     def _can_attempt_recovery(self, rank: int) -> bool:
         """Return whether this logical call can still recover the given rank."""
-        if rank not in self._target_ranks:
-            return False
-        if rank in self._terminal_ranks:
-            return False
-        return self._has_restart_budget(rank) and self._has_func_retry_budget(rank)
+        with self._state_lock:
+            if rank not in self._target_ranks:
+                return False
+            if rank in self._terminal_ranks:
+                return False
+            return self._has_restart_budget(rank) and self._has_func_retry_budget(rank)
 
     def _begin_recovery_attempt(
         self, ranks: list[int], *, charge_restart: bool = True

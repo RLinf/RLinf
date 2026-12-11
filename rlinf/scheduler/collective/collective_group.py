@@ -878,7 +878,7 @@ class CollectiveGroup:
             )
             self._send(object_type_tensor, CollectiveGroup.CPU, comm_id)
             self._logger.debug(
-                f"Sending object type {object_type} from {self._cur_worker_address.get_name()} in group {self._group_info.group_name}"
+                f"Sending object type {object_type} from {self._cur_worker_address.get_name()} in group {self._group_name}"
             )
 
             if object_type == CollectiveGroup.TENSOR:
@@ -1002,12 +1002,12 @@ class CollectiveGroup:
 
         object_type = object_type_tensor.item()
         self._logger.debug(
-            f"Receiving object type {object_type} from Rank {self._peer_rank} in group {self._group_info.group_name}"
+            f"Receiving object type {object_type} from Rank {self._peer_rank} in group {self._group_name}"
         )
         if object_type == CollectiveGroup.TENSOR:
             tensor, pb_data = self._recv_tensor_list(comm_id, work=work)
             assert len(tensor) == 1, (
-                f"Expected to receive one tensor but got {len(tensor)} tensors from Rank {self._peer_rank} in group {self._group_info.group_name}"
+                f"Expected to receive one tensor but got {len(tensor)} tensors from Rank {self._peer_rank} in group {self._group_name}"
             )
             data = tensor[0]
         elif object_type == CollectiveGroup.TENSOR_LIST:
@@ -1092,7 +1092,7 @@ class CollectiveGroup:
         self._init_process_group(options=options)
         self._wait_for_net_emulation(tensor)
         self._logger.debug(
-            f"Sending tensor to Rank {self._peer_rank} in group {self._group_info.group_name}"
+            f"Sending tensor to Rank {self._peer_rank} in group {self._group_name}"
         )
 
         device = (
@@ -1639,7 +1639,7 @@ class CollectiveGroup:
         )
         if len(keys) != len(values):
             raise RuntimeError(
-                f"Broadcast received {len(values)} values but {len(keys)} keys from Rank {src_rank} in group {self._group_info.group_name}"
+                f"Broadcast received {len(values)} values but {len(keys)} keys from Rank {src_rank} in group {self._group_name}"
             )
         return dict(zip(keys, values))
 
@@ -1691,7 +1691,7 @@ class CollectiveGroup:
 
         self._init_process_group(options=options)
         self._logger.debug(
-            f"Receiving tensor from Rank {self._peer_rank} in group {self._group_info.group_name}"
+            f"Receiving tensor from Rank {self._peer_rank} in group {self._group_name}"
         )
         device = (
             CollectiveGroup.ACCEL
@@ -1717,12 +1717,23 @@ class CollectiveGroup:
             self._sync_and_check_abort(tensor.device)
         return result
 
+    def _get_ready_mc_group(self) -> "MultiChannelProcessGroup":
+        """Return the initialized process group or raise retryable ``MCProcessGroupError``."""
+        from .multi_channel_pg import MCProcessGroupError
+
+        mc_group = self._mc_group
+        if mc_group is None or not mc_group.is_initialized:
+            raise MCProcessGroupError(
+                f"Collective group {self._group_name} is not initialized or was reset."
+            )
+        return mc_group
+
     def _send(
         self, tensor: torch.Tensor, device: str, comm_id: int, async_op: bool = False
     ):
         """Wrap the actual send operation to hide internal API changes."""
         channel_id = comm_id % CollectiveGroup.POOL_SIZE
-        return self._mc_group.send(
+        return self._get_ready_mc_group().send(
             tensor=tensor, device=device, channel_id=channel_id, async_op=async_op
         )
 
@@ -1731,7 +1742,7 @@ class CollectiveGroup:
     ):
         """Wrap the actual recv operation to hide internal API changes."""
         channel_id = comm_id % CollectiveGroup.POOL_SIZE
-        return self._mc_group.recv(
+        return self._get_ready_mc_group().recv(
             tensor=tensor, device=device, channel_id=channel_id, async_op=async_op
         )
 
@@ -1745,7 +1756,7 @@ class CollectiveGroup:
     ):
         """Wrap the actual broadcast operation to hide internal API changes."""
         channel_id = comm_id % CollectiveGroup.POOL_SIZE
-        return self._mc_group.broadcast(
+        return self._get_ready_mc_group().broadcast(
             tensor=tensor,
             device=device,
             channel_id=channel_id,
@@ -2424,6 +2435,17 @@ class CollectiveGroup:
                     f"local group state reset for retry"
                 )
 
+    def _is_pg_ready_locked(self) -> bool:
+        """Return True when the active process group is committed and un-aborted."""
+        with self._state_trace_lock:
+            return (
+                self._mc_group is not None
+                and self._mc_group.is_initialized
+                and self._initialized_epoch is not None
+                and not self._aborted_event.is_set()
+                and not self._mc_group.is_aborted
+            )
+
     def _init_process_group(
         self, options: Optional[CollectiveGroupOptions] = None
     ) -> dist.ProcessGroup:
@@ -2431,7 +2453,7 @@ class CollectiveGroup:
         from .multi_channel_pg import MCProcessGroupError
 
         with self._lock:
-            if self._mc_group is not None and self._mc_group.is_initialized:
+            if self._is_pg_ready_locked():
                 return
 
         # Serialize local init across concurrent queue threads without holding
@@ -2442,7 +2464,7 @@ class CollectiveGroup:
             )
             with self._lock:
                 self._init_group(fail_fast_on_dead=fail_fast_on_dead)
-                if self._mc_group.is_initialized:
+                if self._is_pg_ready_locked():
                     return
 
                 from ..cluster import Cluster
@@ -3602,7 +3624,7 @@ class CollectiveGroup:
         if tensor_data.compression is not None:
             metadata["compression"] = tensor_data.compression
         self._logger.debug(
-            f"Sending tensor metadata {metadata} to Rank {dst_rank_in_group} in group {self._group_info.group_name}"
+            f"Sending tensor metadata {metadata} to Rank {dst_rank_in_group} in group {self._group_name}"
         )
         metadata_tensor, metadata_tensor_size = self._object_to_tensor(metadata, "cpu")
 
@@ -3620,7 +3642,7 @@ class CollectiveGroup:
         )
 
         self._logger.debug(
-            f"Sending list of {len(tensors)} tensors to Rank {dst_rank_in_group} in group {self._group_info.group_name}"
+            f"Sending list of {len(tensors)} tensors to Rank {dst_rank_in_group} in group {self._group_name}"
         )
 
         accel_sync_device: Optional[torch.device] = None
@@ -3679,7 +3701,7 @@ class CollectiveGroup:
         """
         # Recv metadata of the list
         self._logger.debug(
-            f"Receiving tensor list metadata from Rank {self._peer_rank} in group {self._group_info.group_name}"
+            f"Receiving tensor list metadata from Rank {self._peer_rank} in group {self._group_name}"
         )
         metadata_size = torch.empty(1, dtype=torch.long, device="cpu")
         self._recv(metadata_size, CollectiveGroup.CPU, comm_id)
@@ -3689,7 +3711,7 @@ class CollectiveGroup:
         self._recv(metadata_tensor, CollectiveGroup.CPU, comm_id)
         metadata = self._tensor_to_object(metadata_tensor, metadata_size)
         self._logger.debug(
-            f"Received metadata: {metadata} from Rank {self._peer_rank} in group {self._group_info.group_name}"
+            f"Received metadata: {metadata} from Rank {self._peer_rank} in group {self._group_name}"
         )
 
         # Construct the tensors based on the metadata
@@ -3737,7 +3759,7 @@ class CollectiveGroup:
 
         # Recv the tensors
         self._logger.debug(
-            f"Receiving {len(tensors)} tensors from Rank {self._peer_rank} in group {self._group_info.group_name}"
+            f"Receiving {len(tensors)} tensors from Rank {self._peer_rank} in group {self._group_name}"
         )
         cpu_tensors: list[torch.Tensor] = []
         accel_entries: list[
@@ -3840,7 +3862,7 @@ class CollectiveGroup:
         keys = (keys, piggyback_payload)
         keys_tensor, key_tensor_size = self._object_to_tensor(keys, "cpu")
         self._logger.debug(
-            f"Sending {len(keys)} keys to Rank {self._peer_rank} in group {self._group_info.group_name}"
+            f"Sending {len(keys)} keys to Rank {self._peer_rank} in group {self._group_name}"
         )
         self._send(
             key_tensor_size,
@@ -3894,13 +3916,13 @@ class CollectiveGroup:
         self._recv(keys_tensor, CollectiveGroup.CPU, comm_id)
         keys, pb_data = self._tensor_to_object(keys_tensor, key_tensor_size)
         self._logger.debug(
-            f"Received {len(keys)} keys from Rank {src_rank_in_group} in group {self._group_info.group_name}"
+            f"Received {len(keys)} keys from Rank {src_rank_in_group} in group {self._group_name}"
         )
 
         # Recv values
         values, _ = self._recv_tensor_list(comm_id, work=work)
         assert len(keys) == len(values), (
-            f"Received {len(values)} values but expected {len(keys)} keys from Rank {src_rank_in_group} in group {self._group_info.group_name}"
+            f"Received {len(values)} values but expected {len(keys)} keys from Rank {src_rank_in_group} in group {self._group_name}"
         )
         return dict(zip(keys, values)), pb_data
 
@@ -4019,7 +4041,7 @@ class CollectiveGroup:
 
         """
         self._logger.debug(
-            f"Sending object to Rank {self._peer_rank} in group {self._group_info.group_name}"
+            f"Sending object to Rank {self._peer_rank} in group {self._group_name}"
         )
         object = (object, piggyback_payload)
         object_tensor, object_tensor_size = self._object_to_tensor(object, "cpu")

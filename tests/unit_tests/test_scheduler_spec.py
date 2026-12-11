@@ -4760,6 +4760,41 @@ class TestSchedulerRuntimeVerification:
         res_ex._mark_ranks_terminal_if_exhausted([0])
         assert 0 not in res_ex._terminal_ranks
 
+        # 7. _recover_inflight_ranks must conjoin _still_needs_recovery and
+        #    _can_attempt_recovery on the SAME call (an already-resolved sibling
+        #    call with unused budget must not trigger an unbudgeted relaunch).
+        wg_bud = WorkerGroup(Worker, (), {})
+        wg_bud._worker_group_name = "wg_budget_conjoin"
+        wg_bud._workers = []
+        c_exhausted = mock.Mock()
+        c_exhausted.call_id = "c-ex"
+        c_exhausted._still_needs_recovery.return_value = True
+        c_exhausted._can_attempt_recovery.return_value = False
+        c_resolved = mock.Mock()
+        c_resolved.call_id = "c-res"
+        c_resolved._still_needs_recovery.return_value = False
+        c_resolved._can_attempt_recovery.return_value = True
+        wg_bud._register_inflight_result(c_exhausted)
+        wg_bud._register_inflight_result(c_resolved)
+        wg_bud._recover_failed_workers = mock.Mock(return_value=[0])
+        assert wg_bud._recover_inflight_ranks([0]) is False
+        wg_bud._recover_failed_workers.assert_not_called()
+        c_exhausted._mark_ranks_terminal_if_exhausted.assert_called_once_with([0])
+
+        # 8. _is_pg_ready_locked rejects uncommitted (_initialized_epoch=None) or
+        #    aborted mc_groups, and _get_ready_mc_group raises retryable MCProcessGroupError.
+        cg._mc_group = mock.Mock(is_initialized=True, is_aborted=False)
+        cg._initialized_epoch = None
+        cg._aborted_event.clear()
+        assert cg._is_pg_ready_locked() is False
+        cg._initialized_epoch = 3
+        assert cg._is_pg_ready_locked() is True
+        cg._mc_group.is_aborted = True
+        assert cg._is_pg_ready_locked() is False
+        cg._mc_group = None
+        with pytest.raises(MCProcessGroupError, match="not initialized or was reset"):
+            cg._get_ready_mc_group()
+
         spec = SchedulerSpec()
         assert spec.consume_trace_file(trace_path) > 0
 

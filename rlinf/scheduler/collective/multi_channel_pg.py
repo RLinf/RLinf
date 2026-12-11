@@ -571,7 +571,7 @@ class MultiChannelProcessGroup:
                 f"MultiChannelProcessGroup {self._group_name} was aborted: {self._abort_reason}"
             )
         if not self._is_initialized:
-            raise RuntimeError("MultiChannelProcessGroup is not initialized")
+            raise MCProcessGroupError("MultiChannelProcessGroup is not initialized")
         if channel_id < 0 or channel_id >= self._num_channels:
             raise ValueError(
                 f"Invalid channel_id: {channel_id}. Must be in range [0, {self._num_channels - 1}]"
@@ -617,7 +617,7 @@ class MultiChannelProcessGroup:
                 f"MultiChannelProcessGroup {self._group_name} was aborted: {self._abort_reason}"
             )
         if not self._is_initialized:
-            raise RuntimeError("MultiChannelProcessGroup is not initialized")
+            raise MCProcessGroupError("MultiChannelProcessGroup is not initialized")
         if channel_id < 0 or channel_id >= self._num_channels:
             raise ValueError(
                 f"Invalid channel_id: {channel_id}. Must be in range [0, {self._num_channels - 1}]"
@@ -668,7 +668,7 @@ class MultiChannelProcessGroup:
                 f"MultiChannelProcessGroup {self._group_name} was aborted: {self._abort_reason}"
             )
         if not self._is_initialized:
-            raise RuntimeError("MultiChannelProcessGroup is not initialized")
+            raise MCProcessGroupError("MultiChannelProcessGroup is not initialized")
         if channel_id < 0 or channel_id >= self._num_channels:
             raise ValueError(
                 f"Invalid channel_id: {channel_id}. Must be in range [0, {self._num_channels - 1}]"
