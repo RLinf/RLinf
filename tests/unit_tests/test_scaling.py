@@ -6096,5 +6096,227 @@ class TestFaultIsolationAndRebuildContracts:
         assert cluster_ng.get_node_by_hardware_rank(8).alive is True
 
 
+class OnErrorProbeWorker(Worker):
+    """Minimal real Ray worker for testing per-call on_error policies and scale_up returns."""
+
+    def __init__(self):
+        super().__init__()
+
+    def ping(self) -> tuple[int, int]:
+        return (self._rank, os.getpid())
+
+    def echo_rank(self) -> int:
+        return self._rank
+
+    def maybe_fail(self, should_fail: bool) -> tuple[int, str]:
+        if should_fail:
+            raise RuntimeError(f"boom on rank {self._rank}")
+        return (self._rank, "ok")
+
+    def fail_on_rank(self, target_rank: int) -> tuple[int, str]:
+        if self._rank == target_rank:
+            raise RuntimeError(f"boom on rank {self._rank}")
+        return (self._rank, "ok")
+
+
+class TestWorkerGroupScaleUpReturnAndOnError:
+    """Verify WorkerGroup.scale_up() rank return and per-call on_error proxy semantics."""
+
+    def test_scale_up_returns_assigned_ranks_including_silent_dead_rank_reuse(
+        self, cluster: Cluster
+    ):
+        """scale_up() returns newly launched ranks even when reusing a silently dead rank."""
+        import ray
+
+        grp = OnErrorProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name="scale_up_ret_grp",
+        )
+        try:
+            fresh = grp.scale_up(NodePlacementStrategy([0]))
+            assert fresh == [2]
+            assert grp.execute_on(*fresh).echo_rank().wait() == [2]
+
+            grp.scale_down([1])
+            reused = grp.scale_up(NodePlacementStrategy([0]))
+            assert reused == [1]
+
+            from rlinf.scheduler.manager import WorkerManager
+
+            wm = WorkerManager.get_proxy()
+            _, old_pid1 = grp.execute_on(1).ping().wait()[0]
+            rank1_actor = next(w.worker for w in grp.worker_info_list if w.rank == 1)
+            # Kill rank 1 out-of-band without calling sync_worker_state(), so rank 1
+            # is marked dead in WorkerManager while still present in grp.worker_info_list
+            # when scale_up() begins.
+            ray.kill(rank1_actor)
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                info = wm.get_worker_info(WorkerAddress("scale_up_ret_grp", 1))
+                if info is not None and not info.alive:
+                    break
+                time.sleep(0.05)
+            info = wm.get_worker_info(WorkerAddress("scale_up_ret_grp", 1))
+            assert info is not None and not info.alive
+
+            before_ranks = {w.rank for w in grp.worker_info_list}
+            assert 1 in before_ranks
+
+            reused_silent = grp.scale_up(NodePlacementStrategy([0]))
+            assert reused_silent == [1]
+            # Confirm the old after-before diff would have missed the reused rank.
+            after_ranks = {w.rank for w in grp.worker_info_list}
+            assert after_ranks - before_ranks == set()
+
+            rank, new_pid1 = grp.execute_on(*reused_silent).ping().wait()[0]
+            assert rank == 1
+            assert new_pid1 != old_pid1
+        finally:
+            grp.shutdown()
+
+    def test_on_error_raise_surfaces_error_without_pruning_or_killing_worker(
+        self, cluster: Cluster
+    ):
+        """ErrorPolicy.RAISE raises WorkerGroupFuncExecutionError and leaves workers alive."""
+        from rlinf.scheduler import ErrorPolicy
+
+        singleton = OnErrorProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name="on_error_raise_singleton",
+        )
+        multi = OnErrorProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name="on_error_raise_multi",
+        )
+        ar_grp = OnErrorProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name="on_error_raise_ar",
+            max_restarts=2,
+            max_func_retries=2,
+            failover=True,
+        )
+        try:
+            _, pid0 = singleton.ping().wait()[0]
+            with pytest.raises(WorkerGroupFuncExecutionError) as exc_info:
+                singleton.on_error(ErrorPolicy.RAISE).maybe_fail(True).wait()
+            assert exc_info.value.failed_ranks == [0]
+            assert "boom on rank 0" in exc_info.value.last_errors[0]
+            assert "exhausting recovery budget" not in str(exc_info.value)
+            assert [w.rank for w in singleton.worker_info_list] == [0]
+            assert singleton._failover is True
+            assert singleton.maybe_fail(False).wait() == [(0, "ok")]
+            assert singleton.ping().wait()[0][1] == pid0
+
+            # Multi-rank calls in all chaining styles raise without pruning either rank.
+            for call in (
+                lambda: multi.execute_on(0, 1, on_error=ErrorPolicy.RAISE)
+                .fail_on_rank(1)
+                .wait(),
+                lambda: multi.execute_on(0, 1)
+                .on_error(ErrorPolicy.RAISE)
+                .fail_on_rank(1)
+                .wait(),
+                lambda: multi.on_error(ErrorPolicy.RAISE)
+                .execute_on(0, 1)
+                .fail_on_rank(1)
+                .wait(),
+            ):
+                with pytest.raises(WorkerGroupFuncExecutionError) as m_exc:
+                    call()
+                assert m_exc.value.failed_ranks == [1]
+                assert sorted(w.rank for w in multi.worker_info_list) == [0, 1]
+            assert multi.echo_rank().wait() == [0, 1]
+
+            # Even on an auto-recovery group, ErrorPolicy.RAISE surfaces immediately
+            # without restarting the worker.
+            _, ar_pid = ar_grp.ping().wait()[0]
+            with pytest.raises(WorkerGroupFuncExecutionError) as ar_exc:
+                ar_grp.on_error(ErrorPolicy.RAISE).maybe_fail(True).wait()
+            assert ar_exc.value.failed_ranks == [0]
+            assert ar_grp.ping().wait()[0][1] == ar_pid
+        finally:
+            ar_grp.shutdown()
+            multi.shutdown()
+            singleton.shutdown()
+
+    def test_on_error_prune_and_invalid_policy_leave_group_failover_unchanged(
+        self, cluster: Cluster
+    ):
+        """ErrorPolicy.PRUNE prunes only the failed rank for that call and preserves failover=True."""
+        from rlinf.scheduler import ErrorPolicy
+
+        grp = OnErrorProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name="on_error_prune_grp",
+        )
+        try:
+            with pytest.raises(TypeError, match="ErrorPolicy"):
+                grp.on_error("raise")  # type: ignore[arg-type]
+            with pytest.raises(TypeError, match="ErrorPolicy"):
+                grp.execute_on(0, on_error="bogus")  # type: ignore[arg-type]
+
+            result = (
+                grp.execute_on(0, 1, on_error=ErrorPolicy.PRUNE).fail_on_rank(1).wait()
+            )
+            assert result == [(0, "ok"), None]
+            assert [w.rank for w in grp.worker_info_list] == [0]
+            assert grp._failover is True
+            assert grp.echo_rank().wait() == [0]
+        finally:
+            grp.shutdown()
+
+    def test_scoped_call_proxy_concurrent_dispatch_isolation(self, cluster: Cluster):
+        """Concurrent threads using execute_on / on_error never clobber each other's options."""
+        from rlinf.scheduler import ErrorPolicy
+
+        grp = OnErrorProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name="proxy_isolation_grp",
+        )
+        try:
+            pids_before = dict(grp.ping().wait())
+            errors: list[BaseException] = []
+            barrier = threading.Barrier(2)
+
+            def _worker_a():
+                try:
+                    barrier.wait()
+                    for _ in range(20):
+                        assert grp.execute_on(0).echo_rank().wait() == [0]
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def _worker_b():
+                try:
+                    barrier.wait()
+                    for _ in range(20):
+                        with pytest.raises(WorkerGroupFuncExecutionError) as exc_info:
+                            grp.execute_on(1, on_error=ErrorPolicy.RAISE).fail_on_rank(
+                                1
+                            ).wait()
+                        assert exc_info.value.failed_ranks == [1]
+                except BaseException as exc:
+                    errors.append(exc)
+
+            ta = threading.Thread(target=_worker_a)
+            tb = threading.Thread(target=_worker_b)
+            ta.start()
+            tb.start()
+            ta.join(timeout=30.0)
+            tb.join(timeout=30.0)
+            assert not ta.is_alive() and not tb.is_alive()
+            assert not errors, f"Concurrent proxy isolation failed: {errors!r}"
+            assert dict(grp.ping().wait()) == pids_before
+            assert grp._failover is True
+        finally:
+            grp.shutdown()
+
+
 if __name__ == "__main__":
     pytest.main(["-v", __file__])

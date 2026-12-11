@@ -39,16 +39,16 @@
    )
    workers.setup().wait()
 
-   # 扩容到 GPU 2（分配 rank 2），只初始化新增的 rank。
-   workers.scale_up(FlexiblePlacementStrategy([[2]]))
-   workers.execute_on(2).setup().wait()
+   # 扩容到 GPU 2（返回新分配的 rank 列表 [2]），只初始化新增 rank。
+   new_ranks = workers.scale_up(FlexiblePlacementStrategy([[2]]))
+   workers.execute_on(*new_ranks).setup().wait()
 
    # 优雅缩容移除 rank 1 并释放 GPU 1。
    workers.scale_down([1])
 
-   # 优先复用编号最小的已释放 rank（rank 1）。
-   workers.scale_up(FlexiblePlacementStrategy([[1]]))
-   workers.execute_on(1).setup().wait()
+   # 优先复用编号最小的已释放 rank（返回 [1]）。
+   reused_ranks = workers.scale_up(FlexiblePlacementStrategy([[1]]))
+   workers.execute_on(*reused_ranks).setup().wait()
 
 缩容提供优雅与强制两种方式：
 
@@ -135,6 +135,28 @@
    except WorkerGroupFuncExecutionError:
        # 同步并清理已失效 rank，随后继续使用存活 rank 或扩容补齐。
        dead_ranks = workers.sync_worker_state()
+
+如果只想对单次远程调用定制错误处理方式（不修改整个 worker 组的全局配置，也避免误杀 router、buffer 等健康服务进程），可以为该次调用指定错误处理策略：
+
+- **仅抛异常不摘除**\ （``on_error=ErrorPolicy.RAISE``）：从 ``.wait()`` 抛出执行异常，主控进程和目标 worker 均保持存活且不被摘除。
+- **摘除失败 rank**\ （``on_error=ErrorPolicy.PRUNE``）：摘除失败 rank 并在对应位置返回 ``None``，不抛异常。
+- **快速失败**\ （``on_error=ErrorPolicy.FAILOVER``）：该次调用遇到不可恢复错误时直接终止主控进程。
+
+.. code-block:: python
+
+   from rlinf.scheduler import ErrorPolicy, WorkerGroupFuncExecutionError
+
+   # 只把该次调用的异常抛给调用方，不终止主控进程，也不摘除目标 worker。
+   try:
+       workers.execute_on(*new_ranks, on_error=ErrorPolicy.RAISE).setup().wait()
+   except WorkerGroupFuncExecutionError:
+       workers.scale_down(new_ranks, force=True)
+
+   # 作用于组内全部活跃 rank（例如单例 router 或 buffer worker）。
+   try:
+       workers.on_error(ErrorPolicy.RAISE).step(batch).wait()
+   except WorkerGroupFuncExecutionError:
+       pass
 
 延伸阅读
 --------

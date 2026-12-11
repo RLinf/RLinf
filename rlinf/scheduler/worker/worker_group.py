@@ -21,6 +21,7 @@ import time
 import uuid
 from copy import deepcopy
 from dataclasses import asdict, dataclass
+from enum import Enum
 from typing import TYPE_CHECKING, Any, Generic, NamedTuple, Optional, TypeVar
 
 import numpy as np
@@ -48,8 +49,35 @@ if TYPE_CHECKING:
 ClsType = TypeVar("ClsType")
 
 
+class ErrorPolicy(Enum):
+    """Per-call error handling policy for :class:`WorkerGroup` remote calls.
+
+    Attributes:
+        FAILOVER: Terminate the driver process on unrecoverable failure.
+        RAISE: Raise :class:`WorkerGroupFuncExecutionError` from ``.wait()``
+            without terminating the driver or pruning the failing worker.
+        PRUNE: Prune failed ranks from the group and return ``None`` in their
+            result slots without raising.
+
+    """
+
+    FAILOVER = "failover"
+    RAISE = "raise"
+    PRUNE = "prune"
+
+
+def _validate_error_policy(policy: ErrorPolicy) -> ErrorPolicy:
+    """Validate that ``policy`` is an :class:`ErrorPolicy` member."""
+    if not isinstance(policy, ErrorPolicy):
+        expected = ", ".join(f"ErrorPolicy.{member.name}" for member in ErrorPolicy)
+        raise TypeError(
+            f"on_error must be an ErrorPolicy ({expected}), got {policy!r}."
+        )
+    return policy
+
+
 class WorkerGroupFuncExecutionError(RuntimeError):
-    """Raised when a worker-group function exhausts recovery budgets."""
+    """Raised when a worker-group function fails without terminating the driver."""
 
     def __init__(
         self,
@@ -59,8 +87,9 @@ class WorkerGroupFuncExecutionError(RuntimeError):
         restart_counts: dict[int, int],
         func_retry_counts: dict[int, int],
         last_errors: dict[int, BaseException | str],
+        reason: str = "failed after exhausting recovery budget",
     ):
-        """Initialize the error with per-rank recovery diagnostics."""
+        """Initialize the error with per-rank failure and recovery diagnostics."""
         self.func_name = func_name
         self.cls_name = cls_name
         self.failed_ranks = sorted(failed_ranks)
@@ -79,9 +108,7 @@ class WorkerGroupFuncExecutionError(RuntimeError):
             )
             for rank in self.failed_ranks
         )
-        super().__init__(
-            f"{cls_name}.{func_name} failed after exhausting recovery budget: {details}"
-        )
+        super().__init__(f"{cls_name}.{func_name} {reason}: {details}")
 
 
 class HttpServerInfo(NamedTuple):
@@ -125,9 +152,6 @@ class WorkerGroup(Generic[WorkerClsType]):
         self._group_size = None
         # The strategy to place workers on different GPUs
         self._placement_strategy = None
-
-        # Ranks to execute functions on in the worker group. If None, all workers will be executed.
-        self._execution_ranks = None
 
         self._data_io_ranks = None
         self._http_server = None
@@ -687,22 +711,73 @@ class WorkerGroup(Generic[WorkerClsType]):
         return self
 
     def execute_on(
-        self: "WorkerGroup[WorkerClsType]", *ranks: int
-    ) -> "WorkerGroup[WorkerClsType] | WorkerClsType":
-        """Set the ranks to execute functions on in the worker group. This function only affects the immediately subsequent call of any remote function of the WorkerGroup. After one call, the execute_on state is reset to execute on all ranks.
+        self: "WorkerGroup[WorkerClsType]",
+        *ranks: int,
+        on_error: Optional[ErrorPolicy] = None,
+    ) -> "_WorkerGroupCallProxy[WorkerClsType] | WorkerClsType":
+        """Return a per-call view restricted to specific ranks in the worker group.
+
+        Each returned proxy carries its own target ranks and error policy rather
+        than mutating shared state on the group, so concurrent callers never
+        interfere with each other.
 
         Args:
-            ranks (int): ranks to execute functions on. If None, all workers will be executed.
+            ranks (int): Ranks to execute the remote function on.
+            on_error (Optional[ErrorPolicy]): Optional per-call error policy:
+                :attr:`ErrorPolicy.FAILOVER` terminates the driver on
+                unrecoverable failure, :attr:`ErrorPolicy.RAISE` raises
+                :class:`WorkerGroupFuncExecutionError` from ``.wait()`` without
+                killing the driver or pruning the worker, and
+                :attr:`ErrorPolicy.PRUNE` prunes failed ranks and returns
+                ``None`` in their slots without raising. Defaults to the
+                group's settings.
+
+        Returns:
+            _WorkerGroupCallProxy: Scoped call view bound to ``ranks`` and
+                ``on_error``.
 
         """
-        with self._membership_lock:
-            self._execution_ranks = list(ranks)
-        return self
+        policy = _validate_error_policy(on_error) if on_error is not None else None
+        return _WorkerGroupCallProxy(self, ranks=list(ranks), on_error=policy)
+
+    def on_error(
+        self: "WorkerGroup[WorkerClsType]",
+        policy: ErrorPolicy,
+    ) -> "_WorkerGroupCallProxy[WorkerClsType] | WorkerClsType":
+        """Return a per-call view with an explicit error-handling policy.
+
+        Unlike :meth:`set_failover_mode`, this does not mutate shared group
+        state and is safe to call from concurrent threads or coroutines.
+
+        Args:
+            policy (ErrorPolicy): One of :attr:`ErrorPolicy.FAILOVER`
+                (terminate the driver on unrecoverable failure),
+                :attr:`ErrorPolicy.RAISE` (raise
+                :class:`WorkerGroupFuncExecutionError` from ``.wait()`` without
+                killing the driver or pruning the worker), or
+                :attr:`ErrorPolicy.PRUNE` (prune failed ranks and return
+                ``None`` without raising).
+
+        Returns:
+            _WorkerGroupCallProxy: Scoped call view bound to ``policy``.
+
+        """
+        return _WorkerGroupCallProxy(self, on_error=_validate_error_policy(policy))
 
     def scale_up(
         self: "WorkerGroup[WorkerClsType]", placement_strategy: PlacementStrategy
-    ) -> "WorkerGroup[WorkerClsType] | WorkerClsType":
-        """Scale up the worker group with a new placement strategy."""
+    ) -> list[int]:
+        """Scale up the worker group with a new placement strategy.
+
+        Args:
+            placement_strategy (PlacementStrategy): Placement for the added
+                workers.
+
+        Returns:
+            list[int]: Newly assigned and launched worker ranks, in ascending
+                order.
+
+        """
         assert self._cluster is not None, "Worker group has not been launched."
         with self._membership_lock:
             Worker.logger.info(
@@ -722,7 +797,7 @@ class WorkerGroup(Generic[WorkerClsType]):
                 Worker.logger.info(
                     f"Scale-up for worker group {self._worker_group_name} generated no new placements."
                 )
-                return self
+                return []
 
             target_ranks = self._resolve_scale_up_ranks(len(placements))
             Worker.logger.info(
@@ -755,7 +830,7 @@ class WorkerGroup(Generic[WorkerClsType]):
             Worker.logger.info(
                 f"Scaled up worker group {self._worker_group_name} to active ranks {self._active_ranks()}."
             )
-        return self
+        return list(target_ranks)
 
     def scale_down(
         self: "WorkerGroup[WorkerClsType]",
@@ -1530,6 +1605,52 @@ class HiddenWorkerGroupFunc:
         )
 
 
+class _WorkerGroupCallProxy(Generic[WorkerClsType]):
+    """Immutable per-call view over a WorkerGroup with scoped ranks and error policy."""
+
+    def __init__(
+        self,
+        worker_group: WorkerGroup[WorkerClsType],
+        ranks: Optional[list[int]] = None,
+        on_error: Optional[ErrorPolicy] = None,
+    ):
+        """Initialize a scoped call view over ``worker_group``."""
+        self._worker_group = worker_group
+        self._ranks = list(ranks) if ranks is not None else None
+        self._on_error = on_error
+
+    def execute_on(
+        self,
+        *ranks: int,
+        on_error: Optional[ErrorPolicy] = None,
+    ) -> "_WorkerGroupCallProxy[WorkerClsType] | WorkerClsType":
+        """Return a view restricted to ``ranks`` and optional ``on_error`` policy."""
+        policy = (
+            self._on_error if on_error is None else _validate_error_policy(on_error)
+        )
+        return _WorkerGroupCallProxy(
+            self._worker_group, ranks=list(ranks), on_error=policy
+        )
+
+    def on_error(
+        self,
+        policy: ErrorPolicy,
+    ) -> "_WorkerGroupCallProxy[WorkerClsType] | WorkerClsType":
+        """Return a view that applies ``policy`` to the remote call."""
+        return _WorkerGroupCallProxy(
+            self._worker_group,
+            ranks=self._ranks,
+            on_error=_validate_error_policy(policy),
+        )
+
+    def __getattr__(self, name: str):
+        """Bind remote WorkerGroup functions to this proxy's ranks and error policy."""
+        attr = getattr(self._worker_group, name)
+        if isinstance(attr, WorkerGroupFunc):
+            return attr._bind(execution_ranks=self._ranks, on_error=self._on_error)
+        return attr
+
+
 class WorkerGroupFunc:
     """Public functions of the WorkerGroup that can be called directly."""
 
@@ -1554,62 +1675,100 @@ class WorkerGroupFunc:
         """Get the name of the function."""
         return self._func_name
 
+    def _bind(
+        self,
+        *,
+        execution_ranks: Optional[list[int]] = None,
+        on_error: Optional[ErrorPolicy] = None,
+    ):
+        """Return a callable bound to fixed per-call target ranks and error policy."""
+
+        def _bound(*args, **kwargs):
+            return self._dispatch(
+                args,
+                kwargs,
+                execution_ranks=execution_ranks,
+                on_error=on_error,
+            )
+
+        return _bound
+
     def __call__(self, *args, **kwargs):
-        """Execute the function on the specified ranks in the worker group.
+        """Execute the function on all active ranks in the worker group.
 
         This method collects the results from all workers in the group and returns a WorkerGroupFuncResult.
         """
-        try:
-            refs_by_rank: dict[int, ray.remote_function.RemoteFunction] = {}
-            dispatched_workers: dict[int, Any] = {}
-            with self._worker_group._membership_lock:
-                rank_worker_map = self._worker_group._rank_to_worker()
-                active_ranks = sorted(rank_worker_map.keys())
-                pending_recovery_ranks = (
-                    self._worker_group._snapshot_pending_recovery_ranks()
-                )
+        return self._dispatch(args, kwargs, execution_ranks=None, on_error=None)
 
-                execution_ranks = self._worker_group._execution_ranks
-                if execution_ranks is None:
-                    execution_ranks = sorted(
-                        set(active_ranks) | set(pending_recovery_ranks)
-                    )
-                invalid_ranks = [
-                    rank
-                    for rank in execution_ranks
-                    if rank not in rank_worker_map
-                    and rank not in pending_recovery_ranks
-                ]
-                assert not invalid_ranks, f"Invalid rank(s) specified: {invalid_ranks}"
+    def _dispatch(
+        self,
+        args: tuple,
+        kwargs: dict,
+        *,
+        execution_ranks: Optional[list[int]],
+        on_error: Optional[ErrorPolicy],
+    ):
+        """Dispatch the function with explicit per-call ranks and error policy."""
+        refs_by_rank: dict[int, ray.remote_function.RemoteFunction] = {}
+        dispatched_workers: dict[int, Any] = {}
+        with self._worker_group._membership_lock:
+            if on_error is None:
+                effective_failover = self._worker_group._failover
+                effective_max_restarts = self._worker_group._max_restarts
+                effective_max_func_retries = self._worker_group._max_func_retries
+            elif on_error is ErrorPolicy.FAILOVER:
+                effective_failover = True
+                effective_max_restarts = self._worker_group._max_restarts
+                effective_max_func_retries = self._worker_group._max_func_retries
+            else:
+                effective_failover = False
+                effective_max_restarts = 0
+                effective_max_func_retries = 0
 
-                # Execute the function on the specified ranks
-                for rank in execution_ranks:
-                    worker = rank_worker_map.get(rank)
-                    if worker is None:
-                        continue
-                    refs_by_rank[rank] = getattr(worker, self._func_name).remote(
-                        *args, **kwargs
-                    )
-                    dispatched_workers[rank] = worker
-
-            result = WorkerGroupFuncResult(
-                self._worker_group,
-                refs_by_rank,
-                self._func_name,
-                self._worker_group._worker_cls.__name__,
-                list(execution_ranks),
-                args,
-                kwargs,
-                self._worker_group._max_restarts,
-                self._worker_group._max_func_retries,
-                self._worker_group._failover,
-                dispatched_workers=dispatched_workers,
+            recovery_enabled = (
+                effective_max_restarts != 0 and effective_max_func_retries != 0
             )
-            return result
-        finally:
-            # Reset execution ranks after execution
-            with self._worker_group._membership_lock:
-                self._worker_group._execution_ranks = None
+            rank_worker_map = self._worker_group._rank_to_worker()
+            active_ranks = sorted(rank_worker_map.keys())
+            pending_recovery_ranks = (
+                self._worker_group._snapshot_pending_recovery_ranks()
+                if recovery_enabled
+                else set()
+            )
+
+            target_ranks = execution_ranks
+            if target_ranks is None:
+                target_ranks = sorted(set(active_ranks) | set(pending_recovery_ranks))
+            invalid_ranks = [
+                rank
+                for rank in target_ranks
+                if rank not in rank_worker_map and rank not in pending_recovery_ranks
+            ]
+            assert not invalid_ranks, f"Invalid rank(s) specified: {invalid_ranks}"
+
+            for rank in target_ranks:
+                worker = rank_worker_map.get(rank)
+                if worker is None:
+                    continue
+                refs_by_rank[rank] = getattr(worker, self._func_name).remote(
+                    *args, **kwargs
+                )
+                dispatched_workers[rank] = worker
+
+        return WorkerGroupFuncResult(
+            self._worker_group,
+            refs_by_rank,
+            self._func_name,
+            self._worker_group._worker_cls.__name__,
+            list(target_ranks),
+            args,
+            kwargs,
+            effective_max_restarts,
+            effective_max_func_retries,
+            effective_failover,
+            dispatched_workers=dispatched_workers,
+            on_error=on_error,
+        )
 
 
 class WorkerGroupFuncResult:
@@ -1630,6 +1789,7 @@ class WorkerGroupFuncResult:
         max_func_retries: int,
         failover: bool = True,
         dispatched_workers: Optional[dict[int, Any]] = None,
+        on_error: Optional[ErrorPolicy] = None,
     ):
         """Initialize the WorkerGroupFuncResult with the results of the Ray function execution.
 
@@ -1656,6 +1816,8 @@ class WorkerGroupFuncResult:
             dispatched_workers (Optional[dict[int, Any]]): Rank-to-actor handle
                 map captured at dispatch time so stale failures never tear down
                 a newly recovered replacement actor.
+            on_error (Optional[ErrorPolicy]): Optional per-call error policy
+                override (:class:`ErrorPolicy`).
 
         """
         self._worker_group: WorkerGroup = worker_group
@@ -1675,6 +1837,7 @@ class WorkerGroupFuncResult:
         self._max_restarts = max_restarts
         self._max_func_retries = max_func_retries
         self._failover = failover
+        self._on_error = on_error
         self._restart_counts = dict.fromkeys(target_ranks, 0)
         self._func_retry_counts = dict.fromkeys(target_ranks, 0)
         self._last_errors: dict[int, BaseException | str] = {}
@@ -1925,6 +2088,11 @@ class WorkerGroupFuncResult:
         )
 
     def _finalize_failure(self, failed_ranks: list[int]) -> None:
+        reason = (
+            "failed"
+            if self._on_error is ErrorPolicy.RAISE
+            else "failed after exhausting recovery budget"
+        )
         with self._state_lock:
             self._failure_exception = WorkerGroupFuncExecutionError(
                 func_name=self._func_name,
@@ -1933,6 +2101,7 @@ class WorkerGroupFuncResult:
                 restart_counts=self._restart_counts,
                 func_retry_counts=self._func_retry_counts,
                 last_errors=self._last_errors,
+                reason=reason,
             )
             self._wait_done = True
             self._done_event.set()
@@ -2013,6 +2182,7 @@ class WorkerGroupFuncResult:
             ordered_results: dict[int, object] = {}
             unresolved_ranks: set[int] = set()
             terminal_ranks: set[int] = set()
+            pruned_ranks: set[int] = set()
 
             with self._state_lock:
                 initial_waiting = set(self._ranks_waiting_for_replay)
@@ -2116,16 +2286,17 @@ class WorkerGroupFuncResult:
                             )
                             unresolved_ranks.add(rank)
                             self._trigger_recovery([rank])
-                        elif self._failover:
+                        elif self._failover or self._on_error is ErrorPolicy.RAISE:
                             terminal_ranks.add(rank)
                             self._finalize_failure(sorted(terminal_ranks))
                             return
                         else:
-                            self._worker_group._scale_down_if_active(
+                            removed = self._worker_group._scale_down_if_active(
                                 [rank],
                                 force=True,
                                 **scale_down_kwargs,
                             )
+                            pruned_ranks.update(removed)
                 elif unresolved_ranks:
                     # No pending refs to watch; wait for recovery to produce
                     # either replay refs or terminal decisions for this call.
@@ -2161,6 +2332,19 @@ class WorkerGroupFuncResult:
             if terminal_ranks:
                 self._finalize_failure(sorted(terminal_ranks))
                 return
+            if pruned_ranks:
+                # Refresh surviving ranks' world_size once all failed ranks from
+                # this call have been pruned; force=True above avoided trying to
+                # update sibling ranks that failed simultaneously.
+                try:
+                    self._worker_group.sync_worker_state(force=True)
+                    self._worker_group.update_state()
+                except Exception as sync_err:
+                    Worker.logger.warning(
+                        f"Failed to refresh surviving workers after pruning ranks "
+                        f"{sorted(pruned_ranks)} in group "
+                        f"{self._worker_group._worker_group_name}: {sync_err}"
+                    )
             self._finalize_results(ordered_results)
         except Exception as e:
             self._worker_group._unregister_inflight_result(self)
