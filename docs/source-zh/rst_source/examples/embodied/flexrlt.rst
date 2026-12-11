@@ -275,8 +275,8 @@ EXPO 的更新规则见 :doc:`算法参考 <../../reference/algorithms/expo>`。
      - 56.25%
      - 60.16%
 
-ManiSkill 末端预插入（1 mm）
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+EXPO-FT：ManiSkill 末端预插入（1 mm）
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. figure:: https://raw.githubusercontent.com/lancel-nv/RLinf/2c14949a6d7390811c733de63f9524edfb4053f6/pic/expo_preinsert_eval_first_100k_five_seeds.png
    :alt: 冻结的 SFT 模型及 EXPO 每 2 万次 critic 更新后的评测成功率

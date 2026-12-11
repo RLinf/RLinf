@@ -213,13 +213,13 @@ Rollout 期间，冻结 VLA 把原始观测编码为 ``{z_rl, proprio, ref_chunk
 扩展 EXPO
 ---------
 
-接入新的特征模型或修改 EXPO 的动作选择方式时，可按下表实现对应方法。
+特征模型提供候选动作。算法负责选择动作，并声明训练和 rollout 需要哪些功能。
 
 .. list-table::
    :header-rows: 1
 
    * - 类
-     - 方法
+     - 方法或开关
      - 用途
    * - ``OpenPiPrefixMixin``
      - ``extract_prefix_obs(env_obs, *, num_candidates=None)``
@@ -229,10 +229,16 @@ Rollout 期间，冻结 VLA 把原始观测编码为 ``{z_rl, proprio, ref_chunk
      - 给候选动作打分，返回选中的动作和 rollout 数据。
    * - ``PrefixEXPOAlgorithm``
      - ``alpha_loss(context, batch)``
-     - 返回标量温度损失。学习熵温度时启用 ``trains_entropy_temperature``。
+     - 返回用于更新熵温度的标量损失。
    * - ``PrefixEXPOAlgorithm``
      - ``rollout_state_dict(online, target)``
-     - 合并在线 actor 和目标 critic 的权重。启用 ``rollout_uses_target_critic`` 后，rollout 会收到这两部分权重。
+     - 合并在线 actor 和目标 critic 的权重。
+   * - ``PrefixAlgorithmRequirements``
+     - ``trains_entropy_temperature``
+     - 使用 ``alpha_loss`` 学习熵温度时设为 ``True``。
+   * - ``PrefixAlgorithmRequirements``
+     - ``rollout_uses_target_critic``
+     - rollout 需要用目标 critic 给动作打分时设为 ``True``。
 
 在 CPU 上检查选出的权重：
 

@@ -213,13 +213,13 @@ Export ``RLINF_EXT_MODULE`` so every Ray worker loads your registrations, then l
 EXPO Extension Hooks
 --------------------
 
-Implement these methods when adding a feature model or changing how EXPO selects actions.
+The feature model supplies the candidate actions. The algorithm selects an action and declares which features it needs for training and rollout.
 
 .. list-table::
    :header-rows: 1
 
    * - Class
-     - Method
+     - Method or flag
      - Contract
    * - ``OpenPiPrefixMixin``
      - ``extract_prefix_obs(env_obs, *, num_candidates=None)``
@@ -229,10 +229,16 @@ Implement these methods when adding a feature model or changing how EXPO selects
      - Rank proposals and return the selected actions and rollout data.
    * - ``PrefixEXPOAlgorithm``
      - ``alpha_loss(context, batch)``
-     - Return a scalar loss for the temperature. Enable ``trains_entropy_temperature`` for a trainable temperature.
+     - Return a scalar loss for the entropy temperature.
    * - ``PrefixEXPOAlgorithm``
      - ``rollout_state_dict(online, target)``
-     - Combine the online actor and target critic weights. Enable ``rollout_uses_target_critic`` to send both to rollout.
+     - Combine the online actor and target critic weights.
+   * - ``PrefixAlgorithmRequirements``
+     - ``trains_entropy_temperature``
+     - Set to ``True`` when the algorithm learns the temperature with ``alpha_loss``.
+   * - ``PrefixAlgorithmRequirements``
+     - ``rollout_uses_target_critic``
+     - Set to ``True`` when rollout needs the target critic to score actions.
 
 Check the weight selection on CPU:
 

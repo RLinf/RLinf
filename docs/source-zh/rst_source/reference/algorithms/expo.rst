@@ -25,10 +25,32 @@ actor 以回放中实际执行的动作 :math:`a` 为起点，采样修正动作
 
 :math:`Q_{\rm mean}` 是在线 critic 的平均评分。计算修正动作的概率密度时计入 tanh 变换和缩放。熵温度用同一个条件分布更新。设置 ``target_entropy: null`` 时，目标熵为 :math:`\sum_i (\log s_i - 0.5)`，其中 :math:`s_i` 是动作块中各坐标的修正上限。
 
-3. 配置
--------
+3. 关键配置
+-----------
 
-启动命令见 :doc:`FlexRLT <../../examples/embodied/flexrlt>`。关节控制使用 ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_async.yaml``。末端预插入使用 ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_eef_preinsert_async.yaml``，修正上限按归一化后的动作坐标设置。
+启动命令见 :doc:`FlexRLT <../../examples/embodied/flexrlt>`。关节控制使用 ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_async.yaml``。末端预插入使用 ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_eef_preinsert_async.yaml``。
+
+.. list-table::
+   :header-rows: 1
+
+   * - 配置项
+     - ManiSkill 配置值
+     - 含义
+   * - ``algorithm.num_candidates``
+     - ``8``
+     - 每次选择动作时，冻结的 policy 采样的候选动作块数。
+   * - ``algorithm.num_edits``
+     - ``8``
+     - 要修正的候选动作块数，从第一个算起。设为 0 时，只给原始候选动作打分。
+   * - ``actor.model.actor_head.edit_scale``
+     - ``0.02``
+     - 每个动作坐标的最大修正量。末端预插入使用归一化坐标。
+   * - ``actor.model.critic_head.num_q_heads``
+     - ``10``
+     - critic 的总数。EXPO 从中抽取两个，给候选动作打分。
+   * - ``algorithm.entropy_tuning.target_entropy``
+     - ``null``
+     - 设为 ``null`` 时，根据各坐标的修正上限计算目标熵。
 
 .. code-block:: yaml
 

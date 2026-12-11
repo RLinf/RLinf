@@ -25,10 +25,32 @@ The actor learns to edit the action :math:`a` stored in replay. It samples an ed
 
 Here :math:`Q_{\rm mean}` is the mean over the online critics. The edit density includes the tanh and scale corrections. The temperature update uses the same conditional distribution. With ``target_entropy: null``, the target entropy is :math:`\sum_i (\log s_i - 0.5)`, where :math:`s_i` is the edit bound for each action coordinate in the chunk.
 
-3. Configuration
-----------------
+3. Key Configuration
+--------------------
 
-See :doc:`FlexRLT <../../examples/embodied/flexrlt>` for the launch commands. The joint-action preset is ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_async.yaml``. The EEF preinsert preset is ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_eef_preinsert_async.yaml`` and sets the edit bounds in normalized action coordinates.
+See :doc:`FlexRLT <../../examples/embodied/flexrlt>` for the launch commands. The joint-action preset is ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_async.yaml``. The EEF preinsert preset is ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_eef_preinsert_async.yaml``.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Setting
+     - ManiSkill presets
+     - Meaning
+   * - ``algorithm.num_candidates``
+     - ``8``
+     - Number of action chunks sampled from the frozen policy at each decision.
+   * - ``algorithm.num_edits``
+     - ``8``
+     - Number of proposals to edit, starting with the first. Set to 0 to score only the original proposals.
+   * - ``actor.model.actor_head.edit_scale``
+     - ``0.02``
+     - Maximum edit per action coordinate. The EEF preset uses normalized coordinates.
+   * - ``actor.model.critic_head.num_q_heads``
+     - ``10``
+     - Number of critics in the ensemble. EXPO draws two to score the candidates.
+   * - ``algorithm.entropy_tuning.target_entropy``
+     - ``null``
+     - With ``null``, compute the target entropy from the edit bounds.
 
 .. code-block:: yaml
 

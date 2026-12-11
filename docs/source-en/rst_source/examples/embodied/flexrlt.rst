@@ -275,8 +275,8 @@ The curves below compare RL Token (TD3, 8 GPUs) with FlexRLT (4 GPUs, frozen Ï€â
      - 56.25%
      - 60.16%
 
-ManiSkill EEF preinsert (1 mm)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+EXPO-FT: ManiSkill EEF Pre-Insertion (1 mm)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. figure:: https://raw.githubusercontent.com/lancel-nv/RLinf/2c14949a6d7390811c733de63f9524edfb4053f6/pic/expo_preinsert_eval_first_100k_five_seeds.png
    :alt: Evaluation success rates for the frozen SFT policy and EXPO checkpoints every 20,000 critic updates
