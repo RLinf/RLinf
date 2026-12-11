@@ -37,6 +37,37 @@ class CommandManager(Manager):
         self._pending_targets_map: dict[WorkerAddress, list[tuple[str, str]]] = {}
         self._lock = asyncio.Lock()
 
+    def _collect_pending_failures_locked(
+        self,
+        worker_address: WorkerAddress,
+        reason: str,
+    ) -> list[tuple[asyncio.Queue[Any], Any]]:
+        """Drain ``_pending_targets_map[worker_address]`` into failure responses."""
+        pending_targets = self._pending_targets_map.pop(worker_address, [])
+        if not pending_targets:
+            return []
+        from ..worker.worker import WorkerCMDResponse
+
+        notifications: list[tuple[asyncio.Queue[Any], Any]] = []
+        for req_id, fn_name in pending_targets:
+            resp_queue = self._get_response_queue(req_id)
+            notifications.append(
+                (
+                    resp_queue,
+                    WorkerCMDResponse(
+                        id=req_id,
+                        worker_address=worker_address.get_name(),
+                        rank=worker_address.rank,
+                        function_name=fn_name,
+                        success=False,
+                        error=reason.format(
+                            addr=worker_address.get_name(), fn_name=fn_name
+                        ),
+                    ),
+                )
+            )
+        return notifications
+
     async def register_worker(
         self,
         worker_address: WorkerAddress,
@@ -44,7 +75,10 @@ class CommandManager(Manager):
         generation: Optional[int] = None,
     ):
         """Record the active incarnation ID and monotonic generation for a worker address."""
+        failure_notifications: list[tuple[asyncio.Queue[Any], Any]] = []
         async with self._lock:
+            prev_uid = self._active_unique_ids.get(worker_address)
+            prev_gen = self._active_generations.get(worker_address)
             if generation is not None:
                 min_gen = self._min_valid_generations.get(worker_address, 0)
                 if generation < min_gen:
@@ -60,6 +94,28 @@ class CommandManager(Manager):
                 self._min_valid_generations[worker_address] = generation
             if unique_id is not None:
                 self._active_unique_ids[worker_address] = unique_id
+            superseded = (
+                prev_gen is not None
+                and generation is not None
+                and generation > prev_gen
+            ) or (
+                prev_uid is not None and unique_id is not None and unique_id != prev_uid
+            )
+            if superseded:
+                # A newer incarnation replaced an active one before unregister ran;
+                # drop stale queued requests and fail orphaned pending waiters (T2).
+                self._request_queue_map.pop(worker_address, None)
+                failure_notifications = self._collect_pending_failures_locked(
+                    worker_address,
+                    "Worker {addr} was superseded by a newer incarnation before responding to '{fn_name}'.",
+                )
+                if failure_notifications:
+                    emit_scheduler_trace(
+                        "cmd_failed_on_unregister",
+                        addr=worker_address.get_name(),
+                        unique_id=prev_uid,
+                        failed_req_ids=[resp.id for _, resp in failure_notifications],
+                    )
             if unique_id is not None or generation is not None:
                 emit_scheduler_trace(
                     "cmd_register_worker",
@@ -67,6 +123,8 @@ class CommandManager(Manager):
                     unique_id=unique_id,
                     generation=generation,
                 )
+        for resp_queue, response in failure_notifications:
+            await resp_queue.put(response)
 
     def _get_request_queue(self, worker_address: WorkerAddress) -> asyncio.Queue[Any]:
         """Return the request queue for the given worker."""
@@ -270,28 +328,10 @@ class CommandManager(Manager):
             self._active_generations.pop(worker_address, None)
             self._request_queue_map.pop(worker_address, None)
 
-            pending_targets = self._pending_targets_map.pop(worker_address, [])
-            if pending_targets:
-                from ..worker.worker import WorkerCMDResponse
-
-                for req_id, fn_name in pending_targets:
-                    resp_queue = self._get_response_queue(req_id)
-                    failure_notifications.append(
-                        (
-                            resp_queue,
-                            WorkerCMDResponse(
-                                id=req_id,
-                                worker_address=worker_address.get_name(),
-                                rank=worker_address.rank,
-                                function_name=fn_name,
-                                success=False,
-                                error=(
-                                    f"Worker {worker_address.get_name()} died or was "
-                                    f"unregistered before responding to '{fn_name}'."
-                                ),
-                            ),
-                        )
-                    )
+            failure_notifications = self._collect_pending_failures_locked(
+                worker_address,
+                "Worker {addr} died or was unregistered before responding to '{fn_name}'.",
+            )
 
             request_ids_to_clear = [
                 request_id

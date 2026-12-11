@@ -469,13 +469,13 @@ class ChannelWorker(Worker):
             prev = self._min_valid_generation_by_sender.get(src_addr, 0)
             new_min = max(prev, min_valid_generation)
             self._min_valid_generation_by_sender[src_addr] = new_min
+            emit_scheduler_trace(
+                "ch_sender_fenced",
+                channel_name=self._group_name,
+                sender_addr=src_addr.get_name(),
+                min_valid_generation=new_min,
+            )
         failed_count = self._fail_fenced_put_recvs(src_addr, new_min)
-        emit_scheduler_trace(
-            "ch_sender_fenced",
-            channel_name=self._group_name,
-            sender_addr=src_addr.get_name(),
-            min_valid_generation=new_min,
-        )
         return new_min, failed_count
 
     def fence_sender(self, src_addr: WorkerAddress, min_valid_generation: int) -> int:
@@ -528,19 +528,41 @@ class ChannelWorker(Worker):
             if src_generation > min_valid:
                 self._min_valid_generation_by_sender[src_addr] = src_generation
                 advanced_to = src_generation
+            if accept and advanced_to is None:
+                emit_scheduler_trace(
+                    "ch_put_accepted",
+                    channel_name=self._group_name,
+                    sender_addr=src_addr.get_name(),
+                    sender_generation=src_generation,
+                )
         if advanced_to is not None:
             failed_count = self._fail_fenced_put_recvs(src_addr, advanced_to)
             if prev_min > 0 or failed_count > 0 or advanced_to > 1:
                 self._teardown_fenced_sender_groups(
                     src_addr, advanced_to, force_local_reset=failed_count > 0
                 )
-        if accept:
-            emit_scheduler_trace(
-                "ch_put_accepted",
-                channel_name=self._group_name,
-                sender_addr=src_addr.get_name(),
-                sender_generation=src_generation,
-            )
+            if accept:
+                with self._generation_fence_lock:
+                    cur_min = self._min_valid_generation_by_sender.get(src_addr, 0)
+                    if src_generation < cur_min:
+                        emit_scheduler_trace(
+                            "ch_put_fenced",
+                            channel_name=self._group_name,
+                            sender_addr=src_addr.get_name(),
+                            sender_generation=src_generation,
+                            min_valid_generation=cur_min,
+                        )
+                        raise StaleGenerationError(
+                            f"Channel {self._group_name} rejected stale put from "
+                            f"{src_addr.get_name()} (generation={src_generation} < "
+                            f"min_valid={cur_min})."
+                        )
+                    emit_scheduler_trace(
+                        "ch_put_accepted",
+                        channel_name=self._group_name,
+                        sender_addr=src_addr.get_name(),
+                        sender_generation=src_generation,
+                    )
 
     def on_concerned_worker_death(
         self,

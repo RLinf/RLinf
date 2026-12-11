@@ -2354,7 +2354,7 @@ class TestSchedulerRuntimeVerification:
                 self.ch_name = f"ch_model_{trial[0]}"
                 self.actor_version = 1
                 self.actor = _FakeActor(self.actor_version, fail_once=False)
-                self.works: list[tuple[int, AsyncChannelWork, str]] = []
+                self.works: list[tuple[int, AsyncChannelWork, str, bool]] = []
                 self.held_actors: list[_FakeActor] = []
                 self.seq = 0
                 self.closed = False
@@ -2415,26 +2415,48 @@ class TestSchedulerRuntimeVerification:
                     ordered=True,
                     val=idx,
                 )
-                self.works.append((idx, work, "ok"))
+                self.works.append((idx, work, "ok", hold_pending))
                 self._sync()
 
             @rule(action=st.sampled_from(["fail", "cancel"]), pick=st.integers(0, 5))
             def interrupt_pending_work(self, action: str, pick: int):
+                # Only interrupt works that are held or queued behind an active
+                # held work so background retry threads cannot race with our
+                # expected outcome bookkeeping.
+                held_start = next(
+                    (
+                        i
+                        for i, (_, w, _, is_held) in enumerate(self.works)
+                        if is_held and not w.done()
+                    ),
+                    None,
+                )
+                if held_start is None:
+                    return
                 pending_indices = [
-                    i for i, (_, w, _) in enumerate(self.works) if not w.done()
+                    i
+                    for i in range(held_start, len(self.works))
+                    if not self.works[i][1].done()
                 ]
                 if not pending_indices:
                     return
                 pos = pending_indices[pick % len(pending_indices)]
-                idx, work, outcome = self.works[pos]
+                idx, work, outcome, is_held = self.works[pos]
                 if outcome != "ok":
+                    # Second fail/cancel on an already-interrupted work must be a
+                    # no-op (first-outcome-wins on both head and non-head works).
+                    if action == "fail":
+                        work.fail(RuntimeError(f"second-{idx}"))
+                    else:
+                        work.cancel()
+                    self._sync()
                     return
                 if action == "fail":
                     work.fail(RuntimeError(f"injected-{idx}"))
-                    self.works[pos] = (idx, work, "fail")
+                    self.works[pos] = (idx, work, "fail", is_held)
                 else:
                     work.cancel()
-                    self.works[pos] = (idx, work, "cancel")
+                    self.works[pos] = (idx, work, "cancel", is_held)
                 self._sync()
 
             @rule()
@@ -2447,7 +2469,7 @@ class TestSchedulerRuntimeVerification:
             @rule()
             def wait_all_works(self):
                 self._release_all_held()
-                for idx, w, outcome in self.works:
+                for idx, w, outcome, _ in self.works:
                     if outcome == "fail":
                         with pytest.raises(RuntimeError):
                             w.wait()
@@ -2472,7 +2494,7 @@ class TestSchedulerRuntimeVerification:
 
             def teardown(self):
                 self._release_all_held()
-                for idx, w, outcome in self.works:
+                for idx, w, outcome, _ in self.works:
                     if outcome == "fail":
                         with pytest.raises(RuntimeError):
                             w.wait()
@@ -4395,6 +4417,127 @@ class TestSchedulerRuntimeVerification:
         assert gen1_actor in scale_down_actors
         assert gen2_actor in scale_down_actors
         assert relaunch_count[0] == 2
+        spec = SchedulerSpec()
+        assert spec.consume_trace_file(trace_path) > 0
+
+    def test_command_supersede_epoch_guard_and_scale_down_recheck(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Regression tests for CommandManager supersede T2, expected_epoch guard, rendezvous abort epoch advance, _init_group T4 balance, and scale_down re-cancel."""
+        import asyncio
+        from unittest import mock
+
+        trace_path = str(tmp_path / "r8_regressions.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        from rlinf.scheduler.collective.collective_group import CollectiveGroup
+        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
+        from rlinf.scheduler.manager.coll_manager import CollectiveManager
+        from rlinf.scheduler.manager.command_manager import CommandManager
+        from rlinf.scheduler.worker.worker import WorkerCMD
+        from rlinf.scheduler.worker.worker_group import WorkerGroup
+
+        # 1. CommandManager.register_worker superseding an active incarnation must
+        #    fail orphaned pending requests immediately so callers never hang (T2).
+        async def _check_cmd_supersede():
+            cm = CommandManager()
+            addr = WorkerAddress("w_sup", 0)
+            await cm.register_worker(addr, "uid-1", generation=1)
+            cmd = WorkerCMD(
+                id="req-sup-1",
+                function_name="update_state",
+                args=(),
+                kwargs={},
+                target_unique_id="uid-1",
+                target_generation=1,
+            )
+            await cm.put_command(addr, cmd)
+            popped = await cm.get_command(addr)
+            assert popped.id == "req-sup-1"
+            # New incarnation registers before unregister_worker(uid-1) ran.
+            await cm.register_worker(addr, "uid-2", generation=2)
+            resp = await asyncio.wait_for(cm.get_response("req-sup-1"), timeout=1.0)
+            assert resp.success is False
+            assert "superseded" in resp.error
+            # Late stale unregister_worker(uid-1, gen=1) is a safe no-op.
+            await cm.unregister_worker(addr, unique_id="uid-1", generation=1)
+            assert cm._active_unique_ids[addr] == "uid-2"
+
+        asyncio.run(_check_cmd_supersede())
+
+        # 2. CollectiveManager.advance_collective_group_epoch(expected_epoch=...)
+        #    advances only when current epoch matches, and _raise_if_rendezvous_should_abort
+        #    clears ghost barrier membership at barrier_epoch without disturbing newer epochs.
+        coll_mgr = CollectiveManager()
+        pg_name = "cg-epoch-guard"
+        coll_mgr.join_collective_group_barrier(pg_name, 0, "w0:0")
+        assert coll_mgr.get_collective_group_barrier_count(pg_name, 0) == 1
+        assert coll_mgr.advance_collective_group_epoch(pg_name, expected_epoch=0) == 1
+        assert coll_mgr.get_collective_group_barrier_count(pg_name, 0) == 0
+        # Stale expected_epoch=0 must NOT bump epoch 1 -> 2.
+        assert coll_mgr.advance_collective_group_epoch(pg_name, expected_epoch=0) == 1
+        assert coll_mgr.get_collective_group_epoch(pg_name) == 1
+
+        # 3. _raise_if_rendezvous_should_abort advances barrier_epoch on _aborted_event,
+        #    and _init_group emits pg_reset_complete when clearing a standalone abort latch.
+        cg = CollectiveGroup.__new__(CollectiveGroup)
+        cg._group_name = pg_name
+        cg._cur_worker_address = WorkerAddress("w0", 0)
+        cg._worker_addresses = [WorkerAddress("w0", 0), WorkerAddress("w1", 0)]
+        cg._coll_manager = coll_mgr
+        cg._mc_group = None
+        cg._initialized_epoch = None
+        cg._shut_down = False
+        cg._resetting_count = 0
+        cg._aborted_event = threading.Event()
+        cg._queue_lock = threading.Lock()
+        cg._group_info = mock.Mock(group_name=pg_name)
+
+        coll_mgr.join_collective_group_barrier(pg_name, 1, "w0:0")
+        cg._aborted_event.set()
+        with pytest.raises(MCProcessGroupError, match="aborted during rendezvous"):
+            cg._raise_if_rendezvous_should_abort(1)
+        assert coll_mgr.get_collective_group_epoch(pg_name) == 2
+        assert coll_mgr.get_collective_group_barrier_count(pg_name, 1) == 0
+
+        # Standalone abort before _init_group clears latch and emits balanced pg_reset_complete (T4).
+        cg._group_info = None
+        cg._aborted_event.set()
+        with pytest.raises(MCProcessGroupError, match="aborted before init"):
+            cg._init_group(fail_fast_on_dead=True)
+        assert not cg._aborted_event.is_set()
+
+        # 4. scale_down re-cancels if _cancelled_recovery_ranks was cleared between
+        #    _cancel_and_wait_recovery and acquiring _membership_lock.
+        wg = WorkerGroup(Worker, (), {})
+        wg._worker_group_name = "wg_recancel"
+        wg._workers = [WorkerGroup.WorkerRank(mock.Mock(name="actor0"), 0)]
+        wg.sync_worker_state = mock.Mock(return_value=[])
+        removed_log: list[list[int]] = []
+
+        def _fake_sd_impl(ranks, force=False):
+            removed_log.append(list(ranks))
+            wg._workers = [w for w in wg._workers if w.rank not in ranks]
+
+        wg._scale_down_impl = _fake_sd_impl
+        cancel_calls = [0]
+        orig_cancel = wg._cancel_and_wait_recovery
+
+        def _cancel_and_simulate_scale_up(ranks):
+            cancel_calls[0] += 1
+            res = orig_cancel(ranks)
+            if cancel_calls[0] == 1:
+                # Simulate concurrent scale_up clearing _cancelled_recovery_ranks.
+                with wg._recovery_condition:
+                    wg._cancelled_recovery_ranks.discard(0)
+            return res
+
+        wg._cancel_and_wait_recovery = _cancel_and_simulate_scale_up
+        wg.scale_down([0])
+        assert cancel_calls[0] == 2
+        assert removed_log == [[0]]
+        assert 0 in wg._cancelled_recovery_ranks
+
         spec = SchedulerSpec()
         assert spec.consume_trace_file(trace_path) > 0
 

@@ -867,7 +867,11 @@ class WorkerManager(Manager):
                     except Exception:
                         pass
                     try:
-                        CommandManager.get_proxy(no_wait=True).unregister_worker(
+                        # Sync so CommandManager fails any pending requests for the
+                        # dead incarnation before lifecycle_lock releases and a
+                        # replacement generation can register (T2). CommandManager
+                        # never calls back into WorkerManager, so this cannot deadlock.
+                        CommandManager.get_proxy().unregister_worker(
                             worker_address,
                             unique_id=dead_unique_id,
                             generation=dead_generation,

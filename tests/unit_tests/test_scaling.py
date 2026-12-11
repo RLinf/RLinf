@@ -2457,7 +2457,7 @@ class TestWorkerGroupAutoRecovery:
             "call-1": result_one,
             "call-2": result_two,
         }
-        group._workers = [group.WorkerRank(worker=recovered_worker, rank=0)]
+        group._workers = []
 
         with mock.patch.object(
             group, "_recover_failed_workers", return_value=[0]
@@ -2466,8 +2466,12 @@ class TestWorkerGroupAutoRecovery:
 
         assert recovered is True
         assert recover_mock.call_count <= 1
-        result_one._begin_recovery_attempt.assert_called_once_with([0])
-        result_two._begin_recovery_attempt.assert_called_once_with([0])
+        result_one._begin_recovery_attempt.assert_called_once_with(
+            [0], charge_restart=True
+        )
+        result_two._begin_recovery_attempt.assert_called_once_with(
+            [0], charge_restart=True
+        )
         result_one._schedule_replay_on_recovered_ranks.assert_called_once_with([0])
         result_two._schedule_replay_on_recovered_ranks.assert_called_once_with([0])
         result_one._mark_ranks_terminal_if_exhausted.assert_called_once_with([0])

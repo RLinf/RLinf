@@ -22,7 +22,7 @@ import uuid
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Generic, NamedTuple, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Generic, NamedTuple, Optional, TypeVar
 
 import numpy as np
 import ray
@@ -258,6 +258,46 @@ class WorkerGroup(Generic[WorkerClsType]):
                 return
             eligible = [r for r in ranks if r not in self._cancelled_recovery_ranks]
             self._pending_recovery_ranks.update(eligible)
+
+    def _evict_failed_worker_for_recovery(
+        self,
+        rank: int,
+        failed_worker: Any,
+        on_evicted: Callable[[], bool],
+    ) -> bool:
+        """Evict ``failed_worker`` atomically with ``on_evicted`` under ``_scaling_ranks``."""
+        while True:
+            with self._recovery_condition:
+                while rank in (self._recovering_ranks | self._scaling_ranks):
+                    self._recovery_condition.wait(timeout=0.1)
+            with self._membership_lock:
+                with self._recovery_condition:
+                    if rank in (self._recovering_ranks | self._scaling_ranks):
+                        continue
+                    self._scaling_ranks.add(rank)
+                try:
+                    current_worker = next(
+                        (w.worker for w in self._workers if w.rank == rank),
+                        None,
+                    )
+                    if current_worker is not None and (
+                        failed_worker is None or current_worker == failed_worker
+                    ):
+                        self._scale_down_impl([rank], force=True)
+                except BaseException:
+                    with self._recovery_condition:
+                        self._scaling_ranks.discard(rank)
+                        self._recovery_condition.notify_all()
+                    raise
+            try:
+                should_trigger = on_evicted()
+                if should_trigger:
+                    self._mark_ranks_pending_recovery([rank])
+                return should_trigger
+            finally:
+                with self._recovery_condition:
+                    self._scaling_ranks.discard(rank)
+                    self._recovery_condition.notify_all()
 
     def _clear_pending_recovery_ranks(self, ranks: list[int]) -> None:
         """Clear ranks once they are recovered or terminally failed."""
@@ -959,14 +999,21 @@ class WorkerGroup(Generic[WorkerClsType]):
                     )
                     return self
                 with self._recovery_condition:
-                    if set(ranks_to_remove) & self._recovering_ranks:
-                        # A concurrent scale_up + failure re-entered recovery on one of
-                        # ranks_to_remove before we took _membership_lock; cancel again.
+                    if set(ranks_to_remove) & (
+                        self._recovering_ranks | self._pending_recovery_ranks
+                    ) or not set(ranks_to_remove).issubset(
+                        self._cancelled_recovery_ranks
+                    ):
+                        # A concurrent scale_up cleared _cancelled_recovery_ranks or
+                        # a failure re-entered recovery/pending on ranks_to_remove
+                        # before we took _membership_lock; cancel again.
                         continue
                     newly_claimed = set(ranks_to_remove) - self._scaling_ranks
                     self._scaling_ranks.update(newly_claimed)
                 try:
                     self._scale_down_impl(ranks_to_remove, force=force)
+                    for result in self._snapshot_inflight_results():
+                        result._mark_ranks_terminal_forced(ranks_to_remove)
                     Worker.logger.info(
                         f"Scaled down worker group {self._worker_group_name}; removed ranks {ranks_to_remove}, remaining active ranks {self._active_ranks()}."
                     )
@@ -2396,45 +2443,50 @@ class WorkerGroupFuncResult:
                         sys.stdout.flush()
                         sys.stderr.flush()
                         with self._state_lock:
-                            self._failed_ranks.add(rank)
                             self._last_errors[rank] = error
                             failed_worker = self._dispatched_workers_by_rank.get(rank)
-                            emit_scheduler_trace(
-                                "ar_replay_failed",
-                                call_id=self._call_id,
-                                group_name=self._worker_group._worker_group_name,
-                                rank=rank,
-                            )
+                            if not self._recovery_enabled():
+                                self._failed_ranks.add(rank)
+                                emit_scheduler_trace(
+                                    "ar_replay_failed",
+                                    call_id=self._call_id,
+                                    group_name=self._worker_group._worker_group_name,
+                                    rank=rank,
+                                )
                         scale_down_kwargs = (
                             {"expected_workers": {rank: failed_worker}}
                             if failed_worker is not None
                             else {}
                         )
                         if self._recovery_enabled():
-                            # Wait for any in-progress recovery wave on this rank
-                            # to finish its replay fan-out before tearing down the
-                            # failed replacement actor and queuing the next wave
-                            # (preserves AR-4 and avoids _scale_down_if_active
-                            # skipping an actor while rank is in _recovering_ranks).
-                            with self._worker_group._recovery_condition:
-                                while rank in self._worker_group._recovering_ranks:
-                                    self._worker_group._recovery_condition.wait(
-                                        timeout=0.1
+
+                            def _record_recovery_failure(
+                                _rank: int = rank,
+                            ) -> bool:
+                                with self._state_lock:
+                                    if (
+                                        _rank in self._pending_replay_refs
+                                        or _rank in self._terminal_ranks
+                                    ):
+                                        return False
+                                    self._failed_ranks.add(_rank)
+                                    emit_scheduler_trace(
+                                        "ar_replay_failed",
+                                        call_id=self._call_id,
+                                        group_name=self._worker_group._worker_group_name,
+                                        rank=_rank,
                                     )
-                            with self._state_lock:
-                                already_handled = (
-                                    rank in self._pending_replay_refs
-                                    or rank in self._terminal_ranks
+                                    return True
+
+                            should_trigger = (
+                                self._worker_group._evict_failed_worker_for_recovery(
+                                    rank,
+                                    failed_worker,
+                                    _record_recovery_failure,
                                 )
-                            if not already_handled:
-                                self._worker_group._mark_ranks_pending_recovery([rank])
-                            self._worker_group._scale_down_if_active(
-                                [rank],
-                                force=True,
-                                **scale_down_kwargs,
                             )
                             unresolved_ranks.add(rank)
-                            if not already_handled:
+                            if should_trigger:
                                 self._trigger_recovery([rank])
                         elif self._failover or self._on_error is ErrorPolicy.RAISE:
                             terminal_ranks.add(rank)

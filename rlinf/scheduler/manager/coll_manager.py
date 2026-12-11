@@ -301,9 +301,19 @@ class CollectiveManager(Manager):
         """Get reconnect epoch for a collective group."""
         return self._group_epoch_map.get(group_name, 0)
 
-    def advance_collective_group_epoch(self, group_name: str) -> int:
-        """Advance reconnect epoch and clear ALL of the group's barrier state."""
-        new_epoch = self._group_epoch_map.get(group_name, 0) + 1
+    def advance_collective_group_epoch(
+        self, group_name: str, expected_epoch: Optional[int] = None
+    ) -> int:
+        """Advance reconnect epoch and clear ALL of the group's barrier state.
+
+        When ``expected_epoch`` is provided, only advance if the group's current
+        epoch still equals ``expected_epoch`` so a delayed cleanup never bumps an
+        already-rebuilt newer epoch.
+        """
+        cur_epoch = self._group_epoch_map.get(group_name, 0)
+        if expected_epoch is not None and cur_epoch != expected_epoch:
+            return cur_epoch
+        new_epoch = cur_epoch + 1
         self._group_epoch_map[group_name] = new_epoch
         self._group_port_epoch_map.pop(group_name, None)
         if group_name in self._name_info_map:

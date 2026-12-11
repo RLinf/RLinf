@@ -1846,8 +1846,15 @@ class CollectiveGroup:
                 # Yield immediately on this attempt so a concurrent reset or
                 # on_concerned_worker_death can acquire _lock / _comm_lock; if
                 # no reset/shutdown is active (standalone abort_local), consume
-                # the latch so the next retry does not livelock.
+                # the latch and emit pg_reset_complete so T4 stays balanced.
                 self._clear_abort_if_idle()
+                if not self._aborted_event.is_set():
+                    emit_scheduler_trace(
+                        "pg_reset_complete",
+                        pg_name=self._group_name,
+                        worker_addr=self._cur_worker_address.get_name(),
+                        peer_dead=True,
+                    )
                 raise MCProcessGroupError(
                     f"Collective group {self._group_name} was aborted before init."
                 )
@@ -2261,6 +2268,15 @@ class CollectiveGroup:
             self._group_info = None
             self._mc_group = None
             self._initialized_epoch = None
+            # This worker already joined the barrier at barrier_epoch; advance
+            # that epoch (guarded by expected_epoch) so ghost barrier membership
+            # cannot let a replacement generation exit the barrier prematurely.
+            try:
+                self._coll_manager.advance_collective_group_epoch(
+                    stale_group_name, expected_epoch=barrier_epoch
+                )
+            except Exception:
+                pass
             self._clear_abort_if_idle()
             emit_scheduler_trace(
                 "pg_reset_complete",
@@ -2548,7 +2564,7 @@ class CollectiveGroup:
                 if should_advance_epoch:
                     try:
                         self._coll_manager.advance_collective_group_epoch(
-                            init_group_name
+                            init_group_name, expected_epoch=barrier_epoch
                         )
                     except Exception:
                         pass

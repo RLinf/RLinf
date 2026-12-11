@@ -835,9 +835,8 @@ class AsyncChannelWork(AsyncWork):
                 and self._prev_future is not None
                 and not self._prev_future.done()
             ):
-                if self._pending_failure is None:
+                if self._pending_failure is None and not self._pending_cancel:
                     self._pending_failure = exc
-                    self._pending_cancel = False
                 return
             self._settle_exception(exc)
 
