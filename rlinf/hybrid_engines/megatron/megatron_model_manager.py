@@ -691,20 +691,20 @@ class MegatronModelManager:
 
     @contextmanager
     def ensure_onloaded_and_then_offload(self):
-        # if weights and opt states are offloaded, recover them first
-        if self.is_weight_offloaded:
-            self.onload_model_weights_and_grad()
-        if self.is_optimizer_offloaded:
-            self.onload_megatron_optimizer()
-
-        yield
-
-        # Now sft don't need to offload the weight, grad and optimizer
-        if hasattr(self, "megatron_type") and self.megatron_type == "sft":
-            return
-
-        self.offload_model_weights_and_grad()
-        self.offload_megatron_optimizer()
+        """Load checkpoint state and restore its prior device residency."""
+        restore_weight_offload = self.is_weight_offloaded
+        restore_optimizer_offload = self.is_optimizer_offloaded
+        try:
+            if restore_weight_offload:
+                self.onload_model_weights_and_grad(load_grad=False)
+            if restore_optimizer_offload:
+                self.onload_megatron_optimizer()
+            yield
+        finally:
+            if restore_weight_offload:
+                self.offload_model_weights_and_grad(offload_grad=False)
+            if restore_optimizer_offload:
+                self.offload_megatron_optimizer()
 
     def save_checkpoint(
         self,
@@ -1108,6 +1108,7 @@ class MegatronModelManager:
         ):
             return
 
+        storages_to_release = []
         for model_chunk in self.model:
             if isinstance(model_chunk, DDP):
                 # All bf16 weights live in two flat _ParamAndGradBuffer groups,
@@ -1127,7 +1128,7 @@ class MegatronModelManager:
                         cpu_data = self._get_pinned_buffer(buffer.param_data)
                         cpu_data.copy_(buffer.param_data, non_blocking=True)
                         buffer.param_data_size = param_size
-                        buffer.param_data.untyped_storage().resize_(0)
+                        storages_to_release.append(buffer.param_data.untyped_storage())
                         assert (
                             buffer.param_data_size == cpu_data.untyped_storage().size()
                         )
@@ -1142,7 +1143,7 @@ class MegatronModelManager:
                         buffer.grad_data_size = (
                             buffer.grad_data.untyped_storage().size()
                         )
-                        buffer.grad_data.untyped_storage().resize_(0)
+                        storages_to_release.append(buffer.grad_data.untyped_storage())
 
             else:
                 for param_name, param in model_chunk.named_parameters():
@@ -1162,7 +1163,10 @@ class MegatronModelManager:
                         cpu_data = self._get_pinned_buffer(param.grad)
                         cpu_data.copy_(param.grad, non_blocking=True)
 
-        clear_memory()
+        Worker.torch_platform.synchronize()
+        for storage in storages_to_release:
+            storage.resize_(0)
+        clear_memory(sync=False)
 
         if offload_grad:
             self.is_grad_offloaded = True
@@ -1322,6 +1326,7 @@ class MegatronModelManager:
                 return opt.chained_optimizers
             return [opt]
 
+        storages_to_release = []
         for opt in iter_opts(self.optimizer):
             self.offload_megatron_copy_params(opt)
             for v in self.optimizer_states_to_cycle(opt.optimizer):
@@ -1335,8 +1340,11 @@ class MegatronModelManager:
                     if torch.is_tensor(t) and t.is_cuda:
                         cpu_data = self._get_pinned_buffer(t)
                         cpu_data.copy_(t.data, non_blocking=True)
-                        t.storage().resize_(0)
-        clear_memory()
+                        storages_to_release.append(t.untyped_storage())
+        Worker.torch_platform.synchronize()
+        for storage in storages_to_release:
+            storage.resize_(0)
+        clear_memory(sync=False)
 
         self.is_optimizer_offloaded = True
 

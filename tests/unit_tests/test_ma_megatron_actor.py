@@ -15,13 +15,15 @@
 """Multi-turn actor helpers, packing, chunked LM head, and weight-version bookkeeping.
 
 Megatron-dependent cases skip when `megatron.core` is absent, while pure-PyTorch
-actor-helper, chunked LM head, and config-validation cases always run. No Ray or
-GPUs are launched.
+actor-helper, chunked LM head, and config-validation cases always run. Checkpoint
+storage tests require CUDA. No Ray cluster is launched.
 """
 
 import copy
-from contextlib import contextmanager
+import threading
+from contextlib import contextmanager, nullcontext
 from datetime import timedelta
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -3043,3 +3045,164 @@ def test_chunked_lm_head_accumulates_low_precision_main_grad_in_fp32(
             torch.testing.assert_close(weight.grad, torch.zeros_like(weight))
         else:
             assert weight.grad is None
+
+
+@pytest.fixture
+def checkpoint_manager_cuda(tmp_path):
+    if not torch.cuda.is_available():
+        pytest.skip("Megatron storage offload requires CUDA")
+    pytest.importorskip("megatron.training")
+    from megatron.core import parallel_state
+    from megatron.core.distributed import (
+        DistributedDataParallel,
+        DistributedDataParallelConfig,
+    )
+    from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    from rlinf.hybrid_engines.megatron.megatron_model_manager import (
+        MegatronModelManager,
+    )
+
+    if dist.is_initialized():
+        pytest.skip("This fixture owns an isolated process group")
+    dist.init_process_group(
+        "nccl", init_method=(tmp_path / "pg").as_uri(), rank=0, world_size=1
+    )
+    parallel_state.initialize_model_parallel()
+    config = TransformerConfig(num_layers=1, hidden_size=8, num_attention_heads=2)
+    model = DistributedDataParallel(
+        config,
+        DistributedDataParallelConfig(use_distributed_optimizer=True),
+        torch.nn.Linear(8, 4, device="cuda"),
+    )
+    manager = MegatronModelManager.__new__(MegatronModelManager)
+    manager.model = [model]
+    manager.optimizer = get_megatron_optimizer(
+        OptimizerConfig(
+            optimizer="adam", lr=0.01, clip_grad=0.0, use_distributed_optimizer=True
+        ),
+        [model],
+    )
+    manager.is_weight_offloaded = False
+    manager.is_grad_offloaded = False
+    manager.is_optimizer_offloaded = False
+    model.zero_grad_buffer()
+    model(torch.ones(2, 8, device="cuda")).sum().backward()
+    model.finish_grad_sync()
+    manager.optimizer.step()
+    try:
+        yield manager
+    finally:
+        manager.onload_model_weights_and_grad()
+        manager.onload_megatron_optimizer()
+        parallel_state.destroy_model_parallel()
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("role", ["actor", "sft"])
+@pytest.mark.parametrize("fail_checkpoint", [False, True])
+@pytest.mark.parametrize(
+    "weight_offloaded,grad_offloaded,optimizer_offloaded",
+    [
+        (False, False, False),
+        (True, True, True),
+        (True, False, False),
+        (False, True, True),
+    ],
+)
+def test_checkpoint_preserves_megatron_residency(
+    checkpoint_manager_cuda,
+    tmp_path,
+    role,
+    fail_checkpoint,
+    weight_offloaded,
+    grad_offloaded,
+    optimizer_offloaded,
+):
+    manager = checkpoint_manager_cuda
+    manager.megatron_type = role
+    model = manager.model[0]
+    expected_weights = {
+        name: value.detach().cpu().clone()
+        for name, value in model.module.state_dict().items()
+    }
+    if weight_offloaded or grad_offloaded:
+        manager.offload_model_weights_and_grad(
+            offload_weight=weight_offloaded, offload_grad=grad_offloaded
+        )
+    if optimizer_offloaded:
+        manager.offload_megatron_optimizer()
+    expected_storage = [b.grad_data.untyped_storage().nbytes() for b in model.buffers]
+
+    expected_error = (
+        pytest.raises(ValueError, match="checkpoint failed")
+        if fail_checkpoint
+        else nullcontext()
+    )
+    with expected_error, manager.ensure_onloaded_and_then_offload():
+        torch.save(model.module.state_dict(), tmp_path / "weights.pt")
+        if fail_checkpoint:
+            raise ValueError("checkpoint failed")
+
+    assert (
+        manager.is_weight_offloaded,
+        manager.is_grad_offloaded,
+        manager.is_optimizer_offloaded,
+    ) == (weight_offloaded, grad_offloaded, optimizer_offloaded)
+    assert [
+        b.grad_data.untyped_storage().nbytes() for b in model.buffers
+    ] == expected_storage
+    manager.onload_model_weights_and_grad()
+    manager.onload_megatron_optimizer()
+    for name, value in model.module.state_dict().items():
+        torch.testing.assert_close(value.cpu(), expected_weights[name], rtol=0, atol=0)
+    model.zero_grad_buffer()
+    model(torch.ones(2, 8, device="cuda")).sum().backward()
+    model.finish_grad_sync()
+    manager.optimizer.step()
+
+
+@pytest.mark.parametrize("target", ["weights", "optimizer"])
+def test_megatron_offload_retains_pending_copy_source(checkpoint_manager_cuda, target):
+    manager = checkpoint_manager_cuda
+    if target == "weights":
+        source = manager.model[0].buffers[0].param_data
+        offload = partial(manager.offload_model_weights_and_grad, offload_grad=False)
+    else:
+        source = next(iter(manager.optimizer.optimizer.state.values()))["exp_avg"]
+        offload = manager.offload_megatron_optimizer
+    offload()
+    if target == "weights":
+        manager.onload_model_weights_and_grad(load_grad=False)
+    else:
+        manager.onload_megatron_optimizer()
+    storage = source.untyped_storage()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    transfer_ready = torch.cuda.Event()
+    finished = threading.Event()
+    errors = []
+
+    def run_offload():
+        try:
+            with torch.cuda.device(source.device), torch.cuda.stream(stream):
+                torch.cuda._sleep(250_000_000)
+                transfer_ready.record()
+                offload()
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            finished.set()
+
+    thread = threading.Thread(target=run_offload)
+    thread.start()
+    while storage.nbytes() and not finished.wait(0.001):
+        pass
+    released_before_transfer = not transfer_ready.query()
+    thread.join(timeout=10)
+    assert not thread.is_alive(), "Offload did not finish within ten seconds"
+    assert not errors, errors
+    assert not released_before_transfer, (
+        "CUDA storage was freed before the D2H transfer could start"
+    )
