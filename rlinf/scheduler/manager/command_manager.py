@@ -80,16 +80,26 @@ class CommandManager(Manager):
         for request_id in request_ids_to_clear:
             self._response_queue_map.pop(request_id, None)
             self._request_owner_map.pop(request_id, None)
+        cleaned_by_req: dict[str, list[str]] = {}
         for target_addr in list(self._pending_targets_map.keys()):
-            remaining = [
-                entry
-                for entry in self._pending_targets_map[target_addr]
-                if entry[0] not in request_ids_to_clear
-            ]
+            remaining = []
+            for entry in self._pending_targets_map[target_addr]:
+                if entry[0] in request_ids_to_clear:
+                    cleaned_by_req.setdefault(entry[0], []).append(
+                        target_addr.get_name()
+                    )
+                else:
+                    remaining.append(entry)
             if remaining:
                 self._pending_targets_map[target_addr] = remaining
             else:
                 self._pending_targets_map.pop(target_addr, None)
+        for req_id, addrs in cleaned_by_req.items():
+            emit_scheduler_trace(
+                "cmd_cleanup",
+                req_id=req_id,
+                addrs=addrs,
+            )
 
     async def register_worker(
         self,
@@ -267,18 +277,29 @@ class CommandManager(Manager):
     async def put_response(self, request_id: str, response: Any):
         """Enqueue a response for the specified request id."""
         resp_addr_name = response.worker_address
+        queue: Optional[asyncio.Queue[Any]] = None
         async with self._lock:
-            queue = self._get_response_queue(request_id)
+            matched_pending = False
             if resp_addr_name is not None:
                 for addr, pending in list(self._pending_targets_map.items()):
                     if addr.get_name() == resp_addr_name:
                         for idx, (req_id, _) in enumerate(pending):
                             if req_id == request_id:
                                 pending.pop(idx)
+                                matched_pending = True
                                 break
                         if not pending:
                             self._pending_targets_map.pop(addr, None)
                         break
+            if (
+                not matched_pending
+                and request_id not in self._response_queue_map
+                and request_id not in self._request_owner_map
+            ):
+                # Requester timed out or died and cleaned up this request already;
+                # drop late response instead of recreating an orphaned queue.
+                return
+            queue = self._get_response_queue(request_id)
             emit_scheduler_trace(
                 "cmd_response",
                 req_id=request_id,

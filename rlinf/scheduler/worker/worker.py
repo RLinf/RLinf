@@ -937,6 +937,7 @@ class Worker(metaclass=WorkerMeta):
             retry_on_peer_death=bool(
                 options is not None and options.retry_on_peer_death
             ),
+            group_name=self._collective._get_group_name(worker_addresses),
         )
 
     def create_channel(
@@ -2417,6 +2418,7 @@ class Worker(metaclass=WorkerMeta):
         worker_addresses: list[WorkerAddress],
         operation: Callable[[], Any],
         retry_on_peer_death: bool = False,
+        group_name: Optional[str] = None,
     ) -> Any:
         """Run a collective op, retrying only while peers are recoverable or alive.
 
@@ -2427,8 +2429,11 @@ class Worker(metaclass=WorkerMeta):
         """
         from ..collective import MCProcessGroupError
 
-        worker_addresses = sorted(worker_addresses, key=lambda addr: addr.get_name())
-        group_name = self._collective._get_group_name(worker_addresses)
+        if group_name is None:
+            worker_addresses = sorted(
+                worker_addresses, key=lambda addr: addr.get_name()
+            )
+            group_name = self._collective._get_group_name(worker_addresses)
         retry_count = 0
         next_warn_after_s = Cluster.COLLECTIVE_RETRY_WARN_INTERVAL_S
         start_time = time.monotonic()

@@ -648,29 +648,28 @@ class CollectiveGroup:
             failed_items: list[CollectiveWorkQueue.WorkQueueItem] = []
             requeued_ids: list[int] = []
             with self._queue_lock:
+                live_items = [item for item in sorted_items if not item[0].done()]
                 queues = getattr(self, queue_attr)
                 if not queues:
-                    failed_items = sorted_items
-                else:
+                    failed_items = live_items
+                elif live_items:
                     work_queue = queues[index]
-                    for work, comm_id, event in sorted_items:
-                        if work.done():
-                            continue
-                        if work_queue.enqueue(work, comm_id, event):
-                            requeued_ids.append(comm_id)
-                        else:
+                    requeued_ids = [comm_id for _, comm_id, _ in live_items]
+                    # Emit wq_requeue inside _queue_lock BEFORE enqueueing so the
+                    # replacement queue thread cannot run and emit wq_settle first (CO-1).
+                    emit_scheduler_trace(
+                        "wq_requeue",
+                        worker_addr=self._cur_worker_address.get_name(),
+                        pg_name=self._group_name,
+                        direction=direction,
+                        comm_ids=requeued_ids,
+                    )
+                    for work, comm_id, event in live_items:
+                        if not work_queue.enqueue(work, comm_id, event):
                             self._pending_reset_enqueues.setdefault(
                                 (queue_attr, index), []
                             ).append((work, comm_id, event))
-                            requeued_ids.append(comm_id)
             if requeued_ids:
-                emit_scheduler_trace(
-                    "wq_requeue",
-                    worker_addr=self._cur_worker_address.get_name(),
-                    pg_name=self._group_name,
-                    direction=direction,
-                    comm_ids=requeued_ids,
-                )
                 self._logger.warning(
                     f"Replayed {len(requeued_ids)} work item(s) onto {queue_attr}[{index}] of "
                     f"group {self._group_name} after its thread left a stale collective"
@@ -1864,7 +1863,8 @@ class CollectiveGroup:
             raise MCProcessGroupError(
                 f"Collective group {self._group_name} was aborted before init."
             )
-        if self._group_info is None:
+        group_info = self._group_info
+        if group_info is None:
             master_worker_address = self._worker_addresses[0]
             if self._cur_worker_address == master_worker_address:
                 # Create the group if I'm the master worker
@@ -1901,27 +1901,47 @@ class CollectiveGroup:
                     f"Collective group {self._group_name} found with workers: {[worker.get_name() for worker in self._worker_addresses]}"
                 )
 
-            with self._state_trace_lock:
-                self._group_info = group_info
-
-        if self._mc_group is None:
-            self._rank = -1
-            for i, worker in enumerate(self._group_info.workers):
+        new_mc_group = self._mc_group
+        rank = self._rank
+        peer_rank = self._peer_rank
+        if new_mc_group is None:
+            rank = -1
+            for i, worker in enumerate(group_info.workers):
                 if worker.address == self._cur_worker_address:
-                    self._rank = i
+                    rank = i
                     break
-            self._peer_rank = 1 if self._rank == 0 else 0
+            peer_rank = 1 if rank == 0 else 0
 
             from .multi_channel_pg import MultiChannelProcessGroup
 
             new_mc_group = MultiChannelProcessGroup(
-                cur_rank=self._rank,
+                cur_rank=rank,
                 num_channels=CollectiveGroup.POOL_SIZE,
-                group_info=self._group_info,
+                group_info=group_info,
                 logger=self._logger,
             )
-            with self._state_trace_lock:
-                self._mc_group: MultiChannelProcessGroup = new_mc_group
+
+        aborted_during_init = False
+        with self._state_trace_lock:
+            if self._aborted_event.is_set():
+                self._clear_abort_if_idle()
+                if not self._aborted_event.is_set():
+                    emit_scheduler_trace(
+                        "pg_reset_complete",
+                        pg_name=self._group_name,
+                        worker_addr=self._cur_worker_address.get_name(),
+                        peer_dead=True,
+                    )
+                aborted_during_init = True
+            else:
+                self._group_info = group_info
+                self._rank = rank
+                self._peer_rank = peer_rank
+                self._mc_group = new_mc_group
+        if aborted_during_init:
+            raise MCProcessGroupError(
+                f"Collective group {self._group_name} was aborted during init."
+            )
 
     def abort_local(self, reason: str) -> None:
         """Abort a locally stalled init or active process group without touching peer state."""
@@ -2264,7 +2284,9 @@ class CollectiveGroup:
         except Exception:
             pass
 
-    def _raise_if_rendezvous_should_abort(self, barrier_epoch: int) -> None:
+    def _raise_if_rendezvous_should_abort(
+        self, barrier_epoch: int, *, joined_barrier: bool = True
+    ) -> None:
         """Escape hatch for ``_init_process_group``'s rendezvous loops.
 
         Both the master-port wait and the reconnect-barrier wait run under
@@ -2298,15 +2320,16 @@ class CollectiveGroup:
                     peer_dead=True,
                 )
         if aborted_group_name is not None:
-            # This worker already joined the barrier at barrier_epoch; advance
-            # that epoch (guarded by expected_epoch) so ghost barrier membership
-            # cannot let a replacement generation exit the barrier prematurely.
-            try:
-                self._coll_manager.advance_collective_group_epoch(
-                    aborted_group_name, expected_epoch=barrier_epoch
-                )
-            except Exception:
-                pass
+            if joined_barrier:
+                # This worker already joined the barrier at barrier_epoch; advance
+                # that epoch (guarded by expected_epoch) so ghost barrier membership
+                # cannot let a replacement generation exit the barrier prematurely.
+                try:
+                    self._coll_manager.advance_collective_group_epoch(
+                        aborted_group_name, expected_epoch=barrier_epoch
+                    )
+                except Exception:
+                    pass
             raise MCProcessGroupError(
                 f"Collective group {aborted_group_name} was aborted during rendezvous"
             )
@@ -2316,9 +2339,10 @@ class CollectiveGroup:
         )
         if current_epoch != barrier_epoch:
             stale_group_name = self._group_info.group_name
-            self._group_info = None
-            self._mc_group = None
-            self._initialized_epoch = None
+            with self._state_trace_lock:
+                self._group_info = None
+                self._mc_group = None
+                self._initialized_epoch = None
             raise MCProcessGroupError(
                 f"Collective group {stale_group_name} was reset "
                 f"during rendezvous (epoch {barrier_epoch} -> {current_epoch})"
@@ -2336,15 +2360,17 @@ class CollectiveGroup:
                     actor_alive = True
             if info is None or not info.alive or not actor_alive:
                 stale_group_name = self._group_info.group_name
-                self._group_info = None
-                self._mc_group = None
-                self._initialized_epoch = None
-                try:
-                    self._coll_manager.advance_collective_group_epoch(
-                        stale_group_name, expected_epoch=barrier_epoch
-                    )
-                except Exception:
-                    pass
+                with self._state_trace_lock:
+                    self._group_info = None
+                    self._mc_group = None
+                    self._initialized_epoch = None
+                if joined_barrier:
+                    try:
+                        self._coll_manager.advance_collective_group_epoch(
+                            stale_group_name, expected_epoch=barrier_epoch
+                        )
+                    except Exception:
+                        pass
                 raise MCProcessGroupError(
                     f"Peer {address.get_name()} became unreachable during "
                     f"rendezvous of collective group {stale_group_name}"
@@ -2362,9 +2388,10 @@ class CollectiveGroup:
             ):
                 stale_group_name = self._group_info.group_name
                 stale_unique_id = recorded.unique_id
-                self._group_info = None
-                self._mc_group = None
-                self._initialized_epoch = None
+                with self._state_trace_lock:
+                    self._group_info = None
+                    self._mc_group = None
+                    self._initialized_epoch = None
                 # Unblock peers waiting on the old group's epoch barrier.
                 self._coll_manager.unregister_collective_group_if_stale(
                     stale_group_name, address, stale_unique_id
@@ -2419,6 +2446,10 @@ class CollectiveGroup:
                 master_port = None
                 store = None
                 try:
+                    if self._aborted_event.is_set():
+                        self._raise_if_rendezvous_should_abort(
+                            barrier_epoch, joined_barrier=False
+                        )
                     # Rank 0 binds port=0 on the TCPStore server and publishes its
                     # port BEFORE joining the barrier so no other socket can claim
                     # the port and every non-master reads this epoch's port after
@@ -2442,9 +2473,10 @@ class CollectiveGroup:
                         except ValueError as error:
                             # Another rank unregistered this group concurrently while
                             # we were binding the store; reset local state and retry.
-                            self._mc_group = None
-                            self._group_info = None
-                            self._initialized_epoch = None
+                            with self._state_trace_lock:
+                                self._mc_group = None
+                                self._group_info = None
+                                self._initialized_epoch = None
                             raise MCProcessGroupError(
                                 f"Collective group {rendezvous_group_name} was unregistered "
                                 f"before master port could be published: {error}"
@@ -2501,6 +2533,8 @@ class CollectiveGroup:
                                     f"Waiting for master port for collective group {self._group_info.group_name} to be set for {count // 1000} seconds"
                                 )
 
+                    if self._aborted_event.is_set():
+                        self._raise_if_rendezvous_should_abort(barrier_epoch)
                     self._logger.debug(
                         f"Initializing process group for collective group {self._group_info.group_name}, master address {self._group_info.master_addr}, master port {master_port}, world size {self._group_info.world_size}, rank {self._rank}"
                     )

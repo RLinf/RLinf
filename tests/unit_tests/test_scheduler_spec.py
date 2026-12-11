@@ -4470,6 +4470,23 @@ class TestSchedulerRuntimeVerification:
             await cm.register_worker(addr, "uid-2", generation=2)
             assert "req-owned-by-sup" not in cm._request_owner_map
             assert peer not in cm._pending_targets_map
+            # Unregistering peer after requester cleanup must satisfy T2 (cmd_cleanup emitted),
+            # and a late response for the cleaned-up request must not leak a response queue.
+            await cm.unregister_worker(peer)
+            from rlinf.scheduler.worker.worker import WorkerCMDResponse
+
+            await cm.put_response(
+                "req-owned-by-sup",
+                WorkerCMDResponse(
+                    id="req-owned-by-sup",
+                    worker_address=peer.get_name(),
+                    rank=0,
+                    function_name="noop",
+                    success=True,
+                    result=None,
+                ),
+            )
+            assert "req-owned-by-sup" not in cm._response_queue_map
             resp = await asyncio.wait_for(cm.get_response("req-sup-1"), timeout=1.0)
             assert resp.success is False
             assert "superseded" in resp.error
@@ -4660,6 +4677,23 @@ class TestSchedulerRuntimeVerification:
                 res_c.wait()
             actor_b.step.remote.assert_not_called()
             assert wg_c._workers == [WorkerGroup.WorkerRank(actor_b, 0)]
+
+        # 5. Worker.broadcast with >=11 ranks passes numeric-sorted group_name to
+        #    _run_collective_op_with_retry so liveness checks match create_collective_group.
+        from rlinf.scheduler.collective.collective import Collective
+
+        w_bcast = Worker.__new__(Worker)
+        w_bcast._worker_address = WorkerAddress("rollout", 2)
+        w_bcast._lock = threading.Lock()
+        w_bcast._collective = Collective.__new__(Collective)
+        captured_group_names: list[str] = []
+        w_bcast._run_collective_op_with_retry = (
+            lambda worker_addresses, operation, retry_on_peer_death=False, group_name=None: (
+                captured_group_names.append(group_name)
+            )
+        )
+        w_bcast.broadcast(object="x", groups=[("rollout", [10, 2])])
+        assert captured_group_names == ["cg-rollout:2-rollout:10"]
 
         spec = SchedulerSpec()
         assert spec.consume_trace_file(trace_path) > 0

@@ -429,12 +429,25 @@ class WorkerGroup(Generic[WorkerClsType]):
         try:
             recovered_ranks = self._recover_failed_workers(recoverable_ranks)
             self._clear_pending_recovery_ranks(recovered_ranks)
+            with self._recovery_condition:
+                cancelled_recovered = [
+                    r for r in recovered_ranks if r in self._cancelled_recovery_ranks
+                ]
+                replayable_recovered = [
+                    r
+                    for r in recovered_ranks
+                    if r not in self._cancelled_recovery_ranks
+                ]
             replay_results = self._snapshot_inflight_results()
             for result in replay_results:
-                # Fan the recovered ranks back out to every inflight logical call.
-                result._schedule_replay_on_recovered_ranks(recovered_ranks)
+                # Fan the recovered ranks back out to every inflight logical call,
+                # skipping ranks cancelled by a concurrent scale_down during launch.
+                if cancelled_recovered:
+                    result._mark_ranks_terminal_forced(cancelled_recovered)
+                if replayable_recovered:
+                    result._schedule_replay_on_recovered_ranks(replayable_recovered)
                 result._mark_ranks_terminal_if_exhausted(recoverable_ranks)
-            return bool(recovered_ranks)
+            return bool(replayable_recovered)
         finally:
             unrecovered = sorted(set(recoverable_ranks) - set(recovered_ranks))
             inflight_after = self._snapshot_inflight_results()
