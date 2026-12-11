@@ -4728,12 +4728,37 @@ class TestSchedulerRuntimeVerification:
         w_bcast._collective = Collective.__new__(Collective)
         captured_group_names: list[str] = []
         w_bcast._run_collective_op_with_retry = (
-            lambda worker_addresses, operation, retry_on_peer_death=False, group_name=None: (
-                captured_group_names.append(group_name)
-            )
+            lambda worker_addresses,
+            operation,
+            retry_on_peer_death=False,
+            group_name=None: (captured_group_names.append(group_name))
         )
         w_bcast.broadcast(object="x", groups=[("rollout", [10, 2])])
         assert captured_group_names == ["cg-rollout:2-rollout:10"]
+
+        # 6. _mark_ranks_terminal_if_exhausted must NOT mark a rank terminal while
+        #    its popped replay ref is actively executing (neither failed nor waiting),
+        #    preventing AR-3 violations when that replay succeeds.
+        wg_ex = WorkerGroup(Worker, (), {})
+        wg_ex._worker_group_name = "wg_ar3_guard"
+        res_ex = object.__new__(WorkerGroupFuncResult)
+        res_ex._worker_group = wg_ex
+        res_ex._call_id = "call-ar3-guard"
+        res_ex._target_ranks = [0]
+        res_ex._max_restarts = 1
+        res_ex._max_func_retries = 1
+        res_ex._restart_counts = {0: 1}
+        res_ex._func_retry_counts = {0: 1}
+        res_ex._state_lock = threading.RLock()
+        res_ex._replay_condition = threading.Condition(res_ex._state_lock)
+        res_ex._pending_replay_refs = {}
+        res_ex._ranks_waiting_for_replay = set()
+        res_ex._failed_ranks = set()
+        res_ex._resolved_ranks = set()
+        res_ex._terminal_ranks = set()
+        res_ex._cancelled_ranks = set()
+        res_ex._mark_ranks_terminal_if_exhausted([0])
+        assert 0 not in res_ex._terminal_ranks
 
         spec = SchedulerSpec()
         assert spec.consume_trace_file(trace_path) > 0

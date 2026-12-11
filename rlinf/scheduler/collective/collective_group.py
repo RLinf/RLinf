@@ -1115,8 +1115,8 @@ class CollectiveGroup:
                     used_accel_ccl = True
             else:
                 result = self._send(tensor, device=device, comm_id=comm_id)
-        if used_accel_ccl and self._mc_group is not None:
-            self._mc_group.sync_and_check_abort(tensor.device)
+        if used_accel_ccl:
+            self._sync_and_check_abort(tensor.device)
         return result
 
     def recv_tensor(
@@ -1516,10 +1516,8 @@ class CollectiveGroup:
                         ipc_grp._send_tensor_list_to_uncertain_peer(
                             accel_tensors, next(ipc_grp._send_comm_id_iter)
                         )
-                        if accel_tensors and ipc_grp._mc_group is not None:
-                            ipc_grp._mc_group.sync_and_check_abort(
-                                accel_tensors[-1].device
-                            )
+                        if accel_tensors:
+                            ipc_grp._sync_and_check_abort(accel_tensors[-1].device)
                     # Collective broadcast to one representative per distinct device.
                     if diff_dev_repr_ranks:
                         sub_grp, sub_src = (
@@ -1553,8 +1551,8 @@ class CollectiveGroup:
                     received = ipc_grp._recv_tensor_list_to_uncertain_peer(
                         accel_tensor_shapes, next(ipc_grp._recv_comm_id_iter)
                     )
-                    if received and ipc_grp._mc_group is not None:
-                        ipc_grp._mc_group.sync_and_check_abort(received[-1].device)
+                    if received:
+                        ipc_grp._sync_and_check_abort(received[-1].device)
                     accel_iter = iter(received)
                     for i, is_cpu in enumerate(cpu_tensor_mask):
                         if not is_cpu:
@@ -1578,10 +1576,8 @@ class CollectiveGroup:
                         group[1:] for group in diff_dev_groups if group[0] == self._rank
                     )
                     if same_device_peers:
-                        if accel_tensors and sub_grp._mc_group is not None:
-                            sub_grp._mc_group.sync_and_check_abort(
-                                accel_tensors[-1].device
-                            )
+                        if accel_tensors:
+                            sub_grp._sync_and_check_abort(accel_tensors[-1].device)
                         else:
                             Worker.torch_platform.current_stream().synchronize()
                         for peer in same_device_peers:
@@ -1615,10 +1611,10 @@ class CollectiveGroup:
                     if cpu_tensor_mask[idx]:
                         self._broadcast(tensor, CollectiveGroup.CPU, comm_id, src_rank)
 
-        if direct_accel_device is not None and self._mc_group is not None:
-            self._mc_group.sync_and_check_abort(direct_accel_device)
-        if sub_grp_to_sync is not None and sub_grp_to_sync[0]._mc_group is not None:
-            sub_grp_to_sync[0]._mc_group.sync_and_check_abort(sub_grp_to_sync[1])
+        if direct_accel_device is not None:
+            self._sync_and_check_abort(direct_accel_device)
+        if sub_grp_to_sync is not None:
+            sub_grp_to_sync[0]._sync_and_check_abort(sub_grp_to_sync[1])
 
         return broadcast_tensors
 
@@ -1717,8 +1713,8 @@ class CollectiveGroup:
                     used_accel_ccl = True
             else:
                 result = self._recv(tensor, device=device, comm_id=comm_id)
-        if used_accel_ccl and self._mc_group is not None:
-            self._mc_group.sync_and_check_abort(tensor.device)
+        if used_accel_ccl:
+            self._sync_and_check_abort(tensor.device)
         return result
 
     def _send(
@@ -1925,8 +1921,13 @@ class CollectiveGroup:
             peer_rank = self._peer_rank
 
         aborted_during_init = False
+        stale_mc_on_abort = None
         with self._state_trace_lock:
             if self._aborted_event.is_set():
+                stale_mc_on_abort = self._mc_group
+                self._group_info = None
+                self._mc_group = None
+                self._initialized_epoch = None
                 self._clear_abort_if_idle()
                 if not self._aborted_event.is_set():
                     emit_scheduler_trace(
@@ -1942,9 +1943,25 @@ class CollectiveGroup:
                 self._peer_rank = peer_rank
                 self._mc_group = new_mc_group
         if aborted_during_init:
+            if stale_mc_on_abort is not None:
+                try:
+                    stale_mc_on_abort.shutdown(peer_dead=True)
+                except Exception:
+                    pass
             raise MCProcessGroupError(
                 f"Collective group {self._group_name} was aborted during init."
             )
+
+    def _sync_and_check_abort(self, device: torch.device) -> None:
+        """Synchronize the device stream and verify the active process group was not aborted."""
+        from .multi_channel_pg import MCProcessGroupError
+
+        mc_group = self._mc_group
+        if mc_group is None:
+            raise MCProcessGroupError(
+                f"Collective group {self._group_name} was reset before stream sync."
+            )
+        mc_group.sync_and_check_abort(device)
 
     def abort_local(self, reason: str) -> None:
         """Abort a locally stalled init or active process group without touching peer state."""
@@ -2622,12 +2639,12 @@ class CollectiveGroup:
                             self._initialized_epoch = None
                             self._clear_abort_if_idle()
                             should_advance_epoch = True
-                        emit_scheduler_trace(
-                            "pg_reset_complete",
-                            pg_name=init_group_name,
-                            worker_addr=self._cur_worker_address.get_name(),
-                            peer_dead=True,
-                        )
+                            emit_scheduler_trace(
+                                "pg_reset_complete",
+                                pg_name=init_group_name,
+                                worker_addr=self._cur_worker_address.get_name(),
+                                peer_dead=True,
+                            )
                     else:
                         self._initialized_epoch = barrier_epoch
                         emit_scheduler_trace(
@@ -3097,8 +3114,8 @@ class CollectiveGroup:
                 )
                 if dev_kind == CollectiveGroup.ACCEL:
                     last_accel_device = tensor.device
-            if last_accel_device is not None and hop_grp._mc_group is not None:
-                hop_grp._mc_group.sync_and_check_abort(last_accel_device)
+            if last_accel_device is not None:
+                hop_grp._sync_and_check_abort(last_accel_device)
         elif self._rank == first_receiver:
             prev_send_works: list = []
             for idx, tensor in enumerate(broadcast_tensors):
@@ -3112,8 +3129,8 @@ class CollectiveGroup:
                     device=dev_kind,
                     comm_id=next(hop_grp._recv_comm_id_iter),
                 )
-                if dev_kind == CollectiveGroup.ACCEL and hop_grp._mc_group is not None:
-                    hop_grp._mc_group.sync_and_check_abort(tensor.device)
+                if dev_kind == CollectiveGroup.ACCEL:
+                    hop_grp._sync_and_check_abort(tensor.device)
                 # Drain the previous iter's sends before queuing more on the
                 # same per-pair channels.
                 for w in prev_send_works:
@@ -3146,8 +3163,8 @@ class CollectiveGroup:
                 )
                 if dev_kind == CollectiveGroup.ACCEL:
                     last_accel_device = tensor.device
-            if last_accel_device is not None and pg._mc_group is not None:
-                pg._mc_group.sync_and_check_abort(last_accel_device)
+            if last_accel_device is not None:
+                pg._sync_and_check_abort(last_accel_device)
 
         return broadcast_tensors
 
@@ -3639,8 +3656,8 @@ class CollectiveGroup:
                     if not async_op:
                         accel_sync_device = accel_tensors[-1].device
 
-        if accel_sync_device is not None and self._mc_group is not None:
-            self._mc_group.sync_and_check_abort(accel_sync_device)
+        if accel_sync_device is not None:
+            self._sync_and_check_abort(accel_sync_device)
         if async_op:
             return last_work
 
@@ -3789,8 +3806,8 @@ class CollectiveGroup:
                         self._recv(tensor, CollectiveGroup.ACCEL, comm_id)
                     if accel_entries:
                         accel_sync_device = accel_entries[-1][1].device
-        if accel_sync_device is not None and self._mc_group is not None:
-            self._mc_group.sync_and_check_abort(accel_sync_device)
+        if accel_sync_device is not None:
+            self._sync_and_check_abort(accel_sync_device)
         return tensors, pb_data
 
     def _send_tensor_dict(

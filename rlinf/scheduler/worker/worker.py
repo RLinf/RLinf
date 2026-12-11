@@ -2630,7 +2630,7 @@ class Worker(metaclass=WorkerMeta):
                             and worker_info.unique_id == dead_unique_id
                             for worker_info in group_info.workers
                         )
-                        for group in self._collective._name_group_map.values()
+                        for group in list(self._collective._name_group_map.values())
                     )
                     if not still_pinned:
                         return {

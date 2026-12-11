@@ -1016,7 +1016,10 @@ class WorkerGroup(Generic[WorkerClsType]):
                     )
 
                 ranks_to_remove = sorted(requested_ranks & active_ranks)
+                sorted_requested = sorted(requested_ranks)
                 if not ranks_to_remove:
+                    for result in self._snapshot_inflight_results():
+                        result._mark_ranks_terminal_forced(sorted_requested)
                     Worker.logger.info(
                         f"Scale-down for worker group {self._worker_group_name} had nothing left to remove after sync."
                     )
@@ -1036,7 +1039,7 @@ class WorkerGroup(Generic[WorkerClsType]):
                 try:
                     self._scale_down_impl(ranks_to_remove, force=force)
                     for result in self._snapshot_inflight_results():
-                        result._mark_ranks_terminal_forced(ranks_to_remove)
+                        result._mark_ranks_terminal_forced(sorted_requested)
                     Worker.logger.info(
                         f"Scaled down worker group {self._worker_group_name}; removed ranks {ranks_to_remove}, remaining active ranks {self._active_ranks()}."
                     )
@@ -2225,6 +2228,13 @@ class WorkerGroupFuncResult:
                 if rank not in self._target_ranks:
                     continue
                 if rank in self._resolved_ranks or rank in self._pending_replay_refs:
+                    continue
+                if (
+                    rank not in self._failed_ranks
+                    and rank not in self._ranks_waiting_for_replay
+                ):
+                    # Replay ref was already popped and is actively executing on
+                    # _wait_thread; do not mark terminal while it may succeed (AR-3).
                     continue
                 if self._can_attempt_recovery(rank):
                     # Still recoverable: leave it owed in ``_ranks_waiting_for_replay``
