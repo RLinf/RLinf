@@ -168,9 +168,11 @@ GPU Memory Leak on AMD ROCm 7.2
 
 **Cause:** Workers on the same GPU pass tensors to each other as shared GPU memory. After both workers drop a tensor and PyTorch frees its memory, ROCm 7.2 keeps that memory allocated on the GPU until the sending process exits. ROCm 10 reclaims it.
 
-**Fix:** On a node that runs ROCm 7.2 with the ``amdgpu-dkms`` driver, RLinf starts every worker with ``HSA_ENABLE_IPC_MODE_LEGACY=1``. In this mode ROCm reclaims shared memory that PyTorch has freed. The kernel's built-in ``amdgpu`` driver does not support this mode. On that driver, upgrade to ROCm 10 or use ``cluster.component_placement`` to place the two workers on different GPUs.
+**Fix:** On a node that runs ROCm 7.2 with the ``amdgpu-dkms`` driver, RLinf starts every worker with ``HSA_ENABLE_IPC_MODE_LEGACY=1``. In this mode ROCm reclaims shared memory that PyTorch has freed. The kernel's built-in ``amdgpu`` driver does not support this mode. On that driver RLinf logs a warning when the run starts; upgrade to ROCm 10 or use ``cluster.component_placement`` to place the two workers on different GPUs.
 
-To choose the mode yourself, set ``HSA_ENABLE_IPC_MODE_LEGACY`` in the environment you launch the run from, or under ``cluster.node_groups[].env_configs[].env_vars`` in your config. RLinf keeps the value you set. Give every worker on a GPU the same value: a transfer between workers in different modes fails with ``CUDA error: invalid device pointer``.
+To choose the mode yourself, set ``HSA_ENABLE_IPC_MODE_LEGACY`` under ``cluster.node_groups[].env_configs[].env_vars`` in your config, or export it in the shell you launch the run from. RLinf keeps the value you set. Give every worker on a node the same value: a transfer between workers in different modes fails with ``CUDA error: invalid device pointer``.
+
+Ray captures a node's environment when it starts, so on a multi-node cluster a value exported before ``ray start`` reaches only that node. Export it before ``ray start`` on every node, or after ``ray start`` on the head node.
 
 NCCL "cuda invalid argument" During Task Transfer
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

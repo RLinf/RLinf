@@ -256,6 +256,8 @@ def _renders_with_egl() -> bool:
 # and put into the launch environment of every worker on it.
 # ---------------------------------------------------------------------------
 
+# ROCr compares the value with "1" (or "0" where the legacy mode is the
+# default), so an empty value reads as unset.
 IPC_MODE_LEGACY_ENV = "HSA_ENABLE_IPC_MODE_LEGACY"
 # PyTorch reports HIP 7.2 for every ROCm release with the defect (7.2.0 to
 # 7.2.4). A few builds without it report 7.2 as well and get the same mode.
@@ -268,6 +270,8 @@ _AMDGPU_DKMS_VERSION_FILE = "/sys/module/amdgpu/version"
 def _needs_legacy_ipc_mode() -> bool:
     """Report whether workers on this node should use ROCr's legacy IPC mode.
 
+    Warns when the node keeps shared memory and its driver lacks the mode.
+
     Returns:
         ``True`` when this node's PyTorch runs on a HIP release that keeps
         shared memory and the driver the legacy mode needs is loaded.
@@ -276,10 +280,19 @@ def _needs_legacy_ipc_mode() -> bool:
 
     if torch.version.hip is None:
         return False
-    hip_version = torch.version.hip.split(".")[:2]
-    return hip_version == _HIP_VERSION_KEEPING_SHARED_MEMORY and os.path.exists(
-        _AMDGPU_DKMS_VERSION_FILE
+    if torch.version.hip.split(".")[:2] != _HIP_VERSION_KEEPING_SHARED_MEMORY:
+        return False
+    if os.path.exists(_AMDGPU_DKMS_VERSION_FILE):
+        return True
+    logger.warning(
+        "Workers that share a GPU on this node can run out of GPU memory: "
+        "PyTorch reports HIP %s, and ROCm 7.2 keeps the memory they pass to each "
+        "other until the sending worker exits. The in-kernel amdgpu driver does "
+        "not support the ROCr IPC mode that reclaims it. See 'GPU Memory Leak on "
+        "AMD ROCm 7.2' in the RLinf FAQ.",
+        torch.version.hip,
     )
+    return False
 
 
 # ---------------------------------------------------------------------------

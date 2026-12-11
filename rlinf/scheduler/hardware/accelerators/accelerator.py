@@ -212,7 +212,9 @@ class AcceleratorManager:
         on its driver and runtime. They are part of each worker's launch
         environment and so are set before the worker imports anything, which
         ``get_worker_local_env_var`` cannot ensure. A value the user sets for
-        the node or the worker takes precedence.
+        the node or the worker takes precedence. A worker that another worker
+        launches on a node without such a variable gets it as an empty string,
+        so the runtime must read an empty value as unset.
 
         Returns:
             Dict[str, str]: The environment variables to launch every worker on

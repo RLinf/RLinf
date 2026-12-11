@@ -168,9 +168,11 @@ AMD ROCm 7.2 上显存泄漏
 
 **原因：** 同一张 GPU 上的 worker 互传 tensor 时共享显存。两个 worker 都丢弃 tensor、PyTorch 也释放这块显存之后，ROCm 7.2 仍然占着它，要等发送方进程退出才归还给 GPU。ROCm 10 会正常回收。
 
-**修复：** 节点运行 ROCm 7.2 且使用 ``amdgpu-dkms`` 驱动时，RLinf 启动这个节点上的每个 worker 都带上 ``HSA_ENABLE_IPC_MODE_LEGACY=1``。在这个模式下，ROCm 可以回收 PyTorch 已经释放的共享显存。内核自带的 ``amdgpu`` 驱动不支持这个模式，这时请升级到 ROCm 10，或用 ``cluster.component_placement`` 把两个 worker 放到不同的 GPU 上。
+**修复：** 节点运行 ROCm 7.2 且使用 ``amdgpu-dkms`` 驱动时，RLinf 启动这个节点上的每个 worker 都带上 ``HSA_ENABLE_IPC_MODE_LEGACY=1``。在这个模式下，ROCm 可以回收 PyTorch 已经释放的共享显存。内核自带的 ``amdgpu`` 驱动不支持这个模式，RLinf 启动时会打印一条警告。这时请升级到 ROCm 10，或用 ``cluster.component_placement`` 把两个 worker 放到不同的 GPU 上。
 
-需要自己指定模式时，在启动训练的环境里设置 ``HSA_ENABLE_IPC_MODE_LEGACY``，或写进配置的 ``cluster.node_groups[].env_configs[].env_vars``，RLinf 保留你设置的值。同一张 GPU 上的 worker 要用同一个值：模式不同的两个 worker 互传 tensor 会报 ``CUDA error: invalid device pointer``。
+需要自己指定模式时，把 ``HSA_ENABLE_IPC_MODE_LEGACY`` 写进配置的 ``cluster.node_groups[].env_configs[].env_vars``，或在启动训练的 shell 里导出，RLinf 保留你设置的值。同一节点上的 worker 要用同一个值：模式不同的两个 worker 互传 tensor 会报 ``CUDA error: invalid device pointer``。
+
+Ray 启动时捕获所在节点的环境变量，所以多节点集群上，``ray start`` 之前导出的值只对这一个节点生效。可以在每个节点 ``ray start`` 之前都导出，也可以在 head 节点 ``ray start`` 之后导出。
 
 任务迁移时出现 NCCL “cuda invalid argument”
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

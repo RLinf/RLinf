@@ -5196,6 +5196,20 @@ def test_the_ipc_mode_is_untouched_on_the_in_kernel_driver(rocm_node):
     assert AMDGPUManager.get_node_env_var() == {}
 
 
+@pytest.mark.parametrize(
+    ("hip_version", "warns"), [("7.2.26015", True), ("7.17.26434", False)]
+)
+def test_only_hip_that_keeps_shared_memory_warns_on_the_in_kernel_driver(
+    rocm_node, caplog, hip_version, warns
+):
+    rocm_node(hip_version, out_of_tree_driver=False)
+    caplog.set_level("WARNING", logger=amd_gpu.__name__)
+
+    AMDGPUManager.get_node_env_var()
+
+    assert ("GPU Memory Leak on AMD ROCm 7.2" in caplog.text) == warns
+
+
 def test_the_driver_leaves_the_ipc_mode_to_the_worker_node(rocm_node):
     # The driver may run on a node with another driver or ROCm release, so the
     # env vars it builds for a worker do not carry the mode.
