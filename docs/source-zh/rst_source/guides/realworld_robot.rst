@@ -351,23 +351,23 @@ Reset 读取当前姿态，不执行归位或张开夹爪；连接时将手臂�
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_realworld_async.sh realworld_peginsertion_rlpd_cnn_async
+   rlinf train realworld_peginsertion_rlpd_cnn_async
 
 **双臂并行训练：**
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_realworld_async.sh realworld_peginsertion_rlpd_cnn_async_2arms
+   rlinf train realworld_peginsertion_rlpd_cnn_async_2arms
 
 **其他任务示例（按需替换配置名）：**
 
 .. code-block:: bash
 
    # 充电器任务
-   bash examples/embodiment/run_realworld_async.sh realworld_charger_sac_cnn_async
+   rlinf train realworld_charger_sac_cnn_async
 
    # 异步 PPO
-   bash examples/embodiment/run_realworld_async.sh realworld_peginsertion_async_ppo_cnn
+   rlinf train realworld_peginsertion_async_ppo_cnn
 
 ``<config_name>`` 对应 ``examples/embodiment/config/<config_name>.yaml``，也可传入自定义配置名。
 
@@ -375,6 +375,6 @@ Reset 读取当前姿态，不执行归位或张开夹爪；连接时将手臂�
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_realworld_async.sh realworld_dummy_franka_sac_cnn
+   rlinf train --async realworld_dummy_franka_sac_cnn
 
 正式训练前可在控制节点验证相机、在 head 节点用 dummy 配置确认 Ray 与 placement 是否正确；完整检查项见 :doc:`../examples/embodied/franka`。

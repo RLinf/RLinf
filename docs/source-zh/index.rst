@@ -126,6 +126,7 @@
   LeKiwi <rst_source/examples/embodied/lekiwi>
   Robbyant R2 <rst_source/examples/embodied/r2>
   SO-101 <rst_source/examples/embodied/so101>
+  UR5e <rst_source/examples/embodied/ur5e>
   XSquare Turtle2 <rst_source/examples/embodied/xsquare_turtle2>
   YAM <rst_source/examples/embodied/yam_index>
 
@@ -152,6 +153,7 @@
   配置与运行 <rst_source/guides/configure/index>
   扩展到多机集群 <rst_source/guides/launch-scale/index>
   性能诊断与提速 <rst_source/guides/performance/index>
+  Agentic 工作流 <rst_source/guides/agent-workflows/index>
   Rollout 后端与服务 <rst_source/guides/rollout-engines/index>
 
 .. toctree::
@@ -162,12 +164,12 @@
   :hidden:
 
   总览 <rst_source/extending/index>
-  新增模型 <rst_source/extending/models/index>
-  新增 Env 与真机 <rst_source/extending/envs-robots/index>
-  新增算法 <rst_source/extending/new_algorithm>
-  新增 Reward <rst_source/extending/rewards/index>
-  新增 Agent <rst_source/extending/agents/index>
   新增硬件后端 <rst_source/extending/new_accelerator>
+  新增 Env 与真机 <rst_source/extending/envs-robots/index>
+  新增 Agent <rst_source/extending/agents/index>
+  新增模型 <rst_source/extending/models/index>
+  新增 Reward <rst_source/extending/rewards/index>
+  新增算法 <rst_source/extending/new_algorithm>
 
 .. toctree::
   :caption: 原理与参考
@@ -178,7 +180,7 @@
 
   核心概念 <rst_source/concepts/index>
   算法参考 <rst_source/reference/algorithms/index>
-  配置与指标 <rst_source/reference/training/index>
+  CLI、配置与指标 <rst_source/reference/training/index>
   Python API <rst_source/reference/api/index>
 
 .. toctree::

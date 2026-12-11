@@ -140,13 +140,6 @@ class PackedPlacementStrategy(PlacementStrategy):
             f"The number of hardware {self._num_hardware} must be divisible by num_hardware_per_process * stride ({self._num_hardware_per_process * self._stride})."
         )
 
-        self._logger.info("")
-        self._logger.info(
-            f"Using packed placement starting from hardware {self._start_hw_rank}, ending at hardware {self._end_hw_rank}, "
-            f"with {self._num_hardware_per_process} hardware per process and stride {self._stride}, "
-            f"node groups: {self._node_group_labels or [NodeGroupInfo.DEFAULT_GROUP_LABEL]}."
-        )
-
     def _resolve_node_groups(self, cluster: Cluster) -> list[NodeGroupInfo]:
         """Resolve user-specified node groups against the cluster."""
         if not self._node_group_labels:
@@ -165,12 +158,14 @@ class PackedPlacementStrategy(PlacementStrategy):
         self,
         cluster: Cluster,
         isolate_accelerator: bool = True,
+        worker_group_name: Optional[str] = None,
     ) -> list[Placement]:
         """Generate a list of placements based on the packed strategy.
 
         Args:
             cluster (Cluster): The cluster object containing information about the nodes and accelerators.
             isolate_accelerator (bool): Whether accelerators not allocated to a worker will *not* be visible to the worker (by settings envs like CUDA_VISIBLE_DEVICES). Defaults to True.
+            worker_group_name (Optional[str]): Worker-group name used for placement logging.
 
         Returns:
             list[Placement]: A list of Placement objects representing the placements of processes on accelerators.
@@ -180,6 +175,14 @@ class PackedPlacementStrategy(PlacementStrategy):
         placements: list[Placement] = []
         node_groups = self._resolve_node_groups(cluster)
         resolver = MultiNodeGroupResolver(node_groups)
+        log_prefix = self._format_worker_group_prefix(worker_group_name)
+
+        self._logger.info("")
+        self._logger.info(
+            f"{log_prefix}Using packed placement starting from hardware {self._start_hw_rank}, ending at hardware {self._end_hw_rank}, "
+            f"with {self._num_hardware_per_process} hardware per process and stride {self._stride}, "
+            f"node groups: {self._node_group_labels or [NodeGroupInfo.DEFAULT_GROUP_LABEL]}."
+        )
 
         total_hw = resolver.hardware_resource_count
         assert self._start_hw_rank < total_hw and self._end_hw_rank < total_hw, (
@@ -330,6 +333,8 @@ class PackedPlacementStrategy(PlacementStrategy):
                 f"Not enough nodes {next_node_group.node_ranks} in the node group {next_node_group.label} to generate the placement."
             )
 
-        self._logger.info(f"Generated {len(placements)} placements: {placements}.")
+        self._logger.info(
+            f"{log_prefix}Generated {len(placements)} placements: {placements}."
+        )
 
         return placements

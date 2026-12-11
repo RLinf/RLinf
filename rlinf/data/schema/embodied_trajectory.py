@@ -652,6 +652,7 @@ class PipelineOutput(AccumulatorOutput):
                 loss_mask=batch.get("loss_mask"),
                 loss_mask_sum=batch.get("loss_mask_sum"),
                 normalize_advantages=False,
+                algorithm_cfg=algorithm_cfg,
             )
         )
         return add_loss_weights(

@@ -917,6 +917,7 @@ def arx5() -> dict[str, types.ModuleType]:
             self.cartesian_result = True
             self.cartesian_error = False
             self.pose = np.zeros(6)
+            self.gripper = 0.0
             self.cartesian_targets = []
             self.instances.append(self)
 
@@ -930,7 +931,10 @@ def arx5() -> dict[str, types.ModuleType]:
             return np.zeros(6)
 
         def get_gripper_pos(self):
-            return 0.0
+            return self.gripper
+
+        def set_gripper_pos(self, position):
+            self.gripper = float(position)
 
         def get_joint_positions(self):
             return self.joints.copy()

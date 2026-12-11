@@ -421,23 +421,23 @@ below (see :doc:`multi_node`, Step 3: Enable code sync).
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_realworld_async.sh realworld_peginsertion_rlpd_cnn_async
+   rlinf train realworld_peginsertion_rlpd_cnn_async
 
 **Dual-arm parallel training:**
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_realworld_async.sh realworld_peginsertion_rlpd_cnn_async_2arms
+   rlinf train realworld_peginsertion_rlpd_cnn_async_2arms
 
 **Other tasks (replace the config name as needed):**
 
 .. code-block:: bash
 
    # Charger task
-   bash examples/embodiment/run_realworld_async.sh realworld_charger_sac_cnn_async
+   rlinf train realworld_charger_sac_cnn_async
 
    # Async PPO
-   bash examples/embodiment/run_realworld_async.sh realworld_peginsertion_async_ppo_cnn
+   rlinf train realworld_peginsertion_async_ppo_cnn
 
 ``<config_name>`` maps to ``examples/embodiment/config/<config_name>.yaml``; you can pass a custom name.
 
@@ -445,6 +445,6 @@ below (see :doc:`multi_node`, Step 3: Enable code sync).
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_realworld_async.sh realworld_dummy_franka_sac_cnn
+   rlinf train --async realworld_dummy_franka_sac_cnn
 
 Verify cameras on control nodes and Ray/placement on the head with the dummy config before full training; see :doc:`../examples/embodied/franka` for the full checklist.

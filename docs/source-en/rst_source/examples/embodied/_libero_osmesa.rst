@@ -6,7 +6,7 @@ variables in the active model environment before launching a run:
    export MUJOCO_GL=osmesa
    export PYOPENGL_PLATFORM=osmesa
 
-``run_embodiment.sh`` preserves these values. The installer includes the
+``rlinf train`` preserves these values. The installer includes the
 ``libosmesa6`` system library through ``requirements/sys_deps.sh``.
 
 On AMD Radeon GPUs, LIBERO can render on the GPU instead: set ``MUJOCO_GL`` and

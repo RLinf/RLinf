@@ -73,7 +73,7 @@ Installation
 ------------
 
 Start from the :doc:`RLinf installation prerequisites
-</rst_source/start/installation>` (in mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``):
+</rst_source/start/installation>` (in mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``):
 
 .. tab-set::
 
@@ -82,14 +82,16 @@ Start from the :doc:`RLinf installation prerequisites
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model diffusion && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model diffusion && source .venv/bin/activate
 
    .. tab-item:: GPU OCR (Wan NFT)
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model diffusion --paddle-gpu && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model diffusion --paddle-gpu && source .venv/bin/activate
 
 The installer creates a Python 3.10 environment with Diffusers, PEFT,
 Transformers, and PaddleOCR (``--paddle-gpu`` supports CUDA 11.x/12.x for Wan
@@ -123,11 +125,11 @@ access terms on Hugging Face first if using SD3.5):
 
          hf download Wan-AI/Wan2.2-TI2V-5B-Diffusers --local-dir ./Wan2.2-TI2V-5B-Diffusers
 
-Pass the downloaded checkpoint and dataset paths directly via Hydra CLI overrides when launching ``run_diffusion.sh`` (or update ``actor.model.model_path``, ``env.train.dataset.path``, and ``env.eval.dataset.path`` in the YAML):
+Pass the downloaded checkpoint and dataset paths directly via Hydra CLI overrides when launching ``rlinf train`` (or update ``actor.model.model_path``, ``env.train.dataset.path``, and ``env.eval.dataset.path`` in the YAML):
 
 .. code-block:: bash
 
-   bash examples/diffusion/run_diffusion.sh sd3_nft_ocr \
+   rlinf train sd3_nft_ocr \
        actor.model.model_path=./stable-diffusion-3.5-medium \
        env.train.dataset.path=./ocr_data \
        env.eval.dataset.path=./ocr_data

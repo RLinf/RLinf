@@ -190,7 +190,7 @@ algorithm
    * - ``algorithm.calculate_entropy``
      - Whether to compute/persist entropy terms.
    * - ``algorithm.clip_ratio_c``
-     - Dual-clip constant for the pessimistic PPO bound (``null`` disables it).
+     - Dual-clip constant for the pessimistic PPO bound (``null`` or omitted disables it; set a finite number ``> 1.0`` to enable).
    * - ``algorithm.adv_type``
      - Advantage estimator type (e.g., ``grpo``).
    * - ``algorithm.normalize_advantages``

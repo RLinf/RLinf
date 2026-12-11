@@ -108,7 +108,8 @@ XSquare Turtle2 在线强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env xsquare_turtle2 && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env xsquare_turtle2 && source .venv/bin/activate
 
       **2. 记录目标末端位姿**
 
@@ -132,7 +133,8 @@ XSquare Turtle2 在线强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env xsquare_turtle2 && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env xsquare_turtle2 && source .venv/bin/activate
          hf download RLinf/RLinf-ResNet10-pretrained --local-dir ./RLinf-ResNet10-pretrained
 
       **2. 启动 Ray head**
@@ -217,10 +219,10 @@ XSquare Turtle2 在线强化学习
       .. code-block:: bash
 
          # 无硬件运动的管线自检
-         bash examples/embodiment/run_realworld_async.sh realworld_dummy_turtle2_sac_cnn
+         rlinf train --async realworld_dummy_turtle2_sac_cnn
 
          # 启动真机训练
-         bash examples/embodiment/run_realworld_async.sh realworld_button_turtle2_sac_cnn
+         rlinf train --async realworld_button_turtle2_sac_cnn
 
 结果与常见问题
 --------------
