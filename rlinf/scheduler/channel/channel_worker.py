@@ -369,39 +369,47 @@ class ChannelWorker(Worker):
         return len(to_fail)
 
     def _teardown_fenced_sender_groups(
-        self, src_addr: WorkerAddress, min_valid_generation: int
+        self,
+        src_addr: WorkerAddress,
+        min_valid_generation: int,
+        *,
+        force_local_reset: bool = False,
     ) -> None:
-        """Abort and reset stale or uninitialized P2P groups referencing ``src_addr``."""
+        """Abort and reset stale, uninitialized, or fenced-recv P2P groups for ``src_addr``."""
         if self._collective is None:
             return
 
-        def _classify(group) -> tuple[bool, Any]:
+        def _classify(group) -> tuple[Optional[str], Any]:
             if group is None:
-                return False, None
+                return None, None
             group_info = group._group_info
             if group_info is None:
                 # Uninitialized group may have a fenced recv blocked in _init_group;
                 # reset locally without unregistering a fresh CollectiveManager entry.
                 if any(w == src_addr for w in group._worker_addresses):
-                    return True, None
-                return False, None
+                    return "local_only", None
+                return None, None
             peer_info = next(
                 (w for w in group_info.workers if w.address == src_addr),
                 None,
             )
-            if (
-                peer_info is not None
-                and peer_info.generation > 0
-                and peer_info.generation < min_valid_generation
-            ):
-                return True, peer_info
-            return False, None
+            if peer_info is None:
+                return None, None
+            if peer_info.generation > 0 and peer_info.generation < min_valid_generation:
+                return "unregister", peer_info
+            if force_local_reset:
+                # A fenced recv_work was actively queued/running on a group that
+                # already initialized with the replacement generation: advance epoch
+                # (preserving the fresh registration) and reset locally so the
+                # orphaned recv exits instead of stealing replacement payloads.
+                return "advance_epoch", None
+            return None, None
 
         # Phase A (out-of-band, without _comm_lock): abort matching links so any
         # blocked thread exits _init_group / transport and releases _comm_lock.
         for group in list(self._collective._name_group_map.values()):
-            matched, _ = _classify(group)
-            if matched:
+            action, _ = _classify(group)
+            if action is not None:
                 group.abort_local(
                     reason=(
                         f"sender {src_addr.get_name()} fenced at gen "
@@ -409,47 +417,54 @@ class ChannelWorker(Worker):
                     )
                 )
 
-        # Phase B (under _comm_lock): unregister stale CollectiveManager state
-        # before local reset so rebuilt links advance epoch cleanly (T4), and pass
+        # Phase B (under _comm_lock): unregister stale CollectiveManager state (or
+        # advance epoch when preserving a fresh replacement registration) before
+        # local reset so rebuilt links advance epoch cleanly (T4), and pass
         # peer_dead=True so Gloo sockets close without risking ncclCommDestroy hangs.
         from ..manager import CollectiveManager
 
         coll_manager = CollectiveManager.get_proxy()
         with self._comm_lock:
             for group in list(self._collective._name_group_map.values()):
-                matched, peer_info = _classify(group)
-                if not matched:
+                action, peer_info = _classify(group)
+                if action is None:
                     continue
-                if peer_info is not None:
+                if action == "unregister":
                     if peer_info.unique_id:
                         coll_manager.unregister_collective_group_if_stale(
                             group._group_name, src_addr, peer_info.unique_id
                         )
                     else:
                         coll_manager.unregister_collective_group(group._group_name)
+                elif action == "advance_epoch":
+                    coll_manager.advance_collective_group_epoch(group._group_name)
                 group.reset_on_failure(peer_dead=True)
 
     def _advance_sender_fence(
         self, src_addr: WorkerAddress, min_valid_generation: int
-    ) -> int:
+    ) -> tuple[int, int]:
         """Advance the minimum valid generation for ``src_addr`` monotonically."""
         with self._generation_fence_lock:
             prev = self._min_valid_generation_by_sender.get(src_addr, 0)
             new_min = max(prev, min_valid_generation)
             self._min_valid_generation_by_sender[src_addr] = new_min
-        self._fail_fenced_put_recvs(src_addr, new_min)
+        failed_count = self._fail_fenced_put_recvs(src_addr, new_min)
         emit_scheduler_trace(
             "ch_sender_fenced",
             channel_name=self._group_name,
             sender_addr=src_addr.get_name(),
             min_valid_generation=new_min,
         )
-        return new_min
+        return new_min, failed_count
 
     def fence_sender(self, src_addr: WorkerAddress, min_valid_generation: int) -> int:
         """Advance the sender fence and tear down any pre-existing stale P2P link."""
-        new_min = self._advance_sender_fence(src_addr, min_valid_generation)
-        self._teardown_fenced_sender_groups(src_addr, new_min)
+        new_min, failed_count = self._advance_sender_fence(
+            src_addr, min_valid_generation
+        )
+        self._teardown_fenced_sender_groups(
+            src_addr, new_min, force_local_reset=failed_count > 0
+        )
         return new_min
 
     def _validate_sender_generation(
@@ -495,7 +510,9 @@ class ChannelWorker(Worker):
         if advanced_to is not None:
             failed_count = self._fail_fenced_put_recvs(src_addr, advanced_to)
             if prev_min > 0 or failed_count > 0 or advanced_to > 1:
-                self._teardown_fenced_sender_groups(src_addr, advanced_to)
+                self._teardown_fenced_sender_groups(
+                    src_addr, advanced_to, force_local_reset=failed_count > 0
+                )
         if accept:
             emit_scheduler_trace(
                 "ch_put_accepted",
@@ -511,13 +528,22 @@ class ChannelWorker(Worker):
         dead_generation: int | None = None,
     ) -> dict[str, Any]:
         """Fence the dead sender's generation before tearing down its collective links."""
+        fenced_min = 0
+        failed_count = 0
         if dead_generation is not None and dead_generation > 0:
-            self._advance_sender_fence(dead_worker_address, dead_generation + 1)
-        return super().on_concerned_worker_death(
+            fenced_min, failed_count = self._advance_sender_fence(
+                dead_worker_address, dead_generation + 1
+            )
+        result = super().on_concerned_worker_death(
             dead_worker_address=dead_worker_address,
             dead_unique_id=dead_unique_id,
             dead_generation=dead_generation,
         )
+        if failed_count > 0 and not result.get("removed_groups"):
+            self._teardown_fenced_sender_groups(
+                dead_worker_address, fenced_min, force_local_reset=True
+            )
+        return result
 
     def _consumer_queue(self, key: Any, consumer: str) -> PeekQueue:
         """Return the private queue holding ``key`` items dealt to ``consumer``."""
@@ -731,6 +757,7 @@ class ChannelWorker(Worker):
         # on_concerned_worker_death (which advances the fence before taking
         # _comm_lock and resets the group under _comm_lock) cannot leave a
         # stale-generation recv queued onto a replacement generation's link.
+        fenced_post_recv: Optional[tuple[int, StaleGenerationError]] = None
         with self._comm_lock:
             if src_generation is not None and src_generation > 0:
                 with self._generation_fence_lock:
@@ -777,7 +804,13 @@ class ChannelWorker(Worker):
                     )
                     if not recv_work.done():
                         recv_work._fail_done(err)
-                    raise err
+                    fenced_post_recv = (fenced_min, err)
+        if fenced_post_recv is not None:
+            post_min, post_err = fenced_post_recv
+            self._teardown_fenced_sender_groups(
+                src_addr, post_min, force_local_reset=True
+            )
+            raise post_err
         try:
             item, (key, weight) = await recv_work.async_wait()
         except (StaleGenerationError, asyncio.CancelledError):

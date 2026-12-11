@@ -4073,6 +4073,43 @@ class TestSchedulerRuntimeVerification:
             assert calls == ["abort_local", "reset(peer_dead=True)"]
             coll_mgr.unregister_collective_group.assert_not_called()
             coll_mgr.unregister_collective_group_if_stale.assert_not_called()
+
+            # 2b. When group._group_info ALREADY holds replacement gen 2 while a fenced
+            #     gen-1 recv_work was still tracked, _validate_sender_generation must
+            #     abort, advance epoch (preserving gen-2 registration), and reset locally.
+            gen2_calls: list[str] = []
+            gen2_peer = mock.Mock(address=src, generation=2, unique_id="uid-2")
+            gen2_group = mock.Mock()
+            gen2_group._group_name = "cg-ch-prod"
+            gen2_group._group_info = mock.Mock(workers=[gen2_peer])
+            gen2_group._worker_addresses = [WorkerAddress("ch", 0), src]
+            gen2_group.abort_local.side_effect = lambda **_: gen2_calls.append(
+                "abort_local"
+            )
+            gen2_group.reset_on_failure.side_effect = lambda **kw: gen2_calls.append(
+                f"reset(peer_dead={kw.get('peer_dead')})"
+            )
+            cw._min_valid_generation_by_sender = {src: 1}
+            stale_recv = AsyncFuncWork(lambda: None)
+            cw._inflight_put_recvs = {src: [(1, stale_recv)]}
+            cw._collective = mock.Mock(_name_group_map={"cg-ch-prod": gen2_group})
+            coll_mgr_2 = mock.Mock()
+            coll_mgr_2.advance_collective_group_epoch.side_effect = lambda _name: (
+                gen2_calls.append("advance_epoch")
+            )
+            with mock.patch(
+                "rlinf.scheduler.manager.CollectiveManager.get_proxy",
+                return_value=coll_mgr_2,
+            ):
+                cw._validate_sender_generation(src, 2, accept=False)
+            assert stale_recv.done()
+            assert gen2_calls == [
+                "abort_local",
+                "advance_epoch",
+                "reset(peer_dead=True)",
+            ]
+            coll_mgr_2.unregister_collective_group.assert_not_called()
+            coll_mgr_2.unregister_collective_group_if_stale.assert_not_called()
         finally:
             cg.reset_on_failure(
                 drain_timeout=0.5, peer_dead=True, recreate_queues=False

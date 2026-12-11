@@ -907,42 +907,57 @@ class WorkerGroup(Generic[WorkerClsType]):
         """
         if not ranks:
             return self
-        cancelled_pending = self._cancel_and_wait_recovery(ranks)
-        with self._membership_lock:
-            Worker.logger.info(
-                f"Scaling down worker group {self._worker_group_name}; requested ranks: {sorted(set(ranks))}, current active ranks: {self._active_ranks()}."
-            )
-            requested_ranks = set(ranks)
-            pre_sync_active_ranks = set(self._active_ranks())
-            synced_dead_ranks = set(self.sync_worker_state(force=force))
-            if synced_dead_ranks:
+        cancelled_pending: set[int] = set()
+        seen_ranks: set[int] = set()
+        while True:
+            cancelled_pending |= self._cancel_and_wait_recovery(ranks)
+            with self._membership_lock:
                 Worker.logger.info(
-                    f"Worker group {self._worker_group_name} pruned dead ranks before scale-down: {sorted(synced_dead_ranks)}."
+                    f"Scaling down worker group {self._worker_group_name}; requested ranks: {sorted(set(ranks))}, current active ranks: {self._active_ranks()}."
                 )
-            active_ranks = set(self._active_ranks())
-            invalid_ranks = sorted(
-                rank
-                for rank in requested_ranks - active_ranks
-                if rank not in synced_dead_ranks
-                and rank not in pre_sync_active_ranks
-                and rank not in cancelled_pending
-            )
-            if invalid_ranks:
-                raise ValueError(
-                    f"Trying to scale down non-existing ranks {invalid_ranks} in group {self._worker_group_name}. Active ranks: {active_ranks}, Synced dead ranks: {synced_dead_ranks}, Pre-sync active ranks: {pre_sync_active_ranks}."
+                requested_ranks = set(ranks)
+                pre_sync_active_ranks = set(self._active_ranks())
+                synced_dead_ranks = set(self.sync_worker_state(force=force))
+                seen_ranks |= pre_sync_active_ranks | synced_dead_ranks
+                if synced_dead_ranks:
+                    Worker.logger.info(
+                        f"Worker group {self._worker_group_name} pruned dead ranks before scale-down: {sorted(synced_dead_ranks)}."
+                    )
+                active_ranks = set(self._active_ranks())
+                invalid_ranks = sorted(
+                    rank
+                    for rank in requested_ranks - active_ranks
+                    if rank not in seen_ranks and rank not in cancelled_pending
                 )
+                if invalid_ranks:
+                    raise ValueError(
+                        f"Trying to scale down non-existing ranks {invalid_ranks} in group {self._worker_group_name}. Active ranks: {active_ranks}, Synced dead ranks: {synced_dead_ranks}, Pre-sync active ranks: {pre_sync_active_ranks}."
+                    )
 
-            ranks_to_remove = sorted(requested_ranks & active_ranks)
-            if not ranks_to_remove:
-                Worker.logger.info(
-                    f"Scale-down for worker group {self._worker_group_name} had nothing left to remove after sync."
-                )
+                ranks_to_remove = sorted(requested_ranks & active_ranks)
+                if not ranks_to_remove:
+                    Worker.logger.info(
+                        f"Scale-down for worker group {self._worker_group_name} had nothing left to remove after sync."
+                    )
+                    return self
+                with self._recovery_condition:
+                    if set(ranks_to_remove) & self._recovering_ranks:
+                        # A concurrent scale_up + failure re-entered recovery on one of
+                        # ranks_to_remove before we took _membership_lock; cancel again.
+                        continue
+                    newly_claimed = set(ranks_to_remove) - self._scaling_ranks
+                    self._scaling_ranks.update(newly_claimed)
+                try:
+                    self._scale_down_impl(ranks_to_remove, force=force)
+                    Worker.logger.info(
+                        f"Scaled down worker group {self._worker_group_name}; removed ranks {ranks_to_remove}, remaining active ranks {self._active_ranks()}."
+                    )
+                finally:
+                    if newly_claimed:
+                        with self._recovery_condition:
+                            self._scaling_ranks.difference_update(newly_claimed)
+                            self._recovery_condition.notify_all()
                 return self
-            self._scale_down_impl(ranks_to_remove, force=force)
-            Worker.logger.info(
-                f"Scaled down worker group {self._worker_group_name}; removed ranks {ranks_to_remove}, remaining active ranks {self._active_ranks()}."
-            )
-        return self
 
     def set_failover_mode(self, failover: bool):
         """Set the failover mode for the worker group.
