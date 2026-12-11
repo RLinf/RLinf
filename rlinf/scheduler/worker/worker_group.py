@@ -259,45 +259,51 @@ class WorkerGroup(Generic[WorkerClsType]):
             eligible = [r for r in ranks if r not in self._cancelled_recovery_ranks]
             self._pending_recovery_ranks.update(eligible)
 
+    def _snapshot_scaling_ranks(self) -> set[int]:
+        """Return ranks currently owned by an active scaling or recovery-eviction step."""
+        with self._recovery_condition:
+            return set(self._scaling_ranks)
+
     def _evict_failed_worker_for_recovery(
         self,
         rank: int,
         failed_worker: Any,
         on_evicted: Callable[[], bool],
     ) -> bool:
-        """Evict ``failed_worker`` atomically with ``on_evicted`` under ``_scaling_ranks``."""
+        """Evict ``failed_worker`` atomically with ``on_evicted`` under ``_membership_lock``."""
         while True:
             with self._recovery_condition:
-                while rank in (self._recovering_ranks | self._scaling_ranks):
+                while not self._is_shut_down and rank in (
+                    self._recovering_ranks | self._scaling_ranks
+                ):
                     self._recovery_condition.wait(timeout=0.1)
             with self._membership_lock:
                 with self._recovery_condition:
+                    if self._is_shut_down:
+                        on_evicted()
+                        return False
                     if rank in (self._recovering_ranks | self._scaling_ranks):
                         continue
                     self._scaling_ranks.add(rank)
                 try:
-                    current_worker = next(
-                        (w.worker for w in self._workers if w.rank == rank),
-                        None,
+                    scale_down_kwargs = (
+                        {"expected_workers": {rank: failed_worker}}
+                        if failed_worker is not None
+                        else {}
                     )
-                    if current_worker is not None and (
-                        failed_worker is None or current_worker == failed_worker
-                    ):
-                        self._scale_down_impl([rank], force=True)
-                except BaseException:
+                    self._scale_down_if_active(
+                        [rank],
+                        force=True,
+                        **scale_down_kwargs,
+                    )
+                    should_trigger = on_evicted()
+                    if should_trigger:
+                        self._mark_ranks_pending_recovery([rank])
+                    return should_trigger
+                finally:
                     with self._recovery_condition:
                         self._scaling_ranks.discard(rank)
                         self._recovery_condition.notify_all()
-                    raise
-            try:
-                should_trigger = on_evicted()
-                if should_trigger:
-                    self._mark_ranks_pending_recovery([rank])
-                return should_trigger
-            finally:
-                with self._recovery_condition:
-                    self._scaling_ranks.discard(rank)
-                    self._recovery_condition.notify_all()
 
     def _clear_pending_recovery_ranks(self, ranks: list[int]) -> None:
         """Clear ranks once they are recovered or terminally failed."""
@@ -649,6 +655,7 @@ class WorkerGroup(Generic[WorkerClsType]):
             set(self._active_ranks())
             | self._snapshot_recovering_ranks()
             | self._snapshot_pending_recovery_ranks()
+            | self._snapshot_scaling_ranks()
         )
         reusable_ranks = [
             rank for rank in registered_ranks if rank not in unavailable_ranks
@@ -955,7 +962,10 @@ class WorkerGroup(Generic[WorkerClsType]):
             pre_active = set(self._active_ranks())
             with self._recovery_condition:
                 known_ranks = (
-                    pre_active | self._recovering_ranks | self._pending_recovery_ranks
+                    pre_active
+                    | self._recovering_ranks
+                    | self._pending_recovery_ranks
+                    | self._scaling_ranks
                 )
             invalid_ranks = sorted(requested_ranks - known_ranks)
             if invalid_ranks:
@@ -1305,7 +1315,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         with self._recovery_condition:
             self._is_shut_down = True
             self._pending_recovery_ranks.clear()
-            while self._recovering_ranks:
+            while self._recovering_ranks or self._scaling_ranks:
                 self._recovery_condition.wait(timeout=0.1)
             self._pending_recovery_ranks.clear()
             pending_snapshot = sorted(self._pending_recovery_ranks)
@@ -2015,6 +2025,7 @@ class WorkerGroupFuncResult:
         # Ranks whose result this call has already collected.
         self._resolved_ranks: set[int] = set()
         self._terminal_ranks: set[int] = set()
+        self._cancelled_ranks: set[int] = set()
         self._replay_condition = threading.Condition(self._state_lock)
 
         # Every definition should be put before the thread starts
@@ -2227,7 +2238,13 @@ class WorkerGroupFuncResult:
             for rank in ranks:
                 if rank not in self._target_ranks:
                     continue
-                if rank in self._resolved_ranks or rank in self._pending_replay_refs:
+                if rank in self._resolved_ranks:
+                    continue
+                # Remember cancellation even for ranks currently executing so a
+                # subsequent scale_up cannot cause a late failure to replay onto
+                # the replacement actor.
+                self._cancelled_ranks.add(rank)
+                if rank in self._pending_replay_refs:
                     continue
                 if (
                     rank not in self._failed_ranks
@@ -2453,21 +2470,29 @@ class WorkerGroupFuncResult:
                                     group_name=self._worker_group._worker_group_name,
                                     rank=rank,
                                 )
-                        scale_down_kwargs = (
-                            {"expected_workers": {rank: failed_worker}}
-                            if failed_worker is not None
-                            else {}
-                        )
                         if self._recovery_enabled():
 
                             def _record_recovery_failure(
                                 _rank: int = rank,
                             ) -> bool:
-                                with self._state_lock:
+                                with self._replay_condition:
                                     if (
                                         _rank in self._pending_replay_refs
                                         or _rank in self._terminal_ranks
                                     ):
+                                        return False
+                                    if (
+                                        _rank in self._cancelled_ranks
+                                        or self._worker_group._is_shut_down
+                                    ):
+                                        self._terminal_ranks.add(_rank)
+                                        emit_scheduler_trace(
+                                            "ar_rank_terminal",
+                                            call_id=self._call_id,
+                                            group_name=self._worker_group._worker_group_name,
+                                            rank=_rank,
+                                        )
+                                        self._replay_condition.notify_all()
                                         return False
                                     self._failed_ranks.add(_rank)
                                     emit_scheduler_trace(
@@ -2498,6 +2523,11 @@ class WorkerGroupFuncResult:
                                     self._worker_group._recovery_condition.wait(
                                         timeout=0.1
                                     )
+                            scale_down_kwargs = (
+                                {"expected_workers": {rank: failed_worker}}
+                                if failed_worker is not None
+                                else {}
+                            )
                             removed = self._worker_group._scale_down_if_active(
                                 [rank],
                                 force=True,

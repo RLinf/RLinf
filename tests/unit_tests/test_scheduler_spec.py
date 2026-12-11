@@ -4438,10 +4438,11 @@ class TestSchedulerRuntimeVerification:
         from rlinf.scheduler.worker.worker_group import WorkerGroup
 
         # 1. CommandManager.register_worker superseding an active incarnation must
-        #    fail orphaned pending requests immediately so callers never hang (T2).
+        #    fail orphaned pending requests and clear owned response queues (T2).
         async def _check_cmd_supersede():
             cm = CommandManager()
             addr = WorkerAddress("w_sup", 0)
+            peer = WorkerAddress("w_peer", 0)
             await cm.register_worker(addr, "uid-1", generation=1)
             cmd = WorkerCMD(
                 id="req-sup-1",
@@ -4452,10 +4453,20 @@ class TestSchedulerRuntimeVerification:
                 target_generation=1,
             )
             await cm.put_command(addr, cmd)
+            # Also register a request owned by addr so supersede cleans its response queue.
+            owned_cmd = WorkerCMD(
+                id="req-owned-by-sup",
+                function_name="noop",
+                args=(),
+                kwargs={},
+            )
+            await cm.put_command(peer, owned_cmd, requester_address=addr)
+            assert "req-owned-by-sup" in cm._request_owner_map
             popped = await cm.get_command(addr)
             assert popped.id == "req-sup-1"
             # New incarnation registers before unregister_worker(uid-1) ran.
             await cm.register_worker(addr, "uid-2", generation=2)
+            assert "req-owned-by-sup" not in cm._request_owner_map
             resp = await asyncio.wait_for(cm.get_response("req-sup-1"), timeout=1.0)
             assert resp.success is False
             assert "superseded" in resp.error
@@ -4478,8 +4489,9 @@ class TestSchedulerRuntimeVerification:
         assert coll_mgr.advance_collective_group_epoch(pg_name, expected_epoch=0) == 1
         assert coll_mgr.get_collective_group_epoch(pg_name) == 1
 
-        # 3. _raise_if_rendezvous_should_abort advances barrier_epoch on _aborted_event,
-        #    and _init_group emits pg_reset_complete when clearing a standalone abort latch.
+        # 3. _raise_if_rendezvous_should_abort advances barrier_epoch on _aborted_event
+        #    and unreachable-peer exit, _reset_group_for_rendezvous_retry guards epoch
+        #    and clears abort latch, and _init_group emits pg_reset_complete under _state_trace_lock.
         cg = CollectiveGroup.__new__(CollectiveGroup)
         cg._group_name = pg_name
         cg._cur_worker_address = WorkerAddress("w0", 0)
@@ -4490,6 +4502,8 @@ class TestSchedulerRuntimeVerification:
         cg._shut_down = False
         cg._resetting_count = 0
         cg._aborted_event = threading.Event()
+        cg._lock = threading.Lock()
+        cg._state_trace_lock = threading.Lock()
         cg._queue_lock = threading.Lock()
         cg._group_info = mock.Mock(group_name=pg_name)
 
@@ -4500,6 +4514,27 @@ class TestSchedulerRuntimeVerification:
         assert coll_mgr.get_collective_group_epoch(pg_name) == 2
         assert coll_mgr.get_collective_group_barrier_count(pg_name, 1) == 0
 
+        # Unreachable peer during rendezvous also advances barrier_epoch (clears ghost barrier).
+        cg._group_info = mock.Mock(group_name=pg_name, workers=[])
+        cg._collective = mock.Mock(
+            _worker_manager=mock.Mock(get_worker_info=mock.Mock(return_value=None))
+        )
+        coll_mgr.join_collective_group_barrier(pg_name, 2, "w0:0")
+        with pytest.raises(MCProcessGroupError, match="became unreachable"):
+            cg._raise_if_rendezvous_should_abort(2)
+        assert coll_mgr.get_collective_group_epoch(pg_name) == 3
+        assert coll_mgr.get_collective_group_barrier_count(pg_name, 2) == 0
+
+        # _reset_group_for_rendezvous_retry with stale barrier_epoch must NOT bump epoch 3 -> 4
+        # and must clear standalone _aborted_event.
+        fake_mc = mock.Mock()
+        cg._mc_group = fake_mc
+        cg._group_info = mock.Mock(group_name=pg_name)
+        cg._aborted_event.set()
+        cg._reset_group_for_rendezvous_retry(fake_mc, pg_name, barrier_epoch=2)
+        assert coll_mgr.get_collective_group_epoch(pg_name) == 3
+        assert not cg._aborted_event.is_set()
+
         # Standalone abort before _init_group clears latch and emits balanced pg_reset_complete (T4).
         cg._group_info = None
         cg._aborted_event.set()
@@ -4508,7 +4543,14 @@ class TestSchedulerRuntimeVerification:
         assert not cg._aborted_event.is_set()
 
         # 4. scale_down re-cancels if _cancelled_recovery_ranks was cleared between
-        #    _cancel_and_wait_recovery and acquiring _membership_lock.
+        #    _cancel_and_wait_recovery and acquiring _membership_lock, and an active
+        #    in-flight call marked cancelled by scale_down must NOT replay onto a
+        #    subsequent scale_up replacement actor.
+        from rlinf.scheduler.worker.worker_group import (
+            WorkerGroupFuncExecutionError,
+            WorkerGroupFuncResult,
+        )
+
         wg = WorkerGroup(Worker, (), {})
         wg._worker_group_name = "wg_recancel"
         wg._workers = [WorkerGroup.WorkerRank(mock.Mock(name="actor0"), 0)]
@@ -4537,6 +4579,53 @@ class TestSchedulerRuntimeVerification:
         assert cancel_calls[0] == 2
         assert removed_log == [[0]]
         assert 0 in wg._cancelled_recovery_ranks
+
+        # Active call cancelled by scale_down(force=True) followed by scale_up
+        # must fail terminally rather than replaying onto the new scale_up actor.
+        wg_c = WorkerGroup(Worker, (), {})
+        wg_c._worker_group_name = "wg_cancel_no_replay"
+        actor_a = mock.Mock(name="actor_a")
+        actor_b = mock.Mock(name="actor_b")
+        wg_c._workers = [WorkerGroup.WorkerRank(actor_a, 0)]
+        wg_c.sync_worker_state = mock.Mock(return_value=[])
+        wg_c._scale_down_impl = lambda ranks, force=False: setattr(
+            wg_c, "_workers", [w for w in wg_c._workers if w.rank not in ranks]
+        )
+        release_failure = threading.Event()
+        ref_a = object()
+
+        def _wait_a(refs, num_returns=1, timeout=None):
+            release_failure.wait(timeout=5.0)
+            return [refs[0]], refs[1:]
+
+        with (
+            mock.patch("ray.wait", side_effect=_wait_a),
+            mock.patch("ray.get", side_effect=RuntimeError("killed by scale_down")),
+        ):
+            res_c = WorkerGroupFuncResult(
+                worker_group=wg_c,
+                results={0: ref_a},
+                func_name="step",
+                cls_name="Worker",
+                target_ranks=[0],
+                args=(),
+                kwargs={},
+                max_restarts=2,
+                max_func_retries=2,
+                failover=False,
+                dispatched_workers={0: actor_a},
+            )
+            wg_c.scale_down([0], force=True)
+            # Simulate immediate scale_up reusing rank 0 and clearing _cancelled_recovery_ranks.
+            with wg_c._membership_lock:
+                with wg_c._recovery_condition:
+                    wg_c._cancelled_recovery_ranks.discard(0)
+                wg_c._workers = [WorkerGroup.WorkerRank(actor_b, 0)]
+            release_failure.set()
+            with pytest.raises(WorkerGroupFuncExecutionError):
+                res_c.wait()
+            actor_b.step.remote.assert_not_called()
+            assert wg_c._workers == [WorkerGroup.WorkerRank(actor_b, 0)]
 
         spec = SchedulerSpec()
         assert spec.consume_trace_file(trace_path) > 0

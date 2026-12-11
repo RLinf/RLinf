@@ -68,6 +68,17 @@ class CommandManager(Manager):
             )
         return notifications
 
+    def _cleanup_owned_requests_locked(self, worker_address: WorkerAddress) -> None:
+        """Drop response queues owned by a removed or superseded worker."""
+        request_ids_to_clear = [
+            request_id
+            for request_id, owner in self._request_owner_map.items()
+            if owner == worker_address
+        ]
+        for request_id in request_ids_to_clear:
+            self._response_queue_map.pop(request_id, None)
+            self._request_owner_map.pop(request_id, None)
+
     async def register_worker(
         self,
         worker_address: WorkerAddress,
@@ -103,8 +114,10 @@ class CommandManager(Manager):
             )
             if superseded:
                 # A newer incarnation replaced an active one before unregister ran;
-                # drop stale queued requests and fail orphaned pending waiters (T2).
+                # drop stale queued requests, owned response queues, and fail
+                # orphaned pending waiters (T2).
                 self._request_queue_map.pop(worker_address, None)
+                self._cleanup_owned_requests_locked(worker_address)
                 failure_notifications = self._collect_pending_failures_locked(
                     worker_address,
                     "Worker {addr} was superseded by a newer incarnation before responding to '{fn_name}'.",
@@ -333,14 +346,7 @@ class CommandManager(Manager):
                 "Worker {addr} died or was unregistered before responding to '{fn_name}'.",
             )
 
-            request_ids_to_clear = [
-                request_id
-                for request_id, owner in self._request_owner_map.items()
-                if owner == worker_address
-            ]
-            for request_id in request_ids_to_clear:
-                self._response_queue_map.pop(request_id, None)
-                self._request_owner_map.pop(request_id, None)
+            self._cleanup_owned_requests_locked(worker_address)
 
             if failure_notifications:
                 emit_scheduler_trace(

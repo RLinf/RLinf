@@ -601,22 +601,23 @@ class CollectiveGroup:
         from .multi_channel_pg import MCProcessGroupError
 
         index = comm_id % CollectiveGroup.POOL_SIZE
-        emit_scheduler_trace(
-            "wq_enqueue",
-            worker_addr=self._cur_worker_address.get_name(),
-            pg_name=self._group_name,
-            direction=direction,
-            comm_id=comm_id,
-        )
         shut_down = False
         with self._queue_lock:
             queues = getattr(self, queue_attr)
             if not queues:
                 shut_down = True
-            elif not queues[index].enqueue(work, comm_id, event):
-                self._pending_reset_enqueues.setdefault((queue_attr, index), []).append(
-                    (work, comm_id, event)
+            else:
+                emit_scheduler_trace(
+                    "wq_enqueue",
+                    worker_addr=self._cur_worker_address.get_name(),
+                    pg_name=self._group_name,
+                    direction=direction,
+                    comm_id=comm_id,
                 )
+                if not queues[index].enqueue(work, comm_id, event):
+                    self._pending_reset_enqueues.setdefault(
+                        (queue_attr, index), []
+                    ).append((work, comm_id, event))
         if shut_down and not work.done():
             work._fail_done(
                 MCProcessGroupError(
@@ -1821,32 +1822,30 @@ class CollectiveGroup:
             raise MCProcessGroupError(
                 f"Collective group {self._group_name} has been shut down."
             )
-        if self._group_info is not None and (
-            self._aborted_event.is_set()
-            or (self._mc_group is not None and self._mc_group.is_aborted)
-        ):
-            stale_mc = self._mc_group
-            self._group_info = None
-            self._mc_group = None
-            self._initialized_epoch = None
-            if stale_mc is not None:
-                try:
-                    stale_mc.shutdown(peer_dead=True)
-                except Exception:
-                    pass
-            self._clear_abort_if_idle()
-            emit_scheduler_trace(
-                "pg_reset_complete",
-                pg_name=self._group_name,
-                worker_addr=self._cur_worker_address.get_name(),
-                peer_dead=True,
-            )
-        if self._group_info is None:
-            if self._aborted_event.is_set():
+        stale_mc = None
+        aborted_before_init = False
+        with self._state_trace_lock:
+            if self._group_info is not None and (
+                self._aborted_event.is_set()
+                or (self._mc_group is not None and self._mc_group.is_aborted)
+            ):
+                stale_mc = self._mc_group
+                self._group_info = None
+                self._mc_group = None
+                self._initialized_epoch = None
+                self._clear_abort_if_idle()
+                emit_scheduler_trace(
+                    "pg_reset_complete",
+                    pg_name=self._group_name,
+                    worker_addr=self._cur_worker_address.get_name(),
+                    peer_dead=True,
+                )
+            elif self._group_info is None and self._aborted_event.is_set():
                 # Yield immediately on this attempt so a concurrent reset or
                 # on_concerned_worker_death can acquire _lock / _comm_lock; if
                 # no reset/shutdown is active (standalone abort_local), consume
-                # the latch and emit pg_reset_complete so T4 stays balanced.
+                # the latch and emit pg_reset_complete under _state_trace_lock
+                # so T4 stays ordered against pg_oob_abort.
                 self._clear_abort_if_idle()
                 if not self._aborted_event.is_set():
                     emit_scheduler_trace(
@@ -1855,9 +1854,17 @@ class CollectiveGroup:
                         worker_addr=self._cur_worker_address.get_name(),
                         peer_dead=True,
                     )
-                raise MCProcessGroupError(
-                    f"Collective group {self._group_name} was aborted before init."
-                )
+                aborted_before_init = True
+        if stale_mc is not None:
+            try:
+                stale_mc.shutdown(peer_dead=True)
+            except Exception:
+                pass
+        if aborted_before_init:
+            raise MCProcessGroupError(
+                f"Collective group {self._group_name} was aborted before init."
+            )
+        if self._group_info is None:
             master_worker_address = self._worker_addresses[0]
             if self._cur_worker_address == master_worker_address:
                 # Create the group if I'm the master worker
@@ -2219,30 +2226,35 @@ class CollectiveGroup:
         mc_group: "MultiChannelProcessGroup",
         group_name: str,
         peer_dead: bool = True,
+        barrier_epoch: Optional[int] = None,
     ) -> None:
         """Force a clean re-synchronization after a failed process-group init."""
         should_advance_epoch = False
         with self._lock:
-            if self._mc_group is mc_group:
-                self._mc_group = None
-                self._group_info = None
-                self._initialized_epoch = None
-                should_advance_epoch = True
+            with self._state_trace_lock:
+                if self._mc_group is mc_group:
+                    self._mc_group = None
+                    self._group_info = None
+                    self._initialized_epoch = None
+                    should_advance_epoch = True
+                self._clear_abort_if_idle()
+                emit_scheduler_trace(
+                    "pg_reset_complete",
+                    pg_name=self._group_name,
+                    worker_addr=self._cur_worker_address.get_name(),
+                    peer_dead=peer_dead,
+                )
         if should_advance_epoch:
             try:
-                self._coll_manager.advance_collective_group_epoch(group_name)
+                self._coll_manager.advance_collective_group_epoch(
+                    group_name, expected_epoch=barrier_epoch
+                )
             except Exception:
                 pass
         try:
             mc_group.shutdown(peer_dead=peer_dead)
         except Exception:
             pass
-        emit_scheduler_trace(
-            "pg_reset_complete",
-            pg_name=self._group_name,
-            worker_addr=self._cur_worker_address.get_name(),
-            peer_dead=peer_dead,
-        )
 
     def _raise_if_rendezvous_should_abort(self, barrier_epoch: int) -> None:
         """Escape hatch for ``_init_process_group``'s rendezvous loops.
@@ -2263,29 +2275,32 @@ class CollectiveGroup:
         """
         from .multi_channel_pg import MCProcessGroupError
 
-        if self._aborted_event.is_set():
-            stale_group_name = self._group_info.group_name
-            self._group_info = None
-            self._mc_group = None
-            self._initialized_epoch = None
+        aborted_group_name = None
+        with self._state_trace_lock:
+            if self._aborted_event.is_set():
+                aborted_group_name = self._group_info.group_name
+                self._group_info = None
+                self._mc_group = None
+                self._initialized_epoch = None
+                self._clear_abort_if_idle()
+                emit_scheduler_trace(
+                    "pg_reset_complete",
+                    pg_name=aborted_group_name,
+                    worker_addr=self._cur_worker_address.get_name(),
+                    peer_dead=True,
+                )
+        if aborted_group_name is not None:
             # This worker already joined the barrier at barrier_epoch; advance
             # that epoch (guarded by expected_epoch) so ghost barrier membership
             # cannot let a replacement generation exit the barrier prematurely.
             try:
                 self._coll_manager.advance_collective_group_epoch(
-                    stale_group_name, expected_epoch=barrier_epoch
+                    aborted_group_name, expected_epoch=barrier_epoch
                 )
             except Exception:
                 pass
-            self._clear_abort_if_idle()
-            emit_scheduler_trace(
-                "pg_reset_complete",
-                pg_name=stale_group_name,
-                worker_addr=self._cur_worker_address.get_name(),
-                peer_dead=True,
-            )
             raise MCProcessGroupError(
-                f"Collective group {stale_group_name} was aborted during rendezvous"
+                f"Collective group {aborted_group_name} was aborted during rendezvous"
             )
 
         current_epoch = self._coll_manager.get_collective_group_epoch(
@@ -2316,6 +2331,12 @@ class CollectiveGroup:
                 self._group_info = None
                 self._mc_group = None
                 self._initialized_epoch = None
+                try:
+                    self._coll_manager.advance_collective_group_epoch(
+                        stale_group_name, expected_epoch=barrier_epoch
+                    )
+                except Exception:
+                    pass
                 raise MCProcessGroupError(
                     f"Peer {address.get_name()} became unreachable during "
                     f"rendezvous of collective group {stale_group_name}"
@@ -2521,10 +2542,14 @@ class CollectiveGroup:
                     store=store,
                 )
             except MCProcessGroupError:
-                self._reset_group_for_rendezvous_retry(mc_group, init_group_name)
+                self._reset_group_for_rendezvous_retry(
+                    mc_group, init_group_name, barrier_epoch=barrier_epoch
+                )
                 raise
             except Exception as error:
-                self._reset_group_for_rendezvous_retry(mc_group, init_group_name)
+                self._reset_group_for_rendezvous_retry(
+                    mc_group, init_group_name, barrier_epoch=barrier_epoch
+                )
                 raise MCProcessGroupError(
                     f"Process group init for collective group {init_group_name} "
                     f"failed: {error}"
