@@ -106,6 +106,15 @@ class ClusterEnvVar(str, Enum):
     Set explicitly when workers do not share a filesystem with the launch node.
     """
 
+    SCHEDULER_TRACE_PATH = "SCHEDULER_TRACE_PATH"
+    """Optional JSONL file path for scheduler runtime-verification event tracing.
+
+    When unset (default), scheduler tracing is disabled with zero I/O overhead.
+    When set before ``Cluster`` initializes, the driver, scheduler managers, and
+    workers append atomic state-transition records to this path. On multi-node
+    clusters, the path must reside on a filesystem shared across all nodes.
+    """
+
 
 class PathEnvMergeMode(str, Enum):
     """Merge mode for path-like worker env vars."""
@@ -139,6 +148,7 @@ class Cluster:
         ClusterEnvVar.NET_EMULATION: "0",
         ClusterEnvVar.PATH_ENV_MERGE_MODE: PathEnvMergeMode.APPEND.value,
         ClusterEnvVar.CODE_WORKING_DIR: "0",
+        ClusterEnvVar.SCHEDULER_TRACE_PATH: None,
     }
     PATH_LIKE_ENV_VARS = {
         "PYTHONPATH",
@@ -942,9 +952,6 @@ class Cluster:
             for key, value in merged_env_vars.items()
             if key in explicit_env_keys or node.default_env_vars.get(key) != value
         }
-        trace_path = os.environ.get("RLINF_SCHEDULER_TRACE_PATH")
-        if trace_path:
-            runtime_env_vars["RLINF_SCHEDULER_TRACE_PATH"] = trace_path
         runtime_env_worker = Cluster._combine_ray_runtime_env(
             Cluster._job_code_sync_fragment_for_child_runtime_env(
                 self._ray_code_sync_fragment

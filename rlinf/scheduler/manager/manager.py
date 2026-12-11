@@ -19,8 +19,7 @@ from typing import TypeVar
 import ray
 from ray._private import worker
 
-from ..cluster import Cluster
-from ..trace import TRACE_PATH_ENV
+from ..cluster import Cluster, ClusterEnvVar
 
 ManagerClsType = TypeVar("ManagerClsType")
 
@@ -121,7 +120,11 @@ class Manager:
     MANAGER_NAME = ""
     proxy: ManagerProxy = None
     PID = None
-    ENV_LIST = ["RAY_ADDRESS", "CLUSTER_NAMESPACE", TRACE_PATH_ENV]
+    ENV_LIST = [
+        "RAY_ADDRESS",
+        "CLUSTER_NAMESPACE",
+        Cluster.get_full_env_var_name(ClusterEnvVar.SCHEDULER_TRACE_PATH),
+    ]
 
     @classmethod
     def sync_cluster_namespace(cls) -> None:

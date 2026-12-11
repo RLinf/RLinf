@@ -593,7 +593,12 @@ class MultiChannelProcessGroup:
             async_op=async_op,
         )
         if work:
-            return AsyncCollWork(work, mc_group=self)
+            sync_device = (
+                tensor.device
+                if (tensor.device.type != "cpu" and not self._no_accel_ccl)
+                else None
+            )
+            return AsyncCollWork(work, mc_group=self, sync_device=sync_device)
 
     def recv(
         self, tensor: torch.Tensor, device: str, channel_id: int, async_op: bool = False
@@ -639,7 +644,12 @@ class MultiChannelProcessGroup:
         )
 
         if async_op:
-            work = AsyncCollWork(work, mc_group=self)
+            sync_device = (
+                recv_tensor.device
+                if (recv_tensor.device.type != "cpu" and not self._no_accel_ccl)
+                else None
+            )
+            work = AsyncCollWork(work, mc_group=self, sync_device=sync_device)
             return work.then(self._copy_to_accel_tensor, device, tensor, recv_tensor)
         else:
             self._copy_to_accel_tensor(device, tensor, recv_tensor)
@@ -686,7 +696,12 @@ class MultiChannelProcessGroup:
             broadcast_tensor, src=src, group=group, async_op=async_op
         )
         if async_op:
-            work = AsyncCollWork(work, mc_group=self)
+            sync_device = (
+                broadcast_tensor.device
+                if (broadcast_tensor.device.type != "cpu" and not self._no_accel_ccl)
+                else None
+            )
+            work = AsyncCollWork(work, mc_group=self, sync_device=sync_device)
             return work.then(
                 self._copy_to_accel_tensor, device, tensor, broadcast_tensor
             )
@@ -769,14 +784,21 @@ class MultiChannelProcessGroup:
             work = group.broadcast([tensor], opts)
             if async_op:
                 return work
-            elif work is not None:
+            if work is not None:
                 work.wait()
-                # Out-of-band pg.abort() can unblock a stalled NCCL broadcast
-                # without raising; reject here so callers never read stale data.
-                if self._aborted:
-                    raise MCProcessGroupError(
-                        f"ProcessGroup {self._group_name} was aborted during broadcast: {self._abort_reason}"
-                    )
+            if tensor.device.type != "cpu" and not self._no_accel_ccl:
+                # ProcessGroupNCCL returns work=None for asyncOp=False and only
+                # enqueues a CUDA stream wait without blocking the host CPU.
+                # Synchronize the current stream so an out-of-band pg.abort()
+                # unblocks here and is rejected by self._aborted instead of
+                # returning uninitialized tensor data to callers.
+                from ..worker import Worker
+
+                Worker.torch_platform.current_stream(tensor.device).synchronize()
+            if self._aborted:
+                raise MCProcessGroupError(
+                    f"ProcessGroup {self._group_name} was aborted during broadcast: {self._abort_reason}"
+                )
         except MCProcessGroupError:
             raise
         except Exception as error:

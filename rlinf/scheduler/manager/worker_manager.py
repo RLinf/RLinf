@@ -372,6 +372,7 @@ class WorkerManager(Manager):
             return
 
         alive_watcher_addresses: list[WorkerAddress] = []
+        alive_watcher_uids: dict[WorkerAddress, str | None] = {}
         deferred_watcher_addresses: list[WorkerAddress] = []
         for watcher_address in watcher_addresses:
             watcher_info = self.get_worker_info(watcher_address)
@@ -399,6 +400,7 @@ class WorkerManager(Manager):
                 deferred_watcher_addresses.append(watcher_address)
                 continue
             alive_watcher_addresses.append(watcher_address)
+            alive_watcher_uids[watcher_address] = watcher_info.unique_id
 
         if deferred_watcher_addresses:
             with self._liveness_lock:
@@ -422,19 +424,20 @@ class WorkerManager(Manager):
             from ..worker.worker import WorkerCMD, WorkerCMDType
 
             request_id = uuid.uuid4().hex
-            cmd = WorkerCMD(
-                id=request_id,
-                function_name="on_concerned_worker_death",
-                args=(),
-                kwargs={
-                    "dead_worker_address": dead_worker_address,
-                    "dead_unique_id": dead_unique_id,
-                },
-                type=WorkerCMDType.INVOKE,
-                no_return=False,
-            )
             cmd_manager = Worker.get_cmd_manager()
             for watcher_address in alive_watcher_addresses:
+                cmd = WorkerCMD(
+                    id=request_id,
+                    function_name="on_concerned_worker_death",
+                    args=(),
+                    kwargs={
+                        "dead_worker_address": dead_worker_address,
+                        "dead_unique_id": dead_unique_id,
+                    },
+                    type=WorkerCMDType.INVOKE,
+                    no_return=False,
+                    target_unique_id=alive_watcher_uids.get(watcher_address),
+                )
                 cmd_manager.put_command(watcher_address, cmd, requester_address=None)
             return (request_id, len(alive_watcher_addresses))
 
@@ -853,12 +856,12 @@ class WorkerManager(Manager):
             return []
 
     def get_master_worker_of_group(self, root_group_name: str) -> "WorkerInfo | None":
-        """Pick the rendezvous master by scanning root ranks 0, 1, 2, ...
+        """Pick the rendezvous master among registered root workers in a group.
 
-        If there is no registered node for rank 0, returns ``None``. Otherwise
-        walks consecutive ranks: returns the first :class:`WorkerInfo` that is
-        alive. If rank ``i`` exists but is dead, rank ``i+1`` is considered;
-        if that node does not exist, returns ``None`` (no skipping of gaps).
+        If rank 0 has not registered yet, returns ``None`` so callers wait for
+        initial launch. If rank 0 is alive, returns rank 0. If rank 0 is dead,
+        returns the lowest-rank surviving root worker (skipping rank gaps left
+        by scaled-down or crashed ranks), or ``None`` if no root worker is alive.
 
         Args:
             root_group_name: The root worker group name.

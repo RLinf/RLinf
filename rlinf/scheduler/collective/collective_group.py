@@ -388,6 +388,7 @@ class CollectiveGroup:
         self._logger = logging.getLogger(cur_worker_address.get_name())
         self._lock = threading.Lock()
         self._init_lock = threading.Lock()
+        self._state_trace_lock = threading.Lock()
         self._aborted_event = threading.Event()
         self._initialized_epoch: Optional[int] = None
         # Lazily populated sub-groups for the hybrid broadcast path.
@@ -1560,8 +1561,27 @@ class CollectiveGroup:
             time.sleep(remaining)
 
     def _init_group(self, fail_fast_on_dead: bool = True):
-        self._aborted_event.clear()
+        if self._group_info is not None and (
+            self._aborted_event.is_set()
+            or (self._mc_group is not None and self._mc_group.is_aborted)
+        ):
+            stale_mc = self._mc_group
+            self._group_info = None
+            self._mc_group = None
+            self._initialized_epoch = None
+            if stale_mc is not None:
+                try:
+                    stale_mc.shutdown(peer_dead=True)
+                except Exception:
+                    pass
+            emit_scheduler_trace(
+                "pg_reset_complete",
+                pg_name=self._group_name,
+                worker_addr=self._cur_worker_address.get_name(),
+                peer_dead=True,
+            )
         if self._group_info is None:
+            self._aborted_event.clear()
             master_worker_address = self._worker_addresses[0]
             if self._cur_worker_address == master_worker_address:
                 # Create the group if I'm the master worker
@@ -1636,15 +1656,16 @@ class CollectiveGroup:
             ):
                 return False
 
-        self._aborted_event.set()
-        emit_scheduler_trace(
-            "pg_oob_abort",
-            pg_name=self._group_name,
-            worker_addr=self._cur_worker_address.get_name(),
-            dead_addr=dead_worker_address.get_name(),
-            dead_unique_id=dead_unique_id,
-            epoch=self._initialized_epoch,
-        )
+        with self._state_trace_lock:
+            self._aborted_event.set()
+            emit_scheduler_trace(
+                "pg_oob_abort",
+                pg_name=self._group_name,
+                worker_addr=self._cur_worker_address.get_name(),
+                dead_addr=dead_worker_address.get_name(),
+                dead_unique_id=dead_unique_id,
+                epoch=self._initialized_epoch,
+            )
         mc_group = self._mc_group
         if mc_group is not None:
             mc_group.abort(reason=f"peer {dead_worker_address.get_name()} died")
@@ -1836,6 +1857,12 @@ class CollectiveGroup:
             self._group_info = None
             self._mc_group = None
             self._initialized_epoch = None
+            emit_scheduler_trace(
+                "pg_reset_complete",
+                pg_name=stale_group_name,
+                worker_addr=self._cur_worker_address.get_name(),
+                peer_dead=True,
+            )
             raise MCProcessGroupError(
                 f"Collective group {stale_group_name} was aborted during rendezvous"
             )
@@ -2088,26 +2115,41 @@ class CollectiveGroup:
                     )
             orphaned = False
             with self._lock:
-                if self._mc_group is not mc_group:
-                    orphaned = True
-                else:
-                    self._initialized_epoch = barrier_epoch
+                with self._state_trace_lock:
+                    if (
+                        self._mc_group is not mc_group
+                        or self._aborted_event.is_set()
+                        or mc_group.is_aborted
+                    ):
+                        orphaned = True
+                        if self._mc_group is mc_group:
+                            self._mc_group = None
+                            self._group_info = None
+                            self._initialized_epoch = None
+                    else:
+                        self._initialized_epoch = barrier_epoch
+                        emit_scheduler_trace(
+                            "pg_init_complete",
+                            pg_name=init_group_name,
+                            worker_addr=self._cur_worker_address.get_name(),
+                            epoch=barrier_epoch,
+                        )
             if orphaned:
                 try:
                     mc_group.shutdown(peer_dead=True)
                 except Exception:
                     pass
+                emit_scheduler_trace(
+                    "pg_reset_complete",
+                    pg_name=init_group_name,
+                    worker_addr=self._cur_worker_address.get_name(),
+                    peer_dead=True,
+                )
                 raise MCProcessGroupError(
                     f"Collective group {init_group_name} was reset during "
                     "initialization; retrying"
                 )
 
-            emit_scheduler_trace(
-                "pg_init_complete",
-                pg_name=init_group_name,
-                worker_addr=self._cur_worker_address.get_name(),
-                epoch=barrier_epoch,
-            )
             self._logger.debug(
                 f"Process group {init_group_name} initialized successfully."
             )

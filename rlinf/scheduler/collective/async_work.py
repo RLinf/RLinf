@@ -436,6 +436,7 @@ class AsyncCollWork(AsyncWork):
         self,
         works: list[dist.Work] | dist.Work,
         mc_group: Any = None,
+        sync_device: Any = None,
     ):
         """Initialize the AsyncCollWork with a list of dist.Work objects.
 
@@ -443,6 +444,8 @@ class AsyncCollWork(AsyncWork):
             works (List[dist.Work]): The list of dist.Work objects to wrap.
             mc_group (Any): Optional owning MultiChannelProcessGroup used to
                 detect out-of-band aborts after ``work.wait()``.
+            sync_device (Any): Optional accelerator device whose current stream
+                must be synchronized in ``wait()`` before checking abort state.
 
         """
         super().__init__()
@@ -450,6 +453,7 @@ class AsyncCollWork(AsyncWork):
             works = [works]
         self._works = works
         self._mc_group = mc_group
+        self._sync_device = sync_device
         self._next_work = None
         self._futures = [work.get_future() for work in works]
 
@@ -467,6 +471,8 @@ class AsyncCollWork(AsyncWork):
         try:
             for work in self._works:
                 work.wait()
+            if self._sync_device is not None:
+                Worker.torch_platform.current_stream(self._sync_device).synchronize()
         except MCProcessGroupError:
             raise
         except Exception as error:

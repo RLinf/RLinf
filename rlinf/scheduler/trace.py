@@ -22,11 +22,6 @@ from typing import Any
 TRACE_PATH_ENV = "RLINF_SCHEDULER_TRACE_PATH"
 
 
-def is_scheduler_trace_enabled() -> bool:
-    """Return True when scheduler event tracing is enabled via environment."""
-    return bool(os.environ.get(TRACE_PATH_ENV))
-
-
 def emit_scheduler_trace(event: str, **fields: Any) -> None:
     """Append one atomic action record to the JSONL trace when tracing is enabled.
 

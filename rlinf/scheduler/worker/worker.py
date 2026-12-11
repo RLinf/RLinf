@@ -438,6 +438,7 @@ class Worker(metaclass=WorkerMeta):
         parent_address: Optional[WorkerAddress] = None,
         world_size: Optional[int] = None,
         rank: Optional[int] = None,
+        auto_recovery: Optional[bool] = None,
     ):
         """Initialize the Worker with the given parent address and world size.
 
@@ -447,11 +448,17 @@ class Worker(metaclass=WorkerMeta):
             parent_address (Optional[WorkerAddress]): The address of the parent worker. This is used to set up the WorkerAddress for this worker.
             world_size (Optional[int]): The total number of workers in the group. If not provided, it will be set to the environment variable WORLD_SIZE.
             rank (Optional[int]): The rank of this worker in the group. If not provided, it will be set to the environment variable RANK.
+            auto_recovery (Optional[bool]): Whether the worker owner automatically restarts crashed ranks. Defaults to the ``AUTO_RECOVERY`` worker environment variable.
 
         """
         # Unique incarnation ID – distinguishes this actor from a previous
         # actor spawned at the same WorkerAddress after scale-down/up.
         self._unique_id = uuid.uuid4().hex[:8]
+        self._auto_recovery = (
+            bool(auto_recovery)
+            if auto_recovery is not None
+            else os.environ.get("AUTO_RECOVERY", "0") == "1"
+        )
 
         if rank is not None and parent_address is not None and world_size is not None:
             # The Worker is not a Ray actor
@@ -2058,9 +2065,15 @@ class Worker(metaclass=WorkerMeta):
             self._cmd_dispatcher_thread = None
             self._cmd_manager = None
 
-    def _shutdown(self):
-        """Release worker-side resources before actor termination."""
-        if self._worker_manager is not None:
+    def _shutdown(self, unregister: bool = True):
+        """Release worker-side resources before actor termination.
+
+        Args:
+            unregister: Whether to unregister this worker from ``WorkerManager``
+                during shutdown. ``WorkerGroup._shutdown_worker`` passes False so
+                it can perform synchronized unregistration with watcher wait.
+        """
+        if unregister and self._worker_manager is not None:
             try:
                 self._worker_manager.unregister_worker(
                     self._worker_address, unique_id=self._unique_id
@@ -2685,7 +2698,7 @@ class Worker(metaclass=WorkerMeta):
             available_accelerators=self.global_accelerator_ids,
             hardware_infos=self.hardware_infos,
             unique_id=self._unique_id,
-            auto_recovery=os.environ.get("RLINF_AUTO_RECOVERY", "0") == "1",
+            auto_recovery=self._auto_recovery,
         )
 
     def _is_ready(self):

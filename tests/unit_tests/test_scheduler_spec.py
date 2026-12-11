@@ -40,6 +40,7 @@ from rlinf.scheduler import (
     Worker,
     WorkerAddress,
 )
+from rlinf.scheduler.cluster import ClusterEnvVar
 from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo, NodeProbe
 from rlinf.scheduler.hardware import (
     Accelerator,
@@ -61,8 +62,26 @@ from rlinf.scheduler.worker.worker import WorkerCMD, WorkerCMDResponse, WorkerCM
 
 
 @pytest.fixture(scope="module")
-def cluster():
-    """Provide a single-node Cluster for real-Ray API model and RV tests."""
+def cluster_trace_path(tmp_path_factory: pytest.TempPathFactory) -> str:
+    """Configure RLINF_SCHEDULER_TRACE_PATH before Cluster launches scheduler managers."""
+    trace_path = str(tmp_path_factory.mktemp("scheduler_rv") / "cluster_trace.jsonl")
+    prev = os.environ.get(TRACE_PATH_ENV)
+    os.environ[TRACE_PATH_ENV] = trace_path
+    try:
+        yield trace_path
+    finally:
+        if prev is None:
+            os.environ.pop(TRACE_PATH_ENV, None)
+        else:
+            os.environ[TRACE_PATH_ENV] = prev
+
+
+@pytest.fixture(scope="module")
+def cluster(cluster_trace_path: str):
+    """Provide a single-node Cluster with manager-wide RV tracing enabled."""
+    assert TRACE_PATH_ENV == Cluster.get_full_env_var_name(
+        ClusterEnvVar.SCHEDULER_TRACE_PATH
+    )
     yield Cluster(num_nodes=1)
 
 
@@ -107,6 +126,20 @@ class ElasticProbeWorker(Worker):
             tensor, src_group_name=src_group, src_rank=src_rank, async_op=False
         )
         return float(tensor[0].item())
+
+    def recv_gpu_catch(self, src_group: str, src_rank: int):
+        dev = torch.device(
+            f"{self.torch_device_type}:{self.torch_platform.current_device()}"
+        )
+        tensor = torch.empty((1024,), dtype=torch.float32, device=dev)
+        t0 = time.monotonic()
+        try:
+            self.recv_tensor(
+                tensor, src_group_name=src_group, src_rank=src_rank, async_op=False
+            )
+            return ("returned", time.monotonic() - t0, float(tensor[0].item()))
+        except Exception as exc:
+            return ("raised", time.monotonic() - t0, type(exc).__name__, str(exc))
 
 
 class TestSchedulerSpecModels:
@@ -689,20 +722,19 @@ class TestSchedulerSpecModels:
         assert total_trace_events > 100
 
     def test_elastic_scaling_api_stateful_model(
-        self, cluster: Cluster, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, cluster: Cluster, cluster_trace_path: str
     ):
         """API-level Hypothesis RuleBasedStateMachine driving real WorkerGroup scale_up/down/SIGKILL."""
         trial_counter = [0]
-        total_trace_events = 0
+        start_idx = len(load_scheduler_trace(cluster_trace_path))
+        shared_spec = SchedulerSpec()
+        shared_spec.consume_trace_file(cluster_trace_path)
 
         class ElasticScalingAPIStateMachine(RuleBasedStateMachine):
             def __init__(self):
                 super().__init__()
                 trial_counter[0] += 1
                 self.tag = f"api_spec_{trial_counter[0]}"
-                self.trace_path = str(tmp_path / f"{self.tag}.jsonl")
-                monkeypatch.setenv(TRACE_PATH_ENV, self.trace_path)
-                self.spec = SchedulerSpec()
                 self.actor_name = f"{self.tag}_actor"
                 self.rollout_name = f"{self.tag}_rollout"
                 self.actor_g = ElasticProbeWorker.create_group().launch(
@@ -721,8 +753,7 @@ class TestSchedulerSpecModels:
                 self._sync_spec()
 
             def _sync_spec(self) -> None:
-                nonlocal total_trace_events
-                total_trace_events += self.spec.consume_trace_file(self.trace_path)
+                shared_spec.consume_trace_file(cluster_trace_path)
 
             def teardown(self):
                 try:
@@ -828,7 +859,18 @@ class TestSchedulerSpecModels:
                 database=None,
             ),
         )
-        assert total_trace_events > 0
+        shared_spec.consume_trace_file(cluster_trace_path)
+        new_records = load_scheduler_trace(cluster_trace_path)[start_idx:]
+        new_events = {r["event"] for r in new_records}
+        for required_mgr_event in (
+            "worker_register",
+            "worker_unregister",
+            "cmd_register_worker",
+        ):
+            assert required_mgr_event in new_events, (
+                f"Expected real manager event '{required_mgr_event}' in trace; "
+                f"saw {sorted(new_events)}"
+            )
 
 
 class TestSchedulerRuntimeVerification:
@@ -946,6 +988,62 @@ class TestSchedulerRuntimeVerification:
         with pytest.raises(SpecViolationError, match=r"\[T5\]"):
             validate_scheduler_trace(overlap_trace)
 
+        reverse_overlap_trace = [
+            {"event": "scale_up_start", "group_name": "rollout", "ranks": [1]},
+            {"event": "scale_down_start", "group_name": "rollout", "ranks": [1]},
+        ]
+        with pytest.raises(SpecViolationError, match=r"\[T5\]"):
+            validate_scheduler_trace(reverse_overlap_trace)
+
+        rollback_trace = [
+            {"event": "scale_down_start", "group_name": "rollout", "ranks": [1]},
+            {"event": "scale_down_rollback", "group_name": "rollout", "ranks": [1]},
+            {"event": "scale_up_start", "group_name": "rollout", "ranks": [1]},
+            {
+                "event": "scale_up_end",
+                "group_name": "rollout",
+                "ranks": [1],
+                "active_ranks": [0, 1],
+            },
+        ]
+        assert validate_scheduler_trace(rollback_trace) == []
+
+    def test_cmd_cleanup_prevents_false_t2_violation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Timed-out requests cleared by CommandManager.cleanup_request satisfy T2."""
+        trace_path = str(tmp_path / "cmd_cleanup.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+        cm = object.__new__(CommandManager)
+        cm._request_queue_map = {}
+        cm._response_queue_map = {}
+        cm._request_owner_map = {}
+        cm._active_unique_ids = {}
+        cm._pending_targets_map = {}
+        cm._lock = asyncio.Lock()
+
+        addr = WorkerAddress("cleanup_grp", 0)
+
+        async def scenario():
+            await cm.register_worker(addr, "u1")
+            await cm.put_command(
+                addr,
+                WorkerCMD(
+                    id="req-timeout",
+                    function_name="update_state",
+                    type=WorkerCMDType.INVOKE,
+                    no_return=False,
+                    target_unique_id="u1",
+                ),
+            )
+            await cm.cleanup_request("req-timeout")
+            await cm.unregister_worker(addr, unique_id="u1")
+
+        asyncio.run(scenario())
+        records = load_scheduler_trace(trace_path)
+        assert any(r["event"] == "cmd_cleanup" for r in records)
+        assert validate_scheduler_trace(records) == []
+
     def test_detects_api_scale_down_and_scale_up_contract_violations(self):
         sd1_trace = [
             {"event": "scale_down_start", "group_name": "rollout", "ranks": [1]},
@@ -1051,14 +1149,17 @@ class TestSchedulerRuntimeVerification:
             validate_scheduler_trace(shift_trace)
 
     def test_gpu_nccl_oob_abort_and_rebuild_trace_validation(
-        self, cluster: Cluster, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, cluster: Cluster, cluster_trace_path: str
     ):
         """Live GPU NCCL peer SIGKILL + scale_down/scale_up rebuild passes SchedulerSpec RV."""
         if cluster.num_accelerators < 2:
             pytest.skip("Requires at least 2 accelerators")
+        if Worker.torch_device_type != "cuda" or not hasattr(
+            torch.distributed.ProcessGroupNCCL, "abort"
+        ):
+            pytest.skip("Requires CUDA/ROCm ProcessGroupNCCL.abort() support")
 
-        trace_path = str(tmp_path / "gpu_oob_rv_trace.jsonl")
-        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+        start_idx = len(load_scheduler_trace(cluster_trace_path))
 
         recv_g = ElasticProbeWorker.create_group().launch(
             cluster=cluster,
@@ -1078,11 +1179,15 @@ class TestSchedulerRuntimeVerification:
             assert s_w.wait()[0][0] == "returned"
 
             sender_pid = send_g.get_pid().wait()[0]
-            blk = recv_g.recv_gpu_val("rv_gpu_send", 0)
+            blk = recv_g.recv_gpu_catch("rv_gpu_send", 0)
             time.sleep(0.5)
             t_kill = time.monotonic()
             os.kill(sender_pid, signal.SIGKILL)
-            blk.wait()
+            res = blk.wait()[0]
+            assert res[0] == "raised", (
+                f"Expected MCProcessGroupError instead of silent return, got {res}"
+            )
+            assert res[2] == "MCProcessGroupError"
             assert time.monotonic() - t_kill < 10.0
 
             send_g.scale_down([0], force=True)
@@ -1095,9 +1200,14 @@ class TestSchedulerRuntimeVerification:
             send_g.shutdown()
             recv_g.shutdown()
 
-        records = load_scheduler_trace(trace_path)
-        events = {r["event"] for r in records}
+        all_records = load_scheduler_trace(cluster_trace_path)
+        events = {r["event"] for r in all_records[start_idx:]}
         for required_event in (
+            "worker_register",
+            "worker_unregister",
+            "coll_group_register",
+            "cmd_register_worker",
+            "cmd_enqueued",
             "pg_init_complete",
             "pg_oob_abort",
             "pg_reset_complete",
@@ -1109,7 +1219,7 @@ class TestSchedulerRuntimeVerification:
             assert required_event in events, (
                 f"Expected '{required_event}' in trace; saw {sorted(events)}"
             )
-        validate_scheduler_trace(records)
+        validate_scheduler_trace(all_records)
 
 
 if __name__ == "__main__":

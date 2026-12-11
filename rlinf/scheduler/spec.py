@@ -25,7 +25,7 @@ models map 1-to-1 onto its atomic actions and state predicates:
    that uphold the API contracts): ``T1``-``T6``.
 """
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -67,13 +67,14 @@ class LinkState:
 class SchedulerSpec:
     """Single-step executable specification for elastic scaling and fault tolerance.
 
-    Each call to :meth:`step` checks single-state and single-transition safety
-    predicates before advancing the abstract state:
+    Each call to :meth:`step` dispatches one atomic action to its handler,
+    checking single-state and single-transition safety predicates before
+    advancing the abstract state:
 
     - **API contracts**:
       - ``SD-1`` / ``SD-3`` (``scale_down``): removed ranks never remain active
-        at ``scale_down_end``, and ``scale_up`` never overlaps an in-flight
-        ``scale_down`` on the same ``(group_name, rank)`` slot (``T5``).
+        at ``scale_down_end``, and ``scale_up`` / ``scale_down`` never overlap
+        in flight on the same ``(group_name, rank)`` slot (``T5``).
       - ``SU-1`` / ``NT-2`` (``scale_up``): ``scale_up`` never targets a node
         slot marked ``alive=False``, and every rank added by ``scale_up`` is
         present in ``active_ranks`` on ``scale_up_end``.
@@ -129,6 +130,437 @@ class SchedulerSpec:
     ) -> None:
         self.violations.append(SpecViolation(invariant, idx, message, rec))
 
+    # --- Protocol refinement actions: T1 (WorkerManager) ---
+
+    def _on_worker_register(self, idx: int, rec: dict[str, Any]) -> None:
+        addr = rec.get("addr")
+        uid = rec.get("unique_id")
+        if addr is None or uid is None:
+            return
+        if uid in self.wm_dead_uids:
+            self._fail(
+                "T1",
+                idx,
+                f"Dead incarnation {uid} re-registered at {addr}.",
+                rec,
+            )
+        elif (
+            uid in self.wm_seen_uids.get(addr, set())
+            and self.wm_active_uid.get(addr) != uid
+        ):
+            self._fail(
+                "T1",
+                idx,
+                f"Stale incarnation {uid} re-registered at {addr} "
+                f"(active={self.wm_active_uid.get(addr)}).",
+                rec,
+            )
+        self.wm_active_uid[addr] = uid
+        self.wm_seen_uids.setdefault(addr, set()).add(uid)
+
+    def _on_worker_update_accepted(self, idx: int, rec: dict[str, Any]) -> None:
+        addr = rec.get("addr")
+        uid = rec.get("unique_id")
+        if addr is None or uid is None:
+            return
+        if uid in self.wm_dead_uids:
+            self._fail(
+                "T1",
+                idx,
+                f"Dead incarnation {uid} accepted update_worker_info at {addr}.",
+                rec,
+            )
+        active = self.wm_active_uid.get(addr)
+        if active is not None and active != uid:
+            self._fail(
+                "T1",
+                idx,
+                f"Stale incarnation {uid} overwrote active {active} at {addr}.",
+                rec,
+            )
+
+    def _on_worker_unregister(self, idx: int, rec: dict[str, Any]) -> None:
+        del idx
+        addr = rec.get("addr")
+        uid = rec.get("unique_id")
+        if uid is None:
+            return
+        self.wm_dead_uids.add(uid)
+        if addr is not None and self.wm_active_uid.get(addr) == uid:
+            self.wm_active_uid.pop(addr, None)
+
+    # --- Protocol refinement actions: T2 (CommandManager) ---
+
+    def _on_cmd_register_worker(self, idx: int, rec: dict[str, Any]) -> None:
+        addr = rec.get("addr")
+        uid = rec.get("unique_id")
+        if addr is None or uid is None:
+            return
+        if uid in self.cmd_dead_uids:
+            self._fail(
+                "T2",
+                idx,
+                f"CommandManager re-registered dead incarnation {uid} at {addr}.",
+                rec,
+            )
+        self.cmd_active_uid[addr] = uid
+
+    def _on_cmd_enqueued(self, idx: int, rec: dict[str, Any]) -> None:
+        addr = rec.get("addr")
+        req_id = rec.get("req_id")
+        target_uid = rec.get("target_unique_id")
+        no_return = rec.get("no_return", False)
+        if addr is not None and target_uid is not None:
+            if target_uid in self.cmd_dead_uids:
+                self._fail(
+                    "T2",
+                    idx,
+                    f"Command {req_id} enqueued for dead incarnation {target_uid} at {addr}.",
+                    rec,
+                )
+            active = self.cmd_active_uid.get(addr)
+            if active is not None and active != target_uid:
+                self._fail(
+                    "T2",
+                    idx,
+                    f"Command {req_id} enqueued for stale incarnation {target_uid} "
+                    f"at {addr} (active={active}).",
+                    rec,
+                )
+        if addr is not None and not no_return and req_id is not None:
+            self.cmd_pending_reqs.setdefault(addr, set()).add(req_id)
+
+    def _on_cmd_response(self, idx: int, rec: dict[str, Any]) -> None:
+        del idx
+        addr = rec.get("addr")
+        req_id = rec.get("req_id")
+        if addr is not None and req_id is not None:
+            self.cmd_pending_reqs.get(addr, set()).discard(req_id)
+
+    def _on_cmd_cleanup(self, idx: int, rec: dict[str, Any]) -> None:
+        del idx
+        req_id = rec.get("req_id")
+        if req_id is None:
+            return
+        for addr in rec.get("addrs") or []:
+            self.cmd_pending_reqs.get(addr, set()).discard(req_id)
+
+    def _on_cmd_failed_on_unregister(self, idx: int, rec: dict[str, Any]) -> None:
+        del idx
+        addr = rec.get("addr")
+        if addr is None:
+            return
+        pending = self.cmd_pending_reqs.get(addr, set())
+        for req_id in rec.get("failed_req_ids") or []:
+            pending.discard(req_id)
+
+    def _on_cmd_unregister_worker(self, idx: int, rec: dict[str, Any]) -> None:
+        addr = rec.get("addr")
+        uid = rec.get("unique_id")
+        if addr is None:
+            return
+        pending = self.cmd_pending_reqs.get(addr, set())
+        for req_id in rec.get("failed_req_ids") or []:
+            pending.discard(req_id)
+        if pending:
+            self._fail(
+                "T2",
+                idx,
+                f"Unregistering {addr} left unresolved pending command requests: "
+                f"{sorted(pending)}.",
+                rec,
+            )
+        self.cmd_pending_reqs.pop(addr, None)
+        if uid is not None:
+            self.cmd_dead_uids.add(uid)
+            if self.cmd_active_uid.get(addr) == uid:
+                self.cmd_active_uid.pop(addr, None)
+
+    # --- Protocol refinement actions: T3 (CollectiveManager) ---
+
+    def _on_coll_group_register(self, idx: int, rec: dict[str, Any]) -> None:
+        pg_name = rec.get("pg_name")
+        epoch = rec.get("epoch")
+        if pg_name is None or epoch is None:
+            return
+        prev = self.coll_epoch.get(pg_name)
+        if prev is not None and epoch < prev:
+            self._fail(
+                "T3",
+                idx,
+                f"Collective group {pg_name} epoch regressed from {prev} to {epoch}.",
+                rec,
+            )
+        if prev is not None and epoch != prev:
+            self.coll_port_by_epoch.pop(pg_name, None)
+        self.coll_epoch[pg_name] = epoch
+
+    def _on_coll_epoch_strict_advance(self, idx: int, rec: dict[str, Any]) -> None:
+        pg_name = rec.get("pg_name")
+        new_epoch = rec.get("new_epoch")
+        if pg_name is None or new_epoch is None:
+            return
+        prev = self.coll_epoch.get(pg_name)
+        if prev is not None and new_epoch <= prev:
+            self._fail(
+                "T3",
+                idx,
+                f"Collective group {pg_name} failed to strictly advance epoch "
+                f"(prev={prev}, new={new_epoch}).",
+                rec,
+            )
+        self.coll_epoch[pg_name] = new_epoch
+        self.coll_port_by_epoch.pop(pg_name, None)
+
+    def _on_coll_port_set(self, idx: int, rec: dict[str, Any]) -> None:
+        pg_name = rec.get("pg_name")
+        epoch = rec.get("epoch")
+        port = rec.get("port")
+        if pg_name is None or epoch is None:
+            return
+        active_epoch = self.coll_epoch.get(pg_name, 0)
+        if epoch != active_epoch:
+            self._fail(
+                "T3",
+                idx,
+                f"Master port set for {pg_name} at stale epoch {epoch} "
+                f"(active={active_epoch}).",
+                rec,
+            )
+        elif port is not None:
+            self.coll_port_by_epoch[pg_name] = (epoch, port)
+
+    # --- Protocol refinement actions: T4 / FT-1..FT-3 (CollectiveGroup) ---
+
+    def _on_pg_oob_abort(self, idx: int, rec: dict[str, Any]) -> None:
+        del idx
+        key = (rec.get("worker_addr", ""), rec.get("pg_name", ""))
+        link = self.links.setdefault(key, LinkState())
+        link.aborted_pending_reset = True
+
+    def _on_pg_reset_complete(self, idx: int, rec: dict[str, Any]) -> None:
+        del idx
+        key = (rec.get("worker_addr", ""), rec.get("pg_name", ""))
+        link = self.links.setdefault(key, LinkState())
+        link.aborted_pending_reset = False
+
+    def _on_pg_init_complete(self, idx: int, rec: dict[str, Any]) -> None:
+        key = (rec.get("worker_addr", ""), rec.get("pg_name", ""))
+        epoch = rec.get("epoch")
+        link = self.links.setdefault(key, LinkState())
+        if link.aborted_pending_reset:
+            self._fail(
+                "T4",
+                idx,
+                f"Worker {key[0]} initialized PG {key[1]} before completing reset "
+                f"after OOB abort.",
+                rec,
+            )
+        if epoch is not None:
+            if link.last_init_epoch is not None and epoch <= link.last_init_epoch:
+                self._fail(
+                    "T4",
+                    idx,
+                    f"Worker {key[0]} re-initialized PG {key[1]} without strictly "
+                    f"advancing epoch (prev={link.last_init_epoch}, new={epoch}).",
+                    rec,
+                )
+            link.last_init_epoch = epoch
+
+    # --- API contract actions: SD-* / SU-* / T5 (WorkerGroup) ---
+
+    def _on_scale_down_start(self, idx: int, rec: dict[str, Any]) -> None:
+        group_name = rec.get("group_name")
+        for rank in rec.get("ranks") or []:
+            if (group_name, rank) in self.scaling_up_slots:
+                self._fail(
+                    "T5",
+                    idx,
+                    f"scale_down_start overlapped active scale_up for "
+                    f"{group_name}:{rank}.",
+                    rec,
+                )
+            self.scaling_down_slots.add((group_name, rank))
+
+    def _on_scale_down_end(self, idx: int, rec: dict[str, Any]) -> None:
+        group_name = rec.get("group_name")
+        removed = list(rec.get("ranks") or [])
+        remaining = rec.get("remaining_ranks")
+        if remaining is not None:
+            overlap = sorted(set(removed) & set(remaining))
+            if overlap:
+                self._fail(
+                    "SD-1",
+                    idx,
+                    f"scale_down_end for {group_name} left removed ranks "
+                    f"{overlap} in remaining_ranks={remaining}.",
+                    rec,
+                )
+        for rank in removed:
+            self.scaling_down_slots.discard((group_name, rank))
+
+    def _on_scale_down_rollback(self, idx: int, rec: dict[str, Any]) -> None:
+        del idx
+        group_name = rec.get("group_name")
+        for rank in rec.get("ranks") or []:
+            self.scaling_down_slots.discard((group_name, rank))
+
+    def _on_scale_up_start(self, idx: int, rec: dict[str, Any]) -> None:
+        group_name = rec.get("group_name")
+        for node_rank in rec.get("target_node_ranks") or []:
+            node_state = self.nodes.get(node_rank)
+            if node_state is not None and not node_state.alive:
+                self._fail(
+                    "SU-1",
+                    idx,
+                    f"scale_up_start for {group_name} targeted dead node {node_rank}.",
+                    rec,
+                )
+        for rank in rec.get("ranks") or []:
+            if (group_name, rank) in self.scaling_down_slots:
+                self._fail(
+                    "T5",
+                    idx,
+                    f"scale_up_start overlapped active scale_down for "
+                    f"{group_name}:{rank}.",
+                    rec,
+                )
+            self.scaling_up_slots.add((group_name, rank))
+
+    def _on_scale_up_end(self, idx: int, rec: dict[str, Any]) -> None:
+        group_name = rec.get("group_name")
+        added = list(rec.get("ranks") or [])
+        active_ranks = rec.get("active_ranks")
+        if active_ranks is not None:
+            missing = sorted(set(added) - set(active_ranks))
+            if missing:
+                self._fail(
+                    "SU-1",
+                    idx,
+                    f"scale_up_end for {group_name} missing launched ranks "
+                    f"{missing} from active_ranks={active_ranks}.",
+                    rec,
+                )
+        for rank in added:
+            self.scaling_up_slots.discard((group_name, rank))
+
+    def _on_scale_up_rollback(self, idx: int, rec: dict[str, Any]) -> None:
+        del idx
+        group_name = rec.get("group_name")
+        for rank in rec.get("ranks") or []:
+            self.scaling_up_slots.discard((group_name, rank))
+
+    # --- API contract actions: NT-* / T6 (NodeProbe) ---
+
+    def _on_topology_snapshot(self, idx: int, rec: dict[str, Any]) -> None:
+        nodes = rec.get("nodes") or []
+        seen_hw_in_snapshot: dict[int, int] = {}
+        snapshot_ranks: set[int] = set()
+        for node in nodes:
+            ray_id = node.get("ray_id")
+            node_rank = node.get("node_rank")
+            alive = bool(node.get("alive", True))
+            hw_ranks = list(node.get("local_hardware_ranks") or [])
+            if node_rank is None:
+                continue
+            snapshot_ranks.add(node_rank)
+            for hw in hw_ranks:
+                if hw in seen_hw_in_snapshot:
+                    self._fail(
+                        "T6",
+                        idx,
+                        f"Hardware rank {hw} aliased across node {seen_hw_in_snapshot[hw]} "
+                        f"and node {node_rank}.",
+                        rec,
+                    )
+                seen_hw_in_snapshot[hw] = node_rank
+            if ray_id and alive:
+                if (
+                    ray_id in self.seen_ray_rank
+                    and self.seen_ray_rank[ray_id] != node_rank
+                ):
+                    self._fail(
+                        "T6",
+                        idx,
+                        f"Surviving node {ray_id} shifted node_rank from "
+                        f"{self.seen_ray_rank[ray_id]} to {node_rank}.",
+                        rec,
+                    )
+                if (
+                    ray_id in self.seen_ray_hw
+                    and hw_ranks
+                    and self.seen_ray_hw[ray_id]
+                    and self.seen_ray_hw[ray_id] != hw_ranks
+                ):
+                    self._fail(
+                        "T6",
+                        idx,
+                        f"Surviving node {ray_id} shifted hardware ranks from "
+                        f"{self.seen_ray_hw[ray_id]} to {hw_ranks}.",
+                        rec,
+                    )
+                self.seen_ray_rank[ray_id] = node_rank
+                if hw_ranks:
+                    self.seen_ray_hw[ray_id] = hw_ranks
+            if hw_ranks:
+                if (
+                    node_rank in self.seen_rank_hw
+                    and self.seen_rank_hw[node_rank] != hw_ranks
+                ):
+                    self._fail(
+                        "T6",
+                        idx,
+                        f"Node rank {node_rank} shifted hardware ranks from "
+                        f"{self.seen_rank_hw[node_rank]} to {hw_ranks}.",
+                        rec,
+                    )
+                self.seen_rank_hw[node_rank] = hw_ranks
+            self.nodes[node_rank] = NodeSlotState(
+                node_rank=node_rank,
+                ray_id=str(ray_id or ""),
+                alive=alive,
+                hw_ranks=hw_ranks,
+            )
+
+        missing_ranks = self.seen_node_ranks - snapshot_ranks
+        if missing_ranks and snapshot_ranks:
+            self._fail(
+                "T6",
+                idx,
+                f"Previously allocated node slots disappeared from topology snapshot: "
+                f"{sorted(missing_ranks)}.",
+                rec,
+            )
+        self.seen_node_ranks.update(snapshot_ranks)
+
+    _EVENT_HANDLERS: dict[
+        str, Callable[["SchedulerSpec", int, dict[str, Any]], None]
+    ] = {
+        "worker_register": _on_worker_register,
+        "worker_update_accepted": _on_worker_update_accepted,
+        "worker_unregister": _on_worker_unregister,
+        "cmd_register_worker": _on_cmd_register_worker,
+        "cmd_enqueued": _on_cmd_enqueued,
+        "cmd_response": _on_cmd_response,
+        "cmd_cleanup": _on_cmd_cleanup,
+        "cmd_failed_on_unregister": _on_cmd_failed_on_unregister,
+        "cmd_unregister_worker": _on_cmd_unregister_worker,
+        "coll_group_register": _on_coll_group_register,
+        "coll_group_unregister": _on_coll_epoch_strict_advance,
+        "coll_epoch_advance": _on_coll_epoch_strict_advance,
+        "coll_port_set": _on_coll_port_set,
+        "pg_oob_abort": _on_pg_oob_abort,
+        "pg_reset_complete": _on_pg_reset_complete,
+        "pg_init_complete": _on_pg_init_complete,
+        "scale_down_start": _on_scale_down_start,
+        "scale_down_end": _on_scale_down_end,
+        "scale_down_rollback": _on_scale_down_rollback,
+        "scale_up_start": _on_scale_up_start,
+        "scale_up_end": _on_scale_up_end,
+        "scale_up_rollback": _on_scale_up_rollback,
+        "topology_snapshot": _on_topology_snapshot,
+    }
+
     def step(
         self, rec: dict[str, Any], index: int | None = None
     ) -> list[SpecViolation]:
@@ -145,365 +577,9 @@ class SchedulerSpec:
         idx = self._event_count if index is None else index
         self._event_count += 1
         before = len(self.violations)
-        event = rec.get("event")
-
-        if event == "worker_register":
-            addr = rec.get("addr")
-            uid = rec.get("unique_id")
-            if addr is not None and uid is not None:
-                if uid in self.wm_dead_uids:
-                    self._fail(
-                        "T1",
-                        idx,
-                        f"Dead incarnation {uid} re-registered at {addr}.",
-                        rec,
-                    )
-                elif (
-                    uid in self.wm_seen_uids.get(addr, set())
-                    and self.wm_active_uid.get(addr) != uid
-                ):
-                    self._fail(
-                        "T1",
-                        idx,
-                        f"Stale incarnation {uid} re-registered at {addr} "
-                        f"(active={self.wm_active_uid.get(addr)}).",
-                        rec,
-                    )
-                self.wm_active_uid[addr] = uid
-                self.wm_seen_uids.setdefault(addr, set()).add(uid)
-
-        elif event == "worker_update_accepted":
-            addr = rec.get("addr")
-            uid = rec.get("unique_id")
-            if addr is not None and uid is not None:
-                if uid in self.wm_dead_uids:
-                    self._fail(
-                        "T1",
-                        idx,
-                        f"Dead incarnation {uid} accepted update_worker_info at {addr}.",
-                        rec,
-                    )
-                active = self.wm_active_uid.get(addr)
-                if active is not None and active != uid:
-                    self._fail(
-                        "T1",
-                        idx,
-                        f"Stale incarnation {uid} overwrote active {active} at {addr}.",
-                        rec,
-                    )
-
-        elif event == "worker_unregister":
-            addr = rec.get("addr")
-            uid = rec.get("unique_id")
-            if uid is not None:
-                self.wm_dead_uids.add(uid)
-                if addr is not None and self.wm_active_uid.get(addr) == uid:
-                    self.wm_active_uid.pop(addr, None)
-
-        elif event == "cmd_register_worker":
-            addr = rec.get("addr")
-            uid = rec.get("unique_id")
-            if addr is not None and uid is not None:
-                if uid in self.cmd_dead_uids:
-                    self._fail(
-                        "T2",
-                        idx,
-                        f"CommandManager re-registered dead incarnation {uid} at {addr}.",
-                        rec,
-                    )
-                self.cmd_active_uid[addr] = uid
-
-        elif event == "cmd_enqueued":
-            addr = rec.get("addr")
-            req_id = rec.get("req_id")
-            target_uid = rec.get("target_unique_id")
-            no_return = rec.get("no_return", False)
-            if addr is not None and target_uid is not None:
-                if target_uid in self.cmd_dead_uids:
-                    self._fail(
-                        "T2",
-                        idx,
-                        f"Command {req_id} enqueued for dead incarnation {target_uid} at {addr}.",
-                        rec,
-                    )
-                active = self.cmd_active_uid.get(addr)
-                if active is not None and active != target_uid:
-                    self._fail(
-                        "T2",
-                        idx,
-                        f"Command {req_id} enqueued for stale incarnation {target_uid} "
-                        f"at {addr} (active={active}).",
-                        rec,
-                    )
-            if addr is not None and not no_return and req_id is not None:
-                self.cmd_pending_reqs.setdefault(addr, set()).add(req_id)
-
-        elif event == "cmd_response":
-            addr = rec.get("addr")
-            req_id = rec.get("req_id")
-            if addr is not None and req_id is not None:
-                self.cmd_pending_reqs.get(addr, set()).discard(req_id)
-
-        elif event == "cmd_failed_on_unregister":
-            addr = rec.get("addr")
-            failed_ids = rec.get("failed_req_ids") or []
-            if addr is not None:
-                pending = self.cmd_pending_reqs.get(addr, set())
-                for req_id in failed_ids:
-                    pending.discard(req_id)
-
-        elif event == "cmd_unregister_worker":
-            addr = rec.get("addr")
-            uid = rec.get("unique_id")
-            failed_ids = rec.get("failed_req_ids") or []
-            if addr is not None:
-                pending = self.cmd_pending_reqs.get(addr, set())
-                for req_id in failed_ids:
-                    pending.discard(req_id)
-                if pending:
-                    self._fail(
-                        "T2",
-                        idx,
-                        f"Unregistering {addr} left unresolved pending command requests: "
-                        f"{sorted(pending)}.",
-                        rec,
-                    )
-                self.cmd_pending_reqs.pop(addr, None)
-                if uid is not None:
-                    self.cmd_dead_uids.add(uid)
-                    if self.cmd_active_uid.get(addr) == uid:
-                        self.cmd_active_uid.pop(addr, None)
-
-        elif event == "coll_group_register":
-            pg_name = rec.get("pg_name")
-            epoch = rec.get("epoch")
-            if pg_name is not None and epoch is not None:
-                prev = self.coll_epoch.get(pg_name)
-                if prev is not None and epoch < prev:
-                    self._fail(
-                        "T3",
-                        idx,
-                        f"Collective group {pg_name} epoch regressed from {prev} to {epoch}.",
-                        rec,
-                    )
-                if prev is not None and epoch != prev:
-                    self.coll_port_by_epoch.pop(pg_name, None)
-                self.coll_epoch[pg_name] = epoch
-
-        elif event in ("coll_group_unregister", "coll_epoch_advance"):
-            pg_name = rec.get("pg_name")
-            new_epoch = rec.get("new_epoch")
-            if pg_name is not None and new_epoch is not None:
-                prev = self.coll_epoch.get(pg_name)
-                if prev is not None and new_epoch <= prev:
-                    self._fail(
-                        "T3",
-                        idx,
-                        f"Collective group {pg_name} failed to strictly advance epoch "
-                        f"(prev={prev}, new={new_epoch}).",
-                        rec,
-                    )
-                self.coll_epoch[pg_name] = new_epoch
-                self.coll_port_by_epoch.pop(pg_name, None)
-
-        elif event == "coll_port_set":
-            pg_name = rec.get("pg_name")
-            epoch = rec.get("epoch")
-            port = rec.get("port")
-            if pg_name is not None and epoch is not None:
-                active_epoch = self.coll_epoch.get(pg_name, 0)
-                if epoch != active_epoch:
-                    self._fail(
-                        "T3",
-                        idx,
-                        f"Master port set for {pg_name} at stale epoch {epoch} "
-                        f"(active={active_epoch}).",
-                        rec,
-                    )
-                elif port is not None:
-                    self.coll_port_by_epoch[pg_name] = (epoch, port)
-
-        elif event == "pg_oob_abort":
-            key = (rec.get("worker_addr", ""), rec.get("pg_name", ""))
-            link = self.links.setdefault(key, LinkState())
-            link.aborted_pending_reset = True
-
-        elif event == "pg_reset_complete":
-            key = (rec.get("worker_addr", ""), rec.get("pg_name", ""))
-            link = self.links.setdefault(key, LinkState())
-            link.aborted_pending_reset = False
-
-        elif event == "pg_init_complete":
-            key = (rec.get("worker_addr", ""), rec.get("pg_name", ""))
-            epoch = rec.get("epoch")
-            link = self.links.setdefault(key, LinkState())
-            if link.aborted_pending_reset:
-                self._fail(
-                    "T4",
-                    idx,
-                    f"Worker {key[0]} initialized PG {key[1]} before completing reset "
-                    f"after OOB abort.",
-                    rec,
-                )
-            if epoch is not None:
-                if link.last_init_epoch is not None and epoch <= link.last_init_epoch:
-                    self._fail(
-                        "T4",
-                        idx,
-                        f"Worker {key[0]} re-initialized PG {key[1]} without strictly "
-                        f"advancing epoch (prev={link.last_init_epoch}, new={epoch}).",
-                        rec,
-                    )
-                link.last_init_epoch = epoch
-
-        elif event == "scale_down_start":
-            group_name = rec.get("group_name")
-            for rank in rec.get("ranks") or []:
-                self.scaling_down_slots.add((group_name, rank))
-
-        elif event == "scale_down_end":
-            group_name = rec.get("group_name")
-            removed = list(rec.get("ranks") or [])
-            remaining = rec.get("remaining_ranks")
-            if remaining is not None:
-                overlap = sorted(set(removed) & set(remaining))
-                if overlap:
-                    self._fail(
-                        "SD-1",
-                        idx,
-                        f"scale_down_end for {group_name} left removed ranks "
-                        f"{overlap} in remaining_ranks={remaining}.",
-                        rec,
-                    )
-            for rank in removed:
-                self.scaling_down_slots.discard((group_name, rank))
-
-        elif event == "scale_up_start":
-            group_name = rec.get("group_name")
-            target_node_ranks = rec.get("target_node_ranks") or []
-            for node_rank in target_node_ranks:
-                node_state = self.nodes.get(node_rank)
-                if node_state is not None and not node_state.alive:
-                    self._fail(
-                        "SU-1",
-                        idx,
-                        f"scale_up_start for {group_name} targeted dead node {node_rank}.",
-                        rec,
-                    )
-            for rank in rec.get("ranks") or []:
-                if (group_name, rank) in self.scaling_down_slots:
-                    self._fail(
-                        "T5",
-                        idx,
-                        f"scale_up_start overlapped active scale_down for "
-                        f"{group_name}:{rank}.",
-                        rec,
-                    )
-                self.scaling_up_slots.add((group_name, rank))
-
-        elif event == "scale_up_end":
-            group_name = rec.get("group_name")
-            added = list(rec.get("ranks") or [])
-            active_ranks = rec.get("active_ranks")
-            if active_ranks is not None:
-                missing = sorted(set(added) - set(active_ranks))
-                if missing:
-                    self._fail(
-                        "SU-1",
-                        idx,
-                        f"scale_up_end for {group_name} missing launched ranks "
-                        f"{missing} from active_ranks={active_ranks}.",
-                        rec,
-                    )
-            for rank in added:
-                self.scaling_up_slots.discard((group_name, rank))
-
-        elif event == "scale_up_rollback":
-            group_name = rec.get("group_name")
-            for rank in rec.get("ranks") or []:
-                self.scaling_up_slots.discard((group_name, rank))
-
-        elif event == "topology_snapshot":
-            nodes = rec.get("nodes") or []
-            seen_hw_in_snapshot: dict[int, int] = {}
-            snapshot_ranks: set[int] = set()
-            for node in nodes:
-                ray_id = node.get("ray_id")
-                node_rank = node.get("node_rank")
-                alive = bool(node.get("alive", True))
-                hw_ranks = list(node.get("local_hardware_ranks") or [])
-                if node_rank is None:
-                    continue
-                snapshot_ranks.add(node_rank)
-                for hw in hw_ranks:
-                    if hw in seen_hw_in_snapshot:
-                        self._fail(
-                            "T6",
-                            idx,
-                            f"Hardware rank {hw} aliased across node {seen_hw_in_snapshot[hw]} "
-                            f"and node {node_rank}.",
-                            rec,
-                        )
-                    seen_hw_in_snapshot[hw] = node_rank
-                if ray_id and alive:
-                    if (
-                        ray_id in self.seen_ray_rank
-                        and self.seen_ray_rank[ray_id] != node_rank
-                    ):
-                        self._fail(
-                            "T6",
-                            idx,
-                            f"Surviving node {ray_id} shifted node_rank from "
-                            f"{self.seen_ray_rank[ray_id]} to {node_rank}.",
-                            rec,
-                        )
-                    if (
-                        ray_id in self.seen_ray_hw
-                        and hw_ranks
-                        and self.seen_ray_hw[ray_id]
-                        and self.seen_ray_hw[ray_id] != hw_ranks
-                    ):
-                        self._fail(
-                            "T6",
-                            idx,
-                            f"Surviving node {ray_id} shifted hardware ranks from "
-                            f"{self.seen_ray_hw[ray_id]} to {hw_ranks}.",
-                            rec,
-                        )
-                    self.seen_ray_rank[ray_id] = node_rank
-                    if hw_ranks:
-                        self.seen_ray_hw[ray_id] = hw_ranks
-                if hw_ranks:
-                    if (
-                        node_rank in self.seen_rank_hw
-                        and self.seen_rank_hw[node_rank] != hw_ranks
-                    ):
-                        self._fail(
-                            "T6",
-                            idx,
-                            f"Node rank {node_rank} shifted hardware ranks from "
-                            f"{self.seen_rank_hw[node_rank]} to {hw_ranks}.",
-                            rec,
-                        )
-                    self.seen_rank_hw[node_rank] = hw_ranks
-                self.nodes[node_rank] = NodeSlotState(
-                    node_rank=node_rank,
-                    ray_id=str(ray_id or ""),
-                    alive=alive,
-                    hw_ranks=hw_ranks,
-                )
-
-            missing_ranks = self.seen_node_ranks - snapshot_ranks
-            if missing_ranks and snapshot_ranks:
-                self._fail(
-                    "T6",
-                    idx,
-                    f"Previously allocated node slots disappeared from topology snapshot: "
-                    f"{sorted(missing_ranks)}.",
-                    rec,
-                )
-            self.seen_node_ranks.update(snapshot_ranks)
-
+        handler = self._EVENT_HANDLERS.get(rec.get("event"))
+        if handler is not None:
+            handler(self, idx, rec)
         return self.violations[before:]
 
     def consume_trace_file(

@@ -5666,6 +5666,27 @@ class FailFastCollectiveWorker(Worker):
         self.recv_tensor(t, src_group_name=src_group, src_rank=src_rank, async_op=False)
         return float(t[0].item())
 
+    def recv_gpu_catch(self, src_group: str, src_rank: int):
+        dev = torch.device(
+            f"{self.torch_device_type}:{self.torch_platform.current_device()}"
+        )
+        t = torch.empty((1024,), dtype=torch.float32, device=dev)
+        t0 = time.monotonic()
+        try:
+            self.recv_tensor(
+                t, src_group_name=src_group, src_rank=src_rank, async_op=False
+            )
+            return ("returned", time.monotonic() - t0, float(t[0].item()))
+        except Exception as exc:
+            return ("raised", time.monotonic() - t0, type(exc).__name__, str(exc))
+
+    def has_handled_dead_peer(
+        self, peer_group: str, peer_rank: int, dead_unique_id: str
+    ) -> bool:
+        addr = WorkerAddress(peer_group, peer_rank)
+        with self._comm_lock:
+            return dead_unique_id in self._handled_dead_unique_ids.get(addr, set())
+
 
 class TestFaultIsolationAndRebuildContracts:
     """Real-process and contract tests for scaling, liveness, and collective rebuild."""
@@ -5733,9 +5754,13 @@ class TestFaultIsolationAndRebuildContracts:
             send_g.shutdown()
 
     def test_gpu_nccl_oob_abort_and_rebuild_after_peer_sigkill(self, cluster: Cluster):
-        """Out-of-band pg.abort unblocks GPU NCCL recv and allows clean rebuild on scale_up."""
+        """Out-of-band pg.abort raises MCProcessGroupError on GPU NCCL recv and allows rebuild."""
         if cluster.num_accelerators < 2:
             pytest.skip("Requires at least 2 accelerators")
+        if Worker.torch_device_type != "cuda" or not hasattr(
+            torch.distributed.ProcessGroupNCCL, "abort"
+        ):
+            pytest.skip("Requires CUDA/ROCm ProcessGroupNCCL.abort() support")
         from rlinf.scheduler import FlexiblePlacementStrategy
 
         recv_g = FailFastCollectiveWorker.create_group().launch(
@@ -5756,12 +5781,17 @@ class TestFaultIsolationAndRebuildContracts:
             assert s_w.wait()[0][0] == "returned"
 
             sender_pid = send_g.get_pid().wait()[0]
-            blk = recv_g.recv_gpu_val("gpu_oob_send", 0)
+            blk = recv_g.recv_gpu_catch("gpu_oob_send", 0)
             time.sleep(0.5)
             t_kill = time.monotonic()
             os.kill(sender_pid, signal.SIGKILL)
-            blk.wait()
-            assert time.monotonic() - t_kill < 10.0
+            res = blk.wait()[0]
+            dt = time.monotonic() - t_kill
+            assert res[0] == "raised", (
+                f"Expected MCProcessGroupError instead of silent tensor return, got {res}"
+            )
+            assert res[2] == "MCProcessGroupError"
+            assert dt < 10.0, f"Expected fast GPU NCCL abort <10s, took {dt:.2f}s"
 
             # Explicit scale_down + scale_up rebuilds NCCL PG cleanly on the same GPUs.
             send_g.scale_down([0], force=True)
@@ -5773,6 +5803,120 @@ class TestFaultIsolationAndRebuildContracts:
         finally:
             send_g.shutdown()
             recv_g.shutdown()
+
+    def test_update_state_and_wait_for_worker_up_fail_fast_on_dead_rank(
+        self, cluster: Cluster
+    ):
+        """update_state() and _wait_for_worker_up(probe_actors=False) fail fast on dead ranks."""
+        import ray
+
+        from rlinf.scheduler.manager import WorkerManager
+
+        grp = FailFastCollectiveWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name="dead_sync_grp",
+            failover=False,
+        )
+        try:
+            pid1 = grp.execute_on(1).get_pid().wait()[0]
+            os.kill(pid1, signal.SIGKILL)
+
+            wm = WorkerManager.get_proxy()
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                info = wm.get_worker_info(WorkerAddress("dead_sync_grp", 1))
+                if info is not None and not info.alive:
+                    break
+                time.sleep(0.05)
+            info = wm.get_worker_info(WorkerAddress("dead_sync_grp", 1))
+            assert info is not None and not info.alive
+
+            t0 = time.monotonic()
+            with pytest.raises(RuntimeError, match="not alive"):
+                grp.update_state()
+            assert time.monotonic() - t0 < 5.0
+
+            t1 = time.monotonic()
+            with pytest.raises(ray.exceptions.RayActorError):
+                grp._wait_for_worker_up(probe_actors=False)
+            assert time.monotonic() - t1 < 5.0
+        finally:
+            grp.shutdown()
+
+    def test_auto_recovery_flag_requires_both_restarts_and_func_retries(
+        self, cluster: Cluster
+    ):
+        """max_restarts > 0 with max_func_retries == 0 disables auto_recovery and fails fast."""
+        from rlinf.scheduler.manager import WorkerManager
+
+        recv_g = FailFastCollectiveWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name="half_ar_recv",
+        )
+        send_g = FailFastCollectiveWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name="half_ar_send",
+            max_restarts=2,
+            max_func_retries=0,
+            failover=False,
+        )
+        try:
+            wm = WorkerManager.get_proxy()
+            info = wm.get_worker_info(WorkerAddress("half_ar_send", 0))
+            assert info is not None and info.auto_recovery is False
+
+            r_w = recv_g.recv_obj_catch("half_ar_send", 0)
+            s_w = send_g.send_obj("half_ar_recv", 0, "ok")
+            assert r_w.wait()[0][0] == "returned"
+            s_w.wait()
+
+            sender_pid = send_g.get_pid().wait()[0]
+            blk = recv_g.recv_obj_catch("half_ar_send", 0)
+            time.sleep(0.3)
+            t_kill = time.monotonic()
+            os.kill(sender_pid, signal.SIGKILL)
+            res = blk.wait()[0]
+            assert res[0] == "raised" and res[2] == "MCProcessGroupError"
+            assert time.monotonic() - t_kill < 10.0
+        finally:
+            send_g.shutdown()
+            recv_g.shutdown()
+
+    def test_graceful_scale_down_waits_for_watchers(self, cluster: Cluster):
+        """Graceful scale_down(force=False) waits for concerned watchers to finish cleanup."""
+        from rlinf.scheduler.manager import WorkerManager
+
+        watcher_g = FailFastCollectiveWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name="graceful_watcher",
+        )
+        peer_g = FailFastCollectiveWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name="graceful_peer",
+            failover=False,
+        )
+        try:
+            r_w = watcher_g.recv_obj_catch("graceful_peer", 0)
+            s_w = peer_g.send_obj("graceful_watcher", 0, "hello")
+            assert r_w.wait()[0][0] == "returned"
+            s_w.wait()
+
+            wm = WorkerManager.get_proxy()
+            peer_info = wm.get_worker_info(WorkerAddress("graceful_peer", 0))
+            assert peer_info is not None and peer_info.unique_id
+
+            peer_g.scale_down([0], force=False)
+            assert watcher_g.has_handled_dead_peer(
+                "graceful_peer", 0, peer_info.unique_id
+            ).wait()[0]
+        finally:
+            peer_g.shutdown()
+            watcher_g.shutdown()
 
     def test_command_manager_wakes_waiter_and_fences_incarnation(self):
         """CommandManager immediately wakes waiters when target unregisters and rejects stale incarnations."""

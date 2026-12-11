@@ -421,20 +421,34 @@ class WorkerGroup(Generic[WorkerClsType]):
             # Fail fast if a worker we wait on has already died: WorkerManager will
             # never sync a dead actor, so otherwise we would poll forever. Probe
             # roughly once a second to avoid spamming the actors every 1 ms.
-            if expected_worker_handles and count % 1000 == 0:
-                probe_refs = [
-                    handle._is_ready.remote()
-                    for handle in expected_worker_handles.values()
-                ]
-                try:
-                    ray.get(probe_refs, timeout=Cluster.MANAGER_CALL_TIMEOUT_S)
-                except ray.exceptions.GetTimeoutError:
-                    pass
-                except ray.exceptions.RayActorError as error:
-                    raise ray.exceptions.RayActorError(
-                        f"Worker(s) in group {self._worker_group_name} died while "
-                        f"waiting to sync ranks {expected_ranks}: {error}"
-                    ) from error
+            if count % 1000 == 0:
+                if expected_worker_handles:
+                    probe_refs = [
+                        handle._is_ready.remote()
+                        for handle in expected_worker_handles.values()
+                    ]
+                    try:
+                        ray.get(probe_refs, timeout=Cluster.MANAGER_CALL_TIMEOUT_S)
+                    except ray.exceptions.GetTimeoutError:
+                        pass
+                    except ray.exceptions.RayActorError as error:
+                        raise ray.exceptions.RayActorError(
+                            f"Worker(s) in group {self._worker_group_name} died while "
+                            f"waiting to sync ranks {expected_ranks}: {error}"
+                        ) from error
+                elif expected_actor_names:
+                    for rank, actor_name in expected_actor_names.items():
+                        info = worker_manager.get_worker_info(
+                            WorkerAddress(self._worker_group_name, rank)
+                        )
+                        if (info is not None and not info.alive) or (
+                            ray.is_initialized()
+                            and not Worker.check_worker_alive(actor_name)
+                        ):
+                            raise ray.exceptions.RayActorError(
+                                f"Worker {actor_name} in group {self._worker_group_name} "
+                                f"died while waiting to sync ranks {expected_ranks}."
+                            )
 
             time.sleep(0.001)
             count += 1
@@ -747,28 +761,39 @@ class WorkerGroup(Generic[WorkerClsType]):
                 may be busy running in-flight functions.
         """
         with self._membership_lock:
+            sorted_ranks = sorted(ranks)
             emit_scheduler_trace(
                 "scale_down_start",
                 group_name=self._worker_group_name,
-                ranks=sorted(ranks),
+                ranks=sorted_ranks,
                 force=force,
             )
-            rank_set = set(ranks)
-            remaining_workers: list[WorkerGroup.WorkerRank] = []
-            for worker_info in self._workers:
-                if worker_info.rank in rank_set:
-                    self._shutdown_worker(worker_info, force=force)
-                else:
-                    remaining_workers.append(worker_info)
+            try:
+                rank_set = set(sorted_ranks)
+                remaining_workers: list[WorkerGroup.WorkerRank] = []
+                for worker_info in self._workers:
+                    if worker_info.rank in rank_set:
+                        self._shutdown_worker(worker_info, force=force)
+                    else:
+                        remaining_workers.append(worker_info)
 
-            self._workers = remaining_workers
-            if not force:
-                self.update_state()
-                self._wait_for_worker_up(probe_actors=False)
+                self._workers = remaining_workers
+                if not force:
+                    self.update_state()
+                    self._wait_for_worker_up(probe_actors=False)
+            except BaseException:
+                emit_scheduler_trace(
+                    "scale_down_rollback",
+                    group_name=self._worker_group_name,
+                    ranks=sorted_ranks,
+                    remaining_ranks=self._active_ranks(),
+                    force=force,
+                )
+                raise
             emit_scheduler_trace(
                 "scale_down_end",
                 group_name=self._worker_group_name,
-                ranks=sorted(ranks),
+                ranks=sorted_ranks,
                 remaining_ranks=self._active_ranks(),
                 force=force,
             )
@@ -867,7 +892,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         if not force and hasattr(worker_info.worker, "_shutdown"):
             try:
                 ray.get(
-                    worker_info.worker._shutdown.remote(),
+                    worker_info.worker._shutdown.remote(unregister=False),
                     timeout=self.SHUTDOWN_RPC_TIMEOUT_S,
                 )
             except ray.exceptions.GetTimeoutError:
@@ -877,6 +902,14 @@ class WorkerGroup(Generic[WorkerClsType]):
                 )
             except Exception:
                 pass
+
+        # Unregister BEFORE ray.kill() so the background liveness loop cannot
+        # race ahead with a fire-and-forget notification and bypass watcher wait.
+        notify_request = wm.unregister_worker(
+            worker_address,
+            unique_id=unique_id,
+            return_notify_request=True,
+        )
 
         ray.kill(worker_info.worker)
         start_time = time.monotonic()
@@ -899,9 +932,9 @@ class WorkerGroup(Generic[WorkerClsType]):
                 except Exception:
                     break
                 time.sleep(0.01)
-        self._unregister_worker(
-            worker_info.rank, unique_id=unique_id, wait_for_watchers=True
-        )
+        if isinstance(notify_request, tuple):
+            request_id, count = notify_request
+            Worker.wait_for_cmd_responses(request_id, count, timeout_s=5.0)
 
     def update_state(self, ranks: Optional[list[int]] = None):
         """Refresh worker-group state after membership changes.
@@ -932,14 +965,15 @@ class WorkerGroup(Generic[WorkerClsType]):
             ]
             target_unique_ids: dict[WorkerAddress, str | None] = {}
             if self._cluster is not None:
-                try:
-                    wm = WorkerManager.get_proxy()
-                    for addr in worker_addresses:
-                        info = wm.get_worker_info(addr)
-                        if info is not None and info.alive:
-                            target_unique_ids[addr] = info.unique_id
-                except Exception:
-                    target_unique_ids = {}
+                wm = WorkerManager.get_proxy()
+                for addr in worker_addresses:
+                    info = wm.get_worker_info(addr)
+                    if info is None or not info.alive:
+                        raise RuntimeError(
+                            f"update_state failed: target {addr.get_name()} is not alive "
+                            f"in group {self._worker_group_name}."
+                        )
+                    target_unique_ids[addr] = info.unique_id
             responses = Worker.dispatch_worker_cmd(
                 function_name="update_state",
                 worker_addresses=worker_addresses,
@@ -993,12 +1027,12 @@ class WorkerGroup(Generic[WorkerClsType]):
             self._wait_for_worker_up(expected_ranks=launched_ranks)
             self.update_state(None if sync_all_workers else launched_ranks)
         except Exception:
-            self._scale_down_if_active(launched_ranks, force=True)
             emit_scheduler_trace(
                 "scale_up_rollback",
                 group_name=self._worker_group_name,
                 ranks=list(launched_ranks),
             )
+            self._scale_down_if_active(launched_ranks, force=True)
             raise
 
     def _recover_failed_workers(self, failed_ranks: list[int]) -> list[int]:
@@ -1088,7 +1122,11 @@ class WorkerGroup(Generic[WorkerClsType]):
                 "LOCAL_ACCELERATOR_RANK": str(placement.local_accelerator_rank),
                 "NODE_LOCAL_RANK": str(placement.local_rank),
                 "NODE_LOCAL_WORLD_SIZE": str(placement.local_world_size),
-                "RLINF_AUTO_RECOVERY": "1" if self._max_restarts != 0 else "0",
+                "AUTO_RECOVERY": (
+                    "1"
+                    if (self._max_restarts != 0 and self._max_func_retries != 0)
+                    else "0"
+                ),
                 "RAY_ACTOR": str(1),
                 "CLUSTER_NAMESPACE": Cluster.NAMESPACE,
                 "CATCH_SYSTEM_FAILURE": "1"

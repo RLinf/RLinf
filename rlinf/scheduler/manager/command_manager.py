@@ -42,12 +42,11 @@ class CommandManager(Manager):
         async with self._lock:
             if unique_id is not None:
                 self._active_unique_ids[worker_address] = unique_id
-        if unique_id is not None:
-            emit_scheduler_trace(
-                "cmd_register_worker",
-                addr=worker_address.get_name(),
-                unique_id=unique_id,
-            )
+                emit_scheduler_trace(
+                    "cmd_register_worker",
+                    addr=worker_address.get_name(),
+                    unique_id=unique_id,
+                )
 
     def _get_request_queue(self, worker_address: WorkerAddress) -> asyncio.Queue[Any]:
         """Return the request queue for the given worker."""
@@ -102,39 +101,34 @@ class CommandManager(Manager):
                     (cmd.id, cmd.function_name)
                 )
 
+            if rejected_response is not None or (
+                queue is None and target_unique_id is not None
+            ):
+                emit_scheduler_trace(
+                    "cmd_rejected",
+                    addr=worker_address.get_name(),
+                    req_id=cmd.id,
+                    target_unique_id=target_unique_id,
+                    active_unique_id=current_uid,
+                    no_return=cmd.no_return,
+                    function_name=cmd.function_name,
+                )
+            elif queue is not None:
+                emit_scheduler_trace(
+                    "cmd_enqueued",
+                    addr=worker_address.get_name(),
+                    req_id=cmd.id,
+                    target_unique_id=target_unique_id,
+                    no_return=cmd.no_return,
+                    function_name=cmd.function_name,
+                )
+
         if rejected_response is not None:
-            emit_scheduler_trace(
-                "cmd_rejected",
-                addr=worker_address.get_name(),
-                req_id=cmd.id,
-                target_unique_id=target_unique_id,
-                active_unique_id=current_uid,
-                no_return=cmd.no_return,
-                function_name=cmd.function_name,
-            )
             resp_queue, response = rejected_response
             await resp_queue.put(response)
             return
         if queue is not None:
-            emit_scheduler_trace(
-                "cmd_enqueued",
-                addr=worker_address.get_name(),
-                req_id=cmd.id,
-                target_unique_id=target_unique_id,
-                no_return=cmd.no_return,
-                function_name=cmd.function_name,
-            )
             await queue.put(cmd)
-        elif target_unique_id is not None:
-            emit_scheduler_trace(
-                "cmd_rejected",
-                addr=worker_address.get_name(),
-                req_id=cmd.id,
-                target_unique_id=target_unique_id,
-                active_unique_id=current_uid,
-                no_return=cmd.no_return,
-                function_name=cmd.function_name,
-            )
 
     async def get_command(
         self, worker_address: WorkerAddress, nowait: bool = False
@@ -170,13 +164,13 @@ class CommandManager(Manager):
                         if not pending:
                             self._pending_targets_map.pop(addr, None)
                         break
+            emit_scheduler_trace(
+                "cmd_response",
+                req_id=request_id,
+                addr=resp_addr_name,
+                success=response.success,
+            )
         await queue.put(response)
-        emit_scheduler_trace(
-            "cmd_response",
-            req_id=request_id,
-            addr=resp_addr_name,
-            success=response.success,
-        )
 
     async def get_response(self, request_id: str, nowait: bool = False) -> Any:
         """Pop one response for the specified request id."""
@@ -197,12 +191,21 @@ class CommandManager(Manager):
         async with self._lock:
             self._response_queue_map.pop(request_id, None)
             self._request_owner_map.pop(request_id, None)
+            cleaned_addrs: list[str] = []
             for addr, pending in list(self._pending_targets_map.items()):
                 remaining = [entry for entry in pending if entry[0] != request_id]
+                if len(remaining) != len(pending):
+                    cleaned_addrs.append(addr.get_name())
                 if remaining:
                     self._pending_targets_map[addr] = remaining
                 else:
                     self._pending_targets_map.pop(addr, None)
+            if cleaned_addrs:
+                emit_scheduler_trace(
+                    "cmd_cleanup",
+                    req_id=request_id,
+                    addrs=cleaned_addrs,
+                )
 
     async def unregister_worker(
         self, worker_address: WorkerAddress, unique_id: Optional[str] = None
@@ -249,18 +252,18 @@ class CommandManager(Manager):
                 self._response_queue_map.pop(request_id, None)
                 self._request_owner_map.pop(request_id, None)
 
-        if failure_notifications:
+            if failure_notifications:
+                emit_scheduler_trace(
+                    "cmd_failed_on_unregister",
+                    addr=worker_address.get_name(),
+                    unique_id=unique_id,
+                    failed_req_ids=[resp.id for _, resp in failure_notifications],
+                )
             emit_scheduler_trace(
-                "cmd_failed_on_unregister",
+                "cmd_unregister_worker",
                 addr=worker_address.get_name(),
                 unique_id=unique_id,
                 failed_req_ids=[resp.id for _, resp in failure_notifications],
             )
-        emit_scheduler_trace(
-            "cmd_unregister_worker",
-            addr=worker_address.get_name(),
-            unique_id=unique_id,
-            failed_req_ids=[resp.id for _, resp in failure_notifications],
-        )
         for resp_queue, response in failure_notifications:
             await resp_queue.put(response)
