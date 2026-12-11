@@ -4248,6 +4248,7 @@ class TestRendezvousAbortEscape:
         group._collective._worker_manager = mock.Mock()
         group._aborted_event = threading.Event()
         group._reset_lock = threading.Lock()
+        group._state_trace_lock = threading.Lock()
         group._queue_lock = threading.Lock()
         group._shut_down = False
         group._resetting_count = 0

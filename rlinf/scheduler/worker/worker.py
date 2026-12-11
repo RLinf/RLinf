@@ -2564,7 +2564,7 @@ class Worker(metaclass=WorkerMeta):
                         if current_epoch == initialized_epoch and mc_aborted:
                             try:
                                 self._collective._coll_manager.advance_collective_group_epoch(
-                                    group_name
+                                    group_name, expected_epoch=initialized_epoch
                                 )
                             except Exception:
                                 pass

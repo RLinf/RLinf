@@ -792,13 +792,14 @@ class AsyncChannelWork(AsyncWork):
                 return
             if self._on_retry is not None:
                 self._on_retry()
-            if self._future.done():
-                return
-            emit_scheduler_trace(
-                "ch_work_retry",
-                channel_key=self._channel_key,
-                work_id=self._work_id,
-            )
+            with AsyncChannelWork.lock:
+                if self._future.done():
+                    return
+                emit_scheduler_trace(
+                    "ch_work_retry",
+                    channel_key=self._channel_key,
+                    work_id=self._work_id,
+                )
             self._execute()
         except Exception as retry_error:
             self._settle_exception(retry_error)

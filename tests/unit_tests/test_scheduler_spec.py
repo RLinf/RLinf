@@ -1481,6 +1481,7 @@ class TestSchedulerRuntimeVerification:
                 res._failed_ranks = set()
                 res._resolved_ranks = set()
                 res._terminal_ranks = set()
+                res._cancelled_ranks = set()
                 res._replay_condition = threading.Condition(res._state_lock)
                 active = set(self.wg._active_ranks())
                 res._ranks_waiting_for_replay = {
@@ -3999,6 +4000,7 @@ class TestSchedulerRuntimeVerification:
         res._failed_ranks = {0}
         res._resolved_ranks = set()
         res._terminal_ranks = set()
+        res._cancelled_ranks = set()
         res._wait_done = False
         res._schedule_on_ranks = lambda ranks: {r: f"ref-{r}" for r in ranks}
         wg._register_inflight_result(res)
@@ -4467,6 +4469,7 @@ class TestSchedulerRuntimeVerification:
             # New incarnation registers before unregister_worker(uid-1) ran.
             await cm.register_worker(addr, "uid-2", generation=2)
             assert "req-owned-by-sup" not in cm._request_owner_map
+            assert peer not in cm._pending_targets_map
             resp = await asyncio.wait_for(cm.get_response("req-sup-1"), timeout=1.0)
             assert resp.success is False
             assert "superseded" in resp.error
@@ -4579,6 +4582,37 @@ class TestSchedulerRuntimeVerification:
         assert cancel_calls[0] == 2
         assert removed_log == [[0]]
         assert 0 in wg._cancelled_recovery_ranks
+
+        # Concurrent eviction of rank 0 between scale_down pre-validation and
+        # _membership_lock must NOT raise ValueError; sibling rank 1 still scales down.
+        wg_ev = WorkerGroup(Worker, (), {})
+        wg_ev._worker_group_name = "wg_evict_mid_sd"
+        wg_ev._workers = [
+            WorkerGroup.WorkerRank(mock.Mock(name="a0"), 0),
+            WorkerGroup.WorkerRank(mock.Mock(name="a1"), 1),
+        ]
+        wg_ev.sync_worker_state = mock.Mock(return_value=[])
+        ev_removed: list[list[int]] = []
+        wg_ev._scale_down_impl = lambda ranks, force=False: (
+            ev_removed.append(list(ranks)),
+            setattr(
+                wg_ev,
+                "_workers",
+                [w for w in wg_ev._workers if w.rank not in ranks],
+            ),
+        )
+        orig_ev_cancel = wg_ev._cancel_and_wait_recovery
+
+        def _cancel_and_evict_rank0(ranks):
+            res = orig_ev_cancel(ranks)
+            # Simulate concurrent crash eviction of rank 0 before _membership_lock.
+            wg_ev._workers = [w for w in wg_ev._workers if w.rank != 0]
+            return res
+
+        wg_ev._cancel_and_wait_recovery = _cancel_and_evict_rank0
+        wg_ev.scale_down([0, 1], force=True)
+        assert ev_removed == [[1]]
+        assert wg_ev._workers == []
 
         # Active call cancelled by scale_down(force=True) followed by scale_up
         # must fail terminally rather than replaying onto the new scale_up actor.

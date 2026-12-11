@@ -973,7 +973,7 @@ class WorkerGroup(Generic[WorkerClsType]):
                     f"Trying to scale down non-existing ranks {invalid_ranks} in group {self._worker_group_name}. Active ranks: {pre_active}."
                 )
         cancelled_pending: set[int] = set()
-        seen_ranks: set[int] = set()
+        seen_ranks: set[int] = set(known_ranks)
         while True:
             cancelled_pending |= self._cancel_and_wait_recovery(ranks)
             with self._membership_lock:

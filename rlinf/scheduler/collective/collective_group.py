@@ -1901,7 +1901,8 @@ class CollectiveGroup:
                     f"Collective group {self._group_name} found with workers: {[worker.get_name() for worker in self._worker_addresses]}"
                 )
 
-            self._group_info = group_info
+            with self._state_trace_lock:
+                self._group_info = group_info
 
         if self._mc_group is None:
             self._rank = -1
@@ -1913,12 +1914,14 @@ class CollectiveGroup:
 
             from .multi_channel_pg import MultiChannelProcessGroup
 
-            self._mc_group: MultiChannelProcessGroup = MultiChannelProcessGroup(
+            new_mc_group = MultiChannelProcessGroup(
                 cur_rank=self._rank,
                 num_channels=CollectiveGroup.POOL_SIZE,
                 group_info=self._group_info,
                 logger=self._logger,
             )
+            with self._state_trace_lock:
+                self._mc_group: MultiChannelProcessGroup = new_mc_group
 
     def abort_local(self, reason: str) -> None:
         """Abort a locally stalled init or active process group without touching peer state."""
@@ -1933,24 +1936,23 @@ class CollectiveGroup:
         dead_unique_id: Optional[str] = None,
     ) -> bool:
         """Out-of-band abort to unblock stalled sync/async collectives without waiting on ``_comm_lock``."""
-        group_info = self._group_info
-        if group_info is None:
-            # Wake a sync retry holding Worker._comm_lock in _get_worker_info_safe
-            # or _get_group_info_safe so on_concerned_worker_death / update_state
-            # do not stall behind the 120s membership wait.
-            self._aborted_event.set()
-            return False
-        if dead_unique_id is not None:
-            matched = next(
-                (w for w in group_info.workers if w.address == dead_worker_address),
-                None,
-            )
-            if matched is None or (
-                matched.unique_id and matched.unique_id != dead_unique_id
-            ):
-                return False
-
         with self._state_trace_lock:
+            group_info = self._group_info
+            if group_info is None:
+                # Wake a sync retry holding Worker._comm_lock in _get_worker_info_safe
+                # or _get_group_info_safe so on_concerned_worker_death / update_state
+                # do not stall behind the 120s membership wait.
+                self._aborted_event.set()
+                return False
+            if dead_unique_id is not None:
+                matched = next(
+                    (w for w in group_info.workers if w.address == dead_worker_address),
+                    None,
+                )
+                if matched is None or (
+                    matched.unique_id and matched.unique_id != dead_unique_id
+                ):
+                    return False
             self._aborted_event.set()
             emit_scheduler_trace(
                 "pg_oob_abort",
@@ -1960,7 +1962,7 @@ class CollectiveGroup:
                 dead_unique_id=dead_unique_id,
                 epoch=self._initialized_epoch,
             )
-        mc_group = self._mc_group
+            mc_group = self._mc_group
         if mc_group is not None:
             mc_group.abort(reason=f"peer {dead_worker_address.get_name()} died")
         for sub_group in list(self._ipc_sub_groups.values()):
@@ -2093,30 +2095,36 @@ class CollectiveGroup:
                     tuple[str, CollectiveWorkQueue.WorkQueueItem]
                 ] = []
                 with self._lock:
-                    if self._mc_group is not None:
-                        self._mc_group.shutdown(peer_dead=peer_dead)
-                    self._mc_group = None
-                    self._group_info = None
-                    self._initialized_epoch = None
-                    sub_groups_to_reset.extend(self._ipc_sub_groups.values())
-                    sub_groups_to_reset.extend(
-                        sg for sg, _ in self._diff_dev_broadcast_sub_groups.values()
-                    )
-                    self._ipc_sub_groups.clear()
-                    self._diff_dev_broadcast_sub_groups.clear()
                     with self._state_trace_lock:
+                        stale_mc = self._mc_group
+                        self._mc_group = None
+                        self._group_info = None
+                        self._initialized_epoch = None
                         emit_scheduler_trace(
                             "pg_reset_complete",
                             pg_name=self._group_name,
                             worker_addr=self._cur_worker_address.get_name(),
                             peer_dead=peer_dead,
                         )
-                    with self._queue_lock:
-                        self._resetting_count -= 1
-                        resetting_decremented = True
-                        if recreate_queues and not self._shut_down:
-                            if self._resetting_count == 0:
+                        with self._queue_lock:
+                            self._resetting_count -= 1
+                            resetting_decremented = True
+                            if (
+                                recreate_queues
+                                and not self._shut_down
+                                and self._resetting_count == 0
+                            ):
                                 self._aborted_event.clear()
+                    if stale_mc is not None:
+                        stale_mc.shutdown(peer_dead=peer_dead)
+                    sub_groups_to_reset.extend(self._ipc_sub_groups.values())
+                    sub_groups_to_reset.extend(
+                        sg for sg, _ in self._diff_dev_broadcast_sub_groups.values()
+                    )
+                    self._ipc_sub_groups.clear()
+                    self._diff_dev_broadcast_sub_groups.clear()
+                    with self._queue_lock:
+                        if recreate_queues and not self._shut_down:
                             self._detached_work_queues = [
                                 (d, q)
                                 for d, q in self._detached_work_queues
@@ -2577,6 +2585,12 @@ class CollectiveGroup:
                             self._initialized_epoch = None
                             self._clear_abort_if_idle()
                             should_advance_epoch = True
+                        emit_scheduler_trace(
+                            "pg_reset_complete",
+                            pg_name=init_group_name,
+                            worker_addr=self._cur_worker_address.get_name(),
+                            peer_dead=True,
+                        )
                     else:
                         self._initialized_epoch = barrier_epoch
                         emit_scheduler_trace(
@@ -2597,12 +2611,6 @@ class CollectiveGroup:
                     mc_group.shutdown(peer_dead=True)
                 except Exception:
                     pass
-                emit_scheduler_trace(
-                    "pg_reset_complete",
-                    pg_name=init_group_name,
-                    worker_addr=self._cur_worker_address.get_name(),
-                    peer_dead=True,
-                )
                 raise MCProcessGroupError(
                     f"Collective group {init_group_name} was reset during "
                     "initialization; retrying"
