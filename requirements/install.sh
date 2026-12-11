@@ -1708,7 +1708,7 @@ for pkg in ("torch", "torchvision", "torchaudio", "torchcodec", "triton"):
     except md.PackageNotFoundError:
         continue
     if not has_torch_index and "+" in ver:
-        continue
+        ver = ver.split("+", 1)[0]
     print(f"{pkg}=={ver}")
 EOF
     if [ -s "$constraint_file" ]; then

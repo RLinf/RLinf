@@ -22,6 +22,10 @@ from dataclasses import dataclass
 
 from omegaconf import DictConfig
 
+from rlinf.config import (
+    AGENTIC_SESSION_TASK_TYPES,
+    EMBODIED_SESSION_TASK_TYPES,
+)
 from rlinf.data.schema.reasoning_requests import SeqGroupInfo
 from rlinf.scheduler.worker.worker import Worker
 from rlinf.utils.placement import (
@@ -306,11 +310,6 @@ def instance_ids_to_entry_process_ranks(dst, placement):
         for engine_id, rank_in_engine in dst
     ]
 
-
-from rlinf.config import (
-    AGENTIC_SESSION_TASK_TYPES,
-    EMBODIED_SESSION_TASK_TYPES,
-)
 
 SUPPORTED_LLM_ROLLOUT_BACKENDS = ["vllm", "sglang"]
 LLM_ROLLOUT_TASK_TYPES = (*AGENTIC_SESSION_TASK_TYPES, "reasoning_eval")

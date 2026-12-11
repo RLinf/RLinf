@@ -221,7 +221,7 @@ Cosmos3 监督微调
         - 7
         - 3 平移 + 3 axis-angle + 1 夹爪
 
-   训练时数据加载器在线将 7 维 LIBERO 动作转为 10 维 rot6d，并用动作统计文件 ``libero_native_frame_wise_relative_rot6d.json``\ （按 20 FPS 计算）做 quantile 归一化。如果使用 10 FPS 社区数据集，需重新计算对应的动作统计文件，并保证 SFT、RL 与评测使用一致的 ``action_normalization``\ （``quantile_rot``）和 ``action_stats_path``。
+   训练时数据加载器在线将 7 维 LIBERO 动作转为 10 维 rot6d，并用 ``cosmos-framework`` 内置的 ``libero_native_frame_wise_relative_rot6d.json``\ （按 20 FPS 计算）做 quantile 归一化。如果使用 10 FPS 社区数据集，需重新计算对应的动作统计文件，并在 RL 与评测配置中将 ``action_stats_path``\ （配合 ``action_normalization: quantile_rot``）指向同一份统计文件。
 
 .. _cosmos3-checkpoint-conversion:
 
@@ -305,7 +305,7 @@ Cosmos3-Nano 在 LIBERO 上完整的 5,000 步 SFT 损失曲线：
    * - 离线环境卡在 Hugging Face 下载
      - 预先将 ``Qwen/Qwen3-VL-8B-Instruct``、``Wan-AI/Wan2.2-TI2V-5B``\ （固定版本 ``Wan2.2_VAE.pth``）与 ``Wan-AI/Wan2.2-TI2V-5B-Diffusers``\ （VAE 文件）下载到 ``HF_HOME``，启动前导出 ``HF_HUB_OFFLINE=1`` 与 ``TRANSFORMERS_OFFLINE=1``。
    * - 动作异常或 loss 异常
-     - 核对 SFT 与评测两侧的 ``action_normalization``\ （``quantile_rot``）和 ``action_stats_path`` 是否一致。
+     - 核对 ``action_normalization``\ （``quantile_rot``）以及 RL 与评测配置的 ``action_stats_path`` 是否与 SFT 所用的动作统计一致。
 
 相关文档
 --------

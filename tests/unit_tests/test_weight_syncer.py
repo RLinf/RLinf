@@ -2676,9 +2676,7 @@ def _ensure_embodied_sglang_stubs(monkeypatch):
         ):
             _ensure_pkg(pkg)
 
-        sched_mod = types.ModuleType(
-            "sglang.multimodal_gen.runtime.managers.scheduler"
-        )
+        sched_mod = types.ModuleType("sglang.multimodal_gen.runtime.managers.scheduler")
 
         class _BaseScheduler:
             def __init__(self, *args, **kwargs):
@@ -2718,9 +2716,7 @@ def _ensure_embodied_sglang_stubs(monkeypatch):
         distributed.get_world_group = lambda: None
         monkeypatch.setitem(sys.modules, distributed.__name__, distributed)
 
-        loader_utils = types.ModuleType(
-            "sglang.multimodal_gen.runtime.loader.utils"
-        )
+        loader_utils = types.ModuleType("sglang.multimodal_gen.runtime.loader.utils")
 
         def _get_param_names_mapping(mapping):
             compiled = [
@@ -2741,9 +2737,7 @@ def _ensure_embodied_sglang_stubs(monkeypatch):
         loader_utils.get_param_names_mapping = _get_param_names_mapping
         monkeypatch.setitem(sys.modules, loader_utils.__name__, loader_utils)
 
-        launch_mod = types.ModuleType(
-            "sglang.multimodal_gen.runtime.launch_server"
-        )
+        launch_mod = types.ModuleType("sglang.multimodal_gen.runtime.launch_server")
         launch_mod.dispatch_launch = None
         monkeypatch.setitem(sys.modules, launch_mod.__name__, launch_mod)
 
@@ -5303,7 +5297,7 @@ def test_embodied_weight_sync_drains_buckets_on_resume_failure_and_polls_handles
     assert recv_log == ["recv:0:async=False", "recv:1:async=True", "wait:1"]
     assert scheduler._sync_failed and not scheduler._weights_ready
 
-    # Runner should surface an early rollout failure without deadlocking on actor.wait().
+    # Runner should surface an early rollout or actor failure without deadlocking on the peer.
     class _DoneHandle:
         def __init__(self, *, done: bool, err: Exception | None = None):
             self._done = done
@@ -5316,13 +5310,12 @@ def test_embodied_weight_sync_drains_buckets_on_resume_failure_and_polls_handles
             if self._err is not None:
                 raise self._err
 
-    reload_calls: list[str] = []
     runner = EmbodiedRunner.__new__(EmbodiedRunner)
     runner._session_rollout_offload = True
-    runner._session_server = None
+    runner.session_server = None
     runner.rollout = SimpleNamespace(
-        reload_model=lambda: (
-            reload_calls.append("reload") or _DoneHandle(done=True)
+        reload_model=lambda: (_ for _ in ()).throw(
+            AssertionError("update_rollout_weights must not call reload_model eagerly")
         ),
         sync_model_from_actor=lambda: _DoneHandle(
             done=True, err=RuntimeError("rollout sync boom")
@@ -5330,12 +5323,68 @@ def test_embodied_weight_sync_drains_buckets_on_resume_failure_and_polls_handles
     )
     runner.actor = SimpleNamespace(
         sync_model_to_rollout=lambda: _DoneHandle(
-            done=False, err=AssertionError("actor.wait must not block before rollout error")
+            done=False,
+            err=AssertionError("actor.wait must not block before rollout error"),
         )
     )
     with pytest.raises(RuntimeError, match="rollout sync boom"):
         runner.update_rollout_weights()
-    assert reload_calls == ["reload"]
+
+    runner.rollout = SimpleNamespace(
+        sync_model_from_actor=lambda: _DoneHandle(
+            done=False,
+            err=AssertionError("rollout.wait must not block before actor error"),
+        ),
+    )
+    runner.actor = SimpleNamespace(
+        sync_model_to_rollout=lambda: _DoneHandle(
+            done=True, err=RuntimeError("actor sync boom")
+        )
+    )
+    with pytest.raises(RuntimeError, match="actor sync boom"):
+        runner.update_rollout_weights()
+
+    # Multi-rank patch sync propagates peer resume failure before entering _sync_patch_weights.
+    patch_called = False
+    peer_scheduler = Scheduler.__new__(Scheduler)
+    peer_scheduler._rlinf_worker = object()
+    peer_scheduler.worker = SimpleNamespace(rank=0)
+    peer_scheduler.weight_syncer = object()
+    peer_scheduler._sync_failed = False
+    peer_scheduler._weights_ready = True
+    peer_scheduler._offloaded_modules = {}
+    peer_scheduler._is_offloaded = False
+
+    async def _fail_if_called():
+        nonlocal patch_called
+        patch_called = True
+        return 1
+
+    peer_scheduler._sync_patch_weights = _fail_if_called
+    monkeypatch.setattr(
+        distributed,
+        "get_world_group",
+        lambda: SimpleNamespace(world_size=2, cpu_group=object()),
+    )
+    gather_calls = 0
+
+    def _gather_peer_resume_fail(results, local, *, group):
+        nonlocal gather_calls
+        del group
+        gather_calls += 1
+        if gather_calls == 1:
+            assert local is None
+            results[:] = [None, "rank 1: RuntimeError: peer resume OOM"]
+        else:
+            results[:] = [local, (None, "rank 1: RuntimeError: peer resume OOM")]
+
+    monkeypatch.setattr(
+        torch.distributed, "all_gather_object", _gather_peer_resume_fail
+    )
+    with pytest.raises(RuntimeError, match="peer resume OOM"):
+        peer_scheduler.sync_hf_weight([SyncHFWeightInput()])
+    assert not patch_called
+    assert peer_scheduler._sync_failed and not peer_scheduler._weights_ready
 
 
 def test_send_hf_weights_gates_vlm_key_rewrite(monkeypatch):
@@ -5396,12 +5445,40 @@ def test_embodied_offload_preserves_cpu_resident_buffers(monkeypatch):
 
     _ensure_embodied_sglang_stubs(monkeypatch)
     from rlinf.hybrid_engines.sglang.common.embodied_scheduler import Scheduler
+    from rlinf.utils.pinned_offload import pinned_offload_context
+
+    class _FakeAccelTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data, fake_dev="cuda:0"):
+            tensor = torch.Tensor._make_subclass(cls, data.clone(), data.requires_grad)
+            tensor._fake_dev = torch.device(fake_dev)
+            return tensor
+
+        @property
+        def device(self):
+            return self._fake_dev
+
+        def to(self, device, *args, **kwargs):
+            del args, kwargs
+            return _FakeAccelTensor(
+                self.as_subclass(torch.Tensor), torch.device(device)
+            )
 
     class _MixedModule(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.register_buffer("accelerator_weight", torch.empty(2, device="meta"))
+            shared = _FakeAccelTensor(torch.tensor([3.0, 4.0]), "cuda:0")
+            self.child_a = torch.nn.Module()
+            self.child_b = torch.nn.Module()
+            self.child_a.register_buffer("shared", shared)
+            self.child_b.register_buffer("shared", shared)
             self.register_buffer("cpu_lut", torch.tensor([1.0, 2.0], device="cpu"))
+            self.register_buffer("meta_buf", torch.empty(2, device="meta"))
+
+    class _AllMetaModule(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("placeholder", torch.empty(2, device="meta"))
 
     monkeypatch.setattr(
         Worker,
@@ -5412,9 +5489,10 @@ def test_embodied_offload_preserves_cpu_resident_buffers(monkeypatch):
         ),
     )
     mixed = _MixedModule()
+    all_meta = _AllMetaModule()
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.worker = SimpleNamespace(
-        pipeline=SimpleNamespace(modules={"mixed": mixed})
+        pipeline=SimpleNamespace(modules={"mixed": mixed, "all_meta": all_meta})
     )
     scheduler._rlinf_worker = object()
     scheduler._offloaded_modules = {}
@@ -5423,14 +5501,29 @@ def test_embodied_offload_preserves_cpu_resident_buffers(monkeypatch):
     scheduler._sync_failed = False
 
     scheduler.release_memory_occupation()
-    assert mixed.accelerator_weight.device.type == "cpu"
+    assert "all_meta" not in scheduler._offloaded_modules
+    assert all_meta.placeholder.device.type == "meta"
+    assert mixed.meta_buf.device.type == "meta"
+    assert mixed.child_a.shared.device.type == "cpu"
+    assert mixed.child_b.shared.device.type == "cpu"
+    assert mixed.child_a.shared is mixed.child_b.shared
     assert mixed.cpu_lut.device.type == "cpu"
     torch.testing.assert_close(mixed.cpu_lut, torch.tensor([1.0, 2.0]))
 
     scheduler.resume_memory_occupation()
-    assert mixed.accelerator_weight.device.type == "meta"
+    assert mixed.child_a.shared.device == torch.device("cuda:0")
+    assert mixed.child_b.shared.device == torch.device("cuda:0")
+    assert mixed.child_a.shared is mixed.child_b.shared
+    assert mixed.child_a.shared.as_subclass(torch.Tensor).tolist() == [3.0, 4.0]
     assert mixed.cpu_lut.device.type == "cpu"
+    assert mixed.meta_buf.device.type == "meta"
     torch.testing.assert_close(mixed.cpu_lut, torch.tensor([1.0, 2.0]))
+
+    # pinned_offload_context must not invoke pin_memory + copy_ on meta tensors.
+    meta_t = torch.empty(2, device="meta")
+    with pinned_offload_context():
+        with pytest.raises(NotImplementedError, match="Cannot copy out of meta tensor"):
+            meta_t.to("cpu")
 
 
 def test_embodied_create_app_merges_custom_adapter_allowed_paths(monkeypatch):

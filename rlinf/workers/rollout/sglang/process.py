@@ -99,8 +99,6 @@ def _apply_embodied_keep_alive_from_env() -> None:
     if keep_alive <= 0:
         return
 
-    import functools
-
     import uvicorn
 
     orig_run = getattr(uvicorn.run, "_rlinf_orig_run", uvicorn.run)

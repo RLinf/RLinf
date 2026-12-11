@@ -355,11 +355,13 @@ class SGLangWorker(Worker):
         self.log_on_first_rank(f"{server_args=}")
         return dataclasses.asdict(server_args)
 
-    def _prepare_embodied_server(self) -> tuple[str, dict, bool, bool]:
+    def _prepare_embodied_server(
+        self,
+    ) -> tuple[str, dict, bool, bool, Optional[tuple[str, ...]]]:
         """Validate embodied adapter/GPU setup and build backend launch parameters.
 
         Returns:
-            ``(backend_type, server_args, expose_to_router, apply_rlinf_patch)``.
+            ``(backend_type, server_args, expose_to_router, apply_rlinf_patch, allowed_paths)``.
         """
         adapter_cls = None
         if self._model_type:
@@ -415,16 +417,10 @@ class SGLangWorker(Worker):
             or int(self._cfg.cluster.get("num_nodes", 1)) > 1
             or self._cfg.cluster.get("node_groups") is not None
         )
-        allowed_paths: Optional[tuple[str, ...]] = None
-        if self._model_type:
-            from rlinf.models.embodiment.sglang_adapter import get_sglang_adapter_cls
-
-            adapter_cls = get_sglang_adapter_cls(self._model_type)
-            if adapter_cls is not None:
-                paths = {adapter_cls.endpoint_spec("eval").path}
-                if adapter_cls.supports_training:
-                    paths.add(adapter_cls.endpoint_spec("train").path)
-                allowed_paths = tuple(sorted(paths))
+        paths = {adapter_cls.endpoint_spec("eval").path}
+        if adapter_cls.supports_training:
+            paths.add(adapter_cls.endpoint_spec("train").path)
+        allowed_paths: Optional[tuple[str, ...]] = tuple(sorted(paths))
         backend_type = sglang_cfg.get("backend_type", "server")
         return (
             backend_type,
@@ -792,10 +788,7 @@ class SGLangWorker(Worker):
             raise RuntimeError("Standalone evaluation has no actor to synchronize")
         if not self._is_model_instance_entry:
             return None
-        defer_embodied_resume = (
-            self._server_type == "embodied"
-            and self._cfg.get("weight_syncer") is None
-        )
+        defer_embodied_resume = self._server_type == "embodied"
         if not defer_embodied_resume and (self.enable_offload or self._is_offloaded):
             await self.reload_model()
         result = await self._backend.sync_weights(pause_mode=self._pause_mode)

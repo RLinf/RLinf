@@ -32,7 +32,7 @@ Evaluate exported Cosmos3-Edge or Cosmos3-Nano ``model_diffusers`` directories o
 Setup and Run
 -------------
 
-Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_diffusers`` directory (:ref:`Export Checkpoint <cosmos3-checkpoint-conversion>`); the Hugging Face tab also loads a local ``Wan2.2_VAE.pth`` file. Once local assets are prepared, evaluation runs offline because checkpoint export bundles the tokenizer and processor inside ``model_diffusers``. See :doc:`Installation </rst_source/start/installation>` for ``rlinf-cli`` setup, regional mirror flags (``--use-mirror`` and ``HF_ENDPOINT``), and Docker Hub images.
+Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_diffusers`` directory (:ref:`Export Checkpoint <cosmos3-checkpoint-conversion>`); the Hugging Face tab also loads a local ``Wan2.2_VAE.pth`` file. Once local assets are prepared, evaluation runs offline because checkpoint export bundles the tokenizer and processor inside that directory. See :doc:`Installation </rst_source/start/installation>` for CLI setup, regional mirrors (``--use-mirror`` and ``HF_ENDPOINT``), and Docker Hub images.
 
 .. tab-set::
 
@@ -53,7 +53,7 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
       **2. Launch Evaluation**
 
-      Run evaluation from the repository root, passing your local paths via Hydra CLI overrides (logs and videos write under ``logs/<timestamp>-libero_spatial_cosmos3_edge_eval_sglang/``):
+      Run evaluation from the repository root, passing your local paths via Hydra CLI overrides (logs write under ``logs/<timestamp>-libero_spatial_cosmos3_edge_eval_sglang/``):
 
       .. code-block:: bash
 
@@ -110,7 +110,7 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
       **3. Launch Evaluation**
 
-      Run evaluation from the repository root, passing your local paths via Hydra CLI overrides:
+      Run evaluation from the repository root, passing your local paths via Hydra CLI overrides (logs and videos write under ``logs/<timestamp>-libero_spatial_cosmos3_nano_eval_hf/``):
 
       .. code-block:: bash
 
@@ -174,7 +174,7 @@ Held-out LIBERO-Spatial accuracy (500 ordered trajectories, ``eval/success_once`
      - 500
      - **98.0%**
 
-SGLang batching and pipeline throughput speedup for **Cosmos3-Nano** on 500 LIBERO-Spatial trajectories (128 parallel environments across 8× NVIDIA A800 80 GB GPUs):
+SGLang batching and pipeline throughput speedup for **Cosmos3-Nano** (``libero_spatial_cosmos3_nano_eval_sglang``) on 500 LIBERO-Spatial trajectories (128 parallel environments across 8× NVIDIA A800 80 GB GPUs):
 
 .. list-table::
    :header-rows: 1

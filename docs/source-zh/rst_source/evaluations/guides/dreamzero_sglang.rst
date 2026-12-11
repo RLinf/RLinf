@@ -77,7 +77,7 @@ DreamZero SGLang 评测需要 CUDA 13.0 及以上版本和 1–8 张 NVIDIA 80 G
 
 .. dropdown:: 生成自定义 ``metadata.json``
 
-   官方权重已包含 ``experiment_cfg/metadata.json``。如果待测权重缺少这个文件，可从 LIBERO 数据集生成并在 ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml`` 中将 ``rollout.model.metadata_json_path`` 设为 ``./assets/metadata.json``\ （或在调用 ``rlinf eval`` 时传入 ``rollout.model.metadata_json_path=./assets/metadata.json``）：
+   官方权重已包含 ``experiment_cfg/metadata.json``。如果待测权重缺少这个文件，可从 LIBERO 数据集生成并在命令行传入 ``rollout.model.metadata_json_path=./assets/metadata.json``\ （或在 ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml`` 中配置同名字段）：
 
    .. code-block:: bash
 

@@ -215,7 +215,7 @@ current policy to a slowly updated reference over the first 70 updates.
      - Current recipes
      - Effect
    * - ``algorithm.group_size``
-     - ``24`` (SD3), ``8`` (Wan2.2, Cosmos3-Edge)
+     - ``24`` (SD3, Wan2.2 image), ``8`` (Wan2.2 video, Cosmos3-Edge)
      - Number of candidates compared for each prompt or task reset.
    * - ``nft_beta``
      - ``0.1`` (OCR), ``1.0`` (Cosmos3-Edge)
@@ -227,8 +227,8 @@ current policy to a slowly updated reference over the first 70 updates.
      - ``adaptive``
      - Normalizes energy using the detached mean absolute prediction error.
    * - ``nft_clip_ratio``
-     - ``0.1`` (Wan2.2), ``0.0`` (Cosmos3-Edge)
-     - Bounds the velocity update relative to the rollout/reference velocity (``0.0`` disables clipping).
+     - ``0.1`` (Wan2.2, Cosmos3-Edge)
+     - Bounds the velocity update relative to the rollout/reference velocity.
    * - ``nft_tau``
      - Annealing schedule (OCR), ``0.5`` (Cosmos3-Edge)
      - Controls how quickly rollout/reference weights follow the actor.

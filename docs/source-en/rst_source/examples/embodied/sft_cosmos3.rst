@@ -221,7 +221,7 @@ Running ``rlinf install`` clones the validated ``NVIDIA/cosmos-framework`` revis
         - 7
         - 3 translation + 3 axis-angle + 1 gripper
 
-   The dataloader converts 7-D LIBERO actions to 10-D rot6d online and applies quantile normalization using the action statistics file ``libero_native_frame_wise_relative_rot6d.json`` (computed at 20 FPS). If you train on 10 FPS community datasets, recompute a matching action statistics file and keep ``action_normalization`` (``quantile_rot``) and ``action_stats_path`` identical across SFT, RL, and evaluation.
+   The dataloader converts 7-D LIBERO actions to 10-D rot6d online and applies quantile normalization using ``cosmos-framework``'s built-in ``libero_native_frame_wise_relative_rot6d.json`` (computed at 20 FPS). If you train on 10 FPS community datasets, recompute a matching action statistics file and configure RL and evaluation (``action_stats_path``, with ``action_normalization: quantile_rot``) to use the same statistics.
 
 .. _cosmos3-checkpoint-conversion:
 
@@ -305,7 +305,7 @@ Troubleshooting
    * - Hugging Face download hangs on an offline host
      - Pre-download ``Qwen/Qwen3-VL-8B-Instruct``, ``Wan-AI/Wan2.2-TI2V-5B`` (pinned ``Wan2.2_VAE.pth``), and ``Wan-AI/Wan2.2-TI2V-5B-Diffusers`` (VAE files) into ``HF_HOME``, then export ``HF_HUB_OFFLINE=1`` and ``TRANSFORMERS_OFFLINE=1``.
    * - Wrong actions or abnormal loss
-     - Verify ``action_normalization`` (``quantile_rot``) and ``action_stats_path`` match across SFT and evaluation.
+     - Verify ``action_normalization`` (``quantile_rot``) and the RL/evaluation ``action_stats_path`` match the action statistics used during SFT.
 
 Related Docs
 ------------

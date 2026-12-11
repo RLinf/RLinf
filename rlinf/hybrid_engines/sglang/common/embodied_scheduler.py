@@ -216,10 +216,7 @@ class Scheduler(_Scheduler):
     def _move_tensor_to_device(
         tensor: torch.Tensor, device: torch.device | str
     ) -> torch.Tensor:
-        target = torch.device(device)
-        if tensor.device.type == "meta" or target.type == "meta":
-            return torch.empty_like(tensor, device=target)
-        return tensor.to(target)
+        return tensor.to(torch.device(device))
 
     @classmethod
     def _move_selected_tensors(
@@ -228,13 +225,28 @@ class Scheduler(_Scheduler):
         tensor_devices: Mapping[tuple[str, str], torch.device],
         target_device: torch.device | str | None = None,
     ) -> None:
+        seen_params: set[int] = set()
+        moved_memo: dict[int, torch.Tensor] = {}
         for (kind, qualname), saved_device in tensor_devices.items():
             dest = saved_device if target_device is None else target_device
             if kind == "param":
                 param = module.get_parameter(qualname)
-                param.data = cls._move_tensor_to_device(param.data, dest)
+                if id(param) in seen_params:
+                    continue
+                seen_params.add(id(param))
+                orig_data = param.data
+                moved = moved_memo.get(id(orig_data))
+                if moved is None:
+                    moved = cls._move_tensor_to_device(orig_data, dest)
+                    moved_memo[id(orig_data)] = moved
+                param.data = moved
                 if param.grad is not None:
-                    param.grad = cls._move_tensor_to_device(param.grad, dest)
+                    orig_grad = param.grad
+                    moved_grad = moved_memo.get(id(orig_grad))
+                    if moved_grad is None:
+                        moved_grad = cls._move_tensor_to_device(orig_grad, dest)
+                        moved_memo[id(orig_grad)] = moved_grad
+                    param.grad = moved_grad
             else:
                 if "." in qualname:
                     parent_name, attr_name = qualname.rsplit(".", 1)
@@ -243,7 +255,51 @@ class Scheduler(_Scheduler):
                     parent, attr_name = module, qualname
                 buf = parent._buffers.get(attr_name)
                 if buf is not None:
-                    parent._buffers[attr_name] = cls._move_tensor_to_device(buf, dest)
+                    moved = moved_memo.get(id(buf))
+                    if moved is None:
+                        moved = cls._move_tensor_to_device(buf, dest)
+                        moved_memo[id(buf)] = moved
+                    parent._buffers[attr_name] = moved
+
+    def _sync_multi_rank_error(self, local_exc: Exception | None) -> None:
+        """Propagate offload/resume errors across all ranks of a multi-rank server."""
+        from sglang.multimodal_gen.runtime.distributed import get_world_group
+
+        world = get_world_group()
+        if (
+            world is None
+            or getattr(world, "world_size", 1) <= 1
+            or getattr(world, "cpu_group", None) is None
+        ):
+            if local_exc is not None:
+                raise local_exc
+            return
+
+        import torch.distributed as dist
+
+        rank = getattr(getattr(self, "worker", None), "rank", 0)
+        local_msg = (
+            None
+            if local_exc is None
+            else f"rank {rank}: {type(local_exc).__name__}: {local_exc}"
+        )
+        results = [None] * world.world_size
+        try:
+            dist.all_gather_object(results, local_msg, group=world.cpu_group)
+        except Exception:
+            self._weights_ready = False
+            self._sync_failed = True
+            raise
+        errors = [msg for msg in results if msg is not None]
+        if errors:
+            self._weights_ready = False
+            self._sync_failed = True
+            if local_exc is not None:
+                raise local_exc
+            raise RuntimeError(
+                f"Embodied server memory occupation failed on peer rank: {errors}; "
+                "restart server"
+            )
 
     def release_memory_occupation(
         self, tags: list[str] | None = None
@@ -255,27 +311,37 @@ class Scheduler(_Scheduler):
             )
         target_modules = self._resolve_pipeline_modules(tags)
         moved = False
+        local_exc: Exception | None = None
         try:
             with pinned_offload_context():
                 for name, module in target_modules:
                     if name in self._offloaded_modules:
                         continue
+                    skip_types = (
+                        ("cpu", "meta")
+                        if type(module).to is torch.nn.Module.to
+                        else ("cpu",)
+                    )
                     tensor_devices: dict[tuple[str, str], torch.device] = {}
-                    has_cpu_tensor = False
-                    for qualname, param in module.named_parameters(recurse=True):
-                        if param.device.type == "cpu":
-                            has_cpu_tensor = True
+                    has_skipped_tensor = False
+                    for qualname, param in module.named_parameters(
+                        recurse=True, remove_duplicate=False
+                    ):
+                        if param.device.type in skip_types:
+                            has_skipped_tensor = True
                         else:
                             tensor_devices[("param", qualname)] = param.device
-                    for qualname, buf in module.named_buffers(recurse=True):
-                        if buf.device.type == "cpu":
-                            has_cpu_tensor = True
+                    for qualname, buf in module.named_buffers(
+                        recurse=True, remove_duplicate=False
+                    ):
+                        if buf.device.type in skip_types:
+                            has_skipped_tensor = True
                         else:
                             tensor_devices[("buffer", qualname)] = buf.device
                     if not tensor_devices:
                         continue
                     unique_devices = set(tensor_devices.values())
-                    if not has_cpu_tensor and len(unique_devices) == 1:
+                    if not has_skipped_tensor and len(unique_devices) == 1:
                         device = next(iter(unique_devices))
                         module.to("cpu")
                         self._offloaded_modules[name] = device
@@ -289,7 +355,7 @@ class Scheduler(_Scheduler):
                 Worker.torch_platform.current_stream().synchronize()
                 gc.collect()
                 Worker.torch_platform.empty_cache()
-        except Exception:
+        except Exception as exc:
             # A failed module.to() can leave tensors on mixed devices.
             self._weights_ready = False
             self._sync_failed = True
@@ -297,9 +363,10 @@ class Scheduler(_Scheduler):
                 Worker.torch_platform.current_stream().synchronize()
                 gc.collect()
                 Worker.torch_platform.empty_cache()
-            raise
+            local_exc = exc
         finally:
             self._is_offloaded = bool(self._offloaded_modules)
+        self._sync_multi_rank_error(local_exc)
         return {"offloaded": sorted(self._offloaded_modules)}
 
     def resume_memory_occupation(
@@ -313,12 +380,14 @@ class Scheduler(_Scheduler):
         target_modules = self._resolve_pipeline_modules(tags)
         if not self._offloaded_modules:
             self._is_offloaded = False
+            self._sync_multi_rank_error(None)
             return {"resumed": [], "offloaded": []}
         target_names = [
             name for name, _ in target_modules if name in self._offloaded_modules
         ]
         modules = self.worker.pipeline.modules
         resumed: list[str] = []
+        local_exc: Exception | None = None
         try:
             for name in target_names:
                 saved = self._offloaded_modules[name]
@@ -330,14 +399,15 @@ class Scheduler(_Scheduler):
                 resumed.append(name)
             if resumed:
                 Worker.torch_platform.current_stream().synchronize()
-        except Exception:
+        except Exception as exc:
             self._weights_ready = False
             self._sync_failed = True
             if resumed:
                 Worker.torch_platform.current_stream().synchronize()
-            raise
+            local_exc = exc
         finally:
             self._is_offloaded = bool(self._offloaded_modules)
+        self._sync_multi_rank_error(local_exc)
         return {
             "resumed": sorted(resumed),
             "offloaded": sorted(self._offloaded_modules),
@@ -356,12 +426,24 @@ class Scheduler(_Scheduler):
         import torch.distributed as dist
         from sglang.multimodal_gen.runtime.distributed import get_world_group
 
+        world = get_world_group()
         version = None
         error = None
         try:
             if self.weight_syncer is not None:
+                resume_exc: Exception | None = None
                 if self._is_offloaded:
-                    self.resume_memory_occupation()
+                    try:
+                        self.resume_memory_occupation()
+                    except Exception as exc:
+                        resume_exc = exc
+                else:
+                    try:
+                        self._sync_multi_rank_error(None)
+                    except Exception as exc:
+                        resume_exc = exc
+                if resume_exc is not None:
+                    raise resume_exc
                 version = asyncio.run(self._sync_patch_weights())
             else:
 
@@ -385,7 +467,6 @@ class Scheduler(_Scheduler):
         except Exception as exc:
             error = f"rank {self.worker.rank}: {type(exc).__name__}: {exc}"
         # All DP replicas must commit the same version before serving resumes.
-        world = get_world_group()
         results = [None] * world.world_size
         try:
             dist.all_gather_object(results, (version, error), group=world.cpu_group)

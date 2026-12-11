@@ -32,7 +32,7 @@ Cosmos3 SGLang 评测
 安装与运行
 ----------
 
-评测需要 4–8 张 NVIDIA A800 / A100 80 GB GPU 以及导出的 ``model_diffusers`` 目录（见 :ref:`导出 Checkpoint <cosmos3-checkpoint-conversion>`）；Hugging Face Tab 还需准备本地 ``Wan2.2_VAE.pth`` 权重文件。导出时已将 tokenizer 与 processor 复制到 ``model_diffusers`` 目录内，本地资源就绪后即可离线运行评测。``rlinf-cli`` 安装、国内镜像加速（``--use-mirror``、``HF_ENDPOINT``）与 Docker 镜像见 :doc:`安装 </rst_source/start/installation>`。
+评测需要 4–8 张 NVIDIA A800 / A100 80 GB GPU 以及导出的 ``model_diffusers`` 目录（见 :ref:`导出 Checkpoint <cosmos3-checkpoint-conversion>`）；Hugging Face Tab 还需准备本地 ``Wan2.2_VAE.pth`` 权重文件。导出时已将 tokenizer 与 processor 复制到该目录内，本地资源就绪后即可离线运行评测。CLI 安装、国内镜像加速（``--use-mirror``、``HF_ENDPOINT``）与 Docker 镜像见 :doc:`安装 </rst_source/start/installation>`。
 
 .. tab-set::
 
@@ -53,7 +53,7 @@ Cosmos3 SGLang 评测
 
       **2. 启动评测**
 
-      在仓库根目录通过 Hydra 命令行参数传入本地路径并启动评测（日志与视频默认写入 ``logs/<timestamp>-libero_spatial_cosmos3_edge_eval_sglang/``）：
+      在仓库根目录通过 Hydra 命令行参数传入本地路径并启动评测（日志默认写入 ``logs/<timestamp>-libero_spatial_cosmos3_edge_eval_sglang/``）：
 
       .. code-block:: bash
 
@@ -110,7 +110,7 @@ Cosmos3 SGLang 评测
 
       **3. 启动评测**
 
-      在仓库根目录通过 Hydra 命令行参数传入本地路径并启动评测：
+      在仓库根目录通过 Hydra 命令行参数传入本地路径并启动评测（日志与视频默认写入 ``logs/<timestamp>-libero_spatial_cosmos3_nano_eval_hf/``）：
 
       .. code-block:: bash
 
@@ -174,7 +174,7 @@ Cosmos3 SGLang 评测
      - 500
      - **98.0%**
 
-在 8 张 NVIDIA A800 80 GB GPU 上使用 **Cosmos3-Nano** 运行 500 条 LIBERO-Spatial 轨迹（128 个并行环境）时，SGLang 合批推理与流水线并行的吞吐加速比如下：
+在 8 张 NVIDIA A800 80 GB GPU 上使用 **Cosmos3-Nano**\ （``libero_spatial_cosmos3_nano_eval_sglang``）运行 500 条 LIBERO-Spatial 轨迹（128 个并行环境）时，SGLang 合批推理与流水线并行的吞吐加速比如下：
 
 .. list-table::
    :header-rows: 1

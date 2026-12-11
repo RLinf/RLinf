@@ -189,7 +189,7 @@ Diffusion-NFT
      - 当前配置
      - 作用
    * - ``algorithm.group_size``
-     - SD3 为 ``24``，Wan2.2 与 Cosmos3-Edge 为 ``8``
+     - SD3 与 Wan2.2 图像为 ``24``，Wan2.2 视频与 Cosmos3-Edge 为 ``8``
      - 每个 prompt 或任务初始状态参与相对比较的候选数量。
    * - ``nft_beta``
      - OCR 为 ``0.1``，Cosmos3-Edge 为 ``1.0``
@@ -201,14 +201,14 @@ Diffusion-NFT
      - ``adaptive``
      - 使用停止梯度的平均绝对误差自适应归一化 energy。
    * - ``nft_clip_ratio``
-     - Wan2.2 为 ``0.1``，Cosmos3-Edge 为 ``0.0``
-     - 限制 velocity update 相对 rollout/reference velocity 的幅度（``0.0`` 表示关闭裁剪）。
+     - Wan2.2 与 Cosmos3-Edge 为 ``0.1``
+     - 限制 velocity update 相对 rollout/reference velocity 的幅度。
    * - ``nft_tau``
      - OCR 为退火区间，Cosmos3-Edge 为 ``0.5``
      - 控制 rollout/reference 权重跟随 actor 的速度。
    * - ``actor.model.*.use_lora`` / ``is_lora``
      - SD3/Wan2.2 为 ``True``，Cosmos3-Edge 为 ``false``
-     - SD3/Wan2.2 训练 LoRA adapter，Cosmos3-Edge 训练全量动作策略参数。
+     - SD3/Wan2.2 训练 LoRA adapter，Cosmos3-Edge 训练全量动作 policy 参数。
 
 预期实验结果
 ------------

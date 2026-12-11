@@ -4906,7 +4906,6 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
     assert reaped == ["waited"]
 
     assert events == [
-        ("rollout.reload_model",),
         ("rollout.sync_model_from_actor",),
         ("actor.sync_model_to_rollout",),
         ("session_server.set_loaded_versions", {0: 5, 1: 5}),
@@ -6448,6 +6447,38 @@ def test_session_server_cfg_bounds_decoupled_mode_and_task_types():
         bad_cfg.session_server[key] = bad_value
         with pytest.raises(ValueError, match=match):
             validate_session_server_cfg(bad_cfg)
+
+    # Fractional float in integer field must raise instead of truncating.
+    frac_cfg = OmegaConf.create(base_embodied)
+    frac_cfg.session_server.http_max_retries = 1.9
+    with pytest.raises(ValueError, match="http_max_retries"):
+        validate_session_server_cfg(frac_cfg)
+
+    # router pool_idle_timeout_secs must be finite and >= 0.
+    for bad_idle in (float("nan"), -5.0):
+        router_cfg = OmegaConf.create(base_embodied)
+        router_cfg.rollout.router = {
+            "enable": True,
+            "type": "sglang",
+            "request_timeout_secs": 120.0,
+            "pool_idle_timeout_secs": bad_idle,
+        }
+        with pytest.raises(ValueError, match="pool_idle_timeout_secs"):
+            validate_session_server_cfg(router_cfg)
+
+    # per_task must be a mapping of mappings and writes back coerced timeout float.
+    bad_per_task = OmegaConf.create(base_embodied)
+    bad_per_task.session_server.per_task = {"task_a": 123}
+    with pytest.raises(ValueError, match="session_server.per_task.task_a"):
+        validate_session_server_cfg(bad_per_task)
+
+    good_per_task = OmegaConf.create(base_embodied)
+    good_per_task.session_server.per_task = {"task_a": {"generate_timeout_s": "45.5"}}
+    validated = validate_session_server_cfg(good_per_task)
+    assert validated.session_server.per_task.task_a.generate_timeout_s == 45.5
+    assert isinstance(
+        validated.session_server.per_task.task_a.generate_timeout_s, float
+    )
 
     # Explicit null subsections must not raise AttributeError.
     worker_cls = get_rollout_backend_worker(

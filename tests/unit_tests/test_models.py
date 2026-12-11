@@ -4930,6 +4930,66 @@ def test_cosmos3_load_diffusers_checkpoint_validates_action_and_target_keys(
         _load_diffusers_checkpoint(dummy_model, tmp_path)
 
 
+def test_hf_rollout_prepare_for_inference_guards_non_base_policy(monkeypatch):
+    from rlinf.models.embodiment.base_policy import BasePolicy
+    from rlinf.workers.rollout.hf import huggingface_worker as hf_mod
+
+    class _NonBasePolicyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(2, 2)
+
+    class _BasePolicyStub(torch.nn.Module, BasePolicy):
+        def __init__(self):
+            super().__init__()
+            self.prepared_device = None
+
+        def prepare_for_inference(self, device):
+            self.prepared_device = device
+
+        def default_forward(self, *args, **kwargs):
+            return None
+
+        def predict_action_batch(self, *args, **kwargs):
+            return None, {}
+
+    for model, expect_prepared in (
+        (_NonBasePolicyModel(), False),
+        (_BasePolicyStub(), True),
+    ):
+        worker = hf_mod.MultiStepRolloutWorker.__new__(hf_mod.MultiStepRolloutWorker)
+        worker.cfg = OmegaConf.create(
+            {
+                "runner": {"ckpt_path": None},
+                "rollout": {
+                    "model": {"model_type": "openpi", "precision": "fp32"},
+                    "rlt_feature_model": None,
+                },
+            }
+        )
+        worker.model_cfg = worker.cfg.rollout.model
+        worker.enable_prefix = False
+        worker.enable_opd = False
+        worker.enable_cuda_graph = False
+        worker.value_only_bootstrap = False
+        worker.enable_offload = False
+        worker.expert_model = None
+        worker.torch_device_type = "cpu"
+        worker.device = 0
+        worker.setup_sample_params = lambda: None
+        monkeypatch.setattr(hf_mod, "get_model", lambda cfg: model)
+        monkeypatch.setattr(
+            hf_mod.PrefixRolloutRuntime,
+            "build",
+            staticmethod(lambda cfg, m, device=None: None),
+        )
+        worker.init_worker()
+        if expect_prepared:
+            assert model.prepared_device == torch.device("cpu:0")
+        else:
+            assert not hasattr(model, "prepare_for_inference")
+
+
 # --- OpenWAM checkpoint export ---------------------------------------------
 
 

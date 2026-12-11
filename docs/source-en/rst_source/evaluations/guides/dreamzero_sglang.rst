@@ -77,7 +77,7 @@ DreamZero SGLang evaluation requires CUDA 13.0 or later and 1–8× NVIDIA 80 GB
 
 .. dropdown:: Generate Custom ``metadata.json``
 
-   The published checkpoint includes ``experiment_cfg/metadata.json``. If your checkpoint omits it, generate one from the LIBERO dataset and set ``rollout.model.metadata_json_path: ./assets/metadata.json`` in ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml`` (or pass ``rollout.model.metadata_json_path=./assets/metadata.json`` to ``rlinf eval``):
+   The published checkpoint includes ``experiment_cfg/metadata.json``. If your checkpoint omits it, generate one from the LIBERO dataset and pass ``rollout.model.metadata_json_path=./assets/metadata.json`` on the command line (or set it in ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``):
 
    .. code-block:: bash
 

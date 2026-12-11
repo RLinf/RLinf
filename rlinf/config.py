@@ -3336,6 +3336,10 @@ def _coerce_cfg_int(section: DictConfig, key: str, default: int, *, path: str) -
         return default
     if isinstance(raw, bool):
         raise ValueError(f"{path}.{key} must be an integer, found {raw!r}.")
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            raise ValueError(f"{path}.{key} must be an integer, found {raw!r}.")
+        return int(raw)
     try:
         return int(raw)
     except (TypeError, ValueError) as exc:
@@ -3437,6 +3441,11 @@ def _validate_embodied_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -
             50.0,
             path="rollout.router",
         )
+        if not math.isfinite(router_pool_idle) or router_pool_idle < 0:
+            raise ValueError(
+                "rollout.router.pool_idle_timeout_secs must be finite and >= 0, "
+                f"found {router_pool_idle!r}."
+            )
         if cfg.session_server.engine_keep_alive_s <= router_pool_idle:
             raise ValueError(
                 f"session_server.engine_keep_alive_s "
@@ -3599,6 +3608,11 @@ def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) ->
         50.0,
         path="rollout.router",
     )
+    if not math.isfinite(router_pool_idle) or router_pool_idle < 0:
+        raise ValueError(
+            "rollout.router.pool_idle_timeout_secs must be finite and >= 0, "
+            f"found {router_pool_idle!r}."
+        )
     if cfg.session_server.engine_keep_alive_s <= router_pool_idle:
         raise ValueError(
             f"session_server.engine_keep_alive_s "
@@ -3716,9 +3730,20 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             if isinstance(value, float) and value.is_integer():
                 value = int(value)
             session_cfg[name] = value
-        if session_cfg.get("per_task", None) is None:
+        raw_per_task = session_cfg.get("per_task", None)
+        if raw_per_task is None:
             session_cfg.per_task = {}
-        for task_settings in session_cfg.per_task.values():
+        elif not isinstance(raw_per_task, (dict, DictConfig)):
+            raise ValueError(
+                "session_server.per_task must be a mapping of task settings, "
+                f"found {raw_per_task!r}."
+            )
+        for task_name, task_settings in session_cfg.per_task.items():
+            if not isinstance(task_settings, (dict, DictConfig)):
+                raise ValueError(
+                    f"session_server.per_task.{task_name} must be a mapping, "
+                    f"found {task_settings!r}."
+                )
             # A per-task entry without its own timeout falls back to the
             # default one, so the worker can read it unconditionally.
             if task_settings.get("generate_timeout_s", None) is None:
@@ -3789,6 +3814,8 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
                 f"session_server.per_task.{task_name}.generate_timeout_s must be "
                 f"finite and > 0, found {task_timeout!r}."
             )
+        with open_dict(task_settings):
+            task_settings.generate_timeout_s = task_timeout
     if (
         not math.isfinite(cfg.session_server.payload_put_timeout_s)
         or cfg.session_server.payload_put_timeout_s <= 0
