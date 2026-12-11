@@ -385,9 +385,13 @@ class ChannelWorker(Worker):
             group_info = group._group_info
             if group_info is None:
                 # Uninitialized group may have a fenced recv blocked in _init_group;
-                # reset locally without unregistering a fresh CollectiveManager entry.
+                # advance epoch when a tracked fenced recv was active (preserving
+                # any fresh registration while avoiding stale barrier reuse), or
+                # reset locally otherwise.
                 if any(w == src_addr for w in group._worker_addresses):
-                    return "local_only", None
+                    return (
+                        "advance_epoch" if force_local_reset else "local_only"
+                    ), None
                 return None, None
             peer_info = next(
                 (w for w in group_info.workers if w.address == src_addr),
@@ -405,11 +409,15 @@ class ChannelWorker(Worker):
                 return "advance_epoch", None
             return None, None
 
+        action_priority = {"local_only": 1, "advance_epoch": 2, "unregister": 3}
+        phase_a_actions: dict[str, tuple[str, Any]] = {}
+
         # Phase A (out-of-band, without _comm_lock): abort matching links so any
         # blocked thread exits _init_group / transport and releases _comm_lock.
         for group in list(self._collective._name_group_map.values()):
-            action, _ = _classify(group)
+            action, peer_info = _classify(group)
             if action is not None:
+                phase_a_actions[group._group_name] = (action, peer_info)
                 group.abort_local(
                     reason=(
                         f"sender {src_addr.get_name()} fenced at gen "
@@ -427,6 +435,19 @@ class ChannelWorker(Worker):
         with self._comm_lock:
             for group in list(self._collective._name_group_map.values()):
                 action, peer_info = _classify(group)
+                prior = phase_a_actions.get(group._group_name)
+                if (
+                    group._group_info is None
+                    and prior is not None
+                    and (
+                        action is None
+                        or action_priority[prior[0]] > action_priority[action]
+                    )
+                ):
+                    # An exiting init thread cleared _group_info between Phase A
+                    # and Phase B; preserve Phase A's stronger manager teardown
+                    # so stale CollectiveManager entries/epochs are not leaked.
+                    action, peer_info = prior
                 if action is None:
                     continue
                 if action == "unregister":

@@ -2521,6 +2521,7 @@ class CollectiveGroup:
                         epoch=barrier_epoch,
                     )
             orphaned = False
+            should_advance_epoch = False
             with self._lock:
                 with self._state_trace_lock:
                     if (
@@ -2534,6 +2535,7 @@ class CollectiveGroup:
                             self._group_info = None
                             self._initialized_epoch = None
                             self._clear_abort_if_idle()
+                            should_advance_epoch = True
                     else:
                         self._initialized_epoch = barrier_epoch
                         emit_scheduler_trace(
@@ -2543,6 +2545,13 @@ class CollectiveGroup:
                             epoch=barrier_epoch,
                         )
             if orphaned:
+                if should_advance_epoch:
+                    try:
+                        self._coll_manager.advance_collective_group_epoch(
+                            init_group_name
+                        )
+                    except Exception:
+                        pass
                 try:
                     mc_group.shutdown(peer_dead=True)
                 except Exception:

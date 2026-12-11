@@ -644,6 +644,9 @@ class AsyncChannelWork(AsyncWork):
         self._kwargs = kwargs
         self._future = Future()
         self._next_work = None
+        self._prev_future: Optional[Future] = None
+        self._pending_failure: Optional[Exception] = None
+        self._pending_cancel: bool = False
 
         if self._ordered:
             # Enqueue the operation
@@ -655,6 +658,7 @@ class AsyncChannelWork(AsyncWork):
                     ordered=True,
                 )
                 last_fut = AsyncChannelWork.last_future_per_key.get(self._channel_key)
+                self._prev_future = last_fut
                 # Recorded before the call is issued: a call that has already
                 # finished runs _complete right here, and _complete removes the
                 # entry only if it finds its own future.
@@ -720,8 +724,19 @@ class AsyncChannelWork(AsyncWork):
             self._cleanup_key_entry()
 
     def _execute(self):
-        if self._future.done():
-            return
+        with AsyncChannelWork.lock:
+            self._prev_future = None
+            if self._future.done():
+                return
+            if self._pending_failure is not None:
+                exc = self._pending_failure
+                self._pending_failure = None
+                self._settle_exception(exc)
+                return
+            if self._pending_cancel:
+                self._pending_cancel = False
+                self._settle_result(None, status="cancelled")
+                return
         try:
             method = getattr(self._channel_actor, self._method)
             future: ConcurrentFuture = method.remote(
@@ -790,18 +805,41 @@ class AsyncChannelWork(AsyncWork):
 
     def cancel(self) -> None:
         """Mark this channel RPC work settled so late actor errors do not retry."""
-        self._settle_result(None, status="cancelled")
+        with AsyncChannelWork.lock:
+            if self._future.done():
+                return
+            if (
+                self._ordered
+                and self._prev_future is not None
+                and not self._prev_future.done()
+            ):
+                if self._pending_failure is None:
+                    self._pending_cancel = True
+                return
+            self._settle_result(None, status="cancelled")
 
     def fail(self, exc: Exception) -> None:
         """Fail this work with ``exc`` while its future is still pending.
 
         The remote call this work issued may still be in flight, and may
         complete later; the first outcome to arrive wins, so a settled future
-        is left alone. The key's table entry goes the way _complete removes
-        it, so a later operation on the key does not queue behind a work that
-        never returns.
+        is left alone. Ordered non-head works defer settlement until their
+        predecessor finishes so per-key FIFO ordering (CH-2) and the key's
+        tail pointer stay intact.
         """
-        self._settle_exception(exc)
+        with AsyncChannelWork.lock:
+            if self._future.done():
+                return
+            if (
+                self._ordered
+                and self._prev_future is not None
+                and not self._prev_future.done()
+            ):
+                if self._pending_failure is None:
+                    self._pending_failure = exc
+                    self._pending_cancel = False
+                return
+            self._settle_exception(exc)
 
     def then(self, func: Callable, *args, **kwargs) -> "AsyncFuncWork":
         """Set a callback function to be called when the channel work completes."""

@@ -2311,7 +2311,9 @@ class TestSchedulerRuntimeVerification:
             def remote(self, *args, **kwargs):
                 fut = ConcurrentFuture()
                 val = kwargs.get("val", args[0] if args else None)
-                if self._actor.fail_once and not self._actor.failed_once:
+                if self._actor.hold_pending:
+                    self._actor.pending_futures.append((fut, val))
+                elif self._actor.fail_once and not self._actor.failed_once:
                     self._actor.failed_once = True
                     fut.set_exception(RuntimeError("The actor is dead"))
                 else:
@@ -2324,10 +2326,17 @@ class TestSchedulerRuntimeVerification:
                 return _Ref()
 
         class _FakeActor:
-            def __init__(self, version: int, fail_once: bool = False):
+            def __init__(
+                self,
+                version: int,
+                fail_once: bool = False,
+                hold_pending: bool = False,
+            ):
                 self.version = version
                 self.fail_once = fail_once
                 self.failed_once = False
+                self.hold_pending = hold_pending
+                self.pending_futures: list[tuple[ConcurrentFuture, object]] = []
 
             def put_via_ray(self):
                 return None
@@ -2345,7 +2354,8 @@ class TestSchedulerRuntimeVerification:
                 self.ch_name = f"ch_model_{trial[0]}"
                 self.actor_version = 1
                 self.actor = _FakeActor(self.actor_version, fail_once=False)
-                self.works: list[tuple[int, AsyncChannelWork]] = []
+                self.works: list[tuple[int, AsyncChannelWork, str]] = []
+                self.held_actors: list[_FakeActor] = []
                 self.seq = 0
                 self.closed = False
 
@@ -2373,13 +2383,28 @@ class TestSchedulerRuntimeVerification:
                 self.actor = _FakeActor(self.actor_version, fail_once=False)
                 return self.actor
 
-            @rule(transient_crash=st.booleans())
-            def enqueue_ordered_put(self, transient_crash: bool):
+            def _release_all_held(self) -> None:
+                for actor in self.held_actors:
+                    actor.hold_pending = False
+                    while actor.pending_futures:
+                        fut, val = actor.pending_futures.pop(0)
+                        if not fut.done():
+                            fut.set_result((actor.version, val))
+                self.held_actors.clear()
+
+            @rule(transient_crash=st.booleans(), hold_pending=st.booleans())
+            def enqueue_ordered_put(self, transient_crash: bool, hold_pending: bool):
                 if len(self.works) >= 6:
                     return
                 idx = self.seq
                 self.seq += 1
-                actor = _FakeActor(self.actor_version, fail_once=transient_crash)
+                actor = _FakeActor(
+                    self.actor_version,
+                    fail_once=transient_crash,
+                    hold_pending=hold_pending,
+                )
+                if hold_pending:
+                    self.held_actors.append(actor)
                 work = AsyncChannelWork(
                     channel_name=self.ch_name,
                     channel_key="k0",
@@ -2390,14 +2415,51 @@ class TestSchedulerRuntimeVerification:
                     ordered=True,
                     val=idx,
                 )
-                self.works.append((idx, work))
+                self.works.append((idx, work, "ok"))
+                self._sync()
+
+            @rule(action=st.sampled_from(["fail", "cancel"]), pick=st.integers(0, 5))
+            def interrupt_pending_work(self, action: str, pick: int):
+                pending_indices = [
+                    i for i, (_, w, _) in enumerate(self.works) if not w.done()
+                ]
+                if not pending_indices:
+                    return
+                pos = pending_indices[pick % len(pending_indices)]
+                idx, work, outcome = self.works[pos]
+                if outcome != "ok":
+                    return
+                if action == "fail":
+                    work.fail(RuntimeError(f"injected-{idx}"))
+                    self.works[pos] = (idx, work, "fail")
+                else:
+                    work.cancel()
+                    self.works[pos] = (idx, work, "cancel")
+                self._sync()
+
+            @rule()
+            def release_held_works(self):
+                if not self.held_actors:
+                    return
+                self._release_all_held()
                 self._sync()
 
             @rule()
             def wait_all_works(self):
-                for idx, w in self.works:
-                    res = w.wait()
-                    assert res[1] == idx
+                self._release_all_held()
+                for idx, w, outcome in self.works:
+                    if outcome == "fail":
+                        with pytest.raises(RuntimeError):
+                            w.wait()
+                    elif outcome == "cancel":
+                        assert w.wait() is None
+                    else:
+                        res = w.wait()
+                        assert res[1] == idx
+                assert (
+                    AsyncChannelWork.last_future_per_key.get(f"{self.ch_name}:k0")
+                    is None
+                )
                 self._sync()
 
             @rule()
@@ -2409,9 +2471,20 @@ class TestSchedulerRuntimeVerification:
                 self._sync()
 
             def teardown(self):
-                for idx, w in self.works:
-                    res = w.wait()
-                    assert res[1] == idx
+                self._release_all_held()
+                for idx, w, outcome in self.works:
+                    if outcome == "fail":
+                        with pytest.raises(RuntimeError):
+                            w.wait()
+                    elif outcome == "cancel":
+                        assert w.wait() is None
+                    else:
+                        res = w.wait()
+                        assert res[1] == idx
+                assert (
+                    AsyncChannelWork.last_future_per_key.get(f"{self.ch_name}:k0")
+                    is None
+                )
                 if not self.closed:
                     self.ch.close()
                 self._sync()
@@ -4110,6 +4183,42 @@ class TestSchedulerRuntimeVerification:
             ]
             coll_mgr_2.unregister_collective_group.assert_not_called()
             coll_mgr_2.unregister_collective_group_if_stale.assert_not_called()
+
+            # 2c. Phase A -> Phase B TOCTOU: if an exiting init thread clears
+            #     group._group_info = None after Phase A's abort_local, Phase B
+            #     must still execute Phase A's stronger unregister / advance_epoch.
+            toctou_calls: list[str] = []
+            stale_peer = mock.Mock(address=src, generation=1, unique_id="uid-1")
+            toctou_group = mock.Mock()
+            toctou_group._group_name = "cg-ch-toctou"
+            toctou_group._group_info = mock.Mock(workers=[stale_peer])
+            toctou_group._worker_addresses = [WorkerAddress("ch", 0), src]
+
+            def _clear_on_abort(**_kw):
+                toctou_calls.append("abort_local")
+                toctou_group._group_info = None
+
+            toctou_group.abort_local.side_effect = _clear_on_abort
+            toctou_group.reset_on_failure.side_effect = lambda **kw: (
+                toctou_calls.append(f"reset(peer_dead={kw.get('peer_dead')})")
+            )
+            cw._min_valid_generation_by_sender = {src: 1}
+            cw._inflight_put_recvs = {}
+            cw._collective = mock.Mock(_name_group_map={"cg-ch-toctou": toctou_group})
+            coll_mgr_3 = mock.Mock()
+            coll_mgr_3.unregister_collective_group_if_stale.side_effect = (
+                lambda name, addr, uid: toctou_calls.append(f"unregister({uid})")
+            )
+            with mock.patch(
+                "rlinf.scheduler.manager.CollectiveManager.get_proxy",
+                return_value=coll_mgr_3,
+            ):
+                cw.fence_sender(src, 2)
+            assert toctou_calls == [
+                "abort_local",
+                "unregister(uid-1)",
+                "reset(peer_dead=True)",
+            ]
         finally:
             cg.reset_on_failure(
                 drain_timeout=0.5, peer_dead=True, recreate_queues=False
@@ -4130,6 +4239,164 @@ class TestSchedulerRuntimeVerification:
                     {"event": "ar_recovery_start", "group_name": "g", "ranks": [0]},
                 ]
             )
+
+    def test_recovery_replay_second_failure_and_scale_down_validation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Regression tests for F1 (fast second failure during replay fan-out) and F3 (invalid scale_down)."""
+        trace_path = str(tmp_path / "wg_replay_second_fail.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        from unittest import mock
+
+        from rlinf.scheduler.worker.worker_group import (
+            WorkerGroup,
+            WorkerGroupFuncResult,
+        )
+
+        # Part A (F3): scale_down([0, 99]) must validate before mutating _cancelled_recovery_ranks.
+        wg = WorkerGroup(Worker, (), {})
+        wg._worker_group_name = "wg_val"
+        wg._workers = [WorkerGroup.WorkerRank(mock.Mock(name="actor0"), 0)]
+        with pytest.raises(ValueError, match=r"non-existing ranks \[99\]"):
+            wg.scale_down([0, 99])
+        assert 0 not in wg._cancelled_recovery_ranks
+
+        # Part B (F1): fast second failure while rank 0 is still in _recovering_ranks
+        # must wait for recovery wave 1 to finish before scaling down gen2_worker
+        # and queuing wave 2, preserving AR-4 and actually removing gen2_worker.
+        wg2 = WorkerGroup(Worker, (), {})
+        wg2._worker_group_name = "wg_f1"
+        wg2._max_restarts = 2
+        wg2._max_func_retries = 2
+        wg2._failover = False
+
+        gen1_actor = mock.Mock(name="gen1")
+        gen2_actor = mock.Mock(name="gen2")
+        gen3_actor = mock.Mock(name="gen3")
+        wg2._workers = [WorkerGroup.WorkerRank(gen1_actor, 0)]
+
+        # Fake ray.wait / ray.get sequence: gen1 fails -> gen2 fails immediately -> gen3 succeeds.
+        ref1 = object()
+        ref2 = object()
+        ref3 = object()
+        ref_outcomes = {
+            ref1: RuntimeError("gen1 crashed"),
+            ref2: RuntimeError("gen2 crashed during wave-1 fan-out"),
+            ref3: "ok-gen3",
+        }
+        wave1_fanout_entered = threading.Event()
+        release_wave1_fanout = threading.Event()
+        scale_down_actors: list[object] = []
+        relaunch_count = [0]
+
+        def _fake_scale_down_impl(ranks, force=False):
+            for w in list(wg2._workers):
+                if w.rank in ranks:
+                    scale_down_actors.append(w.worker)
+            wg2._workers = [w for w in wg2._workers if w.rank not in ranks]
+
+        def _fake_recover_failed_workers(ranks):
+            with wg2._membership_lock:
+                active = set(wg2._active_ranks())
+                missing = [r for r in ranks if r not in active]
+                if not missing:
+                    return list(ranks)
+                relaunch_count[0] += 1
+                new_actor = gen2_actor if relaunch_count[0] == 1 else gen3_actor
+                wg2._workers = [WorkerGroup.WorkerRank(new_actor, 0)]
+                return list(ranks)
+
+        wg2._scale_down_impl = _fake_scale_down_impl
+        wg2._recover_failed_workers = _fake_recover_failed_workers
+
+        # Add a second inflight dummy result AFTER Call1 is registered so wave 1's
+        # replay fan-out delivers ref2 to Call1 FIRST and then pauses inside
+        # blocker (keeping rank 0 in _recovering_ranks while Call1's _wait_thread
+        # observes ref2's immediate failure).
+        blocker_registered = threading.Event()
+        ref2_failed_seen = threading.Event()
+
+        class _BlockingSecondCall:
+            call_id = "blocker"
+
+            def _begin_recovery_attempt(self, ranks, *, charge_restart=True):
+                pass
+
+            def _schedule_replay_on_recovered_ranks(self, ranks):
+                if relaunch_count[0] == 1:
+                    wave1_fanout_entered.set()
+                    release_wave1_fanout.wait(timeout=5.0)
+
+            def _mark_ranks_terminal_if_exhausted(self, ranks):
+                pass
+
+            def _still_needs_recovery(self, rank):
+                return False
+
+            def _can_attempt_recovery(self, rank):
+                return False
+
+            def _mark_ranks_terminal_forced(self, ranks):
+                pass
+
+        blocker = _BlockingSecondCall()
+
+        def _fake_ray_wait(refs, num_returns=1, timeout=None):
+            if refs[0] is ref1:
+                blocker_registered.wait(timeout=5.0)
+            return [refs[0]], refs[1:]
+
+        def _fake_ray_get(ref):
+            outcome = ref_outcomes[ref]
+            if ref is ref2:
+                ref2_failed_seen.set()
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        def _fake_schedule_on_ranks(self_res, ranks):
+            with wg2._membership_lock:
+                cur_actor = wg2._workers[0].worker
+            ref = ref2 if cur_actor is gen2_actor else ref3
+            self_res._dispatched_workers_by_rank[0] = cur_actor
+            return {0: ref}
+
+        with (
+            mock.patch("ray.wait", side_effect=_fake_ray_wait),
+            mock.patch("ray.get", side_effect=_fake_ray_get),
+            mock.patch.object(
+                WorkerGroupFuncResult, "_schedule_on_ranks", _fake_schedule_on_ranks
+            ),
+        ):
+            res = WorkerGroupFuncResult(
+                worker_group=wg2,
+                results={0: ref1},
+                func_name="step",
+                cls_name="Worker",
+                target_ranks=[0],
+                args=(),
+                kwargs={},
+                max_restarts=2,
+                max_func_retries=2,
+                failover=False,
+                dispatched_workers={0: gen1_actor},
+            )
+            wg2._register_inflight_result(blocker)
+            blocker_registered.set()
+            assert wave1_fanout_entered.wait(timeout=5.0)
+            assert ref2_failed_seen.wait(timeout=5.0)
+            # Allow Call1's _wait_thread to reach the _recovering_ranks wait before
+            # letting wave 1 exit _recovering_ranks.
+            time.sleep(0.1)
+            release_wave1_fanout.set()
+            assert res.wait() == ["ok-gen3"]
+
+        assert gen1_actor in scale_down_actors
+        assert gen2_actor in scale_down_actors
+        assert relaunch_count[0] == 2
+        spec = SchedulerSpec()
+        assert spec.consume_trace_file(trace_path) > 0
 
 
 if __name__ == "__main__":

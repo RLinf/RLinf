@@ -907,15 +907,29 @@ class WorkerGroup(Generic[WorkerClsType]):
         """
         if not ranks:
             return self
+        requested_ranks = set(ranks)
+        # Validate requested ranks before cancelling recovery so an invalid
+        # scale_down([valid_rank, invalid_rank]) never poisons active ranks in
+        # _cancelled_recovery_ranks or fails their inflight calls.
+        with self._membership_lock:
+            pre_active = set(self._active_ranks())
+            with self._recovery_condition:
+                known_ranks = (
+                    pre_active | self._recovering_ranks | self._pending_recovery_ranks
+                )
+            invalid_ranks = sorted(requested_ranks - known_ranks)
+            if invalid_ranks:
+                raise ValueError(
+                    f"Trying to scale down non-existing ranks {invalid_ranks} in group {self._worker_group_name}. Active ranks: {pre_active}."
+                )
         cancelled_pending: set[int] = set()
         seen_ranks: set[int] = set()
         while True:
             cancelled_pending |= self._cancel_and_wait_recovery(ranks)
             with self._membership_lock:
                 Worker.logger.info(
-                    f"Scaling down worker group {self._worker_group_name}; requested ranks: {sorted(set(ranks))}, current active ranks: {self._active_ranks()}."
+                    f"Scaling down worker group {self._worker_group_name}; requested ranks: {sorted(requested_ranks)}, current active ranks: {self._active_ranks()}."
                 )
-                requested_ranks = set(ranks)
                 pre_sync_active_ranks = set(self._active_ranks())
                 synced_dead_ranks = set(self.sync_worker_state(force=force))
                 seen_ranks |= pre_sync_active_ranks | synced_dead_ranks
@@ -930,6 +944,10 @@ class WorkerGroup(Generic[WorkerClsType]):
                     if rank not in seen_ranks and rank not in cancelled_pending
                 )
                 if invalid_ranks:
+                    with self._recovery_condition:
+                        self._cancelled_recovery_ranks.difference_update(
+                            requested_ranks & active_ranks
+                        )
                     raise ValueError(
                         f"Trying to scale down non-existing ranks {invalid_ranks} in group {self._worker_group_name}. Active ranks: {active_ranks}, Synced dead ranks: {synced_dead_ranks}, Pre-sync active ranks: {pre_sync_active_ranks}."
                     )
@@ -2393,14 +2411,31 @@ class WorkerGroupFuncResult:
                             else {}
                         )
                         if self._recovery_enabled():
-                            self._worker_group._mark_ranks_pending_recovery([rank])
+                            # Wait for any in-progress recovery wave on this rank
+                            # to finish its replay fan-out before tearing down the
+                            # failed replacement actor and queuing the next wave
+                            # (preserves AR-4 and avoids _scale_down_if_active
+                            # skipping an actor while rank is in _recovering_ranks).
+                            with self._worker_group._recovery_condition:
+                                while rank in self._worker_group._recovering_ranks:
+                                    self._worker_group._recovery_condition.wait(
+                                        timeout=0.1
+                                    )
+                            with self._state_lock:
+                                already_handled = (
+                                    rank in self._pending_replay_refs
+                                    or rank in self._terminal_ranks
+                                )
+                            if not already_handled:
+                                self._worker_group._mark_ranks_pending_recovery([rank])
                             self._worker_group._scale_down_if_active(
                                 [rank],
                                 force=True,
                                 **scale_down_kwargs,
                             )
                             unresolved_ranks.add(rank)
-                            self._trigger_recovery([rank])
+                            if not already_handled:
+                                self._trigger_recovery([rank])
                         elif self._failover or self._on_error is ErrorPolicy.RAISE:
                             terminal_ranks.add(rank)
                             self._finalize_failure(sorted(terminal_ranks))
