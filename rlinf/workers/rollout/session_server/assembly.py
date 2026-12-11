@@ -382,7 +382,14 @@ def receive_rollout_result(
     if not isinstance(result, GroupDelivery):
         return result
     payload = fetch_group_payload(result.payload_ref, payload_channels)
-    assembled = assemble_group_payload(payload, not cfg.algorithm.recompute_logprobs)
+    rollout_cfg = cfg.get("rollout", None)
+    return_logprobs = (
+        bool(rollout_cfg.return_logprobs)
+        if rollout_cfg is not None
+        and rollout_cfg.get("return_logprobs", None) is not None
+        else not cfg.algorithm.recompute_logprobs
+    )
+    assembled = assemble_group_payload(payload, return_logprobs)
     assembled.group_id = result.group_id
     assembled.task_name = result.task_name
     verify = next(part.verify for part in payload.parts if part.last)

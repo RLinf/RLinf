@@ -91,7 +91,7 @@ algorithm:
       # DAPO equal-reward group filtering in RolloutBufferWorker.
       reject_equal_reward: True
   score_centering: True
-  global_token_mean: True
+  use_valid_token_scale: True
   sampling_params:
     do_sample: True
     temperature: 1.0

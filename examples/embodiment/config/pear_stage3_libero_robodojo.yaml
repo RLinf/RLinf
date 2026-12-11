@@ -16,7 +16,7 @@ runner:
 
 algorithm:
   score_centering: True
-  global_token_mean: True
+  use_valid_token_scale: True
   sampling_params:
     max_new_tokens: 4096
 
