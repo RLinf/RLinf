@@ -161,8 +161,32 @@ LingbotVLA 2.0 监督微调
 
 运行 ``tensorboard --logdir ./logs --port 6006`` 查看 ``train/l1_loss``\ （动作损失）和 ``train/loss``\ （总损失）。
 
-作为对齐参考，在 RoboTwin Click Alarmclock 上运行 10,000 步全参数 SFT（global batch 256）时，RLinf 与上游 LingbotVLA 2.0 表现一致：逐步 ``train/l1_loss`` 的平均绝对差为 0.000293，最后 1,000 步均值分别为上游 0.006710、RLinf 0.006748。
+上述默认流程使用 Click Bell。为与已有 Click Alarmclock 参考结果对比，``007dffe`` 版本沿用相同训练入口与配方，将数据清单换为 Alarmclock：8 张 GPU、每卡 32 个样本、global batch 256、seed 42、Muon，共 10,000 次更新。训练在第 100 次更新保存 checkpoint，再恢复至总计 10,000 次更新，scheduler 全程按 10,000 次更新配置。运行退出码为 0，10,000 次更新的动作损失与总损失均为有限值。
 
-`查看 10,000 步动作损失与总损失曲线 <https://github.com/user-attachments/assets/9bd526bf-bf38-4d35-a573-1f63d34b652f>`__\ 。
+下表统计第 9,001–10,000 次更新的均值。参考曲线来自此前运行，本次 RLinf 曲线收敛后的训练损失更低。与 RLinf 参考曲线逐次更新比较，动作损失 MAE 为 0.002289，总损失 MAE 为 0.002297。
 
-在同一上游评测器上离线回放两份第 10,000 步 checkpoint（4 条 RoboTwin 轨迹、399 个有效帧），动作预测 MAE 为 0.00451。
+.. list-table:: 最后 1,000 次更新的平均损失
+   :header-rows: 1
+   :widths: 50 25 25
+
+   * - 运行版本
+     - 动作损失
+     - 总损失
+   * - RLinf（``007dffe``\ ）
+     - 0.005918
+     - 0.007775
+   * - RLinf 参考结果
+     - 0.006748
+     - 0.008609
+   * - 上游参考结果
+     - 0.006710
+     - 0.008571
+
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/6301b36457b63ca53effcd661a4cb386df9eacb7/pic/lingbotvlav2_sft_alarmclock_10000_007dffe.png
+   :align: center
+   :width: 100%
+   :alt: Click Alarmclock 10,000 次更新的动作损失与总损失，对比 007dffe 版本和已有 RLinf、上游参考结果。
+
+   Click Alarmclock 动作损失（上）与总损失（下）。各条曲线为最近 100 次更新的滑动均值，浅蓝色曲线为本次 RLinf 逐次更新的原始损失。纵轴范围为 0–0.15，早期超过 0.15 的数值不在图内显示。
+
+训练曲线用于观察优化过程，闭环任务成功率需按第 5 步使用对应任务评测。
