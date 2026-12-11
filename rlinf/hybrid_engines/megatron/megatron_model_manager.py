@@ -405,6 +405,7 @@ class MegatronModelManager:
                 "virtual_pipeline_model_parallel_size",
                 "expert_model_parallel_size",
                 "context_parallel_size",
+                "attention_backend",
                 "gradient_accumulation_fusion",
                 "moe_aux_loss_coeff",
                 "moe_router_bias_update_rate",
@@ -691,10 +692,19 @@ class MegatronModelManager:
 
     @contextmanager
     def ensure_onloaded_and_then_offload(self):
-        # if weights and opt states are offloaded, recover them first
-        if self.is_weight_offloaded:
-            self.onload_model_weights_and_grad()
-        if self.is_optimizer_offloaded:
+        # Preserve the entry offload state so save_checkpoint/load_checkpoint
+        # only re-offload buffers that were offloaded before entering.
+        # Unconditionally offloading grad_data when offload_grad=False leaves
+        # grad_data storage resized to 0 on the next training step (causing
+        # cudaErrorIllegalAddress), and offloading HybridDeviceOptimizer breaks
+        # CPU-resident optimizer_cpu_offload state on reload.
+        was_weight_offloaded = self.is_weight_offloaded
+        was_grad_offloaded = self.is_grad_offloaded
+        was_optimizer_offloaded = self.is_optimizer_offloaded
+
+        if was_weight_offloaded or was_grad_offloaded:
+            self.onload_model_weights_and_grad(load_grad=was_grad_offloaded)
+        if was_optimizer_offloaded:
             self.onload_megatron_optimizer()
 
         yield
@@ -703,8 +713,13 @@ class MegatronModelManager:
         if hasattr(self, "megatron_type") and self.megatron_type == "sft":
             return
 
-        self.offload_model_weights_and_grad()
-        self.offload_megatron_optimizer()
+        if was_weight_offloaded or was_grad_offloaded:
+            self.offload_model_weights_and_grad(
+                offload_grad=was_grad_offloaded,
+                offload_weight=was_weight_offloaded,
+            )
+        if was_optimizer_offloaded:
+            self.offload_megatron_optimizer()
 
     def save_checkpoint(
         self,
@@ -754,6 +769,88 @@ class MegatronModelManager:
                 return original_torch_load(*load_args, **load_kwargs)
 
             torch.load = trusted_torch_load
+            # Megatron-Core 0.18 HybridDeviceOptimizer skips creating an entry in
+            # `param_to_fp32_param` for parameters that are already fp32 (e.g.,
+            # Qwen3.5 GatedDeltaNet params), causing KeyError inside
+            # `_update_fp32_params_by_new_state` during `load_state_dict`.
+            hdo_cls = None
+            orig_hdo_update = None
+            dist_opt_cls = None
+            orig_set_states = None
+            try:
+                from megatron.core.optimizer.cpu_offloading.hybrid_optimizer import (
+                    HybridDeviceOptimizer,
+                )
+
+                hdo_cls = HybridDeviceOptimizer
+                orig_hdo_update = hdo_cls._update_fp32_params_by_new_state
+
+                def _safe_update_fp32_params_by_new_state(hdo_self):
+                    if not hdo_self.param_update_in_fp32:
+                        return
+                    for param, param_state in hdo_self.state.items():
+                        if "master_param" not in param_state:
+                            continue
+                        fp32_param = hdo_self.param_to_fp32_param.get(
+                            param, hdo_self.param_to_inner_param.get(param)
+                        )
+                        if fp32_param is not None:
+                            fp32_param.data.copy_(param_state["master_param"])
+
+                hdo_cls._update_fp32_params_by_new_state = (
+                    _safe_update_fp32_params_by_new_state
+                )
+            except ImportError:
+                pass
+            try:
+                from megatron.core.optimizer.distrib_optimizer import (
+                    DistributedOptimizer,
+                )
+
+                dist_opt_cls = DistributedOptimizer
+                orig_set_states = dist_opt_cls._set_main_param_and_optimizer_states
+
+                def _safe_set_main_param_and_optimizer_states(
+                    dist_opt_self, model_param, tensors
+                ):
+                    if dist_opt_self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+                        return orig_set_states(dist_opt_self, model_param, tensors)
+                    group_index, group_order = (
+                        dist_opt_self.model_param_group_index_map[model_param]
+                    )
+                    main_param = dist_opt_self.optimizer.param_groups[group_index][
+                        "params"
+                    ][group_order]
+                    optim_state = dist_opt_self.optimizer.state[main_param]
+                    dst_tensors = {"param": main_param}
+                    for state_key, state_tensor in optim_state.items():
+                        if isinstance(state_tensor, torch.Tensor):
+                            dst_tensors[state_key] = state_tensor
+                    # PyTorch AdamW / HybridDeviceOptimizer store tensor 'step'
+                    # and 'master_param' in optim_state, while DP-zero scatter
+                    # only delivers ('param', 'exp_avg', 'exp_avg_sq').
+                    for key, dst in dst_tensors.items():
+                        if key == "master_param" and isinstance(
+                            tensors.get("param"), torch.Tensor
+                        ):
+                            dst.copy_(tensors["param"])
+                            continue
+                        src = tensors.get(key)
+                        if not isinstance(src, torch.Tensor):
+                            continue
+                        dst.copy_(src)
+                    if hasattr(dist_opt_self.optimizer, "param_to_inner_param"):
+                        inner_param = dist_opt_self.optimizer.param_to_inner_param.get(
+                            main_param
+                        )
+                        if inner_param is not None and inner_param is not main_param:
+                            inner_param.data.copy_(main_param.data)
+
+                dist_opt_cls._set_main_param_and_optimizer_states = (
+                    _safe_set_main_param_and_optimizer_states
+                )
+            except ImportError:
+                pass
             try:
                 load_checkpoint(
                     self.model,
@@ -763,6 +860,10 @@ class MegatronModelManager:
                 )
             finally:
                 torch.load = original_torch_load
+                if hdo_cls is not None and orig_hdo_update is not None:
+                    hdo_cls._update_fp32_params_by_new_state = orig_hdo_update
+                if dist_opt_cls is not None and orig_set_states is not None:
+                    dist_opt_cls._set_main_param_and_optimizer_states = orig_set_states
 
     def load_state_dict(self, state_dict, strict=True):
         if len(self.model) == 1:

@@ -4460,3 +4460,180 @@ def test_megatron_pp2_process_fwd_bwd_outputs_broadcasts_token_weighted_metrics(
         nprocs=2,
         join=True,
     )
+
+
+def test_dynamic_rollout_result_interleaved_mask_and_multimodal_packing():
+    """DynamicRolloutResult preserves interleaved response_mask and safely packs multimodal rows."""
+    from rlinf.utils.multimodal import build_mm_token_type_ids
+
+    # Interleaved response_mask (e.g. from continuous-segment assembly) flows into to_actor_batch.
+    mm_seg = {
+        "pixel_values": [torch.ones((16, 8))],
+        "image_grid_thw": torch.tensor([[1, 4, 4]], dtype=torch.long),
+        "mm_token_type_ids": build_mm_token_type_ids(10, [[1, 5]]),
+    }
+    res = DynamicRolloutResult(
+        num_sequence=1,
+        group_size=1,
+        idx_to_traj=[0],
+        input_ids=[[100, 101, 101, 101, 101, 102, 7, 8, 9, 10]],
+        prompt_lengths=[6],
+        response_lengths=[4],
+        response_mask=[
+            [False, False, False, False, False, False, True, False, True, True]
+        ],
+        rollout_logprobs=[[-0.1, 0.0, -0.2, -0.3]],
+        multi_modal_inputs=[mm_seg],
+        is_end=[True],
+        rewards=[1.0],
+    )
+    batch = res.to_actor_batch()
+    assert batch["response_mask"][0].tolist() == [
+        False,
+        False,
+        False,
+        False,
+        False,
+        False,
+        True,
+        False,
+        True,
+        True,
+    ]
+    torch.testing.assert_close(
+        batch["rollout_logprobs"][0],
+        torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.1, 0.0, -0.2, -0.3]),
+    )
+    assert res.group_metadata().num_gen_tokens == 3
+
+    # pack_traj_batch packs two multimodal turns with matching prefix pixels,
+    # and refuses to pack two turns with identical token IDs but different image pixels.
+    mm_img_a = {
+        "pixel_values": [torch.full((16, 4), 1.0)],
+        "image_grid_thw": torch.tensor([[1, 4, 4]], dtype=torch.long),
+        "mm_token_type_ids": build_mm_token_type_ids(7, [[1, 5]]),
+    }
+    mm_img_a_and_b = {
+        "pixel_values": [torch.full((16, 4), 1.0), torch.full((16, 4), 2.0)],
+        "image_grid_thw": torch.tensor([[1, 4, 4], [1, 4, 4]], dtype=torch.long),
+        "mm_token_type_ids": build_mm_token_type_ids(14, [[1, 5], [8, 12]]),
+    }
+    mm_img_c_same_res = {
+        "pixel_values": [torch.full((16, 4), 9.0), torch.full((16, 4), 2.0)],
+        "image_grid_thw": torch.tensor([[1, 4, 4], [1, 4, 4]], dtype=torch.long),
+        "mm_token_type_ids": build_mm_token_type_ids(14, [[1, 5], [8, 12]]),
+    }
+    packable = DynamicRolloutResult(
+        num_sequence=2,
+        group_size=1,
+        idx_to_traj=[0, 0],
+        input_ids=[
+            [100, 101, 101, 101, 101, 102, 50],
+            [100, 101, 101, 101, 101, 102, 50, 100, 101, 101, 101, 101, 102, 60],
+        ],
+        prompt_lengths=[6, 13],
+        response_lengths=[1, 1],
+        rollout_logprobs=[[-0.5], [-0.25]],
+        multi_modal_inputs=[mm_img_a, mm_img_a_and_b],
+        is_end=[False, True],
+        rewards=[1.0, 1.0],
+    ).to_actor_batch()
+    packed = DynamicRolloutResult.pack_traj_batch({}, packable)
+    assert len(packed["input_ids"]) == 1
+    assert packed["response_mask"][0].nonzero(as_tuple=True)[0].tolist() == [6, 13]
+    assert packed["multi_modal_inputs"] == [mm_img_a_and_b]
+
+    non_packable = DynamicRolloutResult(
+        num_sequence=2,
+        group_size=1,
+        idx_to_traj=[0, 0],
+        input_ids=[
+            [100, 101, 101, 101, 101, 102, 50],
+            [100, 101, 101, 101, 101, 102, 50, 100, 101, 101, 101, 101, 102, 60],
+        ],
+        prompt_lengths=[6, 13],
+        response_lengths=[1, 1],
+        rollout_logprobs=[[-0.5], [-0.25]],
+        multi_modal_inputs=[mm_img_a, mm_img_c_same_res],
+        is_end=[False, True],
+        rewards=[1.0, 1.0],
+    ).to_actor_batch()
+    unpacked = DynamicRolloutResult.pack_traj_batch({}, non_packable)
+    assert len(unpacked["input_ids"]) == 2
+
+
+def test_build_ragged_model_inputs_dispatches_by_batch_contract_without_sglang_cfg(
+    monkeypatch,
+):
+    """build_ragged_model_inputs routes text and multimodal rows purely by batch contract."""
+    pytest.importorskip("megatron.training")
+    from rlinf.hybrid_engines.megatron import multimodal_inputs as mm_mod
+    from rlinf.hybrid_engines.megatron import utils as megatron_utils
+    from rlinf.utils.multimodal import build_mm_token_type_ids
+
+    for name, value in (
+        ("get_tensor_model_parallel_world_size", 1),
+        ("get_context_parallel_world_size", 1),
+        ("get_context_parallel_rank", 0),
+    ):
+        monkeypatch.setattr(
+            megatron_utils.parallel_state, name, lambda value=value: value
+        )
+    monkeypatch.setattr(megatron_utils, "model_packs_inputs", lambda _model: True)
+
+    class _FakeVLM(torch.nn.Module):
+        image_token_id = 101
+        vision_start_token_id = 100
+        video_token_id = 103
+
+    model = _FakeVLM()
+    text_rows = [torch.tensor([1, 2, 3])]
+    text_out = mm_mod.build_ragged_model_inputs(
+        {"input_ids": text_rows}, model, text_rows
+    )
+    assert "pixel_values" not in text_out
+    assert "mm_token_type_ids" not in text_out
+
+    mm_rows = [torch.tensor([100, 101, 101, 102, 5])]
+    mm_entry = {
+        "pixel_values": [torch.ones((8, 4))],
+        "image_grid_thw": torch.tensor([[1, 2, 4]], dtype=torch.long),
+        "mm_token_type_ids": build_mm_token_type_ids(5, [[1, 3]]),
+    }
+    mm_out = mm_mod.build_ragged_model_inputs(
+        {"input_ids": mm_rows, "multi_modal_inputs": [mm_entry]}, model, mm_rows
+    )
+    assert mm_out["pixel_values"].shape == (8, 4)
+    assert mm_out["image_grid_thw"].tolist() == [[1, 2, 4]]
+    assert mm_out["mm_token_type_ids"].tolist() == [[0, 1, 1, 0, 0]]
+
+    # Stray literal visual token outside the real span must be rejected.
+    stray_rows = [torch.tensor([100, 101, 101, 102, 101])]
+    with pytest.raises(ValueError, match="literal visual special token"):
+        mm_mod.build_ragged_model_inputs(
+            {"input_ids": stray_rows, "multi_modal_inputs": [mm_entry]},
+            model,
+            stray_rows,
+        )
+
+
+def test_get_visual_special_token_ids_and_fsdp_collation():
+    """get_visual_special_token_ids extracts model visual IDs and FSDP rejects mm_token_type_ids."""
+    from rlinf.utils.multimodal import (
+        collate_fsdp_multimodal_inputs,
+        get_visual_special_token_ids,
+    )
+
+    cfg = SimpleNamespace(
+        vision_start_token_id=248053,
+        vision_end_token_id=248054,
+        image_token_id=248056,
+        video_token_id=248057,
+    )
+    assert get_visual_special_token_ids(cfg) == [248053, 248054, 248056, 248057]
+
+    with pytest.raises(ValueError, match="Megatron-Bridge, not FSDP"):
+        collate_fsdp_multimodal_inputs(
+            [{"pixel_values": torch.ones(2, 2), "mm_token_type_ids": torch.zeros(4)}],
+            "cpu",
+        )

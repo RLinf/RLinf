@@ -118,6 +118,7 @@ async def _single_query_output(input_ids):
         response_text="r",
         response_mask=None,
         response_logprobs=None,
+        multi_modal_inputs=None,
         trace_prints=[],
     )
 
@@ -609,6 +610,7 @@ def _single_turn_output(
         prompt_ids=[1, 2],
         response_ids=[3],
         response_logprobs=[0.5],
+        multi_modal_inputs=None,
         is_end=True,
         reward_score=0.0,
         extra_fields={"not_training": not_training},
@@ -909,3 +911,61 @@ class TestTaskNamePassthrough:
             assert seen == [(None, None), (None, None)]
 
         asyncio.run(run())
+
+
+class TestMultimodalAgentLoopGenerate:
+    """AgentLoopWorker.generate forwards multimodal fields and logit_bias."""
+
+    def test_agent_loop_generate_forwards_multimodal_and_logit_bias_to_session(self):
+        """AgentLoopWorker.generate forwards image_data, image_spans, and logit_bias over session server."""
+        from rlinf.workers.agent.session_server_client import SessionBinding
+
+        captured: dict = {}
+
+        class _StubSessionClient:
+            async def generate(
+                self,
+                group_id,
+                session_id,
+                input_ids,
+                sampling_params=None,
+                image_data=None,
+                image_spans=None,
+                logit_bias=None,
+            ):
+                captured.update(
+                    group_id=group_id,
+                    session_id=session_id,
+                    input_ids=input_ids,
+                    sampling_params=sampling_params,
+                    image_data=image_data,
+                    image_spans=image_spans,
+                    logit_bias=logit_bias,
+                )
+                return {"output_ids": [9, 10], "finish_reason": {"type": "stop"}}
+
+        import contextvars
+
+        worker = _make_group_worker()
+        worker.session_server_client = _StubSessionClient()
+        worker._session_binding = contextvars.ContextVar("test_binding", default=None)
+        binding = SessionBinding(group_id=12, traj_index=0, session_id="sid-1")
+
+        async def _run():
+            token = worker._session_binding.set(binding)
+            try:
+                return await worker.generate(
+                    prompt_ids=[1, 100, 101, 102],
+                    sampling_params={"temperature": 0.5},
+                    image_data=[b"png-bytes"],
+                    image_spans=[[2, 3]],
+                    logit_bias={"101": -100.0},
+                )
+            finally:
+                worker._session_binding.reset(token)
+
+        res = asyncio.run(_run())
+        assert res["output_ids"] == [9, 10]
+        assert captured["image_data"] == [b"png-bytes"]
+        assert captured["image_spans"] == [[2, 3]]
+        assert captured["sampling_params"]["logit_bias"] == {"101": -100.0}
