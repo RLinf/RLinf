@@ -5274,6 +5274,26 @@ def test_reinforce_policy_loss_and_score_centering_math():
         custom_loss, (-adv_full * lp_full * mask_full).sum(), atol=1e-6
     )
 
+    from rlinf.utils.utils import masked_mean_ratio
+
+    emb_lp = torch.tensor([[-1.0, -2.0], [-3.0, -4.0]], requires_grad=True)
+    emb_adv = torch.ones_like(emb_lp)
+    emb_mask = torch.ones_like(emb_lp, dtype=torch.bool)
+    emb_ratio = torch.tensor([[2.0, 2.0], [0.5, 0.5]])
+    emb_loss, emb_metrics = policy_loss(
+        loss_type="reinforce",
+        task_type="embodied",
+        logprobs=emb_lp,
+        old_logprobs=emb_lp.detach(),
+        advantages=emb_adv,
+        loss_mask=emb_mask,
+        loss_mask_ratio=emb_ratio,
+    )
+    expected_emb = masked_mean_ratio(-emb_adv * emb_lp, emb_mask, emb_ratio)
+    assert torch.allclose(emb_loss, expected_emb, atol=1e-6)
+    assert emb_loss.item() == pytest.approx(3.875)
+    assert emb_metrics["actor/policy_loss"] == pytest.approx(3.875)
+
     # 5. gather_train_head_logprobs matches log_softmax.gather in padded, packed, and
     # chunked modes, and handles 0-response rows gracefully.
     vocab = 11

@@ -7019,7 +7019,7 @@ def test_ma_fsdp_actor_reinforce_score_centering_and_valid_token_scale(monkeypat
             f"packed vs padded score-centering gradient mismatch on {name}"
         )
 
-    # 4. Multi-rank DP scaling uses default WORLD group (not a 1-rank FSDP2 no_shard _dp_group).
+    # 4. Multi-rank DP scaling reduces global valid tokens over the default WORLD group.
     seen_groups = []
 
     def _fake_all_reduce(tensor, op=None, group=None):
@@ -7027,7 +7027,6 @@ def test_ma_fsdp_actor_reinforce_score_centering_and_valid_token_scale(monkeypat
         tensor.mul_(2.0)
 
     actor_dp = _build_actor(dynamic=False, grad_accum=1)
-    actor_dp._dp_group = object()  # simulate 1-rank fsdp shard group under no_shard
     with monkeypatch.context() as mp:
         mp.setattr(
             torch.distributed,
@@ -7055,8 +7054,9 @@ def test_ma_fsdp_actor_reinforce_score_centering_and_valid_token_scale(monkeypat
     with pytest.raises(RuntimeError, match="rollout_topk_ids"):
         actor_fail.forward_backward_batch(0, missing_batch, 1)
 
-    # 6. MAFSDPActor.__init__ accepts configs omitting algorithm.loss_type and rejects
-    # use_valid_token_scale=True with non-token-mean loss_agg_func.
+    # 6. MAFSDPActor.__init__ accepts configs omitting algorithm.loss_type and
+    # case-insensitive token-mean, while MicrobatchLossContext rejects invalid
+    # use_valid_token_scale + loss_agg_func combinations.
     with monkeypatch.context() as mp:
         mp.setattr(Worker, "__init__", lambda self: None)
         mp.setattr(FSDPModelManager, "__init__", lambda self, *a, **kw: None)
@@ -7115,12 +7115,13 @@ def test_ma_fsdp_actor_reinforce_score_centering_and_valid_token_scale(monkeypat
         actor_bad_agg = MAFSDPActor.__new__(MAFSDPActor)
         actor_bad_agg._world_size = 1
         actor_bad_agg._rank = 0
+        MAFSDPActor.__init__(
+            actor_bad_agg,
+            _init_cfg(
+                use_valid_token_scale=True,
+                loss_agg_func="seq-mean-token-mean",
+            ),
+            placement,
+        )
         with pytest.raises(ValueError, match="loss_agg_func='token-mean'"):
-            MAFSDPActor.__init__(
-                actor_bad_agg,
-                _init_cfg(
-                    use_valid_token_scale=True,
-                    loss_agg_func="seq-mean-token-mean",
-                ),
-                placement,
-            )
+            actor_bad_agg._build_microbatch_loss_context(full_batch, 1)

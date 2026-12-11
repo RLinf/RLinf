@@ -70,7 +70,6 @@ from rlinf.utils.utils import (
     compute_entropy_from_logits,
     cpu_dict,
     cpu_weight_swap,
-    masked_mean,
     validate_valid_token_scale_cfg,
 )
 from rlinf.workers.actor.fsdp_actor_worker import (
@@ -119,15 +118,6 @@ class MAFSDPActor(FSDPActor):
         self.loss_scale_fns = get_loss_scales(loss_scales)
         self.pack_traj = self.cfg.actor.get("pack_traj", True)
         self._score_centering = bool(self.cfg.algorithm.get("score_centering", False))
-        if (
-            validate_valid_token_scale_cfg(self.cfg.algorithm)
-            and self.loss_agg_func is not masked_mean
-        ):
-            loss_agg = self.cfg.algorithm.get("loss_agg_func", "token-mean")
-            raise ValueError(
-                "algorithm.use_valid_token_scale=True requires "
-                f"algorithm.loss_agg_func='token-mean', got {loss_agg!r}."
-            )
 
     def _use_streaming_pipeline(self) -> bool:
         """MAFSDPActor gathers the full step batch instead of streaming chunks."""
