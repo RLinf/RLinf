@@ -338,72 +338,66 @@ class WorkerGroup(Generic[WorkerClsType]):
 
         shut_down_abort = False
         with self._recovery_condition:
+            # Always wait for any in-flight recovery or scaling cycle owning
+            # requested_ranks to finish before acting (including on shutdown) so
+            # we never mark ranks terminal mid-replay fan-out (AR-3).
+            while set(requested_ranks) & (self._recovering_ranks | self._scaling_ranks):
+                self._recovery_condition.wait(timeout=0.1)
             if self._is_shut_down:
                 self._pending_recovery_ranks.difference_update(requested_ranks)
                 shut_down_abort = True
             else:
-                # Only one recovery or scaling operation should actively own a rank at a time.
-                while set(requested_ranks) & (
-                    self._recovering_ranks | self._scaling_ranks
-                ):
-                    self._recovery_condition.wait(timeout=0.1)
-                if self._is_shut_down:
-                    self._pending_recovery_ranks.difference_update(requested_ranks)
-                    shut_down_abort = True
-                else:
-                    inflight_results = self._snapshot_inflight_results()
-                    cancelled = [
-                        r
-                        for r in requested_ranks
-                        if r in self._cancelled_recovery_ranks
-                    ]
-                    if cancelled:
-                        self._pending_recovery_ranks.difference_update(cancelled)
-                        for result in inflight_results:
-                            result._mark_ranks_terminal_forced(cancelled)
+                inflight_results = self._snapshot_inflight_results()
+                cancelled = [
+                    r for r in requested_ranks if r in self._cancelled_recovery_ranks
+                ]
+                if cancelled:
+                    self._pending_recovery_ranks.difference_update(cancelled)
+                    for result in inflight_results:
+                        result._mark_ranks_terminal_forced(cancelled)
 
-                    # Recover a rank while *any* inflight call still needs it.
-                    needed_ranks = [
-                        rank
-                        for rank in requested_ranks
-                        if rank not in self._cancelled_recovery_ranks
-                        and any(
-                            result._still_needs_recovery(rank)
-                            for result in inflight_results
-                        )
-                    ]
-                    unneeded = set(requested_ranks) - set(needed_ranks)
-                    if unneeded:
-                        self._pending_recovery_ranks.difference_update(unneeded)
-                    if not needed_ranks:
-                        return True
-
-                    recoverable_ranks = [
-                        rank
-                        for rank in needed_ranks
-                        if any(
-                            result._still_needs_recovery(rank)
-                            and result._can_attempt_recovery(rank)
-                            for result in inflight_results
-                        )
-                    ]
-                    exhausted_ranks = [
-                        rank for rank in needed_ranks if rank not in recoverable_ranks
-                    ]
-                    if exhausted_ranks:
-                        for result in inflight_results:
-                            result._mark_ranks_terminal_if_exhausted(exhausted_ranks)
-                        self._pending_recovery_ranks.difference_update(exhausted_ranks)
-                    if not recoverable_ranks:
-                        return False
-
-                    self._pending_recovery_ranks.update(recoverable_ranks)
-                    self._recovering_ranks.update(recoverable_ranks)
-                    emit_scheduler_trace(
-                        "ar_recovery_start",
-                        group_name=self._worker_group_name,
-                        ranks=list(recoverable_ranks),
+                # Recover a rank while *any* inflight call still needs it.
+                needed_ranks = [
+                    rank
+                    for rank in requested_ranks
+                    if rank not in self._cancelled_recovery_ranks
+                    and any(
+                        result._still_needs_recovery(rank)
+                        for result in inflight_results
                     )
+                ]
+                unneeded = set(requested_ranks) - set(needed_ranks)
+                if unneeded:
+                    self._pending_recovery_ranks.difference_update(unneeded)
+                if not needed_ranks:
+                    return True
+
+                recoverable_ranks = [
+                    rank
+                    for rank in needed_ranks
+                    if any(
+                        result._still_needs_recovery(rank)
+                        and result._can_attempt_recovery(rank)
+                        for result in inflight_results
+                    )
+                ]
+                exhausted_ranks = [
+                    rank for rank in needed_ranks if rank not in recoverable_ranks
+                ]
+                if exhausted_ranks:
+                    for result in inflight_results:
+                        result._mark_ranks_terminal_if_exhausted(exhausted_ranks)
+                    self._pending_recovery_ranks.difference_update(exhausted_ranks)
+                if not recoverable_ranks:
+                    return False
+
+                self._pending_recovery_ranks.update(recoverable_ranks)
+                self._recovering_ranks.update(recoverable_ranks)
+                emit_scheduler_trace(
+                    "ar_recovery_start",
+                    group_name=self._worker_group_name,
+                    ranks=list(recoverable_ranks),
+                )
         if shut_down_abort:
             for result in self._snapshot_inflight_results():
                 result._mark_ranks_terminal_forced(requested_ranks)
@@ -2187,7 +2181,17 @@ class WorkerGroupFuncResult:
         # Resubmit the same logical function only on the ranks that just came back.
         replay_refs = self._schedule_on_ranks(replayable_ranks)
         with self._replay_condition:
-            for rank in replay_refs:
+            accepted_refs: dict[int, ray.remote_function.RemoteFunction] = {}
+            for rank, ref in replay_refs.items():
+                if (
+                    rank in self._terminal_ranks
+                    or rank in self._cancelled_ranks
+                    or rank in self._resolved_ranks
+                ):
+                    # Rank became terminal/cancelled/resolved while _state_lock
+                    # was released; drop the replay to preserve AR-3.
+                    continue
+                accepted_refs[rank] = ref
                 self._func_retry_counts[rank] += 1
                 self._failed_ranks.discard(rank)
                 emit_scheduler_trace(
@@ -2198,10 +2202,16 @@ class WorkerGroupFuncResult:
                     func_retry_count=self._func_retry_counts[rank],
                     max_func_retries=self._max_func_retries,
                 )
-            self._ranks_waiting_for_replay.update(
-                set(replayable_ranks) - set(replay_refs)
-            )
-            self._pending_replay_refs.update(replay_refs)
+            unscheduled = [
+                r
+                for r in replayable_ranks
+                if r not in replay_refs
+                and r not in self._terminal_ranks
+                and r not in self._cancelled_ranks
+                and r not in self._resolved_ranks
+            ]
+            self._ranks_waiting_for_replay.update(unscheduled)
+            self._pending_replay_refs.update(accepted_refs)
             self._replay_condition.notify_all()
 
     def _still_needs_recovery(self, rank: int) -> bool:

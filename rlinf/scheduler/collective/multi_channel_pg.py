@@ -818,7 +818,10 @@ class MultiChannelProcessGroup:
         except MCProcessGroupError:
             raise
         except Exception as error:
-            pg_name = dist._get_process_group_name(group)
+            try:
+                pg_name = dist._get_process_group_name(group) or self._group_name
+            except Exception:
+                pg_name = self._group_name
             msg = f"Broadcast failed on ProcessGroup {pg_name} rank {self._cur_rank} with error: {error}. Args - tensor: {tensor}, src: {src}, group: {group}, async_op: {async_op}."
             self._logger.error(msg)
             # Poison this MultiChannelProcessGroup so no retry can send again on a

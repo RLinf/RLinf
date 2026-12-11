@@ -1377,7 +1377,7 @@ class CollectiveGroup:
                     torch.empty(shape, dtype=dtype, device="cpu")
                     for (shape, dtype) in tensor_shapes
                 ]
-            num_workers = len(self._group_info.workers)
+            num_workers = len(self._get_ready_group_info().workers)
             receivers = [i for i in range(num_workers) if i != src_rank]
             with self._track_payload_time(work=work):
                 if self._rank == src_rank:
@@ -1718,15 +1718,35 @@ class CollectiveGroup:
         return result
 
     def _get_ready_mc_group(self) -> "MultiChannelProcessGroup":
-        """Return the initialized process group or raise retryable ``MCProcessGroupError``."""
+        """Return the committed, un-aborted process group or raise ``MCProcessGroupError``."""
         from .multi_channel_pg import MCProcessGroupError
 
-        mc_group = self._mc_group
-        if mc_group is None or not mc_group.is_initialized:
+        with self._state_trace_lock:
+            mc_group = self._mc_group
+            ready = (
+                mc_group is not None
+                and mc_group.is_initialized
+                and self._initialized_epoch is not None
+                and not self._aborted_event.is_set()
+                and not mc_group.is_aborted
+            )
+        if not ready:
             raise MCProcessGroupError(
                 f"Collective group {self._group_name} is not initialized or was reset."
             )
         return mc_group
+
+    def _get_ready_group_info(self) -> CollectiveGroupInfo:
+        """Snapshot ``_group_info`` or raise retryable ``MCProcessGroupError`` if reset."""
+        from .multi_channel_pg import MCProcessGroupError
+
+        with self._state_trace_lock:
+            group_info = self._group_info
+        if group_info is None:
+            raise MCProcessGroupError(
+                f"Collective group {self._group_name} metadata was reset concurrently."
+            )
+        return group_info
 
     def _send(
         self, tensor: torch.Tensor, device: str, comm_id: int, async_op: bool = False
@@ -2891,13 +2911,14 @@ class CollectiveGroup:
             int: -1 means no common device; 0 means have common devices, but not sure if the tensor will be on the same device (the worker has multiple devices); 1 means the two workers are on the same device.
 
         """
-        peer_devices = self._group_info.workers[self._peer_rank].available_accelerators
-        my_devices = self._group_info.workers[self._rank].available_accelerators
+        workers = self._get_ready_group_info().workers
+        peer_devices = workers[self._peer_rank].available_accelerators
+        my_devices = workers[self._rank].available_accelerators
 
         # Check if the peer is on the same node
         if (
-            self._group_info.workers[self._peer_rank].cluster_node_rank
-            != self._group_info.workers[self._rank].cluster_node_rank
+            workers[self._peer_rank].cluster_node_rank
+            != workers[self._rank].cluster_node_rank
         ):
             return -1
 
@@ -2921,12 +2942,13 @@ class CollectiveGroup:
               multiple accelerators → exchange current-device at runtime to decide.
             - definitely_diff: different node or no accelerator overlap → accelerator collective.
         """
-        src = self._group_info.workers[src_rank]
+        workers = self._get_ready_group_info().workers
+        src = workers[src_rank]
         src_devices = set(src.available_accelerators)
         definitely_same: list[int] = []
         uncertain: list[int] = []
         definitely_diff: list[int] = []
-        for i, worker in enumerate(self._group_info.workers):
+        for i, worker in enumerate(workers):
             if i == src_rank:
                 continue
             if worker.cluster_node_rank != src.cluster_node_rank or not (
@@ -2959,10 +2981,11 @@ class CollectiveGroup:
             workers (they derive solely from ``group_info``), so every process
             computes the same partition.
         """
+        workers = self._get_ready_group_info().workers
         groups: dict[tuple[int, int], list[int]] = {}
         singletons: list[list[int]] = []
         for rank in ranks:
-            worker = self._group_info.workers[rank]
+            worker = workers[rank]
             accelerators = worker.available_accelerators
             if len(accelerators) == 1:
                 key = (worker.cluster_node_rank, accelerators[0])
@@ -2980,8 +3003,9 @@ class CollectiveGroup:
         """
         key = (src_rank, dst_rank)
         if key not in self._ipc_sub_groups:
-            src_address = self._group_info.workers[src_rank].address
-            dst_address = self._group_info.workers[dst_rank].address
+            workers = self._get_ready_group_info().workers
+            src_address = workers[src_rank].address
+            dst_address = workers[dst_rank].address
             self._ipc_sub_groups[key] = self._collective.create_collective_group(
                 sorted([src_address, dst_address])
             )
@@ -2997,10 +3021,9 @@ class CollectiveGroup:
         accelerator. Returns the sub-group and src's rank index within it.
         """
         if src_rank not in self._diff_dev_broadcast_sub_groups:
-            src_address = self._group_info.workers[src_rank].address
-            diff_addresses = [
-                self._group_info.workers[r].address for r in diff_dev_repr_ranks
-            ]
+            workers = self._get_ready_group_info().workers
+            src_address = workers[src_rank].address
+            diff_addresses = [workers[r].address for r in diff_dev_repr_ranks]
             sub_addresses = sorted([src_address] + diff_addresses)
             sub_src_rank = sub_addresses.index(src_address)
             sub_grp = self._collective.create_collective_group(sub_addresses)
@@ -3032,9 +3055,8 @@ class CollectiveGroup:
           ring hop+broadcast pair. Ring is intended for the heterogeneous case
           (mixed GPU models, mixed accelerator vendors, or no shared CCL).
         """
-        if self._group_info is None:
-            return False
-        num_workers = len(self._group_info.workers)
+        workers = self._get_ready_group_info().workers
+        num_workers = len(workers)
         receivers = [i for i in range(num_workers) if i != src_rank]
         if len(receivers) < 2:
             return False  # nothing to gain over a direct send/broadcast
@@ -3052,7 +3074,7 @@ class CollectiveGroup:
             return False
 
         if has_accel_tensor:
-            participants = [self._group_info.workers[i] for i in [src_rank, *receivers]]
+            participants = [workers[i] for i in [src_rank, *receivers]]
             ref_type = participants[0].accelerator_type
             ref_model = participants[0].accelerator_model
             homogeneous = all(
@@ -3094,7 +3116,7 @@ class CollectiveGroup:
         """
         del comm_id, tensor_shapes  # both unused; we draw fresh per-sub-group ids below
 
-        num_workers = len(self._group_info.workers)
+        num_workers = len(self._get_ready_group_info().workers)
         receivers = [i for i in range(num_workers) if i != src_rank]
 
         def _tensor_device(idx: int) -> str:

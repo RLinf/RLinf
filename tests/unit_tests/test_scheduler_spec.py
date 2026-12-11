@@ -4794,6 +4794,65 @@ class TestSchedulerRuntimeVerification:
         cg._mc_group = None
         with pytest.raises(MCProcessGroupError, match="not initialized or was reset"):
             cg._get_ready_mc_group()
+        cg._group_info = None
+        with pytest.raises(MCProcessGroupError, match="metadata was reset"):
+            cg._get_ready_group_info()
+
+        # 9. MultiChannelProcessGroup._broadcast raises retryable MCProcessGroupError
+        #    even when the underlying PG was already unregistered (KeyError in _get_process_group_name).
+        from rlinf.scheduler.collective.multi_channel_pg import MultiChannelProcessGroup
+
+        mc_destroyed = MultiChannelProcessGroup.__new__(MultiChannelProcessGroup)
+        mc_destroyed._group_name = "cg-destroyed"
+        mc_destroyed._cur_rank = 0
+        mc_destroyed._aborted = False
+        mc_destroyed._abort_reason = None
+        mc_destroyed._abort_lock = threading.Lock()
+        mc_destroyed._send_gloo_process_groups = []
+        mc_destroyed._recv_gloo_process_groups = []
+        mc_destroyed._send_accel_ccl_process_groups = []
+        mc_destroyed._recv_accel_ccl_process_groups = []
+        mc_destroyed._collective_gloo_process_groups = []
+        mc_destroyed._collective_accel_ccl_process_groups = []
+        mc_destroyed._logger = mock.Mock()
+        with (
+            mock.patch(
+                "torch.distributed._get_process_group_name",
+                side_effect=KeyError("unregistered"),
+            ),
+            pytest.raises(MCProcessGroupError, match="cg-destroyed"),
+        ):
+            mc_destroyed._broadcast(
+                torch.zeros(1), src=0, group=object(), async_op=False
+            )
+
+        # 10. _schedule_replay_on_recovered_ranks drops replay if rank became terminal
+        #     while _state_lock was released during _schedule_on_ranks (AR-3).
+        res_term = object.__new__(WorkerGroupFuncResult)
+        res_term._worker_group = wg_ex
+        res_term._call_id = "call-ar3-mid-replay"
+        res_term._target_ranks = [0]
+        res_term._max_restarts = 2
+        res_term._max_func_retries = 2
+        res_term._restart_counts = {0: 1}
+        res_term._func_retry_counts = {0: 0}
+        res_term._state_lock = threading.RLock()
+        res_term._replay_condition = threading.Condition(res_term._state_lock)
+        res_term._pending_replay_refs = {}
+        res_term._ranks_waiting_for_replay = {0}
+        res_term._failed_ranks = {0}
+        res_term._resolved_ranks = set()
+        res_term._terminal_ranks = set()
+        res_term._cancelled_ranks = set()
+
+        def _sched_then_mark_terminal(ranks):
+            res_term._mark_ranks_terminal_forced(ranks)
+            return {0: object()}
+
+        res_term._schedule_on_ranks = _sched_then_mark_terminal
+        res_term._schedule_replay_on_recovered_ranks([0])
+        assert res_term._pending_replay_refs == {}
+        assert res_term._func_retry_counts[0] == 0
 
         spec = SchedulerSpec()
         assert spec.consume_trace_file(trace_path) > 0

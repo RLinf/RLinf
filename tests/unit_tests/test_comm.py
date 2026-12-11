@@ -3704,7 +3704,7 @@ def is_accel():
 
 
 def _make_fake_group(worker_specs):
-    """Minimal stub satisfying _classify_broadcast_ranks' _group_info.workers access.
+    """Minimal CollectiveGroup instance satisfying broadcast rank helpers.
 
     worker_specs: list of (cluster_node_rank, available_accelerators) tuples.
     """
@@ -3712,7 +3712,11 @@ def _make_fake_group(worker_specs):
         SimpleNamespace(cluster_node_rank=node, available_accelerators=list(devs))
         for node, devs in worker_specs
     ]
-    return SimpleNamespace(_group_info=SimpleNamespace(workers=workers))
+    group = object.__new__(CollectiveGroup)
+    group._group_name = "test-cg"
+    group._group_info = SimpleNamespace(workers=workers)
+    group._state_trace_lock = threading.Lock()
+    return group
 
 
 def _classify(worker_specs, src_rank=0):
