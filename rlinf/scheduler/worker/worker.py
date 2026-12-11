@@ -2587,20 +2587,25 @@ class Worker(metaclass=WorkerMeta):
             if dead_unique_id is not None
             else None
         )
+        if (
+            already_handled_phase_a is not None
+            and dead_unique_id in already_handled_phase_a
+        ):
+            still_pinned_phase_a = any(
+                group._group_info is not None
+                and any(
+                    wi.address == dead_worker_address and wi.unique_id == dead_unique_id
+                    for wi in group._group_info.workers
+                )
+                for group in list(self._collective._name_group_map.values())
+            )
+            if not still_pinned_phase_a:
+                return {
+                    "dead_worker_address": dead_worker_address.get_name(),
+                    "removed_groups": [],
+                }
         for group in list(self._collective._name_group_map.values()):
             if any(worker == dead_worker_address for worker in group._worker_addresses):
-                if (
-                    already_handled_phase_a is not None
-                    and dead_unique_id in already_handled_phase_a
-                ):
-                    group_info = group._group_info
-                    pinned = group_info is not None and any(
-                        wi.address == dead_worker_address
-                        and wi.unique_id == dead_unique_id
-                        for wi in group_info.workers
-                    )
-                    if not pinned:
-                        continue
                 try:
                     group.abort_for_dead_peer(dead_worker_address, dead_unique_id)
                 except Exception:

@@ -350,6 +350,26 @@ class ChannelWorker(Worker):
             sender_addr=src_addr.get_name(),
             min_valid_generation=new_min,
         )
+        # Tear down any pre-existing P2P link whose recorded sender generation is
+        # already fenced so a live zombie's blocked Gloo send sees socket close
+        # instead of wedging forever; never touch links owned by newer generations.
+        if self._collective is not None:
+            for group in list(self._collective._name_group_map.values()):
+                if group is None or group._group_info is None:
+                    continue
+                peer_info = next(
+                    (w for w in group._group_info.workers if w.address == src_addr),
+                    None,
+                )
+                if (
+                    peer_info is not None
+                    and peer_info.generation > 0
+                    and peer_info.generation < new_min
+                ):
+                    group.abort_local(
+                        reason=f"sender {src_addr.get_name()} fenced at gen {new_min}"
+                    )
+                    group.reset_on_failure(peer_dead=False)
         return new_min
 
     def _validate_sender_generation(

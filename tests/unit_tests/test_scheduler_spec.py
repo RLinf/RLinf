@@ -15,6 +15,7 @@
 """Model-based stateful property tests and runtime verification for SchedulerSpec."""
 
 import asyncio
+import logging
 import os
 import signal
 import threading
@@ -30,6 +31,11 @@ from hypothesis.stateful import (
     invariant,
     rule,
     run_state_machine_as_test,
+)
+from scheduler_spec import (
+    SchedulerSpec,
+    SpecViolationError,
+    validate_scheduler_trace,
 )
 
 from rlinf.scheduler import (
@@ -52,11 +58,6 @@ from rlinf.scheduler.manager.coll_manager import CollectiveGroupInfo, Collective
 from rlinf.scheduler.manager.command_manager import CommandManager
 from rlinf.scheduler.manager.node_manager import NodeManager
 from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
-from rlinf.scheduler.spec import (
-    SchedulerSpec,
-    SpecViolationError,
-    validate_scheduler_trace,
-)
 from rlinf.scheduler.trace import TRACE_PATH_ENV, load_scheduler_trace
 from rlinf.scheduler.worker.worker import WorkerCMD, WorkerCMDResponse, WorkerCMDType
 
@@ -155,6 +156,83 @@ class ElasticProbeWorker(Worker):
     def channel_put(self, channel, item, key: str = "k") -> int:
         channel.put(item, key=key)
         return self.generation
+
+    def channel_put_catch(self, channel, item, key: str = "k") -> tuple[str, str]:
+        try:
+            channel.put(item, key=key)
+            return ("ok", str(self.generation))
+        except Exception as exc:
+            return ("raised", type(exc).__name__)
+
+    def channel_put_nowait_catch(
+        self, channel, item, key: str = "k"
+    ) -> tuple[str, str]:
+        try:
+            channel.put_nowait(item, key=key)
+            return ("ok", str(self.generation))
+        except Exception as exc:
+            return ("raised", type(exc).__name__)
+
+    def send_two_async_before_peer(
+        self, dst_group: str, dst_rank: int, ready_marker: str
+    ) -> tuple[float, str]:
+        w1 = self.send("m1", dst_group_name=dst_group, dst_rank=dst_rank, async_op=True)
+        # Let the send queue thread enter _init_process_group and hold _lock.
+        time.sleep(0.1)
+        t0 = time.monotonic()
+        w2 = self.send("m2", dst_group_name=dst_group, dst_rank=dst_rank, async_op=True)
+        enqueue_elapsed = time.monotonic() - t0
+        Path(ready_marker).write_text("enqueued", encoding="utf-8")
+        w1.wait()
+        w2.wait()
+        return (enqueue_elapsed, "ok")
+
+    def recv_two_objs(self, src_group: str, src_rank: int) -> tuple[str, str]:
+        m1 = self.recv(src_group_name=src_group, src_rank=src_rank, async_op=False)
+        m2 = self.recv(src_group_name=src_group, src_rank=src_rank, async_op=False)
+        return (m1, m2)
+
+    def send_gpu_list_count_syncs(
+        self, dst_group: str, dst_rank: int, n_tensors: int
+    ) -> int:
+        dev = torch.device(
+            f"{self.torch_device_type}:{self.torch_platform.current_device()}"
+        )
+        tensors = [
+            torch.full((512,), float(i + 1), dtype=torch.float32, device=dev)
+            for i in range(n_tensors)
+        ]
+        # Warm up collective group and communicator before measuring sync count.
+        self.send_tensor(
+            tensors[0], dst_group_name=dst_group, dst_rank=dst_rank, async_op=False
+        )
+        stream_cls = type(self.torch_platform.current_stream(dev))
+        orig_sync = stream_cls.synchronize
+        sync_calls = [0]
+
+        def _counting_sync(stream_self, *args, **kwargs):
+            sync_calls[0] += 1
+            return orig_sync(stream_self, *args, **kwargs)
+
+        stream_cls.synchronize = _counting_sync
+        try:
+            self.send(
+                tensors, dst_group_name=dst_group, dst_rank=dst_rank, async_op=False
+            )
+        finally:
+            stream_cls.synchronize = orig_sync
+        return sync_calls[0]
+
+    def recv_gpu_list(self, src_group: str, src_rank: int) -> list[float]:
+        dev = torch.device(
+            f"{self.torch_device_type}:{self.torch_platform.current_device()}"
+        )
+        warm = torch.empty((512,), dtype=torch.float32, device=dev)
+        self.recv_tensor(
+            warm, src_group_name=src_group, src_rank=src_rank, async_op=False
+        )
+        tensors = self.recv(src_group_name=src_group, src_rank=src_rank, async_op=False)
+        return [float(t[0].item()) for t in tensors]
 
     def send_gpu_crash_once_or_send(
         self, dst_group: str, dst_rank: int, marker_path: str, val: float
@@ -1609,6 +1687,7 @@ class TestSchedulerRuntimeVerification:
                 self.cg._worker = None
                 self.cg._logger = logging.getLogger(self.cg._group_name)
                 self.cg._lock = threading.Lock()
+                self.cg._queue_lock = threading.Lock()
                 self.cg._init_lock = threading.Lock()
                 self.cg._state_trace_lock = threading.Lock()
                 self.cg._aborted_event = threading.Event()
@@ -1789,6 +1868,116 @@ class TestSchedulerRuntimeVerification:
                     },
                 ]
             )
+
+        # AR-5: recovery-enabled or on_error="raise" call ending "ok" with unresolved target
+        with pytest.raises(SpecViolationError, match=r"\[AR-5\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "ar_call_start",
+                        "call_id": "c_ok_missing",
+                        "group_name": "g",
+                        "target_ranks": [0, 1],
+                        "max_restarts": 1,
+                        "max_func_retries": 1,
+                    },
+                    {
+                        "event": "ar_rank_resolved",
+                        "call_id": "c_ok_missing",
+                        "group_name": "g",
+                        "rank": 0,
+                    },
+                    {
+                        "event": "ar_call_end",
+                        "call_id": "c_ok_missing",
+                        "group_name": "g",
+                        "status": "ok",
+                    },
+                ]
+            )
+        with pytest.raises(SpecViolationError, match=r"\[AR-5\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "ar_call_start",
+                        "call_id": "c_raise_missing",
+                        "group_name": "g",
+                        "target_ranks": [0],
+                        "max_restarts": 0,
+                        "max_func_retries": 0,
+                        "on_error": "raise",
+                    },
+                    {
+                        "event": "ar_call_end",
+                        "call_id": "c_raise_missing",
+                        "group_name": "g",
+                        "status": "ok",
+                    },
+                ]
+            )
+        # Pruning calls (on_error="prune", recovery disabled) may end "ok" after pruning.
+        validate_scheduler_trace(
+            [
+                {
+                    "event": "ar_call_start",
+                    "call_id": "c_prune_ok",
+                    "group_name": "g",
+                    "target_ranks": [0, 1],
+                    "max_restarts": 0,
+                    "max_func_retries": 0,
+                    "on_error": "prune",
+                },
+                {
+                    "event": "ar_rank_resolved",
+                    "call_id": "c_prune_ok",
+                    "group_name": "g",
+                    "rank": 0,
+                },
+                {
+                    "event": "ar_call_end",
+                    "call_id": "c_prune_ok",
+                    "group_name": "g",
+                    "status": "ok",
+                },
+            ]
+        )
+
+        # AR-6: scale_down or scale_up colliding with in-flight auto-recovery
+        with pytest.raises(SpecViolationError, match=r"\[AR-6\]"):
+            validate_scheduler_trace(
+                [
+                    {"event": "ar_recovery_start", "group_name": "g", "ranks": [1]},
+                    {"event": "scale_down_start", "group_name": "g", "ranks": [1]},
+                ]
+            )
+        with pytest.raises(SpecViolationError, match=r"\[AR-6\]"):
+            validate_scheduler_trace(
+                [
+                    {"event": "ar_recovery_start", "group_name": "g", "ranks": [1]},
+                    {"event": "scale_up_start", "group_name": "g", "ranks": [1]},
+                ]
+            )
+        # Rollback cleanup inside a failed recovery launch is explicitly allowed.
+        validate_scheduler_trace(
+            [
+                {"event": "ar_recovery_start", "group_name": "g", "ranks": [1]},
+                {"event": "scale_up_rollback", "group_name": "g", "ranks": [1]},
+                {"event": "scale_down_start", "group_name": "g", "ranks": [1]},
+                {
+                    "event": "scale_down_end",
+                    "group_name": "g",
+                    "ranks": [1],
+                    "remaining_ranks": [0],
+                },
+                {
+                    "event": "ar_recovery_end",
+                    "group_name": "g",
+                    "ranks": [1],
+                    "recovered_ranks": [],
+                    "pending_recovery_ranks": [],
+                },
+            ]
+        )
 
         # CO-1: out-of-order async requeue
         with pytest.raises(SpecViolationError, match=r"\[CO-1\]"):
@@ -2626,6 +2815,381 @@ class TestSchedulerRuntimeVerification:
             assert required in events, (
                 f"Expected '{required}' in generation-fencing RV trace; saw {sorted(events)}"
             )
+        validate_scheduler_trace(all_records)
+
+    def test_live_async_enqueue_does_not_deadlock_during_pg_init_rv(
+        self, cluster: Cluster, cluster_trace_path: str, tmp_path: Path
+    ):
+        """Back-to-back async sends must not deadlock on CollectiveGroup._lock during init."""
+        start_idx = len(load_scheduler_trace(cluster_trace_path))
+        marker = tmp_path / "two_async_enqueued"
+        sender = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name="rv_async_lock_s",
+            failover=False,
+        )
+        receiver = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name="rv_async_lock_r",
+            failover=False,
+        )
+        try:
+            send_call = sender.send_two_async_before_peer(
+                "rv_async_lock_r", 0, str(marker)
+            )
+            deadline = time.monotonic() + 8.0
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert marker.exists(), (
+                "Second async_op=True send blocked behind _init_process_group lock"
+            )
+            recv_res = receiver.recv_two_objs("rv_async_lock_s", 0).wait()[0]
+            enqueue_elapsed, status = send_call.wait()[0]
+            assert status == "ok"
+            assert enqueue_elapsed < 2.0
+            assert recv_res == ("m1", "m2")
+        finally:
+            sender.shutdown()
+            receiver.shutdown()
+
+        all_records = load_scheduler_trace(cluster_trace_path)
+        assert len(all_records) > start_idx
+        validate_scheduler_trace(all_records)
+
+    def test_live_wait_thread_startup_race_terminal_and_replay_rv(
+        self,
+        cluster: Cluster,
+        cluster_trace_path: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Terminal or replay decisions arriving before _wait_thread starts must not return None."""
+        from rlinf.scheduler import WorkerGroupFuncExecutionError
+        from rlinf.scheduler.worker.worker_group import WorkerGroupFuncResult
+
+        start_idx = len(load_scheduler_trace(cluster_trace_path))
+        grp = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name="rv_startup_race",
+            failover=False,
+            max_restarts=1,
+            max_func_retries=1,
+        )
+        try:
+            orig_start = threading.Thread.start
+
+            # Case A: _mark_ranks_terminal_forced runs before _wait_thread executes.
+            injected_a = [False]
+
+            def _start_with_forced_terminal(thread_self: threading.Thread):
+                if (
+                    not injected_a[0]
+                    and getattr(thread_self._target, "__name__", None)
+                    == "_wait_for_results"
+                ):
+                    injected_a[0] = True
+                    res_obj = thread_self._target.__self__
+                    res_obj._mark_ranks_terminal_forced([0])
+                return orig_start(thread_self)
+
+            monkeypatch.setattr(threading.Thread, "start", _start_with_forced_terminal)
+            res_a = WorkerGroupFuncResult(
+                worker_group=grp,
+                results={},
+                func_name="get_pid",
+                cls_name="ElasticProbeWorker",
+                target_ranks=[0],
+                args=(),
+                kwargs={},
+                failover=False,
+                max_restarts=1,
+                max_func_retries=1,
+                dispatched_workers={},
+            )
+            monkeypatch.setattr(threading.Thread, "start", orig_start)
+            assert injected_a[0]
+            with pytest.raises(WorkerGroupFuncExecutionError) as exc_info:
+                res_a.wait()
+            assert exc_info.value.failed_ranks == [0]
+
+            # Case B: _schedule_replay_on_recovered_ranks runs before _wait_thread executes.
+            injected_b = [False]
+
+            def _start_with_early_replay(thread_self: threading.Thread):
+                if (
+                    not injected_b[0]
+                    and getattr(thread_self._target, "__name__", None)
+                    == "_wait_for_results"
+                ):
+                    injected_b[0] = True
+                    res_obj = thread_self._target.__self__
+                    res_obj._schedule_replay_on_recovered_ranks([0])
+                return orig_start(thread_self)
+
+            monkeypatch.setattr(threading.Thread, "start", _start_with_early_replay)
+            res_b = WorkerGroupFuncResult(
+                worker_group=grp,
+                results={},
+                func_name="get_pid",
+                cls_name="ElasticProbeWorker",
+                target_ranks=[0],
+                args=(),
+                kwargs={},
+                failover=False,
+                max_restarts=1,
+                max_func_retries=1,
+                dispatched_workers={},
+            )
+            monkeypatch.setattr(threading.Thread, "start", orig_start)
+            assert injected_b[0]
+            out_b = res_b.wait()
+            assert len(out_b) == 1 and isinstance(out_b[0], int) and out_b[0] > 0
+        finally:
+            grp.shutdown()
+
+        all_records = load_scheduler_trace(cluster_trace_path)
+        assert len(all_records) > start_idx
+        validate_scheduler_trace(all_records)
+
+    def test_live_sync_worker_state_preserves_recovering_rank_rv(
+        self, cluster: Cluster, cluster_trace_path: str, tmp_path: Path
+    ):
+        """Concurrent sync_worker_state during auto-recovery must not prune the recovering rank."""
+        start_idx = len(load_scheduler_trace(cluster_trace_path))
+        marker = str(tmp_path / "sync_recover_marker")
+        grp = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name="rv_sync_recover",
+            failover=False,
+            max_restarts=2,
+            max_func_retries=2,
+        )
+        try:
+            call = grp.crash_once_or_tag(marker, "sync_probe")
+            stop_polling = threading.Event()
+            pruned_during_recovery: list[int] = []
+            scale_up_collisions: list[int] = []
+
+            def _hammer_sync():
+                while not stop_polling.is_set():
+                    recovering = grp._snapshot_recovering_ranks()
+                    if 1 in recovering:
+                        pruned = grp.sync_worker_state(force=True)
+                        pruned_during_recovery.extend(pruned)
+                        with grp._membership_lock:
+                            candidate = grp._resolve_scale_up_ranks(1)
+                            if 1 in candidate:
+                                scale_up_collisions.append(1)
+                    time.sleep(0.01)
+
+            poller = threading.Thread(target=_hammer_sync, daemon=True)
+            poller.start()
+            try:
+                res = call.wait()
+            finally:
+                stop_polling.set()
+                poller.join(timeout=5.0)
+            assert [r[0] for r in res] == [0, 1]
+            assert 1 not in pruned_during_recovery
+            assert not scale_up_collisions
+        finally:
+            grp.shutdown()
+
+        all_records = load_scheduler_trace(cluster_trace_path)
+        events = {r["event"] for r in all_records[start_idx:]}
+        assert "ar_recovery_start" in events
+        assert "ar_recovery_end" in events
+        validate_scheduler_trace(all_records)
+
+    def test_live_channel_fenced_put_unblocks_sender_and_shutdown_rv(
+        self, cluster: Cluster, cluster_trace_path: str
+    ):
+        """Fenced worker Channel.put must fail promptly, settle async send, and shut down cleanly."""
+        from rlinf.scheduler import Channel
+
+        start_idx = len(load_scheduler_trace(cluster_trace_path))
+        ch = Channel.create(
+            name="rv_fence_wedge_ch", maxsize=1, distributed=False, auto_recovery=True
+        )
+        cold_grp = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name="rv_fence_cold",
+            failover=False,
+        )
+        warm_grp = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name="rv_fence_warm",
+            failover=False,
+        )
+        try:
+            # 1. Cold link: fence before any put, verify put fails and shutdown is fast.
+            ch.fence_sender(WorkerAddress("rv_fence_cold", 0), 2)
+            cold_status, cold_err = (
+                cold_grp.execute_on(0).channel_put_catch(ch, "cold", "k").wait()[0]
+            )
+            assert cold_status == "raised" and "StaleGenerationError" in cold_err
+            t0 = time.monotonic()
+            cold_grp.shutdown()
+            cold_shutdown_s = time.monotonic() - t0
+            assert cold_shutdown_s < 4.0, (
+                f"Cold fenced sender shutdown hung ({cold_shutdown_s:.2f}s)"
+            )
+
+            # 2. Healthy QueueFull must NOT poison the warm sender's collective group.
+            assert warm_grp.execute_on(0).channel_put_nowait_catch(
+                ch, "first", "q"
+            ).wait()[0] == ("ok", "1")
+            full_status, full_err = (
+                warm_grp.execute_on(0)
+                .channel_put_nowait_catch(ch, "second", "q")
+                .wait()[0]
+            )
+            assert full_status == "raised" and "QueueFull" in full_err
+            assert ch.get(key="q") == "first"
+            assert warm_grp.execute_on(0).channel_put_nowait_catch(
+                ch, "after_full", "q"
+            ).wait()[0] == ("ok", "1")
+            assert ch.get(key="q") == "after_full"
+
+            # 3. Warm link: fence gen 1 while P2P Gloo group is live, verify next put fails
+            #    and shutdown finishes cleanly without wedging the send queue.
+            ch.fence_sender(WorkerAddress("rv_fence_warm", 0), 2)
+            warm_status, warm_err = (
+                warm_grp.execute_on(0).channel_put_catch(ch, "warm", "q").wait()[0]
+            )
+            assert warm_status == "raised" and "StaleGenerationError" in warm_err
+            assert ch.empty(key="q")
+            t1 = time.monotonic()
+            warm_grp.shutdown()
+            warm_shutdown_s = time.monotonic() - t1
+            assert warm_shutdown_s < 4.0, (
+                f"Warm fenced sender shutdown hung ({warm_shutdown_s:.2f}s)"
+            )
+        finally:
+            cold_grp.shutdown()
+            warm_grp.shutdown()
+            ch.close()
+
+        all_records = load_scheduler_trace(cluster_trace_path)
+        events = {r["event"] for r in all_records[start_idx:]}
+        assert "ch_put_fenced" in events
+        assert "pg_shutdown_complete" in events
+        validate_scheduler_trace(all_records)
+
+    def test_reset_on_failure_orders_pg_reset_complete_before_reinit_t4(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """pg_reset_complete must precede any concurrent pg_init_complete even with slow sub-groups."""
+        from rlinf.scheduler.collective.collective_group import CollectiveGroup
+        from rlinf.scheduler.trace import emit_scheduler_trace
+
+        trace_path = str(tmp_path / "reset_order_t4.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        cg = CollectiveGroup.__new__(CollectiveGroup)
+        cg._group_name = "pg_order_t4"
+        cg._cur_worker_address = WorkerAddress("w", 0)
+        cg._worker_addresses = [WorkerAddress("w", 0), WorkerAddress("w", 1)]
+        cg._group_info = None
+        cg._mc_group = None
+        cg._initialized_epoch = 1
+        cg._worker = None
+        cg._logger = logging.getLogger("test_reset_order_t4")
+        cg._lock = threading.Lock()
+        cg._queue_lock = threading.Lock()
+        cg._init_lock = threading.Lock()
+        cg._state_trace_lock = threading.Lock()
+        cg._aborted_event = threading.Event()
+        cg._pending_reset_enqueues = {}
+        cg._ipc_sub_groups = {}
+        cg._reset_work_queues()
+
+        sub_reset_started = threading.Event()
+
+        class _SlowSubGroup:
+            def reset_on_failure(self, peer_dead: bool = True) -> None:
+                del peer_dead
+                sub_reset_started.set()
+                time.sleep(0.15)
+
+        cg._diff_dev_broadcast_sub_groups = {0: (_SlowSubGroup(), 0)}
+
+        # Simulate prior OOB abort on this group.
+        emit_scheduler_trace(
+            "pg_oob_abort",
+            pg_name=cg._group_name,
+            worker_addr=cg._cur_worker_address.get_name(),
+            reason="test",
+        )
+
+        def _concurrent_reinit() -> None:
+            sub_reset_started.wait(timeout=2.0)
+            with cg._lock:
+                with cg._state_trace_lock:
+                    emit_scheduler_trace(
+                        "pg_init_complete",
+                        pg_name=cg._group_name,
+                        worker_addr=cg._cur_worker_address.get_name(),
+                        epoch=2,
+                    )
+
+        reinit_thread = threading.Thread(target=_concurrent_reinit, daemon=True)
+        reinit_thread.start()
+        try:
+            cg.reset_on_failure(peer_dead=True)
+            reinit_thread.join(timeout=5.0)
+        finally:
+            cg.reset_on_failure(peer_dead=True, recreate_queues=False)
+
+        records = load_scheduler_trace(trace_path)
+        events = [r["event"] for r in records[:3]]
+        assert events == ["pg_oob_abort", "pg_reset_complete", "pg_init_complete"]
+        validate_scheduler_trace(records)
+
+    @pytest.mark.skipif(
+        not torch.cuda.is_available() or torch.cuda.device_count() < 2,
+        reason="Requires at least 2 GPUs for multi-tensor NCCL pipelining check.",
+    )
+    def test_live_gpu_tensor_list_avoids_per_tensor_stream_sync(
+        self, cluster: Cluster, cluster_trace_path: str
+    ):
+        """Multi-tensor GPU list transfer should sync once per list, not once per tensor."""
+        start_idx = len(load_scheduler_trace(cluster_trace_path))
+        n_tensors = 8
+        sender = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=FlexiblePlacementStrategy([[0]]),
+            name="rv_gpu_pipe_s",
+            failover=False,
+        )
+        receiver = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=FlexiblePlacementStrategy([[1]]),
+            name="rv_gpu_pipe_r",
+            failover=False,
+        )
+        try:
+            recv_call = receiver.recv_gpu_list("rv_gpu_pipe_s", 0)
+            sync_count = sender.send_gpu_list_count_syncs(
+                "rv_gpu_pipe_r", 0, n_tensors
+            ).wait()[0]
+            received = recv_call.wait()[0]
+            assert received == [float(i + 1) for i in range(n_tensors)]
+            assert 1 <= sync_count <= 2, (
+                f"Expected single post-list stream sync for {n_tensors} tensors, "
+                f"got {sync_count}"
+            )
+        finally:
+            sender.shutdown()
+            receiver.shutdown()
+
+        all_records = load_scheduler_trace(cluster_trace_path)
+        assert len(all_records) > start_idx
         validate_scheduler_trace(all_records)
 
 

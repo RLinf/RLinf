@@ -415,8 +415,11 @@ class WorkerGroup(Generic[WorkerClsType]):
                 return []
 
             worker_manager = WorkerManager.get_proxy()
+            recovering_ranks = self._snapshot_recovering_ranks()
             dead_ranks: list[int] = []
             for worker_info in self._workers:
+                if worker_info.rank in recovering_ranks:
+                    continue
                 manager_info = worker_manager.get_worker_info(
                     WorkerAddress(self._worker_group_name, worker_info.rank)
                 )
@@ -560,9 +563,13 @@ class WorkerGroup(Generic[WorkerClsType]):
         registered_ranks = worker_manager.get_group_registered_ranks(
             self._worker_group_name
         )
-        active_ranks = set(self._active_ranks())
+        unavailable_ranks = (
+            set(self._active_ranks())
+            | self._snapshot_recovering_ranks()
+            | self._snapshot_pending_recovery_ranks()
+        )
         reusable_ranks = [
-            rank for rank in registered_ranks if rank not in active_ranks
+            rank for rank in registered_ranks if rank not in unavailable_ranks
         ][:num_new_workers]
 
         next_rank = registered_ranks[-1] + 1 if registered_ranks else 0
@@ -1864,6 +1871,11 @@ class WorkerGroupFuncResult:
             max_restarts=self._max_restarts,
             max_func_retries=self._max_func_retries,
             failover=self._failover,
+            on_error=(
+                self._on_error.value
+                if self._on_error is not None
+                else ("failover" if self._failover else "prune")
+            ),
         )
         self._worker_group._register_inflight_result(self)
         self._wait_thread = threading.Thread(target=self._wait_for_results, daemon=True)
@@ -2185,15 +2197,19 @@ class WorkerGroupFuncResult:
             pruned_ranks: set[int] = set()
 
             with self._state_lock:
-                initial_waiting = set(self._ranks_waiting_for_replay)
-            if initial_waiting:
-                for rank in initial_waiting:
-                    self._last_errors[rank] = "rank unavailable during recovery"
+                missing_initial = set(self._target_ranks) - set(pending_refs)
+                need_trigger = set(self._ranks_waiting_for_replay)
+            if missing_initial:
+                for rank in missing_initial:
+                    self._last_errors.setdefault(
+                        rank, "rank unavailable during recovery"
+                    )
                 if self._recovery_enabled():
-                    unresolved_ranks.update(initial_waiting)
-                    self._trigger_recovery(sorted(initial_waiting))
-                elif self._failover:
-                    self._finalize_failure(sorted(initial_waiting))
+                    unresolved_ranks.update(missing_initial)
+                    if need_trigger:
+                        self._trigger_recovery(sorted(need_trigger))
+                elif self._failover or self._on_error is ErrorPolicy.RAISE:
+                    self._finalize_failure(sorted(missing_initial))
                     return
 
             while pending_refs or unresolved_ranks:

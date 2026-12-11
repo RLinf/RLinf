@@ -185,6 +185,8 @@ class AsyncFuncWork(AsyncWork):
         self._on_retry = on_retry
         self._pass_self = pass_self
         self._done = Future()
+        self._settle_lock = threading.Lock()
+        self._settled = False
         self._result = None
         self._next_work = None
         self._cuda_event = None
@@ -254,15 +256,29 @@ class AsyncFuncWork(AsyncWork):
                 lambda _: self._complete_after_chain(last_work_in_chain)
             )
         else:
-            self._done.set_result(True)
+            self._complete_done()
 
-    def _fail_done(self, exc: Exception) -> None:
-        """Record a terminal exception on ``_done`` without pinning frame locals."""
+    def _complete_done(self) -> bool:
+        """Mark ``_done`` succeeded exactly once across concurrent settlers."""
+        with self._settle_lock:
+            if self._settled:
+                return False
+            self._settled = True
+        self._done.set_result(True)
+        return True
+
+    def _fail_done(self, exc: Exception) -> bool:
+        """Record a terminal exception on ``_done`` exactly once without pinning frame locals."""
         _clear_exception_frames(exc)
-        self._func = None
-        self._args = ()
-        self._kwargs = {}
+        with self._settle_lock:
+            if self._settled:
+                return False
+            self._settled = True
+            self._func = None
+            self._args = ()
+            self._kwargs = {}
         self._done.set_exception(exc)
+        return True
 
     def _complete_after_chain(self, last_work: "AsyncWork") -> None:
         """Complete this work once the AsyncWork it returned has finished.
@@ -275,7 +291,7 @@ class AsyncFuncWork(AsyncWork):
         except Exception as exc:
             self._fail_done(exc)
         else:
-            self._done.set_result(True)
+            self._complete_done()
 
     def then(self, func: Callable, *args, **kwargs) -> "AsyncFuncWork":
         """Set a callback function to be called when the work is completed.
@@ -316,11 +332,17 @@ class AsyncFuncWork(AsyncWork):
 
     def _execute_once(self) -> Any:
         """Execute the work function once."""
+        with self._settle_lock:
+            if self._settled or self._func is None:
+                return None
+            func = self._func
+            args = self._args
+            kwargs = self._kwargs
         start = time.perf_counter()
         if self._pass_self:
-            self._result = self._func(self, *self._args, **self._kwargs)
+            self._result = func(self, *args, **kwargs)
         else:
-            self._result = self._func(*self._args, **self._kwargs)
+            self._result = func(*args, **kwargs)
         self._exec_time = time.perf_counter() - start
         if (
             Worker.current_worker is not None
@@ -338,13 +360,19 @@ class AsyncFuncWork(AsyncWork):
         retry_warn_interval = self._retry_warn_interval
         next_warn_after_s = retry_warn_interval
         while True:
+            if self._settled:
+                return
             try:
                 result = self._execute_once()
+                if self._settled:
+                    return
                 if isinstance(result, AsyncWork):
                     result = result.wait()
-                self._done.set_result(True)
+                self._complete_done()
                 return
             except Exception as error:
+                if self._settled:
+                    return
                 if not self._should_retry_on(error):
                     raise
 

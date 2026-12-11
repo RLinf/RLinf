@@ -743,6 +743,23 @@ class MultiChannelProcessGroup:
         else:
             return accel_tensor
 
+    def sync_and_check_abort(self, device: torch.device) -> None:
+        """Synchronize the accelerator stream once and raise if aborted out-of-band.
+
+        ProcessGroupNCCL returns ``work=None`` for ``asyncOp=False`` and only
+        enqueues a CUDA stream op without blocking the host CPU. Synchronizing
+        once per logical transfer preserves multi-tensor NCCL pipelining while
+        still detecting out-of-band ``pg.abort()`` before returning to callers.
+        """
+        if device.type != "cpu" and not self._no_accel_ccl:
+            from ..worker import Worker
+
+            Worker.torch_platform.current_stream(device).synchronize()
+        if self._aborted:
+            raise MCProcessGroupError(
+                f"ProcessGroup {self._group_name} was aborted during transfer: {self._abort_reason}"
+            )
+
     def _broadcast(
         self,
         tensor: torch.Tensor,
@@ -786,15 +803,6 @@ class MultiChannelProcessGroup:
                 return work
             if work is not None:
                 work.wait()
-            if tensor.device.type != "cpu" and not self._no_accel_ccl:
-                # ProcessGroupNCCL returns work=None for asyncOp=False and only
-                # enqueues a CUDA stream wait without blocking the host CPU.
-                # Synchronize the current stream so an out-of-band pg.abort()
-                # unblocks here and is rejected by self._aborted instead of
-                # returning uninitialized tensor data to callers.
-                from ..worker import Worker
-
-                Worker.torch_platform.current_stream(tensor.device).synchronize()
             if self._aborted:
                 raise MCProcessGroupError(
                     f"ProcessGroup {self._group_name} was aborted during broadcast: {self._abort_reason}"

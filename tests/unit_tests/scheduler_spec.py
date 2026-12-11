@@ -29,7 +29,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-from .trace import load_scheduler_trace
+from rlinf.scheduler.trace import load_scheduler_trace
 
 
 class SpecViolationError(AssertionError):
@@ -66,12 +66,14 @@ class LinkState:
 
 @dataclass
 class AutoRecoveryCallState:
-    """Per-call auto-recovery and replay lifecycle state (``AR-1``..``AR-4``)."""
+    """Per-call auto-recovery and replay lifecycle state (``AR-1``..``AR-5``)."""
 
     group_name: str
     target_ranks: set[int]
     max_restarts: int
     max_func_retries: int
+    failover: bool = False
+    on_error: str = ""
     restart_counts: dict[int, int] = field(default_factory=dict)
     func_retry_counts: dict[int, int] = field(default_factory=dict)
     active_replay_ranks: set[int] = field(default_factory=set)
@@ -101,11 +103,14 @@ class SchedulerSpec:
       - ``NT-1`` / ``NT-3`` (topology slot immutability): surviving nodes never
         shift ``node_rank`` or ``local_hardware_ranks``, dead node slots stay
         reserved, and hardware ranks never alias across nodes (``T6``).
-      - ``AR-1``..``AR-4`` (auto-recovery & concurrent replay): single-owner
-        recovery per ``(group_name, rank)``, no recovery after shutdown,
-        strict ``max_restarts`` / ``max_func_retries`` budget conservation, no
-        duplicate replay or replay of resolved/terminal ranks, and no leaked
-        ``pending_recovery_ranks``.
+      - ``AR-1``..``AR-6`` (auto-recovery, concurrent replay & ownership):
+        single-owner recovery per ``(group_name, rank)``, no recovery after
+        shutdown, strict ``max_restarts`` / ``max_func_retries`` budget
+        conservation, no duplicate replay or replay of resolved/terminal ranks,
+        no leaked ``pending_recovery_ranks``, complete resolution of every
+        target rank on ``ar_call_end(status="ok")`` for non-pruning calls, and
+        mutual exclusion between in-flight auto-recovery and ``scale_down`` /
+        ``scale_up`` on the same slot.
       - ``CO-1``..``CO-3`` (async queue replay & bilateral death handling):
         replayed async comm IDs stay strictly ordered and unsettled, async work
         is never silently dropped on reset/shutdown, and deferred death
@@ -143,6 +148,7 @@ class SchedulerSpec:
         self.scaling_down_slots: set[tuple[str, int]] = set()
         self.scaling_up_slots: set[tuple[str, int]] = set()
         self.recovering_slots: set[tuple[str, int]] = set()
+        self.recovery_rollback_slots: set[tuple[str, int]] = set()
         self.shutdown_groups: set[str] = set()
         self.ar_calls: dict[str, AutoRecoveryCallState] = {}
         self.links: dict[tuple[str, str], LinkState] = {}
@@ -501,7 +507,8 @@ class SchedulerSpec:
     def _on_scale_down_start(self, idx: int, rec: dict[str, Any]) -> None:
         group_name = rec.get("group_name")
         for rank in rec.get("ranks") or []:
-            if (group_name, rank) in self.scaling_up_slots:
+            slot = (group_name, rank)
+            if slot in self.scaling_up_slots:
                 self._fail(
                     "T5",
                     idx,
@@ -509,7 +516,18 @@ class SchedulerSpec:
                     f"{group_name}:{rank}.",
                     rec,
                 )
-            self.scaling_down_slots.add((group_name, rank))
+            if slot in self.recovering_slots:
+                if slot in self.recovery_rollback_slots:
+                    self.recovery_rollback_slots.discard(slot)
+                else:
+                    self._fail(
+                        "AR-6",
+                        idx,
+                        f"scale_down_start pruned recovering slot "
+                        f"{group_name}:{rank} without a preceding scale_up_rollback.",
+                        rec,
+                    )
+            self.scaling_down_slots.add(slot)
 
     def _on_scale_down_end(self, idx: int, rec: dict[str, Any]) -> None:
         group_name = rec.get("group_name")
@@ -546,7 +564,8 @@ class SchedulerSpec:
                     rec,
                 )
         for rank in rec.get("ranks") or []:
-            if (group_name, rank) in self.scaling_down_slots:
+            slot = (group_name, rank)
+            if slot in self.scaling_down_slots:
                 self._fail(
                     "T5",
                     idx,
@@ -554,7 +573,15 @@ class SchedulerSpec:
                     f"{group_name}:{rank}.",
                     rec,
                 )
-            self.scaling_up_slots.add((group_name, rank))
+            if slot in self.recovering_slots:
+                self._fail(
+                    "AR-6",
+                    idx,
+                    f"scale_up_start claimed recovering slot {group_name}:{rank} "
+                    f"while auto-recovery still owns it.",
+                    rec,
+                )
+            self.scaling_up_slots.add(slot)
 
     def _on_scale_up_end(self, idx: int, rec: dict[str, Any]) -> None:
         group_name = rec.get("group_name")
@@ -577,7 +604,10 @@ class SchedulerSpec:
         del idx
         group_name = rec.get("group_name")
         for rank in rec.get("ranks") or []:
-            self.scaling_up_slots.discard((group_name, rank))
+            slot = (group_name, rank)
+            self.scaling_up_slots.discard(slot)
+            if slot in self.recovering_slots:
+                self.recovery_rollback_slots.add(slot)
 
     # --- API contract actions: NT-* / T6 (NodeProbe) ---
 
@@ -689,6 +719,8 @@ class SchedulerSpec:
             target_ranks=set(rec.get("target_ranks") or []),
             max_restarts=int(rec.get("max_restarts", 0)),
             max_func_retries=int(rec.get("max_func_retries", 0)),
+            failover=bool(rec.get("failover", False)),
+            on_error=str(rec.get("on_error", "")),
         )
 
     def _on_ar_recovery_start(self, idx: int, rec: dict[str, Any]) -> None:
@@ -730,7 +762,9 @@ class SchedulerSpec:
                 rec,
             )
         for rank in ranks:
-            self.recovering_slots.discard((group_name, rank))
+            slot = (group_name, rank)
+            self.recovering_slots.discard(slot)
+            self.recovery_rollback_slots.discard(slot)
 
     def _on_ar_budget_spent(self, idx: int, rec: dict[str, Any]) -> None:
         call_id = rec.get("call_id")
@@ -875,13 +909,29 @@ class SchedulerSpec:
         call.terminal_ranks.add(rank)
 
     def _on_ar_call_end(self, idx: int, rec: dict[str, Any]) -> None:
-        del idx
         call_id = rec.get("call_id")
         if call_id is None:
             return
         call = self.ar_calls.get(call_id)
-        if call is not None:
-            call.completed = True
+        if call is None:
+            return
+        if rec.get("status") == "ok":
+            recovery_enabled = call.max_restarts != 0 and call.max_func_retries != 0
+            must_resolve_all = (
+                recovery_enabled or call.failover or call.on_error == "raise"
+            )
+            if must_resolve_all:
+                missing = sorted(call.target_ranks - call.resolved_ranks)
+                if missing:
+                    self._fail(
+                        "AR-5",
+                        idx,
+                        f"Call {call_id} ended status='ok' with unresolved target "
+                        f"ranks {missing} (target={sorted(call.target_ranks)}, "
+                        f"resolved={sorted(call.resolved_ranks)}).",
+                        rec,
+                    )
+        call.completed = True
 
     # --- Async queue replay & bilateral death actions: CO-1..CO-3 ---
 

@@ -32,6 +32,7 @@ import sys
 import tempfile
 import threading
 import time
+from pathlib import Path
 from typing import Optional
 
 import ray
@@ -45,11 +46,16 @@ from rlinf.scheduler import (
     Worker,
     WorkerGroupFuncExecutionError,
 )
-from rlinf.scheduler.spec import validate_scheduler_trace
 from rlinf.scheduler.trace import (
     TRACE_PATH_ENV,
     load_scheduler_trace,
 )
+
+_UNIT_TESTS_DIR = str(Path(__file__).resolve().parents[2] / "unit_tests")
+if _UNIT_TESTS_DIR not in sys.path:
+    sys.path.insert(0, _UNIT_TESTS_DIR)
+
+from scheduler_spec import validate_scheduler_trace  # noqa: E402
 
 
 def _alloc_free_ports(count: int) -> list[int]:
@@ -740,9 +746,7 @@ def test_multi_node_dynamic_join_node_death_and_rejoin_e2e() -> None:
             )
             procs["n1r"] = (p1_rejoin, l1_rejoin)
             _wait_until(
-                lambda: (
-                    cluster.num_alive_nodes == 3 and cluster.get_node_info(1).alive
-                ),
+                lambda: cluster.num_alive_nodes == 3 and cluster.get_node_info(1).alive,
                 timeout_s=30,
                 description="node 1 rejoin reclaiming node_rank=1",
             )

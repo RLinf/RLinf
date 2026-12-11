@@ -2864,7 +2864,7 @@ class TestCollectiveGroupResetOnFailure:
     def test_late_replay_reaches_the_queue_that_replaced_the_stuck_one(self):
         """Work handed back after a reset belongs to the current queue."""
         group = self._make_group()
-        replay = group._late_replay_handler("_send_work_queues", 0)
+        replay = group._late_replay_handler("_send_work_queues", 0, "send")
         stale_queue = group._send_work_queues[0]
         group._reset_work_queues()
         current_queue = group._send_work_queues[0]
@@ -3860,8 +3860,8 @@ class TestFailureRecoveryConcurrency:
         current_peer.unique_id = "actor-uid"
 
         worker_manager = mock.Mock()
-        worker_manager.get_worker_info.side_effect = (
-            lambda addr, **_kw: current_peer if addr == peer_addr else current_self
+        worker_manager.get_worker_info.side_effect = lambda addr, **_kw: (
+            current_peer if addr == peer_addr else current_self
         )
         coll_manager = mock.Mock()
         coll_manager.get_collective_group.return_value = stale_group_info
@@ -4362,7 +4362,9 @@ class TestMasterPortLifecycleOnFailedInit:
         group._worker_addresses = worker_addresses
         group._rank = rank
         group._lock = threading.RLock()
+        group._queue_lock = threading.Lock()
         group._init_lock = threading.Lock()
+        group._state_trace_lock = threading.Lock()
         group._aborted_event = threading.Event()
         group._initialized_epoch = None
         group._coll_manager = mock.Mock()
@@ -4377,6 +4379,7 @@ class TestMasterPortLifecycleOnFailedInit:
         group._worker.acquire_free_port.return_value = 55555
         group._mc_group = mock.Mock()
         group._mc_group.is_initialized = False
+        group._mc_group.is_aborted = False
         group._logger = mock.Mock()
         # Short-circuit ``_init_group``: group_info and mc_group are already set.
         group._init_group = mock.Mock()
@@ -5397,6 +5400,8 @@ class TestDynamicNodeJoinDiscovery:
         worker.global_accelerator_ids = []
         worker._local_hardware_ranks = []
         worker._unique_id = "uid0"
+        worker._auto_recovery = False
+        worker._generation = 1
         worker._node_port = None
         worker._node_group = mock.MagicMock()
         worker._node_group.get_hardware_infos.return_value = []
@@ -5599,6 +5604,7 @@ class TestDynamicNodeJoinDiscovery:
 
         fake_group = mock.MagicMock()
         fake_group._initialized_epoch = 0
+        fake_group._mc_group.is_aborted = False
         fake_group._group_info = mock.MagicMock(
             workers=[
                 mock.MagicMock(address=worker._worker_address, unique_id="u-self"),
@@ -6213,17 +6219,23 @@ class TestWorkerGroupScaleUpReturnAndOnError:
 
             # Multi-rank calls in all chaining styles raise without pruning either rank.
             for call in (
-                lambda: multi.execute_on(0, 1, on_error=ErrorPolicy.RAISE)
-                .fail_on_rank(1)
-                .wait(),
-                lambda: multi.execute_on(0, 1)
-                .on_error(ErrorPolicy.RAISE)
-                .fail_on_rank(1)
-                .wait(),
-                lambda: multi.on_error(ErrorPolicy.RAISE)
-                .execute_on(0, 1)
-                .fail_on_rank(1)
-                .wait(),
+                lambda: (
+                    multi.execute_on(0, 1, on_error=ErrorPolicy.RAISE)
+                    .fail_on_rank(1)
+                    .wait()
+                ),
+                lambda: (
+                    multi.execute_on(0, 1)
+                    .on_error(ErrorPolicy.RAISE)
+                    .fail_on_rank(1)
+                    .wait()
+                ),
+                lambda: (
+                    multi.on_error(ErrorPolicy.RAISE)
+                    .execute_on(0, 1)
+                    .fail_on_rank(1)
+                    .wait()
+                ),
             ):
                 with pytest.raises(WorkerGroupFuncExecutionError) as m_exc:
                     call()
