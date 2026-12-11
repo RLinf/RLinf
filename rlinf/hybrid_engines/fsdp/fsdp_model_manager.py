@@ -114,17 +114,30 @@ class FSDPModelManager:
         if cfg.get("tokenizer", {}).get("tokenizer_model", None) is not None:
             self.tokenizer = hf_tokenizer(cfg.tokenizer.tokenizer_model)
 
-        fsdp_strategy = self._cfg.fsdp_config.get("strategy", "fsdp")
+        raw_strategy = self._cfg.fsdp_config.get("strategy", "fsdp")
+        raw_sharding = self._cfg.fsdp_config.get("sharding_strategy", "full_shard")
+        fsdp_strategy = str(raw_strategy).strip().lower()
+        sharding_strategy = str(raw_sharding).strip().lower().replace("-", "_")
+        hybrid_shard_size = self._cfg.fsdp_config.get("hybrid_shard_size")
+        if sharding_strategy == "hybrid_shard" and fsdp_strategy != "fsdp":
+            raise ValueError(
+                "hybrid_shard requires fsdp_config.strategy='fsdp'; "
+                f"got strategy={raw_strategy!r}."
+            )
+        if sharding_strategy != "hybrid_shard" and hybrid_shard_size is not None:
+            raise ValueError(
+                "hybrid_shard_size requires sharding_strategy='hybrid_shard'; "
+                f"got sharding_strategy={raw_sharding!r}."
+            )
         mesh_sharding = (
-            str(self._cfg.fsdp_config.get("sharding_strategy", "full_shard"))
-            .strip()
-            .lower()
-            .replace("-", "_")
-            if fsdp_strategy == "fsdp2"
+            sharding_strategy
+            if fsdp_strategy == "fsdp2" or sharding_strategy == "hybrid_shard"
             else "full_shard"
         )
         self._device_mesh = create_device_mesh(
-            world_size, sharding_strategy=mesh_sharding
+            world_size,
+            sharding_strategy=mesh_sharding,
+            hybrid_shard_size=hybrid_shard_size,
         )
         self._dp_group = gradient_reduction_group(self._device_mesh)
 

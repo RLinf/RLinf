@@ -17,6 +17,7 @@
 import logging
 import os
 import socket
+from copy import deepcopy
 from datetime import timedelta
 
 import pytest
@@ -254,6 +255,142 @@ def test_gradients_reduce_over_the_sharding_dimension(single_rank_env):
         gradient_reduction_group(replicated_only)
 
 
+def _hybrid_shard_worker(rank, rendezvous):
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+    from torch.distributed.fsdp import ShardingStrategy
+
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+    from rlinf.hybrid_engines.fsdp.utils import gradient_reduction_group
+    from rlinf.hybrid_engines.weight_syncer.bucket_syncer import (
+        iter_named_tensor_buckets,
+    )
+
+    torch.set_num_threads(1)
+    Worker.torch_device_type = "cpu"
+    Worker.torch_platform = None
+    os.environ["LOCAL_RANK"] = "0"
+    os.environ["RLINF_TIMEOUT"] = str(int(CONFIGURED_TIMEOUT.total_seconds() // 60))
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=4,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        mesh = create_device_mesh(4, "hybrid_shard", hybrid_shard_size=2)
+        assert mesh.mesh_dim_names == ("ddp", "fsdp")
+        assert tuple(mesh.mesh.shape) == (2, 2)
+        shard_group = gradient_reduction_group(mesh)
+        assert dist.get_process_group_ranks(shard_group) == [
+            rank // 2 * 2,
+            rank // 2 * 2 + 1,
+        ]
+        assert dist.get_process_group_ranks(mesh["ddp"].get_group()) == [
+            rank % 2,
+            rank % 2 + 2,
+        ]
+        assert group_timeout(shard_group) == CONFIGURED_TIMEOUT
+        assert group_timeout(mesh["ddp"].get_group()) == CONFIGURED_TIMEOUT
+
+        torch.manual_seed(7)
+        module = nn.Sequential(nn.Linear(4, 4), nn.Tanh(), nn.Linear(4, 2))
+        module[0].requires_grad_(False)
+        reference = deepcopy(module)
+        model = FSDP(
+            module,
+            sharding_strategy=ShardingStrategy.HYBRID_SHARD,
+            device_mesh=mesh,
+            device_id=torch.device("cpu"),
+            use_orig_params=True,
+        )
+        actor = OmegaConf.create(
+            {
+                "fsdp_config": {"enable_gradient_accumulation": True},
+                "optim": {"clip_grad": 0.2},
+            }
+        )
+        strategy = FSDPStrategy(actor, 4, shard_group)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.1)
+        for _ in range(2):
+            inputs = torch.randn(16, 4)
+            targets = torch.randn(16, 2)
+            reference_optimizer.zero_grad(set_to_none=True)
+            nn.functional.mse_loss(reference(inputs), targets).backward()
+            reference_norm = nn.utils.clip_grad_norm_(reference.parameters(), 0.2)
+            reference_optimizer.step()
+
+            optimizer.zero_grad(set_to_none=True)
+            local_inputs = inputs.chunk(4)[rank].chunk(2)
+            local_targets = targets.chunk(4)[rank].chunk(2)
+            for micro_batch in range(2):
+                with strategy.before_micro_batch(model, micro_batch == 1):
+                    loss = nn.functional.mse_loss(
+                        model(local_inputs[micro_batch]), local_targets[micro_batch]
+                    )
+                    (loss / 2).backward()
+            norm = strategy.clip_grad_norm_(model)
+            assert norm == pytest.approx(reference_norm.item(), rel=1e-5)
+            optimizer.step()
+            with FSDP.summon_full_params(model):
+                for actual, expected in zip(
+                    model.module.parameters(), reference.parameters(), strict=True
+                ):
+                    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+        state = strategy.get_model_state_dict(model, False, False)
+        buckets = iter_named_tensor_buckets(
+            state.items(), version=2, bucket_size=32, bucket_device="cpu"
+        )
+        materialized = {
+            key: value for bucket in buckets for key, value in bucket.items()
+        }
+        for key, expected in reference.state_dict().items():
+            torch.testing.assert_close(
+                materialized[key], expected, rtol=1e-5, atol=1e-6
+            )
+
+    finally:
+        dist.destroy_process_group()
+
+
+def test_hybrid_mesh_accumulated_updates_match_unsharded_reference(tmp_path):
+    """A 2x2 mesh preserves global updates and counts gradient shards once."""
+    torch.multiprocessing.spawn(
+        _hybrid_shard_worker,
+        args=(f"file://{tmp_path / 'hybrid-init'}",),
+        nprocs=4,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize("shard_size", [None, 0, -2, 1, True, 1.5, 3, 8])
+def test_hybrid_mesh_rejects_invalid_shards_before_distributed_init(shard_size):
+    assert not dist.is_initialized()
+    with pytest.raises(ValueError, match="hybrid_shard_size"):
+        create_device_mesh(4, "hybrid_shard", hybrid_shard_size=shard_size)
+    assert not dist.is_initialized()
+
+
+@pytest.mark.parametrize(
+    ("sharding_strategy", "shard_size"),
+    [
+        ("full_shard", 2),
+        ("full_shard", 0),
+        ("shard_grad_op", 2),
+        ("no_shard", 2),
+    ],
+)
+def test_non_hybrid_mesh_rejects_hybrid_shard_size_before_distributed_init(
+    sharding_strategy, shard_size
+):
+    assert not dist.is_initialized()
+    with pytest.raises(ValueError, match="hybrid_shard_size"):
+        create_device_mesh(4, sharding_strategy, hybrid_shard_size=shard_size)
+    assert not dist.is_initialized()
+
+
 @pytest.mark.parametrize("grad_dtype", [torch.bfloat16, torch.float32])
 def test_clip_grad_scales_gradients_in_place_in_their_own_dtype(grad_dtype):
     """The clip scales ``p.grad`` itself, not a cast of it.
@@ -357,7 +494,9 @@ def test_a_model_can_keep_its_embeddings_in_the_enclosing_unit(single_rank_env):
 
 @pytest.mark.parametrize("model_type", ["qwen2.5", "openpi"])
 @pytest.mark.parametrize("root_cast", [True, False])
-@pytest.mark.parametrize("sharding", ["no_shard", "shard_grad_op", "full_shard"])
+@pytest.mark.parametrize(
+    "sharding", ["no_shard", "shard_grad_op", "full_shard", "hybrid_shard"]
+)
 def test_strategy_passes_wrapper_overrides_and_root_cast_options(
     monkeypatch, root_cast, model_type, sharding
 ):
@@ -372,6 +511,7 @@ def test_strategy_passes_wrapper_overrides_and_root_cast_options(
         },
         wrap_policy={"module_classes_to_wrap": ["Linear"]},
         sharding_strategy=sharding,
+        **({"hybrid_shard_size": 2} if sharding == "hybrid_shard" else {}),
         use_orig_params=True,
     )
     actor = validate_fsdp_cfg(
@@ -421,16 +561,442 @@ def config(selector="module_names", targets=None, wrap_mode="individual", **kwar
     )
 
 
-@pytest.mark.parametrize("sharding", ["shard_grad_op", "full_shard"])
+@pytest.mark.parametrize("sharding", ["shard_grad_op", "full_shard", "hybrid_shard"])
 def test_openpi_sharded_training_requires_fsdp1(sharding):
     actor = OmegaConf.create(
         {
             "model": {"model_type": "openpi"},
-            "fsdp_config": {"strategy": "fsdp2", "sharding_strategy": sharding},
+            "fsdp_config": {
+                "strategy": "fsdp2",
+                "sharding_strategy": sharding,
+                **({"hybrid_shard_size": 2} if sharding == "hybrid_shard" else {}),
+            },
         }
     )
     with pytest.raises(AssertionError, match="openpi sharded training requires"):
         validate_fsdp_cfg(actor)
+
+
+@pytest.mark.parametrize("shard_size", [None, 0, 1, True, 1.5])
+def test_hybrid_config_rejects_invalid_shard_sizes(shard_size):
+    actor = OmegaConf.create(
+        {
+            "model": {"model_type": "openpi"},
+            "fsdp_config": {
+                "strategy": "fsdp",
+                "sharding_strategy": "hybrid_shard",
+                "hybrid_shard_size": shard_size,
+                "mixed_precision": {},
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="hybrid_shard_size"):
+        validate_fsdp_cfg(actor)
+
+
+def test_non_hybrid_config_rejects_hybrid_shard_size():
+    actor = OmegaConf.create(
+        {
+            "fsdp_config": {
+                "sharding_strategy": "full_shard",
+                "hybrid_shard_size": 2,
+                "mixed_precision": {},
+            }
+        }
+    )
+    with pytest.raises(ValueError, match="hybrid_shard_size"):
+        validate_fsdp_cfg(actor)
+
+
+def test_hybrid_config_requires_fsdp1():
+    actor = OmegaConf.create(
+        {
+            "fsdp_config": {
+                "strategy": "fsdp2",
+                "sharding_strategy": "hybrid_shard",
+                "hybrid_shard_size": 2,
+                "mixed_precision": {},
+            }
+        }
+    )
+    with pytest.raises(ValueError, match="strategy='fsdp'"):
+        validate_fsdp_cfg(actor)
+
+
+@pytest.mark.parametrize("sharding", ["HYBRID_SHARD", "hybrid-shard"])
+def test_hybrid_config_normalizes_sharding_strategy(sharding):
+    missing_size = OmegaConf.create(
+        {
+            "fsdp_config": {
+                "strategy": "FSDP",
+                "sharding_strategy": sharding,
+                "mixed_precision": {},
+            }
+        }
+    )
+    with pytest.raises(ValueError, match="hybrid_shard_size"):
+        validate_fsdp_cfg(missing_size)
+
+    valid = OmegaConf.create(
+        {
+            "fsdp_config": {
+                "strategy": "FSDP",
+                "sharding_strategy": sharding,
+                "hybrid_shard_size": 2,
+                "mixed_precision": {},
+            }
+        }
+    )
+    validated = validate_fsdp_cfg(valid)
+    assert validated.fsdp_config.strategy == "fsdp"
+    assert validated.fsdp_config.sharding_strategy == "hybrid_shard"
+
+
+def test_sync_inference_rejects_non_1d_dtensor(tmp_path):
+    from types import SimpleNamespace
+
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import Replicate, Shard, distribute_tensor
+
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{tmp_path / 'sync-rendezvous'}",
+        rank=0,
+        world_size=1,
+    )
+    try:
+        mesh = init_device_mesh(
+            "cpu", mesh_shape=(1, 1), mesh_dim_names=("ddp", "fsdp")
+        )
+        dt = distribute_tensor(
+            torch.arange(4, dtype=torch.float32), mesh, [Replicate(), Shard(0)]
+        )
+        cfg = validate_fsdp_cfg(
+            OmegaConf.create({"fsdp_config": {"mixed_precision": {}}})
+        ).fsdp_config
+        strategy = FSDPStrategy(cfg, 1)
+
+        inference = SimpleNamespace(
+            _world_size=1,
+            _rank=0,
+            get_model_state_dict=lambda **kwargs: {"weight": dt},
+        )
+        with pytest.raises(NotImplementedError, match="1-D FSDP meshes"):
+            strategy.setup_inference_sync_actor_ranks(inference)
+
+        actor = SimpleNamespace(
+            _inference_group_name="inf",
+            _inference_world_size=0,
+            _world_size=1,
+            _rank=0,
+            get_model_state_dict=lambda **kwargs: {"weight": dt},
+        )
+        with pytest.raises(NotImplementedError, match=r"\('ddp', 'fsdp'\)"):
+            strategy.setup_actor_sync_inference_ranks(actor)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_disaggregated_actor_and_inference_reject_non_1d_mesh_on_init(monkeypatch):
+    from types import SimpleNamespace
+
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+    from rlinf.workers.inference.fsdp_inference_worker import FSDPInference
+
+    mesh_2d = SimpleNamespace(ndim=2, mesh_dim_names=("ddp", "fsdp"))
+
+    def _fake_manager_init(self, cfg_fsdp, world_size, rank):
+        self._device_mesh = mesh_2d
+
+    monkeypatch.setattr(Worker, "__init__", lambda self: None)
+    monkeypatch.setattr(FSDPModelManager, "__init__", _fake_manager_init)
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {
+                "task_type": "reasoning",
+                "enable_dynamic_batch_size": False,
+                "max_tokens_per_mbs": 2048,
+            },
+            "data": {"max_prompt_length": 512, "rollout_batch_size": 4},
+            "algorithm": {
+                "group_size": 2,
+                "n_minibatches": 1,
+                "calculate_entropy": False,
+                "entropy_bonus": 0.0,
+                "kl_beta": 0.0,
+                "kl_penalty_type": "low_var_kl",
+                "loss_agg_func": "token-mean",
+            },
+            "rollout": {"group_name": "RolloutGroup"},
+            "inference": {"group_name": "InferenceGroup"},
+            "actor": {
+                "group_name": "ActorGroup",
+                "micro_batch_size": 1,
+                "model": {"encoder_seq_length": 1024},
+            },
+        }
+    )
+
+    dedicated_placement = SimpleNamespace(
+        is_disaggregated=True,
+        has_dedicated_actor_inference=True,
+        get_world_size=lambda role: 2,
+    )
+    for worker_cls in (FSDPActor, FSDPInference):
+        worker = worker_cls.__new__(worker_cls)
+        worker._world_size = 4
+        worker._rank = 0
+        with pytest.raises(NotImplementedError, match="1-D FSDP meshes"):
+            worker_cls.__init__(worker, cfg, dedicated_placement)
+
+    no_inference_placement = SimpleNamespace(
+        is_disaggregated=True,
+        has_dedicated_actor_inference=False,
+        get_world_size=lambda role: 4,
+    )
+    actor = FSDPActor.__new__(FSDPActor)
+    actor._world_size = 4
+    actor._rank = 0
+    FSDPActor.__init__(actor, cfg, no_inference_placement)
+    assert actor._inference_group_name is None
+
+
+@pytest.mark.parametrize(
+    ("fsdp_config", "match"),
+    [
+        (
+            {
+                "strategy": "fsdp2",
+                "sharding_strategy": "hybrid_shard",
+                "hybrid_shard_size": 2,
+            },
+            "strategy='fsdp'",
+        ),
+        (
+            {
+                "strategy": "fsdp",
+                "sharding_strategy": "full_shard",
+                "hybrid_shard_size": 2,
+            },
+            "hybrid_shard_size",
+        ),
+        (
+            {
+                "strategy": "fsdp",
+                "sharding_strategy": "no_shard",
+                "hybrid_shard_size": 2,
+            },
+            "hybrid_shard_size",
+        ),
+        (
+            {
+                "strategy": "fsdp",
+                "sharding_strategy": "hybrid_shard",
+                "hybrid_shard_size": None,
+            },
+            "hybrid_shard_size",
+        ),
+        (
+            {
+                "strategy": "fsdp",
+                "sharding_strategy": "hybrid_shard",
+                "hybrid_shard_size": 0,
+            },
+            "hybrid_shard_size",
+        ),
+        (
+            {
+                "strategy": "fsdp",
+                "sharding_strategy": "hybrid_shard",
+                "hybrid_shard_size": -2,
+            },
+            "hybrid_shard_size",
+        ),
+        (
+            {
+                "strategy": "fsdp",
+                "sharding_strategy": "hybrid_shard",
+                "hybrid_shard_size": 1,
+            },
+            "hybrid_shard_size",
+        ),
+    ],
+)
+def test_fsdp_model_manager_rejects_invalid_hybrid_config_before_distributed_init(
+    fsdp_config, match
+):
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    cfg = OmegaConf.create(
+        {
+            "model": {"precision": "fp32"},
+            "fsdp_config": fsdp_config,
+        }
+    )
+    assert not dist.is_initialized()
+    with pytest.raises(ValueError, match=match):
+        FSDPModelManager(cfg, world_size=4, rank=0)
+    assert not dist.is_initialized()
+
+
+@pytest.mark.parametrize(
+    ("fsdp_config", "expected_sharding", "expected_hybrid_size"),
+    [
+        (
+            {"strategy": "fsdp", "sharding_strategy": "no_shard"},
+            "full_shard",
+            None,
+        ),
+        (
+            {"strategy": "fsdp2", "sharding_strategy": "no_shard"},
+            "no_shard",
+            None,
+        ),
+        (
+            {
+                "strategy": "FSDP",
+                "sharding_strategy": "HYBRID-SHARD",
+                "hybrid_shard_size": 2,
+            },
+            "hybrid_shard",
+            2,
+        ),
+    ],
+)
+def test_fsdp_model_manager_forwards_normalized_mesh_args(
+    monkeypatch, fsdp_config, expected_sharding, expected_hybrid_size
+):
+    from types import SimpleNamespace
+
+    from rlinf.hybrid_engines.fsdp import fsdp_model_manager as manager_mod
+
+    recorded = {}
+
+    def _fake_create_device_mesh(
+        world_size, sharding_strategy="full_shard", *, hybrid_shard_size=None
+    ):
+        recorded["world_size"] = world_size
+        recorded["sharding_strategy"] = sharding_strategy
+        recorded["hybrid_shard_size"] = hybrid_shard_size
+        return SimpleNamespace()
+
+    monkeypatch.setattr(manager_mod, "create_device_mesh", _fake_create_device_mesh)
+    monkeypatch.setattr(manager_mod, "gradient_reduction_group", lambda _mesh: None)
+    monkeypatch.setattr(
+        manager_mod.FSDPStrategyBase, "create", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        manager_mod.Worker,
+        "torch_platform",
+        SimpleNamespace(set_device=lambda _idx: None, current_device=lambda: "cpu"),
+    )
+    monkeypatch.setenv("LOCAL_RANK", "0")
+
+    cfg = OmegaConf.create(
+        {
+            "model": {"precision": "fp32"},
+            "fsdp_config": {
+                **fsdp_config,
+                "amp_autocast": {"enabled": False, "precision": "bf16"},
+            },
+        }
+    )
+    manager_mod.FSDPModelManager(cfg, world_size=4, rank=0)
+    assert recorded == {
+        "world_size": 4,
+        "sharding_strategy": expected_sharding,
+        "hybrid_shard_size": expected_hybrid_size,
+    }
+
+
+@pytest.mark.parametrize(
+    ("inference_fsdp", "should_fail"),
+    [
+        (
+            {
+                "strategy": "fsdp",
+                "sharding_strategy": "full_shard",
+                "hybrid_shard_size": 2,
+                "mixed_precision": {},
+            },
+            True,
+        ),
+        (
+            {
+                "strategy": "fsdp",
+                "sharding_strategy": "hybrid_shard",
+                "hybrid_shard_size": None,
+                "mixed_precision": {},
+            },
+            True,
+        ),
+        (
+            {
+                "strategy": "FSDP",
+                "sharding_strategy": "FULL-SHARD",
+                "hybrid_shard_size": None,
+                "mixed_precision": {},
+            },
+            False,
+        ),
+    ],
+)
+def test_validate_cfg_validates_inference_fsdp_config(
+    monkeypatch, inference_fsdp, should_fail
+):
+    from types import SimpleNamespace
+
+    from rlinf import config as cfg_mod
+
+    monkeypatch.setattr(cfg_mod, "Cluster", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        cfg_mod,
+        "HybridComponentPlacement",
+        lambda *_args, **_kwargs: SimpleNamespace(get_world_size=lambda _role: 1),
+    )
+    monkeypatch.setattr(cfg_mod, "validate_rollout_cfg", lambda rollout, *_: rollout)
+    monkeypatch.setattr(cfg_mod, "validate_searchr1_cfg", lambda cfg: cfg)
+    monkeypatch.setattr(cfg_mod, "validate_async_agent_cfg", lambda cfg: cfg)
+    monkeypatch.setattr(cfg_mod, "validate_session_server_cfg", lambda cfg: cfg)
+
+    cfg = OmegaConf.create(
+        {
+            "cluster": {"num_nodes": 1, "component_placement": {}},
+            "runner": {
+                "task_type": "reasoning",
+                "seq_length": 64,
+                "only_eval": False,
+                "logger": {"log_path": "/tmp/rlinf-test", "experiment_name": "exp"},
+            },
+            "data": {"max_prompt_length": 16, "rollout_batch_size": 2},
+            "rollout": {"return_logprobs": True},
+            "algorithm": {
+                "adv_type": "grpo",
+                "group_size": 2,
+                "recompute_logprobs": False,
+                "loss_agg_func": "token-mean",
+            },
+            "actor": {
+                "training_backend": "fsdp",
+                "fsdp_config": {"mixed_precision": {}},
+            },
+            "inference": {
+                "fsdp_config": inference_fsdp,
+            },
+        }
+    )
+
+    if should_fail:
+        with pytest.raises(ValueError, match="hybrid_shard_size"):
+            cfg_mod.validate_cfg(cfg)
+    else:
+        validated = cfg_mod.validate_cfg(cfg)
+        assert validated.inference.fsdp_config.strategy == "fsdp"
+        assert validated.inference.fsdp_config.sharding_strategy == "full_shard"
 
 
 @pytest.mark.parametrize(

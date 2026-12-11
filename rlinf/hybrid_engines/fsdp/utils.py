@@ -67,48 +67,88 @@ class FSDPVersion(str, Enum):
 
 
 def create_device_mesh(
-    world_size: int, sharding_strategy: str = "full_shard"
+    world_size: int,
+    sharding_strategy: str = "full_shard",
+    *,
+    hybrid_shard_size: int | None = None,
 ) -> DeviceMesh:
-    """Build the device mesh that FSDP shards or replicates over.
+    """Build a sharding mesh, with an outer replica dimension for hybrid sharding.
 
-    The default process group is created here rather than left to
-    ``init_device_mesh``. When no default group exists, ``init_device_mesh``
-    falls back to a bare ``init_process_group()``, which pins the group -- and
-    therefore every FSDP collective, since a mesh dimension that spans the whole
-    world reuses the default group -- to whatever watchdog timeout the backend
-    ships with: 30 minutes for NCCL and Gloo, around 60 for HCCL. All of them are
-    shorter than the timeout RLinf applies to its own inter-worker groups, and
-    none can be raised from the outside.
+    New process groups use RLinf's collective timeout. Existing default groups
+    keep their original timeout.
 
     Args:
-        world_size (int): Number of ranks participating in FSDP.
-        sharding_strategy (str): When ``"no_shard"``, builds a 2-D
-            ``(world_size, 1)`` mesh named ``("ddp", "fsdp")`` so FSDP2
-            replicates parameters across ranks (DDP) without parameter sharding.
+        world_size: Number of ranks participating in FSDP.
+        sharding_strategy: Sharding strategy; ``"no_shard"`` builds a
+            ``(world_size, 1)`` replica mesh for FSDP2 and ``"hybrid_shard"``
+            builds a 2-D ``(ddp, fsdp)`` mesh.
+        hybrid_shard_size: Shard group size (integer >= 2 dividing
+            ``world_size``), required for ``"hybrid_shard"`` and forbidden for
+            other strategies.
 
     Returns:
-        DeviceMesh: A 1-D ``("fsdp",)`` mesh, or a 2-D ``("ddp", "fsdp")`` mesh
-        for ``no_shard``.
+        DeviceMesh: A mesh named ``fsdp``, or ``(ddp, fsdp)`` for replicated meshes.
+
+    Raises:
+        ValueError: If ``sharding_strategy`` and ``hybrid_shard_size`` are
+            incompatible, ``hybrid_shard_size`` is not an integer >= 2, or
+            ``world_size`` is not divisible by ``hybrid_shard_size``.
     """
+    normalized_sharding = str(sharding_strategy).strip().lower().replace("-", "_")
+    if normalized_sharding == "hybrid_shard":
+        if type(hybrid_shard_size) is not int or hybrid_shard_size < 2:
+            raise ValueError(
+                "hybrid_shard requires hybrid_shard_size to be an integer of at least 2; "
+                f"got {hybrid_shard_size!r}."
+            )
+        if world_size % hybrid_shard_size:
+            raise ValueError(
+                f"FSDP world size ({world_size}) must be divisible by "
+                f"hybrid_shard_size ({hybrid_shard_size})."
+            )
+    elif hybrid_shard_size is not None:
+        raise ValueError(
+            "hybrid_shard_size requires sharding_strategy='hybrid_shard'; "
+            f"got sharding_strategy={sharding_strategy!r}."
+        )
+
     if torch.distributed.is_initialized():
         get_logger().warning(
-            "The default process group already exists, so FSDP collectives keep "
-            f"the timeout it was created with rather than "
-            f"{Cluster.get_full_env_var_name(ClusterEnvVar.TIMEOUT)}."
+            "The existing default process group keeps its original timeout. "
+            f"{Cluster.get_full_env_var_name(ClusterEnvVar.TIMEOUT)} applies "
+            "when creating new process groups."
         )
     else:
         # No backend is passed, so torch still resolves the per-device backend
         # it would have picked on its own; only the timeout changes.
         torch.distributed.init_process_group(timeout=Cluster.get_collective_timeout())
-    normalized = str(sharding_strategy).strip().lower().replace("-", "_")
-    if normalized == "no_shard":
+    if normalized_sharding == "no_shard":
         return init_device_mesh(
             Worker.torch_device_type,
             mesh_shape=(world_size, 1),
             mesh_dim_names=("ddp", "fsdp"),
         )
-    return init_device_mesh(
-        Worker.torch_device_type, mesh_shape=(world_size,), mesh_dim_names=["fsdp"]
+    if hybrid_shard_size is None:
+        return init_device_mesh(
+            Worker.torch_device_type,
+            mesh_shape=(world_size,),
+            mesh_dim_names=("fsdp",),
+        )
+
+    # Explicit groups keep RLINF_TIMEOUT on both mesh dimensions across torch versions.
+    mesh_shape = (world_size // hybrid_shard_size, hybrid_shard_size)
+    mesh_dim_names = ("ddp", "fsdp")
+    rank_mesh = torch.arange(world_size, device="cpu").reshape(mesh_shape)
+    rank = torch.distributed.get_rank()
+    timeout = Cluster.get_collective_timeout()
+    groups = []
+    for dim in range(2):
+        for ranks in rank_mesh.movedim(dim, -1).reshape(-1, mesh_shape[dim]).tolist():
+            group = torch.distributed.new_group(ranks=ranks, timeout=timeout)
+            if rank in ranks:
+                groups.append(group)
+    return DeviceMesh.from_group(
+        groups, Worker.torch_device_type, mesh=rank_mesh, mesh_dim_names=mesh_dim_names
     )
 
 

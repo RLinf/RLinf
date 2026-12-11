@@ -152,6 +152,14 @@ class FSDPActor(FSDPModelManager, Worker):
         self.is_pipeline = self._use_streaming_pipeline()
         self.ref_policy_state_dict = None
         if (
+            self._component_placement.has_dedicated_actor_inference
+            and self._device_mesh.ndim != 1
+        ):
+            raise NotImplementedError(
+                "Disaggregated actor-to-inference weight sync only supports 1-D FSDP meshes; "
+                f"got mesh_dim_names={self._device_mesh.mesh_dim_names!r}."
+            )
+        if (
             self.is_disaggregated
             and self._component_placement.has_dedicated_actor_inference
         ):
