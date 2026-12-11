@@ -701,6 +701,7 @@ def compute_reinforce_score_centering_loss(
     advantages: torch.Tensor,
     loss_mask: Optional[torch.Tensor] = None,
     loss_agg_func: Optional[Callable[..., torch.Tensor]] = None,
+    loss_mask_ratio: Optional[torch.Tensor] = None,
     sc_correction: Optional[torch.Tensor] = None,
     sc_sampler_head_mass: Optional[torch.Tensor] = None,
     sc_train_head_mass: Optional[torch.Tensor] = None,
@@ -710,7 +711,8 @@ def compute_reinforce_score_centering_loss(
 
     Computes ``pg_losses = -advantages * logprobs + advantages * sc_correction``
     with no PPO clipping, KL term, or entropy bonus, aggregated via
-    ``loss_agg_func`` (defaulting to ``masked_mean``).
+    ``loss_agg_func`` (defaulting to ``masked_mean``) or ``masked_mean_ratio``
+    when ``loss_mask_ratio`` is provided.
     """
     del kwargs
     if loss_agg_func is None:
@@ -721,7 +723,7 @@ def compute_reinforce_score_centering_loss(
     token_loss = -advantages * logprobs
     if sc_correction is not None:
         token_loss = token_loss + advantages * sc_correction
-    policy_loss = _aggregate_loss(token_loss, mask_bool, loss_agg_func, None)
+    policy_loss = _aggregate_loss(token_loss, mask_bool, loss_agg_func, loss_mask_ratio)
     metrics = {
         "actor/policy_loss": policy_loss.detach(),
         "actor/clip_fraction": torch.zeros((), device=policy_loss.device),
