@@ -272,6 +272,13 @@ class SchedulerSpec:
         addr = rec.get("addr")
         uid = rec.get("unique_id")
         gen = rec.get("generation")
+        if addr is not None:
+            # A process that dies between pg_oob_abort and pg_reset_complete cannot
+            # emit pg_reset_complete; clear its pending-reset flag so a replacement
+            # incarnation initializing at a strictly higher epoch is not misflagged.
+            for (w_addr, _pg_name), link in self.links.items():
+                if w_addr == addr:
+                    link.aborted_pending_reset = False
         if addr is not None and isinstance(gen, int) and gen > 0:
             self.wm_min_valid_gen[addr] = max(
                 self.wm_min_valid_gen.get(addr, 0), gen + 1
@@ -915,8 +922,9 @@ class SchedulerSpec:
         call = self.ar_calls.get(call_id)
         if call is None:
             return
-        if rec.get("status") == "ok":
-            recovery_enabled = call.max_restarts != 0 and call.max_func_retries != 0
+        status = rec.get("status")
+        recovery_enabled = call.max_restarts != 0 and call.max_func_retries != 0
+        if status == "ok":
             must_resolve_all = (
                 recovery_enabled or call.failover or call.on_error == "raise"
             )
@@ -931,6 +939,15 @@ class SchedulerSpec:
                         f"resolved={sorted(call.resolved_ranks)}).",
                         rec,
                     )
+        elif status == "failed":
+            if call.on_error == "prune" and not recovery_enabled and not call.failover:
+                self._fail(
+                    "AR-5",
+                    idx,
+                    f"Pruning call {call_id} (on_error='prune', recovery disabled) "
+                    f"unexpectedly ended with status='failed'.",
+                    rec,
+                )
         call.completed = True
 
     # --- Async queue replay & bilateral death actions: CO-1..CO-3 ---
@@ -1312,6 +1329,19 @@ class SchedulerSpec:
         if raise_on_error and len(self.violations) > before:
             self.raise_if_violated()
         return len(new_records)
+
+    def assert_shutdown_quiescent(self) -> None:
+        """Assert that every tracked call on a shut-down group has completed."""
+        dangling = [
+            (call_id, call.group_name)
+            for call_id, call in self.ar_calls.items()
+            if call.group_name in self.shutdown_groups and not call.completed
+        ]
+        if dangling:
+            raise SpecViolationError(
+                f"Scheduler spec quiescence violated: {len(dangling)} call(s) "
+                f"never terminated after group_shutdown: {dangling[:5]}"
+            )
 
     def raise_if_violated(self) -> None:
         """Raise ``SpecViolationError`` if any invariant violation was recorded."""

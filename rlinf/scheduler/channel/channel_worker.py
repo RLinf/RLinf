@@ -338,7 +338,9 @@ class ChannelWorker(Worker):
 
         self._mem_cleaner_task = asyncio.create_task(self._mem_cleaner())
 
-    def fence_sender(self, src_addr: WorkerAddress, min_valid_generation: int) -> int:
+    def _advance_sender_fence(
+        self, src_addr: WorkerAddress, min_valid_generation: int
+    ) -> int:
         """Advance the minimum valid generation for ``src_addr`` monotonically."""
         with self._generation_fence_lock:
             prev = self._min_valid_generation_by_sender.get(src_addr, 0)
@@ -350,10 +352,39 @@ class ChannelWorker(Worker):
             sender_addr=src_addr.get_name(),
             min_valid_generation=new_min,
         )
-        # Tear down any pre-existing P2P link whose recorded sender generation is
-        # already fenced so a live zombie's blocked Gloo send sees socket close
-        # instead of wedging forever; never touch links owned by newer generations.
-        if self._collective is not None:
+        return new_min
+
+    def fence_sender(self, src_addr: WorkerAddress, min_valid_generation: int) -> int:
+        """Advance the sender fence and tear down any pre-existing stale P2P link."""
+        new_min = self._advance_sender_fence(src_addr, min_valid_generation)
+        if self._collective is None:
+            return new_min
+
+        # Phase A (out-of-band, without _comm_lock): abort matching stale links so
+        # any blocked thread releases _comm_lock promptly.
+        for group in list(self._collective._name_group_map.values()):
+            if group is None or group._group_info is None:
+                continue
+            peer_info = next(
+                (w for w in group._group_info.workers if w.address == src_addr),
+                None,
+            )
+            if (
+                peer_info is not None
+                and peer_info.generation > 0
+                and peer_info.generation < new_min
+            ):
+                group.abort_local(
+                    reason=f"sender {src_addr.get_name()} fenced at gen {new_min}"
+                )
+
+        # Phase B (under _comm_lock): unregister stale CollectiveManager state
+        # before local reset so rebuilt links advance epoch cleanly (T4), and pass
+        # peer_dead=True so Gloo sockets close without risking ncclCommDestroy hangs.
+        from ..manager import CollectiveManager
+
+        coll_manager = CollectiveManager.get_proxy()
+        with self._comm_lock:
             for group in list(self._collective._name_group_map.values()):
                 if group is None or group._group_info is None:
                     continue
@@ -366,10 +397,13 @@ class ChannelWorker(Worker):
                     and peer_info.generation > 0
                     and peer_info.generation < new_min
                 ):
-                    group.abort_local(
-                        reason=f"sender {src_addr.get_name()} fenced at gen {new_min}"
-                    )
-                    group.reset_on_failure(peer_dead=False)
+                    if peer_info.unique_id:
+                        coll_manager.unregister_collective_group_if_stale(
+                            group._group_name, src_addr, peer_info.unique_id
+                        )
+                    else:
+                        coll_manager.unregister_collective_group(group._group_name)
+                    group.reset_on_failure(peer_dead=True)
         return new_min
 
     def _validate_sender_generation(
@@ -424,7 +458,7 @@ class ChannelWorker(Worker):
     ) -> dict[str, Any]:
         """Fence the dead sender's generation before tearing down its collective links."""
         if dead_generation is not None and dead_generation > 0:
-            self.fence_sender(dead_worker_address, dead_generation + 1)
+            self._advance_sender_fence(dead_worker_address, dead_generation + 1)
         return super().on_concerned_worker_death(
             dead_worker_address=dead_worker_address,
             dead_unique_id=dead_unique_id,

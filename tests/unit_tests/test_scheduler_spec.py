@@ -29,6 +29,7 @@ from hypothesis import strategies as st
 from hypothesis.stateful import (
     RuleBasedStateMachine,
     invariant,
+    precondition,
     rule,
     run_state_machine_as_test,
 )
@@ -273,6 +274,10 @@ class ElasticProbeWorker(Worker):
         if self._rank == 1:
             os.kill(os.getpid(), signal.SIGKILL)
         return (self._rank, os.getpid(), tag)
+
+    def block_until_killed(self, duration_s: float = 30.0):
+        time.sleep(duration_s)
+        return (self._rank, os.getpid())
 
     def broadcast_catch(self, group_name: str, ranks: list[int], payload):
         t0 = time.monotonic()
@@ -1514,6 +1519,9 @@ class TestSchedulerRuntimeVerification:
                 nonlocal total_events
                 total_events += self.spec.consume_trace_file(self.trace_path)
 
+            @precondition(
+                lambda self: not self.wg._is_shut_down and len(self.calls) < 4
+            )
             @rule(
                 max_restarts=st.sampled_from([1, 2, 3]),
                 max_func_retries=st.sampled_from([1, 2, 3]),
@@ -1603,6 +1611,13 @@ class TestSchedulerRuntimeVerification:
             def trigger_recovery(self, ranks: list[int], allow_relaunch: bool):
                 self.recoverable_on_next = {0, 1, 2} if allow_relaunch else set()
                 self.wg._recover_inflight_ranks(ranks)
+                if self.wg._is_shut_down:
+                    for call in self.calls:
+                        for r in ranks:
+                            assert not call._still_needs_recovery(r), (
+                                f"Rank {r} remained in _still_needs_recovery after "
+                                f"shutdown recovery rejection."
+                            )
                 # Consume any queued replay refs as if _wait_for_results picked them up.
                 for call in self.calls:
                     with call._state_lock:
@@ -1617,6 +1632,9 @@ class TestSchedulerRuntimeVerification:
                 assert rank not in self.wg._snapshot_pending_recovery_ranks()
                 self._sync()
 
+            @precondition(
+                lambda self: not self.wg._is_shut_down and len(self.calls) >= 2
+            )
             @rule()
             def shutdown_group(self):
                 if self.wg._is_shut_down or len(self.calls) < 2:
@@ -1691,22 +1709,46 @@ class TestSchedulerRuntimeVerification:
                 self.cg._init_lock = threading.Lock()
                 self.cg._state_trace_lock = threading.Lock()
                 self.cg._aborted_event = threading.Event()
+                self.cg._shut_down = False
+                self.cg._resetting_count = 0
                 self.cg._initialized_epoch = None
                 self.cg._mc_group = None
                 self.cg._group_info = None
                 self.cg._ipc_sub_groups = {}
                 self.cg._diff_dev_broadcast_sub_groups = {}
                 self.cg._pending_reset_enqueues = {}
+                self.cg._detached_work_queues = []
                 self.cg._reset_work_queues()
 
                 self.next_comm_id = 0
                 self.allow_succeed = threading.Event()
+                self.release_blocking = threading.Event()
                 self.works: list[tuple[int, AsyncFuncWork]] = []
                 self.is_shutdown = False
 
             def _sync(self) -> None:
                 nonlocal total_events
                 total_events += self.spec.consume_trace_file(self.trace_path)
+
+            @rule()
+            def enqueue_blocking_work(self):
+                if len(self.works) >= 6 or self.is_shutdown:
+                    return
+                cid = self.next_comm_id
+                self.next_comm_id += 1
+                gate = self.release_blocking
+
+                def _blocking_op():
+                    gate.wait(timeout=1.0)
+                    return cid
+
+                work = AsyncFuncWork(_blocking_op)
+                self.cg._watch_work(work, "send", cid, is_async=True)
+                self.cg._enqueue_async_work(
+                    "_send_work_queues", "send", work, cid, None
+                )
+                self.works.append((cid, work))
+                self._sync()
 
             @rule()
             def enqueue_retryable_work(self):
@@ -1746,18 +1788,24 @@ class TestSchedulerRuntimeVerification:
                 if self.is_shutdown:
                     return
                 self.cg.reset_on_failure(
-                    drain_timeout=2.0, peer_dead=True, recreate_queues=True
+                    drain_timeout=0.03, peer_dead=True, recreate_queues=True
                 )
                 self._sync()
 
             def teardown(self):
                 if not self.is_shutdown:
                     self.is_shutdown = True
+                    # Exercise drain_timeout expiration while a blocking op may be running,
+                    # then release the gate so any late-exiting op also settles cleanly.
                     self.cg.reset_on_failure(
-                        drain_timeout=2.0, peer_dead=True, recreate_queues=False
+                        drain_timeout=0.03, peer_dead=True, recreate_queues=False
                     )
+                self.release_blocking.set()
                 # Every enqueued work MUST settle (either ok or MCProcessGroupError), never hang.
+                deadline = time.monotonic() + 3.0
                 for _, work in self.works:
+                    while not work.done() and time.monotonic() < deadline:
+                        time.sleep(0.01)
                     assert work.done(), "AsyncFuncWork was stranded after PG shutdown!"
                     try:
                         work.wait()
@@ -3105,7 +3153,10 @@ class TestSchedulerRuntimeVerification:
         cg._init_lock = threading.Lock()
         cg._state_trace_lock = threading.Lock()
         cg._aborted_event = threading.Event()
+        cg._shut_down = False
+        cg._resetting_count = 0
         cg._pending_reset_enqueues = {}
+        cg._detached_work_queues = []
         cg._ipc_sub_groups = {}
         cg._reset_work_queues()
 
@@ -3191,6 +3242,292 @@ class TestSchedulerRuntimeVerification:
         all_records = load_scheduler_trace(cluster_trace_path)
         assert len(all_records) > start_idx
         validate_scheduler_trace(all_records)
+
+    def test_live_shutdown_terminates_inflight_auto_recovery_call_rv(
+        self, cluster: Cluster, cluster_trace_path: str
+    ):
+        """WorkerGroup.shutdown() must terminate in-flight auto-recovery calls without hanging."""
+        from rlinf.scheduler import WorkerGroupFuncExecutionError
+
+        start_idx = len(load_scheduler_trace(cluster_trace_path))
+        grp = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name="rv_shutdown_inflight",
+            failover=False,
+            max_restarts=3,
+            max_func_retries=3,
+        )
+        call = grp.block_until_killed(30.0)
+        time.sleep(0.2)
+        t0 = time.monotonic()
+        grp.shutdown()
+        with pytest.raises(WorkerGroupFuncExecutionError) as exc_info:
+            call.wait()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 15.0, f"In-flight call hung after shutdown ({elapsed:.2f}s)"
+        assert exc_info.value.failed_ranks == [0]
+
+        all_records = load_scheduler_trace(cluster_trace_path)
+        new_records = all_records[start_idx:]
+        spec = SchedulerSpec()
+        for rec in new_records:
+            spec.step(rec)
+        spec.raise_if_violated()
+        spec.assert_shutdown_quiescent()
+
+    def test_collective_group_abort_and_shutdown_latch_lifecycle(self):
+        """Transient abort_local must not livelock future init; final shutdown must stay latched."""
+        from unittest import mock
+
+        from rlinf.scheduler.collective.collective_group import CollectiveGroup
+        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
+
+        cg = CollectiveGroup.__new__(CollectiveGroup)
+        cg._group_name = "cg_latch_lifecycle"
+        cg._cur_worker_address = WorkerAddress("w", 0)
+        cg._worker_addresses = [WorkerAddress("w", 0), WorkerAddress("w", 1)]
+        cg._group_info = None
+        cg._mc_group = None
+        cg._initialized_epoch = None
+        cg._worker = None
+        cg._logger = logging.getLogger("test_latch_lifecycle")
+        cg._lock = threading.Lock()
+        cg._queue_lock = threading.Lock()
+        cg._init_lock = threading.Lock()
+        cg._state_trace_lock = threading.Lock()
+        cg._aborted_event = threading.Event()
+        cg._shut_down = False
+        cg._resetting_count = 0
+        cg._pending_reset_enqueues = {}
+        cg._detached_work_queues = []
+        cg._ipc_sub_groups = {}
+        cg._diff_dev_broadcast_sub_groups = {}
+        cg._reset_work_queues()
+
+        w0 = mock.Mock(address=WorkerAddress("w", 0), node_ip="127.0.0.1")
+        w1 = mock.Mock(address=WorkerAddress("w", 1), node_ip="127.0.0.1")
+        cg._collective = mock.Mock()
+        cg._collective._get_worker_info_safe.side_effect = [w0, w1]
+        cg._coll_manager = mock.Mock()
+
+        try:
+            # 1. Standalone abort_local() with _group_info=None fails once, consumes latch,
+            #    and lets the next _init_group() proceed instead of livelocking forever.
+            cg.abort_local("stale put rejected")
+            with pytest.raises(MCProcessGroupError):
+                cg._init_group()
+            assert not cg._aborted_event.is_set()
+            cg._init_group()
+            assert cg._group_info is not None
+
+            # 2. Final shutdown (recreate_queues=False) sets _shut_down=True and keeps
+            #    _aborted_event latched even if _raise_if_rendezvous_should_abort runs.
+            cg.reset_on_failure(peer_dead=True, recreate_queues=False)
+            assert cg._shut_down is True
+            assert cg._aborted_event.is_set()
+            cg._group_info = mock.Mock(group_name=cg._group_name)
+            with pytest.raises(MCProcessGroupError):
+                cg._raise_if_rendezvous_should_abort(barrier_epoch=0)
+            assert cg._aborted_event.is_set()
+            with pytest.raises(MCProcessGroupError, match="shut down"):
+                cg._init_group()
+        finally:
+            if not cg._shut_down:
+                cg.reset_on_failure(peer_dead=True, recreate_queues=False)
+
+    def test_shutdown_drain_timeout_fails_queued_and_late_works(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """reset_on_failure(recreate_queues=False) must fail queued works even on drain_timeout."""
+        from rlinf.scheduler.collective.async_work import AsyncFuncWork
+        from rlinf.scheduler.collective.collective_group import CollectiveGroup
+        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
+
+        trace_path = str(tmp_path / "drain_timeout_shutdown.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        cg = CollectiveGroup.__new__(CollectiveGroup)
+        cg._group_name = "cg_drain_timeout"
+        cg._cur_worker_address = WorkerAddress("w", 0)
+        cg._worker_addresses = [WorkerAddress("w", 0), WorkerAddress("w", 1)]
+        cg._group_info = None
+        cg._mc_group = None
+        cg._initialized_epoch = None
+        cg._worker = None
+        cg._logger = logging.getLogger("test_drain_timeout")
+        cg._lock = threading.Lock()
+        cg._queue_lock = threading.Lock()
+        cg._init_lock = threading.Lock()
+        cg._state_trace_lock = threading.Lock()
+        cg._aborted_event = threading.Event()
+        cg._shut_down = False
+        cg._resetting_count = 0
+        cg._pending_reset_enqueues = {}
+        cg._detached_work_queues = []
+        cg._ipc_sub_groups = {}
+        cg._diff_dev_broadcast_sub_groups = {}
+        cg._reset_work_queues()
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def _blocked():
+            started.set()
+            release.wait(timeout=2.0)
+            raise MCProcessGroupError("aborted")
+
+        w1 = AsyncFuncWork(
+            _blocked, should_retry=True, retry_exception=MCProcessGroupError
+        )
+        w2 = AsyncFuncWork(lambda: "queued")
+        cg._watch_work(w1, "send", 0, is_async=True)
+        cg._watch_work(w2, "send", 1, is_async=True)
+        cg._enqueue_async_work("_send_work_queues", "send", w1, 0, None)
+        assert started.wait(timeout=2.0)
+        cg._enqueue_async_work("_send_work_queues", "send", w2, 1, None)
+
+        cg.reset_on_failure(drain_timeout=0.05, peer_dead=True, recreate_queues=False)
+        # Queued w2 must already be failed even before w1 exits.
+        assert w2.done(), "Queued work w2 was silently dropped on drain_timeout"
+        with pytest.raises(MCProcessGroupError):
+            w2.wait()
+
+        # Releasing w1 must also settle w1 cleanly via the late-replay sink.
+        release.set()
+        deadline = time.monotonic() + 2.0
+        while not w1.done() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert w1.done(), "Late-exiting work w1 was silently dropped on shutdown"
+        with pytest.raises(MCProcessGroupError):
+            w1.wait()
+
+    def test_channel_worker_fence_sender_unregisters_before_peer_dead_reset(self):
+        """fence_sender must unregister CollectiveManager before reset_on_failure(peer_dead=True)."""
+        from unittest import mock
+
+        from rlinf.scheduler.channel.channel_worker import ChannelWorker
+
+        cw = ChannelWorker.__new__(ChannelWorker)
+        cw._group_name = "ch_fence_order"
+        cw._generation_fence_lock = threading.Lock()
+        cw._min_valid_generation_by_sender = {}
+        cw._comm_lock = threading.RLock()
+
+        src_addr = WorkerAddress("prod", 0)
+        peer_info = mock.Mock(address=src_addr, generation=1, unique_id="uid-1")
+        call_order: list[str] = []
+
+        group = mock.Mock()
+        group._group_name = "cg-ch_fence_order:0-prod:0"
+        group._group_info = mock.Mock(workers=[peer_info])
+        group.abort_local.side_effect = lambda **_: call_order.append("abort_local")
+        group.reset_on_failure.side_effect = lambda **kw: call_order.append(
+            f"reset(peer_dead={kw.get('peer_dead')})"
+        )
+        cw._collective = mock.Mock(_name_group_map={group._group_name: group})
+
+        coll_mgr = mock.Mock()
+        coll_mgr.unregister_collective_group_if_stale.side_effect = lambda *_: (
+            call_order.append("unregister_if_stale")
+        )
+        with mock.patch(
+            "rlinf.scheduler.manager.CollectiveManager.get_proxy",
+            return_value=coll_mgr,
+        ):
+            assert cw.fence_sender(src_addr, 2) == 2
+
+        assert call_order == [
+            "abort_local",
+            "unregister_if_stale",
+            "reset(peer_dead=True)",
+        ]
+
+    def test_async_coll_work_then_enforces_abort_check_and_error_wrapping(self):
+        """AsyncCollWork.then() must propagate mc_group abort checks and MCProcessGroupError."""
+        from unittest import mock
+
+        from rlinf.scheduler.collective.async_work import AsyncCollWork
+        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
+
+        fut = torch.futures.Future()
+        raw_work = mock.Mock()
+        raw_work.get_future.return_value = fut
+        mc_group = mock.Mock(is_aborted=True, abort_reason="peer dead")
+        coll_work = AsyncCollWork([raw_work], mc_group=mc_group, sync_device=None)
+
+        called = [False]
+        chained = coll_work.then(lambda: called.__setitem__(0, True))
+        fut.set_result(None)
+        with pytest.raises(MCProcessGroupError, match="peer dead"):
+            chained.wait()
+        assert not called[0]
+
+    def test_spec_t4_allows_replacement_incarnation_init_after_death_and_ar5_prune(
+        self,
+    ):
+        """T4 must not false-positive across worker death; AR-5 rejects failed prune calls."""
+        validate_scheduler_trace(
+            [
+                {
+                    "event": "worker_register",
+                    "addr": "w:0",
+                    "unique_id": "u1",
+                    "generation": 1,
+                },
+                {
+                    "event": "pg_init_complete",
+                    "worker_addr": "w:0",
+                    "pg_name": "pg0",
+                    "epoch": 1,
+                },
+                {
+                    "event": "pg_oob_abort",
+                    "worker_addr": "w:0",
+                    "pg_name": "pg0",
+                    "epoch": 1,
+                },
+                {
+                    "event": "worker_unregister",
+                    "addr": "w:0",
+                    "unique_id": "u1",
+                    "generation": 1,
+                },
+                {
+                    "event": "worker_register",
+                    "addr": "w:0",
+                    "unique_id": "u2",
+                    "generation": 2,
+                },
+                {
+                    "event": "pg_init_complete",
+                    "worker_addr": "w:0",
+                    "pg_name": "pg0",
+                    "epoch": 2,
+                },
+            ]
+        )
+        with pytest.raises(SpecViolationError, match=r"\[AR-5\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "ar_call_start",
+                        "call_id": "c_prune_fail",
+                        "group_name": "g",
+                        "target_ranks": [0],
+                        "max_restarts": 0,
+                        "max_func_retries": 0,
+                        "failover": False,
+                        "on_error": "prune",
+                    },
+                    {
+                        "event": "ar_call_end",
+                        "call_id": "c_prune_fail",
+                        "group_name": "g",
+                        "status": "failed",
+                    },
+                ]
+            )
 
 
 if __name__ == "__main__":

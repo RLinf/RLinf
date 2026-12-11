@@ -4243,6 +4243,8 @@ class TestRendezvousAbortEscape:
         group._collective = mock.Mock()
         group._collective._worker_manager = mock.Mock()
         group._aborted_event = threading.Event()
+        group._shut_down = False
+        group._resetting_count = 0
         return group
 
     def test_no_abort_when_peer_alive_and_epoch_unchanged(self):
@@ -4366,6 +4368,8 @@ class TestMasterPortLifecycleOnFailedInit:
         group._init_lock = threading.Lock()
         group._state_trace_lock = threading.Lock()
         group._aborted_event = threading.Event()
+        group._shut_down = False
+        group._resetting_count = 0
         group._initialized_epoch = None
         group._coll_manager = mock.Mock()
         group._coll_manager.get_collective_group_epoch.return_value = 0

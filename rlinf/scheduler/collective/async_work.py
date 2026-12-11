@@ -519,6 +519,9 @@ class AsyncCollWork(AsyncWork):
     def then(self, func: Callable, *args, **kwargs) -> "AsyncFuncWork":
         """Set a callback function to be called when the work is completed.
 
+        Enforces the same stream sync, abort check, and ``MCProcessGroupError``
+        wrapping as :meth:`wait` before invoking ``func``.
+
         Args:
             func (Callable): The function to call when the work is completed. Currently doesn't support return values.
             *args: Positional arguments to pass to the function.
@@ -526,9 +529,27 @@ class AsyncCollWork(AsyncWork):
 
         """
         assert len(self._works) == 1, "then() does not support multiple works"
-        next_work = AsyncFuncWork(func, *args, **kwargs)
+        coll_future = self._futures[0]
+
+        def _run_after_coll(*f_args, **f_kwargs):
+            from .multi_channel_pg import MCProcessGroupError
+
+            try:
+                coll_future.wait()
+                self.wait()
+            except MCProcessGroupError:
+                raise
+            except Exception as error:
+                if self._mc_group is not None:
+                    self._mc_group.abort(reason=f"async collective failed: {error}")
+                raise MCProcessGroupError(
+                    f"Async collective work failed: {error}"
+                ) from error
+            return func(*f_args, **f_kwargs)
+
+        next_work = AsyncFuncWork(_run_after_coll, *args, **kwargs)
         self._next_work = next_work
-        self._futures[0].then(next_work)
+        coll_future.add_done_callback(lambda _fut: next_work(None))
         return next_work
 
     def add_done_callback(self, func: Callable[[Future], None]) -> None:
