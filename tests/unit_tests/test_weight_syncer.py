@@ -1666,16 +1666,18 @@ RUNNER_CLASSES = (AsyncEmbodiedRunner, AsyncPPOEmbodiedRunner)
 
 
 class _Handle:
-    def __init__(self, done: bool = False) -> None:
+    def __init__(self, done: bool = False, result=None) -> None:
         self.is_done = done
         self.wait_calls = 0
+        self.result = result
 
     def done(self) -> bool:
         return self.is_done
 
-    def wait(self) -> None:
+    def wait(self):
         self.wait_calls += 1
         self.is_done = True
+        return self.result
 
 
 class _Actor:
@@ -1741,6 +1743,9 @@ class _LifecycleWorker:
 
     def stop(self) -> _Handle:
         return _Handle()
+
+    def cooperative_stop_targets(self) -> _Handle:
+        return _Handle(result=[(False, False)])
 
 
 def _make_async_rollout_worker(

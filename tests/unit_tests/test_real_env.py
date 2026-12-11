@@ -6386,6 +6386,40 @@ def test_arx5_close_releases_sessions_and_executors(monkeypatch, state):
             executor.submit(lambda: None)
 
 
+def test_arx5_close_opens_both_grippers_before_parking(monkeypatch):
+    from robot_mocks.sdks import arx5
+
+    from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.robotics import DualARX5Config
+
+    sdk = arx5()["bimanual"]
+    monkeypatch.setitem(sys.modules, "bimanual", sdk)
+    env = DualARX5Env(
+        {"require_camera": False}, robot_info=_robot_info(DualARX5Config(node_rank=0))
+    )
+    expected = [arm.gripper_open for arm in env._arms]
+    parked_with = []
+    command = sdk.SingleArm.set_joint_positions
+
+    def park(device, positions, duration):
+        parked_with.append([arm.gripper for arm in sdk.SingleArm.instances])
+        return command(device, positions, duration)
+
+    monkeypatch.setattr(sdk.SingleArm, "set_joint_positions", park)
+    for device in sdk.SingleArm.instances:
+        device.gripper = 0.0
+        device.joints[:] = 0.02
+    env.close()
+    env.close()
+
+    assert parked_with
+    np.testing.assert_allclose(parked_with, np.tile(expected, (len(parked_with), 1)))
+    assert all(device.close_count == 1 for device in sdk.SingleArm.instances)
+    assert all(
+        np.max(np.abs(device.joints)) < 0.01 for device in sdk.SingleArm.instances
+    )
+
+
 @pytest.mark.parametrize("failed_component", ["right_arm", "camera"])
 def test_arx5_failed_startup_rolls_back_open_sessions(monkeypatch, failed_component):
     import cv2
@@ -6741,6 +6775,8 @@ def test_arx5_eval_worker_closes_resources_after_result_or_error(monkeypatch, fa
     from robot_mocks.sdks import arx5
 
     from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.envs.real.env import RealWorldEnv
+    from rlinf.envs.real.venv import NoAutoResetSyncVectorEnv
     from rlinf.robotics import DualARX5Config
     from rlinf.workers.env.env_worker import EnvWorker
 
@@ -6752,7 +6788,10 @@ def test_arx5_eval_worker_closes_resources_after_result_or_error(monkeypatch, fa
     # Only the scheduler constructor is bypassed; cleanup runs on a real env
     # and real drivers backed by the external SDK fake.
     worker = object.__new__(EnvWorker)
-    worker.eval_env_list = [base]
+    wrapped = object.__new__(RealWorldEnv)
+    wrapped.env = NoAutoResetSyncVectorEnv([lambda: base])
+    worker.eval_env_list = [wrapped]
+    worker._setup_future = worker._eval_stop_task = None
     worker.should_stop = False
     worker._logger = logging.getLogger("arx5-cleanup-test")
     worker._stacklevel = 1
@@ -7007,11 +7046,14 @@ def test_env_worker_close_eval_envs_closes_all_stages_and_keeps_active_future():
 
     worker = object.__new__(EnvWorker)
     worker.eval_env_list = [
-        SimpleNamespace(close=fail_close),
-        SimpleNamespace(close=lambda: closed.append("stage1")),
+        SimpleNamespace(supports_cooperative_stop=True, close=fail_close),
+        SimpleNamespace(
+            supports_cooperative_stop=True, close=lambda: closed.append("stage1")
+        ),
     ]
     worker.should_stop = False
     worker._eval_future = None
+    worker._setup_future = worker._eval_stop_task = None
     worker._logger = logging.getLogger("eval-close-stages-test")
     worker._stacklevel = 1
 
@@ -7072,6 +7114,23 @@ def test_data_collector_stop_propagates_teardown_exception():
 
     with pytest.raises(RuntimeError, match="park failed"):
         asyncio.run(run_and_stop())
+
+
+def test_task_stop_capability_does_not_run_hardware_setup(monkeypatch):
+    import rlinf.envs.real as real
+    from rlinf.envs.real.env import RealWorldEnv
+    from rlinf.envs.real.registry import task_supports_cooperative_stop
+
+    setup = Mock()
+    monkeypatch.setattr(real, "_setup_done", False)
+    monkeypatch.setattr(RealWorldEnv, "realworld_setup", setup)
+    assert task_supports_cooperative_stop("DualARX5TCPEnv-v1")
+    assert not task_supports_cooperative_stop("SO101ReachEnv-v1")
+    assert not task_supports_cooperative_stop("PiperReachEnv-v1")
+    setup.assert_not_called()
+    real.load_tasks()
+    real.load_tasks()
+    setup.assert_called_once()
 
 
 def _ur_collection_env(hardware=None, **overrides):
