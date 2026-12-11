@@ -537,6 +537,7 @@ class CollectiveGroup:
         trace_dir = direction or "broadcast"
 
         def _record(future) -> None:
+            from ..channel import StaleGenerationError
             from .multi_channel_pg import MCProcessGroupError
 
             try:
@@ -557,9 +558,9 @@ class CollectiveGroup:
                         f"{self._group_name}: {exc!r}"
                     )
                     return
-                if isinstance(exc, MCProcessGroupError):
-                    # Recoverable transport errors are retried by the caller or
-                    # work queue until group reset; do not poison the direction.
+                if isinstance(exc, (MCProcessGroupError, StaleGenerationError)):
+                    # Recoverable transport errors and per-item stale-generation
+                    # fences do not poison the collective direction for newer peers.
                     return
                 if isinstance(exc, PeerCommunicationError):
                     # This work was refused because the direction had already

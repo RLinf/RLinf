@@ -751,6 +751,14 @@ class SchedulerSpec:
                     f"Concurrent duplicate recovery started for {group_name}:{rank}.",
                     rec,
                 )
+            if slot in self.scaling_down_slots or slot in self.scaling_up_slots:
+                self._fail(
+                    "AR-6",
+                    idx,
+                    f"ar_recovery_start overlapped active scaling operation for "
+                    f"{group_name}:{rank}.",
+                    rec,
+                )
             self.recovering_slots.add(slot)
 
     def _on_ar_recovery_end(self, idx: int, rec: dict[str, Any]) -> None:

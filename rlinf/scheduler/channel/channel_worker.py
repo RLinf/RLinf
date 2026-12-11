@@ -341,7 +341,7 @@ class ChannelWorker(Worker):
 
     def _fail_fenced_put_recvs(
         self, src_addr: WorkerAddress, min_valid_generation: int
-    ) -> None:
+    ) -> int:
         """Fail tracked in-flight put recvs from fenced generations so they cannot steal newer sends."""
         to_fail: list[tuple[int, Any]] = []
         with self._generation_fence_lock:
@@ -366,6 +366,68 @@ class ChannelWorker(Worker):
                         f"min_valid={min_valid_generation})."
                     )
                 )
+        return len(to_fail)
+
+    def _teardown_fenced_sender_groups(
+        self, src_addr: WorkerAddress, min_valid_generation: int
+    ) -> None:
+        """Abort and reset stale or uninitialized P2P groups referencing ``src_addr``."""
+        if self._collective is None:
+            return
+
+        def _classify(group) -> tuple[bool, Any]:
+            if group is None:
+                return False, None
+            group_info = group._group_info
+            if group_info is None:
+                # Uninitialized group may have a fenced recv blocked in _init_group;
+                # reset locally without unregistering a fresh CollectiveManager entry.
+                if any(w == src_addr for w in group._worker_addresses):
+                    return True, None
+                return False, None
+            peer_info = next(
+                (w for w in group_info.workers if w.address == src_addr),
+                None,
+            )
+            if (
+                peer_info is not None
+                and peer_info.generation > 0
+                and peer_info.generation < min_valid_generation
+            ):
+                return True, peer_info
+            return False, None
+
+        # Phase A (out-of-band, without _comm_lock): abort matching links so any
+        # blocked thread exits _init_group / transport and releases _comm_lock.
+        for group in list(self._collective._name_group_map.values()):
+            matched, _ = _classify(group)
+            if matched:
+                group.abort_local(
+                    reason=(
+                        f"sender {src_addr.get_name()} fenced at gen "
+                        f"{min_valid_generation}"
+                    )
+                )
+
+        # Phase B (under _comm_lock): unregister stale CollectiveManager state
+        # before local reset so rebuilt links advance epoch cleanly (T4), and pass
+        # peer_dead=True so Gloo sockets close without risking ncclCommDestroy hangs.
+        from ..manager import CollectiveManager
+
+        coll_manager = CollectiveManager.get_proxy()
+        with self._comm_lock:
+            for group in list(self._collective._name_group_map.values()):
+                matched, peer_info = _classify(group)
+                if not matched:
+                    continue
+                if peer_info is not None:
+                    if peer_info.unique_id:
+                        coll_manager.unregister_collective_group_if_stale(
+                            group._group_name, src_addr, peer_info.unique_id
+                        )
+                    else:
+                        coll_manager.unregister_collective_group(group._group_name)
+                group.reset_on_failure(peer_dead=True)
 
     def _advance_sender_fence(
         self, src_addr: WorkerAddress, min_valid_generation: int
@@ -387,53 +449,7 @@ class ChannelWorker(Worker):
     def fence_sender(self, src_addr: WorkerAddress, min_valid_generation: int) -> int:
         """Advance the sender fence and tear down any pre-existing stale P2P link."""
         new_min = self._advance_sender_fence(src_addr, min_valid_generation)
-        if self._collective is None:
-            return new_min
-
-        # Phase A (out-of-band, without _comm_lock): abort matching stale links so
-        # any blocked thread releases _comm_lock promptly.
-        for group in list(self._collective._name_group_map.values()):
-            if group is None or group._group_info is None:
-                continue
-            peer_info = next(
-                (w for w in group._group_info.workers if w.address == src_addr),
-                None,
-            )
-            if (
-                peer_info is not None
-                and peer_info.generation > 0
-                and peer_info.generation < new_min
-            ):
-                group.abort_local(
-                    reason=f"sender {src_addr.get_name()} fenced at gen {new_min}"
-                )
-
-        # Phase B (under _comm_lock): unregister stale CollectiveManager state
-        # before local reset so rebuilt links advance epoch cleanly (T4), and pass
-        # peer_dead=True so Gloo sockets close without risking ncclCommDestroy hangs.
-        from ..manager import CollectiveManager
-
-        coll_manager = CollectiveManager.get_proxy()
-        with self._comm_lock:
-            for group in list(self._collective._name_group_map.values()):
-                if group is None or group._group_info is None:
-                    continue
-                peer_info = next(
-                    (w for w in group._group_info.workers if w.address == src_addr),
-                    None,
-                )
-                if (
-                    peer_info is not None
-                    and peer_info.generation > 0
-                    and peer_info.generation < new_min
-                ):
-                    if peer_info.unique_id:
-                        coll_manager.unregister_collective_group_if_stale(
-                            group._group_name, src_addr, peer_info.unique_id
-                        )
-                    else:
-                        coll_manager.unregister_collective_group(group._group_name)
-                    group.reset_on_failure(peer_dead=True)
+        self._teardown_fenced_sender_groups(src_addr, new_min)
         return new_min
 
     def _validate_sender_generation(
@@ -456,8 +472,10 @@ class ChannelWorker(Worker):
             if isinstance(seeded_min, int) and seeded_min > 0:
                 self.fence_sender(src_addr, seeded_min)
         advanced_to: Optional[int] = None
+        prev_min = 0
         with self._generation_fence_lock:
             min_valid = self._min_valid_generation_by_sender.get(src_addr, 0)
+            prev_min = min_valid
             if src_generation < min_valid:
                 emit_scheduler_trace(
                     "ch_put_fenced",
@@ -475,7 +493,9 @@ class ChannelWorker(Worker):
                 self._min_valid_generation_by_sender[src_addr] = src_generation
                 advanced_to = src_generation
         if advanced_to is not None:
-            self._fail_fenced_put_recvs(src_addr, advanced_to)
+            failed_count = self._fail_fenced_put_recvs(src_addr, advanced_to)
+            if prev_min > 0 or failed_count > 0 or advanced_to > 1:
+                self._teardown_fenced_sender_groups(src_addr, advanced_to)
         if accept:
             emit_scheduler_trace(
                 "ch_put_accepted",

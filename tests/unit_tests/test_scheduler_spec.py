@@ -3996,6 +3996,104 @@ class TestSchedulerRuntimeVerification:
                 drain_timeout=0.5, peer_dead=True, recreate_queues=False
             )
 
+    def test_stale_generation_fence_does_not_poison_recv_and_tears_down_uninit_group(
+        self,
+    ):
+        """StaleGenerationError must not poison _direction_failures['recv'], and fence_sender resets uninit groups."""
+        from unittest import mock
+
+        from rlinf.scheduler.channel import StaleGenerationError
+        from rlinf.scheduler.channel.channel_worker import ChannelWorker
+        from rlinf.scheduler.collective.async_work import AsyncFuncWork
+        from rlinf.scheduler.collective.collective_group import CollectiveGroup
+
+        cg = CollectiveGroup.__new__(CollectiveGroup)
+        cg._group_name = "cg-ch-uninit"
+        cg._cur_worker_address = WorkerAddress("ch", 0)
+        src = WorkerAddress("prod", 0)
+        cg._worker_addresses = [WorkerAddress("ch", 0), src]
+        cg._group_info = None
+        cg._mc_group = None
+        cg._initialized_epoch = None
+        cg._worker = None
+        cg._logger = logging.getLogger("test_stale_no_poison")
+        cg._reset_lock = threading.Lock()
+        cg._lock = threading.Lock()
+        cg._queue_lock = threading.Lock()
+        cg._init_lock = threading.Lock()
+        cg._state_trace_lock = threading.Lock()
+        cg._aborted_event = threading.Event()
+        cg._shut_down = False
+        cg._resetting_count = 0
+        cg._pending_reset_enqueues = {}
+        cg._detached_work_queues = []
+        cg._ipc_sub_groups = {}
+        cg._diff_dev_broadcast_sub_groups = {}
+        cg._reset_work_queues()
+
+        try:
+            # 1. Failing a watched recv work with StaleGenerationError must NOT poison _direction_failures["recv"].
+            w = AsyncFuncWork(lambda: None)
+            cg._watch_work(w, "recv", 0, is_async=True)
+            w._fail_done(StaleGenerationError("fenced gen 1"))
+            assert cg._direction_failures["recv"] is None
+            # Next guarded recv executes normally rather than raising PeerCommunicationError.
+            assert (
+                cg._run_guarded("recv", lambda _w: "ok", AsyncFuncWork(lambda: None))
+                == "ok"
+            )
+
+            # 2. fence_sender() and _validate_sender_generation() must abort & reset an
+            #    uninitialized (_group_info=None) group referencing src_addr without touching CollectiveManager.
+            cw = ChannelWorker.__new__(ChannelWorker)
+            cw._group_name = "ch_uninit_fence"
+            cw._generation_fence_lock = threading.Lock()
+            cw._min_valid_generation_by_sender = {src: 1}
+            cw._inflight_put_recvs = {}
+            cw._comm_lock = threading.RLock()
+            cw._worker_manager = None
+            calls: list[str] = []
+            uninit_group = mock.Mock()
+            uninit_group._group_name = "cg-ch-prod"
+            uninit_group._group_info = None
+            uninit_group._worker_addresses = [WorkerAddress("ch", 0), src]
+            uninit_group.abort_local.side_effect = lambda **_: calls.append(
+                "abort_local"
+            )
+            uninit_group.reset_on_failure.side_effect = lambda **kw: calls.append(
+                f"reset(peer_dead={kw.get('peer_dead')})"
+            )
+            cw._collective = mock.Mock(_name_group_map={"cg-ch-prod": uninit_group})
+            coll_mgr = mock.Mock()
+            with mock.patch(
+                "rlinf.scheduler.manager.CollectiveManager.get_proxy",
+                return_value=coll_mgr,
+            ):
+                cw._validate_sender_generation(src, 2, accept=False)
+            assert calls == ["abort_local", "reset(peer_dead=True)"]
+            coll_mgr.unregister_collective_group.assert_not_called()
+            coll_mgr.unregister_collective_group_if_stale.assert_not_called()
+        finally:
+            cg.reset_on_failure(
+                drain_timeout=0.5, peer_dead=True, recreate_queues=False
+            )
+
+        # 3. AR-6 symmetry: ar_recovery_start overlapping scale_down_start or scale_up_start is rejected.
+        with pytest.raises(SpecViolationError, match=r"\[AR-6\]"):
+            validate_scheduler_trace(
+                [
+                    {"event": "scale_down_start", "group_name": "g", "ranks": [0]},
+                    {"event": "ar_recovery_start", "group_name": "g", "ranks": [0]},
+                ]
+            )
+        with pytest.raises(SpecViolationError, match=r"\[AR-6\]"):
+            validate_scheduler_trace(
+                [
+                    {"event": "scale_up_start", "group_name": "g", "ranks": [0]},
+                    {"event": "ar_recovery_start", "group_name": "g", "ranks": [0]},
+                ]
+            )
+
 
 if __name__ == "__main__":
     pytest.main(["-v", __file__])
