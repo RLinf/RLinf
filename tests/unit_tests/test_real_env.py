@@ -5237,6 +5237,7 @@ class _FakeEnv:
     def reset(self, seed=None, options=None):
         self.reset_seed = seed
         self.reset_options = options
+        self._last_obs = self._init_raw_obs
 
     def set_state(self, state):
         self.loaded_state = state
@@ -5386,6 +5387,7 @@ def _load_maniskill_offload_module(monkeypatch):
 def _make_core(module):
     core = object.__new__(module._ManiskillEnvCore)
     core.env = _FakeEnv()
+    core._defer_camera_capture = None
     core.seed = 10
     core.device = "cpu"
     core.prev_step_reward = torch.tensor([0.5])
@@ -5451,10 +5453,81 @@ def test_maniskill_offload_load_state_ignores_legacy_video_counter(monkeypatch):
     assert not hasattr(core, "video_cnt")
 
 
+def test_maniskill_offload_load_state_invalidates_reset_observation(monkeypatch):
+    """Discard the reset frame when deferred capture resumes from a snapshot."""
+    module = _load_maniskill_offload_module(monkeypatch)
+    monkeypatch.setattr(
+        module, "set_batch_rng_state", lambda rng_state: _FakeBatchedRng()
+    )
+    core = _make_core(module)
+    core._defer_camera_capture = Mock()
+
+    core.load_state(core.get_state())
+
+    assert core.env._last_obs is None
+
+
 def _serialize_state(state):
     buffer = io.BytesIO()
     torch.save(state, buffer)
     return buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("yaml_value", "env_value"), [(False, "true"), (True, "false")]
+)
+def test_maniskill_skip_intermediate_renders_prefers_yaml(
+    monkeypatch, yaml_value, env_value
+):
+    """Verify that explicit YAML true and false both override the opposite env value."""
+    from rlinf.config import validate_online_maniskill_env_cfg
+
+    monkeypatch.setenv("RLINF_SKIP_INTERMEDIATE_RENDERS", env_value)
+    cfg = OmegaConf.create(
+        {
+            "env": {
+                "train": {
+                    "env_type": "maniskill",
+                    "skip_intermediate_renders": yaml_value,
+                }
+            }
+        }
+    )
+    OmegaConf.set_struct(cfg, True)
+
+    validate_online_maniskill_env_cfg(cfg, only_eval=False)
+
+    assert cfg.env.train.skip_intermediate_renders is yaml_value
+
+
+@pytest.mark.parametrize(
+    ("collection_option", "message"),
+    [
+        ("env.train.video_cfg.save_video", "recording"),
+        ("env.train.data_collection.enabled", "recording"),
+        ("algorithm.dagger.online_lerobot.enabled", r"online_lerobot\.enabled"),
+    ],
+)
+def test_maniskill_skip_intermediate_renders_rejects_per_step_collection(
+    collection_option, message
+):
+    """Verify that video, trajectory recording, and online LeRobot need every frame.
+
+    Each option is rejected when intermediate frames are skipped and accepted
+    when per-step capture is enabled.
+    """
+    from rlinf.config import validate_online_maniskill_env_cfg
+
+    cfg = OmegaConf.create(
+        {"env": {"train": {"env_type": "maniskill", "skip_intermediate_renders": True}}}
+    )
+    OmegaConf.update(cfg, collection_option, True)
+
+    with pytest.raises(ValueError, match=message):
+        validate_online_maniskill_env_cfg(cfg, only_eval=False)
+
+    cfg.env.train.skip_intermediate_renders = False
+    validate_online_maniskill_env_cfg(cfg, only_eval=False)
 
 
 def test_net_emulation_config_parses_legacy_crossdc_pairs():

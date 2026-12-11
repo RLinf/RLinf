@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import nullcontext
 from typing import Optional, OrderedDict, Union
 
 import gymnasium as gym
@@ -75,6 +76,18 @@ class ManiskillEnv(gym.Env):
         env_args = OmegaConf.to_container(cfg.init_params, resolve=True)
         allow_pci_render_backend()
         self.env: BaseEnv = gym.make(**env_args)
+        self._defer_camera_capture = None
+        if cfg.get("skip_intermediate_renders", False):
+            defer_camera_capture = getattr(
+                self.env.unwrapped, "defer_camera_capture", None
+            )
+            if not callable(defer_camera_capture):
+                self.env.close()
+                raise ValueError(
+                    f"ManiSkill task {env_args['id']!r} must implement "
+                    "defer_camera_capture to enable skip_intermediate_renders."
+                )
+            self._defer_camera_capture = defer_camera_capture
         self.prev_step_reward = torch.zeros(self.num_envs, dtype=torch.float32).to(
             self.device
         )  # [B, ]
@@ -326,6 +339,7 @@ class ManiskillEnv(gym.Env):
         return extracted_obs, step_reward, terminations, truncations, infos
 
     def chunk_step(self, chunk_actions):
+        """Execute every action and return observations at the configured cadence."""
         # chunk_actions: [num_envs, chunk_step, action_dim]
         chunk_size = chunk_actions.shape[1]
         obs_list = []
@@ -335,10 +349,14 @@ class ManiskillEnv(gym.Env):
         raw_chunk_truncations = []
         for i in range(chunk_size):
             actions = chunk_actions[:, i]
-            extracted_obs, step_reward, terminations, truncations, infos = self.step(
-                actions, auto_reset=False
+            defer_observation = (
+                self._defer_camera_capture is not None and i < chunk_size - 1
             )
-            obs_list.append(extracted_obs)
+            with self._defer_camera_capture() if defer_observation else nullcontext():
+                extracted_obs, step_reward, terminations, truncations, infos = (
+                    self.step(actions, auto_reset=False)
+                )
+            obs_list.append(None if defer_observation else extracted_obs)
             infos_list.append(infos)
 
             chunk_rewards.append(step_reward)
