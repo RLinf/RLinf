@@ -2851,6 +2851,1011 @@ def test_build_lr_scheduler_ignores_legacy_warmup_style_with_warning():
     assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-3)
 
 
+def _has_accelerator() -> bool:
+    return (
+        Worker.torch_platform is not None
+        and Worker.torch_device_type is not None
+        and Worker.torch_platform.is_available()
+    )
+
+
+def _test_device() -> torch.device:
+    if _has_accelerator():
+        return torch.device(f"{Worker.torch_device_type}:0")
+    return torch.device("cpu")
+
+
+class _TinyMixedPrecisionModel(nn.Module):
+    _no_split_modules = ["Linear"]
+
+    def __init__(self):
+        super().__init__()
+        self.backbone = nn.Linear(4, 4)
+        self.head = nn.Linear(4, 2)
+
+    def forward(self, x):
+        return self.head(self.backbone(x))
+
+
+def _make_fsdp1_mixed_precision_actor_cfg() -> OmegaConf:
+    return OmegaConf.create(
+        {
+            "model": {"model_type": "openpi", "is_lora": False},
+            "fsdp_config": {
+                "use_orig_params": True,
+                "mixed_precision": {
+                    "param_dtype": "bf16",
+                    "reduce_dtype": "fp32",
+                    "buffer_dtype": "fp32",
+                    "cast_forward_inputs": False,
+                    "cast_root_forward_inputs": False,
+                },
+                "wrappers": {"head": {"module_names": ["head"]}},
+                "mixed_precision_policies": {
+                    "fp32": {
+                        "param_dtype": "fp32",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "fp32",
+                    }
+                },
+                "mixed_precision_rules": {"head": "fp32"},
+            },
+        }
+    )
+
+
+def _assert_synced_mixed_precision_weights(
+    rollout: _TinyMixedPrecisionModel, actor: _TinyMixedPrecisionModel
+) -> None:
+    assert rollout.backbone.weight.dtype == torch.bfloat16
+    assert rollout.head.weight.dtype == torch.float32
+    torch.testing.assert_close(
+        rollout.backbone.weight,
+        actor.backbone.weight.to(torch.bfloat16),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(rollout.head.weight, actor.head.weight, rtol=0, atol=0)
+
+
+def _single_rank_fsdp1(tmp_path, init_name: str, model: nn.Module, actor_cfg, device):
+    from contextlib import contextmanager
+
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+    from rlinf.hybrid_engines.fsdp.mixed_precision import resolve_mixed_precision
+
+    @contextmanager
+    def _ctx():
+        if dist.is_initialized():
+            pytest.skip("Test requires its own single-rank process group")
+        dist.init_process_group(
+            "gloo",
+            init_method=f"file://{tmp_path / init_name}",
+            rank=0,
+            world_size=1,
+        )
+        try:
+            default_mp, wrap_policy = resolve_mixed_precision(model, actor_cfg)
+            fsdp_actor = FSDP(
+                model,
+                auto_wrap_policy=wrap_policy,
+                mixed_precision=default_mp,
+                device_id=device,
+                use_orig_params=True,
+            )
+            apply_buffer_dtype_compatibility(fsdp_actor)
+            fsdp_actor.eval()
+            yield fsdp_actor
+        finally:
+            dist.destroy_process_group()
+
+    return _ctx()
+
+
+def test_apply_mixed_precision_mirrors_fsdp1_named_wrappers(tmp_path):
+    """Verify unsharded rollout mirroring matches real single-rank FSDP1."""
+    import copy
+
+    from torch.distributed.fsdp._common_utils import _MODULE_TO_INP_DTYPE
+
+    from rlinf.hybrid_engines.fsdp.mixed_precision import apply_mixed_precision
+
+    device = _test_device()
+
+    class KwargProj(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.randn(4, 4))
+            self.bias = nn.Parameter(torch.randn(4))
+            self.seen = None
+
+        def forward(self, x, *, bias_in):
+            self.seen = (x.dtype, bias_in.dtype, self.weight.dtype)
+            return torch.nn.functional.linear(x, self.weight, self.bias) + bias_in
+
+    class NormLike(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = nn.Parameter(torch.ones(4))
+            self.register_buffer("shift", torch.zeros(4))
+            self.seen = None
+
+        def forward(self, x):
+            self.seen = (x.dtype, self.scale.dtype, self.shift.dtype)
+            return x.to(self.scale.dtype) * self.scale + self.shift
+
+    class GroupedBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.inner = nn.Linear(4, 4)
+            self.seen = None
+
+        def forward(self, x):
+            self.seen = (x.dtype, self.inner.weight.dtype)
+            return self.inner(x)
+
+    class OuterContainer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.child = nn.Linear(4, 4)
+            self.seen_input = None
+
+        def forward(self, x):
+            self.seen_input = x.dtype
+            return self.child(x)
+
+    class ToyModel(nn.Module):
+        _no_split_modules = ["Linear"]
+
+        def __init__(self):
+            super().__init__()
+            self.backbone = nn.Linear(4, 4)
+            self.bn = nn.BatchNorm1d(4)
+            self.norm_like = NormLike()
+            self.outer = OuterContainer()
+            self.grouped = GroupedBlock()
+            self.proj = KwargProj()
+
+        def forward(self, x, extra):
+            h = self.backbone(x.to(torch.bfloat16))
+            h = self.bn(h)
+            bn_out_dtype = h.dtype
+            h = self.norm_like(h)
+            h = self.outer(h.to(torch.bfloat16))
+            h = self.grouped(h)
+            out = self.proj(h, bias_in=extra)
+            return out, bn_out_dtype
+
+    actor_cfg = OmegaConf.create(
+        {
+            "model": {"model_type": "openpi", "is_lora": False},
+            "fsdp_config": {
+                "use_orig_params": True,
+                "mixed_precision": {
+                    "param_dtype": "bf16",
+                    "reduce_dtype": "fp32",
+                    "buffer_dtype": "bf16",
+                    "cast_forward_inputs": False,
+                    "cast_root_forward_inputs": False,
+                },
+                "wrappers": {
+                    "proj": {"module_names": ["proj"]},
+                    "norm_like": {"module_names": ["norm_like"]},
+                    "outer": {"module_names": ["outer"]},
+                    "grouped": {"module_names": ["grouped"], "wrap_mode": "subtree"},
+                },
+                "mixed_precision_policies": {
+                    "fp32": {
+                        "param_dtype": "fp32",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "fp32",
+                    },
+                    "fp32_preserve": {
+                        "param_dtype": "fp32",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "fp32",
+                        "cast_forward_inputs": False,
+                    },
+                },
+                "mixed_precision_rules": {
+                    "proj": "fp32",
+                    "norm_like": "fp32_preserve",
+                    "outer": "fp32",
+                    "grouped": "fp32",
+                },
+            },
+        }
+    )
+
+    torch.manual_seed(0)
+    actor_base = ToyModel().to(device).eval()
+    rollout = copy.deepcopy(actor_base).eval()
+
+    before_global_bn_entries = len(_MODULE_TO_INP_DTYPE)
+    apply_mixed_precision(rollout, actor_cfg)
+    assert len(_MODULE_TO_INP_DTYPE) == before_global_bn_entries
+
+    with _single_rank_fsdp1(
+        tmp_path, "init", actor_base, actor_cfg, device
+    ) as fsdp_actor:
+        x = torch.randn(3, 4, device=device, dtype=torch.float32)
+        extra = torch.randn(3, 4, device=device, dtype=torch.bfloat16)
+        with torch.no_grad():
+            expected_out, expected_bn_dtype = fsdp_actor(x, extra)
+            actual_out, actual_bn_dtype = rollout(x, extra)
+
+        torch.testing.assert_close(actual_out, expected_out, rtol=0, atol=0)
+        assert actual_bn_dtype == expected_bn_dtype == torch.bfloat16
+        assert rollout.bn.weight.dtype == torch.float32
+        assert rollout.bn.running_mean.dtype == torch.float32
+        assert rollout.backbone.weight.dtype == torch.bfloat16
+        assert rollout.norm_like.seen == (torch.bfloat16, torch.float32, torch.float32)
+        assert rollout.outer.seen_input == torch.bfloat16
+        assert rollout.outer.child.weight.dtype == torch.bfloat16
+        assert rollout.grouped.seen == (torch.float32, torch.float32)
+        assert rollout.proj.seen == (torch.float32, torch.float32, torch.float32)
+
+
+def test_apply_mixed_precision_callable_disabled_idempotent_and_ignored_hooks():
+    import dataclasses
+
+    from rlinf.hybrid_engines.fsdp.mixed_precision import (
+        _register_ignored_class_hooks,
+        apply_mixed_precision,
+    )
+
+    class PlainModel(nn.Module):
+        _no_split_modules = ["Linear"]
+
+        def __init__(self):
+            super().__init__()
+            self.lin = nn.Linear(4, 4)
+            self.bn = nn.BatchNorm1d(4)
+            self.register_buffer("buf", torch.ones(4))
+
+        def forward(self, x):
+            return self.bn(self.lin(x)) + self.buf
+
+    plain_cfg = OmegaConf.create(
+        {
+            "model": {"model_type": "openpi"},
+            "fsdp_config": {
+                "mixed_precision": {
+                    "param_dtype": "bf16",
+                    "reduce_dtype": "fp32",
+                    "buffer_dtype": "bf16",
+                    "cast_forward_inputs": False,
+                    "cast_root_forward_inputs": False,
+                },
+            },
+        }
+    )
+    model_plain = PlainModel().eval()
+    apply_mixed_precision(model_plain, plain_cfg)
+    # Repeated calls replace prior hooks instead of accumulating duplicates.
+    apply_mixed_precision(model_plain, plain_cfg)
+    assert len(model_plain.bn._forward_pre_hooks) == 1
+    assert len(model_plain.bn._forward_hooks) == 1
+    assert model_plain.lin.weight.dtype == torch.bfloat16
+    assert model_plain.buf.dtype == torch.bfloat16
+    assert model_plain.bn.weight.dtype == torch.float32
+    with torch.no_grad():
+        out = model_plain(torch.randn(2, 4, dtype=torch.bfloat16))
+    assert out.dtype == torch.bfloat16
+
+    # Minimal config omitting mixed_precision and is_lora works cleanly.
+    apply_mixed_precision(
+        PlainModel().eval(),
+        OmegaConf.create({"model": {"model_type": "openpi"}, "fsdp_config": {}}),
+    )
+
+    disabled_cfg = OmegaConf.merge(plain_cfg, {"fsdp_config": {"disable": True}})
+    model_disabled = PlainModel().eval()
+    apply_mixed_precision(model_disabled, disabled_cfg)
+    assert model_disabled.lin.weight.dtype == torch.bfloat16
+    assert model_disabled.bn.weight.dtype == torch.bfloat16
+
+    with pytest.raises(
+        ValueError,
+        match="only supports actor.fsdp_config.strategy='fsdp'",
+    ):
+        apply_mixed_precision(
+            PlainModel(),
+            OmegaConf.merge(plain_cfg, {"fsdp_config": {"strategy": "fsdp2"}}),
+        )
+
+    # Ignored-class hooks handle dataclass containers and mixed (fp32, bf16) inputs.
+    @dataclasses.dataclass
+    class _Pair:
+        a: torch.Tensor
+        b: torch.Tensor
+
+    class _ContainerIgnored(nn.Module):
+        def forward(self, pair: _Pair):
+            assert pair.a.dtype == torch.float32
+            assert pair.b.dtype == torch.float32
+            return pair.a + pair.b
+
+    mod = _ContainerIgnored()
+    _register_ignored_class_hooks(mod)
+    out_mixed = mod(
+        _Pair(torch.ones(2, dtype=torch.float32), torch.ones(2, dtype=torch.bfloat16))
+    )
+    assert out_mixed.dtype == torch.bfloat16
+    out_fp32 = mod(
+        _Pair(torch.ones(2, dtype=torch.float32), torch.ones(2, dtype=torch.float32))
+    )
+    assert out_fp32.dtype == torch.float32
+
+
+def test_apply_mixed_precision_bucket_weight_sync_roundtrip():
+    import asyncio
+
+    from rlinf.hybrid_engines.fsdp.mixed_precision import apply_mixed_precision
+    from rlinf.hybrid_engines.weight_syncer.bucket_syncer import BucketWeightSyncer
+
+    actor_cfg = _make_fsdp1_mixed_precision_actor_cfg()
+    device = _test_device()
+
+    torch.manual_seed(7)
+    actor = _TinyMixedPrecisionModel().to(device)
+    rollout_bucket = _TinyMixedPrecisionModel().to(device)
+    apply_mixed_precision(rollout_bucket, actor_cfg)
+    assert rollout_bucket.backbone.weight.dtype == torch.bfloat16
+    assert rollout_bucket.head.weight.dtype == torch.float32
+
+    param_names = [name for name, _ in actor.named_parameters()]
+
+    async def _run_bucket_sync():
+        b_queue: asyncio.Queue = asyncio.Queue()
+
+        async def _noop_send(_data):
+            return None
+
+        bucket_syncer = BucketWeightSyncer(
+            bucket_size=1024 * 1024,
+            bucket_dtype=None,
+            bucket_device=str(device),
+            load_instant=True,
+        )
+        await bucket_syncer.init_sender(actor.state_dict(), param_names, _noop_send)
+        await bucket_syncer.sync(actor.state_dict(), b_queue.put, version=1)
+        await bucket_syncer.apply(rollout_bucket, b_queue.get)
+
+    asyncio.run(_run_bucket_sync())
+    _assert_synced_mixed_precision_weights(rollout_bucket, actor)
+
+
+def test_apply_mixed_precision_patch_weight_sync_roundtrip():
+    import asyncio
+
+    from rlinf.hybrid_engines.fsdp.mixed_precision import apply_mixed_precision
+    from rlinf.hybrid_engines.weight_syncer.patch_syncer import PatchWeightSyncer
+
+    if not _has_accelerator():
+        pytest.skip("PatchWeightSyncer requires an accelerator device")
+
+    actor_cfg = _make_fsdp1_mixed_precision_actor_cfg()
+    accel_device = _test_device()
+
+    torch.manual_seed(7)
+    actor = _TinyMixedPrecisionModel().to(accel_device)
+    rollout_patch = _TinyMixedPrecisionModel().to(accel_device)
+    apply_mixed_precision(rollout_patch, actor_cfg)
+    param_names = [name for name, _ in actor.named_parameters()]
+
+    async def _run_patch_sync():
+        s2r: asyncio.Queue = asyncio.Queue()
+        r2s: asyncio.Queue = asyncio.Queue()
+        sender_patch = PatchWeightSyncer(
+            snapshot_device="cpu", delta_encoding=True, init_sync_enabled=True
+        )
+        receiver_patch = PatchWeightSyncer(
+            snapshot_device="cpu", delta_encoding=True, init_sync_enabled=True
+        )
+        await asyncio.gather(
+            sender_patch.init_sender(actor.state_dict(), param_names, s2r.put, r2s.get),
+            receiver_patch.init_receiver(rollout_patch.state_dict(), s2r.get, r2s.put),
+        )
+        with torch.no_grad():
+            actor.backbone.weight.add_(0.25)
+            actor.head.weight.add_(-0.125)
+        await asyncio.gather(
+            sender_patch.sync(actor.state_dict(), s2r.put, version=1),
+            receiver_patch.apply(rollout_patch, s2r.get),
+        )
+
+    asyncio.run(_run_patch_sync())
+    _assert_synced_mixed_precision_weights(rollout_patch, actor)
+
+
+@pytest.mark.parametrize("match_actor_precision", [True, False])
+def test_multi_step_rollout_worker_init_worker_match_actor_precision(
+    monkeypatch, match_actor_precision
+):
+    import rlinf.hybrid_engines.fsdp.mixed_precision as mp_mod
+    from rlinf.workers.rollout.hf import huggingface_worker as hf_mod
+    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+
+    apply_calls = 0
+    orig_apply_mixed_precision = mp_mod.apply_mixed_precision
+
+    def spy_apply_mixed_precision(model, actor_cfg):
+        nonlocal apply_calls
+        apply_calls += 1
+        return orig_apply_mixed_precision(model, actor_cfg)
+
+    monkeypatch.setattr(mp_mod, "apply_mixed_precision", spy_apply_mixed_precision)
+    monkeypatch.setattr(hf_mod, "get_model", lambda _cfg: _TinyMixedPrecisionModel())
+    monkeypatch.setattr(
+        hf_mod.PrefixRolloutRuntime, "build", staticmethod(lambda *a, **kw: None)
+    )
+
+    worker = object.__new__(MultiStepRolloutWorker)
+    worker._rank = 0
+    worker.model_cfg = OmegaConf.create({"model_type": "openpi"})
+    worker.cfg = OmegaConf.create(
+        {
+            "rollout": {
+                "match_actor_precision": match_actor_precision,
+                "model": {"model_type": "openpi"},
+                "enable_torch_compile": False,
+            },
+            "actor": _make_fsdp1_mixed_precision_actor_cfg(),
+            "runner": {},
+        }
+    )
+    for attr, val in (
+        ("value_only_bootstrap", False),
+        ("enable_opd", False),
+        ("enable_cuda_graph", False),
+        ("enable_offload", False),
+        ("enable_prefix", False),
+        ("prefix_runtime", None),
+        ("rlt_feature_model", None),
+        ("enable_rlt", False),
+        ("torch_device_type", "cpu"),
+        ("device", 0),
+        ("expert_model", None),
+        ("setup_sample_params", lambda: None),
+    ):
+        setattr(worker, attr, val)
+
+    worker.init_worker()
+
+    assert apply_calls == (1 if match_actor_precision else 0)
+    expected_backbone = torch.bfloat16 if match_actor_precision else torch.float32
+    assert worker.hf_model.backbone.weight.dtype == expected_backbone
+    assert worker.hf_model.head.weight.dtype == torch.float32
+    with torch.no_grad():
+        out = worker.hf_model(torch.randn(2, 4, dtype=expected_backbone))
+    assert out.dtype == torch.float32
+
+
+def test_resolve_openpi_embed_dtype():
+    from rlinf.models.embodiment.openpi import resolve_openpi_embed_dtype
+
+    assert resolve_openpi_embed_dtype(None, None) == torch.bfloat16
+    assert resolve_openpi_embed_dtype(None, "fp32") == torch.float32
+    assert resolve_openpi_embed_dtype(None, torch.float32) == torch.float32
+    assert resolve_openpi_embed_dtype("bf16", "fp32") == torch.bfloat16
+    assert resolve_openpi_embed_dtype("null", "fp32") == torch.bfloat16
+    assert resolve_openpi_embed_dtype(torch.float16, "fp32") == torch.float16
+
+
+def test_validate_rollout_match_actor_precision_config(monkeypatch):
+    from pathlib import Path
+
+    from hydra import compose, initialize_config_dir
+
+    import rlinf.config as config_mod
+    from rlinf.config import (
+        SupportedModel,
+        _validate_rollout_precision_cfg,
+        validate_cfg,
+        validate_embodied_cfg,
+    )
+
+    def make_cfg(**overrides):
+        base = {
+            "runner": {
+                "task_type": "embodied",
+                "only_eval": False,
+                "val_check_interval": -1,
+            },
+            "env": {"train": {}, "eval": {}},
+            "algorithm": {},
+            "rollout": {
+                "rollout_backend": "huggingface",
+                "match_actor_precision": True,
+                "model": {"precision": "fp32"},
+            },
+            "actor": {
+                "training_backend": "fsdp",
+                "model": {
+                    "model_type": "openpi",
+                    "precision": "fp32",
+                    "openpi": {"embed_dtype": "bf16"},
+                },
+                "fsdp_config": {
+                    "strategy": "fsdp",
+                    "sharding_strategy": "full_shard",
+                    "use_orig_params": True,
+                    "amp_autocast": {"enabled": False},
+                    "mixed_precision": {
+                        "param_dtype": "bf16",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "fp32",
+                        "cast_forward_inputs": False,
+                        "cast_root_forward_inputs": False,
+                    },
+                    "wrappers": {"projections": {"module_names": ["action_*proj"]}},
+                    "mixed_precision_policies": {
+                        "fp32": {
+                            "param_dtype": "fp32",
+                            "reduce_dtype": "fp32",
+                            "buffer_dtype": "fp32",
+                        }
+                    },
+                    "mixed_precision_rules": {"projections": "fp32"},
+                },
+            },
+            "weight_syncer": {"type": "patch"},
+        }
+        return OmegaConf.merge(OmegaConf.create(base), OmegaConf.create(overrides))
+
+    valid_openpi_cfg = make_cfg()
+    validate_fsdp_cfg(valid_openpi_cfg.actor)
+    _validate_rollout_precision_cfg(
+        valid_openpi_cfg, SupportedModel.OPENPI, only_eval=False
+    )
+
+    class _StubPlacement:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def get_world_size(self, _role: str) -> int:
+            return 1
+
+    monkeypatch.setattr(config_mod, "Cluster", lambda *args, **kwargs: None)
+    monkeypatch.setattr(config_mod, "HybridComponentPlacement", _StubPlacement)
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    monkeypatch.setenv("EMBODIED_PATH", str(config_dir.parent))
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        embodied_cfg = compose(
+            config_name="libero_spatial_ppo_openpi_quickstart",
+            overrides=[
+                "+hybrid_engines@actor.fsdp_config=openpi_fsdp",
+                "rollout.match_actor_precision=true",
+                "rollout.model.precision=fp32",
+                "actor.model.precision=fp32",
+                "+actor.model.openpi.embed_dtype=bf16",
+                "actor.fsdp_config.use_orig_params=true",
+                "actor.fsdp_config.mixed_precision.param_dtype=bf16",
+                "actor.fsdp_config.mixed_precision.reduce_dtype=fp32",
+                "actor.fsdp_config.mixed_precision.buffer_dtype=fp32",
+            ],
+        )
+    validate_fsdp_cfg(embodied_cfg.actor)
+    validate_embodied_cfg(embodied_cfg)
+
+    with pytest.raises(ValueError, match="rollout.model.precision"):
+        validate_embodied_cfg(
+            OmegaConf.merge(embodied_cfg, {"rollout": {"model": {"precision": "bf16"}}})
+        )
+    full_eval_rollout_model = OmegaConf.to_container(
+        embodied_cfg.actor.model, resolve=True
+    )
+    embodied_plain = OmegaConf.create(
+        OmegaConf.to_container(embodied_cfg, resolve=True)
+    )
+    for task_type, fn in (
+        ("embodied", validate_embodied_cfg),
+        ("embodied_eval", validate_cfg),
+    ):
+        with pytest.raises(ValueError, match="not supported when only_eval=True"):
+            fn(
+                OmegaConf.merge(
+                    embodied_plain,
+                    {
+                        "runner": {"task_type": task_type, "only_eval": True},
+                        "rollout": {"model": full_eval_rollout_model},
+                    },
+                )
+            )
+
+    minimal_cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "embodied", "only_eval": False},
+            "rollout": {"match_actor_precision": True},
+            "actor": {
+                "training_backend": "fsdp",
+                "model": {"model_type": "openpi", "precision": None},
+                "fsdp_config": {},
+            },
+        }
+    )
+    _validate_rollout_precision_cfg(minimal_cfg, SupportedModel.OPENPI, only_eval=False)
+    _validate_rollout_precision_cfg(
+        OmegaConf.merge(
+            minimal_cfg,
+            {"rollout": {"model": {"openpi": {"embed_dtype": "bf16"}}}},
+        ),
+        SupportedModel.OPENPI,
+        only_eval=False,
+    )
+    _validate_rollout_precision_cfg(
+        make_cfg(rollout={"match_actor_precision": False}),
+        SupportedModel.OPENVLA_OFT,
+        only_eval=False,
+    )
+    for valid_bucket_dtype in (None, "fp32", "FP32", "float32"):
+        _validate_rollout_precision_cfg(
+            make_cfg(
+                weight_syncer={
+                    "type": "bucket",
+                    "bucket": {"bucket_dtype": valid_bucket_dtype},
+                }
+            ),
+            SupportedModel.OPENPI,
+            only_eval=False,
+        )
+
+    with pytest.raises(ValueError, match="not supported when only_eval=True"):
+        _validate_rollout_precision_cfg(
+            make_cfg(), SupportedModel.OPENPI, only_eval=True
+        )
+    with pytest.raises(ValueError, match="currently only supports openpi"):
+        _validate_rollout_precision_cfg(
+            make_cfg(), SupportedModel.OPENVLA_OFT, only_eval=False
+        )
+
+    invalid_overrides = [
+        (
+            {"rollout": {"match_actor_precision": "true"}},
+            "Expected a boolean for rollout.match_actor_precision",
+        ),
+        (
+            {"rollout": {"rollout_backend": "phyai"}},
+            "rollout.rollout_backend='huggingface'",
+        ),
+        ({"actor": {"training_backend": "megatron"}}, "actor.training_backend='fsdp'"),
+        *(
+            (
+                {"actor": {"fsdp_config": {"strategy": bad_strategy}}},
+                "currently only supports actor.fsdp_config.strategy='fsdp'",
+            )
+            for bad_strategy in ("unknown", "fsdp2", " fsdp ")
+        ),
+        (
+            {"actor": {"fsdp_config": {"amp_autocast": {"enabled": True}}}},
+            "amp_autocast.enabled=False",
+        ),
+        *(
+            (
+                {"actor": {"fsdp_config": {"mixed_precision": {flag_key: bad_flag}}}},
+                "cast_root_forward_inputs=False and cast_forward_inputs=False",
+            )
+            for flag_key in ("cast_forward_inputs", "cast_root_forward_inputs")
+            for bad_flag in (True, None, 0)
+        ),
+        *(
+            (
+                {
+                    "weight_syncer": {
+                        "type": "bucket",
+                        "bucket": {"bucket_dtype": bad_dtype},
+                    }
+                },
+                "bucket_dtype to be null or fp32",
+            )
+            for bad_dtype in (32, "32", "32-true", "bf16", "bfloat16")
+        ),
+        ({"rollout": {"model": {"precision": None}}}, "rollout.model.precision"),
+        *(
+            (
+                {"rollout": {"model": {"openpi": {"embed_dtype": bad_embed}}}},
+                "rollout.model.openpi.embed_dtype",
+            )
+            for bad_embed in ("fp32", None)
+        ),
+    ]
+    for overrides, pattern in invalid_overrides:
+        with pytest.raises(ValueError, match=pattern):
+            _validate_rollout_precision_cfg(
+                make_cfg(**overrides), SupportedModel.OPENPI, only_eval=False
+            )
+
+
+def test_validate_cfg_and_offline_rollout_match_actor_precision(monkeypatch):
+    import rlinf.config as config_mod
+    from rlinf.config import validate_cfg, validate_offline_cfg
+
+    def make_offline_cfg(**overrides):
+        base = {
+            "runner": {
+                "task_type": "offline",
+                "only_eval": False,
+                "local_update_steps": 1,
+                "max_steps": 10,
+                "val_check_interval": -1,
+            },
+            "algorithm": {"gamma": 0.99},
+            "rollout": {
+                "rollout_backend": "huggingface",
+                "match_actor_precision": False,
+                "model": {"precision": "fp32"},
+            },
+            "actor": {
+                "training_backend": "fsdp",
+                "global_batch_size": 8,
+                "micro_batch_size": 4,
+                "seed": 42,
+                "model": {"model_type": "mlp_policy", "precision": "fp32"},
+                "fsdp_config": {
+                    "strategy": "fsdp",
+                    "amp_autocast": {"enabled": False},
+                    "mixed_precision": {
+                        "param_dtype": "bf16",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "fp32",
+                        "cast_forward_inputs": False,
+                        "cast_root_forward_inputs": False,
+                    },
+                },
+            },
+            "weight_syncer": {"type": "patch"},
+        }
+        return OmegaConf.merge(OmegaConf.create(base), OmegaConf.create(overrides))
+
+    validate_offline_cfg(make_offline_cfg())
+    validate_offline_cfg(
+        make_offline_cfg(actor={"model": {"model_type": "custom_offline_policy"}})
+    )
+    valid_openpi_offline_cfg = make_offline_cfg(
+        rollout={"match_actor_precision": True},
+        actor={
+            "model": {"model_type": "openpi"},
+            "fsdp_config": {
+                "sharding_strategy": "full_shard",
+                "use_orig_params": True,
+                "wrappers": {"projections": {"module_names": ["action_*proj"]}},
+                "mixed_precision_policies": {
+                    "fp32": {
+                        "param_dtype": "fp32",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "fp32",
+                    }
+                },
+                "mixed_precision_rules": {"projections": "fp32"},
+            },
+        },
+    )
+    validate_offline_cfg(valid_openpi_offline_cfg)
+    validate_fsdp_cfg(valid_openpi_offline_cfg.actor)
+
+    offline_invalid_cases = [
+        (
+            {
+                "rollout": {"match_actor_precision": True},
+                "actor": {
+                    "model": {"model_type": "openpi"},
+                    "fsdp_config": {"strategy": "fsdp2"},
+                },
+            },
+            "currently only supports actor.fsdp_config.strategy='fsdp'",
+        ),
+        (
+            {"rollout": {"match_actor_precision": "false"}},
+            "Expected a boolean for rollout.match_actor_precision",
+        ),
+        (
+            {"rollout": {"match_actor_precision": True}},
+            "currently only supports openpi",
+        ),
+        (
+            {
+                "rollout": {"match_actor_precision": True},
+                "actor": {"model": {"model_type": "custom_offline_policy"}},
+            },
+            "currently only supports openpi, got model_type='custom_offline_policy'",
+        ),
+        (
+            {
+                "runner": {"only_eval": True},
+                "rollout": {"match_actor_precision": True},
+                "actor": {"model": {"model_type": "custom_offline_policy"}},
+            },
+            "not supported when only_eval=True",
+        ),
+        (
+            {
+                "runner": {"only_eval": True},
+                "rollout": {"match_actor_precision": True},
+                "actor": {"model": {"model_type": "openpi"}},
+            },
+            "not supported when only_eval=True",
+        ),
+        (
+            {
+                "rollout": {"match_actor_precision": True},
+                "actor": {"model": {"model_type": "openpi"}},
+                "weight_syncer": {
+                    "type": "bucket",
+                    "bucket": {"bucket_dtype": "bfloat16"},
+                },
+            },
+            "bucket_dtype to be null or fp32",
+        ),
+    ]
+    for overrides, pattern in offline_invalid_cases:
+        with pytest.raises(ValueError, match=pattern):
+            validate_offline_cfg(make_offline_cfg(**overrides))
+
+    monkeypatch.setattr(config_mod, "Cluster", lambda *args, **kwargs: None)
+    for task_type in ("reasoning", "reasoning_eval", "coding_online_rl", "sft"):
+        for bad_val, pattern in (
+            (True, f"got task_type='{task_type}'"),
+            ("false", "Expected a boolean for rollout.match_actor_precision"),
+        ):
+            cfg = OmegaConf.create(
+                {
+                    "cluster": {"num_nodes": 1, "component_placement": {}},
+                    "runner": {"task_type": task_type},
+                    "rollout": {"match_actor_precision": bad_val},
+                }
+            )
+            with pytest.raises(ValueError, match=pattern):
+                validate_cfg(cfg)
+
+    offline_via_validate_cfg = OmegaConf.merge(
+        make_offline_cfg(rollout={"match_actor_precision": True}),
+        {"cluster": {"num_nodes": 1, "component_placement": {}}},
+    )
+    with pytest.raises(ValueError, match="currently only supports openpi"):
+        validate_cfg(offline_via_validate_cfg)
+
+
+def test_apply_mixed_precision_shared_buffer_parity(tmp_path):
+    """Verify shared-buffer ownership matches FSDP1 reversed pre-order."""
+    import copy
+
+    from rlinf.hybrid_engines.fsdp.mixed_precision import apply_mixed_precision
+
+    device = _test_device()
+
+    class UnwrappedSibling(nn.Module):
+        def __init__(self, shared_buf: torch.Tensor):
+            super().__init__()
+            self.register_buffer("buf", shared_buf)
+
+        def forward(self, x):
+            return x + self.buf.to(x.dtype)
+
+    class WrappedChild(nn.Module):
+        def __init__(self, shared_buf: torch.Tensor):
+            super().__init__()
+            self.lin = nn.Linear(4, 4)
+            self.register_buffer("buf", shared_buf)
+
+        def forward(self, x):
+            return self.lin(x) + self.buf.to(self.lin.weight.dtype)
+
+    class SharedBufModel(nn.Module):
+        _no_split_modules = ["Linear"]
+
+        def __init__(self):
+            super().__init__()
+            unwrapped_shared = torch.full((4,), 0.25, dtype=torch.float32)
+            sibling_shared_a = torch.full((4,), 0.5, dtype=torch.float32)
+            sibling_shared_b = torch.full((4,), -0.25, dtype=torch.float32)
+            self.earlier = UnwrappedSibling(unwrapped_shared)
+            self.later = WrappedChild(unwrapped_shared)
+            self.sib_bf16 = WrappedChild(sibling_shared_a)
+            self.sib_fp32 = WrappedChild(sibling_shared_a)
+            self.rev_fp32 = WrappedChild(sibling_shared_b)
+            self.rev_bf16 = WrappedChild(sibling_shared_b)
+
+        def forward(self, x):
+            h = self.earlier(x)
+            h = self.later(h)
+            h = self.sib_bf16(h.to(torch.bfloat16))
+            h = self.sib_fp32(h)
+            h = self.rev_fp32(h)
+            out = self.rev_bf16(h.to(torch.bfloat16))
+            return out, (
+                self.earlier.buf.dtype,
+                self.later.buf.dtype,
+                self.sib_bf16.buf.dtype,
+                self.sib_fp32.buf.dtype,
+                self.rev_fp32.buf.dtype,
+                self.rev_bf16.buf.dtype,
+            )
+
+    actor_cfg = OmegaConf.create(
+        {
+            "model": {"model_type": "openpi", "is_lora": False},
+            "fsdp_config": {
+                "use_orig_params": True,
+                "mixed_precision": {
+                    "param_dtype": "bf16",
+                    "reduce_dtype": "fp32",
+                    "buffer_dtype": "bf16",
+                    "cast_forward_inputs": False,
+                    "cast_root_forward_inputs": False,
+                },
+                "wrappers": {
+                    name: {"module_names": [name], "wrap_mode": "subtree"}
+                    for name in (
+                        "later",
+                        "sib_bf16",
+                        "sib_fp32",
+                        "rev_fp32",
+                        "rev_bf16",
+                    )
+                },
+                "mixed_precision_policies": {
+                    "fp32": {
+                        "param_dtype": "fp32",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "fp32",
+                    },
+                    "bf16": {
+                        "param_dtype": "bf16",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "bf16",
+                    },
+                },
+                "mixed_precision_rules": {
+                    "later": "fp32",
+                    "sib_bf16": "bf16",
+                    "sib_fp32": "fp32",
+                    "rev_fp32": "fp32",
+                    "rev_bf16": "bf16",
+                },
+            },
+        }
+    )
+
+    torch.manual_seed(17)
+    actor_base = SharedBufModel().to(device).eval()
+    actor_base.later.register_buffer("buf", actor_base.earlier.buf)
+    actor_base.sib_fp32.register_buffer("buf", actor_base.sib_bf16.buf)
+    actor_base.rev_bf16.register_buffer("buf", actor_base.rev_fp32.buf)
+    rollout = copy.deepcopy(actor_base).eval()
+    apply_mixed_precision(rollout, actor_cfg)
+    expected_buffer_dtypes = (
+        torch.float32,
+        torch.float32,
+        torch.float32,
+        torch.float32,
+        torch.bfloat16,
+        torch.bfloat16,
+    )
+    assert (
+        rollout.earlier.buf.dtype,
+        rollout.later.buf.dtype,
+        rollout.sib_bf16.buf.dtype,
+        rollout.sib_fp32.buf.dtype,
+        rollout.rev_fp32.buf.dtype,
+        rollout.rev_bf16.buf.dtype,
+    ) == expected_buffer_dtypes
+
+    with _single_rank_fsdp1(
+        tmp_path, "init_shared_buf", actor_base, actor_cfg, device
+    ) as fsdp_actor:
+        x = torch.randn(2, 4, device=device, dtype=torch.float32)
+        with torch.no_grad():
+            expected_out, expected_dtypes = fsdp_actor(x)
+            actual_out, actual_dtypes = rollout(x)
+
+        assert expected_dtypes == expected_buffer_dtypes
+        assert actual_dtypes == expected_buffer_dtypes
+        torch.testing.assert_close(actual_out, expected_out, rtol=0, atol=0)
+
+
 def test_fsdp_actors_forward_algorithm_cfg_and_seq_mean_token_sum_norm(monkeypatch):
     from rlinf.algorithms.registry import (
         LOSS_REGISTRY,

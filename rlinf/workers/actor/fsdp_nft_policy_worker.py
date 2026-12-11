@@ -16,6 +16,7 @@ import os
 
 import numpy as np
 import torch
+from omegaconf import OmegaConf
 
 from rlinf.algorithms.diffusion.nft import (
     build_nft_schedule,
@@ -25,6 +26,7 @@ from rlinf.algorithms.diffusion.nft import (
     resample_nft_inputs,
     update_nft_ema,
 )
+from rlinf.hybrid_engines.fsdp import mixed_precision as fsdp_mp
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.scheduler.worker.worker import Worker
 from rlinf.utils.distributed import all_reduce_dict
@@ -34,8 +36,25 @@ from rlinf.utils.nested_dict_process import (
     split_dict_to_chunk,
 )
 from rlinf.utils.pinned_offload import pinned_offload_context
+from rlinf.utils.precision import torch_dtype_from_precision
 from rlinf.utils.utils import clear_memory
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+
+def _should_apply_ref_mixed_precision(actor_cfg) -> bool:
+    """Return whether the unsharded NFT ref model should mirror FSDP1 mixed precision."""
+    fsdp_cfg = actor_cfg.get("fsdp_config") or {}
+    if fsdp_mp.normalize_fsdp_strategy(fsdp_cfg) != "fsdp":
+        return False
+    if OmegaConf.select(fsdp_cfg, "amp_autocast.enabled", default=False):
+        return False
+    mp_cfg = fsdp_cfg.get("mixed_precision") or {}
+    if fsdp_mp.has_root_forward_input_cast(mp_cfg):
+        return False
+    has_rules = bool(fsdp_cfg.get("mixed_precision_rules") or {})
+    root_param_dtype = torch_dtype_from_precision(mp_cfg.get("param_dtype", None))
+    root_buffer_dtype = torch_dtype_from_precision(mp_cfg.get("buffer_dtype", None))
+    return has_rules or root_param_dtype is not None or root_buffer_dtype is not None
 
 
 class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
@@ -376,8 +395,10 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
                 # Compiling the reference model adds repeated compilation and cache overhead.
                 if hasattr(ref_config, "compile_transformer_forward"):
                     ref_config.compile_transformer_forward = False
-                ref_model.eval()
+                if _should_apply_ref_mixed_precision(self.cfg.actor):
+                    fsdp_mp.apply_mixed_precision(ref_model, self.cfg.actor)
                 ref_model.requires_grad_(False)
+                ref_model.eval()
                 prepare_reference = getattr(
                     ref_model, "prepare_nft_reference_model", None
                 )

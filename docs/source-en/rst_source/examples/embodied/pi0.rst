@@ -482,6 +482,57 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
    For per-subtask LIBERO success rates matching upstream OpenPI, or for MetaWorld (which does not support ``env.eval.auto_reset=True``), use the standalone script in `toolkits/standalone_eval_scripts/openpi/README.md <https://github.com/RLinf/RLinf/blob/main/toolkits/standalone_eval_scripts/openpi/README.md>`__.
 
+.. _openpi-rollout-precision:
+
+.. dropdown:: Align rollout and actor FSDP mixed precision (optional)
+
+   Training OpenPI with FP32 master weights and BF16 compute under ``hybrid_engines/openpi_fsdp`` keeps optimizer updates stable while lowering compute cost (see :doc:`../../extending/new_model_fsdp`). Without alignment, the unsharded Hugging Face rollout model stays in uniform FP32 and either hits a BF16/FP32 dtype mismatch during forward or drifts numerically from the actor. Enable ``rollout.match_actor_precision: true`` so rollout mirrors each actor FSDP1 wrapper's parameter, buffer, and input dtypes before weight sync (see :doc:`../../extending/weight_syncer`).
+
+   Prerequisites:
+
+   - Training only (unsupported when ``runner.only_eval=True`` or ``runner.task_type=embodied_eval``).
+   - Match rollout and actor model storage precision (``fp32`` below).
+   - Keep ``actor.fsdp_config.amp_autocast.enabled``, ``actor.fsdp_config.mixed_precision.cast_forward_inputs``, and ``actor.fsdp_config.mixed_precision.cast_root_forward_inputs`` disabled (already ``false`` in ``hybrid_engines/openpi_fsdp``).
+   - For bucket weight sync, keep ``weight_syncer.bucket.bucket_dtype`` set to ``null`` or ``fp32``.
+
+   In configs that inherit ``base/embodied_rl``, add ``hybrid_engines/openpi_fsdp@actor.fsdp_config`` right after it. In standalone configs that list ``hybrid_engines/fsdp@actor.fsdp_config`` directly (such as ``libero_10_grpo_openpi_pi05.yaml``), replace that line in place so it stays before ``_self_`` and any Hydra override entries:
+
+   .. code-block:: yaml
+
+      defaults:
+        # ...
+        - hybrid_engines/openpi_fsdp@actor.fsdp_config
+        - _self_  # keep if present; place openpi_fsdp before _self_ and override entries
+
+      rollout:
+        match_actor_precision: true
+        model:
+          precision: fp32
+
+      actor:
+        model:
+          precision: fp32
+          openpi:
+            embed_dtype: bf16
+        fsdp_config:
+          use_orig_params: true
+          mixed_precision:
+            param_dtype: bf16
+            reduce_dtype: fp32
+            buffer_dtype: fp32
+          wrappers:
+            state_projection:        # π₀ only
+              module_names: [state_proj]
+            value_head:              # PPO only
+              module_names: [value_head]
+          mixed_precision_rules:
+            state_projection: fp32   # π₀ only
+            value_head: fp32         # PPO only
+
+   ``actor.model.openpi.embed_dtype: bf16`` keeps backbone activations in BF16 while master weights stay in FP32. ``hybrid_engines/openpi_fsdp`` already defines the ``fp32`` policy and base wrapper rules (projections, norms, and vision embeddings).
+
+   For π₀.₅, remove both ``state_projection`` entries; when ``add_value_head`` is disabled (such as GRPO), remove both ``value_head`` entries. Omit empty ``wrappers`` and ``mixed_precision_rules`` blocks if neither applies.
+
 Visualization and Results
 -------------------------
 

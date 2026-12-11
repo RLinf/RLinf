@@ -479,6 +479,57 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
    需要输出与官方 ``openpi`` 一致的子任务成功率，或评测 MetaWorld（暂不支持 ``env.eval.auto_reset=True``）时，可使用 `toolkits/standalone_eval_scripts/openpi/README.md <https://github.com/RLinf/RLinf/blob/main/toolkits/standalone_eval_scripts/openpi/README.md>`__ 中的独立脚本。
 
+.. _openpi-rollout-precision:
+
+.. dropdown:: 对齐 rollout 与 actor 的 FSDP 混合精度（可选）
+
+   用 FP32 master weights 搭配 ``hybrid_engines/openpi_fsdp`` 的 BF16 混合精度训练 OpenPI，既能保证 optimizer 更新稳定，又能降低计算开销（详见 :doc:`../../extending/new_model_fsdp`）。如果不对齐，未分片的 Hugging Face rollout 模型会一直跑在全 FP32 上，forward 时容易报 BF16/FP32 dtype 不匹配，或者和 actor 出现数值漂移。开启 ``rollout.match_actor_precision: true`` 后，rollout 会在权重同步前复现 actor 各 FSDP1 wrapper 的参数、buffer 和输入 dtype（权重同步见 :doc:`../../extending/weight_syncer`）。
+
+   前置条件：
+
+   - 仅用于训练（不支持 ``runner.only_eval=True`` 或 ``runner.task_type=embodied_eval``）。
+   - rollout 与 actor 保持相同的模型存储精度（下例为 ``fp32``）。
+   - 关闭 ``actor.fsdp_config.amp_autocast.enabled``、``actor.fsdp_config.mixed_precision.cast_forward_inputs`` 与 ``actor.fsdp_config.mixed_precision.cast_root_forward_inputs``\ （``hybrid_engines/openpi_fsdp`` 默认都已设为 ``false``）。
+   - 使用 bucket 权重同步时，将 ``weight_syncer.bucket.bucket_dtype`` 设为 ``null`` 或 ``fp32``。
+
+   如果配置继承了 ``base/embodied_rl``，把 ``hybrid_engines/openpi_fsdp@actor.fsdp_config`` 紧跟在它后面。如果是直接写 ``hybrid_engines/fsdp@actor.fsdp_config`` 的独立配置（如 ``libero_10_grpo_openpi_pi05.yaml``），原地替换那一行即可，保证它排在 ``_self_`` 和所有 Hydra override 项之前：
+
+   .. code-block:: yaml
+
+      defaults:
+        # ...
+        - hybrid_engines/openpi_fsdp@actor.fsdp_config
+        - _self_  # 原配置包含时保留；openpi_fsdp 须位于 _self_ 和 override 项之前
+
+      rollout:
+        match_actor_precision: true
+        model:
+          precision: fp32
+
+      actor:
+        model:
+          precision: fp32
+          openpi:
+            embed_dtype: bf16
+        fsdp_config:
+          use_orig_params: true
+          mixed_precision:
+            param_dtype: bf16
+            reduce_dtype: fp32
+            buffer_dtype: fp32
+          wrappers:
+            state_projection:        # 仅 π₀ 使用
+              module_names: [state_proj]
+            value_head:              # 仅 PPO 使用
+              module_names: [value_head]
+          mixed_precision_rules:
+            state_projection: fp32   # 仅 π₀ 使用
+            value_head: fp32         # 仅 PPO 使用
+
+   其中 ``actor.model.openpi.embed_dtype: bf16`` 让 backbone 激活以 BF16 计算、master weights 仍保持 FP32；``hybrid_engines/openpi_fsdp`` 已自带 ``fp32`` policy 及基础 wrapper 规则（projection、norm 和 vision embedding）。
+
+   训练 π₀.₅ 时同时删掉 ``wrappers`` 和 ``mixed_precision_rules`` 里的 ``state_projection``；关闭 ``add_value_head``\ （如 GRPO）时同时删掉两处 ``value_head``。两项都删掉时，顺手去掉空的块，避免留空块报错。
+
 可视化与结果
 ----------------------------------------
 
