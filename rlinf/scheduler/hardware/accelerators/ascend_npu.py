@@ -155,9 +155,19 @@ class AscendNPUManager(AcceleratorManager):
     @staticmethod
     def get_num_devices():
         """Get the number of Ascend NPU devices on the node."""
-        from ray._private.accelerators.npu import NPUAcceleratorManager
+        try:
+            from ray._private.accelerators.npu import NPUAcceleratorManager
 
-        return NPUAcceleratorManager.get_current_node_num_accelerators()
+            return NPUAcceleratorManager.get_current_node_num_accelerators()
+        except ImportError:
+            try:
+                import torch
+                import torch_npu  # noqa: F401
+            except ImportError:
+                return 0
+            if hasattr(torch, "npu") and torch.npu.is_available():
+                return torch.npu.device_count()
+            return 0
 
     @staticmethod
     def get_accelerator_type():
@@ -167,9 +177,19 @@ class AscendNPUManager(AcceleratorManager):
     @staticmethod
     def get_accelerator_model():
         """Get the model of the Ascend NPU."""
-        from ray._private.accelerators.npu import NPUAcceleratorManager
+        try:
+            from ray._private.accelerators.npu import NPUAcceleratorManager
 
-        return NPUAcceleratorManager.get_current_node_accelerator_type()
+            return NPUAcceleratorManager.get_current_node_accelerator_type()
+        except ImportError:
+            try:
+                import torch
+                import torch_npu  # noqa: F401
+            except ImportError:
+                return None
+            if hasattr(torch, "npu") and torch.npu.is_available():
+                return torch.npu.get_device_name(0)
+            return None
 
     @staticmethod
     def get_accelerator_env_var(visible_accelerators: list[str]) -> dict[str, str]:

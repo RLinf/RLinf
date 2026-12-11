@@ -172,7 +172,7 @@ class ConnectionSpec:
         return -1
 
     def same_configuration(self, other: object) -> bool:
-        """Return whether ``other`` represents the same group membership and master."""
+        """Return whether ``other`` represents the same group membership, incarnations, and master."""
         if not isinstance(other, ConnectionSpec):
             return False
         return (
@@ -181,6 +181,10 @@ class ConnectionSpec:
             and self.world_size == other.world_size
             and [p.name for p in self.peers] == [p.name for p in other.peers]
             and [p.ip for p in self.peers] == [p.ip for p in other.peers]
+            and [p.unique_id for p in self.peers] == [p.unique_id for p in other.peers]
+            and [p.accelerator_type for p in self.peers]
+            == [p.accelerator_type for p in other.peers]
+            and [p.node_rank for p in self.peers] == [p.node_rank for p in other.peers]
         )
 
     def to_wire_dict(self) -> dict[str, Any]:

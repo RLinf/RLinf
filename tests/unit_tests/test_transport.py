@@ -380,11 +380,12 @@ def test_connection_manager_epoch_and_endpoint_registry():
     assert mgr.get_connection_epoch("c1") == 1
     mgr.unregister_connection("c1")
     assert mgr.get_connection("c1") is None
+    assert mgr.get_connection_epoch("c1") == 2
     s2 = mgr.register_connection(
         ConnectionSpec(name="c1", peers=(p0, p1), master_addr="127.0.0.1")
     )
-    assert s2.epoch == 2
-    assert mgr.get_connection_epoch("c1") == 2
+    assert s2.epoch == 3
+    assert mgr.get_connection_epoch("c1") == 3
 
     mgr.register_http_endpoint("svc_a", "http://127.0.0.1:8080")
     assert mgr.get_http_endpoint("svc_a") == "http://127.0.0.1:8080"
@@ -1117,3 +1118,41 @@ def test_worker_first_class_http_server_and_client_discovery():
         assert val == pytest.approx(6.0)
     finally:
         srv_group.stop_service().wait()
+
+
+def test_accel_plane_and_accelerator_util_work_without_ray():
+    """AccelPlane.detect_host_ccl and AcceleratorUtil.get_accelerator_model work when Ray is absent."""
+    script = "\n".join(
+        [
+            "import sys, torch",
+            "class _BlockRay:",
+            "    def find_spec(self, fullname, path, target=None):",
+            "        if fullname == 'ray' or fullname.startswith('ray.'):",
+            "            raise ImportError('ray intentionally blocked')",
+            "        return None",
+            "sys.meta_path.insert(0, _BlockRay())",
+            "from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil",
+            "from rlinf.scheduler.transport import AccelPlane",
+            "accel_type, backend = AccelPlane.detect_host_ccl()",
+            "assert 'ray' not in sys.modules",
+            "if torch.cuda.is_available() and getattr(torch.version, 'hip', None) is None:",
+            "    assert accel_type == AcceleratorType.NV_GPU",
+            "    assert backend == 'nccl'",
+            "    model = AcceleratorUtil.get_accelerator_model(accel_type)",
+            "    assert isinstance(model, str) and len(model) > 0",
+            "else:",
+            "    model = AcceleratorUtil.get_accelerator_model(accel_type)",
+            "    assert accel_type == AcceleratorType.NO_ACCEL or model is not None",
+            "assert 'ray' not in sys.modules",
+            "print('RAY_FREE_ACCEL_OK')",
+        ]
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    assert "RAY_FREE_ACCEL_OK" in res.stdout

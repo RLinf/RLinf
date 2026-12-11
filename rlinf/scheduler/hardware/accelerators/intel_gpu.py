@@ -232,6 +232,24 @@ class IntelGPUProfileConfig(ProfileConfig):
     """Intel GPU profiling configuration."""
 
 
+def _get_ray_intel_gpu_manager():
+    """Return Ray's ``IntelGPUAcceleratorManager`` lazily without eager Ray import."""
+    cached = globals().get("IntelGPUAcceleratorManager")
+    if cached is not None:
+        return cached
+    from ray._private.accelerators.intel_gpu import IntelGPUAcceleratorManager
+
+    globals()["IntelGPUAcceleratorManager"] = IntelGPUAcceleratorManager
+    return IntelGPUAcceleratorManager
+
+
+def __getattr__(name: str):
+    """Lazily expose ``IntelGPUAcceleratorManager`` for callers and tests."""
+    if name == "IntelGPUAcceleratorManager":
+        return _get_ray_intel_gpu_manager()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 @AcceleratorManager.register_manager(AcceleratorType.INTEL_GPU)
 class IntelGPUManager(AcceleratorManager):
     """Utility Class for Intel GPU."""
@@ -248,11 +266,13 @@ class IntelGPUManager(AcceleratorManager):
     @staticmethod
     def get_num_devices() -> int:
         """Get the number of Intel GPU devices on the node."""
-        from ray._private.accelerators.intel_gpu import IntelGPUAcceleratorManager
-
-        num_devices = IntelGPUAcceleratorManager.get_current_node_num_accelerators()
-        if num_devices > 0:
-            return num_devices
+        try:
+            ray_mgr = _get_ray_intel_gpu_manager()
+            num_devices = ray_mgr.get_current_node_num_accelerators()
+            if num_devices > 0:
+                return num_devices
+        except ImportError:
+            pass
         return IntelGPUManager._torch_xpu_device_count()
 
     @staticmethod
@@ -263,11 +283,13 @@ class IntelGPUManager(AcceleratorManager):
     @staticmethod
     def get_accelerator_model() -> str:
         """Get the model of the Intel GPU."""
-        from ray._private.accelerators.intel_gpu import IntelGPUAcceleratorManager
-
-        model = IntelGPUAcceleratorManager.get_current_node_accelerator_type()
-        if model:
-            return model
+        try:
+            ray_mgr = _get_ray_intel_gpu_manager()
+            model = ray_mgr.get_current_node_accelerator_type()
+            if model:
+                return model
+        except ImportError:
+            pass
 
         import torch
 

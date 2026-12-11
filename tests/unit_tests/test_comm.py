@@ -1091,7 +1091,7 @@ class CommCollectiveWorker(Worker):
 @pytest.fixture(scope="module")
 def cluster():
     """Provides a ClusterResource instance for the tests."""
-    return Cluster(
+    cluster_instance = Cluster(
         cluster_cfg=OmegaConf.create(
             {
                 "num_nodes": 1,
@@ -1107,6 +1107,7 @@ def cluster():
             }
         )
     )
+    yield cluster_instance
 
 
 def _close_worker_groups(*groups) -> None:
@@ -1121,7 +1122,7 @@ def _close_worker_groups(*groups) -> None:
         if hasattr(Worker.torch_platform, "ipc_collect"):
             Worker.torch_platform.ipc_collect()
     for group in groups:
-        group._close()
+        group.shutdown()
 
 
 @pytest.fixture(scope="class")
@@ -3227,6 +3228,7 @@ def test_net_emulation_uses_the_compressed_wire_size():
 
     conn._ensure_initialized = lambda **_kwargs: None
     conn._require_contiguous = True
+    conn._require_delivery_ack = False
     conn._compress_cpu_tensors = lambda _tensors: (
         events.append("compress") or [wire_tensor],
         metadata,
@@ -3254,6 +3256,7 @@ def test_compressed_send_skips_size_estimation_without_net_emulation():
     conn._net_emu_manager = None
     conn._ensure_initialized = lambda **_kwargs: None
     conn._require_contiguous = True
+    conn._require_delivery_ack = False
     conn._compress_cpu_tensors = lambda _tensors: ([wire_tensor], metadata, [])
     conn._wait_for_net_emulation = lambda *_args, **_kwargs: pytest.fail(
         "net emulation was called when disabled"
@@ -4151,8 +4154,8 @@ def test_close_worker_groups_collects_ipc_before_closing_groups(monkeypatch):
         ipc_collect=lambda: events.append("ipc_collect"),
     )
     monkeypatch.setattr(Worker, "torch_platform", fake_platform)
-    group_a = SimpleNamespace(_close=lambda: events.append("close_a"))
-    group_b = SimpleNamespace(_close=lambda: events.append("close_b"))
+    group_a = SimpleNamespace(shutdown=lambda: events.append("close_a"))
+    group_b = SimpleNamespace(shutdown=lambda: events.append("close_b"))
 
     _close_worker_groups(group_a, group_b)
 

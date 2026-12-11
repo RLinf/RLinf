@@ -27,6 +27,7 @@ from .async_work import (
     AsyncRayWork,
     AsyncRouteWork,
     AsyncWork,
+    AsyncWorkRetryInterrupted,
     PeerCommunicationError,
 )
 from .connection import Connection, ConnectionWorkQueue
@@ -52,6 +53,7 @@ __all__ = [
     "AsyncRayWork",
     "AsyncRouteWork",
     "AsyncWork",
+    "AsyncWorkRetryInterrupted",
     "ClusterRendezvous",
     "Connection",
     "ConnectionOptions",

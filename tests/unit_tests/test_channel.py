@@ -459,8 +459,8 @@ class ConsumerWorker(Worker):
 # --- Pytest Fixtures ---
 @pytest.fixture(scope="module")
 def cluster():
-    c = Cluster(num_nodes=1)
-    yield c
+    cluster_instance = Cluster(num_nodes=1)
+    yield cluster_instance
 
 
 @pytest.fixture(scope="module")
@@ -486,7 +486,9 @@ def worker_groups(cluster):
     consumer = ConsumerWorker.create_group().launch(
         cluster, name=CONSUMER_GROUP_NAME, placement_strategy=placement
     )
-    return producer, consumer
+    yield producer, consumer
+    producer.shutdown()
+    consumer.shutdown()
 
 
 # Number of simulated nodes (channel workers) for distributed testing
@@ -576,15 +578,15 @@ class DistributedChannel(Channel):
         return channel
 
 
-@pytest.fixture(scope="module")
-def regular_channel():
-    """Create a regular (non-distributed) channel once per module."""
+@pytest.fixture(scope="class")
+def regular_channel(worker_groups):
+    """Create a regular (non-distributed) channel once per test class."""
     return Channel.create(f"{TEST_CHANNEL_NAME}_regular_{uuid.uuid4().hex[:8]}")
 
 
-@pytest.fixture(scope="module")
-def distributed_channel():
-    """Create a distributed channel once per module."""
+@pytest.fixture(scope="class")
+def distributed_channel(worker_groups):
+    """Create a distributed channel once per test class."""
     channel_name = f"distributed_test_channel_{uuid.uuid4().hex[:8]}"
     dist_channel = DistributedChannel.create(channel_name)
     # Verify it's actually distributed (has multiple channel workers)
@@ -1416,6 +1418,35 @@ class TestChannel:
         item_str = str(channel)
         assert all(item in item_str for item in test_items)
 
+    @pytest.mark.parametrize("channel_type", ["regular", "distributed"], indirect=True)
+    def test_clear(self, channel: Channel, channel_type):
+        """Tests clearing a specific key's queue and the whole channel."""
+        # Start from a clean slate regardless of prior tests on this channel.
+        channel.clear()
+
+        # Populate two distinct keys.
+        for item in ["a1", "a2", "a3"]:
+            channel.put(item, key="clear_key_a")
+        for item in ["b1", "b2"]:
+            channel.put(item, key="clear_key_b")
+        assert channel.qsize(key="clear_key_a") == 3
+        assert channel.qsize(key="clear_key_b") == 2
+
+        # Clearing one key leaves the other untouched.
+        channel.clear(key="clear_key_a")
+        assert channel.qsize(key="clear_key_a") == 0
+        assert channel.qsize(key="clear_key_b") == 2
+
+        # Clearing an unknown key is a no-op.
+        channel.clear(key="clear_key_missing")
+        assert channel.qsize(key="clear_key_b") == 2
+
+        # Clearing with no key empties every queue.
+        channel.put("a4", key="clear_key_a")
+        channel.clear()
+        assert channel.qsize(key="clear_key_a") == 0
+        assert channel.qsize(key="clear_key_b") == 0
+
     def _assert_equal(self, received: Any, expected: Any):
         """Helper to compare various data types."""
         assert type(received) is type(expected)
@@ -2095,9 +2126,14 @@ class _FakeGroup:
         self.worker_group_name = name
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def stub_manager(monkeypatch):
-    """Report placements by group name, as the real worker manager does."""
+    """Report placements by group name, as the real worker manager does.
+
+    Only the placement-resolution tests may take this: a stubbed manager makes
+    every real worker look unregistered, which reads as a dead worker to the
+    channel's recovery thread.
+    """
 
     class _Proxy:
         def get_worker_info(self, address):
@@ -2113,7 +2149,7 @@ def stub_manager(monkeypatch):
 
 
 @pytest.fixture
-def group_type(monkeypatch):
+def group_type(monkeypatch, stub_manager):
     """Make the name resolver accept _FakeGroup in place of WorkerGroup."""
     import rlinf.scheduler.cluster.utils as utils_mod
     import rlinf.scheduler.worker as worker_mod
@@ -2838,6 +2874,7 @@ def _get_channel(channel_name, recv_factory, actor_handle):
     """A Channel stub whose recv and channel-actor handle are injectable."""
     channel = Channel.__new__(Channel)
     channel._local_channel = None
+    channel._auto_recovery = False
     channel._channel_name = channel_name
     channel._current_worker = SimpleNamespace(
         worker_address=WorkerAddress("Worker", ranks=0),
@@ -2860,6 +2897,7 @@ def _put_channel(send_work):
     """
     channel = Channel.__new__(Channel)
     channel._local_channel = None
+    channel._auto_recovery = False
     channel._channel_name = "chan"
     # A send that has already finished when it returns, the way a fast remote
     # call does: the failure is there for the put to pick up.
@@ -2879,3 +2917,63 @@ def _raise_peer_error():
 
 def _raise_zero_division():
     raise ZeroDivisionError("division by zero")
+
+
+def test_queued_summary_routes_through_call_channel_actor():
+    """queued_summary must use _call_channel_actor so it survives channel recovery."""
+    channel = Channel.__new__(Channel)
+    channel._local_channel = None
+    channel._channel_actors_by_rank = {0: object(), 1: object()}
+    called_ranks: list[int] = []
+
+    def fake_call(rank, method_name, **kwargs):
+        called_ranks.append(rank)
+        assert method_name == "queued_summary"
+        return (2, 10) if rank == 0 else (3, 25)
+
+    channel._call_channel_actor = fake_call
+    assert channel.queued_summary() == (5, 35)
+    assert called_ranks == [0, 1]
+
+
+def test_channel_close_stops_recovery_thread_and_shuts_down_owner_group():
+    """Channel.close must stop owner monitoring and shut down the worker group idempotently."""
+    stop_event = threading.Event()
+    worker_group = Mock()
+
+    def fake_loop():
+        stop_event.wait(5.0)
+
+    thread = threading.Thread(target=fake_loop, daemon=True)
+    thread.start()
+
+    channel = Channel.__new__(Channel)
+    channel._local_channel = None
+    channel._local_channel_id = None
+    channel._is_owner = True
+    channel._recovery_stop_event = stop_event
+    channel._recovery_thread = thread
+    channel._recovery_condition = threading.Condition()
+    channel._channel_worker_group = worker_group
+    channel._channel_actors_by_rank = {0: object()}
+    channel._main_channel_worker_actor = object()
+
+    channel.close()
+    assert stop_event.is_set()
+    assert not thread.is_alive()
+    worker_group.shutdown.assert_called_once()
+    assert channel._channel_actors_by_rank == {}
+
+    # Non-owner connected handles must not shut down the shared worker group.
+    non_owner = Channel.__new__(Channel)
+    non_owner._local_channel = None
+    non_owner._local_channel_id = None
+    non_owner._is_owner = False
+    non_owner._recovery_stop_event = None
+    non_owner._recovery_thread = None
+    non_owner._recovery_condition = threading.Condition()
+    non_owner._channel_worker_group = Mock()
+    non_owner._channel_actors_by_rank = {0: object()}
+    non_owner._main_channel_worker_actor = object()
+    non_owner.close()
+    non_owner._channel_worker_group.shutdown.assert_not_called()

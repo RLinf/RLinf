@@ -339,9 +339,19 @@ class AMDGPUManager(AcceleratorManager):
     @staticmethod
     def get_num_devices():
         """Get the number of AMD GPU devices on the node."""
-        from ray._private.accelerators.amd_gpu import AMDGPUAcceleratorManager
+        try:
+            from ray._private.accelerators.amd_gpu import AMDGPUAcceleratorManager
 
-        return AMDGPUAcceleratorManager.get_current_node_num_accelerators()
+            return AMDGPUAcceleratorManager.get_current_node_num_accelerators()
+        except ImportError:
+            import torch
+
+            if (
+                torch.cuda.is_available()
+                and getattr(torch.version, "hip", None) is not None
+            ):
+                return torch.cuda.device_count()
+            return 0
 
     @staticmethod
     def get_accelerator_type():
@@ -351,9 +361,19 @@ class AMDGPUManager(AcceleratorManager):
     @staticmethod
     def get_accelerator_model():
         """Get the model of the AMD GPU."""
-        from ray._private.accelerators.amd_gpu import AMDGPUAcceleratorManager
+        try:
+            from ray._private.accelerators.amd_gpu import AMDGPUAcceleratorManager
 
-        return AMDGPUAcceleratorManager.get_current_node_accelerator_type()
+            return AMDGPUAcceleratorManager.get_current_node_accelerator_type()
+        except ImportError:
+            import torch
+
+            if (
+                torch.cuda.is_available()
+                and getattr(torch.version, "hip", None) is not None
+            ):
+                return torch.cuda.get_device_name(0)
+            return None
 
     @staticmethod
     def get_accelerator_env_var(visible_accelerators: list[str]) -> dict[str, str]:

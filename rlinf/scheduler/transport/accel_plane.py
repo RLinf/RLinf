@@ -373,6 +373,7 @@ class AccelPlane:
         ccl_backend: str | None,
         store: dist.Store | None,
         timeout: timedelta,
+        handshake_timeout: timedelta | None = None,
         options: ConnectionOptions | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
@@ -386,9 +387,11 @@ class AccelPlane:
         self._ccl_backend = ccl_backend
         self._store = store
         self._timeout = timeout
+        self._handshake_timeout = handshake_timeout
         self._options = options
         self._logger = logger or logging.getLogger(__name__)
         self._init_lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._initialized = False
         self._closed = False
 
@@ -418,17 +421,19 @@ class AccelPlane:
         if self._initialized:
             return
         with self._init_lock:
-            if self._initialized:
-                return
-            if self._closed:
-                raise RuntimeError(
-                    f"AccelPlane for group {self._group_name} is closed."
-                )
+            with self._state_lock:
+                if self._initialized:
+                    return
+                if self._closed:
+                    raise RuntimeError(
+                        f"AccelPlane for group {self._group_name} is closed."
+                    )
+                store = self._store
             if self._ccl_backend is None:
                 raise RuntimeError(
                     f"AccelPlane for group {self._group_name} has no CCL backend."
                 )
-            if self._store is None:
+            if store is None:
                 raise RuntimeError(
                     f"AccelPlane for group {self._group_name} requires a dist.Store."
                 )
@@ -439,20 +444,38 @@ class AccelPlane:
             if pg_options is not None:
                 pg_options._timeout = self._timeout
 
-            base_name = f"{self._group_name}{self._ccl_backend}_send_0"
-            base_store = dist.PrefixStore(base_name, self._store)
-            base_group = self.create_process_group(
-                backend=self._ccl_backend,
-                world_size=self._world_size,
-                rank=self._rank,
-                store=base_store,
-                group_name=base_name,
-                timeout=self._timeout,
-                pg_options=pg_options,
-            )
+            if self._handshake_timeout is not None:
+                with contextlib.suppress(Exception):
+                    store.set_timeout(self._handshake_timeout)
 
-            created: list[dist.ProcessGroup] = [base_group]
+            base_name = f"{self._group_name}{self._ccl_backend}_send_0"
+            base_store = dist.PrefixStore(base_name, store)
+            send_groups: list[dist.ProcessGroup | None] = [
+                None for _ in range(self._num_channels)
+            ]
+            recv_groups: list[dist.ProcessGroup | None] = [
+                None for _ in range(self._num_channels)
+            ]
+            coll_groups: list[dist.ProcessGroup | None] = [
+                None for _ in range(self._num_channels)
+            ]
+            created: list[dist.ProcessGroup] = []
+            device_type = (
+                AcceleratorUtil.get_device_type(self._accel_type)
+                if self._accel_type != AcceleratorType.NO_ACCEL
+                else None
+            )
             try:
+                base_group = self.create_process_group(
+                    backend=self._ccl_backend,
+                    world_size=self._world_size,
+                    rank=self._rank,
+                    store=base_store,
+                    group_name=base_name,
+                    timeout=self._timeout,
+                    pg_options=pg_options,
+                )
+                created.append(base_group)
                 for i in range(self._num_channels):
                     if i > 0:
                         send_pg = self.split_process_group(
@@ -481,30 +504,38 @@ class AccelPlane:
                         pg_options=pg_options,
                     )
                     created.append(coll_pg)
-                    self._send_groups[i] = send_pg
-                    self._recv_groups[i] = recv_pg
-                    self._collective_groups[i] = coll_pg
+                    send_groups[i] = send_pg
+                    recv_groups[i] = recv_pg
+                    coll_groups[i] = coll_pg
             except BaseException:
-                self._send_groups = [None for _ in range(self._num_channels)]
-                self._recv_groups = [None for _ in range(self._num_channels)]
-                self._collective_groups = [None for _ in range(self._num_channels)]
-                device_type = (
-                    AcceleratorUtil.get_device_type(self._accel_type)
-                    if self._accel_type != AcceleratorType.NO_ACCEL
-                    else None
-                )
                 for pg in reversed(created):
                     self._force_unregister_process_group(pg, device_type)
                 raise
+            finally:
+                if self._handshake_timeout is not None:
+                    with contextlib.suppress(Exception):
+                        store.set_timeout(self._timeout)
 
-            self._created_groups = created
             if self._rank == 1 and self._world_size == 2:
-                self._send_groups, self._recv_groups = (
-                    self._recv_groups,
-                    self._send_groups,
-                )
+                send_groups, recv_groups = recv_groups, send_groups
 
-            self._initialized = True
+            with self._state_lock:
+                if self._closed:
+                    closed_during_init = True
+                else:
+                    closed_during_init = False
+                    self._send_groups = send_groups
+                    self._recv_groups = recv_groups
+                    self._collective_groups = coll_groups
+                    self._created_groups = created
+                    self._initialized = True
+
+            if closed_during_init:
+                for pg in reversed(created):
+                    self._force_unregister_process_group(pg, device_type)
+                raise RuntimeError(
+                    f"AccelPlane for group {self._group_name} was closed during init."
+                )
 
     def send(
         self,
@@ -600,7 +631,7 @@ class AccelPlane:
         (``ncclCommAbort``) instead of collective ``destroy_process_group`` so
         teardown never hangs waiting for a dead peer.
         """
-        with self._init_lock:
+        with self._state_lock:
             self._closed = True
             # Tear down in deterministic creation order across all ranks so
             # collective NCCL shutdowns never invert send/recv order on rank 1.
@@ -629,9 +660,9 @@ class AccelPlane:
                     shutdown_fn = getattr(pg, "shutdown", None)
                     if callable(shutdown_fn):
                         shutdown_fn()
+                    self._unregister_c10d_entries(pg)
                 except Exception:
-                    pass
-                self._unregister_c10d_entries(pg)
+                    self._force_unregister_process_group(pg, device_type)
 
     @classmethod
     def _force_unregister_process_group(

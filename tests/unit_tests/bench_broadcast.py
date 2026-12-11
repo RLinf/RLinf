@@ -694,8 +694,8 @@ def run_benchmark(cfg: BenchmarkConfig) -> None:
             )
         print("-" * 100)
 
-    sender_group._close()
-    receiver_group._close()
+    sender_group.shutdown()
+    receiver_group.shutdown()
 
 
 def parse_args() -> argparse.Namespace:

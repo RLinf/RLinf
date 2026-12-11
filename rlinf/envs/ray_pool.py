@@ -354,7 +354,7 @@ class DistributedEnvPoolBackend:
         except BaseException:
             with contextlib.suppress(Exception):
                 await group.close_shard().async_wait()
-            group._close()
+            group.shutdown()
             raise
         self._group = group
         self._started = True
@@ -615,5 +615,5 @@ class DistributedEnvPoolBackend:
             except Exception as exc:
                 logger.warning("Closing EnvPoolWorker shards failed: %s", exc)
             finally:
-                group._close()
+                group.shutdown()
         self._started = False

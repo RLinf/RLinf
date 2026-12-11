@@ -47,8 +47,15 @@ from ..transport import (
     BufferLease,
     TensorCompressionWireMetadata,
     Transport,
+    TransportError,
 )
-from .async_work import AsyncCollWork, AsyncFuncWork, AsyncWork, PeerCommunicationError
+from .async_work import (
+    AsyncCollWork,
+    AsyncFuncWork,
+    AsyncWork,
+    AsyncWorkRetryInterrupted,
+    PeerCommunicationError,
+)
 from .spec import ConnectionOptions, ConnectionSpec
 
 if TYPE_CHECKING:
@@ -62,6 +69,8 @@ class ConnectionWorkQueue:
     SEND: int = 0
     RECV: int = 1
     BROADCAST: int = 2
+    _SHUTDOWN_SENTINEL: Any = object()
+    WorkQueueItem = tuple[AsyncFuncWork, int, Optional[Any]]
 
     def __init__(
         self,
@@ -76,9 +85,16 @@ class ConnectionWorkQueue:
         self._stream_ctx: Any = nullcontext()
         self._has_accelerator = has_accelerator
         self._torch_platform = torch_platform
-        self._work_queue: Queue[tuple[AsyncFuncWork, int, Any] | None] = Queue()
+        self._work_queue: Queue[tuple[Any, int, Any]] = Queue()
         self._work_done = True
         self._closed = False
+        self._shutting_down = False
+        self._retrying = False
+        self._exited = False
+        self._requeue_items: list[ConnectionWorkQueue.WorkQueueItem] = []
+        self._late_replay_sink: Optional[
+            Callable[[list[ConnectionWorkQueue.WorkQueueItem]], None]
+        ] = None
         self._type = comm_type
         self._logger = logger
         self._lock = threading.Lock()
@@ -91,11 +107,45 @@ class ConnectionWorkQueue:
         """Return whether every enqueued operation has finished."""
         return self._work_done
 
-    def wait_idle(self) -> None:
-        """Block without spinning until all previously enqueued work completes."""
+    @property
+    def shutting_down(self) -> bool:
+        """Return whether this queue has entered failure/close shutdown."""
+        with self._lock:
+            return self._shutting_down or self._closed
+
+    def mark_retrying(self) -> None:
+        """Signal that the active work item hit a retryable transport error."""
         with self._idle_cond:
-            while not self._work_done and not self._closed:
+            self._retrying = True
+            self._idle_cond.notify_all()
+
+    def wait_idle(self) -> None:
+        """Block without spinning until all previously enqueued work completes.
+
+        Raises :class:`RuntimeError` if the queue is closed, or
+        :class:`TransportError` if the queue entered shutdown or an active async
+        work item entered retry so synchronous callers release ``Worker._comm_lock``
+        and let peer-death recovery reset the connection instead of deadlocking.
+        """
+        with self._idle_cond:
+            while not self._work_done:
+                if self._closed:
+                    raise RuntimeError("ConnectionWorkQueue is closed.")
+                if self._shutting_down:
+                    raise TransportError(
+                        "Connection work queue entered shutdown while waiting for prior async work."
+                    )
+                if self._retrying:
+                    raise TransportError(
+                        "Prior async work on connection queue is retrying after transport failure."
+                    )
                 self._idle_cond.wait()
+            if self._closed:
+                raise RuntimeError("ConnectionWorkQueue is closed.")
+            if self._shutting_down:
+                raise TransportError(
+                    "Connection work queue entered shutdown while waiting for prior async work."
+                )
 
     def enqueue(
         self,
@@ -107,8 +157,92 @@ class ConnectionWorkQueue:
         with self._lock:
             if self._closed:
                 raise RuntimeError("ConnectionWorkQueue is closed.")
+            if self._shutting_down:
+                raise TransportError(
+                    f"ConnectionWorkQueue is shutting down; cannot enqueue work {comm_id}."
+                )
             self._work_done = False
+            work._should_abort_retry = lambda: self.shutting_down
             self._work_queue.put((work, comm_id, event))
+
+    def enqueue_or_defer(
+        self,
+        work: AsyncFuncWork,
+        comm_id: int,
+        event: Optional[Any] = None,
+    ) -> None:
+        """Enqueue ``work`` or preserve it for replay if this queue is shutting down."""
+        with self._lock:
+            if self._closed:
+                work._fail_done(RuntimeError("ConnectionWorkQueue is closed."))
+                return
+            if self._shutting_down:
+                if not self._exited:
+                    self._requeue_items.append((work, comm_id, event))
+                    return
+                work._fail_done(
+                    TransportError(
+                        "ConnectionWorkQueue shut down before late work could be replayed."
+                    )
+                )
+                return
+            self._work_done = False
+            work._should_abort_retry = lambda: self.shutting_down
+            self._work_queue.put((work, comm_id, event))
+
+    def begin_shutdown(self) -> threading.Thread:
+        """Mark the queue shutting down, drain pending items, and enqueue sentinel."""
+        with self._idle_cond:
+            if not self._shutting_down:
+                self._shutting_down = True
+                self._requeue_items = []
+                while True:
+                    try:
+                        item = self._work_queue.get_nowait()
+                        if item[0] is not ConnectionWorkQueue._SHUTDOWN_SENTINEL:
+                            self._requeue_items.append(item)
+                    except Empty:
+                        break
+                if self._requeue_items:
+                    self._logger.warning(
+                        "Collected %d pending work items for replay during shutdown",
+                        len(self._requeue_items),
+                    )
+                self._work_queue.put((ConnectionWorkQueue._SHUTDOWN_SENTINEL, -1, None))
+                self._idle_cond.notify_all()
+            return self._thread
+
+    def finish_shutdown(
+        self,
+        thread: threading.Thread,
+        timeout: float = 5.0,
+        on_late_replay: Optional[
+            Callable[[list[ConnectionWorkQueue.WorkQueueItem]], None]
+        ] = None,
+    ) -> tuple[bool, list[WorkQueueItem]]:
+        """Join the queue thread after :meth:`begin_shutdown` and collect replay items."""
+        if thread.is_alive() and threading.current_thread() is not thread:
+            thread.join(timeout=timeout)
+        with self._lock:
+            if not self._exited:
+                self._late_replay_sink = on_late_replay
+                return False, []
+            replay_items = sorted(self._requeue_items, key=lambda item: item[1])
+            self._requeue_items = []
+        return True, replay_items
+
+    def discard_and_shutdown(
+        self,
+        timeout: float = 5.0,
+        on_late_replay: Optional[
+            Callable[[list[ConnectionWorkQueue.WorkQueueItem]], None]
+        ] = None,
+    ) -> tuple[bool, list[WorkQueueItem]]:
+        """Stop the worker thread and return pending/interrupted work for replay."""
+        thread = self.begin_shutdown()
+        return self.finish_shutdown(
+            thread, timeout=timeout, on_late_replay=on_late_replay
+        )
 
     def close(self) -> None:
         """Stop the background worker thread idempotently."""
@@ -116,58 +250,89 @@ class ConnectionWorkQueue:
             if self._closed:
                 return
             self._closed = True
-            self._work_queue.put(None)
+            self._shutting_down = True
+            self._work_queue.put((ConnectionWorkQueue._SHUTDOWN_SENTINEL, -1, None))
             self._idle_cond.notify_all()
         if self._thread.is_alive() and threading.current_thread() is not self._thread:
             self._thread.join(timeout=1.0)
 
     def _run_queue(self) -> None:
-        while True:
-            self._lock.acquire()
-            lock_released = False
-            try:
-                item = self._work_queue.get(block=False)
-            except Empty:
+        try:
+            while True:
+                self._lock.acquire()
+                lock_released = False
+                try:
+                    item = self._work_queue.get(block=False)
+                except Empty:
+                    self._work_done = True
+                    self._idle_cond.notify_all()
+                    lock_released = True
+                    self._lock.release()
+                    item = self._work_queue.get()
+                if not lock_released:
+                    self._lock.release()
+
+                work, comm_id, event = item
+                item = None
+                if work is ConnectionWorkQueue._SHUTDOWN_SENTINEL:
+                    return
+
+                if (
+                    self._has_accelerator
+                    and self._torch_platform is not None
+                    and self._torch_platform.is_initialized()
+                    and self._accel_stream is None
+                ):
+                    self._accel_stream = self._torch_platform.Stream()
+                if self._accel_stream is not None and isinstance(
+                    self._stream_ctx, nullcontext
+                ):
+                    self._stream_ctx = self._torch_platform.stream(self._accel_stream)
+
+                with self._stream_ctx:
+                    if event is not None:
+                        event.wait(self._accel_stream)
+                    direction = (
+                        "send"
+                        if self._type == ConnectionWorkQueue.SEND
+                        else "recv"
+                        if self._type == ConnectionWorkQueue.RECV
+                        else "broadcast"
+                    )
+                    self._logger.debug(f"Async {direction} ID {comm_id} begins")
+                    try:
+                        work(None)
+                        with self._idle_cond:
+                            self._retrying = False
+                    except AsyncWorkRetryInterrupted:
+                        with self._lock:
+                            self._requeue_items.append((work, comm_id, event))
+                        self._logger.debug(
+                            "Async %s ID %s interrupted for replay",
+                            direction,
+                            comm_id,
+                        )
+                    work = None
+                    event = None
+                    self._logger.debug(f"Async {direction} ID {comm_id} done")
+        finally:
+            with self._idle_cond:
+                self._exited = True
                 self._work_done = True
+                self._accel_stream = None
+                self._stream_ctx = nullcontext()
                 self._idle_cond.notify_all()
-                lock_released = True
-                self._lock.release()
-                item = self._work_queue.get()
-            if not lock_released:
-                self._lock.release()
-
-            if item is None:
-                return
-            work, comm_id, event = item
-            item = None
-
-            if (
-                self._has_accelerator
-                and self._torch_platform is not None
-                and self._torch_platform.is_initialized()
-                and self._accel_stream is None
-            ):
-                self._accel_stream = self._torch_platform.Stream()
-            if self._accel_stream is not None and isinstance(
-                self._stream_ctx, nullcontext
-            ):
-                self._stream_ctx = self._torch_platform.stream(self._accel_stream)
-
-            with self._stream_ctx:
-                if event is not None:
-                    event.wait(self._accel_stream)
-                direction = (
-                    "send"
-                    if self._type == ConnectionWorkQueue.SEND
-                    else "recv"
-                    if self._type == ConnectionWorkQueue.RECV
-                    else "broadcast"
+                sink = self._late_replay_sink
+                self._late_replay_sink = None
+                late_items = (
+                    sorted(self._requeue_items, key=lambda item: item[1])
+                    if sink is not None
+                    else []
                 )
-                self._logger.debug(f"Async {direction} ID {comm_id} begins")
-                work(None)
-                work = None
-                event = None
-                self._logger.debug(f"Async {direction} ID {comm_id} done")
+                if sink is not None:
+                    self._requeue_items = []
+            if late_items and sink is not None:
+                sink(late_items)
 
 
 class Connection:
@@ -232,7 +397,18 @@ class Connection:
         self._logger = logger or logging.getLogger(self._name or __name__)
         self._lock = threading.Lock()
         self._init_lock = threading.Lock()
+        self._initialized_epoch: Optional[int] = None
+        self._reset_gen: int = 0
+        self._reset_in_progress: bool = False
+        self._pending_late_replays: dict[
+            tuple[str, int], list[ConnectionWorkQueue.WorkQueueItem]
+        ] = {}
         self._closed = False
+        self._start_work_queues = start_work_queues
+        # Cluster worker P2P/broadcast waits for a receiver delivery ACK so a
+        # send cannot silently succeed into a dying peer's kernel socket buffer.
+        # HTTP 2-rank Connections already have an application-level reply RTT.
+        self._require_delivery_ack = rendezvous is not None
 
         self._wire_codec = codec or BinaryFrameCodec(compression="none")
         self._wire_codec.register_dataclass(TensorCompressionWireMetadata)
@@ -258,49 +434,14 @@ class Connection:
         self._recv_comm_id_iter = itertools.count()
         self._broadcast_comm_id_iter = itertools.count()
 
+        self._send_work_queues: list[ConnectionWorkQueue] = []
+        self._recv_work_queues: list[ConnectionWorkQueue] = []
+        self._collective_work_queues: list[ConnectionWorkQueue] = []
         self._direction_failures: dict[str, Optional[Exception]] = {
             "send": None,
             "recv": None,
         }
-
-        has_accel = (
-            bool(worker.has_accelerator)
-            if worker is not None
-            else AccelPlane.accelerator_available()
-        )
-        torch_platform = self._torch_platform()
-
-        self._send_work_queues: list[ConnectionWorkQueue] = []
-        self._recv_work_queues: list[ConnectionWorkQueue] = []
-        self._collective_work_queues: list[ConnectionWorkQueue] = []
-        if start_work_queues:
-            self._send_work_queues = [
-                ConnectionWorkQueue(
-                    ConnectionWorkQueue.SEND,
-                    self._logger,
-                    has_accelerator=has_accel,
-                    torch_platform=torch_platform,
-                )
-                for _ in range(Connection.POOL_SIZE)
-            ]
-            self._recv_work_queues = [
-                ConnectionWorkQueue(
-                    ConnectionWorkQueue.RECV,
-                    self._logger,
-                    has_accelerator=has_accel,
-                    torch_platform=torch_platform,
-                )
-                for _ in range(Connection.POOL_SIZE)
-            ]
-            self._collective_work_queues = [
-                ConnectionWorkQueue(
-                    ConnectionWorkQueue.BROADCAST,
-                    self._logger,
-                    has_accelerator=has_accel,
-                    torch_platform=torch_platform,
-                )
-                for _ in range(Connection.POOL_SIZE)
-            ]
+        self._reset_work_queues()
 
         if self._spec is not None and store is not None:
             self._bind_spec_and_transport(self._spec)
@@ -418,15 +559,59 @@ class Connection:
             return str(device_idx)
         return str(device)
 
+    def _reset_work_queues(self) -> None:
+        """Create fresh work queues and clear per-direction failure markers."""
+        has_accel = (
+            bool(self._worker.has_accelerator)
+            if self._worker is not None
+            else AccelPlane.accelerator_available()
+        )
+        torch_platform = self._torch_platform()
+        if self._start_work_queues:
+            self._send_work_queues = [
+                ConnectionWorkQueue(
+                    ConnectionWorkQueue.SEND,
+                    self._logger,
+                    has_accelerator=has_accel,
+                    torch_platform=torch_platform,
+                )
+                for _ in range(Connection.POOL_SIZE)
+            ]
+            self._recv_work_queues = [
+                ConnectionWorkQueue(
+                    ConnectionWorkQueue.RECV,
+                    self._logger,
+                    has_accelerator=has_accel,
+                    torch_platform=torch_platform,
+                )
+                for _ in range(Connection.POOL_SIZE)
+            ]
+            self._collective_work_queues = [
+                ConnectionWorkQueue(
+                    ConnectionWorkQueue.BROADCAST,
+                    self._logger,
+                    has_accelerator=has_accel,
+                    torch_platform=torch_platform,
+                )
+                for _ in range(Connection.POOL_SIZE)
+            ]
+        else:
+            self._send_work_queues = []
+            self._recv_work_queues = []
+            self._collective_work_queues = []
+        self._direction_failures = {
+            "send": None,
+            "recv": None,
+        }
+
     def _bind_spec_and_transport(self, spec: ConnectionSpec) -> None:
         self._spec = spec
-        if self._rank < 0:
-            if self._cur_worker_address is not None:
-                self._rank = spec.rank_of(self._cur_worker_address.get_name())
-            else:
-                raise ValueError(
-                    f"Connection {spec.name!r} requires explicit rank when created without cur_worker_address."
-                )
+        if self._cur_worker_address is not None:
+            self._rank = spec.rank_of(self._cur_worker_address.get_name())
+        elif self._rank < 0:
+            raise ValueError(
+                f"Connection {spec.name!r} requires explicit rank when created without cur_worker_address."
+            )
         self._peer_rank = 1 if self._rank == 0 else 0
         if self._transport is None:
             self._transport = Transport(
@@ -437,41 +622,420 @@ class Connection:
                 logger=self._logger,
             )
 
+    def _clear_local_state(self) -> None:
+        """Clear local spec/transport/epoch under ``self._lock`` for retry."""
+        with self._lock:
+            self._reset_gen += 1
+            self._spec = None
+            self._transport = None
+            self._initialized_epoch = None
+
+    def _reset_transport_for_rendezvous_retry(
+        self,
+        transport: Transport,
+        conn_name: str,
+        *,
+        peer_dead: bool = True,
+    ) -> None:
+        """Force clean re-synchronization after a failed transport init."""
+        should_advance_epoch = False
+        with self._lock:
+            if self._transport is transport:
+                self._reset_gen += 1
+                self._transport = None
+                self._spec = None
+                self._initialized_epoch = None
+                should_advance_epoch = True
+        if should_advance_epoch and self._rendezvous is not None:
+            self._rendezvous.advance_epoch(conn_name)
+        try:
+            transport.shutdown(peer_dead=peer_dead)
+        except Exception:
+            pass
+
     def _ensure_initialized(self, options: Optional[ConnectionOptions] = None) -> None:
-        if self._transport is not None and self._transport.is_initialized:
-            return
+        with self._lock:
+            if self._transport is not None and self._transport.is_initialized:
+                return
+
+        # Serialize local init across concurrent queue threads without holding
+        # self._lock across blocking rendezvous/store/transport init so
+        # reset_on_failure cannot deadlock.
         with self._init_lock:
             with self._lock:
                 if self._closed:
                     raise RuntimeError(f"Connection {self._name!r} is closed.")
-            if self._spec is None:
+                if self._transport is not None and self._transport.is_initialized:
+                    return
+                start_gen = self._reset_gen
+                need_spec = self._spec is None
+                need_transport = self._transport is None
+                existing_spec = self._spec
+
+            if (
+                not need_spec
+                and self._rendezvous is not None
+                and existing_spec is not None
+            ):
+                current_epoch = (
+                    self._rendezvous.connection_manager.get_connection_epoch(
+                        existing_spec.name
+                    )
+                )
+                spec_stale = (
+                    existing_spec.epoch != 0 and current_epoch != existing_spec.epoch
+                ) or not self._rendezvous.spec_is_fresh(existing_spec)
+                if spec_stale:
+                    with self._lock:
+                        if self._spec is existing_spec:
+                            self._spec = None
+                            self._transport = None
+                            self._initialized_epoch = None
+                    need_spec = True
+                    need_transport = True
+
+            if need_spec:
                 if self._rendezvous is None:
                     raise RuntimeError(
                         f"Connection {self._name!r} has neither a ConnectionSpec nor a ClusterRendezvous."
                     )
-                spec = self._rendezvous.resolve_spec(self._name, self._worker_addresses)
-                self._bind_spec_and_transport(spec)
-            elif self._transport is None:
-                self._bind_spec_and_transport(self._spec)
+                resolved_spec = self._rendezvous.resolve_spec(
+                    self._name, self._worker_addresses
+                )
+                with self._lock:
+                    if self._closed:
+                        raise RuntimeError(f"Connection {self._name!r} is closed.")
+                    if self._reset_gen != start_gen:
+                        raise TransportError(
+                            f"Connection {self._name!r} was reset during spec resolution; retrying"
+                        )
+                    self._bind_spec_and_transport(resolved_spec)
+                    spec = self._spec
+                    transport = self._transport
+                    init_rank = self._rank
+            else:
+                with self._lock:
+                    if self._closed:
+                        raise RuntimeError(f"Connection {self._name!r} is closed.")
+                    if self._reset_gen != start_gen:
+                        raise TransportError(
+                            f"Connection {self._name!r} was reset before rendezvous; retrying"
+                        )
+                    if need_transport and existing_spec is not None:
+                        self._bind_spec_and_transport(existing_spec)
+                    spec = self._spec
+                    transport = self._transport
+                    init_rank = self._rank
 
-            assert self._spec is not None and self._transport is not None
-            if self._transport.is_initialized:
+            if spec is None or transport is None:
+                raise TransportError(
+                    f"Connection {self._name!r} was reset before rendezvous; retrying"
+                )
+            if transport.is_initialized:
                 return
             if self._rendezvous is None:
                 raise RuntimeError(
                     f"Standalone Connection {self._name!r} must be initialized with a dist.Store."
                 )
-            store = self._rendezvous.open_store(self._spec, self._rank, self._timeout)
-            self._transport.init(
-                store=store,
-                timeout=self._timeout,
-                options=options or self._default_options,
+
+            (
+                barrier_epoch,
+                store,
+                master_port,
+                rank0_published_master_port,
+            ) = self._rendezvous.prepare_rendezvous(
+                spec=spec,
+                rank=init_rank,
+                worker_addresses=self._worker_addresses,
+                on_stale_reset=self._clear_local_state,
             )
+            connect_timeout = self._rendezvous.connect_timeout
+            init_name = spec.name
+            init_pg_name = f"{init_name}@e{barrier_epoch}"
+
+            try:
+                store = self._rendezvous.connect_store(
+                    spec=spec,
+                    store=store,
+                    master_port=master_port,
+                    connect_timeout=connect_timeout,
+                )
+                transport.init(
+                    store=store,
+                    timeout=self._timeout,
+                    handshake_timeout=connect_timeout,
+                    pg_group_name=init_pg_name,
+                    options=options or self._default_options,
+                )
+            except TransportError:
+                self._reset_transport_for_rendezvous_retry(transport, init_name)
+                raise
+            except Exception as error:
+                self._reset_transport_for_rendezvous_retry(transport, init_name)
+                raise TransportError(
+                    f"Transport init for connection {init_name} failed: {error}"
+                ) from error
+            finally:
+                if rank0_published_master_port:
+                    self._rendezvous.reset_master_port(
+                        init_name, expected_port=master_port
+                    )
+
             with self._lock:
-                closed_during_init = self._closed
-            if closed_during_init:
-                self._transport.shutdown(peer_dead=True)
-                raise RuntimeError(f"Connection {self._name!r} was closed during init.")
+                orphaned = (
+                    self._closed
+                    or (self._reset_gen != start_gen)
+                    or (self._transport is not transport)
+                )
+                if not orphaned:
+                    self._initialized_epoch = barrier_epoch
+            if orphaned:
+                if self._rendezvous is not None and not self._closed:
+                    self._rendezvous.advance_epoch(
+                        init_name, expected_epoch=barrier_epoch
+                    )
+                try:
+                    transport.shutdown(peer_dead=True)
+                except Exception:
+                    pass
+                raise TransportError(
+                    f"Connection {init_name} was reset during initialization; retrying"
+                )
+
+            self._logger.debug(
+                f"Transport for connection {init_name} initialized at epoch {barrier_epoch}."
+            )
+
+    def _late_replay_handler(
+        self, queue_attr: str, index: int
+    ) -> Callable[[list[ConnectionWorkQueue.WorkQueueItem]], None]:
+        """Build the sink that replays one queue's late work after a reset."""
+
+        def replay(items: list[ConnectionWorkQueue.WorkQueueItem]) -> None:
+            with self._lock:
+                if self._closed:
+                    for work, _comm_id, _event in items:
+                        work._fail_done(
+                            RuntimeError(f"Connection {self._name!r} is closed.")
+                        )
+                    return
+                if self._reset_in_progress:
+                    self._pending_late_replays.setdefault(
+                        (queue_attr, index), []
+                    ).extend(items)
+                    return
+                work_queue = getattr(self, queue_attr)[index]
+                for work, comm_id, event in items:
+                    work_queue.enqueue_or_defer(work, comm_id, event)
+            self._logger.warning(
+                f"Replayed {len(items)} work item(s) onto {queue_attr}[{index}] of "
+                f"connection {self._name} after its thread left a stale operation"
+            )
+
+        return replay
+
+    @staticmethod
+    def _requeue_saved_work(
+        work_queues: list[ConnectionWorkQueue],
+        replay_batches: list[list[ConnectionWorkQueue.WorkQueueItem]],
+    ) -> None:
+        """Replay saved work items onto freshly created work queues."""
+        for work_queue, replay_items in zip(work_queues, replay_batches, strict=True):
+            for work, comm_id, event in replay_items:
+                work_queue.enqueue(work, comm_id, event)
+
+    def _async_retry_kwargs(
+        self,
+        action: str,
+        async_op: bool,
+        work_queue: Optional[ConnectionWorkQueue] = None,
+    ) -> dict[str, Any]:
+        """Build retry settings for cluster queue-backed async connection work."""
+        if not async_op or self._rendezvous is None:
+            return {}
+        worker = self._worker
+        conn_name = self._name
+        warn_interval = self._rendezvous.retry_warn_interval_s
+
+        def _self_dispatch_on_retry(_error: Exception, _retry_count: int) -> None:
+            if work_queue is not None:
+                work_queue.mark_retrying()
+            if worker is None:
+                return
+            self_dispatch = getattr(worker, "_self_dispatch_dead_peer_check", None)
+            if self_dispatch is None:
+                return
+            self_dispatch(conn_name)
+
+        return {
+            "should_retry": True,
+            "retry_msg": f"Connection {action} failed in {self._name}",
+            "retry_exception": TransportError,
+            "retry_time": 0.01,
+            "retry_warn_interval": warn_interval,
+            "on_retry": _self_dispatch_on_retry,
+        }
+
+    def abort_for_dead_peer(
+        self, _visited: Optional[set[int]] = None
+    ) -> list[Connection]:
+        """Unblock in-flight I/O and work-queue waits after peer death without taking ``_init_lock``.
+
+        Safe to invoke from ``Worker.on_concerned_worker_death`` before acquiring
+        ``Worker._comm_lock`` so blocked synchronous sends, receives, broadcasts,
+        or ``wait_idle`` calls abort promptly and release ``_comm_lock``. Leaves
+        ``self._spec`` intact so the subsequent locked reset still observes the
+        pinned incarnation.
+
+        Returns:
+            All :class:`Connection` instances aborted (``self`` plus any unique
+            sub-connections) so callers can recover surviving sub-connections.
+        """
+        visited = _visited if _visited is not None else set()
+        if id(self) in visited:
+            return []
+        visited.add(id(self))
+
+        with self._lock:
+            self._reset_gen += 1
+            dead_transport = self._transport
+            self._transport = None
+            queues = (
+                *self._send_work_queues,
+                *self._recv_work_queues,
+                *self._collective_work_queues,
+            )
+            sub_conns = list(self._ipc_sub_connections.values()) + [
+                sub for sub, _ in self._diff_dev_broadcast_sub_connections.values()
+            ]
+        for wq in queues:
+            wq.begin_shutdown()
+        if dead_transport is not None:
+            try:
+                dead_transport.shutdown(peer_dead=True)
+            except Exception:
+                pass
+        aborted: list[Connection] = [self]
+        for sub in sub_conns:
+            if sub is not self:
+                aborted.extend(sub.abort_for_dead_peer(_visited=visited))
+        return aborted
+
+    def reset_on_failure(
+        self, drain_timeout: float = 5.0, peer_dead: bool = False
+    ) -> None:
+        """Clean up local transport and queue state in place so this connection can rebuild.
+
+        Marks work queues shutting down, tears down a dead peer's transport first
+        so blocked socket I/O wakes immediately, joins queue threads (installing
+        late-replay sinks if any thread is still inside a C++ collective), resets
+        local metadata and sub-connections, and replays saved work onto fresh queues.
+        """
+        self._logger.debug(f"Resetting connection {self._name} on failure")
+
+        with self._lock:
+            self._reset_in_progress = True
+            old_send_queues = list(self._send_work_queues)
+            old_recv_queues = list(self._recv_work_queues)
+            old_coll_queues = list(self._collective_work_queues)
+            dead_transport = self._transport if peer_dead else None
+            if peer_dead:
+                self._transport = None
+
+        try:
+            send_threads = [wq.begin_shutdown() for wq in old_send_queues]
+            recv_threads = [wq.begin_shutdown() for wq in old_recv_queues]
+            coll_threads = [wq.begin_shutdown() for wq in old_coll_queues]
+
+            if dead_transport is not None:
+                # Close dead peer sockets/NCCL communicators before joining queue
+                # threads so blocked CPU recv/send calls wake up immediately.
+                try:
+                    dead_transport.shutdown(peer_dead=True)
+                except Exception:
+                    pass
+
+            send_replay_batches: list[list[ConnectionWorkQueue.WorkQueueItem]] = []
+            recv_replay_batches: list[list[ConnectionWorkQueue.WorkQueueItem]] = []
+            broadcast_replay_batches: list[list[ConnectionWorkQueue.WorkQueueItem]] = []
+
+            for i, (wq, thread) in enumerate(zip(old_send_queues, send_threads)):
+                done, items = wq.finish_shutdown(
+                    thread,
+                    timeout=drain_timeout,
+                    on_late_replay=self._late_replay_handler("_send_work_queues", i),
+                )
+                if not done:
+                    self._logger.warning(
+                        f"Send work queue {i} did not exit within {drain_timeout}s"
+                    )
+                send_replay_batches.append(items)
+
+            for i, (wq, thread) in enumerate(zip(old_recv_queues, recv_threads)):
+                done, items = wq.finish_shutdown(
+                    thread,
+                    timeout=drain_timeout,
+                    on_late_replay=self._late_replay_handler("_recv_work_queues", i),
+                )
+                if not done:
+                    self._logger.warning(
+                        f"Recv work queue {i} did not exit within {drain_timeout}s"
+                    )
+                recv_replay_batches.append(items)
+
+            for i, (wq, thread) in enumerate(zip(old_coll_queues, coll_threads)):
+                done, items = wq.finish_shutdown(
+                    thread,
+                    timeout=drain_timeout,
+                    on_late_replay=self._late_replay_handler(
+                        "_collective_work_queues", i
+                    ),
+                )
+                if not done:
+                    self._logger.warning(
+                        f"Collective work queue {i} did not exit within {drain_timeout}s"
+                    )
+                broadcast_replay_batches.append(items)
+
+            with self._lock:
+                self._reset_gen += 1
+                remaining_transport = self._transport
+                self._transport = None
+                self._spec = None
+                self._initialized_epoch = None
+                self._ipc_sub_connections.clear()
+                self._diff_dev_broadcast_sub_connections.clear()
+                if (
+                    remaining_transport is not None
+                    and remaining_transport.is_initialized
+                ):
+                    try:
+                        remaining_transport.shutdown(peer_dead=peer_dead)
+                    except Exception:
+                        pass
+                self._reset_work_queues()
+                for attr, batches in (
+                    ("_send_work_queues", send_replay_batches),
+                    ("_recv_work_queues", recv_replay_batches),
+                    ("_collective_work_queues", broadcast_replay_batches),
+                ):
+                    for idx, batch in enumerate(batches):
+                        buffered = self._pending_late_replays.pop((attr, idx), [])
+                        if buffered:
+                            batch.extend(buffered)
+                            batch.sort(key=lambda item: item[1])
+                self._requeue_saved_work(self._send_work_queues, send_replay_batches)
+                self._requeue_saved_work(self._recv_work_queues, recv_replay_batches)
+                self._requeue_saved_work(
+                    self._collective_work_queues, broadcast_replay_batches
+                )
+                self._reset_in_progress = False
+        except BaseException:
+            with self._lock:
+                self._reset_in_progress = False
+            raise
+
+        self._logger.debug(f"Connection {self._name} reset complete")
 
     def close(self, *, peer_dead: bool = False) -> None:
         """Tear down the underlying transport and close work queues idempotently."""
@@ -479,7 +1043,9 @@ class Connection:
             if self._closed:
                 return
             self._closed = True
+            self._reset_gen += 1
             transport = self._transport
+            self._transport = None
         # Shut down transport FIRST so blocked socket I/O wakes up work queue threads.
         if transport is not None:
             transport.shutdown(peer_dead=peer_dead)
@@ -520,6 +1086,10 @@ class Connection:
                     self._logger.error(
                         f"connection broadcast {comm_id} failed in {self._name}: {exc!r}"
                     )
+                    return
+                if isinstance(exc, TransportError):
+                    # Recoverable transport errors are retried by the caller or
+                    # work queue until connection reset; do not poison the direction.
                     return
                 if isinstance(exc, PeerCommunicationError):
                     self._logger.debug(
@@ -599,6 +1169,7 @@ class Connection:
         comm_id: int,
         src_rank: int,
         async_op: bool = False,
+        sync_ack: bool = False,
     ) -> Optional[AsyncWork]:
         assert self._transport is not None
         channel_id = comm_id % Connection.POOL_SIZE
@@ -608,6 +1179,7 @@ class Connection:
             channel_id=channel_id,
             src=src_rank,
             async_op=async_op,
+            sync_ack=sync_ack,
         )
         if async_op and raw_work is not None:
             coll_work = AsyncCollWork(raw_work)
@@ -928,6 +1500,7 @@ class Connection:
             )
             return None
 
+        work_queue = self._send_work_queues[send_comm_id % Connection.POOL_SIZE]
         send_work = AsyncFuncWork(
             partial(self._run_guarded, "send", self._atomic_send),
             object=object,
@@ -936,6 +1509,7 @@ class Connection:
             piggyback_payload=piggyback_payload,
             presplit=presplit,
             pass_self=True,
+            **self._async_retry_kwargs("send", async_op, work_queue),
         )
         self._watch_work(send_work, "send", send_comm_id)
 
@@ -950,7 +1524,6 @@ class Connection:
             send_event = platform.Event()
             send_event.record()
 
-        work_queue = self._send_work_queues[send_comm_id % Connection.POOL_SIZE]
         if async_op:
             work_queue.enqueue(send_work, send_comm_id, send_event)
             return send_work
@@ -975,15 +1548,16 @@ class Connection:
                 )
             return self._atomic_recv(None, comm_id=recv_comm_id, options=options)
 
+        work_queue = self._recv_work_queues[recv_comm_id % Connection.POOL_SIZE]
         recv_work = AsyncFuncWork(
             partial(self._run_guarded, "recv", self._atomic_recv),
             comm_id=recv_comm_id,
             options=options,
             pass_self=True,
+            **self._async_retry_kwargs("recv", async_op, work_queue),
         )
         self._watch_work(recv_work, "recv", recv_comm_id)
 
-        work_queue = self._recv_work_queues[recv_comm_id % Connection.POOL_SIZE]
         if async_op:
             work_queue.enqueue(recv_work, recv_comm_id)
             return recv_work
@@ -1014,12 +1588,14 @@ class Connection:
             )
             return None
 
+        work_queue = self._send_work_queues[send_comm_id % Connection.POOL_SIZE]
         send_work = AsyncFuncWork(
             partial(self._run_guarded, "send", self._atomic_send_tensor),
             tensor=tensor,
             comm_id=send_comm_id,
             options=options,
             pass_self=True,
+            **self._async_retry_kwargs("send_tensor", async_op, work_queue),
         )
         self._watch_work(send_work, "send", send_comm_id)
 
@@ -1029,7 +1605,6 @@ class Connection:
             send_event = platform.Event()
             send_event.record()
 
-        work_queue = self._send_work_queues[send_comm_id % Connection.POOL_SIZE]
         if async_op:
             work_queue.enqueue(send_work, send_comm_id, send_event)
             return send_work
@@ -1061,16 +1636,17 @@ class Connection:
             )
             return None
 
+        work_queue = self._recv_work_queues[recv_comm_id % Connection.POOL_SIZE]
         recv_work = AsyncFuncWork(
             partial(self._run_guarded, "recv", self._atomic_recv_tensor),
             tensor=tensor,
             comm_id=recv_comm_id,
             options=options,
             pass_self=True,
+            **self._async_retry_kwargs("recv_tensor", async_op, work_queue),
         )
         self._watch_work(recv_work, "recv", recv_comm_id)
 
-        work_queue = self._recv_work_queues[recv_comm_id % Connection.POOL_SIZE]
         if async_op:
             work_queue.enqueue(recv_work, recv_comm_id)
             return recv_work
@@ -1114,10 +1690,19 @@ class Connection:
                     header["pb"] = piggyback_payload
                 if compression_meta is not None:
                     header["comp"] = compression_meta
-                self._send_meta_bytes(header, comm_id)
+                self._send_meta_bytes(
+                    header,
+                    comm_id,
+                    sync_ack=self._require_delivery_ack and not is_cpu,
+                )
                 with self._track_payload_time(work):
                     if is_cpu:
-                        self._send_raw(wire_tensors[0], self.CPU, comm_id)
+                        self._send_raw(
+                            wire_tensors[0],
+                            self.CPU,
+                            comm_id,
+                            sync_ack=self._require_delivery_ack,
+                        )
                     else:
                         self._send_accel_tensors([object], comm_id)
             finally:
@@ -1157,10 +1742,23 @@ class Connection:
                 header["pb"] = piggyback_payload
             if compression_meta is not None:
                 header["comp"] = compression_meta
-            self._send_meta_bytes(header, comm_id)
+            ack_on_header = self._require_delivery_ack and (
+                not wire_cpu or bool(accel_tensors)
+            )
+            self._send_meta_bytes(header, comm_id, sync_ack=ack_on_header)
             with self._track_payload_time(work):
-                for tensor in wire_cpu:
-                    self._send_raw(tensor, self.CPU, comm_id)
+                last_cpu_idx = len(wire_cpu) - 1
+                for idx, tensor in enumerate(wire_cpu):
+                    self._send_raw(
+                        tensor,
+                        self.CPU,
+                        comm_id,
+                        sync_ack=(
+                            self._require_delivery_ack
+                            and not ack_on_header
+                            and idx == last_cpu_idx
+                        ),
+                    )
                 if accel_tensors:
                     self._send_accel_tensors(accel_tensors, comm_id)
         finally:
@@ -1266,7 +1864,12 @@ class Connection:
         self._wait_for_net_emulation(tensor)
         with self._track_payload_time(work):
             if tensor.is_cpu:
-                self._send_raw(tensor, self.CPU, comm_id)
+                self._send_raw(
+                    tensor,
+                    self.CPU,
+                    comm_id,
+                    sync_ack=self._require_delivery_ack,
+                )
                 return
             self._send_accel_tensors([tensor], comm_id)
 
@@ -1291,8 +1894,14 @@ class Connection:
     def _send_accel_tensors(self, tensors: list[torch.Tensor], comm_id: int) -> None:
         assert self._transport is not None
         if not self._transport.has_accel_ccl and not self._can_use_ipc_with_peer():
-            for t in tensors:
-                self._send_raw(t, self._accel_device_type(), comm_id)
+            last_idx = len(tensors) - 1
+            for idx, t in enumerate(tensors):
+                self._send_raw(
+                    t,
+                    self._accel_device_type(),
+                    comm_id,
+                    sync_ack=self._require_delivery_ack and idx == last_idx,
+                )
             return
 
         rel = self._check_same_device_with_peer()
@@ -1303,8 +1912,15 @@ class Connection:
             self._send_accel_list_uncertain(tensors, comm_id)
             return
         accel_dev = self._accel_device_type()
-        for t in tensors:
-            self._send_raw(t, accel_dev, comm_id)
+        need_cpu_ack = self._require_delivery_ack and not self._transport.has_accel_ccl
+        last_idx = len(tensors) - 1
+        for idx, t in enumerate(tensors):
+            self._send_raw(
+                t,
+                accel_dev,
+                comm_id,
+                sync_ack=need_cpu_ack and idx == last_idx,
+            )
 
     def _recv_accel_tensors(
         self,
@@ -1384,13 +2000,20 @@ class Connection:
         out_tensors: Optional[list[torch.Tensor]] = None,
     ) -> list[torch.Tensor]:
         handles = self._recv_meta_bytes(comm_id)
-        if out_tensors is not None:
-            results = [
-                AccelPlane.unpack_ipc_tensor(h, dst.device, out=dst)
-                for h, dst in zip(handles, out_tensors)
-            ]
-        else:
-            results = [AccelPlane.unpack_ipc_tensor(h, target_device) for h in handles]
+        try:
+            if out_tensors is not None:
+                results = [
+                    AccelPlane.unpack_ipc_tensor(h, dst.device, out=dst)
+                    for h, dst in zip(handles, out_tensors)
+                ]
+            else:
+                results = [
+                    AccelPlane.unpack_ipc_tensor(h, target_device) for h in handles
+                ]
+        except RuntimeError as exc:
+            raise TransportError(
+                f"CUDA IPC receive failed on connection {self._name}: {exc}"
+            ) from exc
         self._recv_meta_bytes(comm_id)
         AccelPlane.ipc_collect(target_device)
         return results
@@ -1407,9 +2030,19 @@ class Connection:
         if ipc_tensors:
             self._send_accel_list_via_ipc(ipc_tensors, comm_id)
         if ccl_tensors:
+            assert self._transport is not None
             accel_dev = self._accel_device_type()
-            for t in ccl_tensors:
-                self._send_raw(t, accel_dev, comm_id)
+            need_cpu_ack = (
+                self._require_delivery_ack and not self._transport.has_accel_ccl
+            )
+            last_idx = len(ccl_tensors) - 1
+            for idx, t in enumerate(ccl_tensors):
+                self._send_raw(
+                    t,
+                    accel_dev,
+                    comm_id,
+                    sync_ack=need_cpu_ack and idx == last_idx,
+                )
 
     def _recv_accel_list_uncertain(
         self,
@@ -1495,6 +2128,9 @@ class Connection:
                 options=options,
             )
 
+        work_queue = self._collective_work_queues[
+            broadcast_comm_id % Connection.POOL_SIZE
+        ]
         broadcast_work = AsyncFuncWork(
             self._atomic_broadcast,
             object=object,
@@ -1503,6 +2139,7 @@ class Connection:
             current_device=current_device,
             options=options,
             pass_self=True,
+            **self._async_retry_kwargs("broadcast", async_op, work_queue),
         )
         self._watch_work(broadcast_work, None, broadcast_comm_id)
 
@@ -1511,9 +2148,6 @@ class Connection:
             broadcast_event = platform.Event()
             broadcast_event.record()
 
-        work_queue = self._collective_work_queues[
-            broadcast_comm_id % Connection.POOL_SIZE
-        ]
         if async_op:
             work_queue.enqueue(broadcast_work, broadcast_comm_id, broadcast_event)
             return broadcast_work
@@ -1530,14 +2164,26 @@ class Connection:
                 dtype=torch.uint8,
             )
             size_tensor.fill_(raw_tensor.numel())
-        self._broadcast_raw(size_tensor, self.CPU, comm_id, src_rank)
+        self._broadcast_raw(
+            size_tensor,
+            self.CPU,
+            comm_id,
+            src_rank,
+            sync_ack=self._require_delivery_ack,
+        )
         nbytes = int(size_tensor.item())
         payload_tensor = (
             raw_tensor
             if self._rank == src_rank
             else torch.empty(nbytes, dtype=torch.uint8, device="cpu")
         )
-        self._broadcast_raw(payload_tensor, self.CPU, comm_id, src_rank)
+        self._broadcast_raw(
+            payload_tensor,
+            self.CPU,
+            comm_id,
+            src_rank,
+            sync_ack=self._require_delivery_ack,
+        )
         if self._rank == src_rank:
             return obj
         return self._decode_meta(memoryview(payload_tensor.numpy()).cast("B"))
@@ -1699,15 +2345,17 @@ class Connection:
             with self._track_payload_time(work):
                 if self._rank == src_rank:
                     pending: list[AsyncWork] = []
+                    last_idx = len(broadcast_tensors) - 1
                     for r in receivers:
                         sub = self._get_or_create_sub_connection(src_rank, r)
                         sub._ensure_initialized(options=options)
-                        for t in broadcast_tensors:
+                        for idx, t in enumerate(broadcast_tensors):
                             h = sub._send_raw(
                                 t,
                                 self.CPU,
                                 next(sub._send_comm_id_iter),
                                 async_op=True,
+                                sync_ack=sub._require_delivery_ack and idx == last_idx,
                             )
                             if h is not None:
                                 pending.append(h)
@@ -1752,12 +2400,22 @@ class Connection:
         )
         with self._track_payload_time(work):
             if not definitely_same and not uncertain and not diff_dev_ipc_recv:
+                assert self._transport is not None
+                cpu_plane_indices = [
+                    i
+                    for i in range(len(broadcast_tensors))
+                    if cpu_tensor_mask[i] or not self._transport.has_accel_ccl
+                ]
+                last_cpu_plane_idx = cpu_plane_indices[-1] if cpu_plane_indices else -1
                 for idx, tensor in enumerate(broadcast_tensors):
                     self._broadcast_raw(
                         tensor,
                         self.CPU if cpu_tensor_mask[idx] else accel_dev,
                         comm_id,
                         src_rank,
+                        sync_ack=(
+                            self._require_delivery_ack and idx == last_cpu_plane_idx
+                        ),
                     )
                 return broadcast_tensors
 
@@ -1789,8 +2447,17 @@ class Connection:
                     )
                     sub._ensure_initialized(options=options)
                     sub_cid = next(sub._broadcast_comm_id_iter)
-                    for t in accel_tensors:
-                        sub._broadcast_raw(t, accel_dev, sub_cid, sub_src)
+                    last_accel_idx = len(accel_tensors) - 1
+                    for idx, t in enumerate(accel_tensors):
+                        sub._broadcast_raw(
+                            t,
+                            accel_dev,
+                            sub_cid,
+                            sub_src,
+                            sync_ack=(
+                                sub._require_delivery_ack and idx == last_accel_idx
+                            ),
+                        )
             elif self._rank in definitely_same:
                 sub = self._get_or_create_sub_connection(src_rank, self._rank)
                 sub._ensure_initialized(options=options)
@@ -1831,9 +2498,17 @@ class Connection:
                 )
                 self._fill_accel_slots(broadcast_tensors, cpu_tensor_mask, received)
 
+            cpu_indices = [i for i, is_cpu in enumerate(cpu_tensor_mask) if is_cpu]
+            last_cpu_idx = cpu_indices[-1] if cpu_indices else -1
             for idx, tensor in enumerate(broadcast_tensors):
                 if cpu_tensor_mask[idx]:
-                    self._broadcast_raw(tensor, self.CPU, comm_id, src_rank)
+                    self._broadcast_raw(
+                        tensor,
+                        self.CPU,
+                        comm_id,
+                        src_rank,
+                        sync_ack=self._require_delivery_ack and idx == last_cpu_idx,
+                    )
 
         return broadcast_tensors
 
@@ -1902,9 +2577,10 @@ class Connection:
             assert self._spec is not None and self._sub_connection_factory is not None
             src_addr = self._spec.peers[src_rank].address
             dst_addr = self._spec.peers[dst_rank].address
-            self._ipc_sub_connections[key] = self._sub_connection_factory(
-                sorted([src_addr, dst_addr])
-            )
+            sub_conn = self._sub_connection_factory(sorted([src_addr, dst_addr]))
+            if sub_conn is self:
+                return self
+            self._ipc_sub_connections[key] = sub_conn
         return self._ipc_sub_connections[key]
 
     def _get_or_create_diff_dev_sub_connection(
@@ -1917,6 +2593,8 @@ class Connection:
             sub_addrs = sorted([src_addr, *diff_addrs])
             sub_src = sub_addrs.index(src_addr)
             sub_conn = self._sub_connection_factory(sub_addrs)
+            if sub_conn is self:
+                return self, sub_src
             self._diff_dev_broadcast_sub_connections[src_rank] = (sub_conn, sub_src)
         return self._diff_dev_broadcast_sub_connections[src_rank]
 
@@ -1959,7 +2637,11 @@ class Connection:
     ) -> list[torch.Tensor]:
         assert self._spec is not None
         receivers = [i for i in range(self._spec.world_size) if i != src_rank]
-        accel_dev = self._accel_device_type()
+        accel_dev = (
+            self.CPU
+            if (self._rank != src_rank and not self._has_local_accelerator())
+            else self._accel_device_type()
+        )
 
         def _dev(idx: int) -> str:
             return self.CPU if cpu_tensor_mask[idx] else accel_dev
@@ -1983,10 +2665,16 @@ class Connection:
             sub._ensure_initialized(options=options)
             fanout_conns[self._rank] = sub
 
+        last_idx = len(broadcast_tensors) - 1
         if self._rank == src_rank:
             assert hop_conn is not None
             for idx, tensor in enumerate(broadcast_tensors):
-                hop_conn._send_raw(tensor, _dev(idx), next(hop_conn._send_comm_id_iter))
+                hop_conn._send_raw(
+                    tensor,
+                    _dev(idx),
+                    next(hop_conn._send_comm_id_iter),
+                    sync_ack=hop_conn._require_delivery_ack and idx == last_idx,
+                )
         elif self._rank == first_receiver:
             assert hop_conn is not None
             prev_works: list[AsyncWork] = []
@@ -2002,6 +2690,7 @@ class Connection:
                         _dev(idx),
                         next(sub._send_comm_id_iter),
                         async_op=True,
+                        sync_ack=sub._require_delivery_ack and idx == last_idx,
                     )
                     if w is not None:
                         prev_works.append(w)

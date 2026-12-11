@@ -398,6 +398,17 @@ class AcceleratorUtil:
         return AcceleratorType.NO_ACCEL
 
     @staticmethod
+    def get_accelerator_model(accelerator_type: AcceleratorType) -> Optional[str]:
+        """Get the accelerator model string for ``accelerator_type``, or ``None``."""
+        if accelerator_type == AcceleratorType.NO_ACCEL:
+            return None
+        if accelerator_type in AcceleratorManager.manager_register:
+            return AcceleratorManager.manager_register[
+                accelerator_type
+            ].get_accelerator_model()
+        raise ValueError(f"Unsupported accelerator type: {accelerator_type}")
+
+    @staticmethod
     def get_accelerator_env_var(
         accelerator_type: AcceleratorType, visible_accelerators: list[str]
     ) -> dict[str, str]:

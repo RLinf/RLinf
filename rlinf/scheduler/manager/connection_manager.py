@@ -12,42 +12,51 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Global cluster manager for connection specifications and HTTP endpoint discovery."""
+"""Global cluster manager for connection specifications, epochs, barriers, and HTTP discovery."""
 
+import dataclasses
 from typing import Optional
 
 from ..connection.spec import ConnectionSpec
 from .manager import Manager
+from .worker_manager import WorkerAddress
 
 
 class ConnectionManager(Manager):
-    """Global Ray manager storing :class:`ConnectionSpec` metadata and HTTP endpoints."""
+    """Global Ray manager storing :class:`ConnectionSpec` metadata, epochs, barriers, and HTTP endpoints."""
 
     MANAGER_NAME = "ConnectionManager"
 
     def __init__(self) -> None:
         """Initialize the ConnectionManager."""
+        super().__init__()
         self._name_spec_map: dict[str, ConnectionSpec] = {}
         self._epochs: dict[str, int] = {}
+        self._master_port_epochs: dict[str, int] = {}
+        self._barrier_members: dict[tuple[str, int], set[str]] = {}
         self._http_endpoints: dict[str, str] = {}
 
     def register_connection(self, spec: ConnectionSpec) -> ConnectionSpec:
-        """Register a :class:`ConnectionSpec` by name with a monotonic epoch.
+        """Create or overwrite a :class:`ConnectionSpec` by name with a monotonic epoch.
 
-        Raises:
-            ValueError: If a different configuration is already registered under
-                ``spec.name``.
+        Overwriting an existing entry whose membership or incarnations changed
+        (or that still carries stale barrier state) advances the connection epoch
+        and clears all barrier members so in-flight rendezvous retry cleanly.
         """
-        existing = self._name_spec_map.get(spec.name)
-        if existing is not None and not spec.same_configuration(existing):
-            raise ValueError(
-                f"Connection {spec.name!r} already exists with a different "
-                f"configuration: old={existing}, new={spec}."
-            )
-        epoch = self._epochs.get(spec.name, 0) + 1
-        self._epochs[spec.name] = epoch
-        spec.epoch = epoch
-        self._name_spec_map[spec.name] = spec
+        name = spec.name
+        existing = self._name_spec_map.get(name)
+        current_epoch = self._epochs.setdefault(name, 0)
+        has_stale_barrier = (name, current_epoch) in self._barrier_members
+        self._name_spec_map[name] = spec
+        if (
+            existing is None
+            or not spec.same_configuration(existing)
+            or has_stale_barrier
+        ):
+            current_epoch = self.advance_connection_epoch(name)
+        elif spec.master_port is None:
+            self._master_port_epochs.pop(name, None)
+        spec.epoch = current_epoch
         return spec
 
     def get_connection(self, name: str) -> Optional[ConnectionSpec]:
@@ -55,31 +64,161 @@ class ConnectionManager(Manager):
         return self._name_spec_map.get(name)
 
     def get_connection_epoch(self, name: str) -> int:
-        """Return the latest epoch assigned to connection ``name`` (0 if unseen)."""
+        """Return the latest reconnect epoch assigned to connection ``name`` (0 if unseen)."""
         return self._epochs.get(name, 0)
 
-    def unregister_connection(self, name: str) -> None:
-        """Remove a registered connection entry if present."""
-        self._name_spec_map.pop(name, None)
+    def advance_connection_epoch(
+        self,
+        name: str,
+        expected_epoch: Optional[int] = None,
+    ) -> int:
+        """Advance reconnect epoch for ``name`` and clear all of its barrier and port state.
 
-    def set_master_port(self, name: str, master_port: int) -> None:
+        When ``expected_epoch`` is supplied, only advances if the current epoch
+        still matches so a lagging peer cannot bump a newer epoch.
+        """
+        current_epoch = self._epochs.get(name, 0)
+        if expected_epoch is not None and current_epoch != expected_epoch:
+            return current_epoch
+        new_epoch = current_epoch + 1
+        self._epochs[name] = new_epoch
+        self._master_port_epochs.pop(name, None)
+        spec = self._name_spec_map.get(name)
+        if spec is not None:
+            self._name_spec_map[name] = dataclasses.replace(
+                spec, epoch=new_epoch, master_port=None
+            )
+        for key in list(self._barrier_members.keys()):
+            if key[0] == name:
+                self._barrier_members.pop(key, None)
+        return new_epoch
+
+    def join_connection_barrier(self, name: str, epoch: int, worker_name: str) -> int:
+        """Join a reconnect barrier for ``(name, epoch)`` and return joined member count."""
+        members = self._barrier_members.setdefault((name, epoch), set())
+        members.add(worker_name)
+        return len(members)
+
+    def get_connection_barrier_count(self, name: str, epoch: int) -> int:
+        """Return the number of joined workers for reconnect barrier ``(name, epoch)``."""
+        return len(self._barrier_members.get((name, epoch), set()))
+
+    def unregister_connection(self, name: str) -> None:
+        """Remove a registered connection, advance its epoch, and clear its barriers."""
+        self._name_spec_map.pop(name, None)
+        self.advance_connection_epoch(name)
+
+    def unregister_connection_if_stale(
+        self,
+        name: str,
+        dead_worker_address: WorkerAddress,
+        dead_unique_id: str,
+    ) -> bool:
+        """Atomically unregister ``name`` only if it still references the dead incarnation.
+
+        Avoids the TOCTOU race where a replacement worker has already registered
+        a fresh :class:`ConnectionSpec` under the same name.
+        """
+        spec = self._name_spec_map.get(name)
+        if spec is None:
+            return False
+
+        dead_name = dead_worker_address.get_name()
+        matched = next(
+            (
+                peer
+                for peer in spec.peers
+                if peer.address == dead_worker_address or peer.name == dead_name
+            ),
+            None,
+        )
+        if matched is None:
+            return False
+
+        if matched.unique_id and matched.unique_id != dead_unique_id:
+            return False
+
+        self.unregister_connection(name)
+        return True
+
+    def unregister_connections_by_worker_group(self, worker_group_name: str) -> int:
+        """Remove all connections containing any peer from ``worker_group_name``."""
+        removed = 0
+        for name in list(self._name_spec_map.keys()):
+            spec = self._name_spec_map[name]
+            if any(
+                peer.address is not None
+                and peer.address.root_group_name == worker_group_name
+                for peer in spec.peers
+            ):
+                self.unregister_connection(name)
+                removed += 1
+        return removed
+
+    def get_related_worker_groups(self, worker_group_name: str) -> list[str]:
+        """Return sorted worker group names sharing a connection with ``worker_group_name``."""
+        related: set[str] = set()
+        for spec in self._name_spec_map.values():
+            contains_target = any(
+                peer.address is not None
+                and peer.address.root_group_name == worker_group_name
+                for peer in spec.peers
+            )
+            if contains_target:
+                related.update(
+                    peer.address.root_group_name
+                    for peer in spec.peers
+                    if peer.address is not None
+                )
+        return sorted(related)
+
+    def set_master_port(
+        self,
+        name: str,
+        master_port: int,
+        epoch: Optional[int] = None,
+    ) -> None:
         """Publish the bound ``TCPStore`` master port for connection ``name``."""
         spec = self._name_spec_map.get(name)
         if spec is None:
             raise ValueError(f"Connection {name!r} does not exist.")
+        current_epoch = self._epochs.get(name, 0)
+        if epoch is not None and current_epoch != epoch:
+            raise ValueError(
+                f"Connection {name!r} epoch mismatch when setting master port "
+                f"(expected {epoch}, current {current_epoch})."
+            )
         spec.master_port = master_port
+        self._master_port_epochs[name] = current_epoch if epoch is None else epoch
 
-    def get_master_port(self, name: str) -> Optional[int]:
+    def get_master_port(
+        self,
+        name: str,
+        expected_epoch: Optional[int] = None,
+    ) -> Optional[int]:
         """Return the published master port for connection ``name``, or ``None``."""
         spec = self._name_spec_map.get(name)
-        return spec.master_port if spec is not None else None
+        if spec is None or spec.master_port is None:
+            return None
+        if (
+            expected_epoch is not None
+            and self._master_port_epochs.get(name) != expected_epoch
+        ):
+            return None
+        return spec.master_port
 
-    def reset_master_port(self, name: str) -> None:
-        """Clear the published master port for connection ``name``."""
+    def reset_master_port(self, name: str, expected_port: Optional[int] = None) -> None:
+        """Clear the published master port for connection ``name`` if present.
+
+        When ``expected_port`` is provided, only clears the stored port if it
+        still matches so late cleanup cannot wipe a port published by a newer epoch.
+        """
         spec = self._name_spec_map.get(name)
-        if spec is None:
-            raise ValueError(f"Connection {name!r} does not exist.")
-        spec.master_port = None
+        if spec is not None and (
+            expected_port is None or spec.master_port == expected_port
+        ):
+            spec.master_port = None
+            self._master_port_epochs.pop(name, None)
 
     def register_http_endpoint(self, name: str, url: str) -> None:
         """Register a named worker HTTP server URL for cluster-wide discovery."""

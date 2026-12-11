@@ -123,6 +123,12 @@ class Transport:
         return self._is_initialized
 
     @property
+    def is_broken(self) -> bool:
+        """Return whether the underlying CPU transport has permanently failed sockets."""
+        cpu_plane = self._cpu_plane
+        return cpu_plane is not None and cpu_plane.is_broken
+
+    @property
     def has_accel_ccl(self) -> bool:
         """Return whether direct multi-rank accelerator CCL is available."""
         return not self._no_accel_ccl
@@ -152,10 +158,13 @@ class Transport:
         store: dist.Store,
         timeout: timedelta,
         handshake_timeout: timedelta | None = None,
+        pg_group_name: str | None = None,
         options: ConnectionOptions | None = None,
     ) -> None:
         """Initialize the CPU plane immediately and arm lazy accelerator CCL init."""
-        store.set_timeout(handshake_timeout or timeout)
+        effective_name = pg_group_name or self._group_name
+        connect_timeout = handshake_timeout or timeout
+        store.set_timeout(connect_timeout)
         self._store = store
         advertised_ip = (
             self._spec.peers[self._rank].ip
@@ -163,14 +172,15 @@ class Transport:
             else None
         )
         local_ip = SocketStreamIO.resolve_local_ip(advertised_ip)
-        cpu_store = dist.PrefixStore(f"rlinf_cpu_{self._group_name}", store)
+        cpu_store = dist.PrefixStore(f"rlinf_cpu_{effective_name}", store)
         self._cpu_plane = CPUTensorGroup(
             store=cpu_store,
             rank=self._rank,
             world_size=self._world_size,
             num_channels=self._num_channels,
-            group_name=self._group_name,
+            group_name=effective_name,
             timeout=timeout,
+            connect_timeout_s=connect_timeout.total_seconds(),
             local_ip=local_ip,
             logger=self._logger,
         )
@@ -180,11 +190,12 @@ class Transport:
             rank=self._rank,
             world_size=self._world_size,
             num_channels=self._num_channels,
-            group_name=self._group_name,
+            group_name=effective_name,
             accel_type=self._accel_type,
             ccl_backend=self._accel_ccl_backend,
             store=store,
             timeout=timeout,
+            handshake_timeout=handshake_timeout,
             options=options or self._spec.options,
             logger=self._logger,
         )
@@ -314,6 +325,7 @@ class Transport:
         channel_id: int,
         src: int,
         async_op: bool = False,
+        sync_ack: bool = False,
     ) -> tuple[Any, torch.Tensor]:
         """Broadcast ``tensor`` from ``src`` over the CPU or accelerator plane."""
         self._validate_channel(channel_id)
@@ -342,6 +354,7 @@ class Transport:
                 broadcast_tensor,
                 src=src,
                 async_op=async_op,
+                sync_ack=sync_ack,
             )
         except Exception as exc:
             raise TransportError(

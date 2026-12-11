@@ -12,24 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Ray-cluster rendezvous for negotiating :class:`ConnectionSpec` and ``TCPStore``.
+"""Ray-cluster rendezvous for negotiating :class:`ConnectionSpec`, epochs, and ``TCPStore``.
 
 Symmetric counterpart to :mod:`.http` (which negotiates 2-rank connections over
-HTTP): :class:`ClusterRendezvous` resolves N-rank worker membership and master
-ports through :class:`ConnectionManager` and :class:`WorkerManager`.
+HTTP): :class:`ClusterRendezvous` resolves N-rank worker membership, liveness,
+epoch barriers, and master ports through :class:`ConnectionManager` and
+:class:`WorkerManager`.
 """
 
 from __future__ import annotations
 
-import contextlib
 import time
+from collections.abc import Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING, Optional
 
 import torch.distributed as dist
+from ray.exceptions import GetTimeoutError
 
 from ..cluster import Cluster
 from ..manager import ConnectionManager, WorkerInfo
+from ..transport import TransportError
+from .connection import Connection
 from .spec import ConnectionSpec, PeerSpec
 
 if TYPE_CHECKING:
@@ -37,7 +41,10 @@ if TYPE_CHECKING:
 
 
 class ClusterRendezvous:
-    """Negotiate N-rank :class:`ConnectionSpec` and ``TCPStore`` via Ray managers."""
+    """Negotiate N-rank :class:`ConnectionSpec`, epochs, and ``TCPStore`` via Ray managers."""
+
+    # Poll interval (in 1 ms iterations) between rendezvous abort checks.
+    RENDEZVOUS_ABORT_CHECK_INTERVAL: int = 100
 
     def __init__(self, cur_worker: Worker) -> None:
         """Bind rendezvous to ``cur_worker`` and its Ray manager proxies."""
@@ -45,6 +52,7 @@ class ClusterRendezvous:
         self._conn_manager = ConnectionManager.get_proxy()
         self._worker_manager = cur_worker.manager_proxy
         self._cur_worker_address = cur_worker.worker_address
+        self._name_conn_map: dict[str, Connection] = {}
         self._logger = cur_worker._logger
 
     @property
@@ -52,26 +60,121 @@ class ClusterRendezvous:
         """Return the Ray proxy to the global :class:`ConnectionManager`."""
         return self._conn_manager
 
+    @property
+    def connect_timeout(self) -> timedelta:
+        """Return the bounded rendezvous connect timeout."""
+        return timedelta(seconds=Cluster.GROUP_RENDEZVOUS_CONNECT_TIMEOUT_S)
+
+    @property
+    def retry_warn_interval_s(self) -> float:
+        """Return the warning cadence for retried async operations."""
+        return Cluster.COLLECTIVE_RETRY_WARN_INTERVAL_S
+
     @staticmethod
     def default_name(workers: list[WorkerAddress]) -> str:
         """Return the deterministic connection name for an ordered worker list."""
         return "cg-" + "-".join(worker.get_name() for worker in workers)
 
+    def create_connection(
+        self,
+        worker_addresses: list[WorkerAddress],
+        name: Optional[str] = None,
+        force_recreate: bool = False,
+    ) -> Connection:
+        """Return or lazily create a cluster :class:`Connection` and watch its peers."""
+        conn_name = name or self.default_name(worker_addresses)
+        if conn_name in self._name_conn_map and not force_recreate:
+            return self._name_conn_map[conn_name]
+
+        if force_recreate:
+            self._name_conn_map.pop(conn_name, None)
+
+        spec = self.get_existing_spec(conn_name)
+        conn = Connection.from_rendezvous(
+            spec=spec,
+            rendezvous=self,
+            name=conn_name,
+            worker_addresses=worker_addresses,
+            cur_worker_address=self._cur_worker_address,
+            worker=self._worker,
+            sub_connection_factory=self.create_connection,
+        )
+        self._name_conn_map[conn_name] = conn
+
+        concerned_workers = [
+            addr for addr in worker_addresses if addr != self._cur_worker_address
+        ]
+        if concerned_workers:
+            self._worker_manager.register_concerned_workers(
+                watcher_worker=self._cur_worker_address,
+                concerned_workers=concerned_workers,
+            )
+        return conn
+
+    def get_local_connection(self, name: str) -> Optional[Connection]:
+        """Return a cached local :class:`Connection` by name, or ``None``."""
+        return self._name_conn_map.get(name)
+
+    def reset_local_connection(self, name: str, *, peer_dead: bool = False) -> None:
+        """Reset one local connection in place so concurrent callers never split-brain."""
+        conn = self._name_conn_map.get(name)
+        if conn is not None:
+            conn.reset_on_failure(peer_dead=peer_dead)
+
+    def reset_all_local_connections(self, *, peer_dead: bool = False) -> None:
+        """Reset every cached local connection in place."""
+        for conn in list(self._name_conn_map.values()):
+            if conn is not None:
+                conn.reset_on_failure(peer_dead=peer_dead)
+
+    def close_all_local_connections(self, *, peer_dead: bool = True) -> None:
+        """Permanently close and remove every cached local connection on worker shutdown."""
+        conns = list(self._name_conn_map.values())
+        self._name_conn_map.clear()
+        for conn in conns:
+            if conn is not None:
+                conn.close(peer_dead=peer_dead)
+
+    def spec_is_fresh(self, spec: ConnectionSpec) -> bool:
+        """Return whether every peer recorded in ``spec`` is alive with matching ``unique_id``."""
+        for peer in spec.peers:
+            if peer.address is None:
+                continue
+            try:
+                current = self._worker_manager.get_worker_info(
+                    peer.address,
+                    _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,
+                )
+            except GetTimeoutError:
+                return False
+            if current is None or not current.alive:
+                return False
+            if (
+                current.unique_id is not None
+                and peer.unique_id is not None
+                and current.unique_id != peer.unique_id
+            ):
+                return False
+        return True
+
     def get_existing_spec(self, name: str) -> Optional[ConnectionSpec]:
-        """Return an already-registered :class:`ConnectionSpec`, or ``None``."""
-        return self._conn_manager.get_connection(name)
+        """Return an already-registered fresh :class:`ConnectionSpec`, or ``None``."""
+        spec = self._conn_manager.get_connection(name)
+        if spec is not None and not self.spec_is_fresh(spec):
+            return None
+        return spec
 
     def resolve_spec(
         self,
         name: str,
         worker_addresses: list[WorkerAddress],
     ) -> ConnectionSpec:
-        """Resolve or register a :class:`ConnectionSpec` for ``worker_addresses``.
+        """Resolve or register a fresh :class:`ConnectionSpec` for ``worker_addresses``.
 
         Rank 0 gathers live :class:`WorkerInfo` records and registers the spec in
-        :class:`ConnectionManager`; non-master ranks wait until the spec appears.
+        :class:`ConnectionManager`; non-master ranks wait until a fresh spec appears.
         """
-        existing = self._conn_manager.get_connection(name)
+        existing = self.get_existing_spec(name)
         if existing is not None:
             return existing
 
@@ -98,80 +201,271 @@ class ClusterRendezvous:
         )
         return spec
 
-    def open_store(
+    def raise_if_rendezvous_should_abort(
+        self,
+        spec: ConnectionSpec,
+        barrier_epoch: int,
+        worker_addresses: list[WorkerAddress],
+        on_stale_reset: Callable[[], None],
+    ) -> None:
+        """Abort rendezvous loops on epoch advance, peer death, or peer incarnation change."""
+        current_epoch = self._conn_manager.get_connection_epoch(spec.name)
+        if current_epoch != barrier_epoch:
+            on_stale_reset()
+            raise TransportError(
+                f"Connection {spec.name} was reset during rendezvous "
+                f"(epoch {barrier_epoch} -> {current_epoch})"
+            )
+
+        for address in worker_addresses:
+            if address == self._cur_worker_address:
+                continue
+            info = self._worker_manager.get_worker_info(address)
+            if info is None or not info.alive:
+                raise TransportError(
+                    f"Peer {address.get_name()} became unreachable during "
+                    f"rendezvous of connection {spec.name}"
+                )
+            recorded = next(
+                (
+                    p
+                    for p in spec.peers
+                    if p.address == address or p.name == address.get_name()
+                ),
+                None,
+            )
+            if (
+                recorded is not None
+                and recorded.unique_id
+                and info.unique_id
+                and info.unique_id != recorded.unique_id
+            ):
+                stale_unique_id = recorded.unique_id
+                on_stale_reset()
+                self._conn_manager.unregister_connection_if_stale(
+                    spec.name, address, stale_unique_id
+                )
+                raise TransportError(
+                    f"Peer {address.get_name()} was replaced by a new incarnation "
+                    f"during rendezvous of connection {spec.name} "
+                    f"(recorded unique_id={stale_unique_id!r}, "
+                    f"current unique_id={info.unique_id!r}); "
+                    "local connection state reset for retry"
+                )
+
+    def prepare_rendezvous(
         self,
         spec: ConnectionSpec,
         rank: int,
-        timeout: timedelta,
-    ) -> dist.Store:
-        """Bind or connect the ``TCPStore`` for ``spec`` and synchronize all ranks."""
-        if rank == 0:
-            store = dist.TCPStore(
-                host_name=spec.master_addr,
-                port=0,
-                world_size=spec.world_size,
-                is_master=True,
-                timeout=timeout,
-                wait_for_workers=False,
+        worker_addresses: list[WorkerAddress],
+        on_stale_reset: Callable[[], None],
+    ) -> tuple[int, Optional[dist.Store], int, bool]:
+        """Run epoch barrier and master-port publication before blocking store connect.
+
+        Returns ``(barrier_epoch, master_store_or_None, master_port, rank0_published_port)``.
+        """
+        connect_timeout = self.connect_timeout
+        barrier_epoch = self._conn_manager.get_connection_epoch(spec.name)
+        if spec.epoch != 0 and barrier_epoch != spec.epoch:
+            on_stale_reset()
+            raise TransportError(
+                f"Connection {spec.name} spec epoch {spec.epoch} is stale "
+                f"(current epoch {barrier_epoch}); retrying rendezvous"
             )
-            master_port = store.port
-            self._conn_manager.set_master_port(spec.name, master_port)
-        else:
-            master_port = self._wait_master_port(spec.name)
+        rank0_published_master_port = False
+        master_port: Optional[int] = None
+        store: Optional[dist.Store] = None
+
+        try:
+            if rank == 0:
+                store = dist.TCPStore(
+                    host_name=spec.master_addr,
+                    port=0,
+                    world_size=spec.world_size,
+                    is_master=True,
+                    timeout=connect_timeout,
+                    wait_for_workers=False,
+                )
+                master_port = store.port
+                try:
+                    self._conn_manager.set_master_port(
+                        spec.name, master_port, epoch=barrier_epoch
+                    )
+                except ValueError as error:
+                    on_stale_reset()
+                    raise TransportError(
+                        f"Connection {spec.name} was unregistered before master port "
+                        f"could be published: {error}"
+                    ) from error
+                rank0_published_master_port = True
+
+            self._conn_manager.join_connection_barrier(
+                spec.name,
+                barrier_epoch,
+                self._cur_worker_address.get_name(),
+            )
+            barrier_count = self._conn_manager.get_connection_barrier_count(
+                spec.name, barrier_epoch
+            )
+            barrier_deadline = (
+                time.monotonic() + Cluster.GROUP_RENDEZVOUS_CONNECT_TIMEOUT_S
+            )
+            count = 0
+            while barrier_count < spec.world_size:
+                if time.monotonic() > barrier_deadline:
+                    on_stale_reset()
+                    self.advance_epoch(spec.name, expected_epoch=barrier_epoch)
+                    raise TransportError(
+                        f"Timed out waiting for reconnect barrier of connection {spec.name} "
+                        f"at epoch {barrier_epoch} ({barrier_count}/{spec.world_size} joined)"
+                    )
+                time.sleep(0.001)
+                barrier_count = self._conn_manager.get_connection_barrier_count(
+                    spec.name, barrier_epoch
+                )
+                count += 1
+                if count % self.RENDEZVOUS_ABORT_CHECK_INTERVAL == 0:
+                    self.raise_if_rendezvous_should_abort(
+                        spec, barrier_epoch, worker_addresses, on_stale_reset
+                    )
+                if count % Cluster.TIMEOUT_WARN_TIME == 0:
+                    self._logger.warning(
+                        f"Waiting for reconnect barrier of connection {spec.name}: "
+                        f"{barrier_count}/{spec.world_size} joined for {count // 1000} seconds"
+                    )
+
+            if rank != 0:
+                port_deadline = (
+                    time.monotonic() + Cluster.GROUP_RENDEZVOUS_CONNECT_TIMEOUT_S
+                )
+                count = 0
+                while master_port is None:
+                    master_port = self._conn_manager.get_master_port(
+                        spec.name, expected_epoch=barrier_epoch
+                    )
+                    if master_port is not None:
+                        break
+                    if time.monotonic() > port_deadline:
+                        on_stale_reset()
+                        self.advance_epoch(spec.name, expected_epoch=barrier_epoch)
+                        raise TransportError(
+                            f"Timed out waiting for master port of connection {spec.name} "
+                            f"at epoch {barrier_epoch}"
+                        )
+                    time.sleep(0.001)
+                    count += 1
+                    if count % self.RENDEZVOUS_ABORT_CHECK_INTERVAL == 0:
+                        self.raise_if_rendezvous_should_abort(
+                            spec, barrier_epoch, worker_addresses, on_stale_reset
+                        )
+                    if count % Cluster.TIMEOUT_WARN_TIME == 0:
+                        self._logger.warning(
+                            f"Waiting for master port for connection {spec.name} "
+                            f"to be set for {count // 1000} seconds"
+                        )
+
+            assert master_port is not None
+            self._logger.debug(
+                f"Initializing transport for connection {spec.name}, "
+                f"master address {spec.master_addr}, master port {master_port}, "
+                f"world size {spec.world_size}, rank {rank}, epoch {barrier_epoch}"
+            )
+            return barrier_epoch, store, master_port, rank0_published_master_port
+        except BaseException:
+            if rank0_published_master_port:
+                self._conn_manager.reset_master_port(
+                    spec.name, expected_port=master_port
+                )
+            raise
+
+    @staticmethod
+    def connect_store(
+        spec: ConnectionSpec,
+        store: Optional[dist.Store],
+        master_port: int,
+        connect_timeout: timedelta,
+    ) -> dist.Store:
+        """Connect non-master ``TCPStore`` and synchronize all ranks outside local locks."""
+        if store is None:
             store = dist.TCPStore(
                 host_name=spec.master_addr,
                 port=master_port,
                 world_size=spec.world_size,
                 is_master=False,
-                timeout=timeout,
+                timeout=connect_timeout,
                 wait_for_workers=False,
             )
-
-        try:
-            if store.add("__rlinf_init_workers__", 1) == spec.world_size:
-                store.set("__rlinf_init_ready__", "1")
-            store.wait(["__rlinf_init_ready__"], timeout)
-        finally:
-            if rank == 0:
-                with contextlib.suppress(ValueError):
-                    self._conn_manager.reset_master_port(spec.name)
+        if store.add("__rlinf_init_workers__", 1) == spec.world_size:
+            store.set("__rlinf_init_ready__", "1")
+        store.wait(["__rlinf_init_ready__"], connect_timeout)
         return store
 
+    def reset_master_port(self, name: str, expected_port: Optional[int] = None) -> None:
+        """Conditionally clear the published master port for ``name``."""
+        self._conn_manager.reset_master_port(name, expected_port=expected_port)
+
+    def advance_epoch(self, name: str, expected_epoch: Optional[int] = None) -> None:
+        """Advance the connection epoch to force peers to resynchronize."""
+        try:
+            if expected_epoch is None:
+                self._conn_manager.advance_connection_epoch(name)
+            else:
+                self._conn_manager.advance_connection_epoch(
+                    name, expected_epoch=expected_epoch
+                )
+        except Exception:
+            pass
+
     def _wait_worker_info(self, worker_address: WorkerAddress) -> WorkerInfo:
+        """Wait for a LIVE :class:`WorkerInfo` with a bounded deadline."""
+        deadline = time.monotonic() + Cluster.GROUP_MEMBERSHIP_WAIT_TIMEOUT_S
         count = 0
         while True:
-            worker_info = self._worker_manager.get_worker_info(worker_address)
-            if worker_info is not None:
+            try:
+                worker_info = self._worker_manager.get_worker_info(
+                    worker_address,
+                    _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,
+                )
+            except GetTimeoutError:
+                worker_info = None
+            if worker_info is not None and worker_info.alive:
                 return worker_info
+            if time.monotonic() > deadline:
+                raise TransportError(
+                    f"Timed out waiting for worker {worker_address.get_name()} "
+                    f"to be ready after {Cluster.GROUP_MEMBERSHIP_WAIT_TIMEOUT_S}s; "
+                    "aborting rendezvous for retry"
+                )
             time.sleep(0.001)
             count += 1
             if count % Cluster.TIMEOUT_WARN_TIME == 0:
                 self._logger.warning(
-                    f"Waited {count // 1000} seconds for worker {worker_address.get_name()} to be ready..."
+                    f"Waited {count / 1000} seconds for worker {worker_address.get_name()} to be ready..."
                 )
 
     def _wait_spec(self, name: str) -> ConnectionSpec:
+        """Wait for a FRESH :class:`ConnectionSpec` with a bounded deadline."""
+        deadline = time.monotonic() + Cluster.GROUP_MEMBERSHIP_WAIT_TIMEOUT_S
         count = 0
         while True:
-            spec = self._conn_manager.get_connection(name)
-            if spec is not None:
+            try:
+                spec = self._conn_manager.get_connection(
+                    name,
+                    _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,
+                )
+            except GetTimeoutError:
+                spec = None
+            if spec is not None and self.spec_is_fresh(spec):
                 return spec
+            if time.monotonic() > deadline:
+                raise TransportError(
+                    f"Timed out waiting for connection {name} to be ready "
+                    f"after {Cluster.GROUP_MEMBERSHIP_WAIT_TIMEOUT_S}s; "
+                    "aborting rendezvous for retry"
+                )
             time.sleep(0.001)
             count += 1
             if count % Cluster.TIMEOUT_WARN_TIME == 0:
                 self._logger.warning(
                     f"Waited {count // 1000} seconds for connection {name} to be ready..."
-                )
-
-    def _wait_master_port(self, name: str) -> int:
-        count = 0
-        while True:
-            port = self._conn_manager.get_master_port(name)
-            if port is not None:
-                return port
-            time.sleep(0.001)
-            count += 1
-            if count % Cluster.TIMEOUT_WARN_TIME == 0:
-                self._logger.warning(
-                    f"Waited {count // 1000} seconds for master port of connection {name}..."
                 )

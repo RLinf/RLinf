@@ -471,6 +471,7 @@ def compute_ppo_critic_loss(
     huber_delta: float,
     loss_mask: Optional[torch.Tensor] = None,
     loss_mask_ratio: Optional[torch.Tensor] = None,
+    loss_agg_func: Optional[Callable[..., torch.Tensor]] = masked_mean,
     **kwargs,
 ) -> tuple[torch.Tensor, dict]:
     """
@@ -482,6 +483,13 @@ def compute_ppo_critic_loss(
         prev_values (torch.Tensor): Previous value predictions.
         value_clip (float): Value clipping threshold.
         huber_delta (float): Huber loss delta parameter.
+        loss_mask (Optional[torch.Tensor], optional): Boolean mask selecting valid
+            entries. Defaults to None (all entries valid).
+        loss_mask_ratio (Optional[torch.Tensor], optional): Reciprocal per-step
+            loss weight; when given, the loss uses ``masked_mean_ratio``.
+            Defaults to None.
+        loss_agg_func (Optional[Callable[..., torch.Tensor]], optional): Token
+            aggregation function (e.g., ``masked_mean``). Defaults to ``masked_mean``.
 
     Returns:
         Tuple[torch.Tensor, Dict]: (critic_loss, metrics_dict)
@@ -497,7 +505,15 @@ def compute_ppo_critic_loss(
         returns - value_pred_clipped, huber_delta
     )  # [bsz, ] | [bsz, chunk-step]
     value_loss = torch.max(value_loss_original, value_loss_clipped)
-    value_loss = _aggregate_loss(value_loss, loss_mask, masked_mean, loss_mask_ratio)
+    if loss_mask is None:
+        agg_mask = torch.ones_like(value_loss, dtype=torch.bool)
+    else:
+        agg_mask = loss_mask.to(device=value_loss.device, dtype=torch.bool)
+        if agg_mask.shape != value_loss.shape:
+            agg_mask = torch.broadcast_to(agg_mask, value_loss.shape)
+    value_loss = _aggregate_loss(
+        value_loss, agg_mask, loss_agg_func or masked_mean, loss_mask_ratio
+    )
 
     # Measure the update *before* clipping: ``value_pred_clipped - prev_values``
     # is a clamp to +/- ``value_clip`` by construction, so comparing it against
@@ -507,10 +523,7 @@ def compute_ppo_critic_loss(
     if loss_mask is None:
         value_clip_ratio = value_clip_indicator.mean()
     else:
-        clip_mask = loss_mask.to(device=value_clip_indicator.device, dtype=torch.bool)
-        if clip_mask.shape != value_clip_indicator.shape:
-            clip_mask = torch.broadcast_to(clip_mask, value_clip_indicator.shape)
-        value_clip_ratio = masked_mean(value_clip_indicator, clip_mask)
+        value_clip_ratio = masked_mean(value_clip_indicator, agg_mask)
 
     explained_variance_stats = compute_critic_explained_variance_stats(
         returns=returns,

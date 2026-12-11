@@ -345,9 +345,19 @@ class NvidiaGPUManager(AcceleratorManager):
     @staticmethod
     def get_num_devices():
         """Get the number of NVIDIA GPU devices on the node."""
-        from ray._private.accelerators.nvidia_gpu import NvidiaGPUAcceleratorManager
+        try:
+            from ray._private.accelerators.nvidia_gpu import NvidiaGPUAcceleratorManager
 
-        return NvidiaGPUAcceleratorManager.get_current_node_num_accelerators()
+            return NvidiaGPUAcceleratorManager.get_current_node_num_accelerators()
+        except ImportError:
+            import torch
+
+            if (
+                torch.cuda.is_available()
+                and getattr(torch.version, "hip", None) is None
+            ):
+                return torch.cuda.device_count()
+            return 0
 
     @staticmethod
     def get_accelerator_type():
@@ -362,8 +372,11 @@ class NvidiaGPUManager(AcceleratorManager):
         except ImportError:
             import torch
 
-            if torch.cuda.is_available():
-                return NvidiaGPUManager._normalize_model_name(
+            if (
+                torch.cuda.is_available()
+                and getattr(torch.version, "hip", None) is None
+            ):
+                return NvidiaGPUManager._parse_nvidia_gpu_model(
                     torch.cuda.get_device_name(0)
                 )
             return None

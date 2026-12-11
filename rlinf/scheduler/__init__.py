@@ -44,6 +44,7 @@ if TYPE_CHECKING:
         AsyncRayWork,
         AsyncRouteWork,
         AsyncWork,
+        AsyncWorkRetryInterrupted,
         ClusterRendezvous,
         Connection,
         ConnectionOptions,
@@ -86,7 +87,13 @@ if TYPE_CHECKING:
         Transport,
         TransportError,
     )
-    from .worker import Worker, WorkerAddress, WorkerGroupFuncResult
+    from .worker import (
+        Worker,
+        WorkerAddress,
+        WorkerGroup,
+        WorkerGroupFuncExecutionError,
+        WorkerGroupFuncResult,
+    )
     from .worker.routing import (
         CommMapper,
         build_recv_plan,
@@ -123,6 +130,7 @@ _EXPORTS: dict[str, str] = {
     "AsyncRayWork": ".connection",
     "AsyncRouteWork": ".connection",
     "AsyncWork": ".connection",
+    "AsyncWorkRetryInterrupted": ".connection",
     "ClusterRendezvous": ".connection",
     "Connection": ".connection",
     "ConnectionOptions": ".connection",
@@ -167,6 +175,8 @@ _EXPORTS: dict[str, str] = {
     # worker & routing
     "Worker": ".worker",
     "WorkerAddress": ".worker",
+    "WorkerGroup": ".worker",
+    "WorkerGroupFuncExecutionError": ".worker",
     "WorkerGroupFuncResult": ".worker",
     "CommMapper": ".worker.routing",
     "build_recv_plan": ".worker.routing",
@@ -193,6 +203,7 @@ __all__ = [
     "AsyncRayWork",
     "AsyncRouteWork",
     "AsyncWork",
+    "AsyncWorkRetryInterrupted",
     "BinaryFrameCodec",
     "BufferLease",
     "CPUTensorChannel",
@@ -236,6 +247,8 @@ __all__ = [
     "WebSocketBinaryStream",
     "WeightedItem",
     "Worker",
+    "WorkerGroup",
+    "WorkerGroupFuncExecutionError",
     "WorkerAddress",
     "WorkerGroupFuncResult",
     "WorkerInfo",

@@ -118,10 +118,18 @@ class SocketStreamIO:
 
     @classmethod
     def tune_socket(cls, sock: socket.socket) -> None:
-        """Apply ``TCP_NODELAY`` and enlarged send/receive socket buffers."""
+        """Apply ``TCP_NODELAY``, TCP keepalive, and enlarged send/receive buffers."""
         if sock.family in (socket.AF_INET, socket.AF_INET6):
             with contextlib.suppress(OSError):
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                if hasattr(socket, "TCP_KEEPIDLE"):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 10)
+                if hasattr(socket, "TCP_KEEPINTVL"):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 3)
+                if hasattr(socket, "TCP_KEEPCNT"):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
         with contextlib.suppress(OSError):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, cls.SOCK_BUF_BYTES)
         with contextlib.suppress(OSError):
@@ -412,6 +420,7 @@ class CPUTensorGroup:
         num_channels: int,
         group_name: str,
         timeout: timedelta,
+        connect_timeout_s: float | None = None,
         local_ip: str = "127.0.0.1",
         logger: logging.Logger | None = None,
         shm_threshold_bytes: int = DEFAULT_SHM_THRESHOLD_BYTES,
@@ -423,6 +432,13 @@ class CPUTensorGroup:
         self.num_channels = num_channels
         self.group_name = group_name
         self._timeout_s = max(1.0, float(timeout.total_seconds()))
+        self._connect_timeout_s = max(
+            0.5,
+            min(
+                self._timeout_s,
+                float(connect_timeout_s) if connect_timeout_s is not None else 5.0,
+            ),
+        )
         self._logger = logger or logging.getLogger(__name__)
         self._shm_threshold_bytes = shm_threshold_bytes
         self._shm_pool_bytes = shm_pool_bytes
@@ -433,6 +449,8 @@ class CPUTensorGroup:
         self._incoming_cond = threading.Condition(self._lock)
         self._outgoing_conns: dict[tuple[int, int, int], socket.socket] = {}
         self._incoming_conns: dict[tuple[int, int, int], socket.socket] = {}
+        self._failed_outgoing: set[tuple[int, int, int]] = set()
+        self._failed_incoming: set[tuple[int, int, int]] = set()
         self._connect_locks: dict[tuple[int, int, int], threading.Lock] = {}
         self._attached_shm_pools: dict[str, SHMBufferPool] = {}
         self._shm_lock = threading.Lock()
@@ -498,6 +516,43 @@ class CPUTensorGroup:
                 self.send_channels,
             )
 
+        if world_size == 2 and store is not None:
+            # Eagerly establish both directions of 2-rank sockets while both
+            # listeners are known up so (a) neither rank can tear down before
+            # the peer finishes connecting and (b) any subsequent peer crash
+            # immediately breaks blocked recv/send calls via OS FIN/RST.
+            peer_rank = 1 - rank
+            try:
+                for ch in self.send_channels:
+                    self._get_outgoing_socket(
+                        dst_rank=peer_rank,
+                        channel_id=ch._channel_id,
+                        role=ch._role,
+                    )
+                for ch in self.collective_channels:
+                    self._get_outgoing_socket(
+                        dst_rank=peer_rank,
+                        channel_id=ch._channel_id,
+                        role=ch._role,
+                    )
+                for ch in self.recv_channels:
+                    self._get_incoming_socket(
+                        src_rank=peer_rank,
+                        channel_id=ch._channel_id,
+                        role=ch._role,
+                        timeout_s=self._connect_timeout_s,
+                    )
+                for ch in self.collective_channels:
+                    self._get_incoming_socket(
+                        src_rank=peer_rank,
+                        channel_id=ch._channel_id,
+                        role=ch._role,
+                        timeout_s=self._connect_timeout_s,
+                    )
+            except BaseException:
+                self.close()
+                raise
+
     @classmethod
     def from_init_method(
         cls,
@@ -539,6 +594,15 @@ class CPUTensorGroup:
             local_ip=local_ip,
             logger=logger,
         )
+
+    @property
+    def is_broken(self) -> bool:
+        """Return whether this group is closed or has permanently evicted a broken socket."""
+        with self._lock:
+            if self._closed or self._failed_outgoing:
+                return True
+        with self._incoming_cond:
+            return bool(self._failed_incoming)
 
     def is_same_host(self, peer_rank: int) -> bool:
         """Return whether ``peer_rank`` shares this process's IPC/net namespaces."""
@@ -693,6 +757,8 @@ class CPUTensorGroup:
 
     def _get_or_create_shm_pool(self) -> SHMBufferPool:
         with self._shm_lock:
+            if self._closed:
+                raise RuntimeError("CPUTensorGroup is closed.")
             pool = self._shm_pool_box[0]
             if pool is None:
                 pool = SHMBufferPool.create(size_bytes=self._shm_pool_bytes)
@@ -701,6 +767,8 @@ class CPUTensorGroup:
 
     def _get_peer_shm_pool(self, pool_name: str) -> SHMBufferPool:
         with self._shm_lock:
+            if self._closed:
+                raise RuntimeError("CPUTensorGroup is closed.")
             pool = self._attached_shm_pools.get(pool_name)
             if pool is None:
                 pool = SHMBufferPool.attach(pool_name)
@@ -715,6 +783,11 @@ class CPUTensorGroup:
     ) -> socket.socket:
         key = (dst_rank, channel_id, role)
         with self._lock:
+            if key in self._failed_outgoing:
+                raise ConnectionResetError(
+                    f"Outgoing CPU channel to rank {dst_rank} on group {self.group_name} "
+                    "already failed; transport must be reset."
+                )
             existing = self._outgoing_conns.get(key)
             if existing is not None:
                 return existing
@@ -727,6 +800,11 @@ class CPUTensorGroup:
             with self._lock:
                 if self._closed:
                     raise RuntimeError("CPUTensorGroup is closed.")
+                if key in self._failed_outgoing:
+                    raise ConnectionResetError(
+                        f"Outgoing CPU channel to rank {dst_rank} on group {self.group_name} "
+                        "already failed; transport must be reset."
+                    )
                 existing = self._outgoing_conns.get(key)
                 if existing is not None:
                     return existing
@@ -757,7 +835,7 @@ class CPUTensorGroup:
                 infos = socket.getaddrinfo(
                     target_ip, target_port, type=socket.SOCK_STREAM
                 )
-                deadline = time.monotonic() + self._timeout_s
+                deadline = time.monotonic() + self._connect_timeout_s
                 last_err: OSError | None = None
                 while time.monotonic() < deadline and not self._closed:
                     for family, socktype, proto, _, sockaddr in infos:
@@ -765,8 +843,8 @@ class CPUTensorGroup:
                         try:
                             s.settimeout(
                                 min(
-                                    self._timeout_s,
-                                    max(0.5, deadline - time.monotonic()),
+                                    self._connect_timeout_s,
+                                    max(0.25, deadline - time.monotonic()),
                                 )
                             )
                             SocketStreamIO.tune_socket(s)
@@ -808,13 +886,21 @@ class CPUTensorGroup:
         src_rank: int,
         channel_id: int,
         role: int,
+        *,
+        timeout_s: float | None = None,
     ) -> socket.socket:
         key = (src_rank, channel_id, role)
-        deadline = time.monotonic() + self._timeout_s
+        wait_limit = self._timeout_s if timeout_s is None else timeout_s
+        deadline = time.monotonic() + wait_limit
         with self._incoming_cond:
             while key not in self._incoming_conns:
                 if self._closed:
                     raise RuntimeError("CPUTensorGroup is closed.")
+                if key in self._failed_incoming:
+                    raise ConnectionResetError(
+                        f"Incoming CPU channel from rank {src_rank} on group {self.group_name} "
+                        "already failed; transport must be reset."
+                    )
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(
@@ -828,6 +914,7 @@ class CPUTensorGroup:
         self, key: tuple[int, int, int], sock: socket.socket
     ) -> None:
         with self._lock:
+            self._failed_outgoing.add(key)
             if self._outgoing_conns.get(key) is sock:
                 self._outgoing_conns.pop(key, None)
         with contextlib.suppress(OSError):
@@ -838,9 +925,11 @@ class CPUTensorGroup:
     def _evict_incoming_socket(
         self, key: tuple[int, int, int], sock: socket.socket
     ) -> None:
-        with self._lock:
+        with self._incoming_cond:
+            self._failed_incoming.add(key)
             if self._incoming_conns.get(key) is sock:
                 self._incoming_conns.pop(key, None)
+            self._incoming_cond.notify_all()
         with contextlib.suppress(OSError):
             sock.shutdown(socket.SHUT_RDWR)
         with contextlib.suppress(OSError):

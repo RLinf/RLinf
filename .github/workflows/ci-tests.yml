@@ -248,7 +248,9 @@ jobs:
               - 'rlinf/agents/**'
               - 'rlinf/workers/actor/fsdp_actor_worker.py'
               - 'rlinf/workers/actor/ma_fsdp_actor_worker.py'
+              - 'rlinf/workers/actor/megatron_actor_worker.py'
               - 'rlinf/workers/actor/ma_megatron_actor_worker.py'
+              - 'rlinf/workers/critic/**'
               - 'rlinf/workers/megatron_worker.py'
               - 'rlinf/workers/agent/**'
               - 'rlinf/workers/rollout_buffer/**'
@@ -276,6 +278,7 @@ jobs:
               - *agent
               - 'tests/e2e_tests/auto_placement/**'
               - 'tests/e2e_tests/dynamic_scheduler/**'
+              - 'tests/e2e_tests/elastic_scaling/**'
               - '.github/workflows/scheduler-tests.yml'
             checked_files_filter:
               - *install
