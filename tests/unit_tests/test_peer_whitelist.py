@@ -31,7 +31,10 @@ from typing import Any, MutableMapping
 
 import pytest
 
-from rlinf.hybrid_engines.sglang.common.peer_whitelist import PeerWhitelistMiddleware
+from rlinf.hybrid_engines.sglang.common.peer_whitelist import (
+    EMBODIED_WHITELISTED_PATHS,
+    PeerWhitelistMiddleware,
+)
 
 # The three pickled control routes plus an arbitrary other endpoint.
 LOCAL_ONLY_PATHS = [
@@ -57,7 +60,7 @@ PATH_DEFORMATIONS = [
 ]
 
 
-def _drive(path: str, client: Any) -> tuple[bool, int]:
+def _drive(path: str, client: Any, allowed_paths: Any = None) -> tuple[bool, int]:
     """Run one request through the middleware over a counting inner app.
 
     Args:
@@ -65,6 +68,7 @@ def _drive(path: str, client: Any) -> tuple[bool, int]:
             ``scope["path"]``.
         client: The ``scope["client"]`` tuple, or ``None`` for a scope
             without a client address.
+        allowed_paths: Optional override allowlist passed to the middleware.
 
     Returns:
         ``(handler_ran, status)`` — whether the inner app was reached and
@@ -100,7 +104,7 @@ def _drive(path: str, client: Any) -> tuple[bool, int]:
         "client": client,
         "server": ("10.0.0.1", 80),
     }
-    middleware = PeerWhitelistMiddleware(app)
+    middleware = PeerWhitelistMiddleware(app, allowed_paths=allowed_paths)
     asyncio.run(middleware(scope, receive, send))
     status = next(m["status"] for m in messages if m["type"] == "http.response.start")
     return handler_ran, status
@@ -142,6 +146,27 @@ class TestPeerWhitelistMiddleware:
         assert handler_ran
         assert status == 200
 
+    def test_remote_peer_embodied_whitelist_allows_actions_only(self):
+        peer = ("10.208.10.188", 40000)
+        for path in (
+            "/v1/actions/generations",
+            "/rollout/generate",
+            "/health",
+            "/server_info",
+            "/model_info",
+        ):
+            handler_ran, status = _drive(
+                path, peer, allowed_paths=EMBODIED_WHITELISTED_PATHS
+            )
+            assert handler_ran, f"{path}: handler must run"
+            assert status == 200, f"{path}: got {status}"
+        for path in LOCAL_ONLY_PATHS:
+            handler_ran, status = _drive(
+                path, peer, allowed_paths=EMBODIED_WHITELISTED_PATHS
+            )
+            assert not handler_ran, f"{path}: handler must not run"
+            assert status == 403, f"{path}: got {status}"
+
     def test_non_http_scopes_pass_through(self):
         handler_ran = False
 
@@ -161,13 +186,13 @@ class TestPeerWhitelistMiddleware:
 
 
 class TestControlPlaneUrl:
-    def _unstarted_process(self, bind_host, advertise_host):
-        pytest.importorskip("sglang")
+    def _unstarted_process(self, bind_host, advertise_host, server_type="srt"):
         from rlinf.workers.rollout.sglang.process import SGLangServerProcess
 
         process = SGLangServerProcess(
             server_args_kwargs={},
             acquire_free_port=lambda *_: 0,
+            server_type=server_type,
             bind_host=bind_host,
             advertise_host=advertise_host,
         )
@@ -191,6 +216,103 @@ class TestControlPlaneUrl:
         process = self._unstarted_process("127.0.0.1", "127.0.0.1")
         assert process.get_control_url() == "http://127.0.0.1:31234"
         assert process.get_server_url() == "http://127.0.0.1:31234"
+
+    @pytest.mark.parametrize("host", ["127.0.0.1", "10.208.10.188"])
+    def test_diffusion_control_url_stays_loopback(self, host):
+        process = self._unstarted_process("0.0.0.0", host, server_type="embodied")
+        assert process.get_control_url() == "http://127.0.0.1:31234"
+        assert process.get_server_url() == f"http://{host}:31234"
+
+
+@pytest.mark.parametrize("allowed_paths", [None, EMBODIED_WHITELISTED_PATHS])
+def test_add_rlinf_routes_enforces_peer_whitelist(allowed_paths):
+    import base64
+    import pickle
+
+    httpx = pytest.importorskip("httpx")
+    fastapi = pytest.importorskip("fastapi")
+    FastAPI = fastapi.FastAPI
+
+    from rlinf.hybrid_engines.sglang.common.http_routes import add_rlinf_routes
+
+    class Manager:
+        async def run_task_method(self, obj, request):
+            return {"version": obj}
+
+        async def sync_hf_weight(self, obj, request):
+            return {"version": obj}
+
+        async def abort_generation(self, obj, request):
+            return None
+
+    app = FastAPI()
+    add_rlinf_routes(app, manager=Manager(), allowed_paths=allowed_paths)
+
+    async def run():
+        for host in ("127.0.0.1", "10.208.10.188"):
+            transport = httpx.ASGITransport(app=app, client=(host, 40000))
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as client:
+                remote_blocked = host != "127.0.0.1"
+                for method in ("run_task_method", "sync_hf_weight", "abort_generation"):
+                    response = await client.post(
+                        f"/rlinf/{method}",
+                        json={
+                            "payload_b64": base64.b64encode(pickle.dumps(7)).decode()
+                        },
+                    )
+                    assert response.status_code == (403 if remote_blocked else 200)
+                    if not remote_blocked:
+                        if method == "run_task_method":
+                            assert pickle.loads(
+                                base64.b64decode(response.json()["payload_b64"])
+                            ) == {"version": 7}
+                        elif method == "sync_hf_weight":
+                            assert response.json()["version"] == 7
+
+    asyncio.run(run())
+
+
+def test_http_client_preserves_headers_and_raises_status_error():
+    from aiohttp import web
+
+    from rlinf.utils.http_client import HTTPStatusError, InferenceHTTPClient
+
+    async def run():
+        async def handle(request):
+            if request.path == "/fail":
+                return web.Response(status=409, text="conflict")
+            return web.json_response(
+                {
+                    "routing": request.headers.get("X-Routing-Key"),
+                    "version": 7,
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/{path:.*}", handle)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = runner.addresses[0][1]
+        client = InferenceHTTPClient(f"http://127.0.0.1:{port}")
+        headers = {"X-Routing-Key": "session-1"}
+        try:
+            for path in ("/rlinf/sync_hf_weight", "/generate"):
+                response = await client.async_post(path, {}, headers=headers)
+                assert response["routing"] == "session-1"
+                assert headers == {"X-Routing-Key": "session-1"}
+            assert (await client.async_sync_hf_weight())["version"] == 7
+            with pytest.raises(HTTPStatusError) as error:
+                await client.async_post("/fail", {})
+            assert error.value.status == 409
+        finally:
+            await client.aclose()
+            await runner.cleanup()
+
+    asyncio.run(run())
 
 
 if __name__ == "__main__":

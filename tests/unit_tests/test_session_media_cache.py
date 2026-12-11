@@ -18,7 +18,6 @@ import asyncio
 import base64
 import hashlib
 import importlib.util
-import json
 from types import SimpleNamespace
 
 import pytest
@@ -223,37 +222,27 @@ class TestSessionServerStatelessMediaUrls:
         group_size: int = 1,
         use_media_urls: bool = True,
     ):
-        from rlinf.workers.rollout.session_server.server_worker import (
-            SessionServerWorker,
-        )
+        from rlinf.workers.rollout.session_server.agentic_entry import AgenticEntry
 
-        worker = SessionServerWorker.__new__(SessionServerWorker)
-        worker._server_index = 0
-        worker._host = "127.0.0.1"
-        worker._port = 8030
-        worker._expected_group_size = group_size
-        worker._sampling_params = {"temperature": 1.0, "max_new_tokens": 16}
-        worker._return_logprob = True
-        worker._verify_assembly = False
-        worker._use_media_urls = use_media_urls
-        worker._topk_log_probs = 0
-        worker._discard_record_ttl_s = 600.0
-        worker._generate_timeout_s = 60.0
-        worker._payload_put_timeout_s = 10.0
-        worker._keep_alive_s = 5
-        worker._per_task_generate_timeout_s = {}
-        worker._groups = {}
-        worker._sessions = {}
-        worker._loaded_versions = [1]
-        worker._router_client = router_client
-        worker._media_store = SessionMediaStore()
-        worker._media_base_url = "http://127.0.0.1:8030"
-        worker._retained_history_bytes = 0
-        worker._reported_groups = {}
-        worker._reported_sessions = {}
-        worker._fatal_error = None
-        worker._next_payload_shard = 0
-        worker._metrics = {
+        entry = AgenticEntry.__new__(AgenticEntry)
+        entry._rank = 0
+        entry._host = "127.0.0.1"
+        entry._port = 8030
+        entry._expected_group_size = group_size
+        entry._sampling_params = {"temperature": 1.0, "max_new_tokens": 16}
+        entry._return_logprob = True
+        entry._verify_assembly = False
+        entry._use_media_urls = use_media_urls
+        entry._topk_log_probs = 0
+        entry._discard_record_ttl_s = 600.0
+        entry._generate_timeout_s = 60.0
+        entry._payload_put_timeout_s = 10.0
+        entry._per_task_generate_timeout_s = {}
+        entry._groups = {}
+        entry._sessions = {}
+        entry._select_backend_client = lambda _routing_key=None: router_client
+        entry._get_min_loaded_version = lambda: 1
+        entry._metrics = {
             "session_server/chat_tool_call_parse_failed": 0,
             "session_server/chat_tool_call_responses": 0,
             "session_server/chat_reasoning_responses": 0,
@@ -264,10 +253,24 @@ class TestSessionServerStatelessMediaUrls:
             "session_server/forward_time_total_s": 0.0,
             "session_server/payload_write_failed": 0,
         }
-        worker.log_info = lambda _msg: None
-        worker.log_warning = lambda _msg: None
-        worker.log_error = lambda _msg: None
-        worker._setup_http_routes()
+        entry._record_forward = lambda elapsed_s, count=1: (
+            entry._metrics.__setitem__(
+                "session_server/forward_count",
+                entry._metrics["session_server/forward_count"] + count,
+            ),
+            entry._metrics.__setitem__(
+                "session_server/forward_time_total_s",
+                entry._metrics["session_server/forward_time_total_s"] + elapsed_s,
+            ),
+        )
+        entry._fail_serving = lambda _ctx, _exc: None
+        entry._media_store = SessionMediaStore()
+        entry._get_media_base_url_fn = lambda: "http://127.0.0.1:8030"
+        entry._media_base_url = "http://127.0.0.1:8030"
+        entry._retained_history_bytes = 0
+        entry._reported_groups = {}
+        entry._reported_sessions = {}
+        entry._next_payload_shard = 0
 
         emitted_parts = []
 
@@ -298,9 +301,9 @@ class TestSessionServerStatelessMediaUrls:
 
                 return _Work()
 
-        worker._payload_writer = _FakeWriter()
-        worker._agent_output_channel = _FakeChannel()
-        return worker, emitted_parts
+        entry._payload_writer = _FakeWriter()
+        entry._agent_output_channel = _FakeChannel()
+        return entry, emitted_parts
 
     def test_stateless_multiturn_sends_media_urls_and_keeps_base64_for_payload(self):
         calls: list[tuple[str, dict, dict]] = []
@@ -333,7 +336,7 @@ class TestSessionServerStatelessMediaUrls:
         )
 
         async def _run():
-            created = await worker._create_session(
+            created = await worker.create_session(
                 {
                     "group_id": 5,
                     "traj_index": 0,
@@ -341,35 +344,32 @@ class TestSessionServerStatelessMediaUrls:
                     "task_name": "embodied_vlm",
                 }
             )
-            sid = json.loads(created.body)["session_id"]
+            sid = created.content["session_id"]
 
-            r1 = await worker._generate(
+            r1 = await worker.generate(
                 sid, {"text": "SYS+U0", "image_data": [b64_a, b64_b]}
             )
             assert r1.status_code == 200
 
-            r2 = await worker._generate(sid, {"text": "+U1", "image_data": [b64_c]})
+            r2 = await worker.generate(sid, {"text": "+U1", "image_data": [b64_c]})
             assert r2.status_code == 200
 
             # Turn 2 repeats an already-seen frame (A) alongside a brand-new frame.
             # Frame A should reuse its /media/<sha256> URL rather than resending base64.
-            r3 = await worker._generate(
+            r3 = await worker.generate(
                 sid, {"text": "+U2", "image_data": [b64_a, b64_b]}
             )
             assert r3.status_code == 200
 
             # HTTP GET /media/{digest} returns exact raw bytes with safe headers.
-            media_resp = worker._get_media(dig_a)
+            media_resp = worker.get_media(dig_a)
             assert media_resp.status_code == 200
-            assert media_resp.body == _PNG_A
+            assert media_resp.content == _PNG_A
             assert media_resp.media_type == "image/png"
-            assert media_resp.headers["connection"] == "close"
-            assert "immutable" in media_resp.headers["cache-control"]
+            assert media_resp.headers["Connection"] == "close"
+            assert "immutable" in media_resp.headers["Cache-Control"]
 
-            metrics_live = await worker.get_metrics()
-            assert metrics_live["session_server/media_store_bytes"] == (
-                len(_PNG_A) + len(_PNG_B) + len(_PNG_C)
-            )
+            assert worker.media_store_bytes == (len(_PNG_A) + len(_PNG_B) + len(_PNG_C))
             # Retained history holds compact URLs, not raw base64 strings.
             assert worker._sessions[sid].all_image_data == [
                 f"http://127.0.0.1:8030/media/{dig_a}",
@@ -379,12 +379,11 @@ class TestSessionServerStatelessMediaUrls:
                 f"http://127.0.0.1:8030/media/{dig_b}",
             ]
 
-            await worker._close_session(
+            await worker.close_session(
                 sid, {"kept_lens": {0: 1, 1: 1, 2: 1}, "is_end": {2: True}}
             )
-            assert worker._get_media(dig_a).status_code == 404
-            metrics_after = await worker.get_metrics()
-            assert metrics_after["session_server/media_store_bytes"] == 0
+            assert worker.get_media(dig_a).status_code == 404
+            assert worker.media_store_bytes == 0
 
         asyncio.run(_run())
 
@@ -421,6 +420,8 @@ class TestSessionServerStatelessMediaUrls:
     def test_fastapi_media_route_roundtrip(self):
         from fastapi.testclient import TestClient
 
+        from rlinf.workers.rollout.session_server.http_server import build_http_server
+
         class _NoopRouter:
             async def async_post(self, path, body, headers=None, timeout_s=None):
                 del path, body, headers, timeout_s
@@ -432,7 +433,10 @@ class TestSessionServerStatelessMediaUrls:
         )
         digest = url.rsplit("/", 1)[-1]
 
-        client = TestClient(worker._http_server.config.app)
+        http_server = build_http_server(
+            worker, server_index=0, host="127.0.0.1", port=8030, keep_alive_s=5
+        )
+        client = TestClient(http_server.config.app)
         resp = client.get(f"/media/{digest}")
         assert resp.status_code == 200
         assert resp.content == _PNG_A
@@ -469,7 +473,7 @@ class TestSessionServerStatelessMediaUrls:
         dig_t1 = _sha256_hex(_PNG_C)
 
         async def _run():
-            c0 = await worker._create_session(
+            c0 = await worker.create_session(
                 {
                     "group_id": 8,
                     "traj_index": 0,
@@ -477,7 +481,7 @@ class TestSessionServerStatelessMediaUrls:
                     "task_name": "embodied_vlm",
                 }
             )
-            c1 = await worker._create_session(
+            c1 = await worker.create_session(
                 {
                     "group_id": 8,
                     "traj_index": 1,
@@ -485,14 +489,14 @@ class TestSessionServerStatelessMediaUrls:
                     "task_name": "embodied_vlm",
                 }
             )
-            sid0 = json.loads(c0.body)["session_id"]
-            sid1 = json.loads(c1.body)["session_id"]
+            sid0 = c0.content["session_id"]
+            sid1 = c1.content["session_id"]
 
-            await worker._generate(
+            await worker.generate(
                 sid0, {"text": "T0", "image_data": [_b64(_PNG_A), _b64(_PNG_B)]}
             )
             t1_task = asyncio.create_task(
-                worker._generate(
+                worker.generate(
                     sid1,
                     {"text": "T1_WAIT", "image_data": [_b64(_PNG_A), _b64(_PNG_C)]},
                 )
@@ -502,19 +506,18 @@ class TestSessionServerStatelessMediaUrls:
             # Group aborts while traj 1 is still in flight.
             await worker._void_group(8, "aborted")
             # Idle traj 0's unique image is freed immediately.
-            assert worker._get_media(dig_t0).status_code == 404
+            assert worker.get_media(dig_t0).status_code == 404
             # In-flight traj 1's shared and unique images stay available for SGLang fetch.
-            assert worker._get_media(dig_shared).status_code == 200
-            assert worker._get_media(dig_t1).status_code == 200
+            assert worker.get_media(dig_shared).status_code == 200
+            assert worker.get_media(dig_t1).status_code == 200
 
             release_t1.set()
             resp_t1 = await t1_task
             assert resp_t1.status_code == 410
             # Once traj 1 exits inflight, all group media is freed.
-            assert worker._get_media(dig_shared).status_code == 404
-            assert worker._get_media(dig_t1).status_code == 404
-            metrics = await worker.get_metrics()
-            assert metrics["session_server/media_store_bytes"] == 0
+            assert worker.get_media(dig_shared).status_code == 404
+            assert worker.get_media(dig_t1).status_code == 404
+            assert worker.media_store_bytes == 0
 
         asyncio.run(_run())
 
@@ -544,7 +547,7 @@ class TestSessionServerStatelessMediaUrls:
         )
 
         async def _run():
-            c_raw = await worker_raw._create_session(
+            c_raw = await worker_raw.create_session(
                 {
                     "group_id": 1,
                     "traj_index": 0,
@@ -552,15 +555,15 @@ class TestSessionServerStatelessMediaUrls:
                     "task_name": "embodied_vlm",
                 }
             )
-            sid_raw = json.loads(c_raw.body)["session_id"]
-            r_raw = await worker_raw._generate(
+            sid_raw = c_raw.content["session_id"]
+            r_raw = await worker_raw.generate(
                 sid_raw, {"text": "U0", "image_data": [_b64(_PNG_A)]}
             )
             assert r_raw.status_code == 200
             assert received[0]["image_data"] == [_b64(_PNG_A)]
             assert worker_raw._media_store.total_bytes == 0
 
-            c_url = await worker_url._create_session(
+            c_url = await worker_url.create_session(
                 {
                     "group_id": 2,
                     "traj_index": 0,
@@ -568,8 +571,8 @@ class TestSessionServerStatelessMediaUrls:
                     "task_name": "embodied_vlm",
                 }
             )
-            sid_url = json.loads(c_url.body)["session_id"]
-            r_bad = await worker_url._generate(
+            sid_url = c_url.content["session_id"]
+            r_bad = await worker_url.generate(
                 sid_url, {"text": "U0", "image_data": ["not-valid-base64!!!"]}
             )
             assert r_bad.status_code == 400
@@ -608,8 +611,7 @@ class TestSessionServerStatelessMediaUrls:
         from rlinf.agents.embodied.vlm_agent_loop import EmbodiedVLMAgentLoopWorker
         from rlinf.agents.tool_call.schema import ToolChannelResponse
         from rlinf.utils.http_client import HTTPStatusError
-        from rlinf.workers.agent.agent_loop import GroupDiscarded
-        from rlinf.workers.agent.session_server_client import SessionBinding
+        from rlinf.workers.agent.agent_loop import GroupDiscarded, SessionBinding
 
         class _DummyTokenizer:
             eos_token_id = 2
@@ -665,7 +667,7 @@ class TestSessionServerStatelessMediaUrls:
                     )
 
             agent._call_env_tool = _fake_call_env_tool
-            agent.session_server_client = _FailingClient()
+            agent.session_proxy = _FailingClient()
             return agent
 
         binding = SessionBinding(group_id=12, traj_index=0, session_id="s0")
@@ -728,7 +730,7 @@ class TestSessionServerStatelessMediaUrls:
         url_a = f"http://127.0.0.1:8030/media/{_sha256_hex(_PNG_A)}"
 
         async def _run():
-            created = await worker._create_session(
+            created = await worker.create_session(
                 {
                     "group_id": 51,
                     "traj_index": 0,
@@ -737,16 +739,16 @@ class TestSessionServerStatelessMediaUrls:
                 }
             )
             assert created.status_code == 200
-            sid = json.loads(created.body)["session_id"]
+            sid = created.content["session_id"]
 
             # Invalid non-int input_ids rejected with 400.
-            bad_tok = await worker._generate(
+            bad_tok = await worker.generate(
                 sid,
                 {"text": "SYS+U0", "input_ids": [1, True], "image_data": [b64_a]},
             )
             assert bad_tok.status_code == 400
 
-            r0 = await worker._generate(
+            r0 = await worker.generate(
                 sid,
                 {
                     "text": "SYS+U0",
@@ -761,10 +763,10 @@ class TestSessionServerStatelessMediaUrls:
             assert calls[0][1]["image_data"] == [b64_a]
 
             # Mixing text-only mode on a TITO session is rejected with 400.
-            mixed = await worker._generate(sid, {"text": "+U1", "image_data": [b64_b]})
+            mixed = await worker.generate(sid, {"text": "+U1", "image_data": [b64_b]})
             assert mixed.status_code == 400
 
-            r1 = await worker._generate(
+            r1 = await worker.generate(
                 sid,
                 {
                     "text": "+U1",
@@ -804,7 +806,7 @@ class TestSessionServerStatelessMediaUrls:
             assert worker._retained_history_bytes > 0
             assert worker._media_store.total_bytes == len(_PNG_A) + len(_PNG_B)
 
-            closed = await worker._close_session(
+            closed = await worker.close_session(
                 sid, {"kept_lens": {0: 2, 1: 2}, "is_end": {1: True}}
             )
             assert closed.status_code == 200

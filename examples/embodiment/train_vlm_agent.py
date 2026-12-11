@@ -41,9 +41,10 @@ from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.utils import output_redirector
 from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
 from rlinf.workers.agent.tool_worker import ToolWorkerInfo
-from rlinf.workers.rollout.session_server.server_worker import SessionServerWorker
-from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
-from rlinf.workers.rollout.utils import get_rollout_backend_worker
+from rlinf.workers.rollout.utils import (
+    get_rollout_backend_worker,
+    launch_session_server,
+)
 from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBufferWorker
 
 mp.set_start_method("spawn", force=True)
@@ -90,26 +91,9 @@ def main(cfg) -> None:
         placement_strategy=agentloop_placement_strategy,
     )
 
-    # Session servers (round-robin across rollout nodes) + SGLang router.
-    num_servers = int(cfg.session_server.num_servers)
-    session_servers = [
-        SessionServerWorker.create_group(cfg, server_index).launch(
-            cluster,
-            name=(
-                cfg.session_server.group_name
-                if num_servers == 1
-                else f"{cfg.session_server.group_name}_{server_index}"
-            ),
-            placement_strategy=NodePlacementStrategy(
-                [rollout_node_ranks[server_index % len(rollout_node_ranks)]]
-            ),
-        )
-        for server_index in range(num_servers)
-    ]
-    session_router = SGLangRouterWorker.create_group(cfg, cfg.rollout.router).launch(
-        cluster,
-        name="SessionServerRouter",
-        placement_strategy=NodePlacementStrategy([rollout_node_ranks[0]]),
+    # Launch the unified multi-rank SessionServerGroup and router.
+    session_server, session_router = launch_session_server(
+        cfg, cluster, rollout_placement_strategy
     )
 
     # Disaggregated FSDP2 multi-agent actor.
@@ -165,7 +149,7 @@ def main(cfg) -> None:
         agent_loop=agentloop_group,
         rollout_buffer=rollout_buffer,
         tool_workers=tool_workers,
-        session_servers=session_servers,
+        session_server=session_server,
         session_router=session_router,
         cluster=cluster,
     )

@@ -44,11 +44,9 @@ from rlinf.workers.agent.agent_loop import (
     GroupDiscarded,
     MultiAgentLoopOutput,
     MultiAgentLoopWorker,
-)
-from rlinf.workers.agent.session_server_client import (
     SessionBinding,
-    SessionDiscardedError,
 )
+from rlinf.workers.rollout.session_server.proxy import SessionDiscardedError
 
 
 class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
@@ -231,8 +229,8 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
     ) -> tuple[Optional[MultiAgentLoopOutput], dict[str, Any], float]:
         """Run one embodied VLM episode against SessionServer & EmbodiedEnvToolWorker."""
         del input_ids
-        assert self.session_server_client is not None, (
-            "EmbodiedVLMAgentLoopWorker requires an active session_server_client"
+        assert self.session_proxy is not None, (
+            "EmbodiedVLMAgentLoopWorker requires an active session_proxy"
         )
         spec = json.loads(answer) if isinstance(answer, str) else dict(answer)
         env_session_id = f"{binding.session_id}-{uuid4().hex[:8]}"
@@ -297,7 +295,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                     else remaining_budget
                 )
                 try:
-                    gen_resp = await self.session_server_client.generate_multimodal(
+                    gen_resp = await self.session_proxy.generate_multimodal(
                         binding.group_id,
                         binding.session_id,
                         text=delta_text,

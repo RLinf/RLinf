@@ -315,7 +315,7 @@ jobs:
           export COSMOS_FRAMEWORK_PATH=/workspace/dataset/cosmos-framework
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           python3 -m rlinf.cli install embodied --model cosmos3 --env libero
-          python3 -m rlinf.cli install embodied --model sglang --env libero --venv .venv-sglang
+          python3 -m rlinf.cli install embodied --env libero --engine sglang --venv .venv-sglang
 
       - name: Cosmos3 LIBERO SFT test
         timeout-minutes: 40

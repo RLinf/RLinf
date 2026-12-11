@@ -58,7 +58,7 @@ class TokenizerManager(_TokenizerManager):
             port_args=port_args,
         )
 
-        # SGLang 0.5.19 keeps a zmq socket on send_to_scheduler. FanOutCommunicator
+        # SGLang 0.5.19+ keeps a zmq socket on send_to_scheduler. FanOutCommunicator
         # calls its first argument, so the send function is _dispatch_to_scheduler.
         # Older releases exposed the send callable itself as send_to_scheduler.
         dispatch = getattr(self, "_dispatch_to_scheduler", self.send_to_scheduler)

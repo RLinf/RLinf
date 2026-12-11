@@ -22,6 +22,8 @@ back to ``@dataclass`` definitions with pass-through unpacking when they are
 absent.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from typing import Any, Optional
 
