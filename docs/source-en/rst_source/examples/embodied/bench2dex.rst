@@ -211,9 +211,10 @@ Setup and Run
          export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
          export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/64_sports_ball_cup_sort/origin-generalization"
          export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task64"
-         bash examples/embodiment/run_embodiment.sh bench2dex_task64_ppo_openpi_pi05
+         bash examples/embodiment/run_embodiment.sh bench2dex_task64_ppo_openpi_pi05 \
+           runner.logger.log_path="$PWD/results/task64-ppo"
 
-      PPO writes logs and checkpoints under ``./logs/`` (model weights at ``.../checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``); confirm rollouts start and ``env/success_once`` updates in TensorBoard.
+      PPO writes TensorBoard logs and checkpoints under ``./results/task64-ppo/`` (model weights at ``./results/task64-ppo/bench2dex_task64_ppo_openpi_pi05/checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``); confirm rollouts start and ``env/success_once`` updates in TensorBoard.
 
       **4. Evaluate on Four Channels**
 
@@ -232,8 +233,11 @@ Evaluating the converted base checkpoint needs no model overrides. Because an RL
 
 .. code-block:: bash
 
+   export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
+   export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/64_sports_ball_cup_sort/origin-generalization"
+   export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task64"
    bash evaluations/run_eval.sh bench2dex bench2dex_task64_openpi_pi05_eval \
-     rollout.model.model_path="./logs/bench2dex_task64_ppo_openpi_pi05/checkpoints/global_step_40/actor/model_state_dict/full_weights.pt" \
+     rollout.model.model_path="$PWD/results/task64-ppo/bench2dex_task64_ppo_openpi_pi05/checkpoints/global_step_40/actor/model_state_dict/full_weights.pt" \
      +rollout.model.openpi_data.norm_stats_path="$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json"
 
 The four-channel evaluation runner sweeps the following generalization channels:
@@ -305,7 +309,7 @@ The four-channel evaluation runner sweeps the following generalization channels:
 Visualization and Results
 -------------------------
 
-Track ``env/success_once`` and ``eval/success_once`` with ``tensorboard --logdir ./logs --port 6006`` (pass ``--logdir ./results/task22-warmup`` for the Task22 critic warmup run above); see :doc:`Training Metrics </rst_source/reference/metrics>` for metric definitions.
+Track ``env/success_once`` and ``eval/success_once`` with ``tensorboard --logdir ./logs --port 6006`` (pass ``--logdir ./results/task22-warmup`` or ``--logdir ./results/task64-ppo`` for the custom-log-path runs above); see :doc:`Training Metrics </rst_source/reference/metrics>` for metric definitions.
 
 Multi-channel evaluation writes summary success rates to ``success_rates.tsv`` and per-episode records to each channel's ``per_episode.jsonl`` under ``--output-root``. For general single-config evaluation CLI usage, see :doc:`Evaluation CLI </rst_source/evaluations/reference/cli>`.
 
@@ -318,7 +322,7 @@ Task22 Fixed White-Background PPO
 
 Synchronous PPO (``bench2dex_task22_ppo_openpi_pi05`` starting from ``bench2dex_task22_critic_warmup_openpi_pi05``) resets the optimizer, collects 128 training episodes per epoch, and runs a 32-episode independent evaluation after epochs 10 and 20. The verification run stopped after epoch 22 once independent evaluation reached 100%:
 
-.. figure:: https://raw.githubusercontent.com/Answer-xc/RLinf/60e92095d8e30a345094e3b75ff9447016a7d49e/pr-assets/bench2dex/task22-white-background.png
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/bench2dex_task22_ppo.png
    :width: 85%
    :align: center
 

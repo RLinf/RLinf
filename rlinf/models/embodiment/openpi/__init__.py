@@ -182,7 +182,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
                 OmegaConf.select(model_cfg, "rtc_guidance_clip", default=5.0)
             ),
         )
-        _install_transforms(model, cfg, config_name, pi0_config)
+        _install_transforms(model, cfg, config_name)
     elif task == "rl":
         from rlinf.models.embodiment.openpi.rl_config import Pi0RLConfig
         from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL
@@ -196,7 +196,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             config_name=config_name,
             state_indices=OmegaConf.select(model_cfg, "state_indices", default=None),
         )
-        _install_transforms(model, cfg, config_name, pi0_config)
+        _install_transforms(model, cfg, config_name)
     elif task == "dagger":
         from rlinf.models.embodiment.openpi.tasks.dagger import Pi0DAgger
 
@@ -207,7 +207,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             config_name=config_name,
             state_indices=OmegaConf.select(model_cfg, "state_indices", default=None),
         )
-        _install_transforms(model, cfg, config_name, pi0_config)
+        _install_transforms(model, cfg, config_name)
     elif task == "dsrl":
         from rlinf.models.embodiment.openpi.tasks.dsrl import (
             Pi0DSRL,
@@ -249,7 +249,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             state_indices=OmegaConf.select(model_cfg, "state_indices", default=None),
             dsrl_cfg=dsrl_cfg,
         )
-        _install_transforms(model, cfg, config_name, pi0_config)
+        _install_transforms(model, cfg, config_name)
     else:
         raise ValueError(
             f"actor.model.openpi.task={task!r} is not supported; "
@@ -481,7 +481,6 @@ def _shared_openpi_model_overrides(model, cfg) -> dict[str, Any]:
         "pi05": bool(model.pi05),
         "action_dim": int(model.action_dim),
         "action_horizon": int(model.action_horizon),
-        "discrete_state_input": bool(model_cfg.discrete_state_input),
         "paligemma_variant": model_cfg.paligemma_variant,
         "action_expert_variant": model_cfg.action_expert_variant,
     }
@@ -541,12 +540,11 @@ def _install_env_ios(model, cfg) -> None:
     )
 
 
-def _install_transforms(model, cfg, config_name: str, model_config):
+def _install_transforms(model, cfg, config_name: str):
     from rlinf.models.embodiment.openpi.transforms.pipeline import (
         build_openpi_transforms,
     )
 
-    del model_config
     input_transforms, output_transforms = build_openpi_transforms(
         cfg.model_path,
         config_name,

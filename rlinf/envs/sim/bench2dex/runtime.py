@@ -745,11 +745,20 @@ class Bench2DexRuntime:
 
     def _clear_scene(self) -> None:
         rigs = (self.camera_rig, self.contact_reader)
+        has_camera_rig = self.camera_rig is not None
         self.camera_rig = self.contact_reader = None
         try:
-            _close_all(rig for rig in rigs if rig is not None)
+            if has_camera_rig:
+                # Replicator registers CameraRig HydraTextures in the default
+                # context; clear them before CameraRig.close() deletes the prims.
+                import omni.replicator.core as rep
+
+                rep.vp_manager.destroy_hydra_textures()
         finally:
-            self._clear_scene_prims()
+            try:
+                _close_all(rig for rig in rigs if rig is not None)
+            finally:
+                self._clear_scene_prims()
 
     def _clear_scene_prims(self) -> None:
         if self.runtime is None:

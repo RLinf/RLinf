@@ -2318,7 +2318,24 @@ def test_bench2dex_dataconfig_clears_top_level_norm_stats_and_validates_keys(
     np.testing.assert_allclose(noop(sample)["state"], sample["state"])
 
     # Standalone get_openpi_config("pi05_bench2dex", model_path=...) works for
-    # SFT/co-training callers without passing runtime_model_config or action_dim.
+    # SFT/co-training callers without passing runtime_model_config or action_dim,
+    # including 40-dim Task22 checkpoints exceeding default model.action_dim=32.
+    stat40 = normalize.NormStats(
+        mean=np.zeros(40),
+        std=np.ones(40),
+        q01=np.full(40, -1.0),
+        q99=np.full(40, 1.0),
+    )
+    task22_root = tmp_path / "task22"
+    task22_stats = task22_root / "assets" / "dex2bench"
+    task22_stats.mkdir(parents=True)
+    normalize.save(task22_stats, {"state": stat40, "actions": stat40})
+    standalone40 = get_openpi_config("pi05_bench2dex", model_path=str(task22_root))
+    standalone40_data = standalone40.data.create(
+        standalone40.assets_dirs, standalone40.model
+    )
+    assert standalone40_data.norm_stats == {}
+
     standalone = get_openpi_config("pi05_bench2dex", model_path=str(tmp_path))
     standalone_data = standalone.data.create(standalone.assets_dirs, standalone.model)
     assert standalone_data.norm_stats == {}
@@ -2346,6 +2363,45 @@ def test_bench2dex_dataconfig_clears_top_level_norm_stats_and_validates_keys(
     )
     assert sum(isinstance(t, transforms.Normalize) for t in in_t) == 1
     assert sum(isinstance(t, transforms.Unnormalize) for t in out_t) == 1
+
+
+def test_shared_openpi_model_overrides_preserves_stateless_pi05_configs():
+    from rlinf.models.embodiment.openpi import _shared_openpi_model_overrides
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.transforms.pipeline import (
+        apply_openpi_model_overrides,
+    )
+
+    model = SimpleNamespace(
+        pi05=True,
+        action_dim=32,
+        action_horizon=10,
+        _config=Pi0Config(pi05=True, action_dim=32, action_horizon=10),
+    )
+    assert model._config.discrete_state_input is True
+
+    # When YAML omits openpi.discrete_state_input, overrides must NOT flip a
+    # registered stateless TrainConfig (discrete_state_input=False) to True.
+    stateless_cfg = OmegaConf.create({"openpi": {"config_name": "pi05_libero"}})
+    overrides = _shared_openpi_model_overrides(model, stateless_cfg)
+    assert "discrete_state_input" not in overrides
+    upstream = Pi0Config(
+        pi05=True, action_dim=32, action_horizon=10, discrete_state_input=False
+    )
+    assert (
+        apply_openpi_model_overrides(upstream, overrides).discrete_state_input is False
+    )
+
+    # Explicit YAML openpi.discrete_state_input=True is still forwarded.
+    explicit_cfg = OmegaConf.create(
+        {"openpi": {"config_name": "pi05_bench2dex", "discrete_state_input": True}}
+    )
+    explicit_overrides = _shared_openpi_model_overrides(model, explicit_cfg)
+    assert explicit_overrides["discrete_state_input"] is True
+    assert (
+        apply_openpi_model_overrides(upstream, explicit_overrides).discrete_state_input
+        is True
+    )
 
 
 @pytest.fixture

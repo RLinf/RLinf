@@ -1812,6 +1812,25 @@ def test_bench2dex_run_all_channels_multi_chunk_and_fail_fast(tmp_path, monkeypa
         runner.parse_gpu_ids("0,0")
     assert runner.plan_batches(6, 2, 2, 4) == [(1, 4, 2, 2), (5, 2, 2, 2)]
 
+    # F48: non-zero / non-contiguous GPU IDs must be placed directly in
+    # component_placement instead of hardcoded 0..N-1.
+    cmd_23 = runner.channel_command(
+        tmp_path,
+        "bench2dex_task22_openpi_pi05_eval",
+        "none",
+        4,
+        1,
+        tmp_path / "out",
+        tmp_path,
+        0,
+        0,
+        "unseen",
+        [],
+        num_envs=2,
+        gpu_ids=["2", "3"],
+    )
+    assert r"+cluster.component_placement={env\, rollout:2\,3}" in cmd_23
+
     # Stub external Bench2Dex benchmark.results module for multi-chunk summary merge.
     @dataclass
     class _Row:
@@ -1851,9 +1870,12 @@ def test_bench2dex_run_all_channels_multi_chunk_and_fail_fast(tmp_path, monkeypa
 
     calls = []
 
+    seen_envs = []
+
     def _fake_run(cmd, env=None, check=False):
-        del env, check
+        del check
         calls.append(cmd)
+        seen_envs.append(env)
         out_arg = next(
             a for a in cmd if a.startswith("env.eval.init_params.output_dir=")
         )
@@ -1880,18 +1902,31 @@ def test_bench2dex_run_all_channels_multi_chunk_and_fail_fast(tmp_path, monkeypa
         if channel == "cov_only":
             return types.SimpleNamespace(returncode=1)
         out_dir = Path(out_arg.split("=", 1)[1])
-        out_dir.mkdir(parents=True, exist_ok=True)
+        # Multi-GPU runs write per-rank shards under shards/<rank:06d>.
+        placement = next(
+            a for a in cmd if a.startswith("+cluster.component_placement=")
+        )
+        shard_count = placement.split(":", 1)[1].rstrip("}").count(r"\,") + 1
         rows = [
             {"scene": "s", "episode_index": start + i, "success": (start + i) % 2 == 1}
             for i in range(epochs * envs)
         ]
-        (out_dir / "rows.json").write_text(json.dumps(rows))
-        (out_dir / "summary.json").write_text(
-            json.dumps({"metadata": {"policy_name": "pi05"}})
-        )
+        if shard_count == 1:
+            shard_dirs = [out_dir]
+        else:
+            shard_dirs = [
+                out_dir / "shards" / f"{rank:06d}" for rank in range(shard_count)
+            ]
+        for rank, sdir in enumerate(shard_dirs):
+            sdir.mkdir(parents=True, exist_ok=True)
+            (sdir / "rows.json").write_text(json.dumps(rows[rank::shard_count]))
+            (sdir / "summary.json").write_text(
+                json.dumps({"metadata": {"policy_name": "pi05"}})
+            )
         return types.SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(runner.subprocess, "run", _fake_run)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     anchor_dir = tmp_path / "anchors"
     anchor_dir.mkdir()
     src_dir = tmp_path / "src"
@@ -1899,7 +1934,7 @@ def test_bench2dex_run_all_channels_multi_chunk_and_fail_fast(tmp_path, monkeypa
     monkeypatch.setenv("BENCH2DEX_PATH", str(src_dir))
     monkeypatch.setenv("BENCH2DEX_ANCHOR_DIR", str(anchor_dir))
 
-    # Multi-chunk run succeeds across 2 chunks (episodes 1-2 and 3-4) and stops
+    # Multi-chunk run succeeds across 2 chunks on non-zero GPUs 2,3 and stops
     # fail-fast on failing `cov` channel without launching `inv`.
     out_root = tmp_path / "out_failfast"
     monkeypatch.setattr(
@@ -1917,7 +1952,7 @@ def test_bench2dex_run_all_channels_multi_chunk_and_fail_fast(tmp_path, monkeypa
             "--episodes-per-process",
             "2",
             "--gpu-id",
-            "0",
+            "2,3",
             "--output-root",
             str(out_root),
         ],
@@ -1925,10 +1960,53 @@ def test_bench2dex_run_all_channels_multi_chunk_and_fail_fast(tmp_path, monkeypa
     with pytest.raises(SystemExit) as exc_info:
         runner.main()
     assert exc_info.value.code == 1
+    assert all(r"+cluster.component_placement={env\, rollout:2\,3}" in c for c in calls)
+    assert all("CUDA_VISIBLE_DEVICES" not in e for e in seen_envs)
     tsv_lines = (out_root / "success_rates.tsv").read_text().strip().splitlines()
     assert len(tsv_lines) == 3  # header + none (ok) + cov (failed); inv skipped
     assert tsv_lines[1].startswith("none\tok\t4\t2\t")
     assert tsv_lines[2].startswith("cov\tfailed\t")
+
+
+def test_bench2dex_clear_scene_destroys_default_hydra_textures_before_camera_close(
+    monkeypatch,
+):
+    import sys
+    import types
+
+    from rlinf.envs.sim.bench2dex.runtime import Bench2DexRuntime
+
+    events = []
+
+    omni_mod = types.ModuleType("omni")
+    rep_pkg = types.ModuleType("omni.replicator")
+    rep_core = types.ModuleType("omni.replicator.core")
+
+    def _destroy(*args, **kwargs):
+        events.append(("destroy_hydra_textures", args, kwargs))
+
+    rep_core.vp_manager = types.SimpleNamespace(destroy_hydra_textures=_destroy)
+    rep_pkg.core = rep_core
+    omni_mod.replicator = rep_pkg
+    monkeypatch.setitem(sys.modules, "omni", omni_mod)
+    monkeypatch.setitem(sys.modules, "omni.replicator", rep_pkg)
+    monkeypatch.setitem(sys.modules, "omni.replicator.core", rep_core)
+
+    rt = object.__new__(Bench2DexRuntime)
+    rt.camera_rig = types.SimpleNamespace(
+        close=lambda: events.append(("camera_rig.close",))
+    )
+    rt.contact_reader = types.SimpleNamespace(
+        close=lambda: events.append(("contact_reader.close",))
+    )
+    rt.runtime = None
+    rt._clear_scene()
+
+    assert events == [
+        ("destroy_hydra_textures", (), {}),
+        ("camera_rig.close",),
+        ("contact_reader.close",),
+    ]
 
 
 @pytest.mark.parametrize(

@@ -211,9 +211,10 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
          export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
          export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/64_sports_ball_cup_sort/origin-generalization"
          export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task64"
-         bash examples/embodiment/run_embodiment.sh bench2dex_task64_ppo_openpi_pi05
+         bash examples/embodiment/run_embodiment.sh bench2dex_task64_ppo_openpi_pi05 \
+           runner.logger.log_path="$PWD/results/task64-ppo"
 
-      PPO 会在 ``./logs/`` 下写入日志与 checkpoint（模型权重位于 ``.../checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``），可在 TensorBoard 中确认 rollout 正常推进并查看 ``env/success_once``。
+      PPO 会在 ``./results/task64-ppo/`` 下写入 TensorBoard 日志与 checkpoint（模型权重位于 ``./results/task64-ppo/bench2dex_task64_ppo_openpi_pi05/checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``），可在 TensorBoard 中确认 rollout 正常推进并查看 ``env/success_once``。
 
       **4. 四通道评测**
 
@@ -232,8 +233,11 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
 
 .. code-block:: bash
 
+   export BENCH2DEX_ASSETS_PATH="$PWD/data/bench2dex/assets"
+   export BENCH2DEX_ANCHOR_DIR="$PWD/data/bench2dex/teleopdata/dataset/64_sports_ball_cup_sort/origin-generalization"
+   export BENCH2DEX_PI05_PATH="$PWD/data/bench2dex/pi05_task64"
    bash evaluations/run_eval.sh bench2dex bench2dex_task64_openpi_pi05_eval \
-     rollout.model.model_path="./logs/bench2dex_task64_ppo_openpi_pi05/checkpoints/global_step_40/actor/model_state_dict/full_weights.pt" \
+     rollout.model.model_path="$PWD/results/task64-ppo/bench2dex_task64_ppo_openpi_pi05/checkpoints/global_step_40/actor/model_state_dict/full_weights.pt" \
      +rollout.model.openpi_data.norm_stats_path="$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json"
 
 四通道评测脚本依次运行以下四个泛化通道：
@@ -305,7 +309,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
 可视化与结果
 ------------
 
-运行 ``tensorboard --logdir ./logs --port 6006`` 查看 ``env/success_once`` 与 ``eval/success_once``\ （查看上文 Task22 critic 预热日志时请传 ``--logdir ./results/task22-warmup``），指标定义见 :doc:`训练指标 </rst_source/reference/metrics>`。
+运行 ``tensorboard --logdir ./logs --port 6006`` 查看 ``env/success_once`` 与 ``eval/success_once``\ （查看上文自定义日志目录的运行结果时请传 ``--logdir ./results/task22-warmup`` 或 ``--logdir ./results/task64-ppo``），指标定义见 :doc:`训练指标 </rst_source/reference/metrics>`。
 
 四通道评测会在 ``--output-root`` 下生成汇总各通道成功率的 ``success_rates.tsv``，并在各通道子目录写入逐回合的 ``per_episode.jsonl``；通用单配置评测命令行用法见 :doc:`评测 CLI 参考 </rst_source/evaluations/reference/cli>`。
 
@@ -318,7 +322,7 @@ Task22 固定白底同步 PPO
 
 同步 PPO（``bench2dex_task22_ppo_openpi_pi05``，从 ``bench2dex_task22_critic_warmup_openpi_pi05`` 预热权重加载并新建优化器）每轮收集 128 个训练回合，并在第 10 轮和第 20 轮后各运行 32 个回合的独立评测。独立评测达到 100% 后，验证实验于第 22 轮停止：
 
-.. figure:: https://raw.githubusercontent.com/Answer-xc/RLinf/60e92095d8e30a345094e3b75ff9447016a7d49e/pr-assets/bench2dex/task22-white-background.png
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/bench2dex_task22_ppo.png
    :width: 85%
    :align: center
 

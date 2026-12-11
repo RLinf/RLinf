@@ -22,6 +22,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 
@@ -45,9 +46,11 @@ def channel_command(
     overrides: list[str],
     *,
     num_envs: int = 1,
-    num_gpus: int = 1,
+    gpu_ids: Sequence[str] = ("0",),
 ) -> list[str]:
     """Build one single-channel run with explicit official episode semantics."""
+    selected_gpus = parse_gpu_ids(",".join(str(gpu_id) for gpu_id in gpu_ids))
+    num_gpus = len(selected_gpus)
     if num_envs < 1 or episodes < 1 or episodes % num_envs:
         raise ValueError(
             f"Expected positive episodes divisible by num_envs, got {episodes}, {num_envs}"
@@ -69,7 +72,7 @@ def channel_command(
         *overrides,
         "~cluster.component_placement",
         r"+cluster.component_placement={env\, rollout:"
-        + ("0" if num_gpus == 1 else f"0-{num_gpus - 1}")
+        + r"\,".join(selected_gpus)
         + "}",
         f"runner.logger.log_path={output}",
         f"env.eval.rollout_epoch={episodes // num_envs}",
@@ -196,7 +199,7 @@ def evaluate_channel(
             args.generalization_split,
             overrides,
             num_envs=num_envs,
-            num_gpus=num_gpus,
+            gpu_ids=args.gpu_ids[:num_gpus],
         )
         result = subprocess.run(command, env=env, check=False)
         directories.extend(
@@ -294,7 +297,7 @@ def main() -> None:
         / datetime.now().strftime("%Y%m%d-%H%M%S")
     ).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(args.gpu_ids))
+    env = dict(os.environ)
     failed = False
     with (output / "success_rates.tsv").open("w", newline="") as stream:
         writer = csv.writer(stream, delimiter="\t")

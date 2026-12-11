@@ -54,6 +54,8 @@ class Bench2DexDataConfig(DataConfigFactory):
                     "pass action_dim explicitly."
                 )
             action_dim = inferred_actions
+            if action_dim > model_config.action_dim:
+                model_config = dataclasses.replace(model_config, action_dim=action_dim)
         if not 0 < action_dim <= model_config.action_dim:
             raise ValueError(
                 f"Expected 0 < Bench2Dex action_dim <= {model_config.action_dim}, got {action_dim}"
