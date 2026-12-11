@@ -68,7 +68,7 @@ from rlinf.utils.utils import (
     compute_logprobs_from_logits,
     cpu_weight_swap,
     get_loss_agg_func,
-    masked_mean,
+    masked_sum,
     retrieve_model_state_dict_in_cpu,
 )
 from rlinf.workers.rollout.utils import (
@@ -77,18 +77,19 @@ from rlinf.workers.rollout.utils import (
 )
 
 
-def compute_rollout_train_kl(
+def compute_rollout_train_kl_sums(
     m_batch: dict, loss_mask: torch.Tensor | TokenRows
-) -> Optional[torch.Tensor]:
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
     """
-    Compute the masked mean of absolute difference between rollout and training logprobs.
+    Sum the absolute difference between rollout and training logprobs over masked tokens.
 
     Args:
         m_batch: Dictionary containing 'rollout_logprobs' and 'recomputed_logprobs'.
-        loss_mask: A dense mask or real-length mask rows for the weighted mean.
+        loss_mask: A dense mask or real-length mask rows selecting the tokens.
 
     Returns:
-        Masked mean of abs(recomputed_logprobs - rollout_logprobs), or None if keys are missing.
+        (sum of abs(recomputed_logprobs - rollout_logprobs), number of masked tokens),
+        or None if keys are missing.
     """
     if "rollout_logprobs" not in m_batch or "recomputed_logprobs" not in m_batch:
         return None
@@ -99,7 +100,7 @@ def compute_rollout_train_kl(
         rollout_logprobs = torch.cat(rollout_logprobs)
         recomputed_logprobs = torch.cat(recomputed_logprobs)
     kl = torch.abs(recomputed_logprobs - rollout_logprobs)
-    return masked_mean(kl, loss_mask)
+    return masked_sum(kl, loss_mask), loss_mask.sum()
 
 
 class FSDPActor(FSDPModelManager, Worker):
@@ -806,6 +807,8 @@ class FSDPActor(FSDPModelManager, Worker):
             micro_batches_iter = iterator_wrapper()
         self.optimizer.zero_grad()
         mbs_metrics_list = {}
+        # degree of mismatch between training and rollout, over every response token
+        kl_sums = None
         for idx, m_batch in enumerate(micro_batches_iter):
             mbs_metrics_data = self.forward_backward_batch(
                 idx,
@@ -813,15 +816,20 @@ class FSDPActor(FSDPModelManager, Worker):
                 micro_batch_cnt,
             )
             append_to_dict(mbs_metrics_list, mbs_metrics_data)
+            mbs_kl_sums = compute_rollout_train_kl_sums(
+                m_batch, self.get_response_loss_mask(m_batch)
+            )
+            if mbs_kl_sums is not None:
+                kl_sums = (
+                    mbs_kl_sums
+                    if kl_sums is None
+                    else (kl_sums[0] + mbs_kl_sums[0], kl_sums[1] + mbs_kl_sums[1])
+                )
 
         grad_norm, lr_list = self.optimizer_step()
 
         if self.lr_sched_sync_with_optim:
             self.lr_scheduler.step()
-
-        # display the degree of mismatch between training and rollout
-        loss_mask = self.get_response_loss_mask(m_batch)
-        rollout_train_kl = compute_rollout_train_kl(m_batch, loss_mask)
 
         # aggregate metrics across micro-batches
         explained_variance_stats = pop_critic_explained_variance_stats(mbs_metrics_list)
@@ -829,12 +837,17 @@ class FSDPActor(FSDPModelManager, Worker):
             key: torch.mean(torch.stack(value))
             for key, value in mbs_metrics_list.items()
         }
-        if rollout_train_kl is not None:
-            mean_metric_dict["actor/rollout_train_kl"] = rollout_train_kl
-
         mean_metric_dict = all_reduce_dict(
             mean_metric_dict, op=torch.distributed.ReduceOp.AVG
         )
+        if kl_sums is not None:
+            totals = all_reduce_dict(
+                {"kl_sum": kl_sums[0], "tokens": kl_sums[1]},
+                op=torch.distributed.ReduceOp.SUM,
+            )
+            mean_metric_dict["actor/rollout_train_kl"] = totals["kl_sum"] / max(
+                totals["tokens"], 1.0
+            )
         if explained_variance_stats:
             reduced_stats = all_reduce_dict(
                 explained_variance_stats, op=torch.distributed.ReduceOp.SUM
