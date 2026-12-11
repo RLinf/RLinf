@@ -5540,3 +5540,57 @@ def test_validate_score_centering_cfg(monkeypatch):
             worker = object.__new__(AgentLoopWorker)
             AgentLoopWorker.__init__(worker, _make_agent_cfg(val), None)
             assert worker.return_logprobs is expected
+
+    # validate_searchr1_cfg allows logprob-free REINFORCE for MAFSDPActor while
+    # still rejecting mismatches (both True, non-REINFORCE, or non-FSDP).
+    with monkeypatch.context() as mp:
+        from types import SimpleNamespace
+
+        mp.setattr(cfg_mod, "Cluster", lambda: object())
+        mp.setattr(
+            cfg_mod,
+            "ModelParallelComponentPlacement",
+            lambda *a, **kw: SimpleNamespace(is_collocated=True),
+        )
+
+        def _make_searchr1_cfg(
+            *,
+            backend: str = "fsdp",
+            loss_type: str = "reinforce",
+            recompute_logprobs: bool = False,
+            return_logprobs: bool = False,
+        ):
+            return OmegaConf.create(
+                {
+                    "runner": {"task_type": "reasoning"},
+                    "actor": {"training_backend": backend},
+                    "agentloop": {
+                        "is_dynamic_rollout_batch": True,
+                        "agentic_tokenizer": "default",
+                    },
+                    "algorithm": {
+                        "adv_type": "grpo_dynamic",
+                        "loss_type": loss_type,
+                        "recompute_logprobs": recompute_logprobs,
+                    },
+                    "rollout": {"return_logprobs": return_logprobs},
+                    "reward": {"reward_type": "searchr1"},
+                    "critic": {"use_critic_model": False},
+                    "data": {},
+                }
+            )
+
+        assert cfg_mod.validate_searchr1_cfg(_make_searchr1_cfg()) is not None
+        assert (
+            cfg_mod.validate_searchr1_cfg(_make_searchr1_cfg(loss_type="REINFORCE"))
+            is not None
+        )
+        for bad_kwargs in (
+            {"recompute_logprobs": True, "return_logprobs": True},
+            {"loss_type": "actor"},
+            {"backend": "megatron"},
+        ):
+            with pytest.raises(
+                ValueError, match="SearchR1 requires rollout.return_logprobs"
+            ):
+                cfg_mod.validate_searchr1_cfg(_make_searchr1_cfg(**bad_kwargs))

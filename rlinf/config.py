@@ -2797,9 +2797,10 @@ def _validate_steam_ensemble_cfg(actor_cfg: DictConfig) -> None:
         model_cfg.ensemble_size = ensemble_size
 
 
-def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
-    loss_type = cfg.algorithm.get("loss_type", None)
-    is_ma_fsdp_reinforce = (
+def _is_ma_fsdp_reinforce(cfg: DictConfig) -> bool:
+    """Return True when ``cfg`` uses MAFSDPActor with REINFORCE policy loss."""
+    loss_type = OmegaConf.select(cfg, "algorithm.loss_type", default=None)
+    return (
         isinstance(loss_type, str)
         and loss_type.lower() == "reinforce"
         and OmegaConf.select(cfg, "actor.training_backend", default=None) == "fsdp"
@@ -2807,8 +2808,11 @@ def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
             OmegaConf.select(cfg, "agentloop.is_dynamic_rollout_batch", default=False)
         )
     )
+
+
+def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
     assert (
-        is_ma_fsdp_reinforce
+        _is_ma_fsdp_reinforce(cfg)
         or cfg.algorithm.recompute_logprobs
         or cfg.rollout.return_logprobs
     ), (
@@ -2931,8 +2935,10 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
         cfg.agentloop.setdefault("truncate_response", True)
     if not cfg.agentloop.get("is_dynamic_rollout_batch", False):
         raise ValueError("SearchR1 requires agentloop.is_dynamic_rollout_batch=True.")
-    expect_rollout_logprobs = not cfg.algorithm.recompute_logprobs
-    if cfg.rollout.get("return_logprobs", False) != expect_rollout_logprobs:
+    recompute = bool(cfg.algorithm.recompute_logprobs)
+    return_lp = bool(cfg.rollout.get("return_logprobs", False))
+    allow_no_logprobs = _is_ma_fsdp_reinforce(cfg) and not recompute and not return_lp
+    if not allow_no_logprobs and return_lp != (not recompute):
         raise ValueError(
             "SearchR1 requires rollout.return_logprobs == "
             "not algorithm.recompute_logprobs "
