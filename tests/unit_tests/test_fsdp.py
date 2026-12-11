@@ -1354,6 +1354,13 @@ def test_openwam_sft_resume_forwards_the_epoch_via_shared_vla_worker(
     assert {sample["epoch"] for sample in remaining} == {2}
 
 
+def _setup_worker_torch():
+    """Run the local accelerator's Worker torch setup for actors built via ``object.__new__``."""
+    from rlinf.scheduler.hardware import AcceleratorUtil
+
+    AcceleratorUtil.setup_worker_torch(AcceleratorUtil.get_accelerator_type())
+
+
 def _embodied_actor(mode_cfg, *, mix_envs=True, rank=0, world_size=1, actor_cls=None):
     """An embodied FSDP actor holding only the state its batch planning reads."""
     from rlinf.data.schema.embodied_trajectory import RolloutGeometry
@@ -1429,6 +1436,7 @@ def test_async_ppo_normalizes_advantages_over_the_configured_scope(scope):
     actor.env_batches["a"]["advantages"] = torch.arange(4.0).reshape(2, 2, 1)
     actor.env_batches["b"]["advantages"] = 10 * torch.arange(1.0, 5.0).reshape(2, 2, 1)
     actor.rollout_batches = actor._merge_env_batches()
+    _setup_worker_torch()
 
     actor._normalize_advantages_across_ranks()
 
@@ -1471,6 +1479,7 @@ def test_async_ppo_returns_zero_advantages_for_fully_masked_env_group():
         [[[10.0], [20.0]], [[30.0], [40.0]]]
     )
     actor.rollout_batches = actor._merge_env_batches()
+    _setup_worker_torch()
 
     actor._normalize_advantages_across_ranks()
 

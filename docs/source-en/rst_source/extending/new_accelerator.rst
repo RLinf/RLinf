@@ -26,7 +26,9 @@ At a Glance
 1. Implement the Accelerator Manager
 ------------------------------------
 
-RLinf keeps all vendor-specific accelerator logic inside ``rlinf/scheduler/hardware/accelerators/``. Worker code calls ``self.torch_platform`` inside a ``Worker`` (and ``Worker.torch_platform`` elsewhere) instead of ``torch.cuda``. During worker startup, ``Worker._env_setup_before_init()`` resolves ``AcceleratorUtil.get_torch_platform()`` and ``AcceleratorUtil.get_device_type()`` from the registered manager and runs ``setup_worker_torch()``, keeping FSDP, Megatron, and rollout workers portable across NVIDIA, AMD, Ascend, MUSA, Kunlun, Biren, MetaX, and Intel backends.
+RLinf keeps all vendor-specific accelerator logic inside ``rlinf/scheduler/hardware/accelerators/``. Worker code calls ``self.torch_platform`` inside a ``Worker`` (and ``Worker.torch_platform`` elsewhere) instead of ``torch.cuda``.
+
+During worker startup the registered manager resolves ``AcceleratorUtil.get_torch_platform()`` and ``AcceleratorUtil.get_device_type()`` and runs ``setup_worker_torch()``, keeping FSDP, Megatron, and rollout workers portable across NVIDIA, AMD, Ascend, MUSA, Kunlun, Biren, MetaX, Intel, and Iluvatar backends.
 
 Create a backend module (for example ``rlinf/scheduler/hardware/accelerators/example_accel.py``) with a ``ProfileConfig`` subclass and an ``AcceleratorManager`` subclass. Always lazy-import vendor packages inside methods so CPU hosts and other platforms import the module without errors:
 
@@ -191,7 +193,7 @@ The pattern below follows ``configure_biren`` and ``install_biren_extras`` in ``
 
 .. code-block:: bash
 
-   SUPPORTED_PLATFORMS=("nvidia" "amd" "ascend" "musa" "kunlun" "biren" "metax" "example")
+   SUPPORTED_PLATFORMS=("nvidia" "amd" "ascend" "musa" "kunlun" "biren" "metax" "iluvatar" "example")
 
    configure_example() {
        configure_vendor_torch_platform example "is this an Example runtime container?"

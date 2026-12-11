@@ -120,7 +120,7 @@ DEFAULT_BACKEND_NVIDIA="auto"
 # Add new platforms by extending SUPPORTED_PLATFORMS, defining
 # configure_<platform> + install_<platform>_extras, and routing in their
 # respective dispatchers below.
-SUPPORTED_PLATFORMS=("nvidia" "amd" "ascend" "musa" "kunlun" "biren" "metax")
+SUPPORTED_PLATFORMS=("nvidia" "amd" "ascend" "musa" "kunlun" "biren" "metax" "iluvatar")
 TEST_BUILD=${TEST_BUILD:-0}
 UNINSTALL_FA4=${UNINSTALL_FA4:-0}
 # Set by select_flash_attn_variant: 1 when this venv keeps FA4 and skips FA2.
@@ -190,13 +190,14 @@ Common options:
     --platform <name>      Hardware platform: nvidia (default, fully tested), amd (experimental,
                            ROCm), ascend (experimental, NPU), musa (experimental, Moore
                            Threads), kunlun (experimental, Kunlunxin), biren (experimental,
-                           SUPA), or metax (experimental, MetaX MACA). Sets UV_TORCH_BACKEND
-                           where applicable (auto / rocm<version> / cpu); export
-                           UV_TORCH_BACKEND yourself to bypass (e.g.
-                           UV_TORCH_BACKEND=cu124). Ascend uses CPU torch from PyPI and adds
-                           torch-npu in install_ascend_extras. MUSA, Biren, and MetaX install
-                           no torch: run inside the corresponding vendor runtime and reuse its
-                           torch stack via a --system-site-packages venv. KUNLUN clones the
+                           SUPA), metax (experimental, MetaX MACA), or iluvatar
+                           (experimental, CoreX). Sets UV_TORCH_BACKEND where applicable
+                           (auto / rocm<version> / cpu); export UV_TORCH_BACKEND yourself
+                           to bypass (e.g. UV_TORCH_BACKEND=cu124). Ascend uses CPU torch
+                           from PyPI and adds torch-npu in install_ascend_extras. MUSA,
+                           Biren, MetaX, and Iluvatar install no torch: run inside the
+                           corresponding vendor runtime and reuse its torch stack via a
+                           --system-site-packages venv. KUNLUN clones the
                            training-suite image's complete torch environment into --venv using
                            /opt/clone-uv-env.sh, so torch/torch-kunlun and their dependencies
                            are reused.
@@ -1151,6 +1152,14 @@ EOF
     echo "[install.sh] kunlun: using ${VENV_DIR} (python=${PYTHON_VERSION}, torch=${image_torch})."
 }
 
+configure_iluvatar() {
+    # CoreX PyTorch is CUDA-API-compatible and already installed for the
+    # vendor Python. Keep that wheel.
+    configure_vendor_torch_platform iluvatar \
+        "install the vendor CoreX PyTorch for this Python before install.sh."
+    PLATFORM_VENDOR_DISTS=(torch torchvision torchaudio flash_attn triton)
+}
+
 configure_metax() {
     # The CUDA-compatible MACA build of torch ships preinstalled in the
     # MetaX MACA base image; it drives MACA devices through the standard
@@ -1251,6 +1260,7 @@ configure_platform() {
         kunlun)  configure_kunlun ;;
         biren)   configure_biren ;;
         metax)   configure_metax ;;
+        iluvatar) configure_iluvatar ;;
     esac
     echo "[install.sh] platform=${PLATFORM}, UV_TORCH_BACKEND=${UV_TORCH_BACKEND:-<unset>}"
 }
@@ -1349,6 +1359,8 @@ install_ascend_tensorflow_pins() {
 #   $2: hint printed when torch or the extension is missing.
 #   $3: hint printed when the extension reports no device.
 install_vendor_torch_extras() {
+    # An empty module means the vendor torch is CUDA-API-compatible and has no
+    # sidecar import. The device check then uses torch.cuda.
     VENDOR_MODULE="$1" MISSING_HINT="$2" NO_DEVICE_HINT="$3" PLATFORM="$PLATFORM" python - <<'EOF'
 import importlib
 import importlib.metadata as metadata
@@ -1357,11 +1369,11 @@ import sys
 
 platform = os.environ["PLATFORM"]
 module = os.environ["VENDOR_MODULE"]
-device = module.removeprefix("torch_")
+device = module.removeprefix("torch_") if module else "cuda"
 
 # Checkable without a device, unlike `import torch`.
 missing = []
-for name in ("torch", module):
+for name in ("torch",) if not module else ("torch", module):
     try:
         metadata.distribution(name)
     except metadata.PackageNotFoundError:
@@ -1379,7 +1391,8 @@ if missing:
 try:
     import torch
 
-    importlib.import_module(module)
+    if module:
+        importlib.import_module(module)
     available = getattr(torch, device).is_available()
 except Exception as exc:
     print(
@@ -1394,17 +1407,23 @@ else:
             f"[install.sh] {platform}: torch {torch.__version__}, "
             f"{getattr(torch, device).device_count()} device(s)"
         )
-    else:
+    elif module:
         print(
             f"[install.sh] WARNING: {module} is installed but reports no "
             f"available {device.upper()} device. {os.environ['NO_DEVICE_HINT']}",
             file=sys.stderr,
         )
+    else:
+        print(
+            f"[install.sh] WARNING: {os.environ['NO_DEVICE_HINT']}",
+            file=sys.stderr,
+        )
 EOF
 
-    # These are renamed between torch releases (nvidia-cuda-runtime-cu12 ->
-    # nvidia-cuda-runtime -> ...), so sweep by prefix. nvidia-ml-py is a
-    # pure-python NVML binding others import defensively, so keep it.
+    # nvidia-* CUDA wheels can pull an upstream CUDA torch in behind a vendor
+    # build. nvidia-ml-py is a pure-python NVML binding others import
+    # defensively, so keep it. Names change between torch releases, so match
+    # by prefix.
     local cuda_pkgs
     cuda_pkgs=$(uv pip list --format json 2>/dev/null \
         | grep -oE '"name":"[^"]+"' \
@@ -1417,6 +1436,12 @@ EOF
         # shellcheck disable=SC2086
         uv pip uninstall $cuda_pkgs || true
     fi
+}
+
+install_iluvatar_extras() {
+    install_vendor_torch_extras "" \
+        "Install the vendor CoreX PyTorch for this Python before install.sh." \
+        "CoreX torch is installed but torch.cuda reports no device."
 }
 
 install_musa_extras() {
@@ -1569,6 +1594,7 @@ install_platform_extras() {
         kunlun)  install_kunlun_extras ;;
         biren)   install_biren_extras ;;
         metax)   install_metax_extras ;;
+        iluvatar) install_iluvatar_extras ;;
     esac
 }
 

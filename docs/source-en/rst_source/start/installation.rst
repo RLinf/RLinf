@@ -113,7 +113,7 @@ Pass any of the values below to ``--model``, ``--env``, ``--engine``, or ``--pla
    * - ``--engine``
      - ``sglang`` (default for ``agentic``), ``vllm`` (``agentic``), ``phyai`` (``embodied`` with ``--model openpi --env libero``)
    * - ``--platform``
-     - ``nvidia`` (default), ``amd``, ``ascend``, ``musa``, ``kunlun``, ``biren``, ``metax`` (Intel XPU uses a PyTorch XPU environment rather than a ``--platform`` flag; see :ref:`the hardware matrix <model-hardware-support>`)
+     - ``nvidia`` (default), ``amd``, ``ascend``, ``musa``, ``kunlun``, ``biren``, ``metax``, ``iluvatar`` (``iluvatar`` keeps the installed Iluvatar CoreX PyTorch; Intel XPU uses a PyTorch XPU environment and has no ``--platform`` value; see :ref:`the hardware matrix <model-hardware-support>`)
 
 .. dropdown:: More installer flags (optional)
 
@@ -163,7 +163,7 @@ Match your hardware to the workload you want to run; the same recipes scale from
      - Large-scale disaggregated and hybrid runs, Megatron + SGLang / vLLM, world models
      - :doc:`Multi-Node Training <../guides/multi_node>`
 
-RLinf also supports AMD ROCm, Huawei Ascend CANN, Moore Threads MUSA, Intel XPU, Kunlunxin XPU, MetaX MACA, and Biren SUPA. See :ref:`the hardware support matrix <model-hardware-support>` for verified model and environment combinations.
+RLinf also supports AMD ROCm, Huawei Ascend CANN, Moore Threads MUSA, Intel XPU, Kunlunxin XPU, MetaX MACA, Biren SUPA, and Iluvatar CoreX. See :ref:`the hardware support matrix <model-hardware-support>` for verified model and environment combinations.
 
 .. list-table:: Software Prerequisites
    :header-rows: 1

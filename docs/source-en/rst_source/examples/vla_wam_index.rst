@@ -8,7 +8,7 @@ Choose a model or policy class to find its installation, checkpoint, and RL trai
 Hardware Support
 ----------------
 
-Model recipes default to NVIDIA CUDA. AMD ROCm, Huawei Ascend CANN, Moore Threads MUSA, Intel XPU, Kunlunxin XPU, MetaX MACA, and Biren SUPA also support the model and environment combinations below. Follow a model or hardware link for the training recipe and available backend setup instructions. On non-CUDA backends, ManiSkill runs PhysX on CPU and selects the renderer independently.
+Model recipes default to NVIDIA CUDA. AMD ROCm, Huawei Ascend CANN, Moore Threads MUSA, Intel XPU, Kunlunxin XPU, MetaX MACA, Biren SUPA, and Iluvatar CoreX also support the model and environment combinations below. Follow a model or hardware link for the training recipe and available backend setup instructions. On non-CUDA backends, ManiSkill runs PhysX on CPU and selects the renderer independently.
 
 .. list-table::
    :header-rows: 1
@@ -27,8 +27,8 @@ Model recipes default to NVIDIA CUDA. AMD ROCm, Huawei Ascend CANN, Moore Thread
      - :ref:`AMD ROCm <robotwin-hardware>`
      - :ref:`RoboTwin <robotwin-hardware>`
    * - :doc:`OpenPI <embodied/openpi_index>`
-     - :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <pi0-hardware>` · Intel XPU · Kunlunxin XPU · MetaX MACA · Biren SUPA
-     - LIBERO (AMD, Ascend, MUSA, Intel, Kunlunxin, MetaX) · ManiSkill (AMD, Ascend, MUSA, Intel) · :ref:`RoboTwin on ROCm <robotwin-hardware>` · :doc:`SFT <embodied/sft_openpi>` (Biren SUPA)
+     - :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <pi0-hardware>` · Intel XPU · Kunlunxin XPU · MetaX MACA · Biren SUPA · :ref:`Iluvatar CoreX <sft-openpi-hardware>`
+     - LIBERO (AMD, Ascend, MUSA, Intel, Kunlunxin, MetaX) · ManiSkill (AMD, Ascend, MUSA, Intel) · :ref:`RoboTwin on ROCm <robotwin-hardware>` · :doc:`SFT <embodied/sft_openpi>` (Biren SUPA, Iluvatar CoreX)
    * - :doc:`OpenVLA <embodied/maniskill>`
      - AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA · MetaX MACA
      - ManiSkill

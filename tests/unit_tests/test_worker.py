@@ -39,6 +39,7 @@ import ray
 import torch
 from omegaconf import OmegaConf
 
+import rlinf.scheduler.hardware.accelerators.iluvatar_gpu as iluvatar_module
 import rlinf.scheduler.hardware.accelerators.intel_gpu as intel_module
 import rlinf.scheduler.hardware.accelerators.nvidia_gpu as nv_module
 from rlinf.scheduler import (
@@ -53,6 +54,7 @@ from rlinf.scheduler import (
 from rlinf.scheduler.cluster.utils import DistributedRayLogCollector
 from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
 from rlinf.scheduler.hardware import AcceleratorUtil
+from rlinf.scheduler.hardware.accelerators.iluvatar_gpu import IluvatarGPUManager
 from rlinf.scheduler.hardware.accelerators.intel_gpu import IntelGPUManager
 from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NvidiaGPUManager
 from rlinf.scheduler.manager.coll_manager import CollectiveManager
@@ -1927,6 +1929,410 @@ class TestIntelGPUManager:
 
         monkeypatch.setenv("MUJOCO_GL", "egl")
         assert IntelGPUManager.get_worker_local_env_var([]) == expected
+
+
+class TestIluvatarGPUManager:
+    """CPU unit tests for CoreX detection and the float64 policy."""
+
+    @pytest.fixture(autouse=True)
+    def _hide_corex(self, monkeypatch):
+        real_isdir = os.path.isdir
+        monkeypatch.setattr(
+            os.path,
+            "isdir",
+            lambda path: False if path == "/usr/local/corex" else real_isdir(path),
+        )
+        monkeypatch.delenv("COREX_PATH", raising=False)
+        monkeypatch.delenv("IXSMI_PATH", raising=False)
+        monkeypatch.delenv("ACCELERATOR_MODEL", raising=False)
+        self._real_ixsmi_path = IluvatarGPUManager._ixsmi_path.__func__
+        monkeypatch.setattr(
+            IluvatarGPUManager,
+            "_ixsmi_path",
+            classmethod(lambda cls: None),
+        )
+        IluvatarGPUManager._gpu_list_output = IluvatarGPUManager._GPU_LIST_UNSET
+        import torch
+
+        for owner, name in (
+            (torch.Tensor, "to"),
+            (torch.Tensor, "double"),
+            (torch.Tensor, "cuda"),
+            (torch.Tensor, "sum"),
+            (torch.Tensor, "mean"),
+            (torch.Tensor, "var"),
+            (torch, "sum"),
+            (torch, "mean"),
+            (torch, "var"),
+            (torch, "tensor"),
+            (torch, "as_tensor"),
+            (torch, "linspace"),
+            (torch, "zeros"),
+            (torch, "ones"),
+            (torch, "empty"),
+            (torch, "full"),
+        ):
+            monkeypatch.setattr(owner, name, getattr(owner, name))
+        yield
+        IluvatarGPUManager._float64_patch_installed = False
+        IluvatarGPUManager._gpu_list_output = IluvatarGPUManager._GPU_LIST_UNSET
+
+    def test_detection_ignores_nvidia_host(self, monkeypatch):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+
+        assert IluvatarGPUManager._is_iluvatar_node() is False
+        assert IluvatarGPUManager.get_num_devices() == 0
+
+    def test_detection_accepts_corex_install_or_ixsmi(self, monkeypatch):
+        monkeypatch.setenv("COREX_PATH", "/opt/corex")
+        assert IluvatarGPUManager._is_iluvatar_node() is True
+
+        monkeypatch.delenv("COREX_PATH")
+        monkeypatch.setattr(
+            IluvatarGPUManager, "_ixsmi_path", classmethod(lambda cls: "/usr/bin/ixsmi")
+        )
+        assert IluvatarGPUManager._is_iluvatar_node() is True
+
+    def test_ixsmi_path_honors_corex_path(self, monkeypatch, tmp_path):
+        binary = tmp_path / "corex" / "bin" / "ixsmi"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\nexit 0\n")
+        binary.chmod(0o755)
+        monkeypatch.setenv("COREX_PATH", str(tmp_path / "corex"))
+        monkeypatch.setattr(iluvatar_module.shutil, "which", lambda _name: None)
+        monkeypatch.setattr(
+            IluvatarGPUManager, "_ixsmi_path", classmethod(self._real_ixsmi_path)
+        )
+
+        assert IluvatarGPUManager._ixsmi_path() == str(binary)
+
+    def test_ixsmi_listing(self, monkeypatch):
+        calls = {"n": 0}
+
+        def listing(cls, args):
+            del args
+            calls["n"] += 1
+            return "GPU 0: BI-V150 (UUID: a)\nGPU 1: BI-V150 (UUID: b)\n"
+
+        monkeypatch.setenv("COREX_PATH", "/opt/corex")
+        monkeypatch.setattr(IluvatarGPUManager, "_run_ixsmi", classmethod(listing))
+        assert IluvatarGPUManager.get_num_devices() == 2
+        assert IluvatarGPUManager.get_accelerator_model() == "BI-V150"
+        assert calls["n"] == 1
+
+    def test_accelerator_env_var(self, monkeypatch):
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        assert IluvatarGPUManager.get_accelerator_env_var(["0", "1"]) == {
+            "CUDA_VISIBLE_DEVICES": "0,1",
+            "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
+        }
+        assert IluvatarGPUManager.get_visible_devices() == []
+
+    def test_accelerator_util_dispatches_iluvatar_env(self):
+        env_vars = AcceleratorUtil.get_accelerator_env_var(
+            AcceleratorType.ILUVATAR_GPU, ["0"]
+        )
+
+        assert env_vars["CUDA_VISIBLE_DEVICES"] == "0"
+
+    def test_float64_downcast_follows_model_name(self):
+        for model in ("BI-V150", "BI-V150S", "MR-V100", "MR-V50"):
+            IluvatarGPUManager._gpu_list_output = f"GPU 0: {model} (UUID: a)\n"
+            assert IluvatarGPUManager.casts_float64_to_float32() is True
+        for model in ("BI-V200", "TG-V300"):
+            IluvatarGPUManager._gpu_list_output = f"GPU 0: {model} (UUID: a)\n"
+            assert IluvatarGPUManager.casts_float64_to_float32() is False
+        IluvatarGPUManager._gpu_list_output = None
+        assert IluvatarGPUManager.casts_float64_to_float32() is False
+
+    def test_model_name_without_uuid_suffix(self):
+        IluvatarGPUManager._gpu_list_output = "GPU 0: BI-V150\n"
+        assert IluvatarGPUManager.get_accelerator_model() == "BI-V150"
+        assert IluvatarGPUManager.casts_float64_to_float32() is True
+
+    def test_failed_ixsmi_listing_is_cached(self, monkeypatch):
+        calls = {"n": 0}
+
+        def fail(cls, args):
+            del cls, args
+            calls["n"] += 1
+            return None
+
+        monkeypatch.setenv("COREX_PATH", "/opt/corex")
+        monkeypatch.setattr(IluvatarGPUManager, "_run_ixsmi", classmethod(fail))
+        assert IluvatarGPUManager.get_accelerator_model() == "UNKNOWN"
+        assert IluvatarGPUManager.get_num_devices() == 0
+        assert IluvatarGPUManager.get_accelerator_model() == "UNKNOWN"
+        assert calls["n"] == 1
+
+    def test_worker_env_model_skips_ixsmi(self, monkeypatch):
+        def fail(cls, args):
+            del cls, args
+            raise AssertionError("ixsmi should not run when ACCELERATOR_MODEL is set")
+
+        monkeypatch.setattr(IluvatarGPUManager, "_run_ixsmi", classmethod(fail))
+        monkeypatch.setenv("ACCELERATOR_MODEL", "ILUVATAR_GPU:BI-V150")
+        assert IluvatarGPUManager.get_accelerator_model() == "BI-V150"
+        assert IluvatarGPUManager.casts_float64_to_float32() is True
+
+        monkeypatch.setenv("ACCELERATOR_MODEL", "ILUVATAR_GPU:MR-V100:extra")
+        assert IluvatarGPUManager.get_accelerator_model() == "MR-V100extra"
+        monkeypatch.setenv("ACCELERATOR_MODEL", "NV_GPU:A100")
+        IluvatarGPUManager._gpu_list_output = "GPU 0: BI-V150 (UUID: a)\n"
+        assert IluvatarGPUManager.get_accelerator_model() == "BI-V150"
+
+    def test_setup_worker_torch_downcasts_float64_onto_accelerator(self):
+        import torch
+
+        IluvatarGPUManager._gpu_list_output = "GPU 0: BI-V150 (UUID: a)\n"
+        IluvatarGPUManager.setup_worker_torch()
+        tensor = torch.zeros(2, dtype=torch.float64)
+        assert tensor.double().dtype == torch.float64
+        assert tensor.to(dtype=torch.float64).dtype == torch.float64
+        assert tensor.to("cpu").dtype == torch.float64
+        assert tensor.sum().dtype == torch.float64
+        assert tensor.mean().dtype == torch.float64
+        assert tensor.var().dtype == torch.float64
+        assert torch.sum(tensor).dtype == torch.float64
+        assert torch.tensor([1.0, 3.0], dtype=torch.float64).dtype == torch.float64
+        assert torch.linspace(0, 1, 4, dtype=torch.float64).dtype == torch.float64
+
+        meta = torch.zeros(2, dtype=torch.float64, device="meta")
+        assert meta.to(dtype=torch.float64).dtype == torch.float64
+        assert meta.sum().dtype == torch.float64
+
+        cuda_copy = iluvatar_module._rewrite_float64_to(tensor, ("cuda:0",), {})
+        assert cuda_copy[1]["device"] == "cuda:0"
+        assert cuda_copy[1]["dtype"] == torch.float32
+        cuda_fp32_copy = iluvatar_module._rewrite_float64_to(
+            tensor, ("cuda:0",), {"dtype": torch.float32}
+        )
+        assert cuda_fp32_copy[1]["device"] == "cuda:0"
+        assert cuda_fp32_copy[1]["dtype"] == torch.float32
+        assert (
+            iluvatar_module._rewrite_float64_to(
+                tensor, ("cuda:0",), {"dtype": torch.int64}
+            )
+            is None
+        )
+        assert iluvatar_module._rewrite_float64_to(tensor, ("cpu",), {}) is None
+        assert iluvatar_module._rewrite_float64_to(meta, (torch.float64,), {}) is None
+        indexed = iluvatar_module._rewrite_float64_to(
+            tensor, (0, torch.float64), {"non_blocking": True}
+        )
+        assert indexed[1]["device"] == 0
+        assert indexed[1]["dtype"] == torch.float32
+        assert indexed[1]["non_blocking"] is True
+        module_move = iluvatar_module._rewrite_float64_to(
+            tensor, (torch.device("cuda"), None, False), {}
+        )
+        assert module_move[1]["device"] == torch.device("cuda")
+        assert module_move[1]["dtype"] == torch.float32
+        assert module_move[1]["non_blocking"] is False
+        assert "copy" not in module_move[1]
+        factory = iluvatar_module._rewrite_factory_kwargs(
+            {"dtype": torch.float64, "device": "cuda:0"}
+        )
+        assert factory["dtype"] == torch.float32
+        assert (
+            iluvatar_module._rewrite_factory_kwargs(
+                {"dtype": torch.float64, "device": "cpu"}
+            )
+            is None
+        )
+        assert (
+            iluvatar_module._rewrite_factory_kwargs(
+                {"dtype": torch.float64, "device": "meta"}
+            )
+            is None
+        )
+        assert (
+            iluvatar_module._rewrite_factory_kwargs(
+                {"dtype": torch.float64, "device": False}
+            )
+            is None
+        )
+        indexed_alloc = iluvatar_module._rewrite_factory_kwargs(
+            {"dtype": torch.float64, "device": 0}
+        )
+        assert indexed_alloc["dtype"] == torch.float32
+        assert iluvatar_module._rewrite_float64_to(tensor, (False,), {}) is None
+        assert (
+            iluvatar_module._rewrite_float64_to(
+                tensor, (torch.device("cuda"), False), {}
+            )
+            is None
+        )
+        assert tensor.to(False).dtype == torch.bool
+
+        import numpy as np
+
+        numpy_cuda = iluvatar_module._rewrite_tensor_factory(
+            (np.array([1.0]),), {"device": "cuda"}
+        )
+        assert numpy_cuda["dtype"] == torch.float32
+        assert (
+            iluvatar_module._rewrite_tensor_factory(
+                (np.array([1.0]),), {"device": "cpu"}
+            )
+            is None
+        )
+        assert (
+            iluvatar_module._rewrite_tensor_factory(([1.0],), {"device": "cuda"})
+            is None
+        )
+        keyword_data = iluvatar_module._rewrite_tensor_factory(
+            (), {"data": np.array([1.0]), "device": "cuda"}
+        )
+        assert keyword_data["dtype"] == torch.float32
+        with mock.patch.object(torch, "get_default_dtype", return_value=torch.float64):
+            assert (
+                iluvatar_module._rewrite_tensor_factory(([1, 2],), {"device": "cuda"})
+                is None
+            )
+            assert (
+                iluvatar_module._rewrite_tensor_factory(
+                    ([True, False],), {"device": "cuda"}
+                )
+                is None
+            )
+            assert (
+                iluvatar_module._rewrite_full_factory(((2,), 1), {"device": "cuda"})
+                is None
+            )
+            float_fill = iluvatar_module._rewrite_full_factory(
+                ((2,), 1.0), {"device": "cuda"}
+            )
+            assert float_fill["dtype"] == torch.float32
+            python_float = iluvatar_module._rewrite_tensor_factory(
+                ([1.0],), {"device": "cuda"}
+            )
+            assert python_float["dtype"] == torch.float32
+        cpu_fp64 = torch.zeros(2, dtype=torch.float64)
+        copied = iluvatar_module._rewrite_tensor_factory(
+            (cpu_fp64,), {"device": "cuda:1"}
+        )
+        assert copied["dtype"] == torch.float32
+        buffer = torch.empty(4, dtype=torch.float64)
+        assert (
+            iluvatar_module._rewrite_factory_kwargs(
+                {
+                    "dtype": torch.float64,
+                    "device": "cuda",
+                    "out": buffer,
+                }
+            )
+            is None
+        )
+        float32_out = mock.Mock(dtype=torch.float32, device=torch.device("cuda:0"))
+        matched_out = iluvatar_module._rewrite_factory_kwargs(
+            {"dtype": torch.float64, "device": "cuda", "out": float32_out}
+        )
+        assert matched_out["dtype"] == torch.float32
+        assert matched_out["out"] is float32_out
+        cpu_cast = iluvatar_module._cast_float64_before_copy(cpu_fp64, torch.Tensor.to)
+        assert cpu_cast.dtype == torch.float32
+        assert cpu_cast.device.type == "cpu"
+        assert (
+            iluvatar_module._cast_float64_before_copy(cpu_cast, torch.Tensor.to)
+            is cpu_cast
+        )
+
+        with mock.patch.object(
+            torch, "get_default_device", return_value=torch.device("cuda")
+        ):
+            implicit = iluvatar_module._rewrite_factory_kwargs({"dtype": torch.float64})
+        assert implicit["dtype"] == torch.float32
+        with mock.patch.object(
+            torch, "get_default_device", return_value=torch.device("cpu")
+        ):
+            assert (
+                iluvatar_module._rewrite_factory_kwargs({"dtype": torch.float64})
+                is None
+            )
+
+        if torch.cuda.is_available():
+            moved = tensor.to("cuda:0")
+            assert moved.dtype == torch.float32
+            assert moved.device.type == "cuda"
+            assert moved.double().dtype == torch.float32
+            assert moved.sum().dtype == torch.float32
+            assert tensor.cuda().dtype == torch.float32
+            allocated = torch.tensor([1.0], dtype=torch.float64, device="cuda")
+            assert allocated.dtype == torch.float32
+            grid = torch.linspace(0, 1, 4, dtype=torch.float64, device="cuda")
+            assert grid.dtype == torch.float32
+
+        wrapped = torch.Tensor.to
+        IluvatarGPUManager.setup_worker_torch()
+        assert torch.Tensor.to is wrapped
+
+    def test_reduction_dtype_follows_the_patch(self, monkeypatch):
+        import numpy as np
+        import torch
+
+        IluvatarGPUManager._gpu_list_output = "GPU 0: BI-V150 (UUID: a)\n"
+        IluvatarGPUManager.setup_worker_torch()
+        assert torch.tensor(np.array([1.0])).dtype == torch.float64
+        assert torch.zeros(2, dtype=torch.float64).dtype == torch.float64
+        buffer = torch.empty(4, dtype=torch.float64)
+        grid = torch.linspace(0, 1, 4, dtype=torch.float64, out=buffer)
+        assert grid.dtype == torch.float64
+        fp32 = torch.zeros(4, dtype=torch.float32)
+        fp64 = torch.zeros(4, dtype=torch.float64)
+        # Force the device check so the dtype rewrite runs without a GPU.
+        monkeypatch.setattr(
+            iluvatar_module, "_is_accelerator_device", lambda _device: True
+        )
+        assert fp32.sum(dtype=torch.float64).dtype == torch.float32
+        assert torch.sum(fp32, dtype=torch.float64).dtype == torch.float32
+        assert fp32.mean(dtype=torch.float64).dtype == torch.float32
+        assert fp64.sum().dtype == torch.float32
+        assert torch.var(fp64).dtype == torch.float32
+        assert torch.sum(input=fp32, dtype=torch.float64).dtype == torch.float32
+        assert torch.mean(input=fp32, dtype=torch.float64).dtype == torch.float32
+        assert torch.var(input=fp64).dtype == torch.float32
+
+    def test_factory_device_context_survives_the_patch(self):
+        import torch
+        from torch.utils._device import _device_constructors
+
+        _device_constructors.cache_clear()
+        IluvatarGPUManager._gpu_list_output = "GPU 0: BI-V150 (UUID: a)\n"
+        IluvatarGPUManager.setup_worker_torch()
+        cpu_fp64 = torch.zeros(2, dtype=torch.float64)
+        other = torch.ones(2, dtype=torch.float32)
+        assert cpu_fp64.to(tensor=other).dtype == torch.float32
+        assert torch.sum(input=cpu_fp64).dtype == torch.float64
+
+        with torch.device("meta"):
+            assert torch.linspace(0, 1, 4).device.type == "meta"
+            assert torch.tensor([1.0, 2.0]).device.type == "meta"
+            assert torch.zeros(2).device.type == "meta"
+            assert torch.ones(2).device.type == "meta"
+            assert torch.empty(2).device.type == "meta"
+            assert torch.full((2,), 1).device.type == "meta"
+            assert torch.as_tensor([1.0, 2.0]).device.type == "meta"
+            grid = torch.linspace(0, 1, 4, dtype=torch.float64)
+            assert grid.dtype == torch.float64
+            assert grid.device.type == "meta"
+
+        torch.set_default_device("meta")
+        try:
+            assert torch.linspace(0, 1, 4).device.type == "meta"
+            assert torch.tensor([1, 2]).device.type == "meta"
+        finally:
+            torch.set_default_device("cpu")
+
+    def test_setup_worker_torch_skips_other_models(self):
+        import torch
+
+        for model in ("BI-V200", "TG-V300"):
+            IluvatarGPUManager._gpu_list_output = f"GPU 0: {model} (UUID: a)\n"
+            real_to = torch.Tensor.to
+            IluvatarGPUManager.setup_worker_torch()
+            assert torch.Tensor.to is real_to
+            assert IluvatarGPUManager._float64_patch_installed is False
 
 
 _PATCHER_UNDER_TEST = "_rlinf_utils_patcher_under_test"
