@@ -10428,7 +10428,9 @@ def test_go2_sport_conflicts_only_include_potential_motion_commands(
     assert sorted(run.competing_processes()) == [23, 24]
 
 
-@pytest.mark.parametrize("posture", ["stand_up", "stand_down", "balance_stand"])
+@pytest.mark.parametrize(
+    "posture", ["stand_up", "stand_down", "balance_stand", "damp", "recovery_stand"]
+)
 def test_go2_posture_requests_stop_then_one_sdk_call(go2_sdk, connect_go2, posture):
     base = connect_go2()
     base.send_action({"velocity": [0.1, 0, 0]})
@@ -10438,7 +10440,9 @@ def test_go2_posture_requests_stop_then_one_sdk_call(go2_sdk, connect_go2, postu
     assert go2_sdk.events.count((posture,)) == 1
 
 
-@pytest.mark.parametrize("posture", ["stand_up", "stand_down", "balance_stand"])
+@pytest.mark.parametrize(
+    "posture", ["stand_up", "stand_down", "balance_stand", "damp", "recovery_stand"]
+)
 def test_go2_posture_requires_connection_and_motion_opt_in(go2_sdk, posture):
     base = Go2Base("fake-go2")
     with pytest.raises(RuntimeError, match="Connect Go2"):
@@ -10452,8 +10456,11 @@ def test_go2_posture_requires_connection_and_motion_opt_in(go2_sdk, posture):
     assert not any(event[0] in ("client", posture) for event in go2_sdk.events)
 
 
+@pytest.mark.parametrize("posture", ["stand_up", "damp", "recovery_stand"])
 @pytest.mark.parametrize("failure", ["code", "rpc", "state", "stop"])
-def test_go2_posture_failure_latches_and_blocks_retry(go2_sdk, connect_go2, failure):
+def test_go2_posture_failure_latches_and_blocks_retry(
+    go2_sdk, connect_go2, failure, posture
+):
     base = connect_go2(state_timeout=0.05)
     if failure == "code":
         go2_sdk.posture_code = 4202
@@ -10465,12 +10472,12 @@ def test_go2_posture_failure_latches_and_blocks_retry(go2_sdk, connect_go2, fail
         go2_sdk.stop_code = 7
     try:
         with pytest.raises((RuntimeError, TimeoutError, OSError)):
-            base.set_posture("stand_up")
+            base.set_posture(posture)
         assert not base.diagnose().healthy
-        before = go2_sdk.events.count(("stand_up",))
+        before = go2_sdk.events.count((posture,))
         with pytest.raises(RuntimeError):
-            base.set_posture("stand_up")
-        assert go2_sdk.events.count(("stand_up",)) == before
+            base.set_posture(posture)
+        assert go2_sdk.events.count((posture,)) == before
         assert before == int(failure in ("code", "rpc"))
     finally:
         go2_sdk.stop_code = 0
@@ -10480,11 +10487,13 @@ def test_go2_posture_rejects_unknown_command_without_sdk_calls(go2_sdk, connect_
     base = connect_go2()
     events = list(go2_sdk.events)
     with pytest.raises(ValueError, match="Unknown Go2 posture"):
-        base.set_posture("damp")
+        base.set_posture("unsupported")
     assert go2_sdk.events == events
 
 
-@pytest.mark.parametrize("posture", ["stand_up", "stand_down", "balance_stand"])
+@pytest.mark.parametrize(
+    "posture", ["stand_up", "stand_down", "balance_stand", "damp", "recovery_stand"]
+)
 @pytest.mark.parametrize("failed", [False, True])
 def test_go2_posture_check_report_and_cleanup(go2_sdk, posture, failed):
     from toolkits.realworld_check.check_go2_posture import run_check
@@ -10504,9 +10513,10 @@ def test_go2_posture_check_report_and_cleanup(go2_sdk, posture, failed):
         assert len(report["state_before"]["joint_position"]) == 12
 
 
+@pytest.mark.parametrize("posture", ["stand_up", "damp", "recovery_stand"])
 @pytest.mark.parametrize("confirmed", [False, True])
 def test_go2_posture_cli_requires_confirmation(
-    go2_sdk, monkeypatch, tmp_path, confirmed
+    go2_sdk, monkeypatch, tmp_path, confirmed, posture
 ):
     from toolkits.realworld_check import check_go2_posture as run
 
@@ -10519,7 +10529,7 @@ def test_go2_posture_cli_requires_confirmation(
             "--interface",
             "fake-go2",
             "--posture",
-            "stand_up",
+            posture,
             "--output",
             str(output),
         ],
@@ -10537,10 +10547,11 @@ def test_go2_posture_cli_requires_confirmation(
     with go2_sdk.streaming():
         run.main()
     assert output.exists() is confirmed
-    assert go2_sdk.events.count(("stand_up",)) == int(confirmed)
+    assert go2_sdk.events.count((posture,)) == int(confirmed)
 
 
-def test_go2_posture_dry_run_has_no_hardware_access(go2_sdk, monkeypatch):
+@pytest.mark.parametrize("posture", ["stand_down", "damp", "recovery_stand"])
+def test_go2_posture_dry_run_has_no_hardware_access(go2_sdk, monkeypatch, posture):
     from toolkits.realworld_check import check_go2_posture as run
 
     monkeypatch.setattr(
@@ -10551,7 +10562,7 @@ def test_go2_posture_dry_run_has_no_hardware_access(go2_sdk, monkeypatch):
             "--interface",
             "fake-go2",
             "--posture",
-            "stand_down",
+            posture,
             "--dry-run",
         ],
     )

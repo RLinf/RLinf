@@ -148,6 +148,12 @@ class FakeGo2SDK:
             def BalanceStand(self) -> int:
                 return self._posture("balance_stand")
 
+            def Damp(self) -> int:
+                return self._posture("damp")
+
+            def RecoveryStand(self) -> int:
+                return self._posture("recovery_stand")
+
         class ChannelFactory:
             __initialized = False
             __qos = None

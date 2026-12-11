@@ -29,6 +29,8 @@ POSTURES = {
     "stand_up": "StandUp",
     "stand_down": "StandDown",
     "balance_stand": "BalanceStand",
+    "damp": "Damp",
+    "recovery_stand": "RecoveryStand",
 }
 logger = get_logger()
 

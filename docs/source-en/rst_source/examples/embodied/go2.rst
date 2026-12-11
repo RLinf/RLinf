@@ -113,19 +113,25 @@ Setup and Run
 Posture Commands
 ----------------
 
-Use ``check_go2_posture`` to request one posture change. Keep the robot stable, clear the surrounding area, and have a tested remote stop ready. The command uses the configured network interface and asks for ``GO`` before accessing hardware.
+Use ``check_go2_posture`` to request one posture or damping-mode change. Keep the robot stable, clear the surrounding area, and have a tested remote stop ready. The command uses the configured network interface and asks for ``GO`` before accessing hardware.
 
 .. list-table::
    :header-rows: 1
 
    * - ``--posture``
-     - SDK request
+     - Operation
    * - ``stand_up``
-     - ``StandUp()``
+     - Stand up
    * - ``stand_down``
-     - ``StandDown()``
+     - Lie down
    * - ``balance_stand``
-     - ``BalanceStand()``
+     - Hold a balanced stance
+   * - ``damp``
+     - Enter damping mode
+   * - ``recovery_stand``
+     - Request the firmware recovery motion
+
+Before requesting damping, support the robot as needed. Leave room for the firmware recovery motion. Replace ``stand_up`` in both commands with ``damp`` or ``recovery_stand`` to choose either operation. Run the preview with ``--dry-run`` first, then run the hardware command after the on-site checks.
 
 .. code-block:: bash
 
@@ -134,7 +140,7 @@ Use ``check_go2_posture`` to request one posture change. Keep the robot stable, 
 
 Replace ``<interface>`` with the robot network interface and choose a posture from the table. The tool requests a stop before sending the selected SDK request once, checks state reception for three seconds, then closes the connection. Reports are saved under ``outputs/go2_posture``; use ``--output <path>`` to select a new file. ``sdk_acknowledged`` records a successful SDK response. Confirm the resulting posture on site.
 
-If state reception expires or an SDK request fails, check the robot's condition before starting another check with a new connection.
+If state reception expires or an SDK request fails, check the robot's condition before starting another check with a new connection. Recovery standing follows the same fault checks and cannot clear a latched communication fault.
 
 Physics Verification
 --------------------
@@ -158,7 +164,7 @@ Run from the RLinf repository root. The scene path below refers to the model dow
 
 The sequence covers standing up, holding balance during a 15 N lateral push for 0.15 seconds, and lying down. Open ``go2-postures.mp4`` in the output directory to inspect the motion. Verification succeeds when the command exits with status 0 and all three entries in ``report.json`` have ``passed: true``. The report includes acceptance thresholds, and ``trace.json`` contains the measured heights, tilts and speeds.
 
-A simulated PD controller drives the model under gravity and contact dynamics. Numerical instability or a simulation-time discontinuity aborts the check. Unitree firmware behavior requires hardware validation.
+A simulated PD controller drives the model under gravity and contact dynamics. Numerical instability or a simulation-time discontinuity aborts the check. Damping and recovery standing are covered by mock SDK tests. Unitree firmware behavior for all five commands requires hardware validation.
 
 Visualization and Results
 -------------------------

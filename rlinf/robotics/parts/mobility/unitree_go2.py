@@ -62,7 +62,7 @@ class Go2Base(MobileBase):
 
     Args:
         interface: Explicit network interface connected to the robot.
-        enable_motion: Permit nonzero Move calls after on-site authorization.
+        enable_motion: Permit velocity and posture requests after on-site authorization.
         command_timeout: Seconds without a new action before requesting stop.
         state_timeout: Maximum local state reception age in seconds.
         rpc_timeout: Timeout for acknowledged SDK calls, in seconds.
@@ -268,7 +268,7 @@ class Go2Base(MobileBase):
             self._stop()
 
     def set_posture(self, posture: str) -> None:
-        """Request stand_up, stand_down or balance_stand through SDK2.
+        """Request a posture or damping mode through SDK2.
 
         The caller must confirm the operation on site before calling. A successful
         return acknowledges the SDK request; observe the robot to confirm its pose.
@@ -276,9 +276,16 @@ class Go2Base(MobileBase):
         commands and request a stop before changing posture.
 
         Args:
-            posture: One of stand_up, stand_down or balance_stand.
+            posture: One of stand_up, stand_down, balance_stand, damp or
+                recovery_stand. Recovery requests do not clear motion faults.
         """
-        if posture not in ("stand_up", "stand_down", "balance_stand"):
+        if posture not in (
+            "stand_up",
+            "stand_down",
+            "balance_stand",
+            "damp",
+            "recovery_stand",
+        ):
             raise ValueError(f"Unknown Go2 posture {posture!r}.")
         if not self.is_connected:
             raise RuntimeError("Connect Go2 before changing posture.")
@@ -296,6 +303,8 @@ class Go2Base(MobileBase):
                 "stand_up": self._client.StandUp,
                 "stand_down": self._client.StandDown,
                 "balance_stand": self._client.BalanceStand,
+                "damp": self._client.Damp,
+                "recovery_stand": self._client.RecoveryStand,
             }
             # Monitor gaps across both the preparatory stop and posture RPC.
             with self._state_lock:
