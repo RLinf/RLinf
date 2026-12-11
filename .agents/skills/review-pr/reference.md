@@ -5,8 +5,8 @@ Domain checklist for step 4 of [SKILL.md](SKILL.md). Architectural patterns live
 ## correctness
 
 - [ ] **Boundaries & numerics**: off-by-one, inverted conditions, wrong defaults, integer floor-division to `0`, empty collections (`all([]) == True`), `None`/NaN, batch size 1, zero-size tensors, all-masked micro-batches under FSDP/DDP, dtype/cast/autograd/loss-mask errors, CPU-only (`NO_ACCEL`) vs. multi-GPU and multi-node.
-- [ ] **Runtime invariants & lifecycle**: runtime setters/re-config/resume enforce `__init__` invariants and reject incompatible feature pairs; teardown flushes/logs results before closing, handles partial failure idempotently, and never reads closed child state or leaks GPU memory/actors/handles.
-- [ ] **Concurrency, async & signals**: rank-asymmetric collectives, concurrent stream/RPC flag races, blocking sync calls on async actor loops, sync↔async subclass overrides, signal handling (`SIGINT` masking, escape hatches, exit codes).
+- [ ] **Runtime invariants, default paths & lifecycle**: default-mode behavior matches `main` end to end (e.g. fast failover on first rank failure, no opt-in background threads or retry loops active by default, preserved actor startup order); runtime setters/re-config/resume enforce `__init__` invariants and reject incompatible feature pairs; teardown flushes/logs results before closing, handles partial failure idempotently, and never reads closed child state or leaks GPU memory/actors/handles.
+- [ ] **Concurrency, async, timeouts & signals**: rank-asymmetric collectives, concurrent stream/RPC/init races, blocking sync calls on async actor loops, sync↔async subclass overrides, unbounded `ray.get`/loop/lock waits on teardown or recovery paths, non-NVIDIA CCL backends (`Ascend`/`MUSA`/`ROCm`/`CPU` without `ProcessGroupNCCL`), and signal handling (`SIGINT`/`SIGUSR1` masking, escape hatches, exit codes).
 - [ ] **Error handling & external boundaries**: no silent `except` or swallowed failures; validate external inputs/events (CLI args, env vars, GitHub release `tag_name`/`prerelease`, HTTP status codes); avoid over-validating internal state ([patterns.md](../code/patterns.md#no-unnecessary-protection-code)).
 - [ ] **Cross-repo consumers & regressions**: every changed signature, CLI command, env var, config key, or workflow syntax has its whole-repo callers, subclasses, YAMLs, tests, docs, and `.agents/` checkers verified across affected backends (`FSDP1`/`FSDP2`/`Megatron`, `HF`/`SGLang`/`vLLM`).
 
@@ -24,7 +24,7 @@ Domain checklist for step 4 of [SKILL.md](SKILL.md). Architectural patterns live
 
 ## tests, docs, and docs-style
 
-- [ ] **Tests**: deterministic tests that invoke the claimed execution paths (not just mocks/setup), fail without the change, run on CPU (`NO_ACCEL`) unless hardware is required, and avoid host-package or wall-clock assumptions; new models/envs ship install, Docker, e2e, CI filter, EN/ZH docs, and README highlight.
+- [ ] **Tests**: deterministic tests that invoke real objects, real process groups, and real Ray workers through the public contract—flag mocks of internal RLinf classes/methods unless forced by hardware limits, external vendor SDKs/services, or fault cases that cannot be triggered reliably on real objects; verify tests fail without the change (including fail-fast timing when sibling ranks block), run on CPU (`NO_ACCEL`) and non-NVIDIA runners (`Ascend`/`MUSA`/`ROCm`) unless hardware is required, and avoid host-package or wall-clock assumptions; new models/envs ship install, Docker, e2e, CI filter, EN/ZH docs, and README highlight.
 - [ ] **Docs & fresh-user usability**: follow [docs § Check](../docs/SKILL.md#check) for accurate commands, zero-state prerequisites, EN/ZH parity, plain human prose, native Chinese, H1/`index.rst`/sidebar consistency, and sibling alignment—fix YAML defaults or scripts instead of adding prose workarounds.
 
 ## style

@@ -6,6 +6,8 @@ in real time during training to improve overall throughput and resource utilizat
 It relies on Megatron-LM's online scaling (second-level elasticity) and SGLang/vLLM's migrate capability
 to reallocate GPU resources without stopping training.
 
+For general runtime worker-group scaling, dynamic node joining, and worker fault tolerance across any backend, see :doc:`elastic_scaling`.
+
 .. warning::
 
    **Legacy environment prerequisite:** Dynamic scheduling requires a dedicated **Megatron-LM 0.11** checkout plus the external prebuilt resharding package (``params_resharding_release``), which is incompatible with the default ``rlinf install agentic`` environment (Megatron-LM 0.18). For a runnable reference config, see ``examples/reasoning/config/math/qwen2.5-1.5b-grpo-megatron-dynamic.yaml`` (launch with ``rlinf train qwen2.5-1.5b-grpo-megatron-dynamic`` after preparing the prerequisites below).
