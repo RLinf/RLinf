@@ -24,12 +24,22 @@ the writing side: the puts, their settlements, and the pending-byte budget.
 """
 
 import asyncio
+import atexit
+import os
+import pickle
+import shutil
+import uuid
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterator, Optional
 
 from ray.exceptions import RayActorError
 
-from rlinf.scheduler.channel import Channel, Collector, register_collector
+from rlinf.scheduler.channel import (
+    Channel,
+    ChannelContext,
+    Collector,
+    register_collector,
+)
 from rlinf.scheduler.collective import PeerCommunicationError
 from rlinf.utils.logging import get_logger
 
@@ -40,13 +50,16 @@ logger = get_logger()
 # exact size.
 _BYTES_PER_LIST_ELEMENT = 8
 _PART_OVERHEAD_BYTES = 256
+_DEFAULT_SPILL_HIGH_WATERMARK_BYTES = 8 * 1024**3
 
 __all__ = [
     "PayloadPart",
     "PayloadDiscard",
     "GroupPayload",
+    "SpilledGroupPayload",
     "PayloadCollector",
     "PayloadWriter",
+    "load_group_payload",
     "routing_key_for",
     "payload_key_for",
     "create_payload_channels",
@@ -108,6 +121,9 @@ class PayloadPart:
     rewards: Optional[list] = None
     verdicts: Optional[dict] = None
     verify: Optional[dict] = None
+    image_hashes: Optional[list[str]] = None
+    image_spans: Optional[list[list[int]]] = None
+    new_images: Optional[dict[str, bytes]] = None
 
 
 @dataclass
@@ -129,27 +145,131 @@ class GroupPayload:
 
     A light container: it holds the parts in the order they were put and does
     no merging, counting, or task-level interpretation -- assembly is the read
-    side's job.
+    side's job. Deduplicated image blobs for the group live in ``image_blobs``.
     """
 
     group_id: int
     parts: list[PayloadPart]
+    image_blobs: Optional[dict[str, bytes]] = None
+
+
+@dataclass
+class SpilledGroupPayload:
+    """Reference to a :class:`GroupPayload` spilled to disk under memory pressure.
+
+    When ``shared`` is True, the consumer loads and unlinks ``path`` directly;
+    when ``shared`` is False, :meth:`PayloadCollector.on_get` materializes and
+    unlinks the file on the channel worker before sending it across nodes.
+    """
+
+    group_id: int
+    path: str
+    nbytes: int
+    shared: bool = True
+
+
+def _unlink_quietly(path: str) -> None:
+    """Remove a spilled payload file if it still exists."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def load_group_payload(raw: GroupPayload | SpilledGroupPayload) -> GroupPayload:
+    """Materialize a fetched payload item, unlinking spilled files on read.
+
+    Args:
+        raw: Either an in-memory :class:`GroupPayload` or a
+            :class:`SpilledGroupPayload` pointing to a spilled file.
+
+    Returns:
+        The deserialized :class:`GroupPayload`.
+    """
+    if isinstance(raw, GroupPayload):
+        return raw
+    if not isinstance(raw, SpilledGroupPayload):
+        raise TypeError(
+            f"Expected GroupPayload or SpilledGroupPayload, got {type(raw).__name__}."
+        )
+    try:
+        with open(raw.path, "rb") as handle:
+            payload = pickle.load(handle)
+    finally:
+        _unlink_quietly(raw.path)
+    if not isinstance(payload, GroupPayload):
+        raise TypeError(
+            f"Spilled payload file {raw.path!r} held {type(payload).__name__}, "
+            "expected GroupPayload."
+        )
+    return payload
 
 
 @register_collector("payload")
 class PayloadCollector(Collector):
-    """Accumulate a group's parts on the payload channel.
+    """Accumulate a group's parts on the payload channel with optional spilling.
 
     Parts are accumulated per key and held until the finalize part (``last``)
-    arrives, at which point the group's parts are emitted as one
-    :class:`GroupPayload` and the key's state is dropped. A
-    :class:`PayloadDiscard` drops the key's state and emits nothing. The
-    channel serializes same-key puts, so the accumulation needs no locking.
+    arrives, at which point the group's parts (and hoisted deduplicated
+    ``image_blobs``) are emitted as one :class:`GroupPayload` (or a
+    :class:`SpilledGroupPayload` once queued in-memory bytes exceed the
+    configured high watermark) and the key's pending state is dropped. A
+    :class:`PayloadDiscard` drops the key's pending state and emits nothing.
     """
 
     def __init__(self) -> None:
-        """Initialize with no pending groups."""
+        """Initialize with no pending groups and spilling disabled."""
         self._pending: dict[Any, list[PayloadPart]] = {}
+        self._pending_bytes: dict[Any, int] = {}
+        self._queued_mem_bytes: dict[Any, list[int]] = {}
+        self._total_queued_mem_bytes: int = 0
+        self._run_spill_dir: Optional[str] = None
+        self._high_watermark_bytes: int = _DEFAULT_SPILL_HIGH_WATERMARK_BYTES
+        self._spill_shared_fs: bool = True
+
+    def setup(self, ctx: ChannelContext) -> None:
+        """Configure optional high-watermark spilling from ``ctx.options``."""
+        options = ctx.options or {}
+        spill_dir = options.get("payload_spill_dir")
+        watermark = options.get(
+            "payload_memory_high_watermark_bytes", _DEFAULT_SPILL_HIGH_WATERMARK_BYTES
+        )
+        self._high_watermark_bytes = int(watermark)
+        self._spill_shared_fs = bool(options.get("payload_spill_shared_fs", True))
+        if spill_dir:
+            run_id = str(options.get("payload_spill_run_id") or uuid.uuid4().hex[:12])
+            safe_name = str(ctx.name).replace(os.sep, "_")
+            self._run_spill_dir = os.path.join(str(spill_dir), run_id, safe_name)
+            os.makedirs(self._run_spill_dir, exist_ok=True)
+            atexit.register(self._cleanup_spill_dir)
+
+    def _cleanup_spill_dir(self) -> None:
+        """Remove this shard's run-scoped spill directory on process exit."""
+        if self._run_spill_dir is not None:
+            shutil.rmtree(self._run_spill_dir, ignore_errors=True)
+
+    def _spill_payload(
+        self, group_payload: GroupPayload, nbytes: int
+    ) -> SpilledGroupPayload:
+        """Atomically write ``group_payload`` to the shard spill directory."""
+        assert self._run_spill_dir is not None
+        os.makedirs(self._run_spill_dir, exist_ok=True)
+        filename = f"group_{group_payload.group_id}_{uuid.uuid4().hex[:8]}.pkl"
+        final_path = os.path.join(self._run_spill_dir, filename)
+        tmp_path = f"{final_path}.tmp"
+        try:
+            with open(tmp_path, "wb") as handle:
+                pickle.dump(group_payload, handle, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp_path, final_path)
+        except BaseException:
+            _unlink_quietly(tmp_path)
+            raise
+        return SpilledGroupPayload(
+            group_id=group_payload.group_id,
+            path=final_path,
+            nbytes=nbytes,
+            shared=self._spill_shared_fs,
+        )
 
     def collect(self, item: Any, key: Any) -> Iterator[tuple[Any, Any]]:
         """Fold one part into its key's state.
@@ -160,8 +280,8 @@ class PayloadCollector(Collector):
             key: The key the item was put under.
 
         Yields:
-            ``(key, GroupPayload)`` when the item finalizes the group;
-            nothing otherwise.
+            ``(key, GroupPayload | SpilledGroupPayload)`` when the item
+            finalizes the group; nothing otherwise.
 
         Raises:
             TypeError: If the item is neither a PayloadPart nor a
@@ -169,6 +289,7 @@ class PayloadCollector(Collector):
         """
         if isinstance(item, PayloadDiscard):
             self._pending.pop(key, None)
+            self._pending_bytes.pop(key, None)
             return
         if not isinstance(item, PayloadPart):
             raise TypeError(
@@ -177,9 +298,61 @@ class PayloadCollector(Collector):
             )
         parts = self._pending.setdefault(key, [])
         parts.append(item)
+        self._pending_bytes[key] = self._pending_bytes.get(
+            key, 0
+        ) + _estimate_part_bytes(item)
         if item.last:
             del self._pending[key]
-            yield key, GroupPayload(group_id=item.group_id, parts=parts)
+            group_bytes = self._pending_bytes.pop(key, 0)
+            image_blobs: dict[str, bytes] = {}
+            for part in parts:
+                if part.new_images:
+                    image_blobs.update(part.new_images)
+                    part.new_images = None
+            group_payload = GroupPayload(
+                group_id=item.group_id,
+                parts=parts,
+                image_blobs=image_blobs or None,
+            )
+            if (
+                self._run_spill_dir is not None
+                and self._total_queued_mem_bytes + group_bytes
+                > self._high_watermark_bytes
+            ):
+                yield key, self._spill_payload(group_payload, group_bytes)
+            else:
+                self._queued_mem_bytes.setdefault(key, []).append(group_bytes)
+                self._total_queued_mem_bytes += group_bytes
+                yield key, group_payload
+
+    def on_get(self, item: Any, key: Any) -> Any:
+        """Update in-memory byte accounting and materialize non-shared spills."""
+        if isinstance(item, GroupPayload):
+            sizes = self._queued_mem_bytes.get(key)
+            if sizes:
+                removed = sizes.pop(0)
+                self._total_queued_mem_bytes = max(
+                    0, self._total_queued_mem_bytes - removed
+                )
+                if not sizes:
+                    del self._queued_mem_bytes[key]
+            return item
+        if isinstance(item, SpilledGroupPayload) and not item.shared:
+            return load_group_payload(item)
+        return item
+
+    def on_remove_key(self, key: Any, dropped_items: list[Any]) -> None:
+        """Release accounting and unlink any spilled files dropped with ``key``."""
+        self._pending.pop(key, None)
+        self._pending_bytes.pop(key, None)
+        sizes = self._queued_mem_bytes.pop(key, None)
+        if sizes:
+            self._total_queued_mem_bytes = max(
+                0, self._total_queued_mem_bytes - sum(sizes)
+            )
+        for item in dropped_items:
+            if isinstance(item, SpilledGroupPayload):
+                _unlink_quietly(item.path)
 
 
 class PayloadWriter:
@@ -372,10 +545,12 @@ class PayloadWriter:
 
 
 def _estimate_part_bytes(part: PayloadPart) -> int:
-    """Rough byte cost of a part's serialized token and logprob lists."""
+    """Rough byte cost of a part's serialized token, logprob, and new-image payloads."""
     nbytes = (len(part.input_ids) + len(part.output_ids)) * _BYTES_PER_LIST_ELEMENT
     if part.logprobs is not None:
         nbytes += len(part.logprobs) * _BYTES_PER_LIST_ELEMENT
+    if part.new_images is not None:
+        nbytes += sum(len(blob) for blob in part.new_images.values())
     return nbytes + _PART_OVERHEAD_BYTES
 
 
@@ -404,6 +579,11 @@ def create_payload_channels(
     num_shards: int = 1,
     producer: Any = None,
     node_rank: Optional[int] = None,
+    *,
+    spill_dir: Optional[str] = None,
+    high_watermark_bytes: Optional[int] = None,
+    spill_shared_fs: bool = True,
+    spill_run_id: Optional[str] = None,
 ) -> list[Channel]:
     """Create the payload channels that sit beside one session server.
 
@@ -422,12 +602,26 @@ def create_payload_channels(
             resolve the node when ``node_rank`` is None.
         node_rank: Explicit node for the channels; takes precedence over
             ``producer``.
+        spill_dir: Optional root directory for high-watermark payload spilling.
+        high_watermark_bytes: Per-shard in-memory byte budget above which
+            finished groups spill to ``spill_dir``.
+        spill_shared_fs: When True, pass file references over the channel and
+            let the consumer read and unlink directly; when False, load and
+            unlink on the channel worker during ``on_get``.
+        spill_run_id: Run-scoped subdirectory name under ``spill_dir``.
 
     Returns:
         The channels indexed by shard.
     """
     if num_shards < 1:
         raise ValueError(f"num_shards must be >= 1, got {num_shards}.")
+    hook_options: dict[str, Any] = {}
+    if spill_dir is not None:
+        hook_options["payload_spill_dir"] = spill_dir
+        hook_options["payload_spill_shared_fs"] = spill_shared_fs
+        hook_options["payload_spill_run_id"] = spill_run_id or uuid.uuid4().hex[:12]
+        if high_watermark_bytes is not None:
+            hook_options["payload_memory_high_watermark_bytes"] = high_watermark_bytes
     channels = []
     for shard in range(num_shards):
         shard_name = name if num_shards == 1 else f"{name}_{shard}"
@@ -437,6 +631,7 @@ def create_payload_channels(
                 collector=PayloadCollector,
                 producers=None if producer is None else [producer],
                 node_rank=node_rank,
+                hook_options=hook_options or None,
             )
         )
     return channels

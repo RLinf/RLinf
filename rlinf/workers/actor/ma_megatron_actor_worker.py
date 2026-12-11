@@ -89,6 +89,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         # Set by run_training for the duration of get_step_batch and read by
         # _receive_rollout_result.
         self._payload_channels: Optional[list[Channel]] = None
+        self._mm_assembly_cache: dict = {}
         self.is_dynamic_rollout_batch = self.cfg.agentloop.is_dynamic_rollout_batch
         assert self.is_dynamic_rollout_batch
         if self.cfg.algorithm.get("importance_sampling_fix", False):
@@ -144,7 +145,12 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         the groups across data-parallel ranks and broadcasts them to the
         model-parallel ranks.
         """
-        return receive_rollout_result(channel, self._payload_channels, self.cfg)
+        return receive_rollout_result(
+            channel,
+            self._payload_channels,
+            self.cfg,
+            processor_cache=self._mm_assembly_cache,
+        )
 
     def _restore_source_normalization(
         self, batch: DynamicActorBatch, scale_context: dict

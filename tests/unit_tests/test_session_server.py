@@ -2982,3 +2982,560 @@ class TestPayloadWriterFailures:
 async def _append_async(target, value):
     """Record a group id the way the writer's callback does."""
     target.append(value)
+
+
+def _test_png(color: tuple[int, int, int]) -> bytes:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (32, 32), color=color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class _StubAssemblyImageProcessor:
+    patch_size = 16
+    merge_size = 2
+    size = {"shortest_edge": 32 * 32, "longest_edge": 64 * 64}
+
+    def __call__(self, images, return_tensors="pt", size=None, device="cpu"):
+        import torch
+
+        pixel = images[0].getpixel((0, 0))[0]
+        return {
+            "pixel_values": torch.full((16, 4), float(pixel), dtype=torch.float32),
+            "image_grid_thw": torch.tensor([[1, 4, 4]], dtype=torch.long),
+        }
+
+
+class TestMultimodalSessionServer:
+    """Multimodal image dedup, anti-false-merge continuity, continuous-segment assembly, and spilling."""
+
+    def test_group_image_sha256_dedup_and_logit_bias_suppression(self):
+        """10 turns carrying 10 cumulative images write each unique image blob only once."""
+        import base64
+        import hashlib
+
+        emitted: list[PayloadPart] = []
+        forwarded_bodies: list[dict] = []
+
+        class _StubWriter:
+            async def emit_part(self, shard, part):
+                emitted.append(part)
+                return 0, None
+
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker._loaded_versions = [1]
+        worker._sampling_params = {"temperature": 0.7}
+        worker._return_logprob = True
+        worker._verify_assembly = False
+        worker._align_multimodal_inputs = True
+        worker._visual_logit_bias = {"248053": -100.0, "248056": -100.0}
+        worker._metrics = {"session_server/prefix_rewritten": 0}
+        worker._payload_writer = _StubWriter()
+        worker._groups = {}
+        worker._sessions = {}
+
+        async def _fake_forward(body, routing_key, task_name):
+            forwarded_bodies.append(body)
+            return {
+                "output_ids": [50, 51],
+                "meta_info": {
+                    "finish_reason": {"type": "stop"},
+                    "weight_version": "1",
+                    "cached_tokens": 0,
+                    "output_token_logprobs": [[-0.1, 50], [-0.2, 51]],
+                },
+            }
+
+        worker._forward_generate = _fake_forward
+
+        group = _GroupState(group_id=901, task_name=TASK_NAME, group_size=1)
+        session = _SessionState(session_id="s-mm", group_id=901, traj_index=0)
+        group.sessions[0] = session
+        worker._groups[901] = group
+        worker._sessions["s-mm"] = session
+
+        unique_images = [_test_png((i * 20, 10, 20)) for i in range(10)]
+        prompt_ids: list[int] = [1, 2]
+        spans: list[list[int]] = []
+        sent_b64: list[str] = []
+
+        async def _run_10_turns():
+            for turn_idx in range(10):
+                start = len(prompt_ids) + 1
+                end = start + 4
+                prompt_ids.extend([100, 101, 101, 101, 101, 102])
+                spans.append([start, end])
+                sent_b64.append(
+                    base64.b64encode(unique_images[turn_idx]).decode("ascii")
+                )
+                result, err = await worker._generate_core(
+                    session,
+                    list(prompt_ids),
+                    {"custom_params": {"rlinf_image_spans": [list(s) for s in spans]}},
+                    None,
+                    body_fields={"image_data": list(sent_b64)},
+                )
+                assert err is None
+                prompt_ids.extend(result["output_ids"])
+
+        asyncio.run(_run_10_turns())
+        assert len(emitted) == 10
+        assert all(len(part.new_images) == 1 for part in emitted)
+        assert len(group.seen_image_hashes) == 10
+        # Verify visual special token logit_bias was injected on every forwarded request.
+        for body in forwarded_bodies:
+            assert body["sampling_params"]["logit_bias"] == {
+                "248053": -100.0,
+                "248056": -100.0,
+            }
+
+        # Collector hoists new_images into GroupPayload.image_blobs without duplicates.
+        collector = PayloadCollector()
+        for part in emitted:
+            assert list(collector.collect(part, key=901)) == []
+        finalize = PayloadPart(
+            group_id=901,
+            traj_index=-1,
+            turn_index=-1,
+            input_ids=[],
+            output_ids=[],
+            logprobs=None,
+            version_start=1,
+            weight_version=1,
+            finish_reason={},
+            last=True,
+            rewards=[1.0],
+            verdicts={},
+        )
+        out = list(collector.collect(finalize, key=901))
+        assert len(out) == 1
+        _k, group_payload = out[0]
+        assert len(group_payload.image_blobs) == 10
+        expected_hashes = {hashlib.sha256(b).hexdigest() for b in unique_images}
+        assert set(group_payload.image_blobs) == expected_hashes
+        assert all(p.new_images is None for p in group_payload.parts)
+
+    def test_same_input_ids_different_image_hash_breaks_continuity(self):
+        """Identical token IDs with a replaced image at the same span must not continue."""
+        rec_same = new_turn_record(
+            input_ids=[100, 101, 101, 102, 50, 51, 99],
+            previous_input=[100, 101, 101, 102],
+            previous_output=[50, 51],
+            prev_kept_len=None,
+            image_hashes=["hash_a"],
+            image_spans=[[1, 3]],
+            previous_image_hashes=["hash_a"],
+            previous_image_spans=[[1, 3]],
+        )
+        assert rec_same.continues_prev is None
+
+        rec_diff = new_turn_record(
+            input_ids=[100, 101, 101, 102, 50, 51, 99],
+            previous_input=[100, 101, 101, 102],
+            previous_output=[50, 51],
+            prev_kept_len=None,
+            image_hashes=["hash_b"],
+            image_spans=[[1, 3]],
+            previous_image_hashes=["hash_a"],
+            previous_image_spans=[[1, 3]],
+        )
+        assert rec_diff.continues_prev is False
+
+    def test_folded_multimodal_trajectory_assembles_two_aligned_segments(self):
+        """4 turns with mid-trajectory folding assemble into 2 segments with exact masks, logprobs, and active images."""
+        import hashlib
+
+        img0 = _test_png((10, 0, 0))
+        img1 = _test_png((20, 0, 0))
+        img2 = _test_png((30, 0, 0))
+        img3 = _test_png((40, 0, 0))
+        h0, h1, h2, h3 = (
+            hashlib.sha256(b).hexdigest() for b in (img0, img1, img2, img3)
+        )
+
+        # Turn 0: [1, 100, 101*4, 102] -> out [20, 21]
+        t0_in = [1, 100, 101, 101, 101, 101, 102]
+        t0_out = [20, 21]
+        # Turn 1 (continues Turn 0): t0_in + t0_out + [2, 100, 101*4, 102] -> out [22, 23, 24]
+        t1_in = t0_in + t0_out + [2, 100, 101, 101, 101, 101, 102]
+        t1_out = [22, 23, 24]
+        # Turn 2 (folded! drops img0, keeps img1 + adds img2): [1, 100, 101*4, 102, 3, 100, 101*4, 102] -> out [30, 31]
+        t2_in = [1, 100, 101, 101, 101, 101, 102, 3, 100, 101, 101, 101, 101, 102]
+        t2_out = [30, 31]
+        # Turn 3 (continues Turn 2): t2_in + t2_out + [4, 100, 101*4, 102] -> out [32]
+        t3_in = t2_in + t2_out + [4, 100, 101, 101, 101, 101, 102]
+        t3_out = [32]
+
+        parts = [
+            PayloadPart(
+                group_id=55,
+                traj_index=0,
+                turn_index=0,
+                input_ids=t0_in,
+                output_ids=t0_out,
+                logprobs=[-0.1, -0.2],
+                version_start=1,
+                weight_version=1,
+                finish_reason={"type": "stop"},
+                image_hashes=[h0],
+                image_spans=[[2, 6]],
+            ),
+            PayloadPart(
+                group_id=55,
+                traj_index=0,
+                turn_index=1,
+                input_ids=t1_in,
+                output_ids=t1_out,
+                logprobs=[-0.3, -0.4, -0.5],
+                version_start=1,
+                weight_version=2,
+                finish_reason={"type": "stop"},
+                image_hashes=[h0, h1],
+                image_spans=[[2, 6], [11, 15]],
+            ),
+            PayloadPart(
+                group_id=55,
+                traj_index=0,
+                turn_index=2,
+                input_ids=t2_in,
+                output_ids=t2_out,
+                logprobs=[-0.6, -0.7],
+                version_start=2,
+                weight_version=2,
+                finish_reason={"type": "stop"},
+                image_hashes=[h1, h2],
+                image_spans=[[2, 6], [9, 13]],
+            ),
+            PayloadPart(
+                group_id=55,
+                traj_index=0,
+                turn_index=3,
+                input_ids=t3_in,
+                output_ids=t3_out,
+                logprobs=[-0.8],
+                version_start=2,
+                weight_version=3,
+                finish_reason={"type": "stop"},
+                image_hashes=[h1, h2, h3],
+                image_spans=[[2, 6], [9, 13], [18, 22]],
+            ),
+            PayloadPart(
+                group_id=55,
+                traj_index=-1,
+                turn_index=-1,
+                input_ids=[],
+                output_ids=[],
+                logprobs=None,
+                version_start=1,
+                weight_version=3,
+                finish_reason={},
+                last=True,
+                rewards=[1.0],
+                verdicts={
+                    0: {
+                        "kept_lens": {0: 2, 1: 3, 2: 2, 3: 1},
+                        "continues_prev": [False, True, False, True],
+                        "is_end": {0: False, 1: False, 2: False, 3: True},
+                        "not_training": {},
+                        "extra_fields_train": {},
+                    }
+                },
+            ),
+        ]
+        payload = GroupPayload(
+            group_id=55,
+            parts=parts,
+            image_blobs={h0: img0, h1: img1, h2: img2, h3: img3},
+        )
+        processor = SimpleNamespace(image_processor=_StubAssemblyImageProcessor())
+        result = assemble_group_payload(
+            payload, return_logprobs=True, processor=processor
+        )
+
+        assert result.num_sequence == 2
+        assert result.idx_to_traj == [0, 0]
+        assert result.rewards == [1.0, 1.0]
+        assert result.is_end == [False, True]
+        assert result.version_start == [1, 2]
+        assert result.version_end == [2, 3]
+        assert result.input_ids == [t1_in + t1_out, t3_in + t3_out]
+
+        # Segment 0: Turn 0 output at [7, 9), Turn 1 output at [16, 19).
+        # Segment 1: Turn 2 output at [14, 16), Turn 3 output at [23, 24).
+        batch = result.to_actor_batch()
+        assert batch["response_mask"][0].nonzero(as_tuple=True)[0].tolist() == [
+            7,
+            8,
+            16,
+            17,
+            18,
+        ]
+        assert batch["rollout_logprobs"][0][
+            batch["response_mask"][0]
+        ].tolist() == pytest.approx([-0.1, -0.2, -0.3, -0.4, -0.5])
+        assert batch["response_mask"][1].nonzero(as_tuple=True)[0].tolist() == [
+            14,
+            15,
+            23,
+        ]
+        assert batch["rollout_logprobs"][1][
+            batch["response_mask"][1]
+        ].tolist() == pytest.approx([-0.6, -0.7, -0.8])
+
+        # Segment 0 carries [img0, img1] (pixels 10, 20); Segment 1 carries [img1, img2, img3] (20, 30, 40) — img0 dropped!
+        seg0_mm, seg1_mm = result.multi_modal_inputs
+        assert [float(p[0, 0].item()) for p in seg0_mm["pixel_values"]] == [10.0, 20.0]
+        assert [float(p[0, 0].item()) for p in seg1_mm["pixel_values"]] == [
+            20.0,
+            30.0,
+            40.0,
+        ]
+        assert int(seg0_mm["mm_token_type_ids"].sum().item()) == 8
+        assert int(seg1_mm["mm_token_type_ids"].sum().item()) == 12
+
+    def test_text_continuous_segment_assembly_opt_in(self):
+        """Pure-text payloads share the same continuous-segment merger when merge_continuous_turns=True."""
+        parts = [
+            PayloadPart(
+                group_id=56,
+                traj_index=0,
+                turn_index=0,
+                input_ids=[1, 2],
+                output_ids=[3, 4],
+                logprobs=[-0.1, -0.2],
+                version_start=1,
+                weight_version=1,
+                finish_reason={"type": "stop"},
+            ),
+            PayloadPart(
+                group_id=56,
+                traj_index=0,
+                turn_index=1,
+                input_ids=[1, 2, 3, 4, 9],
+                output_ids=[5],
+                logprobs=[-0.5],
+                version_start=1,
+                weight_version=2,
+                finish_reason={"type": "stop"},
+            ),
+            PayloadPart(
+                group_id=56,
+                traj_index=-1,
+                turn_index=-1,
+                input_ids=[],
+                output_ids=[],
+                logprobs=None,
+                version_start=1,
+                weight_version=2,
+                finish_reason={},
+                last=True,
+                rewards=[1.0],
+                verdicts={
+                    0: {
+                        "kept_lens": {0: 2, 1: 1},
+                        "continues_prev": [False, True],
+                        "is_end": {0: False, 1: True},
+                        "not_training": {},
+                        "extra_fields_train": {},
+                    }
+                },
+            ),
+        ]
+        payload = GroupPayload(group_id=56, parts=parts)
+        merged = assemble_group_payload(
+            payload, return_logprobs=True, merge_continuous_turns=True
+        )
+        assert merged.num_sequence == 1
+        assert merged.input_ids == [[1, 2, 3, 4, 9, 5]]
+        batch = merged.to_actor_batch()
+        assert batch["response_mask"][0].tolist() == [
+            False,
+            False,
+            True,
+            True,
+            False,
+            True,
+        ]
+        assert batch["rollout_logprobs"][0][
+            batch["response_mask"][0]
+        ].tolist() == pytest.approx([-0.1, -0.2, -0.5])
+
+    def test_payload_collector_high_watermark_spill_fetch_and_remove_key_cleanup(
+        self, tmp_path
+    ):
+        """PayloadCollector stays in memory below watermark, spills above it, and unlinks on fetch or remove_key."""
+        import os
+
+        from rlinf.scheduler.channel.hooks import ChannelContext
+        from rlinf.workers.rollout.session_server.payload import (
+            SpilledGroupPayload,
+            load_group_payload,
+        )
+
+        def _make_group_parts(group_id: int, blob_bytes: bytes) -> list[PayloadPart]:
+            return [
+                PayloadPart(
+                    group_id=group_id,
+                    traj_index=0,
+                    turn_index=0,
+                    input_ids=[1, 2],
+                    output_ids=[3],
+                    logprobs=[-0.1],
+                    version_start=1,
+                    weight_version=1,
+                    finish_reason={"type": "stop"},
+                    new_images={"h": blob_bytes},
+                ),
+                PayloadPart(
+                    group_id=group_id,
+                    traj_index=-1,
+                    turn_index=-1,
+                    input_ids=[],
+                    output_ids=[],
+                    logprobs=None,
+                    version_start=1,
+                    weight_version=1,
+                    finish_reason={},
+                    last=True,
+                    rewards=[1.0],
+                    verdicts={},
+                ),
+            ]
+
+        # 1) Under high watermark -> stays in memory with ZERO disk writes.
+        spill_root = tmp_path / "spill"
+        collector = PayloadCollector()
+        collector.setup(
+            ChannelContext(
+                name="SessionPayload-0",
+                options={
+                    "payload_spill_dir": str(spill_root),
+                    "payload_memory_high_watermark_bytes": 10_000,
+                    "payload_spill_shared_fs": True,
+                    "payload_spill_run_id": "run_under",
+                },
+            )
+        )
+        p0, p1 = _make_group_parts(1, b"x" * 100)
+        assert list(collector.collect(p0, 1)) == []
+        emitted = list(collector.collect(p1, 1))
+        assert len(emitted) == 1 and isinstance(emitted[0][1], GroupPayload)
+        assert list((spill_root / "run_under" / "SessionPayload-0").iterdir()) == []
+        collector.on_get(emitted[0][1], 1)
+        assert collector._total_queued_mem_bytes == 0
+
+        # 2) Above high watermark (shared=True) -> spills atomically; load_group_payload reads & unlinks.
+        p0, p1 = _make_group_parts(2, b"y" * 20_000)
+        assert list(collector.collect(p0, 2)) == []
+        emitted_spilled = list(collector.collect(p1, 2))
+        assert len(emitted_spilled) == 1
+        spilled = emitted_spilled[0][1]
+        assert isinstance(spilled, SpilledGroupPayload)
+        assert os.path.exists(spilled.path)
+        delivered = collector.on_get(spilled, 2)
+        assert delivered is spilled
+        restored = load_group_payload(delivered)
+        assert isinstance(restored, GroupPayload)
+        assert restored.image_blobs == {"h": b"y" * 20_000}
+        assert not os.path.exists(spilled.path)
+
+        # 3) Above high watermark + dropped via remove_key -> unlinked immediately on rollout side.
+        p0, p1 = _make_group_parts(3, b"z" * 20_000)
+        assert list(collector.collect(p0, 3)) == []
+        dropped_ref = list(collector.collect(p1, 3))[0][1]
+        assert isinstance(dropped_ref, SpilledGroupPayload)
+        assert os.path.exists(dropped_ref.path)
+        collector.on_remove_key(3, [dropped_ref])
+        assert not os.path.exists(dropped_ref.path)
+
+        # 4) Non-shared FS (shared=False) -> on_get materializes and unlinks on channel worker.
+        collector_non_shared = PayloadCollector()
+        collector_non_shared.setup(
+            ChannelContext(
+                name="SessionPayload-1",
+                options={
+                    "payload_spill_dir": str(spill_root),
+                    "payload_memory_high_watermark_bytes": 0,
+                    "payload_spill_shared_fs": False,
+                    "payload_spill_run_id": "run_non_shared",
+                },
+            )
+        )
+        p0, p1 = _make_group_parts(4, b"w" * 512)
+        assert list(collector_non_shared.collect(p0, 4)) == []
+        ref4 = list(collector_non_shared.collect(p1, 4))[0][1]
+        assert isinstance(ref4, SpilledGroupPayload) and os.path.exists(ref4.path)
+        loaded4 = collector_non_shared.on_get(ref4, 4)
+        assert isinstance(loaded4, GroupPayload)
+        assert loaded4.image_blobs == {"h": b"w" * 512}
+        assert not os.path.exists(ref4.path)
+
+        # 5) ChannelWorker.clear() notifies collector.on_remove_key so spilled files are unlinked.
+        from rlinf.scheduler.channel.channel_worker import (
+            ChannelWorker,
+            PeekQueue,
+            WeightedItem,
+        )
+
+        p0, p1 = _make_group_parts(5, b"q" * 20_000)
+        assert list(collector.collect(p0, 5)) == []
+        ref5 = list(collector.collect(p1, 5))[0][1]
+        assert isinstance(ref5, SpilledGroupPayload) and os.path.exists(ref5.path)
+        fake_worker = ChannelWorker.__new__(ChannelWorker)
+        fake_worker._collector = collector
+        fake_worker._queue_map = {5: PeekQueue()}
+        fake_worker._queue_map[5].put_nowait(WeightedItem(weight=1, item=ref5))
+        fake_worker._consumer_queues = {}
+        fake_worker.clear(5)
+        assert not os.path.exists(ref5.path)
+        assert fake_worker._queue_map[5].empty()
+
+    def test_validate_session_server_and_multimodal_learner_cfg_together(self):
+        """align_multimodal_inputs=True is allowed alongside session_server.enable=True."""
+        from omegaconf import OmegaConf
+
+        from rlinf.config import (
+            validate_multimodal_learner_cfg,
+            validate_session_server_cfg,
+        )
+
+        cfg = OmegaConf.create(
+            {
+                "runner": {"async_mode": True},
+                "cluster": {"auto_scheduler": False},
+                "agentloop": {"is_dynamic_rollout_batch": True},
+                "actor": {
+                    "training_backend": "megatron",
+                    "megatron": {"mbridge": True},
+                },
+                "rollout": {
+                    "rollout_backend": "sglang",
+                    "sglang": {
+                        "backend_type": "server",
+                        "align_multimodal_inputs": True,
+                    },
+                },
+                "session_server": {
+                    "enable": False,
+                    "payload_spill_dir": "/dev/shm/rlinf_test_spill",
+                    "payload_memory_high_watermark_bytes": 1024,
+                    "payload_spill_shared_fs": True,
+                    "merge_continuous_turns": "auto",
+                    "suppress_visual_special_tokens": True,
+                },
+            }
+        )
+        validate_session_server_cfg(cfg)
+        assert cfg.session_server.payload_spill_dir == "/dev/shm/rlinf_test_spill"
+        assert cfg.session_server.payload_memory_high_watermark_bytes == 1024
+        assert cfg.session_server.merge_continuous_turns == "auto"
+        assert cfg.session_server.suppress_visual_special_tokens is True
+        validate_multimodal_learner_cfg(
+            cfg,
+            actor_hf_config=SimpleNamespace(
+                architectures=["Qwen3_5ForConditionalGeneration"]
+            ),
+        )

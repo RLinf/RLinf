@@ -15,8 +15,10 @@
 import asyncio
 import logging
 import os
+import shutil
 import time
 import typing
+import uuid
 from typing import Optional, Union
 
 from omegaconf.dictconfig import DictConfig
@@ -120,13 +122,25 @@ class AsyncAgentRunner(AgentRunner):
         self._session_servers = session_servers
         self._session_router = session_router
         self._session_payload_channels: list[list[Channel]] = []
+        self._payload_spill_run_dir: Optional[str] = None
         if session_servers is not None:
+            spill_dir = cfg.session_server.payload_spill_dir
+            spill_shared_fs = cfg.session_server.payload_spill_shared_fs
+            spill_run_id = uuid.uuid4().hex[:12] if spill_dir is not None else None
+            if spill_dir is not None and spill_shared_fs:
+                self._payload_spill_run_dir = os.path.join(spill_dir, spill_run_id)
             for server_index, server in enumerate(session_servers):
                 self._session_payload_channels.append(
                     create_payload_channels(
                         f"SessionPayload-{server_index}",
                         num_shards=cfg.session_server.payload_shards,
                         producer=server,
+                        spill_dir=spill_dir,
+                        high_watermark_bytes=(
+                            cfg.session_server.payload_memory_high_watermark_bytes
+                        ),
+                        spill_shared_fs=spill_shared_fs,
+                        spill_run_id=spill_run_id,
                     )
                 )
         # Resident serve() handles, filled by _start_session_servers and
@@ -632,6 +646,8 @@ class AsyncAgentRunner(AgentRunner):
                 global_pbar.close()
             except Exception as e:
                 logging.error(f"Closing the progress bar failed: {e}")
+            if self._payload_spill_run_dir is not None:
+                shutil.rmtree(self._payload_spill_run_dir, ignore_errors=True)
             self.metric_logger.finish()
 
     def _push_loaded_versions_to_session_servers(self):

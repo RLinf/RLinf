@@ -3267,6 +3267,43 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         session_cfg.max_pending_payload_bytes = int(
             session_cfg.get("max_pending_payload_bytes", 512 * 1024 * 1024)
         )
+        spill_dir = session_cfg.get("payload_spill_dir", None)
+        if spill_dir is not None and (not isinstance(spill_dir, str) or not spill_dir):
+            raise ValueError(
+                "session_server.payload_spill_dir must be a non-empty path string "
+                f"or None, found {spill_dir!r}."
+            )
+        session_cfg.payload_spill_dir = spill_dir
+        watermark = session_cfg.get(
+            "payload_memory_high_watermark_bytes", 8 * 1024 * 1024 * 1024
+        )
+        if (
+            isinstance(watermark, bool)
+            or not isinstance(watermark, int)
+            or watermark < 0
+        ):
+            raise ValueError(
+                "session_server.payload_memory_high_watermark_bytes must be a "
+                f"non-negative int, found {watermark!r}."
+            )
+        session_cfg.payload_memory_high_watermark_bytes = watermark
+        session_cfg.payload_spill_shared_fs = bool(
+            session_cfg.get("payload_spill_shared_fs", True)
+        )
+        merge_turns = session_cfg.get("merge_continuous_turns", "auto")
+        if merge_turns != "auto" and type(merge_turns) is not bool:
+            raise ValueError(
+                "session_server.merge_continuous_turns must be 'auto' or a bool, "
+                f"found {merge_turns!r}."
+            )
+        session_cfg.merge_continuous_turns = merge_turns
+        suppress_visual = session_cfg.get("suppress_visual_special_tokens", None)
+        if suppress_visual is not None and type(suppress_visual) is not bool:
+            raise ValueError(
+                "session_server.suppress_visual_special_tokens must be None or a "
+                f"bool, found {suppress_visual!r}."
+            )
+        session_cfg.suppress_visual_special_tokens = suppress_visual
         session_cfg.generate_timeout_s = float(
             session_cfg.get("generate_timeout_s", 600.0)
         )

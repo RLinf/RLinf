@@ -319,6 +319,7 @@ def test_get_step_batch_assembles_delivered_groups(monkeypatch):
     actor.enable_dp_load_balance = False
     payload_channel = _StubPayloadChannel("Payload", {7: _sample_group_payload(7)})
     actor._payload_channels = [payload_channel]
+    actor._mm_assembly_cache = {}
     delivery = GroupDelivery(
         group_id=7,
         task_name="searchr1",
@@ -351,6 +352,7 @@ def test_ma_fsdp_actor_get_step_batch_assembles_delivered_groups(monkeypatch):
     actor.enable_dp_load_balance = False
     payload_channel = _StubPayloadChannel("Payload", {7: _sample_group_payload(7)})
     actor._payload_channels = [payload_channel]
+    actor._mm_assembly_cache = {}
     delivery = GroupDelivery(
         group_id=7,
         task_name="searchr1",
