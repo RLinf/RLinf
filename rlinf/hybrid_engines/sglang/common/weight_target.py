@@ -234,7 +234,9 @@ class SGLangWeightTarget(torch.nn.Module):
 
     def load_checkpoint(self, checkpoint: str, bucket_size: int = 536870912) -> None:
         """Load the complete serving state from an RLinf checkpoint for evaluation."""
-        state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
+        state = torch.load(
+            str(checkpoint), map_location="cpu", weights_only=True, mmap=True
+        )
         selected = {
             name: tensor
             for name, tensor in state.items()

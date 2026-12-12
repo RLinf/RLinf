@@ -112,7 +112,7 @@ def export_from_template(
         if not (base / name).is_dir():
             raise FileNotFoundError(f"Cosmos3 snapshot is missing {base / name}")
 
-    source = torch.load(src, map_location="cpu", mmap=True, weights_only=True)
+    source = torch.load(str(src), map_location="cpu", mmap=True, weights_only=True)
     prefix = "omni.net_ema." if use_ema else "omni.net."
     state = {}
     for raw_name, tensor in source.items():

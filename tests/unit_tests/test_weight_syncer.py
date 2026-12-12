@@ -2603,10 +2603,18 @@ def _ensure_embodied_sglang_stubs(monkeypatch):
     import types
 
     def _has_module(name: str) -> bool:
+        before = set(sys.modules)
         try:
-            return importlib.util.find_spec(name) is not None
-        except (ImportError, ModuleNotFoundError, ValueError):
-            return False
+            found = importlib.util.find_spec(name) is not None
+        except (ImportError, ModuleNotFoundError, ValueError, KeyError):
+            found = False
+        if not found:
+            for loaded in set(sys.modules) - before:
+                if loaded == "sglang.multimodal_gen" or loaded.startswith(
+                    "sglang.multimodal_gen."
+                ):
+                    sys.modules.pop(loaded, None)
+        return found
 
     installed_stub = False
 
@@ -2639,15 +2647,17 @@ def _ensure_embodied_sglang_stubs(monkeypatch):
         installed_stub = True
 
     def _ensure_pkg(name: str):
-        mod = sys.modules.get(name)
-        if mod is None:
-            mod = types.ModuleType(name)
-            mod.__path__ = []
-            monkeypatch.setitem(sys.modules, name, mod)
-            if "." in name:
-                parent_name, attr = name.rsplit(".", 1)
-                parent = _ensure_pkg(parent_name)
-                monkeypatch.setattr(parent, attr, mod, raising=False)
+        if name == "sglang":
+            mod = sys.modules.get(name)
+            if mod is not None:
+                return mod
+        mod = types.ModuleType(name)
+        mod.__path__ = []
+        monkeypatch.setitem(sys.modules, name, mod)
+        if "." in name:
+            parent_name, attr = name.rsplit(".", 1)
+            parent = sys.modules.get(parent_name) or _ensure_pkg(parent_name)
+            monkeypatch.setattr(parent, attr, mod, raising=False)
         return mod
 
     if _has_module("sglang.multimodal_gen.runtime.managers.scheduler"):
@@ -5564,6 +5574,21 @@ def test_embodied_create_app_merges_custom_adapter_allowed_paths(monkeypatch):
     assert "/v1/custom/eval" in allowed
     assert "/v1/custom/train" in allowed
     assert "/health" in allowed
+
+
+def test_embodied_sglang_stubs_survive_partial_namespace_package(tmp_path, monkeypatch):
+    import sys
+
+    (tmp_path / "sglang" / "multimodal_gen" / "runtime").mkdir(parents=True)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for key in list(sys.modules):
+        if key == "sglang.multimodal_gen" or key.startswith("sglang.multimodal_gen."):
+            monkeypatch.delitem(sys.modules, key, raising=False)
+
+    for _ in range(2):
+        with monkeypatch.context() as scoped:
+            stubs = _ensure_embodied_sglang_stubs(scoped)
+            assert stubs.distributed is not None
 
 
 if __name__ == "__main__":

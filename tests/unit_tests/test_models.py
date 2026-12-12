@@ -9920,7 +9920,6 @@ def test_cosmos3_native_checkpoint_validates_dcp_metadata(tmp_path, monkeypatch,
     dcp.save(
         state_dict=dcp_state,
         storage_writer=dcp.FileSystemWriter(dcp_dir),
-        no_dist=True,
     )
 
     if case == "bytes_metadata":
@@ -9928,7 +9927,6 @@ def test_cosmos3_native_checkpoint_validates_dcp_metadata(tmp_path, monkeypatch,
         dcp.save(
             state_dict={"net.language_model.layer.weight": {"non_tensor": True}},
             storage_writer=dcp.FileSystemWriter(lm_bytes_dir),
-            no_dist=True,
         )
         assert not native_checkpoint_covers_language_model(model, str(lm_bytes_dir), [])
     elif case == "complete_ema":
@@ -9952,7 +9950,6 @@ def test_cosmos3_native_checkpoint_validates_dcp_metadata(tmp_path, monkeypatch,
             dcp.load(
                 state_dict=targets,
                 storage_reader=dcp.FileSystemReader(checkpoint_path),
-                no_dist=True,
             )
 
     loader_mod = types.ModuleType("cosmos_framework.utils.generator.model_loader")

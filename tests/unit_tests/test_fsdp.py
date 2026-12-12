@@ -358,7 +358,7 @@ def _check_fp32_master_fsdp2_checkpoint(
     )
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.fsdp import fully_shard
-    from torch.distributed.tensor import DTensor, Shard
+    from torch.distributed.tensor import DTensor, Replicate, Shard
 
     from rlinf.hybrid_engines.fsdp.optim import build_adamw, warmup_optimizer_state
 
@@ -392,16 +392,32 @@ def _check_fp32_master_fsdp2_checkpoint(
             warmup_optimizer_state(optimizer)
             return model, optimizer
 
-        def step(model, optimizer):
-            optimizer.zero_grad()
-            inputs = torch.full((2, 4), float(rank + 1), dtype=torch.bfloat16)
-            model(inputs).float().square().mean().backward()
-            assert isinstance(model.weight.grad, DTensor)
-            optimizer.step()
+        def step(target_model, target_optimizer, step_idx):
+            # Populate sharded DTensor gradients directly instead of running CPU
+            # FSDP2 forward/backward hooks: PyTorch 2.6 CPU Stream lacks
+            # record_event (Ascend CI) and torch_musa FSDP2 hooks assume MUSA streams.
+            target_optimizer.zero_grad()
+            gen = torch.Generator().manual_seed(42 + step_idx)
+            full_grad = torch.randn(
+                target_model.weight.shape,
+                dtype=target_model.weight.dtype,
+                generator=gen,
+            )
+            target_model.weight.grad = DTensor.from_local(
+                full_grad,
+                device_mesh=target_model.weight.device_mesh,
+                placements=(Replicate(),) * target_model.weight.device_mesh.ndim,
+                run_check=False,
+            ).redistribute(
+                device_mesh=target_model.weight.device_mesh,
+                placements=target_model.weight.placements,
+            )
+            assert isinstance(target_model.weight.grad, DTensor)
+            target_optimizer.step()
 
         model, optimizer = build()
-        for _ in range(3):
-            step(model, optimizer)
+        for idx in range(3):
+            step(model, optimizer, idx)
         options = StateDictOptions(full_state_dict=False, cpu_offload=True)
         model_state, optimizer_state = get_state_dict(model, optimizer, options=options)
         dcp.save(
@@ -424,8 +440,8 @@ def _check_fp32_master_fsdp2_checkpoint(
             optim_state_dict=resumed_opt_state,
             options=options,
         )
-        step(model, optimizer)
-        step(resumed_model, resumed_optimizer)
+        step(model, optimizer, 3)
+        step(resumed_model, resumed_optimizer, 3)
         torch.testing.assert_close(
             model.weight.full_tensor(),
             resumed_model.weight.full_tensor(),
