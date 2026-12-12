@@ -29,25 +29,15 @@ def get_version(pkg):
 package_name = "sglang"
 package_version = get_version(package_name)
 
-sglang_version = None
-
-if package_version is None:
-    raise ValueError("sglang is not installed.")
-elif package_version >= parse("0.4.4") and package_version <= parse("0.5.19"):
-    sglang_version = package_version
-else:
-    raise ValueError(
-        f"sglang version {package_version} is not supported "
-        "(supported range: >=0.4.4, <=0.5.19)."
-    )
-
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from rlinf.hybrid_engines.sglang.common import io_struct
     from rlinf.hybrid_engines.sglang.common.sgl_engine import Engine
     from rlinf.workers.rollout.sglang.launcher import (
+        attach_workers_to_router,
         get_sglang_api_url,
         launch_sglang_api,
         launch_sglang_router_and_server,
+        launch_sglang_session_server,
     )
     from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
     from rlinf.workers.rollout.sglang.server_worker import SGLangServerWorker
@@ -66,6 +56,10 @@ _LAZY_ATTRS = {
         "rlinf.workers.rollout.sglang.server_worker",
         "SGLangServerWorker",
     ),
+    "attach_workers_to_router": (
+        "rlinf.workers.rollout.sglang.launcher",
+        "attach_workers_to_router",
+    ),
     "get_sglang_api_url": (
         "rlinf.workers.rollout.sglang.launcher",
         "get_sglang_api_url",
@@ -78,21 +72,43 @@ _LAZY_ATTRS = {
         "rlinf.workers.rollout.sglang.launcher",
         "launch_sglang_router_and_server",
     ),
+    "launch_sglang_session_server": (
+        "rlinf.workers.rollout.sglang.launcher",
+        "launch_sglang_session_server",
+    ),
 }
 
 __all__ = [
     "Engine",
     "SGLangRouterWorker",
     "SGLangServerWorker",
+    "attach_workers_to_router",
     "get_sglang_api_url",
     "io_struct",
     "launch_sglang_api",
     "launch_sglang_router_and_server",
+    "launch_sglang_session_server",
 ]
 
 
+# Validate the SGLang installation lazily instead of at package import time so
+# non-rollout environments (e.g., driver, actor, env, or CPU test processes
+# without sglang installed) stay isolated from the rollout runtime. The result
+# is cached in globals() on first access to avoid repeating the version check.
 def __getattr__(name: str) -> Any:
+    if name == "sglang_version":
+        if package_version is None:
+            raise ValueError("sglang is not installed.")
+        if not parse("0.4.4") <= package_version <= parse("0.5.19"):
+            raise ValueError(
+                f"sglang version {package_version} is not supported "
+                "(supported range: >=0.4.4, <=0.5.19)."
+            )
+        globals()[name] = package_version
+        return package_version
     if name in _LAZY_ATTRS:
+        if name == "Engine" and "sglang_version" not in globals():
+            __getattr__("sglang_version")
         module_name, attr = _LAZY_ATTRS[name]
         module = import_module(module_name)
         value = module if attr is None else getattr(module, attr)

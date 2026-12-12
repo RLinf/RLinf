@@ -27,7 +27,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
    .. grid-item-card:: 关联训练
       :text-align: center
 
-      :doc:`LIBERO <../../examples/embodied/libero>` · :doc:`FastWAM <../../examples/embodied/sft_fastwam>` · :doc:`DreamZero <../../examples/embodied/sft_dreamzero>` · :doc:`OpenWAM <../../examples/embodied/sft_openwam>`
+      :doc:`LIBERO <../../examples/embodied/libero>` · :doc:`FastWAM <../../examples/embodied/sft_fastwam>` · :doc:`DreamZero <../../examples/embodied/sft_dreamzero>` · :doc:`Cosmos3 <../../examples/embodied/sft_cosmos3>` · :doc:`OpenWAM <../../examples/embodied/sft_openwam>`
 
 安装与运行
 ----------
@@ -351,9 +351,15 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       * - ``libero_spatial_dreamzero_eval_sglang.yaml``
         - Spatial
         - DreamZero（SGLang 后端）
-      * - ``libero_spatial_cosmos3_eval_sglang.yaml``
+      * - ``libero_spatial_cosmos3_nano_eval_sglang.yaml``
         - Spatial
-        - Cosmos3（SGLang 后端）
+        - Cosmos3-Nano（SGLang 后端）
+      * - ``libero_spatial_cosmos3_nano_eval_hf.yaml``
+        - Spatial
+        - Cosmos3-Nano（HF 后端）
+      * - ``libero_spatial_cosmos3_edge_eval_sglang.yaml``
+        - Spatial
+        - Cosmos3-Edge（SGLang 后端）
       * - ``libero_spatial_fastwam_eval.yaml``
         - Spatial
         - FastWAM

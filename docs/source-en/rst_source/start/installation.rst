@@ -103,7 +103,7 @@ Pass any of the values below to ``--model``, ``--env``, ``--engine``, or ``--pla
    * - ``--model`` (:doc:`VLA <../examples/vla_wam_index>`)
      - ``abot_m0``, ``dexbotic``, ``evo1``, ``gr00t``, ``gr00t_n1d6``, ``gr00t_n1d7``, ``lingbotvla``, ``lingbotvlav2``, ``molmoact2``, ``openpi``, ``openvla``, ``openvla-oft``, ``pi0_fast``, ``psi0``, ``starvla``
    * - ``--model`` (:doc:`WAM / VLM / Gen <../examples/vla_wam_index>`)
-     - ``cosmos3``, ``diffusion``, ``dreamzero``, ``fastwam``, ``openwam``, ``qwen3_vl``, ``sglang``
+     - ``cosmos3``, ``diffusion``, ``dreamzero``, ``fastwam``, ``openwam``, ``qwen3_vl``
    * - ``--env`` (:doc:`Simulators <../examples/simulators_index>`)
      - ``behavior``, ``calvin``, ``d4rl``, ``embodichain``, ``frankasim``, ``genesis``, ``geniesim``, ``habitat``, ``isaaclab``, ``libero``, ``liberoplus``, ``liberopro``, ``maniskill_libero``, ``metaworld``, ``mujoco_warp``, ``polaris``, ``robocasa``, ``robocasa365``, ``robodojo``, ``robolab``, ``robotwin``, ``roboverse``, ``simple``, ``supermimic``
    * - ``--env`` (:doc:`World Models <../examples/world_model_index>`)
@@ -111,7 +111,7 @@ Pass any of the values below to ``--model``, ``--env``, ``--engine``, or ``--pla
    * - ``--env`` (:doc:`Real Robots <../examples/real_world_index>`)
      - ``arx5``, ``dosw1``, ``dummy``, ``franka``, ``franka-ros``, ``gim_arm``, ``lekiwi``, ``piper``, ``so101``, ``ur5e``, ``xsquare_turtle2``, ``yam`` (Robbyant R2 uses RFrame and ROS 2 rather than an ``rlinf install --env`` target; see :doc:`../examples/embodied/r2`)
    * - ``--engine``
-     - ``sglang`` (default for ``agentic``), ``vllm`` (``agentic``), ``phyai`` (``embodied`` with ``--model openpi --env libero``)
+     - ``sglang`` (default for ``agentic``; also ``embodied`` with ``--env libero`` or ``maniskill_libero``, optionally ``--model cosmos3``), ``vllm`` (``agentic``), ``phyai`` (``embodied`` with ``--model openpi --env libero``)
    * - ``--platform``
      - ``nvidia`` (default), ``amd``, ``ascend``, ``musa``, ``kunlun``, ``biren``, ``metax`` (Intel XPU uses a PyTorch XPU environment rather than a ``--platform`` flag; see :ref:`the hardware matrix <model-hardware-support>`)
 

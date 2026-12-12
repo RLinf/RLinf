@@ -20,21 +20,21 @@ sglang HTTP server subprocess.
 """
 
 import asyncio
-from typing import Callable, Optional
+from collections.abc import Collection
+from typing import TYPE_CHECKING, Callable, Optional
 
 import aiohttp
 from omegaconf import OmegaConf
-from sglang.srt.managers.io_struct import (
-    ReleaseMemoryOccupationReqInput,
-    ResumeMemoryOccupationReqInput,
-)
 
 from rlinf.utils.http_client import InferenceHTTPClient
 from rlinf.workers.rollout.backend import RlinfContext, RolloutBackend
 from rlinf.workers.rollout.sglang.process import SGLangServerProcess
 from rlinf.workers.rollout.utils import RolloutEngineStats
 
-from . import Engine, io_struct
+from . import io_struct
+
+if TYPE_CHECKING:
+    from . import Engine
 
 
 class SGLangEngineBackend(RolloutBackend):
@@ -42,10 +42,10 @@ class SGLangEngineBackend(RolloutBackend):
 
     def __init__(self, server_args: dict, rlinf_ctx: RlinfContext):
         super().__init__(server_args, rlinf_ctx)
-        self._engine: Optional[Engine] = None
+        self._engine: Optional["Engine"] = None
 
     @property
-    def engine(self) -> Engine:
+    def engine(self) -> "Engine":
         """The wrapped sglang Engine (set by `initialize`)."""
         if self._engine is None:
             raise RuntimeError(
@@ -65,6 +65,8 @@ class SGLangEngineBackend(RolloutBackend):
         return self.engine.tokenizer_manager
 
     async def initialize(self) -> None:
+        from . import Engine
+
         self._engine = Engine(**self._server_args)
         await self.engine.tokenizer_manager.run_task_method(
             io_struct.TaskMethodInput(
@@ -102,11 +104,15 @@ class SGLangEngineBackend(RolloutBackend):
         )
 
     async def offload(self, tags: Optional[list[str]] = None) -> None:
+        from sglang.srt.managers.io_struct import ReleaseMemoryOccupationReqInput
+
         await self.engine.tokenizer_manager.release_memory_occupation(
             obj=ReleaseMemoryOccupationReqInput(tags=tags)
         )
 
     async def onload(self, tags: Optional[list[str]] = None) -> None:
+        from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
+
         await self.engine.tokenizer_manager.resume_memory_occupation(
             obj=ResumeMemoryOccupationReqInput(tags=tags)
         )
@@ -139,28 +145,22 @@ class SGLangEngineBackend(RolloutBackend):
         return RolloutEngineStats(**state)
 
     def shutdown(self) -> None:
-        self.engine.shutdown()
+        engine = self._engine
+        self._engine = None
+        if engine is not None:
+            engine.shutdown()
 
 
 class SGLangServerBackend(RolloutBackend):
-    """A spawned sglang HTTP server subprocess as a rollout backend.
+    """Own an SRT or SGLang Diffusion server and its direct HTTP client.
 
-    All rollout control flows over loopback HTTP: generation via the native
-    `/generate`, offload/onload via the native memory-occupation routes,
-    and `run_task_method` / `sync_hf_weight` / `abort_generation` via the
-    custom `/rlinf/*` routes mounted by
-    `rlinf.hybrid_engines.sglang.common.http_routes`. Weight sync itself
-    still goes over NCCL inside the scheduler subprocess (started with the
-    RLinf patch; see `SGLangServerProcess`).
+    Control requests use shared ``/rlinf/*`` routes; actor weights travel
+    directly to scheduler workers. Embodied adapters use ``http_client`` for
+    their model-specific generation endpoints.
 
-    The server binds to 127.0.0.1: the only client is this worker's own
-    process, and the /rlinf/* routes unpickle their request body, so the
-    server must not be reachable from other machines. When
-    ``session_server.enable`` is set the rollout data plane crosses nodes
-    (the sglang router forwards /generate between them), so the server
-    then binds 0.0.0.0 and advertises the node IP; the peer-address
-    whitelist installed with those routes keeps every other endpoint
-    loopback-only.
+    SRT uses loopback control HTTP. With ``session_server.enable`` it binds
+    0.0.0.0 and advertises the node IP for router access; the peer-address
+    whitelist keeps other endpoints loopback-only.
     """
 
     def __init__(
@@ -174,6 +174,10 @@ class SGLangServerBackend(RolloutBackend):
         nnodes: int = 1,
         node_rank: int = 0,
         dist_init_addr: Optional[str] = None,
+        server_type: str = "srt",
+        expose_to_router: bool = False,
+        apply_rlinf_patch: bool = True,
+        allowed_paths: Optional[Collection[str]] = None,
     ):
         super().__init__(server_args, rlinf_ctx)
         self._acquire_free_port = acquire_free_port
@@ -182,6 +186,10 @@ class SGLangServerBackend(RolloutBackend):
         self._nnodes = nnodes
         self._node_rank = node_rank
         self._dist_init_addr = dist_init_addr
+        self._server_type = server_type
+        self._expose_to_router = expose_to_router
+        self._apply_rlinf_patch = apply_rlinf_patch
+        self._allowed_paths = allowed_paths
         self._process: Optional[SGLangServerProcess] = None
         self._client: Optional[InferenceHTTPClient] = None
 
@@ -196,12 +204,9 @@ class SGLangServerBackend(RolloutBackend):
 
     @property
     def server_url(self) -> str:
-        """The advertised base URL of the server subprocess.
+        """The advertised URL for router registration.
 
-        For registering this server with the sglang router; the worker's
-        own control-plane client uses the loopback URL
-        (:meth:`SGLangServerProcess.get_control_url`) so its peer address
-        stays local under the peer-address whitelist.
+        The direct client uses ``SGLangServerProcess.get_control_url()``.
         """
         if self._process is None:
             raise RuntimeError(
@@ -227,8 +232,8 @@ class SGLangServerBackend(RolloutBackend):
         return self._process.poll_child_failure()
 
     async def initialize(self) -> None:
-        # Loopback unless the session server opens the data plane to
-        # other nodes. advertise_host=None lets SGLangServerProcess
+        # Loopback unless exposed to a router (via session_server.enable
+        # or expose_to_router). advertise_host=None lets SGLangServerProcess
         # advertise the node IP (ray.util.get_node_ip_address()).
         session_server_enabled = bool(
             OmegaConf.select(
@@ -260,17 +265,21 @@ class SGLangServerBackend(RolloutBackend):
                     self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
                 )
             }
+        expose_to_router = (
+            session_server_enabled and self._server_type == "srt"
+        ) or self._expose_to_router
         self._process = SGLangServerProcess(
             server_args_kwargs=server_args_kwargs,
             acquire_free_port=self._acquire_free_port,
-            server_type="srt",
+            server_type=self._server_type,
             nnodes=self._nnodes,
             node_rank=self._node_rank,
             dist_init_addr=self._dist_init_addr,
-            bind_host="0.0.0.0" if session_server_enabled else "127.0.0.1",
-            advertise_host=None if session_server_enabled else "127.0.0.1",
-            apply_rlinf_patch=True,
+            bind_host="0.0.0.0" if expose_to_router else "127.0.0.1",
+            advertise_host=None if expose_to_router else "127.0.0.1",
+            apply_rlinf_patch=self._apply_rlinf_patch,
             extra_env=extra_env,
+            allowed_paths=self._allowed_paths,
             log_info=self._log_info,
             log_error=self._log_error,
         )
@@ -280,38 +289,37 @@ class SGLangServerBackend(RolloutBackend):
         except BaseException:
             # start() already succeeded: without this the sglang process
             # tree would linger until the actor teardown path reaps it.
-            self.shutdown()
+            await self.async_shutdown()
             raise
 
     async def _initialize_entry_frontend(self) -> None:
         if self._node_rank != 0:
             # Non-entry nodes have no HTTP frontend. The entry's
-            # init_rlinf_worker still reaches every scheduler: sglang
+            # init_rlinf_worker still reaches every SRT scheduler: sglang
             # delivers it to tp rank 0 (or each DP-group leader under DP
             # attention), which broadcasts to the whole TP group.
             return
         # keepalive_timeout must be shorter than the server's keep-alive
         # (uvicorn default 5s) so we never reuse a connection the server
         # is about to close (an ECONNRESET race).
-        # Loopback base URL: under session_server.enable the server
-        # advertises its node IP, and a client connecting to that IP
-        # presents it as the TCP peer, which the whitelist rejects on
-        # the /rlinf/* control routes.
+        # Control stays on loopback even when exposed to a router.
         self._client = InferenceHTTPClient(
-            self._process.get_control_url(), keepalive_timeout=4.0
+            self._process.get_control_url(),
+            keepalive_timeout=4.0,
         )
-        await self._client.async_run_task_method(
-            io_struct.TaskMethodInput(
-                method_name="init_rlinf_worker",
-                args=(
-                    self._rlinf_ctx.parent_address,
-                    self._rlinf_ctx.weight_reload,
-                    self._rlinf_ctx.placement,
-                    self._rlinf_ctx.cfg,
-                    self._rlinf_ctx.model_instance_id,
-                ),
+        if self._apply_rlinf_patch:
+            await self._client.async_run_task_method(
+                io_struct.TaskMethodInput(
+                    method_name="init_rlinf_worker",
+                    args=(
+                        self._rlinf_ctx.parent_address,
+                        self._rlinf_ctx.weight_reload,
+                        self._rlinf_ctx.placement,
+                        self._rlinf_ctx.cfg,
+                        self._rlinf_ctx.model_instance_id,
+                    ),
+                )
             )
-        )
 
     async def async_generate(
         self,
@@ -350,8 +358,8 @@ class SGLangServerBackend(RolloutBackend):
             image_data=image_data,
         )
 
-    async def sync_weights(self, pause_mode: Optional[str] = None) -> None:
-        await self.http_client.async_sync_hf_weight(
+    async def sync_weights(self, pause_mode: Optional[str] = None) -> dict:
+        return await self.http_client.async_sync_hf_weight(
             obj=io_struct.SyncHFWeightInput(pause_mode=pause_mode)
         )
 
@@ -372,11 +380,27 @@ class SGLangServerBackend(RolloutBackend):
             {"new_version": str(version), "abort_all_requests": False},
         )
 
-    async def offload(self, tags: Optional[list[str]] = None) -> None:
+    async def offload(self, tags: Optional[list[str]] = None) -> Optional[dict]:
+        if self._server_type == "embodied":
+            return await self.http_client.async_run_task_method(
+                io_struct.TaskMethodInput(
+                    method_name="release_memory_occupation",
+                    kwargs={"tags": tags},
+                )
+            )
         await self.http_client.async_release_memory_occupation(tags=tags)
+        return None
 
-    async def onload(self, tags: Optional[list[str]] = None) -> None:
+    async def onload(self, tags: Optional[list[str]] = None) -> Optional[dict]:
+        if self._server_type == "embodied":
+            return await self.http_client.async_run_task_method(
+                io_struct.TaskMethodInput(
+                    method_name="resume_memory_occupation",
+                    kwargs={"tags": tags},
+                )
+            )
         await self.http_client.async_resume_memory_occupation(tags=tags)
+        return None
 
     async def abort_generation(self) -> None:
         await self.http_client.async_abort_generation(
@@ -396,17 +420,34 @@ class SGLangServerBackend(RolloutBackend):
         )
         return RolloutEngineStats(**state)
 
+    async def async_shutdown(self) -> None:
+        """Close the HTTP session cleanly and terminate the server subprocess."""
+        try:
+            if self._client is not None:
+                client = self._client
+                self._client = None
+                await client.aclose()
+        finally:
+            if self._process is not None:
+                proc = self._process
+                self._process = None
+                proc.terminate()
+
     def shutdown(self) -> None:
-        if self._client is not None:
-            try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(self._client.aclose())
-            except RuntimeError:
-                asyncio.run(self._client.aclose())
-            self._client = None
-        if self._process is not None:
-            self._process.terminate()
-            self._process = None
+        try:
+            if self._client is not None:
+                client = self._client
+                self._client = None
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(client.aclose())
+                except RuntimeError:
+                    asyncio.run(client.aclose())
+        finally:
+            if self._process is not None:
+                proc = self._process
+                self._process = None
+                proc.terminate()
 
 
 def make_backend(
@@ -420,6 +461,10 @@ def make_backend(
     nnodes: int = 1,
     node_rank: int = 0,
     dist_init_addr: Optional[str] = None,
+    server_type: str = "srt",
+    expose_to_router: bool = False,
+    apply_rlinf_patch: bool = True,
+    allowed_paths: Optional[Collection[str]] = None,
 ) -> RolloutBackend:
     """Select a rollout backend implementation by config value.
 
@@ -440,11 +485,18 @@ def make_backend(
         dist_init_addr: Rendezvous `host:port` on the entry node,
             negotiated via `negotiate_model_instance_dist_addr` (server
             backend only, multi-node).
+        server_type: Native server runtime, ``srt`` or ``embodied``.
+        expose_to_router: Bind 0.0.0.0 and advertise the Ray node IP for
+            router access; otherwise use loopback (server backend only).
+        apply_rlinf_patch: Inject RLinf scheduler/app hooks into the
+            spawned server subprocess (server backend only).
 
     Returns:
         A backend instance (not yet initialized).
     """
     if backend_type == "engine":
+        if server_type != "srt":
+            raise ValueError("Embodied SGLang requires backend_type='server'")
         return SGLangEngineBackend(server_args, rlinf_ctx)
     if backend_type == "server":
         assert acquire_free_port is not None, (
@@ -460,5 +512,9 @@ def make_backend(
             nnodes=nnodes,
             node_rank=node_rank,
             dist_init_addr=dist_init_addr,
+            server_type=server_type,
+            expose_to_router=expose_to_router,
+            apply_rlinf_patch=apply_rlinf_patch,
+            allowed_paths=allowed_paths,
         )
     raise ValueError(f"Unsupported rollout.sglang.backend_type: {backend_type!r}")

@@ -24,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Sequence
 from typing import Optional
 
 import ray.util
@@ -169,9 +170,10 @@ class SGLangRouterWorker(Worker):
         # `port: null` in the config must also grab a free port, and the
         # grab must only happen when no usable port was configured.
         self._port = router_cfg.pop("port", None) or self.acquire_free_port()
-        # RLinf-side selector of whether a router runs at all; not a
-        # RouterArgs field, so it never reaches the CLI.
-        router_cfg.pop("type", None)
+        # RLinf-side orchestration keys; not RouterArgs fields, so they never
+        # reach the CLI.
+        for key in ("type", "enable", "group_name", "node_group"):
+            router_cfg.pop(key, None)
 
         cmd = [
             sys.executable,
@@ -296,6 +298,30 @@ class SGLangRouterWorker(Worker):
             )
         except requests.exceptions.RequestException:
             return False
+
+    def verify_routes(self, paths: Sequence[str], timeout: float = 5.0) -> None:
+        """Fail fast if the running router returns 404 for any required route.
+
+        Uses ``GET`` so POST-only routes answer 405 without forwarding to
+        backend workers, while unimplemented routes return 404.
+        """
+        assert self._router_url is not None, "init_router() has not been called."
+        missing: list[str] = []
+        for path in paths:
+            normalized = "/" + str(path).lstrip("/")
+            resp = requests.get(
+                f"{self._router_url}{normalized}",
+                timeout=timeout,
+                proxies={"http": None, "https": None},
+            )
+            if resp.status_code == 404:
+                missing.append(normalized)
+        if missing:
+            raise RuntimeError(
+                f"SGLang router at {self._router_url} does not expose required "
+                f"route(s) {missing} (HTTP 404). Install a router build with "
+                "embodied route support or set rollout.router.enable=false."
+            )
 
     # ------------------------------------------------------------------
     # Dynamic worker registration

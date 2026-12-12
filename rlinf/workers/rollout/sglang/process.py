@@ -15,13 +15,16 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import multiprocessing as mp
 import os
 import signal
 import threading
 import time
-from typing import Callable, Optional
+from collections.abc import Collection
+from contextlib import contextmanager
+from typing import Callable, Iterator, Optional
 
 import requests
 
@@ -75,6 +78,40 @@ def _watch_parent(parent_pid: int) -> None:
             _kill_own_group()
 
 
+def _apply_embodied_keep_alive_from_env() -> None:
+    """Forward ``SGLANG_TIMEOUT_KEEP_ALIVE`` to ``uvicorn.run`` for embodied servers.
+
+    ``sglang.srt`` reads ``SGLANG_TIMEOUT_KEEP_ALIVE`` natively, whereas
+    ``sglang.multimodal_gen`` invokes ``uvicorn.run`` without
+    ``timeout_keep_alive`` (keeping uvicorn's 5 s default).
+    """
+    raw = os.environ.get("SGLANG_TIMEOUT_KEEP_ALIVE")
+    if not raw:
+        return
+    try:
+        keep_alive = int(raw)
+    except ValueError:
+        get_logger().warning(
+            "Ignoring invalid SGLANG_TIMEOUT_KEEP_ALIVE=%r; expected a positive integer.",
+            raw,
+        )
+        return
+    if keep_alive <= 0:
+        return
+
+    import uvicorn
+
+    orig_run = getattr(uvicorn.run, "_rlinf_orig_run", uvicorn.run)
+
+    @functools.wraps(orig_run)
+    def _run_with_keep_alive(*args, **kwargs):
+        kwargs.setdefault("timeout_keep_alive", keep_alive)
+        return orig_run(*args, **kwargs)
+
+    _run_with_keep_alive._rlinf_orig_run = orig_run
+    uvicorn.run = _run_with_keep_alive
+
+
 def _run_sglang_server(
     server_type: str,
     server_args_kwargs: dict,
@@ -83,6 +120,7 @@ def _run_sglang_server(
     apply_rlinf_patch: bool = False,
     dist_init_addr: Optional[str] = None,
     extra_env: Optional[dict[str, str]] = None,
+    allowed_paths: Optional[tuple[str, ...]] = None,
     *,
     parent_pid: int,
 ) -> None:
@@ -135,16 +173,43 @@ def _run_sglang_server(
     # metadata discovery hangs.
     with no_proxy_env():
         if server_type == "embodied":
-            from sglang.multimodal_gen.runtime.launch_server import dispatch_launch
-            from sglang.multimodal_gen.runtime.server_args import (
-                ServerArgs,
-                set_global_server_args,
-            )
+            try:
+                _apply_embodied_keep_alive_from_env()
+                from sglang.multimodal_gen.runtime.launch_server import dispatch_launch
+                from sglang.multimodal_gen.runtime.server_args import (
+                    ServerArgs,
+                    set_global_server_args,
+                )
 
-            server_args_kwargs["master_port"] = dist_port
-            server_args = ServerArgs.from_kwargs(**server_args_kwargs)
-            set_global_server_args(server_args)
-            dispatch_launch(server_args)
+                server_args_kwargs["master_port"] = dist_port
+                server_args = ServerArgs.from_kwargs(**server_args_kwargs)
+                server_args.scheduler_ports = server_args_kwargs["scheduler_ports"]
+                server_args.scheduler_port = server_args.scheduler_ports[0]
+                set_global_server_args(server_args)
+                if apply_rlinf_patch:
+                    from rlinf.hybrid_engines.sglang.common import embodied_scheduler
+
+                    app_factory = (
+                        functools.partial(
+                            embodied_scheduler.create_app,
+                            allowed_paths=allowed_paths,
+                        )
+                        if allowed_paths is not None
+                        else embodied_scheduler.create_app
+                    )
+                    dispatch_launch(
+                        server_args,
+                        run_scheduler_process_func=embodied_scheduler.run_scheduler_process,
+                        app_factory=app_factory,
+                    )
+                else:
+                    dispatch_launch(server_args)
+            except Exception as e:  # pragma: no cover — surface to parent
+                try:
+                    ready_pipe.send(repr(e))
+                except Exception:
+                    pass
+                raise
         else:
             if apply_rlinf_patch:
                 # Must precede the launch_server import below: the Patcher
@@ -241,6 +306,9 @@ class SGLangServerProcess:
     (``SGLangServerWorker``), the server backend layer uses it directly.
     ``acquire_free_port`` is injected so port allocation still goes
     through the caller's port lock.
+
+    ``server_type`` is an RLinf selector: ``srt`` launches SGLang's LLM
+    runtime, and ``embodied`` launches SGLang Diffusion for embodied policies.
     """
 
     def __init__(
@@ -255,6 +323,7 @@ class SGLangServerProcess:
         advertise_host: Optional[str] = None,
         apply_rlinf_patch: bool = False,
         extra_env: Optional[dict[str, str]] = None,
+        allowed_paths: Optional[Collection[str]] = None,
         log_info: Callable[[str], None] = lambda msg: None,
         log_error: Callable[[str], None] = lambda msg: None,
     ):
@@ -275,7 +344,10 @@ class SGLangServerProcess:
                 "required when nnodes > 1."
             )
         if apply_rlinf_patch:
-            _assert_sglang_supports_rlinf_patch()
+            if server_type == "srt":
+                _assert_sglang_supports_rlinf_patch()
+            elif server_type == "embodied":
+                _assert_embodied_sglang_supports_rlinf_patch()
         self._server_args_kwargs = dict(server_args_kwargs)
         self._acquire_free_port = acquire_free_port
         self._server_type = server_type
@@ -286,6 +358,9 @@ class SGLangServerProcess:
         self._advertise_host = advertise_host
         self._apply_rlinf_patch = apply_rlinf_patch
         self._extra_env = dict(extra_env) if extra_env else None
+        self._allowed_paths = (
+            tuple(sorted(set(allowed_paths))) if allowed_paths is not None else None
+        )
         self._log_info = log_info
         self._log_error = log_error
 
@@ -308,6 +383,8 @@ class SGLangServerProcess:
         """
         assert self._server_proc is None, "sglang server already initialized."
 
+        from . import sglang_version
+
         # Every node needs an HTTP port (non-entry nodes bind a dummy
         # /health); a local dist port only on single node, cross-node uses
         # the negotiated dist_init_addr.
@@ -320,6 +397,12 @@ class SGLangServerProcess:
         server_kwargs = dict(self._server_args_kwargs)
         server_kwargs["host"] = self._bind_host
         server_kwargs["port"] = http_port
+        if self._server_type == "embodied":
+            server_kwargs["scheduler_ports"] = [
+                self._acquire_free_port()
+                for _ in range(server_kwargs.get("dp_size") or 1)
+            ]
+            server_kwargs["scheduler_port"] = server_kwargs["scheduler_ports"][0]
         if self._nnodes > 1:
             # Only multi-node injects these; nnodes=1 passes no
             # multi-node kwargs at all.
@@ -327,88 +410,101 @@ class SGLangServerProcess:
             server_kwargs["node_rank"] = self._node_rank
 
         self._log_info(
-            f"Launching sglang server (server_type={self._server_type}): "
+            f"Launching sglang server (version={sglang_version}, "
+            f"server_type={self._server_type}): "
             f"http=:{http_port}, dist_port={dist_port}, "
+            f"scheduler_ports={server_kwargs.get('scheduler_ports')}, "
             f"dist_init_addr={self._dist_init_addr}, "
             f"node_rank={self._node_rank}/{self._nnodes}, "
             f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', '')}"
         )
 
-        _pin_bundled_cudart()
-
         ctx = mp.get_context("spawn")
         parent_pipe, child_pipe = ctx.Pipe(duplex=False)
         self._ready_pipe = parent_pipe
-        proc = ctx.Process(
-            target=_run_sglang_server,
-            args=(
-                self._server_type,
-                server_kwargs,
-                dist_port,
-                child_pipe,
-            ),
-            kwargs={
-                "apply_rlinf_patch": self._apply_rlinf_patch,
-                "dist_init_addr": self._dist_init_addr,
-                "extra_env": self._extra_env,
-                "parent_pid": os.getpid(),
-            },
-            daemon=False,
-        )
-        proc.start()
+        try:
+            proc = ctx.Process(
+                target=_run_sglang_server,
+                args=(
+                    self._server_type,
+                    server_kwargs,
+                    dist_port,
+                    child_pipe,
+                ),
+                kwargs={
+                    "apply_rlinf_patch": self._apply_rlinf_patch,
+                    "dist_init_addr": self._dist_init_addr,
+                    "extra_env": self._extra_env,
+                    "allowed_paths": self._allowed_paths,
+                    "parent_pid": os.getpid(),
+                },
+                daemon=False,
+            )
+            with _pin_bundled_cudart():
+                proc.start()
+            self._server_proc = proc
+            self._server_port = http_port
+        except BaseException:
+            try:
+                child_pipe.close()
+            except OSError:
+                pass
+            self.terminate()
+            raise
         # We hand the write end to the child; close ours so the read end
         # signals EOF if the child dies before sending anything.
         child_pipe.close()
+        try:
+            if self._advertise_host is None:
+                import ray.util
 
-        self._server_proc = proc
-        self._server_port = http_port
-        if self._advertise_host is None:
-            import ray.util
+                self._advertise_host = ray.util.get_node_ip_address()
 
-            self._advertise_host = ray.util.get_node_ip_address()
+            if self._node_rank == 0:
+                try:
+                    # Readiness is probed from this process; loopback is
+                    # reachable for both bind hosts (0.0.0.0 / 127.0.0.1).
+                    _wait_for_http_health(
+                        host="127.0.0.1",
+                        port=http_port,
+                        is_alive=lambda: self._server_proc.is_alive(),
+                    )
+                except RuntimeError as e:
+                    # If the child exited, include the error it wrote to the
+                    # pipe (launch_server level only; scheduler tracebacks are
+                    # in this log).
+                    child_failure = self.poll_child_failure()
+                    self._log_error(f"sglang server failed to become healthy: {e!r}")
+                    self.terminate()
+                    if child_failure is not None:
+                        exitcode, child_error = child_failure
+                        raise RuntimeError(
+                            f"{e} Child process exited with code {exitcode}: "
+                            f"{child_error or '<no exception captured>'}. See the "
+                            f"worker log for the child's full traceback."
+                        ) from e
+                    raise
+                self._log_info(f"sglang server ready at {self.get_server_url()}")
+                return
 
-        if self._node_rank == 0:
-            try:
-                # Readiness is probed from this process; loopback is
-                # reachable for both bind hosts (0.0.0.0 / 127.0.0.1).
-                _wait_for_http_health(
-                    host="127.0.0.1",
-                    port=http_port,
-                    is_alive=lambda: self._server_proc.is_alive(),
+            # Non-entry: launch_server never returns here and readiness is the
+            # entry's /health; only check that the child survived spawn.
+            time.sleep(2.0)
+            if not proc.is_alive():
+                msg = (
+                    f"sglang server subprocess on node_rank {self._node_rank} of "
+                    f"{self._nnodes} exited during spawn; see the worker log."
                 )
-            except RuntimeError as e:
-                # If the child exited, include the error it wrote to the
-                # pipe (launch_server level only; scheduler tracebacks are
-                # in this log).
-                child_failure = self.poll_child_failure()
-                self._log_error(f"sglang server failed to become healthy: {e!r}")
+                self._log_error(msg)
                 self.terminate()
-                if child_failure is not None:
-                    exitcode, child_error = child_failure
-                    raise RuntimeError(
-                        f"{e} Child process exited with code {exitcode}: "
-                        f"{child_error or '<no exception captured>'}. See the "
-                        f"worker log for the child's full traceback."
-                    ) from e
-                raise
-            self._log_info(f"sglang server ready at {self.get_server_url()}")
-            return
-
-        # Non-entry: launch_server never returns here and readiness is the
-        # entry's /health; only check that the child survived spawn.
-        time.sleep(2.0)
-        if not proc.is_alive():
-            msg = (
-                f"sglang server subprocess on node_rank {self._node_rank} of "
-                f"{self._nnodes} exited during spawn; see the worker log."
+                raise RuntimeError(msg)
+            self._log_info(
+                f"sglang server node_rank={self._node_rank}/{self._nnodes} spawned; "
+                f"readiness is delegated to the entry node's /health."
             )
-            self._log_error(msg)
+        except BaseException:
             self.terminate()
-            raise RuntimeError(msg)
-        self._log_info(
-            f"sglang server node_rank={self._node_rank}/{self._nnodes} spawned; "
-            f"readiness is delegated to the entry node's /health."
-        )
+            raise
 
     def is_child_alive(self) -> bool:
         """Whether the sglang server subprocess is still running."""
@@ -441,7 +537,7 @@ class SGLangServerProcess:
 
         This is the address cross-node clients (the sglang router, other
         nodes) use. Same-process control-plane clients must use
-        :meth:`get_control_url` instead: the peer-address whitelist treats
+        :meth:`get_control_url` instead: SRT's peer-address whitelist treats
         only loopback peers as local, and connecting to this host from the
         same machine presents the node IP as the TCP peer.
         """
@@ -450,11 +546,11 @@ class SGLangServerProcess:
         return f"http://{host}:{self._server_port}"
 
     def get_control_url(self) -> str:
-        """The loopback ``http://127.0.0.1:port`` URL of this server.
+        """The local control URL: always loopback for direct worker control.
 
-        Base URL for control-plane clients (/rlinf/* routes) running in
-        this process. bind_host is loopback or 0.0.0.0, so 127.0.0.1 is
-        always reachable.
+        Even when the server binds ``0.0.0.0`` and advertises its node IP for a
+        router, direct control clients use ``127.0.0.1`` so the peer-address
+        whitelist can reject off-host ``/rlinf/*`` control requests.
         """
         assert self._server_port is not None, "start() has not been called."
         return f"http://127.0.0.1:{self._server_port}"
@@ -468,7 +564,7 @@ class SGLangServerProcess:
             # local signal.
             return True
         try:
-            url = f"http://{self._advertise_host}:{self._server_port}/health"
+            url = f"{self.get_control_url()}/health"
             return (
                 requests.get(
                     url, timeout=2, proxies={"http": None, "https": None}
@@ -481,22 +577,48 @@ class SGLangServerProcess:
     def terminate(self) -> None:
         """Terminate the sglang server subprocess (and its process group)."""
         proc = self._server_proc
-        if proc is None:
-            return
-        self._log_info(f"Shutting down sglang server pid={proc.pid}.")
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            proc.terminate()
-        proc.join(timeout=10)
-        if proc.is_alive():  # pragma: no cover — best-effort kill
+        if proc is not None:
+            self._log_info(f"Shutting down sglang server pid={proc.pid}.")
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                os.killpg(proc.pid, signal.SIGTERM)
             except (ProcessLookupError, PermissionError):
-                proc.kill()
-            proc.join(timeout=5)
-        self._server_proc = None
-        self._server_port = None
+                proc.terminate()
+            proc.join(timeout=10)
+            if proc.is_alive():  # pragma: no cover — best-effort kill
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    proc.kill()
+                proc.join(timeout=5)
+            self._server_proc = None
+            self._server_port = None
+        if self._ready_pipe is not None:
+            try:
+                self._ready_pipe.close()
+            except OSError:
+                pass
+            self._ready_pipe = None
+
+
+def _assert_embodied_sglang_supports_rlinf_patch() -> None:
+    """Refuse ``apply_rlinf_patch`` on embodied SGLang lacking launch hooks."""
+    try:
+        from sglang.multimodal_gen.runtime.launch_server import dispatch_launch
+    except ImportError as e:
+        raise RuntimeError(
+            "Embodied RLinf patch requires SGLang multimodal_gen launch_server."
+        ) from e
+    params = inspect.signature(dispatch_launch).parameters
+    missing = [
+        name
+        for name in ("run_scheduler_process_func", "app_factory")
+        if name not in params
+    ]
+    if missing:
+        raise RuntimeError(
+            "apply_rlinf_patch for embodied servers requires dispatch_launch to "
+            f"accept {', '.join(missing)}; install the modified SGLang checkout."
+        )
 
 
 def _assert_sglang_supports_rlinf_patch() -> None:
@@ -521,25 +643,39 @@ def _assert_sglang_supports_rlinf_patch() -> None:
     )
 
 
-def _pin_bundled_cudart() -> None:
-    """Prepend torch's bundled CUDA runtime to ``LD_LIBRARY_PATH``.
+@contextmanager
+def _pin_bundled_cudart() -> Iterator[None]:
+    """Temporarily prepend torch's bundled CUDA runtime to ``LD_LIBRARY_PATH``.
 
     With ``enable_memory_saver``, sglang LD_PRELOADs a torch_memory_saver
     hook that has no RUNPATH, so it would otherwise resolve libcudart via
     ld.so.cache to the (older) system CUDA and crash torch with
     "undefined symbol: cudaGetDriverEntryPointByVersion". LD_LIBRARY_PATH
-    is searched before ld.so.cache; the spawned child inherits it.
+    is searched before ld.so.cache; scoping it to child spawn ensures the
+    child inherits it at exec time without mutating the parent process
+    environment permanently.
     """
+    previous = os.environ.get("LD_LIBRARY_PATH")
+    updated = False
     try:
         import nvidia.cuda_runtime
 
         _cudart_lib = os.path.join(os.path.dirname(nvidia.cuda_runtime.__file__), "lib")
         existing_paths = [
             path
-            for path in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep)
+            for path in (previous or "").split(os.pathsep)
             if path and path != _cudart_lib
         ]
         os.environ["LD_LIBRARY_PATH"] = os.pathsep.join([_cudart_lib, *existing_paths])
+        updated = True
     except ImportError:
         # torch built against system/conda CUDA (no bundled runtime).
         pass
+    try:
+        yield
+    finally:
+        if updated:
+            if previous is None:
+                os.environ.pop("LD_LIBRARY_PATH", None)
+            else:
+                os.environ["LD_LIBRARY_PATH"] = previous

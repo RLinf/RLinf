@@ -107,11 +107,11 @@ Dedicated guides for world-action models served through RLinf's SGLang embodied 
      - Example Config
      - Training Guide
    * - :doc:`Cosmos3 (SGLang) <guides/cosmos3_sglang>`
-     - LIBERO-Spatial (SGLang embodied server)
-     - ``libero/libero_spatial_cosmos3_eval_sglang.yaml``
-     - :doc:`Cosmos3 SFT <../examples/embodied/sft_cosmos3>`
+     - LIBERO-Spatial (SGLang rollout backend)
+     - ``libero/libero_spatial_cosmos3_edge_eval_sglang.yaml``, ``libero/libero_spatial_cosmos3_nano_eval_sglang.yaml``
+     - :doc:`Cosmos3 SFT <../examples/embodied/sft_cosmos3>` · :ref:`Diffusion-NFT <diffusion-nft-cosmos3>`
    * - :doc:`DreamZero (SGLang) <guides/dreamzero_sglang>`
-     - LIBERO-Spatial (SGLang embodied server)
+     - LIBERO-Spatial (SGLang rollout backend)
      - ``libero/libero_spatial_dreamzero_eval_sglang.yaml``
      - :doc:`DreamZero SFT <../examples/embodied/sft_dreamzero>`
 
