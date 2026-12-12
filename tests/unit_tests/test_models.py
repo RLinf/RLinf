@@ -10157,3 +10157,337 @@ def test_arx5_sft_eval_configs_agree(monkeypatch):
     DualARX5Config(**OmegaConf.to_container(hardware, resolve=True))
     assert evaluation.env.eval.total_num_envs == 1
     assert evaluation.cluster.component_placement.rollout == 0
+
+
+def _build_tiny_pi0(monkeypatch, *, dtype: str = "float32"):
+    from rlinf.models.embodiment.openpi.modules import siglip
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    orig_siglip = siglip.SigLIPViT
+
+    def _tiny_siglip(*args, **kwargs):
+        kwargs["variant"] = "Ti/16"
+        return orig_siglip(*args, **kwargs)
+
+    monkeypatch.setattr(siglip, "SigLIPViT", _tiny_siglip)
+    pi0_cfg = Pi0Config(
+        pi05=True,
+        action_dim=8,
+        action_horizon=4,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        dtype=dtype,
+    )
+    model = Pi0(pi0_cfg, num_steps=2, action_env_dim=7, action_chunk=4)
+    if dtype == "bfloat16":
+        model.to_bfloat16_for_selected_params("bfloat16")
+    return model
+
+
+def test_openpi_lora_target_scope_llm_adapts_expert0_and_keeps_action_expert_trainable(
+    monkeypatch,
+):
+    pytest.importorskip("peft")
+    from peft.tuners.lora import LoraLayer
+
+    model_type = f"test_openpi_lora_llm_{int(time.time() * 1000)}"
+    register_model(
+        model_type,
+        lambda cfg, torch_dtype: _build_tiny_pi0(monkeypatch, dtype="bfloat16"),
+    )
+
+    model = get_model(
+        OmegaConf.create(
+            {
+                "model_type": model_type,
+                "precision": "bf16",
+                "is_lora": True,
+                "lora_rank": 4,
+                "lora_target_scope": "llm",
+                "load_to_device": False,
+            }
+        )
+    )
+
+    lora_modules = sorted(
+        name for name, mod in model.named_modules() if isinstance(mod, LoraLayer)
+    )
+    expected_lora_modules = sorted(
+        f"llm.layers.{layer}.attn.{proj}.0"
+        for layer in range(4)
+        for proj in ("q_proj", "k_proj", "v_proj", "o_proj")
+    )
+    assert lora_modules == expected_lora_modules
+
+    # SigLIP and expert-0 base weights are frozen; expert-0 LoRA and full action
+    # expert remain trainable; injected LoRA weights match base layer dtype.
+    expert1_prefixes = (
+        "action_in_proj.",
+        "action_out_proj.",
+        "time_mlp_in.",
+        "time_mlp_out.",
+        "llm.final_norms.1.",
+    )
+    for name, param in model.named_parameters():
+        is_expert1 = name.startswith(expert1_prefixes) or any(
+            marker in name
+            for marker in (
+                ".attn.q_proj.1.",
+                ".attn.k_proj.1.",
+                ".attn.v_proj.1.",
+                ".attn.o_proj.1.",
+                ".mlps.1.",
+                ".pre_attention_norms.1.",
+                ".pre_ffw_norms.1.",
+            )
+        )
+        if name.startswith("img.") or name.startswith("llm.embedder."):
+            assert not param.requires_grad, name
+        elif ".lora_" in name:
+            assert param.requires_grad, name
+            assert param.dtype == torch.bfloat16, (name, param.dtype)
+        elif is_expert1:
+            assert param.requires_grad, name
+        else:
+            assert not param.requires_grad, name
+
+
+def test_openpi_lora_target_scope_action_expert_freezes_base_and_adapts_expert1(
+    monkeypatch,
+):
+    pytest.importorskip("peft")
+    from peft.tuners.lora import LoraLayer
+
+    model_type = f"test_openpi_lora_expert_{int(time.time() * 1000)}"
+    register_model(
+        model_type,
+        lambda cfg, torch_dtype: _build_tiny_pi0(monkeypatch, dtype="float32"),
+    )
+
+    model = get_model(
+        OmegaConf.create(
+            {
+                "model_type": model_type,
+                "precision": "fp32",
+                "is_lora": True,
+                "lora_rank": 4,
+                "lora_target_scope": "action_expert",
+                "load_to_device": False,
+            }
+        )
+    )
+
+    lora_modules = sorted(
+        name for name, mod in model.named_modules() if isinstance(mod, LoraLayer)
+    )
+    expected_lora_modules = sorted(
+        [
+            *(
+                f"llm.layers.{layer}.attn.{proj}.1"
+                for layer in range(4)
+                for proj in ("q_proj", "k_proj", "v_proj", "o_proj")
+            ),
+            "action_in_proj",
+            "action_out_proj",
+            "time_mlp_in",
+            "time_mlp_out",
+        ]
+    )
+    assert lora_modules == expected_lora_modules
+    assert all(
+        param.requires_grad == (".lora_" in name)
+        for name, param in model.named_parameters()
+    )
+
+    with pytest.raises(ValueError, match="Unsupported OpenPI lora_target_scope"):
+        model.resolve_lora_scope("nonexistent_scope")
+
+
+def test_merge_model_lora_handles_injected_and_peft_adapters_with_exact_outputs(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("peft")
+    from peft.tuners.lora import LoraLayer
+
+    from rlinf.models import merge_model_lora
+
+    # 1. In-place injected LoRA (ModuleList children on real Pi0), save -> reload -> merge.
+    torch.manual_seed(11)
+    model_type = f"test_openpi_lora_merge_{int(time.time() * 1000)}"
+    register_model(
+        model_type,
+        lambda cfg, torch_dtype: _build_tiny_pi0(monkeypatch, dtype="float32"),
+    )
+    lora_cfg = OmegaConf.create(
+        {
+            "model_type": model_type,
+            "precision": "fp32",
+            "is_lora": True,
+            "lora_rank": 4,
+            "lora_target_scope": "llm",
+            "load_to_device": False,
+        }
+    )
+    trained = get_model(lora_cfg).eval()
+    with torch.no_grad():
+        for name, param in trained.named_parameters():
+            if ".lora_" in name:
+                param.fill_(0.15)
+    x = torch.randn(2, 3, 64)
+    expected = trained.llm.layers[0].attn.q_proj[0](x).detach()
+
+    ckpt_path = tmp_path / "full_weights.pt"
+    torch.save(trained.state_dict(), ckpt_path)
+
+    restored = get_model(lora_cfg)
+    restored.load_state_dict(torch.load(ckpt_path, map_location="cpu"))
+    merged = merge_model_lora(restored, freeze=True)
+
+    assert not any(isinstance(mod, LoraLayer) for mod in merged.modules())
+    assert not any(".lora_" in name for name in merged.state_dict())
+    assert not merged.training
+    assert all(not p.requires_grad for p in merged.parameters())
+    torch.testing.assert_close(merged.llm.layers[0].attn.q_proj[0](x), expected)
+
+    with pytest.raises(
+        ValueError, match="Expected a PEFT adapter or injected LoraLayer"
+    ):
+        merge_model_lora(merged)
+
+    # 2. PeftModel loaded via lora_path with merge_lora_for_eval=True.
+    base = _TinyProjModel().eval()
+    peft_type = f"test_peft_merge_eval_{int(time.time() * 1000)}"
+    register_model(peft_type, lambda cfg, torch_dtype: _clone_module(base))
+    import peft
+
+    adapted = peft.get_peft_model(
+        _clone_module(base),
+        peft.LoraConfig(
+            r=2,
+            lora_alpha=2,
+            target_modules=["proj"],
+            init_lora_weights=False,
+        ),
+    ).eval()
+    adapter_dir = tmp_path / "peft_adapter"
+    adapted.save_pretrained(adapter_dir)
+    sample = torch.randn(2, 4)
+    expected_peft = adapted.base_model.model.proj(sample).detach()
+
+    merged_peft = get_model(
+        OmegaConf.create(
+            {
+                "model_type": peft_type,
+                "precision": "fp32",
+                "is_lora": True,
+                "lora_path": str(adapter_dir),
+                "merge_lora_for_eval": True,
+                "load_to_device": False,
+            }
+        )
+    )
+    assert not isinstance(merged_peft, peft.PeftModel)
+    assert not any("lora_" in name for name in merged_peft.state_dict())
+    assert not merged_peft.training
+    assert all(not p.requires_grad for p in merged_peft.parameters())
+    torch.testing.assert_close(merged_peft.proj(sample), expected_peft)
+
+    with pytest.raises(ValueError, match="merge_lora_for_eval=True"):
+        get_model(
+            OmegaConf.create(
+                {
+                    "model_type": peft_type,
+                    "precision": "fp32",
+                    "is_lora": False,
+                    "merge_lora_for_eval": True,
+                    "load_to_device": False,
+                }
+            )
+        )
+
+
+def test_rollout_worker_merges_lora_after_loading_ckpt_path(tmp_path, monkeypatch):
+    pytest.importorskip("peft")
+    from peft.tuners.lora import LoraLayer
+
+    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+
+    torch.manual_seed(17)
+    model_type = f"test_rollout_lora_merge_{int(time.time() * 1000)}"
+    register_model(
+        model_type,
+        lambda cfg, torch_dtype: _build_tiny_pi0(monkeypatch, dtype="float32"),
+    )
+    model_cfg = OmegaConf.create(
+        {
+            "model_type": model_type,
+            "precision": "fp32",
+            "is_lora": True,
+            "lora_rank": 4,
+            "lora_target_scope": "llm",
+            "merge_lora_for_eval": True,
+            "load_to_device": False,
+        }
+    )
+    trained = get_model(model_cfg).eval()
+    with torch.no_grad():
+        for name, param in trained.named_parameters():
+            if ".lora_" in name:
+                param.fill_(0.25)
+    sample = torch.randn(2, 3, 64)
+    expected = trained.llm.layers[0].attn.q_proj[0](sample).detach()
+    ckpt_path = tmp_path / "full_weights.pt"
+    torch.save(trained.state_dict(), ckpt_path)
+
+    worker = MultiStepRolloutWorker.__new__(MultiStepRolloutWorker)
+    worker._rank = 0
+    worker.device = 0
+    worker.torch_device_type = "cpu"
+    worker.only_eval = True
+    worker.enable_prefix = False
+    worker.enable_opd = False
+    worker.enable_offload = False
+    worker.enable_cuda_graph = False
+    worker.value_only_bootstrap = False
+    worker.expert_model = None
+    worker.rlt_feature_model = None
+    worker.model_cfg = model_cfg
+    worker.cfg = OmegaConf.create(
+        {
+            "runner": {"ckpt_path": str(ckpt_path)},
+            "rollout": {"model": model_cfg},
+        }
+    )
+
+    worker.init_worker()
+
+    assert not any(isinstance(mod, LoraLayer) for mod in worker.hf_model.modules())
+    assert not any(".lora_" in name for name in worker.hf_model.state_dict())
+    assert not worker.hf_model.training
+    assert all(not p.requires_grad for p in worker.hf_model.parameters())
+    torch.testing.assert_close(
+        worker.hf_model.llm.layers[0].attn.q_proj[0](sample), expected
+    )
+
+    worker_missing = MultiStepRolloutWorker.__new__(MultiStepRolloutWorker)
+    worker_missing._rank = 0
+    worker_missing.device = 0
+    worker_missing.torch_device_type = "cpu"
+    worker_missing.only_eval = True
+    worker_missing.enable_prefix = False
+    worker_missing.enable_opd = False
+    worker_missing.enable_offload = False
+    worker_missing.enable_cuda_graph = False
+    worker_missing.value_only_bootstrap = False
+    worker_missing.expert_model = None
+    worker_missing.rlt_feature_model = None
+    worker_missing.model_cfg = model_cfg
+    worker_missing.cfg = OmegaConf.create(
+        {
+            "runner": {"ckpt_path": None},
+            "rollout": {"model": model_cfg},
+        }
+    )
+    with pytest.raises(ValueError, match="lora_path or runner.ckpt_path"):
+        worker_missing.init_worker()
