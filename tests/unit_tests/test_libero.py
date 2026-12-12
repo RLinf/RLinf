@@ -15,9 +15,11 @@
 """LIBERO observations, episode history, grouped resets, and ART features."""
 
 import importlib
+import subprocess
 import sys
 from collections import deque
 from unittest.mock import Mock
+from uuid import UUID
 
 import numpy as np
 import pytest
@@ -25,6 +27,101 @@ import torch
 from omegaconf import OmegaConf
 
 from rlinf.envs.sim.libero.utils import get_libero_image, get_libero_wrist_image
+
+
+@pytest.mark.parametrize("setting", [None, "0"])
+def test_libero_egl_lock_is_opt_in(monkeypatch, setting):
+    pytest.importorskip("gym")
+    from rlinf.envs.sim.libero import venv
+
+    monkeypatch.delenv("RLINF_LIBERO_EGL_LOCK", raising=False)
+    if setting is not None:
+        monkeypatch.setenv("RLINF_LIBERO_EGL_LOCK", setting)
+    monkeypatch.setenv("MUJOCO_EGL_DEVICE_ID", "0")
+    query = Mock(side_effect=AssertionError("queried a GPU with locking disabled"))
+    monkeypatch.setattr(venv, "_libero_egl_gpu_uuid", query)
+    assert venv._libero_egl_lock_path() is None
+    query.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "egl_index,visible,mapping,ordinal,identity",
+    [
+        (None, "0", {0: 0}, 0, 1),
+        (None, "0", {0: 0}, 0, 2),
+        ("4", "7,4", {0: 7, 1: 4}, 1, 1),
+    ],
+)
+def test_libero_egl_lock_tracks_render_gpu(
+    monkeypatch, egl_index, visible, mapping, ordinal, identity
+):
+    pytest.importorskip("gym")
+    from rlinf.envs.sim.libero import venv
+    from rlinf.scheduler.hardware.accelerators import nvidia_gpu
+
+    gpu_uuid = UUID(int=identity)
+    monkeypatch.setenv("RLINF_LIBERO_EGL_LOCK", "1")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
+    if egl_index is None:
+        monkeypatch.delenv("MUJOCO_EGL_DEVICE_ID", raising=False)
+    else:
+        monkeypatch.setenv("MUJOCO_EGL_DEVICE_ID", egl_index)
+    monkeypatch.setattr(nvidia_gpu, "_query_egl_index_by_cuda_ordinal", lambda: mapping)
+    properties = Mock(return_value=Mock(uuid=gpu_uuid))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
+    venv._libero_egl_gpu_uuid.cache_clear()
+    try:
+        assert (
+            venv._libero_egl_lock_path()
+            == f"/tmp/rlinf_libero_egl_gpu{gpu_uuid.hex}.lock"
+        )
+        properties.assert_called_once_with(ordinal)
+    finally:
+        venv._libero_egl_gpu_uuid.cache_clear()
+
+
+def test_libero_egl_lock_rejects_unresolved_device(monkeypatch):
+    pytest.importorskip("gym")
+    from rlinf.envs.sim.libero import venv
+    from rlinf.scheduler.hardware.accelerators import nvidia_gpu
+
+    monkeypatch.setenv("RLINF_LIBERO_EGL_LOCK", "1")
+    monkeypatch.delenv("MUJOCO_EGL_DEVICE_ID", raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
+    with pytest.raises(ValueError, match="MUJOCO_EGL_DEVICE_ID"):
+        venv._libero_egl_lock_path()
+    monkeypatch.setenv("MUJOCO_EGL_DEVICE_ID", "3")
+    monkeypatch.setattr(nvidia_gpu, "_query_egl_index_by_cuda_ordinal", lambda: {0: 5})
+    with pytest.raises(RuntimeError, match="EGL device 3"):
+        venv._libero_egl_lock_path()
+
+
+def test_libero_egl_lock_contention(tmp_path):
+    pytest.importorskip("fcntl")
+    pytest.importorskip("gym")
+    from rlinf.envs.sim.libero.venv import _libero_egl_lock
+
+    def another_process_can_lock(path):
+        # The nonblocking probe makes contention deterministic without sleeping.
+        probe = """
+import fcntl
+import sys
+with open(sys.argv[1], "a") as handle:
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(9)
+"""
+        result = subprocess.run([sys.executable, "-c", probe, str(path)], timeout=10)
+        assert result.returncode in (0, 9)
+        return result.returncode == 0
+
+    first, second = str(tmp_path / "a.lock"), str(tmp_path / "b.lock")
+    with pytest.raises(RuntimeError, match="render failed"), _libero_egl_lock(first):
+        assert not another_process_can_lock(first)
+        assert another_process_can_lock(second)
+        raise RuntimeError("render failed")
+    assert another_process_can_lock(first)
 
 
 @pytest.mark.parametrize("extract_image", [get_libero_image, get_libero_wrist_image])
