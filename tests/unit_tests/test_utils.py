@@ -645,6 +645,104 @@ def test_reinpp_baseline_leaves_the_caller_rewards_unchanged():
     assert rewards.tolist() == [1.0, 0.0, 1.0, 1.0]
 
 
+def test_reinpp_places_reward_at_each_sequences_own_eos():
+    response_mask = torch.tensor(
+        [[0, 1, 1, 0, 0], [1, 1, 1, 1, 0], [0, 0, 1, 1, 1]],
+        dtype=torch.bool,
+    )
+    rewards = torch.tensor([1.0, 2.0, 3.0])
+
+    advantages, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=rewards,
+        loss_mask=response_mask,
+        group_size=1,
+    )
+
+    assert torch.allclose(advantages[0, 1:3], advantages[0, 1].expand(2))
+    assert torch.allclose(advantages[1, :4], advantages[1, 0].expand(4))
+    assert torch.allclose(advantages[2, 2:], advantages[2, 2].expand(3))
+    assert advantages[0, 1] < advantages[1, 0] < advantages[2, 2]
+
+
+def test_reinpp_masks_kl_penalty_on_padding_tokens():
+    response_mask = torch.tensor(
+        [[1, 1, 0, 0, 0], [1, 1, 1, 0, 0], [1, 1, 1, 1, 1]],
+        dtype=torch.bool,
+    )
+    rewards = torch.tensor([1.0, 1.0, 1.0])
+    logprob = torch.tensor(
+        [
+            [0.2, 0.3, 4.0, -2.0, 1.5],
+            [0.0, 0.5, 0.1, -3.0, 2.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0],
+        ]
+    )
+    ref_logprob = torch.zeros_like(logprob)
+
+    with_pad_kl, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=rewards,
+        loss_mask=response_mask,
+        group_size=1,
+        kl_beta=0.1,
+        logprob=logprob,
+        ref_logprob=ref_logprob,
+        kl_penalty_type="kl",
+    )
+
+    clean_logprob = torch.where(response_mask, logprob, 0.0)
+    without_pad_kl, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=rewards,
+        loss_mask=response_mask,
+        group_size=1,
+        kl_beta=0.1,
+        logprob=clean_logprob,
+        ref_logprob=ref_logprob,
+        kl_penalty_type="kl",
+    )
+
+    assert torch.allclose(with_pad_kl[response_mask], without_pad_kl[response_mask])
+    expected_returns = torch.tensor(
+        [0.95, 0.97, 0.94, 0.94, 0.99, 1.0, 1.0, 1.0, 1.0, 1.0]
+    )
+    mean = expected_returns.mean()
+    expected_adv = (expected_returns - mean) * (
+        (expected_returns - mean).pow(2).mean().clamp(min=1e-8).rsqrt()
+    )
+    assert torch.allclose(with_pad_kl[response_mask], expected_adv, atol=1e-6)
+
+
+def test_reinpp_skips_reward_scatter_for_all_zero_mask():
+    response_mask = torch.tensor(
+        [[0, 0, 0, 0], [1, 1, 0, 0], [1, 1, 1, 1]],
+        dtype=torch.bool,
+    )
+    rewards = torch.tensor([float("nan"), 1.0, 3.0])
+
+    advantages, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=rewards,
+        loss_mask=response_mask,
+        group_size=1,
+    )
+    expected, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=rewards[1:],
+        loss_mask=response_mask[1:],
+        group_size=1,
+    )
+
+    assert torch.isfinite(advantages).all()
+    assert torch.allclose(advantages[1:], expected)
+
+
 # Importance-sampling correction: the actor rescores rollout actions, and
 # each advantage is scaled by the clipped actor/rollout probability ratio.
 
