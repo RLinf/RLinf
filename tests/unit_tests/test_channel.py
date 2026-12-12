@@ -1197,6 +1197,20 @@ class TestChannel:
         with pytest.raises(ValueError, match="default queue"):
             channel.remove_key(DEFAULT_KEY)
 
+    def test_local_channel_get_batch(self) -> None:
+        """A local batch consumes only the items that fit the weight limit."""
+        channel = Channel.create(name=f"local_batch_{uuid.uuid4().hex[:8]}", local=True)
+        try:
+            channel.put("a", weight=1)
+            channel.put("b", weight=2)
+            channel.put("c", weight=3)
+
+            assert channel.get_batch(target_weight=4) == ["a", "b"]
+            assert channel.get_nowait() == "c"
+            assert channel.get_batch(target_weight=4) == []
+        finally:
+            channel.close()
+
     def test_local_channel_remove_key(self):
         """remove_key on a local channel drops the key's items and queue, and
         later puts on the key still work."""
