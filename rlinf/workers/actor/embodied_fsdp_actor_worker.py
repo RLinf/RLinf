@@ -1117,7 +1117,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     micro_batch_entries[idx] = None
                     del batch
 
-                self.torch_platform.empty_cache()
+                # Concurrent environment bootstrap may need the cached blocks.
+                if self.cfg.runner.get("overlap_env_bootstrap", False):
+                    self.torch_platform.empty_cache()
 
                 grad_norm, lr_list = self.optimizer_step()
                 data = self.build_optimizer_step_metrics(grad_norm, lr_list)
