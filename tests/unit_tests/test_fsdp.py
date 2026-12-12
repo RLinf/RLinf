@@ -6698,6 +6698,42 @@ def test_fsdp_actor_dynamic_batch_normalization(
             )
 
 
+@pytest.mark.parametrize("beta", [0.0, 4.0])
+def test_drpo_fsdp_averages_complete_prompt_groups(tmp_path, monkeypatch, beta):
+    state, batch = _default_st_fsdp_case()
+    batch["rewards"] = torch.tensor([1.0, 0.0, 1.0, 0.0])
+    with _cpu_gloo_pg(tmp_path, "drpo_groups", monkeypatch):
+        actor, grads = _make_single_turn_fsdp_actor(
+            False, 2, "token-mean", False, state, calculate_entropy=False, kl_beta=0.0
+        )
+        actor.cfg.algorithm.update(
+            {"loss_type": "drpo", "group_size": 2, "drpo_beta": beta, "drpo_delta": 0.0}
+        )
+        current = actor.forward_batch(batch)
+        mask = batch["response_mask"][:, -actor.response_len :]
+        old = current.detach() + torch.tensor([0.125, 0.125, 0.25, 0.25])[:, None]
+        batch["recomputed_logprobs"] = old
+
+        # One correct and one incorrect response per prompt, with 2 vs 8 valid tokens.
+        scores = (current * mask).sum(-1) / mask.sum(-1)
+        policy = (scores[1::2] - scores[::2]).mean()
+        kl = ((old - current) * mask).reshape(2, -1).sum(-1) / mask.reshape(2, -1).sum(
+            -1
+        )
+        penalty = 0.5 * beta * kl.relu().square().mean()
+        expected = policy + penalty
+        expected_grads = torch.autograd.grad(expected, actor.model.parameters())
+
+        metrics = actor.training_step(batch)
+        assert metrics["actor/policy_loss"] == pytest.approx(policy.item(), abs=1e-5)
+        assert metrics["actor/drpo_constraint"] == pytest.approx(
+            penalty.item(), abs=1e-5
+        )
+        assert metrics["actor/final_loss"] == pytest.approx(expected.item(), abs=1e-5)
+        for actual, reference in zip(grads, expected_grads, strict=True):
+            torch.testing.assert_close(actual, reference, atol=1e-5, rtol=1e-5)
+
+
 def test_fsdp_actor_pipeline_iterator_loss_ctx(tmp_path, monkeypatch):
     base_state, batch = _default_st_fsdp_case()
     micros = [{k: v[i : i + 1].clone() for k, v in batch.items()} for i in range(4)]

@@ -34,6 +34,12 @@ Algorithm Decision Matrix
      - No
      - No
      - :doc:`Moonlight-16B <../../examples/agentic/math_reasoning/moonlight>` (``examples/reasoning/config/math/moonlight-16b-grpo-megatron.yaml``), ``examples/reasoning/config/vqa/qwen3-vl-2b-grpo-fsdp-geo3k.yaml``
+   * - :doc:`DRPO <drpo>`
+     - Decoupled reward weighting
+     - Reasoning
+     - No
+     - No
+     - ``examples/reasoning/config/math/qwen2.5-1.5b-drpo-fsdp.yaml``
    * - :doc:`GRPO <grpo>`
      - Critic-free group-relative
      - Embodied, Reasoning, Agentic, VQA
@@ -83,6 +89,7 @@ Algorithm Decision Matrix
    Async PPO <async_ppo>
    CrossQ <crossq>
    DAPO <dapo>
+   DRPO <drpo>
    GRPO <grpo>
    IQL <iql>
    PPO <ppo>

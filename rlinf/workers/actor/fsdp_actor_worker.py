@@ -199,6 +199,18 @@ class FSDPActor(FSDPModelManager, Worker):
         self.variable_seq_lengths = self.cfg.actor.model.get(
             "variable_seq_lengths", False
         )
+        if cfg.algorithm.loss_type == "drpo":
+            assert placement.is_collocated, (
+                "DRPO currently requires collocated placement."
+            )
+            assert cfg.data.rollout_batch_size % self._world_size == 0, (
+                "DRPO must distribute whole prompt groups to each actor rank."
+            )
+            assert (
+                self.total_batch_size_per_dp
+                % (self.n_mini_batches * self.micro_batch_size)
+                == 0
+            ), "DRPO needs equal, complete micro-batches on every actor rank."
 
     def _use_streaming_pipeline(self) -> bool:
         """Whether this actor streams rollout chunks through the base pipeline path."""
@@ -680,6 +692,12 @@ class FSDPActor(FSDPModelManager, Worker):
         num_microbatches: int,
     ) -> MicrobatchLossContext:
         """Build the stateless loss normalization context for one FSDP minibatch."""
+        if self.cfg.algorithm.get("loss_type") == "drpo":
+            # DRPO already averages complete prompt groups and computes its KL
+            # constraint across ranks within each synchronized microbatch.
+            return MicrobatchLossContext(
+                agg_func=self.loss_agg_func, weight_token_metrics=True
+            )
         return build_worker_microbatch_loss_context(
             algorithm_cfg=self.cfg.algorithm,
             loss_agg_func=self.loss_agg_func,
@@ -772,6 +790,7 @@ class FSDPActor(FSDPModelManager, Worker):
         )
 
         loss, mbs_metrics_data = policy_loss(
+            rewards=m_batch.get("rewards"),
             **build_policy_loss_kwargs(
                 task_type=self.task_type,
                 algorithm_cfg=self.cfg.algorithm,
@@ -782,7 +801,7 @@ class FSDPActor(FSDPModelManager, Worker):
                 loss_mask=loss_mask,
                 ref_logprobs=ref_logprobs,
                 rollout_logprobs=m_batch.get("rollout_logprobs"),
-            )
+            ),
         )
 
         entropy_loss = torch.tensor(0.0, device=loss.device)
