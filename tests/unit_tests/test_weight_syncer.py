@@ -2660,20 +2660,46 @@ def _ensure_embodied_sglang_stubs(monkeypatch):
             monkeypatch.setattr(parent, attr, mod, raising=False)
         return mod
 
+    use_real_multimodal = False
+    before_modules = set(sys.modules)
+    had_mm_attr = hasattr(sys.modules.get("sglang"), "multimodal_gen")
     if _has_module("sglang.multimodal_gen.runtime.managers.scheduler"):
-        client_module = importlib.import_module(
-            "sglang.multimodal_gen.runtime.scheduler_client"
-        )
-        distributed = importlib.import_module(
-            "sglang.multimodal_gen.runtime.distributed"
-        )
-        launch_mod = importlib.import_module(
-            "sglang.multimodal_gen.runtime.launch_server"
-        )
-        http_server = importlib.import_module(
-            "sglang.multimodal_gen.runtime.entrypoints.http_server"
-        )
-    else:
+        try:
+            client_module = importlib.import_module(
+                "sglang.multimodal_gen.runtime.scheduler_client"
+            )
+            distributed = importlib.import_module(
+                "sglang.multimodal_gen.runtime.distributed"
+            )
+            launch_mod = importlib.import_module(
+                "sglang.multimodal_gen.runtime.launch_server"
+            )
+            http_server = importlib.import_module(
+                "sglang.multimodal_gen.runtime.entrypoints.http_server"
+            )
+            importlib.import_module("sglang.multimodal_gen.runtime.managers.scheduler")
+            importlib.import_module(
+                "sglang.multimodal_gen.runtime.pipelines_core.schedule_batch"
+            )
+            importlib.import_module("sglang.multimodal_gen.runtime.loader.utils")
+            use_real_multimodal = True
+        except ModuleNotFoundError:
+            pass
+    if not use_real_multimodal:
+        # Base SGLang wheels (e.g. 0.5.22) bundle sglang.multimodal_gen
+        # source files whose imports require optional diffusion extras
+        # (such as addict); pop only newly added partial modules directly
+        # so monkeypatch teardown does not restore broken entries.
+        for loaded in list(sys.modules):
+            if loaded not in before_modules and (
+                loaded == "sglang.multimodal_gen"
+                or loaded.startswith("sglang.multimodal_gen.")
+            ):
+                sys.modules.pop(loaded, None)
+        if not had_mm_attr:
+            sglang_mod = sys.modules.get("sglang")
+            if sglang_mod is not None and hasattr(sglang_mod, "multimodal_gen"):
+                delattr(sglang_mod, "multimodal_gen")
         installed_stub = True
         for pkg in (
             "sglang",
@@ -2796,7 +2822,7 @@ def test_embodied_control_reaches_all_dp_replicas(
     )
 
     request = (
-        TaskMethodInput("init_rlinf_worker")
+        TaskMethodInput(method_name="init_rlinf_worker")
         if request_type == "init"
         else SyncHFWeightInput()
     )
@@ -3551,6 +3577,8 @@ def test_embodied_sglang_backend_sets_keep_alive_for_router(
             return None
 
     monkeypatch.setattr(backends_mod, "SGLangServerProcess", _FakeProcess)
+    monkeypatch.delenv("REQUEST_TIMEOUT", raising=False)
+    monkeypatch.delenv("SGLANG_MM_AVOID_RETOKENIZE", raising=False)
 
     cfg = OmegaConf.create(
         {
@@ -3574,7 +3602,13 @@ def test_embodied_sglang_backend_sets_keep_alive_for_router(
 
     asyncio.run(backend.initialize())
 
-    expected = {"SGLANG_TIMEOUT_KEEP_ALIVE": "120"} if session_enabled else None
+    if session_enabled:
+        expected = {"SGLANG_TIMEOUT_KEEP_ALIVE": "120"}
+        if server_type == "srt":
+            expected["REQUEST_TIMEOUT"] = "30"
+            expected["SGLANG_MM_AVOID_RETOKENIZE"] = "1"
+    else:
+        expected = None
     assert captured["extra_env"] == expected
     assert captured["bind_host"] == expected_bind
     expected_adv = None if expected_bind == "0.0.0.0" else "127.0.0.1"
@@ -4744,14 +4778,37 @@ class TestMegatronSGLangWeightSync:
     ):
         import dataclasses
 
+        import sglang.srt.server_args as server_args_mod
         from sglang.srt.server_args import ServerArgs
 
-        if legacy_fields:
-            fields = dict(ServerArgs.__dataclass_fields__)
-            for name in ("mm_enable_dp_encoder", "mamba_scheduler_strategy"):
-                fields.pop(name, None)
-            monkeypatch.setattr(ServerArgs, "__dataclass_fields__", fields)
-        server_args_fields = {field.name for field in dataclasses.fields(ServerArgs)}
+        from rlinf.workers.rollout.sglang import sglang_worker
+
+        real_server_args = ServerArgs
+        passed_kwargs: dict = {}
+        if dataclasses.is_dataclass(real_server_args):
+            if legacy_fields:
+                fields = dict(real_server_args.__dataclass_fields__)
+                for name in ("mm_enable_dp_encoder", "mamba_scheduler_strategy"):
+                    fields.pop(name, None)
+                monkeypatch.setattr(real_server_args, "__dataclass_fields__", fields)
+            server_args_fields = sglang_worker._get_server_args_fields(real_server_args)
+        else:
+            all_fields = sglang_worker._get_server_args_fields(real_server_args)
+            dropped = (
+                {"mm_enable_dp_encoder", "mamba_scheduler_strategy"}
+                if legacy_fields
+                else set()
+            )
+
+            class _ServerArgsProxy:
+                __struct_fields__ = tuple(f for f in all_fields if f not in dropped)
+
+                def __new__(cls, **kwargs):
+                    passed_kwargs.update(kwargs)
+                    return real_server_args(**kwargs)
+
+            monkeypatch.setattr(server_args_mod, "ServerArgs", _ServerArgsProxy)
+            server_args_fields = sglang_worker._get_server_args_fields(_ServerArgsProxy)
 
         options = {
             "mm_enable_dp_encoder": True,
@@ -4778,7 +4835,10 @@ class TestMegatronSGLangWeightSync:
             if name in server_args_fields:
                 assert args[name] == value
             else:
-                assert name not in args
+                if dataclasses.is_dataclass(real_server_args):
+                    assert name not in args
+                else:
+                    assert name not in passed_kwargs
                 assert f"has no field {name!r}" in caplog.text
 
     @pytest.mark.parametrize("load_mtp", [False, True])
@@ -5589,6 +5649,1035 @@ def test_embodied_sglang_stubs_survive_partial_namespace_package(tmp_path, monke
         with monkeypatch.context() as scoped:
             stubs = _ensure_embodied_sglang_stubs(scoped)
             assert stubs.distributed is not None
+        assert not any(
+            key == "sglang.multimodal_gen" or key.startswith("sglang.multimodal_gen.")
+            for key in sys.modules
+        )
+
+
+class TestSGLang0522Compatibility:
+    """Unit tests for SGLang 0.5.19-0.5.22 runtime compatibility."""
+
+    def test_io_struct_msgspec_and_dataclass_fallback(self, monkeypatch):
+        import importlib.util
+        import pickle
+        import sys
+        import types
+        from pathlib import Path
+        from typing import Optional, Union
+
+        io_struct_path = (
+            Path(__file__).resolve().parents[2]
+            / "rlinf/hybrid_engines/sglang/common/io_struct.py"
+        )
+
+        def _load_isolated(mod_name: str):
+            spec = importlib.util.spec_from_file_location(mod_name, io_struct_path)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            monkeypatch.setitem(sys.modules, mod_name, mod)
+            spec.loader.exec_module(mod)
+            return mod
+
+        # 1. Dataclass fallback when SGLang lacks BaseReq / PickleWrapper.
+        legacy_mod = types.ModuleType("sglang.srt.managers.io_struct")
+        fake_srt_managers = types.ModuleType("sglang.srt.managers")
+        fake_srt_managers.io_struct = legacy_mod
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.io_struct", legacy_mod)
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers", fake_srt_managers)
+        legacy_io = _load_isolated("_test_rlinf_io_struct_legacy")
+        assert legacy_io._USE_MSGSPEC is False
+
+        # kw_only=True is enforced in fallback mode too.
+        with pytest.raises(TypeError):
+            legacy_io.TaskMethodInput("ping")
+        with pytest.raises(TypeError):
+            legacy_io.TaskMethodOutput("ping")
+        with pytest.raises(TypeError):
+            legacy_io.SyncHFWeightInput("retract")
+        with pytest.raises(TypeError):
+            legacy_io.AbortGenerationOutput(["w1"])
+
+        legacy_cases = [
+            legacy_io.AbortGenerationInput(),
+            legacy_io.AbortGenerationOutput(),
+            legacy_io.AbortGenerationOutput(waiting_reqs=["w1"], running_reqs=["r1"]),
+            legacy_io.TaskMethodInput(method_name="noop", args=None, kwargs=None),
+            legacy_io.TaskMethodInput(
+                method_name="ping", args=[1, 2], kwargs={"async_op": True}
+            ),
+            legacy_io.TaskMethodOutput(method_name="zero", result=0),
+            legacy_io.TaskMethodOutput(method_name="false", result=False),
+            legacy_io.TaskMethodOutput(method_name="none", result=None),
+            legacy_io.TaskMethodOutput(method_name="ping", result={"ok": 1}),
+            legacy_io.SyncHFWeightInput(pause_mode="retract"),
+            legacy_io.SyncHFWeightOutput(),
+        ]
+        for obj in legacy_cases:
+            restored = pickle.loads(pickle.dumps(obj))
+            assert restored == obj
+        assert legacy_cases[1].waiting_reqs == []
+        assert legacy_cases[1].running_reqs == []
+        assert legacy_cases[3].unpacked_args() == ([], {})
+        assert legacy_cases[4].unpacked_args() == ([1, 2], {"async_op": True})
+        assert legacy_cases[5].unpacked_result() == 0
+        assert type(legacy_cases[5].unpacked_result()) is int
+        assert legacy_cases[6].unpacked_result() is False
+        assert legacy_cases[7].unpacked_result() is None
+        assert legacy_cases[8].unpacked_result() == {"ok": 1}
+
+        # 2. msgspec BaseReq + PickleWrapper mode (SGLang >= 0.5.19).
+        msgspec = pytest.importorskip("msgspec")
+        hooked: list[type] = []
+
+        class _FakeBaseReq(msgspec.Struct, tag=True, kw_only=True, array_like=True):
+            rid: Optional[str] = None
+            http_worker_ipc: Optional[str] = None
+
+        class _FakePickleWrapper(msgspec.Struct, tag=True, array_like=True):
+            data: bytes
+
+        _FakeBaseReq.__module__ = "sglang.srt.managers.io_struct"
+        _FakeBaseReq.__qualname__ = "BaseReq"
+        _FakePickleWrapper.__module__ = "sglang.srt.managers.io_struct"
+        _FakePickleWrapper.__qualname__ = "PickleWrapper"
+
+        def _wrap(val):
+            if val is None:
+                return None
+            return _FakePickleWrapper(pickle.dumps(val))
+
+        def _unwrap(val):
+            if val is None:
+                return None
+            if not isinstance(val, _FakePickleWrapper):
+                return val
+            return pickle.loads(val.data)
+
+        modern_mod = types.ModuleType("sglang.srt.managers.io_struct")
+        modern_mod.BaseReq = _FakeBaseReq
+        modern_mod.PickleWrapper = _FakePickleWrapper
+        modern_mod.hook_custom_types = lambda *types_: hooked.extend(types_)
+        modern_mod.wrap_as_pickle = _wrap
+        modern_mod.unwrap_from_pickle = _unwrap
+        fake_srt_managers.io_struct = modern_mod
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.io_struct", modern_mod)
+        modern_io = _load_isolated("_test_rlinf_io_struct_modern")
+        assert modern_io._USE_MSGSPEC is True
+        expected_types = (
+            modern_io.AbortGenerationInput,
+            modern_io.AbortGenerationOutput,
+            modern_io.TaskMethodInput,
+            modern_io.TaskMethodOutput,
+            modern_io.SyncHFWeightInput,
+            modern_io.SyncHFWeightOutput,
+        )
+        assert tuple(hooked) == expected_types
+
+        with pytest.raises(TypeError):
+            modern_io.TaskMethodInput("ping")
+
+        encoder = msgspec.msgpack.Encoder()
+        decoder = msgspec.msgpack.Decoder(Union[expected_types])
+
+        modern_cases = [
+            modern_io.AbortGenerationInput(),
+            modern_io.AbortGenerationOutput(),
+            modern_io.AbortGenerationOutput(waiting_reqs=["w1"], running_reqs=["r1"]),
+            modern_io.TaskMethodInput(method_name="noop", args=None, kwargs=None),
+            modern_io.TaskMethodInput(
+                method_name="init_rlinf_worker",
+                args=("addr", "sync"),
+                kwargs={"flag": 7},
+            ),
+            modern_io.TaskMethodOutput(method_name="zero", result=0),
+            modern_io.TaskMethodOutput(method_name="false", result=False),
+            modern_io.TaskMethodOutput(method_name="none", result=None),
+            modern_io.TaskMethodOutput(
+                method_name="init_rlinf_worker", result={"v": 3}
+            ),
+            modern_io.SyncHFWeightInput(pause_mode="retract"),
+            modern_io.SyncHFWeightOutput(),
+        ]
+        assert isinstance(modern_cases[2].waiting_reqs, list)
+        assert modern_cases[2].waiting_reqs == ["w1"]
+        assert modern_cases[2].running_reqs == ["r1"]
+        assert isinstance(modern_cases[4].args, _FakePickleWrapper)
+        assert isinstance(modern_cases[4].kwargs, _FakePickleWrapper)
+        assert isinstance(modern_cases[8].result, _FakePickleWrapper)
+
+        for obj in modern_cases:
+            for restored in (
+                pickle.loads(pickle.dumps(obj)),
+                decoder.decode(encoder.encode(obj)),
+            ):
+                assert type(restored) is type(obj)
+                if isinstance(obj, modern_io.TaskMethodInput):
+                    assert restored.method_name == obj.method_name
+                    assert restored.unpacked_args() == obj.unpacked_args()
+                elif isinstance(obj, modern_io.TaskMethodOutput):
+                    assert restored.method_name == obj.method_name
+                    assert restored.unpacked_result() == obj.unpacked_result()
+                    assert type(restored.unpacked_result()) is type(
+                        obj.unpacked_result()
+                    )
+                else:
+                    assert restored == obj
+
+        assert modern_cases[3].unpacked_args() == ([], {})
+        assert modern_cases[4].unpacked_args() == (["addr", "sync"], {"flag": 7})
+        assert modern_cases[5].unpacked_result() == 0
+        assert type(modern_cases[5].unpacked_result()) is int
+        assert modern_cases[6].unpacked_result() is False
+        assert modern_cases[7].unpacked_result() is None
+
+    def test_io_struct_real_sglang_ipc_and_pickle_roundtrip(self, monkeypatch):
+        import pickle
+
+        sgl_io = pytest.importorskip("sglang.srt.managers.io_struct")
+        from rlinf.hybrid_engines.sglang.common import io_struct
+
+        def _build_cases():
+            return [
+                io_struct.AbortGenerationInput(),
+                io_struct.AbortGenerationOutput(),
+                io_struct.AbortGenerationOutput(
+                    waiting_reqs=["w1", "w2"], running_reqs=["r1"]
+                ),
+                io_struct.TaskMethodInput(method_name="noop", args=None, kwargs=None),
+                io_struct.TaskMethodInput(
+                    method_name="init_rlinf_worker",
+                    args=("addr", "sync"),
+                    kwargs={"flag": 7},
+                ),
+                io_struct.TaskMethodOutput(method_name="zero", result=0),
+                io_struct.TaskMethodOutput(method_name="false", result=False),
+                io_struct.TaskMethodOutput(method_name="none", result=None),
+                io_struct.TaskMethodOutput(method_name="ok", result={"v": 3}),
+                io_struct.SyncHFWeightInput(pause_mode="retract"),
+                io_struct.SyncHFWeightOutput(),
+            ]
+
+        def _assert_equal(orig, restored):
+            assert type(restored) is type(orig)
+            if isinstance(orig, io_struct.TaskMethodInput):
+                assert restored.method_name == orig.method_name
+                assert restored.unpacked_args() == orig.unpacked_args()
+            elif isinstance(orig, io_struct.TaskMethodOutput):
+                assert restored.method_name == orig.method_name
+                assert restored.unpacked_result() == orig.unpacked_result()
+                assert type(restored.unpacked_result()) is type(orig.unpacked_result())
+            else:
+                assert restored == orig
+
+        # Pickle round-trip works in every SGLang version (HTTP /rlinf/* path).
+        for obj in _build_cases():
+            _assert_equal(obj, pickle.loads(pickle.dumps(obj)))
+
+        if io_struct._USE_MSGSPEC:
+            # Exercise SGLang's msgpack IPC serializer directly with PickleWrapper active.
+            if hasattr(sgl_io, "_USE_PICKLE_IPC"):
+                monkeypatch.setattr(sgl_io, "_USE_PICKLE_IPC", False)
+            cases = _build_cases()
+            assert isinstance(cases[4].args, sgl_io.PickleWrapper)
+            assert cases[2].waiting_reqs == ["w1", "w2"]
+            assert cases[2].running_reqs == ["r1"]
+            assert cases[3].unpacked_args() == ([], {})
+            assert cases[5].unpacked_result() == 0
+            assert type(cases[5].unpacked_result()) is int
+            assert cases[6].unpacked_result() is False
+            assert cases[7].unpacked_result() is None
+            for obj in cases:
+                _assert_equal(obj, pickle.loads(pickle.dumps(obj)))
+                if hasattr(sgl_io, "msgpack_encode") and hasattr(
+                    sgl_io, "msgpack_decode"
+                ):
+                    encoded = sgl_io.msgpack_encode(obj)
+                    _assert_equal(obj, sgl_io.msgpack_decode(encoded))
+
+    def test_scheduler_tp_world_across_sglang_versions(self, monkeypatch):
+        import sys
+        import types
+
+        pytest.importorskip("sglang.srt.managers.scheduler")
+        from rlinf.hybrid_engines.sglang.common.sgl_scheduler import Scheduler
+
+        # 0.5.19: scheduler.ps exposes tp_size and tp_rank.
+        sched_ps = object.__new__(Scheduler)
+        sched_ps.ps = SimpleNamespace(tp_size=4, tp_rank=2)
+        assert sched_ps._tp_world() == (4, 2)
+
+        # Legacy: direct tp_size / tp_rank attributes.
+        sched_legacy = object.__new__(Scheduler)
+        sched_legacy.tp_size = 2
+        sched_legacy.tp_rank = 1
+        assert sched_legacy._tp_world() == (2, 1)
+
+        # 0.5.22+: runtime_context.get_parallel() prefers parallel.tp_size when exposed.
+        sched_modern = object.__new__(Scheduler)
+        sched_modern.server_args = SimpleNamespace(tp_size=8)
+        fake_rc = types.ModuleType("sglang.srt.runtime_context")
+        fake_rc.get_parallel = lambda: SimpleNamespace(tp_size=4, tp_rank=3)
+        monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", fake_rc)
+        assert sched_modern._tp_world() == (4, 3)
+
+        # Falls back to server_args.tp_size when parallel lacks tp_size.
+        fake_rc.get_parallel = lambda: SimpleNamespace(tp_rank=3)
+        assert sched_modern._tp_world() == (8, 3)
+
+        # Having tp_rank without tp_size does not crash with AttributeError.
+        sched_partial = object.__new__(Scheduler)
+        sched_partial.tp_rank = 1
+        sched_partial.server_args = SimpleNamespace(tp_size=8)
+        fake_rc.get_parallel = lambda: SimpleNamespace(tp_size=4, tp_rank=1)
+        assert sched_partial._tp_world() == (4, 1)
+
+    def test_scheduler_static_state_helpers_both_layouts(self, monkeypatch):
+        import sys
+        import types
+
+        pytest.importorskip("sglang.srt.managers.scheduler")
+        from sglang.srt.managers.io_struct import (
+            ReleaseMemoryOccupationReqInput,
+            ResumeMemoryOccupationReqInput,
+        )
+
+        from rlinf.hybrid_engines.sglang.common.sgl_scheduler import (
+            Scheduler,
+            _resolve_static_state_helpers,
+        )
+
+        events: list[tuple] = []
+
+        def _make_fake_helpers(tag: str):
+            def _export(model):
+                events.append((tag, "export", model))
+                return f"{tag}-state"
+
+            def _import(model, state):
+                events.append((tag, "import", model, state))
+
+            return _export, _import
+
+        # 1. Modern layout: scheduler_components.weight_updater.
+        modern_export, modern_import = _make_fake_helpers("modern")
+        fake_components = types.ModuleType("sglang.srt.managers.scheduler_components")
+        fake_wu = types.ModuleType(
+            "sglang.srt.managers.scheduler_components.weight_updater"
+        )
+        fake_wu._export_static_state = modern_export
+        fake_wu._import_static_state = modern_import
+        fake_components.weight_updater = fake_wu
+        monkeypatch.setitem(
+            sys.modules, "sglang.srt.managers.scheduler_components", fake_components
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.scheduler_components.weight_updater",
+            fake_wu,
+        )
+        assert _resolve_static_state_helpers() == (modern_export, modern_import)
+
+        sched = object.__new__(Scheduler)
+        sched.offloaded_tags = {
+            "weights": False,
+            "kv_cache": False,
+            "cuda_graph": False,
+        }
+        sched.is_weight_offloaded = False
+        sched.weight_reload = "sync"
+        sched._sync_draft_model = "draft-model"
+        sched._draft_static_state = None
+        sched.weight_updater = SimpleNamespace(
+            release_memory_occupation=lambda req: "rel-ok",
+            resume_memory_occupation=lambda req: "res-ok",
+        )
+        assert (
+            sched.release_memory_occupation(
+                ReleaseMemoryOccupationReqInput(tags=["weights"])
+            )
+            == "rel-ok"
+        )
+        assert sched._draft_static_state == "modern-state"
+        assert (
+            sched.resume_memory_occupation(
+                ResumeMemoryOccupationReqInput(tags=["weights"])
+            )
+            == "res-ok"
+        )
+        assert sched._draft_static_state is None
+        assert events == [
+            ("modern", "export", "draft-model"),
+            ("modern", "import", "draft-model", "modern-state"),
+        ]
+
+        # 2. Legacy layout: fallback to scheduler_update_weights_mixin.
+        events.clear()
+        legacy_export, legacy_import = _make_fake_helpers("legacy")
+        fake_mixin = types.ModuleType(
+            "sglang.srt.managers.scheduler_update_weights_mixin"
+        )
+        fake_mixin._export_static_state = legacy_export
+        fake_mixin._import_static_state = legacy_import
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.scheduler_components.weight_updater",
+            None,
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.scheduler_update_weights_mixin",
+            fake_mixin,
+        )
+        assert _resolve_static_state_helpers() == (legacy_export, legacy_import)
+        sched.release_memory_occupation(
+            ReleaseMemoryOccupationReqInput(tags=["weights"])
+        )
+        assert sched._draft_static_state == "legacy-state"
+        sched.resume_memory_occupation(ResumeMemoryOccupationReqInput(tags=["weights"]))
+        assert sched._draft_static_state is None
+        assert events == [
+            ("legacy", "export", "draft-model"),
+            ("legacy", "import", "draft-model", "legacy-state"),
+        ]
+
+    def test_scheduler_bind_handler_memory_and_task_unpacking(self, monkeypatch):
+        pytest.importorskip("sglang.srt.managers.scheduler")
+        from rlinf.hybrid_engines.sglang.common import io_struct
+        from rlinf.hybrid_engines.sglang.common.sgl_scheduler import Scheduler
+
+        sched = object.__new__(Scheduler)
+
+        # Dict mapping (0.5.x).
+        sched._request_dispatcher = SimpleNamespace(_mapping={int: "old"})
+        sched._bind_request_handler(int, "new")
+        assert sched._request_dispatcher._mapping[int] == "new"
+
+        # List mapping (0.4.x).
+        sched._request_dispatcher = SimpleNamespace(_mapping=[(int, "old"), (str, "s")])
+        sched._bind_request_handler(int, "new")
+        assert sched._request_dispatcher._mapping == [(int, "new"), (str, "s")]
+
+        # 0.5.19+ weight_updater delegation.
+        called = []
+        sched.weight_updater = SimpleNamespace(
+            release_memory_occupation=lambda req: called.append(("rel", req)) or "ok"
+        )
+        assert (
+            sched._invoke_memory_occupation("release_memory_occupation", "r1") == "ok"
+        )
+        assert called == [("rel", "r1")]
+
+        # run_task_method with packed/unpacked args + async_op.
+        sched.sample_method = lambda x, async_op=False: (
+            SimpleNamespace(wait=lambda: x + 1) if async_op else x
+        )
+        out = sched.run_task_method(
+            io_struct.TaskMethodInput(
+                method_name="sample_method", args=[5], kwargs={"async_op": True}
+            )
+        )
+        assert out.unpacked_result() == 6
+
+    def test_scheduler_abort_generation_and_stream_fallback(self, monkeypatch):
+        import threading
+
+        pytest.importorskip("sglang.srt.managers.scheduler")
+        from rlinf.hybrid_engines.sglang.common import io_struct
+        from rlinf.hybrid_engines.sglang.common.sgl_scheduler import (
+            Scheduler,
+            _Scheduler,
+        )
+
+        sched = object.__new__(Scheduler)
+        # Include unpicklable locks on live requests to verify abort_generation
+        # never pickles Req objects and returns only plain string rids.
+        sched.waiting_queue = [SimpleNamespace(rid="w1", lock=threading.Lock())]
+        sched.running_batch = SimpleNamespace(
+            reqs=[SimpleNamespace(rid="r1", lock=threading.Lock())]
+        )
+        aborted = []
+        sched.abort_request = lambda req: aborted.append(req)
+        res = sched.abort_generation(io_struct.AbortGenerationInput())
+        assert len(aborted) == 1
+        assert aborted[0].abort_all is True
+        assert isinstance(res, io_struct.AbortGenerationOutput)
+        assert res.waiting_reqs == ["w1"]
+        assert res.running_reqs == ["r1"]
+
+        # stream_output_generation returns None when parent removed it (0.5.19+).
+        sched.patch_return_output_ids = False
+        monkeypatch.delattr(_Scheduler, "stream_output_generation", raising=False)
+        assert sched.stream_output_generation([], False) is None
+
+    def test_sglang_worker_server_args_helpers_support_msgspec_struct(self):
+        import dataclasses
+
+        msgspec = pytest.importorskip("msgspec")
+        pytest.importorskip("sglang.srt.server_args")
+        from rlinf.workers.rollout.sglang.sglang_worker import (
+            _get_server_args_fields,
+            _server_args_to_dict,
+        )
+
+        @dataclasses.dataclass
+        class _LegacyArgs:
+            model_path: str
+            cuda_graph_max_bs: int = 8
+
+        class _ModernArgs(msgspec.Struct):
+            model_path: str
+            cuda_graph_max_bs_decode: int = 16
+
+        assert _get_server_args_fields(_LegacyArgs) == {
+            "model_path",
+            "cuda_graph_max_bs",
+        }
+        assert _get_server_args_fields(_ModernArgs) == {
+            "model_path",
+            "cuda_graph_max_bs_decode",
+        }
+        assert _server_args_to_dict(_LegacyArgs(model_path="/m")) == {
+            "model_path": "/m",
+            "cuda_graph_max_bs": 8,
+        }
+        assert _server_args_to_dict(_ModernArgs(model_path="/m")) == {
+            "model_path": "/m",
+            "cuda_graph_max_bs_decode": 16,
+        }
+        with pytest.raises(TypeError, match="Unsupported ServerArgs type"):
+            _get_server_args_fields(object)
+        with pytest.raises(TypeError, match="Unsupported ServerArgs type"):
+            _server_args_to_dict(object())
+
+    def test_sglang_worker_auto_enables_trust_mm_content_hashes_for_auto_cache(
+        self, monkeypatch
+    ):
+        import dataclasses
+        import sys
+        import types
+        from typing import Any, Optional
+
+        from omegaconf import OmegaConf
+
+        from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+        @dataclasses.dataclass
+        class _FakeServerArgs:
+            model_path: str
+            disable_cuda_graph: bool = False
+            tp_size: int = 1
+            ep_size: int = 1
+            dp_size: int = 1
+            enable_dp_attention: bool = False
+            enable_dp_lm_head: bool = False
+            moe_dense_tp_size: Optional[int] = None
+            mem_fraction_static: float = 0.8
+            enable_memory_saver: bool = True
+            enable_torch_compile: bool = False
+            torch_compile_max_bs: int = 8
+            load_format: str = "auto"
+            dtype: Any = None
+            skip_tokenizer_init: bool = False
+            decode_log_interval: int = 40
+            attention_backend: str = "flashinfer"
+            log_level: str = "info"
+            max_running_requests: int = 8
+            dist_init_addr: str = "127.0.0.1:0"
+            tool_call_parser: Optional[str] = None
+            trust_remote_code: bool = False
+            cuda_graph_max_bs: int = 8
+            mm_preprocess_cache_size_mb: Optional[int] = None
+            trust_mm_content_hashes: bool = False
+            skip_server_warmup: bool = False
+
+        @dataclasses.dataclass
+        class _LegacyServerArgs:
+            model_path: str
+            disable_cuda_graph: bool = False
+            tp_size: int = 1
+            ep_size: int = 1
+            dp_size: int = 1
+            enable_dp_attention: bool = False
+            enable_dp_lm_head: bool = False
+            moe_dense_tp_size: Optional[int] = None
+            mem_fraction_static: float = 0.8
+            enable_memory_saver: bool = True
+            enable_torch_compile: bool = False
+            torch_compile_max_bs: int = 8
+            load_format: str = "auto"
+            dtype: Any = None
+            skip_tokenizer_init: bool = False
+            decode_log_interval: int = 40
+            attention_backend: str = "flashinfer"
+            log_level: str = "info"
+            max_running_requests: int = 8
+            dist_init_addr: str = "127.0.0.1:0"
+            tool_call_parser: Optional[str] = None
+            trust_remote_code: bool = False
+            cuda_graph_max_bs: int = 8
+            skip_server_warmup: bool = False
+
+        fake_sa_mod = types.ModuleType("sglang.srt.server_args")
+        fake_sa_mod.ServerArgs = _FakeServerArgs
+        monkeypatch.setitem(sys.modules, "sglang.srt.server_args", fake_sa_mod)
+
+        def _make_worker(*, session_server: dict, sglang_extra: dict):
+            worker = object.__new__(SGLangWorker)
+            worker.weight_reload = None
+            worker.acquire_free_port = lambda: 18888
+            worker.log_on_first_rank = lambda _msg: None
+            worker.log_warning = lambda _msg: None
+            worker._cfg = OmegaConf.create(
+                {
+                    "runner": {"resume_dir": None},
+                    "session_server": session_server,
+                    "rollout": {
+                        "enforce_eager": False,
+                        "tensor_parallel_size": 1,
+                        "cuda_graph_max_bs": 8,
+                        "max_running_requests": 8,
+                        "gpu_memory_utilization": 0.7,
+                        "detokenize": True,
+                        "model": {
+                            "model_path": "/unused",
+                            "precision": "bf16",
+                            "trust_remote_code": False,
+                        },
+                        "sglang": {
+                            "backend_type": "server",
+                            "use_torch_compile": False,
+                            "torch_compile_max_bs": 8,
+                            "decode_log_interval": 40,
+                            "attention_backend": "flashinfer",
+                            **sglang_extra,
+                        },
+                    },
+                }
+            )
+            worker._cfg_rollout = worker._cfg.rollout
+            return worker
+
+        # Auto cache (mm_preprocess_cache_size_mb unset / None on SGLang 0.5.22).
+        built_auto = _make_worker(
+            session_server={"enable": True, "use_media_urls": True}, sglang_extra={}
+        )._build_server_args()
+        assert built_auto["trust_mm_content_hashes"] is True
+
+        # Explicit positive cache size also auto-enables.
+        built_pos = _make_worker(
+            session_server={"enable": True, "use_media_urls": True},
+            sglang_extra={"mm_preprocess_cache_size_mb": 4096},
+        )._build_server_args()
+        assert built_pos["trust_mm_content_hashes"] is True
+
+        # Cache explicitly disabled (0) keeps trust_mm_content_hashes False.
+        built_zero = _make_worker(
+            session_server={"enable": True, "use_media_urls": True},
+            sglang_extra={"mm_preprocess_cache_size_mb": 0},
+        )._build_server_args()
+        assert built_zero["trust_mm_content_hashes"] is False
+
+        # Media URLs disabled keeps trust_mm_content_hashes False.
+        built_no_urls = _make_worker(
+            session_server={"enable": True, "use_media_urls": False}, sglang_extra={}
+        )._build_server_args()
+        assert built_no_urls["trust_mm_content_hashes"] is False
+
+        # Explicit False override wins.
+        built_override = _make_worker(
+            session_server={"enable": True, "use_media_urls": True},
+            sglang_extra={"trust_mm_content_hashes": False},
+        )._build_server_args()
+        assert built_override["trust_mm_content_hashes"] is False
+
+        # Older SGLang without trust_mm_content_hashes skips it cleanly.
+        fake_sa_mod.ServerArgs = _LegacyServerArgs
+        built_legacy = _make_worker(
+            session_server={"enable": True, "use_media_urls": True}, sglang_extra={}
+        )._build_server_args()
+        assert "trust_mm_content_hashes" not in built_legacy
+
+    def test_sglang_backends_media_env_gating_and_lazy_io_struct(self, monkeypatch):
+        import importlib
+        import sys
+
+        from omegaconf import OmegaConf
+
+        from rlinf.workers.rollout.backend import RlinfContext
+        from rlinf.workers.rollout.sglang import backends as backends_mod
+
+        # 1. Importing backends.py does not pull sglang.srt or io_struct
+        # (both with sglang blocked and with sglang present on disk).
+        for block_sglang in (True, False):
+            with monkeypatch.context() as scoped:
+                for key in list(sys.modules):
+                    if (
+                        key == "sglang"
+                        or key.startswith("sglang.")
+                        or key == "rlinf.workers.rollout.sglang.backends"
+                        or key == "rlinf.hybrid_engines.sglang.common.io_struct"
+                    ):
+                        scoped.delitem(sys.modules, key, raising=False)
+                if block_sglang:
+                    scoped.setitem(sys.modules, "sglang", None)
+                importlib.import_module("rlinf.workers.rollout.sglang.backends")
+                assert "rlinf.hybrid_engines.sglang.common.io_struct" not in sys.modules
+                assert not any(
+                    k.startswith("sglang.srt")
+                    for k, v in sys.modules.items()
+                    if v is not None
+                )
+
+        # 2. REQUEST_TIMEOUT / SGLANG_MM_AVOID_RETOKENIZE gating + user env precedence.
+        captured_env: list[dict] = []
+
+        class _FakeProcess:
+            def __init__(self, *, extra_env=None, **kwargs):
+                del kwargs
+                captured_env.append(dict(extra_env or {}))
+
+            def start(self):
+                return None
+
+            def get_control_url(self):
+                return "http://127.0.0.1:19999"
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs):
+                del args, kwargs
+
+            async def async_run_task_method(self, *args, **kwargs):
+                del args, kwargs
+                return None
+
+        monkeypatch.setattr(backends_mod, "SGLangServerProcess", _FakeProcess)
+        monkeypatch.setattr(backends_mod, "InferenceHTTPClient", _FakeClient)
+        monkeypatch.delenv("REQUEST_TIMEOUT", raising=False)
+        monkeypatch.delenv("SGLANG_MM_AVOID_RETOKENIZE", raising=False)
+
+        def _init_with(session_cfg: dict):
+            captured_env.clear()
+            backend = backends_mod.SGLangServerBackend(
+                server_args={"model_path": "/unused"},
+                rlinf_ctx=RlinfContext(
+                    parent_address="addr",
+                    weight_reload=None,
+                    placement=None,
+                    cfg=OmegaConf.create({"session_server": session_cfg}),
+                    model_instance_id=0,
+                ),
+                acquire_free_port=lambda: 19999,
+                log_info=lambda _msg: None,
+                log_error=lambda _msg: None,
+                server_type="srt",
+                apply_rlinf_patch=False,
+            )
+            asyncio.run(backend.initialize())
+            return captured_env[0]
+
+        assert _init_with(
+            {"enable": True, "engine_keep_alive_s": 120, "use_media_urls": True}
+        ) == {
+            "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
+            "REQUEST_TIMEOUT": "30",
+            "SGLANG_MM_AVOID_RETOKENIZE": "1",
+        }
+        assert _init_with(
+            {"enable": True, "engine_keep_alive_s": 120, "use_media_urls": False}
+        ) == {
+            "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
+            "SGLANG_MM_AVOID_RETOKENIZE": "1",
+        }
+
+        monkeypatch.setenv("REQUEST_TIMEOUT", "90")
+        monkeypatch.setenv("SGLANG_MM_AVOID_RETOKENIZE", "0")
+        assert _init_with(
+            {"enable": True, "engine_keep_alive_s": 120, "use_media_urls": True}
+        ) == {"SGLANG_TIMEOUT_KEEP_ALIVE": "120"}
+
+    def test_reward_video_processor_delegates_unknown_attributes(self):
+        from rlinf.workers.rollout.sglang.video_processor import RewardVideoProcessor
+
+        inner = SimpleNamespace(image_token_id=42, custom_flag=True)
+        wrapped = RewardVideoProcessor(inner)
+        assert wrapped.image_token_id == 42
+        assert wrapped.custom_flag is True
+
+        # Uninitialized instance (e.g. copy/pickle before __init__) raises AttributeError,
+        # not RecursionError.
+        uninit = RewardVideoProcessor.__new__(RewardVideoProcessor)
+        with pytest.raises(AttributeError):
+            _ = uninit.image_token_id
+
+    def test_http_client_empty_and_whitespace_200_sync_and_async(self, monkeypatch):
+        from aiohttp import web
+
+        from rlinf.utils import http_client as http_client_mod
+        from rlinf.utils.http_client import InferenceHTTPClient
+
+        # 1. Sync post(): empty, whitespace, normal JSON, and msgpack empty raises.
+        sync_client = InferenceHTTPClient("http://127.0.0.1:12345")
+
+        def _fake_sync_resp(content: bytes, headers: dict, json_val=None):
+            def _json():
+                if json_val is None:
+                    raise AssertionError("should not parse JSON")
+                return json_val
+
+            return SimpleNamespace(
+                status_code=200,
+                ok=True,
+                content=content,
+                text=content.decode("utf-8", errors="ignore"),
+                headers=headers,
+                json=_json,
+            )
+
+        for body in (b"", b"  \r\n\t "):
+            monkeypatch.setattr(
+                http_client_mod.requests,
+                "post",
+                lambda *a, _b=body, **kw: _fake_sync_resp(_b, {}),
+            )
+            assert sync_client.post("/release_memory_occupation", {}) == {}
+
+        monkeypatch.setattr(
+            http_client_mod.requests,
+            "post",
+            lambda *a, **kw: _fake_sync_resp(
+                b'{"status": "ok"}',
+                {"content-type": "application/json"},
+                json_val={"status": "ok"},
+            ),
+        )
+        assert sync_client.post("/generate", {}) == {"status": "ok"}
+
+        # msgpack / response_msgpack must still raise on empty 200 body.
+        monkeypatch.setattr(
+            http_client_mod.requests,
+            "post",
+            lambda *a, **kw: _fake_sync_resp(b"", {}),
+        )
+        with pytest.raises(RuntimeError, match="expected a msgpack response"):
+            sync_client.post("/bin", {}, msgpack=True)
+        with pytest.raises(RuntimeError, match="Expected a msgpack rollout response"):
+            sync_client.post("/bin", {}, response_msgpack=True)
+
+        monkeypatch.setattr(
+            http_client_mod.requests,
+            "post",
+            lambda *a, **kw: _fake_sync_resp(
+                b"", {"content-type": "application/msgpack"}
+            ),
+        )
+        with pytest.raises(Exception):
+            sync_client.post("/bin", {}, msgpack=True)
+        with pytest.raises(Exception):
+            sync_client.post("/bin", {}, response_msgpack=True)
+
+        # 2. Async async_post() against a real aiohttp.web server.
+        async def _run_async():
+            async def handle(request):
+                if request.path == "/empty":
+                    return web.Response(status=200, body=b"")
+                if request.path == "/whitespace":
+                    return web.Response(status=200, body=b"  \n\t ")
+                if request.path == "/release_memory_occupation":
+                    return web.Response(status=200, body=b"")
+                if request.path == "/json":
+                    return web.json_response({"status": "ok", "n": 1})
+                if request.path == "/empty_msgpack":
+                    return web.Response(
+                        status=200,
+                        body=b"",
+                        headers={"Content-Type": "application/msgpack"},
+                    )
+                return web.Response(status=404)
+
+            app = web.Application()
+            app.router.add_post("/{path:.*}", handle)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port = runner.addresses[0][1]
+            client = InferenceHTTPClient(f"http://127.0.0.1:{port}")
+            try:
+                assert await client.async_post("/empty", {}) == {}
+                assert await client.async_post("/whitespace", {}) == {}
+                assert await client.async_release_memory_occupation() == {}
+                assert await client.async_post("/json", {}) == {"status": "ok", "n": 1}
+
+                with pytest.raises(RuntimeError, match="expected a msgpack response"):
+                    await client.async_post("/empty", {}, msgpack=True)
+                with pytest.raises(
+                    RuntimeError, match="Expected a msgpack rollout response"
+                ):
+                    await client.async_post("/empty", {}, response_msgpack=True)
+                with pytest.raises(Exception):
+                    await client.async_post("/empty_msgpack", {}, msgpack=True)
+                with pytest.raises(Exception):
+                    await client.async_post("/empty_msgpack", {}, response_msgpack=True)
+            finally:
+                await client.aclose()
+                await runner.cleanup()
+
+        asyncio.run(_run_async())
+
+    def test_sglang_0522_requirements_and_install_mapping(self):
+        import subprocess
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[2]
+        common_req = repo_root / "requirements/agentic/sglang_0.5.22_common.txt"
+        cu13_req = repo_root / "requirements/agentic/sglang_0.5.22_cu13.txt"
+        install_sh = repo_root / "requirements/install.sh"
+        assert common_req.is_file()
+        assert cu13_req.is_file()
+        assert "# engine: sglang==0.5.22" in cu13_req.read_text(encoding="utf-8")
+        assert "transformers==5.19.0" in common_req.read_text(encoding="utf-8")
+
+        # Exercise the real install.sh functions instead of grepping whitespace.
+        res = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'source "{install_sh}" && '
+                'echo "torch=$(sglang_torch_version 0.5.22)" && '
+                "torch_needs_setuptools77 2.14.1 && "
+                "torch_needs_setuptools77 2.14.0 && "
+                "! torch_needs_setuptools77 2.13.0",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "torch=2.14.1" in res.stdout
+
+        blocked = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'source "{install_sh}" && '
+                "TARGET=agentic ENGINE=sglang SGLANG_VERSION=0.5.22 "
+                "apply_agentic_torch_default",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert blocked.returncode != 0
+        assert (
+            "embodied --model qwen3_vl --env libero --sglang 0.5.22 "
+            "--torch 2.14.1 --transformers 5.19.0"
+        ) in blocked.stderr
+
+    def test_embodied_scheduler_run_task_method_unpacks_io_struct(self, monkeypatch):
+        import importlib.util
+        import pickle
+        import sys
+        import types
+        from pathlib import Path
+        from typing import Optional
+
+        stubs = _ensure_embodied_sglang_stubs(monkeypatch)
+        from rlinf.hybrid_engines.sglang.common import embodied_scheduler, io_struct
+
+        def _assert_roundtrip(io_mod):
+            monkeypatch.setattr(
+                embodied_scheduler, "TaskMethodOutput", io_mod.TaskMethodOutput
+            )
+            sched = embodied_scheduler.Scheduler.__new__(embodied_scheduler.Scheduler)
+            sched.echo = lambda a, b=0: {"sum": a + b}
+            sched.falsy = lambda val=None: val
+
+            for req, expected in (
+                (
+                    io_mod.TaskMethodInput(
+                        method_name="echo", args=[3], kwargs={"b": 4}
+                    ),
+                    {"sum": 7},
+                ),
+                (
+                    io_mod.TaskMethodInput(method_name="falsy", args=None, kwargs=None),
+                    None,
+                ),
+                (
+                    io_mod.TaskMethodInput(method_name="falsy", args=[0]),
+                    0,
+                ),
+                (
+                    io_mod.TaskMethodInput(method_name="falsy", args=[False]),
+                    False,
+                ),
+            ):
+                batch = sched.run_task_method([req])
+                assert isinstance(batch.output, io_mod.TaskMethodOutput)
+                assert batch.output.unpacked_result() == expected
+                assert type(batch.output.unpacked_result()) is type(expected)
+
+                async def _fake_forward(obj, _expected_req=req, _batch=batch):
+                    assert obj is _expected_req
+                    return _batch
+
+                stubs.client_module.async_scheduler_client = SimpleNamespace(
+                    server_args=SimpleNamespace(dp_size=1),
+                    forward=_fake_forward,
+                )
+                mgr = embodied_scheduler._SchedulerManager()
+                actual = asyncio.run(mgr.run_task_method(req, None))
+                assert actual == expected
+                assert type(actual) is type(expected)
+
+        # Test against the active io_struct module.
+        _assert_roundtrip(io_struct)
+
+        # Also exercise _USE_MSGSPEC=True explicitly even on older SGLang / CPU CI.
+        msgspec = pytest.importorskip("msgspec")
+
+        class _FakeBaseReq(msgspec.Struct, tag=True, kw_only=True, array_like=True):
+            rid: Optional[str] = None
+            http_worker_ipc: Optional[str] = None
+
+        class _FakePickleWrapper(msgspec.Struct, tag=True, array_like=True):
+            data: bytes
+
+        _FakeBaseReq.__module__ = "sglang.srt.managers.io_struct"
+        _FakeBaseReq.__qualname__ = "BaseReq"
+        _FakePickleWrapper.__module__ = "sglang.srt.managers.io_struct"
+        _FakePickleWrapper.__qualname__ = "PickleWrapper"
+
+        modern_mod = types.ModuleType("sglang.srt.managers.io_struct")
+        modern_mod.BaseReq = _FakeBaseReq
+        modern_mod.PickleWrapper = _FakePickleWrapper
+        modern_mod.hook_custom_types = lambda *types_: None
+        modern_mod.wrap_as_pickle = (
+            lambda v: None if v is None else _FakePickleWrapper(pickle.dumps(v))
+        )
+        modern_mod.unwrap_from_pickle = (
+            lambda v: None
+            if v is None
+            else (pickle.loads(v.data) if isinstance(v, _FakePickleWrapper) else v)
+        )
+        fake_srt_managers = types.ModuleType("sglang.srt.managers")
+        fake_srt_managers.io_struct = modern_mod
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers", fake_srt_managers)
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.io_struct", modern_mod)
+
+        io_struct_path = (
+            Path(__file__).resolve().parents[2]
+            / "rlinf/hybrid_engines/sglang/common/io_struct.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            "_test_embodied_io_struct_msgspec", io_struct_path
+        )
+        assert spec is not None and spec.loader is not None
+        modern_io = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, modern_io)
+        spec.loader.exec_module(modern_io)
+        assert modern_io._USE_MSGSPEC is True
+        _assert_roundtrip(modern_io)
 
 
 if __name__ == "__main__":

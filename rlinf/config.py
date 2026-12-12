@@ -3810,6 +3810,21 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         session_cfg.topk_log_probs = _coerce_cfg_int(
             session_cfg, "topk_log_probs", 0, path="session_server"
         )
+        session_cfg.use_media_urls = bool(session_cfg.get("use_media_urls", True))
+        if "max_media_store_bytes" not in session_cfg:
+            session_cfg.max_media_store_bytes = 8 * 1024**3
+        elif session_cfg.max_media_store_bytes is not None:
+            session_cfg.max_media_store_bytes = _coerce_cfg_int(
+                session_cfg,
+                "max_media_store_bytes",
+                8 * 1024**3,
+                path="session_server",
+            )
+            if session_cfg.max_media_store_bytes <= 0:
+                raise ValueError(
+                    "session_server.max_media_store_bytes must be a positive int "
+                    f"or None, found {session_cfg.max_media_store_bytes!r}."
+                )
         # Checked before the conversion: dict() of anything else raises a
         # TypeError naming the call, not the config key.
         chat_template_kwargs = session_cfg.get("chat_template_kwargs", None)

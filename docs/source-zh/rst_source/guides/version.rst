@@ -5,7 +5,7 @@ RLinf 支持将不同的生成后端接入强化学习流水线，同时支持 *
 
 .. note::
 
-   RLinf 兼容 **SGLang 0.4.4 → 0.5.13**\ （具身 ``--engine sglang`` 使用 **SGLang 0.5.19**）与 **vLLM 0.8.5 → 0.23.x**，无需手动打补丁，框架会自动检测已安装的版本并加载匹配的 shim。
+   RLinf 兼容 **SGLang 0.4.4 → 0.5.22** 与 **vLLM 0.8.5 → 0.23.x**，无需手动打补丁，框架会自动检测已安装的版本并加载匹配的 shim。
 
 支持的引擎版本
 -------------------------
@@ -15,6 +15,8 @@ RLinf 能安装的每个引擎版本都对应 ``requirements/agentic/`` 下的�
 ============  ==============  =========  =======
 引擎          版本            CUDA 分支  torch
 ============  ==============  =========  =======
+SGLang        0.5.22          cu13       2.14.1
+SGLang        0.5.19          cu12,cu13  2.13.0
 SGLang        0.5.12.post1    cu12,cu13  2.11.0
 SGLang        0.5.4           cu12       2.8.0
 SGLang        0.5.2           cu12       2.8.0
@@ -23,7 +25,7 @@ vLLM          0.23.0          cu12,cu13  2.11.0
 vLLM          0.8.5           cu12       2.6.0
 ============  ==============  =========  =======
 
-默认版本是上表中最高的版本（目前为 torch 2.11 上的 SGLang 0.5.12.post1 与 vLLM 0.23.0），该默认值直接由这些文件推导得出，因此新增更高版本文件即可更新默认值。CUDA 分支跟随 torch wheel 而非驱动，没有 cu13 构建的 torch 版本即使在 CUDA 13 主机上也会留在 cu12 分支。
+``agentic`` 目标默认安装 SGLang 0.5.12.post1 和上表中最高的 vLLM 版本（目前为 0.23.0），两者都基于 torch 2.11。SGLang 0.5.19 与 0.5.22 需要更新的 torch，agentic 的 Megatron 环境尚未适配，因此 ``agentic`` 会拒绝这两个版本：0.5.19 由 ``embodied --engine sglang`` 安装，0.5.22 由 Qwen3-VL 具身目标安装（见下文）。CUDA 分支跟随 torch wheel 而非驱动，没有 cu13 构建的 torch 版本即使在 CUDA 13 主机上也会留在 cu12 分支。
 
 每个 venv 只装一个引擎
 -------------------------
@@ -55,6 +57,13 @@ reason Docker 镜像同时提供两者：``reason``\ （SGLang，默认激活）
    rlinf install agentic --engine vllm --vllm 0.8.5
 
 传入不受支持的版本会立即报错并列出实际存在的版本，而不会解析出一个不可用的环境。
+
+具身目标用 SGLang 0.5.22 部署 Qwen3-VL。该版本只提供 CUDA 13 wheel，主机驱动需支持 CUDA 13（驱动 580 及以上）：
+
+.. code-block:: bash
+
+   bash requirements/install.sh embodied --model qwen3_vl --env libero \
+       --sglang 0.5.22 --torch 2.14.1 --transformers 5.19.0
 
 .. note::
 
