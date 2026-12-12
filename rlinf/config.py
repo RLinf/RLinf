@@ -1510,7 +1510,7 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
     from rlinf.envs.registry import EnvRegistry
 
     train_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("train", None), "env.train")
-    env_dir = cfg.env.get("dir", None)
+    env_dir = cfg.env.train.get("dir", None) or cfg.env.get("dir", None) or ".rlinf"
     for path, train_env in train_env_cfgs.items():
         env_type = EnvRegistry.resolve_supported_env_type(
             train_env.env_type, env_dir=train_env.get("dir", None) or env_dir
@@ -2550,11 +2550,24 @@ def validate_embodied_cfg(cfg):
         }
         from rlinf.envs.registry import EnvRegistry
 
-        env_root_dir = cfg.env.get("dir", None)
+        env_root_dir = cfg.env.get("dir", None) or ".rlinf"
+        train_mode_dir = (
+            cfg.env.train.get("dir", None)
+            if cfg.env.get("train", None) is not None
+            else None
+        )
+        eval_mode_dir = (
+            cfg.env.eval.get("dir", None)
+            if cfg.env.get("eval", None) is not None
+            else None
+        )
         for env_path, env_cfg in {**train_env_cfgs, **eval_env_cfgs}.items():
+            mode_dir = (
+                train_mode_dir if env_path.startswith("env.train") else eval_mode_dir
+            )
             env_type = EnvRegistry.resolve_supported_env_type(
                 env_cfg.env_type,
-                env_dir=env_cfg.get("dir", None) or env_root_dir,
+                env_dir=env_cfg.get("dir", None) or mode_dir or env_root_dir,
             )
             if env_type in terminal_offload_envs:
                 assert not env_cfg.get("enable_offload", False), (
@@ -2564,7 +2577,7 @@ def validate_embodied_cfg(cfg):
         for env_cfg in eval_env_cfgs.values():
             eval_env_type = EnvRegistry.resolve_supported_env_type(
                 env_cfg.env_type,
-                env_dir=env_cfg.get("dir", None) or env_root_dir,
+                env_dir=env_cfg.get("dir", None) or eval_mode_dir or env_root_dir,
             )
             if eval_env_type == SupportedEnvType.MANISKILL:
                 with open_dict(env_cfg):
@@ -2574,9 +2587,12 @@ def validate_embodied_cfg(cfg):
 
         env_cfgs = {**train_env_cfgs, **eval_env_cfgs}
         for env_path, env_cfg in env_cfgs.items():
+            mode_dir = (
+                train_mode_dir if env_path.startswith("env.train") else eval_mode_dir
+            )
             env_type = EnvRegistry.resolve_supported_env_type(
                 env_cfg.env_type,
-                env_dir=env_cfg.get("dir", None) or env_root_dir,
+                env_dir=env_cfg.get("dir", None) or mode_dir or env_root_dir,
             )
             if env_type == SupportedEnvType.MANISKILL:
                 env_cfg.init_params.control_mode = resolve_robot_control_mode(

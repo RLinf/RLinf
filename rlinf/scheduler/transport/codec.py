@@ -31,6 +31,7 @@ import dataclasses
 import math
 import struct
 import threading
+from collections import OrderedDict
 from typing import Any, ClassVar, Literal
 
 import msgpack
@@ -596,7 +597,11 @@ class BinaryFrameCodec:
             if not strict and isinstance(obj, (bytearray, memoryview)):
                 raw = bytes(obj)
                 return raw
-            if obj_type is dict or (not strict and isinstance(obj, dict)):
+            if (
+                obj_type is dict
+                or obj_type is OrderedDict
+                or (not strict and isinstance(obj, dict))
+            ):
                 if marker_key in obj:
                     raise ValueError(
                         f"Reserved wire marker key {marker_key!r} cannot appear in user dicts."
@@ -1171,6 +1176,11 @@ class BinaryFrameCodec:
                     "s": orig_shape,
                     "u8": True,
                 }
+            if obj_type is OrderedDict:
+                return {
+                    marker_key: "odict",
+                    "items": [[_split(k), _split(v)] for k, v in obj.items()],
+                }
             if obj_type is dict:
                 if all(_is_scalar_key(k) for k in obj.keys()):
                     out: dict[Any, Any] = {}
@@ -1281,6 +1291,10 @@ class BinaryFrameCodec:
                     return {k: _restore(v) for k, v in obj["v"].items()}
                 if tag == "kv_dict":
                     return {_restore(k): _restore(v) for k, v in obj["items"]}
+                if tag == "odict":
+                    return OrderedDict(
+                        (_restore(k), _restore(v)) for k, v in obj["items"]
+                    )
                 if tag == "dc":
                     dc_cls = self._resolve_dataclass_type(str(obj["n"]))
                     if dc_cls is None:

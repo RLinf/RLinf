@@ -661,7 +661,50 @@ class HTTPServer:
                 return
             self._connections[conn_id] = conn
             opened_traced = True
+
+            async def _wait_next_recv_readable() -> None:
+                sock_fut: asyncio.Future[socket.socket | None] = loop.create_future()
+
+                def _on_socket_ready(sock_or_none: Any | None) -> None:
+                    def _resolve() -> None:
+                        if not sock_fut.done():
+                            sock_fut.set_result(sock_or_none)
+
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(_resolve)
+
+                sock, closed, ch_id = conn.register_next_recv_socket_callback(
+                    _on_socket_ready
+                )
+                if closed:
+                    raise EOFError("Connection transport closed.")
+                if sock is None:
+                    try:
+                        sock = await sock_fut
+                    finally:
+                        conn.unregister_recv_socket_callback(ch_id, _on_socket_ready)
+                    if sock is None:
+                        raise EOFError("Connection transport closed.")
+                fd = sock.fileno()
+                if fd < 0:
+                    raise EOFError("Connection socket closed.")
+                ready_fut: asyncio.Future[None] = loop.create_future()
+
+                def _on_readable() -> None:
+                    with contextlib.suppress(Exception):
+                        loop.remove_reader(fd)
+                    if not ready_fut.done():
+                        ready_fut.set_result(None)
+
+                loop.add_reader(fd, _on_readable)
+                try:
+                    await ready_fut
+                finally:
+                    with contextlib.suppress(Exception):
+                        loop.remove_reader(fd)
+
             while True:
+                await _wait_next_recv_readable()
                 req = await asyncio.to_thread(conn.recv)
                 if not isinstance(req, dict) or req.get("__close__"):
                     break
@@ -1009,16 +1052,19 @@ class HTTPServer:
                 pending_conns.extend(self._connections.values())
                 self._connections.clear()
                 tasks = list(self._connection_tasks.values())
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                for conn in pending_conns:
+                    with contextlib.suppress(Exception):
+                        conn.abort_local("HTTPServer closing")
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
                 while pending_conns:
                     conn = pending_conns[0]
                     with contextlib.suppress(Exception):
                         await asyncio.to_thread(conn.close, peer_dead=True)
                     pending_conns.pop(0)
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                if tasks:
-                    await asyncio.gather(*tasks, return_exceptions=True)
                 self._connection_tasks.clear()
                 self._connection_cancel_events.clear()
                 self._ws_connections.clear()

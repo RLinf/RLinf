@@ -348,7 +348,9 @@ class EnvWorker(Worker):
 
         resolved = EnvRegistry.resolve_supported_env_type(
             env_cfg.env_type,
-            env_dir=env_cfg.get("dir", None) or self.cfg.env.get("dir", None),
+            env_dir=env_cfg.get("dir", None)
+            or self.cfg.env.get("dir", None)
+            or ".rlinf",
         )
         if resolved is not SupportedEnvType.REAL:
             return
@@ -546,6 +548,12 @@ class EnvWorker(Worker):
             policy=self.model_cfg.get("policy_setup", None),
             wm_env_type=self.train_assignment.cfg.get("wm_env_type", None),
             env_cfg=self.train_assignment.cfg,
+            env_dir=(
+                self.train_assignment.cfg.get("dir")
+                or self.cfg.env.train.get("dir")
+                or self.cfg.env.get("dir")
+                or ".rlinf"
+            ),
         )
         if isinstance(chunk_actions, dict):
             chunk_actions["actions"] = exec_actions
@@ -647,6 +655,12 @@ class EnvWorker(Worker):
             policy=self.model_cfg.get("policy_setup", None),
             wm_env_type=self.eval_assignment.cfg.get("wm_env_type", None),
             env_cfg=self.eval_assignment.cfg,
+            env_dir=(
+                self.eval_assignment.cfg.get("dir")
+                or self.cfg.env.eval.get("dir")
+                or self.cfg.env.get("dir")
+                or ".rlinf"
+            ),
         )
         env_info = {}
 

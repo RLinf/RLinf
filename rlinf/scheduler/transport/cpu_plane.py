@@ -39,6 +39,7 @@ import threading
 import time
 import uuid
 import weakref
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, ClassVar
@@ -456,6 +457,9 @@ class CPUTensorGroup:
         self._incoming_cond = threading.Condition(self._lock)
         self._outgoing_conns: dict[tuple[int, int, int], socket.socket] = {}
         self._incoming_conns: dict[tuple[int, int, int], socket.socket] = {}
+        self._incoming_waiters: dict[
+            tuple[int, int, int], list[Callable[[socket.socket | None], None]]
+        ] = {}
         self._failed_outgoing: set[tuple[int, int, int]] = set()
         self._failed_incoming: set[tuple[int, int, int]] = set()
         self._connect_locks: dict[tuple[int, int, int], threading.Lock] = {}
@@ -616,6 +620,51 @@ class CPUTensorGroup:
         peer = self._peer_endpoints.get(peer_rank)
         return peer is not None and peer.get("host_id") == self._host_id
 
+    def register_incoming_socket_callback(
+        self,
+        src_rank: int,
+        channel_id: int,
+        callback: Callable[[socket.socket | None], None],
+    ) -> tuple[socket.socket | None, bool]:
+        """Return ``(sock, closed)`` immediately if ready, else register ``callback``.
+
+        When the incoming socket for ``(src_rank, channel_id)`` is not yet
+        established, ``callback(sock)`` is invoked once the peer connects, or
+        ``callback(None)`` if this group aborts or closes first.
+        """
+        if not self.recv_channels:
+            return None, True
+        ch = self.recv_channels[channel_id % len(self.recv_channels)]
+        key = (src_rank, ch._channel_id, ch._role)
+        with self._incoming_cond:
+            if self._is_aborted() or key in self._failed_incoming:
+                return None, True
+            sock = self._incoming_conns.get(key)
+            if sock is not None:
+                return sock, False
+            self._incoming_waiters.setdefault(key, []).append(callback)
+            return None, False
+
+    def unregister_incoming_socket_callback(
+        self,
+        src_rank: int,
+        channel_id: int,
+        callback: Callable[[socket.socket | None], None],
+    ) -> None:
+        """Remove a previously registered incoming-socket waiter if still pending."""
+        if not self.recv_channels:
+            return
+        ch = self.recv_channels[channel_id % len(self.recv_channels)]
+        key = (src_rank, ch._channel_id, ch._role)
+        with self._incoming_cond:
+            waiters = self._incoming_waiters.get(key)
+            if not waiters:
+                return
+            with contextlib.suppress(ValueError):
+                waiters.remove(callback)
+            if not waiters:
+                self._incoming_waiters.pop(key, None)
+
     def _start_listeners(self, local_ip: str) -> None:
         is_ipv6 = ":" in local_ip
         if local_ip in ("127.0.0.1", "localhost", ""):
@@ -714,7 +763,11 @@ class CPUTensorGroup:
                     with contextlib.suppress(OSError):
                         old.close()
                 self._incoming_conns[key] = conn
+                waiters = self._incoming_waiters.pop(key, [])
                 self._incoming_cond.notify_all()
+            for cb in waiters:
+                with contextlib.suppress(Exception):
+                    cb(conn)
         except Exception:
             with contextlib.suppress(OSError):
                 conn.close()
@@ -969,7 +1022,11 @@ class CPUTensorGroup:
             self._failed_incoming.add(key)
             if self._incoming_conns.get(key) is sock:
                 self._incoming_conns.pop(key, None)
+            waiters = self._incoming_waiters.pop(key, [])
             self._incoming_cond.notify_all()
+        for cb in waiters:
+            with contextlib.suppress(Exception):
+                cb(None)
         with contextlib.suppress(OSError):
             sock.shutdown(socket.SHUT_RDWR)
         with contextlib.suppress(OSError):
@@ -1267,9 +1324,17 @@ class CPUTensorGroup:
             out_conns = list(self._outgoing_conns.values())
             in_conns = list(self._incoming_conns.values())
             listen_socks = list(self._listen_socks)
+            pending_waiters = [
+                cb for wlist in self._incoming_waiters.values() for cb in wlist
+            ]
             self._outgoing_conns.clear()
             self._incoming_conns.clear()
+            self._incoming_waiters.clear()
             self._listen_socks.clear()
+
+        for cb in pending_waiters:
+            with contextlib.suppress(Exception):
+                cb(None)
 
         for sock in (*out_conns, *in_conns, *listen_socks):
             with contextlib.suppress(OSError):

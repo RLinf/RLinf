@@ -2167,3 +2167,310 @@ def test_external_env_embodied_validation_action_prep_and_docs_examples(tmp_path
         finally:
             EnvRegistry.unregister("counter_vec")
             RuntimeRegistry.unregister("prefix_demo")
+
+
+def test_chunk_step_snapshots_inplace_mutated_buffers():
+    """F1: Default sequential chunk_step clones in-place mutated step buffers."""
+
+    @EnvRegistry.register("unit_inplace_vec", mode="vector", runtime="venv", force=True)
+    class _InPlaceVecEnv:
+        def __init__(self, num_envs: int = 1, **_kw):
+            self.num_envs = num_envs
+            self._state = torch.zeros((num_envs, 1), dtype=torch.float32)
+            self._term = torch.zeros(num_envs, dtype=torch.bool)
+            self._trunc = torch.zeros(num_envs, dtype=torch.bool)
+            self._step_count = 0
+
+        def reset(self):
+            self._state.zero_()
+            self._term.zero_()
+            self._trunc.zero_()
+            self._step_count = 0
+            return {"state": self._state}, {}
+
+        def step(self, actions):
+            self._step_count += 1
+            self._state += torch.as_tensor(actions, dtype=torch.float32)
+            self._term.fill_(self._step_count == 3)
+            self._trunc.fill_(self._step_count == 2)
+            return (
+                {"state": self._state},
+                self._state.squeeze(-1),
+                self._term,
+                self._trunc,
+                {"step_state": self._state},
+            )
+
+    try:
+        with EnvPool("unit_inplace_vec", num_envs=2).sync() as pool:
+            pool.reset()
+            obs_list, c_rew, c_term, c_trunc, infos = pool.chunk_step(
+                torch.ones((2, 3, 1), dtype=torch.float32)
+            )
+            assert c_rew[0].tolist() == [1.0, 2.0, 3.0]
+            assert c_rew[1].tolist() == [1.0, 2.0, 3.0]
+            assert [float(o["state"][0, 0]) for o in obs_list] == [1.0, 2.0, 3.0]
+            assert [float(i["step_state"][0, 0]) for i in infos] == [1.0, 2.0, 3.0]
+            assert c_term[0].tolist() == [False, False, True]
+            assert c_trunc[0].tolist() == [False, True, False]
+    finally:
+        EnvRegistry.unregister("unit_inplace_vec")
+
+
+def test_env_server_vector_lease_exclusivity_and_cancelled_acquire_no_leak(
+    tmp_path: Path,
+):
+    """F2 & F3: Exclusive vector lease ownership and no permit leak on cancelled acquire."""
+    from urllib.parse import urlparse
+
+    from rlinf.scheduler import RPCError, TransportError
+
+    @EnvRegistry.register(
+        "unit_excl_counter_vec", mode="vector", runtime="venv", force=True
+    )
+    class _ExclCounterVecEnv:
+        def __init__(self, num_envs: int = 1, **_kw):
+            self.num_envs = num_envs
+            self._state = torch.zeros((num_envs, 1), dtype=torch.float32)
+
+        def reset(self):
+            self._state.zero_()
+            return {"state": self._state.clone()}, {}
+
+        def step(self, actions):
+            self._state += torch.as_tensor(actions, dtype=torch.float32)
+            done = torch.zeros(self.num_envs, dtype=torch.bool)
+            return (
+                {"state": self._state.clone()},
+                self._state.squeeze(-1).clone(),
+                done,
+                done.clone(),
+                {},
+            )
+
+    async def _check_f2_vector_exclusivity() -> None:
+        pool = EnvPool("unit_excl_counter_vec", num_envs=1)
+        server = EnvServer(pool, host="127.0.0.1", port=0, lease_ttl_s=60.0)
+        async with server:
+            cli_a = EnvPool("unit_excl_counter_vec", num_envs=1, endpoint=server.url)
+            cli_b = EnvPool("unit_excl_counter_vec", num_envs=1, endpoint=server.url)
+            await cli_a.start()
+            await cli_b.start()
+            try:
+                # 1. Client A claims batch ownership and advances counter to 1.
+                await cli_a.reset()
+                _, rew1, _, _, _ = await cli_a.step(torch.ones((1, 1)))
+                assert float(rew1[0]) == 1.0
+
+                # 2. Client B cannot acquire a lease on the vector simulator while A owns batch.
+                with pytest.raises(TransportError, match="409"):
+                    await cli_b.acquire()
+
+                # Client A's simulator state is untouched.
+                _, rew2, _, _, _ = await cli_a.step(torch.ones((1, 1)))
+                assert float(rew2[0]) == 2.0
+
+                # 3. Release Client A's batch ownership; Client B now acquires lane-0.
+                await cli_a.close()
+                sess_b = await cli_b.acquire()
+                await sess_b.reset()
+                r_b1 = await sess_b.step(torch.ones((1, 1)))
+                assert float(r_b1.reward[0]) == 1.0
+
+                # 4. A new Client A cannot run batch reset/step or mutate Client B's lease.
+                cli_a2 = EnvPool(
+                    "unit_excl_counter_vec", num_envs=1, endpoint=server.url
+                )
+                await cli_a2.start()
+                try:
+                    with pytest.raises(RPCError) as batch_exc:
+                        await cli_a2.reset()
+                    assert batch_exc.value.status == 409
+
+                    assert cli_a2._http_client is not None
+                    with pytest.raises(RPCError) as lease_exc:
+                        await cli_a2._http_client.post_frame(
+                            "/reset",
+                            {
+                                "client_id": cli_a2._client_id,
+                                "lease_id": sess_b.session_id,
+                            },
+                        )
+                    assert lease_exc.value.status == 409
+
+                    with pytest.raises(TransportError, match="409"):
+                        await cli_a2._http_client.post_json(
+                            "/release",
+                            {
+                                "client_id": cli_a2._client_id,
+                                "lease_id": sess_b.session_id,
+                            },
+                        )
+
+                    # Client B's active lane is still intact.
+                    r_b2 = await sess_b.step(torch.ones((1, 1)))
+                    assert float(r_b2.reward[0]) == 2.0
+                finally:
+                    await cli_a2.close()
+                await sess_b.close()
+            finally:
+                await cli_a.close()
+                await cli_b.close()
+
+    async def _check_f3_cancelled_acquire() -> None:
+        pool = EnvPool(
+            "python_sandbox",
+            num_envs=1,
+            runtime="venv",
+            dir=tmp_path / "f3_env",
+            scratch_dir=tmp_path / "f3_scratch",
+            warm_size=0,
+        )
+        server = EnvServer(pool, host="127.0.0.1", port=0, lease_ttl_s=60.0)
+        async with server:
+            cli_a = EnvPool("python_sandbox", num_envs=1, endpoint=server.url)
+            cli_c = EnvPool("python_sandbox", num_envs=1, endpoint=server.url)
+            await cli_a.start()
+            await cli_c.start()
+            try:
+                # Hold the only slot so the second /acquire blocks waiting for capacity.
+                sess_a = await cli_a.acquire()
+                assert pool._available_permits == 0
+
+                parsed = urlparse(server.url)
+                reader, writer = await asyncio.open_connection(
+                    parsed.hostname or "127.0.0.1", parsed.port or 80
+                )
+                body = (
+                    b'{"client_id":"cancelled-cli","name":"python_sandbox","task":{}}'
+                )
+                req = (
+                    b"POST /acquire HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                    + body
+                )
+                writer.write(req)
+                await writer.drain()
+                # Let the server enter _acquire and park on _reserve_permits, then drop TCP.
+                await asyncio.sleep(0.1)
+                writer.close()
+                await writer.wait_closed()
+                del reader
+                await asyncio.sleep(0.05)
+
+                # Release slot 0; the cancelled /acquire must NOT leak a lease or permit.
+                await sess_a.close()
+                await asyncio.sleep(0.15)
+                assert len(server._leases) == 0
+                assert pool._available_permits == 1
+
+                # A legitimate client immediately acquires the freed slot.
+                sess_c = await asyncio.wait_for(cli_c.acquire(), timeout=3.0)
+                try:
+                    res = await sess_c.exec("echo F3_OK")
+                    assert res.exit_code == 0 and "F3_OK" in res.stdout
+                finally:
+                    await sess_c.close()
+            finally:
+                await cli_a.close()
+                await cli_c.close()
+
+    try:
+        asyncio.run(_check_f2_vector_exclusivity())
+        asyncio.run(_check_f3_cancelled_acquire())
+    finally:
+        EnvRegistry.unregister("unit_excl_counter_vec")
+
+
+def test_directory_installed_env_prepare_actions_and_remote_session_batch_size(
+    tmp_path: Path, monkeypatch
+):
+    """F6 & F7: Directory-installed prepare_actions and remote session batch_size/400 errors."""
+    from rlinf.envs.action_utils import prepare_actions
+    from rlinf.scheduler import RPCError
+
+    def _install_manifest_dir(base_dir: Path, env_name: str) -> None:
+        src_dir = tmp_path / f"src_{env_name}"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        (src_dir / "manifest.yaml").write_text(
+            f"name: {env_name}\nmode: vector\nruntime: venv\nloader: dummy_mod:make_env\n",
+            encoding="utf-8",
+        )
+        installer = EnvInstaller(env_dir=base_dir)
+        plan = installer.resolve_plan(str(src_dir), runtime="venv")
+        installer.execute(plan)
+
+    # F6: Installed env in default .rlinf AND in a custom dir resolves in prepare_actions().
+    monkeypatch.chdir(tmp_path)
+    _install_manifest_dir(tmp_path / ".rlinf", "unit_dir_default_env")
+    custom_dir = tmp_path / "custom_slots"
+    _install_manifest_dir(custom_dir, "unit_dir_custom_env")
+
+    raw_actions = torch.ones((2, 3, 4), dtype=torch.float32)
+    out_default = prepare_actions(
+        raw_chunk_actions=raw_actions,
+        env_type="unit_dir_default_env",
+        model_type="mlp_policy",
+        num_action_chunks=3,
+        action_dim=4,
+    )
+    assert torch.equal(torch.as_tensor(out_default), raw_actions)
+
+    out_custom_arg = prepare_actions(
+        raw_chunk_actions=raw_actions,
+        env_type="unit_dir_custom_env",
+        model_type="mlp_policy",
+        num_action_chunks=3,
+        action_dim=4,
+        env_dir=custom_dir,
+    )
+    assert torch.equal(torch.as_tensor(out_custom_arg), raw_actions)
+
+    out_custom_cfg = prepare_actions(
+        raw_chunk_actions=raw_actions,
+        env_type="unit_dir_custom_env",
+        model_type="mlp_policy",
+        num_action_chunks=3,
+        action_dim=4,
+        env_cfg={"dir": str(custom_dir)},
+    )
+    assert torch.equal(torch.as_tensor(out_custom_cfg), raw_actions)
+
+    # F7: Remote num_envs=2 client against num_envs=4 session server works; mismatched actions -> 400.
+    async def _check_f7_remote_batch_size() -> None:
+        pool = EnvPool(
+            "python_sandbox",
+            num_envs=4,
+            runtime="venv",
+            dir=tmp_path / "f7_env",
+            scratch_dir=tmp_path / "f7_scratch",
+            warm_size=0,
+        )
+        server = EnvServer(pool, host="127.0.0.1", port=0)
+        async with server:
+            for transport_mode in ("connection", "http-frame"):
+                remote = EnvPool(
+                    "python_sandbox",
+                    num_envs=2,
+                    endpoint=server.url,
+                    transport=transport_mode,
+                )
+                async with remote:
+                    reset_res = await remote.reset()
+                    assert len(reset_res) == 2
+                    step_res = await remote.step(
+                        [{"cmd": "echo one"}, {"cmd": "echo two"}]
+                    )
+                    assert len(step_res) == 2
+                    assert all(isinstance(r, StepResult) for r in step_res)
+
+                    # Mismatched action count must return HTTP 400 (not HTTP 500).
+                    with pytest.raises(RPCError) as exc_info:
+                        await remote.step(
+                            [{"cmd": "echo 1"}, {"cmd": "echo 2"}, {"cmd": "echo 3"}]
+                        )
+                    assert exc_info.value.status == 400
+
+    asyncio.run(_check_f7_remote_batch_size())

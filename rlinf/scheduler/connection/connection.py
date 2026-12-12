@@ -539,6 +539,7 @@ class Connection:
 
         self._send_comm_id_iter = itertools.count()
         self._recv_comm_id_iter = itertools.count()
+        self._next_recv_comm_id: int = 0
         self._broadcast_comm_id_iter = itertools.count()
 
         self._send_work_queues: list[ConnectionWorkQueue] = []
@@ -2501,6 +2502,26 @@ class Connection:
         send_work.wait()
         return None
 
+    def register_next_recv_socket_callback(
+        self, callback: Callable[[Any | None], None]
+    ) -> tuple[Any | None, bool, int]:
+        """Return ``(sock, closed, channel_id)`` if ready, else register ``callback``."""
+        channel_id = self._next_recv_comm_id % Connection.POOL_SIZE
+        if self._transport is None:
+            return None, True, channel_id
+        sock, closed = self._transport.register_recv_socket_callback(
+            channel_id, callback
+        )
+        return sock, closed, channel_id
+
+    def unregister_recv_socket_callback(
+        self, channel_id: int, callback: Callable[[Any | None], None]
+    ) -> None:
+        """Unregister a pending callback from :meth:`register_next_recv_socket_callback`."""
+        if self._transport is None:
+            return
+        self._transport.unregister_recv_socket_callback(channel_id, callback)
+
     def recv(
         self,
         async_op: bool = False,
@@ -2508,6 +2529,7 @@ class Connection:
     ) -> Any:
         """Receive an object sent by :meth:`send` from peer."""
         recv_comm_id = next(self._recv_comm_id_iter)
+        self._next_recv_comm_id = recv_comm_id + 1
 
         if not self._start_work_queues:
             if async_op:
@@ -2605,6 +2627,7 @@ class Connection:
             raise TypeError(f"recv_tensor expects a torch.Tensor, got {type(tensor)}.")
         self._check_contiguous([tensor])
         recv_comm_id = next(self._recv_comm_id_iter)
+        self._next_recv_comm_id = recv_comm_id + 1
 
         if not self._start_work_queues:
             if async_op:

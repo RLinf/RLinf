@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Mapping
+
 import numpy as np
 import torch
 from scipy.spatial.transform import Rotation as R
@@ -406,6 +408,7 @@ def prepare_actions(
     policy: str = "widowx_bridge",
     wm_env_type=None,
     env_cfg=None,
+    env_dir=None,
 ) -> torch.Tensor | np.ndarray:
     if isinstance(raw_chunk_actions, torch.Tensor):
         raw_chunk_actions = raw_chunk_actions.detach().cpu().contiguous()
@@ -415,16 +418,16 @@ def prepare_actions(
 
     from rlinf.envs.registry import EnvRegistry
 
-    env_dir = (
-        env_cfg.get("dir", None)
-        if env_cfg is not None and hasattr(env_cfg, "get")
-        else None
+    resolved_env_dir = (
+        env_dir
+        or (env_cfg.get("dir", None) if isinstance(env_cfg, Mapping) else None)
+        or ".rlinf"
     )
     resolved_env_type = EnvRegistry.resolve_supported_env_type(
-        env_type, env_dir=env_dir
+        env_type, env_dir=resolved_env_dir
     )
     if resolved_env_type is None:
-        manifest = EnvRegistry.get(env_type, env_dir=env_dir)
+        manifest = EnvRegistry.get(env_type, env_dir=resolved_env_dir)
         preparer = manifest.resolve_action_preparer()
         if preparer is not None:
             return preparer(

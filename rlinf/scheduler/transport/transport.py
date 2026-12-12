@@ -25,6 +25,7 @@ import itertools
 import logging
 import os
 import threading
+from collections.abc import Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -387,6 +388,30 @@ class Transport:
                 f"Transport {self._group_name} was aborted during recv_bytes: {self._abort_reason}"
             )
         return result
+
+    def register_recv_socket_callback(
+        self,
+        channel_id: int,
+        callback: Callable[[Any | None], None],
+    ) -> tuple[Any | None, bool]:
+        """Return ``(sock, closed)`` if ready, else register ``callback`` for ``channel_id``."""
+        if self._cpu_plane is None:
+            return None, True
+        return self._cpu_plane.register_incoming_socket_callback(
+            self._peer_rank, channel_id, callback
+        )
+
+    def unregister_recv_socket_callback(
+        self,
+        channel_id: int,
+        callback: Callable[[Any | None], None],
+    ) -> None:
+        """Unregister a previously registered incoming-socket callback."""
+        if self._cpu_plane is None:
+            return
+        self._cpu_plane.unregister_incoming_socket_callback(
+            self._peer_rank, channel_id, callback
+        )
 
     def send(
         self,

@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
+import numpy as np
 import torch
 
 from rlinf.scheduler import (
@@ -875,10 +876,12 @@ class EnvPool:
                 self._active_sessions[session.session_id] = session
                 return session
         except BaseException:
-            if inst is not None:
-                with contextlib.suppress(Exception):
-                    await driver.destroy(inst)
-            await self._release_permits(1, generation=gen)
+            try:
+                if inst is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.shield(driver.destroy(inst))
+            finally:
+                await asyncio.shield(self._release_permits(1, generation=gen))
             raise
 
     def _wrap_local_instance(
@@ -962,10 +965,15 @@ class EnvPool:
                             f"EnvPool {self.name!r} was closed during fork."
                         )
             except BaseException:
-                if unassigned > 0:
-                    await self._release_permits(unassigned, generation=fork_gen)
-                for child in children:
-                    await child.close()
+                try:
+                    for child in children:
+                        with contextlib.suppress(Exception):
+                            await asyncio.shield(child.close())
+                finally:
+                    if unassigned > 0:
+                        await asyncio.shield(
+                            self._release_permits(unassigned, generation=fork_gen)
+                        )
                 raise
             return children
 
@@ -1223,6 +1231,7 @@ class EnvPool:
         *,
         seed: int | None = None,
         tasks: Sequence[dict[str, Any]] | None = None,
+        batch_size: int | None = None,
     ) -> Any:
         """Reset all ``num_envs`` lanes/sessions in batch."""
         await self.start()
@@ -1234,6 +1243,9 @@ class EnvPool:
                 {
                     "client_id": self._client_id,
                     "batch": True,
+                    "num_envs": self.num_envs
+                    if batch_size is None
+                    else int(batch_size),
                     "seed": seed,
                     "tasks": list(tasks) if tasks is not None else None,
                 },
@@ -1242,11 +1254,25 @@ class EnvPool:
         if self._ray_backend is not None:
             return await self._ray_backend.reset(seed=seed, tasks=tasks)
         if self._vec_env is not None:
+            if batch_size is not None and int(batch_size) != self.num_envs:
+                raise ValueError(
+                    f"Expected batch_size={self.num_envs} for vector EnvPool "
+                    f"{self.name!r}, got {batch_size}."
+                )
             if seed is None:
                 return self._vec_env.reset()
             return self._vec_env.reset(seed=seed)
 
-        while len(self._batch_sessions) < self.num_envs:
+        target = self.num_envs if batch_size is None else int(batch_size)
+        if target <= 0 or target > self.num_envs:
+            raise ValueError(
+                f"Expected 1 <= batch_size <= {self.num_envs} for EnvPool "
+                f"{self.name!r}, got {target}."
+            )
+        while len(self._batch_sessions) > target:
+            extra = self._batch_sessions.pop()
+            await extra.close()
+        while len(self._batch_sessions) < target:
             idx = len(self._batch_sessions)
             task = tasks[idx] if tasks is not None and idx < len(tasks) else None
             self._batch_sessions.append(await self.acquire(task=task))
@@ -1260,7 +1286,7 @@ class EnvPool:
             )
         )
 
-    async def step(self, actions: Any) -> Any:
+    async def step(self, actions: Any, *, batch_size: int | None = None) -> Any:
         """Step all ``num_envs`` lanes/sessions in batch.
 
         Takes the direct zero-copy vector path for embodied sims, sharded
@@ -1275,6 +1301,9 @@ class EnvPool:
                 {
                     "client_id": self._client_id,
                     "batch": True,
+                    "num_envs": self.num_envs
+                    if batch_size is None
+                    else int(batch_size),
                     "actions": actions,
                 },
             )
@@ -1282,10 +1311,21 @@ class EnvPool:
         if self._ray_backend is not None:
             return await self._ray_backend.step(actions)
         if self._vec_env is not None:
+            if batch_size is not None and int(batch_size) != self.num_envs:
+                raise ValueError(
+                    f"Expected batch_size={self.num_envs} for vector EnvPool "
+                    f"{self.name!r}, got {batch_size}."
+                )
             return self._vec_env.step(actions)
 
+        target = self.num_envs if batch_size is None else int(batch_size)
         if not self._batch_sessions:
-            await self.reset()
+            await self.reset(batch_size=target)
+        elif batch_size is not None and len(self._batch_sessions) != target:
+            raise ValueError(
+                f"Expected batch_size={len(self._batch_sessions)} for active batch "
+                f"in EnvPool {self.name!r}, got {target}."
+            )
         if len(actions) != len(self._batch_sessions):
             raise ValueError(
                 f"Expected {len(self._batch_sessions)} actions for batch step, "
@@ -1294,6 +1334,21 @@ class EnvPool:
         return await asyncio.gather(
             *(sess.step(act) for sess, act in zip(self._batch_sessions, actions))
         )
+
+    @classmethod
+    def _snapshot_step_value(cls, value: Any) -> Any:
+        """Detach step outputs from in-place buffers reused across sequential steps."""
+        if isinstance(value, torch.Tensor):
+            return value.clone()
+        if isinstance(value, np.ndarray):
+            return value.copy()
+        if isinstance(value, dict):
+            return {k: cls._snapshot_step_value(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [cls._snapshot_step_value(v) for v in value]
+        if isinstance(value, tuple):
+            return tuple(cls._snapshot_step_value(v) for v in value)
+        return value
 
     def _run_local_vec_chunk_step(self, chunk_actions: Any) -> Any:
         """Execute a chunk on ``self._vec_env``, falling back to sequential ``step()``."""
@@ -1331,11 +1386,11 @@ class EnvPool:
                     f"(obs, reward, terminated, truncated, info), got {type(res).__name__}."
                 )
             obs, rew, term, trunc, info = res
-            obs_list.append(obs)
-            rewards.append(torch.as_tensor(rew))
-            terminations.append(torch.as_tensor(term, dtype=torch.bool))
-            truncations.append(torch.as_tensor(trunc, dtype=torch.bool))
-            infos_list.append(info)
+            obs_list.append(self._snapshot_step_value(obs))
+            rewards.append(torch.as_tensor(rew).clone())
+            terminations.append(torch.as_tensor(term, dtype=torch.bool).clone())
+            truncations.append(torch.as_tensor(trunc, dtype=torch.bool).clone())
+            infos_list.append(self._snapshot_step_value(info))
         return (
             obs_list,
             torch.stack(rewards, dim=1),

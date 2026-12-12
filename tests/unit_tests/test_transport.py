@@ -21,6 +21,7 @@ import socket
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 import pytest
@@ -1422,3 +1423,123 @@ def test_http_gpu_connection_aligns_nccl_cumem_between_server_and_worker(tmp_pat
     finally:
         srv_proc.terminate()
         _cleanup_procs([srv_proc])
+
+
+def test_ordered_dict_large_state_dict_transfer():
+    """F4: Transferring a >=256 MiB OrderedDict state_dict splits tensors off metadata."""
+    from collections import OrderedDict
+
+    state_dict = OrderedDict(
+        [
+            ("layer0.weight", torch.full((64, 1024, 1024), 1.5, dtype=torch.float32)),
+            ("layer1.bias", torch.arange(1024, dtype=torch.float32)),
+        ]
+    )
+    assert state_dict["layer0.weight"].nbytes == 256 * 1024 * 1024
+
+    codec = BinaryFrameCodec()
+    skeleton, cpu_tensors, gpu_tensors = codec.split_payload(state_dict)
+    assert len(cpu_tensors) == 2
+    assert len(gpu_tensors) == 0
+    assert len(skeleton) < 4096
+
+    restored = codec.reassemble_payload(skeleton, cpu_tensors, gpu_tensors)
+    assert type(restored) is OrderedDict
+    assert list(restored.keys()) == ["layer0.weight", "layer1.bias"]
+    assert restored["layer0.weight"].shape == (64, 1024, 1024)
+    assert float(restored["layer0.weight"][0, 0, 0]) == 1.5
+    assert float(restored["layer0.weight"][-1, -1, -1]) == 1.5
+    assert torch.equal(restored["layer1.bias"], state_dict["layer1.bias"])
+
+    # Also verify end-to-end transfer over a live 2-rank HTTPServer/HTTPClient connection.
+    async def _run_live() -> None:
+        srv = HTTPServer(host="127.0.0.1", port=0)
+
+        async def _check_state(payload: Any) -> dict[str, Any]:
+            assert type(payload) is OrderedDict
+            keys = list(payload.keys())
+            w = payload["layer0.weight"]
+            b = payload["layer1.bias"]
+            return {
+                "keys": keys,
+                "w_shape": list(w.shape),
+                "w_first": float(w[0, 0, 0]),
+                "w_last": float(w[-1, -1, -1]),
+                "b_sum": float(b.sum()),
+            }
+
+        srv.add_frame_route("/state", _check_state)
+        async with srv:
+            async with HTTPClient(srv.url, transport="connection") as cli:
+                reply = await cli.post_frame("/state", state_dict)
+                assert reply == {
+                    "keys": ["layer0.weight", "layer1.bias"],
+                    "w_shape": [64, 1024, 1024],
+                    "w_first": 1.5,
+                    "w_last": 1.5,
+                    "b_sum": float(state_dict["layer1.bias"].sum()),
+                }
+
+    asyncio.run(_run_live())
+
+
+def test_http_connection_idle_does_not_exhaust_executor_or_timeout():
+    """F5: Idle 2-rank HTTP connections occupy 0 executor threads and survive past timeout."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    async def _run() -> None:
+        server_timeout_s = 1.0
+        max_workers = 4
+        num_clients = 12  # 3x the executor thread pool size.
+        loop = asyncio.get_running_loop()
+        executor = ThreadPoolExecutor(max_workers=max_workers)
+        loop.set_default_executor(executor)
+        srv = HTTPServer(
+            host="127.0.0.1", port=0, connection_timeout_s=server_timeout_s
+        )
+
+        async def _ping(payload: Any) -> dict[str, Any]:
+            return {"echo": payload["id"]}
+
+        srv.add_frame_route("/ping", _ping)
+        clients: list[HTTPClient] = []
+        try:
+            async with srv:
+                try:
+                    for i in range(num_clients):
+                        cli = HTTPClient(
+                            srv.url,
+                            transport="connection",
+                            timeout_s=5.0,
+                        )
+                        clients.append(cli)
+                        res = await cli.post_frame("/ping", {"id": i})
+                        assert res == {"echo": i}
+
+                    # Exercise >= 9 RPCs on client 0 so all 8 channel sockets are already established.
+                    for step in range(9):
+                        res = await clients[0].post_frame("/ping", {"id": step})
+                        assert res == {"echo": step}
+
+                    # Sleep past 2x server connection_timeout_s with all 12 connections idle
+                    # (covering BOTH unopened lazy channels and already-established sockets).
+                    await asyncio.sleep(server_timeout_s * 2.2)
+
+                    # Default ThreadPoolExecutor (4 threads) must remain unblocked while 12 connections sit idle.
+                    probe = await asyncio.wait_for(
+                        asyncio.to_thread(lambda: "executor-free"),
+                        timeout=0.5,
+                    )
+                    assert probe == "executor-free"
+
+                    # Idle connections must still serve RPCs after exceeding connection_timeout_s.
+                    for idx in (0, num_clients // 2, num_clients - 1):
+                        res = await clients[idx].post_frame("/ping", {"id": idx + 100})
+                        assert res == {"echo": idx + 100}
+                finally:
+                    for cli in clients:
+                        await cli.close()
+        finally:
+            executor.shutdown(wait=True)
+
+    asyncio.run(_run())

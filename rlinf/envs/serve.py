@@ -546,6 +546,11 @@ class EnvServer:
             except Exception as exc:
                 logger.warning("EnvServer background reaper tick failed: %s", exc)
 
+    def _is_vector_pool(self) -> bool:
+        return self.pool._vec_env is not None or (
+            self.pool._manifest is not None and self.pool._manifest.mode == "vector"
+        )
+
     async def _claim_batch_owner_locked(self, client_id: Any) -> str:
         """Claim or verify exclusive batch ownership while holding ``_pool_lock``."""
         cid = str(client_id) if client_id else "default"
@@ -559,22 +564,46 @@ class EnvServer:
                     f"Batch pool for {self.pool.name!r} is owned by client "
                     f"{self._batch_owner!r}; release it before claiming as {cid!r}.",
                 )
+        if self._is_vector_pool() and self._leases:
+            for lid, owner in list(self._lease_owner.items()):
+                if owner == cid:
+                    continue
+                if self._is_client_expired(owner):
+                    expired_sess = self._leases.pop(lid, None)
+                    self._lease_owner.pop(lid, None)
+                    if expired_sess is not None:
+                        with contextlib.suppress(Exception):
+                            await expired_sess.close()
+                else:
+                    raise RPCError(
+                        409,
+                        f"Vector simulator {self.pool.name!r} is leased by client "
+                        f"{owner!r}; release lease {lid!r} before batch operations.",
+                    )
         self._batch_owner = cid
         self._touch_client(cid)
         return cid
 
+    def _require_lease_for_client(
+        self, lease_id: str, client_id: Any
+    ) -> tuple[EnvSession | None, int, str]:
+        """Look up ``lease_id`` and reject mutations from a non-owning client."""
+        sess = self._leases.get(lease_id)
+        if sess is None:
+            return None, 404, f"Unknown lease {lease_id!r}"
+        owner = self._lease_owner.get(lease_id)
+        if client_id is not None and owner is not None and str(client_id) != owner:
+            return (
+                None,
+                409,
+                f"Lease {lease_id!r} is owned by client {owner!r}, not {client_id!r}.",
+            )
+        return sess, 200, ""
+
     def _register_routes(self) -> None:
         async def _health(request: web.Request) -> dict[str, Any]:
             del request
-            mode = (
-                "vector"
-                if self.pool._vec_env is not None
-                or (
-                    self.pool._manifest is not None
-                    and self.pool._manifest.mode == "vector"
-                )
-                else "session"
-            )
+            mode = "vector" if self._is_vector_pool() else "session"
             return {
                 "status": "ok",
                 "env": self.pool.name,
@@ -613,24 +642,71 @@ class EnvServer:
                 )
             client_id = str(body.get("client_id", "default"))
             self._touch_client(client_id)
+            if self._is_vector_pool():
+                async with self._pool_lock:
+                    if self._batch_owner is not None and self._batch_owner != client_id:
+                        if self._is_client_expired(self._batch_owner):
+                            self._batch_owner = None
+                            await self.pool.release_batch_sessions()
+                        else:
+                            return web.Response(
+                                status=409,
+                                text=(
+                                    f"Vector simulator {self.pool.name!r} is owned "
+                                    f"by batch client {self._batch_owner!r}; release "
+                                    f"it before acquiring a lease as {client_id!r}."
+                                ),
+                            )
             try:
                 sess = await self.pool.acquire(task=body.get("task"))
             except RuntimeError as exc:
                 if self._stopping:
                     return web.Response(status=503, text=str(exc))
                 raise
-            if self._stopping:
+            if (
+                self._stopping
+                or request.transport is None
+                or request.transport.is_closing()
+            ):
                 with contextlib.suppress(Exception):
-                    await sess.close()
+                    await asyncio.shield(sess.close())
                 return web.Response(status=503, text="EnvServer is stopping.")
+            if self._is_vector_pool():
+                async with self._pool_lock:
+                    if (
+                        self._batch_owner is not None
+                        and self._batch_owner != client_id
+                        and not self._is_client_expired(self._batch_owner)
+                    ):
+                        with contextlib.suppress(Exception):
+                            await asyncio.shield(sess.close())
+                        return web.Response(
+                            status=409,
+                            text=(
+                                f"Vector simulator {self.pool.name!r} is owned "
+                                f"by batch client {self._batch_owner!r}."
+                            ),
+                        )
             self._touch_client(client_id)
             self._leases[sess.session_id] = sess
             self._lease_owner[sess.session_id] = client_id
-            return {
-                "lease_id": sess.session_id,
-                "runtime": sess.runtime_name,
-                "worker_url": self._advertise_url,
-            }
+            resp = web.json_response(
+                {
+                    "lease_id": sess.session_id,
+                    "runtime": sess.runtime_name,
+                    "worker_url": self._advertise_url,
+                }
+            )
+            try:
+                await resp.prepare(request)
+                await resp.write_eof()
+            except BaseException:
+                self._leases.pop(sess.session_id, None)
+                self._lease_owner.pop(sess.session_id, None)
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(sess.close())
+                raise
+            return resp
 
         async def _release(request: web.Request) -> Any:
             body = await request.json()
@@ -655,6 +731,13 @@ class EnvServer:
                     released = await self.pool.release_batch_sessions()
                 return {"released_batch": released}
             lease_id = str(body["lease_id"])
+            client_id = body.get("client_id")
+            owner = self._lease_owner.get(lease_id)
+            if client_id is not None and owner is not None and str(client_id) != owner:
+                return web.Response(
+                    status=409,
+                    text=f"Lease {lease_id!r} is owned by client {owner!r}, not {client_id!r}.",
+                )
             sess = self._leases.pop(lease_id, None)
             self._lease_owner.pop(lease_id, None)
             if sess is not None:
@@ -686,11 +769,12 @@ class EnvServer:
 
         async def _exec(request: web.Request) -> Any:
             body = await request.json()
-            self._touch_client(body.get("client_id"))
+            client_id = body.get("client_id")
+            self._touch_client(client_id)
             lease_id = str(body["lease_id"])
-            sess = self._leases.get(lease_id)
+            sess, status, err = self._require_lease_for_client(lease_id, client_id)
             if sess is None:
-                return web.Response(status=404, text=f"Unknown lease {lease_id!r}")
+                return web.Response(status=status, text=err)
             res = await sess.exec(
                 body["command"],
                 timeout_s=float(body.get("timeout_s", 30.0)),
@@ -710,10 +794,21 @@ class EnvServer:
             client_id = str(body.get("client_id", "default"))
             self._touch_client(client_id)
             lease_id = str(body["lease_id"])
-            sess = self._leases.get(lease_id)
+            sess, status, err = self._require_lease_for_client(
+                lease_id, body.get("client_id")
+            )
             if sess is None:
-                return web.Response(status=404, text=f"Unknown lease {lease_id!r}")
+                return web.Response(status=status, text=err)
             children = await sess.fork(int(body["n"]))
+            if (
+                self._stopping
+                or request.transport is None
+                or request.transport.is_closing()
+            ):
+                for child in children:
+                    with contextlib.suppress(Exception):
+                        await asyncio.shield(child.close())
+                return web.Response(status=503, text="EnvServer is stopping.")
             self._touch_client(client_id)
             out = []
             for child in children:
@@ -726,21 +821,37 @@ class EnvServer:
                         "worker_url": self._advertise_url,
                     }
                 )
-            return {"leases": out}
+            resp = web.json_response({"leases": out})
+            try:
+                await resp.prepare(request)
+                await resp.write_eof()
+            except BaseException:
+                for child in children:
+                    self._leases.pop(child.session_id, None)
+                    self._lease_owner.pop(child.session_id, None)
+                    with contextlib.suppress(Exception):
+                        await asyncio.shield(child.close())
+                raise
+            return resp
 
         async def _reset_frame(payload: dict[str, Any]) -> Any:
             client_id = payload.get("client_id")
             if payload.get("batch"):
                 async with self._pool_lock:
                     await self._claim_batch_owner_locked(client_id)
-                    return await self.pool.reset(
-                        seed=payload.get("seed"), tasks=payload.get("tasks")
-                    )
+                    try:
+                        return await self.pool.reset(
+                            seed=payload.get("seed"),
+                            tasks=payload.get("tasks"),
+                            batch_size=payload.get("num_envs"),
+                        )
+                    except ValueError as exc:
+                        raise RPCError(400, str(exc)) from exc
             self._touch_client(client_id)
             lease_id = str(payload["lease_id"])
-            sess = self._leases.get(lease_id)
+            sess, status, err = self._require_lease_for_client(lease_id, client_id)
             if sess is None:
-                raise RPCError(404, f"Unknown lease {lease_id!r}")
+                raise RPCError(status, err)
             return await sess.reset(task=payload.get("task"), seed=payload.get("seed"))
 
         async def _step_frame(payload: dict[str, Any]) -> Any:
@@ -749,12 +860,17 @@ class EnvServer:
                 actions = self._coerce_vector_actions(payload["actions"])
                 async with self._pool_lock:
                     await self._claim_batch_owner_locked(client_id)
-                    return await self.pool.step(actions)
+                    try:
+                        return await self.pool.step(
+                            actions, batch_size=payload.get("num_envs")
+                        )
+                    except ValueError as exc:
+                        raise RPCError(400, str(exc)) from exc
             self._touch_client(client_id)
             lease_id = str(payload["lease_id"])
-            sess = self._leases.get(lease_id)
+            sess, status, err = self._require_lease_for_client(lease_id, client_id)
             if sess is None:
-                raise RPCError(404, f"Unknown lease {lease_id!r}")
+                raise RPCError(status, err)
             return await sess.step(payload["action"])
 
         async def _chunk_step_frame(payload: dict[str, Any]) -> Any:
@@ -762,7 +878,10 @@ class EnvServer:
             actions = self._coerce_vector_actions(payload["actions"])
             async with self._pool_lock:
                 await self._claim_batch_owner_locked(client_id)
-                return await self.pool.chunk_step(actions)
+                try:
+                    return await self.pool.chunk_step(actions)
+                except ValueError as exc:
+                    raise RPCError(400, str(exc)) from exc
 
         async def _update_reset_state_ids(request: web.Request) -> Any:
             body = await request.json()
@@ -787,11 +906,12 @@ class EnvServer:
             return {"ok": True}
 
         async def _put_file_frame(payload: dict[str, Any]) -> dict[str, Any]:
-            self._touch_client(payload.get("client_id"))
+            client_id = payload.get("client_id")
+            self._touch_client(client_id)
             lease_id = str(payload["lease_id"])
-            sess = self._leases.get(lease_id)
+            sess, status, err = self._require_lease_for_client(lease_id, client_id)
             if sess is None:
-                raise RPCError(404, f"Unknown lease {lease_id!r}")
+                raise RPCError(status, err)
             if "content_b64" in payload:
                 raw_content = base64.b64decode(str(payload["content_b64"]))
             else:
@@ -805,11 +925,12 @@ class EnvServer:
             return {"ok": True}
 
         async def _get_file_frame(payload: dict[str, Any]) -> dict[str, Any]:
-            self._touch_client(payload.get("client_id"))
+            client_id = payload.get("client_id")
+            self._touch_client(client_id)
             lease_id = str(payload["lease_id"])
-            sess = self._leases.get(lease_id)
+            sess, status, err = self._require_lease_for_client(lease_id, client_id)
             if sess is None:
-                raise RPCError(404, f"Unknown lease {lease_id!r}")
+                raise RPCError(status, err)
             content = await sess.get_file(str(payload["rel_path"]))
             return {"content": content}
 
