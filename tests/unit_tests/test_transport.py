@@ -17,6 +17,7 @@
 import asyncio
 import json
 import os
+import socket
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -490,12 +491,9 @@ def test_http_server_client_all_transports_proxy_bypass_and_external_json(monkey
                     )
                     assert cli_m.negotiated_transport == mode
                     assert res["step"] == 4
-                    if mode == "http-json":
-                        assert res["obs"] == [[2.0, 2.0], [2.0, 2.0]]
-                    else:
-                        assert torch.equal(
-                            res["obs"], torch.full((2, 2), 2.0, dtype=torch.bfloat16)
-                        )
+                    assert torch.equal(
+                        res["obs"], torch.full((2, 2), 2.0, dtype=torch.bfloat16)
+                    )
 
         # 3. External non-RLinf JSON-only server -> auto falls back to http-json.
         ext_app = web.Application()
@@ -1156,3 +1154,271 @@ def test_accel_plane_and_accelerator_util_work_without_ray():
     )
     assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
     assert "RAY_FREE_ACCEL_OK" in res.stdout
+
+
+def test_numpy_zero_dim_and_non_torch_dtypes_roundtrip():
+    """F4: BinaryFrameCodec frame and split paths preserve 0-D shape and all NumPy dtypes."""
+    codec = BinaryFrameCodec()
+    payload = {
+        "scalar": np.array(7, dtype=np.int64),
+        "scalar_f32": np.array(3.25, dtype=np.float32),
+        "u16": np.array([0, 7, 65535], dtype=np.uint16),
+        "be_i8": np.array([10, -20, 300], dtype=">i8"),
+        "structured": np.array(
+            [(1, 2.5), (3, -4.0)], dtype=[("id", "<i4"), ("val", "<f4")]
+        ),
+        "empty_u16": np.empty((0, 3), dtype=np.uint16),
+        "non_contig": np.arange(12, dtype=np.uint16).reshape(3, 4)[:, ::2],
+    }
+
+    # 1. Binary frame encode/decode
+    decoded_frame = codec.decode(codec.encode(payload))
+    for key, expected in payload.items():
+        got = decoded_frame[key]
+        assert isinstance(got, np.ndarray)
+        assert got.shape == expected.shape, f"{key}: {got.shape} != {expected.shape}"
+        assert got.dtype == expected.dtype, f"{key}: {got.dtype} != {expected.dtype}"
+        assert np.array_equal(got, expected)
+
+    # 2. Split/merge payload (used by Connection P2P CPU/GPU plane)
+    skeleton, cpu_tensors, accel_tensors = codec.split_payload(
+        payload, allow_pickle_leaf=False
+    )
+    assert len(accel_tensors) == 0
+    assert all(t.dtype == torch.uint8 for t in cpu_tensors)
+    restored = codec.reassemble_payload(skeleton, cpu_tensors, accel_tensors)
+    for key, expected in payload.items():
+        got = restored[key]
+        assert isinstance(got, np.ndarray)
+        assert got.shape == expected.shape, f"{key}: {got.shape} != {expected.shape}"
+        assert got.dtype == expected.dtype, f"{key}: {got.dtype} != {expected.dtype}"
+        assert np.array_equal(got, expected)
+
+
+def test_http_json_restores_tensor_ndarray_and_tuple_types():
+    """F7: Tagged RLinf http-json preserves Tensor/ndarray/tuple while plain HTTP stays JSON."""
+    import urllib.request
+
+    async def _run() -> None:
+        srv = HTTPServer(host="127.0.0.1", port=0)
+
+        async def _chunk_step(_payload):
+            obs = [{"state": torch.arange(6, dtype=torch.float32).reshape(2, 3)}]
+            rewards = torch.tensor([[1.0], [2.5]], dtype=torch.float32)
+            terms = torch.tensor([[False], [True]], dtype=torch.bool)
+            truncs = torch.tensor([[True], [False]], dtype=torch.bool)
+            infos = [{"arr": np.array(7, dtype=np.uint16)}]
+            return (obs, rewards, terms, truncs, infos)
+
+        srv.add_frame_route("/chunk_step", _chunk_step)
+        url = await srv.start()
+        try:
+            async with HTTPClient(url, transport="http-json") as cli:
+                result = await cli.post_frame(
+                    "/chunk_step", {"actions": torch.ones((2, 1, 3))}
+                )
+                assert isinstance(result, tuple) and len(result) == 5
+                obs_list, rewards, terms, truncs, infos = result
+                assert isinstance(obs_list[0]["state"], torch.Tensor)
+                assert obs_list[0]["state"].shape == (2, 3)
+                assert (
+                    isinstance(rewards, torch.Tensor) and rewards.dtype == torch.float32
+                )
+                assert isinstance(terms, torch.Tensor) and terms.dtype == torch.bool
+                assert isinstance(truncs, torch.Tensor) and truncs.dtype == torch.bool
+                dones = torch.logical_or(terms, truncs)
+                assert torch.equal(dones, torch.tensor([[True], [True]]))
+                assert isinstance(infos[0]["arr"], np.ndarray)
+                assert infos[0]["arr"].shape == ()
+                assert infos[0]["arr"].dtype == np.uint16
+
+            # Untagged external HTTP client still receives plain JSON lists/primitives.
+            def _plain_req() -> list:
+                req = urllib.request.Request(
+                    f"{url}/chunk_step",
+                    data=json.dumps({"actions": [[[1.0, 1.0, 1.0]]]}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            plain = await asyncio.to_thread(_plain_req)
+            assert isinstance(plain, list) and len(plain) == 5
+            assert isinstance(plain[1], list)
+        finally:
+            await srv.close()
+
+    asyncio.run(_run())
+
+
+def test_nvml_ownership_preserved_across_http_handshake_spec():
+    """F2: Building local peer specs must not call extra nvmlShutdown() on caller's NVML handle."""
+    if not torch.cuda.is_available() or getattr(torch.version, "hip", None) is not None:
+        pytest.skip("NVIDIA CUDA required for NVML ownership test")
+    try:
+        import ray._private.thirdparty.pynvml as pynvml
+    except ImportError:
+        pytest.skip("pynvml not available")
+
+    pynvml.nvmlInit()
+    try:
+        before_count = pynvml.nvmlDeviceGetCount()
+        assert before_count >= 1
+        srv = HTTPServer(host="127.0.0.1", port=0)
+        try:
+            for _ in range(3):
+                spec = srv._build_local_peer_spec("127.0.0.1")
+                assert spec.accelerator_model is not None
+                assert pynvml.nvmlDeviceGetCount() == before_count
+        finally:
+            srv.close_sync()
+    finally:
+        pynvml.nvmlShutdown()
+
+
+def test_async_recv_preserves_caller_cuda_device(tmp_path):
+    """F3: Connection.recv(async_op=True) submitted on cuda:1 must allocate on cuda:1."""
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+        pytest.skip("At least 2 CUDA devices required for async recv device test")
+
+    child_code = "\n".join(
+        [
+            "import os, sys, torch",
+            "import torch.distributed as dist",
+            "from datetime import timedelta",
+            "from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec",
+            "from rlinf.scheduler.hardware import AcceleratorType",
+            "from rlinf.scheduler.transport import SocketStreamIO",
+            "rank = int(sys.argv[1])",
+            "port = int(sys.argv[2])",
+            "dev_idx = 0 if rank == 0 else 1",
+            "torch.cuda.set_device(dev_idx)",
+            "host_id = SocketStreamIO.get_host_id()",
+            "spec = ConnectionSpec(",
+            "    name='async_recv_dev_test',",
+            "    master_addr='127.0.0.1',",
+            "    master_port=port,",
+            "    peers=(",
+            "        PeerSpec(rank=0, name='s', ip='127.0.0.1', host_id=host_id, accelerator_type=AcceleratorType.NV_GPU),",
+            "        PeerSpec(rank=1, name='r', ip='127.0.0.1', host_id=host_id, accelerator_type=AcceleratorType.NV_GPU),",
+            "    ),",
+            ")",
+            "store = dist.TCPStore('127.0.0.1', port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20))",
+            "conn = Connection(spec, rank=rank, store=store, start_work_queues=True, local_device=None)",
+            "try:",
+            "    if rank == 0:",
+            "        t = torch.arange(16384, dtype=torch.float32, device='cuda:0')",
+            "        w = conn.send(t, async_op=True)",
+            "        w.wait()",
+            "    else:",
+            "        torch.cuda.set_device(1)",
+            "        w = conn.recv(async_op=True)",
+            "        got = w.wait()",
+            "        assert got.device == torch.device('cuda:1'), f'Expected cuda:1, got {got.device}'",
+            "        assert torch.equal(got.cpu(), torch.arange(16384, dtype=torch.float32))",
+            "        print('ASYNC_RECV_CUDA1_OK')",
+            "finally:",
+            "    conn.close()",
+        ]
+    )
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", child_code, str(rank), str(port)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for rank in (0, 1)
+    ]
+    try:
+        out0, err0 = procs[0].communicate(timeout=45)
+        out1, err1 = procs[1].communicate(timeout=45)
+    finally:
+        _cleanup_procs(procs)
+    assert procs[0].returncode == 0, f"rank 0 failed:\n{err0}"
+    assert procs[1].returncode == 0, f"rank 1 failed:\n{err1}"
+    assert "ASYNC_RECV_CUDA1_OK" in out1
+
+
+def test_http_gpu_connection_aligns_nccl_cumem_between_server_and_worker(tmp_path):
+    """F1: Standalone server (unset NCCL_CUMEM_ENABLE) and worker (NCCL_CUMEM_ENABLE=0) match NCCL."""
+    if (
+        not torch.cuda.is_available()
+        or torch.cuda.device_count() < 2
+        or getattr(torch.version, "hip", None) is not None
+    ):
+        pytest.skip("At least 2 NVIDIA CUDA GPUs required for cross-GPU NCCL test")
+
+    server_code = "\n".join(
+        [
+            "import asyncio, os, signal, torch",
+            "from rlinf.scheduler import HTTPServer",
+            "async def main():",
+            "    torch.cuda.set_device(0)",
+            "    srv = HTTPServer(host='127.0.0.1', port=0, local_device=torch.device('cuda:0'))",
+            "    async def _echo(payload):",
+            "        return {'t': payload['t'] + 1.0, 'cumem': os.environ.get('NCCL_CUMEM_ENABLE')}",
+            "    srv.add_frame_route('/echo', _echo)",
+            "    url = await srv.start()",
+            "    print(f'READY {url}', flush=True)",
+            "    stop = asyncio.Event()",
+            "    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)",
+            "    await stop.wait()",
+            "    await srv.close()",
+            "asyncio.run(main())",
+        ]
+    )
+    client_code = "\n".join(
+        [
+            "import asyncio, sys, torch",
+            "from rlinf.scheduler import HTTPClient",
+            "async def main():",
+            "    torch.cuda.set_device(1)",
+            "    async with HTTPClient(sys.argv[1], transport='connection', local_device=torch.device('cuda:1')) as cli:",
+            "        x = torch.arange(32768, dtype=torch.float32, device='cuda:1')",
+            "        reply = await cli.post_frame('/echo', {'t': x})",
+            "        assert reply['cumem'] == '0', f'Expected server NCCL_CUMEM_ENABLE=0, got {reply[\"cumem\"]}'",
+            "        assert reply['t'].device == torch.device('cuda:1')",
+            "        assert torch.equal(reply['t'].cpu(), x.cpu() + 1.0)",
+            "        print('NCCL_ALIGN_OK')",
+            "asyncio.run(main())",
+        ]
+    )
+
+    srv_env = {k: v for k, v in os.environ.items() if k != "NCCL_CUMEM_ENABLE"}
+    cli_env = dict(os.environ, NCCL_CUMEM_ENABLE="0")
+
+    srv_proc = subprocess.Popen(
+        [sys.executable, "-c", server_code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=srv_env,
+    )
+    try:
+        assert srv_proc.stdout is not None
+        ready_line = srv_proc.stdout.readline().strip()
+        assert ready_line.startswith("READY "), f"Server failed to start: {ready_line}"
+        url = ready_line.split(" ", 1)[1]
+
+        cli_res = subprocess.run(
+            [sys.executable, "-c", client_code, url],
+            capture_output=True,
+            text=True,
+            timeout=45,
+            env=cli_env,
+            check=False,
+        )
+        assert cli_res.returncode == 0, (
+            f"stdout={cli_res.stdout}\nstderr={cli_res.stderr}"
+        )
+        assert "NCCL_ALIGN_OK" in cli_res.stdout
+    finally:
+        srv_proc.terminate()
+        _cleanup_procs([srv_proc])

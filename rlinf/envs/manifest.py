@@ -122,6 +122,7 @@ class EnvManifest:
     runtime: str = "venv"
     fallback_runtimes: tuple[str, ...] = ()
     loader: str | Callable[..., Any] | None = None
+    action_preparer: str | Callable[..., Any] | None = None
     image: str | None = None
     command: tuple[str, ...] = ()
     deps: tuple[str, ...] = ()
@@ -155,21 +156,26 @@ class EnvManifest:
             )
 
     def resolve_loader(self) -> Any:
-        """Import and return the Python class or factory referenced by ``loader``.
+        """Import and return the Python class or factory referenced by ``loader``."""
+        return self._resolve_callable_ref(self.loader, field_name="EnvManifest.loader")
 
-        Returns:
-            Callable class or factory, or ``None`` if ``loader`` is unset.
+    def resolve_action_preparer(self) -> Any:
+        """Import and return the callable referenced by ``action_preparer``, if set."""
+        return self._resolve_callable_ref(
+            self.action_preparer, field_name="EnvManifest.action_preparer"
+        )
 
-        Raises:
-            ValueError: If a string ``loader`` lacks a module-attribute separator.
-        """
-        if self.loader is None or callable(self.loader):
-            return self.loader
-        if ":" not in self.loader:
+    @staticmethod
+    def _resolve_callable_ref(
+        ref: str | Callable[..., Any] | None, *, field_name: str
+    ) -> Any:
+        if ref is None or callable(ref):
+            return ref
+        if ":" not in ref:
             raise ValueError(
-                f"Expected EnvManifest.loader as 'module.path:attr', got {self.loader!r}."
+                f"Expected {field_name} as 'module.path:attr', got {ref!r}."
             )
-        module_name, attr_name = self.loader.split(":", 1)
+        module_name, attr_name = ref.split(":", 1)
         module = importlib.import_module(module_name)
         return getattr(module, attr_name)
 
@@ -191,6 +197,8 @@ class EnvManifest:
         }
         if isinstance(self.loader, str):
             data["loader"] = self.loader
+        if isinstance(self.action_preparer, str):
+            data["action_preparer"] = self.action_preparer
         return data
 
     @classmethod
@@ -202,6 +210,7 @@ class EnvManifest:
             runtime=str(data.get("runtime", "venv")),
             fallback_runtimes=tuple(data.get("fallback_runtimes", ())),
             loader=data.get("loader"),
+            action_preparer=data.get("action_preparer"),
             image=data.get("image"),
             command=tuple(data.get("command", ())),
             deps=tuple(data.get("deps", ())),

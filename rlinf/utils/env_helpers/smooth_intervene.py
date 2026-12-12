@@ -89,8 +89,16 @@ class SmoothInterveneController:
                 raise ValueError(
                     "smooth_intervene requires algorithm.dagger.online_lerobot.enabled=True"
                 )
+            from rlinf.envs.registry import EnvRegistry
+
+            train_env_type = OmegaConf.select(cfg, "env.train.env_type")
+            train_env_dir = OmegaConf.select(
+                cfg, "env.train.dir", default=None
+            ) or OmegaConf.select(cfg, "env.dir", default=None)
             if (
-                SupportedEnvType(OmegaConf.select(cfg, "env.train.env_type"))
+                EnvRegistry.resolve_supported_env_type(
+                    train_env_type, env_dir=train_env_dir
+                )
                 is not SupportedEnvType.REAL
             ):
                 raise ValueError(

@@ -180,6 +180,20 @@ class BinaryFrameCodec:
             return _register(target_cls)
         return _register
 
+    @staticmethod
+    def _encode_numpy_dtype(dtype: np.dtype) -> Any:
+        """Serialize a NumPy dtype preserving byte order and structured fields."""
+        if dtype.names is not None:
+            return [list(field) for field in dtype.descr]
+        return dtype.str
+
+    @staticmethod
+    def _decode_numpy_dtype(spec: Any) -> np.dtype:
+        """Restore a NumPy dtype serialized by :meth:`_encode_numpy_dtype`."""
+        if isinstance(spec, list):
+            return np.dtype([tuple(field) for field in spec])
+        return np.dtype(spec)
+
     @classmethod
     def dtype_to_wire_name(cls, dtype: torch.dtype) -> str:
         """Map a PyTorch dtype to its stable wire name."""
@@ -561,6 +575,7 @@ class BinaryFrameCodec:
                         "BinaryFrameCodec refuses object-dtype NumPy arrays; "
                         "pickle fallback is disabled."
                     )
+                orig_shape = list(obj.shape)
                 arr = np.ascontiguousarray(obj)
                 mv = (
                     memoryview(b"")
@@ -571,8 +586,8 @@ class BinaryFrameCodec:
                 offset, stored_nbytes, codec_name = _append_blob(mv, arr)
                 return {
                     marker_key: "ndarray",
-                    "dtype": arr.dtype.str,
-                    "shape": list(arr.shape),
+                    "dtype": self._encode_numpy_dtype(obj.dtype),
+                    "shape": orig_shape,
                     "offset": offset,
                     "nbytes": stored_nbytes,
                     "raw_nbytes": raw_nbytes,
@@ -866,7 +881,7 @@ class BinaryFrameCodec:
             return dst_u8.view(dtype).reshape(valid_shape)
 
         def _reconstruct_ndarray(desc: dict[str, Any]) -> np.ndarray:
-            dtype = np.dtype(desc["dtype"])
+            dtype = self._decode_numpy_dtype(desc["dtype"])
             if dtype.hasobject or dtype.itemsize <= 0:
                 raise ValueError(
                     f"Refusing unsupported ndarray dtype {desc['dtype']!r}."
@@ -1132,22 +1147,29 @@ class BinaryFrameCodec:
                     "dev": str(contig.device),
                 }
             if isinstance(obj, np.ndarray):
-                arr = np.ascontiguousarray(obj)
-                try:
-                    t_view = torch.from_numpy(
-                        arr if arr.flags.writeable else arr.copy()
-                    )
-                except TypeError:
+                if obj.dtype.hasobject:
                     if not allow_pickle_leaf:
-                        raise
+                        raise TypeError(
+                            "BinaryFrameCodec refuses object-dtype NumPy arrays; "
+                            "pickle fallback is disabled."
+                        )
                     return {marker_key: "pkl", "v": _pickle_leaf(obj)}
+                orig_shape = list(obj.shape)
+                arr = np.ascontiguousarray(obj)
+                if arr.nbytes == 0:
+                    byte_tensor = torch.empty((0,), dtype=torch.uint8)
+                else:
+                    writable = arr if arr.flags.writeable else arr.copy()
+                    byte_arr = np.frombuffer(writable.data, dtype=np.uint8)
+                    byte_tensor = torch.from_numpy(byte_arr)
                 idx = len(cpu_tensors)
-                cpu_tensors.append(t_view)
+                cpu_tensors.append(byte_tensor)
                 return {
                     marker_key: "slot_np",
                     "i": idx,
-                    "d": str(arr.dtype),
-                    "s": list(arr.shape),
+                    "d": self._encode_numpy_dtype(obj.dtype),
+                    "s": orig_shape,
+                    "u8": True,
                 }
             if obj_type is dict:
                 if all(_is_scalar_key(k) for k in obj.keys()):
@@ -1239,11 +1261,14 @@ class BinaryFrameCodec:
                     return accel_tensors[int(obj["i"])]
                 if tag == "slot_np":
                     t = cpu_tensors[int(obj["i"])]
+                    target_dtype = self._decode_numpy_dtype(obj["d"])
+                    shape = tuple(int(d) for d in obj["s"])
+                    if t.numel() == 0:
+                        return np.empty(shape, dtype=target_dtype)
                     arr = t.numpy()
-                    target_dtype = np.dtype(obj["d"])
-                    if arr.dtype != target_dtype:
+                    if obj.get("u8") or arr.dtype != target_dtype:
                         arr = arr.view(target_dtype)
-                    return arr.reshape(tuple(int(d) for d in obj["s"]))
+                    return arr.reshape(shape)
                 if tag == "tuple":
                     return tuple(_restore(x) for x in obj["v"])
                 if tag == "set":

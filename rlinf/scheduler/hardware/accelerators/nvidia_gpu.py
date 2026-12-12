@@ -390,7 +390,6 @@ class NvidiaGPUManager(AcceleratorManager):
             if isinstance(model, bytes):
                 model = model.decode("utf-8")
             model = NvidiaGPUManager._parse_nvidia_gpu_model(model)
-            pynvml.nvmlShutdown()
             return model
         except pynvml.NVMLError as _:
             return "UNKNOWN"
@@ -401,6 +400,21 @@ class NvidiaGPUManager(AcceleratorManager):
                 except Exception:
                     # Ignore shutdown errors to avoid masking earlier exceptions.
                     pass
+
+    @staticmethod
+    def get_nccl_env_vars() -> dict[str, str]:
+        """Return default NCCL environment variables shared by workers and servers."""
+        env_vars: dict[str, str] = {"NCCL_CUMEM_ENABLE": "0"}
+        if _torch_needs_avoid_record_streams():
+            env_vars["TORCH_NCCL_AVOID_RECORD_STREAMS"] = "1"
+        if os.environ.get("NCCL_CUMEM_ENABLE", "0") != "0":
+            warnings.warn(
+                f"NCCL_CUMEM_ENABLE is set to {os.environ['NCCL_CUMEM_ENABLE']}. However, "
+                "This may increase memory overhead with cudagraph+allreduce: "
+                "https://github.com/NVIDIA/nccl/issues/1234, and thus set to 0 by both vLLM and SGLang, see https://github.com/vllm-project/vllm/pull/24141.",
+            )
+            env_vars["NCCL_CUMEM_ENABLE"] = os.environ["NCCL_CUMEM_ENABLE"]
+        return env_vars
 
     @staticmethod
     def get_accelerator_env_var(visible_accelerators: list[str]) -> dict[str, str]:
@@ -440,16 +454,7 @@ class NvidiaGPUManager(AcceleratorManager):
                 env_vars[env_var] = str(egl_device_id)
 
         # NCCL env vars
-        env_vars["NCCL_CUMEM_ENABLE"] = "0"
-        if _torch_needs_avoid_record_streams():
-            env_vars["TORCH_NCCL_AVOID_RECORD_STREAMS"] = "1"
-        if os.environ.get("NCCL_CUMEM_ENABLE", "0") != "0":
-            warnings.warn(
-                f"NCCL_CUMEM_ENABLE is set to {os.environ['NCCL_CUMEM_ENABLE']}. However, "
-                "This may increase memory overhead with cudagraph+allreduce: "
-                "https://github.com/NVIDIA/nccl/issues/1234, and thus set to 0 by both vLLM and SGLang, see https://github.com/vllm-project/vllm/pull/24141.",
-            )
-            env_vars["NCCL_CUMEM_ENABLE"] = os.environ["NCCL_CUMEM_ENABLE"]
+        env_vars.update(NvidiaGPUManager.get_nccl_env_vars())
 
         return env_vars
 

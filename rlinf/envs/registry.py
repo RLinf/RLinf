@@ -30,6 +30,7 @@ import json
 import os
 import threading
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -85,6 +86,7 @@ class EnvRegistry:
         runtime: str = "venv",
         fallback_runtimes: tuple[str, ...] = (),
         loader: str | Callable[..., Any] | None = None,
+        action_preparer: str | Callable[..., Any] | None = None,
         image: str | None = None,
         command: tuple[str, ...] = (),
         deps: tuple[str, ...] = (),
@@ -127,6 +129,7 @@ class EnvRegistry:
                 runtime=runtime,
                 fallback_runtimes=fallback_runtimes,
                 loader=loader,
+                action_preparer=action_preparer,
                 image=image,
                 command=command,
                 deps=deps,
@@ -144,6 +147,7 @@ class EnvRegistry:
                 runtime=runtime,
                 fallback_runtimes=fallback_runtimes,
                 loader=target,
+                action_preparer=action_preparer,
                 image=image,
                 command=command,
                 deps=deps,
@@ -206,17 +210,67 @@ class EnvRegistry:
                     cls._LOADED_EXT_MODULES.add(mod_name)
 
     @staticmethod
-    def _load_dir_manifest(name: str, env_dir: str | Path | None) -> EnvManifest | None:
+    def _read_dir_entry(name: str, env_dir: str | Path | None) -> dict[str, Any] | None:
         if env_dir is None:
             return None
-        registry_file = Path(env_dir) / "registry.json"
+        registry_file = Path(env_dir).expanduser().resolve() / "registry.json"
         if not registry_file.is_file():
             return None
         data = json.loads(registry_file.read_text(encoding="utf-8"))
         env_entry = (data.get("envs") or {}).get(name)
+        return env_entry if isinstance(env_entry, dict) else None
+
+    @classmethod
+    def get_installed_runtime(
+        cls, name: str, *, env_dir: str | Path | None = None
+    ) -> str | None:
+        """Return the runtime driver recorded when ``name`` was installed in ``env_dir``."""
+        entry = cls._read_dir_entry(name, env_dir)
+        if entry is None:
+            return None
+        installed_rt = entry.get("runtime")
+        return str(installed_rt) if installed_rt else None
+
+    @classmethod
+    def _load_dir_manifest(
+        cls, name: str, env_dir: str | Path | None
+    ) -> EnvManifest | None:
+        env_entry = cls._read_dir_entry(name, env_dir)
         if not env_entry or "manifest" not in env_entry:
             return None
-        return EnvManifest.from_dict(env_entry["manifest"])
+        manifest = EnvManifest.from_dict(env_entry["manifest"])
+        installed_rt = env_entry.get("runtime")
+        if installed_rt and str(installed_rt) != manifest.runtime:
+            manifest = replace(manifest, runtime=str(installed_rt))
+        return manifest
+
+    @classmethod
+    def resolve_supported_env_type(
+        cls,
+        name: str,
+        *,
+        env_dir: str | Path | None = None,
+    ) -> Any:
+        """Resolve ``name`` to a built-in :class:`SupportedEnvType` or validate via :class:`EnvRegistry`.
+
+        Returns the :class:`SupportedEnvType` member for built-in environments, or
+        ``None`` when ``name`` is an external environment registered in
+        :class:`EnvRegistry` (in-process, entry points, ``RLINF_EXT_MODULE``, or
+        installed under ``env_dir``). Raises :class:`ValueError` if unknown.
+        """
+        from . import SupportedEnvType
+
+        try:
+            return SupportedEnvType(name)
+        except ValueError:
+            pass
+        try:
+            cls.get(name, env_dir=env_dir)
+        except KeyError as exc:
+            raise ValueError(
+                f"{name!r} is not a valid SupportedEnvType or registered EnvRegistry environment."
+            ) from exc
+        return None
 
     @staticmethod
     def _builtin_embodied_manifest(name: str) -> EnvManifest | None:

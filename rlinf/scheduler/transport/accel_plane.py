@@ -93,6 +93,17 @@ class AccelPlane:
         return result
 
     @classmethod
+    def apply_default_ccl_env(cls) -> None:
+        """Align process-level CCL defaults (e.g. ``NCCL_CUMEM_ENABLE``) with RLinf workers."""
+        accel_type, _ = cls.detect_host_ccl()
+        if accel_type != AcceleratorType.NV_GPU:
+            return
+        from ..hardware.accelerators.nvidia_gpu import NvidiaGPUManager
+
+        for key, value in NvidiaGPUManager.get_nccl_env_vars().items():
+            os.environ.setdefault(key, value)
+
+    @classmethod
     def current_device_type(cls) -> str | None:
         """Return the active accelerator torch device type, or ``None`` on CPU hosts."""
         accel = getattr(torch, "accelerator", None)
@@ -478,6 +489,7 @@ class AccelPlane:
                             f"AccelPlane for group {self._group_name} was closed or aborted during init."
                         )
 
+            self.apply_default_ccl_env()
             try:
                 base_group = self.create_process_group(
                     backend=self._ccl_backend,

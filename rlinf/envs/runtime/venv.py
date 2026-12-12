@@ -102,10 +102,11 @@ class VenvRuntime(RuntimeDriver, CoWWorkspaceMixin):
         )
 
     def prepare(self, manifest: EnvManifest, env_dir: Path) -> ArtifactRef:
-        candidate = env_dir / "envs" / manifest.name / "bin" / "python"
+        abs_root = Path(env_dir).expanduser().resolve()
+        candidate = abs_root / "envs" / manifest.name / "bin" / "python"
         py_exec = str(candidate) if candidate.is_file() else sys.executable
         return ArtifactRef(
-            path=env_dir / "envs" / manifest.name,
+            path=abs_root / "envs" / manifest.name,
             python_executable=py_exec,
         )
 
@@ -120,14 +121,15 @@ class VenvRuntime(RuntimeDriver, CoWWorkspaceMixin):
             scratch_root=lease.scratch_root,
             explicit_workdir=lease.workdir,
         )
-        py_exec = sys.executable
+        py_exec = os.path.abspath(sys.executable)
         if lease.env_dir is not None:
-            isolated = Path(lease.env_dir) / "envs" / manifest.name / "bin" / "python"
+            abs_root = Path(lease.env_dir).expanduser().resolve()
+            isolated = abs_root / "envs" / manifest.name / "bin" / "python"
             if isolated.is_file():
                 py_exec = str(isolated)
 
         merged_env = dict(os.environ)
-        bin_dir = str(Path(py_exec).parent)
+        bin_dir = os.path.dirname(py_exec)
         merged_env["PATH"] = f"{bin_dir}:{merged_env.get('PATH', '')}"
         merged_env.update(manifest.env_vars)
         merged_env.update(lease.env_vars)

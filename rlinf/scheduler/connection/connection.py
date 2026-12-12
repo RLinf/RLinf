@@ -82,8 +82,7 @@ class ConnectionWorkQueue:
         torch_platform: Any = None,
     ) -> None:
         """Start the background queue thread for one communication direction."""
-        self._accel_stream = None
-        self._stream_ctx: Any = nullcontext()
+        self._accel_streams: dict[int, Any] = {}
         self._has_accelerator = has_accelerator
         self._torch_platform = torch_platform
         self._work_queue: Queue[tuple[Any, int, Any]] = Queue()
@@ -356,23 +355,27 @@ class ConnectionWorkQueue:
                         self._active_item = (work, comm_id, event)
 
                 try:
+                    stream = None
+                    stream_ctx: Any = nullcontext()
                     if (
                         self._has_accelerator
                         and self._torch_platform is not None
                         and self._torch_platform.is_initialized()
-                        and self._accel_stream is None
                     ):
-                        self._accel_stream = self._torch_platform.Stream()
-                    if self._accel_stream is not None and isinstance(
-                        self._stream_ctx, nullcontext
-                    ):
-                        self._stream_ctx = self._torch_platform.stream(
-                            self._accel_stream
-                        )
+                        dev_idx = work._accel_device_index
+                        if dev_idx is None:
+                            dev_idx = int(self._torch_platform.current_device())
+                        else:
+                            self._torch_platform.set_device(dev_idx)
+                        stream = self._accel_streams.get(dev_idx)
+                        if stream is None:
+                            stream = self._torch_platform.Stream(device=dev_idx)
+                            self._accel_streams[dev_idx] = stream
+                        stream_ctx = self._torch_platform.stream(stream)
 
-                    with self._stream_ctx:
-                        if event is not None:
-                            event.wait(self._accel_stream)
+                    with stream_ctx:
+                        if event is not None and stream is not None:
+                            event.wait(stream)
                         direction = (
                             "send"
                             if self._type == ConnectionWorkQueue.SEND
@@ -405,8 +408,7 @@ class ConnectionWorkQueue:
                 self._active_item = None
                 self._exited = True
                 self._work_done = True
-                self._accel_stream = None
-                self._stream_ctx = nullcontext()
+                self._accel_streams.clear()
                 self._idle_cond.notify_all()
                 sink = self._late_replay_sink
                 self._late_replay_sink = None
@@ -1141,6 +1143,25 @@ class Connection:
                 f"Transport for connection {init_name} initialized at epoch {barrier_epoch}."
             )
 
+    def _capture_caller_accel_device(
+        self, tensor: Optional[torch.Tensor] = None
+    ) -> Optional[int]:
+        """Capture the submitting thread's accelerator device index for async queues."""
+        if tensor is not None and not tensor.is_cpu and tensor.device.index is not None:
+            return int(tensor.device.index)
+        if (
+            self._local_device is not None
+            and self._local_device.type != "cpu"
+            and self._local_device.index is not None
+        ):
+            return int(self._local_device.index)
+        if not self._has_local_accelerator():
+            return None
+        platform = self._torch_platform()
+        if platform is not None and platform.is_initialized():
+            return int(platform.current_device())
+        return None
+
     def _enqueue_async_work(
         self,
         queue_attr: str,
@@ -1150,6 +1171,8 @@ class Connection:
         event: Optional[Any],
     ) -> None:
         """Enqueue async work safely across concurrent ``reset_on_failure`` swaps."""
+        if work._accel_device_index is None:
+            work._accel_device_index = self._capture_caller_accel_device()
         index = comm_id % Connection.POOL_SIZE
         slot = (queue_attr, index)
         shut_down = False
@@ -2465,6 +2488,9 @@ class Connection:
             send_event.record()
 
         if async_op:
+            send_work._accel_device_index = self._capture_caller_accel_device(
+                object if isinstance(object, torch.Tensor) else None
+            )
             self._enqueue_async_work(
                 "_send_work_queues", "send", send_work, send_comm_id, send_event
             )
@@ -2504,6 +2530,7 @@ class Connection:
         self._watch_work(recv_work, "recv", recv_comm_id, is_async=async_op)
 
         if async_op:
+            recv_work._accel_device_index = self._capture_caller_accel_device()
             self._enqueue_async_work(
                 "_recv_work_queues", "recv", recv_work, recv_comm_id, None
             )
@@ -2556,6 +2583,7 @@ class Connection:
             send_event.record()
 
         if async_op:
+            send_work._accel_device_index = self._capture_caller_accel_device(tensor)
             self._enqueue_async_work(
                 "_send_work_queues", "send", send_work, send_comm_id, send_event
             )
@@ -2603,6 +2631,7 @@ class Connection:
         self._watch_work(recv_work, "recv", recv_comm_id, is_async=async_op)
 
         if async_op:
+            recv_work._accel_device_index = self._capture_caller_accel_device(tensor)
             self._enqueue_async_work(
                 "_recv_work_queues", "recv", recv_work, recv_comm_id, None
             )

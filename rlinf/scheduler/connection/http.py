@@ -126,39 +126,94 @@ class HTTPServer:
     WS_STREAM_PATH: ClassVar[str] = "/__rlinf_stream__"
     WS_CLOSE_TIMEOUT_S: ClassVar[float] = 0.5
     BYTES_TAG: ClassVar[str] = "__rlinf_bytes_b64__"
+    TENSOR_TAG: ClassVar[str] = "__rlinf_tensor__"
+    NDARRAY_TAG: ClassVar[str] = "__rlinf_ndarray__"
+    TUPLE_TAG: ClassVar[str] = "__rlinf_tuple__"
     JSON_TAGGED_HEADER: ClassVar[str] = "X-RLinf-JSON-Tagged"
     RPC_ERROR_HEADER: ClassVar[str] = "X-RLinf-RPC-Error"
     _server_counter: ClassVar[itertools.count] = itertools.count(1)
 
     @classmethod
-    def to_json_compatible(cls, obj: Any, *, tag_bytes: bool = False) -> Any:
-        """Convert tensors, arrays, and raw bytes into plain JSON-serializable values.
+    def to_json_compatible(
+        cls,
+        obj: Any,
+        *,
+        tag_bytes: bool = False,
+        tag_tensors: bool = False,
+    ) -> Any:
+        """Convert tensors, arrays, and raw bytes into JSON-serializable values.
 
         When ``tag_bytes=True``, raw byte payloads are wrapped in a single-key
-        tagged object so :meth:`from_json_compatible` restores them losslessly.
+        tagged object. When ``tag_tensors=True``, ``torch.Tensor``,
+        ``np.ndarray``, and ``tuple`` values are also tagged so RLinf clients
+        restore exact dtypes, shapes, and container types losslessly while
+        external plain-JSON peers continue receiving standard JSON.
         """
         if obj is None or isinstance(obj, (bool, int, float, str)):
             return obj
         if isinstance(obj, np.generic):
             return obj.item()
         if isinstance(obj, torch.Tensor):
+            if tag_tensors:
+                t = obj.detach().cpu().contiguous()
+                dtype_name = BinaryFrameCodec.dtype_to_wire_name(t.dtype)
+                if t.numel() == 0:
+                    raw_b = b""
+                else:
+                    _, mv = BinaryFrameCodec.tensor_to_byte_view(t)
+                    raw_b = bytes(mv)
+                return {
+                    cls.TENSOR_TAG: {
+                        "dtype": dtype_name,
+                        "shape": list(t.shape),
+                        "data": base64.b64encode(raw_b).decode("ascii"),
+                    }
+                }
             return obj.detach().cpu().tolist()
         if isinstance(obj, np.ndarray):
+            if tag_tensors and not obj.dtype.hasobject:
+                orig_shape = list(obj.shape)
+                arr = np.ascontiguousarray(obj)
+                raw_b = (
+                    b""
+                    if arr.nbytes == 0
+                    else bytes(memoryview(arr.reshape(-1)).cast("B"))
+                )
+                return {
+                    cls.NDARRAY_TAG: {
+                        "dtype": BinaryFrameCodec._encode_numpy_dtype(obj.dtype),
+                        "shape": orig_shape,
+                        "data": base64.b64encode(raw_b).decode("ascii"),
+                    }
+                }
             return obj.tolist()
         if isinstance(obj, (bytes, bytearray, memoryview)):
             encoded = base64.b64encode(bytes(obj)).decode("ascii")
             return {cls.BYTES_TAG: encoded} if tag_bytes else encoded
         if isinstance(obj, dict):
             return {
-                str(k): cls.to_json_compatible(v, tag_bytes=tag_bytes)
+                str(k): cls.to_json_compatible(
+                    v, tag_bytes=tag_bytes, tag_tensors=tag_tensors
+                )
                 for k, v in obj.items()
             }
-        if isinstance(obj, (list, tuple)):
-            return [cls.to_json_compatible(v, tag_bytes=tag_bytes) for v in obj]
+        if isinstance(obj, tuple):
+            items = [
+                cls.to_json_compatible(v, tag_bytes=tag_bytes, tag_tensors=tag_tensors)
+                for v in obj
+            ]
+            return {cls.TUPLE_TAG: items} if tag_tensors else items
+        if isinstance(obj, list):
+            return [
+                cls.to_json_compatible(v, tag_bytes=tag_bytes, tag_tensors=tag_tensors)
+                for v in obj
+            ]
         if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
             return {
                 f.name: cls.to_json_compatible(
-                    getattr(obj, f.name), tag_bytes=tag_bytes
+                    getattr(obj, f.name),
+                    tag_bytes=tag_bytes,
+                    tag_tensors=tag_tensors,
                 )
                 for f in dataclasses.fields(obj)
             }
@@ -166,14 +221,34 @@ class HTTPServer:
 
     @classmethod
     def from_json_compatible(cls, obj: Any) -> Any:
-        """Decode tagged binary markers produced by :meth:`to_json_compatible`."""
+        """Decode tagged binary, tensor, ndarray, and tuple markers from JSON."""
         if isinstance(obj, dict):
-            if (
-                len(obj) == 1
-                and cls.BYTES_TAG in obj
-                and isinstance(obj[cls.BYTES_TAG], str)
-            ):
-                return base64.b64decode(obj[cls.BYTES_TAG])
+            if len(obj) == 1:
+                if cls.BYTES_TAG in obj and isinstance(obj[cls.BYTES_TAG], str):
+                    return base64.b64decode(obj[cls.BYTES_TAG])
+                if cls.TENSOR_TAG in obj and isinstance(obj[cls.TENSOR_TAG], dict):
+                    desc = obj[cls.TENSOR_TAG]
+                    dtype = BinaryFrameCodec.wire_name_to_dtype(str(desc["dtype"]))
+                    shape = tuple(int(d) for d in desc["shape"])
+                    raw = base64.b64decode(str(desc["data"]))
+                    if not raw:
+                        return torch.empty(shape, dtype=dtype)
+                    buf = bytearray(raw)
+                    return BinaryFrameCodec.tensor_from_buffer(
+                        buf, dtype=dtype, shape=shape, offset=0, nbytes=len(buf)
+                    )
+                if cls.NDARRAY_TAG in obj and isinstance(obj[cls.NDARRAY_TAG], dict):
+                    desc = obj[cls.NDARRAY_TAG]
+                    dtype = BinaryFrameCodec._decode_numpy_dtype(desc["dtype"])
+                    shape = tuple(int(d) for d in desc["shape"])
+                    raw = base64.b64decode(str(desc["data"]))
+                    if not raw:
+                        return np.empty(shape, dtype=dtype)
+                    return np.frombuffer(bytearray(raw), dtype=dtype).reshape(shape)
+                if cls.TUPLE_TAG in obj and isinstance(obj[cls.TUPLE_TAG], list):
+                    return tuple(
+                        cls.from_json_compatible(v) for v in obj[cls.TUPLE_TAG]
+                    )
             return {k: cls.from_json_compatible(v) for k, v in obj.items()}
         if isinstance(obj, list):
             return [cls.from_json_compatible(v) for v in obj]
@@ -323,6 +398,8 @@ class HTTPServer:
 
     def _build_local_peer_spec(self, advertised_ip: str) -> PeerSpec:
         accel_type, _ = AccelPlane.detect_host_ccl()
+        if accel_type != AcceleratorType.NO_ACCEL:
+            AccelPlane.apply_default_ccl_env()
         if not AccelPlane.accelerator_available() or (
             self._local_device is not None and self._local_device.type == "cpu"
         ):
@@ -696,7 +773,9 @@ class HTTPServer:
 
             if not is_frame:
                 return web.json_response(
-                    self.to_json_compatible(result, tag_bytes=tagged_json)
+                    self.to_json_compatible(
+                        result, tag_bytes=tagged_json, tag_tensors=tagged_json
+                    )
                 )
 
             with self._codec.encode_frame(
@@ -1220,6 +1299,8 @@ class HTTPClient:
 
     def _build_client_peer_spec(self) -> PeerSpec:
         accel_type, _ = AccelPlane.detect_host_ccl()
+        if accel_type != AcceleratorType.NO_ACCEL:
+            AccelPlane.apply_default_ccl_env()
         if not AccelPlane.accelerator_available() or (
             self._local_device is not None and self._local_device.type == "cpu"
         ):

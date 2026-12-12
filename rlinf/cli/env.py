@@ -176,6 +176,18 @@ class EnvCLI:
             help="Optional root directory for isolated envs and runtimes.",
         )
         p_serve.add_argument(
+            "--shard-index",
+            type=int,
+            default=0,
+            help="Zero-based shard/stage index when serving multi-worker or multi-stage configs (default: 0).",
+        )
+        p_serve.add_argument(
+            "--num-shards",
+            type=int,
+            default=None,
+            help="Total number of env shards (defaults to env world_size * pipeline_stage_num).",
+        )
+        p_serve.add_argument(
             "--venv",
             type=Path,
             help="RLinf core virtual environment used to run serve.",
@@ -367,6 +379,8 @@ class EnvCLI:
                     host=args.host,
                     port=args.port,
                     dir_override=args.env_dir,
+                    shard_index=args.shard_index,
+                    num_shards=args.num_shards,
                     compression=args.compression,
                     overrides=args.overrides,
                 )

@@ -108,7 +108,19 @@
 多 Worker 与多 Stage 配置
 -------------------------
 
-配置了多个环境 worker 或 pipeline stage（\ ``world_size * pipeline_stage_num > 1``\ ）时，将 ``env.train.endpoint`` 设为 YAML 列表，按 stage 顺序填写各阶段地址。
+配置了多个环境 worker 或 pipeline stage（\ ``world_size * pipeline_stage_num > 1``\ ）时，使用 ``--shard-index``\ （以及可选的 ``--num-shards``\ ）按分片拉起对应的环境服务，使每个服务自动切分单阶段 ``num_envs`` 与随机种子偏移，再将各阶段地址按顺序写入 ``env.train.endpoint`` 列表：
+
+.. code-block:: bash
+
+   rlinf env serve \
+     --config examples/embodiment/config/maniskill_ppo_mlp.yaml \
+     --shard-index 0 --num-shards 2 --port 19190 \
+     rollout.pipeline_stage_num=2
+
+   rlinf env serve \
+     --config examples/embodiment/config/maniskill_ppo_mlp.yaml \
+     --shard-index 1 --num-shards 2 --port 19191 \
+     rollout.pipeline_stage_num=2
 
 .. warning::
 

@@ -189,6 +189,7 @@ class AsyncFuncWork(AsyncWork):
         self._settle_lock = threading.Lock()
         self._settled = False
         self._wq_traced = False
+        self._accel_device_index: Optional[int] = None
         self._result = None
         self._next_work = None
         self._cuda_event = None

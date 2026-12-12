@@ -14,7 +14,7 @@ At a Glance
      - Extension Point
      - Role
    * - Custom environment
-     - ``@register_env`` or ``rlinf.envs`` entry point
+     - ``@EnvRegistry.register`` or ``rlinf.envs`` entry point
      - Declares mode, runtime, and loader for ``EnvPool`` and ``EnvWorker``
    * - Isolation runtime driver
      - ``@RuntimeRegistry.register`` + ``RuntimeDriver``
@@ -29,7 +29,7 @@ At a Glance
 1. Register a Custom Environment
 --------------------------------
 
-You can register environments from your own package through three discovery paths: an in-process decorator (``@register_env``), a Python package entry point under ``[project.entry-points."rlinf.envs"]``, or a local module exported through ``RLINF_EXT_MODULE``.
+You can register environments from your own package through three discovery paths: an in-process decorator (``@EnvRegistry.register``), a Python package entry point under ``[project.entry-points."rlinf.envs"]``, or a local module exported through ``RLINF_EXT_MODULE``.
 
 Interfaces to Implement
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -41,15 +41,15 @@ Interfaces to Implement
    * - Contract
      - Required
      - Role
-   * - ``EnvManifest`` / ``@register_env``
+   * - ``EnvManifest`` / ``@EnvRegistry.register``
      - Yes
-     - Declares ``mode`` (``"vector"`` or ``"session"``), ``runtime``, and ``loader``
+     - Declares ``mode`` (``"vector"`` or ``"session"``), ``runtime``, ``loader``, and optional ``action_preparer``
    * - ``reset()`` and ``step(actions)``
      - Yes (vector mode)
      - Batched environment reset and step matching ``num_envs``
    * - ``chunk_step(actions)``
      - Optional
-     - Multi-step action-chunk stepping used by embodied training workers
+     - Multi-step action-chunk stepping used by embodied training workers (falls back to sequential ``step()`` calls when omitted)
 
 Implementation Example
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -59,10 +59,10 @@ Save this module as ``my_env_plugin.py`` in your own repository:
 .. code-block:: python
 
    import torch
-   from rlinf.envs import register_env
+   from rlinf.envs import EnvRegistry
 
 
-   @register_env("counter_vec", mode="vector", runtime="venv")
+   @EnvRegistry.register("counter_vec", mode="vector", runtime="venv")
    class CounterVecEnv:
        """Minimal vectorized environment running on CPU."""
 
@@ -175,7 +175,9 @@ Implementation Example
 
        @classmethod
        def probe(cls) -> RuntimeCapabilities:
-           return RuntimeCapabilities(available=True, supports_fork=True)
+           return RuntimeCapabilities(
+               isolation="none", available=True, supports_fork=True
+           )
 
        async def spawn(
            self, manifest: EnvManifest, lease: LeaseSpec

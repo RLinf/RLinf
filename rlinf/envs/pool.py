@@ -18,6 +18,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
+import pickle
+import struct
+import subprocess
+import sys
 import threading
 import uuid
 from collections import deque
@@ -25,6 +30,8 @@ from collections.abc import Awaitable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
+
+import torch
 
 from rlinf.scheduler import (
     BinaryFrameCodec,
@@ -46,6 +53,261 @@ from .runtime import (
 from .session import EnvSession, StepResult
 
 logger = get_logger()
+
+
+class _SubprocessVectorEnv:
+    """Isolated-venv proxy executing a ``mode="vector"`` env in its slot Python.
+
+    Communicates over dedicated pipe file descriptors (leaving stdout/stderr
+    untouched for simulator output) using length-prefixed pickle frames so
+    installed packages in ``<dir>/envs/<name>`` do not need to exist in the
+    caller's interpreter.
+    """
+
+    _HEADER = struct.Struct("!Q")
+    _WORKER_SCRIPT = (
+        "import importlib, importlib.util, os, pickle, struct, sys\n"
+        "HDR = struct.Struct('!Q')\n"
+        "r_fd, w_fd = int(sys.argv[1]), int(sys.argv[2])\n"
+        "r_f = os.fdopen(r_fd, 'rb', buffering=0)\n"
+        "w_f = os.fdopen(w_fd, 'wb', buffering=0)\n"
+        "def _read_exact(n):\n"
+        "    buf = bytearray()\n"
+        "    while len(buf) < n:\n"
+        "        chunk = r_f.read(n - len(buf))\n"
+        "        if not chunk:\n"
+        "            return None\n"
+        "        buf.extend(chunk)\n"
+        "    return bytes(buf)\n"
+        "def _recv():\n"
+        "    hdr = _read_exact(HDR.size)\n"
+        "    if hdr is None:\n"
+        "        return None\n"
+        "    (size,) = HDR.unpack(hdr)\n"
+        "    body = _read_exact(size)\n"
+        "    return None if body is None else pickle.loads(body)\n"
+        "def _send(obj):\n"
+        "    data = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)\n"
+        "    w_f.write(HDR.pack(len(data)) + data)\n"
+        "env = None\n"
+        "try:\n"
+        "    while True:\n"
+        "        req = _recv()\n"
+        "        if req is None:\n"
+        "            break\n"
+        "        op = req[0]\n"
+        "        if op == 'close':\n"
+        "            if env is not None and callable(getattr(env, 'close', None)):\n"
+        "                env.close()\n"
+        "            _send(('ok', None))\n"
+        "            break\n"
+        "        try:\n"
+        "            if op == 'init':\n"
+        "                _, loader_spec, num_envs, env_cfg = req\n"
+        "                mod_name, attr_name = loader_spec.split(':', 1)\n"
+        "                loader = getattr(importlib.import_module(mod_name), attr_name)\n"
+        "                env = loader(num_envs=num_envs, **env_cfg)\n"
+        "                _send(('ok', {\n"
+        "                    'has_chunk_step': callable(getattr(env, 'chunk_step', None)),\n"
+        "                    'has_torch': importlib.util.find_spec('torch') is not None,\n"
+        "                    'has_numpy': importlib.util.find_spec('numpy') is not None,\n"
+        "                }))\n"
+        "            elif op == 'reset':\n"
+        "                _, args, kwargs = req\n"
+        "                _send(('ok', env.reset(*args, **kwargs)))\n"
+        "            elif op == 'step':\n"
+        "                _send(('ok', env.step(req[1])))\n"
+        "            elif op == 'chunk_step':\n"
+        "                _send(('ok', env.chunk_step(req[1])))\n"
+        "            elif op == 'call_opt':\n"
+        "                fn = getattr(env, req[1], None)\n"
+        "                _send(('ok', fn() if callable(fn) else None))\n"
+        "            elif op == 'get_attr':\n"
+        "                _send(('ok', getattr(env, req[1], req[2])))\n"
+        "            elif op == 'set_attr':\n"
+        "                setattr(env, req[1], req[2])\n"
+        "                _send(('ok', None))\n"
+        "            else:\n"
+        "                _send(('err', ('ValueError', f'Unknown vector worker op {op!r}')))\n"
+        "        except Exception as exc:\n"
+        "            _send(('err', (type(exc).__name__, str(exc))))\n"
+        "finally:\n"
+        "    try:\n"
+        "        r_f.close()\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    try:\n"
+        "        w_f.close()\n"
+        "    except Exception:\n"
+        "        pass\n"
+    )
+
+    def __init__(
+        self,
+        *,
+        python_executable: Path,
+        loader_spec: str,
+        num_envs: int,
+        env_cfg: dict[str, Any],
+        env_vars: dict[str, str] | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._closed = False
+        self._has_chunk_step = False
+        self._child_has_torch = True
+        self._child_has_numpy = True
+        p_to_c_r, p_to_c_w = os.pipe()
+        c_to_p_r, c_to_p_w = os.pipe()
+        merged_env = dict(os.environ)
+        bin_dir = os.path.dirname(os.path.abspath(str(python_executable)))
+        merged_env["PATH"] = f"{bin_dir}:{merged_env.get('PATH', '')}"
+        if env_vars:
+            merged_env.update(env_vars)
+        try:
+            self._proc = subprocess.Popen(
+                [
+                    str(python_executable),
+                    "-c",
+                    self._WORKER_SCRIPT,
+                    str(p_to_c_r),
+                    str(c_to_p_w),
+                ],
+                pass_fds=(p_to_c_r, c_to_p_w),
+                env=merged_env,
+            )
+        except BaseException:
+            for fd in (p_to_c_r, p_to_c_w, c_to_p_r, c_to_p_w):
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            raise
+        os.close(p_to_c_r)
+        os.close(c_to_p_w)
+        self._w_file = os.fdopen(p_to_c_w, "wb", buffering=0)
+        self._r_file = os.fdopen(c_to_p_r, "rb", buffering=0)
+        try:
+            info = self._rpc(("init", loader_spec, num_envs, dict(env_cfg)))
+            if isinstance(info, dict):
+                self._has_chunk_step = bool(info.get("has_chunk_step"))
+                self._child_has_torch = bool(info.get("has_torch", True))
+                self._child_has_numpy = bool(info.get("has_numpy", True))
+        except BaseException:
+            self.close()
+            raise
+
+    def _prepare_outbound(self, obj: Any) -> Any:
+        if self._child_has_torch and self._child_has_numpy:
+            return obj
+        if isinstance(obj, torch.Tensor):
+            if not self._child_has_torch:
+                cpu_t = obj.detach().cpu()
+                return cpu_t.numpy() if self._child_has_numpy else cpu_t.tolist()
+            return obj
+        if not self._child_has_numpy:
+            import numpy as np
+
+            if isinstance(obj, np.ndarray):
+                return obj.tolist()
+            if isinstance(obj, np.generic):
+                return obj.item()
+        if isinstance(obj, dict):
+            return {k: self._prepare_outbound(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [self._prepare_outbound(v) for v in obj]
+        if isinstance(obj, tuple):
+            return tuple(self._prepare_outbound(v) for v in obj)
+        return obj
+
+    def _read_exact(self, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self._r_file.read(n - len(buf))
+            if not chunk:
+                rc = self._proc.poll()
+                raise RuntimeError(
+                    f"Isolated vector environment subprocess exited unexpectedly (rc={rc})."
+                )
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _rpc(self, payload: Any) -> Any:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Isolated vector environment has been closed.")
+            raw = pickle.dumps(
+                self._prepare_outbound(payload), protocol=pickle.HIGHEST_PROTOCOL
+            )
+            self._w_file.write(self._HEADER.pack(len(raw)) + raw)
+            (size,) = self._HEADER.unpack(self._read_exact(self._HEADER.size))
+            status, value = pickle.loads(self._read_exact(size))
+            if status == "ok":
+                return value
+            exc_name, exc_msg = value
+            if exc_name == "NotImplementedError":
+                raise NotImplementedError(exc_msg)
+            if exc_name == "ValueError":
+                raise ValueError(exc_msg)
+            if exc_name == "ModuleNotFoundError":
+                raise ModuleNotFoundError(exc_msg)
+            raise RuntimeError(f"{exc_name}: {exc_msg}")
+
+    def reset(self, *args: Any, **kwargs: Any) -> Any:
+        return self._rpc(("reset", args, kwargs))
+
+    def step(self, actions: Any) -> Any:
+        return self._rpc(("step", actions))
+
+    @property
+    def has_chunk_step(self) -> bool:
+        return self._has_chunk_step
+
+    def chunk_step(self, chunk_actions: Any) -> Any:
+        if not self._has_chunk_step:
+            raise NotImplementedError(
+                "Isolated vector environment does not implement chunk_step()."
+            )
+        return self._rpc(("chunk_step", chunk_actions))
+
+    def update_reset_state_ids(self) -> None:
+        self._rpc(("call_opt", "update_reset_state_ids"))
+
+    def offload(self) -> None:
+        self._rpc(("call_opt", "offload"))
+
+    def onload(self) -> None:
+        self._rpc(("call_opt", "onload"))
+
+    @property
+    def is_start(self) -> bool:
+        return bool(self._rpc(("get_attr", "is_start", True)))
+
+    @is_start.setter
+    def is_start(self, value: bool) -> None:
+        self._rpc(("set_attr", "is_start", bool(value)))
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            with contextlib.suppress(Exception):
+                raw = pickle.dumps(("close",), protocol=pickle.HIGHEST_PROTOCOL)
+                self._w_file.write(self._HEADER.pack(len(raw)) + raw)
+                (size,) = self._HEADER.unpack(self._read_exact(self._HEADER.size))
+                pickle.loads(self._read_exact(size))
+            with contextlib.suppress(Exception):
+                self._w_file.close()
+            with contextlib.suppress(Exception):
+                self._r_file.close()
+        if self._proc.poll() is None:
+            try:
+                self._proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait(timeout=2.0)
 
 
 class EnvPool:
@@ -93,11 +355,13 @@ class EnvPool:
         self.name = name
         self.num_envs = num_envs
         self.runtime_override = runtime
-        self.dir = Path(dir)
+        self.dir = Path(dir).expanduser().resolve()
         self.endpoint = endpoint.rstrip("/") if endpoint else None
         self._cluster = cluster
         self._placement = placement
-        self.scratch_dir = Path(scratch_dir) if scratch_dir else None
+        self.scratch_dir = (
+            Path(scratch_dir).expanduser().resolve() if scratch_dir else None
+        )
         self._raw_env_cfg = env_cfg
         self.env_cfg = self._normalize_env_cfg(env_cfg)
         self._seed_offset = seed_offset
@@ -219,6 +483,35 @@ class EnvPool:
             worker_info=self._worker_info,
         )
 
+    def _resolve_isolated_vector_python(self, manifest: EnvManifest) -> Path | None:
+        """Return the installed slot venv interpreter if distinct from this process."""
+        candidate = self.dir / "envs" / manifest.name / "bin" / "python"
+        if not candidate.is_file():
+            return None
+        if os.path.abspath(str(candidate)) == os.path.abspath(sys.executable):
+            return None
+        return candidate
+
+    def _build_vector_env_from_manifest(self, manifest: EnvManifest) -> Any | None:
+        """Instantiate a local vector env, using the installed venv when isolated."""
+        if manifest.loader is not None:
+            isolated_py = (
+                self._resolve_isolated_vector_python(manifest)
+                if isinstance(manifest.loader, str)
+                else None
+            )
+            if isolated_py is not None:
+                return _SubprocessVectorEnv(
+                    python_executable=isolated_py,
+                    loader_spec=manifest.loader,
+                    num_envs=self.num_envs,
+                    env_cfg=self.env_cfg,
+                    env_vars=manifest.env_vars,
+                )
+            loader = manifest.resolve_loader()
+            return loader(num_envs=self.num_envs, **self.env_cfg)
+        return self._build_builtin_vector_env()
+
     def _try_start_local_vector_sync(self) -> bool:
         """Initialize a local vector environment directly on the calling thread.
 
@@ -234,13 +527,9 @@ class EnvPool:
         if manifest.mode != "vector":
             return False
 
-        if manifest.loader is not None:
-            loader = manifest.resolve_loader()
-            vec_env = loader(num_envs=self.num_envs, **self.env_cfg)
-        else:
-            vec_env = self._build_builtin_vector_env()
-            if vec_env is None:
-                return False
+        vec_env = self._build_vector_env_from_manifest(manifest)
+        if vec_env is None:
+            return False
 
         self._manifest = manifest
         self._vec_env = vec_env
@@ -304,9 +593,38 @@ class EnvPool:
             self._available_permits = self.num_envs
 
             if self.endpoint is not None:
-                self._http_client = HTTPClient(
+                client = HTTPClient(
                     self.endpoint, codec=self._codec, transport=self._transport
                 )
+                try:
+                    health = await client.get_json("/health")
+                    if isinstance(health, dict):
+                        srv_env = health.get("env")
+                        if srv_env is not None and str(srv_env) != self.name:
+                            raise ValueError(
+                                f"Env endpoint {self.endpoint!r} serves environment "
+                                f"{srv_env!r}, expected {self.name!r}."
+                            )
+                        srv_num_envs = health.get("num_envs")
+                        srv_mode = health.get("mode")
+                        if srv_num_envs is not None:
+                            srv_n = int(srv_num_envs)
+                            if srv_mode == "vector" and srv_n != self.num_envs:
+                                raise ValueError(
+                                    f"Env endpoint {self.endpoint!r} serves {srv_n} "
+                                    f"vectorized environments for {self.name!r}, "
+                                    f"expected {self.num_envs}."
+                                )
+                            if srv_mode != "vector" and srv_n < self.num_envs:
+                                raise ValueError(
+                                    f"Env endpoint {self.endpoint!r} has capacity "
+                                    f"{srv_n} for {self.name!r}, smaller than "
+                                    f"requested num_envs={self.num_envs}."
+                                )
+                except BaseException:
+                    await client.close()
+                    raise
+                self._http_client = client
                 if self._heartbeat_interval_s > 0:
                     self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
                 self._started = True
@@ -336,20 +654,17 @@ class EnvPool:
             manifest = EnvRegistry.get(self.name, env_dir=self.dir)
             self._manifest = manifest
             if manifest.mode == "vector":
-                if manifest.loader is not None:
-                    loader = manifest.resolve_loader()
-                    self._vec_env = loader(num_envs=self.num_envs, **self.env_cfg)
-                    self._started = True
-                    return
-                builtin_env = self._build_builtin_vector_env()
-                if builtin_env is not None:
-                    self._vec_env = builtin_env
+                vec_env = self._build_vector_env_from_manifest(manifest)
+                if vec_env is not None:
+                    self._vec_env = vec_env
                     self._started = True
                     return
 
-            driver_cls = RuntimeRegistry.resolve(
-                manifest, override=self.runtime_override
+            effective_runtime = (
+                self.runtime_override
+                or EnvRegistry.get_installed_runtime(self.name, env_dir=self.dir)
             )
+            driver_cls = RuntimeRegistry.resolve(manifest, override=effective_runtime)
             self._driver = driver_cls()
             if self.warm_size > 0:
                 try:
@@ -980,11 +1295,61 @@ class EnvPool:
             *(sess.step(act) for sess, act in zip(self._batch_sessions, actions))
         )
 
+    def _run_local_vec_chunk_step(self, chunk_actions: Any) -> Any:
+        """Execute a chunk on ``self._vec_env``, falling back to sequential ``step()``."""
+        assert self._vec_env is not None
+        if isinstance(self._vec_env, _SubprocessVectorEnv):
+            if self._vec_env.has_chunk_step:
+                return self._vec_env.chunk_step(chunk_actions)
+        elif callable(getattr(self._vec_env, "chunk_step", None)):
+            return self._vec_env.chunk_step(chunk_actions)
+
+        raw_actions = (
+            chunk_actions["actions"]
+            if isinstance(chunk_actions, dict) and "actions" in chunk_actions
+            else chunk_actions
+        )
+        if isinstance(raw_actions, torch.Tensor):
+            num_chunks = int(raw_actions.shape[1])
+            step_iter = [raw_actions[:, i] for i in range(num_chunks)]
+        elif hasattr(raw_actions, "shape") and len(raw_actions.shape) >= 2:
+            num_chunks = int(raw_actions.shape[1])
+            step_iter = [raw_actions[:, i] for i in range(num_chunks)]
+        else:
+            step_iter = list(raw_actions)
+
+        obs_list: list[Any] = []
+        rewards: list[torch.Tensor] = []
+        terminations: list[torch.Tensor] = []
+        truncations: list[torch.Tensor] = []
+        infos_list: list[Any] = []
+        for step_act in step_iter:
+            res = self._vec_env.step(step_act)
+            if not (isinstance(res, tuple) and len(res) == 5):
+                raise TypeError(
+                    f"Default chunk_step expects vec_env.step() to return a 5-tuple "
+                    f"(obs, reward, terminated, truncated, info), got {type(res).__name__}."
+                )
+            obs, rew, term, trunc, info = res
+            obs_list.append(obs)
+            rewards.append(torch.as_tensor(rew))
+            terminations.append(torch.as_tensor(term, dtype=torch.bool))
+            truncations.append(torch.as_tensor(trunc, dtype=torch.bool))
+            infos_list.append(info)
+        return (
+            obs_list,
+            torch.stack(rewards, dim=1),
+            torch.stack(terminations, dim=1),
+            torch.stack(truncations, dim=1),
+            infos_list,
+        )
+
     async def chunk_step(self, chunk_actions: Any) -> Any:
         """Execute a multi-step action chunk on a vectorized embodied environment."""
         await self.start()
         self._paused = False
         if self._http_client is not None:
+            self._remote_batch_active = True
             return await self._http_client.post_frame(
                 "/chunk_step",
                 {
@@ -994,10 +1359,8 @@ class EnvPool:
             )
         if self._ray_backend is not None:
             return await self._ray_backend.chunk_step(chunk_actions)
-        if self._vec_env is not None and callable(
-            getattr(self._vec_env, "chunk_step", None)
-        ):
-            return self._vec_env.chunk_step(chunk_actions)
+        if self._vec_env is not None:
+            return self._run_local_vec_chunk_step(chunk_actions)
         raise NotImplementedError(
             f"EnvPool {self.name!r} does not implement chunk_step()."
         )
@@ -1006,6 +1369,7 @@ class EnvPool:
         """Advance reset-state sampling on embodied environments."""
         await self.start()
         if self._http_client is not None:
+            self._remote_batch_active = True
             await self._http_client.post_json(
                 "/update_reset_state_ids", {"client_id": self._client_id}
             )
@@ -1022,6 +1386,7 @@ class EnvPool:
         """Set ``is_start`` flag on embodied environments for rollout boundaries."""
         await self.start()
         if self._http_client is not None:
+            self._remote_batch_active = True
             await self._http_client.post_json(
                 "/set_is_start",
                 {"client_id": self._client_id, "value": bool(value)},
@@ -1343,7 +1708,7 @@ class SyncEnvPool:
     def chunk_step(self, chunk_actions: Any) -> Any:
         if self._direct_local and self._pool._vec_env is not None:
             self._pool._paused = False
-            return self._pool._vec_env.chunk_step(chunk_actions)
+            return self._pool._run_local_vec_chunk_step(chunk_actions)
         return self._run(self._pool.chunk_step(chunk_actions))
 
     def update_reset_state_ids(self) -> None:

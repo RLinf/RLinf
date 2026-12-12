@@ -602,26 +602,25 @@ def test_standalone_env_server_single_yaml_zero_pickle_and_reap(tmp_path):
                 await client_pool.set_is_start(True)
                 assert getattr(server.pool._vec_env, "reset_state_updates", 0) == 1
 
-                # SyncEnvPool must work safely even when invoked from inside an
-                # already-running asyncio event loop (e.g. inside a Ray Worker).
-                # Here we exercise SyncEnvPool from a thread with its own running
-                # event loop (so it does not block the in-process server's loop).
-                def _run_sync_inside_running_loop() -> None:
-                    async def _nested() -> None:
-                        with EnvPool(
-                            "unit_served_vec", num_envs=4, endpoint=server.url
-                        ).sync() as nested_sync:
-                            nested_sync.is_start = True
-                            n_obs_list, n_rew, _, _, _ = nested_sync.chunk_step(
-                                torch.ones((4, 1, 5), dtype=torch.float32)
-                            )
-                            assert len(n_obs_list) == 1
-                            assert n_rew.shape == (4, 1)
-                            nested_sync.update_reset_state_ids()
+            # SyncEnvPool must work safely even when invoked from inside an
+            # already-running asyncio event loop (e.g. inside a Ray Worker),
+            # after the previous exclusive batch client has released the server.
+            def _run_sync_inside_running_loop() -> None:
+                async def _nested() -> None:
+                    with EnvPool(
+                        "unit_served_vec", num_envs=4, endpoint=server.url
+                    ).sync() as nested_sync:
+                        nested_sync.is_start = True
+                        n_obs_list, n_rew, _, _, _ = nested_sync.chunk_step(
+                            torch.ones((4, 1, 5), dtype=torch.float32)
+                        )
+                        assert len(n_obs_list) == 1
+                        assert n_rew.shape == (4, 1)
+                        nested_sync.update_reset_state_ids()
 
-                    asyncio.run(_nested())
+                asyncio.run(_nested())
 
-                await asyncio.to_thread(_run_sync_inside_running_loop)
+            await asyncio.to_thread(_run_sync_inside_running_loop)
 
         # 2. Served session pool with remote exec/put_file/get_file/fork and automatic background reaping
         sandbox_pool = EnvPool(
@@ -1554,8 +1553,6 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
         validate_env_runtime_cfg(
             OmegaConf.create({"env": {"transport_compression": "bogus"}})
         )
-    with pytest.raises(ValueError, match="transport"):
-        validate_env_runtime_cfg(OmegaConf.create({"env": {"transport": "bogus"}}))
     with pytest.raises(ValueError, match="HTTP/HTTPS"):
         validate_env_runtime_cfg(
             OmegaConf.create({"env": {"train": {"endpoint": "ftp://bad:1234"}}})
@@ -1607,10 +1604,14 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
 
     with pytest.raises(ValueError, match="non-empty list"):
         validate_env_runtime_cfg(OmegaConf.create({"env": {"train": {"endpoint": []}}}))
-    with pytest.raises(ValueError, match="transport"):
+    with pytest.raises(ValueError, match="transport_compression"):
         validate_env_runtime_cfg(
             OmegaConf.create(
-                {"env": {"train": {"envs": {"sim_a": {"transport": "bogus"}}}}}
+                {
+                    "env": {
+                        "train": {"envs": {"sim_a": {"transport_compression": "bogus"}}}
+                    }
+                }
             )
         )
 
@@ -1620,7 +1621,7 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
         "  train:\n"
         "    name: python_sandbox\n"
         "    num_envs: 2\n"
-        "    transport: http-json\n"
+        "    transport_compression: lz4\n"
         "    endpoint:\n"
         "      - http://127.0.0.1:9101\n"
         "      - http://127.0.0.1:9102\n",
@@ -1628,7 +1629,7 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
     )
     serve_cfg = EnvServeConfig.from_yaml(list_ep_yaml, mode="train")
     assert serve_cfg.port == 9101
-    assert "transport" not in serve_cfg.env_cfg
+    assert "transport_compression" not in serve_cfg.env_cfg
 
     empty_ep_yaml = tmp_path / "empty_ep.yaml"
     empty_ep_yaml.write_text(
@@ -1820,3 +1821,349 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
             await cli_b.close()
 
     asyncio.run(_check_server_stop_wakes_blocked_acquire())
+
+
+def test_env_server_exclusive_batch_ownership_and_shard_validation(tmp_path):
+    """F5 & F6: Exclusive batch ownership (409 on conflict) and shard sizing/endpoint validation."""
+    from rlinf.scheduler import RPCError, TransportError
+
+    @EnvRegistry.register(
+        "unit_counter_owned", mode="vector", runtime="venv", force=True
+    )
+    class _CounterOwnedEnv:
+        def __init__(self, num_envs: int = 1, **_kw):
+            self.num_envs = num_envs
+            self.count = torch.zeros(num_envs, dtype=torch.float32)
+            self.is_start = True
+
+        def reset(self, seed=None):
+            del seed
+            self.count.zero_()
+            return {"count": self.count.clone()}, {}
+
+        def step(self, actions):
+            self.count += torch.as_tensor(actions, dtype=torch.float32)
+            done = torch.zeros(self.num_envs, dtype=torch.bool)
+            return (
+                {"count": self.count.clone()},
+                self.count.clone(),
+                done,
+                done.clone(),
+                {},
+            )
+
+        def update_reset_state_ids(self):
+            return None
+
+    async def _run() -> None:
+        pool = EnvPool("unit_counter_owned", num_envs=2)
+        srv = EnvServer(pool, host="127.0.0.1", port=0, lease_ttl_s=60.0)
+        async with srv:
+            # F6: Mismatched num_envs or env name must be rejected on start().
+            with pytest.raises(ValueError, match="expected 1"):
+                async with EnvPool("unit_counter_owned", num_envs=1, endpoint=srv.url):
+                    pass
+            with pytest.raises(ValueError, match="serves environment"):
+                async with EnvPool("other_env_name", num_envs=2, endpoint=srv.url):
+                    pass
+
+            # F5: Client A owns the batch exclusively; Client B gets 409 on all mutations.
+            cli_a = EnvPool("unit_counter_owned", num_envs=2, endpoint=srv.url)
+            cli_b = EnvPool("unit_counter_owned", num_envs=2, endpoint=srv.url)
+            await cli_a.start()
+            await cli_b.start()
+            try:
+                await cli_a.reset()
+                obs1, _, _, _, _ = await cli_a.step(torch.ones(2))
+                assert float(obs1["count"][0]) == 1.0
+
+                with pytest.raises(RPCError) as exc_r:
+                    await cli_b.reset()
+                assert exc_r.value.status == 409
+                with pytest.raises(RPCError) as exc_s:
+                    await cli_b.step(torch.ones(2))
+                assert exc_s.value.status == 409
+                with pytest.raises(RPCError) as exc_c:
+                    await cli_b.chunk_step(torch.ones((2, 2)))
+                assert exc_c.value.status == 409
+                with pytest.raises(TransportError) as exc_st:
+                    await cli_b.set_is_start(False)
+                assert exc_st.value.status == 409
+                with pytest.raises(TransportError) as exc_u:
+                    await cli_b.update_reset_state_ids()
+                assert exc_u.value.status == 409
+
+                # Client A's state was untouched and advances cleanly to 2.0.
+                obs2, _, _, _, _ = await cli_a.step(torch.ones(2))
+                assert float(obs2["count"][0]) == 2.0
+            finally:
+                await cli_a.close()
+
+            # After Client A releases on close(), Client B can claim the batch cleanly.
+            try:
+                obs_b, _ = await cli_b.reset()
+                assert float(obs_b["count"][0]) == 0.0
+            finally:
+                await cli_b.close()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        EnvRegistry.unregister("unit_counter_owned")
+
+    # F6: Training YAML with pipeline_stage_num=2 derives shard size 512 and seed_offset.
+    repo_root = Path(__file__).resolve().parents[2]
+    maniskill_yaml = repo_root / "examples/embodiment/config/maniskill_ppo_mlp.yaml"
+    cfg_s0 = EnvServeConfig.from_yaml(
+        maniskill_yaml,
+        mode="train",
+        shard_index=0,
+        overrides=["rollout.pipeline_stage_num=2"],
+    )
+    cfg_s1 = EnvServeConfig.from_yaml(
+        maniskill_yaml,
+        mode="train",
+        shard_index=1,
+        overrides=["rollout.pipeline_stage_num=2"],
+    )
+    assert cfg_s0.num_envs == 512
+    assert cfg_s0.seed_offset == 0
+    assert cfg_s0.total_num_processes == 2
+    assert cfg_s1.num_envs == 512
+    assert cfg_s1.seed_offset == 1
+    assert cfg_s1.total_num_processes == 2
+
+
+def test_relative_dir_isolated_wheel_vector_and_installed_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """F8, F9, F12: Relative dir normalization, isolated vector venv, and installed runtime default."""
+    import zipfile
+
+    # Build a minimal pure-Python wheel installed ONLY into the isolated slot venv.
+    whl_path = tmp_path / "rlinf_iso_demo-0.1.0-py3-none-any.whl"
+    pkg_code = (
+        "class IsoVecEnv:\n"
+        "    def __init__(self, num_envs=1, **_kw):\n"
+        "        self.num_envs = num_envs\n"
+        "        self.is_start = True\n"
+        "        self.val = [0.0] * num_envs\n"
+        "    def reset(self, seed=None):\n"
+        "        self.val = [0.0] * self.num_envs\n"
+        "        return {'val': list(self.val)}, {}\n"
+        "    def step(self, actions):\n"
+        "        self.val = [v + float(a) for v, a in zip(self.val, actions)]\n"
+        "        done = [False] * self.num_envs\n"
+        "        return {'val': list(self.val)}, list(self.val), done, list(done), {}\n"
+        "    def close(self):\n"
+        "        pass\n"
+    )
+    with zipfile.ZipFile(whl_path, "w") as zf:
+        zf.writestr("rlinf_iso_demo/__init__.py", pkg_code)
+        zf.writestr(
+            "rlinf_iso_demo-0.1.0.dist-info/METADATA",
+            "Metadata-Version: 2.1\nName: rlinf-iso-demo\nVersion: 0.1.0\n",
+        )
+        zf.writestr(
+            "rlinf_iso_demo-0.1.0.dist-info/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        zf.writestr("rlinf_iso_demo-0.1.0.dist-info/RECORD", "")
+
+    # F8: Session env with relative dir="slots" must import wheel from session workspace.
+    session_manifest_dir = tmp_path / "iso_sess_src"
+    session_manifest_dir.mkdir()
+    (session_manifest_dir / "manifest.yaml").write_text(
+        f"name: iso_sess_demo\n"
+        f"mode: session\n"
+        f"runtime: venv\n"
+        f"deps:\n"
+        f"  - {whl_path}\n"
+        f"verify_import: rlinf_iso_demo\n",
+        encoding="utf-8",
+    )
+
+    # F9: Vector env with wheel only in isolated venv.
+    vec_manifest_dir = tmp_path / "iso_vec_src"
+    vec_manifest_dir.mkdir()
+    (vec_manifest_dir / "manifest.yaml").write_text(
+        f"name: iso_vec_demo\n"
+        f"mode: vector\n"
+        f"runtime: venv\n"
+        f"loader: rlinf_iso_demo:IsoVecEnv\n"
+        f"deps:\n"
+        f"  - {whl_path}\n"
+        f"verify_import: rlinf_iso_demo\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    installer = EnvInstaller(env_dir="slots")
+    plan_s = installer.resolve_plan(str(session_manifest_dir), runtime="venv")
+    installer.execute(plan_s)
+    assert installer.verify_sync("iso_sess_demo", runtime="venv").passed
+
+    plan_v = installer.resolve_plan(str(vec_manifest_dir), runtime="venv")
+    installer.execute(plan_v)
+    assert installer.verify_sync("iso_vec_demo", runtime="venv").passed
+
+    # F12: Install python_sandbox with explicit --runtime venv; pool without runtime= must honor venv.
+    plan_ps = installer.resolve_plan("python_sandbox", runtime="venv")
+    installer.execute(plan_ps)
+
+    async def _verify_all() -> None:
+        # F8: Relative dir="slots" resolves to absolute path before spawning.
+        async with EnvPool("iso_sess_demo", num_envs=1, dir="slots") as p_sess:
+            async with await p_sess.acquire() as sess:
+                res = await sess.exec(
+                    "python -c \"import rlinf_iso_demo; print('SESS_OK')\""
+                )
+                assert res.exit_code == 0, f"stderr={res.stderr}"
+                assert "SESS_OK" in res.stdout
+
+        # F9: Async EnvPool launches isolated vector env in slot Python.
+        async with EnvPool("iso_vec_demo", num_envs=2, dir="slots") as p_vec:
+            obs, _ = await p_vec.reset()
+            assert obs == {"val": [0.0, 0.0]}
+            next_obs, rew, term, trunc, _ = await p_vec.step([2.0, 3.0])
+            assert next_obs == {"val": [2.0, 3.0]}
+            assert rew == [2.0, 3.0]
+            obs_list, c_rew, c_term, c_trunc, _ = await p_vec.chunk_step(
+                torch.ones((2, 2))
+            )
+            assert len(obs_list) == 2
+            assert c_rew.shape == (2, 2)
+            assert c_term.dtype == torch.bool and c_trunc.dtype == torch.bool
+
+        # F12: Opening python_sandbox from installed dir without runtime= honors venv.
+        async with EnvPool("python_sandbox", num_envs=1, dir="slots") as p_ps:
+            await p_ps.start()
+            assert p_ps._driver is not None
+            assert p_ps._driver.name == "venv"
+
+    asyncio.run(_verify_all())
+
+    # F9: SyncEnvPool also launches isolated vector env cleanly.
+    with EnvPool("iso_vec_demo", num_envs=2, dir="slots").sync() as sync_vec:
+        obs, _ = sync_vec.reset()
+        assert obs == {"val": [0.0, 0.0]}
+        _, rew, _, _, _ = sync_vec.step([4.0, 5.0])
+        assert rew == [4.0, 5.0]
+
+
+def test_external_env_embodied_validation_action_prep_and_docs_examples(tmp_path: Path):
+    """F10 & F11: External EnvRegistry envs work with embodied validation/prepare_actions & EN/ZH docs run."""
+    import re
+
+    from rlinf.envs.action_utils import prepare_actions
+
+    # F10: External registration + action_preparer + default chunk_step.
+    @EnvRegistry.register(
+        "unit_ext_embodied",
+        mode="vector",
+        runtime="venv",
+        action_preparer=lambda raw_chunk_actions, **_kw: raw_chunk_actions * 2.0,
+        force=True,
+    )
+    class _ExtEmbodiedEnv:
+        def __init__(self, num_envs: int = 1, **_kw):
+            self.num_envs = num_envs
+            self.state = torch.zeros((num_envs, 1), dtype=torch.float32)
+
+        def reset(self):
+            self.state.zero_()
+            return {"state": self.state.clone()}, {}
+
+        def step(self, actions):
+            self.state += torch.as_tensor(actions, dtype=torch.float32)
+            done = torch.zeros(self.num_envs, dtype=torch.bool)
+            return (
+                {"state": self.state.clone()},
+                self.state.squeeze(-1).clone(),
+                done,
+                done.clone(),
+                {},
+            )
+
+    try:
+        assert EnvRegistry.resolve_supported_env_type("unit_ext_embodied") is None
+        with pytest.raises(ValueError):
+            EnvRegistry.resolve_supported_env_type("definitely_nonexistent_env_xyz")
+
+        prepared = prepare_actions(
+            raw_chunk_actions=torch.ones((2, 3, 1)),
+            env_type="unit_ext_embodied",
+            model_type="mlp_policy",
+            num_action_chunks=3,
+            action_dim=1,
+        )
+        assert float(prepared[0, 0, 0]) == 2.0
+
+        with EnvPool("unit_ext_embodied", num_envs=2).sync() as pool:
+            pool.reset()
+            obs_list, c_rew, c_term, c_trunc, _ = pool.chunk_step(prepared)
+            assert len(obs_list) == 3
+            assert c_rew.shape == (2, 3)
+            assert float(c_rew[0, -1]) == 6.0
+            assert torch.logical_or(c_term, c_trunc).shape == (2, 3)
+    finally:
+        EnvRegistry.unregister("unit_ext_embodied")
+
+    # F11: Execute the exact Python examples from BOTH EN and ZH extending/env_runtime.rst.
+    repo_root = Path(__file__).resolve().parents[2]
+    for rel_doc in (
+        "docs/source-en/rst_source/extending/env_runtime.rst",
+        "docs/source-zh/rst_source/extending/env_runtime.rst",
+    ):
+        rst_text = (repo_root / rel_doc).read_text(encoding="utf-8")
+        py_blocks = re.findall(
+            r"\.\. code-block:: python\n\n((?:   .*\n|\n)+)", rst_text
+        )
+        assert len(py_blocks) == 2, (
+            f"Expected 2 python blocks in {rel_doc}, got {len(py_blocks)}"
+        )
+        env_code = "\n".join(
+            line[3:] if line.startswith("   ") else line
+            for line in py_blocks[0].splitlines()
+        )
+        drv_code = "\n".join(
+            line[3:] if line.startswith("   ") else line
+            for line in py_blocks[1].splitlines()
+        )
+
+        EnvRegistry.unregister("counter_vec")
+        ns_env: dict = {}
+        ns_drv: dict = {}
+        try:
+            exec(compile(env_code, f"{rel_doc}:env", "exec"), ns_env)
+            exec(compile(drv_code, f"{rel_doc}:driver", "exec"), ns_drv)
+
+            with EnvPool("counter_vec", num_envs=4).sync() as p_doc:
+                obs, _ = p_doc.reset()
+                next_obs, reward, done, _, _ = p_doc.step(torch.ones((4, 1)))
+                assert next_obs["state"].shape == (4, 1)
+                assert float(reward[0]) == 1.0
+
+            driver_cls = RuntimeRegistry.get("prefix_demo")
+            caps = driver_cls.probe()
+            assert caps.available is True
+            assert caps.isolation == "none"
+
+            async def _run_driver() -> None:
+                drv = driver_cls()
+                inst = await drv.spawn(
+                    EnvManifest(
+                        name="doc_test_sandbox", mode="session", runtime="prefix_demo"
+                    ),
+                    LeaseSpec(lease_id="doc-lease-1", scratch_root=tmp_path),
+                )
+                try:
+                    res = await inst.exec("echo DOC_DRV_OK")
+                    assert res.exit_code == 0 and "DOC_DRV_OK" in res.stdout
+                finally:
+                    await drv.destroy(inst)
+
+            asyncio.run(_run_driver())
+        finally:
+            EnvRegistry.unregister("counter_vec")
+            RuntimeRegistry.unregister("prefix_demo")

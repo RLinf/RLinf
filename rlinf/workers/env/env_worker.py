@@ -344,7 +344,13 @@ class EnvWorker(Worker):
     def _inject_realworld_reward_cfg(self, env_cfg: DictConfig):
         if not (self.use_reward_model and self.use_realworld_reward):
             return
-        if SupportedEnvType(env_cfg.env_type) is not SupportedEnvType.REAL:
+        from rlinf.envs.registry import EnvRegistry
+
+        resolved = EnvRegistry.resolve_supported_env_type(
+            env_cfg.env_type,
+            env_dir=env_cfg.get("dir", None) or self.cfg.env.get("dir", None),
+        )
+        if resolved is not SupportedEnvType.REAL:
             return
 
         reward_placements = self._component_placement.get_strategy(
@@ -403,12 +409,6 @@ class EnvWorker(Worker):
             or self.cfg.env.get("transport_compression")
             or "none"
         )
-        transport = str(
-            env_cfg.get("transport")
-            or mode_cfg.get("transport")
-            or self.cfg.env.get("transport")
-            or "auto"
-        )
         expected_stages = assignment.world_size * self.stage_num
         if endpoint_cfg and not isinstance(endpoint_cfg, str):
             if len(endpoint_cfg) < expected_stages:
@@ -448,7 +448,6 @@ class EnvWorker(Worker):
                     total_num_processes=expected_stages,
                     worker_info=self.worker_info,
                     compression=compression,
-                    transport=transport,
                 ).sync()
                 env.start()
                 env_list.append(env)

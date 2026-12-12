@@ -14,7 +14,7 @@
      - 扩展点
      - 职责
    * - 自定义环境
-     - ``@register_env`` 或 ``rlinf.envs`` entry point
+     - ``@EnvRegistry.register`` 或 ``rlinf.envs`` entry point
      - 向 ``EnvPool`` 和 ``EnvWorker`` 声明模式、驱动与加载器
    * - 隔离驱动
      - ``@RuntimeRegistry.register`` 与 ``RuntimeDriver``
@@ -29,7 +29,7 @@
 1. 注册自定义环境
 -----------------
 
-外部环境支持三种注册方式：进程内使用 ``@register_env`` 装饰器、在 ``pyproject.toml`` 中声明 ``[project.entry-points."rlinf.envs"]``\ ，或在启动前设置 ``RLINF_EXT_MODULE``\ 。
+外部环境支持三种注册方式：进程内使用 ``@EnvRegistry.register`` 装饰器、在 ``pyproject.toml`` 中声明 ``[project.entry-points."rlinf.envs"]``\ ，或在启动前设置 ``RLINF_EXT_MODULE``\ 。
 
 需要实现的接口
 ~~~~~~~~~~~~~~
@@ -41,15 +41,15 @@
    * - 接口契约
      - 是否必需
      - 作用
-   * - ``EnvManifest`` / ``@register_env``
+   * - ``EnvManifest`` / ``@EnvRegistry.register``
      - 必需
-     - 声明 ``mode``\ （\ ``"vector"`` 或 ``"session"``\ ）、``runtime`` 与 ``loader``
+     - 声明 ``mode``\ （\ ``"vector"`` 或 ``"session"``\ ）、``runtime``\ 、``loader`` 与可选的 ``action_preparer``
    * - ``reset()`` 与 ``step(actions)``
      - 向量模式必需
      - 与 ``num_envs`` 匹配的批量重置和步进方法
    * - ``chunk_step(actions)``
      - 可选
-     - 具身训练 worker 使用的多步 action chunk 步进接口
+     - 具身训练 worker 使用的多步 action chunk 步进接口（未实现时自动按步回退到 ``step()``\ ）
 
 实现示例
 ~~~~~~~~
@@ -59,10 +59,10 @@
 .. code-block:: python
 
    import torch
-   from rlinf.envs import register_env
+   from rlinf.envs import EnvRegistry
 
 
-   @register_env("counter_vec", mode="vector", runtime="venv")
+   @EnvRegistry.register("counter_vec", mode="vector", runtime="venv")
    class CounterVecEnv:
        """运行在 CPU 上的最小向量环境示例。"""
 
@@ -175,7 +175,9 @@ Ray worker 运行在独立进程中。启动前设置 ``RLINF_EXT_MODULE=my_env_
 
        @classmethod
        def probe(cls) -> RuntimeCapabilities:
-           return RuntimeCapabilities(available=True, supports_fork=True)
+           return RuntimeCapabilities(
+               isolation="none", available=True, supports_fork=True
+           )
 
        async def spawn(
            self, manifest: EnvManifest, lease: LeaseSpec

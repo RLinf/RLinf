@@ -58,6 +58,10 @@ class EnvServeConfig:
     host: str = "0.0.0.0"
     port: int = 9090
     warm_size: int = 0
+    shard_index: int = 0
+    num_shards: int = 1
+    seed_offset: int = 0
+    total_num_processes: int = 1
     cluster_slice: dict[str, Any] = field(default_factory=dict)
     env_cfg: dict[str, Any] = field(default_factory=dict)
 
@@ -72,7 +76,6 @@ class EnvServeConfig:
             "warm_size",
             "dir",
             "scratch_dir",
-            "transport",
             "transport_compression",
         }
     )
@@ -140,7 +143,16 @@ class EnvServeConfig:
                         cfg, f"{section}.model.policy_setup", default=None
                     )
                     if policy_setup is not None:
-                        result[section] = {"model": {"policy_setup": policy_setup}}
+                        result.setdefault(section, {})["model"] = {
+                            "policy_setup": policy_setup
+                        }
+                pipeline_stage_num = OmegaConf.select(
+                    cfg, "rollout.pipeline_stage_num", default=None
+                )
+                if pipeline_stage_num is not None:
+                    result.setdefault("rollout", {})["pipeline_stage_num"] = int(
+                        pipeline_stage_num
+                    )
                 return result
             finally:
                 gh.clear()
@@ -152,6 +164,46 @@ class EnvServeConfig:
                     else:
                         os.environ[k] = prev
 
+    @staticmethod
+    def _infer_placement_world_size(spec: Any) -> int | None:
+        """Infer worker count from a static ``component_placement`` entry."""
+        if spec is None:
+            return None
+        if isinstance(spec, int):
+            return 1
+        text = str(spec).strip()
+        if not text or text.lower() == "all":
+            return None
+        total = 0
+        for raw_token in text.split(","):
+            token = raw_token.strip()
+            if not token:
+                continue
+            # Strip optional node-group prefix (e.g. "group:0-3") and process multiplier.
+            if ":" in token:
+                parts = token.split(":")
+                if parts[-1].isdigit() and len(parts) == 2 and "-" in parts[0]:
+                    range_part, mult = parts[0], int(parts[1])
+                elif parts[-1].isdigit() and len(parts) == 2 and parts[0].isdigit():
+                    range_part, mult = parts[0], int(parts[1])
+                else:
+                    range_part, mult = parts[-1], 1
+            else:
+                range_part, mult = token, 1
+            if "-" in range_part:
+                lo_s, hi_s = range_part.split("-", 1)
+                if not (lo_s.strip().isdigit() and hi_s.strip().isdigit()):
+                    return None
+                lo, hi = int(lo_s.strip()), int(hi_s.strip())
+                if hi < lo:
+                    return None
+                total += (hi - lo + 1) * mult
+            elif range_part.isdigit():
+                total += mult
+            else:
+                return None
+        return total if total > 0 else None
+
     @classmethod
     def from_yaml(
         cls,
@@ -161,6 +213,8 @@ class EnvServeConfig:
         host_override: str | None = None,
         port_override: int | None = None,
         dir_override: str | None = None,
+        shard_index: int = 0,
+        num_shards: int | None = None,
         overrides: Sequence[str] | None = None,
     ) -> EnvServeConfig:
         """Slice ``env.*`` and env-related ``cluster.*`` from a YAML file.
@@ -186,9 +240,63 @@ class EnvServeConfig:
             raise ValueError(
                 f"Expected 'env.{mode}.name' (or 'env_type') in {config_path}."
             )
-        num_envs = int(
-            mode_block.get("num_envs") or mode_block.get("total_num_envs") or 1
+
+        cluster_raw = raw.get("cluster") if isinstance(raw.get("cluster"), dict) else {}
+        cluster_slice: dict[str, Any] = {}
+        for key in ("num_nodes", "node_groups"):
+            if key in cluster_raw:
+                cluster_slice[key] = cluster_raw[key]
+        placement = cluster_raw.get("component_placement")
+        if isinstance(placement, dict):
+            if "env" in placement:
+                cluster_slice["env_placement"] = placement["env"]
+            else:
+                for comp_keys, comp_spec in placement.items():
+                    if "env" in [c.strip() for c in str(comp_keys).split(",")]:
+                        cluster_slice["env_placement"] = comp_spec
+                        break
+
+        endpoint = mode_block.get("endpoint")
+        if endpoint is None:
+            endpoint = env_block.get("endpoint")
+        rollout_raw = raw.get("rollout") if isinstance(raw.get("rollout"), dict) else {}
+        stage_num = max(1, int(rollout_raw.get("pipeline_stage_num") or 1))
+        inferred_world_size = (
+            cls._infer_placement_world_size(cluster_slice.get("env_placement")) or 1
         )
+        derived_shards = inferred_world_size * stage_num
+        endpoint_count = (
+            len(endpoint)
+            if isinstance(endpoint, (list, tuple)) and len(endpoint) > 0
+            else 1
+        )
+        if num_shards is not None:
+            total_shards = int(num_shards)
+            if total_shards <= 0:
+                raise ValueError(f"Expected num_shards > 0, got {total_shards}.")
+        else:
+            total_shards = max(derived_shards, endpoint_count)
+        if shard_index < 0 or shard_index >= total_shards:
+            raise ValueError(
+                f"Expected 0 <= shard_index < num_shards ({total_shards}), "
+                f"got shard_index={shard_index}."
+            )
+
+        explicit_local_num_envs = mode_block.get("num_envs")
+        total_num_envs_val = mode_block.get("total_num_envs")
+        if explicit_local_num_envs is not None:
+            num_envs = int(explicit_local_num_envs)
+        elif total_num_envs_val is not None:
+            total_num_envs = int(total_num_envs_val)
+            if total_num_envs % total_shards != 0:
+                raise ValueError(
+                    f"env.{mode}.total_num_envs ({total_num_envs}) must be divisible "
+                    f"by num_shards ({total_shards})."
+                )
+            num_envs = total_num_envs // total_shards
+        else:
+            num_envs = 1
+
         runtime = mode_block.get("runtime")
         if runtime is None:
             runtime = env_block.get("runtime")
@@ -207,9 +315,6 @@ class EnvServeConfig:
 
         host = "0.0.0.0"
         port = 9090
-        endpoint = mode_block.get("endpoint")
-        if endpoint is None:
-            endpoint = env_block.get("endpoint")
         if endpoint is not None:
             if isinstance(endpoint, str):
                 parsed = urlparse(endpoint)
@@ -230,32 +335,22 @@ class EnvServeConfig:
                         raise ValueError(
                             f"Expected HTTP/HTTPS env.endpoint entry, got {entry!r}."
                         )
-                first_parsed = urlparse(str(endpoint[0]))
-                if first_parsed.port is not None:
-                    port = first_parsed.port
-                if first_parsed.hostname:
-                    host = first_parsed.hostname
+                selected_ep = (
+                    endpoint[shard_index]
+                    if shard_index < len(endpoint)
+                    else endpoint[0]
+                )
+                selected_parsed = urlparse(str(selected_ep))
+                if selected_parsed.port is not None:
+                    port = selected_parsed.port
+                if selected_parsed.hostname:
+                    host = selected_parsed.hostname
             else:
                 raise ValueError(f"Expected HTTP/HTTPS env.endpoint, got {endpoint!r}.")
         if host_override is not None:
             host = host_override
         if port_override is not None:
             port = port_override
-
-        cluster_raw = raw.get("cluster") if isinstance(raw.get("cluster"), dict) else {}
-        cluster_slice: dict[str, Any] = {}
-        for key in ("num_nodes", "node_groups"):
-            if key in cluster_raw:
-                cluster_slice[key] = cluster_raw[key]
-        placement = cluster_raw.get("component_placement")
-        if isinstance(placement, dict):
-            if "env" in placement:
-                cluster_slice["env_placement"] = placement["env"]
-            else:
-                for comp_keys, comp_spec in placement.items():
-                    if "env" in [c.strip() for c in str(comp_keys).split(",")]:
-                        cluster_slice["env_placement"] = comp_spec
-                        break
 
         extra_cfg = {
             k: v for k, v in mode_block.items() if k not in cls._SERVE_ONLY_KEYS
@@ -271,6 +366,10 @@ class EnvServeConfig:
             host=host,
             port=port,
             warm_size=warm_size,
+            shard_index=shard_index,
+            num_shards=total_shards,
+            seed_offset=shard_index,
+            total_num_processes=total_shards,
             cluster_slice=cluster_slice,
             env_cfg=extra_cfg,
         )
@@ -335,6 +434,8 @@ class EnvServer:
         host: str | None = None,
         port: int | None = None,
         dir_override: str | None = None,
+        shard_index: int = 0,
+        num_shards: int | None = None,
         advertise_url: str | None = None,
         cluster: Any | None = None,
         lease_ttl_s: float = 300.0,
@@ -349,6 +450,8 @@ class EnvServer:
             host_override=host,
             port_override=port,
             dir_override=dir_override,
+            shard_index=shard_index,
+            num_shards=num_shards,
             overrides=overrides,
         )
         placement = (
@@ -363,6 +466,8 @@ class EnvServer:
             placement=placement,
             scratch_dir=cfg.scratch_dir,
             env_cfg=cfg.env_cfg,
+            seed_offset=cfg.seed_offset,
+            total_num_processes=cfg.total_num_processes,
             warm_size=cfg.warm_size,
         )
         return cls(
@@ -441,15 +546,53 @@ class EnvServer:
             except Exception as exc:
                 logger.warning("EnvServer background reaper tick failed: %s", exc)
 
+    async def _claim_batch_owner_locked(self, client_id: Any) -> str:
+        """Claim or verify exclusive batch ownership while holding ``_pool_lock``."""
+        cid = str(client_id) if client_id else "default"
+        if self._batch_owner is not None and self._batch_owner != cid:
+            if self._is_client_expired(self._batch_owner):
+                self._batch_owner = None
+                await self.pool.release_batch_sessions()
+            else:
+                raise RPCError(
+                    409,
+                    f"Batch pool for {self.pool.name!r} is owned by client "
+                    f"{self._batch_owner!r}; release it before claiming as {cid!r}.",
+                )
+        self._batch_owner = cid
+        self._touch_client(cid)
+        return cid
+
     def _register_routes(self) -> None:
         async def _health(request: web.Request) -> dict[str, Any]:
             del request
+            mode = (
+                "vector"
+                if self.pool._vec_env is not None
+                or (
+                    self.pool._manifest is not None
+                    and self.pool._manifest.mode == "vector"
+                )
+                else "session"
+            )
             return {
                 "status": "ok",
                 "env": self.pool.name,
+                "mode": mode,
                 "num_envs": self.pool.num_envs,
+                "seed_offset": (
+                    self.pool._seed_offset
+                    if self.pool._seed_offset is not None
+                    else int(self.pool.env_cfg.get("seed_offset", 0))
+                ),
+                "total_num_processes": (
+                    self.pool._total_num_processes
+                    if self.pool._total_num_processes is not None
+                    else int(self.pool.env_cfg.get("total_num_processes", 1))
+                ),
                 "warm": self.pool.warm_count,
                 "active": len(self._leases),
+                "batch_owner": self._batch_owner,
                 "transport": self._http.transport_capabilities(),
             }
 
@@ -489,15 +632,27 @@ class EnvServer:
                 "worker_url": self._advertise_url,
             }
 
-        async def _release(request: web.Request) -> dict[str, Any]:
+        async def _release(request: web.Request) -> Any:
             body = await request.json()
             if body.get("batch"):
                 client_id = body.get("client_id")
                 released = 0
                 async with self._pool_lock:
-                    if client_id is None or self._batch_owner in (None, str(client_id)):
-                        self._batch_owner = None
-                        released = await self.pool.release_batch_sessions()
+                    if (
+                        client_id is not None
+                        and self._batch_owner is not None
+                        and self._batch_owner != str(client_id)
+                        and not self._is_client_expired(self._batch_owner)
+                    ):
+                        return web.Response(
+                            status=409,
+                            text=(
+                                f"Batch pool is owned by {self._batch_owner!r}, "
+                                f"cannot release as {client_id!r}."
+                            ),
+                        )
+                    self._batch_owner = None
+                    released = await self.pool.release_batch_sessions()
                 return {"released_batch": released}
             lease_id = str(body["lease_id"])
             sess = self._leases.pop(lease_id, None)
@@ -518,10 +673,14 @@ class EnvServer:
             await self.pool.prefetch(body.get("tasks") or [])
             return {"warm": self.pool.warm_count}
 
-        async def _phase(request: web.Request) -> dict[str, Any]:
+        async def _phase(request: web.Request) -> Any:
             body = await request.json()
-            self._touch_client(body.get("client_id"))
+            client_id = body.get("client_id")
             async with self._pool_lock:
+                try:
+                    await self._claim_batch_owner_locked(client_id)
+                except RPCError as exc:
+                    return web.Response(status=exc.status, text=exc.message)
                 await self.pool.on_phase_change(body["phase"])
             return {"phase": body["phase"]}
 
@@ -571,14 +730,13 @@ class EnvServer:
 
         async def _reset_frame(payload: dict[str, Any]) -> Any:
             client_id = payload.get("client_id")
-            self._touch_client(client_id)
             if payload.get("batch"):
                 async with self._pool_lock:
-                    if client_id:
-                        self._batch_owner = str(client_id)
+                    await self._claim_batch_owner_locked(client_id)
                     return await self.pool.reset(
                         seed=payload.get("seed"), tasks=payload.get("tasks")
                     )
+            self._touch_client(client_id)
             lease_id = str(payload["lease_id"])
             sess = self._leases.get(lease_id)
             if sess is None:
@@ -587,13 +745,12 @@ class EnvServer:
 
         async def _step_frame(payload: dict[str, Any]) -> Any:
             client_id = payload.get("client_id")
-            self._touch_client(client_id)
             if payload.get("batch"):
                 actions = self._coerce_vector_actions(payload["actions"])
                 async with self._pool_lock:
-                    if client_id:
-                        self._batch_owner = str(client_id)
+                    await self._claim_batch_owner_locked(client_id)
                     return await self.pool.step(actions)
+            self._touch_client(client_id)
             lease_id = str(payload["lease_id"])
             sess = self._leases.get(lease_id)
             if sess is None:
@@ -601,22 +758,31 @@ class EnvServer:
             return await sess.step(payload["action"])
 
         async def _chunk_step_frame(payload: dict[str, Any]) -> Any:
-            self._touch_client(payload.get("client_id"))
+            client_id = payload.get("client_id")
             actions = self._coerce_vector_actions(payload["actions"])
             async with self._pool_lock:
+                await self._claim_batch_owner_locked(client_id)
                 return await self.pool.chunk_step(actions)
 
-        async def _update_reset_state_ids(request: web.Request) -> dict[str, Any]:
+        async def _update_reset_state_ids(request: web.Request) -> Any:
             body = await request.json()
-            self._touch_client(body.get("client_id"))
+            client_id = body.get("client_id")
             async with self._pool_lock:
+                try:
+                    await self._claim_batch_owner_locked(client_id)
+                except RPCError as exc:
+                    return web.Response(status=exc.status, text=exc.message)
                 await self.pool.update_reset_state_ids()
             return {"ok": True}
 
-        async def _set_is_start(request: web.Request) -> dict[str, Any]:
+        async def _set_is_start(request: web.Request) -> Any:
             body = await request.json()
-            self._touch_client(body.get("client_id"))
+            client_id = body.get("client_id")
             async with self._pool_lock:
+                try:
+                    await self._claim_batch_owner_locked(client_id)
+                except RPCError as exc:
+                    return web.Response(status=exc.status, text=exc.message)
                 await self.pool.set_is_start(bool(body.get("value", True)))
             return {"ok": True}
 

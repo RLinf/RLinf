@@ -1507,10 +1507,15 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
         SupportedEnvType.LIBERO: False,
         SupportedEnvType.BEHAVIOR: False,
     }
+    from rlinf.envs.registry import EnvRegistry
+
     train_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("train", None), "env.train")
+    env_dir = cfg.env.get("dir", None)
     for path, train_env in train_env_cfgs.items():
-        env_type = SupportedEnvType(train_env.env_type)
-        if env_type not in skip_intermediate_renders_default:
+        env_type = EnvRegistry.resolve_supported_env_type(
+            train_env.env_type, env_dir=train_env.get("dir", None) or env_dir
+        )
+        if env_type is None or env_type not in skip_intermediate_renders_default:
             continue
         skip_intermediate_renders = bool(
             train_env.get(
@@ -2543,15 +2548,25 @@ def validate_embodied_cfg(cfg):
             SupportedEnvType.ROBODOJO,
             SupportedEnvType.ROBOLAB,
         }
+        from rlinf.envs.registry import EnvRegistry
+
+        env_root_dir = cfg.env.get("dir", None)
         for env_path, env_cfg in {**train_env_cfgs, **eval_env_cfgs}.items():
-            env_type = SupportedEnvType(env_cfg.env_type)
+            env_type = EnvRegistry.resolve_supported_env_type(
+                env_cfg.env_type,
+                env_dir=env_cfg.get("dir", None) or env_root_dir,
+            )
             if env_type in terminal_offload_envs:
                 assert not env_cfg.get("enable_offload", False), (
                     f"{env_path}.enable_offload must be false for {env_type.value}; "
                     "its Isaac simulator lifecycle does not support suspend/resume."
                 )
         for env_cfg in eval_env_cfgs.values():
-            if SupportedEnvType(env_cfg.env_type) == SupportedEnvType.MANISKILL:
+            eval_env_type = EnvRegistry.resolve_supported_env_type(
+                env_cfg.env_type,
+                env_dir=env_cfg.get("dir", None) or env_root_dir,
+            )
+            if eval_env_type == SupportedEnvType.MANISKILL:
                 with open_dict(env_cfg):
                     env_cfg._reconfigure_on_full_reset = (
                         env_cfg.use_fixed_reset_state_ids
@@ -2559,7 +2574,10 @@ def validate_embodied_cfg(cfg):
 
         env_cfgs = {**train_env_cfgs, **eval_env_cfgs}
         for env_path, env_cfg in env_cfgs.items():
-            env_type = SupportedEnvType(env_cfg.env_type)
+            env_type = EnvRegistry.resolve_supported_env_type(
+                env_cfg.env_type,
+                env_dir=env_cfg.get("dir", None) or env_root_dir,
+            )
             if env_type == SupportedEnvType.MANISKILL:
                 env_cfg.init_params.control_mode = resolve_robot_control_mode(
                     model_cfg.policy_setup
@@ -2586,12 +2604,11 @@ def validate_embodied_cfg(cfg):
 
 
 def validate_env_runtime_cfg(cfg: DictConfig) -> None:
-    """Validate unified env runtime, endpoint, compression, and transport settings."""
+    """Validate unified env runtime, endpoint, and compression settings."""
     env_root = cfg.get("env", None)
     if env_root is None:
         return
     valid_compressions = ("none", "lz4", "zstd")
-    valid_transports = ("auto", "connection", "ws-stream", "http-frame", "http-json")
     blocks: list[tuple[str, Any]] = [("env", env_root)]
     for mode in ("train", "eval"):
         sub = env_root.get(mode, None)
@@ -2609,11 +2626,6 @@ def validate_env_runtime_cfg(cfg: DictConfig) -> None:
         if comp is not None and str(comp) not in valid_compressions:
             raise ValueError(
                 f"Expected {path}.transport_compression in {valid_compressions}, got {comp!r}."
-            )
-        transport = block.get("transport", None)
-        if transport is not None and str(transport) not in valid_transports:
-            raise ValueError(
-                f"Expected {path}.transport in {valid_transports}, got {transport!r}."
             )
         warm_size = block.get("warm_size", None)
         if warm_size is not None and int(warm_size) < 0:

@@ -108,7 +108,19 @@ One-time server warm-up took 13.58 s. Every subsequent training launch skips sim
 Multi-Stage and Multi-Worker Endpoints
 --------------------------------------
 
-With multiple environment workers or pipeline stages (``world_size * pipeline_stage_num > 1``), set ``env.train.endpoint`` to a YAML list with one URL per stage.
+With multiple environment workers or pipeline stages (``world_size * pipeline_stage_num > 1``), launch one server per shard with ``--shard-index`` (and optionally ``--num-shards``) so each server computes the matching per-stage ``num_envs`` and seed offset, then list their URLs in ``env.train.endpoint``:
+
+.. code-block:: bash
+
+   rlinf env serve \
+     --config examples/embodiment/config/maniskill_ppo_mlp.yaml \
+     --shard-index 0 --num-shards 2 --port 19190 \
+     rollout.pipeline_stage_num=2
+
+   rlinf env serve \
+     --config examples/embodiment/config/maniskill_ppo_mlp.yaml \
+     --shard-index 1 --num-shards 2 --port 19191 \
+     rollout.pipeline_stage_num=2
 
 .. warning::
 
