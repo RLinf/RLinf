@@ -12,27 +12,89 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from rlinf.algorithms.rewards.code import CodeRewardOffline
-from rlinf.algorithms.rewards.math import MathReward
-from rlinf.algorithms.rewards.rstar2 import Rstar2Reward
-from rlinf.algorithms.rewards.searchr1 import SearchR1Reward
-from rlinf.algorithms.rewards.vqa import VQAReward
+"""Rule-based reward registry for reasoning and agentic tasks."""
+
+from typing import TYPE_CHECKING, Any, Union
+
+from rlinf.utils.registry import (
+    ClassLoader,
+    LazyClassRegistry,
+    load_class_by_path,
+)
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from rlinf.algorithms.rewards.code import CodeRewardOffline
+    from rlinf.algorithms.rewards.math import MathReward
+    from rlinf.algorithms.rewards.rstar2 import Rstar2Reward
+    from rlinf.algorithms.rewards.searchr1 import SearchR1Reward
+    from rlinf.algorithms.rewards.vqa import VQAReward
+
+RuleRewardLoader = ClassLoader
+
+__all__ = [
+    "CodeRewardOffline",
+    "MathReward",
+    "Rstar2Reward",
+    "RuleRewardLoader",
+    "SearchR1Reward",
+    "VQAReward",
+    "get_rule_based_reward_class",
+    "register_reward",
+    "reward_registry",
+]
+
+_BUILTIN_REWARD_IMPORTS: dict[str, tuple[str, str]] = {
+    "math": ("rlinf.algorithms.rewards.math", "MathReward"),
+    "vqa": ("rlinf.algorithms.rewards.vqa", "VQAReward"),
+    "code_offline": ("rlinf.algorithms.rewards.code", "CodeRewardOffline"),
+    "searchr1": ("rlinf.algorithms.rewards.searchr1", "SearchR1Reward"),
+    "rstar2": ("rlinf.algorithms.rewards.rstar2", "Rstar2Reward"),
+}
+
+_EXPORT_IMPORTS = {
+    class_name: (module_name, class_name)
+    for module_name, class_name in _BUILTIN_REWARD_IMPORTS.values()
+}
+
+reward_registry = LazyClassRegistry(kind="rule-based reward")
 
 
-def register_reward(name: str, reward_class: type):
-    assert name not in reward_registry, f"Reward {name} already registered"
-    reward_registry[name] = reward_class
+def register_reward(
+    name: str,
+    reward_class: Union[type, RuleRewardLoader],
+    *,
+    force: bool = False,
+) -> None:
+    """Register a rule-based reward class or lazy zero-arg loader.
+
+    Args:
+        name: Name selected by ``reward.reward_type``.
+        reward_class: Reward class or zero-arg callable returning the class.
+        force: Replace an existing registration when ``True``.
+    """
+    reward_registry.register(name, reward_class, force=force)
 
 
-def get_rule_based_reward_class(name: str):
-    assert name in reward_registry, f"Reward {name} not found"
-    return reward_registry[name]
+def get_rule_based_reward_class(name: str) -> type:
+    """Resolve a registered rule-based reward class by name.
+
+    Loads ``RLINF_EXT_MODULE`` automatically on lookup when configured.
+    """
+    return reward_registry.resolve(name)
 
 
-reward_registry = {}
+def _register_builtin_rewards() -> None:
+    for name, (module_name, class_name) in _BUILTIN_REWARD_IMPORTS.items():
+        reward_registry.register_lazy(name, module_name, class_name)
 
-register_reward("math", MathReward)
-register_reward("vqa", VQAReward)
-register_reward("code_offline", CodeRewardOffline)
-register_reward("searchr1", SearchR1Reward)
-register_reward("rstar2", Rstar2Reward)
+
+_register_builtin_rewards()
+
+
+def __getattr__(name: str) -> Any:
+    if name in _EXPORT_IMPORTS:
+        module_name, class_name = _EXPORT_IMPORTS[name]
+        reward_cls = load_class_by_path(module_name, class_name)
+        globals()[name] = reward_cls
+        return reward_cls
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

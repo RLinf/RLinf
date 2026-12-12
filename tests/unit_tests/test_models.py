@@ -2978,6 +2978,510 @@ def test_robotwin_t5_reward_scores_env_observations():
     assert [texts for _, texts in seen] == [["a", "b"], ["c"]]
 
 
+def _preserve_lazy_registry(registry):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _ctx():
+        saved = {k: dict.__getitem__(registry, k) for k in dict.keys(registry)}
+        try:
+            yield
+        finally:
+            dict.clear(registry)
+            dict.update(registry, saved)
+
+    return _ctx()
+
+
+def test_register_reward_model_supports_classes_lazy_loaders_and_overrides(monkeypatch):
+    import sys
+
+    from omegaconf import OmegaConf
+
+    from rlinf.models.embodiment.reward import (
+        BaseRewardModel,
+        get_reward_model_class,
+        register_reward_model,
+        reward_model_registry,
+    )
+
+    with _preserve_lazy_registry(reward_model_registry):
+        # Unset or whitespace-only RLINF_EXT_MODULE must not touch ray / cluster.
+        for env_val in (None, "   "):
+            with monkeypatch.context() as mp:
+                if env_val is None:
+                    mp.delenv("RLINF_EXT_MODULE", raising=False)
+                else:
+                    mp.setenv("RLINF_EXT_MODULE", env_val)
+                mp.setitem(sys.modules, "rlinf.scheduler.cluster", None)
+                mp.setitem(sys.modules, "rlinf.scheduler.cluster.utils", None)
+                for builtin_name in (
+                    "resnet",
+                    "robotwin_t5",
+                    "vlm",
+                    "buffered_vlm",
+                    "shaped_vlm",
+                ):
+                    assert builtin_name in reward_model_registry
+
+        class _DirectRewardModel(BaseRewardModel):
+            def __init__(self, cfg):
+                super().__init__(cfg)
+
+            def forward(self, input_data, labels=None):
+                return {"loss": torch.tensor(0.0)}
+
+            def compute_reward(self, observations):
+                return torch.ones(observations["states"].shape[0])
+
+        class _ReplacementRewardModel(BaseRewardModel):
+            def __init__(self, cfg):
+                super().__init__(cfg)
+
+            def forward(self, input_data, labels=None):
+                return {"loss": torch.tensor(0.0)}
+
+            def compute_reward(self, observations):
+                return torch.zeros(observations["states"].shape[0])
+
+        register_reward_model(" custom_direct_reward ", _DirectRewardModel)
+        assert get_reward_model_class("custom_direct_reward") is _DirectRewardModel
+        assert " custom_direct_reward " in reward_model_registry
+        assert reward_model_registry[" custom_direct_reward "] is _DirectRewardModel
+        assert reward_model_registry.get("custom_direct_reward") is _DirectRewardModel
+
+        loader_calls = 0
+
+        def _lazy_loader():
+            nonlocal loader_calls
+            loader_calls += 1
+            return _DirectRewardModel
+
+        register_reward_model("custom_lazy_reward", _lazy_loader)
+        assert loader_calls == 0
+        assert "custom_lazy_reward" in repr(reward_model_registry)
+        assert loader_calls == 0
+        assert get_reward_model_class("custom_lazy_reward") is _DirectRewardModel
+        assert loader_calls == 1
+
+        # Dict views, mutators, and equality respect normalization & validation.
+        with _preserve_lazy_registry(reward_model_registry):
+            dict.clear(reward_model_registry)
+            reward_model_registry.update({" direct ": _DirectRewardModel})
+            reward_model_registry |= {" lazy ": _lazy_loader}
+            expected_map = {
+                "direct": _DirectRewardModel,
+                "lazy": _DirectRewardModel,
+            }
+            assert reward_model_registry == expected_map
+            assert reward_model_registry == reward_model_registry.copy()
+            assert reward_model_registry != {"direct": _DirectRewardModel}
+            assert list(reward_model_registry.values()) == [
+                _DirectRewardModel,
+                _DirectRewardModel,
+            ]
+            assert list(reward_model_registry.items()) == [
+                ("direct", _DirectRewardModel),
+                ("lazy", _DirectRewardModel),
+            ]
+            with pytest.raises(TypeError, match="class or zero-arg loader"):
+                reward_model_registry.update({"bad": 123})
+            with pytest.raises(TypeError, match="class or zero-arg loader"):
+                reward_model_registry |= {"bad": 123}
+
+            def _failing_loader():
+                raise RuntimeError("boom")
+
+            reward_model_registry["failing"] = _failing_loader
+            with pytest.raises(RuntimeError, match="boom"):
+                reward_model_registry.pop("failing")
+            assert "failing" in reward_model_registry
+            del reward_model_registry[" failing "]
+            assert "failing" not in reward_model_registry
+
+            assert reward_model_registry.pop(" lazy ") is _DirectRewardModel
+            assert (
+                reward_model_registry.setdefault("lazy", _lazy_loader)
+                is _DirectRewardModel
+            )
+            popped_key, popped_cls = reward_model_registry.popitem()
+            assert popped_key == "lazy" and popped_cls is _DirectRewardModel
+
+        with pytest.raises(ValueError, match="already registered"):
+            register_reward_model("custom_direct_reward", _ReplacementRewardModel)
+
+        register_reward_model(
+            "custom_direct_reward", _ReplacementRewardModel, force=True
+        )
+        assert get_reward_model_class("custom_direct_reward") is _ReplacementRewardModel
+
+        # Built-in entries share the same registry and can be overridden with force=True.
+        register_reward_model("resnet", _ReplacementRewardModel, force=True)
+        assert get_reward_model_class("resnet") is _ReplacementRewardModel
+
+        # Legacy (module_name, class_name) tuples assigned directly still resolve.
+        reward_model_registry["legacy_tuple_reward"] = (
+            "rlinf.models.embodiment.reward.base_reward_model",
+            "BaseRewardModel",
+        )
+        assert get_reward_model_class("legacy_tuple_reward") is BaseRewardModel
+        with pytest.raises(TypeError, match="class or zero-arg loader"):
+            reward_model_registry["blank_tuple_reward"] = (" ", " ")
+
+        # Enforce BaseRewardModel subclassing and reject callable nn.Module instances.
+        with pytest.raises(TypeError, match="subclass of BaseRewardModel"):
+            register_reward_model("not_a_reward_cls", dict)
+        with pytest.raises(TypeError, match="got an instance"):
+            register_reward_model(
+                "reward_instance", _DirectRewardModel(OmegaConf.create({}))
+            )
+        register_reward_model("bad_loader_reward", lambda: "not_a_class")
+        with pytest.raises(TypeError, match="must return a class"):
+            get_reward_model_class("bad_loader_reward")
+        register_reward_model("wrong_cls_loader", lambda: dict)
+        with pytest.raises(TypeError, match="subclass of BaseRewardModel"):
+            get_reward_model_class("wrong_cls_loader")
+
+        with pytest.raises(ValueError, match="non-empty string"):
+            register_reward_model("   ", _DirectRewardModel)
+        with pytest.raises(TypeError, match="class or zero-arg loader"):
+            register_reward_model("bad_target", 123)
+        with pytest.raises(ValueError, match="Unsupported reward model type"):
+            get_reward_model_class("nonexistent_reward_model_xyz")
+
+
+def test_register_reward_model_and_vlm_plugins_load_via_ext_module(
+    tmp_path, monkeypatch
+):
+    import sys
+
+    from omegaconf import OmegaConf
+
+    import rlinf.utils.registry as registry_mod
+    from rlinf.config import validate_sft_cfg
+    from rlinf.hybrid_engines.fsdp.utils import get_fsdp_wrap_policy
+    from rlinf.models.embodiment.reward import (
+        get_reward_model_class,
+        reward_model_registry,
+    )
+    from rlinf.models.embodiment.reward.vlm_reward_utils.input_builder import (
+        INPUT_BUILDER_REGISTRY,
+        get_input_builder,
+        register_input_builder,
+    )
+    from rlinf.models.embodiment.reward.vlm_reward_utils.reward_parser import (
+        REWARD_PARSER_REGISTRY,
+        get_reward_parser,
+        register_reward_parser,
+    )
+    from rlinf.workers.reward.reward_worker import (
+        EmbodiedRewardWorker,
+        FSDPRewardWorker,
+    )
+
+    ext_rm_mod = "test_ext_reward_model_only_mod"
+    (tmp_path / f"{ext_rm_mod}.py").write_text(
+        "\n".join(
+            [
+                "import torch",
+                "import torch.nn as nn",
+                "from rlinf.models.embodiment.reward import (",
+                "    BaseRewardModel,",
+                "    register_reward_model,",
+                "    reward_model_registry,",
+                ")",
+                "",
+                "REGISTER_CALLS = 0",
+                "",
+                "class ExtRewardModel(BaseRewardModel):",
+                "    def __init__(self, cfg):",
+                "        super().__init__(cfg)",
+                "        self.scale = float(cfg.get('scale', 1.0))",
+                "        self.head = nn.Linear(4, 1)",
+                "    def forward(self, input_data, labels=None):",
+                "        logits = self.head(input_data).squeeze(-1)",
+                "        probs = torch.sigmoid(logits)",
+                "        return {'loss': logits.mean(), 'accuracy': torch.tensor(1.0), 'probabilities': probs}",
+                "    def compute_reward(self, observations):",
+                "        return torch.full((observations['states'].shape[0],), self.scale)",
+                "",
+                "class OverrideResNetRewardModel(ExtRewardModel):",
+                "    pass",
+                "",
+                "def register():",
+                "    global REGISTER_CALLS",
+                "    REGISTER_CALLS += 1",
+                "    # Re-entrant lookup inside register() must not recurse or double-run.",
+                "    assert 'resnet' in reward_model_registry",
+                "    register_reward_model('ext_reward_model', ExtRewardModel)",
+                "    register_reward_model('resnet', OverrideResNetRewardModel, force=True)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    ext_ib_mod = "test_ext_input_builder_only_mod"
+    (tmp_path / f"{ext_ib_mod}.py").write_text(
+        "\n".join(
+            [
+                "from rlinf.models.embodiment.reward.vlm_reward_utils.input_builder import (",
+                "    BaseInputBuilder,",
+                "    register_input_builder,",
+                ")",
+                "",
+                "class ExtInputBuilder(BaseInputBuilder):",
+                "    pass",
+                "",
+                "def register():",
+                "    register_input_builder('ext_input_builder')(ExtInputBuilder)",
+                "    register_input_builder('base_input_builder', force=True)(ExtInputBuilder)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    ext_rp_mod = "test_ext_reward_parser_only_mod"
+    (tmp_path / f"{ext_rp_mod}.py").write_text(
+        "\n".join(
+            [
+                "import torch",
+                "from rlinf.models.embodiment.reward.vlm_reward_utils.reward_parser import (",
+                "    BaseRewardParser,",
+                "    register_reward_parser,",
+                ")",
+                "",
+                "class ExtRewardParser(BaseRewardParser):",
+                "    def parse_rewards(self, outputs):",
+                "        return torch.ones(len(outputs))",
+                "",
+                "def register():",
+                "    register_reward_parser('ext_reward_parser')(ExtRewardParser)",
+                "    register_reward_parser('base_reward_parser', force=True)(ExtRewardParser)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    saved_ib = dict(INPUT_BUILDER_REGISTRY)
+    saved_rp = dict(REWARD_PARSER_REGISTRY)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with _preserve_lazy_registry(reward_model_registry):
+        try:
+            # Production startup order: validate_sft_cfg loads RLINF_EXT_MODULE first
+            # while register() performs a re-entrant lookup without force=True.
+            monkeypatch.setenv("RLINF_EXT_MODULE", ext_rm_mod)
+            sft_cfg = OmegaConf.create(
+                {
+                    "runner": {"task_type": "sft", "max_epochs": 2},
+                    "actor": {
+                        "global_batch_size": 4,
+                        "micro_batch_size": 2,
+                        "model": {"model_type": "ext_reward_model", "scale": 0.5},
+                    },
+                    "data": {"train_data_paths": "/tmp/reward_train.pt"},
+                }
+            )
+            validated_sft_cfg = validate_sft_cfg(sft_cfg)
+            assert sys.modules[ext_rm_mod].REGISTER_CALLS == 1
+            assert (
+                get_reward_model_class("resnet").__name__ == "OverrideResNetRewardModel"
+            )
+
+            # FSDPRewardWorker + default FSDP1 wrap policy work without SupportedModel.
+            fsdp_worker = object.__new__(FSDPRewardWorker)
+            fsdp_worker.cfg = validated_sft_cfg
+            fsdp_model = fsdp_worker.model_provider_func()
+            assert fsdp_model.scale == pytest.approx(0.5)
+            wrap_cfg = OmegaConf.create(
+                {
+                    "transformer_layer_cls_to_wrap": None,
+                    "min_num_params": 0,
+                    "use_orig_params": False,
+                }
+            )
+            wrap_policy = get_fsdp_wrap_policy(
+                fsdp_model, config=wrap_cfg, model_type="ext_reward_model"
+            )
+            assert wrap_policy is None or callable(wrap_policy)
+
+            # Unknown model_type still fails validate_sft_cfg cleanly.
+            unknown_sft_cfg = OmegaConf.create(
+                {
+                    "runner": {"task_type": "sft", "max_epochs": 1},
+                    "actor": {
+                        "global_batch_size": 4,
+                        "micro_batch_size": 2,
+                        "model": {"model_type": "unknown_unregistered_model_xyz"},
+                    },
+                    "data": {"train_data_paths": "/tmp/reward_train.pt"},
+                }
+            )
+            with pytest.raises(NotImplementedError):
+                validate_sft_cfg(unknown_sft_cfg)
+
+            # EmbodiedRewardWorker.model_provider_func() resolves and instantiates the external model.
+            embodied_worker = object.__new__(EmbodiedRewardWorker)
+            embodied_worker.local_num_train_envs = 3
+            embodied_worker.cfg = OmegaConf.create(
+                {"reward": {"model": {"model_type": "ext_reward_model", "scale": 0.75}}}
+            )
+            embodied_model = embodied_worker.model_provider_func()
+            assert embodied_worker.cfg.reward.model.num_envs == 3
+            scores = embodied_model.compute_reward({"states": torch.zeros(3, 4)})
+            assert scores.tolist() == pytest.approx([0.75, 0.75, 0.75])
+
+            # VLM input builder & reward parser also load RLINF_EXT_MODULE on built-in lookup.
+            monkeypatch.setenv("RLINF_EXT_MODULE", ext_ib_mod)
+            assert get_input_builder("BASE_INPUT_BUILDER").__name__ == "ExtInputBuilder"
+            ib_cls = get_input_builder("ext_input_builder")
+            assert ib_cls.__name__ == "ExtInputBuilder"
+
+            monkeypatch.setenv("RLINF_EXT_MODULE", ext_rp_mod)
+            assert get_reward_parser("BASE_REWARD_PARSER").__name__ == "ExtRewardParser"
+            rp_cls = get_reward_parser("ext_reward_parser")
+            assert rp_cls().parse_rewards(["a", "b"]).tolist() == pytest.approx(
+                [1.0, 1.0]
+            )
+
+            with pytest.raises(ValueError, match="already registered"):
+                register_input_builder("ext_input_builder")(ib_cls)
+            with pytest.raises(ValueError, match="already registered"):
+                register_reward_parser("ext_reward_parser")(rp_cls)
+            with pytest.raises(TypeError, match="must be a class"):
+                register_input_builder("bad_ib")(123)
+            with pytest.raises(TypeError, match="must be a class"):
+                register_reward_parser("bad_rp")(123)
+            with pytest.raises(ValueError, match="non-empty string"):
+                register_input_builder("   ")
+            with pytest.raises(ValueError, match="non-empty string"):
+                register_reward_parser("   ")
+
+            register_input_builder("ext_input_builder", force=True)(ib_cls)
+            register_reward_parser("ext_reward_parser", force=True)(rp_cls)
+        finally:
+            for mod_name in (ext_rm_mod, ext_ib_mod, ext_rp_mod):
+                sys.modules.pop(mod_name, None)
+            registry_mod._LOADED_EXT_CACHE = None
+            INPUT_BUILDER_REGISTRY.clear()
+            INPUT_BUILDER_REGISTRY.update(saved_ib)
+            REWARD_PARSER_REGISTRY.clear()
+            REWARD_PARSER_REGISTRY.update(saved_rp)
+
+
+def test_register_rule_based_reward_supports_lazy_loaders_overrides_and_ext_module(
+    tmp_path, monkeypatch
+):
+    import sys
+
+    from omegaconf import OmegaConf
+
+    import rlinf.algorithms.rewards as rewards_mod
+    import rlinf.utils.registry as registry_mod
+    from rlinf.algorithms.rewards import (
+        get_rule_based_reward_class,
+        register_reward,
+        reward_registry,
+    )
+
+    ext_mod_name = "test_ext_rule_reward_mod"
+    (tmp_path / f"{ext_mod_name}.py").write_text(
+        "\n".join(
+            [
+                "from rlinf.algorithms.rewards import register_reward, reward_registry",
+                "",
+                "class ExtRuleReward:",
+                "    def __init__(self, cfg):",
+                "        self.scale = float(cfg.get('reward_scale', 1.0))",
+                "    def get_reward(self, completions, answers, **kwargs):",
+                "        return [self.scale if c == a else 0.0 for c, a in zip(completions, answers)]",
+                "",
+                "class OverrideMathReward(ExtRuleReward):",
+                "    pass",
+                "",
+                "def register():",
+                "    assert 'math' in reward_registry",
+                "    register_reward('ext_rule_reward', lambda: ExtRuleReward)",
+                "    register_reward('math', OverrideMathReward, force=True)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with _preserve_lazy_registry(reward_registry):
+        try:
+            # Unset RLINF_EXT_MODULE never imports ray; lazy __getattr__ resolves exports.
+            from types import ModuleType
+
+            class _FakeMathReward:
+                pass
+
+            fake_math_mod = ModuleType("rlinf.algorithms.rewards.math")
+            fake_math_mod.MathReward = _FakeMathReward
+            with monkeypatch.context() as mp:
+                mp.delenv("RLINF_EXT_MODULE", raising=False)
+                mp.setitem(sys.modules, "rlinf.scheduler.cluster", None)
+                mp.setitem(sys.modules, "rlinf.algorithms.rewards.math", fake_math_mod)
+                rewards_mod.__dict__.pop("MathReward", None)
+                for builtin_name in (
+                    "math",
+                    "vqa",
+                    "code_offline",
+                    "searchr1",
+                    "rstar2",
+                ):
+                    assert builtin_name in reward_registry
+                assert getattr(rewards_mod, "MathReward") is _FakeMathReward
+                rewards_mod.__dict__.pop("MathReward", None)
+            with pytest.raises(AttributeError):
+                getattr(rewards_mod, "NoSuchRewardExportXYZ")
+
+            # Built-in lookup loads RLINF_EXT_MODULE and honors force=True override.
+            monkeypatch.setenv("RLINF_EXT_MODULE", ext_mod_name)
+            assert get_rule_based_reward_class("math").__name__ == "OverrideMathReward"
+
+            ext_cls = get_rule_based_reward_class("ext_rule_reward")
+            scorer = ext_cls(OmegaConf.create({"reward_scale": 2.0}))
+            assert scorer.get_reward(["ok", "no"], ["ok", "ok"]) == [2.0, 0.0]
+            assert reward_registry[" ext_rule_reward "] is ext_cls
+
+            class _OverrideRuleReward:
+                def __init__(self, cfg):
+                    self.cfg = cfg
+
+            with pytest.raises(ValueError, match="already registered"):
+                register_reward("ext_rule_reward", _OverrideRuleReward)
+
+            register_reward("ext_rule_reward", _OverrideRuleReward, force=True)
+            assert get_rule_based_reward_class("ext_rule_reward") is _OverrideRuleReward
+
+            # Dict views & equality resolve lazy loaders to classes.
+            dict.clear(reward_registry)
+            dict.update(reward_registry, {"ext": lambda: _OverrideRuleReward})
+            assert reward_registry == {"ext": _OverrideRuleReward}
+            assert reward_registry.copy() == {"ext": _OverrideRuleReward}
+            assert list(reward_registry.values()) == [_OverrideRuleReward]
+            assert list(reward_registry.items()) == [("ext", _OverrideRuleReward)]
+
+            register_reward("bad_rule_loader", lambda: 42)
+            with pytest.raises(TypeError, match="must return a class"):
+                get_rule_based_reward_class("bad_rule_loader")
+
+            with pytest.raises(ValueError, match="non-empty string"):
+                register_reward("", _OverrideRuleReward)
+            with pytest.raises(TypeError, match="class or zero-arg loader"):
+                register_reward("bad_rule_target", "not_callable")
+            with pytest.raises(ValueError, match="Unsupported rule-based reward type"):
+                get_rule_based_reward_class("nonexistent_rule_reward_xyz")
+        finally:
+            sys.modules.pop(ext_mod_name, None)
+            registry_mod._LOADED_EXT_CACHE = None
+
+
 @pytest.mark.parametrize("chunked", [False, True])
 def test_gt_success_bonus_uses_only_valid_terminal_infos(chunked):
     from rlinf.models.embodiment.reward.vlm_reward_utils.common import (

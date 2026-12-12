@@ -3,7 +3,7 @@ Model-Based Reward
 
 Train and deploy learned reward models for embodied RL in RLinf, or plug in a custom reward model class. Choose the path that fits your task:
 
-- **Path A: Implement and register a custom reward model** — subclass ``BaseRewardModel`` and register it in ``reward_model_registry``, or register custom VLM input builders and output parsers on top of the built-in VLM reward models.
+- **Path A: Implement and register a custom reward model** — subclass ``BaseRewardModel`` and register it via ``register_reward_model``, or register custom VLM input builders and output parsers on top of the built-in VLM reward models.
 - **Path B: Train and use built-in reward models** — collect trajectories, preprocess them, train a ResNet binary image classifier or fine-tune a VLM reward model (single-frame, history-window VLM Trend, or Success + Potential shaped VLM), and wire it into simulation or real-world RL.
 
 At a Glance
@@ -17,7 +17,7 @@ At a Glance
      - What It Covers
      - Jump To
    * - Custom reward model
-     - Subclassing ``BaseRewardModel``, registering in ``reward_model_registry``, or adding VLM ``input_builder`` / ``reward_parser`` plugins
+     - Subclassing ``BaseRewardModel``, registering with ``register_reward_model``, or adding VLM input builder and parser plugins
      - :ref:`1. Custom Reward Model <custom-reward-model>`
    * - Built-in simulation workflow
      - Episode collection, preprocessing, ResNet / VLM Trend / Success + Potential training, and online RL inference (local Hugging Face or SGLang API)
@@ -34,16 +34,18 @@ At a Glance
 1. Custom Reward Model
 ----------------------
 
-To add a new learned reward model architecture, subclass ``BaseRewardModel`` and register the class in ``rlinf/models/embodiment/reward/__init__.py``. Both ``EmbodiedRewardWorker`` (online RL inference) and ``FSDPRewardWorker`` (reward training) resolve ``model_type`` through ``get_reward_model_class``.
+To add a new learned reward model architecture, subclass ``BaseRewardModel`` and register the class or a lazy loader with ``register_reward_model``. Lookup via ``get_reward_model_class`` loads ``RLINF_EXT_MODULE`` automatically.
 
 Implement the Reward Model Class
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Create a module under ``rlinf/models/embodiment/reward/`` and implement ``forward`` (training loss and metrics) and ``compute_reward`` (no-gradient inference returning a ``[B]`` or ``[B, 1]`` tensor):
+Create a module in your own package (or under ``rlinf/models/embodiment/reward/`` for in-tree models) and implement two methods: ``forward`` (returning a dict with loss, accuracy, and probabilities) and ``compute_reward`` (no-gradient inference returning a ``[B]`` or ``[B, 1]`` tensor).
+
+When training with ``FSDPRewardWorker`` and ``RewardBinaryDataset``, ``forward`` receives image batches of shape (B, C, H, W) as ``input_data``; the compact vector example below uses ``state_dim`` inputs so you can test the interface on CPU without image assets:
 
 .. code-block:: python
 
-   # rlinf/models/embodiment/reward/my_reward_model.py
+   # my_pkg/my_reward_model.py
    from typing import Any, Optional
 
    import torch
@@ -51,7 +53,7 @@ Create a module under ``rlinf/models/embodiment/reward/`` and implement ``forwar
    import torch.nn.functional as F
    from omegaconf import DictConfig
 
-   from rlinf.models.embodiment.reward.base_reward_model import BaseRewardModel
+   from rlinf.models.embodiment.reward import BaseRewardModel
 
 
    class MyRewardModel(BaseRewardModel):
@@ -65,10 +67,11 @@ Create a module under ``rlinf/models/embodiment/reward/`` and implement ``forwar
            labels: Optional[torch.Tensor] = None,
        ) -> dict[str, Any]:
            logits = self.head(input_data).squeeze(-1)
+           probs = torch.sigmoid(logits)
            loss = F.binary_cross_entropy_with_logits(logits, labels.float())
-           preds = (torch.sigmoid(logits) >= 0.5).long()
+           preds = (probs >= 0.5).long()
            acc = (preds == labels.long()).float().mean()
-           return {"loss": loss, "accuracy": acc}
+           return {"loss": loss, "accuracy": acc, "probabilities": probs}
 
        @torch.no_grad()
        def compute_reward(self, observations: dict[str, Any]) -> torch.Tensor:
@@ -78,34 +81,68 @@ Create a module under ``rlinf/models/embodiment/reward/`` and implement ``forwar
 Register the Reward Model
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Add a lazy import entry to ``_REWARD_MODEL_IMPORTS`` in ``rlinf/models/embodiment/reward/__init__.py`` (which backs ``reward_model_registry`` and ``get_reward_model_class``):
+.. tab-set::
 
-.. code-block:: python
+   .. tab-item:: In-Tree (Inside RLinf)
+      :sync: ext-in-tree
 
-   _REWARD_MODEL_IMPORTS = {
-       # ...
-       "my_reward": (
-           "rlinf.models.embodiment.reward.my_reward_model",
-           "MyRewardModel",
-       ),
-   }
+      Add a lazy import entry to ``_REWARD_MODEL_IMPORTS`` in ``rlinf/models/embodiment/reward/__init__.py`` so it is registered automatically at import time:
 
-If you train the model through ``FSDPRewardWorker`` and need config validation on ``actor.model.model_type``, also register the name in ``SupportedModel`` in ``rlinf/config.py``.
+      .. code-block:: python
+
+         _REWARD_MODEL_IMPORTS = {
+             # ...
+             "my_reward": (
+                 "rlinf.models.embodiment.reward.my_reward_model",
+                 "MyRewardModel",
+             ),
+         }
+
+   .. tab-item:: Out-of-Tree (External Repo)
+      :sync: ext-out-of-tree
+
+      Call ``register_reward_model`` inside your package's ``register()`` hook and export ``RLINF_EXT_MODULE`` before launching (see :ref:`out-of-tree-extensions`). Pass either the class directly or a zero-argument lazy loader callable, and pass ``force=True`` if you need to override an existing entry:
+
+      .. code-block:: python
+
+         # my_pkg/rlinf_ext.py
+         from rlinf.models.embodiment.reward import register_reward_model
+
+
+         def _load_my_reward():
+             from my_pkg.my_reward_model import MyRewardModel
+
+             return MyRewardModel
+
+
+         def register():
+             register_reward_model("my_reward", _load_my_reward)
+
+      .. code-block:: bash
+
+         export RLINF_EXT_MODULE=my_pkg.rlinf_ext
 
 Select in YAML and Verify
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Select the registered name in your RL or reward-training YAML:
+Select the registered name under ``reward.model.model_type`` for online RL (``EmbodiedRewardWorker``) or under ``actor.model.model_type`` for reward training (``FSDPRewardWorker`` via ``bash examples/reward/run_reward_training.sh``):
 
 .. code-block:: yaml
 
+   # Online RL inference (EmbodiedRewardWorker)
    reward:
      use_reward_model: True
      model:
        model_type: "my_reward"
        state_dim: 16
 
-Verify class lookup and ``compute_reward`` locally on CPU:
+   # Reward model training (FSDPRewardWorker)
+   actor:
+     model:
+       model_type: "my_reward"
+       state_dim: 16
+
+Verify class lookup, training ``forward``, and ``compute_reward`` locally on CPU:
 
 .. code-block:: bash
 
@@ -116,17 +153,35 @@ Verify class lookup and ``compute_reward`` locally on CPU:
 
    cls = get_reward_model_class("my_reward")
    model = cls(OmegaConf.create({"state_dim": 16}))
-   out = model.compute_reward({"states": torch.zeros(4, 16)})
-   assert out.shape == (4,)
+   out = model(torch.zeros(4, 16), labels=torch.ones(4))
+   assert {"loss", "accuracy", "probabilities"} <= set(out)
+   rewards = model.compute_reward({"states": torch.zeros(4, 16)})
+   assert rewards.shape == (4,)
+   print("Reward model check passed:", tuple(rewards.shape))
    '
+
+Expected output:
+
+.. code-block:: text
+
+   Reward model check passed: (4,)
 
 Custom VLM Input Builders and Parsers
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-If your custom reward uses a VLM backbone and only changes the prompt formatting or output parsing, keep ``model_type: "vlm"`` or ``"buffered_vlm"`` and register plugins instead of writing a new model class:
+If your custom reward uses a VLM backbone and only changes prompt formatting or output parsing, keep ``model_type`` set to ``"vlm"``, ``"buffered_vlm"``, or ``"shaped_vlm"`` (or use the API reward worker) and register plugins instead of writing a new model class.
 
-- Register a prompt/input builder with ``@register_input_builder("<name>")`` in ``rlinf/models/embodiment/reward/vlm_reward_utils/input_builder.py`` and set ``reward.model.input_builder_name``.
-- Register a response parser with ``@register_reward_parser("<name>")`` in ``rlinf/models/embodiment/reward/vlm_reward_utils/reward_parser.py`` and set ``reward.model.reward_parser_name``.
+Both plugin registries load ``RLINF_EXT_MODULE`` automatically on lookup and support ``force=True`` overrides:
+
+- Subclass ``BaseInputBuilder`` from ``rlinf.models.embodiment.reward.vlm_reward_utils.input_builder``, decorate it with ``@register_input_builder("<name>")``, and set ``reward.model.input_builder_name``.
+- Subclass ``BaseRewardParser`` from ``rlinf.models.embodiment.reward.vlm_reward_utils.reward_parser``, decorate it with ``@register_reward_parser("<name>")``, and set ``reward.model.reward_parser_name``.
+- For out-of-tree plugins, import the plugin module inside your ``RLINF_EXT_MODULE`` ``register()`` hook so the decorators run:
+
+.. code-block:: python
+
+   # my_pkg/rlinf_ext.py
+   def register():
+       import my_pkg.vlm_plugins  # runs @register_input_builder / @register_reward_parser
 
 
 .. _sim-reward-model:
@@ -274,19 +329,7 @@ fine-tunes a VLM reward model such as the VLM Trend reward model.
 2.1 Online Reward Model Types
 """""""""""""""""""""""""""""
 
-The embodied reward worker selects an implementation via ``reward.model.model_type``:
-
-.. code-block:: python
-
-   reward_model_registry = {
-       "resnet": ResNetRewardModel,
-       "robotwin_t5": RoboTwinT5RewardModel,
-       "vlm": VLMRewardModel,
-       "buffered_vlm": BufferedVLMRewardModel,
-       "shaped_vlm": ShapedVLMRewardModel,
-   }
-
-Where:
+The embodied reward worker selects an implementation via ``reward.model.model_type``. Custom models can be registered via ``register_reward_model``; built-in types in ``rlinf/models/embodiment/reward/__init__.py`` are:
 
 - ``resnet``: single-frame binary classifier; outputs sigmoid probabilities.
 - ``robotwin_t5``: single-frame success classifier conditioned on the task
