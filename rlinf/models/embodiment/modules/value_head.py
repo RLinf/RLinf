@@ -23,6 +23,7 @@ class ValueHead(nn.Module):
         output_dim: int = 1,
         activation: str = "gelu",  # 'relu' or 'gelu'
         bias_last: bool = False,
+        linear: type[nn.Linear] = nn.Linear,
     ):
         super().__init__()
 
@@ -39,11 +40,11 @@ class ValueHead(nn.Module):
             raise ValueError(f"Unsupported activation: {activation}")
 
         for h in hidden_sizes:
-            layers.append(nn.Linear(in_dim, h))
+            layers.append(linear(in_dim, h))
             layers.append(act())
             in_dim = h
 
-        layers.append(nn.Linear(in_dim, output_dim, bias=bias_last))
+        layers.append(linear(in_dim, output_dim, bias=bias_last))
 
         self.mlp = nn.Sequential(*layers)
 

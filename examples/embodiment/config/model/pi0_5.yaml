@@ -38,3 +38,5 @@ openpi:
   # Fused RoPE / GELU kernels. Isaac Sim jobs set this false: their bundled
   # torch cannot compile against the venv Triton.
   torch_compile: True
+  batch_invariant_ops: False
+  mha_fastpath: True

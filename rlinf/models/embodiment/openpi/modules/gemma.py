@@ -140,6 +140,7 @@ class RMSNorm(nn.Module):
         self,
         dim: int,
         adaptive: bool = False,
+        linear: type[nn.Linear] = nn.Linear,
     ):
         super().__init__()
         self.dim = dim
@@ -147,7 +148,7 @@ class RMSNorm(nn.Module):
         if not self.adaptive:
             self.scale = nn.Parameter(torch.zeros(dim))
         else:
-            self.ada_modulation = nn.Linear(dim, dim * 3)
+            self.ada_modulation = linear(dim, dim * 3)
             nn.init.zeros_(self.ada_modulation.weight)
             nn.init.zeros_(self.ada_modulation.bias)
 
@@ -216,6 +217,7 @@ class Attention(nn.Module):
         self,
         configs: Sequence[Config],
         pytorch_numerics: bool = False,
+        expert_linears: Sequence[type[nn.Linear]] | None = None,
     ):
         super().__init__()
         self.expert_configs = configs
@@ -231,7 +233,8 @@ class Attention(nn.Module):
         self.v_proj = nn.ModuleList()
         self.o_proj = nn.ModuleList()
 
-        for config in configs:
+        for i, config in enumerate(configs):
+            linear = nn.Linear if expert_linears is None else expert_linears[i]
             lora_cfg = config.lora_configs.get("attn")
             # TODO: add lora attn support
             if lora_cfg is not None:
@@ -239,7 +242,7 @@ class Attention(nn.Module):
             if config.num_kv_heads == config.num_heads:
                 # Combined QKV projection
                 self.q_proj.append(
-                    nn.Linear(
+                    linear(
                         config.width, 3 * config.num_heads * config.head_dim, bias=False
                     )
                 )
@@ -247,23 +250,21 @@ class Attention(nn.Module):
                 self.v_proj.append(None)
             else:
                 self.q_proj.append(
-                    nn.Linear(
-                        config.width, config.num_heads * config.head_dim, bias=False
-                    )
+                    linear(config.width, config.num_heads * config.head_dim, bias=False)
                 )
                 self.k_proj.append(
-                    nn.Linear(
+                    linear(
                         config.width, config.num_kv_heads * config.head_dim, bias=False
                     )
                 )
                 self.v_proj.append(
-                    nn.Linear(
+                    linear(
                         config.width, config.num_kv_heads * config.head_dim, bias=False
                     )
                 )
 
             self.o_proj.append(
-                nn.Linear(config.num_heads * config.head_dim, config.width, bias=False)
+                linear(config.num_heads * config.head_dim, config.width, bias=False)
             )
 
         # Initialize weights
@@ -425,9 +426,16 @@ class Attention(nn.Module):
 class FeedForward(nn.Module):
     """Feed forward module."""
 
-    def __init__(self, features: int, hidden_dim: int, pytorch_numerics: bool = False):
+    def __init__(
+        self,
+        features: int,
+        hidden_dim: int,
+        pytorch_numerics: bool = False,
+        batch_invariant_ops: bool = False,
+    ):
         super().__init__()
         self.pytorch_numerics = pytorch_numerics
+        self.batch_invariant_ops = batch_invariant_ops
         self.features = features
         self.hidden_dim = hidden_dim
         self.w_gating = nn.Parameter(torch.empty(2, features, hidden_dim))
@@ -441,6 +449,17 @@ class FeedForward(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         dtype = x.dtype
+        if self.batch_invariant_ops:
+            from rlinf.models.ops.batch_invariant.linear import triton_linear
+
+            gate = triton_linear(x, self.w_gating[0].T.to(dtype))
+            value = triton_linear(x, self.w_gating[1].T.to(dtype))
+            activations = (
+                F.gelu(gate, approximate="tanh") * value
+                if self.pytorch_numerics
+                else gelu_glu(gate, value)
+            )
+            return triton_linear(activations, self.w_linear.T.to(dtype))
         if self.pytorch_numerics:
             gate = F.linear(x, self.w_gating[0].T.contiguous().to(dtype))
             value = F.linear(x, self.w_gating[1].T.contiguous().to(dtype))
@@ -464,6 +483,8 @@ class Block(nn.Module):
         pytorch_numerics: bool = False,
         adarms: Sequence[bool] | bool = False,
         dropout: float = 0.0,
+        expert_linears: Sequence[type[nn.Linear]] | None = None,
+        expert_batch_invariant_ffn: Sequence[bool] | None = None,
     ):
         super().__init__()
         self.configs = configs
@@ -473,17 +494,33 @@ class Block(nn.Module):
             adarms = [adarms] * len(configs)
         self.adarms = list(adarms)
 
-        self.attn = Attention(configs, pytorch_numerics=pytorch_numerics)
+        self.attn = Attention(
+            configs, pytorch_numerics=pytorch_numerics, expert_linears=expert_linears
+        )
         self.pre_attention_norms = nn.ModuleList(
-            [RMSNorm(c.width, adaptive=adarms[i]) for i, c in enumerate(configs)]
+            [
+                RMSNorm(
+                    c.width,
+                    adaptive=adarms[i],
+                    linear=nn.Linear if expert_linears is None else expert_linears[i],
+                )
+                for i, c in enumerate(configs)
+            ]
         )
         self.pre_ffw_norms = nn.ModuleList(
-            [RMSNorm(c.width, adaptive=adarms[i]) for i, c in enumerate(configs)]
+            [
+                RMSNorm(
+                    c.width,
+                    adaptive=adarms[i],
+                    linear=nn.Linear if expert_linears is None else expert_linears[i],
+                )
+                for i, c in enumerate(configs)
+            ]
         )
 
         # FFN: use LoRA version if lora config is present, else standard
         self.mlps = nn.ModuleList()
-        for config in configs:
+        for i, config in enumerate(configs):
             lora_cfg = config.lora_configs.get("ffn")
             if lora_cfg is not None:
                 if pytorch_numerics:
@@ -496,7 +533,14 @@ class Block(nn.Module):
             else:
                 self.mlps.append(
                     FeedForward(
-                        config.width, config.mlp_dim, pytorch_numerics=pytorch_numerics
+                        config.width,
+                        config.mlp_dim,
+                        pytorch_numerics=pytorch_numerics,
+                        batch_invariant_ops=(
+                            False
+                            if expert_batch_invariant_ffn is None
+                            else expert_batch_invariant_ffn[i]
+                        ),
                     )
                 )
 
@@ -588,6 +632,8 @@ class Module(nn.Module):
         adarms: Sequence[bool] | bool = False,
         dropout: float = 0.0,
         use_gradient_checkpointing: bool = True,
+        expert_linears: Sequence[type[nn.Linear]] | None = None,
+        expert_batch_invariant_ffn: Sequence[bool] | None = None,
     ):
         super().__init__()
         self.configs = configs
@@ -608,13 +654,22 @@ class Module(nn.Module):
                     adarms=self.adarms,
                     pytorch_numerics=pytorch_numerics,
                     dropout=dropout,
+                    expert_linears=expert_linears,
+                    expert_batch_invariant_ffn=expert_batch_invariant_ffn,
                 )
                 for _ in range(configs[0].depth)
             ]
         )
 
         self.final_norms = nn.ModuleList(
-            [RMSNorm(c.width, adaptive=self.adarms[i]) for i, c in enumerate(configs)]
+            [
+                RMSNorm(
+                    c.width,
+                    adaptive=self.adarms[i],
+                    linear=nn.Linear if expert_linears is None else expert_linears[i],
+                )
+                for i, c in enumerate(configs)
+            ]
         )
 
         self.gradient_checkpointing = use_gradient_checkpointing
