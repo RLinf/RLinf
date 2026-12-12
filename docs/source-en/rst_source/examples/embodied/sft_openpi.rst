@@ -40,6 +40,12 @@ Fine-tune official OpenPI π₀ / π₀.₅ base weights in FP32 with BF16 compu
 | **You'll do:** install → download LeRobot v2.0/v2.1 dataset & compute ``norm_stats.json`` → convert official JAX base weights to FP32 → launch ``rlinf train`` → evaluate directly.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · ``gsutil`` (or ``gcloud``) for downloading official JAX checkpoints · a LeRobot v2.0 / v2.1 dataset (JSONL metadata + ``data/``; LeRobot v3.0 Parquet metadata is not supported directly).
 
+If your dataset uses fewer cameras than the model has slots, set
+``actor.model.openpi.prune_invalid_image_slots=true`` for π₀.₅ SFT with short memory disabled.
+The vision encoder skips a camera when its mask is false for every sample in the current batch across all training ranks.
+If all cameras are masked, it keeps one slot for the backward pass. The option defaults to
+``false``.
+
 Setup and Run
 -------------
 

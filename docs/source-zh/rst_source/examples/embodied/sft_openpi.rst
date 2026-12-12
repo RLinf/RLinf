@@ -40,6 +40,8 @@ OpenPI 监督微调
 | **你将完成：** 安装环境 → 下载 LeRobot v2.0/v2.1 数据集并计算 ``norm_stats.json`` → 将官方 JAX 基座权重转为 FP32 → 启动 ``rlinf train`` → 直接评测。
 | **前置条件：** :doc:`安装指南 </rst_source/start/installation>` · ``gsutil``\ （或 ``gcloud``，用于拉取官方 JAX checkpoint）· LeRobot v2.0 / v2.1 格式数据集（JSONL 元数据 + ``data/``；暂不直接支持 LeRobot v3.0 Parquet 元数据）。
 
+在关闭短时记忆的 π₀.₅ SFT 中，如果数据集的相机数少于模型预留的槽位数，可设置 ``actor.model.openpi.prune_invalid_image_slots=true``。对于当前批次，如果各训练进程的所有样本都将某个相机标为无效，视觉编码器就跳过这个槽位。如果所有相机都无效，模型会保留一个槽位用于反向传播。此选项默认关闭。
+
 安装与运行
 ----------
 
