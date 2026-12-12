@@ -65,7 +65,7 @@ Runner、Rollout Buffer、session server、Payload Channel、SGLang Server 与 A
      - 必选
      - 提供任务 prompt 或初始状态数据集，在 YAML 中开启 ``runner.async_mode: true`` 与 ``session_server.enable: true``，设置 ``agentloop.task_name``，并为 Actor 与 Rollout 分配独立 GPU。
 
-当前内置配置默认支持 Megatron 或 FSDP Actor 搭配多轮文本与工具调用 Agent，白盒与黑盒的代码接入边界见 :doc:`新增 Agent <../extending/agents/index>`。如果工作流需要不同的执行调度循环，可按下一节方式在自定义 Runner 中复用同一套数据面。
+内置配置支持使用 Megatron 或 FSDP Actor 运行多轮文本与工具调用 Agent，多模态 Agent 训练使用 FSDP Actor（通过共享 SGLang Router 转发多模态 TITO ``input_ids + image_data``，并以内容寻址 ``/media/<sha256>`` URL 缓存历史图像；Megatron Actor 收到多模态 payload 时会直接报错退出），白盒与黑盒的代码接入边界见 :doc:`新增 Agent <../extending/agents/index>`。如果工作流需要不同的执行调度循环，可按下一节方式在自定义 Runner 中复用同一套数据面。
 
 .. _session-server-custom-runner:
 

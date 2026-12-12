@@ -3002,8 +3002,12 @@ class TestVoidCleanup:
             async def put(self, *args, **kwargs):
                 return True
 
+        from rlinf.workers.rollout.session_server.media_store import SessionMediaStore
+
         entry._groups = {}
         entry._metrics = {}
+        entry._media_store = SessionMediaStore()
+        entry._retained_history_bytes = 0
         entry._report_discard = record_discard
         entry._payload_writer = _Writer()
 
@@ -3753,6 +3757,7 @@ def test_session_server_and_runners_isolate_teardown_errors():
 
         worker = SessionServerWorker.__new__(SessionServerWorker)
         worker.log_error = lambda msg: None
+        worker._agentic_entry = None
         worker._stopping = False
         worker._channel_server_task = None
         worker._active_tasks = set()
@@ -6556,3 +6561,1328 @@ def test_embodied_entry_direct_sharding_uses_all_backends_on_uneven_batch():
     assert actions.squeeze(-1).tolist() == [0.0, 1.0, 2.0, 3.0, 4.0]
     assert [len(c.batches[0]) for c in clients] == [2, 1, 1, 1]
     assert recorded_counts == [4]
+
+
+# ---------------------------------------------------------------------------
+# Multimodal SessionServer, /media/<sha256> cache, TITO, and assembly tests
+# ---------------------------------------------------------------------------
+
+
+_MM_PNG_A = b"\x89PNG\r\n\x1a\n" + b"frame-a-pixels"
+_MM_PNG_B = b"\x89PNG\r\n\x1a\n" + b"frame-b-pixels"
+_MM_PNG_C = b"\x89PNG\r\n\x1a\n" + b"frame-c-pixels"
+_MM_JPEG_A = b"\xff\xd8\xff\xe0" + b"jpeg-frame"
+_MM_WEBP_A = b"RIFF\x12\x00\x00\x00WEBP" + b"webp-frame"
+_MM_GIF_A = b"GIF89a" + b"gif-frame"
+
+
+def _mm_b64(raw: bytes) -> str:
+    import base64
+
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _mm_sha256(raw: bytes) -> str:
+    import hashlib
+
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _mm_real_png_b64(color: tuple[int, int, int]) -> str:
+    import base64
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), color=color).save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+class TestSessionMediaStore:
+    """Content-addressed media store, base64 decoding, and URL hash extraction."""
+
+    def test_decode_mime_sniffing_and_data_uri(self):
+        import base64
+
+        from rlinf.workers.rollout.session_server.media_store import (
+            decode_base64_image,
+        )
+
+        assert decode_base64_image(_mm_b64(_MM_PNG_A)) == (_MM_PNG_A, "image/png")
+        assert decode_base64_image(_mm_b64(_MM_JPEG_A)) == (_MM_JPEG_A, "image/jpeg")
+        assert decode_base64_image(_mm_b64(_MM_WEBP_A)) == (_MM_WEBP_A, "image/webp")
+        assert decode_base64_image(_mm_b64(_MM_GIF_A)) == (_MM_GIF_A, "image/gif")
+        assert decode_base64_image(_mm_b64(b"arbitrary")) == (
+            b"arbitrary",
+            "application/octet-stream",
+        )
+        data_uri = f"data:image/jpeg;base64,{_mm_b64(b'custom-jpeg')}"
+        assert decode_base64_image(data_uri) == (b"custom-jpeg", "image/jpeg")
+        # Multiline / ASCII-whitespace-formatted base64 decodes cleanly.
+        multiline = base64.encodebytes(_MM_PNG_A).decode("ascii")
+        assert "\n" in multiline
+        assert decode_base64_image(multiline) == (_MM_PNG_A, "image/png")
+
+    def test_decode_rejects_invalid_inputs(self):
+        from rlinf.workers.rollout.session_server.media_store import (
+            decode_base64_image,
+        )
+
+        with pytest.raises(ValueError):
+            decode_base64_image("")
+        with pytest.raises(ValueError):
+            decode_base64_image("not!valid!base64!!!")
+        with pytest.raises(ValueError):
+            decode_base64_image("data:image/png;charset=utf-8,abc")
+        with pytest.raises(ValueError):
+            decode_base64_image("data:image/png;base64")
+        with pytest.raises(ValueError, match="http/https URLs"):
+            decode_base64_image("http://example.com/a.png")
+        with pytest.raises(ValueError, match="http/https URLs"):
+            decode_base64_image("https://example.com/a.png")
+
+    def test_dedup_refcounting_atomic_put_capacity_and_rollback(self):
+        from rlinf.workers.rollout.session_server.media_store import (
+            MediaStoreCapacityError,
+            SessionMediaStore,
+            decode_and_hash_images,
+        )
+
+        store = SessionMediaStore()
+        base_url = "http://10.0.0.1:8030/"
+        url0 = store.put_image("7:0", _mm_b64(_MM_PNG_A), base_url=base_url)
+        url0_dup = store.put_image("7:0", _mm_b64(_MM_PNG_A), base_url=base_url)
+        url1 = store.put_image("7:1", _mm_b64(_MM_PNG_A), base_url=base_url)
+        dig_a = _mm_sha256(_MM_PNG_A)
+
+        assert url0 == url0_dup == url1 == f"http://10.0.0.1:8030/media/{dig_a}"
+        assert store.num_items == 1
+        assert store.total_bytes == len(_MM_PNG_A)
+        assert store.get(dig_a.upper()) == (_MM_PNG_A, "image/png")
+
+        # Atomic batch failure (invalid base64 or HTTP(S) URL) leaves store unchanged.
+        with pytest.raises(ValueError):
+            store.put_images(
+                "7:2", [_mm_b64(_MM_PNG_B), "not-valid!!!"], base_url=base_url
+            )
+        with pytest.raises(ValueError, match="http/https URLs"):
+            store.put_images(
+                "7:0",
+                ["https://cdn.example/frame.png", _mm_b64(_MM_PNG_B)],
+                base_url=base_url,
+            )
+        assert store.num_items == 1
+        assert store.total_bytes == len(_MM_PNG_A)
+
+        # Rollback only drops newly added per-turn digests, keeping prior owner blobs.
+        prepared = decode_and_hash_images([_mm_b64(_MM_PNG_A), _mm_b64(_MM_PNG_B)])
+        urls, added = store.commit_prepared("7:0", prepared, base_url=base_url)
+        assert len(urls) == 2
+        assert added == {_mm_sha256(_MM_PNG_B)}
+        assert store.rollback_owner_digests("7:0", added) == len(_MM_PNG_B)
+        assert store.get(_mm_sha256(_MM_PNG_B)) is None
+        assert store.get(dig_a) == (_MM_PNG_A, "image/png")
+
+        store.put_image("7:0", _mm_b64(_MM_PNG_B), base_url=base_url)
+        assert store.num_items == 2
+
+        # Releasing owner 7:0 frees PNG_B but keeps shared PNG_A for owner 7:1.
+        assert store.release_owner("7:0") == len(_MM_PNG_B)
+        assert store.get(_mm_sha256(_MM_PNG_B)) is None
+        assert store.get(dig_a) == (_MM_PNG_A, "image/png")
+        assert store.release_owner("7:0") == 0
+        assert store.release_owner("7:1") == len(_MM_PNG_A)
+        assert store.num_items == 0
+        assert store.total_bytes == 0
+        assert store.get("short") is None
+        assert store.get("z" * 64) is None
+
+        # Capacity limit rejects overflow atomically with MediaStoreCapacityError.
+        capped = SessionMediaStore(max_bytes=len(_MM_PNG_A))
+        capped.put_image("1:0", _mm_b64(_MM_PNG_A), base_url=base_url)
+        # Re-inserting an already-stored blob for another owner does not exceed cap.
+        capped.put_image("1:1", _mm_b64(_MM_PNG_A), base_url=base_url)
+        with pytest.raises(MediaStoreCapacityError):
+            capped.put_image("1:0", _mm_b64(_MM_PNG_B), base_url=base_url)
+        assert capped.num_items == 1
+        assert capped.total_bytes == len(_MM_PNG_A)
+
+    def test_extract_content_hash_from_url(self):
+        from rlinf.workers.rollout.session_server.media_store import (
+            CONTENT_HASH_PREFIX,
+            extract_content_hash_from_url,
+        )
+
+        dig = _mm_sha256(_MM_PNG_A)
+        assert (
+            extract_content_hash_from_url(f"http://10.0.0.1:8030/media/{dig}")
+            == CONTENT_HASH_PREFIX + dig
+        )
+        assert (
+            extract_content_hash_from_url(
+                f"https://[::1]:8030/media/{dig.upper()}.png?v=1"
+            )
+            == CONTENT_HASH_PREFIX + dig
+        )
+        assert (
+            extract_content_hash_from_url("http://10.0.0.1:8030/other/" + dig) is None
+        )
+        assert extract_content_hash_from_url("/media/" + dig) is None
+        assert extract_content_hash_from_url(_mm_b64(_MM_PNG_A)) is None
+
+
+class TestMultimodalSessionServer:
+    """Stateless multimodal turns, TITO input_ids, /media route, and assembly."""
+
+    @staticmethod
+    def _make_entry(
+        *,
+        router_client,
+        group_size: int = 1,
+        use_media_urls: bool = True,
+        detokenize: bool = True,
+        max_media_store_bytes: Optional[int] = 8 * 1024**3,
+    ):
+        cfg = OmegaConf.create(
+            {
+                "runner": {"seq_length": 4096},
+                "algorithm": {"group_size": group_size},
+                "rollout": {
+                    "return_logprobs": True,
+                    "detokenize": detokenize,
+                    "router": {"max_idle_secs": 600.0},
+                },
+                "session_server": {
+                    "per_task": {},
+                    "verify_assembly": False,
+                    "use_media_urls": use_media_urls,
+                    "max_media_store_bytes": max_media_store_bytes,
+                    "chat_template_kwargs": {},
+                },
+            }
+        )
+        metrics: dict[str, int | float] = {
+            "session_server/forward_count": 0,
+            "session_server/forward_time_total_s": 0.0,
+        }
+        entry = AgenticEntry(
+            cfg,
+            rank=0,
+            select_backend_client=lambda _routing_key=None: router_client,
+            get_min_loaded_version=lambda: 1,
+            record_forward=lambda elapsed_s, count=1: (
+                metrics.__setitem__(
+                    "session_server/forward_count",
+                    metrics["session_server/forward_count"] + count,
+                ),
+                metrics.__setitem__(
+                    "session_server/forward_time_total_s",
+                    metrics["session_server/forward_time_total_s"] + elapsed_s,
+                ),
+            ),
+            fail_serving=lambda _ctx, _exc: None,
+            metrics=metrics,
+            generate_timeout_s=60.0,
+            payload_put_timeout_s=10.0,
+            sampling_params={"temperature": 1.0, "max_new_tokens": 16},
+            get_media_base_url=lambda: "http://127.0.0.1:8030",
+        )
+
+        emitted_parts: list[PayloadPart] = []
+
+        class _FakeWriter:
+            num_shards = 1
+            pending_bytes = 0
+
+            async def emit_part(self, shard, part, *, extra_pending_bytes=0):
+                del shard, extra_pending_bytes
+                emitted_parts.append(part)
+                return 64, None
+
+            async def put(self, shard, group_id, item, await_completion, weight=0):
+                del shard, group_id, item, await_completion, weight
+                return True
+
+            def channel_for(self, shard):
+                del shard
+                return SimpleNamespace(name="Payload_0")
+
+        class _FakeChannel:
+            def put(self, item, async_op=True):
+                del item, async_op
+
+                class _Work:
+                    async def async_wait(self):
+                        return None
+
+                return _Work()
+
+        entry.bind_runtime(
+            agent_output_channel=_FakeChannel(),
+            payload_writer=_FakeWriter(),
+        )
+        return entry, emitted_parts
+
+    def test_validate_session_server_cfg_media_defaults_and_bounds(self):
+        cfg = OmegaConf.create({"session_server": {"enable": False}})
+        validate_session_server_cfg(cfg)
+        assert cfg.session_server.use_media_urls is True
+        assert cfg.session_server.max_media_store_bytes == 8 * 1024**3
+
+        cfg2 = OmegaConf.create(
+            {
+                "session_server": {
+                    "enable": False,
+                    "use_media_urls": False,
+                    "max_media_store_bytes": None,
+                }
+            }
+        )
+        validate_session_server_cfg(cfg2)
+        assert cfg2.session_server.use_media_urls is False
+        assert cfg2.session_server.max_media_store_bytes is None
+
+        cfg3 = OmegaConf.create(
+            {"session_server": {"enable": False, "max_media_store_bytes": 4096}}
+        )
+        validate_session_server_cfg(cfg3)
+        assert cfg3.session_server.max_media_store_bytes == 4096
+
+        for bad in (0, -100, True, "bad"):
+            with pytest.raises(ValueError, match="max_media_store_bytes"):
+                validate_session_server_cfg(
+                    OmegaConf.create(
+                        {
+                            "session_server": {
+                                "enable": False,
+                                "max_media_store_bytes": bad,
+                            }
+                        }
+                    )
+                )
+
+    def test_stateless_multiturn_media_urls_and_cleanup(self):
+        calls: list[tuple[str, dict, dict]] = []
+
+        class _FakeRouter:
+            async def async_post(self, path, body, headers=None, timeout_s=None):
+                del timeout_s
+                calls.append((path, dict(body), dict(headers or {})))
+                turn_no = len(calls)
+                return {
+                    "text": f"A{turn_no - 1}",
+                    "output_ids": [100 + turn_no],
+                    "meta_info": {
+                        "finish_reason": {"type": "stop"},
+                        "weight_version": 2,
+                        "prompt_tokens": 10 * turn_no,
+                        "cached_tokens": 0 if turn_no == 1 else 10,
+                        "output_token_logprobs": [(-0.2, 100 + turn_no)],
+                    },
+                }
+
+        entry, emitted_parts = self._make_entry(
+            router_client=_FakeRouter(), group_size=1, use_media_urls=True
+        )
+        b64_a, b64_b, b64_c = _mm_b64(_MM_PNG_A), _mm_b64(_MM_PNG_B), _mm_b64(_MM_PNG_C)
+        dig_a, dig_b, dig_c = (
+            _mm_sha256(_MM_PNG_A),
+            _mm_sha256(_MM_PNG_B),
+            _mm_sha256(_MM_PNG_C),
+        )
+
+        async def _run():
+            created = await entry.create_session(
+                {
+                    "group_id": 5,
+                    "traj_index": 0,
+                    "group_size": 1,
+                    "task_name": "mm_task",
+                }
+            )
+            sid = created.content["session_id"]
+
+            r1 = await entry.generate(
+                sid, {"text": "SYS+U0", "image_data": [b64_a, b64_b]}
+            )
+            assert r1.status_code == 200
+            assert r1.content["text"] == "A0"
+            assert r1.content["prompt_tokens"] == 10
+            assert calls[0][1]["image_data"] == [b64_a, b64_b]
+            assert entry.get_media(dig_a).status_code == 200
+            assert entry.get_media(dig_a).content == _MM_PNG_A
+
+            r2 = await entry.generate(sid, {"text": "+U1", "image_data": [b64_c]})
+            assert r2.status_code == 200
+            assert calls[1][1]["text"] == "SYS+U0A0+U1"
+            assert calls[1][1]["image_data"] == [
+                f"http://127.0.0.1:8030/media/{dig_a}",
+                f"http://127.0.0.1:8030/media/{dig_b}",
+                b64_c,
+            ]
+            assert calls[1][1]["sampling_params"]["no_stop_trim"] is True
+            assert calls[1][1]["sampling_params"]["skip_special_tokens"] is False
+
+            # Payload parts store raw base64 per-turn images for read-side assembly.
+            assert emitted_parts[0].image_data == [b64_a, b64_b]
+            assert emitted_parts[1].image_data == [b64_c]
+
+            closed = await entry.close_session(
+                sid, {"kept_lens": {0: 1, 1: 1}, "is_end": {0: False, 1: True}}
+            )
+            assert closed.status_code == 200
+            assert entry.media_store_bytes == 0
+            assert entry.retained_history_bytes == 0
+            assert entry.get_media(dig_a).status_code == 404
+            assert entry.get_media(dig_c).status_code == 404
+
+        asyncio.run(_run())
+
+    def test_stateless_tito_input_ids_omits_text_and_rejects_mode_mixing(self):
+        calls: list[dict] = []
+
+        class _FakeRouter:
+            async def async_post(self, path, body, headers=None, timeout_s=None):
+                del path, headers, timeout_s
+                calls.append(dict(body))
+                turn_no = len(calls)
+                return {
+                    "text": f"A{turn_no - 1}",
+                    "output_ids": [900 + turn_no, 910 + turn_no],
+                    "meta_info": {
+                        "finish_reason": {"type": "stop"},
+                        "weight_version": 2,
+                        "prompt_tokens": len(body["input_ids"]),
+                        "cached_tokens": 0,
+                        "output_token_logprobs": [
+                            (-0.1, 900 + turn_no),
+                            (-0.2, 910 + turn_no),
+                        ],
+                    },
+                }
+
+        entry, emitted_parts = self._make_entry(
+            router_client=_FakeRouter(), group_size=1, use_media_urls=True
+        )
+        b64_a, b64_b = _mm_b64(_MM_PNG_A), _mm_b64(_MM_PNG_B)
+        dig_a = _mm_sha256(_MM_PNG_A)
+
+        async def _run():
+            sid = (
+                await entry.create_session(
+                    {
+                        "group_id": 9,
+                        "traj_index": 0,
+                        "group_size": 1,
+                        "task_name": "mm_tito",
+                    }
+                )
+            ).content["session_id"]
+
+            r1 = await entry.generate(
+                sid,
+                {"text": "SYS+U0", "input_ids": [1, 2, 3], "image_data": [b64_a]},
+            )
+            assert r1.status_code == 200
+            assert "text" not in calls[0]
+            assert calls[0]["input_ids"] == [1, 2, 3]
+            assert calls[0]["image_data"] == [b64_a]
+            # TITO mode must NOT mutate sampling_params with text-mode flags.
+            assert "no_stop_trim" not in calls[0]["sampling_params"]
+            assert "skip_special_tokens" not in calls[0]["sampling_params"]
+            assert "spaces_between_special_tokens" not in calls[0]["sampling_params"]
+
+            r2 = await entry.generate(
+                sid,
+                {"text": "+U1", "input_ids": [4, 5], "image_data": [b64_b]},
+            )
+            assert r2.status_code == 200
+            assert "text" not in calls[1]
+            assert calls[1]["input_ids"] == [1, 2, 3, 901, 911, 4, 5]
+            assert calls[1]["image_data"] == [
+                f"http://127.0.0.1:8030/media/{dig_a}",
+                b64_b,
+            ]
+
+            # Empty delta input_ids=[] on turn 2+ stays in TITO mode (input_ids is not None).
+            r3 = await entry.generate(sid, {"text": "+U2", "input_ids": []})
+            assert r3.status_code == 200
+            assert calls[2]["input_ids"] == [1, 2, 3, 901, 911, 4, 5, 902, 912]
+
+            # Mixing text-only (input_ids omitted) into a TITO session is rejected.
+            mixed = await entry.generate(sid, {"text": "+U3"})
+            assert mixed.status_code == 400
+            assert "mix" in mixed.content["error"]
+
+            # Mixing token-ID /generate (without text) into a multimodal session is rejected.
+            mixed_entry = await entry.generate(sid, {"input_ids": [7, 8]})
+            assert mixed_entry.status_code == 400
+            assert "cannot mix" in mixed_entry.content["error"]
+
+            # Bool tokens in input_ids are rejected.
+            bad_ids = await entry.generate(sid, {"text": "+U3", "input_ids": [True, 7]})
+            assert bad_ids.status_code == 400
+
+            # image_data without text is rejected (never silently dropped in passthrough).
+            no_text = await entry.generate(
+                sid, {"input_ids": [7, 8], "image_data": [b64_a]}
+            )
+            assert no_text.status_code == 400
+            assert "non-empty text" in no_text.content["error"]
+
+            # Caller-supplied delta input_ids are preserved in PayloadPart (not []).
+            assert len(emitted_parts) == 3
+            assert emitted_parts[0].delta_text == "SYS+U0"
+            assert emitted_parts[0].input_ids == [1, 2, 3]
+            assert emitted_parts[1].delta_text == "+U1"
+            assert emitted_parts[1].input_ids == [4, 5]
+            assert emitted_parts[2].input_ids == []
+
+        asyncio.run(_run())
+
+    def test_multimodal_rollback_rid_retry_capacity_detokenize_and_close_validation(
+        self,
+    ):
+        b64_a, b64_b = _mm_b64(_MM_PNG_A), _mm_b64(_MM_PNG_B)
+        dig_a, dig_b = _mm_sha256(_MM_PNG_A), _mm_sha256(_MM_PNG_B)
+
+        # 1. Media rollback on failed forward + distinct monotonic rid on retry.
+        seen_rids: list[str] = []
+        mode = {"step": 0}
+
+        class _FlakyRouter:
+            async def async_post(self, path, body, headers=None, timeout_s=None):
+                del path, headers, timeout_s
+                seen_rids.append(body["rid"])
+                step = mode["step"]
+                mode["step"] += 1
+                if step == 0:
+                    return {
+                        "text": "A0",
+                        "output_ids": [10, 11],
+                        "meta_info": {
+                            "finish_reason": {"type": "stop"},
+                            "weight_version": 2,
+                            "output_token_logprobs": [(-0.1, 10), (-0.2, 11)],
+                        },
+                    }
+                if step == 1:
+                    raise RuntimeError("transient router error")
+                if step == 2:
+                    return {
+                        "text": "A1-default",
+                        "output_ids": [12],
+                        "meta_info": {
+                            "finish_reason": {"type": "stop"},
+                            "weight_version": "default",
+                            "output_token_logprobs": [(-0.3, 12)],
+                        },
+                    }
+                return {
+                    "text": "A1",
+                    "output_ids": [12, 13],
+                    "meta_info": {
+                        "finish_reason": {"type": "stop"},
+                        "weight_version": 2,
+                        "output_token_logprobs": [(-0.3, 12), (-0.4, 13)],
+                    },
+                }
+
+        entry, _ = self._make_entry(
+            router_client=_FlakyRouter(), group_size=1, use_media_urls=True
+        )
+
+        async def _run_flaky():
+            sid = (
+                await entry.create_session(
+                    {"group_id": 20, "traj_index": 0, "group_size": 1, "task_name": "t"}
+                )
+            ).content["session_id"]
+            assert (
+                await entry.generate(sid, {"text": "U0", "image_data": [b64_a]})
+            ).status_code == 200
+            assert entry.get_media(dig_a).status_code == 200
+
+            # Turn 1 fails with exception -> dig_b rolled back, dig_a preserved.
+            r_err = await entry.generate(sid, {"text": "U1", "image_data": [b64_b]})
+            assert r_err.status_code == 500
+            assert entry.get_media(dig_b).status_code == 404
+            assert entry.get_media(dig_a).status_code == 200
+
+            # Turn 1 retry fails with weight_version="default" -> dig_b rolled back.
+            r_def = await entry.generate(sid, {"text": "U1", "image_data": [b64_b]})
+            assert r_def.status_code == 500
+            assert entry.get_media(dig_b).status_code == 404
+
+            # Turn 1 second retry succeeds -> distinct rid across all attempts.
+            r_ok = await entry.generate(sid, {"text": "U1", "image_data": [b64_b]})
+            assert r_ok.status_code == 200
+            assert entry.get_media(dig_b).status_code == 200
+            assert len(seen_rids) == 4
+            assert len(set(seen_rids)) == 4
+
+            # Non-final turn truncation is rejected at close with HTTP 400.
+            bad_trunc = await entry.close_session(sid, {"kept_lens": {0: 1, 1: 2}})
+            assert bad_trunc.status_code == 400
+            assert "non-final turn 0" in bad_trunc.content["error"]
+
+            # Non-final not_training turn is also rejected at close with HTTP 400.
+            session_obj = entry._sessions[sid]
+            session_obj.not_training_turns.add(0)
+            bad_nt = await entry.close_session(sid, {"kept_lens": {0: 2, 1: 2}})
+            assert bad_nt.status_code == 400
+            assert "not_training" in bad_nt.content["error"]
+            session_obj.not_training_turns.clear()
+
+            # extra_fields_train on folded multimodal trajectory expects 1 value.
+            bad_extra = await entry.close_session(
+                sid,
+                {
+                    "kept_lens": {0: 2, 1: 2},
+                    "verdict": {"extra_fields_train": {"tag": [0, 1]}},
+                },
+            )
+            assert bad_extra.status_code == 400
+
+            # Final turn truncation + 1-element extra_fields_train succeeds.
+            ok_close = await entry.close_session(
+                sid,
+                {
+                    "kept_lens": {0: 2, 1: 1},
+                    "verdict": {"extra_fields_train": {"tag": [7]}},
+                },
+            )
+            assert ok_close.status_code == 200
+
+        asyncio.run(_run_flaky())
+
+        # 2. Capacity cap returns HTTP 503 without leaking.
+        class _OkRouter:
+            async def async_post(self, path, body, headers=None, timeout_s=None):
+                del path, body, headers, timeout_s
+                return {
+                    "text": None,
+                    "output_ids": [1],
+                    "meta_info": {
+                        "finish_reason": {"type": "stop"},
+                        "weight_version": 2,
+                        "output_token_logprobs": [(-0.1, 1)],
+                    },
+                }
+
+        capped_entry, _ = self._make_entry(
+            router_client=_OkRouter(),
+            group_size=1,
+            use_media_urls=True,
+            max_media_store_bytes=len(_MM_PNG_A) - 1,
+        )
+
+        async def _run_cap_and_detok():
+            sid = (
+                await capped_entry.create_session(
+                    {"group_id": 21, "traj_index": 0, "group_size": 1, "task_name": "t"}
+                )
+            ).content["session_id"]
+            over = await capped_entry.generate(
+                sid, {"text": "U0", "image_data": [b64_a]}
+            )
+            assert over.status_code == 503
+            assert capped_entry.media_store_bytes == 0
+
+            # Write-side validates base64 even when use_media_urls=False.
+            no_url_entry, _ = self._make_entry(
+                router_client=_OkRouter(), group_size=1, use_media_urls=False
+            )
+            sid2 = (
+                await no_url_entry.create_session(
+                    {"group_id": 22, "traj_index": 0, "group_size": 1, "task_name": "t"}
+                )
+            ).content["session_id"]
+            bad_url = await no_url_entry.generate(
+                sid2, {"text": "U0", "image_data": ["https://example.com/a.png"]}
+            )
+            assert bad_url.status_code == 400
+            bad_b64 = await no_url_entry.generate(
+                sid2, {"text": "U0", "image_data": ["not!valid!base64"]}
+            )
+            assert bad_b64.status_code == 400
+            # Engine returning text=None in text-only mode is rejected with 500.
+            no_text_resp = await no_url_entry.generate(sid2, {"text": "U0"})
+            assert no_text_resp.status_code == 500
+            assert "omitted 'text'" in no_text_resp.content["error"]
+
+            # rollout.detokenize=False rejects text-only mode (400) but allows TITO.
+            no_detok_entry, _ = self._make_entry(
+                router_client=_OkRouter(), group_size=1, detokenize=False
+            )
+            sid3 = (
+                await no_detok_entry.create_session(
+                    {"group_id": 23, "traj_index": 0, "group_size": 1, "task_name": "t"}
+                )
+            ).content["session_id"]
+            rej = await no_detok_entry.generate(sid3, {"text": "U0"})
+            assert rej.status_code == 400
+            assert "detokenize" in rej.content["error"]
+            ok_tito = await no_detok_entry.generate(
+                sid3, {"text": "U0", "input_ids": [1, 2]}
+            )
+            assert ok_tito.status_code == 200
+
+        asyncio.run(_run_cap_and_detok())
+
+    def test_void_keeps_inflight_sibling_media_and_logprob_mismatch_fails_fast(self):
+        release_turn = asyncio.Event()
+        entered_forward = asyncio.Event()
+
+        class _SlowRouter:
+            async def async_post(self, path, body, headers=None, timeout_s=None):
+                del path, body, headers, timeout_s
+                entered_forward.set()
+                await release_turn.wait()
+                return {
+                    "text": "ok",
+                    "output_ids": [11, 12],
+                    "meta_info": {
+                        "finish_reason": {"type": "stop"},
+                        "weight_version": 2,
+                        "output_token_logprobs": [(-0.1, 11), (-0.2, 12)],
+                    },
+                }
+
+        entry, _ = self._make_entry(
+            router_client=_SlowRouter(), group_size=2, use_media_urls=True
+        )
+        b64_a = _mm_b64(_MM_PNG_A)
+        dig_a = _mm_sha256(_MM_PNG_A)
+
+        async def _run_void():
+            s0 = (
+                await entry.create_session(
+                    {"group_id": 11, "traj_index": 0, "group_size": 2, "task_name": "t"}
+                )
+            ).content["session_id"]
+            s1 = (
+                await entry.create_session(
+                    {"group_id": 11, "traj_index": 1, "group_size": 2, "task_name": "t"}
+                )
+            ).content["session_id"]
+            del s1
+            task = asyncio.create_task(
+                entry.generate(s0, {"text": "U0", "image_data": [b64_a]})
+            )
+            await entered_forward.wait()
+            await entry.abort(11, {"reason": "test_void"})
+            # Media stays alive while s0 is still inflight.
+            assert entry.get_media(dig_a).status_code == 200
+            release_turn.set()
+            resp = await task
+            assert resp.status_code == 410
+            # Released once the inflight handler exits.
+            assert entry.media_store_bytes == 0
+            assert entry.get_media(dig_a).status_code == 404
+
+        asyncio.run(_run_void())
+
+        class _MissingLogprobsRouter:
+            async def async_post(self, path, body, headers=None, timeout_s=None):
+                del path, body, headers, timeout_s
+                return {
+                    "text": "ok",
+                    "output_ids": [11, 12],
+                    "meta_info": {
+                        "finish_reason": {"type": "stop"},
+                        "weight_version": 2,
+                        "output_token_logprobs": [(-0.1, 11)],
+                    },
+                }
+
+        entry2, _ = self._make_entry(
+            router_client=_MissingLogprobsRouter(), group_size=1, use_media_urls=False
+        )
+
+        async def _run_bad_lp():
+            sid = (
+                await entry2.create_session(
+                    {"group_id": 12, "traj_index": 0, "group_size": 1, "task_name": "t"}
+                )
+            ).content["session_id"]
+            resp = await entry2.generate(sid, {"text": "U0"})
+            assert resp.status_code == 500
+            assert "output_token_logprobs" in resp.content["error"]
+
+        asyncio.run(_run_bad_lp())
+
+    def test_fastapi_media_route_and_proxy_generate_multimodal(self):
+        pytest.importorskip("fastapi")
+        from fastapi.testclient import TestClient
+
+        from rlinf.workers.rollout.session_server.http_server import build_http_server
+        from rlinf.workers.rollout.session_server.proxy import (
+            HttpSessionProxy,
+            SessionEndpointSpec,
+        )
+
+        class _DummyRouter:
+            async def async_post(self, path, body, headers=None, timeout_s=None):
+                del path, body, headers, timeout_s
+                return {
+                    "text": "resp",
+                    "output_ids": [7],
+                    "meta_info": {
+                        "finish_reason": {"type": "stop"},
+                        "weight_version": 1,
+                        "output_token_logprobs": [(-0.3, 7)],
+                    },
+                }
+
+        entry, _ = self._make_entry(router_client=_DummyRouter(), group_size=1)
+        dig = _mm_sha256(_MM_PNG_A)
+        entry._media_store.put_image(
+            "1:0", _mm_b64(_MM_PNG_A), base_url="http://127.0.0.1:8030"
+        )
+        server = build_http_server(
+            entry, server_index=0, host="127.0.0.1", port=0, keep_alive_s=5
+        )
+        with TestClient(server.config.app) as client:
+            ok = client.get(f"/media/{dig}")
+            assert ok.status_code == 200
+            assert ok.content == _MM_PNG_A
+            assert ok.headers["content-type"].startswith("image/png")
+            assert ok.headers["connection"] == "close"
+            assert client.get(f"/media/{'0' * 64}").status_code == 404
+
+        # HttpSessionProxy.generate_multimodal posts expected JSON payload.
+        sent = []
+        proxy = HttpSessionProxy(
+            [
+                SessionEndpointSpec(
+                    rank=0,
+                    node_rank=0,
+                    transport="http",
+                    http_url="http://127.0.0.1:8030",
+                )
+            ]
+        )
+
+        class _FakeHttpClient:
+            async def async_post(self, path, body, timeout_s=None):
+                sent.append((path, dict(body), timeout_s))
+                return {"output_ids": [7], "text": "ok"}
+
+        proxy._clients[0] = _FakeHttpClient()
+        res = asyncio.run(
+            proxy.generate_multimodal(
+                1,
+                "sid-1",
+                text="prompt",
+                image_data=[_mm_b64(_MM_PNG_A)],
+                input_ids=[1, 2],
+                sampling_params={"max_new_tokens": 4},
+            )
+        )
+        assert res["logprobs"] is None
+        assert sent[0][0] == "/sessions/sid-1/generate"
+        assert sent[0][1] == {
+            "text": "prompt",
+            "image_data": [_mm_b64(_MM_PNG_A)],
+            "sampling_params": {"max_new_tokens": 4},
+            "input_ids": [1, 2],
+        }
+
+    def test_assemble_group_payload_multimodal_trajectory(self):
+        class _FakeProcessor:
+            def __call__(
+                self, *, text, images=None, return_tensors="pt", padding=True, **kwargs
+            ):
+                del return_tensors, padding, kwargs
+                toks = [ord(ch) for ch in text[0]]
+                out = {"input_ids": torch.tensor([toks], dtype=torch.long)}
+                if images:
+                    out["pixel_values"] = torch.ones(
+                        (len(images), 3), dtype=torch.float32
+                    )
+                    out["image_grid_thw"] = torch.tensor(
+                        [[1, 2, 2]] * len(images), dtype=torch.long
+                    )
+                    out["mm_token_type_ids"] = torch.tensor(
+                        [[1] + [0] * (len(toks) - 1)], dtype=torch.long
+                    )
+                return out
+
+        img0 = _mm_real_png_b64((10, 20, 30))
+        img1 = _mm_real_png_b64((40, 50, 60))
+        parts = [
+            PayloadPart(
+                group_id=3,
+                traj_index=0,
+                turn_index=0,
+                input_ids=[],
+                output_ids=[201, 202],
+                logprobs=[-0.5, -0.25],
+                version_start=1,
+                weight_version=1,
+                finish_reason={"type": "stop"},
+                delta_text="AB",
+                image_data=[img0],
+                output_text="a0",
+                prompt_tokens=2,
+            ),
+            PayloadPart(
+                group_id=3,
+                traj_index=0,
+                turn_index=1,
+                input_ids=[],
+                output_ids=[203],
+                logprobs=[-0.75],
+                version_start=1,
+                weight_version=2,
+                finish_reason={"type": "stop"},
+                delta_text="CD",
+                image_data=[img1],
+                output_text="a1",
+                prompt_tokens=6,
+            ),
+            PayloadPart(
+                group_id=3,
+                traj_index=-1,
+                turn_index=-1,
+                input_ids=[],
+                output_ids=[],
+                logprobs=None,
+                version_start=1,
+                weight_version=2,
+                finish_reason={},
+                last=True,
+                rewards=[1.0],
+                verdicts={
+                    0: {
+                        "kept_lens": {0: 2, 1: 1},
+                        "continues_prev": [False, True],
+                        "is_end": {0: False, 1: True},
+                        "not_training": {},
+                        "extra_fields_train": {},
+                    }
+                },
+            ),
+        ]
+        result = assemble_group_payload(
+            GroupPayload(group_id=3, parts=parts),
+            return_logprobs=True,
+            processor=_FakeProcessor(),
+            pixel_dtype="bf16",
+        )
+        assert result.num_sequence == 1
+        assert result.prompt_lengths == [2]
+        assert result.response_lengths == [3]
+        assert result.input_ids == [[65, 66, 201, 202, 67, 68, 203]]
+        assert result.response_mask == [[False, False, True, True, False, False, True]]
+        assert result.rollout_logprobs == [[-0.5, -0.25, 0.0, 0.0, -0.75]]
+        assert result.version_start == [1]
+        assert result.version_end == [2]
+        assert result.is_end == [True]
+        assert result.multi_modal_inputs is not None
+        mm = result.multi_modal_inputs[0]
+        assert mm["pixel_values"].shape == (2, 3)
+        assert mm["pixel_values"].dtype == torch.bfloat16
+        assert mm["image_grid_thw"].shape == (2, 3)
+        assert mm["mm_token_type_ids"].tolist() == [1, 0, 0, 0, 1, 0, 0]
+
+        # Image-free delta_text trajectory emits multi_modal_inputs=None (not [None]).
+        text_only_parts = [
+            PayloadPart(
+                group_id=4,
+                traj_index=0,
+                turn_index=0,
+                input_ids=[],
+                output_ids=[201],
+                logprobs=[-0.1],
+                version_start=1,
+                weight_version=1,
+                finish_reason={"type": "stop"},
+                delta_text="AB",
+                image_data=None,
+                output_text="a0",
+                prompt_tokens=2,
+            ),
+            PayloadPart(
+                group_id=4,
+                traj_index=-1,
+                turn_index=-1,
+                input_ids=[],
+                output_ids=[],
+                logprobs=None,
+                version_start=1,
+                weight_version=1,
+                finish_reason={},
+                last=True,
+                rewards=[1.0],
+                verdicts={
+                    0: {
+                        "kept_lens": {0: 1},
+                        "continues_prev": [False],
+                        "is_end": {0: True},
+                        "not_training": {},
+                        "extra_fields_train": {"tag": [42]},
+                    }
+                },
+            ),
+        ]
+        res_text = assemble_group_payload(
+            GroupPayload(group_id=4, parts=text_only_parts),
+            return_logprobs=True,
+            processor=_FakeProcessor(),
+        )
+        assert res_text.multi_modal_inputs is None
+        assert res_text.extra_fields_train == {"tag": [42]}
+
+        # Read-side rejects non-final truncation and non-final not_training drops.
+        bad_trunc_parts = [
+            parts[0],
+            parts[1],
+            PayloadPart(
+                group_id=3,
+                traj_index=-1,
+                turn_index=-1,
+                input_ids=[],
+                output_ids=[],
+                logprobs=None,
+                version_start=1,
+                weight_version=2,
+                finish_reason={},
+                last=True,
+                rewards=[1.0],
+                verdicts={
+                    0: {
+                        "kept_lens": {0: 1, 1: 1},
+                        "continues_prev": [False, True],
+                        "is_end": {0: False, 1: True},
+                        "not_training": {},
+                        "extra_fields_train": {},
+                    }
+                },
+            ),
+        ]
+        with pytest.raises(ValueError, match="non-final turn 0"):
+            assemble_group_payload(
+                GroupPayload(group_id=3, parts=bad_trunc_parts),
+                return_logprobs=True,
+                processor=_FakeProcessor(),
+            )
+
+        bad_drop_parts = [
+            parts[0],
+            parts[1],
+            PayloadPart(
+                group_id=3,
+                traj_index=-1,
+                turn_index=-1,
+                input_ids=[],
+                output_ids=[],
+                logprobs=None,
+                version_start=1,
+                weight_version=2,
+                finish_reason={},
+                last=True,
+                rewards=[1.0],
+                verdicts={
+                    0: {
+                        "kept_lens": {0: 2, 1: 1},
+                        "continues_prev": [False, True],
+                        "is_end": {0: False, 1: True},
+                        "not_training": {0: True},
+                        "extra_fields_train": {},
+                    }
+                },
+            ),
+        ]
+        with pytest.raises(ValueError, match="dropped non-final turn 0"):
+            assemble_group_payload(
+                GroupPayload(group_id=3, parts=bad_drop_parts),
+                return_logprobs=True,
+                processor=_FakeProcessor(),
+            )
+
+        # Mixed group (traj 0 token-ID, traj 1 multimodal) computes per-trajectory.
+        mixed_group_parts = [
+            PayloadPart(
+                group_id=5,
+                traj_index=0,
+                turn_index=0,
+                input_ids=[1, 2],
+                output_ids=[3, 4],
+                logprobs=[-0.1, -0.2],
+                version_start=1,
+                weight_version=1,
+                finish_reason={"type": "stop"},
+            ),
+            PayloadPart(
+                group_id=5,
+                traj_index=1,
+                turn_index=0,
+                input_ids=[],
+                output_ids=[201],
+                logprobs=[-0.5],
+                version_start=1,
+                weight_version=1,
+                finish_reason={"type": "stop"},
+                delta_text="AB",
+                image_data=[img0],
+                output_text="a0",
+                prompt_tokens=2,
+            ),
+            PayloadPart(
+                group_id=5,
+                traj_index=-1,
+                turn_index=-1,
+                input_ids=[],
+                output_ids=[],
+                logprobs=None,
+                version_start=1,
+                weight_version=1,
+                finish_reason={},
+                last=True,
+                rewards=[0.5, 1.0],
+                verdicts={
+                    0: {
+                        "kept_lens": {0: 2},
+                        "continues_prev": [False],
+                        "is_end": {0: True},
+                        "not_training": {},
+                        "extra_fields_train": {},
+                    },
+                    1: {
+                        "kept_lens": {0: 1},
+                        "continues_prev": [False],
+                        "is_end": {0: True},
+                        "not_training": {},
+                        "extra_fields_train": {},
+                    },
+                },
+            ),
+        ]
+        mixed_res = assemble_group_payload(
+            GroupPayload(group_id=5, parts=mixed_group_parts),
+            return_logprobs=True,
+            processor=_FakeProcessor(),
+        )
+        assert mixed_res.num_sequence == 2
+        assert mixed_res.response_mask == [
+            [False, False, True, True],
+            [False, False, True],
+        ]
+        assert mixed_res.multi_modal_inputs is not None
+        assert mixed_res.multi_modal_inputs[0] is None
+        assert mixed_res.multi_modal_inputs[1]["pixel_values"].shape == (1, 3)
+
+    def test_ipv6_wildcard_media_base_url(self, monkeypatch):
+        import ray.util
+
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker._host = "::"
+        worker._port = 8030
+        monkeypatch.setattr(ray.util, "get_node_ip_address", lambda: "fd00::1")
+        assert worker._get_media_base_url() == "http://[fd00::1]:8030"
+        assert worker.get_server_address() == "[fd00::1]:8030"
+
+    def test_sglang_content_hash_hook(self):
+        pytest.importorskip("sglang.srt.managers.tokenizer_manager")
+        from rlinf.hybrid_engines.sglang.common.tokenizer_manager import (
+            TokenizerManager,
+        )
+
+        dig = _mm_sha256(_MM_PNG_A)
+        req = SimpleNamespace(
+            image_data=[f"http://127.0.0.1:8030/media/{dig}", _mm_b64(_MM_PNG_B)],
+            mm_content_hashes=None,
+        )
+        TokenizerManager._normalize_mm_content_hashes(req)
+        assert req.mm_content_hashes == [f"sha256:{dig}", None]
+
+    def test_sglang_backend_multimodal_env(self, monkeypatch):
+        from rlinf.workers.rollout.backend import RlinfContext
+        from rlinf.workers.rollout.sglang import backends as backends_mod
+        from rlinf.workers.rollout.sglang.backends import SGLangServerBackend
+
+        monkeypatch.delenv("REQUEST_TIMEOUT", raising=False)
+        monkeypatch.delenv("SGLANG_MM_AVOID_RETOKENIZE", raising=False)
+
+        captured_env: list[dict] = []
+
+        class _FakeProcess:
+            def __init__(self, *, extra_env=None, **kwargs):
+                del kwargs
+                captured_env.append(dict(extra_env or {}))
+
+            def start(self):
+                return None
+
+            def wait_until_ready(self):
+                return None
+
+            def get_control_url(self):
+                return "http://127.0.0.1:19999"
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs):
+                del args, kwargs
+
+            async def async_run_task_method(self, *args, **kwargs):
+                del args, kwargs
+                return None
+
+        monkeypatch.setattr(backends_mod, "SGLangServerProcess", _FakeProcess)
+        monkeypatch.setattr(backends_mod, "InferenceHTTPClient", _FakeClient)
+
+        for use_media_urls in (True, False):
+            cfg = OmegaConf.create(
+                {
+                    "session_server": {
+                        "enable": True,
+                        "engine_keep_alive_s": 120,
+                        "use_media_urls": use_media_urls,
+                    }
+                }
+            )
+            backend = SGLangServerBackend(
+                server_args={"model_path": "/unused"},
+                rlinf_ctx=RlinfContext(
+                    parent_address="addr",
+                    weight_reload=None,
+                    placement=None,
+                    cfg=cfg,
+                    model_instance_id=0,
+                ),
+                acquire_free_port=lambda: 19999,
+                log_info=lambda _msg: None,
+                log_error=lambda _msg: None,
+                server_type="srt",
+            )
+            asyncio.run(backend.initialize())
+
+        assert captured_env == [
+            {
+                "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
+                "REQUEST_TIMEOUT": "30",
+                "SGLANG_MM_AVOID_RETOKENIZE": "1",
+            },
+            {
+                "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
+                "SGLANG_MM_AVOID_RETOKENIZE": "1",
+            },
+        ]
+
+    @pytest.mark.parametrize("server_args_kind", ["dataclass", "struct"])
+    def test_sglang_worker_auto_enables_trust_mm_content_hashes(
+        self, monkeypatch, server_args_kind
+    ):
+        import dataclasses
+        import types
+
+        from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+        @dataclasses.dataclass
+        class _FakeDataclassServerArgs:
+            model_path: str
+            disable_cuda_graph: bool = False
+            tp_size: int = 1
+            ep_size: int = 1
+            dp_size: int = 1
+            enable_dp_attention: bool = False
+            enable_dp_lm_head: bool = False
+            moe_dense_tp_size: Optional[int] = None
+            mem_fraction_static: float = 0.8
+            enable_memory_saver: bool = True
+            enable_torch_compile: bool = False
+            torch_compile_max_bs: int = 8
+            load_format: str = "auto"
+            dtype: Any = None
+            skip_tokenizer_init: bool = False
+            decode_log_interval: int = 40
+            attention_backend: str = "flashinfer"
+            log_level: str = "info"
+            max_running_requests: int = 8
+            dist_init_addr: str = "127.0.0.1:0"
+            tool_call_parser: Optional[str] = None
+            trust_remote_code: bool = False
+            cuda_graph_max_bs: int = 8
+            mm_preprocess_cache_size_mb: Optional[int] = None
+            trust_mm_content_hashes: bool = False
+            skip_server_warmup: bool = False
+
+        class _FakeStructServerArgs:
+            """Non-dataclass stand-in matching SGLang 0.5.22 msgspec.Struct."""
+
+            __struct_fields__ = tuple(
+                f.name for f in dataclasses.fields(_FakeDataclassServerArgs)
+            )
+            _defaults = {
+                f.name: f.default
+                for f in dataclasses.fields(_FakeDataclassServerArgs)
+                if f.default is not dataclasses.MISSING
+            }
+
+            def __init__(self, **kwargs):
+                for name in self.__struct_fields__:
+                    if name in kwargs:
+                        setattr(self, name, kwargs[name])
+                    elif name in self._defaults:
+                        setattr(self, name, self._defaults[name])
+                    else:
+                        raise TypeError(f"missing required field {name!r}")
+
+        fake_cls = (
+            _FakeDataclassServerArgs
+            if server_args_kind == "dataclass"
+            else _FakeStructServerArgs
+        )
+        fake_sa_mod = types.ModuleType("sglang.srt.server_args")
+        fake_sa_mod.ServerArgs = fake_cls
+        monkeypatch.setitem(sys.modules, "sglang.srt.server_args", fake_sa_mod)
+
+        worker = object.__new__(SGLangWorker)
+        worker.weight_reload = None
+        worker.acquire_free_port = lambda: 18888
+        worker.log_on_first_rank = lambda _msg: None
+        worker.log_warning = lambda _msg: None
+        worker._cfg = OmegaConf.create(
+            {
+                "runner": {"resume_dir": None},
+                "session_server": {"enable": True, "use_media_urls": True},
+                "rollout": {
+                    "enforce_eager": False,
+                    "tensor_parallel_size": 1,
+                    "cuda_graph_max_bs": 8,
+                    "max_running_requests": 8,
+                    "gpu_memory_utilization": 0.7,
+                    "detokenize": True,
+                    "model": {
+                        "model_path": "/unused",
+                        "precision": "bf16",
+                        "trust_remote_code": False,
+                    },
+                    "sglang": {
+                        "backend_type": "server",
+                        "use_torch_compile": False,
+                        "torch_compile_max_bs": 8,
+                        "decode_log_interval": 40,
+                        "attention_backend": "flashinfer",
+                        "mm_preprocess_cache_size_mb": 4096,
+                    },
+                },
+            }
+        )
+        worker._cfg_rollout = worker._cfg.rollout
+        built = worker._build_server_args()
+        assert built["mm_preprocess_cache_size_mb"] == 4096
+        assert built["trust_mm_content_hashes"] is True
+
+        # SGLang 0.5.22 auto cache (mm_preprocess_cache_size_mb=None) also enables it.
+        worker._cfg.rollout.sglang.mm_preprocess_cache_size_mb = None
+        built_auto = worker._build_server_args()
+        assert built_auto["trust_mm_content_hashes"] is True
+
+        # Respect explicit False override.
+        worker._cfg.rollout.sglang.trust_mm_content_hashes = False
+        built_override = worker._build_server_args()
+        assert built_override["trust_mm_content_hashes"] is False

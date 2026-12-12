@@ -164,6 +164,8 @@ Reported every step under ``rollout/session_server/`` (counts/times are per-step
      - Groups voided by payload write failures (should stay 0).
    * - ``pending_payload_bytes``
      - In-flight payload bytes. If near ``max_pending_payload_bytes``, raise the budget or add ``num_servers`` / ``payload_shards``.
+   * - ``rollout/session_server/retained_history_bytes``, ``rollout/session_server/media_store_bytes``
+     - Stateless multimodal turn history and content-addressed ``/media/<sha256>`` image bytes retained for live sessions (both return to 0 once active groups close).
    * - ``payload_queued_groups``, ``payload_queued_bytes``
      - Queued payload data. ``payload_queued_groups`` should track ``rollout/buffer/size``; a growing gap indicates leaked payloads.
    * - ``chat_reasoning_responses``, ``chat_tool_call_responses``, ``chat_tool_call_parse_failed``
@@ -233,6 +235,12 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - ``chat_template_kwargs``
         - ``{}``
         - Fixed chat template kwargs for ``/v1/chat/completions`` (for example ``clear_thinking``).
+      * - ``use_media_urls``
+        - ``True``
+        - Serve historical multimodal turn images via content-addressed ``GET /media/<sha256>`` URLs (paired with ``rollout.sglang.mm_preprocess_cache_size_mb`` and ``trust_mm_content_hashes: True`` for O(1) cross-turn preprocess cache hits through the shared SGLang router).
+      * - ``max_media_store_bytes``
+        - 8 GiB
+        - Memory cap in bytes for cached ``/media/<sha256>`` image blobs (positive integer or ``null`` for unbounded). Requests that would exceed this cap return HTTP 503.
 
    ``rollout.router`` (separate from ``router_server_args`` in :doc:`SGLang Server & Routing <sglang_server>`):
 
@@ -281,6 +289,8 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
         - Limitation
       * - Runner & backend
         - Agentic tasks require the async runner, Megatron or FSDP actor, and SGLang server backend (embodied SGLang tasks use ``transport: channel`` in synchronous RL and standalone evaluation). To wire another runner, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
+      * - Multimodal actor
+        - Built-in multimodal session server training supports FSDP actors only; Megatron actors fail fast when a multimodal payload arrives.
       * - Chat streaming
         - No token-by-token streaming: ``stream: true`` returns the full turn in one chunk followed by ``[DONE]``.
       * - Chat parameters

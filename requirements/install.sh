@@ -79,8 +79,9 @@ PLATFORM_RELAX_TORCHCODEC=0
 # (e.g. `"evdev<1.9"` on Ascend where newer evdev fails to build against
 # older kernel headers). Set per-platform by configure_<platform>.
 PLATFORM_EXTRA_OVERRIDES=()
-# Override entries an environment needs in place of the project-wide pin for
-# the same package (that pin is removed first). Set by apply_env_default_torch.
+# Override entries that replace the project-wide pin for the same package
+# (that pin is removed first). apply_torch_override adds the ones a torch
+# version needs.
 ENV_OVERRIDE_REPLACEMENTS=()
 # torchvision version an environment pairs with its torch when that index does
 # not follow torchvision's usual numbering. Set by apply_env_torch_source.
@@ -1206,11 +1207,6 @@ configure_metax() {
 # UV_TORCH_BACKEND together instead of a mid-install `uv pip install torch==...`
 # that leaves a mixed torch tree. An explicit --torch always wins.
 apply_env_default_torch() {
-    case "$ENV_NAME:$PLATFORM" in
-        # torch 2.14 requires setuptools>=77.0.3, above the project-wide
-        # setuptools<75.9 override; setuptools 82 removes pkg_resources.
-        supermimic:nvidia) ENV_OVERRIDE_REPLACEMENTS=("setuptools>=77.0.3,<82") ;;
-    esac
     [ -n "$TORCH_VERSION" ] && return 0
     local env_torch=""
     case "$ENV_NAME" in
@@ -1636,6 +1632,7 @@ sglang_torch_version() {
         0.4.6.post5) echo "2.6.0" ;;
         0.5.2|0.5.4) echo "2.8.0" ;;
         0.5.19)      echo "2.13.0" ;;
+        0.5.22)      echo "2.14.1" ;;
         *)           echo "-" ;;
     esac
 }
@@ -1777,6 +1774,9 @@ apply_agentic_torch_default() {
     if [ "$torch_ver" = "2.13.0" ]; then
         echo "[install.sh] $(effective_engine) $(effective_engine_version) runs on torch ${torch_ver}, which the agentic Megatron stack is not built for; it is installed by 'embodied --engine sglang'." >&2
         exit 1
+    elif [ "$torch_ver" = "2.14.1" ]; then
+        echo "[install.sh] $(effective_engine) $(effective_engine_version) runs on torch ${torch_ver}, which the agentic Megatron stack is not built for; install it for Qwen3-VL with 'embodied --model qwen3_vl --env libero --sglang 0.5.22 --torch 2.14.1 --transformers 5.19.0'." >&2
+        exit 1
     fi
     # --torch wins; on AMD, configure_amd derives torch from the ROCm version.
     [ -z "$TORCH_VERSION" ] || return 0
@@ -1808,6 +1808,14 @@ apply_model_default_torch() {
     echo "[install.sh] Embodied target (${MODEL:-env-only}${ENGINE:+, engine=${ENGINE}}) pins torch ${TORCH_VERSION}; overriding the project default (pass --torch to override)."
 }
 
+# Succeeds when torch $1 (2.Y.Z) needs setuptools>=77.0.3 (torch >= 2.14).
+torch_needs_setuptools77() {
+    local tmaj tmin _rest
+    IFS='.' read -r tmaj tmin _rest <<< "$1"
+    [[ "$tmaj" =~ ^[0-9]+$ ]] && [[ "$tmin" =~ ^[0-9]+$ ]] || return 1
+    [ "$tmaj" -gt 2 ] || { [ "$tmaj" -eq 2 ] && [ "$tmin" -ge 14 ]; }
+}
+
 apply_torch_override() {
     # Fires when --torch is given (rewrite versions), PLATFORM_TORCH_STR is
     # non-empty (append a PEP 440 local segment so uv picks the platform-specific
@@ -1828,6 +1836,12 @@ apply_torch_override() {
         local _tmaj _tmin _tpatch
         IFS='.' read -r _tmaj _tmin _tpatch <<< "$_eff_torch"
         _torchcodec_spec=$(derive_torchcodec_spec "$_tmaj" "$_tmin")
+    fi
+    if torch_needs_setuptools77 "$_eff_torch" \
+        && [[ ! " ${ENV_OVERRIDE_REPLACEMENTS[*]} " =~ " setuptools" ]]; then
+        # torch 2.14 requires setuptools>=77.0.3, above the project-wide
+        # setuptools<75.9 override; setuptools 82 removes pkg_resources.
+        ENV_OVERRIDE_REPLACEMENTS+=("setuptools>=77.0.3,<82")
     fi
     if [ -f "$PYPROJECT_FILE" ]; then
         _cur_torchcodec=$(sed -nE 's/.*"(torchcodec[<>=!][^"]*)".*/\1/p' "$PYPROJECT_FILE" | head -1)
@@ -3703,7 +3717,12 @@ install_qwen3_vl_model() {
 
     install_qwen3_vl_sglang_deps
 
-    install_flash_attn
+    select_flash_attn_variant
+    if [ "${FA4_KEPT:-0}" -eq 1 ]; then
+        drop_fa2_for_fa4
+    else
+        install_flash_attn
+    fi
 }
 
 # SGLang Diffusion runtime for embodied evaluation and action RL (--engine sglang).

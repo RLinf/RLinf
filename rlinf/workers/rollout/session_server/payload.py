@@ -96,6 +96,15 @@ class PayloadPart:
         verify: Assembly-verification record, on the finalize part only and
             only in verify mode: the reference result fields the agent
             reported at close, both sides' per-turn sampling params.
+        delta_text: Incremental prompt text for this turn when using
+            multimodal or text streaming sessions, else None.
+        image_data: Base64-encoded images introduced on this turn only,
+            else None.
+        output_text: Decoded text returned by the engine for this turn,
+            stored when ``delta_text`` is set.
+        prompt_tokens: Engine-reported prompt token count for this turn, when
+            available. Used on the read side to verify multimodal
+            re-tokenization alignment.
     """
 
     group_id: int
@@ -112,6 +121,10 @@ class PayloadPart:
     rewards: Optional[list] = None
     verdicts: Optional[dict] = None
     verify: Optional[dict] = None
+    delta_text: Optional[str] = None
+    image_data: Optional[list[str]] = None
+    output_text: Optional[str] = None
+    prompt_tokens: Optional[int] = None
 
 
 @dataclass
@@ -259,6 +272,7 @@ class PayloadWriter:
         nbytes: Optional[int] = None,
         await_completion: bool = False,
         weight: int = 0,
+        extra_pending_bytes: int = 0,
     ) -> tuple[int, Optional[asyncio.Task]]:
         """Put an arbitrary payload item with pending-byte backpressure.
 
@@ -272,6 +286,9 @@ class PayloadWriter:
                 ``size_fn(item)``.
             await_completion: When True, wait inline for the put to settle.
             weight: Optional queue weight passed to ``Channel.put``.
+            extra_pending_bytes: Additional caller-retained bytes (for example
+                multimodal session history and media store blobs) counted
+                against ``max_pending_bytes``.
 
         Returns:
             ``(nbytes, settlement_task)``. ``settlement_task`` is ``None`` when
@@ -282,13 +299,16 @@ class PayloadWriter:
         self._pending_bytes += estimated_bytes
         task = asyncio.create_task(self._settle_put(key, estimated_bytes, work))
         self._track(task)
-        if await_completion or self._pending_bytes > self._max_pending_bytes:
+        if (
+            await_completion
+            or self._pending_bytes + extra_pending_bytes > self._max_pending_bytes
+        ):
             await task
             return estimated_bytes, None
         return estimated_bytes, task
 
     async def emit_part(
-        self, shard: int, part: PayloadPart
+        self, shard: int, part: PayloadPart, *, extra_pending_bytes: int = 0
     ) -> tuple[int, Optional[asyncio.Task]]:
         """Put one agentic :class:`PayloadPart` in the background, with backpressure."""
         return await self.emit(
@@ -296,6 +316,7 @@ class PayloadWriter:
             part,
             key=payload_key_for(part.group_id),
             nbytes=_estimate_part_bytes(part),
+            extra_pending_bytes=extra_pending_bytes,
         )
 
     async def flush(self) -> None:
@@ -416,10 +437,16 @@ class PayloadWriter:
 
 
 def _estimate_part_bytes(part: PayloadPart) -> int:
-    """Rough byte cost of a part's serialized token and logprob lists."""
+    """Rough byte cost of a part's serialized token, image, and logprob payloads."""
     nbytes = (len(part.input_ids) + len(part.output_ids)) * _BYTES_PER_LIST_ELEMENT
     if part.logprobs is not None:
         nbytes += len(part.logprobs) * _BYTES_PER_LIST_ELEMENT
+    if part.delta_text is not None:
+        nbytes += len(part.delta_text)
+    if part.output_text is not None:
+        nbytes += len(part.output_text)
+    if part.image_data is not None:
+        nbytes += sum(len(img) for img in part.image_data)
     return nbytes + _PART_OVERHEAD_BYTES
 
 

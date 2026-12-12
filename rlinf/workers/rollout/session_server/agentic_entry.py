@@ -49,6 +49,13 @@ from rlinf.workers.rollout.session_server.chat_completions import (
     ChatCompletions,
     ChatConversation,
 )
+from rlinf.workers.rollout.session_server.media_store import (
+    DEFAULT_MAX_MEDIA_STORE_BYTES,
+    MediaStoreCapacityError,
+    SessionMediaStore,
+    decode_and_hash_images,
+    validate_base64_images,
+)
 from rlinf.workers.rollout.session_server.payload import (
     PayloadDiscard,
     PayloadPart,
@@ -114,15 +121,30 @@ class _SessionState:
     last_output: Optional[list[int]] = None
     extra_fields_train: dict = field(default_factory=dict)
     not_training_turns: set = field(default_factory=set)
-    # "chat" once this session is driven through the chat entry; None for
-    # sessions only the generate entry has served. The turn classification
-    # differs between the two entries.
+    # Entry mode pinned on the first committed turn ("chat", "generate", or
+    # "multimodal"); mixing entry modes within one session is rejected.
     entry: Optional[str] = None
     # The chat entry's server-side conversation.
     chat: Optional[ChatConversation] = None
     # Set while a request of this session is being served, by either
     # endpoint: a session handles one request at a time.
     inflight: bool = False
+    # Monotonic per-session attempt counter appended to forwarded multimodal
+    # rids so retries after a failed turn never collide in SGLang rid_to_state.
+    generate_attempts: int = 0
+    # Stateless multimodal multi-turn history resent on turn 2+.
+    # In Token-In-Token-Out (TITO) mode (when the caller supplies incremental
+    # delta ``input_ids``), ``committed_input_ids`` accumulates exact token IDs
+    # (delta prompt IDs + engine ``output_ids``) so prior assistant turns are
+    # never detokenized and re-tokenized by the engine. Legacy text-only
+    # callers without ``input_ids`` fall back to ``committed_text``.
+    # ``all_image_data`` holds content-addressed /media/<digest> URLs when
+    # use_media_urls is True, or raw base64 strings otherwise.
+    uses_tito: Optional[bool] = None
+    committed_text: str = ""
+    committed_input_ids: list[int] = field(default_factory=list)
+    all_image_data: list[str] = field(default_factory=list)
+    history_bytes: int = 0
 
 
 @dataclass
@@ -187,6 +209,7 @@ class AgenticEntry:
         generate_timeout_s: float = 600.0,
         payload_put_timeout_s: float = 300.0,
         sampling_params: Optional[dict] = None,
+        get_media_base_url: Optional[Callable[[], str]] = None,
     ) -> None:
         self._cfg = cfg
         self._rank = rank
@@ -212,12 +235,23 @@ class AgenticEntry:
 
             self._sampling_params = SGLangWorker.get_default_sampling_params(cfg)
         self._return_logprob = bool(cfg.rollout.return_logprobs)
+        self._detokenize = bool(cfg.rollout.get("detokenize", True))
         self._discard_record_ttl_s = float(cfg.rollout.router.max_idle_secs)
         self._verify_assembly = bool(session_server_cfg.verify_assembly)
+        self._use_media_urls = bool(session_server_cfg.get("use_media_urls", True))
+        max_media_store_bytes = (
+            session_server_cfg.max_media_store_bytes
+            if "max_media_store_bytes" in session_server_cfg
+            else DEFAULT_MAX_MEDIA_STORE_BYTES
+        )
         self._chat_template_kwargs = dict(session_server_cfg.chat_template_kwargs)
 
         self._groups: dict[int, _GroupState] = {}
         self._sessions: dict[str, _SessionState] = {}
+        self._media_store = SessionMediaStore(max_bytes=max_media_store_bytes)
+        self._get_media_base_url_fn = get_media_base_url
+        self._media_base_url: Optional[str] = None
+        self._retained_history_bytes = 0
         self._agent_output_channel: Optional[Channel] = None
         self._payload_writer: Optional[PayloadWriter] = None
         self._next_payload_shard = 0
@@ -285,6 +319,102 @@ class AgenticEntry:
         """Bind the per-serve output channel and payload writer."""
         self._agent_output_channel = agent_output_channel
         self._payload_writer = payload_writer
+        self._media_base_url = None
+
+    def _get_media_base_url(self) -> str:
+        """Return the cached ``http://host:port`` base URL for ``/media/<digest>``."""
+        if self._media_base_url is not None:
+            return self._media_base_url
+        if self._get_media_base_url_fn is None:
+            raise RuntimeError(
+                "AgenticEntry requires get_media_base_url when use_media_urls is enabled"
+            )
+        self._media_base_url = self._get_media_base_url_fn()
+        return self._media_base_url
+
+    @staticmethod
+    def _media_owner_key(session: _SessionState) -> str:
+        return f"{session.group_id}:{session.traj_index}"
+
+    def _release_session_media(self, session: _SessionState) -> None:
+        self._media_store.release_owner(self._media_owner_key(session))
+
+    def _maybe_release_discarded_group_media(self, group_id: int) -> None:
+        """Release a voided group's media entries for non-inflight sessions."""
+        group = self._groups.get(group_id)
+        if group is None or group.discard_reason is None:
+            return
+        for session in group.sessions.values():
+            if not session.inflight:
+                self._release_session_media(session)
+
+    def _append_history(
+        self,
+        session: _SessionState,
+        appended_text: str,
+        appended_images: Optional[list[str]],
+        appended_input_ids: Optional[list[int]] = None,
+    ) -> None:
+        """Record committed turn history and image refs for stateless resend on turn 2+."""
+        added = 0
+        if appended_input_ids:
+            session.committed_input_ids.extend(appended_input_ids)
+            added += 8 * len(appended_input_ids)
+        if appended_text:
+            session.committed_text += appended_text
+            added += len(appended_text)
+        if appended_images:
+            session.all_image_data.extend(appended_images)
+            added += sum(len(img) for img in appended_images)
+        session.history_bytes += added
+        self._retained_history_bytes += added
+
+    def _clear_history(self, session: _SessionState) -> None:
+        """Drop retained stateless history buffers for ``session``."""
+        if session.history_bytes:
+            self._retained_history_bytes = max(
+                0, self._retained_history_bytes - session.history_bytes
+            )
+            session.history_bytes = 0
+        session.committed_text = ""
+        session.committed_input_ids.clear()
+        session.all_image_data.clear()
+
+    def clear_media_and_history(self) -> None:
+        """Clear cached media blobs and retained stateless turn history."""
+        for group in self._groups.values():
+            for session in group.sessions.values():
+                self._clear_history(session)
+        self._media_store.clear()
+        self._retained_history_bytes = 0
+
+    @property
+    def retained_history_bytes(self) -> int:
+        """Return retained stateless multimodal history bytes."""
+        return self._retained_history_bytes
+
+    @property
+    def media_store_bytes(self) -> int:
+        """Return bytes currently held in the content-addressed media store."""
+        return self._media_store.total_bytes
+
+    def get_media(self, digest: str) -> AgenticHttpResponse:
+        """Serve raw image bytes for a content-addressed ``/media/<digest>`` URL."""
+        blob = self._media_store.get(digest)
+        if blob is None:
+            return self._error(404, f"unknown media digest {digest}")
+        raw_bytes, media_type = blob
+        return self._raw_response(
+            raw_bytes,
+            status_code=200,
+            media_type=media_type,
+            headers={
+                "Cache-Control": "public, max-age=3600, immutable",
+                # Avoid stale keep-alive races between SGLang's pooled
+                # requests.Session and uvicorn's short timeout_keep_alive.
+                "Connection": "close",
+            },
+        )
 
     def expire_discard_records(self) -> None:
         """Drop discard records older than their TTL.
@@ -304,6 +434,8 @@ class AgenticEntry:
         for group_id in expired:
             group = self._groups.pop(group_id)
             for session in group.sessions.values():
+                self._clear_history(session)
+                self._release_session_media(session)
                 if session.session_id is not None:
                     self._sessions.pop(session.session_id, None)
 
@@ -446,13 +578,27 @@ class AgenticEntry:
             if error is not None:
                 return self._error(*error)
             rlinf_block = body.get("rlinf") or {}
+            has_text_field = "text" in body and body["text"] is not None
+            delta_text = body.get("text")
+            image_data = body.get("image_data")
+            if has_text_field and (not isinstance(delta_text, str) or not delta_text):
+                return self._error(400, "text must be a non-empty string when provided")
+            is_text_mode = has_text_field
+            if image_data is not None and not is_text_mode:
+                return self._error(400, "image_data requires a non-empty text field")
+            requested_entry = "multimodal" if is_text_mode else "generate"
+            if session.entry is not None and session.entry != requested_entry:
+                return self._error(
+                    400,
+                    f"session is already using {session.entry!r} entry; "
+                    f"cannot mix with {requested_entry!r}",
+                )
+            excluded = ("rlinf", "input_ids", "sampling_params", "text", "image_data")
             # Every other body field rides through to the engine unchanged:
             # the request is sglang's /generate shape apart from the rlinf
             # block.
             passthrough = {
-                key: value
-                for key, value in body.items()
-                if key not in ("rlinf", "input_ids", "sampling_params")
+                key: value for key, value in body.items() if key not in excluded
             }
             result, error = await self._generate_core(
                 session,
@@ -460,15 +606,21 @@ class AgenticEntry:
                 body.get("sampling_params"),
                 rlinf_block.get("prev_kept_len"),
                 passthrough,
+                delta_text=delta_text if is_text_mode else None,
+                image_data=image_data if is_text_mode else None,
+                entry=requested_entry,
             )
             if error is not None:
                 return self._error(*error)
-            content = {
+            content: dict[str, Any] = {
                 "output_ids": list(result["output_ids"]),
                 "finish_reason": dict(result["finish_reason"]),
                 "weight_version": result["weight_version"],
                 "cached_tokens": result["cached_tokens"],
             }
+            if is_text_mode:
+                content["text"] = result.get("text") or ""
+                content["prompt_tokens"] = result.get("prompt_tokens", 0)
             if self._verify_assembly:
                 # Only the verification needs the agent-side logprobs; normal
                 # responses keep them out of the data plane.
@@ -476,29 +628,93 @@ class AgenticEntry:
             return self._json_response(content)
         finally:
             session.inflight = False
+            self._maybe_release_discarded_group_media(session.group_id)
 
     async def _generate_core(
         self,
         session: _SessionState,
-        input_ids: list,
+        input_ids: Any,
         sampling_overrides: Any,
         prev_kept_len: Optional[int],
         body_fields: Optional[dict] = None,
+        *,
+        delta_text: Optional[str] = None,
+        image_data: Optional[list[str]] = None,
+        entry: Optional[str] = None,
     ) -> tuple[Optional[dict], Optional[tuple[int, str]]]:
-        """Run one generation turn for ``session``; both entries share it.
+        """Run one generation turn for ``session``; all entries share it.
 
         Validates the inputs, records the prefix bookkeeping, forwards to
-        the router, checks the abort / weight-version contracts, writes the
-        payload part, and updates the metrics and versions. The caller has
-        already checked with :meth:`_turn_refusal` that the trajectory may
-        take a turn, before changing any session state.
+        the router (serving multimodal turn images via content-addressed
+        ``/media/<digest>`` URLs when enabled), checks the abort /
+        weight-version contracts, writes the payload part, and updates the
+        metrics and versions. The caller has already checked with
+        :meth:`_turn_refusal` that the trajectory may take a turn, before
+        changing any session state.
         """
-        if not isinstance(input_ids, list) or not input_ids:
-            return None, (400, "input_ids must be a non-empty list")
+        is_text_mode = delta_text is not None
+        resolved_entry = entry or ("multimodal" if is_text_mode else "generate")
+        if session.entry is not None and session.entry != resolved_entry:
+            return None, (
+                400,
+                f"session is already using {session.entry!r} entry; "
+                f"cannot mix with {resolved_entry!r}",
+            )
+        raw_input_ids = input_ids
+        use_tito_ids = is_text_mode and raw_input_ids is not None
+        if not is_text_mode:
+            if not isinstance(input_ids, list) or not input_ids:
+                return None, (400, "input_ids must be a non-empty list")
+        else:
+            if raw_input_ids is None:
+                input_ids = []
+            elif not isinstance(raw_input_ids, list) or any(
+                not isinstance(tok, int) or isinstance(tok, bool)
+                for tok in raw_input_ids
+            ):
+                return None, (
+                    400,
+                    "input_ids must be a list of ints when provided",
+                )
+            if image_data is not None and (
+                not isinstance(image_data, list)
+                or any(not isinstance(item, str) for item in image_data)
+            ):
+                return None, (400, "image_data must be a list of base64 strings")
+            if use_tito_ids and not session.committed_input_ids and not input_ids:
+                return None, (400, "first TITO turn requires non-empty input_ids")
+            if not use_tito_ids and not self._detokenize:
+                return None, (
+                    400,
+                    "text-only multimodal mode requires rollout.detokenize=True "
+                    "(or pass input_ids for TITO mode)",
+                )
+        if (
+            is_text_mode
+            and session.uses_tito is not None
+            and use_tito_ids != session.uses_tito
+        ):
+            return None, (
+                400,
+                "cannot mix token-id (TITO) and text-only multimodal turns "
+                "within the same session",
+            )
         if prev_kept_len is not None and (
             not isinstance(prev_kept_len, int) or prev_kept_len < 0
         ):
             return None, (400, "rlinf.prev_kept_len must be a non-negative int")
+        if (
+            is_text_mode
+            and session.turns
+            and prev_kept_len is not None
+            and prev_kept_len < session.turns[-1].output_len
+        ):
+            return None, (
+                400,
+                f"stateless multimodal session cannot truncate non-final turn "
+                f"{len(session.turns) - 1} (prev_kept_len={prev_kept_len} < "
+                f"output_len={session.turns[-1].output_len})",
+            )
         version_start = self._get_min_loaded_version()
         if version_start is None:
             return None, (
@@ -508,121 +724,253 @@ class AgenticEntry:
             )
 
         group = self._groups[session.group_id]
-        turn = new_turn_record(
-            input_ids, session.last_input, session.last_output, prev_kept_len
-        )
+        if is_text_mode:
+            turn = TurnRecord(
+                input_len=0,
+                declared_prev_kept_len=prev_kept_len,
+                continues_prev=len(session.turns) > 0,
+            )
+        else:
+            turn = new_turn_record(
+                input_ids, session.last_input, session.last_output, prev_kept_len
+            )
 
         forwarded = dict(body_fields or {})
-        forwarded["input_ids"] = input_ids
-        forwarded["sampling_params"] = self._merged_sampling_params(sampling_overrides)
-        forwarded["return_logprob"] = self._return_logprob
+        routing_key = routing_key_for(session.group_id)
+        turn_images: Optional[list[str]] = (
+            list(image_data) if image_data is not None else None
+        )
+        history_images: Optional[list[str]] = turn_images
+        owner = self._media_owner_key(session)
+        added_digests: set[str] = set()
+        prepared_media: list[tuple[str, bytes, str]] = []
+        if is_text_mode and turn_images:
+            try:
+                if self._use_media_urls:
+                    prepared_media = await asyncio.to_thread(
+                        decode_and_hash_images, turn_images
+                    )
+                else:
+                    await asyncio.to_thread(validate_base64_images, turn_images)
+            except ValueError as exc:
+                return None, (400, f"invalid image_data: {exc}")
 
-        try:
-            result = await self._forward_generate(
-                forwarded, routing_key_for(session.group_id), group.task_name
-            )
-        except Exception as exc:
-            logger.error(
-                "Session server generate forward failed (group %d, traj %d): %r",
-                session.group_id,
-                session.traj_index,
-                exc,
-            )
-            return None, (500, f"forwarding to the router failed: {exc!r}")
-
-        meta_info = result.get("meta_info") or {}
-        output_ids = result.get("output_ids")
-        if not isinstance(output_ids, list):
-            return None, (
-                500,
-                f"the router response has no output_ids; got keys {sorted(result)}",
-            )
-        finish_reason = meta_info.get("finish_reason") or {}
-        if finish_reason.get("type") == "abort":
-            # HTTP 200 with a truncated output is how an engine-side abort
-            # surfaces; half a turn must never reach the payload.
-            return None, (
-                503,
-                "the engine aborted this generation; the turn failed and "
-                "no payload was written",
-            )
-        weight_version = meta_info.get("weight_version")
-        if weight_version == "default":
-            return None, (
-                500,
-                'the engine reported weight_version "default": it has not '
-                "been written a version yet; staleness cannot be computed",
-            )
-        try:
-            weight_version = int(weight_version)
-        except (TypeError, ValueError):
-            return None, (
-                500,
-                f"the engine reported a non-integer weight_version {weight_version!r}",
-            )
-
-        # The group may have been discarded while this request was in
-        # flight; a late response writes neither payload nor state.
         group = self._groups.get(session.group_id)
         if group is None or group.discard_reason is not None:
-            logger.warning(
-                "Dropping a generate response for discarded group %d (traj %d).",
-                session.group_id,
-                session.traj_index,
+            return None, (410, f"group {session.group_id} was discarded")
+
+        if is_text_mode:
+            images_for_turn = turn_images or []
+            if self._use_media_urls and prepared_media:
+                try:
+                    media_urls, added_digests = self._media_store.commit_prepared(
+                        owner,
+                        prepared_media,
+                        base_url=self._get_media_base_url(),
+                    )
+                except MediaStoreCapacityError as exc:
+                    return None, (503, str(exc))
+                history_images = media_urls
+                # Send brand-new frames inline so SGLang populates its
+                # mm_preprocess_cache directly without making a reverse HTTP
+                # GET callback to this SessionServer; reuse the /media/<sha256>
+                # URL when a frame already appeared on an earlier turn.
+                seen_urls = set(session.all_image_data)
+                engine_turn_images = [
+                    url if url in seen_urls else raw
+                    for raw, url in zip(images_for_turn, media_urls)
+                ]
+            else:
+                engine_turn_images = images_for_turn
+            send_images = [*session.all_image_data, *engine_turn_images]
+            if use_tito_ids:
+                # Token-In-Token-Out (TITO) multimodal mode: forward exact
+                # committed token IDs plus this turn's delta input_ids, omitting
+                # "text" so SGLang expands image placeholders directly on
+                # input_ids and never re-tokenizes prior assistant outputs.
+                forwarded["input_ids"] = [*session.committed_input_ids, *input_ids]
+            else:
+                forwarded["text"] = session.committed_text + delta_text
+            if send_images:
+                forwarded["image_data"] = send_images
+            session.generate_attempts += 1
+            forwarded.setdefault(
+                "rid",
+                f"ss{self._rank}-g{session.group_id}"
+                f"-t{session.traj_index}-k{len(session.turns)}"
+                f"-a{session.generate_attempts}",
             )
-            return None, (410, f"group {session.group_id} was discarded")
+        else:
+            forwarded["input_ids"] = input_ids
+        forwarded["sampling_params"] = self._merged_sampling_params(sampling_overrides)
+        if is_text_mode and not use_tito_ids:
+            forwarded["sampling_params"].setdefault("no_stop_trim", True)
+            forwarded["sampling_params"].setdefault("skip_special_tokens", False)
+            forwarded["sampling_params"].setdefault(
+                "spaces_between_special_tokens", False
+            )
+        forwarded["return_logprob"] = self._return_logprob
 
-        logprobs = None
-        if self._return_logprob:
-            token_logprobs = meta_info.get("output_token_logprobs") or []
-            logprobs = [float(item[0]) for item in token_logprobs]
+        turn_committed = False
+        try:
+            if group.discard_reason is not None:
+                return None, (410, f"group {session.group_id} was discarded")
+            try:
+                result = await self._forward_generate(
+                    forwarded, routing_key, group.task_name
+                )
+            except Exception as exc:
+                logger.error(
+                    "Session server generate forward failed (group %d, traj %d): %r",
+                    session.group_id,
+                    session.traj_index,
+                    exc,
+                )
+                return None, (500, f"forwarding to the router failed: {exc!r}")
 
-        turn.output_len = len(output_ids)
-        part = PayloadPart(
-            group_id=session.group_id,
-            traj_index=session.traj_index,
-            turn_index=len(session.turns),
-            input_ids=list(input_ids),
-            output_ids=list(output_ids),
-            logprobs=logprobs,
-            version_start=version_start,
-            weight_version=weight_version,
-            finish_reason=dict(finish_reason),
-            prev_kept_len=prev_kept_len,
-        )
-        await self._emit_part(session, part)
-        if group.discard_reason is not None:
-            # The settlement of this turn's put (inline backpressure) or of
-            # an earlier one (a background task that ran during the await)
-            # failed and voided the group: the turn is not recorded, so the
-            # response is rejected like any other post-discard request.
-            return None, (410, f"group {session.group_id} was discarded")
-        session.turns.append(turn)
-        if turn.continues_prev is False:
-            # The arrival-time classification found a break inside the
-            # previous input, which is a history rewrite. Counted here: a
-            # turn a failed forward never records is no rewrite either.
-            self._metrics["session_server/prefix_rewritten"] += 1
-        session.last_input = list(input_ids)
-        session.last_output = list(output_ids)
-        if self._verify_assembly:
-            turn.merged_sampling_params = forwarded["sampling_params"]
-        group.num_gen_tokens += len(output_ids)
-        group.num_generate_calls += 1
-        self._apply_version(group, version_start)
-        self._apply_version(group, weight_version)
+            meta_info = result.get("meta_info") or {}
+            output_ids = result.get("output_ids")
+            if not isinstance(output_ids, list):
+                return None, (
+                    500,
+                    f"the router response has no output_ids; got keys {sorted(result)}",
+                )
+            finish_reason = meta_info.get("finish_reason") or {}
+            if finish_reason.get("type") == "abort":
+                # HTTP 200 with a truncated output is how an engine-side abort
+                # surfaces; half a turn must never reach the payload.
+                return None, (
+                    503,
+                    "the engine aborted this generation; the turn failed and "
+                    "no payload was written",
+                )
+            weight_version = meta_info.get("weight_version")
+            if weight_version == "default":
+                return None, (
+                    500,
+                    'the engine reported weight_version "default": it has not '
+                    "been written a version yet; staleness cannot be computed",
+                )
+            try:
+                weight_version = int(weight_version)
+            except (TypeError, ValueError):
+                return None, (
+                    500,
+                    f"the engine reported a non-integer weight_version {weight_version!r}",
+                )
 
-        return (
-            {
-                "text": result.get("text"),
-                "output_ids": list(output_ids),
-                "finish_reason": dict(finish_reason),
-                "weight_version": weight_version,
-                "cached_tokens": meta_info.get("cached_tokens", 0),
-                "logprobs": logprobs if self._verify_assembly else None,
-            },
-            None,
-        )
+            # The group may have been discarded while this request was in
+            # flight; a late response writes neither payload nor state.
+            group = self._groups.get(session.group_id)
+            if group is None or group.discard_reason is not None:
+                logger.warning(
+                    "Dropping a generate response for discarded group %d (traj %d).",
+                    session.group_id,
+                    session.traj_index,
+                )
+                return None, (410, f"group {session.group_id} was discarded")
+
+            logprobs = None
+            if self._return_logprob:
+                token_logprobs = meta_info.get("output_token_logprobs")
+                if len(output_ids) == 0 and token_logprobs is None:
+                    logprobs = []
+                elif token_logprobs is None or len(token_logprobs) != len(output_ids):
+                    return None, (
+                        500,
+                        "engine omitted or mismatched output_token_logprobs "
+                        f"(got {None if token_logprobs is None else len(token_logprobs)}, "
+                        f"expected {len(output_ids)})",
+                    )
+                else:
+                    logprobs = [float(item[0]) for item in token_logprobs]
+
+            output_text = result.get("text")
+            if is_text_mode and not use_tito_ids and output_text is None:
+                return None, (
+                    500,
+                    "engine response omitted 'text' in text-only multimodal "
+                    "mode; enable rollout.detokenize=True or pass input_ids "
+                    "for TITO mode",
+                )
+            raw_prompt_tokens = meta_info.get("prompt_tokens")
+            prompt_tokens = (
+                int(raw_prompt_tokens) if raw_prompt_tokens is not None else None
+            )
+            turn.output_len = len(output_ids)
+            part = PayloadPart(
+                group_id=session.group_id,
+                traj_index=session.traj_index,
+                turn_index=len(session.turns),
+                input_ids=list(input_ids),
+                output_ids=list(output_ids),
+                logprobs=logprobs,
+                version_start=version_start,
+                weight_version=weight_version,
+                finish_reason=dict(finish_reason),
+                prev_kept_len=prev_kept_len,
+                delta_text=delta_text,
+                image_data=turn_images,
+                output_text=str(output_text)
+                if is_text_mode and output_text is not None
+                else None,
+                prompt_tokens=prompt_tokens,
+            )
+            await self._emit_part(session, part)
+            if group.discard_reason is not None:
+                # The settlement of this turn's put (inline backpressure) or of
+                # an earlier one (a background task that ran during the await)
+                # failed and voided the group: the turn is not recorded, so the
+                # response is rejected like any other post-discard request.
+                return None, (410, f"group {session.group_id} was discarded")
+            if session.entry is None:
+                session.entry = resolved_entry
+            if is_text_mode and session.uses_tito is None:
+                session.uses_tito = use_tito_ids
+            session.turns.append(turn)
+            if turn.continues_prev is False and not is_text_mode:
+                # The arrival-time classification found a break inside the
+                # previous input, which is a history rewrite. Counted here: a
+                # turn a failed forward never records is no rewrite either.
+                self._metrics["session_server/prefix_rewritten"] += 1
+            if is_text_mode:
+                if use_tito_ids:
+                    self._append_history(
+                        session,
+                        "",
+                        history_images,
+                        appended_input_ids=[*input_ids, *output_ids],
+                    )
+                else:
+                    self._append_history(
+                        session, delta_text + str(output_text), history_images
+                    )
+            if not is_text_mode and input_ids:
+                session.last_input = list(input_ids)
+            session.last_output = list(output_ids)
+            if self._verify_assembly:
+                turn.merged_sampling_params = forwarded["sampling_params"]
+            group.num_gen_tokens += len(output_ids)
+            group.num_generate_calls += 1
+            self._apply_version(group, version_start)
+            self._apply_version(group, weight_version)
+            turn_committed = True
+
+            return (
+                {
+                    "text": output_text,
+                    "output_ids": list(output_ids),
+                    "finish_reason": dict(finish_reason),
+                    "weight_version": weight_version,
+                    "cached_tokens": meta_info.get("cached_tokens", 0),
+                    "prompt_tokens": meta_info.get("prompt_tokens", 0),
+                    "logprobs": logprobs if self._verify_assembly else None,
+                },
+                None,
+            )
+        finally:
+            if added_digests and not turn_committed:
+                self._media_store.rollback_owner_digests(owner, added_digests)
 
     def _merged_sampling_params(self, overrides: Any) -> dict:
         """Config defaults merged with this call's overrides, in the order
@@ -721,8 +1069,13 @@ class AgenticEntry:
             error = self._turn_refusal(session)
             if error is not None:
                 return self._openai_error(*error, "generation_failed")
-            if session.entry is None:
-                session.entry = "chat"
+            if session.entry is not None and session.entry != "chat":
+                return self._openai_error(
+                    400,
+                    f"session is already using {session.entry!r} entry; "
+                    "cannot mix with 'chat'",
+                    "invalid_request",
+                )
             messages = body["messages"]
             tools = body.get("tools")
             rendered = self._chat_entry.render(
@@ -766,6 +1119,7 @@ class AgenticEntry:
                 list(rendered.input_ids),
                 overrides,
                 None,
+                entry="chat",
             )
             if error is not None:
                 return self._openai_error(*error, "generation_failed")
@@ -808,6 +1162,7 @@ class AgenticEntry:
             return self._json_response(response)
         finally:
             session.inflight = False
+            self._maybe_release_discarded_group_media(session.group_id)
 
     def _session_max_len(self, session: _SessionState) -> int:
         """The longest sequence this session's turns may produce.
@@ -858,7 +1213,17 @@ class AgenticEntry:
         group = self._groups.get(part.group_id)
         if group is None:
             return
-        nbytes, task = await self._payload_writer.emit_part(group.payload_shard, part)
+        retained_bytes = self.retained_history_bytes + self.media_store_bytes
+        if retained_bytes:
+            nbytes, task = await self._payload_writer.emit_part(
+                group.payload_shard,
+                part,
+                extra_pending_bytes=retained_bytes,
+            )
+        else:
+            nbytes, task = await self._payload_writer.emit_part(
+                group.payload_shard, part
+            )
         group.payload_bytes += nbytes
         if task is not None and not group.finalized:
             group.pending_settles.append(task)
@@ -935,17 +1300,23 @@ class AgenticEntry:
                 f"trajectory {session.traj_index} of group {session.group_id} "
                 f"has no trained turn; abort the group instead of closing it",
             )
+        expected_extra_len = 1 if session.entry == "multimodal" else trained_turn_count
         for name, values in extra_fields_train.items():
             if (
                 not isinstance(values, list)
-                or len(values) != trained_turn_count
+                or len(values) != expected_extra_len
                 or any(not isinstance(value, (bool, int, float)) for value in values)
             ):
+                unit = (
+                    "folded multimodal trajectory"
+                    if session.entry == "multimodal"
+                    else "trained turn of this trajectory"
+                )
                 return self._error(
                     400,
                     f"unsupported verdict extra_fields_train {name!r}: each field "
-                    f"must be a list of int / float / bool, one value per trained "
-                    f"turn of this trajectory, got {values!r}",
+                    f"must be a list of int / float / bool, {expected_extra_len} "
+                    f"value(s) per {unit}, got {values!r}",
                 )
         kept_lens = body.get("kept_lens") or {}
         if not isinstance(kept_lens, dict):
@@ -971,8 +1342,32 @@ class AgenticEntry:
             # Expected with the last close of the group; kept until finalize.
             group.verify_result = verify_result
 
+        if session.entry == "multimodal":
+            for turn_index in sorted(session.not_training_turns):
+                if turn_index < len(turns) - 1:
+                    return self._error(
+                        400,
+                        f"stateless multimodal session cannot drop non-final "
+                        f"turn {turn_index} via not_training",
+                    )
+
         try:
             kept = [kept_len(i, turns, kept_lens) for i in range(len(turns))]
+        except ValueError as exc:
+            return self._error(500, str(exc))
+
+        if session.entry == "multimodal":
+            for turn_index in range(len(turns) - 1):
+                if kept[turn_index] < turns[turn_index].output_len:
+                    return self._error(
+                        400,
+                        f"stateless multimodal session cannot truncate non-final "
+                        f"turn {turn_index} (kept_len={kept[turn_index]} < "
+                        f"output_len={turns[turn_index].output_len}): later turns "
+                        f"already conditioned on the full output",
+                    )
+
+        try:
             continues, counts = classify_turns(
                 turns,
                 kept,
@@ -999,6 +1394,8 @@ class AgenticEntry:
             # does; a turn the agent declares nothing about did not end.
             turn.is_end = is_end.get(turn_index, is_end.get(str(turn_index), False))
         session.extra_fields_train = extra_fields_train
+        self._clear_history(session)
+        self._release_session_media(session)
 
         group.closed.add(session.traj_index)
         await self._maybe_finalize(group)
@@ -1187,6 +1584,9 @@ class AgenticEntry:
         self._remember_reported(group_id, session_ids)
         for sid in session_ids:
             self._sessions.pop(sid, None)
+        for session in group.sessions.values():
+            self._clear_history(session)
+            self._release_session_media(session)
         self._groups.pop(group_id, None)
         return True
 
@@ -1213,8 +1613,11 @@ class AgenticEntry:
             session.last_input = None
             session.last_output = None
             session.chat = None
+            self._clear_history(session)
+            session.uses_tito = None
             session.extra_fields_train.clear()
             session.not_training_turns.clear()
+        self._maybe_release_discarded_group_media(group_id)
         group.verify_result = None
         if reason == _WRITE_FAILED:
             self._metrics["session_server/payload_write_failed"] += 1

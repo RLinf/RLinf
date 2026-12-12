@@ -181,6 +181,19 @@ class SessionProxy:
         """Run one agentic generate turn; returns the server's response dict."""
         raise NotImplementedError
 
+    async def generate_multimodal(
+        self,
+        group_id: int,
+        session_id: str,
+        *,
+        text: str,
+        image_data: Optional[list[str]] = None,
+        sampling_params: Optional[dict] = None,
+        input_ids: Optional[list[int]] = None,
+    ) -> dict:
+        """Run one multimodal / text generate turn; returns the server's response dict."""
+        raise NotImplementedError
+
     async def close(
         self,
         group_id: int,
@@ -483,6 +496,42 @@ class HttpSessionProxy(SessionProxy):
         body: dict[str, Any] = {"input_ids": input_ids}
         if sampling_params is not None:
             body["sampling_params"] = sampling_params
+        resp = await self._checked_post(
+            group_id,
+            f"/sessions/{session_id}/generate",
+            body,
+            timeout_s=endpoint.request_timeout_s,
+        )
+        resp.setdefault("logprobs", None)
+        return resp
+
+    async def generate_multimodal(
+        self,
+        group_id: int,
+        session_id: str,
+        *,
+        text: str,
+        image_data: Optional[list[str]] = None,
+        sampling_params: Optional[dict] = None,
+        input_ids: Optional[list[int]] = None,
+    ) -> dict:
+        """Run one multimodal / text generate call on a session.
+
+        Sends only the incremental turn ``text``, optional pre-tokenized delta
+        ``input_ids``, and new ``image_data``. When ``input_ids`` is supplied,
+        the session server runs in multimodal Token-In-Token-Out (TITO) mode
+        and forwards exact accumulated ``input_ids + image_data`` through the
+        router (never re-tokenizing earlier assistant turns); otherwise it
+        falls back to stateless accumulated text forwarding.
+        """
+        endpoint = self.select_endpoint(group_id)
+        body: dict[str, Any] = {"text": text}
+        if image_data is not None:
+            body["image_data"] = image_data
+        if sampling_params is not None:
+            body["sampling_params"] = sampling_params
+        if input_ids is not None:
+            body["input_ids"] = input_ids
         resp = await self._checked_post(
             group_id,
             f"/sessions/{session_id}/generate",
