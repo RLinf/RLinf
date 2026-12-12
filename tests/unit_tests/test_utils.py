@@ -2396,6 +2396,18 @@ def test_dynamic_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
     )
 
 
+def test_vlm_extract_answer_supports_qwen3_5():
+    from rlinf.workers.sft.utils import vlm_extract_answer
+
+    text = (
+        "<|im_start|>assistant\n<think>reason</think>"
+        "Final answer is: A. left.<|im_end|>"
+    )
+    assert vlm_extract_answer(text, "qwen3_5") == "A. left"
+    with pytest.raises(ValueError, match="openvla"):
+        vlm_extract_answer("Done.", "openvla")
+
+
 def _empty_static_rollout_metrics_process(rank, empty_rank, init_file):
     from rlinf.data.schema.reasoning_results import RolloutResult
     from rlinf.scheduler import Worker
