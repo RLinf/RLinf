@@ -147,7 +147,7 @@ class RLinfCLI:
         install_parser.add_argument("--env", help="Embodied environment to install.")
         install_parser.add_argument(
             "--engine",
-            help="Rollout engine (sglang, vllm for agentic; phyai for embodied).",
+            help="Rollout engine (sglang, vllm for agentic; sglang, phyai for embodied).",
         )
         install_parser.add_argument(
             "--venv", help="Virtual environment directory (default: .venv)."

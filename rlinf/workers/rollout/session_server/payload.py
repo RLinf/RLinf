@@ -24,12 +24,15 @@ the writing side: the puts, their settlements, and the pending-byte budget.
 """
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from typing import Any, Awaitable, Callable, Iterator, Optional
 
+import numpy as np
+import torch
 from ray.exceptions import RayActorError
 
 from rlinf.scheduler.channel import Channel, Collector, register_collector
+from rlinf.scheduler.channel.channel import DEFAULT_KEY
 from rlinf.scheduler.collective import PeerCommunicationError
 from rlinf.utils.logging import get_logger
 
@@ -47,6 +50,7 @@ __all__ = [
     "GroupPayload",
     "PayloadCollector",
     "PayloadWriter",
+    "estimate_payload_bytes",
     "routing_key_for",
     "payload_key_for",
     "create_payload_channels",
@@ -198,8 +202,9 @@ class PayloadWriter:
         payload_channels: list[Channel],
         max_pending_bytes: int,
         put_timeout_s: float,
-        on_write_failure: Callable[[int], Awaitable[None]],
+        on_write_failure: Callable[[Any], Awaitable[None]],
         on_peer_failure: Callable[[BaseException], None],
+        size_fn: Optional[Callable[[Any], int]] = None,
     ):
         """
         Args:
@@ -212,20 +217,24 @@ class PayloadWriter:
             put_timeout_s: Limit on one write's settlement. A write that
                 times out may still land in the channel later, so the failure
                 it reports is never cleared again.
-            on_write_failure: Called with a group id when one of its writes
-                fails or times out.
+            on_write_failure: Called with the write key when a write fails or
+                times out.
             on_peer_failure: Called with the error when a write failed because
                 the payload channel worker died or its collective direction
                 failed. That channel carries nothing more, so the caller stops
                 serving instead of failing group after group.
+            size_fn: Optional estimator returning approximate serialized bytes
+                for an emitted item. Defaults to :func:`estimate_payload_bytes`.
         """
         self._channels = list(payload_channels)
         self._max_pending_bytes = max_pending_bytes
         self._put_timeout_s = put_timeout_s
         self._on_write_failure = on_write_failure
         self._on_peer_failure = on_peer_failure
+        self._size_fn = size_fn or estimate_payload_bytes
         self._pending_bytes = 0
         self._tasks: set[asyncio.Task] = set()
+        self._last_error: Optional[BaseException] = None
 
     @property
     def num_shards(self) -> int:
@@ -241,34 +250,64 @@ class PayloadWriter:
         """The payload channel of one shard."""
         return self._channels[shard]
 
+    async def emit(
+        self,
+        shard: int,
+        item: Any,
+        *,
+        key: Any = DEFAULT_KEY,
+        nbytes: Optional[int] = None,
+        await_completion: bool = False,
+        weight: int = 0,
+    ) -> tuple[int, Optional[asyncio.Task]]:
+        """Put an arbitrary payload item with pending-byte backpressure.
+
+        Args:
+            shard: Target channel shard index.
+            item: Payload object to put into the channel.
+            key: Channel queue key (``DEFAULT_KEY`` for unkeyed channels such
+                as embodied ``actor_channel``, or a group key for keyed
+                channels).
+            nbytes: Optional pre-computed byte estimate. When omitted, uses
+                ``size_fn(item)``.
+            await_completion: When True, wait inline for the put to settle.
+            weight: Optional queue weight passed to ``Channel.put``.
+
+        Returns:
+            ``(nbytes, settlement_task)``. ``settlement_task`` is ``None`` when
+            awaited inline due to ``await_completion`` or backpressure.
+        """
+        estimated_bytes = self._size_fn(item) if nbytes is None else int(nbytes)
+        work = self.channel_for(shard).put(item, weight=weight, key=key, async_op=True)
+        self._pending_bytes += estimated_bytes
+        task = asyncio.create_task(self._settle_put(key, estimated_bytes, work))
+        self._track(task)
+        if await_completion or self._pending_bytes > self._max_pending_bytes:
+            await task
+            return estimated_bytes, None
+        return estimated_bytes, task
+
     async def emit_part(
         self, shard: int, part: PayloadPart
     ) -> tuple[int, Optional[asyncio.Task]]:
-        """Put one part in the background, with backpressure.
-
-        The put is issued synchronously here (issuance order is the queue
-        order); its settlement runs as a task, or is awaited inline once the
-        pending byte budget is exceeded. Every-turn parts carry no weight:
-        the byte estimate rides on the finalize part's put, the queue element
-        the runner's payload_queued_bytes gauge sums.
-
-        Returns:
-            The part's estimated size, and its settlement task when the
-            settlement runs in the background. The task is None when the
-            settlement was awaited inline, in which case the caller's next
-            step already sees its outcome.
-        """
-        nbytes = _estimate_part_bytes(part)
-        work = self.channel_for(shard).put(
-            part, key=payload_key_for(part.group_id), async_op=True
+        """Put one agentic :class:`PayloadPart` in the background, with backpressure."""
+        return await self.emit(
+            shard,
+            part,
+            key=payload_key_for(part.group_id),
+            nbytes=_estimate_part_bytes(part),
         )
-        self._pending_bytes += nbytes
-        if self._pending_bytes > self._max_pending_bytes:
-            await self._settle_put(part.group_id, nbytes, work)
-            return nbytes, None
-        task = asyncio.create_task(self._settle_put(part.group_id, nbytes, work))
-        self._track(task)
-        return nbytes, task
+
+    async def flush(self) -> None:
+        """Wait for all in-flight settlements to finish and surface any failure."""
+        while self._tasks:
+            pending = list(self._tasks)
+            await asyncio.gather(*pending)
+        if self._last_error is not None:
+            error = self._last_error
+            raise RuntimeError(
+                f"PayloadWriter failed to deliver payload: {error!r}"
+            ) from error
 
     async def put(
         self,
@@ -298,10 +337,10 @@ class PayloadWriter:
         work = self.channel_for(shard).put(
             item, weight=weight, key=payload_key_for(group_id), async_op=True
         )
-        if await_completion:
-            return await self._settle_put(group_id, 0, work)
         task = asyncio.create_task(self._settle_put(group_id, 0, work))
         self._track(task)
+        if await_completion:
+            return await task
         return True
 
     async def remove_key(self, shard: int, group_id: int) -> None:
@@ -335,7 +374,7 @@ class PayloadWriter:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _settle_put(self, group_id: int, nbytes: int, work: Any) -> bool:
+    async def _settle_put(self, write_key: Any, nbytes: int, work: Any) -> bool:
         """Wait for one payload put to settle.
 
         Returns:
@@ -345,6 +384,7 @@ class PayloadWriter:
         """
         success = True
         peer_failure = None
+        write_error = None
         try:
             await asyncio.wait_for(work.async_wait(), timeout=self._put_timeout_s)
         except asyncio.CancelledError:
@@ -355,19 +395,23 @@ class PayloadWriter:
             # same way.
             success = False
             peer_failure = exc
+            write_error = exc
             logger.error(
-                f"Payload put reached a failed channel peer for group "
-                f"{group_id} ({exc!r})."
+                f"Payload put reached a failed channel peer for key "
+                f"{write_key!r} ({exc!r})."
             )
         except BaseException as exc:
             success = False
-            logger.error(f"Payload put failed for group {group_id} ({exc!r}).")
+            write_error = exc
+            logger.error(f"Payload put failed for key {write_key!r} ({exc!r}).")
         finally:
             self._pending_bytes -= nbytes
+        if write_error is not None and self._last_error is None:
+            self._last_error = write_error
         if peer_failure is not None:
             self._on_peer_failure(peer_failure)
         elif not success:
-            await self._on_write_failure(group_id)
+            await self._on_write_failure(write_key)
         return success
 
 
@@ -377,6 +421,43 @@ def _estimate_part_bytes(part: PayloadPart) -> int:
     if part.logprobs is not None:
         nbytes += len(part.logprobs) * _BYTES_PER_LIST_ELEMENT
     return nbytes + _PART_OVERHEAD_BYTES
+
+
+def estimate_payload_bytes(item: Any) -> int:
+    """Recursively estimate serialized byte cost including ``torch.Tensor`` leaves."""
+    if isinstance(item, PayloadPart):
+        return _estimate_part_bytes(item)
+
+    seen: set[int] = set()
+
+    def _walk(value: Any) -> int:
+        if value is None or isinstance(value, (bool, int, float)):
+            return _BYTES_PER_LIST_ELEMENT
+        if isinstance(value, torch.Tensor):
+            return value.numel() * value.element_size()
+        if isinstance(value, (np.ndarray, np.generic)):
+            return int(value.nbytes)
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return len(value)
+        if isinstance(value, str):
+            return len(value)
+        obj_id = id(value)
+        if obj_id in seen:
+            return 0
+        seen.add(obj_id)
+        if isinstance(value, dict):
+            return sum(_walk(val) for val in value.values())
+        if isinstance(value, (list, tuple)):
+            if not value:
+                return 0
+            if isinstance(value[0], (int, float, bool)):
+                return len(value) * _BYTES_PER_LIST_ELEMENT
+            return sum(_walk(elem) for elem in value)
+        if is_dataclass(value) and not isinstance(value, type):
+            return sum(_walk(getattr(value, f.name)) for f in fields(value))
+        return _BYTES_PER_LIST_ELEMENT
+
+    return _walk(item) + _PART_OVERHEAD_BYTES
 
 
 def routing_key_for(group_id: int) -> int:

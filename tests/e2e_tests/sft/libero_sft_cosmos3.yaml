@@ -1,6 +1,7 @@
 defaults:
   - hybrid_engines/fsdp@actor.fsdp_config
-  - model/cosmos3@actor.model
+  - model/cosmos3_nano@actor.model
+  - _self_
   - override hydra/job_logging: stdout
 
 hydra:
@@ -9,6 +10,7 @@ hydra:
   output_subdir: null
   searchpath:
     - file://${oc.env:REPO_PATH}/examples/sft/config
+    - file://${oc.env:REPO_PATH}/examples/embodiment/config
 
 cluster:
   num_nodes: 1
@@ -35,8 +37,6 @@ data:
   data_type: "libero_10"
   num_workers: 2
   prefetch_factor: 2
-  val_ratio: 0.01
-  seed: 0
 
 actor:
   group_name: "ActorGroup"
@@ -46,13 +46,9 @@ actor:
   seed: 42
 
   model:
-    precision: bf16
-    is_lora: false
-    load_to_device: false
     ema_enabled: false
     model_path: /workspace/dataset/Cosmos3-Nano-DCP
     wan_vae_path: /workspace/dataset/Wan-AI/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
-    max_samples_per_batch: 2
 
   optim:
     lr: 5.0e-05
@@ -67,11 +63,7 @@ actor:
 
   fsdp_config:
     strategy: "fsdp2"
-    use_orig_params: True
     gradient_checkpointing: False
-    limit_all_gathers: False
-    forward_prefetch: True
-    backward_prefetch: "pre"
     reshard_after_forward: False
     save_full_model_weights: True
     grad_scaler:

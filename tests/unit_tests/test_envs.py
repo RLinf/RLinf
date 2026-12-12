@@ -564,7 +564,10 @@ def test_config_runs_listed_envs_only_on_the_hf_rollout_backend():
         {
             "runner": {"only_eval": False, "task_type": "embodied"},
             "actor": {"model": {"model_type": "openvla_oft"}},
-            "rollout": {"rollout_backend": "sglang"},
+            "rollout": {
+                "rollout_backend": "sglang",
+                "sglang": {"backend_type": "server"},
+            },
             "algorithm": {},
             "env": {
                 "eval": {
@@ -1306,7 +1309,7 @@ def test_robodojo_and_robolab_reject_enable_offload(monkeypatch, config_name, en
     monkeypatch.setattr(config_module, "Cluster", lambda: None)
     monkeypatch.setattr(
         config_module,
-        "HybridComponentPlacement",
+        "EmbodiedComponentPlacement",
         lambda _cfg, _cluster: SimpleNamespace(get_world_size=lambda _name: 1),
     )
     with initialize_config_dir(config_dir=str(config_dir), version_base=None):
@@ -2088,7 +2091,7 @@ def test_bench2dex_recipes_compose_and_validate(
     monkeypatch.setattr(config_module, "Cluster", lambda: None)
     monkeypatch.setattr(
         config_module,
-        "HybridComponentPlacement",
+        "EmbodiedComponentPlacement",
         lambda _cfg, _cluster: SimpleNamespace(get_world_size=lambda _name: 1),
     )
 

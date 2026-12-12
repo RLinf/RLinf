@@ -1,22 +1,22 @@
 Session Server Architecture
 ===========================
 
-The session server is RLinf's multi-turn trajectory data plane: it fronts SGLang rollout servers over HTTP (``/generate`` and OpenAI-compatible ``/v1/chat/completions``), pins sibling trajectories to the same rollout server for KV prefix reuse, and stores heavy trajectory payloads locally on rollout nodes instead of routing them through the head node.
+The session server is RLinf's unified rollout data plane across both multi-turn agentic workflows and embodied SGLang workflows. For multi-turn agents, it fronts SGLang rollout servers over HTTP (``/generate`` and OpenAI-compatible ``/v1/chat/completions``), pins sibling trajectories to the same rollout server for KV prefix reuse, and stores heavy trajectory payloads locally on rollout nodes instead of routing them through the head node.
 
-Conceptually, the session server data plane is independent of execution scheduling and placement: a synchronous or collocated runner can use the same HTTP proxy and local payload channels. The built-in configuration (``session_server.enable: true``) wires the session server into the disaggregated asynchronous runner (``runner.async_mode: true``) with a Megatron or FSDP actor for multi-turn text and tool-calling agents, which is the end-to-end flow shown below. To connect other actor backends, stateful environments, or a synchronous/custom runner to the same data plane, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
+Conceptually, the session server data plane is independent of execution scheduling and placement: a synchronous or collocated runner can share the same session server group and payload channels. Agentic training uses HTTP transport (``session_server.transport: http``) in the disaggregated asynchronous runner (``runner.async_mode: true``) with a Megatron or FSDP actor, which is the end-to-end flow shown below. Embodied SGLang evaluation and RL training reuse the same worker group over RLinf channels (``session_server.transport: channel``; see :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`). To wire another runner into this data plane, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
 
 End-to-End Architecture
 -----------------------
 
-In RLinf's built-in asynchronous setup, actor training and rollout generation run on disjoint GPU groups so sampling continues while the actor updates weights. The head and actor nodes handle scheduling and policy updates (control plane and training), while rollout nodes handle inference, multi-turn task interaction, and local payload storage (rollout and data plane).
+In RLinf's built-in asynchronous setup, actor training and rollout generation run on disjoint GPU groups so sampling continues while the actor updates weights. The head node schedules groups (**control plane**), rollout nodes handle inference, multi-turn or embodied interaction, and local payload storage (**unified data plane**), and actor nodes fetch payloads and update weights (**training plane**).
 
-.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/session_server_architecture_en.svg
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/session_server_architecture_v2_en.svg
    :align: center
    :width: 100%
    :class: no-dark-invert
-   :alt: End-to-end session server training architecture showing control plane rollout buffer, rollout and data plane with agent loop, session server, router, SGLang servers, and actor training with weight sync
+   :alt: Unified session server architecture with three planes: control plane rollout buffer, unified data plane with callers (agent loop and embodied env), session server internals (session proxy, pluggable agentic and embodied entries, async payload writer, local payload channels), SGLang router and servers, and training plane with actor stages and weight sync
 
-   Control-plane and data-plane flow for multi-turn training with the session server.
+   Control-plane, unified data-plane, and training-plane architecture for multi-turn agentic and embodied SGLang workflows.
 
 One training cycle moves through seven steps:
 
@@ -72,7 +72,7 @@ The built-in configuration supports a Megatron or FSDP actor with multi-turn tex
 Reusing the Data Plane in Other Runners
 ---------------------------------------
 
-Supporting a new task leaves the built-in async runner unchanged. To run a different execution loop—such as a synchronous or collocated runner, a custom multi-stage schedule, or a stateful environment workflow with its own runner—wire the session server HTTP proxy and local payload channels directly into that runner.
+To run a different execution loop—such as a synchronous or collocated runner, a custom multi-stage schedule, or a stateful environment workflow with its own runner—wire the session server proxy (over HTTP or RLinf channels) and local payload channels directly into that runner.
 
 Any runner that drives the session server maintains two invariants:
 
@@ -88,19 +88,20 @@ The runner coordinates the session server across four phases:
    * - Phase
      - Coordinator Responsibilities
    * - **1. Launch**
-     - Launch the session server worker groups round-robin across rollout nodes and one shared SGLang router on the first rollout node, then create local payload channels per session server.
+     - Launch one multi-rank session server worker group placed round-robin across rollout nodes and, when routing is enabled, one shared SGLang router on the first rollout node.
    * - **2. Startup**
-     - After rollout servers are ready, register their URLs with the router, start each session server against the router and payload channels, pass the session server URLs to the agent loop, push initial loaded weight versions after the first sync, and start sampling.
+     - After rollout servers are ready, initialize the session server group, create per-rank local payload channels, register rollout server URLs with the router, and start non-blocking serving. Then pass a session proxy handle (HTTP or RLinf channel) to the callers (agent loop or env workers), push initial loaded weight versions after the first sync, and start sampling.
    * - **3. Per-step loop**
-     - Pass the payload channels to actor training while watching the session server handles so a server crash aborts the run; push updated weight versions after every weight sync and collect session server metrics each step.
+     - Pass the payload channels to actor training while watching per-rank stop handles so any single server rank crash aborts the run immediately; push updated weight versions after every weight sync and collect session server metrics each step.
    * - **4. Shutdown**
-     - Stop every session server and wait for in-flight handlers to finish before stopping the shared router.
+     - Stop the session server group and wait for in-flight handlers to finish before stopping the shared router.
 
-For a working end-to-end reference, inspect how the Search-R1 entry script (``examples/agent/searchr1/train.py``) launches the session server worker groups and shared router for the built-in async runner. Before full training on a custom runner, enable ``session_server.verify_assembly: true`` for a few steps to confirm field-by-field parity against the direct path and verify that queued local payloads drain without leaking.
+For working end-to-end references, inspect how Search-R1 (``examples/agent/searchr1/train.py``) and embodied SGLang training (``examples/embodiment/train_embodied_agent.py``) launch the unified session server group and optional router. On the agentic token-ID path, enable ``session_server.verify_assembly: true`` for a few steps before full training on a custom runner to confirm field-by-field parity against the direct path and verify that queued local payloads drain without leaking.
 
 Where to Go Next
 ----------------
 
 - **Configure and tune runs:** See :doc:`Agentic Workflows <../guides/agent-workflows/index>` for :doc:`Async Agentic RL <../guides/async_agentic>` and :doc:`Session Server <../guides/session_server>`.
 - **Implement a new agent task:** Follow :doc:`Add an Agent <../extending/agents/index>` to build a white-box agent loop or connect a black-box OpenAI API agent.
+- **Integrate an embodied SGLang policy:** Follow :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>` to plug a custom embodied model adapter into the same session server data plane.
 - **Browse end-to-end recipes:** Start from :doc:`Agentic RL <../examples/agentic/agents/index>` for runnable multi-turn agent configurations.
