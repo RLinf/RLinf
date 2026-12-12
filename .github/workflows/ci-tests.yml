@@ -277,6 +277,7 @@ jobs:
               - 'rlinf/workers/sft/**'
               - 'toolkits/openwam/**'
               - 'tests/unit_tests/**'
+              - 'tests/parity_tests/check_pi05_omni.py'
               - 'tests/conftest.py'
               - '.github/workflows/unit-tests.yml'
               - '.github/scripts/ascend_ci_workspace.sh'
