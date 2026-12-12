@@ -36,6 +36,7 @@ import torch.nn.functional as F
 from fastwam.models.wan22.fastwam import FastWAM
 
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
+from rlinf.utils.logging import get_logger
 
 # Upstream FastWAM. The prompt template and gripper helper are vendored here as
 # small constants to avoid importing the (non-packaged) ``experiments`` scripts.
@@ -532,6 +533,51 @@ class FastWAMPolicy(FastWAM, BasePolicy):
         for expert in (self.video_expert, self.action_expert):
             expert.use_gradient_checkpointing = False
         self.mot.mot_checkpoint_mixed_attn = False
+
+    def compile_vae(self, mode: str = "default") -> None:
+        """Compile the frozen VAE per-video encode path with ``torch.compile``.
+
+        ``vae.mean`` / ``std`` / ``scale`` are CPU tensors that the eager
+        encode moves to the device on every call; they are moved once here so
+        a cudagraph capture does not see CPU inputs. In ``reduce-overhead``
+        mode the compiled output aliases one static buffer, so the wrapper
+        clones it — the encode path calls ``single_encode`` once per video
+        and stacks the results.
+
+        Args:
+            mode: torch.compile mode, ``default`` or ``reduce-overhead``.
+        """
+        logger = get_logger()
+        vae = self.vae
+        if not hasattr(vae, "single_encode"):
+            logger.warning(
+                "compile_vae requested but the VAE has no `single_encode`; skipping"
+            )
+            return
+        device = self.device
+        mean = getattr(vae, "mean", None)
+        if isinstance(mean, torch.Tensor) and mean.device != device:
+            vae.mean = mean.to(device)
+        std = getattr(vae, "std", None)
+        if isinstance(std, torch.Tensor) and std.device != device:
+            vae.std = std.to(device)
+        scale = getattr(vae, "scale", None)
+        if isinstance(scale, list):
+            vae.scale = [
+                s.to(device)
+                if isinstance(s, torch.Tensor) and s.device != device
+                else s
+                for s in scale
+            ]
+        compiled = torch.compile(vae.single_encode, mode=mode)
+        if mode == "reduce-overhead":
+
+            def _cloned_single_encode(*args: Any, **kwargs: Any) -> torch.Tensor:
+                return compiled(*args, **kwargs).clone()
+
+            vae.single_encode = _cloned_single_encode
+        else:
+            vae.single_encode = compiled
 
     @torch.no_grad()
     def _encode_video_latents(
