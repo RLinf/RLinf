@@ -30,6 +30,12 @@ Train language and vision-language models on single-turn math and multimodal rea
 
       Vision-language GRPO training on geometric reasoning (Geo3K) with FSDP and SGLang.
 
+   .. grid-item-card:: Qwen3.5 Embodied Planner (InSync)
+      :link: ../qwen3_5_insync
+      :link-type: doc
+
+      Single-turn GRPO for an EB-ALFRED planner, rewarded by InSync's environment pool and world-state verifier.
+
 .. toctree::
    :hidden:
    :maxdepth: 1
@@ -38,3 +44,4 @@ Train language and vision-language models on single-turn math and multimodal rea
    Qwen2.5 Math (GRPO) <reasoning>
    Qwen2.5 Math (PPO) <reasoning_ppo>
    Qwen3-VL Visual Reasoning (Geo3K) <../qwen3_vl_geo3k>
+   Qwen3.5 Embodied Planner (InSync) <../qwen3_5_insync>
