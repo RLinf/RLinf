@@ -131,6 +131,8 @@ class WorkerGroup(Generic[WorkerClsType]):
 
         worker: ray.ObjectRef | Worker
         rank: int
+        unique_id: str | None = None
+        generation: int | None = None
 
     def __init__(self, worker_cls: type[Worker], args, kwargs):
         """Initialize the WorkerGroup with a worker class. Used as a decorator to create a worker group.
@@ -554,6 +556,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         worker_manager = WorkerManager.get_proxy()
         expected_actor_names: dict[int, str] = {}
         expected_worker_handles: dict[int, ray.actor.ActorHandle] = {}
+        expected_unique_ids: dict[int, str | None] = {}
         if expected_ranks:
             with self._membership_lock:
                 expected_workers = [
@@ -561,6 +564,10 @@ class WorkerGroup(Generic[WorkerClsType]):
                     for worker_info in self._workers
                     if worker_info.rank in expected_ranks
                 ]
+                expected_unique_ids = {
+                    worker_info.rank: worker_info.unique_id
+                    for worker_info in expected_workers
+                }
             if probe_actors:
                 actor_name_refs = [
                     worker_info.worker.get_actor_name.remote()
@@ -595,18 +602,36 @@ class WorkerGroup(Generic[WorkerClsType]):
             )
             if ranks_ready:
                 consistent = True
+                synced_infos: dict[int, Any] = {}
                 for rank in expected_ranks:
                     worker_info = worker_manager.get_worker_info(
                         WorkerAddress(self._worker_group_name, rank)
                     )
+                    expected_uid = expected_unique_ids.get(rank)
                     if (
                         worker_info is None
                         or not worker_info.alive
                         or worker_info.actor_name != expected_actor_names[rank]
+                        or (
+                            expected_uid is not None
+                            and worker_info.unique_id != expected_uid
+                        )
                     ):
                         consistent = False
                         break
+                    synced_infos[rank] = worker_info
                 if consistent:
+                    with self._membership_lock:
+                        for worker_rank in self._workers:
+                            info = synced_infos.get(worker_rank.rank)
+                            if info is not None and (
+                                worker_rank.unique_id is None
+                                or worker_rank.unique_id == info.unique_id
+                            ):
+                                worker_rank.unique_id = info.unique_id
+                                worker_rank.generation = (
+                                    info.generation if info.generation > 0 else None
+                                )
                     return
 
             # Fail fast if a worker we wait on has already died: WorkerManager will
@@ -715,7 +740,24 @@ class WorkerGroup(Generic[WorkerClsType]):
                     actor: ray.ObjectRef = ray.get_actor(
                         name=actor_name, namespace=Cluster.NAMESPACE
                     )
-                    workers.append(WorkerGroup.WorkerRank(actor, rank))
+                    try:
+                        actor_uid = ray.get(actor.get_unique_id.remote())
+                    except Exception:
+                        actor_uid = worker_info.unique_id
+                    actor_gen = (
+                        worker_info.generation
+                        if worker_info.unique_id == actor_uid
+                        and worker_info.generation > 0
+                        else None
+                    )
+                    workers.append(
+                        WorkerGroup.WorkerRank(
+                            actor,
+                            rank,
+                            unique_id=actor_uid,
+                            generation=actor_gen,
+                        )
+                    )
                     break
                 except ValueError:
                     time.sleep(0.001)
@@ -1165,33 +1207,6 @@ class WorkerGroup(Generic[WorkerClsType]):
                         self._recovery_condition.notify_all()
             return ranks_to_remove
 
-    def _unregister_worker(
-        self,
-        rank: int,
-        unique_id: str | None = None,
-        wait_for_watchers: bool = False,
-    ):
-        from ..manager import WorkerManager
-
-        worker_manager = WorkerManager.get_proxy()
-        worker_address = WorkerAddress(
-            root_group_name=self._worker_group_name, ranks=rank
-        )
-        if unique_id is None:
-            # Fetch the current incarnation ID so the guard in
-            # unregister_worker can distinguish stale calls.
-            info = worker_manager.get_worker_info(worker_address)
-            if info is not None:
-                unique_id = info.unique_id
-        notify_request = worker_manager.unregister_worker(
-            worker_address,
-            unique_id=unique_id,
-            return_notify_request=wait_for_watchers,
-        )
-        if wait_for_watchers and isinstance(notify_request, tuple):
-            request_id, count = notify_request
-            Worker.wait_for_cmd_responses(request_id, count, timeout_s=5.0)
-
     def _shutdown_worker(
         self, worker_info: "WorkerGroup.WorkerRank", force: bool = False
     ):
@@ -1207,17 +1222,17 @@ class WorkerGroup(Generic[WorkerClsType]):
             self._worker_group_name, worker_info.rank
         ).get_name()
 
-        # Retrieve incarnation ID from the WorkerManager (already stored at
-        # registration time) rather than querying the worker actor, which may
-        # be busy or already dead.
+        # Use the incarnation identity captured with this handle rather than
+        # querying WorkerManager for the slot's current occupant, which may be a
+        # newer healthy replacement when shutting down a stale handle.
         from ..manager import WorkerManager
 
         worker_address = WorkerAddress.from_parent_name_rank(
             self._worker_group_name, worker_info.rank
         )
         wm = WorkerManager.get_proxy()
-        info = wm.get_worker_info(worker_address)
-        unique_id: str | None = info.unique_id if info is not None else None
+        unique_id: str | None = worker_info.unique_id
+        generation: int | None = worker_info.generation
 
         if not force and hasattr(worker_info.worker, "_shutdown"):
             try:
@@ -1238,30 +1253,47 @@ class WorkerGroup(Generic[WorkerClsType]):
         notify_request = wm.unregister_worker(
             worker_address,
             unique_id=unique_id,
+            generation=generation,
             return_notify_request=True,
         )
 
         ray.kill(worker_info.worker)
-        start_time = time.monotonic()
-        while Worker.check_worker_alive(actor_name):
-            time.sleep(0.01)
-            if time.monotonic() - start_time >= 30:
-                Worker.logger.warning(
-                    f"Timed out waiting for worker {actor_name} to terminate after ray.kill()."
-                )
-                break
-        # Ray's dashboard/list_actors can report DEAD slightly before GCS frees
-        # the named-actor slot; wait until GCS releases the name so immediate
-        # auto-recovery relaunch does not fail with "name is already taken".
-        if ray.is_initialized():
-            while time.monotonic() - start_time < 30:
-                try:
-                    ray.get_actor(actor_name, namespace=Cluster.NAMESPACE)
-                except ValueError:
-                    break
-                except Exception:
+
+        def _slot_superseded() -> bool:
+            if unique_id is None:
+                return False
+            current_info = wm.get_worker_info(worker_address)
+            return (
+                current_info is not None
+                and current_info.alive
+                and current_info.unique_id != unique_id
+            )
+
+        if not _slot_superseded():
+            start_time = time.monotonic()
+            while Worker.check_worker_alive(actor_name):
+                if _slot_superseded():
                     break
                 time.sleep(0.01)
+                if time.monotonic() - start_time >= 30:
+                    Worker.logger.warning(
+                        f"Timed out waiting for worker {actor_name} to terminate after ray.kill()."
+                    )
+                    break
+            # Ray's dashboard/list_actors can report DEAD slightly before GCS frees
+            # the named-actor slot; wait until GCS releases the name so immediate
+            # auto-recovery relaunch does not fail with "name is already taken".
+            if ray.is_initialized() and not _slot_superseded():
+                while time.monotonic() - start_time < 30:
+                    if _slot_superseded():
+                        break
+                    try:
+                        ray.get_actor(actor_name, namespace=Cluster.NAMESPACE)
+                    except ValueError:
+                        break
+                    except Exception:
+                        break
+                    time.sleep(0.01)
         if isinstance(notify_request, tuple):
             request_id, count = notify_request
             Worker.wait_for_cmd_responses(request_id, count, timeout_s=5.0)
@@ -1470,9 +1502,11 @@ class WorkerGroup(Generic[WorkerClsType]):
             accelerator_model = self._cluster.get_node_info(
                 placement.cluster_node_rank
             ).accelerator_model
+            worker_unique_id = uuid.uuid4().hex[:8]
             env_vars = {
                 "GROUP_NAME": self._worker_group_name,
                 "WORKER_NAME": worker_name,
+                "WORKER_UNIQUE_ID": worker_unique_id,
                 "MASTER_ADDR": master_addr,
                 "WORLD_SIZE": str(world_size),
                 "RANK": str(placement.rank),
@@ -1521,7 +1555,11 @@ class WorkerGroup(Generic[WorkerClsType]):
             )
 
             self._workers.append(
-                WorkerGroup.WorkerRank(rank=placement.rank, worker=worker)
+                WorkerGroup.WorkerRank(
+                    rank=placement.rank,
+                    worker=worker,
+                    unique_id=worker_unique_id,
+                )
             )
             self._placements_by_rank[placement.rank] = deepcopy(placement)
 
@@ -1726,12 +1764,39 @@ class WorkerGroup(Generic[WorkerClsType]):
         worker_addresses = [
             WorkerAddress(self._worker_group_name, rank) for rank in target_ranks
         ]
+        target_unique_ids: dict[WorkerAddress, str | None] = {}
+        target_generations: dict[WorkerAddress, int | None] = {}
+        with self._membership_lock:
+            rank_meta = {
+                worker_info.rank: (worker_info.unique_id, worker_info.generation)
+                for worker_info in self._workers
+            }
+        wm = None
+        for rank, addr in zip(target_ranks, worker_addresses, strict=True):
+            uid, gen = rank_meta.get(rank, (None, None))
+            if (uid is None or gen is None) and self._cluster is not None:
+                if wm is None:
+                    from ..manager import WorkerManager
+
+                    wm = WorkerManager.get_proxy()
+                info = wm.get_worker_info(addr)
+                if info is not None:
+                    if uid is None:
+                        uid = info.unique_id
+                    if gen is None and info.generation > 0:
+                        gen = info.generation
+            if uid is not None:
+                target_unique_ids[addr] = uid
+            if gen is not None:
+                target_generations[addr] = gen
         responses = Worker.dispatch_worker_cmd(
             function_name=function_name,
             worker_addresses=worker_addresses,
             args=tuple(args),
             kwargs=kwargs,
             request_id=request_id,
+            target_unique_ids=target_unique_ids or None,
+            target_generations=target_generations or None,
         )
 
         response_payload = {

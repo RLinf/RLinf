@@ -2216,6 +2216,9 @@ class TestPeerCommunicationFailure:
         group._group_name = name
         group._logger = logging.getLogger(f"test.{name}")
         group._direction_failures = {"send": None, "recv": None}
+        group._queue_lock = threading.Lock()
+        group._shut_down = False
+        group._blocking_detached_queues = {}
         return group
 
     @staticmethod

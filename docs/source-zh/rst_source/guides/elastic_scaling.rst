@@ -146,7 +146,8 @@
 
    from rlinf.scheduler import ErrorPolicy, WorkerGroupFuncExecutionError
 
-   # 只把该次调用的异常抛给调用方，不终止主控进程，也不摘除目标 worker。
+   # 扩容新增候选 rank，并将 setup 阶段异常直接抛给调用方，不终止主控进程也不自动摘除目标 worker。
+   new_ranks = workers.scale_up(FlexiblePlacementStrategy([[2]]))
    try:
        workers.execute_on(*new_ranks, on_error=ErrorPolicy.RAISE).setup().wait()
    except WorkerGroupFuncExecutionError:

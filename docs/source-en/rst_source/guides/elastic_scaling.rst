@@ -146,7 +146,8 @@ To handle an error on a single remote call without changing group-wide failover 
 
    from rlinf.scheduler import ErrorPolicy, WorkerGroupFuncExecutionError
 
-   # Surface an RPC error to the caller without killing or pruning the target worker.
+   # Scale up a candidate rank and surface any setup error without killing or pruning it.
+   new_ranks = workers.scale_up(FlexiblePlacementStrategy([[2]]))
    try:
        workers.execute_on(*new_ranks, on_error=ErrorPolicy.RAISE).setup().wait()
    except WorkerGroupFuncExecutionError:

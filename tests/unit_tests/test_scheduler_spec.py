@@ -1721,6 +1721,7 @@ class TestSchedulerRuntimeVerification:
                 self.cg._diff_dev_broadcast_sub_groups = {}
                 self.cg._pending_reset_enqueues = {}
                 self.cg._detached_work_queues = []
+                self.cg._blocking_detached_queues = {}
                 self.cg._reset_work_queues()
 
                 self.next_comm_id = 0
@@ -3265,6 +3266,7 @@ class TestSchedulerRuntimeVerification:
         cg._resetting_count = 0
         cg._pending_reset_enqueues = {}
         cg._detached_work_queues = []
+        cg._blocking_detached_queues = {}
         cg._ipc_sub_groups = {}
         cg._reset_work_queues()
 
@@ -3410,6 +3412,7 @@ class TestSchedulerRuntimeVerification:
         cg._resetting_count = 0
         cg._pending_reset_enqueues = {}
         cg._detached_work_queues = []
+        cg._blocking_detached_queues = {}
         cg._ipc_sub_groups = {}
         cg._diff_dev_broadcast_sub_groups = {}
         cg._reset_work_queues()
@@ -3475,6 +3478,7 @@ class TestSchedulerRuntimeVerification:
         cg._resetting_count = 0
         cg._pending_reset_enqueues = {}
         cg._detached_work_queues = []
+        cg._blocking_detached_queues = {}
         cg._ipc_sub_groups = {}
         cg._diff_dev_broadcast_sub_groups = {}
         cg._reset_work_queues()
@@ -3523,6 +3527,7 @@ class TestSchedulerRuntimeVerification:
         cw._generation_fence_lock = threading.Lock()
         cw._min_valid_generation_by_sender = {}
         cw._inflight_put_recvs = {}
+        cw._inflight_put_enqueues = {}
         cw._comm_lock = threading.RLock()
 
         src_addr = WorkerAddress("prod", 0)
@@ -3675,6 +3680,7 @@ class TestSchedulerRuntimeVerification:
         cg._resetting_count = 0
         cg._pending_reset_enqueues = {}
         cg._detached_work_queues = []
+        cg._blocking_detached_queues = {}
         cg._ipc_sub_groups = {}
         cg._diff_dev_broadcast_sub_groups = {}
         cg._reset_work_queues()
@@ -3684,6 +3690,7 @@ class TestSchedulerRuntimeVerification:
         cw._generation_fence_lock = threading.Lock()
         cw._min_valid_generation_by_sender = {}
         cw._inflight_put_recvs = {}
+        cw._inflight_put_enqueues = {}
         cw._comm_lock = threading.RLock()
         cw._worker_manager = None
         cw._collective = None
@@ -3812,6 +3819,7 @@ class TestSchedulerRuntimeVerification:
         cg._resetting_count = 0
         cg._pending_reset_enqueues = {}
         cg._detached_work_queues = []
+        cg._blocking_detached_queues = {}
         cg._ipc_sub_groups = {}
         cg._diff_dev_broadcast_sub_groups = {}
         cg._reset_work_queues()
@@ -3867,13 +3875,14 @@ class TestSchedulerRuntimeVerification:
         mc._collective_accel_ccl_process_groups = []
         mc._logger = logging.getLogger("test_stream_err")
 
+        from types import SimpleNamespace
+
         bad_stream = mock.Mock()
         bad_stream.synchronize.side_effect = RuntimeError(
             "CUDA error: device-side assert"
         )
-        with mock.patch.object(
-            Worker.torch_platform, "current_stream", return_value=bad_stream
-        ):
+        fake_platform = SimpleNamespace(current_stream=lambda device=None: bad_stream)
+        with mock.patch.object(Worker, "torch_platform", fake_platform):
             with pytest.raises(MCProcessGroupError, match="stream synchronize failed"):
                 mc.sync_and_check_abort(torch.device("cuda:0"))
         assert mc.is_aborted
@@ -3912,6 +3921,87 @@ class TestSchedulerRuntimeVerification:
             }
         ]
 
+    def test_sync_collective_ops_after_shutdown_raise_mc_error(self):
+        """Sync send/recv/send_tensor/recv_tensor/broadcast raise MCProcessGroupError after shutdown."""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from rlinf.scheduler.collective.collective_group import CollectiveGroup
+        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
+
+        src = WorkerAddress("sender", 0)
+        dst = WorkerAddress("receiver", 0)
+        with (
+            mock.patch(
+                "rlinf.scheduler.collective.collective_group.CollectiveManager.get_proxy",
+                return_value=mock.Mock(),
+            ),
+            mock.patch.object(
+                Worker, "current_worker", SimpleNamespace(has_accelerator=False)
+            ),
+        ):
+            cg = CollectiveGroup(None, None, "pg_sync_shutdown", [src, dst], src)
+
+        cg.reset_on_failure(peer_dead=True, recreate_queues=False)
+
+        t = torch.zeros(2)
+        with pytest.raises(MCProcessGroupError, match="shut down"):
+            cg.send(t, async_op=False)
+        with pytest.raises(MCProcessGroupError, match="shut down"):
+            cg.recv(async_op=False)
+        with pytest.raises(MCProcessGroupError, match="shut down"):
+            cg.send_tensor(t, async_op=False)
+        with pytest.raises(MCProcessGroupError, match="shut down"):
+            cg.recv_tensor(t, async_op=False)
+        with pytest.raises(MCProcessGroupError, match="shut down"):
+            cg.broadcast(t, src_addr=src, async_op=False)
+        with pytest.raises(MCProcessGroupError, match="shut down"):
+            cg.send(t, async_op=True).wait()
+
+    def test_sync_devices_and_check_abort_deduplicates_and_syncs_all_devices(self):
+        """_sync_devices_and_check_abort syncs each unique accelerator device once."""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from rlinf.scheduler.collective.collective_group import CollectiveGroup
+
+        src = WorkerAddress("sender", 0)
+        dst = WorkerAddress("receiver", 0)
+        with (
+            mock.patch(
+                "rlinf.scheduler.collective.collective_group.CollectiveManager.get_proxy",
+                return_value=mock.Mock(),
+            ),
+            mock.patch.object(
+                Worker, "current_worker", SimpleNamespace(has_accelerator=False)
+            ),
+        ):
+            cg = CollectiveGroup(None, None, "pg_multi_dev", [src, dst], src)
+
+        synced: list[torch.device] = []
+        cg._sync_and_check_abort = lambda dev: synced.append(dev)
+
+        cg._sync_devices_and_check_abort(
+            [torch.device("cuda:0"), torch.device("cuda:0")]
+        )
+        assert synced == [torch.device("cuda:0")]
+
+        synced.clear()
+        cg._sync_devices_and_check_abort(
+            [
+                torch.device("cuda:0"),
+                torch.device("cuda:1"),
+                torch.device("cuda:0"),
+                torch.device("cuda:2"),
+            ]
+        )
+        assert synced == [
+            torch.device("cuda:0"),
+            torch.device("cuda:1"),
+            torch.device("cuda:2"),
+        ]
+        cg.reset_on_failure(peer_dead=True, recreate_queues=False)
+
     def test_channel_worker_put_comm_lock_closes_fence_toctou_window(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
@@ -3928,6 +4018,7 @@ class TestSchedulerRuntimeVerification:
         cw._generation_fence_lock = threading.Lock()
         cw._min_valid_generation_by_sender = {}
         cw._inflight_put_recvs = {}
+        cw._inflight_put_enqueues = {}
         cw._comm_lock = threading.RLock()
         cw._worker_manager = None
         cw._collective = None
@@ -4061,6 +4152,7 @@ class TestSchedulerRuntimeVerification:
         cg._resetting_count = 0
         cg._pending_reset_enqueues = {}
         cg._detached_work_queues = []
+        cg._blocking_detached_queues = {}
         cg._ipc_sub_groups = {}
         cg._diff_dev_broadcast_sub_groups = {}
         cg._reset_work_queues()
@@ -4124,6 +4216,7 @@ class TestSchedulerRuntimeVerification:
         cg._resetting_count = 0
         cg._pending_reset_enqueues = {}
         cg._detached_work_queues = []
+        cg._blocking_detached_queues = {}
         cg._ipc_sub_groups = {}
         cg._diff_dev_broadcast_sub_groups = {}
         cg._reset_work_queues()
@@ -4147,6 +4240,7 @@ class TestSchedulerRuntimeVerification:
             cw._generation_fence_lock = threading.Lock()
             cw._min_valid_generation_by_sender = {src: 1}
             cw._inflight_put_recvs = {}
+            cw._inflight_put_enqueues = {}
             cw._comm_lock = threading.RLock()
             cw._worker_manager = None
             calls: list[str] = []
@@ -4189,6 +4283,7 @@ class TestSchedulerRuntimeVerification:
             cw._min_valid_generation_by_sender = {src: 1}
             stale_recv = AsyncFuncWork(lambda: None)
             cw._inflight_put_recvs = {src: [(1, stale_recv)]}
+            cw._inflight_put_enqueues = {}
             cw._collective = mock.Mock(_name_group_map={"cg-ch-prod": gen2_group})
             coll_mgr_2 = mock.Mock()
             coll_mgr_2.advance_collective_group_epoch.side_effect = lambda _name: (
@@ -4228,6 +4323,7 @@ class TestSchedulerRuntimeVerification:
             )
             cw._min_valid_generation_by_sender = {src: 1}
             cw._inflight_put_recvs = {}
+            cw._inflight_put_enqueues = {}
             cw._collective = mock.Mock(_name_group_map={"cg-ch-toctou": toctou_group})
             coll_mgr_3 = mock.Mock()
             coll_mgr_3.unregister_collective_group_if_stale.side_effect = (
@@ -4884,6 +4980,352 @@ class TestSchedulerRuntimeVerification:
 
         spec = SchedulerSpec()
         assert spec.consume_trace_file(trace_path) > 0
+
+    def test_queue_reset_drain_timeout_preserves_fifo_order(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """New async work submitted after a timed-out reset waits for detached earlier work."""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from rlinf.scheduler.collective.async_work import AsyncFuncWork
+        from rlinf.scheduler.collective.collective_group import CollectiveGroup
+        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
+
+        trace_path = str(tmp_path / "queue_reset_fifo.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        src = WorkerAddress("sender", 0)
+        dst = WorkerAddress("receiver", 0)
+        with (
+            mock.patch(
+                "rlinf.scheduler.collective.collective_group.CollectiveManager.get_proxy",
+                return_value=mock.Mock(),
+            ),
+            mock.patch.object(
+                Worker, "current_worker", SimpleNamespace(has_accelerator=False)
+            ),
+        ):
+            cg = CollectiveGroup(None, None, "pg_fifo_reset", [src, dst], src)
+
+        started_0 = threading.Event()
+        release_0 = threading.Event()
+        exec_order: list[int] = []
+        attempts_0 = [0]
+
+        def _work_0():
+            attempts_0[0] += 1
+            if attempts_0[0] == 1:
+                started_0.set()
+                release_0.wait(timeout=5.0)
+                raise MCProcessGroupError("aborted during reset")
+            exec_order.append(0)
+            return 0
+
+        def _work_1():
+            exec_order.append(1)
+            return 1
+
+        def _work_2():
+            exec_order.append(2)
+            return 2
+
+        w0 = AsyncFuncWork(
+            _work_0, should_retry=True, retry_exception=MCProcessGroupError
+        )
+        w1 = AsyncFuncWork(
+            _work_1, should_retry=True, retry_exception=MCProcessGroupError
+        )
+        w2 = AsyncFuncWork(
+            _work_2, should_retry=True, retry_exception=MCProcessGroupError
+        )
+
+        cg._watch_work(w0, "send", 0, is_async=True)
+        cg._watch_work(w1, "send", 1, is_async=True)
+        cg._enqueue_async_work("_send_work_queues", "send", w0, 0, None)
+        assert started_0.wait(timeout=2.0)
+        cg._enqueue_async_work("_send_work_queues", "send", w1, 1, None)
+
+        # Drain times out while w0 is still running on the old queue.
+        cg.reset_on_failure(drain_timeout=0.05, peer_dead=True, recreate_queues=True)
+
+        # Submit w2 onto the replacement queue while w0/w1 are still detached.
+        cg._watch_work(w2, "send", 2, is_async=True)
+        cg._enqueue_async_work("_send_work_queues", "send", w2, 2, None)
+        time.sleep(0.05)
+        assert not w2.done(), "w2 overtook detached earlier work w0/w1"
+
+        release_0.set()
+        assert w0.wait() == 0
+        assert w1.wait() == 1
+        assert w2.wait() == 2
+        assert exec_order == [0, 1, 2], f"Expected FIFO [0, 1, 2], got {exec_order}"
+
+        cg.reset_on_failure(peer_dead=True, recreate_queues=False)
+        validate_scheduler_trace(load_scheduler_trace(trace_path))
+
+    def test_survivor_routing_after_pruning_rank_zero(self):
+        """Non-contiguous surviving ranks route via contiguous logical indices."""
+        from types import SimpleNamespace
+
+        from rlinf.scheduler.worker.routing import build_recv_plan, build_send_plan
+
+        send_plan = build_send_plan(
+            src_group_name="src",
+            dst_group_name="dst",
+            src_rank=1,
+            src_world_size=1,
+            dst_world_size=2,
+            src_active_ranks=[1],
+            dst_active_ranks=[1, 3],
+            tag="t",
+            batch_size=4,
+        )
+        assert [e.peer_rank for e in send_plan.entries] == [1, 3]
+        assert [e.batch_size for e in send_plan.entries] == [2, 2]
+
+        recv_plan = build_recv_plan(
+            src_group_name="src",
+            dst_group_name="dst",
+            dst_rank=3,
+            src_world_size=1,
+            dst_world_size=2,
+            src_active_ranks=[1],
+            dst_active_ranks=[1, 3],
+            tag="t",
+            batch_size=4,
+        )
+        assert [e.peer_rank for e in recv_plan.entries] == [1]
+        assert recv_plan.entries[0].key == send_plan.entries[1].key
+
+        # Exercise Worker.get_send_plan_key / get_recv_plan_key with rank 0 pruned.
+        wm = SimpleNamespace(
+            get_group_ranks=lambda g: [1] if g == "src" else [1, 3],
+            get_worker_info=lambda addr: SimpleNamespace(
+                alive=True, group_world_size=1 if addr.root_group_name == "src" else 2
+            ),
+        )
+        src_worker = Worker.__new__(Worker)
+        src_worker._worker_address = WorkerAddress("src", 1)
+        src_worker._rank = 1
+        src_worker._world_size = 1
+        src_worker._worker_manager = wm
+
+        dst_worker = Worker.__new__(Worker)
+        dst_worker._worker_address = WorkerAddress("dst", 3)
+        dst_worker._rank = 3
+        dst_worker._world_size = 2
+        dst_worker._worker_manager = wm
+
+        send_keys = src_worker.get_send_plan_key("dst", tag="t", batch_size=4)
+        recv_keys = dst_worker.get_recv_plan_key("src", tag="t", batch_size=4)
+        assert len(send_keys) == 2
+        assert recv_keys == [send_keys[1]]
+
+    def test_command_manager_rejects_unfenced_cmd_on_unregistered_slot_and_callers_fence(
+        self,
+    ):
+        """Unfenced put_command fails on unregistered slots; call_worker_func/HTTP pass identity."""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from rlinf.scheduler.manager.command_manager import CommandManager
+        from rlinf.scheduler.worker.worker import WorkerCMD, WorkerCMDType
+        from rlinf.scheduler.worker.worker_group import WorkerGroup
+
+        cm = CommandManager()
+        addr = WorkerAddress("grp", 0)
+
+        async def _run():
+            await cm.register_worker(addr, unique_id="u1", generation=1)
+            await cm.unregister_worker(addr, unique_id="u1", generation=1)
+
+            unfenced = WorkerCMD(
+                id="req-unfenced",
+                function_name="ping",
+                type=WorkerCMDType.INVOKE,
+                no_return=False,
+            )
+            await cm.put_command(addr, unfenced)
+            resp = await cm.get_response("req-unfenced", nowait=True)
+            assert not resp.success
+            assert "no longer active" in (resp.error or "")
+
+            await cm.register_worker(addr, unique_id="u2", generation=2)
+            with pytest.raises(asyncio.QueueEmpty):
+                await cm.get_command(addr, nowait=True)
+
+        asyncio.run(_run())
+
+        # Verify Worker.call_worker_func captures and forwards target identity.
+        captured: list[dict] = []
+        caller = Worker.__new__(Worker)
+        caller._group_name = "grp"
+        caller._worker_manager = SimpleNamespace(
+            get_group_ranks=lambda g: [0],
+            get_worker_info=lambda a: SimpleNamespace(
+                unique_id="u2", generation=2, alive=True
+            ),
+        )
+        caller.dispatch_worker_cmd = lambda **kw: captured.append(kw) or []
+        caller.call_worker_func("ping", ranks=[0], group_name="grp")
+        assert len(captured) == 1
+        assert captured[0]["target_unique_ids"] == {addr: "u2"}
+        assert captured[0]["target_generations"] == {addr: 2}
+
+        # Verify WorkerGroup._handle_http_call captures and forwards target identity.
+        wg = object.__new__(WorkerGroup)
+        wg._worker_group_name = "grp"
+        wg._worker_cls = Worker
+        wg._cluster = None
+        wg._membership_lock = threading.RLock()
+        wg._http_registered_functions = {"ping": "ping"}
+        wg._workers = [
+            WorkerGroup.WorkerRank(
+                worker=object(), rank=0, unique_id="u2", generation=2
+            )
+        ]
+        http_captured: list[dict] = []
+        with mock.patch.object(
+            Worker,
+            "dispatch_worker_cmd",
+            side_effect=lambda **kw: http_captured.append(kw) or [],
+        ):
+            _, status = wg._handle_http_call({"function": "ping", "ranks": [0]})
+        assert status == 200
+        assert len(http_captured) == 1
+        assert http_captured[0]["target_unique_ids"] == {addr: "u2"}
+        assert http_captured[0]["target_generations"] == {addr: 2}
+
+    def test_channel_blocked_put_fenced_and_cold_cache_fails_closed_and_node_locality(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Blocked puts cannot survive fencing; cold lookup fails closed; replica map preserves locality."""
+        from types import SimpleNamespace
+
+        from rlinf.scheduler.channel import StaleGenerationError
+        from rlinf.scheduler.channel.channel_worker import (
+            DEFAULT_KEY,
+            ChannelWorker,
+            PeekQueue,
+        )
+        from rlinf.scheduler.channel.hooks import resolve_collector, resolve_dispatcher
+
+        trace_path = str(tmp_path / "ch_f5_f6_f7.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        def _make_cw(
+            *, maxsize: int = 1, wm=None, node_map: dict[int, int] | None = None
+        ) -> ChannelWorker:
+            cw = ChannelWorker.__new__(ChannelWorker)
+            cw._group_name = "ch_f567"
+            cw._world_size = 2
+            cw._queue_map = {DEFAULT_KEY: PeekQueue(maxsize=maxsize)}
+            cw._consumer_queues = {}
+            cw._key_to_channel_rank = {}
+            cw._node_rank_to_channel_rank = dict(node_map or {})
+            cw._collector = resolve_collector(None)
+            cw._dispatcher = resolve_dispatcher(None)
+            cw._deals = False
+            cw._generation_fence_lock = threading.Lock()
+            cw._min_valid_generation_by_sender = {}
+            cw._inflight_put_recvs = {}
+            cw._inflight_put_enqueues = {}
+            cw._worker_manager = wm
+            cw._collective = None
+            return cw
+
+        # F5: blocked gen-1 put_via_ray on a full bounded queue must not insert after fence + drain.
+        async def _run_f5():
+            src = WorkerAddress("prod", 0)
+            cw = _make_cw(maxsize=1, wm=None)
+            await cw.put_via_ray(
+                "item0", weight=0, key=DEFAULT_KEY, src_addr=src, src_generation=1
+            )
+            blocked_task = asyncio.create_task(
+                cw.put_via_ray(
+                    "stale_gen1",
+                    weight=0,
+                    key=DEFAULT_KEY,
+                    src_addr=src,
+                    src_generation=1,
+                )
+            )
+            await asyncio.sleep(0.02)
+            assert not blocked_task.done()
+
+            cw.fence_sender(src, 2)
+            # Drain existing item; blocked gen-1 must fail with StaleGenerationError and never enqueue.
+            popped = cw._queue_map[DEFAULT_KEY].get_nowait()
+            assert popped.item == "item0"
+            with pytest.raises(StaleGenerationError):
+                await blocked_task
+            assert cw.empty(DEFAULT_KEY), (
+                "Stale gen-1 payload entered queue after fencing"
+            )
+
+        asyncio.run(_run_f5())
+
+        # F6: cold-cache lookup failure must propagate and keep cache cold.
+        calls = [0]
+
+        def _flaky_lookup(_addr):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise RuntimeError("transient manager error")
+            return 2
+
+        cw_cold = _make_cw(
+            maxsize=0, wm=SimpleNamespace(get_min_valid_generation=_flaky_lookup)
+        )
+        src_cold = WorkerAddress("prod_cold", 0)
+        with pytest.raises(RuntimeError, match="transient manager error"):
+            cw_cold._validate_sender_generation(src_cold, 1, accept=False)
+        assert src_cold not in cw_cold._min_valid_generation_by_sender
+        with pytest.raises(StaleGenerationError):
+            cw_cold._validate_sender_generation(src_cold, 1, accept=False)
+        assert calls[0] == 2
+
+        # F7: distributed channel with non-contiguous alive nodes [0, 2] routes node 2 -> replica 1.
+        cw_loc = _make_cw(maxsize=0, wm=None, node_map={0: 0, 2: 1})
+        assert asyncio.run(cw_loc.ensure_key_replica("k_node2", src_node_rank=2)) == 1
+        assert asyncio.run(cw_loc.ensure_key_replica("k_node0", src_node_rank=0)) == 0
+        validate_scheduler_trace(load_scheduler_trace(trace_path))
+
+    def test_live_stale_from_group_name_handle_cannot_unregister_replacement(
+        self, cluster
+    ):
+        """Stale WorkerGroup.from_group_name() snapshot cannot unregister a healthy replacement."""
+        import uuid
+
+        from rlinf.scheduler import ErrorPolicy
+        from rlinf.scheduler.manager import WorkerManager
+        from rlinf.scheduler.worker.worker_group import WorkerGroup
+
+        group_name = f"stale_handle_f1_{uuid.uuid4().hex[:8]}"
+        wg = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name=group_name,
+            failover=False,
+        )
+        try:
+            stale_wg = WorkerGroup.from_group_name(ElasticProbeWorker, group_name)
+            # Replace rank 0 via scale_down + scale_up so stale_wg holds the old rank-0 handle.
+            wg.scale_down([0], force=True)
+            wg.scale_up(NodePlacementStrategy([0]))
+            wm = WorkerManager.get_proxy()
+            assert wm.get_group_ranks(group_name) == [0, 1]
+
+            # Stale snapshot triggers PRUNE on dead rank-0 handle.
+            res = stale_wg.execute_on(0, on_error=ErrorPolicy.PRUNE).get_pid().wait()
+            assert res == [None]
+
+            # Healthy replacement rank 0 must remain registered and responsive!
+            assert wm.get_group_ranks(group_name) == [0, 1]
+            assert len(wg.get_pid().wait()) == 2
+        finally:
+            wg.shutdown()
 
 
 if __name__ == "__main__":

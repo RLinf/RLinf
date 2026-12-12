@@ -34,6 +34,7 @@ class CommandManager(Manager):
         self._active_unique_ids: dict[WorkerAddress, str] = {}
         self._active_generations: dict[WorkerAddress, int] = {}
         self._min_valid_generations: dict[WorkerAddress, int] = {}
+        self._unregistered_addresses: set[WorkerAddress] = set()
         self._pending_targets_map: dict[WorkerAddress, list[tuple[str, str]]] = {}
         self._lock = asyncio.Lock()
 
@@ -127,6 +128,7 @@ class CommandManager(Manager):
                 self._min_valid_generations[worker_address] = generation
             if unique_id is not None:
                 self._active_unique_ids[worker_address] = unique_id
+            self._unregistered_addresses.discard(worker_address)
             superseded = (
                 prev_gen is not None
                 and generation is not None
@@ -190,7 +192,12 @@ class CommandManager(Manager):
             gen_mismatch = target_generation is not None and (
                 target_generation < min_valid_gen or current_gen != target_generation
             )
-            if uid_mismatch or gen_mismatch:
+            slot_unregistered = (
+                worker_address in self._unregistered_addresses
+                and current_uid is None
+                and current_gen is None
+            )
+            if uid_mismatch or gen_mismatch or slot_unregistered:
                 if not cmd.no_return:
                     from ..worker.worker import WorkerCMDResponse
 
@@ -224,10 +231,7 @@ class CommandManager(Manager):
                     (cmd.id, cmd.function_name)
                 )
 
-            if rejected_response is not None or (
-                queue is None
-                and (target_unique_id is not None or target_generation is not None)
-            ):
+            if rejected_response is not None or queue is None:
                 emit_scheduler_trace(
                     "cmd_rejected",
                     addr=worker_address.get_name(),
@@ -376,6 +380,7 @@ class CommandManager(Manager):
                     )
             self._active_unique_ids.pop(worker_address, None)
             self._active_generations.pop(worker_address, None)
+            self._unregistered_addresses.add(worker_address)
             self._request_queue_map.pop(worker_address, None)
 
             failure_notifications = self._collect_pending_failures_locked(

@@ -454,7 +454,7 @@ class Worker(metaclass=WorkerMeta):
         """
         # Unique incarnation ID – distinguishes this actor from a previous
         # actor spawned at the same WorkerAddress after scale-down/up.
-        self._unique_id = uuid.uuid4().hex[:8]
+        self._unique_id = os.environ.get("WORKER_UNIQUE_ID") or uuid.uuid4().hex[:8]
         # Monotonic per-address slot generation assigned by WorkerManager.
         self._generation: int = 0
         self._auto_recovery = (
@@ -1059,28 +1059,9 @@ class Worker(metaclass=WorkerMeta):
                 )
 
         if not no_return:
-            responses: list[WorkerCMDResponse] = []
-            if len(worker_addresses) > 0:
-                deadline = (
-                    time.monotonic() + wait_timeout_s
-                    if wait_timeout_s is not None
-                    else None
-                )
-                try:
-                    for _ in range(len(worker_addresses)):
-                        remaining = (
-                            max(0.0, deadline - time.monotonic())
-                            if deadline is not None
-                            else None
-                        )
-                        responses.append(
-                            cls._wait_for_cmd_response(request_id, timeout_s=remaining)
-                        )
-                except TimeoutError:
-                    pass
-                finally:
-                    command_manager.cleanup_request(request_id)
-            return sorted(responses, key=lambda response: response.rank)
+            return cls.wait_for_cmd_responses(
+                request_id, len(worker_addresses), timeout_s=wait_timeout_s
+            )
         return None
 
     def call_worker_func(
@@ -1164,12 +1145,23 @@ class Worker(metaclass=WorkerMeta):
         target_addresses = [
             WorkerAddress(target_group_name, rank) for rank in target_ranks
         ]
+        target_unique_ids: dict[WorkerAddress, str | None] = {}
+        target_generations: dict[WorkerAddress, int | None] = {}
+        for addr in target_addresses:
+            info = self._worker_manager.get_worker_info(addr)
+            if info is not None:
+                target_unique_ids[addr] = info.unique_id
+                target_generations[addr] = (
+                    info.generation if info.generation > 0 else None
+                )
 
         return self.dispatch_worker_cmd(
             function_name=function_name,
             worker_addresses=target_addresses,
             args=tuple(args),
             kwargs=kwargs,
+            target_unique_ids=target_unique_ids or None,
+            target_generations=target_generations or None,
         )
 
     def send_to(
@@ -1248,6 +1240,7 @@ class Worker(metaclass=WorkerMeta):
         from .routing import (
             build_send_plan,
             decoupled_build_send_plan,
+            get_group_active_ranks,
             get_group_world_size,
             infer_batch_size,
             split_batch,
@@ -1269,6 +1262,10 @@ class Worker(metaclass=WorkerMeta):
             raise ValueError("send_to requires ``channel`` when enable_p2p is False.")
 
         world_size = get_group_world_size(self._worker_manager, group_name)
+        src_active_ranks = get_group_active_ranks(
+            self._worker_manager, self.worker_address.root_group_name
+        )
+        dst_active_ranks = get_group_active_ranks(self._worker_manager, group_name)
         if batch_size is None:
             batch_size = infer_batch_size(data) * self._world_size
 
@@ -1279,6 +1276,10 @@ class Worker(metaclass=WorkerMeta):
                 src_rank=self._rank,
                 src_world_size=self._world_size,
                 dst_world_size=world_size,
+                src_active_ranks=(
+                    src_active_ranks if self._rank in src_active_ranks else None
+                ),
+                dst_active_ranks=dst_active_ranks or None,
                 tag=tag if mode is None else f"{mode}_{tag}",
                 route_key=route_key,
                 batch_size=batch_size,
@@ -1455,6 +1456,7 @@ class Worker(metaclass=WorkerMeta):
         from .routing import (
             build_recv_plan,
             decoupled_build_recv_plan,
+            get_group_active_ranks,
             get_group_world_size,
             merge_batches,
             validate_batch_size,
@@ -1464,6 +1466,10 @@ class Worker(metaclass=WorkerMeta):
             raise ValueError("recv_from requires ``channel`` when enable_p2p is False.")
 
         world_size = get_group_world_size(self._worker_manager, group_name)
+        src_active_ranks = get_group_active_ranks(self._worker_manager, group_name)
+        dst_active_ranks = get_group_active_ranks(
+            self._worker_manager, self.worker_address.root_group_name
+        )
 
         if not decoupled_mode:
             plan = build_recv_plan(
@@ -1472,6 +1478,10 @@ class Worker(metaclass=WorkerMeta):
                 dst_rank=self._rank,
                 src_world_size=world_size,
                 dst_world_size=self._world_size,
+                src_active_ranks=src_active_ranks or None,
+                dst_active_ranks=(
+                    dst_active_ranks if self._rank in dst_active_ranks else None
+                ),
                 tag=tag,
                 route_key=route_key,
                 batch_size=batch_size,
@@ -1604,14 +1614,26 @@ class Worker(metaclass=WorkerMeta):
         Returns:
             The channel keys for every shard in this rank's send plan.
         """
-        from .routing import build_send_plan, get_group_world_size
+        from .routing import (
+            build_send_plan,
+            get_group_active_ranks,
+            get_group_world_size,
+        )
 
+        src_active_ranks = get_group_active_ranks(
+            self._worker_manager, self.worker_address.root_group_name
+        )
+        dst_active_ranks = get_group_active_ranks(self._worker_manager, group_name)
         plan = build_send_plan(
             src_group_name=self.worker_address.root_group_name,
             dst_group_name=group_name,
             src_rank=self._rank,
             src_world_size=self._world_size,
             dst_world_size=get_group_world_size(self._worker_manager, group_name),
+            src_active_ranks=(
+                src_active_ranks if self._rank in src_active_ranks else None
+            ),
+            dst_active_ranks=dst_active_ranks or None,
             tag=tag,
             route_key=route_key,
             batch_size=batch_size,
@@ -1651,6 +1673,7 @@ class Worker(metaclass=WorkerMeta):
         from .routing import (
             build_recv_plan,
             decoupled_build_recv_plan,
+            get_group_active_ranks,
             get_group_world_size,
         )
 
@@ -1668,12 +1691,20 @@ class Worker(metaclass=WorkerMeta):
                 recv_queue_size=recv_queue_size,
             )
         else:
+            src_active_ranks = get_group_active_ranks(self._worker_manager, group_name)
+            dst_active_ranks = get_group_active_ranks(
+                self._worker_manager, self.worker_address.root_group_name
+            )
             plan = build_recv_plan(
                 src_group_name=group_name,
                 dst_group_name=self.worker_address.root_group_name,
                 dst_rank=self._rank,
                 src_world_size=world_size,
                 dst_world_size=self._world_size,
+                src_active_ranks=src_active_ranks or None,
+                dst_active_ranks=(
+                    dst_active_ranks if self._rank in dst_active_ranks else None
+                ),
                 tag=tag,
                 route_key=route_key,
                 batch_size=batch_size,

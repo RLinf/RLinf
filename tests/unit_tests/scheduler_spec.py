@@ -1034,6 +1034,16 @@ class SchedulerSpec:
                 f"Async work {direction}:{cid} settled twice on {worker_addr}/{pg_name}.",
                 rec,
             )
+        if rec.get("status") == "ok":
+            earlier = sorted(other for other in inflight if other < cid)
+            if earlier:
+                self._fail(
+                    "CO-1",
+                    idx,
+                    f"Async work {direction}:{cid} completed before earlier in-flight "
+                    f"work(s) {earlier} on {worker_addr}/{pg_name}.",
+                    rec,
+                )
         inflight.discard(cid)
         settled.add(cid)
 

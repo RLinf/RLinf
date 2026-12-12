@@ -803,16 +803,7 @@ class WorkerManager(Manager):
                         ):
                             return
                         # Already marked dead for this incarnation.
-                        if (
-                            (
-                                unique_id is not None
-                                and node._worker_info.unique_id == unique_id
-                            )
-                            or (
-                                generation is not None
-                                and node._worker_info.generation == generation
-                            )
-                        ) and not node._worker_info.alive:
+                        if not node._worker_info.alive:
                             return
                         dead_unique_id = node._worker_info.unique_id
                         if node._worker_info.generation > 0:

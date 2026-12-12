@@ -16,7 +16,7 @@ import asyncio
 import gc
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from ..trace import emit_scheduler_trace
 from ..worker import Worker, WorkerAddress
@@ -80,6 +80,37 @@ class PeekQueue(asyncio.Queue):
     def peek_all(self):
         """Peek at all items in the queue without removing them."""
         return list(self._queue)
+
+    async def put_if_valid(
+        self,
+        try_insert: Callable[[], bool],
+        register_waiter: Callable[[asyncio.Future], None] | None = None,
+        unregister_waiter: Callable[[asyncio.Future], None] | None = None,
+    ) -> None:
+        """Wait for capacity and invoke ``try_insert`` atomically on each attempt.
+
+        ``try_insert`` returns True once it has inserted the item, False when
+        the queue is full and the caller should wait, or raises to abort.
+        """
+        while not try_insert():
+            putter = self._get_loop().create_future()
+            self._putters.append(putter)
+            if register_waiter is not None:
+                register_waiter(putter)
+            try:
+                await putter
+            except BaseException:
+                putter.cancel()
+                try:
+                    self._putters.remove(putter)
+                except ValueError:
+                    pass
+                if not self.full() and not putter.cancelled():
+                    self._wakeup_next(self._putters)
+                raise
+            finally:
+                if unregister_waiter is not None:
+                    unregister_waiter(putter)
 
 
 def _clear_queue(queue: PeekQueue) -> None:
@@ -307,6 +338,7 @@ class ChannelWorker(Worker):
         dispatcher: Any = None,
         context: ChannelContext | None = None,
         auto_recovery: bool = False,
+        node_rank_to_channel_rank: Optional[dict[int, int]] = None,
     ):
         """Initialize the ChannelWorker with a maximum size for the queue.
 
@@ -318,12 +350,17 @@ class ChannelWorker(Worker):
                 :func:`~rlinf.scheduler.channel.hooks.resolve_dispatcher`. Defaults to one shared queue per key.
             context (ChannelContext): Description of the channel handed to both hooks' ``setup``.
             auto_recovery (bool): Whether the channel owner restarts crashed channel actors.
+            node_rank_to_channel_rank (Optional[dict[int, int]]): Mapping from cluster node rank
+                to channel replica rank for distributed locality routing.
 
         """
         super().__init__(auto_recovery=auto_recovery)
         self._queue_map: dict[str, PeekQueue] = {}
         self._queue_map[DEFAULT_KEY] = PeekQueue(maxsize=maxsize)
         self._key_to_channel_rank: dict[Any, int] = {}
+        self._node_rank_to_channel_rank: dict[int, int] = dict(
+            node_rank_to_channel_rank or {}
+        )
 
         self._context = context or ChannelContext(name=self.worker_address.get_name())
         self._collector = resolve_collector(collector)
@@ -336,6 +373,9 @@ class ChannelWorker(Worker):
         self._generation_fence_lock = threading.Lock()
         self._min_valid_generation_by_sender: dict[WorkerAddress, int] = {}
         self._inflight_put_recvs: dict[WorkerAddress, list[tuple[int, Any]]] = {}
+        self._inflight_put_enqueues: dict[
+            WorkerAddress, list[tuple[int, asyncio.Future, asyncio.AbstractEventLoop]]
+        ] = {}
 
         self._mem_cleaner_task = asyncio.create_task(self._mem_cleaner())
 
@@ -366,6 +406,55 @@ class ChannelWorker(Worker):
                         f"min_valid={min_valid_generation})."
                     )
                 )
+        return len(to_fail)
+
+    def _fail_fenced_put_enqueues(
+        self, src_addr: WorkerAddress, min_valid_generation: int
+    ) -> int:
+        """Fail blocked queue-put waiters from fenced generations so they never insert later."""
+        to_fail: list[tuple[int, asyncio.Future, asyncio.AbstractEventLoop]] = []
+        with self._generation_fence_lock:
+            entries = self._inflight_put_enqueues.get(src_addr)
+            if entries:
+                remaining: list[
+                    tuple[int, asyncio.Future, asyncio.AbstractEventLoop]
+                ] = []
+                for entry in entries:
+                    if entry[0] < min_valid_generation:
+                        to_fail.append(entry)
+                    else:
+                        remaining.append(entry)
+                if remaining:
+                    self._inflight_put_enqueues[src_addr] = remaining
+                else:
+                    self._inflight_put_enqueues.pop(src_addr, None)
+
+        def _set_fenced_exception(
+            fut: asyncio.Future, err: StaleGenerationError
+        ) -> None:
+            if not fut.done():
+                fut.set_exception(err)
+
+        for gen, fut, loop in to_fail:
+            emit_scheduler_trace(
+                "ch_put_fenced",
+                channel_name=self._group_name,
+                sender_addr=src_addr.get_name(),
+                sender_generation=gen,
+                min_valid_generation=min_valid_generation,
+            )
+            err = StaleGenerationError(
+                f"Channel {self._group_name} fenced blocked put from "
+                f"{src_addr.get_name()} (generation={gen} < "
+                f"min_valid={min_valid_generation})."
+            )
+            try:
+                if loop.is_running():
+                    loop.call_soon_threadsafe(_set_fenced_exception, fut, err)
+                else:
+                    _set_fenced_exception(fut, err)
+            except RuntimeError:
+                pass
         return len(to_fail)
 
     def _teardown_fenced_sender_groups(
@@ -476,6 +565,7 @@ class ChannelWorker(Worker):
                 min_valid_generation=new_min,
             )
         failed_count = self._fail_fenced_put_recvs(src_addr, new_min)
+        self._fail_fenced_put_enqueues(src_addr, new_min)
         return new_min, failed_count
 
     def fence_sender(self, src_addr: WorkerAddress, min_valid_generation: int) -> int:
@@ -501,11 +591,13 @@ class ChannelWorker(Worker):
         with self._generation_fence_lock:
             is_cold = src_addr not in self._min_valid_generation_by_sender
         if is_cold and self._worker_manager is not None:
-            try:
-                seeded_min = self._worker_manager.get_min_valid_generation(src_addr)
-            except Exception:
-                seeded_min = 0
-            if isinstance(seeded_min, int) and seeded_min > 0:
+            seeded_min = self._worker_manager.get_min_valid_generation(src_addr)
+            if not isinstance(seeded_min, int):
+                raise RuntimeError(
+                    f"Channel {self._group_name} received non-integer "
+                    f"min_valid_generation {seeded_min!r} for {src_addr.get_name()}."
+                )
+            if seeded_min > 0:
                 self.fence_sender(src_addr, seeded_min)
         advanced_to: Optional[int] = None
         prev_min = 0
@@ -537,6 +629,7 @@ class ChannelWorker(Worker):
                 )
         if advanced_to is not None:
             failed_count = self._fail_fenced_put_recvs(src_addr, advanced_to)
+            self._fail_fenced_put_enqueues(src_addr, advanced_to)
             if prev_min > 0 or failed_count > 0 or advanced_to > 1:
                 self._teardown_fenced_sender_groups(
                     src_addr, advanced_to, force_local_reset=failed_count > 0
@@ -607,8 +700,18 @@ class ChannelWorker(Worker):
             observe(consumer)
         return self._consumer_queue(key, consumer)
 
-    async def _enqueue(self, key: Any, item: Any, weight: int, nowait: bool = False):
-        """Route one collected item to its queue."""
+    async def _enqueue(
+        self,
+        key: Any,
+        item: Any,
+        weight: int,
+        nowait: bool = False,
+        *,
+        src_addr: Optional[WorkerAddress] = None,
+        src_generation: Optional[int] = None,
+        emit_accept: bool = False,
+    ):
+        """Route one collected item to its queue, enforcing sender fencing across capacity waits."""
         consumer = self._dispatcher.route(item, key) if self._deals else None
         weighted_item = WeightedItem(weight=weight, item=item)
         if consumer is None:
@@ -616,10 +719,95 @@ class ChannelWorker(Worker):
             queue = self._queue_map[key]
         else:
             queue = self._consumer_queue(key, consumer)
+        if src_addr is None or src_generation is None or src_generation <= 0:
+            if nowait:
+                queue.put_nowait(weighted_item)
+            else:
+                await queue.put(weighted_item)
+            return
+
+        def _try_insert() -> bool:
+            with self._generation_fence_lock:
+                min_valid = self._min_valid_generation_by_sender.get(src_addr, 0)
+                if src_generation < min_valid:
+                    emit_scheduler_trace(
+                        "ch_put_fenced",
+                        channel_name=self._group_name,
+                        sender_addr=src_addr.get_name(),
+                        sender_generation=src_generation,
+                        min_valid_generation=min_valid,
+                    )
+                    raise StaleGenerationError(
+                        f"Channel {self._group_name} rejected stale put from "
+                        f"{src_addr.get_name()} (generation={src_generation} < "
+                        f"min_valid={min_valid})."
+                    )
+                if nowait:
+                    queue.put_nowait(weighted_item)
+                else:
+                    if queue.full():
+                        return False
+                    queue.put_nowait(weighted_item)
+                if emit_accept:
+                    emit_scheduler_trace(
+                        "ch_put_accepted",
+                        channel_name=self._group_name,
+                        sender_addr=src_addr.get_name(),
+                        sender_generation=src_generation,
+                    )
+                return True
+
         if nowait:
-            queue.put_nowait(weighted_item)
-        else:
-            await queue.put(weighted_item)
+            _try_insert()
+            return
+
+        loop = asyncio.get_running_loop()
+        tracked: list[tuple[int, asyncio.Future, asyncio.AbstractEventLoop]] = []
+
+        def _register_waiter(fut: asyncio.Future) -> None:
+            entry = (src_generation, fut, loop)
+            with self._generation_fence_lock:
+                min_valid = self._min_valid_generation_by_sender.get(src_addr, 0)
+                if src_generation < min_valid:
+                    emit_scheduler_trace(
+                        "ch_put_fenced",
+                        channel_name=self._group_name,
+                        sender_addr=src_addr.get_name(),
+                        sender_generation=src_generation,
+                        min_valid_generation=min_valid,
+                    )
+                    if not fut.done():
+                        fut.set_exception(
+                            StaleGenerationError(
+                                f"Channel {self._group_name} rejected stale put from "
+                                f"{src_addr.get_name()} (generation={src_generation} < "
+                                f"min_valid={min_valid})."
+                            )
+                        )
+                    return
+                self._inflight_put_enqueues.setdefault(src_addr, []).append(entry)
+                tracked.append(entry)
+
+        def _unregister_waiter(fut: asyncio.Future) -> None:
+            del fut
+            if not tracked:
+                return
+            entry = tracked.pop()
+            with self._generation_fence_lock:
+                entries = self._inflight_put_enqueues.get(src_addr)
+                if entries is not None:
+                    try:
+                        entries.remove(entry)
+                    except ValueError:
+                        pass
+                    if not entries:
+                        self._inflight_put_enqueues.pop(src_addr, None)
+
+        await queue.put_if_valid(
+            _try_insert,
+            register_waiter=_register_waiter,
+            unregister_waiter=_unregister_waiter,
+        )
 
     def _unrouted_queue(self, key: Any) -> PeekQueue | None:
         """Return the shared queue populated before consumer discovery."""
@@ -872,10 +1060,22 @@ class ChannelWorker(Worker):
                             pass
                         if not entries:
                             self._inflight_put_recvs.pop(src_addr, None)
-        # Re-check after recv in case a death notification fenced src_addr mid-transfer.
-        self._validate_sender_generation(src_addr, src_generation, accept=True)
-        for out_key, out_item in iter_collected(self._collector, item, key):
-            await self._enqueue(out_key, out_item, weight, nowait=nowait)
+        # Re-check after recv in case a death notification fenced src_addr mid-transfer,
+        # and enforce the fence atomically on queue insertion (including across capacity waits).
+        collected = list(iter_collected(self._collector, item, key))
+        self._validate_sender_generation(
+            src_addr, src_generation, accept=len(collected) == 0
+        )
+        for idx, (out_key, out_item) in enumerate(collected):
+            await self._enqueue(
+                out_key,
+                out_item,
+                weight,
+                nowait=nowait,
+                src_addr=src_addr,
+                src_generation=src_generation,
+                emit_accept=(idx == 0),
+            )
 
     async def put_via_ray(
         self,
@@ -898,9 +1098,20 @@ class ChannelWorker(Worker):
             src_generation (Optional[int]): Optional monotonic slot generation of ``src_addr``.
 
         """
-        self._validate_sender_generation(src_addr, src_generation, accept=True)
-        for out_key, out_item in iter_collected(self._collector, item, key):
-            await self._enqueue(out_key, out_item, weight, nowait=nowait)
+        collected = list(iter_collected(self._collector, item, key))
+        self._validate_sender_generation(
+            src_addr, src_generation, accept=len(collected) == 0
+        )
+        for idx, (out_key, out_item) in enumerate(collected):
+            await self._enqueue(
+                out_key,
+                out_item,
+                weight,
+                nowait=nowait,
+                src_addr=src_addr,
+                src_generation=src_generation,
+                emit_accept=(idx == 0),
+            )
 
     async def get(
         self,
@@ -1077,13 +1288,29 @@ class ChannelWorker(Worker):
         self._consumer_queues.pop(key, None)
         return dropped
 
+    def _resolve_replica_rank_for_node(self, src_node_rank: int) -> int:
+        """Resolve the channel replica rank hosted on ``src_node_rank``."""
+        if src_node_rank in self._node_rank_to_channel_rank:
+            return self._node_rank_to_channel_rank[src_node_rank]
+        if src_node_rank >= 0 and self._worker_manager is not None:
+            for rank in self._worker_manager.get_group_ranks(self._group_name):
+                info = self._worker_manager.get_worker_info(
+                    WorkerAddress(self._group_name, rank)
+                )
+                if info is not None and info.alive:
+                    self._node_rank_to_channel_rank[info.cluster_node_rank] = rank
+            if src_node_rank in self._node_rank_to_channel_rank:
+                return self._node_rank_to_channel_rank[src_node_rank]
+        if not self._node_rank_to_channel_rank:
+            return src_node_rank if 0 <= src_node_rank < self._world_size else 0
+        return 0
+
     async def ensure_key_replica(self, key: Any, src_node_rank: int = -1) -> int:
         """Assign (or fetch) the replica rank that should host the given key.
 
-        If the key is new, choose the replica whose rank matches the source node rank
-        (given NodePlacementStrategy launches workers in node order). If out of range,
-        fall back to rank 0.
+        If the key is new, choose the replica placed on ``src_node_rank`` using
+        the resolved node-to-replica mapping, falling back to rank 0 if no
+        replica lives on that node.
         """
-        # Fallback to rank 0 if out of range
-        default_rank = src_node_rank if 0 <= src_node_rank < self._world_size else 0
+        default_rank = self._resolve_replica_rank_for_node(src_node_rank)
         return self._key_to_channel_rank.setdefault(key, default_rank)

@@ -385,8 +385,9 @@ class CollectiveWorkQueue:
                 )
                 if sink is not None:
                     self._requeue_items = []
-            # Outside the lock: the sink enqueues onto the replacement queue.
-            if late_items:
+            # Outside the lock: notify the sink even if late_items is empty so
+            # any ordering barrier held on this detached queue releases cleanly.
+            if sink is not None:
                 sink(late_items)
 
 
@@ -455,6 +456,9 @@ class CollectiveGroup:
             tuple[str, int], list[CollectiveWorkQueue.WorkQueueItem]
         ] = {}
         self._detached_work_queues: list[tuple[str, CollectiveWorkQueue]] = []
+        self._blocking_detached_queues: dict[
+            tuple[str, int], set[CollectiveWorkQueue]
+        ] = {}
         # Lazily populated sub-groups for the hybrid broadcast path.
         # IPC sub-groups: one per (src_rank, same_device_dst_rank) pair.
         self._ipc_sub_groups: dict[tuple[int, int], "CollectiveGroup"] = {}
@@ -606,7 +610,7 @@ class CollectiveGroup:
         shut_down = False
         with self._queue_lock:
             queues = getattr(self, queue_attr)
-            if not queues:
+            if self._shut_down or not queues:
                 shut_down = True
             else:
                 emit_scheduler_trace(
@@ -616,7 +620,9 @@ class CollectiveGroup:
                     direction=direction,
                     comm_id=comm_id,
                 )
-                if not queues[index].enqueue(work, comm_id, event):
+                if self._blocking_detached_queues.get(
+                    (queue_attr, index)
+                ) or not queues[index].enqueue(work, comm_id, event):
                     self._pending_reset_enqueues.setdefault(
                         (queue_attr, index), []
                     ).append((work, comm_id, event))
@@ -628,13 +634,60 @@ class CollectiveGroup:
                 )
             )
 
+    def _wait_for_sync_queue_idle(
+        self, queue_attr: str, direction: str, comm_id: int
+    ) -> None:
+        """Wait for prior async work on the matching queue slot before running sync work."""
+        from .multi_channel_pg import MCProcessGroupError
+
+        index = comm_id % CollectiveGroup.POOL_SIZE
+        slot = (queue_attr, index)
+        while True:
+            with self._queue_lock:
+                queues = getattr(self, queue_attr)
+                if self._shut_down or not queues:
+                    raise MCProcessGroupError(
+                        f"Collective group {self._group_name} was shut down before "
+                        f"sync {direction} {comm_id} could run."
+                    )
+                blocked = bool(self._blocking_detached_queues.get(slot))
+                work_queue = queues[index]
+            if blocked:
+                time.sleep(0.001)
+                continue
+            while not work_queue.done:
+                if self._shut_down:
+                    raise MCProcessGroupError(
+                        f"Collective group {self._group_name} was shut down before "
+                        f"sync {direction} {comm_id} could run."
+                    )
+                continue
+            with self._queue_lock:
+                queues = getattr(self, queue_attr)
+                if self._shut_down or not queues:
+                    raise MCProcessGroupError(
+                        f"Collective group {self._group_name} was shut down before "
+                        f"sync {direction} {comm_id} could run."
+                    )
+                if (
+                    not self._blocking_detached_queues.get(slot)
+                    and queues[index] is work_queue
+                    and work_queue.done
+                ):
+                    return
+
     def _late_replay_handler(
-        self, queue_attr: str, index: int, direction: str
+        self,
+        queue_attr: str,
+        index: int,
+        direction: str,
+        source_queue: Optional[CollectiveWorkQueue] = None,
     ) -> Callable[[list[CollectiveWorkQueue.WorkQueueItem]], None]:
         """Build the sink that replays one queue's late work after a reset.
 
         The queue is replaced while its thread is still inside a collective, so
-        the queue to replay onto is resolved when the work comes back, not now.
+        replacement submissions on the same slot are held until ``source_queue``
+        exits and returns its earlier work, preserving FIFO ``comm_id`` order.
         """
 
         def replay(items: list[CollectiveWorkQueue.WorkQueueItem]) -> None:
@@ -645,32 +698,50 @@ class CollectiveGroup:
                 for item in sorted(items, key=lambda item: item[1])
                 if not item[0].done()
             ]
-            if not sorted_items:
-                return
             failed_items: list[CollectiveWorkQueue.WorkQueueItem] = []
             requeued_ids: list[int] = []
+            slot = (queue_attr, index)
             with self._queue_lock:
+                if source_queue is not None:
+                    blockers = self._blocking_detached_queues.get(slot)
+                    if blockers is not None:
+                        blockers.discard(source_queue)
+                        if not blockers:
+                            self._blocking_detached_queues.pop(slot, None)
                 live_items = [item for item in sorted_items if not item[0].done()]
+                if live_items:
+                    self._pending_reset_enqueues.setdefault(slot, []).extend(live_items)
                 queues = getattr(self, queue_attr)
-                if not queues:
-                    failed_items = live_items
-                elif live_items:
-                    work_queue = queues[index]
-                    requeued_ids = [comm_id for _, comm_id, _ in live_items]
-                    # Emit wq_requeue inside _queue_lock BEFORE enqueueing so the
-                    # replacement queue thread cannot run and emit wq_settle first (CO-1).
-                    emit_scheduler_trace(
-                        "wq_requeue",
-                        worker_addr=self._cur_worker_address.get_name(),
-                        pg_name=self._group_name,
-                        direction=direction,
-                        comm_ids=requeued_ids,
-                    )
-                    for work, comm_id, event in live_items:
-                        if not work_queue.enqueue(work, comm_id, event):
-                            self._pending_reset_enqueues.setdefault(
-                                (queue_attr, index), []
-                            ).append((work, comm_id, event))
+                if self._shut_down or not queues:
+                    failed_items = [
+                        item
+                        for item in self._pending_reset_enqueues.pop(slot, [])
+                        if not item[0].done()
+                    ]
+                elif not self._blocking_detached_queues.get(slot):
+                    pending = self._pending_reset_enqueues.pop(slot, [])
+                    merged = [
+                        item
+                        for item in sorted(pending, key=lambda item: item[1])
+                        if not item[0].done()
+                    ]
+                    if merged:
+                        work_queue = queues[index]
+                        requeued_ids = [comm_id for _, comm_id, _ in merged]
+                        # Emit wq_requeue inside _queue_lock BEFORE enqueueing so the
+                        # replacement queue thread cannot run and emit wq_settle first (CO-1).
+                        emit_scheduler_trace(
+                            "wq_requeue",
+                            worker_addr=self._cur_worker_address.get_name(),
+                            pg_name=self._group_name,
+                            direction=direction,
+                            comm_ids=requeued_ids,
+                        )
+                        for work, comm_id, event in merged:
+                            if not work_queue.enqueue(work, comm_id, event):
+                                self._pending_reset_enqueues.setdefault(
+                                    slot, []
+                                ).append((work, comm_id, event))
             if requeued_ids:
                 self._logger.warning(
                     f"Replayed {len(requeued_ids)} work item(s) onto {queue_attr}[{index}] of "
@@ -698,7 +769,8 @@ class CollectiveGroup:
         for index, (work_queue, replay_items) in enumerate(
             zip(work_queues, replay_batches, strict=True)
         ):
-            pending_items = self._pending_reset_enqueues.pop((queue_attr, index), [])
+            slot = (queue_attr, index)
+            pending_items = self._pending_reset_enqueues.pop(slot, [])
             merged = [
                 item
                 for item in sorted(
@@ -707,6 +779,9 @@ class CollectiveGroup:
                 if not item[0].done()
             ]
             if not merged:
+                continue
+            if self._blocking_detached_queues.get(slot):
+                self._pending_reset_enqueues[slot] = merged
                 continue
             emit_scheduler_trace(
                 "wq_requeue",
@@ -830,11 +905,7 @@ class CollectiveGroup:
             )
             return send_work
         else:
-            work_queue = self._send_work_queues[
-                send_comm_id % CollectiveGroup.POOL_SIZE
-            ]
-            while not work_queue.done:
-                continue
+            self._wait_for_sync_queue_idle("_send_work_queues", "send", send_comm_id)
             send_work(None)
             self._logger.debug(f"Sync send ID {send_comm_id} done")
             return send_work.wait()
@@ -968,11 +1039,7 @@ class CollectiveGroup:
             )
             return recv_work
         else:
-            work_queue = self._recv_work_queues[
-                recv_comm_id % CollectiveGroup.POOL_SIZE
-            ]
-            while not work_queue.done:
-                continue
+            self._wait_for_sync_queue_idle("_recv_work_queues", "recv", recv_comm_id)
             recv_work(None)
             self._logger.debug(f"Sync recv ID {recv_comm_id} done")
             return recv_work.wait()
@@ -1062,11 +1129,9 @@ class CollectiveGroup:
             )
             return send_work
         else:
-            work_queue = self._send_work_queues[
-                send_comm_id % CollectiveGroup.POOL_SIZE
-            ]
-            while not work_queue.done:
-                continue
+            self._wait_for_sync_queue_idle(
+                "_send_work_queues", "send_tensor", send_comm_id
+            )
             send_work(None)
             self._logger.debug(f"Sync send_tensor ID {send_comm_id} done")
             return send_work.wait()
@@ -1153,11 +1218,9 @@ class CollectiveGroup:
             )
             return recv_work
         else:
-            work_queue = self._recv_work_queues[
-                recv_comm_id % CollectiveGroup.POOL_SIZE
-            ]
-            while not work_queue.done:
-                continue
+            self._wait_for_sync_queue_idle(
+                "_recv_work_queues", "recv_tensor", recv_comm_id
+            )
             recv_work(None)
             self._logger.debug(f"Sync recv_tensor ID {recv_comm_id} done")
             return recv_work.wait()
@@ -1213,11 +1276,9 @@ class CollectiveGroup:
             )
             return broadcast_work
         else:
-            work_queue = self.collective_work_queues[
-                broadcast_comm_id % CollectiveGroup.POOL_SIZE
-            ]
-            while not work_queue.done:
-                continue
+            self._wait_for_sync_queue_idle(
+                "collective_work_queues", "broadcast", broadcast_comm_id
+            )
             broadcast_work(None)
             self._logger.debug(f"Sync broadcast ID {broadcast_comm_id} done")
             return broadcast_work.wait()
@@ -1460,8 +1521,8 @@ class CollectiveGroup:
                 for (shape, dtype), is_cpu in zip(tensor_shapes, cpu_tensor_mask)
             ]
 
-        direct_accel_device: Optional[torch.device] = None
-        sub_grp_to_sync: Optional[tuple["CollectiveGroup", torch.device]] = None
+        direct_accel_devices: list[torch.device] = []
+        sub_grp_to_sync: Optional[tuple["CollectiveGroup", list[torch.device]]] = None
         with self._track_payload_time(work=work):
             if (
                 not definitely_same_ranks
@@ -1480,7 +1541,7 @@ class CollectiveGroup:
                         src_rank=src_rank,
                     )
                     if not cpu_tensor_mask[idx]:
-                        direct_accel_device = tensor.device
+                        direct_accel_devices.append(tensor.device)
             else:
                 # Hybrid path:
                 #   - definitely-same-device workers: P2P IPC from src
@@ -1517,7 +1578,9 @@ class CollectiveGroup:
                             accel_tensors, next(ipc_grp._send_comm_id_iter)
                         )
                         if accel_tensors:
-                            ipc_grp._sync_and_check_abort(accel_tensors[-1].device)
+                            ipc_grp._sync_devices_and_check_abort(
+                                t.device for t in accel_tensors
+                            )
                     # Collective broadcast to one representative per distinct device.
                     if diff_dev_repr_ranks:
                         sub_grp, sub_src = (
@@ -1532,7 +1595,10 @@ class CollectiveGroup:
                                 tensor, CollectiveGroup.ACCEL, sub_comm_id, sub_src
                             )
                         if accel_tensors:
-                            sub_grp_to_sync = (sub_grp, accel_tensors[-1].device)
+                            sub_grp_to_sync = (
+                                sub_grp,
+                                [t.device for t in accel_tensors],
+                            )
                 elif self._rank in definitely_same_ranks:
                     # P2P IPC receive from source; replace pre-allocated slots.
                     ipc_grp = self._get_or_create_ipc_sub_group(src_rank, self._rank)
@@ -1552,7 +1618,9 @@ class CollectiveGroup:
                         accel_tensor_shapes, next(ipc_grp._recv_comm_id_iter)
                     )
                     if received:
-                        ipc_grp._sync_and_check_abort(received[-1].device)
+                        ipc_grp._sync_devices_and_check_abort(
+                            t.device for t in received
+                        )
                     accel_iter = iter(received)
                     for i, is_cpu in enumerate(cpu_tensor_mask):
                         if not is_cpu:
@@ -1577,7 +1645,9 @@ class CollectiveGroup:
                     )
                     if same_device_peers:
                         if accel_tensors:
-                            sub_grp._sync_and_check_abort(accel_tensors[-1].device)
+                            sub_grp._sync_devices_and_check_abort(
+                                t.device for t in accel_tensors
+                            )
                         else:
                             Worker.torch_platform.current_stream().synchronize()
                         for peer in same_device_peers:
@@ -1589,7 +1659,7 @@ class CollectiveGroup:
                                 accel_tensors, next(ipc_grp._send_comm_id_iter)
                             )
                     elif accel_tensors:
-                        sub_grp_to_sync = (sub_grp, accel_tensors[-1].device)
+                        sub_grp_to_sync = (sub_grp, [t.device for t in accel_tensors])
                 else:
                     # Different-device non-representative: receive via IPC from this
                     # accelerator's representative (no collective involvement).
@@ -1611,10 +1681,10 @@ class CollectiveGroup:
                     if cpu_tensor_mask[idx]:
                         self._broadcast(tensor, CollectiveGroup.CPU, comm_id, src_rank)
 
-        if direct_accel_device is not None:
-            self._sync_and_check_abort(direct_accel_device)
+        if direct_accel_devices:
+            self._sync_devices_and_check_abort(direct_accel_devices)
         if sub_grp_to_sync is not None:
-            sub_grp_to_sync[0]._sync_and_check_abort(sub_grp_to_sync[1])
+            sub_grp_to_sync[0]._sync_devices_and_check_abort(sub_grp_to_sync[1])
 
         return broadcast_tensors
 
@@ -1987,6 +2057,14 @@ class CollectiveGroup:
         """Synchronize the device stream and verify the active process group was not aborted."""
         self._get_ready_mc_group().sync_and_check_abort(device)
 
+    def _sync_devices_and_check_abort(self, devices: Iterable[torch.device]) -> None:
+        """Synchronize each unique accelerator device stream and verify no abort occurred."""
+        seen: set[torch.device] = set()
+        for device in devices:
+            if device not in seen:
+                seen.add(device)
+                self._sync_and_check_abort(device)
+
     def abort_local(self, reason: str) -> None:
         """Abort a locally stalled init or active process group without touching peer state."""
         self._aborted_event.set()
@@ -2106,53 +2184,52 @@ class CollectiveGroup:
                 ] = []
                 newly_detached: list[tuple[str, CollectiveWorkQueue]] = []
 
-                for i, wq in enumerate(send_queues):
-                    shutdown_complete, replay_items = wq.discard_and_shutdown(
-                        timeout=drain_timeout,
-                        on_late_replay=self._late_replay_handler(
-                            "_send_work_queues", i, "send"
-                        ),
-                        return_pending_on_timeout=not effective_recreate,
-                    )
-                    if not shutdown_complete:
-                        self._logger.warning(
-                            f"Send work queue {i} did not exit within {drain_timeout}s"
-                        )
+                def _drain_lane(
+                    queue_attr: str,
+                    direction: str,
+                    label: str,
+                    queues: list[CollectiveWorkQueue],
+                ) -> list[list[CollectiveWorkQueue.WorkQueueItem]]:
+                    batches: list[list[CollectiveWorkQueue.WorkQueueItem]] = []
+                    for i, wq in enumerate(queues):
+                        slot = (queue_attr, i)
                         if effective_recreate:
-                            newly_detached.append(("send", wq))
-                    send_replay_batches.append(replay_items)
+                            with self._queue_lock:
+                                self._blocking_detached_queues.setdefault(
+                                    slot, set()
+                                ).add(wq)
+                        shutdown_complete, replay_items = wq.discard_and_shutdown(
+                            timeout=drain_timeout,
+                            on_late_replay=self._late_replay_handler(
+                                queue_attr, i, direction, source_queue=wq
+                            ),
+                            return_pending_on_timeout=not effective_recreate,
+                        )
+                        if shutdown_complete or not effective_recreate:
+                            with self._queue_lock:
+                                blockers = self._blocking_detached_queues.get(slot)
+                                if blockers is not None:
+                                    blockers.discard(wq)
+                                    if not blockers:
+                                        self._blocking_detached_queues.pop(slot, None)
+                        if not shutdown_complete:
+                            self._logger.warning(
+                                f"{label} work queue {i} did not exit within {drain_timeout}s"
+                            )
+                            if effective_recreate:
+                                newly_detached.append((direction, wq))
+                        batches.append(replay_items)
+                    return batches
 
-                for i, wq in enumerate(recv_queues):
-                    shutdown_complete, replay_items = wq.discard_and_shutdown(
-                        timeout=drain_timeout,
-                        on_late_replay=self._late_replay_handler(
-                            "_recv_work_queues", i, "recv"
-                        ),
-                        return_pending_on_timeout=not effective_recreate,
-                    )
-                    if not shutdown_complete:
-                        self._logger.warning(
-                            f"Recv work queue {i} did not exit within {drain_timeout}s"
-                        )
-                        if effective_recreate:
-                            newly_detached.append(("recv", wq))
-                    recv_replay_batches.append(replay_items)
-
-                for i, wq in enumerate(coll_queues):
-                    shutdown_complete, replay_items = wq.discard_and_shutdown(
-                        timeout=drain_timeout,
-                        on_late_replay=self._late_replay_handler(
-                            "collective_work_queues", i, "broadcast"
-                        ),
-                        return_pending_on_timeout=not effective_recreate,
-                    )
-                    if not shutdown_complete:
-                        self._logger.warning(
-                            f"Collective work queue {i} did not exit within {drain_timeout}s"
-                        )
-                        if effective_recreate:
-                            newly_detached.append(("broadcast", wq))
-                    broadcast_replay_batches.append(replay_items)
+                send_replay_batches = _drain_lane(
+                    "_send_work_queues", "send", "Send", send_queues
+                )
+                recv_replay_batches = _drain_lane(
+                    "_recv_work_queues", "recv", "Recv", recv_queues
+                )
+                broadcast_replay_batches = _drain_lane(
+                    "collective_work_queues", "broadcast", "Collective", coll_queues
+                )
 
                 sub_groups_to_reset: list["CollectiveGroup"] = []
                 shutdown_dropped_works: list[
@@ -2232,6 +2309,7 @@ class CollectiveGroup:
                                 ) in detached_wq.collect_unsettled_for_shutdown():
                                     shutdown_dropped_works.append((direction, item))
                             self._detached_work_queues.clear()
+                            self._blocking_detached_queues.clear()
                             for (q_attr, _), items in list(
                                 self._pending_reset_enqueues.items()
                             ):
@@ -3141,7 +3219,7 @@ class CollectiveGroup:
             fanout_grps[self._rank] = pg
 
         if self._rank == src_rank:
-            last_accel_device: Optional[torch.device] = None
+            accel_devices: list[torch.device] = []
             for idx, tensor in enumerate(broadcast_tensors):
                 dev_kind = _tensor_device(idx)
                 hop_grp._send(
@@ -3150,9 +3228,9 @@ class CollectiveGroup:
                     comm_id=next(hop_grp._send_comm_id_iter),
                 )
                 if dev_kind == CollectiveGroup.ACCEL:
-                    last_accel_device = tensor.device
-            if last_accel_device is not None:
-                hop_grp._sync_and_check_abort(last_accel_device)
+                    accel_devices.append(tensor.device)
+            if accel_devices:
+                hop_grp._sync_devices_and_check_abort(accel_devices)
         elif self._rank == first_receiver:
             prev_send_works: list = []
             for idx, tensor in enumerate(broadcast_tensors):
@@ -3190,7 +3268,7 @@ class CollectiveGroup:
                 w.wait()
         else:
             pg = fanout_grps[self._rank]
-            last_accel_device = None
+            accel_devices = []
             for idx, tensor in enumerate(broadcast_tensors):
                 dev_kind = _tensor_device(idx)
                 pg._recv(
@@ -3199,9 +3277,9 @@ class CollectiveGroup:
                     comm_id=next(pg._recv_comm_id_iter),
                 )
                 if dev_kind == CollectiveGroup.ACCEL:
-                    last_accel_device = tensor.device
-            if last_accel_device is not None:
-                pg._sync_and_check_abort(last_accel_device)
+                    accel_devices.append(tensor.device)
+            if accel_devices:
+                pg._sync_devices_and_check_abort(accel_devices)
 
         return broadcast_tensors
 
@@ -3660,7 +3738,7 @@ class CollectiveGroup:
             f"Sending list of {len(tensors)} tensors to Rank {dst_rank_in_group} in group {self._group_name}"
         )
 
-        accel_sync_device: Optional[torch.device] = None
+        accel_sync_devices: list[torch.device] = []
         with self._track_payload_time(work=work):
             for tensor in cpu_tensors:
                 last_work = self._send(
@@ -3677,7 +3755,7 @@ class CollectiveGroup:
                         accel_tensors, comm_id, async_op
                     )
                     if not async_op:
-                        accel_sync_device = accel_tensors[-1].device
+                        accel_sync_devices = [t.device for t in accel_tensors]
                 elif check_cuda_device_result == 1:
                     last_work = self._send_tensor_list_via_ipc(
                         accel_tensors, comm_id, async_op
@@ -3691,10 +3769,10 @@ class CollectiveGroup:
                             async_op=async_op,
                         )
                     if not async_op:
-                        accel_sync_device = accel_tensors[-1].device
+                        accel_sync_devices = [t.device for t in accel_tensors]
 
-        if accel_sync_device is not None:
-            self._sync_and_check_abort(accel_sync_device)
+        if accel_sync_devices:
+            self._sync_devices_and_check_abort(accel_sync_devices)
         if async_op:
             return last_work
 
@@ -3818,7 +3896,7 @@ class CollectiveGroup:
                         codec_provider.release(decompressor)
                     if buffer is not None:
                         buffer.release()
-            accel_sync_device: Optional[torch.device] = None
+            accel_sync_devices: list[torch.device] = []
             if has_accel_tensor:
                 check_cuda_device_result = self._check_same_device_with_peer()
                 if check_cuda_device_result == 0:
@@ -3830,8 +3908,7 @@ class CollectiveGroup:
                         accel_entries, received_accel_tensors
                     ):
                         tensors[idx] = tensor
-                    if received_accel_tensors:
-                        accel_sync_device = received_accel_tensors[-1].device
+                    accel_sync_devices = [t.device for t in received_accel_tensors]
                 elif check_cuda_device_result == 1:
                     received_accel_tensors = self._recv_tensor_list_via_ipc(comm_id)
                     for (idx, _, _), tensor in zip(
@@ -3841,10 +3918,9 @@ class CollectiveGroup:
                 else:
                     for _, tensor, _ in accel_entries:
                         self._recv(tensor, CollectiveGroup.ACCEL, comm_id)
-                    if accel_entries:
-                        accel_sync_device = accel_entries[-1][1].device
-        if accel_sync_device is not None:
-            self._sync_and_check_abort(accel_sync_device)
+                    accel_sync_devices = [t.device for _, t, _ in accel_entries]
+        if accel_sync_devices:
+            self._sync_devices_and_check_abort(accel_sync_devices)
         return tensors, pb_data
 
     def _send_tensor_dict(

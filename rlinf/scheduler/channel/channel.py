@@ -218,8 +218,15 @@ class Channel:
             return channel
 
         # Launch one replica per alive node
+        node_rank_to_channel_rank: dict[int, int] = {}
         if distributed:
             placement = NodePlacementStrategy(node_ranks=cluster.alive_node_ranks)
+            resolved_placements = placement.get_placement(
+                cluster, isolate_accelerator=True, worker_group_name=name
+            )
+            node_rank_to_channel_rank = {
+                p.cluster_node_rank: p.rank for p in resolved_placements
+            }
         else:
             if node_rank is None:
                 # Producer first: the collector runs here, so items are reduced
@@ -230,6 +237,7 @@ class Channel:
             if node_rank is None:
                 node_rank = 0
             placement = NodePlacementStrategy(node_ranks=[node_rank])
+            node_rank_to_channel_rank = {node_rank: 0}
         context = ChannelContext(
             name=name,
             cfg=cfg,
@@ -244,6 +252,7 @@ class Channel:
                 dispatcher=dispatcher,
                 context=context,
                 auto_recovery=auto_recovery,
+                node_rank_to_channel_rank=node_rank_to_channel_rank,
             ).launch(
                 cluster=cluster,
                 name=name,
