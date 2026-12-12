@@ -155,9 +155,9 @@ def build_openpi_transforms(
     ``{assets_dir}/{asset_id}/norm_stats.json`` from the TrainConfig (after
     ``model_path`` is applied) and missing files skip normalization.
 
-    Variable-width ``DataConfigFactory`` implementations that declare an
-    ``action_dim`` field receive ``action_env_dim`` automatically. Data-owned
-    normalizers replace the default OpenPI normalization stage.
+    A data factory can bind its ``action_dim`` field to ``action_env_dim`` with
+    ``bind_env_action_dim`` field metadata. Data-owned normalizers replace
+    the default OpenPI normalization stage.
 
     Set ``use_model_path_assets=False`` for extra per-env pipelines so they do
     not inherit the shared checkpoint's norm stats.
@@ -178,7 +178,10 @@ def build_openpi_transforms(
     if (
         action_env_dim is not None
         and dataclasses.is_dataclass(data_factory)
-        and any(f.name == "action_dim" for f in dataclasses.fields(data_factory))
+        and any(
+            field.name == "action_dim" and field.metadata.get("bind_env_action_dim")
+            for field in dataclasses.fields(data_factory)
+        )
     ):
         if action_env_dim <= 0:
             raise ValueError(

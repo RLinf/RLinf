@@ -31,7 +31,9 @@ from rlinf.models.embodiment.openpi.policies.bench2dex_policy import (
 class Bench2DexDataConfig(DataConfigFactory):
     """Use checkpoint quantiles and dimensions supplied by the model factory."""
 
-    action_dim: int | None = None
+    action_dim: int | None = dataclasses.field(
+        default=None, metadata={"bind_env_action_dim": True}
+    )
 
     def create(
         self, assets_dirs: Path, model_config: model.BaseModelConfig

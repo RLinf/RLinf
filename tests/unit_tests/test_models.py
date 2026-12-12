@@ -2353,16 +2353,61 @@ def test_bench2dex_dataconfig_clears_top_level_norm_stats_and_validates_keys(
         == 320
     )
 
+    padded_stats = normalize.NormStats(
+        mean=np.zeros(4),
+        std=np.ones(4),
+        q01=np.full(4, -1.0),
+        q99=np.full(4, 1.0),
+    )
+    normalize.save(stats_dir, {"state": padded_stats, "actions": padded_stats})
+    data_kwargs = {"norm_stats_path": str(stats_dir / "norm_stats.json")}
     in_t, out_t = build_openpi_transforms(
         "",
         "pi05_bench2dex",
-        data_kwargs={"norm_stats_path": str(stats_dir / "norm_stats.json")},
+        data_kwargs=data_kwargs,
         model_overrides={"action_dim": 4, "action_horizon": 2, "max_token_len": 200},
         action_env_dim=2,
         use_model_path_assets=False,
     )
     assert sum(isinstance(t, transforms.Normalize) for t in in_t) == 1
     assert sum(isinstance(t, transforms.Unnormalize) for t in out_t) == 1
+    decoded = transforms.compose(out_t)(
+        {"actions": np.zeros((2, 4)), "state": np.zeros(2)}
+    )
+    assert decoded["actions"].shape == (2, 2)
+
+    with pytest.raises(ValueError, match="Expected data action_dim=2, got 3"):
+        build_openpi_transforms(
+            "",
+            "pi05_bench2dex",
+            data_kwargs={**data_kwargs, "action_dim": 3},
+            model_overrides={"action_dim": 4},
+            action_env_dim=2,
+            use_model_path_assets=False,
+        )
+
+
+@pytest.mark.parametrize("config_name", ["pi05_droid_polaris", "pi05_droid_robolab"])
+def test_openpi_droid_pipeline_with_eight_environment_actions(config_name):
+    transforms = pytest.importorskip("openpi.transforms")
+    from rlinf.models.embodiment.openpi.transforms.pipeline import (
+        build_openpi_transforms,
+    )
+
+    _, outputs = build_openpi_transforms(
+        "",
+        config_name,
+        action_env_dim=8,
+        use_model_path_assets=False,
+    )
+    model_actions = np.arange(15 * 32, dtype=np.float32).reshape(15, 32)
+    state = np.zeros(8, dtype=np.float32)
+
+    decoded = transforms.compose(outputs)(
+        {"actions": model_actions.copy(), "state": state}
+    )
+
+    np.testing.assert_array_equal(decoded["actions"], model_actions[:, :8])
 
 
 def test_shared_openpi_model_overrides_preserves_stateless_pi05_configs():
