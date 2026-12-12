@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 from omegaconf import DictConfig
@@ -87,6 +87,7 @@ class MAFSDPActor(FSDPActor):
         # Set by run_training for the duration of get_step_batch and read by
         # _receive_rollout_result.
         self._payload_channels: Optional[list[Channel]] = None
+        self._mm_processor: Any = None
         self.is_dynamic_rollout_batch = self.cfg.agentloop.is_dynamic_rollout_batch
         assert self.is_dynamic_rollout_batch, (
             "MAFSDPActor requires agentloop.is_dynamic_rollout_batch=True"
@@ -121,11 +122,44 @@ class MAFSDPActor(FSDPActor):
         """
         return bool(self.loss_scale_fns) or bool(self.pack_traj)
 
+    def _get_mm_processor(self) -> Any:
+        """Lazily load the HuggingFace processor when a multimodal payload arrives."""
+        if self._mm_processor is None:
+            from transformers import AutoProcessor
+
+            actor_cfg = self.cfg.get("actor") or {}
+            model_cfg = actor_cfg.get("model") or {}
+            tokenizer_cfg = actor_cfg.get("tokenizer") or {}
+            rollout_cfg = self.cfg.get("rollout") or {}
+            rollout_model_cfg = rollout_cfg.get("model") or {}
+            model_path = (
+                model_cfg.get("model_path", None)
+                or tokenizer_cfg.get("tokenizer_model", None)
+                or rollout_model_cfg.get("model_path", None)
+            )
+            if not model_path:
+                raise ValueError(
+                    "Cannot load multimodal AutoProcessor: none of "
+                    "actor.model.model_path, actor.tokenizer.tokenizer_model, or "
+                    "rollout.model.model_path is configured."
+                )
+            trust_remote_code = bool(model_cfg.get("trust_remote_code", True))
+            self._mm_processor = AutoProcessor.from_pretrained(
+                model_path,
+                trust_remote_code=trust_remote_code,
+            )
+        return self._mm_processor
+
     def _receive_rollout_result(
         self, channel: Channel
     ) -> RolloutResult | DynamicRolloutResult:
         """Fetch one rollout result, assembling delivered groups when needed."""
-        return receive_rollout_result(channel, self._payload_channels, self.cfg)
+        return receive_rollout_result(
+            channel,
+            self._payload_channels,
+            self.cfg,
+            processor_factory=self._get_mm_processor,
+        )
 
     def _get_num_rollout_results_per_dp(self) -> int:
         """Count question groups; each group can contain a different turn count."""
@@ -185,6 +219,71 @@ class MAFSDPActor(FSDPActor):
             None,
         )
 
+    def _collate_multi_modal_inputs(
+        self,
+        mm_list: Optional[list[Optional[dict[str, Any]]]],
+        *,
+        lengths: list[int],
+        width: Optional[int],
+        device: torch.device | str,
+    ) -> dict[str, torch.Tensor]:
+        """Collate per-row multimodal tensors for packed or padded FSDP forward.
+
+        Rows with ``None`` (text-only or DP-padded rows) contribute no vision
+        tensors and zero-filled ``mm_token_type_ids`` aligned with ``input_ids``.
+        """
+        if not mm_list:
+            return {}
+        assert len(mm_list) == len(lengths), (
+            f"multi_modal_inputs length ({len(mm_list)}) must match "
+            f"input_ids batch size ({len(lengths)})"
+        )
+        non_none = [inputs for inputs in mm_list if inputs is not None]
+        if not non_none:
+            return {}
+
+        all_keys: list[str] = []
+        seen_keys: set[str] = set()
+        for inputs in non_none:
+            for key in inputs:
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    all_keys.append(key)
+
+        collated: dict[str, torch.Tensor] = {}
+        for key in all_keys:
+            if key == "mm_token_type_ids":
+                type_rows: list[torch.Tensor] = []
+                for inputs, seq_len in zip(mm_list, lengths):
+                    if inputs is not None and "mm_token_type_ids" in inputs:
+                        row = (
+                            inputs["mm_token_type_ids"]
+                            .reshape(-1)
+                            .to(device=device, dtype=torch.long)
+                        )
+                        if row.numel() != seq_len:
+                            raise ValueError(
+                                "mm_token_type_ids length must match input_ids "
+                                f"length, got {row.numel()} vs {seq_len}."
+                            )
+                    else:
+                        row = torch.zeros(seq_len, dtype=torch.long, device=device)
+                    type_rows.append(row)
+                if self.enable_dynamic_batch_size:
+                    collated[key] = torch.cat(type_rows, dim=0).unsqueeze(0)
+                else:
+                    assert width is not None
+                    collated[key] = batch_pad_to_fixed_len(type_rows, width, 0)
+            else:
+                chunks = [
+                    inputs[key]
+                    for inputs in mm_list
+                    if inputs is not None and key in inputs
+                ]
+                if chunks:
+                    collated[key] = torch.cat(chunks, dim=0).to(device)
+        return collated
+
     def forward_batch(
         self,
         m_batch: DynamicActorBatch,
@@ -196,12 +295,6 @@ class MAFSDPActor(FSDPActor):
         positions = [row.to(device) for row in m_batch["position_ids"]]
         lengths = list(map(len, rows))
         idx_starts, idx_ends = [0] * len(rows), lengths
-        multi_modal_inputs = {}
-        if "multi_modal_inputs" in m_batch:
-            for key in m_batch["multi_modal_inputs"][0]:
-                multi_modal_inputs[key] = torch.cat(
-                    [inputs[key] for inputs in m_batch["multi_modal_inputs"]], dim=0
-                ).to(device)
         if self.enable_dynamic_batch_size:
             input_ids, position_ids, attention_mask = pack_fsdp_input(
                 rows,
@@ -211,6 +304,7 @@ class MAFSDPActor(FSDPActor):
                 max_seq_len_pack=self.max_tokens_per_mbs,
                 eos_token_id=self.tokenizer.eos_token_id,
             )
+            width = None
         else:
             width = max(lengths)
             input_ids = batch_pad_to_fixed_len(rows, width, self.tokenizer.eos_token_id)
@@ -218,6 +312,12 @@ class MAFSDPActor(FSDPActor):
             attention_mask = batch_pad_to_fixed_len(
                 [torch.ones_like(row, dtype=torch.bool) for row in rows], width, 0
             )
+        multi_modal_inputs = self._collate_multi_modal_inputs(
+            m_batch.get("multi_modal_inputs"),
+            lengths=lengths,
+            width=width,
+            device=device,
+        )
         with self.amp_context:
             outputs = self.model(
                 input_ids=input_ids,

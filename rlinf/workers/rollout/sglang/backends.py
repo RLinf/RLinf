@@ -20,6 +20,7 @@ sglang HTTP server subprocess.
 """
 
 import asyncio
+import os
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -31,10 +32,14 @@ from rlinf.workers.rollout.backend import RlinfContext, RolloutBackend
 from rlinf.workers.rollout.sglang.process import SGLangServerProcess
 from rlinf.workers.rollout.utils import RolloutEngineStats
 
-from . import io_struct
-
 if TYPE_CHECKING:
     from . import Engine
+
+
+def _io_struct():
+    from . import io_struct
+
+    return io_struct
 
 
 class SGLangEngineBackend(RolloutBackend):
@@ -69,7 +74,7 @@ class SGLangEngineBackend(RolloutBackend):
 
         self._engine = Engine(**self._server_args)
         await self.engine.tokenizer_manager.run_task_method(
-            io_struct.TaskMethodInput(
+            _io_struct().TaskMethodInput(
                 method_name="init_rlinf_worker",
                 args=(
                     self._rlinf_ctx.parent_address,
@@ -100,7 +105,7 @@ class SGLangEngineBackend(RolloutBackend):
 
     async def sync_weights(self, pause_mode: Optional[str] = None) -> None:
         await self.engine.tokenizer_manager.sync_hf_weight(
-            obj=io_struct.SyncHFWeightInput(pause_mode=pause_mode)
+            obj=_io_struct().SyncHFWeightInput(pause_mode=pause_mode)
         )
 
     async def offload(self, tags: Optional[list[str]] = None) -> None:
@@ -119,7 +124,7 @@ class SGLangEngineBackend(RolloutBackend):
 
     async def abort_generation(self) -> None:
         await self.engine.tokenizer_manager.abort_generation(
-            obj=io_struct.AbortGenerationInput()
+            obj=_io_struct().AbortGenerationInput()
         )
 
     async def pause_generation(self, mode: str) -> None:
@@ -140,7 +145,7 @@ class SGLangEngineBackend(RolloutBackend):
 
     async def get_running_state(self) -> RolloutEngineStats:
         state = await self.engine.tokenizer_manager.run_task_method(
-            io_struct.TaskMethodInput(method_name="get_scheduler_running_state")
+            _io_struct().TaskMethodInput(method_name="get_scheduler_running_state")
         )
         return RolloutEngineStats(**state)
 
@@ -265,6 +270,26 @@ class SGLangServerBackend(RolloutBackend):
                     self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
                 )
             }
+            use_media_urls = bool(
+                OmegaConf.select(
+                    self._rlinf_ctx.cfg,
+                    "session_server.use_media_urls",
+                    default=True,
+                )
+            )
+            if self._server_type == "srt":
+                # Preserve caller-supplied token IDs (TITO multimodal mode)
+                # even when SGLang's uncached multimodal preprocessing fallback
+                # executes instead of the cached compose_image_artifacts path
+                # (applies to both media-URL and inline-base64 multimodal modes).
+                if "SGLANG_MM_AVOID_RETOKENIZE" not in os.environ:
+                    extra_env.setdefault("SGLANG_MM_AVOID_RETOKENIZE", "1")
+                if use_media_urls:
+                    # SGLang's get_image_bytes() defaults REQUEST_TIMEOUT to 3 s,
+                    # which can time out on a rare /media/<sha256> fallback fetch
+                    # if the session server is briefly busy parsing a response.
+                    if "REQUEST_TIMEOUT" not in os.environ:
+                        extra_env.setdefault("REQUEST_TIMEOUT", "30")
         expose_to_router = (
             session_server_enabled and self._server_type == "srt"
         ) or self._expose_to_router
@@ -309,7 +334,7 @@ class SGLangServerBackend(RolloutBackend):
         )
         if self._apply_rlinf_patch:
             await self._client.async_run_task_method(
-                io_struct.TaskMethodInput(
+                _io_struct().TaskMethodInput(
                     method_name="init_rlinf_worker",
                     args=(
                         self._rlinf_ctx.parent_address,
@@ -360,7 +385,7 @@ class SGLangServerBackend(RolloutBackend):
 
     async def sync_weights(self, pause_mode: Optional[str] = None) -> dict:
         return await self.http_client.async_sync_hf_weight(
-            obj=io_struct.SyncHFWeightInput(pause_mode=pause_mode)
+            obj=_io_struct().SyncHFWeightInput(pause_mode=pause_mode)
         )
 
     async def update_weight_version(self, version: int) -> None:
@@ -383,7 +408,7 @@ class SGLangServerBackend(RolloutBackend):
     async def offload(self, tags: Optional[list[str]] = None) -> Optional[dict]:
         if self._server_type == "embodied":
             return await self.http_client.async_run_task_method(
-                io_struct.TaskMethodInput(
+                _io_struct().TaskMethodInput(
                     method_name="release_memory_occupation",
                     kwargs={"tags": tags},
                 )
@@ -394,7 +419,7 @@ class SGLangServerBackend(RolloutBackend):
     async def onload(self, tags: Optional[list[str]] = None) -> Optional[dict]:
         if self._server_type == "embodied":
             return await self.http_client.async_run_task_method(
-                io_struct.TaskMethodInput(
+                _io_struct().TaskMethodInput(
                     method_name="resume_memory_occupation",
                     kwargs={"tags": tags},
                 )
@@ -404,7 +429,7 @@ class SGLangServerBackend(RolloutBackend):
 
     async def abort_generation(self) -> None:
         await self.http_client.async_abort_generation(
-            obj=io_struct.AbortGenerationInput()
+            obj=_io_struct().AbortGenerationInput()
         )
 
     async def pause_generation(self, mode: str) -> None:
@@ -416,7 +441,7 @@ class SGLangServerBackend(RolloutBackend):
 
     async def get_running_state(self) -> RolloutEngineStats:
         state = await self.http_client.async_run_task_method(
-            io_struct.TaskMethodInput(method_name="get_scheduler_running_state")
+            _io_struct().TaskMethodInput(method_name="get_scheduler_running_state")
         )
         return RolloutEngineStats(**state)
 

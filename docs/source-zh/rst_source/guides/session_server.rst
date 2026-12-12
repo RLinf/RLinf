@@ -164,6 +164,8 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
      - 因 payload 写入失败作废的组数（应始终为 0）。
    * - ``pending_payload_bytes``
      - 在途写入字节数。长期接近 ``max_pending_payload_bytes`` 时，调大该上限或增加 ``num_servers`` / ``payload_shards``。
+   * - ``rollout/session_server/retained_history_bytes``、``rollout/session_server/media_store_bytes``
+     - 活跃多模态会话暂存的历史上下文与内容寻址 ``/media/<sha256>`` 图像缓存字节数（会话关闭或作废后应归零）。
    * - ``payload_queued_groups``、``payload_queued_bytes``
      - 队列中待拉取的数据。``payload_queued_groups`` 应与 ``rollout/buffer/size`` 基本一致，差值持续扩大说明存在未释放数据。
    * - ``chat_reasoning_responses``、``chat_tool_call_responses``、``chat_tool_call_parse_failed``
@@ -233,6 +235,12 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
       * - ``chat_template_kwargs``
         - ``{}``
         - 固定传给 ``/v1/chat/completions`` 模板的参数（如 ``clear_thinking``）。
+      * - ``use_media_urls``
+        - ``True``
+        - 通过内容寻址的 ``GET /media/<sha256>`` URL 提供历史多模态帧（配合 ``rollout.sglang.mm_preprocess_cache_size_mb`` 与 ``trust_mm_content_hashes: True`` 可在共享 SGLang Router 路径下实现 O(1) 跨轮预处理缓存命中）。
+      * - ``max_media_store_bytes``
+        - 8 GiB
+        - 内容寻址 ``/media/<sha256>`` 图像缓存的内存上限（正整数，单位字节；设为 ``null`` 不限制）。新增图像超出上限时返回 HTTP 503。
 
    ``rollout.router``\ （与 :doc:`SGLang 服务与路由 <sglang_server>` 中的 ``router_server_args`` 相互独立）：
 
@@ -281,6 +289,8 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
         - 限制说明
       * - Runner 与后端
         - Agentic 任务仅支持异步 Runner、Megatron 或 FSDP Actor 与 SGLang Server 后端（具身 SGLang 训练与评测通过 ``transport: channel`` 运行在同步 RL 与独立评测 Runner 中）；接入自定义 Runner 见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
+      * - 多模态 Actor
+        - 内置多模态 session server 训练仅支持 FSDP Actor；Megatron Actor 收到多模态 payload 时会直接报错退出。
       * - 流式输出
         - 不支持逐 token 流式返回：``stream: true`` 时整轮结果以单个 chunk 返回，随后发送 ``[DONE]``。
       * - Chat 参数

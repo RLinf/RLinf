@@ -7158,3 +7158,261 @@ def test_selective_gradient_checkpointing_ratios_and_safety():
     assert whole.llm.gradient_checkpointing is True
     assert whole.img.gradient_checkpointing is True
     assert mgr._logger.warning.called
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_ma_fsdp_forward_batch_multimodal_none_rows_and_mm_token_type_ids(dynamic):
+    """MAFSDPActor.forward_batch handles None multi_modal_inputs rows (mixed or
+    DP-padded) and aligns/pads mm_token_type_ids with input_ids in both modes."""
+    actor = _multi_turn_actor(dynamic)
+    captured_kwargs: list[dict] = []
+    orig_model = actor.model
+
+    class _CapturingModel(nn.Module):
+        def forward(self, input_ids, position_ids, attention_mask=None, **kwargs):
+            captured_kwargs.append(
+                {
+                    "input_ids_shape": tuple(input_ids.shape),
+                    "kwargs": dict(kwargs),
+                }
+            )
+            return orig_model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+            )
+
+    actor.model = _CapturingModel()
+
+    # Row 0 is None (text-only / DP-padded), Row 1 has vision tensors + mm_token_type_ids,
+    # Row 2 is None (DP-padded dummy of length 1).
+    batch = {
+        "input_ids": [
+            torch.tensor([1, 2, 3], dtype=torch.long),
+            torch.tensor([4, 5, 6, 7, 8], dtype=torch.long),
+            torch.tensor([0], dtype=torch.long),
+        ],
+        "position_ids": [
+            torch.arange(3, dtype=torch.long),
+            torch.arange(5, dtype=torch.long),
+            torch.arange(1, dtype=torch.long),
+        ],
+        "multi_modal_inputs": [
+            None,
+            {
+                "pixel_values": torch.ones((2, 4), dtype=torch.float32),
+                "image_grid_thw": torch.tensor([[1, 2, 2]], dtype=torch.long),
+                "mm_token_type_ids": torch.tensor([1, 1, 0, 0, 0], dtype=torch.long),
+            },
+            None,
+        ],
+    }
+    logprobs = actor.forward_batch(batch)
+    assert [len(row) for row in logprobs] == [3, 5, 1]
+    seen = captured_kwargs[-1]
+    mm_kw = seen["kwargs"]
+    assert mm_kw["pixel_values"].shape == (2, 4)
+    assert mm_kw["image_grid_thw"].shape == (1, 3)
+    assert tuple(mm_kw["mm_token_type_ids"].shape) == seen["input_ids_shape"]
+    if dynamic:
+        assert mm_kw["mm_token_type_ids"].tolist() == [[0, 0, 0, 1, 1, 0, 0, 0, 0]]
+    else:
+        assert mm_kw["mm_token_type_ids"].tolist() == [
+            [0, 0, 0, 0, 0],
+            [1, 1, 0, 0, 0],
+            [0, 0, 0, 0, 0],
+        ]
+
+    # All-None multi_modal_inputs passes no multimodal kwargs to the model.
+    all_none_batch = {
+        "input_ids": [torch.tensor([1, 2], dtype=torch.long)],
+        "position_ids": [torch.arange(2, dtype=torch.long)],
+        "multi_modal_inputs": [None],
+    }
+    actor.forward_batch(all_none_batch)
+    assert captured_kwargs[-1]["kwargs"] == {"use_cache": False}
+
+
+def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch):
+    """MAFSDPActor._receive_rollout_result skips AutoProcessor on text payloads
+    and lazily loads it once when a multimodal GroupDelivery arrives."""
+    import base64
+    import io
+
+    from PIL import Image
+
+    from rlinf.data.schema.reasoning_results import GroupDelivery, PayloadRef
+    from rlinf.workers.rollout.session_server.payload import GroupPayload, PayloadPart
+
+    load_calls: list[tuple[str, bool]] = []
+
+    class _FakeProcessor:
+        def __call__(
+            self, *, text, images=None, return_tensors="pt", padding=True, **kw
+        ):
+            del return_tensors, padding, kw
+            toks = [ord(ch) for ch in text[0]]
+            out = {"input_ids": torch.tensor([toks], dtype=torch.long)}
+            if images:
+                out["pixel_values"] = torch.ones((len(images), 3), dtype=torch.float32)
+                out["image_grid_thw"] = torch.tensor([[1, 2, 2]] * len(images))
+            return out
+
+    fake_proc = _FakeProcessor()
+    import transformers
+
+    monkeypatch.setattr(
+        transformers.AutoProcessor,
+        "from_pretrained",
+        classmethod(
+            lambda cls, path, trust_remote_code=True: (
+                load_calls.append((path, trust_remote_code)) or fake_proc
+            )
+        ),
+    )
+
+    actor = _multi_turn_actor(False)
+    actor._mm_processor = None
+    actor.cfg = OmegaConf.create(
+        {
+            "algorithm": {"recompute_logprobs": False},
+            "actor": {
+                "model": {
+                    "model_path": "/fake/vlm",
+                    "trust_remote_code": True,
+                }
+            },
+        }
+    )
+
+    class _PayloadCh:
+        name = "Payload"
+
+        def __init__(self, items):
+            self._items = dict(items)
+
+        def get(self, key):
+            return self._items[key]
+
+        def remove_key(self, key, async_op=False):
+            del async_op
+            self._items.pop(key, None)
+
+    class _InCh:
+        def __init__(self, item):
+            self._item = item
+
+        def get(self):
+            return self._item
+
+    # 1. Token-ID GroupDelivery does NOT trigger AutoProcessor loading.
+    text_payload = GroupPayload(
+        group_id=1,
+        parts=[
+            PayloadPart(
+                group_id=1,
+                traj_index=0,
+                turn_index=0,
+                input_ids=[1, 2],
+                output_ids=[3],
+                logprobs=[-0.1],
+                version_start=1,
+                weight_version=1,
+                finish_reason={"type": "stop"},
+            ),
+            PayloadPart(
+                group_id=1,
+                traj_index=-1,
+                turn_index=-1,
+                input_ids=[],
+                output_ids=[],
+                logprobs=None,
+                version_start=1,
+                weight_version=1,
+                finish_reason={},
+                last=True,
+                rewards=[1.0],
+                verdicts={
+                    0: {
+                        "kept_lens": {0: 1},
+                        "continues_prev": [False],
+                        "is_end": {0: True},
+                        "not_training": {},
+                        "extra_fields_train": {},
+                    }
+                },
+            ),
+        ],
+    )
+    actor._payload_channels = [_PayloadCh({1: text_payload})]
+    text_res = actor._receive_rollout_result(
+        _InCh(
+            GroupDelivery(
+                group_id=1,
+                task_name="text",
+                payload_ref=PayloadRef(locator="channel://Payload", key=1),
+            )
+        )
+    )
+    assert text_res.input_ids == [[1, 2, 3]]
+    assert load_calls == []
+
+    # 2. Multimodal GroupDelivery lazily loads AutoProcessor once and assembles vision tensors.
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), color=(1, 2, 3)).save(buf, format="PNG")
+    img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    mm_payload = GroupPayload(
+        group_id=2,
+        parts=[
+            PayloadPart(
+                group_id=2,
+                traj_index=0,
+                turn_index=0,
+                input_ids=[65, 66],
+                output_ids=[99],
+                logprobs=[-0.2],
+                version_start=1,
+                weight_version=1,
+                finish_reason={"type": "stop"},
+                delta_text="AB",
+                image_data=[img_b64],
+                output_text="ok",
+                prompt_tokens=2,
+            ),
+            PayloadPart(
+                group_id=2,
+                traj_index=-1,
+                turn_index=-1,
+                input_ids=[],
+                output_ids=[],
+                logprobs=None,
+                version_start=1,
+                weight_version=1,
+                finish_reason={},
+                last=True,
+                rewards=[1.0],
+                verdicts={
+                    0: {
+                        "kept_lens": {0: 1},
+                        "continues_prev": [False],
+                        "is_end": {0: True},
+                        "not_training": {},
+                        "extra_fields_train": {},
+                    }
+                },
+            ),
+        ],
+    )
+    actor._payload_channels = [_PayloadCh({2: mm_payload})]
+    mm_res = actor._receive_rollout_result(
+        _InCh(
+            GroupDelivery(
+                group_id=2,
+                task_name="vlm",
+                payload_ref=PayloadRef(locator="channel://Payload", key=2),
+            )
+        )
+    )
+    assert load_calls == [("/fake/vlm", True)]
+    assert mm_res.multi_modal_inputs is not None
+    assert mm_res.multi_modal_inputs[0]["pixel_values"].shape == (1, 3)

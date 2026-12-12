@@ -44,6 +44,36 @@ from rlinf.workers.rollout.utils import (
 )
 
 
+def _get_server_args_fields(server_args_cls: Any) -> set[str]:
+    """Return valid ``ServerArgs`` field names across SGLang versions.
+
+    Supports both ``dataclass`` (SGLang <=0.5.19) and ``msgspec.Struct``
+    (SGLang 0.5.22+).
+    """
+    if dataclasses.is_dataclass(server_args_cls):
+        return {f.name for f in dataclasses.fields(server_args_cls)}
+    struct_fields = getattr(server_args_cls, "__struct_fields__", None)
+    if struct_fields is not None:
+        return set(struct_fields)
+    raise TypeError(
+        f"Unsupported ServerArgs type {server_args_cls!r}: "
+        "expected dataclass or msgspec.Struct."
+    )
+
+
+def _server_args_to_dict(server_args: Any) -> dict[str, Any]:
+    """Convert a ``dataclass`` or ``msgspec.Struct`` ``ServerArgs`` to a dict."""
+    if dataclasses.is_dataclass(server_args):
+        return dataclasses.asdict(server_args)
+    struct_fields = getattr(server_args, "__struct_fields__", None)
+    if struct_fields is not None:
+        return {field: getattr(server_args, field) for field in struct_fields}
+    raise TypeError(
+        f"Unsupported ServerArgs type {type(server_args).__name__}: "
+        "expected dataclass or msgspec.Struct."
+    )
+
+
 class SGLangWorker(Worker):
     """SGLang-backed rollout worker for SRT (LLM/agent) and embodied servers.
 
@@ -234,7 +264,7 @@ class SGLangWorker(Worker):
         """
         from sglang.srt.server_args import ServerArgs
 
-        server_args_fields = {f.name for f in dataclasses.fields(ServerArgs)}
+        server_args_fields = _get_server_args_fields(ServerArgs)
         use_cudagraph = not self._cfg_rollout.enforce_eager
 
         load_format = "dummy"  # dummy means randomize init weight
@@ -276,8 +306,31 @@ class SGLangWorker(Worker):
             if name in (
                 "mm_enable_dp_encoder",
                 "disable_radix_cache",
+                "mm_preprocess_cache_size_mb",
+                "trust_mm_content_hashes",
             ) or name.startswith(("speculative_", "mamba_")):
                 version_dependent_args[name] = value
+        session_cfg = self._cfg.get("session_server", None)
+        cache_mb = self._cfg_rollout.sglang.get("mm_preprocess_cache_size_mb", None)
+        if (
+            "trust_mm_content_hashes" in server_args_fields
+            and "trust_mm_content_hashes" not in version_dependent_args
+            and session_cfg is not None
+            and bool(session_cfg.get("enable", False))
+            and bool(session_cfg.get("use_media_urls", True))
+            and (
+                cache_mb is None
+                or (
+                    isinstance(cache_mb, (int, float))
+                    and not isinstance(cache_mb, bool)
+                    and cache_mb > 0
+                )
+            )
+        ):
+            # SessionServer serves content-addressed /media/<sha256> URLs and
+            # TokenizerManager infers mm_content_hashes from the URL path, so
+            # trusting those digests unlocks zero-I/O preprocess cache hits.
+            version_dependent_args["trust_mm_content_hashes"] = True
         for name in list(version_dependent_args):
             if name in server_args_fields:
                 continue
@@ -353,7 +406,7 @@ class SGLangWorker(Worker):
             server_args.skip_server_warmup = True
 
         self.log_on_first_rank(f"{server_args=}")
-        return dataclasses.asdict(server_args)
+        return _server_args_to_dict(server_args)
 
     def _prepare_embodied_server(
         self,
