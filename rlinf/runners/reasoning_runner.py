@@ -96,7 +96,7 @@ class ReasoningRunner:
         self.inference = self.actor_inference
 
         self.critic_inference = (
-            critic_inference if self.has_dedicated_actor_inference else self.critic
+            critic_inference if self.has_dedicated_critic_inference else self.critic
         )
 
         # Scheduler task
@@ -199,6 +199,7 @@ class ReasoningRunner:
             assert self.val_dataset is not None, (
                 "Validation dataset must be provided if val_rollout_batch_size is set!"
             )
+        elif self.val_dataset is not None:
             val_batch_size = len(self.val_dataset)
 
         if self.val_dataset is not None:
@@ -553,6 +554,7 @@ class ReasoningRunner:
                             f"critic model is warming up at step {self.global_steps}"
                         )
 
+                    critic_training_output_channel = None
                     if self.is_pipeline:
                         if self.critic:
                             actor_training_input_channel = training_input_channel[0]
@@ -644,6 +646,7 @@ class ReasoningRunner:
                             f"Step limit given by max_steps={self.max_steps} reached. Stopping run"
                         )
                         self._stop_rollouts()
+                        self.metric_logger.finish()
                         return
 
                     if run_time_exceeded:
@@ -651,6 +654,7 @@ class ReasoningRunner:
                             f"Time limit given by run_timer={self.run_timer} reached. Stopping run"
                         )
                         self._stop_rollouts()
+                        self.metric_logger.finish()
                         return
 
                 time_metrics = self.timer.consume_durations()
