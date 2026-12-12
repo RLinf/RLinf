@@ -29,9 +29,8 @@ from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.metric_utils import aggregate_agent_metrics
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.runner_utils import (
-    CheckpointManager,
+    abort_checkpoints_on_error,
     check_progress,
-    mark_temporary_checkpoint,
 )
 from rlinf.workers.agent.agent_loop import AgentLoopWorker
 from rlinf.workers.agent.tool_worker import ToolWorker, ToolWorkerInfo
@@ -306,20 +305,23 @@ class AsyncAgentRunner(AgentRunner):
         marker auto resume checks for, so it must exist only after the
         actor checkpoint has landed.
         """
-        self._checkpoint_manager.finalize()
         base_output_dir = os.path.join(
             self.cfg.runner.output_dir,
             self.cfg.runner.experiment_name,
             f"checkpoints/global_step_{self.global_steps}",
         )
-        mark_temporary_checkpoint(base_output_dir, is_temporary)
+        self._checkpoint_manager.prepare_save(
+            base_output_dir,
+            is_temporary=is_temporary,
+            invalidate_files=(os.path.join(base_output_dir, "data", "data.pt"),),
+        )
 
         # actor
         actor_save_path = os.path.join(base_output_dir, "actor")
-        actor_results = self.actor.save_checkpoint(
+        actor_handle = self.actor.save_checkpoint(
             actor_save_path, self.global_steps, is_temporary=is_temporary
-        ).wait()
-        is_async = CheckpointManager.is_async_save_result(actor_results)
+        )
+        is_async = self._checkpoint_manager.wait_for_save(self.actor, actor_handle)
 
         # data (dataloader state of the rollout buffer worker)
         data_save_path = os.path.join(base_output_dir, "data")
@@ -343,6 +345,8 @@ class AsyncAgentRunner(AgentRunner):
             is_temporary=is_temporary,
             async_workers=[self.actor] if is_async else (),
             on_complete=on_complete,
+            checkpoint_dir=base_output_dir,
+            is_complete_fn=self._is_complete_checkpoint,
         )
 
     def _load_buffer_checkpoint(self):
@@ -363,6 +367,7 @@ class AsyncAgentRunner(AgentRunner):
         super().init_actor_critic_workers()
         self._load_buffer_checkpoint()
 
+    @abort_checkpoints_on_error
     def run(self):
         if self.global_steps >= self.max_steps:
             # epoch done

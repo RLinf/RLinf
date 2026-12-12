@@ -23,12 +23,16 @@ from omegaconf.dictconfig import DictConfig
 
 from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
-from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
 from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.logging import get_logger
 from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.metric_utils import compute_evaluate_metrics, print_metrics_table
-from rlinf.utils.runner_utils import check_progress, cleanup_old_checkpoints
+from rlinf.utils.runner_utils import (
+    CheckpointManager,
+    abort_checkpoints_on_error,
+    check_progress,
+    checkpoint_resume_step,
+)
 
 
 class OfflineRunner:
@@ -51,6 +55,10 @@ class OfflineRunner:
         self.rollout_channel = Channel.create("Rollout")
 
         self.global_step = 0
+        self._checkpoint_manager = CheckpointManager(
+            max_ckpt_to_keep=self.cfg.runner.get("max_ckpt_to_keep", None),
+            enable_per_step_save=self.cfg.runner.get("enable_per_step_save", False),
+        )
 
         self.set_max_steps()
 
@@ -123,11 +131,8 @@ class OfflineRunner:
             return
 
         self.logger.info(f"Resuming training from checkpoint directory {resume_dir}.")
-        self.global_step = parse_global_step_from_checkpoint_path(resume_dir)
+        self.global_step = checkpoint_resume_step(resume_dir)
         actor_checkpoint_path = os.path.join(resume_dir, "actor")
-        assert os.path.exists(actor_checkpoint_path), (
-            f"resume_dir {actor_checkpoint_path} does not exist."
-        )
         self.actor.load_checkpoint(actor_checkpoint_path).wait()
 
     def update_rollout_weights(self):
@@ -250,6 +255,7 @@ class OfflineRunner:
                 ranked_metrics_list[rank] = compute_evaluate_metrics(metrics_list)
         return aggregated_metrics, ranked_metrics_list
 
+    @abort_checkpoints_on_error
     def run(self):
         start_step = self.global_step
         start_time = time.time()
@@ -313,8 +319,10 @@ class OfflineRunner:
                     self.update_rollout_weights()
                     eval_metrics = {f"eval/{k}": v for k, v in self.evaluate().items()}
                     self.metric_logger.log(data=eval_metrics, step=_step)
-            if save_model:
-                self._save_checkpoint()
+            self._checkpoint_manager.maybe_save(
+                save_model,
+                lambda is_temp: self._save_checkpoint(is_temporary=is_temp),
+            )
 
             time_metrics = self.timer.consume_durations()
             time_metrics = {f"time/{k}": v for k, v in time_metrics.items()}
@@ -351,26 +359,36 @@ class OfflineRunner:
         self._finish_run()
 
     def _finish_run(self) -> None:
+        self._checkpoint_manager.close()
         self.metric_logger.finish()
 
         self.log_queue.put(None)
         self.log_queue.join()
         self.log_thread.join(timeout=1.0)
 
-    def _save_checkpoint(self):
+    def _save_checkpoint(self, is_temporary: bool = False):
         self.logger.info(f"Saving checkpoint at step {self.global_step}.")
         base_output_dir = os.path.join(
             self.cfg.runner.logger.log_path,
             self.cfg.runner.logger.experiment_name,
             f"checkpoints/global_step_{self.global_step}",
         )
+        self._checkpoint_manager.prepare_save(
+            base_output_dir, is_temporary=is_temporary
+        )
         actor_save_path = os.path.join(base_output_dir, "actor")
         os.makedirs(actor_save_path, exist_ok=True)
-        self.actor.save_checkpoint(actor_save_path, self.global_step).wait()
-        cleanup_old_checkpoints(
-            os.path.dirname(base_output_dir),
-            self.cfg.runner.get("max_ckpt_to_keep", None),
+        actor_handle = self.actor.save_checkpoint(
+            actor_save_path, self.global_step, is_temporary=is_temporary
+        )
+        is_async = self._checkpoint_manager.wait_for_save(self.actor, actor_handle)
+        self._checkpoint_manager.register_save(
+            checkpoints_dir=os.path.dirname(base_output_dir),
+            step=self.global_step,
+            is_temporary=is_temporary,
+            async_workers=[self.actor] if is_async else (),
             keep_steps={self.global_step},
+            checkpoint_dir=base_output_dir,
         )
 
     def set_max_steps(self):

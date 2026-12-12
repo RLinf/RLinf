@@ -2602,11 +2602,12 @@ def _make_ema_model_manager(
     mgr.is_weight_offloaded = False
     mgr.is_optimizer_offloaded = False
     mgr.ema = FSDPEMA.from_config(model, cfg.optim, logger=mgr._logger)
+    mgr._checkpoint_task = None
 
     strategy = MagicMock()
     strategy.offload_param_and_grad.side_effect = lambda m, offload_grad=False: None
-    strategy.onload_param_and_grad.side_effect = (
-        lambda m, device, onload_grad=False: None
+    strategy.onload_param_and_grad.side_effect = lambda m, device, onload_grad=False: (
+        None
     )
     strategy.offload_optimizer.side_effect = lambda opt: None
     strategy.onload_optimizer.side_effect = lambda opt, device: None
@@ -2623,7 +2624,9 @@ def _make_ema_model_manager(
         if save_full_model_weights:
             sd_dir = os.path.join(save_path, "model_state_dict")
             os.makedirs(sd_dir, exist_ok=True)
-            torch.save(m.state_dict(), os.path.join(sd_dir, "full_weights.pt"))
+            torch.save(
+                m.state_dict(), os.path.join(sd_dir, kwargs["full_weights_filename"])
+            )
 
     strategy.save_checkpoint.side_effect = _fake_save_checkpoint
     strategy.load_checkpoint.side_effect = lambda *args, **kwargs: None

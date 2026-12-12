@@ -35,8 +35,12 @@ from omegaconf import DictConfig
 from rlinf.runners.embodied_runner import EmbodiedRunner
 from rlinf.scheduler import Tracer
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
-from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
-from rlinf.utils.runner_utils import check_progress, cleanup_old_checkpoints
+from rlinf.utils.runner_utils import (
+    abort_checkpoints_on_error,
+    check_progress,
+    checkpoint_resume_step,
+    is_incomplete_checkpoint,
+)
 
 if TYPE_CHECKING:
     from rlinf.workers.actor.fsdp_supermimic_policy_worker import (
@@ -148,6 +152,7 @@ class SuperMimicRunner(EmbodiedRunner):
         if reward is not None:
             raise ValueError("SuperMimic computes its rewards in the env worker.")
         super().__init__(cfg, actor=actor, rollout=rollout, env=env)
+        self._checkpoint_manager.is_complete_fn = self._is_complete_checkpoint
         self.ratio = update_ratio(cfg)
         self.k = int(cfg.algorithm.k)
         self.replay_length = int(cfg.algorithm.replay_length)
@@ -183,6 +188,13 @@ class SuperMimicRunner(EmbodiedRunner):
             "checkpoints",
         )
 
+    @staticmethod
+    def _is_complete_checkpoint(checkpoint_dir: str) -> bool:
+        """Return whether ``checkpoint_dir`` has finished writing."""
+        return not is_incomplete_checkpoint(checkpoint_dir) and os.path.isfile(
+            os.path.join(checkpoint_dir, _RUNNER_STATE)
+        )
+
     def _latest_checkpoint(self) -> str | None:
         """Newest ``global_step_<N>`` whose runner state was written last."""
         root = self._checkpoint_root()
@@ -192,7 +204,7 @@ class SuperMimicRunner(EmbodiedRunner):
             int(match.group(1))
             for name in os.listdir(root)
             if (match := re.fullmatch(r"global_step_(\d+)", name))
-            and os.path.isfile(os.path.join(root, name, _RUNNER_STATE))
+            and self._is_complete_checkpoint(os.path.join(root, name))
         ]
         return os.path.join(root, f"global_step_{max(steps)}") if steps else None
 
@@ -218,7 +230,7 @@ class SuperMimicRunner(EmbodiedRunner):
             "and RNG are restored; the replay and simulator state are not saved, "
             "so the run refills the replay before its next update."
         )
-        self.global_step = parse_global_step_from_checkpoint_path(resume_dir)
+        self.global_step = checkpoint_resume_step(resume_dir)
         self.actor.load_checkpoint(os.path.join(resume_dir, "actor")).wait()
         self.env.load_checkpoint(os.path.join(resume_dir, "env")).wait()
         with open(os.path.join(resume_dir, _RUNNER_STATE)) as file:
@@ -226,25 +238,35 @@ class SuperMimicRunner(EmbodiedRunner):
         self.anchor = state["anchor"]
         self.env_steps = int(state["env_steps"])
 
-    def _save_checkpoint(self) -> None:
+    def _save_checkpoint(self, is_temporary: bool = False) -> None:
         self.logger.info(f"Saving checkpoint at step {self.global_step}.")
         base = os.path.join(self._checkpoint_root(), f"global_step_{self.global_step}")
+        state_path = os.path.join(base, _RUNNER_STATE)
+        self._checkpoint_manager.prepare_save(
+            base,
+            is_temporary=is_temporary,
+            invalidate_files=(state_path,),
+        )
         actor_path = os.path.join(base, "actor")
         os.makedirs(actor_path, exist_ok=True)
-        actor_handle = self.actor.save_checkpoint(actor_path, self.global_step)
-        env_handle = self.env.save_checkpoint(os.path.join(base, "env"))
-        actor_handle.wait()
-        env_handle.wait()
+        actor_handle = self.actor.save_checkpoint(
+            actor_path, self.global_step, is_temporary=is_temporary
+        )
+        is_async = self._checkpoint_manager.wait_for_save(self.actor, actor_handle)
+        self.env.save_checkpoint(os.path.join(base, "env")).wait()
         state = {"anchor": self.anchor, "env_steps": self.env_steps}
-        state_path = os.path.join(base, _RUNNER_STATE)
         tmp_path = f"{state_path}.tmp"
         with open(tmp_path, "w") as file:
             json.dump(state, file, indent=2)
-        os.replace(tmp_path, state_path)
-        cleanup_old_checkpoints(
-            self._checkpoint_root(),
-            self.cfg.runner.get("max_ckpt_to_keep", None),
+        self._checkpoint_manager.register_save(
+            checkpoints_dir=self._checkpoint_root(),
+            step=self.global_step,
+            is_temporary=is_temporary,
+            async_workers=[self.actor] if is_async else (),
+            on_complete=lambda tmp=tmp_path, final=state_path: os.replace(tmp, final),
             keep_steps={self.global_step},
+            checkpoint_dir=base,
+            is_complete_fn=self._is_complete_checkpoint,
         )
 
     # -------------------------------------------------------------- training
@@ -308,6 +330,7 @@ class SuperMimicRunner(EmbodiedRunner):
         for handle in handles:
             handle.wait()
 
+    @abort_checkpoints_on_error
     def run(self) -> None:
         start_step = self.global_step
         start_time = time.time()
@@ -415,8 +438,7 @@ class SuperMimicRunner(EmbodiedRunner):
             evaluated = self._measure("eval", durations, self.evaluate)
             eval_metrics = {f"eval/{key}": value for key, value in evaluated.items()}
             self.metric_logger.log(data=eval_metrics, step=step)
-        if save_model:
-            self._save_checkpoint()
+        self._maybe_save_checkpoint(save_model)
         return eval_metrics
 
     def _log_iteration(

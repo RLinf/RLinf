@@ -28,6 +28,7 @@ from rlinf.data.datasets.dagger import (
 )
 from rlinf.data.schema.embodied_types import Trajectory
 from rlinf.data.storage.replay import TrajectoryReplayBuffer
+from rlinf.hybrid_engines.fsdp.strategy.checkpoint import ModelCheckpoint
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.scheduler import Channel, Worker
 from rlinf.utils import drq
@@ -673,45 +674,36 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         """Skip advantage computation for supervised DAgger updates."""
         return {}
 
-    def save_checkpoint(self, save_base_path, step):
-        if self.is_weight_offloaded:
-            self.load_param_and_grad(self.device)
-            self.is_weight_offloaded = False
-        if self.is_optimizer_offloaded:
-            self.load_optimizer(self.device)
-            self.is_optimizer_offloaded = False
+    def get_checkpoint_components(self) -> list[ModelCheckpoint]:
+        """Keep the shard format used by DAgger for original parameters."""
+        return [
+            ModelCheckpoint(
+                ".",
+                self.model,
+                [self.optimizer],
+                [self.lr_scheduler],
+                checkpoint_format="local_shard"
+                if self.cfg.actor.fsdp_config.use_orig_params
+                else "dcp",
+            )
+        ]
 
+    def save_checkpoint_assets(self, save_path: str) -> None:
+        """Archive online episodes or persist this rank's replay buffer."""
         if self.enable_online_lerobot:
             self._archive_pending_lerobot_episodes()
-
-        self._strategy.save_checkpoint(
-            model=self.model,
-            optimizers=[self.optimizer],
-            lr_schedulers=[self.lr_scheduler],
-            save_path=save_base_path,
-            checkpoint_format="local_shard"
-            if self.cfg.actor.fsdp_config.use_orig_params
-            else "dcp",
-        )
-        if not self.enable_online_lerobot:
-            buffer_save_path = os.path.join(
-                save_base_path, f"dagger_components/replay_buffer/rank_{self._rank}"
+        else:
+            self.replay_buffer.save_checkpoint(
+                os.path.join(
+                    save_path, f"dagger_components/replay_buffer/rank_{self._rank}"
+                )
             )
-            self.replay_buffer.save_checkpoint(buffer_save_path)
 
-    def load_checkpoint(self, load_base_path):
-        self._strategy.load_checkpoint(
-            model=self.model,
-            optimizers=[self.optimizer],
-            lr_schedulers=[self.lr_scheduler],
-            load_path=load_base_path,
-            checkpoint_format="local_shard"
-            if self.cfg.actor.fsdp_config.use_orig_params
-            else "dcp",
-        )
-
+    def load_checkpoint_state(self, load_path: str) -> None:
+        """Restore the offline replay buffer for this rank."""
         if not self.enable_online_lerobot:
-            buffer_load_path = os.path.join(
-                load_base_path, f"dagger_components/replay_buffer/rank_{self._rank}"
+            self.replay_buffer.load_checkpoint(
+                os.path.join(
+                    load_path, f"dagger_components/replay_buffer/rank_{self._rank}"
+                )
             )
-            self.replay_buffer.load_checkpoint(buffer_load_path)

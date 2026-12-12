@@ -32,6 +32,7 @@ from rlinf.config import build_config, build_transformer_config
 from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Worker
 from rlinf.utils.attention import resolve_attn_implementation
+from rlinf.utils.checkpoint import CheckpointTask
 from rlinf.utils.flops import FLOPSCalculator, ModelConfig
 from rlinf.utils.initialize import initialize_megatron, set_megatron_args
 from rlinf.utils.logging import get_logger
@@ -286,6 +287,17 @@ def _preprocess_common_state_dict(common_state_dict: dict) -> dict:
     return preprocess_common_state_dict(common_state_dict)
 
 
+class MegatronCheckpointTask(CheckpointTask):
+    """Drive Megatron's process-local distributed checkpoint queue."""
+
+    def _drain(self, blocking: bool) -> bool:
+        maybe_finalize_async_save(blocking=blocking)
+        return is_empty_async_queue()
+
+    def _release(self) -> None:
+        maybe_finalize_async_save(blocking=True, terminate=True)
+
+
 class MegatronModelManager:
     """
     Megatron Model Manager for RL training
@@ -345,7 +357,7 @@ class MegatronModelManager:
         self.is_grad_offloaded = False
         self.is_optimizer_offloaded = False
         self._cpu_staging = _CpuOffloadStaging()
-        self._async_save_in_flight = False
+        self._checkpoint_task = MegatronCheckpointTask()
 
         # Patch Megatron MoE token dispatcher if FUSCO is available and conditions are met
         self.patch_megatron_moe_dispatcher()
@@ -611,7 +623,7 @@ class MegatronModelManager:
         return model
 
     def optimizer_step(self, increment):
-        if self._async_save_in_flight and self._has_cpu_resident_optimizer():
+        if self._checkpoint_task.pending and self._has_cpu_resident_optimizer():
             self.finalize_async_checkpoint(blocking=True)
 
         success, grad_norm, num_zeros_in_grad = self.optimizer.step()
@@ -718,7 +730,7 @@ class MegatronModelManager:
         return False, False
 
     def _wait_for_in_flight_async_save(self) -> None:
-        if self._async_save_in_flight:
+        if self._checkpoint_task.pending:
             self.finalize_async_checkpoint(blocking=True)
 
     def _has_cpu_resident_optimizer(self) -> bool:
@@ -733,40 +745,22 @@ class MegatronModelManager:
         return False
 
     def poll_async_checkpoint(self) -> bool:
-        """Poll an in-flight async checkpoint save without blocking.
-
-        Returns:
-            True if no async checkpoint save is pending on any rank.
-        """
-        if not self.is_running or not self._async_save_in_flight:
-            return True
-        maybe_finalize_async_save(blocking=False)
-        done = is_empty_async_queue()
-        if done:
-            self._async_save_in_flight = False
-        return done
+        """Check whether all active ranks have finished writing."""
+        return not self.is_running or self._checkpoint_task.poll()
 
     def finalize_async_checkpoint(
         self, blocking: bool = True, terminate: bool = False
     ) -> bool:
-        """Finalize any in-flight async checkpoint save.
-
-        Args:
-            blocking: Whether to wait until every rank finishes writing.
-            terminate: Whether to shut down Megatron's async checkpoint worker.
-
-        Returns:
-            True if no async checkpoint save remains pending.
-        """
+        """Drain outstanding writes and optionally shut down the native queue."""
         if not self.is_running:
             return True
-        if not self._async_save_in_flight and not terminate:
-            return True
-        maybe_finalize_async_save(blocking=blocking, terminate=terminate)
-        done = is_empty_async_queue()
-        if done:
-            self._async_save_in_flight = False
-        return done
+        if not blocking:
+            return self.poll_async_checkpoint()
+        if terminate:
+            self._checkpoint_task.close()
+        else:
+            self._checkpoint_task.wait()
+        return True
 
     @contextmanager
     def _preserve_residency_on_gpu(
@@ -864,7 +858,7 @@ class MegatronModelManager:
             )
         is_async = bool(args.use_dist_ckpt and args.async_save)
         if is_async:
-            self._async_save_in_flight = True
+            self._checkpoint_task.pending = True
         return is_async
 
     def load_checkpoint(self, load_path):

@@ -20,14 +20,14 @@ from omegaconf.dictconfig import DictConfig
 from tqdm import tqdm
 
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
-from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
 from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.runner_utils import (
     CheckpointManager,
     EarlyStopController,
+    abort_checkpoints_on_error,
     check_progress,
-    mark_temporary_checkpoint,
+    checkpoint_resume_step,
 )
 
 if TYPE_CHECKING:
@@ -77,13 +77,11 @@ class SFTRunner:
         if resume_dir is None:
             return
 
-        self.global_step = parse_global_step_from_checkpoint_path(resume_dir)
+        self.global_step = checkpoint_resume_step(resume_dir)
         actor_checkpoint_path = os.path.join(resume_dir, "actor")
-        assert os.path.exists(actor_checkpoint_path), (
-            f"resume_dir {actor_checkpoint_path} does not exist."
-        )
         self.actor.load_checkpoint(actor_checkpoint_path).wait()
 
+    @abort_checkpoints_on_error
     def run(self) -> None:
         start_step = self.global_step
         global_pbar = tqdm(
@@ -192,7 +190,6 @@ class SFTRunner:
     def _save_checkpoint(
         self, is_best: bool = False, is_temporary: bool = False
     ) -> None:
-        self._checkpoint_manager.finalize()
         checkpoint_root = os.path.join(
             self.cfg.runner.logger.log_path,
             self.cfg.runner.logger.experiment_name,
@@ -205,16 +202,18 @@ class SFTRunner:
                 checkpoint_root,
                 f"checkpoints/global_step_{self.global_step}",
             )
-            mark_temporary_checkpoint(base_output_dir, is_temporary)
+        self._checkpoint_manager.prepare_save(
+            base_output_dir, is_temporary=is_temporary
+        )
         actor_save_path = os.path.join(base_output_dir, "actor")
         os.makedirs(actor_save_path, exist_ok=True)
-        actor_results = self.actor.save_checkpoint(
+        actor_handle = self.actor.save_checkpoint(
             actor_save_path, self.global_step, is_temporary=is_temporary
-        ).wait()
-        is_async = CheckpointManager.is_async_save_result(actor_results)
+        )
+        is_async = self._checkpoint_manager.wait_for_save(self.actor, actor_handle)
         if is_best and self.early_stop is not None:
             logger.info(
-                f"Saved best model (val_acc={self.early_stop.best_val_acc:.4f}) to {base_output_dir}"
+                f"Saving best model (val_acc={self.early_stop.best_val_acc:.4f}) to {base_output_dir}"
             )
         self._checkpoint_manager.register_save(
             checkpoints_dir=os.path.dirname(base_output_dir),
@@ -223,6 +222,7 @@ class SFTRunner:
             async_workers=[self.actor] if is_async else (),
             prune=not is_best,
             keep_steps={self.global_step},
+            checkpoint_dir=base_output_dir,
         )
 
     def set_max_steps(self) -> None:

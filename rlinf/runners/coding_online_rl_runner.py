@@ -22,14 +22,14 @@ from tqdm import tqdm
 
 from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
-from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
 from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.runner_utils import (
     CheckpointManager,
+    abort_checkpoints_on_error,
     check_progress,
-    mark_temporary_checkpoint,
+    checkpoint_resume_step,
 )
 from rlinf.utils.timers import Timer
 from rlinf.workers.actor.megatron_actor_worker import MegatronActor
@@ -132,9 +132,7 @@ class CodingOnlineRLRunner:
         # Checkpoint loading
         logging.info(f"Load from checkpoint folder: {self.cfg.runner.resume_dir}")
         # set global step
-        self.global_steps = parse_global_step_from_checkpoint_path(
-            self.cfg.runner.resume_dir
-        )
+        self.global_steps = checkpoint_resume_step(self.cfg.runner.resume_dir)
         logging.info(f"Setting global step to {self.global_steps}")
         print(f"Setting global step to {self.global_steps}")
 
@@ -179,25 +177,27 @@ class CodingOnlineRLRunner:
         return flops_metrics
 
     def _save_checkpoint(self, is_temporary: bool = False):
-        self._checkpoint_manager.finalize()
         base_output_dir = os.path.join(
             self.cfg.runner.output_dir,
             self.cfg.runner.experiment_name,
             f"checkpoints/global_step_{self.global_steps}",
         )
-        mark_temporary_checkpoint(base_output_dir, is_temporary)
+        self._checkpoint_manager.prepare_save(
+            base_output_dir, is_temporary=is_temporary
+        )
         actor_save_path = os.path.join(base_output_dir, "actor")
 
         # actor
-        actor_results = self.actor.save_checkpoint(
+        actor_handle = self.actor.save_checkpoint(
             actor_save_path, self.global_steps, is_temporary=is_temporary
-        ).wait()
-        is_async = CheckpointManager.is_async_save_result(actor_results)
+        )
+        is_async = self._checkpoint_manager.wait_for_save(self.actor, actor_handle)
         self._checkpoint_manager.register_save(
             checkpoints_dir=os.path.dirname(base_output_dir),
             step=self.global_steps,
             is_temporary=is_temporary,
             async_workers=[self.actor] if is_async else (),
+            checkpoint_dir=base_output_dir,
         )
 
     def _sync_weights(self):
@@ -211,6 +211,7 @@ class CodingOnlineRLRunner:
             self.inference.sync_model_from_actor().wait()
         self.online_router.sync_model_end()
 
+    @abort_checkpoints_on_error
     def run(self):
         global_pbar = tqdm(
             initial=0,

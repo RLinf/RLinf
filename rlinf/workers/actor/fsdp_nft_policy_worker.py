@@ -107,33 +107,19 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
                 else:
                     self.rollout_model_state_dict[key] = value
 
-    def save_checkpoint(self, save_path: str, step: int = 0) -> None:
-        """Save actor training state and the replicated NFT EMA weights."""
-        super().save_checkpoint(save_path, step)
-        if not self.rollout_model_state_dict:
-            return
+    def get_checkpoint_state(self, step: int) -> dict[str, dict]:
+        """Persist a single copy of the replicated rollout EMA."""
+        if self._rank != 0 or not self.rollout_model_state_dict:
+            return {}
+        return {
+            "nft_rollout_state.pt": {
+                key: value.detach().cpu() if torch.is_tensor(value) else value
+                for key, value in self.rollout_model_state_dict.items()
+            }
+        }
 
-        path = os.path.join(save_path, "nft_rollout_state.pt")
-        status = [None]
-        save_error = None
-        if self._rank == 0:
-            try:
-                state = {
-                    key: value.detach().cpu() if torch.is_tensor(value) else value
-                    for key, value in self.rollout_model_state_dict.items()
-                }
-                torch.save(state, path + ".tmp")
-                os.replace(path + ".tmp", path)
-            except Exception as error:
-                save_error = error
-                status[0] = f"Failed to save NFT EMA weights to '{path}': {error}"
-        torch.distributed.broadcast_object_list(status, src=0)
-        if status[0] is not None:
-            raise RuntimeError(status[0]) from save_error
-
-    def load_checkpoint(self, load_path: str) -> None:
-        """Restore actor training state and NFT EMA weights, if present."""
-        super().load_checkpoint(load_path)
+    def load_checkpoint_state(self, load_path: str) -> None:
+        """Restore the replicated rollout EMA, when present."""
         if not self.rollout_model_state_dict:
             return
 

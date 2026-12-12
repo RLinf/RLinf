@@ -29,7 +29,10 @@ from rlinf.runners.reasoning_runner import ReasoningRunner
 from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.placement import ModelParallelComponentPlacement
-from rlinf.utils.runner_utils import check_progress
+from rlinf.utils.runner_utils import (
+    abort_checkpoints_on_error,
+    check_progress,
+)
 
 if typing.TYPE_CHECKING:
     from agentlightning.adapter.triplet import TraceToTripletBase
@@ -169,6 +172,7 @@ class AgentLightningRLinfRunner(ReasoningRunner):
     def _put_batch(self, batch: dict):
         self.dataloader_channel.put(batch, async_op=True)
 
+    @abort_checkpoints_on_error
     def run(self):
         global_pbar = tqdm(
             initial=self.global_steps,

@@ -949,9 +949,11 @@ def test_reset_draws_before_the_step_is_recorded_and_keeps_the_action(monkeypatc
 
 def test_update_spans_evaluate_at_each_boundary_and_sum_their_times(monkeypatch):
     from rlinf.scheduler import Tracer
+    from rlinf.utils.runner_utils import CheckpointManager
 
     monkeypatch.setattr(Tracer, "_unavailable", True)
     runner = object.__new__(SuperMimicRunner)
+    runner._checkpoint_manager = CheckpointManager()
     runner.global_step, runner.max_steps = 8, 100
     runner.cfg = SimpleNamespace(
         runner=SimpleNamespace(val_check_interval=10, save_interval=-1)

@@ -32,9 +32,11 @@ from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.runner_utils import (
     CheckpointManager,
+    abort_checkpoints_on_error,
     check_progress,
+    checkpoint_resume_step,
+    is_incomplete_checkpoint,
     local_mkdir_safe,
-    mark_temporary_checkpoint,
 )
 from rlinf.utils.timers import Timer
 
@@ -147,6 +149,7 @@ class ReasoningRunner:
         self._checkpoint_manager = CheckpointManager(
             max_ckpt_to_keep=self.cfg.runner.get("max_ckpt_to_keep", None),
             enable_per_step_save=self.cfg.runner.get("enable_per_step_save", False),
+            is_complete_fn=self._is_complete_checkpoint,
         )
 
         # Build dataloader and compute `max_steps`
@@ -274,9 +277,7 @@ class ReasoningRunner:
         # Resume from checkpoint
         logging.info(f"Load from checkpoint folder: {self.cfg.runner.resume_dir}")
         # set global step
-        self.global_steps = parse_global_step_from_checkpoint_path(
-            self.cfg.runner.resume_dir
-        )
+        self.global_steps = checkpoint_resume_step(self.cfg.runner.resume_dir)
         logging.info(f"Setting global step to {self.global_steps}")
 
         actor_checkpoint_path = os.path.join(self.cfg.runner.resume_dir, "actor")
@@ -374,10 +375,12 @@ class ReasoningRunner:
     def _is_complete_checkpoint(self, checkpoint_dir: str) -> bool:
         """Return whether a ``global_step_<N>`` directory finished writing.
 
-        ``_save_checkpoint`` writes the actor, then the optional critic, and
-        publishes the dataloader state last with an atomic rename, so the
-        presence of ``data/data.pt`` marks the whole checkpoint as complete.
+        ``_save_checkpoint`` marks the directory in progress before writing,
+        writes the actor and optional critic, and publishes ``data/data.pt``
+        atomically on commit.
         """
+        if is_incomplete_checkpoint(checkpoint_dir):
+            return False
         if not os.path.isdir(os.path.join(checkpoint_dir, "actor")):
             return False
         if self.critic is not None and not os.path.isdir(
@@ -393,30 +396,34 @@ class ReasoningRunner:
         )
 
     def _save_checkpoint(self, is_temporary: bool = False):
-        self._checkpoint_manager.finalize()
         base_output_dir = os.path.join(
             self.cfg.runner.output_dir,
             self.cfg.runner.experiment_name,
             f"checkpoints/global_step_{self.global_steps}",
         )
-        mark_temporary_checkpoint(base_output_dir, is_temporary)
+        dataloader_local_path = os.path.join(base_output_dir, "data", "data.pt")
+        self._checkpoint_manager.prepare_save(
+            base_output_dir,
+            is_temporary=is_temporary,
+            invalidate_files=(dataloader_local_path,),
+        )
 
         async_workers = []
         # actor
         actor_save_path = os.path.join(base_output_dir, "actor")
-        actor_results = self.actor.save_checkpoint(
+        actor_handle = self.actor.save_checkpoint(
             actor_save_path, self.global_steps, is_temporary=is_temporary
-        ).wait()
-        if CheckpointManager.is_async_save_result(actor_results):
+        )
+        if self._checkpoint_manager.wait_for_save(self.actor, actor_handle):
             async_workers.append(self.actor)
 
         # critic
         if self.critic:
             critic_save_path = os.path.join(base_output_dir, "critic")
-            critic_results = self.critic.save_checkpoint(
+            critic_handle = self.critic.save_checkpoint(
                 critic_save_path, self.global_steps, is_temporary=is_temporary
-            ).wait()
-            if CheckpointManager.is_async_save_result(critic_results):
+            )
+            if self._checkpoint_manager.wait_for_save(self.critic, critic_handle):
                 async_workers.append(self.critic)
 
         # data
@@ -442,6 +449,8 @@ class ReasoningRunner:
             on_complete=lambda tmp=dataloader_tmp_path, final=dataloader_local_path: (
                 os.replace(tmp, final)
             ),
+            checkpoint_dir=base_output_dir,
+            is_complete_fn=self._is_complete_checkpoint,
         )
 
     def _set_max_steps(self):
@@ -499,6 +508,7 @@ class ReasoningRunner:
         if hasattr(self.rollout, "stop"):
             self.rollout.stop().wait()
 
+    @abort_checkpoints_on_error
     def run(self):
         epoch_iter = range(self.epoch, self.cfg.runner.max_epochs)
         if len(epoch_iter) <= 0:

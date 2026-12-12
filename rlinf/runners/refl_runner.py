@@ -15,11 +15,13 @@
 import time
 
 from rlinf.runners.embodied_runner import EmbodiedRunner
+from rlinf.utils.runner_utils import abort_checkpoints_on_error
 
 
 class ReFLRunner(EmbodiedRunner):
     """Sample and update ReFL batches; rollout and env workers serve evaluation."""
 
+    @abort_checkpoints_on_error
     def run(self) -> None:
         start_step = self.global_step
         start_time = time.time()

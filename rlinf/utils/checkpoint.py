@@ -14,6 +14,7 @@
 
 import os
 import re
+from abc import ABC, abstractmethod
 
 
 def parse_global_step_from_checkpoint_path(
@@ -38,3 +39,49 @@ def parse_global_step_from_checkpoint_path(
             f"but got {os.fspath(checkpoint_path)!r}."
         )
     return int(match.group(1))
+
+
+class CheckpointTask(ABC):
+    """Own one backend queue. Every waiter sees a failed write."""
+
+    def __init__(self) -> None:
+        self.pending = False
+        self._error: BaseException | None = None
+
+    def poll(self) -> bool:
+        """Return whether all submitted writes succeeded, raising any write error."""
+        return self._finish(blocking=False)
+
+    def wait(self) -> None:
+        """Wait for all writes before mutating their buffers or starting another save."""
+        self._finish(blocking=True)
+
+    def _finish(self, blocking: bool) -> bool:
+        if self._error is not None:
+            raise self._error
+        if not self.pending:
+            return True
+        try:
+            self.pending = not self._drain(blocking)
+            if blocking and self.pending:
+                raise RuntimeError(
+                    "Checkpoint writes still pending after a blocking wait."
+                )
+        except BaseException as exc:
+            self._error = exc
+            self.pending = False
+            raise
+        return not self.pending
+
+    def close(self) -> None:
+        """Drain pending work and release resources even when a write fails."""
+        try:
+            self.wait()
+        finally:
+            self._release()
+
+    @abstractmethod
+    def _drain(self, blocking: bool) -> bool: ...
+
+    @abstractmethod
+    def _release(self) -> None: ...

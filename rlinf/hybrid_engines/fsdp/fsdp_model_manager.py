@@ -14,7 +14,9 @@
 
 import os
 import warnings
-from typing import ContextManager, Optional, Union
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from typing import Any, ContextManager, Optional, Union
 
 import torch
 import torch.nn as nn
@@ -47,7 +49,13 @@ from rlinf.hybrid_engines.fsdp.optim import (
     validate_adam_mixed_precision,
 )
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
+from rlinf.hybrid_engines.fsdp.strategy.checkpoint import (
+    CheckpointWriter,
+    FSDPCheckpointTask,
+    ModelCheckpoint,
+)
 from rlinf.hybrid_engines.fsdp.utils import (
+    FSDPVersion,
     create_device_mesh,
     get_lr_scheduler,
     gradient_reduction_group,
@@ -143,6 +151,15 @@ class FSDPModelManager:
 
         self.param_names_need_sync: list[str] = None
         self.ema: Optional[FSDPEMA] = None
+
+        self._checkpoint_task = (
+            FSDPCheckpointTask(
+                pin_memory=cfg.fsdp_config.get("async_save_pinned_memory", True),
+                thread_count=cfg.fsdp_config.get("async_save_thread_count", 1),
+            )
+            if cfg.fsdp_config.get("async_save", False)
+            else None
+        )
 
     def _create_amp_context(self) -> ContextManager:
         """
@@ -390,85 +407,178 @@ class FSDPModelManager:
             full_state_dict,
         )
 
+    def get_checkpoint_components(self) -> list[ModelCheckpoint]:
+        """Declare model bundles in the same order on all ranks for save and restore.
+
+        Each path is relative to the worker checkpoint. The root bundle uses the
+        manager's offload policy and, when configured, its EMA weights.
+        """
+        return [ModelCheckpoint(".", self.model, self.optimizer, self.lr_scheduler)]
+
+    def get_checkpoint_state(self, step: int) -> dict[str, dict[str, Any]]:
+        """Return extra state dictionaries keyed by relative file name for this rank.
+
+        Only the owning rank should return a shared file. Restore these files in
+        load_checkpoint_state, including any compatibility with older checkpoints.
+        """
+        return {}
+
+    def save_checkpoint_assets(self, save_path: str) -> None:
+        """Save worker-owned assets with custom formats, such as replay buffers."""
+
+    def load_checkpoint_state(self, load_path: str) -> None:
+        """Restore auxiliary files and assets after restoring all model bundles."""
+
+    def _checkpoint_components(self) -> dict[str, ModelCheckpoint]:
+        components = {}
+        for component in self.get_checkpoint_components():
+            path = os.path.normpath(component.path)
+            if (
+                os.path.isabs(path)
+                or path == ".."
+                or path.startswith(".." + os.sep)
+                or path in components
+            ):
+                raise ValueError(
+                    f"Expected a unique relative checkpoint directory, got {component.path!r}."
+                )
+            if component.checkpoint_format not in ("dcp", "local_shard"):
+                raise ValueError(
+                    f"Expected dcp or local_shard, got {component.checkpoint_format!r}."
+                )
+            components[path] = component
+        return components
+
     def load_checkpoint(self, load_path: str) -> None:
-        """
-        Load checkpoint from local path.
+        """Restore the same model bundles and auxiliary state used for saving."""
+        self.finalize_async_checkpoint(blocking=True)
+        components = self._checkpoint_components()
+        if "." in components:
+            if self.is_weight_offloaded:
+                self.load_param_and_grad(self.device)
+            if self.is_optimizer_offloaded:
+                self.load_optimizer(self.device)
 
-        Args:
-            load_path: the directory to load checkpoint.
-        """
-        if self.is_weight_offloaded:
-            self.load_param_and_grad(self.device)
-            self.is_weight_offloaded = False
-        if self.is_optimizer_offloaded:
-            self.load_optimizer(self.device)
-            self.is_optimizer_offloaded = False
-
-        self._strategy.load_checkpoint(
-            self.model, self.optimizer, self.lr_scheduler, load_path
-        )
-        if self.ema is not None:
-            self.ema.load_checkpoint(self.model, load_path)
+        for name, component in components.items():
+            path = os.path.normpath(os.path.join(load_path, name))
+            self._strategy.load_checkpoint(
+                component.model,
+                component.optimizers,
+                component.lr_schedulers,
+                path,
+                checkpoint_format=component.checkpoint_format,
+            )
+            if name == "." and self.ema is not None:
+                self.ema.load_checkpoint(component.model, path)
+        self.load_checkpoint_state(load_path)
 
     def poll_async_checkpoint(self) -> bool:
-        """Return True because FSDP checkpoints finish synchronously."""
-        return True
+        """Report completion or raise the background write error."""
+        return self._checkpoint_task is None or self._checkpoint_task.poll()
 
     def finalize_async_checkpoint(
         self, blocking: bool = True, terminate: bool = False
     ) -> bool:
-        """Return True because FSDP checkpoints finish synchronously."""
+        """Drain writes before reusing storage, optionally releasing the writer."""
+        if not blocking:
+            return self.poll_async_checkpoint()
+        if self._checkpoint_task is not None:
+            if terminate:
+                self._checkpoint_task.close()
+            else:
+                self._checkpoint_task.wait()
         return True
+
+    @contextmanager
+    def _checkpoint_writer(
+        self, save_path: str, primary: ModelCheckpoint | None, export: bool
+    ) -> Iterator[CheckpointWriter]:
+        """Temporarily onload the primary bundle only when its format requires it."""
+        task = self._checkpoint_task
+        if task is not None:
+            task.start()
+        with ExitStack() as stack:
+            zero_weights = zero_optimizer = False
+            if primary is not None:
+                if self.is_weight_offloaded and (
+                    task is None
+                    or (export and primary.export_full_weights)
+                    or self._strategy.get_fsdp_version() != FSDPVersion.FSDP2
+                ):
+                    self.load_param_and_grad(self.device)
+                    stack.callback(self.offload_param_and_grad)
+                if self.is_optimizer_offloaded and task is None:
+                    self.load_optimizer(self.device)
+                    stack.callback(self.offload_optimizer)
+                # Onload must replace the CPU storage before the next update.
+                if (
+                    task is not None
+                    and self.device != torch.device("cpu")
+                    and not self._cfg.fsdp_config.get("cpu_offload", False)
+                ):
+                    zero_weights = self.is_weight_offloaded and self.ema is None
+                    zero_optimizer = self.is_optimizer_offloaded
+            yield CheckpointWriter(
+                save_path,
+                task,
+                zero_copy_weights=zero_weights,
+                zero_copy_optimizer=zero_optimizer,
+            )
 
     def save_checkpoint(
         self, save_path: str, step: int = 0, is_temporary: bool = False
     ) -> bool:
-        """
-        Save checkpoint to local path.
-        Every rank will save its own model and optim shard.
-
-        Args:
-            save_path: the directory to save checkpoint.
-            step: current training step.
-            is_temporary: whether this checkpoint is a temporary per-step save
-                (skips exporting full unsharded weights).
-
-        Returns:
-            False because FSDP checkpoints complete synchronously.
-        """
-        restore_weight_offload = self.is_weight_offloaded
-        restore_optimizer_offload = self.is_optimizer_offloaded
-
-        if restore_weight_offload:
-            self.load_param_and_grad(self.device)
-        if restore_optimizer_offload:
-            self.load_optimizer(self.device)
-
+        """Capture all components and return whether the worker has pending writes."""
+        self.finalize_async_checkpoint(blocking=True)
+        components = self._checkpoint_components()
+        primary = components.get(".")
+        export = (
+            self._cfg.fsdp_config.get("save_full_model_weights", True)
+            and not is_temporary
+        )
+        os.makedirs(save_path, exist_ok=True)
         try:
-            save_full_model_weights = (
-                self._cfg.fsdp_config.get("save_full_model_weights", True)
-                and not is_temporary
-            )
-            self._strategy.save_checkpoint(
-                self.model,
-                self.optimizer,
-                self.lr_scheduler,
-                save_path,
-                save_full_model_weights=save_full_model_weights,
-            )
-            if self.ema is not None:
-                self.ema.save_checkpoint(
-                    self.model,
-                    self._strategy,
-                    save_path,
-                    save_full_model_weights=save_full_model_weights,
+            with self._checkpoint_writer(save_path, primary, export) as writer:
+                for name, component in components.items():
+                    path = os.path.normpath(os.path.join(save_path, name))
+                    with_ema = (
+                        component is primary
+                        and self.ema is not None
+                        and bool(self.ema.params)
+                    )
+                    full = export and component.export_full_weights
+                    self._strategy.save_checkpoint(
+                        component.model,
+                        component.optimizers,
+                        component.lr_schedulers,
+                        path,
+                        save_full_model_weights=full,
+                        checkpoint_format=component.checkpoint_format,
+                        writer=writer,
+                        full_weights_filename="raw_full_weights.pt"
+                        if with_ema
+                        else "full_weights.pt",
+                    )
+                    if with_ema:
+                        self.ema.save_checkpoint(
+                            component.model,
+                            self._strategy,
+                            path,
+                            save_full_model_weights=full,
+                            writer=writer,
+                        )
+                for filename, state in self.get_checkpoint_state(step).items():
+                    writer.write_extra(state, os.path.join(save_path, filename))
+            self.save_checkpoint_assets(save_path)
+        except BaseException:
+            try:
+                self.finalize_async_checkpoint(blocking=True, terminate=True)
+            except BaseException:
+                get_logger().exception(
+                    "Failed to close the checkpoint writer after a save error."
                 )
-        finally:
-            if restore_weight_offload:
-                self.offload_param_and_grad()
-            if restore_optimizer_offload:
-                self.offload_optimizer()
-        return False
+            raise
+        return self._checkpoint_task is not None and self._checkpoint_task.pending
 
     def offload_param_and_grad(self, offload_grad: bool = False) -> None:
         """

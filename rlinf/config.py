@@ -794,6 +794,32 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         cfg.fsdp_config.enable_gradient_accumulation = cfg.fsdp_config.get(
             "enable_gradient_accumulation", False
         )
+        cfg.fsdp_config.async_save = cfg.fsdp_config.get("async_save", False)
+        if not isinstance(cfg.fsdp_config.async_save, bool):
+            raise ValueError(
+                "fsdp_config.async_save must be a boolean, "
+                f"got {cfg.fsdp_config.async_save!r}."
+            )
+        cfg.fsdp_config.async_save_pinned_memory = cfg.fsdp_config.get(
+            "async_save_pinned_memory", True
+        )
+        if not isinstance(cfg.fsdp_config.async_save_pinned_memory, bool):
+            raise ValueError(
+                "fsdp_config.async_save_pinned_memory must be a boolean, "
+                f"got {cfg.fsdp_config.async_save_pinned_memory!r}."
+            )
+        cfg.fsdp_config.async_save_thread_count = cfg.fsdp_config.get(
+            "async_save_thread_count", 1
+        )
+        if (
+            not isinstance(cfg.fsdp_config.async_save_thread_count, int)
+            or isinstance(cfg.fsdp_config.async_save_thread_count, bool)
+            or cfg.fsdp_config.async_save_thread_count < 1
+        ):
+            raise ValueError(
+                "fsdp_config.async_save_thread_count must be an integer >= 1, "
+                f"got {cfg.fsdp_config.async_save_thread_count!r}."
+            )
 
         assert cfg.fsdp_config.backward_prefetch in [
             None,
