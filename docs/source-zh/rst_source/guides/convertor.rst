@@ -26,21 +26,19 @@ FSDP checkpoint 文件结构如下：
    └── global_step_20/
        └── …
 
-RLinf 在保存 checkpoint 时会同时保存一份完整的模型权重，例如 ``global_step_10/actor/model_state_dict/full_weights.pt``。该 pt 文件可直接用于评估 checkpoint（将 ``runner.ckpt_path`` 设为该文件路径），或继续转换为 safetensors 格式。
+如果 checkpoint 中有 ``actor/model_state_dict/full_weights.pt``\ ，可以把 ``runner.ckpt_path`` 设为这个文件的路径来评估模型，也可以将它转换为 safetensors 格式。开启 EMA 后，这个文件保存的是平均权重。原始权重的位置和导出设置见 :doc:`resume`\ 。
 
+从 DCP 分片提取权重
+~~~~~~~~~~~~~~~~~~~~~
 
-distcp 格式转换到 pt 格式
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+如果没有导出完整权重，可以从训练用的 ``dcp_checkpoint/`` 分片中提取原始模型权重。此命令不支持 ``local_shard`` 文件或 EMA 分片。
 
-如果使用最新代码保存 checkpoint，目录中已包含 ``model_state_dict/full_weights.pt`` 文件，可跳过此步骤。如需将已保存的 ``.distcp`` 文件转换为 ``.pt`` 格式，或旧版本代码仅保存了 ``.distcp`` 文件，可先运行 DCP 转 PT 脚本将 ``.distcp`` 转换为 ``.pt``，再执行后续操作。
+在仓库根目录运行以下命令。将 ``DCP_PATH`` 换成训练分片目录，将 ``OUTPUT_PATH`` 换成目标 ``.pt`` 文件路径。
 
 .. code-block:: bash
 
-   python convert_dcp_to_pt.py [-h] --dcp_path DCP_PATH --output_path OUTPUT_PATH
-
-
-其中 ``DCP_PATH`` 是包含 DCP 文件的目录，``OUTPUT_PATH`` 是保存转换后模型 State Dict 文件的路径。
-
+   python rlinf/utils/ckpt_convertor/fsdp_convertor/convert_dcp_to_pt.py \
+       --dcp_path DCP_PATH --output_path OUTPUT_PATH
 
 
 pt 格式转换到 safetensors 格式

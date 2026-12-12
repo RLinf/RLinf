@@ -26,24 +26,19 @@ The FSDP checkpoint file structure is as follows:
    └── global_step_20/
        └── …
 
-RLinf saves a complete copy of model weights when saving checkpoints, such as ``global_step_10/actor/model_state_dict/full_weights.pt``.
-This pt file can be used to evaluate checkpoints (set ``runner.ckpt_path`` to this file path), or continue converting to safetensors format.
+If the checkpoint includes ``actor/model_state_dict/full_weights.pt``, set ``runner.ckpt_path`` to that file for evaluation or convert it to safetensors. With EMA enabled, this file contains the averaged weights. See :doc:`resume` for the live weights and export settings.
 
+Convert DCP Shards to a Weight File
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Converting distcp Format to pt Format
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+If the full export is missing, you can extract the live model weights from the training DCP shards. This command reads ``dcp_checkpoint/``. It does not accept rank-local files or EMA shards.
 
-If you are using the latest code to save checkpoints, the ``model_state_dict/full_weights.pt`` file has already been saved, and you can skip this step.
-If you still want to convert the saved ``.distcp`` files to ``.pt`` format, or if you are using older code that only saved ``.distcp`` format files, you can use ``RLinf/rlinf/utils/ckpt_convertor/fsdp_convertor/convert_dcp_to_pt.py``
-to first convert ``.distcp`` to ``.pt`` format, then proceed with subsequent operations.
+From the repository root, replace ``DCP_PATH`` with the training shard directory and ``OUTPUT_PATH`` with the destination ``.pt`` file.
 
 .. code-block:: bash
 
-   python convert_dcp_to_pt.py [-h] --dcp_path DCP_PATH --output_path OUTPUT_PATH
-
-
-Where ``DCP_PATH`` is the directory containing DCP files, and ``OUTPUT_PATH`` is the path to save the converted model State Dict file.
-
+   python rlinf/utils/ckpt_convertor/fsdp_convertor/convert_dcp_to_pt.py \
+       --dcp_path DCP_PATH --output_path OUTPUT_PATH
 
 
 Converting pt Format to safetensors Format
