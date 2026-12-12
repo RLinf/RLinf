@@ -35,7 +35,7 @@ from ..connection import (
 )
 from ..placement import NodePlacementStrategy
 from ..trace import emit_scheduler_trace
-from ..worker import Worker, WorkerGroup
+from ..worker import Worker, WorkerAddress, WorkerGroup
 from .hooks import ChannelContext
 
 if TYPE_CHECKING:
@@ -739,6 +739,45 @@ class Channel:
 
         send_work.add_done_callback(_record)
 
+    def _abort_send_on_put_error(
+        self,
+        work: AsyncChannelWork,
+        current_send_work: list[Optional[AsyncWork]],
+        target_rank: int,
+    ) -> None:
+        """Unblock an orphaned P2P send if ChannelWorker.put rejects before recv()."""
+        worker = self._current_worker
+        if worker is None:
+            return
+        channel_addr = WorkerAddress(self._channel_name, target_rank)
+
+        def _on_put_done(done_work: AsyncChannelWork) -> None:
+            try:
+                done_work.wait()
+                return
+            except asyncio.QueueFull:
+                # ChannelWorker.put raises QueueFull only after recv() finishes,
+                # so the P2P send was already consumed on a healthy link.
+                return
+            except Exception as exc:
+                err = exc
+            send_work = current_send_work[0]
+            if send_work is None or send_work.done():
+                return
+            send_work._fail_done(err)
+            collective = worker._collective
+            workers = sorted(
+                [worker.worker_address, channel_addr], key=lambda addr: addr.get_name()
+            )
+            group_name = collective._get_group_name(workers)
+            group = collective._name_group_map.get(group_name)
+            if group is not None:
+                group.abort_local(
+                    reason=f"channel put to {channel_addr.get_name()} failed: {err}"
+                )
+
+        work.add_done_callback(_on_put_done)
+
     def fence_sender(self, src_addr: Any, min_valid_generation: int) -> None:
         """Advance the minimum valid generation accepted from ``src_addr`` on all channel ranks."""
         if self._local_channel is not None:
@@ -825,6 +864,9 @@ class Channel:
             )
             current_send_work[0] = send_work
             self._fail_put_on_send_error(async_channel_work, send_work)
+            self._abort_send_on_put_error(
+                async_channel_work, current_send_work, target_rank
+            )
 
             if async_op:
                 return async_channel_work
@@ -912,6 +954,9 @@ class Channel:
             )
             current_send_work[0] = send_work
             self._fail_put_on_send_error(async_channel_work, send_work)
+            self._abort_send_on_put_error(
+                async_channel_work, current_send_work, target_rank
+            )
             try:
                 async_channel_work.wait()
             except asyncio.QueueFull:

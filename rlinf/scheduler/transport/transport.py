@@ -241,6 +241,29 @@ class Transport:
                 f"Invalid channel_id {channel_id}; expected [0, {self._num_channels - 1}]."
             )
 
+    def sync_and_check_abort(self, device: torch.device) -> None:
+        """Synchronize the accelerator stream once and raise if aborted out-of-band.
+
+        ``ProcessGroupNCCL`` returns ``work=None`` for ``asyncOp=False`` and only
+        enqueues a stream op without blocking the host CPU. Synchronizing once per
+        logical transfer preserves multi-tensor CCL pipelining while catching
+        out-of-band ``pg.abort()`` before returning to callers.
+        """
+        if device.type != "cpu" and not self._no_accel_ccl:
+            try:
+                AccelPlane.sync_current_stream(device)
+            except TransportError:
+                raise
+            except Exception as error:
+                self.abort(reason=f"stream synchronize failed: {error}")
+                raise TransportError(
+                    f"Transport {self._group_name} stream synchronize failed: {error}"
+                ) from error
+        if self._aborted:
+            raise TransportError(
+                f"Transport {self._group_name} was aborted during transfer: {self._abort_reason}"
+            )
+
     def send_bytes(
         self,
         data: bytes | bytearray | memoryview,

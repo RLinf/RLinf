@@ -22,7 +22,7 @@ import uuid
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Generic, NamedTuple, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Generic, NamedTuple, Optional, TypeVar
 
 import numpy as np
 import ray
@@ -169,6 +169,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         self._inflight_results: dict[str, "WorkerGroupFuncResult"] = {}
         self._recovery_condition = threading.Condition()
         self._recovering_ranks: set[int] = set()
+        self._scaling_ranks: set[int] = set()
         self._pending_recovery_ranks: set[int] = set()
         self._cancelled_recovery_ranks: set[int] = set()
         self._is_shut_down = False
@@ -184,6 +185,7 @@ class WorkerGroup(Generic[WorkerClsType]):
             "_http_server_thread",
             "_inflight_results",
             "_recovering_ranks",
+            "_scaling_ranks",
             "_pending_recovery_ranks",
             "_cancelled_recovery_ranks",
             "_is_shut_down",
@@ -201,6 +203,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         self._http_server_thread = None
         self._inflight_results = {}
         self._recovering_ranks = set()
+        self._scaling_ranks = set()
         self._pending_recovery_ranks = set()
         self._cancelled_recovery_ranks = set()
         self._is_shut_down = False
@@ -256,6 +259,52 @@ class WorkerGroup(Generic[WorkerClsType]):
             eligible = [r for r in ranks if r not in self._cancelled_recovery_ranks]
             self._pending_recovery_ranks.update(eligible)
 
+    def _snapshot_scaling_ranks(self) -> set[int]:
+        """Return ranks currently owned by an active scaling or recovery-eviction step."""
+        with self._recovery_condition:
+            return set(self._scaling_ranks)
+
+    def _evict_failed_worker_for_recovery(
+        self,
+        rank: int,
+        failed_worker: Any,
+        on_evicted: Callable[[], bool],
+    ) -> bool:
+        """Evict ``failed_worker`` atomically with ``on_evicted`` under ``_membership_lock``."""
+        while True:
+            with self._recovery_condition:
+                while not self._is_shut_down and rank in (
+                    self._recovering_ranks | self._scaling_ranks
+                ):
+                    self._recovery_condition.wait(timeout=0.1)
+            with self._membership_lock:
+                with self._recovery_condition:
+                    if self._is_shut_down:
+                        on_evicted()
+                        return False
+                    if rank in (self._recovering_ranks | self._scaling_ranks):
+                        continue
+                    self._scaling_ranks.add(rank)
+                try:
+                    scale_down_kwargs = (
+                        {"expected_workers": {rank: failed_worker}}
+                        if failed_worker is not None
+                        else {}
+                    )
+                    self._scale_down_if_active(
+                        [rank],
+                        force=True,
+                        **scale_down_kwargs,
+                    )
+                    should_trigger = on_evicted()
+                    if should_trigger:
+                        self._mark_ranks_pending_recovery([rank])
+                    return should_trigger
+                finally:
+                    with self._recovery_condition:
+                        self._scaling_ranks.discard(rank)
+                        self._recovery_condition.notify_all()
+
     def _clear_pending_recovery_ranks(self, ranks: list[int]) -> None:
         """Clear ranks once they are recovered or terminally failed."""
         with self._recovery_condition:
@@ -277,8 +326,8 @@ class WorkerGroup(Generic[WorkerClsType]):
             while rank_set & self._recovering_ranks:
                 self._recovery_condition.wait(timeout=0.1)
             self._pending_recovery_ranks.difference_update(rank_set)
-        for result in self._snapshot_inflight_results():
-            result._mark_ranks_terminal_forced(sorted(rank_set))
+            for result in self._snapshot_inflight_results():
+                result._mark_ranks_terminal_forced(sorted(rank_set))
         return cancelled_pending
 
     def _recover_inflight_ranks(self, ranks: list[int]) -> bool:
@@ -287,81 +336,113 @@ class WorkerGroup(Generic[WorkerClsType]):
         if not requested_ranks:
             return False
 
+        shut_down_abort = False
         with self._recovery_condition:
-            if self._is_shut_down:
-                self._pending_recovery_ranks.difference_update(requested_ranks)
-                return False
-            # Only one recovery attempt should actively own a rank at a time.
-            while set(requested_ranks) & self._recovering_ranks:
+            # Always wait for any in-flight recovery or scaling cycle owning
+            # requested_ranks to finish before acting (including on shutdown) so
+            # we never mark ranks terminal mid-replay fan-out (AR-3).
+            while set(requested_ranks) & (self._recovering_ranks | self._scaling_ranks):
                 self._recovery_condition.wait(timeout=0.1)
             if self._is_shut_down:
                 self._pending_recovery_ranks.difference_update(requested_ranks)
-                return False
+                shut_down_abort = True
+            else:
+                inflight_results = self._snapshot_inflight_results()
+                cancelled = [
+                    r for r in requested_ranks if r in self._cancelled_recovery_ranks
+                ]
+                if cancelled:
+                    self._pending_recovery_ranks.difference_update(cancelled)
+                    for result in inflight_results:
+                        result._mark_ranks_terminal_forced(cancelled)
 
-            inflight_results = self._snapshot_inflight_results()
-            cancelled = [
-                r for r in requested_ranks if r in self._cancelled_recovery_ranks
-            ]
-            if cancelled:
-                self._pending_recovery_ranks.difference_update(cancelled)
-                for result in inflight_results:
-                    result._mark_ranks_terminal_forced(cancelled)
+                # Recover a rank while *any* inflight call still needs it.
+                needed_ranks = [
+                    rank
+                    for rank in requested_ranks
+                    if rank not in self._cancelled_recovery_ranks
+                    and any(
+                        result._still_needs_recovery(rank)
+                        for result in inflight_results
+                    )
+                ]
+                unneeded = set(requested_ranks) - set(needed_ranks)
+                if unneeded:
+                    self._pending_recovery_ranks.difference_update(unneeded)
+                if not needed_ranks:
+                    return True
 
-            # Recover a rank while *any* inflight call still needs it.
-            needed_ranks = [
-                rank
-                for rank in requested_ranks
-                if rank not in self._cancelled_recovery_ranks
-                and any(
-                    result._still_needs_recovery(rank) for result in inflight_results
+                recoverable_ranks = [
+                    rank
+                    for rank in needed_ranks
+                    if any(
+                        result._still_needs_recovery(rank)
+                        and result._can_attempt_recovery(rank)
+                        for result in inflight_results
+                    )
+                ]
+                exhausted_ranks = [
+                    rank for rank in needed_ranks if rank not in recoverable_ranks
+                ]
+                if exhausted_ranks:
+                    for result in inflight_results:
+                        result._mark_ranks_terminal_if_exhausted(exhausted_ranks)
+                    self._pending_recovery_ranks.difference_update(exhausted_ranks)
+                if not recoverable_ranks:
+                    return False
+
+                self._pending_recovery_ranks.update(recoverable_ranks)
+                self._recovering_ranks.update(recoverable_ranks)
+                emit_scheduler_trace(
+                    "ar_recovery_start",
+                    group_name=self._worker_group_name,
+                    ranks=list(recoverable_ranks),
                 )
-            ]
-            unneeded = set(requested_ranks) - set(needed_ranks)
-            if unneeded:
-                self._pending_recovery_ranks.difference_update(unneeded)
-            if not needed_ranks:
-                return True
+        if shut_down_abort:
+            for result in self._snapshot_inflight_results():
+                result._mark_ranks_terminal_forced(requested_ranks)
+            return False
 
-            recoverable_ranks = [
-                rank
-                for rank in needed_ranks
-                if any(
-                    result._can_attempt_recovery(rank) for result in inflight_results
-                )
-            ]
-            exhausted_ranks = [
-                rank for rank in needed_ranks if rank not in recoverable_ranks
-            ]
-            if exhausted_ranks:
-                for result in inflight_results:
-                    result._mark_ranks_terminal_if_exhausted(exhausted_ranks)
-                self._pending_recovery_ranks.difference_update(exhausted_ranks)
-            if not recoverable_ranks:
-                return False
-
-            self._pending_recovery_ranks.update(recoverable_ranks)
-            self._recovering_ranks.update(recoverable_ranks)
-            emit_scheduler_trace(
-                "ar_recovery_start",
-                group_name=self._worker_group_name,
-                ranks=list(recoverable_ranks),
-            )
+        with self._membership_lock:
+            active_now = set(self._active_ranks())
+        already_active_ranks = [r for r in recoverable_ranks if r in active_now]
+        ranks_to_relaunch = [r for r in recoverable_ranks if r not in active_now]
 
         inflight_results = self._snapshot_inflight_results()
         for result in inflight_results:
-            # Spend restart budget once per call before the shared relaunch happens.
-            result._begin_recovery_attempt(recoverable_ranks)
+            # Spend restart budget only for ranks that actually need relaunching;
+            # ranks already active (e.g. a call missed a prior replay fan-out)
+            # are marked waiting for replay without charging a restart.
+            if ranks_to_relaunch:
+                result._begin_recovery_attempt(ranks_to_relaunch, charge_restart=True)
+            if already_active_ranks:
+                result._begin_recovery_attempt(
+                    already_active_ranks, charge_restart=False
+                )
 
         recovered_ranks: list[int] = []
         try:
             recovered_ranks = self._recover_failed_workers(recoverable_ranks)
             self._clear_pending_recovery_ranks(recovered_ranks)
+            with self._recovery_condition:
+                cancelled_recovered = [
+                    r for r in recovered_ranks if r in self._cancelled_recovery_ranks
+                ]
+                replayable_recovered = [
+                    r
+                    for r in recovered_ranks
+                    if r not in self._cancelled_recovery_ranks
+                ]
             replay_results = self._snapshot_inflight_results()
             for result in replay_results:
-                # Fan the recovered ranks back out to every inflight logical call.
-                result._schedule_replay_on_recovered_ranks(recovered_ranks)
+                # Fan the recovered ranks back out to every inflight logical call,
+                # skipping ranks cancelled by a concurrent scale_down during launch.
+                if cancelled_recovered:
+                    result._mark_ranks_terminal_forced(cancelled_recovered)
+                if replayable_recovered:
+                    result._schedule_replay_on_recovered_ranks(replayable_recovered)
                 result._mark_ranks_terminal_if_exhausted(recoverable_ranks)
-            return bool(recovered_ranks)
+            return bool(replayable_recovered)
         finally:
             unrecovered = sorted(set(recoverable_ranks) - set(recovered_ranks))
             inflight_after = self._snapshot_inflight_results()
@@ -415,16 +496,34 @@ class WorkerGroup(Generic[WorkerClsType]):
                 return []
 
             worker_manager = WorkerManager.get_proxy()
-            dead_ranks: list[int] = []
+            recovering_ranks = self._snapshot_recovering_ranks()
+            candidate_dead: list[int] = []
             for worker_info in self._workers:
+                if worker_info.rank in recovering_ranks:
+                    continue
                 manager_info = worker_manager.get_worker_info(
                     WorkerAddress(self._worker_group_name, worker_info.rank)
                 )
                 if manager_info is not None and not manager_info.alive:
-                    dead_ranks.append(worker_info.rank)
+                    candidate_dead.append(worker_info.rank)
 
-            if dead_ranks:
+            if not candidate_dead:
+                return []
+            with self._recovery_condition:
+                dead_ranks = [
+                    r for r in candidate_dead if r not in self._recovering_ranks
+                ]
+                newly_claimed = set(dead_ranks) - self._scaling_ranks
+                self._scaling_ranks.update(newly_claimed)
+            if not dead_ranks:
+                return []
+            try:
                 self._scale_down_impl(dead_ranks, force=force)
+            finally:
+                if newly_claimed:
+                    with self._recovery_condition:
+                        self._scaling_ranks.difference_update(newly_claimed)
+                        self._recovery_condition.notify_all()
             return dead_ranks
 
     def _wait_for_worker_up(
@@ -560,9 +659,14 @@ class WorkerGroup(Generic[WorkerClsType]):
         registered_ranks = worker_manager.get_group_registered_ranks(
             self._worker_group_name
         )
-        active_ranks = set(self._active_ranks())
+        unavailable_ranks = (
+            set(self._active_ranks())
+            | self._snapshot_recovering_ranks()
+            | self._snapshot_pending_recovery_ranks()
+            | self._snapshot_scaling_ranks()
+        )
         reusable_ranks = [
-            rank for rank in registered_ranks if rank not in active_ranks
+            rank for rank in registered_ranks if rank not in unavailable_ranks
         ][:num_new_workers]
 
         next_rank = registered_ranks[-1] + 1 if registered_ranks else 0
@@ -799,37 +903,47 @@ class WorkerGroup(Generic[WorkerClsType]):
                 )
                 return []
 
-            target_ranks = self._resolve_scale_up_ranks(len(placements))
-            Worker.logger.info(
-                f"Worker group {self._worker_group_name} scale-up assigning target ranks {target_ranks}."
-            )
-            existing_ranks = set(self._active_ranks())
-            for placement, target_rank in zip(placements, target_ranks, strict=True):
-                placement.rank = target_rank
-                if placement.rank in existing_ranks:
-                    raise ValueError(
-                        f"Trying to scale up with duplicate rank {placement.rank} in group {self._worker_group_name}."
-                    )
-
-            self._placement_strategy = placement_strategy
             with self._recovery_condition:
+                target_ranks = self._resolve_scale_up_ranks(len(placements))
+                newly_claimed = set(target_ranks) - self._scaling_ranks
+                self._scaling_ranks.update(newly_claimed)
                 self._cancelled_recovery_ranks.difference_update(target_ranks)
-            emit_scheduler_trace(
-                "scale_up_start",
-                group_name=self._worker_group_name,
-                ranks=list(target_ranks),
-                target_node_ranks=[p.cluster_node_rank for p in placements],
-            )
-            self._launch_placements(placements)
-            emit_scheduler_trace(
-                "scale_up_end",
-                group_name=self._worker_group_name,
-                ranks=list(target_ranks),
-                active_ranks=self._active_ranks(),
-            )
-            Worker.logger.info(
-                f"Scaled up worker group {self._worker_group_name} to active ranks {self._active_ranks()}."
-            )
+            try:
+                Worker.logger.info(
+                    f"Worker group {self._worker_group_name} scale-up assigning target ranks {target_ranks}."
+                )
+                existing_ranks = set(self._active_ranks())
+                for placement, target_rank in zip(
+                    placements, target_ranks, strict=True
+                ):
+                    placement.rank = target_rank
+                    if placement.rank in existing_ranks:
+                        raise ValueError(
+                            f"Trying to scale up with duplicate rank {placement.rank} in group {self._worker_group_name}."
+                        )
+
+                self._placement_strategy = placement_strategy
+                emit_scheduler_trace(
+                    "scale_up_start",
+                    group_name=self._worker_group_name,
+                    ranks=list(target_ranks),
+                    target_node_ranks=[p.cluster_node_rank for p in placements],
+                )
+                self._launch_placements(placements)
+                emit_scheduler_trace(
+                    "scale_up_end",
+                    group_name=self._worker_group_name,
+                    ranks=list(target_ranks),
+                    active_ranks=self._active_ranks(),
+                )
+                Worker.logger.info(
+                    f"Scaled up worker group {self._worker_group_name} to active ranks {self._active_ranks()}."
+                )
+            finally:
+                if newly_claimed:
+                    with self._recovery_condition:
+                        self._scaling_ranks.difference_update(newly_claimed)
+                        self._recovery_condition.notify_all()
         return list(target_ranks)
 
     def scale_down(
@@ -848,42 +962,89 @@ class WorkerGroup(Generic[WorkerClsType]):
         """
         if not ranks:
             return self
-        cancelled_pending = self._cancel_and_wait_recovery(ranks)
+        requested_ranks = set(ranks)
+        # Validate requested ranks before cancelling recovery so an invalid
+        # scale_down([valid_rank, invalid_rank]) never poisons active ranks in
+        # _cancelled_recovery_ranks or fails their inflight calls.
         with self._membership_lock:
-            Worker.logger.info(
-                f"Scaling down worker group {self._worker_group_name}; requested ranks: {sorted(set(ranks))}, current active ranks: {self._active_ranks()}."
-            )
-            requested_ranks = set(ranks)
-            pre_sync_active_ranks = set(self._active_ranks())
-            synced_dead_ranks = set(self.sync_worker_state(force=force))
-            if synced_dead_ranks:
-                Worker.logger.info(
-                    f"Worker group {self._worker_group_name} pruned dead ranks before scale-down: {sorted(synced_dead_ranks)}."
+            pre_active = set(self._active_ranks())
+            with self._recovery_condition:
+                known_ranks = (
+                    pre_active
+                    | self._recovering_ranks
+                    | self._pending_recovery_ranks
+                    | self._scaling_ranks
                 )
-            active_ranks = set(self._active_ranks())
-            invalid_ranks = sorted(
-                rank
-                for rank in requested_ranks - active_ranks
-                if rank not in synced_dead_ranks
-                and rank not in pre_sync_active_ranks
-                and rank not in cancelled_pending
-            )
+            invalid_ranks = sorted(requested_ranks - known_ranks)
             if invalid_ranks:
                 raise ValueError(
-                    f"Trying to scale down non-existing ranks {invalid_ranks} in group {self._worker_group_name}. Active ranks: {active_ranks}, Synced dead ranks: {synced_dead_ranks}, Pre-sync active ranks: {pre_sync_active_ranks}."
+                    f"Trying to scale down non-existing ranks {invalid_ranks} in group {self._worker_group_name}. Active ranks: {pre_active}."
                 )
-
-            ranks_to_remove = sorted(requested_ranks & active_ranks)
-            if not ranks_to_remove:
+        cancelled_pending: set[int] = set()
+        seen_ranks: set[int] = set(known_ranks)
+        while True:
+            cancelled_pending |= self._cancel_and_wait_recovery(ranks)
+            with self._membership_lock:
                 Worker.logger.info(
-                    f"Scale-down for worker group {self._worker_group_name} had nothing left to remove after sync."
+                    f"Scaling down worker group {self._worker_group_name}; requested ranks: {sorted(requested_ranks)}, current active ranks: {self._active_ranks()}."
                 )
+                pre_sync_active_ranks = set(self._active_ranks())
+                synced_dead_ranks = set(self.sync_worker_state(force=force))
+                seen_ranks |= pre_sync_active_ranks | synced_dead_ranks
+                if synced_dead_ranks:
+                    Worker.logger.info(
+                        f"Worker group {self._worker_group_name} pruned dead ranks before scale-down: {sorted(synced_dead_ranks)}."
+                    )
+                active_ranks = set(self._active_ranks())
+                invalid_ranks = sorted(
+                    rank
+                    for rank in requested_ranks - active_ranks
+                    if rank not in seen_ranks and rank not in cancelled_pending
+                )
+                if invalid_ranks:
+                    with self._recovery_condition:
+                        self._cancelled_recovery_ranks.difference_update(
+                            requested_ranks & active_ranks
+                        )
+                    raise ValueError(
+                        f"Trying to scale down non-existing ranks {invalid_ranks} in group {self._worker_group_name}. Active ranks: {active_ranks}, Synced dead ranks: {synced_dead_ranks}, Pre-sync active ranks: {pre_sync_active_ranks}."
+                    )
+
+                ranks_to_remove = sorted(requested_ranks & active_ranks)
+                sorted_requested = sorted(requested_ranks)
+                with self._recovery_condition:
+                    if requested_ranks & (
+                        self._recovering_ranks | self._pending_recovery_ranks
+                    ) or not requested_ranks.issubset(self._cancelled_recovery_ranks):
+                        # A concurrent scale_up cleared _cancelled_recovery_ranks or
+                        # a failure re-entered recovery/pending on requested_ranks
+                        # before we took _membership_lock; cancel again.
+                        continue
+                    newly_claimed = set(ranks_to_remove) - self._scaling_ranks
+                    self._scaling_ranks.update(newly_claimed)
+                if not ranks_to_remove:
+                    for result in self._snapshot_inflight_results():
+                        result._mark_ranks_terminal_forced(sorted_requested)
+                    Worker.logger.info(
+                        f"Scale-down for worker group {self._worker_group_name} had nothing left to remove after sync."
+                    )
+                    return self
+                try:
+                    # Mark inflight calls cancelled before teardown so even if
+                    # update_state raises after killing workers, a subsequent
+                    # scale_up cannot cause late failures to replay onto new actors.
+                    for result in self._snapshot_inflight_results():
+                        result._mark_ranks_terminal_forced(sorted_requested)
+                    self._scale_down_impl(ranks_to_remove, force=force)
+                    Worker.logger.info(
+                        f"Scaled down worker group {self._worker_group_name}; removed ranks {ranks_to_remove}, remaining active ranks {self._active_ranks()}."
+                    )
+                finally:
+                    if newly_claimed:
+                        with self._recovery_condition:
+                            self._scaling_ranks.difference_update(newly_claimed)
+                            self._recovery_condition.notify_all()
                 return self
-            self._scale_down_impl(ranks_to_remove, force=force)
-            Worker.logger.info(
-                f"Scaled down worker group {self._worker_group_name}; removed ranks {ranks_to_remove}, remaining active ranks {self._active_ranks()}."
-            )
-        return self
 
     def set_failover_mode(self, failover: bool):
         """Set the failover mode for the worker group.
@@ -951,6 +1112,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         ranks: list[int],
         force: bool = False,
         expected_workers: Optional[dict[int, Any]] = None,
+        allow_recovering: bool = False,
     ) -> list[int]:
         """Atomically scale down ranks that are still locally active.
 
@@ -967,20 +1129,40 @@ class WorkerGroup(Generic[WorkerClsType]):
                 is only shut down if the currently active actor handle still
                 matches ``expected_workers[rank]`` (prevents a stale error from
                 killing a newly recovered replacement actor).
+            allow_recovering: When False (default), skip ranks currently owned
+                by in-flight auto-recovery (``AR-6``); only rollback inside
+                ``_launch_placements`` sets True.
         """
         with self._membership_lock:
             active_ranks = set(self._active_ranks())
             rank_worker_map = self._rank_to_worker()
-            ranks_to_remove = sorted(
+            candidates = sorted(
                 rank
                 for rank in set(ranks) & active_ranks
                 if expected_workers is None
                 or rank not in expected_workers
                 or rank_worker_map.get(rank) == expected_workers[rank]
             )
+            if not candidates:
+                return []
+            with self._recovery_condition:
+                recovering_ranks = (
+                    set() if allow_recovering else set(self._recovering_ranks)
+                )
+                ranks_to_remove = [
+                    rank for rank in candidates if rank not in recovering_ranks
+                ]
+                newly_claimed = set(ranks_to_remove) - self._scaling_ranks
+                self._scaling_ranks.update(newly_claimed)
             if not ranks_to_remove:
                 return []
-            self._scale_down_impl(ranks_to_remove, force=force)
+            try:
+                self._scale_down_impl(ranks_to_remove, force=force)
+            finally:
+                if newly_claimed:
+                    with self._recovery_condition:
+                        self._scaling_ranks.difference_update(newly_claimed)
+                        self._recovery_condition.notify_all()
             return ranks_to_remove
 
     def _unregister_worker(
@@ -1145,7 +1327,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         with self._recovery_condition:
             self._is_shut_down = True
             self._pending_recovery_ranks.clear()
-            while self._recovering_ranks:
+            while self._recovering_ranks or self._scaling_ranks:
                 self._recovery_condition.wait(timeout=0.1)
             self._pending_recovery_ranks.clear()
             pending_snapshot = sorted(self._pending_recovery_ranks)
@@ -1199,7 +1381,9 @@ class WorkerGroup(Generic[WorkerClsType]):
                 group_name=self._worker_group_name,
                 ranks=list(launched_ranks),
             )
-            self._scale_down_if_active(launched_ranks, force=True)
+            self._scale_down_if_active(
+                launched_ranks, force=True, allow_recovering=True
+            )
             raise
 
     def _recover_failed_workers(self, failed_ranks: list[int]) -> list[int]:
@@ -1755,20 +1939,20 @@ class WorkerGroupFunc:
                 )
                 dispatched_workers[rank] = worker
 
-        return WorkerGroupFuncResult(
-            self._worker_group,
-            refs_by_rank,
-            self._func_name,
-            self._worker_group._worker_cls.__name__,
-            list(target_ranks),
-            args,
-            kwargs,
-            effective_max_restarts,
-            effective_max_func_retries,
-            effective_failover,
-            dispatched_workers=dispatched_workers,
-            on_error=on_error,
-        )
+            return WorkerGroupFuncResult(
+                self._worker_group,
+                refs_by_rank,
+                self._func_name,
+                self._worker_group._worker_cls.__name__,
+                list(target_ranks),
+                args,
+                kwargs,
+                effective_max_restarts,
+                effective_max_func_retries,
+                effective_failover,
+                dispatched_workers=dispatched_workers,
+                on_error=on_error,
+            )
 
 
 class WorkerGroupFuncResult:
@@ -1853,6 +2037,7 @@ class WorkerGroupFuncResult:
         # Ranks whose result this call has already collected.
         self._resolved_ranks: set[int] = set()
         self._terminal_ranks: set[int] = set()
+        self._cancelled_ranks: set[int] = set()
         self._replay_condition = threading.Condition(self._state_lock)
 
         # Every definition should be put before the thread starts
@@ -1864,6 +2049,17 @@ class WorkerGroupFuncResult:
             max_restarts=self._max_restarts,
             max_func_retries=self._max_func_retries,
             failover=self._failover,
+            on_error=(
+                self._on_error.value
+                if self._on_error is not None
+                else (
+                    ErrorPolicy.FAILOVER.value
+                    if self._failover
+                    else ErrorPolicy.RAISE.value
+                    if self._recovery_enabled()
+                    else ErrorPolicy.PRUNE.value
+                )
+            ),
         )
         self._worker_group._register_inflight_result(self)
         self._wait_thread = threading.Thread(target=self._wait_for_results, daemon=True)
@@ -1927,14 +2123,17 @@ class WorkerGroupFuncResult:
 
     def _can_attempt_recovery(self, rank: int) -> bool:
         """Return whether this logical call can still recover the given rank."""
-        if rank not in self._target_ranks:
-            return False
-        if rank in self._terminal_ranks:
-            return False
-        return self._has_restart_budget(rank) and self._has_func_retry_budget(rank)
+        with self._state_lock:
+            if rank not in self._target_ranks:
+                return False
+            if rank in self._terminal_ranks:
+                return False
+            return self._has_restart_budget(rank) and self._has_func_retry_budget(rank)
 
-    def _begin_recovery_attempt(self, ranks: list[int]) -> None:
-        """Consume one restart budget for every rank this call needs recovered."""
+    def _begin_recovery_attempt(
+        self, ranks: list[int], *, charge_restart: bool = True
+    ) -> None:
+        """Consume one restart budget (when relaunching) for every rank this call needs recovered."""
         with self._state_lock:
             for rank in ranks:
                 # Fan-out reaches every inflight call: skip ranks this call has
@@ -1946,16 +2145,17 @@ class WorkerGroupFuncResult:
                     rank in self._failed_ranks or rank in self._ranks_waiting_for_replay
                 )
                 if needs_recovery and self._can_attempt_recovery(rank):
-                    self._restart_counts[rank] += 1
                     self._ranks_waiting_for_replay.add(rank)
-                    emit_scheduler_trace(
-                        "ar_budget_spent",
-                        call_id=self._call_id,
-                        group_name=self._worker_group._worker_group_name,
-                        rank=rank,
-                        restart_count=self._restart_counts[rank],
-                        max_restarts=self._max_restarts,
-                    )
+                    if charge_restart:
+                        self._restart_counts[rank] += 1
+                        emit_scheduler_trace(
+                            "ar_budget_spent",
+                            call_id=self._call_id,
+                            group_name=self._worker_group._worker_group_name,
+                            rank=rank,
+                            restart_count=self._restart_counts[rank],
+                            max_restarts=self._max_restarts,
+                        )
 
     def _schedule_replay_on_recovered_ranks(self, ranks: list[int]) -> None:
         """Replay this call on recovered ranks that were part of the call."""
@@ -1979,7 +2179,33 @@ class WorkerGroupFuncResult:
         # Resubmit the same logical function only on the ranks that just came back.
         replay_refs = self._schedule_on_ranks(replayable_ranks)
         with self._replay_condition:
-            for rank in replay_refs:
+            for rank in replayable_ranks:
+                if (
+                    rank in self._cancelled_ranks
+                    and rank not in self._resolved_ranks
+                    and rank not in self._terminal_ranks
+                ):
+                    # Cancelled while popped from _ranks_waiting_for_replay for
+                    # _schedule_on_ranks: transition to terminal so wait() never hangs.
+                    self._failed_ranks.discard(rank)
+                    self._terminal_ranks.add(rank)
+                    emit_scheduler_trace(
+                        "ar_rank_terminal",
+                        call_id=self._call_id,
+                        group_name=self._worker_group._worker_group_name,
+                        rank=rank,
+                    )
+            accepted_refs: dict[int, ray.remote_function.RemoteFunction] = {}
+            for rank, ref in replay_refs.items():
+                if (
+                    rank in self._terminal_ranks
+                    or rank in self._cancelled_ranks
+                    or rank in self._resolved_ranks
+                ):
+                    # Rank became terminal/cancelled/resolved while _state_lock
+                    # was released; drop the replay to preserve AR-3.
+                    continue
+                accepted_refs[rank] = ref
                 self._func_retry_counts[rank] += 1
                 self._failed_ranks.discard(rank)
                 emit_scheduler_trace(
@@ -1990,10 +2216,16 @@ class WorkerGroupFuncResult:
                     func_retry_count=self._func_retry_counts[rank],
                     max_func_retries=self._max_func_retries,
                 )
-            self._ranks_waiting_for_replay.update(
-                set(replayable_ranks) - set(replay_refs)
-            )
-            self._pending_replay_refs.update(replay_refs)
+            unscheduled = [
+                r
+                for r in replayable_ranks
+                if r not in replay_refs
+                and r not in self._terminal_ranks
+                and r not in self._cancelled_ranks
+                and r not in self._resolved_ranks
+            ]
+            self._ranks_waiting_for_replay.update(unscheduled)
+            self._pending_replay_refs.update(accepted_refs)
             self._replay_condition.notify_all()
 
     def _still_needs_recovery(self, rank: int) -> bool:
@@ -2026,6 +2258,13 @@ class WorkerGroupFuncResult:
                     continue
                 if rank in self._resolved_ranks or rank in self._pending_replay_refs:
                     continue
+                if (
+                    rank not in self._failed_ranks
+                    and rank not in self._ranks_waiting_for_replay
+                ):
+                    # Replay ref was already popped and is actively executing on
+                    # _wait_thread; do not mark terminal while it may succeed (AR-3).
+                    continue
                 if self._can_attempt_recovery(rank):
                     # Still recoverable: leave it owed in ``_ranks_waiting_for_replay``
                     # so a later cycle reschedules it. Discarding here would strand
@@ -2051,7 +2290,13 @@ class WorkerGroupFuncResult:
             for rank in ranks:
                 if rank not in self._target_ranks:
                     continue
-                if rank in self._resolved_ranks or rank in self._pending_replay_refs:
+                if rank in self._resolved_ranks:
+                    continue
+                # Remember cancellation even for ranks currently executing so a
+                # subsequent scale_up cannot cause a late failure to replay onto
+                # the replacement actor.
+                self._cancelled_ranks.add(rank)
+                if rank in self._pending_replay_refs:
                     continue
                 if (
                     rank not in self._failed_ranks
@@ -2185,15 +2430,19 @@ class WorkerGroupFuncResult:
             pruned_ranks: set[int] = set()
 
             with self._state_lock:
-                initial_waiting = set(self._ranks_waiting_for_replay)
-            if initial_waiting:
-                for rank in initial_waiting:
-                    self._last_errors[rank] = "rank unavailable during recovery"
+                missing_initial = set(self._target_ranks) - set(pending_refs)
+                need_trigger = set(self._ranks_waiting_for_replay)
+            if missing_initial:
+                for rank in missing_initial:
+                    self._last_errors.setdefault(
+                        rank, "rank unavailable during recovery"
+                    )
                 if self._recovery_enabled():
-                    unresolved_ranks.update(initial_waiting)
-                    self._trigger_recovery(sorted(initial_waiting))
-                elif self._failover:
-                    self._finalize_failure(sorted(initial_waiting))
+                    unresolved_ranks.update(missing_initial)
+                    if need_trigger:
+                        self._trigger_recovery(sorted(need_trigger))
+                elif self._failover or self._on_error is ErrorPolicy.RAISE:
+                    self._finalize_failure(sorted(missing_initial))
                     return
 
             while pending_refs or unresolved_ranks:
@@ -2263,34 +2512,74 @@ class WorkerGroupFuncResult:
                         sys.stdout.flush()
                         sys.stderr.flush()
                         with self._state_lock:
-                            self._failed_ranks.add(rank)
                             self._last_errors[rank] = error
                             failed_worker = self._dispatched_workers_by_rank.get(rank)
-                            emit_scheduler_trace(
-                                "ar_replay_failed",
-                                call_id=self._call_id,
-                                group_name=self._worker_group._worker_group_name,
-                                rank=rank,
-                            )
-                        scale_down_kwargs = (
-                            {"expected_workers": {rank: failed_worker}}
-                            if failed_worker is not None
-                            else {}
-                        )
+                            if not self._recovery_enabled():
+                                self._failed_ranks.add(rank)
+                                emit_scheduler_trace(
+                                    "ar_replay_failed",
+                                    call_id=self._call_id,
+                                    group_name=self._worker_group._worker_group_name,
+                                    rank=rank,
+                                )
                         if self._recovery_enabled():
-                            self._worker_group._mark_ranks_pending_recovery([rank])
-                            self._worker_group._scale_down_if_active(
-                                [rank],
-                                force=True,
-                                **scale_down_kwargs,
+
+                            def _record_recovery_failure(
+                                _rank: int = rank,
+                            ) -> bool:
+                                with self._replay_condition:
+                                    if (
+                                        _rank in self._pending_replay_refs
+                                        or _rank in self._terminal_ranks
+                                    ):
+                                        return False
+                                    if (
+                                        _rank in self._cancelled_ranks
+                                        or self._worker_group._is_shut_down
+                                    ):
+                                        self._terminal_ranks.add(_rank)
+                                        emit_scheduler_trace(
+                                            "ar_rank_terminal",
+                                            call_id=self._call_id,
+                                            group_name=self._worker_group._worker_group_name,
+                                            rank=_rank,
+                                        )
+                                        self._replay_condition.notify_all()
+                                        return False
+                                    self._failed_ranks.add(_rank)
+                                    emit_scheduler_trace(
+                                        "ar_replay_failed",
+                                        call_id=self._call_id,
+                                        group_name=self._worker_group._worker_group_name,
+                                        rank=_rank,
+                                    )
+                                    return True
+
+                            should_trigger = (
+                                self._worker_group._evict_failed_worker_for_recovery(
+                                    rank,
+                                    failed_worker,
+                                    _record_recovery_failure,
+                                )
                             )
                             unresolved_ranks.add(rank)
-                            self._trigger_recovery([rank])
+                            if should_trigger:
+                                self._trigger_recovery([rank])
                         elif self._failover or self._on_error is ErrorPolicy.RAISE:
                             terminal_ranks.add(rank)
                             self._finalize_failure(sorted(terminal_ranks))
                             return
                         else:
+                            with self._worker_group._recovery_condition:
+                                while rank in self._worker_group._recovering_ranks:
+                                    self._worker_group._recovery_condition.wait(
+                                        timeout=0.1
+                                    )
+                            scale_down_kwargs = (
+                                {"expected_workers": {rank: failed_worker}}
+                                if failed_worker is not None
+                                else {}
+                            )
                             removed = self._worker_group._scale_down_if_active(
                                 [rank],
                                 force=True,

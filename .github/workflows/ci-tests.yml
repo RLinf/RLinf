@@ -276,6 +276,7 @@ jobs:
             scheduler_test_filter: &scheduler
               - *shared
               - *agent
+              - 'tests/unit_tests/scheduler_spec.py'
               - 'tests/e2e_tests/auto_placement/**'
               - 'tests/e2e_tests/dynamic_scheduler/**'
               - 'tests/e2e_tests/elastic_scaling/**'

@@ -188,19 +188,17 @@ class AccelPlane:
         """Synchronize the current accelerator stream for ``device``."""
         if device.type == "cpu":
             return
-        accel = getattr(torch, "accelerator", None)
-        if accel is not None and callable(getattr(accel, "current_stream", None)):
-            try:
-                accel.current_stream(device).synchronize()
-                return
-            except Exception:
-                pass
         mod = cls.torch_platform_for(device.type)
         if mod is not None:
             if callable(getattr(mod, "current_stream", None)):
                 mod.current_stream(device).synchronize()
-            elif callable(getattr(mod, "synchronize", None)):
+                return
+            if callable(getattr(mod, "synchronize", None)):
                 mod.synchronize(device)
+                return
+        accel = getattr(torch, "accelerator", None)
+        if accel is not None and callable(getattr(accel, "current_stream", None)):
+            accel.current_stream(device).synchronize()
 
     @classmethod
     def ipc_collect(cls, device: torch.device | str | None = None) -> None:
@@ -625,15 +623,12 @@ class AccelPlane:
                 return work
             if work is not None:
                 work.wait()
-            if tensor.device.type != "cpu":
-                # ProcessGroupNCCL returns work=None for asyncOp=False and only
-                # enqueues a CUDA stream wait without blocking the host CPU.
-                # Synchronize so out-of-band pg.abort() wakes and is caught by
-                # Transport._aborted instead of returning uninitialized data.
-                self.sync_current_stream(tensor.device)
             return None
         except Exception as error:
-            pg_name = dist._get_process_group_name(group)
+            try:
+                pg_name = dist._get_process_group_name(group) or self._group_name
+            except Exception:
+                pg_name = self._group_name
             self._logger.error(
                 f"CCL broadcast failed on ProcessGroup {pg_name} rank {self._rank}: {error}."
             )

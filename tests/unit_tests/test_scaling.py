@@ -2460,7 +2460,7 @@ class TestWorkerGroupAutoRecovery:
             "call-1": result_one,
             "call-2": result_two,
         }
-        group._workers = [group.WorkerRank(worker=recovered_worker, rank=0)]
+        group._workers = []
 
         with mock.patch.object(
             group, "_recover_failed_workers", return_value=[0]
@@ -2469,8 +2469,12 @@ class TestWorkerGroupAutoRecovery:
 
         assert recovered is True
         assert recover_mock.call_count <= 1
-        result_one._begin_recovery_attempt.assert_called_once_with([0])
-        result_two._begin_recovery_attempt.assert_called_once_with([0])
+        result_one._begin_recovery_attempt.assert_called_once_with(
+            [0], charge_restart=True
+        )
+        result_two._begin_recovery_attempt.assert_called_once_with(
+            [0], charge_restart=True
+        )
         result_one._schedule_replay_on_recovered_ranks.assert_called_once_with([0])
         result_two._schedule_replay_on_recovered_ranks.assert_called_once_with([0])
         result_one._mark_ranks_terminal_if_exhausted.assert_called_once_with([0])
@@ -2863,7 +2867,7 @@ class TestConnectionResetOnFailure:
     def test_late_replay_reaches_the_queue_that_replaced_the_stuck_one(self):
         """Work handed back after a reset runs on the current replacement queue."""
         conn = self._make_connection()
-        replay = conn._late_replay_handler("_send_work_queues", 0)
+        replay = conn._late_replay_handler("_send_work_queues", 0, "send")
         stale_queue = conn._send_work_queues[0]
         stale_queue.close()
         conn._reset_work_queues()

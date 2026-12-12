@@ -186,6 +186,8 @@ class AsyncFuncWork(AsyncWork):
         self._on_retry = on_retry
         self._pass_self = pass_self
         self._done = Future()
+        self._settle_lock = threading.Lock()
+        self._settled = False
         self._result = None
         self._next_work = None
         self._cuda_event = None
@@ -244,15 +246,29 @@ class AsyncFuncWork(AsyncWork):
                 lambda _: self._complete_after_chain(last_work_in_chain)
             )
         else:
-            self._done.set_result(True)
+            self._complete_done()
 
-    def _fail_done(self, exc: Exception) -> None:
-        """Record a terminal exception on ``_done`` without pinning frame locals."""
+    def _complete_done(self) -> bool:
+        """Mark ``_done`` succeeded exactly once across concurrent settlers."""
+        with self._settle_lock:
+            if self._settled:
+                return False
+            self._settled = True
+        self._done.set_result(True)
+        return True
+
+    def _fail_done(self, exc: Exception) -> bool:
+        """Record a terminal exception on ``_done`` exactly once without pinning frame locals."""
         _clear_exception_frames(exc)
-        self._func = None
-        self._args = ()
-        self._kwargs = {}
+        with self._settle_lock:
+            if self._settled:
+                return False
+            self._settled = True
+            self._func = None
+            self._args = ()
+            self._kwargs = {}
         self._done.set_exception(exc)
+        return True
 
     def _complete_after_chain(self, last_work: "AsyncWork") -> None:
         try:
@@ -260,7 +276,7 @@ class AsyncFuncWork(AsyncWork):
         except Exception as exc:
             self._fail_done(exc)
         else:
-            self._done.set_result(True)
+            self._complete_done()
 
     def then(self, func: Callable, *args, **kwargs) -> "AsyncFuncWork":
         """Register a callback to run after this work succeeds."""
@@ -288,11 +304,17 @@ class AsyncFuncWork(AsyncWork):
 
     def _execute_once(self) -> Any:
         """Execute the work function once."""
+        with self._settle_lock:
+            if self._settled or self._func is None:
+                return None
+            func = self._func
+            args = self._args
+            kwargs = self._kwargs
         start = time.perf_counter()
         if self._pass_self:
-            self._result = self._func(self, *self._args, **self._kwargs)
+            self._result = func(self, *args, **kwargs)
         else:
-            self._result = self._func(*self._args, **self._kwargs)
+            self._result = func(*args, **kwargs)
         self._exec_time = time.perf_counter() - start
         worker_mod = sys.modules.get("rlinf.scheduler.worker.worker")
         if worker_mod is not None:
@@ -313,13 +335,19 @@ class AsyncFuncWork(AsyncWork):
         retry_warn_interval = self._retry_warn_interval
         next_warn_after_s = retry_warn_interval
         while True:
+            if self._settled:
+                return
             try:
                 result = self._execute_once()
+                if self._settled:
+                    return
                 if isinstance(result, AsyncWork):
                     result = result.wait()
-                self._done.set_result(True)
+                self._complete_done()
                 return
             except Exception as error:
+                if self._settled:
+                    return
                 if not self._should_retry_on(error):
                     raise
 
@@ -438,11 +466,33 @@ class AsyncCollWork(AsyncWork):
             )
 
     def then(self, func: Callable, *args, **kwargs) -> "AsyncFuncWork":
-        """Register a callback to run after this work succeeds."""
+        """Register a callback to run after this work succeeds.
+
+        Enforces the same stream sync, abort check, and ``TransportError``
+        wrapping as :meth:`wait` before invoking ``func``.
+        """
         assert len(self._works) == 1, "then() does not support multiple works"
-        next_work = AsyncFuncWork(func, *args, **kwargs)
+        coll_future = self._futures[0]
+
+        def _run_after_coll(*f_args, **f_kwargs):
+            from ..transport import TransportError
+
+            try:
+                coll_future.wait()
+                self.wait()
+            except TransportError:
+                raise
+            except Exception as error:
+                if self._transport is not None:
+                    self._transport.abort(reason=f"async collective failed: {error}")
+                raise TransportError(
+                    f"Async collective work failed: {error}"
+                ) from error
+            return func(*f_args, **f_kwargs)
+
+        next_work = AsyncFuncWork(_run_after_coll, *args, **kwargs)
         self._next_work = next_work
-        self._futures[0].then(next_work)
+        coll_future.add_done_callback(lambda _fut: next_work(None))
         return next_work
 
     def add_done_callback(self, func: Callable[[Future], None]) -> None:
@@ -528,6 +578,9 @@ class AsyncChannelWork(AsyncWork):
         self._kwargs = kwargs
         self._future = Future()
         self._next_work = None
+        self._prev_future: Optional[Future] = None
+        self._pending_failure: Optional[Exception] = None
+        self._pending_cancel: bool = False
 
         if self._ordered:
             # Enqueue the operation
@@ -539,6 +592,7 @@ class AsyncChannelWork(AsyncWork):
                     ordered=True,
                 )
                 last_fut = AsyncChannelWork.last_future_per_key.get(self._channel_key)
+                self._prev_future = last_fut
                 # Recorded before the call is issued: a call that has already
                 # finished runs _complete right here, and _complete removes the
                 # entry only if it finds its own future.
@@ -610,8 +664,19 @@ class AsyncChannelWork(AsyncWork):
             self._cleanup_key_entry()
 
     def _execute(self):
-        if self._future.done():
-            return
+        with AsyncChannelWork.lock:
+            self._prev_future = None
+            if self._future.done():
+                return
+            if self._pending_failure is not None:
+                exc = self._pending_failure
+                self._pending_failure = None
+                self._settle_exception(exc)
+                return
+            if self._pending_cancel:
+                self._pending_cancel = False
+                self._settle_result(None, status="cancelled")
+                return
         try:
             method = getattr(self._channel_actor, self._method)
             future: ConcurrentFuture = method.remote(
@@ -667,31 +732,54 @@ class AsyncChannelWork(AsyncWork):
                 return
             if self._on_retry is not None:
                 self._on_retry()
-            if self._future.done():
-                return
-            emit_scheduler_trace(
-                "ch_work_retry",
-                channel_key=self._channel_key,
-                work_id=self._work_id,
-            )
+            with AsyncChannelWork.lock:
+                if self._future.done():
+                    return
+                emit_scheduler_trace(
+                    "ch_work_retry",
+                    channel_key=self._channel_key,
+                    work_id=self._work_id,
+                )
             self._execute()
         except Exception as retry_error:
             self._settle_exception(retry_error)
 
     def cancel(self) -> None:
         """Mark this channel RPC work settled so late actor errors do not retry."""
-        self._settle_result(None, status="cancelled")
+        with AsyncChannelWork.lock:
+            if self._future.done():
+                return
+            if (
+                self._ordered
+                and self._prev_future is not None
+                and not self._prev_future.done()
+            ):
+                if self._pending_failure is None:
+                    self._pending_cancel = True
+                return
+            self._settle_result(None, status="cancelled")
 
     def fail(self, exc: Exception) -> None:
         """Fail this work with ``exc`` while its future is still pending.
 
         The remote call this work issued may still be in flight, and may
         complete later; the first outcome to arrive wins, so a settled future
-        is left alone. The key's table entry goes the way _complete removes
-        it, so a later operation on the key does not queue behind a work that
-        never returns.
+        is left alone. Ordered non-head works defer settlement until their
+        predecessor finishes so per-key FIFO ordering (CH-2) and the key's
+        tail pointer stay intact.
         """
-        self._settle_exception(exc)
+        with AsyncChannelWork.lock:
+            if self._future.done():
+                return
+            if (
+                self._ordered
+                and self._prev_future is not None
+                and not self._prev_future.done()
+            ):
+                if self._pending_failure is None and not self._pending_cancel:
+                    self._pending_failure = exc
+                return
+            self._settle_exception(exc)
 
     def then(self, func: Callable, *args, **kwargs) -> "AsyncFuncWork":
         """Set a callback function to be called when the channel work completes."""

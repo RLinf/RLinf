@@ -72,6 +72,7 @@ class PeerSpec:
     node_rank: Optional[int] = None
     global_accelerator_ids: tuple[int, ...] = ()
     unique_id: Optional[str] = None
+    generation: int = 0
     address: Any = None
     worker_info: Any = None
 
@@ -89,6 +90,7 @@ class PeerSpec:
                 int(i) for i in (worker_info.available_accelerators or ())
             ),
             unique_id=worker_info.unique_id,
+            generation=worker_info.generation,
             address=worker_info.address,
             worker_info=worker_info,
         )

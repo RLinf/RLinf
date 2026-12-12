@@ -226,10 +226,13 @@ class ClusterRendezvous:
         on_stale_reset: Callable[[], None],
         *,
         abort_event: Optional[threading.Event] = None,
+        joined_barrier: bool = True,
     ) -> None:
         """Abort rendezvous loops on out-of-band abort, epoch advance, peer death, or incarnation change."""
         if abort_event is not None and abort_event.is_set():
             on_stale_reset()
+            if joined_barrier:
+                self.advance_epoch(spec.name, expected_epoch=barrier_epoch)
             raise TransportError(
                 f"Connection {spec.name} was aborted during rendezvous"
             )
@@ -256,6 +259,8 @@ class ClusterRendezvous:
                     actor_alive = True
             if info is None or not info.alive or not actor_alive:
                 on_stale_reset()
+                if joined_barrier:
+                    self.advance_epoch(spec.name, expected_epoch=barrier_epoch)
                 raise TransportError(
                     f"Peer {address.get_name()} became unreachable during "
                     f"rendezvous of connection {spec.name}"
@@ -313,6 +318,15 @@ class ClusterRendezvous:
         store: Optional[dist.Store] = None
 
         try:
+            if abort_event is not None and abort_event.is_set():
+                self.raise_if_rendezvous_should_abort(
+                    spec,
+                    barrier_epoch,
+                    worker_addresses,
+                    on_stale_reset,
+                    abort_event=abort_event,
+                    joined_barrier=False,
+                )
             if rank == 0:
                 store = dist.TCPStore(
                     host_name=spec.master_addr,
@@ -348,6 +362,14 @@ class ClusterRendezvous:
             )
             count = 0
             while barrier_count < spec.world_size:
+                if abort_event is not None and abort_event.is_set():
+                    self.raise_if_rendezvous_should_abort(
+                        spec,
+                        barrier_epoch,
+                        worker_addresses,
+                        on_stale_reset,
+                        abort_event=abort_event,
+                    )
                 if time.monotonic() > barrier_deadline:
                     on_stale_reset()
                     self.advance_epoch(spec.name, expected_epoch=barrier_epoch)
@@ -408,6 +430,14 @@ class ClusterRendezvous:
                             f"to be set for {count // 1000} seconds"
                         )
 
+            if abort_event is not None and abort_event.is_set():
+                self.raise_if_rendezvous_should_abort(
+                    spec,
+                    barrier_epoch,
+                    worker_addresses,
+                    on_stale_reset,
+                    abort_event=abort_event,
+                )
             assert master_port is not None
             self._logger.debug(
                 f"Initializing transport for connection {spec.name}, "

@@ -945,6 +945,7 @@ class Worker(metaclass=WorkerMeta):
             retry_on_peer_death=bool(
                 options is not None and options.retry_on_peer_death
             ),
+            conn_name=self._rendezvous.default_name(worker_addresses),
         )
 
     def create_channel(
@@ -2606,6 +2607,7 @@ class Worker(metaclass=WorkerMeta):
         worker_addresses: list[WorkerAddress],
         operation: Callable[[], Any],
         retry_on_peer_death: bool = False,
+        conn_name: Optional[str] = None,
     ) -> Any:
         """Run a connection op, retrying only while peers are recoverable or alive.
 
@@ -2617,8 +2619,9 @@ class Worker(metaclass=WorkerMeta):
         from ..connection import ClusterRendezvous
         from ..transport import TransportError
 
-        sorted_addresses = sorted(worker_addresses)
-        conn_name = ClusterRendezvous.default_name(sorted_addresses)
+        if conn_name is None:
+            sorted_addresses = sorted(worker_addresses)
+            conn_name = ClusterRendezvous.default_name(sorted_addresses)
         retry_count = 0
         next_warn_after_s = Cluster.COLLECTIVE_RETRY_WARN_INTERVAL_S
         start_time = time.monotonic()
@@ -2687,13 +2690,13 @@ class Worker(metaclass=WorkerMeta):
             return {"conn_name": conn_name, "dead_peers": []}
 
         peer_entries = [
-            (peer.address, peer.unique_id)
+            (peer.address, peer.unique_id, peer.generation)
             for peer in spec.peers
             if peer.address is not None and peer.address != self._worker_address
         ]
 
         dead_peers: list[str] = []
-        for peer_address, recorded_unique_id in peer_entries:
+        for peer_address, recorded_unique_id, recorded_generation in peer_entries:
             try:
                 current_info = self._worker_manager.get_worker_info(peer_address)
             except Exception:
@@ -2724,6 +2727,7 @@ class Worker(metaclass=WorkerMeta):
                 self.on_concerned_worker_death(
                     dead_worker_address=peer_address,
                     dead_unique_id=recorded_unique_id,
+                    dead_generation=recorded_generation or None,
                 )
             except Exception:
                 self.log_warning(
@@ -2768,6 +2772,34 @@ class Worker(metaclass=WorkerMeta):
     ) -> dict[str, Any]:
         """Handle notifications when a concerned worker has died."""
         del dead_generation
+        # Fast-path duplicate skip before Phase A when no local connection still
+        # pins the dead incarnation.
+        rendezvous = self._rendezvous
+        already_handled_phase_a = (
+            self._handled_dead_unique_ids.get(dead_worker_address)
+            if dead_unique_id is not None
+            else None
+        )
+        if (
+            rendezvous is not None
+            and already_handled_phase_a is not None
+            and dead_unique_id in already_handled_phase_a
+        ):
+            still_pinned_phase_a = any(
+                (spec := conn._spec) is not None
+                and any(
+                    peer.address == dead_worker_address
+                    and peer.unique_id == dead_unique_id
+                    for peer in spec.peers
+                )
+                for conn in list(rendezvous._name_conn_map.values())
+            )
+            if not still_pinned_phase_a:
+                return {
+                    "dead_worker_address": dead_worker_address.get_name(),
+                    "removed_groups": [],
+                }
+
         # Phase A (out-of-band, without _comm_lock): abort any dead-peer
         # transport and wake blocked rendezvous waits before taking _comm_lock
         # so a thread holding _comm_lock unblocks promptly.

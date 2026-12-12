@@ -3680,7 +3680,7 @@ def is_accel():
 
 
 def _make_fake_group(worker_specs):
-    """Minimal stub satisfying _classify_broadcast_ranks' _spec.peers access."""
+    """Minimal Connection instance satisfying broadcast rank helpers."""
     peers = tuple(
         PeerSpec(
             rank=idx,
@@ -3692,9 +3692,11 @@ def _make_fake_group(worker_specs):
         )
         for idx, (node, devs) in enumerate(worker_specs)
     )
-    return SimpleNamespace(
-        _spec=ConnectionSpec(name="test", peers=peers, master_addr="127.0.0.1")
-    )
+    conn = object.__new__(Connection)
+    conn._name = "test"
+    conn._spec = ConnectionSpec(name="test", peers=peers, master_addr="127.0.0.1")
+    conn._state_trace_lock = threading.Lock()
+    return conn
 
 
 def _classify(worker_specs, src_rank=0):

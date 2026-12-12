@@ -2211,22 +2211,13 @@ class TestPeerCommunicationFailure:
 
     @staticmethod
     def _group(name="direction_group"):
-        """A connection with only the state the guard and the recorder read."""
-        group = Connection.__new__(Connection)
-        group._name = name
-        group._logger = logging.getLogger(f"test.{name}")
-        group._lock = threading.Lock()
-        group._closed = False
-        group._start_work_queues = True
-        group._rendezvous = None
-        group._cur_worker_address = None
-        group._direction_failures = {"send": None, "recv": None}
-        group._worker = None
-        group._local_device = None
-        group._wire_codec = BinaryFrameCodec(compression="none")
-        group._small_accel_inline_bytes = 0
-        group._require_contiguous = True
-        return group
+        """A real Connection without background queues for direction-guard tests."""
+        return Connection(
+            spec=None,
+            name=name,
+            logger=logging.getLogger(f"test.{name}"),
+            start_work_queues=False,
+        )
 
     @staticmethod
     def _guarded_work(group, direction, calls, comm_id):
@@ -2300,23 +2291,26 @@ class TestPeerCommunicationFailure:
     def test_the_synchronous_path_raises_the_same_error(self):
         """The synchronous path runs the send in the caller's thread; the
         guard is inside the work, so ``send`` raises there too."""
-        group = self._group()
-        group._direction_failures["send"] = ValueError("link down")
-        group._send_comm_id_iter = iter(range(Connection.POOL_SIZE))
-        group._send_work_queues = [
-            SimpleNamespace(done=True, wait_idle=lambda: None)
-            for _ in range(Connection.POOL_SIZE)
-        ]
-        sent = []
-        group._atomic_send = lambda work, **kwargs: sent.append(kwargs["comm_id"])
-
-        with pytest.raises(PeerCommunicationError) as excinfo:
-            group.send("item", async_op=False)
-
-        assert sent == []
-        assert "an earlier send in connection direction_group failed" in str(
-            excinfo.value
+        group = Connection(
+            spec=None,
+            name="direction_group",
+            logger=logging.getLogger("test.direction_group"),
+            start_work_queues=True,
         )
+        try:
+            group._direction_failures["send"] = ValueError("link down")
+            sent = []
+            group._atomic_send = lambda work, **kwargs: sent.append(kwargs["comm_id"])
+
+            with pytest.raises(PeerCommunicationError) as excinfo:
+                group.send("item", async_op=False)
+
+            assert sent == []
+            assert "an earlier send in connection direction_group failed" in str(
+                excinfo.value
+            )
+        finally:
+            group.close()
 
     def test_another_group_is_unaffected(self):
         """The failure state belongs to the group that failed."""
