@@ -580,7 +580,8 @@ class FSDPModelManager:
         if task is not None:
             task.start()
         with ExitStack() as stack:
-            zero_weights = zero_optimizer = False
+            reuse_cpu_state = task is not None and self.device != torch.device("cpu")
+            zero_weights = False
             if primary is not None:
                 if self.is_weight_offloaded and (
                     task is None
@@ -593,21 +594,15 @@ class FSDPModelManager:
                     self.load_optimizer(self.device)
                     stack.callback(self.offload_optimizer)
                 # Onload must replace the CPU storage before the next update.
-                if (
-                    task is not None
-                    and self.device != torch.device("cpu")
-                    and not self._cfg.fsdp_config.get("cpu_offload", False)
+                if reuse_cpu_state and not self._cfg.fsdp_config.get(
+                    "cpu_offload", False
                 ):
                     zero_weights = self.is_weight_offloaded and self.ema is None
-                    # StreamedAdamW updates its host state in place after onload.
-                    zero_optimizer = self.is_optimizer_offloaded and not isinstance(
-                        self.optimizer, StreamedAdamW
-                    )
             yield CheckpointWriter(
                 save_path,
                 task,
                 zero_copy_weights=zero_weights,
-                zero_copy_optimizer=zero_optimizer,
+                zero_copy_optimizer=reuse_cpu_state,
             )
 
     def save_checkpoint(

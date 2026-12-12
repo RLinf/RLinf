@@ -15,10 +15,12 @@
 import copy
 import os
 import tempfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from threading import Lock
 from typing import Any, Literal, Optional, Union
+from weakref import WeakKeyDictionary
 
 import torch
 from torch.distributed.checkpoint.state_dict import (
@@ -30,6 +32,8 @@ from torch.distributed.checkpoint.state_dict import (
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
+from torch.utils._pytree import tree_iter
+from torch.utils.hooks import RemovableHandle
 
 from rlinf.hybrid_engines.fsdp import FSDP, DTensor, FSDPModule
 from rlinf.hybrid_engines.fsdp.optim import (
@@ -146,8 +150,11 @@ class FSDPAsyncStagingPool:
         val: Any,
         key_path: tuple[Any, ...],
         *,
-        zero_copy_cpu: bool,
+        zero_copy_cpu: bool | set[int],
     ) -> tuple[Any, bool]:
+        if isinstance(val, torch.Tensor) and isinstance(zero_copy_cpu, set):
+            zero_copy_cpu = id(val) in zero_copy_cpu
+
         if isinstance(val, DTensor):
             local = val.to_local()
             if local.device.type == "cpu" and zero_copy_cpu:
@@ -256,16 +263,16 @@ class FSDPAsyncStagingPool:
         *,
         namespace: str = "main",
         zero_copy_cpu_weights: bool = False,
-        zero_copy_cpu_optimizer: bool = False,
+        guarded_optimizer_tensor_ids: set[int] | None = None,
     ) -> dict[str, Any]:
-        """Stage a full training ``Checkpoint.state_dict()`` into isolated CPU memory."""
+        """Copy training state except offloaded weights and step-protected CPU tensors."""
         staged: dict[str, Any] = {}
         copied_from_device = False
         for key, value in state_dict.items():
             if key == "model":
                 zero_copy = zero_copy_cpu_weights
             elif key in ("optimizers", "optim"):
-                zero_copy = zero_copy_cpu_optimizer
+                zero_copy = guarded_optimizer_tensor_ids or False
             else:
                 zero_copy = False
             staged_val, copied = self._stage_value(
@@ -313,9 +320,60 @@ class FSDPCheckpointTask(CheckpointTask):
         self.group = None
         self._executor: ThreadPoolExecutor | None = None
         self._futures: list[Future] = []
+        self._finish_lock = Lock()
+        self._step_hooks: WeakKeyDictionary[Optimizer, RemovableHandle] = (
+            WeakKeyDictionary()
+        )
+
+    def _remove_step_hooks(self) -> None:
+        for handle in self._step_hooks.values():
+            handle.remove()
+        self._step_hooks.clear()
+
+    @staticmethod
+    def _cpu_state_tensors(optimizer: Optimizer) -> Iterator[torch.Tensor]:
+        # Copy scalar counters so GPU optimizers with a CPU step never stall.
+        for tensor in tree_iter(optimizer.state):
+            if (
+                isinstance(tensor, torch.Tensor)
+                and tensor.device.type == "cpu"
+                and tensor.ndim > 0
+            ):
+                yield tensor
+
+    def _before_step(self, optimizer: Optimizer, args: tuple, kwargs: dict) -> None:
+        # Onload may have replaced all borrowed CPU tensors with device copies.
+        if self.pending and next(self._cpu_state_tensors(optimizer), None) is None:
+            return
+        self.wait()
+
+    def _finish(self, blocking: bool) -> bool:
+        # Polling must not report an empty queue while a step is draining it.
+        if not self._finish_lock.acquire(blocking=blocking):
+            return False
+        try:
+            return super()._finish(blocking)
+        finally:
+            self._finish_lock.release()
+
+    def guard_optimizer_state(
+        self, optimizers: Optimizer | Iterable[Optimizer]
+    ) -> set[int]:
+        """Return identities of CPU tensors whose next update waits for this save."""
+        guarded = set()
+        for optimizer in unwrap_optimizers(optimizers):
+            tensors = {id(tensor) for tensor in self._cpu_state_tensors(optimizer)}
+            if tensors and optimizer not in self._step_hooks:
+                self._step_hooks[optimizer] = optimizer.register_step_pre_hook(
+                    self._before_step
+                )
+            guarded.update(tensors)
+        return guarded
 
     def start(self) -> None:
         """Initialize the group on all ranks before any rank-specific writes."""
+        # Draining can run inside a pre-hook, while PyTorch iterates its hooks.
+        self._remove_step_hooks()
         if self.group is None and torch.distributed.is_initialized():
             self.group = torch.distributed.new_group(
                 backend="gloo", timeout=Cluster.get_collective_timeout()
@@ -348,6 +406,7 @@ class FSDPCheckpointTask(CheckpointTask):
         return True
 
     def _release(self) -> None:
+        self._remove_step_hooks()
         if self._executor is not None:
             self._executor.shutdown(wait=True)
             self._executor = None
@@ -434,11 +493,15 @@ class CheckpointWriter:
                 torch.distributed.barrier()
             return
 
+        state_dict = state.state_dict()
+        guarded = None
+        if self._zero_copy_optimizer and isinstance(state, Checkpoint):
+            guarded = task.guard_optimizer_state(state.optimizers)
         snapshot = task.pool.stage_checkpoint_state(
-            state.state_dict(),
+            state_dict,
             namespace=namespace,
             zero_copy_cpu_weights=primary and self._zero_copy_weights,
-            zero_copy_cpu_optimizer=primary and self._zero_copy_optimizer,
+            guarded_optimizer_tensor_ids=guarded,
         )
 
         @torch.no_grad()

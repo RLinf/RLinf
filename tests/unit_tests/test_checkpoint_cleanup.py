@@ -1095,6 +1095,159 @@ def test_cpu_training_cannot_reuse_offloaded_snapshot_storage(tmp_path, monkeypa
     torch.testing.assert_close(saved["model"]["weight"], expected)
 
 
+@pytest.mark.parametrize("checkpoint_format", ["local_shard", "dcp"])
+@pytest.mark.parametrize("layout", ["multiple", "composite", "sibling"])
+def test_async_save_waits_before_updating_shared_optimizer_state(
+    tmp_path, monkeypatch, checkpoint_format, layout
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    import torch.distributed as dist
+    from torch.distributed import checkpoint as dcp
+
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer, StreamedAdamW
+    from rlinf.hybrid_engines.fsdp.strategy.checkpoint import ModelCheckpoint
+
+    class Manager(FSDPModelManager):
+        def get_checkpoint_components(self):
+            if layout == "sibling":
+                return [
+                    ModelCheckpoint(
+                        ".", self.model, self.optimizer, [], checkpoint_format
+                    ),
+                    ModelCheckpoint(
+                        "critic", self.critic, self.second, [], checkpoint_format
+                    ),
+                ]
+            optimizers = [self.optimizer, self.second]
+            if layout == "composite":
+                optimizers = CompositeOptimizer(optimizers)
+            return [ModelCheckpoint(".", self.model, optimizers, [], checkpoint_format)]
+
+    mgr = _cpu_checkpoint_manager(manager_type=Manager)
+    # Exercise accelerator policy with real CPU-resident optimizer state.
+    mgr.device = torch.device("meta")
+    mgr.critic = torch.nn.Linear(4, 4) if layout == "sibling" else mgr.model
+    mgr.optimizer = torch.optim.SGD([mgr.model.bias], lr=0.1, momentum=0.9)
+    mgr.model.bias.grad = torch.ones_like(mgr.model.bias)
+    mgr.optimizer.step()
+    mgr.is_optimizer_offloaded = layout != "sibling"
+    param = mgr.critic.weight
+    mgr.second = StreamedAdamW([param])
+    param.grad = torch.ones_like(param)
+    mgr.second.step()
+    moment = mgr.second.state[param]["exp_avg"]
+    expected = moment.clone()
+    gate = Event()
+    stepping = Event()
+    mgr.second.register_step_pre_hook(lambda *_: stepping.set())
+    backend = dcp if checkpoint_format == "dcp" else torch
+    original_save = backend.save
+    saved_moments = []
+
+    def delayed_save(obj, *args, **kwargs):
+        state = obj["fsdp_checkpoint"] if checkpoint_format == "dcp" else obj
+        opts = state["optimizers"]
+        for opt in opts if isinstance(opts, list) else [opts]:
+            for values in opt["state"].values():
+                if "exp_avg" in values:
+                    saved_moments.append(values["exp_avg"].data_ptr())
+        assert gate.wait(timeout=10)
+        return original_save(obj, *args, **kwargs)
+
+    monkeypatch.setattr(backend, "save", delayed_save)
+    dist.init_process_group(
+        "gloo", init_method=(tmp_path / "group").as_uri(), rank=0, world_size=1
+    )
+    try:
+        assert mgr.save_checkpoint(str(tmp_path), is_temporary=True)
+        # Only the primary optimizer is cycled back before the next update.
+        mgr.is_optimizer_offloaded = False
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            update = executor.submit(mgr.second.step)
+            try:
+                assert stepping.wait(timeout=5)
+                with pytest.raises(TimeoutError):
+                    update.result(timeout=0.1)
+                assert not mgr.poll_async_checkpoint()
+                torch.testing.assert_close(moment, expected)
+            finally:
+                gate.set()
+            update.result(timeout=10)
+        assert saved_moments == [moment.data_ptr()]
+        assert not torch.equal(moment, expected)
+        assert mgr.poll_async_checkpoint()
+        mgr.load_checkpoint(str(tmp_path))
+        torch.testing.assert_close(mgr.second.state[param]["exp_avg"], expected)
+        assert mgr.second.state[param]["step"].item() == 1
+    finally:
+        gate.set()
+        mgr.finalize_async_checkpoint(terminate=True)
+        dist.destroy_process_group()
+
+
+def test_async_save_does_not_block_step_after_optimizer_onload(tmp_path, monkeypatch):
+    from threading import Event
+
+    from torch.distributed import checkpoint as dcp
+
+    mgr = _cpu_checkpoint_manager()
+    mgr.device = torch.device("meta")
+    mgr.optimizer = torch.optim.AdamW(mgr.model.parameters())
+    mgr.model(torch.ones(4)).sum().backward()
+    mgr.optimizer.step()
+    mgr.is_optimizer_offloaded = True
+    gate = Event()
+    saved_steps = []
+
+    def delayed_save(obj, **kwargs):
+        assert gate.wait(timeout=10)
+        state = obj["fsdp_checkpoint"]["optimizers"]["state"]
+        saved_steps.append(state["weight"]["step"].item())
+
+    monkeypatch.setattr(dcp, "save", delayed_save)
+    try:
+        assert mgr.save_checkpoint(str(tmp_path), is_temporary=True)
+        # Simulate device copies for the moments, retaining Adam's CPU counter.
+        for state in mgr.optimizer.state.values():
+            for key in ("exp_avg", "exp_avg_sq"):
+                state[key] = state[key].to(mgr.device)
+        mgr.optimizer.zero_grad(set_to_none=True)
+        mgr.optimizer.step()
+        mgr.optimizer.state[mgr.model.weight]["step"].add_(1)
+        assert not mgr.poll_async_checkpoint()
+    finally:
+        gate.set()
+        mgr.finalize_async_checkpoint(terminate=True)
+    assert saved_steps == [1]
+
+
+def test_async_save_error_prevents_optimizer_update(tmp_path, monkeypatch):
+    from torch.distributed import checkpoint as dcp
+
+    mgr = _cpu_checkpoint_manager()
+    mgr.device = torch.device("meta")
+    mgr.optimizer = torch.optim.AdamW(mgr.model.parameters())
+    mgr.model(torch.ones(4)).sum().backward()
+    mgr.optimizer.step()
+    expected = mgr.model.weight.detach().clone()
+
+    def fail_save(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(dcp, "save", fail_save)
+    assert mgr.save_checkpoint(str(tmp_path), is_temporary=True)
+    with pytest.raises(OSError, match="disk full"):
+        mgr.optimizer.step()
+    torch.testing.assert_close(mgr.model.weight, expected)
+    with pytest.raises(OSError, match="disk full"):
+        mgr.finalize_async_checkpoint(terminate=True)
+    mgr.optimizer.step()
+    assert not torch.equal(mgr.model.weight, expected)
+
+
 def test_fsdp_async_checkpoint_exception_propagates():
     from threading import Event
 

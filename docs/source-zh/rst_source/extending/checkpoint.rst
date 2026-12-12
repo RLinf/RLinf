@@ -100,6 +100,12 @@
 3. 框架调用资源保存接口。自定义格式的文件要在该方法返回前写完，写入错误应直接抛出。
 4. 恢复时，框架先加载所有组件和主模型的 EMA，再调用额外状态加载接口。示例要求游标文件存在。如果要兼容旧 checkpoint，在这里明确缺失文件时如何初始化游标。
 
+在每个模型的 ``ModelCheckpoint`` 中列出该模型的所有优化器。异步保存期间，训练可以继续下一轮前向和反向传播。如果后台仍在读取优化器的 CPU 张量，RLinf 会等写盘完成后再让 ``optimizer.step()`` 更新这些张量。
+
+.. warning::
+
+   如果要在 ``step()`` 之外原地修改优化器状态，请先调用 ``self.finalize_async_checkpoint(blocking=True)``\ 。
+
 多优化器的例子见 ``rlinf/workers/actor/fsdp_sac_policy_worker.py``\ 。要把多个网络分别存到不同目录，可参考 ``rlinf/workers/actor/fsdp_iql_policy_worker.py``\ 。
 
 在 CPU 上验证游标恢复

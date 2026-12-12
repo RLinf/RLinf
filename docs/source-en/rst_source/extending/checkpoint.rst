@@ -100,6 +100,12 @@ Call Flow
 3. The framework calls the asset hook. Finish writing custom files before returning and let write errors propagate.
 4. On resume, the framework restores all components and the primary model's EMA before calling the extra state hook. The example requires the cursor file. To support older checkpoints, decide how to initialize the cursor if that file is missing.
 
+Include every optimizer in its model's ``ModelCheckpoint``. The next forward and backward passes can run during an async save. If the writer is still reading an optimizer's CPU tensors, RLinf waits for the write to finish before ``optimizer.step()`` updates them.
+
+.. warning::
+
+   Before modifying optimizer state in place outside ``step()``, call ``self.finalize_async_checkpoint(blocking=True)``.
+
 For multiple optimizers, see ``rlinf/workers/actor/fsdp_sac_policy_worker.py``. For separate network directories, see ``rlinf/workers/actor/fsdp_iql_policy_worker.py``.
 
 Verify Cursor Recovery on CPU
