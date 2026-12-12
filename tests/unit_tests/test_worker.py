@@ -397,12 +397,15 @@ class TestWorkerGroup:
         worker_group._worker_group_name = "shutdown_wait_group"
         worker = mock.Mock()
         worker._shutdown.remote.return_value = "shutdown-ok"
-        worker_info = types.SimpleNamespace(rank=1, worker=worker)
+        worker_info = WorkerGroup.WorkerRank(
+            rank=1, worker=worker, unique_id="test_uid", generation=1
+        )
 
         mock_wm = mock.Mock()
         mock_wm.get_worker_info.return_value = types.SimpleNamespace(
-            unique_id="test_uid"
+            unique_id="test_uid", alive=False
         )
+        mock_wm.unregister_worker.return_value = ("req-shutdown-1", 2)
 
         with (
             mock.patch("ray.get", return_value=None),
@@ -410,7 +413,7 @@ class TestWorkerGroup:
             mock.patch.object(
                 Worker, "check_worker_alive", side_effect=[True, True, False]
             ) as alive_mock,
-            mock.patch.object(WorkerGroup, "_unregister_worker") as unregister_mock,
+            mock.patch.object(Worker, "wait_for_cmd_responses") as wait_cmd_mock,
             mock.patch("time.sleep", return_value=None),
             mock.patch(
                 "rlinf.scheduler.manager.WorkerManager.get_proxy",
@@ -421,19 +424,29 @@ class TestWorkerGroup:
 
         kill_mock.assert_called_once_with(worker)
         alive_mock.assert_called_with("shutdown_wait_group:1")
-        unregister_mock.assert_called_once_with(1, unique_id="test_uid")
+        mock_wm.unregister_worker.assert_called_once_with(
+            WorkerAddress("shutdown_wait_group", 1),
+            unique_id="test_uid",
+            generation=1,
+            return_notify_request=True,
+            clear_auto_recovery=True,
+        )
+        wait_cmd_mock.assert_called_once_with("req-shutdown-1", 2, timeout_s=5.0)
 
     def test_shutdown_worker_kills_actor_when_shutdown_rpc_times_out(self):
         worker_group = object.__new__(WorkerGroup)
         worker_group._worker_group_name = "shutdown_timeout_group"
         worker = mock.Mock()
         worker._shutdown.remote.return_value = "shutdown-hanging"
-        worker_info = types.SimpleNamespace(rank=0, worker=worker)
+        worker_info = WorkerGroup.WorkerRank(
+            rank=0, worker=worker, unique_id="timeout_uid", generation=2
+        )
 
         mock_wm = mock.Mock()
         mock_wm.get_worker_info.return_value = types.SimpleNamespace(
-            unique_id="timeout_uid"
+            unique_id="timeout_uid", alive=False
         )
+        mock_wm.unregister_worker.return_value = None
 
         with (
             mock.patch(
@@ -441,7 +454,6 @@ class TestWorkerGroup:
             ) as get_mock,
             mock.patch("ray.kill") as kill_mock,
             mock.patch.object(Worker, "check_worker_alive", return_value=False),
-            mock.patch.object(WorkerGroup, "_unregister_worker") as unregister_mock,
             mock.patch(
                 "rlinf.scheduler.manager.WorkerManager.get_proxy",
                 return_value=mock_wm,
@@ -453,7 +465,15 @@ class TestWorkerGroup:
             "shutdown-hanging", timeout=WorkerGroup.SHUTDOWN_RPC_TIMEOUT_S
         )
         kill_mock.assert_called_once_with(worker)
-        unregister_mock.assert_called_once_with(0, unique_id="timeout_uid")
+        # Pre-kill unregister returned None, so post-kill safety unregister also runs.
+        assert mock_wm.unregister_worker.call_count == 2
+        mock_wm.unregister_worker.assert_called_with(
+            WorkerAddress("shutdown_timeout_group", 0),
+            unique_id="timeout_uid",
+            generation=2,
+            return_notify_request=True,
+            clear_auto_recovery=True,
+        )
 
     def test_worker_group_communication_after_scale_transitions(self, cluster: Cluster):
         """Verify point-to-point communication survives scale transitions."""
@@ -873,6 +893,9 @@ class TestCallWorkerFunc:
         worker._group_name = "caller_group"
         worker._worker_manager = mock.Mock()
         worker._worker_manager.get_group_ranks.side_effect = [[], [], [1]]
+        worker._worker_manager.get_worker_info.return_value = types.SimpleNamespace(
+            unique_id="target_uid", generation=1, alive=True
+        )
 
         with mock.patch.object(
             Worker,
@@ -1073,13 +1096,7 @@ class TestCollectiveRaceGuards:
         from rlinf.scheduler.hardware import AcceleratorType
         from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
 
-        wm = object.__new__(WorkerManager)
-        wm._root_workers = []
-        wm._concerned_worker_map = {}
-        wm._pending_death_notifications = {}
-        wm._worker_lifecycle_locks = {}
-        wm._known_dead_workers = set()
-        wm._liveness_lock = threading.RLock()
+        wm = WorkerManager(start_liveness_thread=False)
 
         def _make_info(addr: WorkerAddress, actor_name: str, uid: str) -> WorkerInfo:
             return WorkerInfo(
@@ -1114,12 +1131,21 @@ class TestCollectiveRaceGuards:
 
         dispatched: list[dict] = []
 
-        def fake_dispatch(function_name, worker_addresses, kwargs, no_return=False):
+        def fake_dispatch(
+            function_name,
+            worker_addresses,
+            kwargs,
+            no_return=False,
+            target_unique_ids=None,
+            target_generations=None,
+        ):
             dispatched.append(
                 {
                     "function_name": function_name,
                     "worker_addresses": worker_addresses,
                     "kwargs": kwargs,
+                    "target_unique_ids": target_unique_ids,
+                    "target_generations": target_generations,
                 }
             )
 
@@ -1141,7 +1167,79 @@ class TestCollectiveRaceGuards:
         assert dispatched[0]["kwargs"] == {
             "dead_worker_address": child_addr,
             "dead_unique_id": "c-uid",
+            "dead_generation": 1,
         }
+        assert dispatched[0]["target_unique_ids"] == {watcher_addr: "a-uid"}
+        assert dispatched[0]["target_generations"] == {watcher_addr: 1}
+
+    def test_unregister_worker_twice_without_identity_notifies_once(self):
+        """Calling unregister_worker twice without unique_id/generation notifies watchers once."""
+        from rlinf.scheduler.hardware import AcceleratorType
+        from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
+
+        wm = WorkerManager(start_liveness_thread=False)
+
+        def _make_info(addr: WorkerAddress, actor_name: str, uid: str) -> WorkerInfo:
+            return WorkerInfo(
+                address=addr,
+                actor_name=actor_name,
+                rank=addr.rank,
+                group_world_size=1,
+                cluster_node_rank=0,
+                accelerator_type=AcceleratorType.NO_ACCEL,
+                accelerator_model="",
+                accelerator_rank=-1,
+                node_ip="127.0.0.1",
+                node_port=10000,
+                available_accelerators=[],
+                hardware_infos=[],
+                unique_id=uid,
+                alive=True,
+            )
+
+        target_addr = WorkerAddress("RolloutGroup", 0)
+        watcher_addr = WorkerAddress("ActorGroup", 0)
+        wm.register_worker(
+            target_addr, _make_info(target_addr, "RolloutGroup:0", "r-uid")
+        )
+        wm.register_worker(
+            watcher_addr, _make_info(watcher_addr, "ActorGroup:0", "a-uid")
+        )
+        wm.register_concerned_workers(watcher_addr, [target_addr])
+
+        dispatched: list[dict] = []
+
+        def fake_dispatch(
+            function_name,
+            worker_addresses,
+            kwargs,
+            no_return=False,
+            target_unique_ids=None,
+            target_generations=None,
+        ):
+            dispatched.append(
+                {
+                    "function_name": function_name,
+                    "worker_addresses": worker_addresses,
+                    "kwargs": kwargs,
+                }
+            )
+
+        with (
+            mock.patch.object(wm, "_is_worker_actor_alive", return_value=True),
+            mock.patch.object(Worker, "dispatch_worker_cmd", side_effect=fake_dispatch),
+            mock.patch(
+                "rlinf.scheduler.manager.command_manager.CommandManager.get_proxy",
+                return_value=mock.MagicMock(),
+            ),
+        ):
+            wm.unregister_worker(target_addr)
+            wm.unregister_worker(target_addr)
+
+        assert not wm.get_worker_info(target_addr).alive
+        assert len(dispatched) == 1
+        assert dispatched[0]["function_name"] == "on_concerned_worker_death"
+        assert dispatched[0]["worker_addresses"] == [watcher_addr]
 
     def test_worker_address_normalizes_sequence_ranks(self):
         """Tuple and list rank paths compare equal and share map lookups."""
@@ -1163,6 +1261,8 @@ class TestCollectiveRaceGuards:
     def test_run_collective_op_with_retry_waits_for_comm_lock(self):
         worker = object.__new__(Worker)
         worker._comm_lock = threading.RLock()
+        worker._worker_manager = None
+        worker._worker_address = WorkerAddress("self_group", 0)
         worker._collective = mock.Mock()
         worker._collective._get_group_name.return_value = "cg-peer"
         worker.log_warning = mock.Mock()

@@ -32,6 +32,7 @@ from ..hardware import (
     HardwareInfo,
     HardwareResource,
 )
+from ..trace import emit_scheduler_trace
 from .config import ClusterConfig, NodeGroupEnvConfig
 
 
@@ -336,7 +337,7 @@ class NodeProbe:
             handles = []
             for probe in self._probes:
                 handles.append(probe.get_node_info.remote())
-            self._nodes = ray.get(handles)
+            self._nodes = ray.get(handles, timeout=30.0)
         finally:
             for probe in self._probes:
                 ray.kill(probe, no_restart=True)
@@ -358,14 +359,19 @@ class NodeProbe:
         )
         self._sort_nodes(cluster_num_nodes)
         self._configure_node_envs(head_env_vars=head_env_vars)
-        self._node_groups = self._build_node_groups()
         if existing_nodes is not None:
-            self._nodes, self._node_groups = self.merge_node_snapshots(
+            # Merge into stable node ranks FIRST (preserving dead node slots
+            # with alive=False), then build node groups from the merged nodes
+            # so hardware ranks and node ranks never shift when a node dies.
+            self._nodes, _ = self.merge_node_snapshots(
                 copy.deepcopy(existing_nodes),
                 self._nodes,
-                self._node_groups,
+                [],
                 match_by_rank=has_explicit_node_ranks,
             )
+            self._node_groups = self._build_node_groups()
+        else:
+            self._node_groups = self._build_node_groups()
 
         assert len({group.label for group in self._node_groups}) == len(
             self._node_groups
@@ -438,7 +444,33 @@ class NodeProbe:
                 ignore_hardware=True,
             )
         )
+        NodeProbe._emit_topology_snapshot(node_groups)
         return node_groups
+
+    @staticmethod
+    def _emit_topology_snapshot(node_groups: list[NodeGroupInfo]) -> None:
+        cluster_group = next(
+            (g for g in node_groups if g.label == NodeGroupInfo.DEFAULT_GROUP_LABEL),
+            None,
+        )
+        if cluster_group is None:
+            return
+        emit_scheduler_trace(
+            "topology_snapshot",
+            nodes=[
+                {
+                    "ray_id": node.ray_id,
+                    "node_rank": node.node_rank,
+                    "alive": node.alive,
+                    "local_hardware_ranks": list(
+                        cluster_group.local_hardware_ranks[idx]
+                    )
+                    if idx < len(cluster_group.local_hardware_ranks)
+                    else [],
+                }
+                for idx, node in enumerate(cluster_group.nodes)
+            ],
+        )
 
     @staticmethod
     def merge_node_snapshots(
@@ -534,15 +566,26 @@ class NodeProbe:
         refreshed_node_groups: list[NodeGroupInfo],
         merged_nodes_by_rank: dict[int, NodeInfo],
     ) -> list[NodeGroupInfo]:
-        """Rebuild node groups using the merged node objects."""
+        """Rebuild node groups using the merged node objects while preserving dead slots."""
         merged_node_groups: list[NodeGroupInfo] = []
+        all_merged_nodes = [
+            merged_nodes_by_rank[rank] for rank in sorted(merged_nodes_by_rank.keys())
+        ]
         for group in refreshed_node_groups:
-            group_nodes = [
-                merged_nodes_by_rank[node.node_rank]
-                for node in group.nodes
-                if node.node_rank in merged_nodes_by_rank
-                and merged_nodes_by_rank[node.node_rank].alive
-            ]
+            if group.label in (
+                NodeGroupInfo.DEFAULT_GROUP_LABEL,
+                NodeGroupInfo.NODE_PLACEMENT_GROUP_LABEL,
+            ):
+                group_nodes = list(all_merged_nodes)
+            else:
+                seen_ranks = {
+                    node.node_rank
+                    for node in group.nodes
+                    if node.node_rank in merged_nodes_by_rank
+                }
+                group_nodes = [
+                    merged_nodes_by_rank[rank] for rank in sorted(seen_ranks)
+                ]
             merged_node_groups.append(
                 NodeGroupInfo(
                     label=group.label,
@@ -552,6 +595,7 @@ class NodeProbe:
                     env_configs=group.env_configs,
                 )
             )
+        NodeProbe._emit_topology_snapshot(merged_node_groups)
         return merged_node_groups
 
     def _configure_node_envs(self, head_env_vars: Optional[dict[str, str]] = None):

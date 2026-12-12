@@ -2123,15 +2123,26 @@ def multi_channel_group(
     monkeypatch.setattr(distributed_c10d, "get_group_rank", lambda group, rank: rank)
     monkeypatch.setattr(dist, "_get_process_group_name", lambda group: "test-group")
 
+    from rlinf.scheduler.hardware import AcceleratorType
+
     logger = logging.getLogger(__name__)
     caplog.set_level(logging.ERROR, logger=logger.name)
-    process_group = object.__new__(MultiChannelProcessGroup)
-    process_group._cur_rank = 1
-    process_group._peer_rank = 0
-    process_group._num_channels = 1
+    group_info = SimpleNamespace(
+        workers=[
+            SimpleNamespace(
+                accelerator_type=AcceleratorType.NO_ACCEL,
+                accelerator_model=None,
+            )
+        ]
+    )
+    process_group = MultiChannelProcessGroup(
+        cur_rank=1,
+        num_channels=1,
+        group_info=group_info,
+        logger=logger,
+    )
     process_group._is_initialized = True
     process_group._no_accel_ccl = False
-    process_group._logger = logger
     return process_group
 
 
@@ -2848,6 +2859,7 @@ def test_collective_group_restores_a_compressed_cpu_tensor():
         _get_tensor_codec_provider=lambda: codec_provider,
     )
     group._peer_rank = 0
+    group._group_name = "test"
     group._group_info = SimpleNamespace(group_name="test")
     group._logger = SimpleNamespace(debug=lambda *_args: None)
     group._tensor_to_object = lambda *_args: metadata
@@ -3210,6 +3222,7 @@ def test_net_emulation_uses_the_compressed_wire_size():
     group._send = lambda *_args, **_kwargs: None
     group._send_tensor_list = lambda *_args, **_kwargs: events.append("send")
     group._cur_worker_address = SimpleNamespace(get_name=lambda: "Src:0")
+    group._group_name = "test"
     group._group_info = SimpleNamespace(group_name="test")
     group._logger = SimpleNamespace(debug=lambda *_args: None)
     group._net_emu_manager = object()
@@ -3257,6 +3270,7 @@ def test_compressed_send_skips_size_estimation_without_net_emulation():
     group._send = lambda *_args, **_kwargs: None
     group._send_tensor_list = lambda *_args, **_kwargs: None
     group._cur_worker_address = SimpleNamespace(get_name=lambda: "Src:0")
+    group._group_name = "test"
     group._group_info = SimpleNamespace(group_name="test")
     group._logger = SimpleNamespace(debug=lambda *_args: None)
 
@@ -3693,7 +3707,7 @@ def is_accel():
 
 
 def _make_fake_group(worker_specs):
-    """Minimal stub satisfying _classify_broadcast_ranks' _group_info.workers access.
+    """Minimal CollectiveGroup instance satisfying broadcast rank helpers.
 
     worker_specs: list of (cluster_node_rank, available_accelerators) tuples.
     """
@@ -3701,7 +3715,11 @@ def _make_fake_group(worker_specs):
         SimpleNamespace(cluster_node_rank=node, available_accelerators=list(devs))
         for node, devs in worker_specs
     ]
-    return SimpleNamespace(_group_info=SimpleNamespace(workers=workers))
+    group = object.__new__(CollectiveGroup)
+    group._group_name = "test-cg"
+    group._group_info = SimpleNamespace(workers=workers)
+    group._state_trace_lock = threading.Lock()
+    return group
 
 
 def _classify(worker_specs, src_rank=0):

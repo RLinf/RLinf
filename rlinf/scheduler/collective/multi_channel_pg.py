@@ -116,6 +116,9 @@ class MultiChannelProcessGroup:
         self._num_channels = num_channels
         self._logger = logger
         self._is_initialized = False
+        self._aborted = False
+        self._abort_reason: Optional[str] = None
+        self._abort_lock = threading.Lock()
         self._no_accel_ccl = False
         self._group_name = None
         self._group_info = group_info
@@ -355,6 +358,48 @@ class MultiChannelProcessGroup:
 
         self._is_initialized = True
 
+    @property
+    def is_aborted(self) -> bool:
+        """Whether this process group has been aborted out-of-band."""
+        return self._aborted
+
+    @property
+    def abort_reason(self) -> Optional[str]:
+        """Reason recorded when this process group was aborted."""
+        return self._abort_reason
+
+    def abort(self, reason: str = "peer dead") -> None:
+        """Abort accelerator CCL process groups out-of-band without blocking on peers."""
+        with self._abort_lock:
+            if self._aborted:
+                return
+            self._aborted = True
+            self._abort_reason = reason
+            accel_ccl_groups: list[dist.ProcessGroup] = []
+            seen_ids: set[int] = set()
+            for pg_list in (
+                self._send_accel_ccl_process_groups,
+                self._recv_accel_ccl_process_groups,
+                self._collective_accel_ccl_process_groups,
+            ):
+                for pg in pg_list:
+                    if pg is not None and id(pg) not in seen_ids:
+                        seen_ids.add(id(pg))
+                        accel_ccl_groups.append(pg)
+
+        for pg in accel_ccl_groups:
+            try:
+                if hasattr(pg, "abort"):
+                    pg.abort()
+                elif hasattr(pg, "_get_backend"):
+                    from ..worker import Worker
+
+                    backend = pg._get_backend(torch.device(Worker.torch_device_type))
+                    if hasattr(backend, "abort"):
+                        backend.abort()
+            except Exception:
+                pass
+
     def shutdown(self, peer_dead: bool = False):
         """Best-effort destroy all process groups owned by this multi-channel group.
 
@@ -366,6 +411,10 @@ class MultiChannelProcessGroup:
                 ``destroy_process_group`` is always called because GLOO
                 shutdown is local and does not require peer participation.
         """
+        with self._abort_lock:
+            self._aborted = True
+            if self._abort_reason is None:
+                self._abort_reason = "peer dead" if peer_dead else "shutdown"
         accel_ccl_groups: list[dist.ProcessGroup] = []
         gloo_groups: list[dist.ProcessGroup] = []
         seen_accel_ids: set[int] = set()
@@ -517,8 +566,12 @@ class MultiChannelProcessGroup:
             async_op (bool): Whether to perform the operation asynchronously.
 
         """
+        if self._aborted:
+            raise MCProcessGroupError(
+                f"MultiChannelProcessGroup {self._group_name} was aborted: {self._abort_reason}"
+            )
         if not self._is_initialized:
-            raise RuntimeError("MultiChannelProcessGroup is not initialized")
+            raise MCProcessGroupError("MultiChannelProcessGroup is not initialized")
         if channel_id < 0 or channel_id >= self._num_channels:
             raise ValueError(
                 f"Invalid channel_id: {channel_id}. Must be in range [0, {self._num_channels - 1}]"
@@ -540,7 +593,12 @@ class MultiChannelProcessGroup:
             async_op=async_op,
         )
         if work:
-            return AsyncCollWork(work)
+            sync_device = (
+                tensor.device
+                if (tensor.device.type != "cpu" and not self._no_accel_ccl)
+                else None
+            )
+            return AsyncCollWork(work, mc_group=self, sync_device=sync_device)
 
     def recv(
         self, tensor: torch.Tensor, device: str, channel_id: int, async_op: bool = False
@@ -554,8 +612,12 @@ class MultiChannelProcessGroup:
             async_op (bool): Whether to perform the operation asynchronously.
 
         """
+        if self._aborted:
+            raise MCProcessGroupError(
+                f"MultiChannelProcessGroup {self._group_name} was aborted: {self._abort_reason}"
+            )
         if not self._is_initialized:
-            raise RuntimeError("MultiChannelProcessGroup is not initialized")
+            raise MCProcessGroupError("MultiChannelProcessGroup is not initialized")
         if channel_id < 0 or channel_id >= self._num_channels:
             raise ValueError(
                 f"Invalid channel_id: {channel_id}. Must be in range [0, {self._num_channels - 1}]"
@@ -582,7 +644,12 @@ class MultiChannelProcessGroup:
         )
 
         if async_op:
-            work = AsyncCollWork(work)
+            sync_device = (
+                recv_tensor.device
+                if (recv_tensor.device.type != "cpu" and not self._no_accel_ccl)
+                else None
+            )
+            work = AsyncCollWork(work, mc_group=self, sync_device=sync_device)
             return work.then(self._copy_to_accel_tensor, device, tensor, recv_tensor)
         else:
             self._copy_to_accel_tensor(device, tensor, recv_tensor)
@@ -596,8 +663,12 @@ class MultiChannelProcessGroup:
         async_op: bool = False,
     ) -> Optional[AsyncWork]:
         """Broadcast a tensor to all ranks in the group."""
+        if self._aborted:
+            raise MCProcessGroupError(
+                f"MultiChannelProcessGroup {self._group_name} was aborted: {self._abort_reason}"
+            )
         if not self._is_initialized:
-            raise RuntimeError("MultiChannelProcessGroup is not initialized")
+            raise MCProcessGroupError("MultiChannelProcessGroup is not initialized")
         if channel_id < 0 or channel_id >= self._num_channels:
             raise ValueError(
                 f"Invalid channel_id: {channel_id}. Must be in range [0, {self._num_channels - 1}]"
@@ -625,7 +696,12 @@ class MultiChannelProcessGroup:
             broadcast_tensor, src=src, group=group, async_op=async_op
         )
         if async_op:
-            work = AsyncCollWork(work)
+            sync_device = (
+                broadcast_tensor.device
+                if (broadcast_tensor.device.type != "cpu" and not self._no_accel_ccl)
+                else None
+            )
+            work = AsyncCollWork(work, mc_group=self, sync_device=sync_device)
             return work.then(
                 self._copy_to_accel_tensor, device, tensor, broadcast_tensor
             )
@@ -667,6 +743,31 @@ class MultiChannelProcessGroup:
         else:
             return accel_tensor
 
+    def sync_and_check_abort(self, device: torch.device) -> None:
+        """Synchronize the accelerator stream once and raise if aborted out-of-band.
+
+        ProcessGroupNCCL returns ``work=None`` for ``asyncOp=False`` and only
+        enqueues a CUDA stream op without blocking the host CPU. Synchronizing
+        once per logical transfer preserves multi-tensor NCCL pipelining while
+        still detecting out-of-band ``pg.abort()`` before returning to callers.
+        """
+        if device.type != "cpu" and not self._no_accel_ccl:
+            from ..worker import Worker
+
+            try:
+                Worker.torch_platform.current_stream(device).synchronize()
+            except MCProcessGroupError:
+                raise
+            except Exception as error:
+                self.abort(reason=f"stream synchronize failed: {error}")
+                raise MCProcessGroupError(
+                    f"ProcessGroup {self._group_name} stream synchronize failed: {error}"
+                ) from error
+        if self._aborted:
+            raise MCProcessGroupError(
+                f"ProcessGroup {self._group_name} was aborted during transfer: {self._abort_reason}"
+            )
+
     def _broadcast(
         self,
         tensor: torch.Tensor,
@@ -697,6 +798,10 @@ class MultiChannelProcessGroup:
             opts.rootTensor = 0
             opts.asyncOp = async_op
 
+            if self._aborted:
+                raise MCProcessGroupError(
+                    f"ProcessGroup {self._group_name} was aborted before broadcast: {self._abort_reason}"
+                )
             if group is None:
                 raise ValueError("Group must be specified for broadcast operation")
             group_src_rank = get_group_rank(group, src)
@@ -704,12 +809,24 @@ class MultiChannelProcessGroup:
             work = group.broadcast([tensor], opts)
             if async_op:
                 return work
-            elif work is not None:
+            if work is not None:
                 work.wait()
+            if self._aborted:
+                raise MCProcessGroupError(
+                    f"ProcessGroup {self._group_name} was aborted during broadcast: {self._abort_reason}"
+                )
+        except MCProcessGroupError:
+            raise
         except Exception as error:
-            pg_name = dist._get_process_group_name(group)
+            try:
+                pg_name = dist._get_process_group_name(group) or self._group_name
+            except Exception:
+                pg_name = self._group_name
             msg = f"Broadcast failed on ProcessGroup {pg_name} rank {self._cur_rank} with error: {error}. Args - tensor: {tensor}, src: {src}, group: {group}, async_op: {async_op}."
             self._logger.error(msg)
+            # Poison this MultiChannelProcessGroup so no retry can send again on a
+            # half-completed Gloo/NCCL stream and corrupt a peer's framing.
+            self.abort(reason=f"broadcast failed: {error}")
             # The retry machinery keys on this type to reissue the op while a dead
             # peer is replaced; re-raising the original instead makes it hang.
             raise MCProcessGroupError(msg) from error

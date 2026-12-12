@@ -106,6 +106,15 @@ class ClusterEnvVar(str, Enum):
     Set explicitly when workers do not share a filesystem with the launch node.
     """
 
+    SCHEDULER_TRACE_PATH = "SCHEDULER_TRACE_PATH"
+    """Optional JSONL file path for scheduler runtime-verification event tracing.
+
+    When unset (default), scheduler tracing is disabled with zero I/O overhead.
+    When set before ``Cluster`` initializes, the driver, scheduler managers, and
+    workers append atomic state-transition records to this path. On multi-node
+    clusters, the path must reside on a filesystem shared across all nodes.
+    """
+
 
 class PathEnvMergeMode(str, Enum):
     """Merge mode for path-like worker env vars."""
@@ -139,6 +148,7 @@ class Cluster:
         ClusterEnvVar.NET_EMULATION: "0",
         ClusterEnvVar.PATH_ENV_MERGE_MODE: PathEnvMergeMode.APPEND.value,
         ClusterEnvVar.CODE_WORKING_DIR: "0",
+        ClusterEnvVar.SCHEDULER_TRACE_PATH: None,
     }
     PATH_LIKE_ENV_VARS = {
         "PYTHONPATH",
@@ -620,6 +630,12 @@ class Cluster:
         """Get the number of alive nodes in the cluster."""
         nodes, _, _ = self._get_node_state_from_manager()
         return sum(1 for node in nodes if node.alive)
+
+    @property
+    def alive_node_ranks(self) -> list[int]:
+        """Get sorted global node ranks of currently alive nodes."""
+        nodes, _, _ = self._get_node_state_from_manager()
+        return sorted(node.node_rank for node in nodes if node.alive)
 
     @property
     def num_nodes(self):

@@ -304,6 +304,14 @@ def get_group_info(
         ValueError: If the worker group is not registered.
     """
     info = manager_proxy.get_worker_info(WorkerAddress(group_name, ranks=0))
+    if info is None or not info.alive:
+        alive_ranks = manager_proxy.get_group_ranks(group_name)
+        if alive_ranks:
+            alive_info = manager_proxy.get_worker_info(
+                WorkerAddress(group_name, ranks=alive_ranks[0])
+            )
+            if alive_info is not None:
+                return alive_info
     if info is None:
         raise ValueError(f"Worker group '{group_name}' is not registered.")
     return info
@@ -314,6 +322,16 @@ def get_group_world_size(manager_proxy: Any, group_name: str) -> int:
     return get_group_info(manager_proxy, group_name).group_world_size
 
 
+def get_group_active_ranks(manager_proxy: Any, group_name: str) -> list[int]:
+    """Return sorted active ranks of a worker group, falling back to dense range."""
+    if manager_proxy is None:
+        return []
+    active_ranks = manager_proxy.get_group_ranks(group_name)
+    if isinstance(active_ranks, (list, tuple)) and active_ranks:
+        return sorted(int(r) for r in active_ranks)
+    return []
+
+
 def build_send_plan(
     *,
     src_group_name: str,
@@ -321,6 +339,8 @@ def build_send_plan(
     src_rank: int,
     src_world_size: int,
     dst_world_size: int,
+    src_active_ranks: list[int] | None = None,
+    dst_active_ranks: list[int] | None = None,
     tag: str | None,
     route_key: Any = None,
     batch_size: int,
@@ -328,21 +348,46 @@ def build_send_plan(
     """Build the route plan for one sender rank."""
     entries: list[RouteEntry] = []
     stage_batch_size = batch_size
-    for dst_rank, batch_size in CommMapper.get_dst_ranks(
+    if src_active_ranks is not None:
+        sorted_src_ranks = sorted(src_active_ranks)
+        if src_rank not in sorted_src_ranks:
+            raise ValueError(
+                f"Source rank {src_rank} is not in active ranks {sorted_src_ranks} "
+                f"of group '{src_group_name}'."
+            )
+        logical_src_rank = sorted_src_ranks.index(src_rank)
+        effective_src_world_size = len(sorted_src_ranks)
+    else:
+        logical_src_rank = src_rank
+        effective_src_world_size = src_world_size
+
+    sorted_dst_ranks = (
+        sorted(dst_active_ranks) if dst_active_ranks is not None else None
+    )
+    effective_dst_world_size = (
+        len(sorted_dst_ranks) if sorted_dst_ranks is not None else dst_world_size
+    )
+
+    for logical_dst_rank, batch_size in CommMapper.get_dst_ranks(
         batch_size=stage_batch_size,
-        src_world_size=src_world_size,
-        dst_world_size=dst_world_size,
-        src_rank=src_rank,
+        src_world_size=effective_src_world_size,
+        dst_world_size=effective_dst_world_size,
+        src_rank=logical_src_rank,
     ):
+        actual_dst_rank = (
+            sorted_dst_ranks[logical_dst_rank]
+            if sorted_dst_ranks is not None
+            else logical_dst_rank
+        )
         entries.append(
             RouteEntry(
-                peer_rank=dst_rank,
+                peer_rank=actual_dst_rank,
                 batch_size=batch_size,
                 key=build_route_channel_key(
                     src_group_name=src_group_name,
                     dst_group_name=dst_group_name,
                     src_rank=src_rank,
-                    dst_rank=dst_rank,
+                    dst_rank=actual_dst_rank,
                     tag=tag,
                     route_key=route_key,
                 ),
@@ -354,8 +399,8 @@ def build_send_plan(
         dst_group_name=dst_group_name,
         src_rank=src_rank,
         dst_rank=None,
-        src_world_size=src_world_size,
-        dst_world_size=dst_world_size,
+        src_world_size=effective_src_world_size,
+        dst_world_size=effective_dst_world_size,
         tag=normalize_route_tag(tag),
         route_key=route_key,
         entries=entries,
@@ -475,6 +520,8 @@ def build_recv_plan(
     dst_rank: int,
     src_world_size: int,
     dst_world_size: int,
+    src_active_ranks: list[int] | None = None,
+    dst_active_ranks: list[int] | None = None,
     tag: str | None,
     route_key: Any = None,
     batch_size: int,
@@ -482,20 +529,45 @@ def build_recv_plan(
     """Build the route plan for one receiver rank."""
     entries: list[RouteEntry] = []
     stage_batch_size = batch_size
-    for src_rank, batch_size in CommMapper.get_src_ranks(
+    if dst_active_ranks is not None:
+        sorted_dst_ranks = sorted(dst_active_ranks)
+        if dst_rank not in sorted_dst_ranks:
+            raise ValueError(
+                f"Destination rank {dst_rank} is not in active ranks "
+                f"{sorted_dst_ranks} of group '{dst_group_name}'."
+            )
+        logical_dst_rank = sorted_dst_ranks.index(dst_rank)
+        effective_dst_world_size = len(sorted_dst_ranks)
+    else:
+        logical_dst_rank = dst_rank
+        effective_dst_world_size = dst_world_size
+
+    sorted_src_ranks = (
+        sorted(src_active_ranks) if src_active_ranks is not None else None
+    )
+    effective_src_world_size = (
+        len(sorted_src_ranks) if sorted_src_ranks is not None else src_world_size
+    )
+
+    for logical_src_rank, batch_size in CommMapper.get_src_ranks(
         batch_size=stage_batch_size,
-        src_world_size=src_world_size,
-        dst_world_size=dst_world_size,
-        dst_rank=dst_rank,
+        src_world_size=effective_src_world_size,
+        dst_world_size=effective_dst_world_size,
+        dst_rank=logical_dst_rank,
     ):
+        actual_src_rank = (
+            sorted_src_ranks[logical_src_rank]
+            if sorted_src_ranks is not None
+            else logical_src_rank
+        )
         entries.append(
             RouteEntry(
-                peer_rank=src_rank,
+                peer_rank=actual_src_rank,
                 batch_size=batch_size,
                 key=build_route_channel_key(
                     src_group_name=src_group_name,
                     dst_group_name=dst_group_name,
-                    src_rank=src_rank,
+                    src_rank=actual_src_rank,
                     dst_rank=dst_rank,
                     tag=tag,
                     route_key=route_key,
@@ -508,8 +580,8 @@ def build_recv_plan(
         dst_group_name=dst_group_name,
         src_rank=None,
         dst_rank=dst_rank,
-        src_world_size=src_world_size,
-        dst_world_size=dst_world_size,
+        src_world_size=effective_src_world_size,
+        dst_world_size=effective_dst_world_size,
         tag=normalize_route_tag(tag),
         route_key=route_key,
         entries=entries,
