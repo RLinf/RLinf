@@ -51,6 +51,7 @@ from rlinf.utils.metric_utils import (
     compute_rollout_metrics,
     compute_staleness_metrics,
 )
+from rlinf.utils.runner_utils import CheckpointManager
 from rlinf.utils.torch_functionals import batch_pad_to_fixed_len
 from rlinf.utils.utils import masked_mean
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
@@ -905,13 +906,12 @@ def test_parse_global_step_rejects_invalid_checkpoint_directories(checkpoint_pat
         checkpoint_utils.parse_global_step_from_checkpoint_path(checkpoint_path)
 
 
-class _StubRunner:
+class _StubRunner(ReasoningRunner):
     """Expose only the checkpoint helpers and state used by these tests."""
 
     def __init__(self, critic=None):
         self.critic = critic
-
-    _is_complete_checkpoint = ReasoningRunner._is_complete_checkpoint
+        self._checkpoint_manager = CheckpointManager()
 
 
 class _ImmediateHandle:
@@ -920,7 +920,7 @@ class _ImmediateHandle:
 
 
 class _Actor:
-    def save_checkpoint(self, path: str, _step: int):
+    def save_checkpoint(self, path: str, _step: int, is_temporary: bool = False):
         os.makedirs(path, exist_ok=True)
         return _ImmediateHandle()
 

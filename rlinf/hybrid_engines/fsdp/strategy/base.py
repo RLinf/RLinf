@@ -31,7 +31,10 @@ from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 
 from rlinf.hybrid_engines.fsdp import FSDP, DTensor, FSDPModule
-from rlinf.hybrid_engines.fsdp.strategy.checkpoint import Checkpoint
+from rlinf.hybrid_engines.fsdp.strategy.checkpoint import (
+    Checkpoint,
+    CheckpointWriter,
+)
 from rlinf.hybrid_engines.fsdp.utils import (
     FSDPVersion,
 )
@@ -177,7 +180,6 @@ class FSDPStrategyBase(ABC):
         else:
             raise ValueError("value type error")
         torch.save(obj, path, _use_new_zipfile_serialization=True)
-        print(f"Save using _use_new_zipfile_serialization to {path}")
 
     @classmethod
     def save_checkpoint(
@@ -188,82 +190,40 @@ class FSDPStrategyBase(ABC):
         save_path: str,
         save_full_model_weights: bool = True,
         checkpoint_format: str = "dcp",
+        *,
+        writer: CheckpointWriter | None = None,
+        full_weights_filename: str = "full_weights.pt",
     ) -> None:
-        """
-        Save the training state checkpoint.
-
-        Assumes:
-        cls must have get_fsdp_version method,
-        and torch.distributed has been initialized. Most importantly,
-        optimizers should have all state(by calling `fake_optimizer_step`),
-        this is done in `init_worker`.
-
-        Args:
-            model (Union[FSDP, FSDPModule]): The model to be saved.
-            optimizers (Union[Optimizer, Iterable[Optimizer]]): The optimizers to be saved.
-            lr_schedulers (LRScheduler): The learning rate scheduler to be saved.
-            save_path (str): The path to save the checkpoint.
-            save_full_model_weights (bool): Whether to save full model weights.
-            checkpoint_format (str): "dcp" or "local_shard".
-        """
-        clear_memory()
-        torch.distributed.barrier()
-        opts = StateDictOptions(full_state_dict=False, cpu_offload=True)
-        try:
-            training_state = Checkpoint(
-                model,
-                optimizers,
-                lr_schedulers,
-                opts,
-                fsdp_version=cls.get_fsdp_version(),
-                checkpoint_format=checkpoint_format,
-            )
-            if checkpoint_format == "local_shard":
-                local_shard_save_path = os.path.join(
-                    save_path, "local_shard_checkpoint"
-                )
-                rank = torch.distributed.get_rank()
-                os.makedirs(local_shard_save_path, exist_ok=True)
-                torch.save(
-                    training_state.state_dict(),
-                    os.path.join(local_shard_save_path, f"checkpoint_rank_{rank}.pt"),
-                )
-            else:
-                from torch.distributed import checkpoint as dcp
-
-                dcp_save_path = os.path.join(save_path, "dcp_checkpoint")
-                dcp.save(
-                    {"fsdp_checkpoint": training_state},
-                    checkpoint_id=dcp_save_path,
-                )
-
-        except BaseException as e:
-            import traceback
-
-            if hasattr(cls, "logger") and cls.logger is not None:
-                cls.logger.error(f"Failed to save checkpoint to {save_path}: {e}")
-            traceback.print_exc()
-            raise e
-        torch.distributed.barrier()
-
+        """Collect sharded training state and optionally export full weights on rank zero."""
+        writer = writer or CheckpointWriter(save_path)
+        if writer.task is None:
+            if (
+                Worker.torch_platform is not None
+                and Worker.torch_platform.is_available()
+            ):
+                clear_memory()
+            if writer.distributed:
+                torch.distributed.barrier()
+        training_state = Checkpoint(
+            model,
+            optimizers,
+            lr_schedulers,
+            writer.sharded_options,
+            fsdp_version=cls.get_fsdp_version(),
+            checkpoint_format=checkpoint_format,
+        )
+        writer.write_state(
+            training_state,
+            save_path,
+            key="fsdp_checkpoint",
+            local_shard=checkpoint_format == "local_shard",
+        )
         if save_full_model_weights:
-            opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
-            sd_save_path = os.path.join(save_path, "model_state_dict")
-            model_state_dict = get_model_state_dict(model=model, options=opts)
-            if torch.distributed.get_rank() == 0:
-                os.makedirs(sd_save_path, exist_ok=True)
-                # npu requires a specific model parameter save
-                if Worker.torch_device_type == "npu":
-                    cls.save_npu_weight(
-                        model_state_dict, os.path.join(sd_save_path, "full_weights.pt")
-                    )
-
-                else:
-                    torch.save(
-                        model_state_dict, os.path.join(sd_save_path, "full_weights.pt")
-                    )
-
-            torch.distributed.barrier()
+            writer.write_full(
+                model,
+                os.path.join(save_path, "model_state_dict", full_weights_filename),
+                cls.save_npu_weight,
+            )
 
     @classmethod
     def load_checkpoint(

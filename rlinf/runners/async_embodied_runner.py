@@ -23,7 +23,10 @@ from rlinf.runners.embodied_runner import EmbodiedRunner
 from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.metric_utils import compute_evaluate_metrics
-from rlinf.utils.runner_utils import check_progress
+from rlinf.utils.runner_utils import (
+    abort_checkpoints_on_error,
+    check_progress,
+)
 
 if TYPE_CHECKING:
     from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (
@@ -126,6 +129,7 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
         eval_metrics = compute_evaluate_metrics(eval_metrics_list)
         return eval_metrics
 
+    @abort_checkpoints_on_error
     def run(self):
         start_step = self.global_step
         start_time = time.time()
@@ -193,8 +197,7 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
                         1.0,
                         run_time_exceeded=False,
                     )
-                    if save_model:
-                        self._save_checkpoint()
+                    self._maybe_save_checkpoint(save_model)
                     eval_metrics = {}
                     if run_val:
                         with self.timer("eval"):
@@ -288,6 +291,7 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
 
         # Let any in-flight non-blocking sync land before the workers go away.
         self.drain_pending_rollout_weight_sync()
+        self._checkpoint_manager.close()
 
         self.env.stop().wait()
         self.rollout.stop().wait()

@@ -1815,7 +1815,10 @@ def test_blocking_weight_sync_allows_bucket_syncer() -> None:
 
 
 def test_async_embodied_runner_startup_sync_is_blocking() -> None:
+    from rlinf.utils.runner_utils import CheckpointManager
+
     runner = object.__new__(AsyncEmbodiedRunner)
+    runner._checkpoint_manager = CheckpointManager()
     runner.global_step = 0
     runner.max_steps = 0
     runner.actor = _LifecycleWorker()

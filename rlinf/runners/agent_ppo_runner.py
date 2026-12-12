@@ -50,6 +50,8 @@ class AgentPPORunner(AgentRunner):
             compute_rollout_metrics=False,
         )
         critic_training_metrics = critic_handle.wait()[0][1]
+        if self.component_placement.is_collocated:
+            self.critic.offload_weight_and_optimizer().wait()
 
         actor_input_channel = self.critic_output_channel
         actor_infer_handle = None

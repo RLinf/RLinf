@@ -172,7 +172,6 @@ class MAMegatronCritic(DynamicMegatronBatchMixin, MegatronCritic):
         self,
         input_channel: Channel,
         output_channel: Channel | None = None,
-        do_offload: bool = True,
         compute_rollout_metrics: bool = True,
     ):
         """Pack and balance the rollout batch, then update fixed value targets."""
@@ -232,8 +231,6 @@ class MAMegatronCritic(DynamicMegatronBatchMixin, MegatronCritic):
         if output_channel is not None:
             for result in results:
                 self.put_result(result, output_channel)
-        if do_offload:
-            self._offload_weight_and_optimizer()
         # Shared training devices must be able to reuse the activation cache.
         clear_memory()
         return rollout_metrics, training_metrics_list

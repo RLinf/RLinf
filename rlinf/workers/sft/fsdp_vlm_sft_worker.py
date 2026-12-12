@@ -38,8 +38,8 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         with open(os.path.join(save_path, "data_state.json"), "w") as f:
             json.dump(state, f)
 
-    def save_checkpoint(self, save_path: str, step: int = 0):
-        super().save_checkpoint(save_path, step)
+    def save_checkpoint_assets(self, save_path: str) -> None:
+        """Persist worker-owned assets alongside the model."""
         if self._rank == 0:
             self._save_data_state(save_path)
 
@@ -69,8 +69,8 @@ class FSDPVlmSftWorker(FSDPSftWorker):
                     self.data_loader.sampler.set_epoch(self._data_epoch)
                 self.data_iter = iter(self.data_loader)
 
-    def load_checkpoint(self, load_path: str):
-        super().load_checkpoint(load_path)
+    def load_checkpoint_state(self, load_path: str) -> None:
+        """Restore the training data position."""
         if self.data_loader is not None:
             # run the eval model not to load data_loader ckpt
             self._load_data_state(load_path)

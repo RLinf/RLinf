@@ -25,7 +25,10 @@ from rlinf.runners.reasoning_runner import ReasoningRunner
 from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.placement import ModelParallelComponentPlacement
-from rlinf.utils.runner_utils import check_progress
+from rlinf.utils.runner_utils import (
+    abort_checkpoints_on_error,
+    check_progress,
+)
 from rlinf.workers.agent.agent_loop import AgentLoopWorker
 from rlinf.workers.agent.tool_worker import ToolChannelInfo, ToolWorker, ToolWorkerInfo
 from rlinf.workers.reward.reward_worker import RewardWorker
@@ -225,6 +228,7 @@ class AgentRunner(ReasoningRunner):
         }
         return rollout_metrics, training_metrics, durations
 
+    @abort_checkpoints_on_error
     def run(self):
         epoch_iter = range(self.epoch, self.cfg.runner.max_epochs)
         if len(epoch_iter) <= 0 or self.global_steps >= self.max_steps:
@@ -292,8 +296,7 @@ class AgentRunner(ReasoningRunner):
                             run_time_exceeded=run_time_exceeded,
                         )
 
-                        if save_model:
-                            self._save_checkpoint()
+                        self._maybe_save_checkpoint(save_model)
 
                     time_metrics = self.timer.consume_durations()
                     time_metrics.update(training_times)
@@ -330,9 +333,11 @@ class AgentRunner(ReasoningRunner):
                     global_pbar.update(1)
 
                     if is_train_end or run_time_exceeded:
+                        self._checkpoint_manager.close()
                         self._stop_rollouts()
                         return
 
+            self._checkpoint_manager.close()
             self._stop_rollouts()
         finally:
             for tool_worker in self.tool_workers:

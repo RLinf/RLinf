@@ -125,8 +125,8 @@ class FSDPVlaSftWorker(FSDPSftWorker):
                     step_metrics[key] = value
         return loss, step_metrics
 
-    def save_checkpoint(self, save_path: str, step: int = 0) -> None:
-        super().save_checkpoint(save_path, step)
+    def save_checkpoint_assets(self, save_path: str) -> None:
+        """Persist worker-owned assets alongside the model."""
         self._save_data_checkpoint(save_path)
 
     def _save_data_checkpoint(self, save_path: str) -> None:
@@ -151,8 +151,8 @@ class FSDPVlaSftWorker(FSDPSftWorker):
 
             torch.distributed.barrier()
 
-    def load_checkpoint(self, load_path: str) -> None:
-        super().load_checkpoint(load_path)
+    def load_checkpoint_state(self, load_path: str) -> None:
+        """Restore the training data position."""
         self._load_data_checkpoint(load_path)
 
     def _load_data_checkpoint(self, load_path: str) -> None:

@@ -22,6 +22,7 @@ from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 
+from rlinf.hybrid_engines.fsdp.strategy.checkpoint import ModelCheckpoint
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.models.embodiment.mlp_policy.iql_mlp_policy import (
     IQLMLPPolicy,
@@ -854,94 +855,51 @@ class EmbodiedIQLFSDPPolicy(EmbodiedFSDPActor):
                 ):
                     tp.data.mul_(1.0 - self.tau).add_(self.tau * p.data)
 
-    def save_checkpoint(self, save_base_path, step):
+    def get_checkpoint_components(self) -> list[ModelCheckpoint]:
+        """Keep each network and its optional optimizer in its own shard directory."""
         assert self.model is not None, "init_worker() must initialize self.model first."
-        os.makedirs(save_base_path, exist_ok=True)
+        return [
+            ModelCheckpoint(
+                name,
+                model,
+                [optimizer] if optimizer is not None else [],
+                [scheduler] if scheduler is not None else [],
+                checkpoint_format="local_shard",
+            )
+            for name, model, optimizer, scheduler in (
+                ("actor_policy", self.model, self.optimizer, self.lr_scheduler),
+                ("critic", self.critic_model, self.qf_optimizer, self.qf_lr_scheduler),
+                ("value", self.value_model, self.vf_optimizer, self.vf_lr_scheduler),
+            )
+        ]
 
-        # Save model
-        self._strategy.save_checkpoint(
-            model=self.model,
-            optimizers=[self.optimizer] if self.optimizer is not None else [],
-            lr_schedulers=[self.lr_scheduler] if self.lr_scheduler is not None else [],
-            save_path=os.path.join(save_base_path, "actor_policy"),
-            checkpoint_format="local_shard",
-        )
-        self._strategy.save_checkpoint(
-            model=self.critic_model,
-            optimizers=[self.qf_optimizer] if self.qf_optimizer is not None else [],
-            lr_schedulers=[self.qf_lr_scheduler]
-            if self.qf_lr_scheduler is not None
-            else [],
-            save_path=os.path.join(save_base_path, "critic"),
-            checkpoint_format="local_shard",
-        )
-        self._strategy.save_checkpoint(
-            model=self.value_model,
-            optimizers=[self.vf_optimizer] if self.vf_optimizer is not None else [],
-            lr_schedulers=[self.vf_lr_scheduler]
-            if self.vf_lr_scheduler is not None
-            else [],
-            save_path=os.path.join(save_base_path, "value"),
-            checkpoint_format="local_shard",
-        )
-
-        # Save iql components
-        components_path = os.path.join(save_base_path, "iql_components")
-        os.makedirs(components_path, exist_ok=True)
-        # save target model
+    def get_checkpoint_state(self, step: int) -> dict[str, dict]:
+        """Gather the target critic on all ranks and persist shared files on rank zero."""
         if self._use_fsdp_wrap:
             target_state = self._strategy.get_model_state_dict(
-                self.target_model, cpu_offload=False, full_state_dict=True
+                self.target_model,
+                cpu_offload=False,
+                full_state_dict=True,
             )
         else:
-            target_state = self.target_model.state_dict()
             target_state = {
                 k: v.cpu() if isinstance(v, torch.Tensor) else v
-                for k, v in target_state.items()
+                for k, v in self.target_model.state_dict().items()
             }
-        torch.save(
-            target_state,
-            os.path.join(components_path, "target_critic.pt"),
-        )
-        state_payload = {
-            "step": int(step),
-            "global_step": int(self._global_step),
-            "data_epoch": int(self._data_epoch),
-            "data_iter_offset": int(self._data_iter_offset),
+        if self._rank != 0:
+            return {}
+        return {
+            "iql_components/target_critic.pt": target_state,
+            "iql_components/state.pt": {
+                "step": int(step),
+                "global_step": int(self._global_step),
+                "data_epoch": int(self._data_epoch),
+                "data_iter_offset": int(self._data_iter_offset),
+            },
         }
-        torch.save(state_payload, os.path.join(components_path, "state.pt"))
 
-    def load_checkpoint(self, load_base_path: str):
-        assert self.model is not None, "init_worker() must initialize self.model first."
-
-        # Load model
-        self._strategy.load_checkpoint(
-            model=self.model,
-            optimizers=[self.optimizer] if self.optimizer is not None else [],
-            lr_schedulers=[self.lr_scheduler] if self.lr_scheduler is not None else [],
-            load_path=os.path.join(load_base_path, "actor_policy"),
-            checkpoint_format="local_shard",
-        )
-        self._strategy.load_checkpoint(
-            model=self.critic_model,
-            optimizers=[self.qf_optimizer] if self.qf_optimizer is not None else [],
-            lr_schedulers=[self.qf_lr_scheduler]
-            if self.qf_lr_scheduler is not None
-            else [],
-            load_path=os.path.join(load_base_path, "critic"),
-            checkpoint_format="local_shard",
-        )
-        self._strategy.load_checkpoint(
-            model=self.value_model,
-            optimizers=[self.vf_optimizer] if self.vf_optimizer is not None else [],
-            lr_schedulers=[self.vf_lr_scheduler]
-            if self.vf_lr_scheduler is not None
-            else [],
-            load_path=os.path.join(load_base_path, "value"),
-            checkpoint_format="local_shard",
-        )
-
-        # Load iql components
+    def load_checkpoint_state(self, load_base_path: str) -> None:
+        """Restore the target critic and offline data position."""
         components_path = os.path.join(load_base_path, "iql_components")
         # load target model
         target_path = os.path.join(components_path, "target_critic.pt")

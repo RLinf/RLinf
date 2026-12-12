@@ -4056,12 +4056,14 @@ def test_decoupled_nonzero_resume_syncs_step_through_async_runners(monkeypatch):
     from rlinf.envs.layout import EnvLayout
     from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
     from rlinf.runners.async_ppo_embodied_runner import AsyncPPOEmbodiedRunner
+    from rlinf.utils.runner_utils import CheckpointManager
 
     class _StopRun(Exception):
         pass
 
     for runner_cls in (AsyncEmbodiedRunner, AsyncPPOEmbodiedRunner):
         runner = object.__new__(runner_cls)
+        runner._checkpoint_manager = CheckpointManager()
         runner.global_step = 7
         runner.max_steps = 10
         runner.actor = SimpleNamespace(

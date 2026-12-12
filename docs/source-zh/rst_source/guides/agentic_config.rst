@@ -563,6 +563,12 @@ actor
      - 检查点格式（例如 ``torch``）。
    * - ``actor.megatron.use_dist_ckpt``
      - 使用分布式（分片）检查点。
+   * - ``actor.megatron.async_save``
+     - 布尔值，默认 ``false``\ 。异步保存需要开启分布式 checkpoint，格式可选 ``torch_dist``\ 、``torch_dcp`` 或 ``fsdp_dtensor``\ 。
+   * - ``actor.megatron.async_strategy``
+     - 异步队列的实现，可选 ``mcore``\ （默认）或 ``nvrx``\ 。
+   * - ``actor.megatron.save_hf_ckpt``
+     - 布尔值，默认 ``true``\ 。使用 Megatron-Bridge 定期保存时导出 Hugging Face 权重。
    * - ``actor.megatron.tp_comm_bootstrap_backend``
      - 用于 TP 引导的后端（例如 ``nccl``）。
    * - ``actor.megatron.tp_comm_overlap_cfg``
@@ -609,6 +615,14 @@ actor
      - 说明
    * - ``actor.fsdp_config.strategy``
      - FSDP 策略：``fsdp`` 或 ``fsdp2``\ （不区分大小写）。
+   * - ``actor.fsdp_config.async_save``
+     - 布尔值，默认 ``false``\ 。开启后在后台写入快照，详见 :doc:`resume`\ 。
+   * - ``actor.fsdp_config.async_save_pinned_memory``
+     - 布尔值，默认 ``true``\ 。符合条件的快照缓冲区使用锁页内存。
+   * - ``actor.fsdp_config.async_save_thread_count``
+     - 正整数，默认 ``1``\ 。指定异步保存 DCP 时每个 rank 写文件的线程数。
+   * - ``actor.fsdp_config.save_full_model_weights``
+     - 布尔值，默认 ``true``\ 。定期保存时，为允许导出的组件另存完整权重。
    * - ``actor.fsdp_config.sharding_strategy``
      - 分片策略：``full_shard``、``shard_grad_op``、``hybrid_shard`` 或 ``no_shard``。
    * - ``actor.fsdp_config.cpu_offload``

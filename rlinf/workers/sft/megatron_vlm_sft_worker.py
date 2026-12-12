@@ -132,8 +132,14 @@ class MegatronSftWorker(MegatronModelManager, Worker):
         save_path: str,
         step: int,
         num_floating_point_operations_so_far: int = 0,
-    ) -> None:
-        super().save_checkpoint(save_path, step, num_floating_point_operations_so_far)
+        is_temporary: bool = False,
+    ) -> bool:
+        return super().save_checkpoint(
+            save_path,
+            step,
+            num_floating_point_operations_so_far,
+            is_temporary=is_temporary,
+        )
 
     def run_training(self):
         with self.worker_timer():
@@ -244,10 +250,13 @@ class MegatronVlmSftWorker(MegatronSftWorker):
         with open(os.path.join(save_path, "data_state.json"), "w") as f:
             json.dump(state, f)
 
-    def save_checkpoint(self, save_path: str, step: int = 0):
-        super().save_checkpoint(save_path, step)
+    def save_checkpoint(
+        self, save_path: str, step: int = 0, is_temporary: bool = False
+    ) -> bool:
+        is_async = super().save_checkpoint(save_path, step, is_temporary=is_temporary)
         if self._rank == 0:
             self._save_data_state(save_path)
+        return is_async
 
     def _load_data_state(self, load_path: str):
         path = os.path.join(load_path, "data_state.json")

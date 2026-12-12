@@ -27,8 +27,10 @@ from torch.distributed.checkpoint.state_dict import (
 )
 from torch.distributed.checkpoint.stateful import Stateful
 
+from rlinf.hybrid_engines.fsdp.strategy.checkpoint import (
+    CheckpointWriter,
+)
 from rlinf.hybrid_engines.fsdp.utils import to_local_if_dtensor
-from rlinf.scheduler import Worker
 
 
 class _EmaModelState(Stateful):
@@ -218,43 +220,25 @@ class FSDPEMA:
         strategy: Any,
         save_path: str,
         save_full_model_weights: bool = True,
+        *,
+        writer: CheckpointWriter | None = None,
     ) -> None:
-        """Save EMA weights via DCP and optionally export EMA ``full_weights.pt``."""
+        """Capture the EMA snapshot before restoring the live parameters."""
         if not self.params:
             return
-        from torch.distributed import checkpoint as dcp
-
-        distributed = torch.distributed.is_initialized()
-        rank = torch.distributed.get_rank() if distributed else 0
-        ema_dir = os.path.join(save_path, "ema_checkpoint")
-
+        writer = writer or CheckpointWriter(save_path)
         with self.swap_weights(model):
-            sharded_opts = StateDictOptions(full_state_dict=False, cpu_offload=True)
-            ema_state = _EmaModelState(model, sharded_opts)
-            dcp.save(
-                {"ema_checkpoint": ema_state},
-                checkpoint_id=ema_dir,
+            writer.write_state(
+                _EmaModelState(model, writer.sharded_options),
+                save_path,
+                key="ema_checkpoint",
             )
-            if distributed:
-                torch.distributed.barrier()
-
             if save_full_model_weights:
-                ema_state_dict = strategy.get_model_state_dict(
-                    model, cpu_offload=True, full_state_dict=True
+                writer.write_full(
+                    model,
+                    os.path.join(save_path, "model_state_dict", "full_weights.pt"),
+                    strategy.save_npu_weight,
                 )
-                if rank == 0:
-                    sd_save_path = os.path.join(save_path, "model_state_dict")
-                    os.makedirs(sd_save_path, exist_ok=True)
-                    full_weights_path = os.path.join(sd_save_path, "full_weights.pt")
-                    raw_weights_path = os.path.join(sd_save_path, "raw_full_weights.pt")
-                    if os.path.exists(full_weights_path):
-                        os.replace(full_weights_path, raw_weights_path)
-                    if Worker.torch_device_type == "npu":
-                        strategy.save_npu_weight(ema_state_dict, full_weights_path)
-                    else:
-                        torch.save(ema_state_dict, full_weights_path)
-                if distributed:
-                    torch.distributed.barrier()
 
     def load_checkpoint(self, model: nn.Module, load_path: str) -> None:
         """Load EMA weights via DCP without mutating live model parameters."""

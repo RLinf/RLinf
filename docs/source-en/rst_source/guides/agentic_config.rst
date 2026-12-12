@@ -572,6 +572,12 @@ actor
      - Checkpoint format (e.g., ``torch``).
    * - ``actor.megatron.use_dist_ckpt``
      - Use distributed (sharded) checkpointing.
+   * - ``actor.megatron.async_save``
+     - Boolean, default ``false``. Requires distributed checkpoints with ``torch_dist``, ``torch_dcp``, or ``fsdp_dtensor``.
+   * - ``actor.megatron.async_strategy``
+     - Async queue implementation. Use ``mcore`` (default) or ``nvrx``.
+   * - ``actor.megatron.save_hf_ckpt``
+     - Boolean, default ``true``. Export Hugging Face weights with Megatron-Bridge on periodic saves.
    * - ``actor.megatron.tp_comm_bootstrap_backend``
      - Backend used for TP bootstrap (e.g., ``nccl``).
    * - ``actor.megatron.tp_comm_overlap_cfg``
@@ -618,6 +624,14 @@ Used when ``actor.training_backend`` is ``fsdp``.
      - Description
    * - ``actor.fsdp_config.strategy``
      - FSDP strategy: ``fsdp`` or ``fsdp2`` (case-insensitive).
+   * - ``actor.fsdp_config.async_save``
+     - Boolean, default ``false``. Write snapshots in the background. See :doc:`resume`.
+   * - ``actor.fsdp_config.async_save_pinned_memory``
+     - Boolean, default ``true``. Use pinned CPU memory for eligible staging buffers.
+   * - ``actor.fsdp_config.async_save_thread_count``
+     - Positive integer, default ``1``. Number of file writer threads per rank for asynchronous DCP saves.
+   * - ``actor.fsdp_config.save_full_model_weights``
+     - Boolean, default ``true``. Export full weights for eligible components on periodic saves.
    * - ``actor.fsdp_config.sharding_strategy``
      - Sharding strategy: ``full_shard``, ``shard_grad_op``, ``hybrid_shard``, or
        ``no_shard``.

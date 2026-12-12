@@ -1,146 +1,113 @@
 Resume Training
 ===============
 
-Unexpected events—network errors, power loss, node pre-emptions—can
-interrupt a long-running distributed job.  
-To tackle this challenge, RLinf saves a full checkpoint every ``runner.save_interval`` steps and lets
-you resume from the most recent snapshot with minimal loss of work.
+After an interruption, resume from the latest checkpoint that finished writing. Start with a working training config. For multi-node jobs, make sure every node can read and write the same checkpoint path.
 
+Set the Save Interval
+---------------------
 
-Checkpoint layout
------------------
-
-Assume the following YAML fragment:
+Merge these settings into your runner config to keep the last 3 periodic checkpoints, spaced 50 steps apart. This example also saves a temporary checkpoint at each intervening step. If you run validation, use a save interval divisible by the validation interval.
 
 .. code-block:: yaml
 
    runner:
-     task_type: reasoning
-     logger:
-       log_path: ${runner.output_dir}/${runner.experiment_name}
-       project_name: rlinf
-       experiment_name: ${runner.experiment_name}
+     save_interval: 50
+     max_ckpt_to_keep: 3
+     enable_per_step_save: true
 
-     save_interval: 50          
-     experiment_name: grpo-1.5b
-     output_dir: ./logs
+RLinf removes older temporary checkpoints only after a later step finishes writing. Temporary checkpoints support training resume but skip FSDP full weight exports and Megatron-Bridge Hugging Face exports.
 
-Reasoning and agentic runners save checkpoints under ``<runner.output_dir>/<runner.experiment_name>/checkpoints/`` (for example ``logs/grpo-1.5b/checkpoints/``). Embodied runners save checkpoints under ``<runner.logger.log_path>/<runner.logger.experiment_name>/checkpoints/`` (embodied configs typically set ``runner.logger.log_path: "../results"`` rather than nesting ``experiment_name`` inside ``log_path``).
+Enable Asynchronous Saving
+--------------------------
 
-Megatron Checkpoints
-~~~~~~~~~~~~~~~~~~~~~~
+Merge the block for your training backend into the actor config. If a separate worker trains the critic, configure its backend separately under the critic.
 
-Megatron Checkpoint's file structure looks like this:
+.. tab-set::
 
-.. code-block:: text
+   .. tab-item:: FSDP / FSDP2
 
-   logs/grpo-1.5b/checkpoints/
-   ├── global_step_50/
-   │   ├── actor/
-   │   │   ├── iter_0000050/
-   │   │   │   ├── mp_rank_00/
-   │   │   │   │   ├── distrib_optim.pt
-   │   │   │   │   └── model_optim_rng.pt
-   │   │   │   └── mp_rank_01/                 
-   │   │   │       ├── distrib_optim.pt
-   │   │   │       └── model_optim_rng.pt
-   │   │   └── latest_checkpointed_iteration.txt
-   │   └── data/
-   │       └── data.pt                         
-   └── global_step_100/
-       └── …
+      .. code-block:: yaml
 
+         actor:
+           fsdp_config:
+             async_save: true
 
-Key points
-^^^^^^^^^^^^^^^
+      Each rank takes a snapshot before a background thread writes it. Full weight export requires a parameter gather and extra CPU memory on rank 0 for the snapshot. If you only need to resume training, set ``actor.fsdp_config.save_full_model_weights`` to ``false``.
 
-* **Sharded weights** – files inside ``mp_rank_*`` follow the Megatron
-  tensor-parallel layout; each GPU only reloads its own slice.
-* **Optimizer / RNG state** – *both* the Adam parameters
-  (``distrib_optim.pt``) *and* random-number generators are captured,
-  guaranteeing bit-for-bit reproducibility after resume.
-* **Data sampler** – ``data.pt`` stores dataloader, so no
-  samples are skipped or repeated.
+   .. tab-item:: Megatron
 
+      .. code-block:: yaml
 
+         actor:
+           megatron:
+             use_dist_ckpt: true
+             ckpt_format: torch_dist
+             async_save: true
 
-FSDP/FSDP2 Checkpoint
-~~~~~~~~~~~~~~~~~~~~~~~~
+      Megatron writes distributed checkpoints through its native async queue. Megatron-Bridge still exports Hugging Face weights synchronously. If you only need to resume training, set ``actor.megatron.save_hf_ckpt`` to ``false``.
 
-FSDP/FSDP2 uses either DCP (``torch.distributed.checkpoint``) or a per-rank
-``local_shard`` checkpoint, depending on the actor worker. The default DCP
-layout is:
+Training can overlap background writes. Each save waits for the previous one to finish. If training stalls at every step, turn off per-step saves and keep periodic saves. See :doc:`basic_config` for scheduling and :doc:`agentic_config` for backend options.
 
-.. code-block:: text
+Choose a Complete Checkpoint
+----------------------------
 
-   experiment_name/checkpoints/
-   ├── global_step_50/
-   │   └── actor/
-   │       ├── dcp_checkpoint/
-   │       │   ├── __0_0.distcp
-   │       │   ├── __1_0.distcp
-   │       │   ├── __2_0.distcp
-   │       │   └── __3_0.distcp
-   │       └── model_state_dict/
-   │           └── full_weights.pt
-   └── global_step_100/
-       └── …
+Look for ``checkpoints/global_step_<N>`` in the original run's output directory. The number ``N`` counts completed training steps.
 
-DCP stores the training state across distributed checkpoint files (``.distcp``).
-The optional ``model_state_dict/full_weights.pt`` export contains model weights;
-resume training from the complete checkpoint directory to restore optimizer,
-scheduler, and RNG state as well.
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
 
-Some workers save one file per rank instead. SAC and DAgger select
-``local_shard`` when ``actor.fsdp_config.use_orig_params`` is true, while IQL
-uses it for its policy, critic, and value models. For example, the SAC actor
-directory for two ranks contains:
+   * - Task
+     - Checkpoint root
+   * - Embodied training, offline RL, SFT
+     - ``${runner.logger.log_path}/${runner.logger.experiment_name}/checkpoints``
+   * - Reasoning and Agent training
+     - ``${runner.output_dir}/${runner.experiment_name}/checkpoints``
 
-.. code-block:: text
+Suppose training stops while step 52 is writing. Use ``ls -la`` inside each step directory to check for hidden markers.
 
-   global_step_50/actor/
-   └── local_shard_checkpoint/
-       ├── checkpoint_rank_0.pt
-       └── checkpoint_rank_1.pt
+.. list-table::
+   :header-rows: 1
+   :widths: 30 30 40
 
-Each file contains that rank's model shards, optimizer state, scheduler state,
-and RNG state. FSDP2 restores the saved local tensors into the current model's
-distributed parameters, including parameters split unevenly across ranks.
-Keep the same model, FSDP version, world size, sharding configuration, and
-rank-to-shard mapping when resuming from this format. ``local_shard`` does not
-redistribute shards for a different topology. Preserve every rank file and
-use the same launcher and configuration with ``runner.resume_dir`` as below;
-the worker selects the corresponding checkpoint format automatically.
+   * - Directory
+     - Markers
+     - Decision
+   * - ``global_step_50``
+     - None, all files present
+     - Keep as a periodic checkpoint.
+   * - ``global_step_51``
+     - Only ``.temporary``, all files present
+     - Resume here. This is the latest complete snapshot.
+   * - ``global_step_52``
+     - Contains ``.in_progress``
+     - Skip this unfinished save.
 
+.. warning::
 
-Resuming training
------------------
+   Leave ``.in_progress`` in place. Other ranks or workers may still have outstanding writes even if the weights are present. Removing the marker bypasses the resume check.
 
-1. **Choose the latest checkpoint**
+Restart the Job
+---------------
 
-   If ``global_step_50/`` is the highest numbered directory, it is the
-   newest snapshot.
+Point ``runner.resume_dir`` at the entire step directory. For the embodied run above, use the following setting.
 
-2. **Edit the YAML**
+.. code-block:: yaml
 
-   .. code-block:: yaml
+   runner:
+     resume_dir: ${runner.logger.log_path}/${runner.logger.experiment_name}/checkpoints/global_step_51
 
-      runner:
-        resume_dir: ${runner.output_dir}/${runner.experiment_name}/checkpoints/global_step_50
+For multi-node training, first make sure Ray is running on all nodes. Rerun the original ``rlinf train`` command and check the resume path and step in the log. After step 51, the next update is step 52.
 
+Reasoning and SuperMimic also support ``runner.resume_dir: auto``. Reasoning searches the ``checkpoints`` directory under ``runner.logger.log_path``, so point the logger at the original experiment. It checks for the actor, the critic if configured, and ``data/data.pt``. SuperMimic checks for ``runner_state.json``. Both start from scratch if they find no complete checkpoint.
 
-3. **Relaunch exactly as before**
+Identify Training State and Exported Weights
+---------------------------------------------
 
-   Run the same ``rlinf train`` command as the original job (on multi-node clusters, ensure Ray is already running across nodes first).
-   RLinf detects ``resume_dir`` automatically and:
+Keep the whole step directory for training, including the model, optimizer, learning rate scheduler, random number generator state, and task-specific files. For inference weights, see :doc:`convertor`.
 
-   * Restores model shards, optimizer, RNG, and dataloader state on every
-     node/rank.
-   * Continues step counting from ``global_step_50`` — your next saved
-     checkpoint will be ``global_step_100`` (because ``save_interval`` is
-     50).
+* FSDP stores training shards under ``actor/dcp_checkpoint/`` by default. With an exponential moving average (EMA), it also saves ``ema_checkpoint/``. Full exports put EMA weights in ``model_state_dict/full_weights.pt`` and live weights in ``raw_full_weights.pt`` alongside it. Without EMA, the first file holds the live weights.
+* SAC and DAgger use ``local_shard`` when ``actor.fsdp_config.use_orig_params`` is true. IQL saves separate shards for the policy, critic, and value models. Keep every ``local_shard_checkpoint/checkpoint_rank_<rank>.pt`` file under each model. Resume with the same model, FSDP version, world size, sharding config, and rank-to-shard mapping.
+* Megatron writes training state under ``actor/``. The layout depends on the checkpoint format. Keep the iteration directories and the file that tracks the saved iteration. The Megatron-Bridge export in ``hf_checkpoint/`` holds model files for inference.
 
-.. tip::
-
-   To verify resumption, check the training log: the next training step should start at step 51 (after ``global_step_50``).
-
+To include another network or a data cursor, see :doc:`../extending/checkpoint`.

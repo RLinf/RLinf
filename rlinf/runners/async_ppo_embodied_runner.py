@@ -22,7 +22,10 @@ from rlinf.runners.async_weight_sync_mixin import AsyncWeightSyncMixin
 from rlinf.runners.embodied_runner import EmbodiedRunner
 from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
-from rlinf.utils.runner_utils import check_progress
+from rlinf.utils.runner_utils import (
+    abort_checkpoints_on_error,
+    check_progress,
+)
 
 if TYPE_CHECKING:
     from rlinf.workers.actor.async_ppo_fsdp_worker import (
@@ -103,6 +106,7 @@ class AsyncPPOEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
             ranked_env_metrics_list,
         )
 
+    @abort_checkpoints_on_error
     def run(self) -> None:
         start_step = self.global_step
         start_time = time.time()
@@ -264,8 +268,7 @@ class AsyncPPOEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
                 1.0,
                 run_time_exceeded=False,
             )
-            if save_model:
-                self._save_checkpoint()
+            self._maybe_save_checkpoint(save_model)
 
             if profiled_step is not None:
                 self._close_profiling_window(profiled_step)

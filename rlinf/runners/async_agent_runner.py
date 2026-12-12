@@ -28,7 +28,10 @@ from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.metric_utils import aggregate_agent_metrics
 from rlinf.utils.placement import ModelParallelComponentPlacement
-from rlinf.utils.runner_utils import check_progress, cleanup_old_checkpoints
+from rlinf.utils.runner_utils import (
+    abort_checkpoints_on_error,
+    check_progress,
+)
 from rlinf.workers.agent.agent_loop import AgentLoopWorker
 from rlinf.workers.agent.tool_worker import ToolWorker, ToolWorkerInfo
 from rlinf.workers.reward.reward_worker import RewardWorker
@@ -295,7 +298,7 @@ class AsyncAgentRunner(AgentRunner):
                 metrics_list.append(record["metrics"])
         return aggregate_agent_metrics(metrics_list)
 
-    def _save_checkpoint(self):
+    def _save_checkpoint(self, is_temporary: bool = False):
         """Save the actor first and the buffer worker's dataloader last.
 
         `data/data.pt` written by the buffer worker is the completeness
@@ -307,19 +310,43 @@ class AsyncAgentRunner(AgentRunner):
             self.cfg.runner.experiment_name,
             f"checkpoints/global_step_{self.global_steps}",
         )
+        self._checkpoint_manager.prepare_save(
+            base_output_dir,
+            is_temporary=is_temporary,
+            invalidate_files=(os.path.join(base_output_dir, "data", "data.pt"),),
+        )
 
         # actor
         actor_save_path = os.path.join(base_output_dir, "actor")
-        self.actor.save_checkpoint(actor_save_path, self.global_steps).wait()
+        actor_handle = self.actor.save_checkpoint(
+            actor_save_path, self.global_steps, is_temporary=is_temporary
+        )
+        is_async = self._checkpoint_manager.wait_for_save(self.actor, actor_handle)
 
         # data (dataloader state of the rollout buffer worker)
         data_save_path = os.path.join(base_output_dir, "data")
-        self.rollout_buffer.save_checkpoint(data_save_path).wait()
+        self.rollout_buffer.save_checkpoint(data_save_path, publish=not is_async).wait()
 
-        cleanup_old_checkpoints(
-            os.path.dirname(base_output_dir),
-            self.cfg.runner.get("max_ckpt_to_keep", None),
-            keep_steps={self.global_steps},
+        on_complete = None
+        if is_async:
+            tmp_data_path = os.path.join(data_save_path, "data.pt.tmp")
+            final_data_path = os.path.join(data_save_path, "data.pt")
+
+            def _publish_data(
+                tmp: str = tmp_data_path, final: str = final_data_path
+            ) -> None:
+                os.replace(tmp, final)
+
+            on_complete = _publish_data
+
+        self._checkpoint_manager.register_save(
+            checkpoints_dir=os.path.dirname(base_output_dir),
+            step=self.global_steps,
+            is_temporary=is_temporary,
+            async_workers=[self.actor] if is_async else (),
+            on_complete=on_complete,
+            checkpoint_dir=base_output_dir,
+            is_complete_fn=self._is_complete_checkpoint,
         )
 
     def _load_buffer_checkpoint(self):
@@ -340,6 +367,7 @@ class AsyncAgentRunner(AgentRunner):
         super().init_actor_critic_workers()
         self._load_buffer_checkpoint()
 
+    @abort_checkpoints_on_error
     def run(self):
         if self.global_steps >= self.max_steps:
             # epoch done
@@ -493,8 +521,7 @@ class AsyncAgentRunner(AgentRunner):
                         run_time_exceeded=run_time_exceeded,
                     )
 
-                    if save_model:
-                        self._save_checkpoint()
+                    self._maybe_save_checkpoint(save_model)
 
                 time_metrics = self.timer.consume_durations()
                 time_metrics["training"] = actor_handle.consume_duration()
@@ -610,8 +637,9 @@ class AsyncAgentRunner(AgentRunner):
                     logging.info(f"{reason} reached. Stopping run")
                     break
 
-            # Normal exit: stop the buffer worker and the agent loop,
-            # confirm both have exited, then stop the rollout engines.
+            # Normal exit: finalize any pending async checkpoint, stop the
+            # buffer worker and the agent loop, then stop the rollout engines.
+            self._checkpoint_manager.close()
             self._stop_resident_workers(agent_handle, buffer_handle)
             self._stop_rollouts()
         finally:
