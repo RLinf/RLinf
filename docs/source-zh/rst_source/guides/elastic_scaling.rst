@@ -138,9 +138,9 @@
 
 如果只想对单次远程调用定制错误处理方式（不修改整个 worker 组的全局配置，也避免误杀 router、buffer 等健康服务进程），可以为该次调用指定错误处理策略：
 
-- **仅抛异常不摘除**\ （``on_error=ErrorPolicy.RAISE``）：从 ``.wait()`` 抛出执行异常，主控进程和目标 worker 均保持存活且不被摘除。
-- **摘除失败 rank**\ （``on_error=ErrorPolicy.PRUNE``）：摘除失败 rank 并在对应位置返回 ``None``，不抛异常。
-- **快速失败**\ （``on_error=ErrorPolicy.FAILOVER``）：该次调用遇到不可恢复错误时直接终止主控进程。
+- **仅抛异常不摘除**\ （``on_error=ErrorPolicy.RAISE``）：跳过组的 ``max_restarts`` / ``max_func_retries`` 重试预算，在首次失败时直接从 ``.wait()`` 抛出执行异常，主控进程和目标 worker 均保持存活且不被摘除。
+- **摘除失败 rank**\ （``on_error=ErrorPolicy.PRUNE``）：跳过组的 ``max_restarts`` / ``max_func_retries`` 重试预算，在首次失败时立即摘除失败 rank 并在对应位置返回 ``None``，不抛异常。
+- **快速失败**\ （``on_error=ErrorPolicy.FAILOVER``）：先按组的自动恢复预算重试，遇到不可恢复错误时直接终止主控进程。
 
 .. code-block:: python
 

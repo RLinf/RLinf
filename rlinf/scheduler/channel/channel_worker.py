@@ -92,7 +92,14 @@ class PeekQueue(asyncio.Queue):
         ``try_insert`` returns True once it has inserted the item, False when
         the queue is full and the caller should wait, or raises to abort.
         """
-        while not try_insert():
+        while True:
+            try:
+                if try_insert():
+                    return
+            except BaseException:
+                if not self.full():
+                    self._wakeup_next(self._putters)
+                raise
             putter = self._get_loop().create_future()
             self._putters.append(putter)
             if register_waiter is not None:
@@ -711,20 +718,45 @@ class ChannelWorker(Worker):
         src_generation: Optional[int] = None,
         emit_accept: bool = False,
     ):
-        """Route one collected item to its queue, enforcing sender fencing across capacity waits."""
-        consumer = self._dispatcher.route(item, key) if self._deals else None
+        """Route one collected item to its queue, enforcing sender fencing before dispatch and across waits."""
         weighted_item = WeightedItem(weight=weight, item=item)
-        if consumer is None:
-            self.create_queue(key, self.maxsize())
-            queue = self._queue_map[key]
-        else:
-            queue = self._consumer_queue(key, consumer)
         if src_addr is None or src_generation is None or src_generation <= 0:
+            consumer = self._dispatcher.route(item, key) if self._deals else None
+            if consumer is None:
+                self.create_queue(key, self.maxsize())
+                queue = self._queue_map[key]
+            else:
+                queue = self._consumer_queue(key, consumer)
             if nowait:
                 queue.put_nowait(weighted_item)
             else:
                 await queue.put(weighted_item)
             return
+
+        # Check sender fence before invoking stateful dispatchers (e.g. round-robin
+        # cursor or least-loaded counters) so rejected writes never mutate routing state.
+        with self._generation_fence_lock:
+            min_valid = self._min_valid_generation_by_sender.get(src_addr, 0)
+            if src_generation < min_valid:
+                emit_scheduler_trace(
+                    "ch_put_fenced",
+                    channel_name=self._group_name,
+                    sender_addr=src_addr.get_name(),
+                    sender_generation=src_generation,
+                    min_valid_generation=min_valid,
+                )
+                raise StaleGenerationError(
+                    f"Channel {self._group_name} rejected stale put from "
+                    f"{src_addr.get_name()} (generation={src_generation} < "
+                    f"min_valid={min_valid})."
+                )
+            consumer = self._dispatcher.route(item, key) if self._deals else None
+
+        if consumer is None:
+            self.create_queue(key, self.maxsize())
+            queue = self._queue_map[key]
+        else:
+            queue = self._consumer_queue(key, consumer)
 
         def _try_insert() -> bool:
             with self._generation_fence_lock:
@@ -966,6 +998,42 @@ class ChannelWorker(Worker):
         """Return whether this channel uses owner-side actor auto-recovery."""
         return self._auto_recovery
 
+    def _collect_if_valid(
+        self,
+        item: Any,
+        key: Any,
+        src_addr: Optional[WorkerAddress],
+        src_generation: Optional[int],
+    ) -> list[tuple[Any, Any]]:
+        """Validate sender generation before invoking the collector, serialized with fence updates."""
+        self._validate_sender_generation(src_addr, src_generation, accept=False)
+        if src_addr is None or src_generation is None or src_generation <= 0:
+            return list(iter_collected(self._collector, item, key))
+        with self._generation_fence_lock:
+            min_valid = self._min_valid_generation_by_sender.get(src_addr, 0)
+            if src_generation < min_valid:
+                emit_scheduler_trace(
+                    "ch_put_fenced",
+                    channel_name=self._group_name,
+                    sender_addr=src_addr.get_name(),
+                    sender_generation=src_generation,
+                    min_valid_generation=min_valid,
+                )
+                raise StaleGenerationError(
+                    f"Channel {self._group_name} rejected stale put from "
+                    f"{src_addr.get_name()} (generation={src_generation} < "
+                    f"min_valid={min_valid})."
+                )
+            collected = list(iter_collected(self._collector, item, key))
+            if not collected:
+                emit_scheduler_trace(
+                    "ch_put_accepted",
+                    channel_name=self._group_name,
+                    sender_addr=src_addr.get_name(),
+                    sender_generation=src_generation,
+                )
+            return collected
+
     async def put(
         self,
         src_addr: WorkerAddress,
@@ -1061,11 +1129,9 @@ class ChannelWorker(Worker):
                         if not entries:
                             self._inflight_put_recvs.pop(src_addr, None)
         # Re-check after recv in case a death notification fenced src_addr mid-transfer,
-        # and enforce the fence atomically on queue insertion (including across capacity waits).
-        collected = list(iter_collected(self._collector, item, key))
-        self._validate_sender_generation(
-            src_addr, src_generation, accept=len(collected) == 0
-        )
+        # validate before mutating any stateful collector, and enforce the fence atomically
+        # on queue insertion (including across capacity waits).
+        collected = self._collect_if_valid(item, key, src_addr, src_generation)
         for idx, (out_key, out_item) in enumerate(collected):
             await self._enqueue(
                 out_key,
@@ -1098,10 +1164,7 @@ class ChannelWorker(Worker):
             src_generation (Optional[int]): Optional monotonic slot generation of ``src_addr``.
 
         """
-        collected = list(iter_collected(self._collector, item, key))
-        self._validate_sender_generation(
-            src_addr, src_generation, accept=len(collected) == 0
-        )
+        collected = self._collect_if_valid(item, key, src_addr, src_generation)
         for idx, (out_key, out_item) in enumerate(collected):
             await self._enqueue(
                 out_key,

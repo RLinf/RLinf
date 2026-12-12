@@ -960,8 +960,13 @@ class SchedulerSpec:
 
     # --- Async queue replay & bilateral death actions: CO-1..CO-3 ---
 
+    @staticmethod
+    def _trace_proc_id(rec: dict[str, Any]) -> Any:
+        """Identify the emitting process incarnation, distinguishing hosts with identical PIDs."""
+        return rec.get("proc_id", rec.get("pid"))
+
     def _on_wq_enqueue(self, idx: int, rec: dict[str, Any]) -> None:
-        pid = rec.get("pid")
+        pid = self._trace_proc_id(rec)
         worker_addr = rec.get("worker_addr", "")
         pg_name = rec.get("pg_name", "")
         direction = rec.get("direction", "")
@@ -981,7 +986,7 @@ class SchedulerSpec:
         inflight.add(int(comm_id))
 
     def _on_wq_requeue(self, idx: int, rec: dict[str, Any]) -> None:
-        pid = rec.get("pid")
+        pid = self._trace_proc_id(rec)
         worker_addr = rec.get("worker_addr", "")
         pg_name = rec.get("pg_name", "")
         direction = rec.get("direction", "")
@@ -1016,7 +1021,7 @@ class SchedulerSpec:
                 )
 
     def _on_wq_settle(self, idx: int, rec: dict[str, Any]) -> None:
-        pid = rec.get("pid")
+        pid = self._trace_proc_id(rec)
         worker_addr = rec.get("worker_addr", "")
         pg_name = rec.get("pg_name", "")
         direction = rec.get("direction", "")
@@ -1048,7 +1053,7 @@ class SchedulerSpec:
         settled.add(cid)
 
     def _on_pg_shutdown_complete(self, idx: int, rec: dict[str, Any]) -> None:
-        pid = rec.get("pid")
+        pid = self._trace_proc_id(rec)
         worker_addr = rec.get("worker_addr", "")
         pg_name = rec.get("pg_name", "")
         for (rec_pid, w_addr, pg, direction), inflight in list(
@@ -1142,7 +1147,7 @@ class SchedulerSpec:
 
     def _on_ch_work_enqueue(self, idx: int, rec: dict[str, Any]) -> None:
         del idx
-        pid = rec.get("pid")
+        pid = self._trace_proc_id(rec)
         key = rec.get("channel_key")
         work_id = rec.get("work_id")
         ordered = bool(rec.get("ordered", False))
@@ -1152,7 +1157,7 @@ class SchedulerSpec:
             self.ch_ordered_queues.setdefault((pid, key), []).append(work_id)
 
     def _on_ch_work_retry(self, idx: int, rec: dict[str, Any]) -> None:
-        pid = rec.get("pid")
+        pid = self._trace_proc_id(rec)
         work_id = rec.get("work_id")
         if work_id is None:
             return
@@ -1165,7 +1170,7 @@ class SchedulerSpec:
             )
 
     def _on_ch_work_settle(self, idx: int, rec: dict[str, Any]) -> None:
-        pid = rec.get("pid")
+        pid = self._trace_proc_id(rec)
         key = rec.get("channel_key")
         work_id = rec.get("work_id")
         ordered = bool(rec.get("ordered", False))

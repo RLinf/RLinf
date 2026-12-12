@@ -573,21 +573,27 @@ class Channel:
             self._recovery_condition.notify_all()
         recovered = False
         try:
-            self._channel_worker_group._scale_down_if_active([rank], force=True)
+            self._channel_worker_group._scale_down_if_active(
+                [rank], force=True, clear_auto_recovery=False
+            )
             if self._closed or (
                 self._recovery_stop_event is not None
                 and self._recovery_stop_event.is_set()
             ):
+                self._channel_worker_group._clear_dead_ranks_auto_recovery([rank])
                 return
             recovered_ranks = self._channel_worker_group._recover_failed_workers([rank])
             if rank not in recovered_ranks:
+                self._channel_worker_group._clear_dead_ranks_auto_recovery([rank])
                 Worker.logger.warning(
                     f"Channel {self._channel_name} failed to recover rank {rank}."
                 )
                 return
             if self._closed:
                 # Close raced with actor launch: tear down the newly created actor immediately.
-                self._channel_worker_group._scale_down_if_active([rank], force=True)
+                self._channel_worker_group._scale_down_if_active(
+                    [rank], force=True, clear_auto_recovery=True
+                )
                 return
             self._refresh_channel_actors()
             AsyncChannelCommWork.clear_peer_failure((self._channel_name, rank))

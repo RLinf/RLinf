@@ -93,6 +93,13 @@ class ElasticProbeWorker(Worker):
     def get_pid(self) -> int:
         return os.getpid()
 
+    def get_rank_and_world_size(self) -> tuple[int, int]:
+        return (self._rank, self._world_size)
+
+    def sleep_for(self, seconds: float) -> str:
+        time.sleep(seconds)
+        return "done"
+
     def send_obj(self, dst_group: str, dst_rank: int, payload):
         self.send(payload, dst_group_name=dst_group, dst_rank=dst_rank, async_op=False)
         return "ok"
@@ -1416,6 +1423,7 @@ class TestSchedulerRuntimeVerification:
 
                 self.wg = object.__new__(WorkerGroup)
                 self.wg._worker_group_name = f"ar_grp_{trial[0]}"
+                self.wg._cluster = None
                 self.wg._membership_lock = threading.RLock()
                 self.wg._inflight_results_lock = threading.RLock()
                 self.wg._recovery_condition = threading.Condition()
@@ -3768,6 +3776,7 @@ class TestSchedulerRuntimeVerification:
 
         wg = object.__new__(WorkerGroup)
         wg._worker_group_name = "ar6_guard_grp"
+        wg._cluster = None
         wg._membership_lock = threading.RLock()
         wg._recovery_condition = threading.Condition()
         wg._recovering_ranks = {0}
@@ -4063,6 +4072,7 @@ class TestSchedulerRuntimeVerification:
 
         wg = object.__new__(WorkerGroup)
         wg._worker_group_name = "ar6_toctou_grp"
+        wg._cluster = None
         wg._membership_lock = threading.RLock()
         wg._inflight_results_lock = threading.RLock()
         wg._recovery_condition = threading.Condition()
@@ -4098,7 +4108,7 @@ class TestSchedulerRuntimeVerification:
 
         entered_shutdown_worker = threading.Event()
         release_shutdown_worker = threading.Event()
-        wg._shutdown_worker = lambda _wi, force=False: (
+        wg._shutdown_worker = lambda _wi, force=False, clear_auto_recovery=True: (
             entered_shutdown_worker.set(),
             release_shutdown_worker.wait(timeout=2.0),
         )
@@ -4410,7 +4420,8 @@ class TestSchedulerRuntimeVerification:
         scale_down_actors: list[object] = []
         relaunch_count = [0]
 
-        def _fake_scale_down_impl(ranks, force=False):
+        def _fake_scale_down_impl(ranks, force=False, clear_auto_recovery=True):
+            del force, clear_auto_recovery
             for w in list(wg2._workers):
                 if w.rank in ranks:
                     scale_down_actors.append(w.worker)
@@ -4713,7 +4724,8 @@ class TestSchedulerRuntimeVerification:
         wg.sync_worker_state = mock.Mock(return_value=[])
         removed_log: list[list[int]] = []
 
-        def _fake_sd_impl(ranks, force=False):
+        def _fake_sd_impl(ranks, force=False, clear_auto_recovery=True):
+            del force, clear_auto_recovery
             removed_log.append(list(ranks))
             wg._workers = [w for w in wg._workers if w.rank not in ranks]
 
@@ -4746,7 +4758,7 @@ class TestSchedulerRuntimeVerification:
         ]
         wg_ev.sync_worker_state = mock.Mock(return_value=[])
         ev_removed: list[list[int]] = []
-        wg_ev._scale_down_impl = lambda ranks, force=False: (
+        wg_ev._scale_down_impl = lambda ranks, force=False, clear_auto_recovery=True: (
             ev_removed.append(list(ranks)),
             setattr(
                 wg_ev,
@@ -4775,8 +4787,10 @@ class TestSchedulerRuntimeVerification:
         actor_b = mock.Mock(name="actor_b")
         wg_c._workers = [WorkerGroup.WorkerRank(actor_a, 0)]
         wg_c.sync_worker_state = mock.Mock(return_value=[])
-        wg_c._scale_down_impl = lambda ranks, force=False: setattr(
-            wg_c, "_workers", [w for w in wg_c._workers if w.rank not in ranks]
+        wg_c._scale_down_impl = (
+            lambda ranks, force=False, clear_auto_recovery=True: setattr(
+                wg_c, "_workers", [w for w in wg_c._workers if w.rank not in ranks]
+            )
         )
         release_failure = threading.Event()
         ref_a = object()
@@ -5324,8 +5338,323 @@ class TestSchedulerRuntimeVerification:
             # Healthy replacement rank 0 must remain registered and responsive!
             assert wm.get_group_ranks(group_name) == [0, 1]
             assert len(wg.get_pid().wait()) == 2
+            # Survivor world_size must not be corrupted by stale PRUNE's update_state().
+            assert sorted(wg.get_rank_and_world_size().wait()) == [(0, 2), (1, 2)]
         finally:
             wg.shutdown()
+
+    def test_channel_rejected_write_does_not_mutate_collector_and_wakes_next_producer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Fenced writes must not mutate stateful collectors; failed revalidation must wake next producer."""
+        from typing import Any
+
+        from rlinf.scheduler.channel import Collector, StaleGenerationError
+        from rlinf.scheduler.channel.channel_worker import (
+            DEFAULT_KEY,
+            ChannelWorker,
+            PeekQueue,
+        )
+        from rlinf.scheduler.channel.hooks import resolve_collector, resolve_dispatcher
+
+        trace_path = str(tmp_path / "ch_collector_wakeup.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        class _BatchTwoCollector(Collector):
+            def __init__(self):
+                self._buf: list[Any] = []
+
+            def collect(self, item: Any, key: Any):
+                self._buf.append(item)
+                if len(self._buf) == 2:
+                    batch = list(self._buf)
+                    self._buf.clear()
+                    return [(key, batch)]
+                return []
+
+        def _make_cw(maxsize: int, collector=None) -> ChannelWorker:
+            cw = ChannelWorker.__new__(ChannelWorker)
+            cw._group_name = "ch_f1_f2"
+            cw._world_size = 1
+            cw._queue_map = {DEFAULT_KEY: PeekQueue(maxsize=maxsize)}
+            cw._consumer_queues = {}
+            cw._key_to_channel_rank = {}
+            cw._node_rank_to_channel_rank = {}
+            cw._collector = resolve_collector(collector)
+            cw._dispatcher = resolve_dispatcher(None)
+            cw._deals = False
+            cw._generation_fence_lock = threading.Lock()
+            cw._min_valid_generation_by_sender = {}
+            cw._inflight_put_recvs = {}
+            cw._inflight_put_enqueues = {}
+            cw._worker_manager = None
+            cw._collective = None
+            return cw
+
+        # F1: rejected gen-1 write must not enter stateful collector buffer.
+        async def _run_f1():
+            src = WorkerAddress("prod", 0)
+            cw = _make_cw(maxsize=0, collector=_BatchTwoCollector())
+            cw.fence_sender(src, 2)
+            with pytest.raises(StaleGenerationError):
+                await cw.put_via_ray(
+                    [1], weight=0, key=DEFAULT_KEY, src_addr=src, src_generation=1
+                )
+            await cw.put_via_ray(
+                [2], weight=0, key=DEFAULT_KEY, src_addr=src, src_generation=2
+            )
+            assert cw.empty(DEFAULT_KEY)
+            await cw.put_via_ray(
+                [3], weight=0, key=DEFAULT_KEY, src_addr=src, src_generation=2
+            )
+            item = cw._queue_map[DEFAULT_KEY].get_nowait().item
+            assert item == [[2], [3]], (
+                f"Rejected gen-1 leaked into collector output: {item}"
+            )
+
+        asyncio.run(_run_f1())
+
+        # PR-F2 (Dispatcher): fenced _enqueue must not advance stateful RoundRobinDispatcher.
+        async def _run_f2_dispatcher():
+            from rlinf.scheduler.channel.hooks import (
+                ChannelContext,
+                RoundRobinDispatcher,
+            )
+
+            src = WorkerAddress("prod_disp", 0)
+            cw = _make_cw(maxsize=0)
+            disp = RoundRobinDispatcher()
+            disp.setup(ChannelContext(name="ch_f1_f2", consumers=("c0", "c1")))
+            cw._dispatcher = disp
+            cw._deals = True
+            cw.fence_sender(src, 2)
+            assert disp._cursor == {}
+            with pytest.raises(StaleGenerationError):
+                await cw._enqueue(
+                    DEFAULT_KEY,
+                    "stale",
+                    weight=0,
+                    src_addr=src,
+                    src_generation=1,
+                )
+            assert disp._cursor == {}, (
+                f"Fenced _enqueue mutated RoundRobinDispatcher cursor to {disp._cursor}"
+            )
+
+        asyncio.run(_run_f2_dispatcher())
+
+        # F2: when woken producer fails revalidation, wakeup must pass to next waiting producer.
+        async def _run_f2():
+            q = PeekQueue(maxsize=1)
+            q.put_nowait("existing")
+            fenced = [False]
+
+            def _try_p1() -> bool:
+                if fenced[0]:
+                    raise StaleGenerationError("fenced")
+                if q.full():
+                    return False
+                q.put_nowait("p1")
+                return True
+
+            def _try_p2() -> bool:
+                if q.full():
+                    return False
+                q.put_nowait("p2")
+                return True
+
+            t1 = asyncio.create_task(q.put_if_valid(_try_p1))
+            await asyncio.sleep(0.01)
+            t2 = asyncio.create_task(q.put_if_valid(_try_p2))
+            await asyncio.sleep(0.01)
+            assert not t1.done() and not t2.done()
+
+            # Fence p1 without explicitly failing its future, then free capacity:
+            # p1 wakes, re-runs _try_p1, raises StaleGenerationError, and must hand
+            # the wakeup to p2 so p2 inserts into the empty slot.
+            fenced[0] = True
+            assert q.get_nowait() == "existing"
+            with pytest.raises(StaleGenerationError):
+                await asyncio.wait_for(t1, timeout=1.0)
+            await asyncio.wait_for(t2, timeout=1.0)
+            assert q.get_nowait() == "p2"
+
+        asyncio.run(_run_f2())
+        validate_scheduler_trace(load_scheduler_trace(trace_path))
+
+    def test_send_to_infers_batch_size_from_active_ranks_and_trace_proc_id(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """send_to derives implicit batch_size from active ranks; trace proc_id separates hosts."""
+        from types import SimpleNamespace
+        from typing import Any
+
+        from rlinf.scheduler.trace import emit_scheduler_trace
+
+        # F4: after forced scale-down (stale self._world_size=2, active_ranks=[1]),
+        # sending a 4-element tensor infers total batch_size=4 (split_sizes=[4]), not [8].
+        wm = SimpleNamespace(
+            get_group_ranks=lambda g: [1] if g == "src" else [0],
+            get_worker_info=lambda addr: SimpleNamespace(
+                alive=True, group_world_size=1
+            ),
+        )
+        sender = Worker.__new__(Worker)
+        sender._worker_address = WorkerAddress("src", 1)
+        sender._rank = 1
+        sender._world_size = 2  # stale world_size after force=True scale_down
+        sender._worker_manager = wm
+
+        put_calls: list[tuple[Any, Any]] = []
+        fake_channel = SimpleNamespace(
+            put=lambda item, key, async_op=False: put_calls.append((key, item))
+        )
+        sender.send_to("dst", fake_channel, torch.arange(4), tag="t")
+        assert len(put_calls) == 1
+        assert put_calls[0][1].tolist() == [0, 1, 2, 3]
+
+        # F7: same PID across different proc_ids must not collide in CH-2 checks.
+        trace_path = str(tmp_path / "proc_id.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+        emit_scheduler_trace("ch_work_settle", work_id="ch-emit-1", channel_key="k")
+        emitted = load_scheduler_trace(trace_path)
+        assert emitted and emitted[0].get("proc_id")
+
+        validate_scheduler_trace(
+            [
+                {
+                    "event": "ch_work_settle",
+                    "pid": 44,
+                    "proc_id": "44-hostA",
+                    "work_id": "ch-1",
+                    "channel_key": "k",
+                },
+                {
+                    "event": "ch_work_settle",
+                    "pid": 44,
+                    "proc_id": "44-hostB",
+                    "work_id": "ch-1",
+                    "channel_key": "k",
+                },
+            ]
+        )
+        with pytest.raises(SpecViolationError, match="CH-2"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "ch_work_settle",
+                        "pid": 44,
+                        "proc_id": "44-hostA",
+                        "work_id": "ch-1",
+                        "channel_key": "k",
+                    },
+                    {
+                        "event": "ch_work_settle",
+                        "pid": 44,
+                        "proc_id": "44-hostA",
+                        "work_id": "ch-1",
+                        "channel_key": "k",
+                    },
+                ]
+            )
+
+    def test_live_busy_from_group_name_and_scoped_proxy_ray_serialization(
+        self, cluster
+    ):
+        """from_group_name does not block on busy actors; scoped proxies cross Ray boundaries."""
+        import sys
+        import uuid
+
+        import ray
+
+        from rlinf.scheduler import ErrorPolicy
+        from rlinf.scheduler.worker.worker_group import WorkerGroup
+
+        group_name = f"busy_proxy_f56_{uuid.uuid4().hex[:8]}"
+        wg = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name=group_name,
+            max_concurrency=1,
+            failover=False,
+        )
+        try:
+            # F5: busy 2.0s actor method must not delay WorkerGroup.from_group_name().
+            busy_future = wg.sleep_for(2.0)
+            time.sleep(0.1)
+            t0 = time.monotonic()
+            looked_up = WorkerGroup.from_group_name(ElasticProbeWorker, group_name)
+            elapsed = time.monotonic() - t0
+            assert elapsed < 1.0, (
+                f"from_group_name blocked behind busy actor ({elapsed:.2f}s)"
+            )
+            assert [w.rank for w in looked_up._workers] == [0, 1]
+            assert all(w.unique_id is not None for w in looked_up._workers)
+            assert busy_future.wait() == ["done", "done"]
+
+            # F6: execute_on() and on_error() proxies must serialize cleanly across Ray tasks.
+            @ray.remote(
+                runtime_env={"env_vars": {"PYTHONPATH": os.pathsep.join(sys.path)}}
+            )
+            def _invoke_scoped(proxy):
+                return proxy.get_rank_and_world_size().wait()
+
+            assert ray.get(_invoke_scoped.remote(wg.execute_on(0))) == [(0, 2)]
+            assert sorted(
+                ray.get(_invoke_scoped.remote(wg.on_error(ErrorPolicy.RAISE)))
+            ) == [(0, 2), (1, 2)]
+        finally:
+            wg.shutdown()
+
+    def test_live_auto_recovery_scale_down_peer_fails_fast_instead_of_hanging(
+        self, cluster
+    ):
+        """Scaling down a peer in an auto-recovery group clears auto_recovery so peers fail fast."""
+        import uuid
+
+        from rlinf.scheduler.manager import WorkerManager
+
+        tag = uuid.uuid4().hex[:8]
+        sender_name = f"ar_ff_sender_{tag}"
+        receiver_name = f"ar_ff_recv_{tag}"
+        sender_g = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name=sender_name,
+            max_restarts=1,
+            max_func_retries=1,
+            failover=False,
+        )
+        recv_g = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name=receiver_name,
+            failover=False,
+        )
+        try:
+            wm = WorkerManager.get_proxy()
+            sender_info = wm.get_worker_info(WorkerAddress(sender_name, 0))
+            assert sender_info is not None and sender_info.auto_recovery is True
+
+            # Permanently remove sender rank 0 via scale_down.
+            sender_g.scale_down([0], force=True)
+            dead_info = wm.get_worker_info(WorkerAddress(sender_name, 0))
+            assert dead_info is not None
+            assert not dead_info.alive
+            assert dead_info.auto_recovery is False
+
+            # Receiver must fail fast with MCProcessGroupError instead of retrying forever.
+            status, elapsed, exc_type, _ = recv_g.recv_obj_catch(sender_name, 0).wait()[
+                0
+            ]
+            assert status == "raised"
+            assert exc_type == "MCProcessGroupError"
+            assert elapsed < 5.0, (
+                f"recv on permanently scaled-down auto-recovery peer took {elapsed:.2f}s"
+            )
+        finally:
+            sender_g.shutdown()
+            recv_g.shutdown()
 
 
 if __name__ == "__main__":

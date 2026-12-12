@@ -1266,19 +1266,28 @@ class Worker(metaclass=WorkerMeta):
             self._worker_manager, self.worker_address.root_group_name
         )
         dst_active_ranks = get_group_active_ranks(self._worker_manager, group_name)
+        effective_src_active_ranks = (
+            src_active_ranks if self._rank in src_active_ranks else None
+        )
+        effective_src_world_size = (
+            len(effective_src_active_ranks)
+            if effective_src_active_ranks is not None
+            else self._world_size
+        )
+        effective_dst_world_size = (
+            len(dst_active_ranks) if dst_active_ranks else world_size
+        )
         if batch_size is None:
-            batch_size = infer_batch_size(data) * self._world_size
+            batch_size = infer_batch_size(data) * effective_src_world_size
 
         if not decoupled_mode:
             plan = build_send_plan(
                 src_group_name=self.worker_address.root_group_name,
                 dst_group_name=group_name,
                 src_rank=self._rank,
-                src_world_size=self._world_size,
-                dst_world_size=world_size,
-                src_active_ranks=(
-                    src_active_ranks if self._rank in src_active_ranks else None
-                ),
+                src_world_size=effective_src_world_size,
+                dst_world_size=effective_dst_world_size,
+                src_active_ranks=effective_src_active_ranks,
                 dst_active_ranks=dst_active_ranks or None,
                 tag=tag if mode is None else f"{mode}_{tag}",
                 route_key=route_key,
@@ -1310,8 +1319,8 @@ class Worker(metaclass=WorkerMeta):
                 src_group_name=self.worker_address.root_group_name,
                 dst_group_name=group_name,
                 src_rank=src_rank,
-                src_world_size=self._world_size,
-                dst_world_size=world_size,
+                src_world_size=effective_src_world_size,
+                dst_world_size=effective_dst_world_size,
                 tag=tag,
                 route_key=route_key,
                 batch_size=batch_size,

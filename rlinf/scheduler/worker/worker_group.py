@@ -53,11 +53,15 @@ class ErrorPolicy(Enum):
     """Per-call error handling policy for :class:`WorkerGroup` remote calls.
 
     Attributes:
-        FAILOVER: Terminate the driver process on unrecoverable failure.
-        RAISE: Raise :class:`WorkerGroupFuncExecutionError` from ``.wait()``
-            without terminating the driver or pruning the failing worker.
-        PRUNE: Prune failed ranks from the group and return ``None`` in their
-            result slots without raising.
+        FAILOVER: Run the group's auto-recovery budgets first, then terminate
+            the driver process on unrecoverable failure.
+        RAISE: Bypass the group's ``max_restarts`` / ``max_func_retries``
+            budgets and raise :class:`WorkerGroupFuncExecutionError` from
+            ``.wait()`` on the first failure without terminating the driver or
+            pruning the failing worker.
+        PRUNE: Bypass the group's ``max_restarts`` / ``max_func_retries``
+            budgets, prune failed ranks on the first failure, and return
+            ``None`` in their result slots without raising.
 
     """
 
@@ -296,6 +300,7 @@ class WorkerGroup(Generic[WorkerClsType]):
                     self._scale_down_if_active(
                         [rank],
                         force=True,
+                        clear_auto_recovery=False,
                         **scale_down_kwargs,
                     )
                     should_trigger = on_evicted()
@@ -332,6 +337,21 @@ class WorkerGroup(Generic[WorkerClsType]):
                 result._mark_ranks_terminal_forced(sorted(rank_set))
         return cancelled_pending
 
+    def _clear_dead_ranks_auto_recovery(self, ranks: list[int]) -> None:
+        """Disable ``auto_recovery`` on dead ranks so peer collectives fail fast."""
+        if not ranks or self._cluster is None:
+            return
+        from ..manager import WorkerManager
+
+        try:
+            wm = WorkerManager.get_proxy()
+            for rank in ranks:
+                wm.clear_worker_auto_recovery(
+                    WorkerAddress(self._worker_group_name, rank)
+                )
+        except Exception:
+            pass
+
     def _recover_inflight_ranks(self, ranks: list[int]) -> bool:
         """Recover failed ranks once and replay them across all inflight calls."""
         requested_ranks = sorted(set(ranks))
@@ -339,6 +359,9 @@ class WorkerGroup(Generic[WorkerClsType]):
             return False
 
         shut_down_abort = False
+        early_return: bool | None = None
+        cancelled: list[int] = []
+        exhausted_ranks: list[int] = []
         with self._recovery_condition:
             # Always wait for any in-flight recovery or scaling cycle owning
             # requested_ranks to finish before acting (including on shutdown) so
@@ -372,35 +395,42 @@ class WorkerGroup(Generic[WorkerClsType]):
                 if unneeded:
                     self._pending_recovery_ranks.difference_update(unneeded)
                 if not needed_ranks:
-                    return True
-
-                recoverable_ranks = [
-                    rank
-                    for rank in needed_ranks
-                    if any(
-                        result._still_needs_recovery(rank)
-                        and result._can_attempt_recovery(rank)
-                        for result in inflight_results
-                    )
-                ]
-                exhausted_ranks = [
-                    rank for rank in needed_ranks if rank not in recoverable_ranks
-                ]
-                if exhausted_ranks:
-                    for result in inflight_results:
-                        result._mark_ranks_terminal_if_exhausted(exhausted_ranks)
-                    self._pending_recovery_ranks.difference_update(exhausted_ranks)
-                if not recoverable_ranks:
-                    return False
-
-                self._pending_recovery_ranks.update(recoverable_ranks)
-                self._recovering_ranks.update(recoverable_ranks)
-                emit_scheduler_trace(
-                    "ar_recovery_start",
-                    group_name=self._worker_group_name,
-                    ranks=list(recoverable_ranks),
-                )
+                    early_return = True
+                else:
+                    recoverable_ranks = [
+                        rank
+                        for rank in needed_ranks
+                        if any(
+                            result._still_needs_recovery(rank)
+                            and result._can_attempt_recovery(rank)
+                            for result in inflight_results
+                        )
+                    ]
+                    exhausted_ranks = [
+                        rank for rank in needed_ranks if rank not in recoverable_ranks
+                    ]
+                    if exhausted_ranks:
+                        for result in inflight_results:
+                            result._mark_ranks_terminal_if_exhausted(exhausted_ranks)
+                        self._pending_recovery_ranks.difference_update(exhausted_ranks)
+                    if not recoverable_ranks:
+                        early_return = False
+                    else:
+                        self._pending_recovery_ranks.update(recoverable_ranks)
+                        self._recovering_ranks.update(recoverable_ranks)
+                        emit_scheduler_trace(
+                            "ar_recovery_start",
+                            group_name=self._worker_group_name,
+                            ranks=list(recoverable_ranks),
+                        )
+        if cancelled or exhausted_ranks:
+            self._clear_dead_ranks_auto_recovery(
+                sorted(set(cancelled) | set(exhausted_ranks))
+            )
+        if early_return is not None:
+            return early_return
         if shut_down_abort:
+            self._clear_dead_ranks_auto_recovery(requested_ranks)
             for result in self._snapshot_inflight_results():
                 result._mark_ranks_terminal_forced(requested_ranks)
             return False
@@ -470,6 +500,8 @@ class WorkerGroup(Generic[WorkerClsType]):
                     pending_recovery_ranks=sorted(self._pending_recovery_ranks),
                 )
                 self._recovery_condition.notify_all()
+            if clear_unrecovered:
+                self._clear_dead_ranks_auto_recovery(clear_unrecovered)
 
     def _rank_to_worker(self) -> dict[int, ray.ObjectRef]:
         with self._membership_lock:
@@ -726,36 +758,47 @@ class WorkerGroup(Generic[WorkerClsType]):
 
         workers: list[WorkerGroup.WorkerRank] = []
         for rank in active_ranks:
-            worker_info = worker_manager.get_worker_info(
-                WorkerAddress(root_group_name=group_name, ranks=rank)
-            )
+            addr = WorkerAddress(root_group_name=group_name, ranks=rank)
+            worker_info = worker_manager.get_worker_info(addr)
             assert worker_info is not None, (
                 f"Worker info for rank {rank} in group {group_name} not found."
             )
             actor_name = worker_info.actor_name
 
             count = 0
+            membership_retries = 0
             while True:
                 try:
+                    info_before = worker_manager.get_worker_info(addr) or worker_info
                     actor: ray.ObjectRef = ray.get_actor(
                         name=actor_name, namespace=Cluster.NAMESPACE
                     )
-                    try:
-                        actor_uid = ray.get(actor.get_unique_id.remote())
-                    except Exception:
-                        actor_uid = worker_info.unique_id
-                    actor_gen = (
-                        worker_info.generation
-                        if worker_info.unique_id == actor_uid
-                        and worker_info.generation > 0
-                        else None
+                    info_after = worker_manager.get_worker_info(addr)
+                    if (
+                        info_after is not None
+                        and info_after.alive
+                        and info_after.unique_id != info_before.unique_id
+                        and membership_retries < 3
+                    ):
+                        # Membership rotated during actor lookup; re-resolve so the
+                        # captured handle and (unique_id, generation) stay paired.
+                        membership_retries += 1
+                        worker_info = info_after
+                        actor_name = info_after.actor_name
+                        continue
+                    resolved_info = (
+                        info_after if info_after is not None else info_before
                     )
                     workers.append(
                         WorkerGroup.WorkerRank(
                             actor,
                             rank,
-                            unique_id=actor_uid,
-                            generation=actor_gen,
+                            unique_id=resolved_info.unique_id,
+                            generation=(
+                                resolved_info.generation
+                                if resolved_info.generation > 0
+                                else None
+                            ),
                         )
                     )
                     break
@@ -870,13 +913,16 @@ class WorkerGroup(Generic[WorkerClsType]):
         Args:
             ranks (int): Ranks to execute the remote function on.
             on_error (Optional[ErrorPolicy]): Optional per-call error policy:
-                :attr:`ErrorPolicy.FAILOVER` terminates the driver on
-                unrecoverable failure, :attr:`ErrorPolicy.RAISE` raises
-                :class:`WorkerGroupFuncExecutionError` from ``.wait()`` without
-                killing the driver or pruning the worker, and
-                :attr:`ErrorPolicy.PRUNE` prunes failed ranks and returns
-                ``None`` in their slots without raising. Defaults to the
-                group's settings.
+                :attr:`ErrorPolicy.FAILOVER` runs the group's auto-recovery
+                budgets first and terminates the driver on unrecoverable
+                failure; :attr:`ErrorPolicy.RAISE` bypasses ``max_restarts`` /
+                ``max_func_retries`` and raises
+                :class:`WorkerGroupFuncExecutionError` from ``.wait()`` on the
+                first failure without killing the driver or pruning the worker;
+                :attr:`ErrorPolicy.PRUNE` bypasses ``max_restarts`` /
+                ``max_func_retries``, prunes failed ranks on the first failure,
+                and returns ``None`` in their slots without raising. Defaults
+                to the group's settings.
 
         Returns:
             _WorkerGroupCallProxy: Scoped call view bound to ``ranks`` and
@@ -897,12 +943,15 @@ class WorkerGroup(Generic[WorkerClsType]):
 
         Args:
             policy (ErrorPolicy): One of :attr:`ErrorPolicy.FAILOVER`
-                (terminate the driver on unrecoverable failure),
-                :attr:`ErrorPolicy.RAISE` (raise
-                :class:`WorkerGroupFuncExecutionError` from ``.wait()`` without
-                killing the driver or pruning the worker), or
-                :attr:`ErrorPolicy.PRUNE` (prune failed ranks and return
-                ``None`` without raising).
+                (run the group's auto-recovery budgets first, then terminate
+                the driver on unrecoverable failure),
+                :attr:`ErrorPolicy.RAISE` (bypass ``max_restarts`` /
+                ``max_func_retries`` and raise
+                :class:`WorkerGroupFuncExecutionError` from ``.wait()`` on the
+                first failure without killing the driver or pruning the
+                worker), or :attr:`ErrorPolicy.PRUNE` (bypass
+                ``max_restarts`` / ``max_func_retries``, prune failed ranks on
+                the first failure, and return ``None`` without raising).
 
         Returns:
             _WorkerGroupCallProxy: Scoped call view bound to ``policy``.
@@ -1065,6 +1114,7 @@ class WorkerGroup(Generic[WorkerClsType]):
                     newly_claimed = set(ranks_to_remove) - self._scaling_ranks
                     self._scaling_ranks.update(newly_claimed)
                 if not ranks_to_remove:
+                    self._clear_dead_ranks_auto_recovery(sorted_requested)
                     for result in self._snapshot_inflight_results():
                         result._mark_ranks_terminal_forced(sorted_requested)
                     Worker.logger.info(
@@ -1077,7 +1127,11 @@ class WorkerGroup(Generic[WorkerClsType]):
                     # scale_up cannot cause late failures to replay onto new actors.
                     for result in self._snapshot_inflight_results():
                         result._mark_ranks_terminal_forced(sorted_requested)
-                    self._scale_down_impl(ranks_to_remove, force=force)
+                    self._scale_down_impl(
+                        ranks_to_remove,
+                        force=force,
+                        clear_auto_recovery=True,
+                    )
                     Worker.logger.info(
                         f"Scaled down worker group {self._worker_group_name}; removed ranks {ranks_to_remove}, remaining active ranks {self._active_ranks()}."
                     )
@@ -1101,7 +1155,12 @@ class WorkerGroup(Generic[WorkerClsType]):
         with self._membership_lock:
             self._failover = failover
 
-    def _scale_down_impl(self, ranks: list[int], force: bool = False) -> None:
+    def _scale_down_impl(
+        self,
+        ranks: list[int],
+        force: bool = False,
+        clear_auto_recovery: bool = True,
+    ) -> None:
         """Remove workers by rank without re-syncing liveness first.
 
         Args:
@@ -1110,6 +1169,9 @@ class WorkerGroup(Generic[WorkerClsType]):
                 go straight to ``ray.kill``.  Also skip ``update_state`` and
                 ``_wait_for_worker_up`` on the surviving workers because they
                 may be busy running in-flight functions.
+            clear_auto_recovery: When True (permanent removal), clear
+                ``WorkerInfo.auto_recovery`` in ``WorkerManager`` so peers fail
+                fast instead of waiting for recovery.
         """
         with self._membership_lock:
             sorted_ranks = sorted(ranks)
@@ -1124,7 +1186,11 @@ class WorkerGroup(Generic[WorkerClsType]):
                 remaining_workers: list[WorkerGroup.WorkerRank] = []
                 for worker_info in self._workers:
                     if worker_info.rank in rank_set:
-                        self._shutdown_worker(worker_info, force=force)
+                        self._shutdown_worker(
+                            worker_info,
+                            force=force,
+                            clear_auto_recovery=clear_auto_recovery,
+                        )
                     else:
                         remaining_workers.append(worker_info)
 
@@ -1155,6 +1221,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         force: bool = False,
         expected_workers: Optional[dict[int, Any]] = None,
         allow_recovering: bool = False,
+        clear_auto_recovery: bool = True,
     ) -> list[int]:
         """Atomically scale down ranks that are still locally active.
 
@@ -1174,6 +1241,9 @@ class WorkerGroup(Generic[WorkerClsType]):
             allow_recovering: When False (default), skip ranks currently owned
                 by in-flight auto-recovery (``AR-6``); only rollback inside
                 ``_launch_placements`` sets True.
+            clear_auto_recovery: When True (permanent removal), clear
+                ``WorkerInfo.auto_recovery`` in ``WorkerManager`` so peers fail
+                fast instead of waiting for recovery.
         """
         with self._membership_lock:
             active_ranks = set(self._active_ranks())
@@ -1199,7 +1269,11 @@ class WorkerGroup(Generic[WorkerClsType]):
             if not ranks_to_remove:
                 return []
             try:
-                self._scale_down_impl(ranks_to_remove, force=force)
+                self._scale_down_impl(
+                    ranks_to_remove,
+                    force=force,
+                    clear_auto_recovery=clear_auto_recovery,
+                )
             finally:
                 if newly_claimed:
                     with self._recovery_condition:
@@ -1208,7 +1282,10 @@ class WorkerGroup(Generic[WorkerClsType]):
             return ranks_to_remove
 
     def _shutdown_worker(
-        self, worker_info: "WorkerGroup.WorkerRank", force: bool = False
+        self,
+        worker_info: "WorkerGroup.WorkerRank",
+        force: bool = False,
+        clear_auto_recovery: bool = True,
     ):
         """Shutdown one worker and unregister it before returning.
 
@@ -1217,6 +1294,8 @@ class WorkerGroup(Generic[WorkerClsType]):
             force: If True, skip the graceful ``_shutdown`` remote call and
                 go straight to ``ray.kill``.  This avoids waiting for any
                 in-flight function to finish on the worker.
+            clear_auto_recovery: When True, clear ``WorkerInfo.auto_recovery``
+                so peer collectives fail fast instead of waiting for recovery.
         """
         actor_name = WorkerAddress.from_parent_name_rank(
             self._worker_group_name, worker_info.rank
@@ -1255,6 +1334,7 @@ class WorkerGroup(Generic[WorkerClsType]):
             unique_id=unique_id,
             generation=generation,
             return_notify_request=True,
+            clear_auto_recovery=clear_auto_recovery,
         )
 
         ray.kill(worker_info.worker)
@@ -1294,9 +1374,46 @@ class WorkerGroup(Generic[WorkerClsType]):
                     except Exception:
                         break
                     time.sleep(0.01)
+        if unique_id is not None and notify_request is None:
+            # If the actor finished register_worker between pre-kill unregister
+            # and ray.kill (e.g. during launch rollback), run an idempotent
+            # post-kill unregister so WorkerManager does not leave it alive.
+            notify_request = wm.unregister_worker(
+                worker_address,
+                unique_id=unique_id,
+                generation=generation,
+                return_notify_request=True,
+                clear_auto_recovery=clear_auto_recovery,
+            )
         if isinstance(notify_request, tuple):
             request_id, count = notify_request
             Worker.wait_for_cmd_responses(request_id, count, timeout_s=5.0)
+
+    def _matches_manager_membership(self) -> bool:
+        """Return whether local ranks and captured incarnations match WorkerManager."""
+        if self._cluster is None:
+            return True
+        from ..manager import WorkerManager
+
+        wm = WorkerManager.get_proxy()
+        with self._membership_lock:
+            local_workers = list(self._workers)
+        manager_ranks = wm.get_group_ranks(self._worker_group_name)
+        local_ranks = sorted(w.rank for w in local_workers)
+        if manager_ranks != local_ranks:
+            return False
+        for worker_rank in local_workers:
+            info = wm.get_worker_info(
+                WorkerAddress(self._worker_group_name, worker_rank.rank)
+            )
+            if info is None or not info.alive:
+                return False
+            if (
+                worker_rank.unique_id is not None
+                and info.unique_id != worker_rank.unique_id
+            ):
+                return False
+        return True
 
     def update_state(self, ranks: Optional[list[int]] = None):
         """Refresh worker-group state after membership changes.
@@ -1369,8 +1486,9 @@ class WorkerGroup(Generic[WorkerClsType]):
             if self._http_server is not None:
                 self.stop_http_server()
             for worker_info in self._workers:
-                self._shutdown_worker(worker_info)
+                self._shutdown_worker(worker_info, clear_auto_recovery=True)
             self._workers.clear()
+            self._clear_dead_ranks_auto_recovery(list(self._placements_by_rank))
         emit_scheduler_trace(
             "group_shutdown",
             group_name=self._worker_group_name,
@@ -1892,8 +2010,14 @@ class _WorkerGroupCallProxy(Generic[WorkerClsType]):
             on_error=_validate_error_policy(policy),
         )
 
+    def __reduce__(self):
+        """Serialize the scoped view with its group, rank selection, and error policy."""
+        return (type(self), (self._worker_group, self._ranks, self._on_error))
+
     def __getattr__(self, name: str):
         """Bind remote WorkerGroup functions to this proxy's ranks and error policy."""
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
         attr = getattr(self._worker_group, name)
         if isinstance(attr, WorkerGroupFunc):
             return attr._bind(execution_ranks=self._ranks, on_error=self._on_error)
@@ -2689,10 +2813,13 @@ class WorkerGroupFuncResult:
             if pruned_ranks:
                 # Refresh surviving ranks' world_size once all failed ranks from
                 # this call have been pruned; force=True above avoided trying to
-                # update sibling ranks that failed simultaneously.
+                # update sibling ranks that failed simultaneously. Skip publishing
+                # if this handle holds a stale snapshot that no longer matches
+                # WorkerManager's live incarnations.
                 try:
                     self._worker_group.sync_worker_state(force=True)
-                    self._worker_group.update_state()
+                    if self._worker_group._matches_manager_membership():
+                        self._worker_group.update_state()
                 except Exception as sync_err:
                     Worker.logger.warning(
                         f"Failed to refresh surviving workers after pruning ranks "

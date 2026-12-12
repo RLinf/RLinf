@@ -2859,6 +2859,7 @@ def test_collective_group_restores_a_compressed_cpu_tensor():
         _get_tensor_codec_provider=lambda: codec_provider,
     )
     group._peer_rank = 0
+    group._group_name = "test"
     group._group_info = SimpleNamespace(group_name="test")
     group._logger = SimpleNamespace(debug=lambda *_args: None)
     group._tensor_to_object = lambda *_args: metadata
@@ -3221,6 +3222,7 @@ def test_net_emulation_uses_the_compressed_wire_size():
     group._send = lambda *_args, **_kwargs: None
     group._send_tensor_list = lambda *_args, **_kwargs: events.append("send")
     group._cur_worker_address = SimpleNamespace(get_name=lambda: "Src:0")
+    group._group_name = "test"
     group._group_info = SimpleNamespace(group_name="test")
     group._logger = SimpleNamespace(debug=lambda *_args: None)
     group._net_emu_manager = object()
@@ -3268,6 +3270,7 @@ def test_compressed_send_skips_size_estimation_without_net_emulation():
     group._send = lambda *_args, **_kwargs: None
     group._send_tensor_list = lambda *_args, **_kwargs: None
     group._cur_worker_address = SimpleNamespace(get_name=lambda: "Src:0")
+    group._group_name = "test"
     group._group_info = SimpleNamespace(group_name="test")
     group._logger = SimpleNamespace(debug=lambda *_args: None)
 

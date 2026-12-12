@@ -752,12 +752,26 @@ class WorkerManager(Manager):
                         return
                 raise ValueError(f"Worker {worker_address.get_name()} not found.")
 
+    def clear_worker_auto_recovery(self, worker_address: WorkerAddress) -> None:
+        """Disable ``auto_recovery`` on a dead worker entry so peers fail fast."""
+        with self._liveness_lock:
+            for root in self._root_workers:
+                node = WorkerNode.find_node(root, worker_address)
+                if (
+                    node is not None
+                    and node._worker_info is not None
+                    and not node._worker_info.alive
+                ):
+                    node._worker_info.auto_recovery = False
+                    return
+
     def unregister_worker(
         self,
         worker_address: WorkerAddress,
         unique_id: str | None = None,
         generation: int | None = None,
         return_notify_request: bool = False,
+        clear_auto_recovery: bool = False,
     ) -> tuple[str, int] | None:
         """Mark a worker as dead in the worker manager.
 
@@ -778,6 +792,10 @@ class WorkerManager(Manager):
             return_notify_request (bool): When True, enqueue death notifications
                 with ``no_return=False`` and return ``(request_id, count)`` so the
                 caller can wait outside this single-threaded manager actor.
+            clear_auto_recovery (bool): When True (permanent removal such as
+                ``scale_down``, ``PRUNE``, or ``shutdown``), clear
+                ``WorkerInfo.auto_recovery`` so peers fail fast instead of
+                waiting for a recovery that will not happen.
         """
         should_notify = False
         should_cleanup_commands = False
@@ -804,7 +822,11 @@ class WorkerManager(Manager):
                             return
                         # Already marked dead for this incarnation.
                         if not node._worker_info.alive:
+                            if clear_auto_recovery:
+                                node._worker_info.auto_recovery = False
                             return
+                        if clear_auto_recovery:
+                            node._worker_info.auto_recovery = False
                         dead_unique_id = node._worker_info.unique_id
                         if node._worker_info.generation > 0:
                             dead_generation = node._worker_info.generation

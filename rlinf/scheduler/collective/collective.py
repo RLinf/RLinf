@@ -229,6 +229,8 @@ class Collective:
                 return group_info
             if fail_fast_on_dead and worker_addresses is not None and count % 50 == 0:
                 for addr in worker_addresses:
+                    if addr == self._cur_worker_address:
+                        continue
                     try:
                         wi = self._worker_manager.get_worker_info(
                             addr,

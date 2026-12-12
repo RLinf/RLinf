@@ -429,6 +429,7 @@ class TestWorkerGroup:
             unique_id="test_uid",
             generation=1,
             return_notify_request=True,
+            clear_auto_recovery=True,
         )
         wait_cmd_mock.assert_called_once_with("req-shutdown-1", 2, timeout_s=5.0)
 
@@ -464,11 +465,14 @@ class TestWorkerGroup:
             "shutdown-hanging", timeout=WorkerGroup.SHUTDOWN_RPC_TIMEOUT_S
         )
         kill_mock.assert_called_once_with(worker)
-        mock_wm.unregister_worker.assert_called_once_with(
+        # Pre-kill unregister returned None, so post-kill safety unregister also runs.
+        assert mock_wm.unregister_worker.call_count == 2
+        mock_wm.unregister_worker.assert_called_with(
             WorkerAddress("shutdown_timeout_group", 0),
             unique_id="timeout_uid",
             generation=2,
             return_notify_request=True,
+            clear_auto_recovery=True,
         )
 
     def test_worker_group_communication_after_scale_transitions(self, cluster: Cluster):

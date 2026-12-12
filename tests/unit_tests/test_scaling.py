@@ -1806,7 +1806,9 @@ class TestWorkerGroupScaleUpRankAssignment:
         worker.get_actor_name.remote.return_value = "actor-0"
         group._workers = [group.WorkerRank(worker=worker, rank=0)]
 
-        manager_info = mock.Mock(alive=True, actor_name="actor-0")
+        manager_info = mock.Mock(
+            alive=True, actor_name="actor-0", unique_id="uid-0", generation=1
+        )
         worker_manager = mock.Mock()
         worker_manager.get_group_ranks.return_value = [0]
         worker_manager.get_worker_info.return_value = manager_info
@@ -1914,7 +1916,9 @@ class TestWorkerGroupAutoRecovery:
         recovered_worker.do_work.remote.return_value = replay_ref
         recovery_calls: list[list[int]] = []
 
-        def scale_down_if_active(ranks, force=False, expected_workers=None):
+        def scale_down_if_active(
+            ranks, force=False, expected_workers=None, clear_auto_recovery=True
+        ):
             group._workers = [
                 worker for worker in group._workers if worker.rank not in ranks
             ]
@@ -1973,7 +1977,9 @@ class TestWorkerGroupAutoRecovery:
             )
             assert result.wait() == ["recovered-rank-0", "ok-rank-1"]
 
-        scale_down_mock.assert_called_once_with([0], force=True)
+        scale_down_mock.assert_called_once_with(
+            [0], force=True, clear_auto_recovery=False
+        )
         recover_mock.assert_called_once_with([0])
         assert recovery_calls == [[0]]
 
@@ -2058,7 +2064,7 @@ class TestWorkerGroupAutoRecovery:
         concurrent_mutation_done = threading.Event()
         result_holder: dict[str, list[int]] = {}
 
-        def slow_scale_down_impl(ranks, force=False):
+        def slow_scale_down_impl(ranks, force=False, clear_auto_recovery=True):
             entered_scale_down_impl.set()
             release_scale_down_impl.wait(timeout=2)
             group._workers = [
@@ -2200,7 +2206,9 @@ class TestWorkerGroupAutoRecovery:
         failed_ref = object()
         healthy_ref = object()
 
-        def scale_down_if_active(ranks, force=False, expected_workers=None):
+        def scale_down_if_active(
+            ranks, force=False, expected_workers=None, clear_auto_recovery=True
+        ):
             group._workers = [
                 worker for worker in group._workers if worker.rank not in ranks
             ]
@@ -2265,7 +2273,9 @@ class TestWorkerGroupAutoRecovery:
         recovered_worker = mock.Mock()
         recovered_worker.do_work.remote.return_value = replay_ref
 
-        def scale_down_if_active(ranks, force=False, expected_workers=None):
+        def scale_down_if_active(
+            ranks, force=False, expected_workers=None, clear_auto_recovery=True
+        ):
             group._workers = [
                 worker for worker in group._workers if worker.rank not in ranks
             ]
@@ -2340,7 +2350,9 @@ class TestWorkerGroupAutoRecovery:
         recovered_worker.do_work.remote.side_effect = [replay_ref_one, replay_ref_two]
         recovery_calls: list[list[int]] = []
 
-        def scale_down_if_active(ranks, force=False, expected_workers=None):
+        def scale_down_if_active(
+            ranks, force=False, expected_workers=None, clear_auto_recovery=True
+        ):
             group._workers = [
                 worker for worker in group._workers if worker.rank not in ranks
             ]
