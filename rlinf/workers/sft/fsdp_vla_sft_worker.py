@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
+from contextlib import nullcontext
 from typing import Any
 
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from rlinf.config import SupportedModel
@@ -28,12 +29,32 @@ from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
 class FSDPVlaSftWorker(FSDPSftWorker):
     def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
+        self._sdpa = None
+        model = cfg.actor.model
+        if (
+            model.model_type == SupportedModel.OPENPI.value
+            and (model.openpi.get("task") or "sft").lower() == "sft"
+        ):
+            from rlinf.models.embodiment.openpi.sft_performance import (
+                OpenPISftSdpa,
+            )
+
+            self._sdpa = OpenPISftSdpa(
+                OmegaConf.select(cfg.actor, "performance.sdpa"),
+                accelerator=self.accelerator_type,
+                pytorch_numerics=model.openpi.get("pytorch_numerics", False),
+            )
 
     def init_worker(self):
         # SFT forwards draw augmentation, noise and time from the global RNGs;
         # seed them per rank so runs follow actor.seed.
         seed_everything(self.cfg.actor.seed + self._rank)
-        super().init_worker()
+        with self._sdpa.activate(self.log_info) if self._sdpa else nullcontext():
+            super().init_worker()
+
+    def run_training(self):
+        with self._sdpa.activate() if self._sdpa else nullcontext():
+            return super().run_training()
 
     def build_dataloader(self, data_paths: Any, eval_dataset: bool = False):
         model_type = SupportedModel(self.cfg.actor.model.model_type)
