@@ -5857,6 +5857,50 @@ def test_vlm_trend_batch_video_metadata_stays_nested_per_sample():
     assert metadata[1][1].total_num_frames == 5
 
 
+@pytest.mark.parametrize(
+    "template_kwargs", [None, {}, {"enable_thinking": False, "custom_flag": "x"}]
+)
+def test_vlm_base_passes_apply_chat_template_kwargs(tmp_path, template_kwargs):
+    from rlinf.data.datasets.vlm.base import VLMBaseDataset
+
+    captured = {}
+
+    class _Processor:
+        def apply_chat_template(
+            self, messages, *, tokenize, add_generation_prompt, **kwargs
+        ):
+            captured["kwargs"] = kwargs
+            return "rendered"
+
+        def __call__(self, *, text, images, **kwargs):
+            return {
+                "input_ids": torch.tensor([[1, 2, 3]]),
+                "attention_mask": torch.ones(1, 3, dtype=torch.long),
+            }
+
+    data_path = tmp_path / "train.jsonl"
+    data_path.write_text(json.dumps({"prompt": "<image>Plan the task."}) + "\n")
+    data_cfg = {
+        "use_chat_template": True,
+        "image_keys": [],
+        "prompt_key": "prompt",
+        "max_prompt_length": 16,
+    }
+    if template_kwargs is not None:
+        data_cfg["apply_chat_template_kwargs"] = template_kwargs
+    cfg = OmegaConf.create({"data": data_cfg, "rollout": {"rollout_backend": "sglang"}})
+    dataset = VLMBaseDataset(str(data_path), cfg, SimpleNamespace(eos_token_id=0))
+    dataset._processor = _Processor()
+
+    ids, length, rendered, _ = dataset.encode_prompt(
+        "<image>Plan the task.", [Image.new("RGB", (2, 2))]
+    )
+
+    assert captured["kwargs"] == (template_kwargs or {})
+    assert rendered == "rendered"
+    assert ids.tolist() == [1, 2, 3] and length == 3
+
+
 # --------------------------------------------------------------------------
 # VLM SFT collate: transformers >= 5 emits mm_token_type_ids
 # --------------------------------------------------------------------------
