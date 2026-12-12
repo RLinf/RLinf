@@ -213,16 +213,20 @@ class LocalChannel:
             weighted_item: WeightedItem = self._queue_map[key].get_nowait()
         return weighted_item.item
 
-    async def get_batch(
+    def get_batch(
         self,
         target_weight: int,
         key: Any = DEFAULT_KEY,
     ) -> list[Any]:
-        """Get a batch of items from the channel queue based on the batch weight.
+        """Take a batch from the local queue without waiting for more items.
 
         Args:
-            target_weight (int): The target weight for the batch. The batch will contain items until the total weight reaches this value.
-            key (Any): The key to get the item from. A unique identifier for a specific set of items.
+            target_weight: Maximum total weight of the batch.
+            key: Queue to read from.
+
+        Returns:
+            Items in queue order up to the weight limit, or an empty list if
+            the queue is empty or the first item exceeds the limit.
 
         """
         self.create_queue(key, maxsize=self.maxsize())
