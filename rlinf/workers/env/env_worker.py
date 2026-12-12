@@ -270,6 +270,7 @@ class EnvWorker(Worker):
         if self.enable_train:
             self.env_list = self._setup_env_and_wrappers(
                 self.train_assignment,
+                mode_cfg=self.cfg.env.train,
                 num_envs_per_stage=self.train_num_envs_per_stage,
                 insert_delay=True,
             )
@@ -281,6 +282,7 @@ class EnvWorker(Worker):
         if self.enable_eval:
             self.eval_env_list = self._setup_env_and_wrappers(
                 self.eval_assignment,
+                mode_cfg=self.cfg.env.eval,
                 num_envs_per_stage=self.eval_num_envs_per_stage,
                 insert_delay=False,
             )
@@ -373,80 +375,122 @@ class EnvWorker(Worker):
     def _setup_env_and_wrappers(
         self,
         assignment: EnvAssignment,
+        *,
+        mode_cfg: DictConfig,
         num_envs_per_stage: int,
         insert_delay: bool,
     ):
         env_cfg = assignment.cfg
-        endpoint_cfg = env_cfg.get("endpoint") or self.cfg.env.get("endpoint")
-        runtime_override = env_cfg.get("runtime") or self.cfg.env.get("runtime")
-        env_dir = env_cfg.get("dir") or self.cfg.env.get("dir") or ".rlinf"
-        compression = str(
-            env_cfg.get(
-                "transport_compression",
-                self.cfg.env.get("transport_compression", "none"),
-            )
+        endpoint_cfg = (
+            env_cfg.get("endpoint")
+            or mode_cfg.get("endpoint")
+            or self.cfg.env.get("endpoint")
         )
+        runtime_override = (
+            env_cfg.get("runtime")
+            or mode_cfg.get("runtime")
+            or self.cfg.env.get("runtime")
+        )
+        env_dir = (
+            env_cfg.get("dir")
+            or mode_cfg.get("dir")
+            or self.cfg.env.get("dir")
+            or ".rlinf"
+        )
+        compression = str(
+            env_cfg.get("transport_compression")
+            or mode_cfg.get("transport_compression")
+            or self.cfg.env.get("transport_compression")
+            or "none"
+        )
+        transport = str(
+            env_cfg.get("transport")
+            or mode_cfg.get("transport")
+            or self.cfg.env.get("transport")
+            or "auto"
+        )
+        expected_stages = assignment.world_size * self.stage_num
+        if endpoint_cfg and not isinstance(endpoint_cfg, str):
+            if len(endpoint_cfg) < expected_stages:
+                raise ValueError(
+                    f"Expected at least {expected_stages} env endpoints for "
+                    f"world_size={assignment.world_size} * stage_num={self.stage_num}, "
+                    f"got {len(endpoint_cfg)}."
+                )
         env_list = []
 
-        for stage_id in range(self.stage_num):
-            stage_idx = assignment.rank * self.stage_num + stage_id
-            stage_endpoint = None
-            if endpoint_cfg:
-                if isinstance(endpoint_cfg, str):
-                    if assignment.world_size * self.stage_num > 1:
-                        raise ValueError(
-                            "Single string env.endpoint requires env world_size * "
-                            f"pipeline_stage_num == 1, got {assignment.world_size} * "
-                            f"{self.stage_num}; pass a list of per-stage endpoints instead."
-                        )
-                    stage_endpoint = endpoint_cfg
-                else:
-                    stage_endpoint = str(endpoint_cfg[stage_idx])
+        try:
+            for stage_id in range(self.stage_num):
+                stage_idx = assignment.rank * self.stage_num + stage_id
+                stage_endpoint = None
+                if endpoint_cfg:
+                    if isinstance(endpoint_cfg, str):
+                        if expected_stages > 1:
+                            raise ValueError(
+                                "Single string env.endpoint requires env world_size * "
+                                f"pipeline_stage_num == 1, got {assignment.world_size} * "
+                                f"{self.stage_num}; pass a list of per-stage endpoints instead."
+                            )
+                        stage_endpoint = endpoint_cfg
+                    else:
+                        stage_endpoint = str(endpoint_cfg[stage_idx])
 
-            # Seeds and reset-state shards are split among the workers hosting
-            # this env, so it behaves as it would running alone on them.
-            env = EnvPool(
-                env_cfg.env_type,
-                num_envs=num_envs_per_stage,
-                runtime=runtime_override,
-                dir=env_dir,
-                endpoint=stage_endpoint,
-                env_cfg=None if stage_endpoint else env_cfg,
-                seed_offset=stage_idx,
-                total_num_processes=assignment.world_size * self.stage_num,
-                worker_info=self.worker_info,
-                compression=compression,
-            ).sync()
-            env.start()
-            if insert_delay and self.cfg.env.get("delay_sampler", None):
-                env = InsertDelay(env, self.cfg.env.delay_sampler)
-            if env_cfg.video_cfg.save_video:
-                env = RecordVideo(env, env_cfg.video_cfg, video_sub_dir=assignment.name)
-            if env_cfg.get("data_collection", None) and getattr(
-                env_cfg.data_collection, "enabled", False
-            ):
-                from rlinf.envs.wrappers import CollectEpisode
-
-                env = CollectEpisode(
-                    env,
-                    save_dir=env_cfg.data_collection.save_dir,
-                    rank=self._rank,
+                # Seeds and reset-state shards are split among the workers hosting
+                # this env, so it behaves as it would running alone on them.
+                env = EnvPool(
+                    env_cfg.env_type,
                     num_envs=num_envs_per_stage,
-                    export_format=getattr(
-                        env_cfg.data_collection, "export_format", "pickle_episode"
-                    ),
-                    robot_type=getattr(env_cfg.data_collection, "robot_type", "panda"),
-                    fps=getattr(env_cfg.data_collection, "fps", 10),
-                    only_success=getattr(
-                        env_cfg.data_collection, "only_success", False
-                    ),
-                    finalize_interval=getattr(
-                        env_cfg.data_collection, "finalize_interval", 100
-                    ),
-                    resume=bool(getattr(env_cfg.data_collection, "resume", False)),
-                    streaming=getattr(env_cfg.data_collection, "streaming", False),
-                )
-            env_list.append(env)
+                    runtime=runtime_override,
+                    dir=env_dir,
+                    endpoint=stage_endpoint,
+                    env_cfg=None if stage_endpoint else env_cfg,
+                    seed_offset=stage_idx,
+                    total_num_processes=expected_stages,
+                    worker_info=self.worker_info,
+                    compression=compression,
+                    transport=transport,
+                ).sync()
+                env.start()
+                env_list.append(env)
+                if insert_delay and self.cfg.env.get("delay_sampler", None):
+                    env_list[-1] = InsertDelay(env_list[-1], self.cfg.env.delay_sampler)
+                if env_cfg.video_cfg.save_video:
+                    env_list[-1] = RecordVideo(
+                        env_list[-1], env_cfg.video_cfg, video_sub_dir=assignment.name
+                    )
+                if env_cfg.get("data_collection", None) and getattr(
+                    env_cfg.data_collection, "enabled", False
+                ):
+                    from rlinf.envs.wrappers import CollectEpisode
+
+                    env_list[-1] = CollectEpisode(
+                        env_list[-1],
+                        save_dir=env_cfg.data_collection.save_dir,
+                        rank=self._rank,
+                        num_envs=num_envs_per_stage,
+                        export_format=getattr(
+                            env_cfg.data_collection, "export_format", "pickle_episode"
+                        ),
+                        robot_type=getattr(
+                            env_cfg.data_collection, "robot_type", "panda"
+                        ),
+                        fps=getattr(env_cfg.data_collection, "fps", 10),
+                        only_success=getattr(
+                            env_cfg.data_collection, "only_success", False
+                        ),
+                        finalize_interval=getattr(
+                            env_cfg.data_collection, "finalize_interval", 100
+                        ),
+                        resume=bool(getattr(env_cfg.data_collection, "resume", False)),
+                        streaming=getattr(env_cfg.data_collection, "streaming", False),
+                    )
+        except BaseException:
+            for created_env in env_list:
+                try:
+                    created_env.close()
+                except Exception:
+                    pass
+            raise
         return env_list
 
     def _init_env(self):
@@ -1625,3 +1669,12 @@ class EnvWorker(Worker):
         if first_error is not None:
             raise first_error
         self.log_info("Evaluation environments closed.")
+
+    def _shutdown(self, unregister: bool = True) -> None:
+        """Close owned train and eval environment pools before tearing down the worker."""
+        for env in (*self.env_list, *self.eval_env_list):
+            try:
+                env.close()
+            except Exception as exc:
+                self.log_warning(f"Failed closing env pool on shutdown: {exc}")
+        super()._shutdown(unregister=unregister)

@@ -149,6 +149,10 @@ class EnvManifest:
             )
         if not self.runtime or not self.runtime.strip():
             raise ValueError("EnvManifest.runtime must be a non-empty string.")
+        if not isinstance(self.network, bool):
+            raise TypeError(
+                f"Expected EnvManifest.network to be bool, got {type(self.network).__name__} ({self.network!r})."
+            )
 
     def resolve_loader(self) -> Any:
         """Import and return the Python class or factory referenced by ``loader``.

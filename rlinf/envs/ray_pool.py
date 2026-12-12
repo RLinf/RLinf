@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import uuid
@@ -23,6 +24,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 
 from rlinf.scheduler import Cluster, NodePlacementStrategy, PlacementStrategy, Worker
@@ -70,6 +72,8 @@ class EnvPoolWorker(Worker):
                 dir=env_dir,
                 scratch_dir=scratch_dir,
                 env_cfg=env_cfg,
+                seed_offset=self._rank,
+                total_num_processes=self._world_size,
                 warm_size=local_warm,
                 envd_binary=envd_binary,
             )
@@ -214,38 +218,170 @@ class EnvPoolWorker(Worker):
         if self._pool is not None:
             await self._pool.resume()
 
+    async def release_batch_sessions_shard(self) -> int:
+        """Close and release all batch sessions owned by this shard."""
+        if self._pool is None:
+            return 0
+        return await self._pool.release_batch_sessions()
+
     async def close_shard(self) -> None:
         """Cleanly close all leases and destroy the local shard pool."""
         for sess in list(self._leases.values()):
             await sess.close()
         self._leases.clear()
-        if self._pool is not None:
-            await self._pool.close()
+        pool = self._pool
+        self._pool = None
+        if pool is not None:
+            await pool.close()
 
 
 class DistributedEnvPoolBackend:
     """Manage a multi-worker :class:`EnvPoolWorker` group on ``Cluster``."""
 
-    @staticmethod
-    def _merge_shard_outputs(outputs: list[Any]) -> Any:
+    @classmethod
+    def _merge_shard_outputs(
+        cls,
+        outputs: list[Any],
+        shard_sizes: Sequence[int] | None = None,
+    ) -> Any:
         if len(outputs) == 1:
             return outputs[0]
+        if all(o is None for o in outputs):
+            return None
         first = outputs[0]
         if isinstance(first, torch.Tensor):
+            if first.ndim == 0:
+                return torch.stack(outputs, dim=0)
             return torch.cat(outputs, dim=0)
-        if isinstance(first, dict):
-            return {
-                k: DistributedEnvPoolBackend._merge_shard_outputs(
-                    [o[k] for o in outputs]
+        if isinstance(first, np.ndarray):
+            if first.ndim == 0:
+                return np.stack(outputs, axis=0)
+            return np.concatenate(outputs, axis=0)
+        if isinstance(first, tuple):
+            return tuple(
+                cls._merge_shard_outputs(
+                    [o[i] for o in outputs], shard_sizes=shard_sizes
                 )
-                for k in first
-            }
+                for i in range(len(first))
+            )
+        if isinstance(first, dict):
+            all_keys = list(
+                dict.fromkeys(
+                    k for part in outputs if isinstance(part, dict) for k in part
+                )
+            )
+            merged_dict: dict[Any, Any] = {}
+            for k in all_keys:
+                present = [
+                    (idx, part[k])
+                    for idx, part in enumerate(outputs)
+                    if isinstance(part, dict) and part.get(k) is not None
+                ]
+                if not present:
+                    merged_dict[k] = None
+                    continue
+                if len(present) == len(outputs):
+                    merged_dict[k] = cls._merge_shard_outputs(
+                        [val for _, val in present], shard_sizes=shard_sizes
+                    )
+                    continue
+                sample_idx, sample = present[0]
+                inferred_sizes = (
+                    list(shard_sizes)
+                    if shard_sizes is not None and len(shard_sizes) == len(outputs)
+                    else None
+                )
+                if isinstance(sample, torch.Tensor) and sample.ndim > 0:
+                    if inferred_sizes is None:
+                        inferred_sizes = [sample.shape[0]] * len(outputs)
+                    padded_t = [
+                        part[k]
+                        if isinstance(part, dict) and part.get(k) is not None
+                        else torch.zeros(
+                            (inferred_sizes[i], *sample.shape[1:]),
+                            dtype=sample.dtype,
+                            device=sample.device,
+                        )
+                        for i, part in enumerate(outputs)
+                    ]
+                    merged_dict[k] = torch.cat(padded_t, dim=0)
+                elif isinstance(sample, np.ndarray) and sample.ndim > 0:
+                    if inferred_sizes is None:
+                        inferred_sizes = [sample.shape[0]] * len(outputs)
+                    padded_a = [
+                        part[k]
+                        if isinstance(part, dict) and part.get(k) is not None
+                        else np.zeros(
+                            (inferred_sizes[i], *sample.shape[1:]),
+                            dtype=sample.dtype,
+                        )
+                        for i, part in enumerate(outputs)
+                    ]
+                    merged_dict[k] = np.concatenate(padded_a, axis=0)
+                elif isinstance(sample, dict):
+                    padded_d = [
+                        part[k]
+                        if isinstance(part, dict) and isinstance(part.get(k), dict)
+                        else {}
+                        for part in outputs
+                    ]
+                    merged_dict[k] = cls._merge_shard_outputs(
+                        padded_d, shard_sizes=shard_sizes
+                    )
+                elif isinstance(sample, list):
+                    if inferred_sizes is None:
+                        inferred_sizes = [len(sample)] * len(outputs)
+                    padded_l: list[Any] = []
+                    for i, part in enumerate(outputs):
+                        if isinstance(part, dict) and part.get(k) is not None:
+                            padded_l.extend(part[k])
+                        else:
+                            padded_l.extend([None] * inferred_sizes[i])
+                    merged_dict[k] = padded_l
+                else:
+                    merged_dict[k] = [
+                        part.get(k) if isinstance(part, dict) else None
+                        for part in outputs
+                    ]
+            return merged_dict
         if isinstance(first, list):
             merged: list[Any] = []
             for part in outputs:
                 merged.extend(part)
             return merged
         return outputs
+
+    @classmethod
+    def _merge_chunk_step_outputs(
+        cls,
+        outputs: list[Any],
+        shard_sizes: Sequence[int] | None = None,
+    ) -> Any:
+        if len(outputs) == 1:
+            return outputs[0]
+        merged_fields: list[Any] = []
+        for idx in range(len(outputs[0])):
+            parts = [o[idx] for o in outputs]
+            if (
+                isinstance(parts[0], list)
+                and parts[0]
+                and all(isinstance(p, list) and len(p) == len(parts[0]) for p in parts)
+            ):
+                # Per-timestep lists (e.g. obs_list, infos_list): merge each
+                # timestep across shards along batch dim=0 rather than time.
+                merged_fields.append(
+                    [
+                        cls._merge_shard_outputs(
+                            [p[t] for p in parts], shard_sizes=shard_sizes
+                        )
+                        for t in range(len(parts[0]))
+                    ]
+                )
+            else:
+                merged_fields.append(
+                    cls._merge_shard_outputs(parts, shard_sizes=shard_sizes)
+                )
+        return tuple(merged_fields)
 
     @staticmethod
     def _slice_shard_actions(
@@ -298,23 +434,82 @@ class DistributedEnvPoolBackend:
         self._group_name = group_name or f"EnvPool-{env_name}-{uuid.uuid4().hex[:8]}"
         self._group: Any | None = None
         self._world_size = 0
+        self._closed = False
         self._shard_active: list[int] = []
         self._shard_sizes: list[int] = []
         self._active_ranks: list[int] = []
+        self._permit_cond: asyncio.Condition | None = None
         self._started = False
 
+    def _ensure_permit_cond(self) -> asyncio.Condition:
+        if self._permit_cond is None:
+            self._permit_cond = asyncio.Condition()
+        return self._permit_cond
+
     def _resolve_strategy(self) -> PlacementStrategy:
+        if self._placement is None:
+            return NodePlacementStrategy(list(range(self._cluster.num_nodes)))
         if isinstance(self._placement, PlacementStrategy):
             return self._placement
-        if isinstance(self._placement, str):
-            node_group = self._cluster.get_node_group(self._placement)
-            if node_group is None:
-                raise ValueError(f"Unknown node group {self._placement!r} in cluster.")
-            return NodePlacementStrategy(list(node_group.node_ranks))
-        return NodePlacementStrategy(list(range(self._cluster.num_nodes)))
+        if isinstance(self._placement, (str, int)) and not isinstance(
+            self._placement, bool
+        ):
+            spec_str = str(self._placement).strip()
+            node_group = self._cluster.get_node_group(spec_str)
+            if node_group is not None:
+                return NodePlacementStrategy(list(node_group.node_ranks))
+            from omegaconf import OmegaConf
+
+            from rlinf.scheduler import ComponentPlacement
+
+            try:
+                cp = ComponentPlacement(
+                    OmegaConf.create(
+                        {"cluster": {"component_placement": {"env": spec_str}}}
+                    ),
+                    self._cluster,
+                )
+            except Exception as exc:
+                raise ValueError(
+                    f"Unknown node group or invalid component_placement {self._placement!r}: {exc}"
+                ) from exc
+            return cp.get_strategy("env")
+        if isinstance(self._placement, dict):
+            from omegaconf import OmegaConf
+
+            from rlinf.scheduler import ComponentPlacement
+
+            spec_dict = dict(self._placement)
+            if "node_group" in spec_dict and "placement" not in spec_dict:
+                node_group = self._cluster.get_node_group(str(spec_dict["node_group"]))
+                if node_group is None:
+                    raise ValueError(
+                        f"Unknown node group {spec_dict['node_group']!r} in cluster."
+                    )
+                return NodePlacementStrategy(list(node_group.node_ranks))
+            try:
+                cp = ComponentPlacement(
+                    OmegaConf.create(
+                        {"cluster": {"component_placement": {"env": spec_dict}}}
+                    ),
+                    self._cluster,
+                )
+            except Exception as exc:
+                raise ValueError(
+                    f"Invalid component_placement mapping {self._placement!r}: {exc}"
+                ) from exc
+            return cp.get_strategy("env")
+        raise ValueError(
+            f"Unsupported placement specification {self._placement!r} "
+            f"(type {type(self._placement).__name__})."
+        )
 
     async def start(self) -> None:
         """Launch the :class:`EnvPoolWorker` group across placed nodes."""
+        if self._closed:
+            raise RuntimeError(
+                f"DistributedEnvPoolBackend {self.env_name!r} has been closed."
+            )
         if self._started:
             return
         strategy = self._resolve_strategy()
@@ -444,20 +639,50 @@ class DistributedEnvPoolBackend:
             return res[0]
 
         async def _fork(sess: EnvSession, n: int) -> list[EnvSession]:
-            forked = (
-                await self._group.execute_on(rank).fork_lease(lease_id, n).async_wait()
-            )
-            children: list[EnvSession] = []
-            for item in forked[0]:
-                self._shard_active[rank] += 1
-                children.append(self._wrap_remote_lease(item, task=sess.task))
-            return children
+            cond = self._ensure_permit_cond()
+            async with cond:
+                if self._closed or self._group is None:
+                    raise RuntimeError(
+                        f"DistributedEnvPoolBackend {self.env_name!r} is closed."
+                    )
+                if self._shard_active[rank] + n > self._shard_sizes[rank]:
+                    raise RuntimeError(
+                        f"Shard {rank} has insufficient capacity to fork {n} children "
+                        f"({self._shard_active[rank]}/{self._shard_sizes[rank]} active)."
+                    )
+                self._shard_active[rank] += n
+                group = self._group
+            try:
+                forked = (
+                    await group.execute_on(rank).fork_lease(lease_id, n).async_wait()
+                )
+                if self._closed or self._group is None:
+                    raise RuntimeError(
+                        f"DistributedEnvPoolBackend {self.env_name!r} closed during fork."
+                    )
+                return [
+                    self._wrap_remote_lease(item, task=sess.task) for item in forked[0]
+                ]
+            except BaseException:
+                async with cond:
+                    self._shard_active[rank] = max(0, self._shard_active[rank] - n)
+                    cond.notify_all()
+                raise
 
         async def _close(sess: EnvSession) -> None:
             del sess
-            self._shard_active[rank] = max(0, self._shard_active[rank] - 1)
-            if self._group is not None:
-                await self._group.execute_on(rank).release_lease(lease_id).async_wait()
+            try:
+                if self._group is not None:
+                    await (
+                        self._group.execute_on(rank)
+                        .release_lease(lease_id)
+                        .async_wait()
+                    )
+            finally:
+                cond = self._ensure_permit_cond()
+                async with cond:
+                    self._shard_active[rank] = max(0, self._shard_active[rank] - 1)
+                    cond.notify_all()
 
         sess = EnvSession(
             session_id=lease_id,
@@ -479,14 +704,37 @@ class DistributedEnvPoolBackend:
         """Acquire a session on the best-affinity / least-loaded worker shard."""
         await self.start()
         assert self._group is not None
-        rank = self._pick_rank(task)
-        self._shard_active[rank] += 1
+        cond = self._ensure_permit_cond()
+        async with cond:
+            await cond.wait_for(
+                lambda: (
+                    self._closed
+                    or self._group is None
+                    or any(
+                        self._shard_active[r] < self._shard_sizes[r]
+                        for r in self._active_ranks
+                    )
+                )
+            )
+            if self._closed or self._group is None:
+                raise RuntimeError(
+                    f"DistributedEnvPoolBackend {self.env_name!r} is closed."
+                )
+            rank = self._pick_rank(task)
+            self._shard_active[rank] += 1
+            group = self._group
         try:
-            res = await self._group.execute_on(rank).acquire_lease(task).async_wait()
+            res = await group.execute_on(rank).acquire_lease(task).async_wait()
+            if self._closed or self._group is None:
+                raise RuntimeError(
+                    f"DistributedEnvPoolBackend {self.env_name!r} closed during acquire."
+                )
+            return self._wrap_remote_lease(res[0], task=task)
         except BaseException:
-            self._shard_active[rank] = max(0, self._shard_active[rank] - 1)
+            async with cond:
+                self._shard_active[rank] = max(0, self._shard_active[rank] - 1)
+                cond.notify_all()
             raise
-        return self._wrap_remote_lease(res[0], task=task)
 
     async def reset(
         self,
@@ -514,7 +762,7 @@ class DistributedEnvPoolBackend:
             works.append(self._group.execute_on(rank).batch_reset(r_seed, rank_tasks))
             offset += size
         outputs = [(await w.async_wait())[0] for w in works]
-        return self._merge_shard_outputs(outputs)
+        return self._merge_shard_outputs(outputs, shard_sizes=active_sizes)
 
     async def step(self, actions: Any) -> Any:
         """Slice ``actions`` across worker shards, step in parallel, and merge."""
@@ -529,7 +777,7 @@ class DistributedEnvPoolBackend:
             for rank, rank_actions in zip(self._active_ranks, action_slices)
         ]
         outputs = [(await w.async_wait())[0] for w in works]
-        return self._merge_shard_outputs(outputs)
+        return self._merge_shard_outputs(outputs, shard_sizes=active_sizes)
 
     async def chunk_step(self, chunk_actions: Any) -> Any:
         """Slice ``chunk_actions`` across worker shards, step in parallel, and merge."""
@@ -544,12 +792,7 @@ class DistributedEnvPoolBackend:
             for rank, rank_actions in zip(self._active_ranks, action_slices)
         ]
         outputs = [(await w.async_wait())[0] for w in works]
-        if len(outputs) == 1:
-            return outputs[0]
-        return tuple(
-            self._merge_shard_outputs([o[idx] for o in outputs])
-            for idx in range(len(outputs[0]))
-        )
+        return self._merge_chunk_step_outputs(outputs, shard_sizes=active_sizes)
 
     async def update_reset_state_ids(self) -> None:
         """Advance reset-state sampling on all worker shards."""
@@ -605,8 +848,24 @@ class DistributedEnvPoolBackend:
         counts = [(await w.async_wait())[0] for w in works]
         return sum(int(c) for c in counts)
 
+    async def release_batch_sessions(self) -> int:
+        """Release all batch sessions allocated across worker shards."""
+        if self._group is None:
+            return 0
+        counts = await self._group.release_batch_sessions_shard().async_wait()
+        return sum(int(c) for c in counts)
+
+    async def mark_closing(self) -> None:
+        """Mark the backend closed and wake all blocked ``acquire()`` waiters."""
+        self._closed = True
+        cond = self._permit_cond
+        if cond is not None:
+            async with cond:
+                cond.notify_all()
+
     async def close(self) -> None:
         """Shut down all worker shards and kill their Ray actors."""
+        await self.mark_closing()
         if self._group is not None:
             group = self._group
             self._group = None

@@ -1151,7 +1151,7 @@ def test_container_driver_live_docker_envd_cow_fork_and_zero_leak(tmp_path):
             mode="session",
             runtime="container",
             image=image,
-            network="none",
+            network=False,
             force=True,
         )
         pool = EnvPool(
@@ -1211,11 +1211,7 @@ def test_sync_env_pool_local_vector_affinity_and_attr_passthrough():
     """Local vector SyncEnvPool runs on the calling thread and forwards env hooks."""
     import threading
 
-    from omegaconf import OmegaConf
-
-    from rlinf.envs.layout import EnvAssignment
     from rlinf.envs.utils import get_env_attr
-    from rlinf.workers.env.env_worker import EnvWorker
 
     caller_tid = threading.get_ident()
     observed_tids: list[int] = []
@@ -1278,28 +1274,12 @@ def test_sync_env_pool_local_vector_affinity_and_attr_passthrough():
         force=True,
     )
     try:
-        worker = object.__new__(EnvWorker)
-        worker.cfg = OmegaConf.create({"env": {}})
-        worker.stage_num = 1
-        worker._worker_info = None
-
-        env_cfg = OmegaConf.create(
-            {
-                "env_type": "unit_local_vec_no_offload",
-                "video_cfg": {"save_video": False},
-            }
-        )
-        assignment = EnvAssignment(
-            name="unit_local_vec_no_offload",
-            cfg=env_cfg,
-            rank=0,
-            world_size=1,
-        )
-        envs = worker._setup_env_and_wrappers(
-            assignment, num_envs_per_stage=3, insert_delay=False
-        )
-        assert len(envs) == 1
-        sync_env = envs[0]
+        sync_env = EnvPool(
+            "unit_local_vec_no_offload",
+            num_envs=3,
+            env_cfg={},
+        ).sync()
+        sync_env.start()
         assert isinstance(sync_env, SyncEnvPool)
         assert sync_env._direct_local is True
         assert sync_env._loop is None
@@ -1321,28 +1301,522 @@ def test_sync_env_pool_local_vector_affinity_and_attr_passthrough():
         sync_env.close()
         assert inner_ref.closed is True
 
-        # Offloadable simulator exposes offload/onload through get_env_attr.
-        offload_cfg = OmegaConf.create(
-            {
-                "env_type": "unit_local_vec_with_offload",
-                "video_cfg": {"save_video": False},
-            }
-        )
-        offload_assignment = EnvAssignment(
-            name="unit_local_vec_with_offload",
-            cfg=offload_cfg,
-            rank=0,
-            world_size=1,
-        )
-        offload_env = worker._setup_env_and_wrappers(
-            offload_assignment, num_envs_per_stage=2, insert_delay=False
-        )[0]
+        # Offloadable simulator exposes offload/onload through get_env_attr,
+        # and SyncEnvPool.pause()/resume() enforce idempotency.
+        offload_env = EnvPool(
+            "unit_local_vec_with_offload",
+            num_envs=2,
+            env_cfg={},
+        ).sync()
+        offload_env.start()
         assert callable(get_env_attr(offload_env, "offload"))
-        get_env_attr(offload_env, "offload")()
+        offload_env.pause()
         assert offload_env.env.offloaded is True
-        get_env_attr(offload_env, "onload")()
+        offload_env.resume()
         assert offload_env.env.offloaded is False
         offload_env.close()
     finally:
         EnvRegistry.unregister("unit_local_vec_no_offload")
         EnvRegistry.unregister("unit_local_vec_with_offload")
+
+
+def test_env_session_closed_isolation_and_vector_acquire_guard(tmp_path: Path):
+    """Closed EnvSession must not access recycled sandboxes; multi-lane vector acquire raises."""
+
+    async def _run() -> None:
+        pool = EnvPool(
+            "python_sandbox",
+            num_envs=1,
+            runtime="venv",
+            dir=tmp_path / "envdir",
+            scratch_dir=tmp_path / "scratch",
+            warm_size=1,
+        )
+        async with pool:
+            sess_a = await pool.acquire()
+            await sess_a.put_file("secret.txt", b"caller-a")
+            await sess_a.close()
+            assert sess_a.instance is None
+
+            sess_b = await pool.acquire()
+            await sess_b.put_file("secret.txt", b"caller-b")
+            # Stale handle from Caller A must be rejected on every mutating/IO method.
+            with pytest.raises(RuntimeError, match="closed"):
+                await sess_a.exec("cat secret.txt")
+            with pytest.raises(RuntimeError, match="closed"):
+                await sess_a.get_file("secret.txt")
+            with pytest.raises(RuntimeError, match="closed"):
+                await sess_a.put_file("secret.txt", b"pwned")
+            with pytest.raises(RuntimeError, match="closed"):
+                await sess_a.reset()
+            with pytest.raises(RuntimeError, match="closed"):
+                await sess_a.step("echo hi")
+            with pytest.raises(RuntimeError, match="closed"):
+                await sess_a.fork(1)
+            # Caller B's workspace remained untouched.
+            assert await sess_b.get_file("secret.txt") == b"caller-b"
+            await sess_b.close()
+
+            # Concurrent warm() must never oversubscribe num_envs.
+            counts = await asyncio.gather(pool.warm(1), pool.warm(1), pool.warm(1))
+            assert max(counts) <= 1
+            assert pool.warm_count <= 1
+
+    asyncio.run(_run())
+
+    class _DummyVec:
+        def __init__(self, num_envs: int = 2) -> None:
+            self.num_envs = num_envs
+
+        def reset(self, seed=None):
+            del seed
+            return torch.zeros((self.num_envs, 2))
+
+        def step(self, actions):
+            return actions, torch.zeros(self.num_envs), torch.zeros(self.num_envs), {}
+
+        def close(self):
+            pass
+
+    EnvRegistry.register(
+        "unit_vec_multi_lane_guard",
+        mode="vector",
+        runtime="venv",
+        loader=_DummyVec,
+        force=True,
+    )
+    try:
+
+        async def _check_vec_guard() -> None:
+            vec_pool = EnvPool("unit_vec_multi_lane_guard", num_envs=2, env_cfg={})
+            async with vec_pool:
+                with pytest.raises(NotImplementedError, match="lockstep vector"):
+                    await vec_pool.acquire()
+
+        asyncio.run(_check_vec_guard())
+    finally:
+        EnvRegistry.unregister("unit_vec_multi_lane_guard")
+
+
+@pytest.mark.parametrize(
+    "transport", ["connection", "ws-stream", "http-frame", "http-json"]
+)
+def test_env_server_binary_file_io_and_rpc_error_across_all_transports(
+    tmp_path: Path, transport: str
+):
+    """Binary put_file/get_file and RPCError(404) must work identically across all 4 transports."""
+    from rlinf.scheduler import RPCError
+
+    binary_payload = bytes(range(256)) * 4 + b"\x00\xff\xfe\xfd"
+
+    async def _run() -> None:
+        local_pool = EnvPool(
+            "python_sandbox",
+            num_envs=2,
+            runtime="venv",
+            dir=tmp_path / "envdir",
+            scratch_dir=tmp_path / "scratch",
+            warm_size=1,
+        )
+        server = EnvServer(local_pool, host="127.0.0.1", port=0, lease_ttl_s=60.0)
+        async with server:
+            remote_pool = EnvPool(
+                "python_sandbox",
+                num_envs=2,
+                endpoint=server.url,
+                transport=transport,  # type: ignore[arg-type]
+            )
+            async with remote_pool:
+                sess = await remote_pool.acquire()
+                await sess.put_file("blob.bin", binary_payload)
+                got = await sess.get_file("blob.bin")
+                assert got == binary_payload
+                await sess.close()
+
+                # Batch reset() / step() must return StepResult objects across ALL 4 transports,
+                # including http-json (Env-M1), and clean remote close must free server batch slots (Env-M4).
+                batch_reset = await remote_pool.reset()
+                assert len(batch_reset) == 2
+                assert all(isinstance(r, StepResult) for r in batch_reset)
+                batch_step = await remote_pool.step(
+                    [{"cmd": "echo a"}, {"cmd": "echo b"}]
+                )
+                assert len(batch_step) == 2
+                assert all(isinstance(r, StepResult) for r in batch_step)
+
+                # Unknown lease returns transport-agnostic RPCError(404) across ALL 4 transports (R2-M6).
+                assert remote_pool._http_client is not None
+                with pytest.raises(RPCError) as exc_info:
+                    await remote_pool._http_client.post_frame(
+                        "/get_file",
+                        {"lease_id": "missing-lease", "rel_path": "blob.bin"},
+                    )
+                assert exc_info.value.status == 404
+            # Clean remote_pool.__aexit__ must immediately release server batch sessions.
+            assert len(local_pool._batch_sessions) == 0
+
+    asyncio.run(_run())
+
+
+def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
+    tmp_path: Path,
+):
+    """Verify EnvServer batch reaping, DistributedEnvPoolBackend vector/chunk merge, and config validation."""
+    from typing import Any
+
+    import numpy as np
+    from omegaconf import OmegaConf
+
+    from rlinf.config import resolve_embodied_env_defaults, validate_env_runtime_cfg
+    from rlinf.envs.ray_pool import DistributedEnvPoolBackend
+
+    # 1. Batch session reaping on client expiry (C6).
+    async def _check_batch_reap() -> None:
+        pool = EnvPool(
+            "python_sandbox",
+            num_envs=2,
+            runtime="venv",
+            dir=tmp_path / "envdir",
+            scratch_dir=tmp_path / "scratch",
+            warm_size=0,
+        )
+        server = EnvServer(
+            pool, host="127.0.0.1", port=0, lease_ttl_s=0.05, reap_interval_s=10.0
+        )
+        async with server:
+            remote = EnvPool("python_sandbox", num_envs=2, endpoint=server.url)
+            await remote.start()
+            try:
+                await remote.reset()
+                assert len(pool._batch_sessions) == 2
+                # Stop client heartbeat to simulate crash, wait past lease_ttl_s, reap.
+                if remote._heartbeat_task is not None:
+                    remote._heartbeat_task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await remote._heartbeat_task
+                    remote._heartbeat_task = None
+                await asyncio.sleep(0.1)
+                reclaimed = await server.reap_expired_clients()
+                assert reclaimed >= 2
+                assert len(pool._batch_sessions) == 0
+            finally:
+                await remote.close()
+
+    asyncio.run(_check_batch_reap())
+
+    # 2. DistributedEnvPoolBackend tuple, np.ndarray, and chunk_step merging (C4).
+    s0 = (
+        {"img": torch.zeros((2, 3)), "arr": np.ones((2, 1))},
+        torch.tensor([1.0, 2.0]),
+        torch.tensor([False, True]),
+        torch.tensor([False, False]),
+        {"k": np.array([10, 20])},
+    )
+    s1 = (
+        {"img": torch.ones((2, 3)), "arr": np.full((2, 1), 2.0)},
+        torch.tensor([3.0, 4.0]),
+        torch.tensor([True, False]),
+        torch.tensor([False, True]),
+        {"k": np.array([30, 40])},
+    )
+    merged = DistributedEnvPoolBackend._merge_shard_outputs([s0, s1])
+    assert isinstance(merged, tuple) and len(merged) == 5
+    assert merged[0]["img"].shape == (4, 3)
+    assert np.array_equal(merged[0]["arr"], np.array([[1.0], [1.0], [2.0], [2.0]]))
+    assert np.array_equal(merged[4]["k"], np.array([10, 20, 30, 40]))
+
+    chunk_s0 = (
+        [{"obs": torch.zeros((2, 4))}, {"obs": torch.ones((2, 4))}],
+        torch.zeros((2, 2)),
+        torch.zeros((2, 2), dtype=torch.bool),
+        torch.zeros((2, 2), dtype=torch.bool),
+        [{"step": np.array([0, 1])}, {"step": np.array([2, 3])}],
+    )
+    chunk_s1 = (
+        [{"obs": torch.full((2, 4), 2.0)}, {"obs": torch.full((2, 4), 3.0)}],
+        torch.ones((2, 2)),
+        torch.ones((2, 2), dtype=torch.bool),
+        torch.zeros((2, 2), dtype=torch.bool),
+        [{"step": np.array([4, 5])}, {"step": np.array([6, 7])}],
+    )
+    merged_chunk = DistributedEnvPoolBackend._merge_chunk_step_outputs(
+        [chunk_s0, chunk_s1]
+    )
+    assert (
+        len(merged_chunk[0]) == 2
+    )  # chunk_size preserved (NOT world_size * chunk_size)
+    assert merged_chunk[0][0]["obs"].shape == (4, 4)
+    assert merged_chunk[0][1]["obs"].shape == (4, 4)
+    assert np.array_equal(merged_chunk[4][0]["step"], np.array([0, 1, 4, 5]))
+
+    # 3. Config validation & embodied eval defaults (M2).
+    with pytest.raises(ValueError, match="transport_compression"):
+        validate_env_runtime_cfg(
+            OmegaConf.create({"env": {"transport_compression": "bogus"}})
+        )
+    with pytest.raises(ValueError, match="transport"):
+        validate_env_runtime_cfg(OmegaConf.create({"env": {"transport": "bogus"}}))
+    with pytest.raises(ValueError, match="HTTP/HTTPS"):
+        validate_env_runtime_cfg(
+            OmegaConf.create({"env": {"train": {"endpoint": "ftp://bad:1234"}}})
+        )
+    eval_cfg: dict[str, Any] = {
+        "use_fixed_reset_state_ids": True,
+        "init_params": {"control_mode": None},
+    }
+    resolve_embodied_env_defaults(
+        "maniskill",
+        eval_cfg,
+        {"actor": {"model": {"policy_setup": "panda-ee-dpos"}}},
+        mode="eval",
+    )
+    assert eval_cfg["_reconfigure_on_full_reset"] is True
+    assert eval_cfg["init_params"]["control_mode"] == "pd_ee_delta_pos"
+
+    # 4. Round 2 regressions: asymmetric embodied infos merge, env_cfgs validation,
+    #    EnvServeConfig list endpoint + transport stripping, SyncEnvSession double-close,
+    #    EnvPool close waking blocked acquire(), and EnvWorker._shutdown(unregister=False).
+    asym_s0 = {
+        "success": torch.tensor([True, False]),
+        "_final_info": torch.tensor([True, False]),
+        "final_info": {"episode": {"return": torch.tensor([1.5, 0.0])}},
+        "final_observation": torch.ones((2, 3)),
+        "scalar_metric": torch.tensor(1.0),
+    }
+    asym_s1 = {
+        "success": torch.tensor([False, False]),
+        "final_info": None,
+        "final_observation": None,
+        "scalar_metric": torch.tensor(2.0),
+    }
+    merged_asym = DistributedEnvPoolBackend._merge_shard_outputs(
+        [asym_s0, asym_s1], shard_sizes=[2, 2]
+    )
+    assert torch.equal(
+        merged_asym["success"], torch.tensor([True, False, False, False])
+    )
+    assert torch.equal(
+        merged_asym["_final_info"], torch.tensor([True, False, False, False])
+    )
+    assert torch.allclose(
+        merged_asym["final_info"]["episode"]["return"],
+        torch.tensor([1.5, 0.0, 0.0, 0.0]),
+    )
+    assert merged_asym["final_observation"].shape == (4, 3)
+    assert torch.allclose(merged_asym["scalar_metric"], torch.tensor([1.0, 2.0]))
+
+    with pytest.raises(ValueError, match="non-empty list"):
+        validate_env_runtime_cfg(OmegaConf.create({"env": {"train": {"endpoint": []}}}))
+    with pytest.raises(ValueError, match="transport"):
+        validate_env_runtime_cfg(
+            OmegaConf.create(
+                {"env": {"train": {"envs": {"sim_a": {"transport": "bogus"}}}}}
+            )
+        )
+
+    list_ep_yaml = tmp_path / "list_ep.yaml"
+    list_ep_yaml.write_text(
+        "env:\n"
+        "  train:\n"
+        "    name: python_sandbox\n"
+        "    num_envs: 2\n"
+        "    transport: http-json\n"
+        "    endpoint:\n"
+        "      - http://127.0.0.1:9101\n"
+        "      - http://127.0.0.1:9102\n",
+        encoding="utf-8",
+    )
+    serve_cfg = EnvServeConfig.from_yaml(list_ep_yaml, mode="train")
+    assert serve_cfg.port == 9101
+    assert "transport" not in serve_cfg.env_cfg
+
+    empty_ep_yaml = tmp_path / "empty_ep.yaml"
+    empty_ep_yaml.write_text(
+        "env:\n  train:\n    name: python_sandbox\n    endpoint: []\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="non-empty"):
+        EnvServeConfig.from_yaml(empty_ep_yaml, mode="train")
+
+    # SyncEnvPool.start() failure must clean up its background thread/loop without leaking.
+    bad_sync_pool = EnvPool("nonexistent_env_for_sync_rollback", num_envs=1).sync()
+    with pytest.raises(KeyError):
+        bad_sync_pool.start()
+    assert bad_sync_pool._loop is None and bad_sync_pool._thread is None
+
+    # SyncEnvSession double-close idempotency (Env-M6) and EnvPool close wakes blocked acquire (Env-C2).
+    async def _check_close_races() -> None:
+        pool_race = EnvPool(
+            "python_sandbox",
+            num_envs=1,
+            runtime="venv",
+            dir=tmp_path / "race_envdir",
+            scratch_dir=tmp_path / "race_scratch",
+            warm_size=0,
+        )
+        await pool_race.start()
+        s1 = await pool_race.acquire()
+        waiter = asyncio.create_task(pool_race.acquire())
+        await asyncio.sleep(0.05)
+        assert not waiter.done()
+        await asyncio.wait_for(pool_race.close(), timeout=3.0)
+        with pytest.raises(RuntimeError, match="closed|closing"):
+            await asyncio.wait_for(waiter, timeout=2.0)
+        await s1.close()
+
+    asyncio.run(_check_close_races())
+
+    # SyncEnvSession double-close idempotency (Env-M6).
+    async def _acquire_for_sync() -> tuple[EnvPool, Any]:
+        p = EnvPool(
+            "python_sandbox",
+            num_envs=1,
+            runtime="venv",
+            dir=tmp_path / "sync_sess_dir",
+            scratch_dir=tmp_path / "sync_sess_scratch",
+        )
+        await p.start()
+        return p, await p.acquire()
+
+    p_sync_owner, raw_sess = asyncio.run(_acquire_for_sync())
+    try:
+        with raw_sess.sync() as s_sync:
+            s_sync.close()  # explicit close before __exit__ double-close
+    finally:
+        asyncio.run(p_sync_owner.close())
+
+    # EnvWorker._shutdown accepts unregister=False matching Worker._shutdown contract (Env-C1).
+    import inspect
+
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    sig = inspect.signature(EnvWorker._shutdown)
+    assert "unregister" in sig.parameters
+    assert sig.parameters["unregister"].default is True
+
+    # Round 4 regressions:
+    # (a) Vector env without .close() (e.g. WorldModelEnv/G1MimicEnv) closes cleanly,
+    # (b) reset()/step() clears _paused so repeated offload()/pause() cycles keep working,
+    # (c) Hydra YAML with unset actor ${oc.env:...} + env.runtime/warm_size inheritance + combined placement.
+    offload_calls = 0
+
+    class _NoCloseOffloadVecEnv:
+        def __init__(self, num_envs: int, **_kw: Any) -> None:
+            self.num_envs = num_envs
+
+        def reset(self, **_kw: Any) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+            return {"obs": torch.zeros((self.num_envs, 2))}, {}
+
+        def step(
+            self, actions: Any
+        ) -> tuple[
+            dict[str, torch.Tensor],
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            dict[str, Any],
+        ]:
+            del actions
+            return (
+                {"obs": torch.ones((self.num_envs, 2))},
+                torch.zeros(self.num_envs),
+                torch.zeros(self.num_envs, dtype=torch.bool),
+                torch.zeros(self.num_envs, dtype=torch.bool),
+                {},
+            )
+
+        def offload(self) -> None:
+            nonlocal offload_calls
+            offload_calls += 1
+
+    EnvRegistry.register(
+        "unit_no_close_vec",
+        mode="vector",
+        runtime="venv",
+        loader=_NoCloseOffloadVecEnv,
+        force=True,
+    )
+    try:
+        with EnvPool("unit_no_close_vec", num_envs=2).sync() as vec_sync:
+            vec_sync.reset()
+            vec_sync.offload()
+            assert offload_calls == 1
+            # Stepping auto-onloads -> clears _paused so the next offload() runs again!
+            vec_sync.step(torch.zeros((2, 1)))
+            vec_sync.offload()
+            assert offload_calls == 2
+        # Exiting context manager on _NoCloseOffloadVecEnv must succeed with no AttributeError.
+    finally:
+        EnvRegistry.unregister("unit_no_close_vec")
+
+    hydra_dir = tmp_path / "hydra_serve_test"
+    hydra_dir.mkdir()
+    (hydra_dir / "base_actor.yaml").write_text(
+        "model:\n"
+        "  policy_setup: panda-ee-dpos\n"
+        "  model_path: ${oc.env:RLINF_UNSET_MODEL_PATH_TEST}\n",
+        encoding="utf-8",
+    )
+    train_yaml = hydra_dir / "train_cfg.yaml"
+    train_yaml.write_text(
+        "defaults:\n"
+        "  - base_actor@actor\n"
+        "  - _self_\n"
+        "cluster:\n"
+        "  num_nodes: 1\n"
+        "  component_placement:\n"
+        "    actor, env: all\n"
+        "env:\n"
+        "  runtime: bwrap\n"
+        "  warm_size: 1\n"
+        "  train:\n"
+        "    name: python_sandbox\n"
+        "    num_envs: 4\n",
+        encoding="utf-8",
+    )
+    parsed_hydra = EnvServeConfig.from_yaml(train_yaml, mode="train")
+    assert parsed_hydra.runtime == "bwrap"
+    assert parsed_hydra.warm_size == 1
+    assert parsed_hydra.cluster_slice.get("env_placement") == "all"
+
+    # Round 5 regressions:
+    # (a) All-None intermediate chunk_step frames merge to None (not [None, None]),
+    # (b) EnvServer.stop() completes promptly while another client is blocked in /acquire.
+    assert DistributedEnvPoolBackend._merge_shard_outputs([None, None]) is None
+    chunk_none = DistributedEnvPoolBackend._merge_chunk_step_outputs(
+        [([None, {"x": torch.zeros((2, 1))}],), ([None, {"x": torch.ones((2, 1))}],)],
+        shard_sizes=[2, 2],
+    )
+    assert chunk_none[0][0] is None
+    assert chunk_none[0][1]["x"].shape == (4, 1)
+
+    async def _check_server_stop_wakes_blocked_acquire() -> None:
+        p_srv = EnvPool(
+            "python_sandbox",
+            num_envs=1,
+            runtime="venv",
+            dir=tmp_path / "stop_envdir",
+            scratch_dir=tmp_path / "stop_scratch",
+            warm_size=0,
+        )
+        srv = EnvServer(p_srv, host="127.0.0.1", port=0, lease_ttl_s=60.0)
+        await srv.start()
+        cli_a = EnvPool("python_sandbox", num_envs=1, endpoint=srv.url)
+        cli_b = EnvPool("python_sandbox", num_envs=1, endpoint=srv.url)
+        try:
+            sess_a = await cli_a.acquire()
+            blocked_acq = asyncio.create_task(cli_b.acquire())
+            await asyncio.sleep(0.08)
+            assert not blocked_acq.done()
+            await asyncio.wait_for(srv.stop(), timeout=3.0)
+            with pytest.raises(Exception):
+                await asyncio.wait_for(blocked_acq, timeout=2.0)
+            try:
+                await sess_a.close()
+            except Exception:
+                pass
+        finally:
+            await cli_a.close()
+            await cli_b.close()
+
+    asyncio.run(_check_server_stop_wakes_blocked_acquire())

@@ -53,6 +53,7 @@ class ClusterRendezvous:
         self._conn_manager = ConnectionManager.get_proxy()
         self._worker_manager = cur_worker.manager_proxy
         self._cur_worker_address = cur_worker.worker_address
+        self._map_lock = threading.RLock()
         self._name_conn_map: dict[str, Connection] = {}
         self._logger = cur_worker._logger
 
@@ -81,26 +82,32 @@ class ClusterRendezvous:
         worker_addresses: list[WorkerAddress],
         name: Optional[str] = None,
         force_recreate: bool = False,
+        start_work_queues: bool = True,
     ) -> Connection:
         """Return or lazily create a cluster :class:`Connection` and watch its peers."""
         conn_name = name or self.default_name(worker_addresses)
-        if conn_name in self._name_conn_map and not force_recreate:
-            return self._name_conn_map[conn_name]
+        with self._map_lock:
+            if conn_name in self._name_conn_map and not force_recreate:
+                return self._name_conn_map[conn_name]
 
-        if force_recreate:
-            self._name_conn_map.pop(conn_name, None)
+            if force_recreate:
+                self._name_conn_map.pop(conn_name, None)
 
         spec = self.get_existing_spec(conn_name)
-        conn = Connection.from_rendezvous(
-            spec=spec,
-            rendezvous=self,
-            name=conn_name,
-            worker_addresses=worker_addresses,
-            cur_worker_address=self._cur_worker_address,
-            worker=self._worker,
-            sub_connection_factory=self.create_connection,
-        )
-        self._name_conn_map[conn_name] = conn
+        with self._map_lock:
+            if conn_name in self._name_conn_map and not force_recreate:
+                return self._name_conn_map[conn_name]
+            conn = Connection.from_rendezvous(
+                spec=spec,
+                rendezvous=self,
+                name=conn_name,
+                worker_addresses=worker_addresses,
+                cur_worker_address=self._cur_worker_address,
+                worker=self._worker,
+                sub_connection_factory=self.create_connection,
+                start_work_queues=start_work_queues,
+            )
+            self._name_conn_map[conn_name] = conn
 
         concerned_workers = [
             addr for addr in worker_addresses if addr != self._cur_worker_address
@@ -114,11 +121,17 @@ class ClusterRendezvous:
 
     def get_local_connection(self, name: str) -> Optional[Connection]:
         """Return a cached local :class:`Connection` by name, or ``None``."""
-        return self._name_conn_map.get(name)
+        with self._map_lock:
+            return self._name_conn_map.get(name)
+
+    def snapshot_local_connections(self) -> list[tuple[str, Connection]]:
+        """Return a thread-safe snapshot of ``(name, connection)`` pairs."""
+        with self._map_lock:
+            return list(self._name_conn_map.items())
 
     def reset_local_connection(self, name: str, *, peer_dead: bool = False) -> None:
         """Reset one local connection in place so concurrent callers never split-brain."""
-        conn = self._name_conn_map.get(name)
+        conn = self.get_local_connection(name)
         if conn is not None:
             conn.reset_on_failure(peer_dead=peer_dead)
 
@@ -126,7 +139,9 @@ class ClusterRendezvous:
         self, *, peer_dead: bool = False, recreate_queues: bool = True
     ) -> None:
         """Reset every cached local connection in place."""
-        for conn in list(self._name_conn_map.values()):
+        with self._map_lock:
+            conns = list(self._name_conn_map.values())
+        for conn in conns:
             if conn is not None:
                 conn.reset_on_failure(
                     peer_dead=peer_dead, recreate_queues=recreate_queues
@@ -134,8 +149,9 @@ class ClusterRendezvous:
 
     def close_all_local_connections(self, *, peer_dead: bool = True) -> None:
         """Permanently close and remove every cached local connection on worker shutdown."""
-        conns = list(self._name_conn_map.values())
-        self._name_conn_map.clear()
+        with self._map_lock:
+            conns = list(self._name_conn_map.values())
+            self._name_conn_map.clear()
         for conn in conns:
             if conn is not None:
                 conn.close(peer_dead=peer_dead)
@@ -188,6 +204,10 @@ class ClusterRendezvous:
 
         master_address = worker_addresses[0]
         if self._cur_worker_address == master_address:
+            if abort_event is not None and abort_event.is_set():
+                raise TransportError(
+                    f"Connection {name} spec resolution aborted before registration."
+                )
             peers: list[PeerSpec] = []
             for idx, addr in enumerate(worker_addresses):
                 info = self._wait_worker_info(
@@ -201,11 +221,15 @@ class ClusterRendezvous:
                 peers=tuple(peers),
                 master_addr=peers[0].ip,
             )
-            spec = self._conn_manager.register_connection(spec)
+            registered = self._conn_manager.register_connection(spec)
+            if registered is None:
+                raise TransportError(
+                    f"Connection {name} registration rejected because a member incarnation is dead."
+                )
             self._logger.debug(
-                f"Connection {name} registered with peers: {[p.name for p in spec.peers]}"
+                f"Connection {name} registered with peers: {[p.name for p in registered.peers]}"
             )
-            return spec
+            return registered
 
         spec = self._wait_spec(
             name,
@@ -458,8 +482,14 @@ class ClusterRendezvous:
         store: Optional[dist.Store],
         master_port: int,
         connect_timeout: timedelta,
+        *,
+        abort_event: Optional[threading.Event] = None,
     ) -> dist.Store:
         """Connect non-master ``TCPStore`` and synchronize all ranks outside local locks."""
+        if abort_event is not None and abort_event.is_set():
+            raise TransportError(
+                f"Connection {spec.name} aborted before TCPStore connect."
+            )
         if store is None:
             store = dist.TCPStore(
                 host_name=spec.master_addr,
@@ -471,8 +501,20 @@ class ClusterRendezvous:
             )
         if store.add("__rlinf_init_workers__", 1) == spec.world_size:
             store.set("__rlinf_init_ready__", "1")
-        store.wait(["__rlinf_init_ready__"], connect_timeout)
-        return store
+        deadline = time.monotonic() + max(connect_timeout.total_seconds(), 0.1)
+        while True:
+            if abort_event is not None and abort_event.is_set():
+                raise TransportError(
+                    f"Connection {spec.name} aborted while waiting for TCPStore barrier."
+                )
+            if store.check(["__rlinf_init_ready__"]):
+                return store
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TransportError(
+                    f"Connection {spec.name} timed out waiting for TCPStore init barrier."
+                )
+            time.sleep(min(0.02, remaining))
 
     def reset_master_port(
         self,

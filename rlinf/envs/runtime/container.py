@@ -21,6 +21,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import ClassVar
@@ -63,6 +64,31 @@ class ContainerRuntimeInstance(RuntimeInstance):
         self._owns_workdir = owns_workdir
         self._envd = envd_client
         self._sock_dir = sock_dir
+        self._alive = True
+
+    def _require_alive(self) -> None:
+        if not self._alive:
+            raise RuntimeError(
+                f"ContainerRuntimeInstance {self.instance_id!r} has been destroyed."
+            )
+
+    async def _kill_in_container_exec(self, exec_tag: str) -> None:
+        kill_cmd = (
+            f"for f in /proc/[0-9]*/environ; do "
+            f"grep -q 'RLINF_EXEC_ID={exec_tag}' \"$f\" 2>/dev/null && "
+            f'kill -9 "$(echo "$f" | cut -d/ -f3)" 2>/dev/null; done; true'
+        )
+        proc = await asyncio.create_subprocess_exec(
+            self._cli,
+            "exec",
+            self.container_id,
+            "/bin/sh",
+            "-c",
+            kill_cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.wait()
 
     async def exec(
         self,
@@ -72,6 +98,7 @@ class ContainerRuntimeInstance(RuntimeInstance):
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
+        self._require_alive()
         if cwd is not None:
             safe = CoWWorkspaceMixin.resolve_safe_path(self.workdir, cwd)
             rel = safe.relative_to(self.workdir.resolve())
@@ -91,7 +118,15 @@ class ContainerRuntimeInstance(RuntimeInstance):
                 cmd_str, timeout_s=timeout_s, cwd=cwd_in_container
             )
 
-        argv = [self._cli, "exec", "-w", cwd_in_container]
+        exec_tag = uuid.uuid4().hex[:12]
+        argv = [
+            self._cli,
+            "exec",
+            "-w",
+            cwd_in_container,
+            "-e",
+            f"RLINF_EXEC_ID={exec_tag}",
+        ]
         if env:
             for k, v in env.items():
                 argv.extend(["-e", f"{k}={v}"])
@@ -118,10 +153,12 @@ class ContainerRuntimeInstance(RuntimeInstance):
             timed_out = True
             proc.kill()
             stdout_b, stderr_b = await proc.communicate()
+            await self._kill_in_container_exec(exec_tag)
             exit_code = -9
         except asyncio.CancelledError:
             proc.kill()
             await proc.wait()
+            await self._kill_in_container_exec(exec_tag)
             raise
         return ExecResult(
             exit_code=exit_code,
@@ -132,6 +169,7 @@ class ContainerRuntimeInstance(RuntimeInstance):
         )
 
     async def put_file(self, rel_path: str, content: bytes) -> None:
+        self._require_alive()
         target = CoWWorkspaceMixin.resolve_safe_path(self.workdir, rel_path)
         if self._envd is not None:
             rel = target.relative_to(self.workdir.resolve()).as_posix()
@@ -141,6 +179,7 @@ class ContainerRuntimeInstance(RuntimeInstance):
         target.write_bytes(content)
 
     async def get_file(self, rel_path: str) -> bytes:
+        self._require_alive()
         target = CoWWorkspaceMixin.resolve_safe_path(self.workdir, rel_path)
         if self._envd is not None:
             rel = target.relative_to(self.workdir.resolve()).as_posix()
@@ -148,6 +187,8 @@ class ContainerRuntimeInstance(RuntimeInstance):
         return target.read_bytes()
 
     async def health(self) -> bool:
+        if not self._alive:
+            return False
         if self._envd is not None:
             return await self._envd.health()
         proc = await asyncio.create_subprocess_exec(
@@ -163,12 +204,14 @@ class ContainerRuntimeInstance(RuntimeInstance):
         return proc.returncode == 0 and stdout_b.strip() == b"true"
 
     async def reset(self) -> None:
+        self._require_alive()
         if self._envd is not None:
             await self._envd.reset()
         else:
             CoWWorkspaceMixin.clear_directory(self.workdir)
 
     async def pause(self) -> None:
+        self._require_alive()
         proc = await asyncio.create_subprocess_exec(
             self._cli,
             "pause",
@@ -184,6 +227,7 @@ class ContainerRuntimeInstance(RuntimeInstance):
             )
 
     async def resume(self) -> None:
+        self._require_alive()
         proc = await asyncio.create_subprocess_exec(
             self._cli,
             "unpause",
@@ -265,10 +309,13 @@ class ContainerRuntime(RuntimeDriver, CoWWorkspaceMixin):
         network = manifest.network if lease.network is None else lease.network
         res = lease.resources
 
+        container_name = f"rlinf-{uuid.uuid4().hex[:16]}"
         argv = [
             cli,
             "run",
             "-d",
+            "--name",
+            container_name,
             "--cpus",
             str(res.cpu),
             "--memory",
@@ -342,12 +389,13 @@ class ContainerRuntime(RuntimeDriver, CoWWorkspaceMixin):
             if proc is not None and proc.returncode is None:
                 proc.kill()
                 await proc.wait()
-            if container_id:
-                await self._rm_container(cli, container_id)
-            if sock_dir is not None:
-                shutil.rmtree(sock_dir, ignore_errors=True)
-            if lease.workdir is None:
-                self.remove_workspace(workdir)
+            try:
+                await self._rm_container(cli, container_id or container_name)
+            finally:
+                if sock_dir is not None:
+                    shutil.rmtree(sock_dir, ignore_errors=True)
+                if lease.workdir is None:
+                    self.remove_workspace(workdir)
             raise
 
         return ContainerRuntimeInstance(
@@ -362,11 +410,14 @@ class ContainerRuntime(RuntimeDriver, CoWWorkspaceMixin):
 
     async def destroy(self, instance: RuntimeInstance) -> None:
         if isinstance(instance, ContainerRuntimeInstance):
-            await self._rm_container(instance._cli, instance.container_id)
-            if instance._sock_dir is not None:
-                shutil.rmtree(instance._sock_dir, ignore_errors=True)
-            if instance._owns_workdir:
-                self.remove_workspace(instance.workdir)
+            instance._alive = False
+            try:
+                await self._rm_container(instance._cli, instance.container_id)
+            finally:
+                if instance._sock_dir is not None:
+                    shutil.rmtree(instance._sock_dir, ignore_errors=True)
+                if instance._owns_workdir:
+                    self.remove_workspace(instance.workdir)
 
     @staticmethod
     async def _rm_container(cli: str, container_id: str) -> None:

@@ -2211,8 +2211,11 @@ def transport_with_failing_accel(
     transport._group_name = "test-group"
     transport._is_initialized = True
     transport._aborted = False
+    transport._closed = False
     transport._abort_reason = None
     transport._abort_lock = threading.Lock()
+    transport._abort_event = threading.Event()
+    transport._transport_id = "test-group#test"
     transport._no_accel_ccl = False
     transport._logger = logger
     from datetime import timedelta

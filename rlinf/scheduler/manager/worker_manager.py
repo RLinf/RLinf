@@ -697,6 +697,7 @@ class WorkerManager(Manager):
                                 "worker_update_accepted",
                                 addr=worker_address.get_name(),
                                 unique_id=worker_info.unique_id,
+                                generation=worker_info.generation,
                             )
                             return
                         if not current.alive:

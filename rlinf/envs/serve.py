@@ -20,6 +20,7 @@ import asyncio
 import base64
 import contextlib
 import os
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -35,7 +36,7 @@ from rlinf.scheduler import (
     BinaryFrameCodec,
     CompressionCodec,
     HTTPServer,
-    WebSocketBinaryStream,
+    RPCError,
 )
 from rlinf.utils.logging import get_logger
 
@@ -71,12 +72,16 @@ class EnvServeConfig:
             "warm_size",
             "dir",
             "scratch_dir",
+            "transport",
             "transport_compression",
         }
     )
 
-    @staticmethod
+    _HYDRA_LOCK: ClassVar[threading.Lock] = threading.Lock()
+
+    @classmethod
     def _load_yaml_or_hydra(
+        cls,
         config_path: Path,
         overrides: Sequence[str] | None = None,
     ) -> dict[str, Any]:
@@ -95,39 +100,57 @@ class EnvServeConfig:
 
         resolved_path = config_path.resolve()
         repo_root = Path(__file__).resolve().parents[2]
-        prev_env: dict[str, str | None] = {}
-        defaults_env = {
-            "REPO_PATH": str(repo_root),
-            "EMBODIED_PATH": str(repo_root / "examples" / "embodiment"),
-            "EVALUATIONS_PATH": str(repo_root / "evaluations"),
-        }
-        for k, v in defaults_env.items():
-            if k not in os.environ:
-                prev_env[k] = None
-                os.environ[k] = v
+        with cls._HYDRA_LOCK:
+            prev_env: dict[str, str | None] = {}
+            defaults_env = {
+                "REPO_PATH": str(repo_root),
+                "EMBODIED_PATH": str(repo_root / "examples" / "embodiment"),
+                "EVALUATIONS_PATH": str(repo_root / "evaluations"),
+            }
+            for k, v in defaults_env.items():
+                if k not in os.environ:
+                    prev_env[k] = None
+                    os.environ[k] = v
 
-        try:
-            GlobalHydra.instance().clear()
-            with initialize_config_dir(
-                version_base="1.1", config_dir=str(resolved_path.parent)
-            ):
-                cfg = compose(
-                    config_name=resolved_path.stem,
-                    overrides=list(overrides or ()),
-                )
-            container = OmegaConf.to_container(cfg, resolve=True)
-            if not isinstance(container, dict):
-                raise ValueError(
-                    f"Expected composed Hydra config dict from {config_path}, got {type(container).__name__}."
-                )
-            return container
-        finally:
-            GlobalHydra.instance().clear()
-            for k, prev in prev_env.items():
-                if prev is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = prev
+            gh = GlobalHydra.instance()
+            prev_hydra = gh.hydra
+            try:
+                gh.clear()
+                with initialize_config_dir(
+                    version_base="1.1", config_dir=str(resolved_path.parent)
+                ):
+                    cfg = compose(
+                        config_name=resolved_path.stem,
+                        overrides=list(overrides or ()),
+                    )
+                # Resolve only env/cluster subtrees (plus optional policy_setup hints)
+                # so unrelated actor/rollout/model ${oc.env:...} interpolations do not
+                # crash env-only hosts. Sub-configs keep their parent root link, so
+                # cross-section references used BY env (e.g. ${algorithm.group_size})
+                # still resolve cleanly.
+                result: dict[str, Any] = {}
+                if "env" in cfg and cfg.env is not None:
+                    result["env"] = OmegaConf.to_container(cfg.env, resolve=True)
+                if "cluster" in cfg and cfg.cluster is not None:
+                    result["cluster"] = OmegaConf.to_container(
+                        cfg.cluster, resolve=True
+                    )
+                for section in ("actor", "rollout"):
+                    policy_setup = OmegaConf.select(
+                        cfg, f"{section}.model.policy_setup", default=None
+                    )
+                    if policy_setup is not None:
+                        result[section] = {"model": {"policy_setup": policy_setup}}
+                return result
+            finally:
+                gh.clear()
+                if prev_hydra is not None:
+                    gh.initialize(prev_hydra)
+                for k, prev in prev_env.items():
+                    if prev is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = prev
 
     @classmethod
     def from_yaml(
@@ -137,6 +160,7 @@ class EnvServeConfig:
         mode: str = "train",
         host_override: str | None = None,
         port_override: int | None = None,
+        dir_override: str | None = None,
         overrides: Sequence[str] | None = None,
     ) -> EnvServeConfig:
         """Slice ``env.*`` and env-related ``cluster.*`` from a YAML file.
@@ -166,21 +190,53 @@ class EnvServeConfig:
             mode_block.get("num_envs") or mode_block.get("total_num_envs") or 1
         )
         runtime = mode_block.get("runtime")
-        env_dir = str(env_block.get("dir", ".rlinf"))
-        scratch_dir = env_block.get("scratch_dir")
-        warm_size = int(mode_block.get("warm_size", num_envs))
+        if runtime is None:
+            runtime = env_block.get("runtime")
+        env_dir = (
+            str(dir_override)
+            if dir_override is not None
+            else str(mode_block.get("dir") or env_block.get("dir") or ".rlinf")
+        )
+        scratch_dir = mode_block.get("scratch_dir")
+        if scratch_dir is None:
+            scratch_dir = env_block.get("scratch_dir")
+        raw_warm_size = mode_block.get("warm_size")
+        if raw_warm_size is None:
+            raw_warm_size = env_block.get("warm_size")
+        warm_size = num_envs if raw_warm_size is None else int(raw_warm_size)
 
         host = "0.0.0.0"
         port = 9090
-        endpoint = mode_block.get("endpoint") or env_block.get("endpoint")
-        if endpoint:
-            parsed = urlparse(str(endpoint))
-            if parsed.scheme not in ("http", "https"):
+        endpoint = mode_block.get("endpoint")
+        if endpoint is None:
+            endpoint = env_block.get("endpoint")
+        if endpoint is not None:
+            if isinstance(endpoint, str):
+                parsed = urlparse(endpoint)
+                if parsed.scheme not in ("http", "https"):
+                    raise ValueError(
+                        f"Expected HTTP/HTTPS env.endpoint, got {endpoint!r}."
+                    )
+                if parsed.port is not None:
+                    port = parsed.port
+                if parsed.hostname:
+                    host = parsed.hostname
+            elif isinstance(endpoint, (list, tuple)):
+                if not endpoint:
+                    raise ValueError("Expected non-empty env.endpoint list.")
+                for entry in endpoint:
+                    parsed = urlparse(str(entry))
+                    if parsed.scheme not in ("http", "https"):
+                        raise ValueError(
+                            f"Expected HTTP/HTTPS env.endpoint entry, got {entry!r}."
+                        )
+                first_parsed = urlparse(str(endpoint[0]))
+                if first_parsed.port is not None:
+                    port = first_parsed.port
+                if first_parsed.hostname:
+                    host = first_parsed.hostname
+            else:
                 raise ValueError(f"Expected HTTP/HTTPS env.endpoint, got {endpoint!r}.")
-            if parsed.port is not None:
-                port = parsed.port
-            if parsed.hostname:
-                host = parsed.hostname
         if host_override is not None:
             host = host_override
         if port_override is not None:
@@ -192,13 +248,19 @@ class EnvServeConfig:
             if key in cluster_raw:
                 cluster_slice[key] = cluster_raw[key]
         placement = cluster_raw.get("component_placement")
-        if isinstance(placement, dict) and "env" in placement:
-            cluster_slice["env_placement"] = placement["env"]
+        if isinstance(placement, dict):
+            if "env" in placement:
+                cluster_slice["env_placement"] = placement["env"]
+            else:
+                for comp_keys, comp_spec in placement.items():
+                    if "env" in [c.strip() for c in str(comp_keys).split(",")]:
+                        cluster_slice["env_placement"] = comp_spec
+                        break
 
         extra_cfg = {
             k: v for k, v in mode_block.items() if k not in cls._SERVE_ONLY_KEYS
         }
-        resolve_embodied_env_defaults(str(env_name), extra_cfg, raw)
+        resolve_embodied_env_defaults(str(env_name), extra_cfg, raw, mode=mode)
 
         return cls(
             env_name=str(env_name),
@@ -215,15 +277,23 @@ class EnvServeConfig:
 
 
 class EnvServer:
-    """Standalone pre-warmed HTTP + WebSocket binary-frame environment server."""
+    """Standalone pre-warmed HTTP + Connection binary-frame environment server."""
 
-    @staticmethod
-    def _is_numeric_nested_list(obj: Any) -> bool:
-        if isinstance(obj, (int, float)) and not isinstance(obj, bool):
-            return True
-        if isinstance(obj, list) and obj:
-            return EnvServer._is_numeric_nested_list(obj[0])
-        return False
+    def _coerce_vector_actions(self, actions: Any) -> Any:
+        """Convert plain JSON numeric lists to tensors only for vector pools, preserving dtype."""
+        if not isinstance(actions, list) or not actions:
+            return actions
+        if self.pool._vec_env is None and (
+            self.pool._manifest is None or self.pool._manifest.mode != "vector"
+        ):
+            return actions
+        try:
+            tensor = torch.as_tensor(actions)
+        except (TypeError, ValueError):
+            return actions
+        if tensor.is_floating_point():
+            return tensor.to(dtype=torch.float32)
+        return tensor
 
     def __init__(
         self,
@@ -247,10 +317,13 @@ class EnvServer:
         self._codec = BinaryFrameCodec(compression=compression)
         self._codec.register_dataclass(StepResult)
         self._http = HTTPServer(host=host, port=port, codec=self._codec)
+        self._pool_lock = asyncio.Lock()
         self._leases: dict[str, EnvSession] = {}
         self._lease_owner: dict[str, str] = {}
+        self._batch_owner: str | None = None
         self._client_last_seen: dict[str, float] = {}
         self._reaper_task: asyncio.Task[None] | None = None
+        self._stopping = False
         self._register_routes()
 
     @classmethod
@@ -261,6 +334,7 @@ class EnvServer:
         mode: str = "train",
         host: str | None = None,
         port: int | None = None,
+        dir_override: str | None = None,
         advertise_url: str | None = None,
         cluster: Any | None = None,
         lease_ttl_s: float = 300.0,
@@ -274,6 +348,7 @@ class EnvServer:
             mode=mode,
             host_override=host,
             port_override=port,
+            dir_override=dir_override,
             overrides=overrides,
         )
         placement = (
@@ -314,6 +389,13 @@ class EnvServer:
         if client_id:
             self._client_last_seen[client_id] = time.monotonic()
 
+    def _is_client_expired(self, cid: str, now: float | None = None) -> bool:
+        ts = self._client_last_seen.get(cid)
+        if ts is None:
+            return False
+        cur = time.monotonic() if now is None else now
+        return cur - ts > self.lease_ttl_s
+
     async def reap_expired_clients(self) -> int:
         """Reclaim leases owned by clients whose heartbeat exceeded ``lease_ttl_s``."""
         now = time.monotonic()
@@ -324,7 +406,7 @@ class EnvServer:
         }
         reclaimed = 0
         for lease_id, owner in list(self._lease_owner.items()):
-            if owner in expired_clients:
+            if owner in expired_clients and self._is_client_expired(owner):
                 sess = self._leases.pop(lease_id, None)
                 self._lease_owner.pop(lease_id, None)
                 if sess is not None:
@@ -335,15 +417,19 @@ class EnvServer:
                         logger.warning(
                             "Failed reclaiming expired lease %r: %s", lease_id, exc
                         )
+        if self._batch_owner is not None and self._is_client_expired(self._batch_owner):
+            async with self._pool_lock:
+                if self._batch_owner is not None and self._is_client_expired(
+                    self._batch_owner
+                ):
+                    self._batch_owner = None
+                    reclaimed += await self.pool.release_batch_sessions()
         post_now = time.monotonic()
         active_owners = set(self._lease_owner.values())
+        if self._batch_owner is not None:
+            active_owners.add(self._batch_owner)
         for cid in expired_clients:
-            last_seen = self._client_last_seen.get(cid)
-            if (
-                last_seen is not None
-                and post_now - last_seen > self.lease_ttl_s
-                and cid not in active_owners
-            ):
+            if self._is_client_expired(cid, now=post_now) and cid not in active_owners:
                 self._client_last_seen.pop(cid, None)
         return reclaimed
 
@@ -368,7 +454,11 @@ class EnvServer:
             }
 
         async def _acquire(request: web.Request) -> Any:
+            if self._stopping:
+                return web.Response(status=503, text="EnvServer is stopping.")
             body = await request.json()
+            if self._stopping:
+                return web.Response(status=503, text="EnvServer is stopping.")
             requested_name = body.get("name")
             if requested_name is not None and requested_name != self.pool.name:
                 return web.Response(
@@ -380,7 +470,16 @@ class EnvServer:
                 )
             client_id = str(body.get("client_id", "default"))
             self._touch_client(client_id)
-            sess = await self.pool.acquire(task=body.get("task"))
+            try:
+                sess = await self.pool.acquire(task=body.get("task"))
+            except RuntimeError as exc:
+                if self._stopping:
+                    return web.Response(status=503, text=str(exc))
+                raise
+            if self._stopping:
+                with contextlib.suppress(Exception):
+                    await sess.close()
+                return web.Response(status=503, text="EnvServer is stopping.")
             self._touch_client(client_id)
             self._leases[sess.session_id] = sess
             self._lease_owner[sess.session_id] = client_id
@@ -392,6 +491,14 @@ class EnvServer:
 
         async def _release(request: web.Request) -> dict[str, Any]:
             body = await request.json()
+            if body.get("batch"):
+                client_id = body.get("client_id")
+                released = 0
+                async with self._pool_lock:
+                    if client_id is None or self._batch_owner in (None, str(client_id)):
+                        self._batch_owner = None
+                        released = await self.pool.release_batch_sessions()
+                return {"released_batch": released}
             lease_id = str(body["lease_id"])
             sess = self._leases.pop(lease_id, None)
             self._lease_owner.pop(lease_id, None)
@@ -414,7 +521,8 @@ class EnvServer:
         async def _phase(request: web.Request) -> dict[str, Any]:
             body = await request.json()
             self._touch_client(body.get("client_id"))
-            await self.pool.on_phase_change(body["phase"])
+            async with self._pool_lock:
+                await self.pool.on_phase_change(body["phase"])
             return {"phase": body["phase"]}
 
         async def _exec(request: web.Request) -> Any:
@@ -462,47 +570,54 @@ class EnvServer:
             return {"leases": out}
 
         async def _reset_frame(payload: dict[str, Any]) -> Any:
-            self._touch_client(payload.get("client_id"))
+            client_id = payload.get("client_id")
+            self._touch_client(client_id)
             if payload.get("batch"):
-                return await self.pool.reset(
-                    seed=payload.get("seed"), tasks=payload.get("tasks")
-                )
+                async with self._pool_lock:
+                    if client_id:
+                        self._batch_owner = str(client_id)
+                    return await self.pool.reset(
+                        seed=payload.get("seed"), tasks=payload.get("tasks")
+                    )
             lease_id = str(payload["lease_id"])
             sess = self._leases.get(lease_id)
             if sess is None:
-                raise web.HTTPNotFound(text=f"Unknown lease {lease_id!r}")
+                raise RPCError(404, f"Unknown lease {lease_id!r}")
             return await sess.reset(task=payload.get("task"), seed=payload.get("seed"))
 
         async def _step_frame(payload: dict[str, Any]) -> Any:
-            self._touch_client(payload.get("client_id"))
+            client_id = payload.get("client_id")
+            self._touch_client(client_id)
             if payload.get("batch"):
-                actions = payload["actions"]
-                if self._is_numeric_nested_list(actions):
-                    actions = torch.as_tensor(actions, dtype=torch.float32)
-                return await self.pool.step(actions)
+                actions = self._coerce_vector_actions(payload["actions"])
+                async with self._pool_lock:
+                    if client_id:
+                        self._batch_owner = str(client_id)
+                    return await self.pool.step(actions)
             lease_id = str(payload["lease_id"])
             sess = self._leases.get(lease_id)
             if sess is None:
-                raise web.HTTPNotFound(text=f"Unknown lease {lease_id!r}")
+                raise RPCError(404, f"Unknown lease {lease_id!r}")
             return await sess.step(payload["action"])
 
         async def _chunk_step_frame(payload: dict[str, Any]) -> Any:
             self._touch_client(payload.get("client_id"))
-            actions = payload["actions"]
-            if self._is_numeric_nested_list(actions):
-                actions = torch.as_tensor(actions, dtype=torch.float32)
-            return await self.pool.chunk_step(actions)
+            actions = self._coerce_vector_actions(payload["actions"])
+            async with self._pool_lock:
+                return await self.pool.chunk_step(actions)
 
         async def _update_reset_state_ids(request: web.Request) -> dict[str, Any]:
             body = await request.json()
             self._touch_client(body.get("client_id"))
-            await self.pool.update_reset_state_ids()
+            async with self._pool_lock:
+                await self.pool.update_reset_state_ids()
             return {"ok": True}
 
         async def _set_is_start(request: web.Request) -> dict[str, Any]:
             body = await request.json()
             self._touch_client(body.get("client_id"))
-            await self.pool.set_is_start(bool(body.get("value", True)))
+            async with self._pool_lock:
+                await self.pool.set_is_start(bool(body.get("value", True)))
             return {"ok": True}
 
         async def _put_file_frame(payload: dict[str, Any]) -> dict[str, Any]:
@@ -510,7 +625,7 @@ class EnvServer:
             lease_id = str(payload["lease_id"])
             sess = self._leases.get(lease_id)
             if sess is None:
-                raise web.HTTPNotFound(text=f"Unknown lease {lease_id!r}")
+                raise RPCError(404, f"Unknown lease {lease_id!r}")
             if "content_b64" in payload:
                 raw_content = base64.b64decode(str(payload["content_b64"]))
             else:
@@ -528,31 +643,9 @@ class EnvServer:
             lease_id = str(payload["lease_id"])
             sess = self._leases.get(lease_id)
             if sess is None:
-                raise web.HTTPNotFound(text=f"Unknown lease {lease_id!r}")
+                raise RPCError(404, f"Unknown lease {lease_id!r}")
             content = await sess.get_file(str(payload["rel_path"]))
             return {"content": content}
-
-        async def _ws_stream(ws: WebSocketBinaryStream) -> None:
-            while True:
-                try:
-                    msg = await ws.recv()
-                except EOFError:
-                    break
-                self._touch_client(msg.get("client_id"))
-                op = msg.get("op")
-                try:
-                    if op == "step":
-                        res = await self.pool.step(msg["actions"])
-                        await ws.send(res)
-                    elif op == "reset":
-                        res = await self.pool.reset(
-                            seed=msg.get("seed"), tasks=msg.get("tasks")
-                        )
-                        await ws.send(res)
-                    else:
-                        await ws.send({"error": f"unknown op {op!r}"})
-                except Exception as exc:
-                    await ws.send({"error": str(exc)})
 
         self._http.add_json_route("GET", "/health", _health)
         self._http.add_json_route("POST", "/acquire", _acquire)
@@ -571,10 +664,10 @@ class EnvServer:
         self._http.add_frame_route("/chunk_step", _chunk_step_frame)
         self._http.add_frame_route("/put_file", _put_file_frame)
         self._http.add_frame_route("/get_file", _get_file_frame)
-        self._http.add_ws_frame_route("/ws", _ws_stream)
 
     async def start(self) -> None:
         """Start and pre-warm the underlying pool, then begin serving HTTP."""
+        self._stopping = False
         await self.pool.start()
         try:
             await self._http.start()
@@ -586,14 +679,16 @@ class EnvServer:
 
     async def stop(self) -> None:
         """Stop serving HTTP and cleanly release all pools and leases."""
+        self._stopping = True
         if self._reaper_task is not None:
             self._reaper_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._reaper_task
             self._reaper_task = None
+        # Close active leases and the pool BEFORE shutting down aiohttp so any
+        # in-flight POST /acquire blocked on _permit_cond wakes immediately
+        # instead of stalling HTTPServer.close() until aiohttp's 60s timeout.
         try:
-            await self._http.close()
-        finally:
             for lease_id, sess in list(self._leases.items()):
                 try:
                     await sess.close()
@@ -604,6 +699,8 @@ class EnvServer:
             self._leases.clear()
             self._lease_owner.clear()
             await self.pool.close()
+        finally:
+            await self._http.close()
 
     async def __aenter__(self) -> EnvServer:
         await self.start()

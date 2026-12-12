@@ -310,6 +310,29 @@ class SHMBufferPool:
             )
             return tensor.clone() if copy else tensor
 
+    def copy_into(self, ref: SHMTensorRef, dst: memoryview) -> None:
+        """Copy bytes referenced by ``ref`` into ``dst`` under ``_lock``.
+
+        Performing the copy inside ``_lock`` guarantees no exported ``memoryview``
+        escapes into caller scope, so concurrent :meth:`close` never encounters
+        ``BufferError`` or leaks the underlying mapping.
+        """
+        if ref.pool_name != self._name:
+            raise ValueError(
+                f"SHMTensorRef pool {ref.pool_name!r} does not match "
+                f"SHMBufferPool {self._name!r}."
+            )
+        if ref.offset < 0 or ref.nbytes < 0 or ref.offset + ref.nbytes > self._size:
+            raise ValueError(
+                f"SHMTensorRef slice [{ref.offset}:{ref.offset + ref.nbytes}] "
+                f"out of bounds for pool size {self._size}."
+            )
+        if ref.nbytes == 0:
+            return
+        with self._lock:
+            shm = self._require_open()
+            dst[: ref.nbytes] = shm.buf[ref.offset : ref.offset + ref.nbytes]
+
     def release(self, ref: SHMTensorRef) -> None:
         """Release a previously allocated slot back to the pool and coalesce.
 

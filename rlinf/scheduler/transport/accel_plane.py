@@ -468,6 +468,16 @@ class AccelPlane:
                 if self._accel_type != AcceleratorType.NO_ACCEL
                 else None
             )
+
+            def _register_created(pg: dist.ProcessGroup) -> None:
+                created.append(pg)
+                with self._state_lock:
+                    self._created_groups.append(pg)
+                    if self._closed or self._aborted:
+                        raise RuntimeError(
+                            f"AccelPlane for group {self._group_name} was closed or aborted during init."
+                        )
+
             try:
                 base_group = self.create_process_group(
                     backend=self._ccl_backend,
@@ -478,7 +488,7 @@ class AccelPlane:
                     timeout=self._timeout,
                     pg_options=pg_options,
                 )
-                created.append(base_group)
+                _register_created(base_group)
                 for i in range(self._num_channels):
                     if i > 0:
                         send_pg = self.split_process_group(
@@ -488,7 +498,7 @@ class AccelPlane:
                             timeout=self._timeout,
                             pg_options=pg_options,
                         )
-                        created.append(send_pg)
+                        _register_created(send_pg)
                     else:
                         send_pg = base_group
                     recv_pg = self.split_process_group(
@@ -498,7 +508,7 @@ class AccelPlane:
                         timeout=self._timeout,
                         pg_options=pg_options,
                     )
-                    created.append(recv_pg)
+                    _register_created(recv_pg)
                     coll_pg = self.split_process_group(
                         base_group=base_group,
                         backend=self._ccl_backend,
@@ -506,18 +516,18 @@ class AccelPlane:
                         timeout=self._timeout,
                         pg_options=pg_options,
                     )
-                    created.append(coll_pg)
+                    _register_created(coll_pg)
                     send_groups[i] = send_pg
                     recv_groups[i] = recv_pg
                     coll_groups[i] = coll_pg
             except BaseException:
+                with self._state_lock:
+                    for pg in created:
+                        with contextlib.suppress(ValueError):
+                            self._created_groups.remove(pg)
                 for pg in reversed(created):
                     self._force_unregister_process_group(pg, device_type)
                 raise
-            finally:
-                if self._handshake_timeout is not None:
-                    with contextlib.suppress(Exception):
-                        store.set_timeout(self._timeout)
 
             if self._rank == 1 and self._world_size == 2:
                 send_groups, recv_groups = recv_groups, send_groups
@@ -525,12 +535,14 @@ class AccelPlane:
             with self._state_lock:
                 if self._closed or self._aborted:
                     closed_during_init = True
+                    for pg in created:
+                        with contextlib.suppress(ValueError):
+                            self._created_groups.remove(pg)
                 else:
                     closed_during_init = False
                     self._send_groups = send_groups
                     self._recv_groups = recv_groups
                     self._collective_groups = coll_groups
-                    self._created_groups = created
                     self._initialized = True
 
             if closed_during_init:
@@ -548,10 +560,16 @@ class AccelPlane:
     ) -> dist.Work | None:
         """Send an accelerator tensor over CCL channel ``channel_id``."""
         self.ensure_initialized()
+        with self._state_lock:
+            if self._closed or self._aborted:
+                raise RuntimeError(
+                    f"AccelPlane for group {self._group_name} is closed or aborted."
+                )
+            group = self._send_groups[channel_id]
         return self._broadcast_pg(
             tensor,
             src=self._rank,
-            group=self._send_groups[channel_id],
+            group=group,
             async_op=async_op,
         )
 
@@ -563,10 +581,16 @@ class AccelPlane:
     ) -> dist.Work | None:
         """Receive an accelerator tensor over CCL channel ``channel_id``."""
         self.ensure_initialized()
+        with self._state_lock:
+            if self._closed or self._aborted:
+                raise RuntimeError(
+                    f"AccelPlane for group {self._group_name} is closed or aborted."
+                )
+            group = self._recv_groups[channel_id]
         return self._broadcast_pg(
             tensor,
             src=self._peer_rank,
-            group=self._recv_groups[channel_id],
+            group=group,
             async_op=async_op,
         )
 
@@ -579,10 +603,16 @@ class AccelPlane:
     ) -> dist.Work | None:
         """Broadcast an accelerator tensor from ``src`` over CCL channel ``channel_id``."""
         self.ensure_initialized()
+        with self._state_lock:
+            if self._closed or self._aborted:
+                raise RuntimeError(
+                    f"AccelPlane for group {self._group_name} is closed or aborted."
+                )
+            group = self._collective_groups[channel_id]
         return self._broadcast_pg(
             tensor,
             src=src,
-            group=self._collective_groups[channel_id],
+            group=group,
             async_op=async_op,
         )
 

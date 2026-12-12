@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional
 
 import torch
 import torch.nn.functional as F
-from omegaconf import OmegaConf, open_dict
+from omegaconf import ListConfig, OmegaConf, open_dict
 from omegaconf.dictconfig import DictConfig
 
 # Register built-in physical robots before parsing cluster hardware configs.
@@ -2579,9 +2579,63 @@ def validate_embodied_cfg(cfg):
         validate_supermimic_cfg(cfg, only_eval=only_eval)
         if not only_eval:
             check_supermimic_placement(cfg, component_placement)
+    validate_env_runtime_cfg(cfg)
     validate_online_lerobot_env_cfg(cfg)
     validate_weight_sync_overlap_cfg(cfg)
     return cfg
+
+
+def validate_env_runtime_cfg(cfg: DictConfig) -> None:
+    """Validate unified env runtime, endpoint, compression, and transport settings."""
+    env_root = cfg.get("env", None)
+    if env_root is None:
+        return
+    valid_compressions = ("none", "lz4", "zstd")
+    valid_transports = ("auto", "connection", "ws-stream", "http-frame", "http-json")
+    blocks: list[tuple[str, Any]] = [("env", env_root)]
+    for mode in ("train", "eval"):
+        sub = env_root.get(mode, None)
+        if sub is not None:
+            blocks.append((f"env.{mode}", sub))
+            envs_map = sub.get(EnvLayout.ENVS_KEY, None)
+            if isinstance(envs_map, (dict, DictConfig)):
+                for env_name, item in envs_map.items():
+                    if isinstance(item, (dict, DictConfig)):
+                        blocks.append(
+                            (f"env.{mode}.{EnvLayout.ENVS_KEY}.{env_name}", item)
+                        )
+    for path, block in blocks:
+        comp = block.get("transport_compression", None)
+        if comp is not None and str(comp) not in valid_compressions:
+            raise ValueError(
+                f"Expected {path}.transport_compression in {valid_compressions}, got {comp!r}."
+            )
+        transport = block.get("transport", None)
+        if transport is not None and str(transport) not in valid_transports:
+            raise ValueError(
+                f"Expected {path}.transport in {valid_transports}, got {transport!r}."
+            )
+        warm_size = block.get("warm_size", None)
+        if warm_size is not None and int(warm_size) < 0:
+            raise ValueError(f"Expected {path}.warm_size >= 0, got {warm_size!r}.")
+        endpoint = block.get("endpoint", None)
+        if endpoint is not None:
+            if isinstance(endpoint, str):
+                endpoints = [endpoint]
+            elif isinstance(endpoint, (list, tuple, ListConfig)):
+                endpoints = list(endpoint)
+                if not endpoints:
+                    raise ValueError(f"Expected non-empty list in {path}.endpoint.")
+            else:
+                raise ValueError(
+                    f"Expected HTTP/HTTPS string or list in {path}.endpoint, got {endpoint!r}."
+                )
+            for ep in endpoints:
+                ep_str = str(ep)
+                if not (ep_str.startswith("http://") or ep_str.startswith("https://")):
+                    raise ValueError(
+                        f"Expected HTTP/HTTPS URL in {path}.endpoint, got {ep!r}."
+                    )
 
 
 def resolve_robot_control_mode(robot: str) -> str:
@@ -2606,14 +2660,27 @@ def resolve_embodied_env_defaults(
     env_type: str,
     env_cfg: dict[str, Any],
     full_cfg: dict[str, Any],
+    *,
+    mode: str = "train",
 ) -> None:
     """Fill derived embodied env defaults from a full training YAML dict."""
     try:
         resolved_type = SupportedEnvType(env_type)
     except ValueError:
         return
+    if resolved_type == SupportedEnvType.BEHAVIOR:
+        base_name = env_cfg.get("base_config_name")
+        if base_name is not None and base_name != "r1pro_behavior":
+            raise ValueError(
+                f"Only r1pro_behavior is supported for omnigibson, got base_config_name={base_name!r}."
+            )
+        return
     if resolved_type != SupportedEnvType.MANISKILL:
         return
+    if mode == "eval" and "use_fixed_reset_state_ids" in env_cfg:
+        env_cfg.setdefault(
+            "_reconfigure_on_full_reset", env_cfg["use_fixed_reset_state_ids"]
+        )
     init_params = env_cfg.get("init_params")
     if not isinstance(init_params, dict):
         return

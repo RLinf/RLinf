@@ -170,6 +170,12 @@ class EnvCLI:
             help="Binary frame compression codec (default: none).",
         )
         p_serve.add_argument(
+            "--dir",
+            dest="env_dir",
+            default=None,
+            help="Optional root directory for isolated envs and runtimes.",
+        )
+        p_serve.add_argument(
             "--venv",
             type=Path,
             help="RLinf core virtual environment used to run serve.",
@@ -191,18 +197,36 @@ class EnvCLI:
     ) -> int | None:
         if os.environ.get("_RLINF_ENV_DELEGATED") == "1":
             return None
+        root: Path | None = None
         try:
             root = RecipeCatalog.find_repo_root(repo_root)
         except FileNotFoundError:
-            return None
+            root = None
 
-        venv_arg: Path | None = args.venv
-        if venv_arg is None and args.env_command != "serve" and args.env_dir:
-            dir_venv = Path(args.env_dir) / "venv"
+        explicit_venv: Path | None = args.venv
+        venv_arg: Path | None = explicit_venv
+        env_dir_val = args.env_dir
+        if venv_arg is None and env_dir_val:
+            dir_venv = Path(env_dir_val) / "venv"
             if (dir_venv / "bin" / "python").is_file():
                 venv_arg = dir_venv
 
-        target_py, resolved_venv = VenvResolver.resolve_python(root, venv=venv_arg)
+        if root is None and venv_arg is None:
+            return None
+
+        if root is not None:
+            target_py, resolved_venv = VenvResolver.resolve_python(root, venv=venv_arg)
+        else:
+            assert venv_arg is not None
+            candidate = venv_arg.expanduser().resolve() / "bin" / "python"
+            if not candidate.is_file():
+                if explicit_venv is not None:
+                    raise FileNotFoundError(
+                        f"Expected Python interpreter at {candidate} for --venv {explicit_venv}."
+                    )
+                return None
+            target_py, resolved_venv = str(candidate), venv_arg.expanduser().resolve()
+
         if os.path.abspath(target_py) == os.path.abspath(sys.executable):
             return None
 
@@ -211,15 +235,22 @@ class EnvCLI:
             if resolved_venv is not None
             else dict(os.environ)
         )
+        child_env.pop("RLINF_ACTIVATE_FILE", None)
         child_env["_RLINF_ENV_DELEGATED"] = "1"
-        child_env["REPO_PATH"] = str(root)
-        existing_pp = child_env.get("PYTHONPATH", "")
-        child_env["PYTHONPATH"] = (
-            f"{root}{os.pathsep}{existing_pp}" if existing_pp else str(root)
-        )
+        if root is not None:
+            child_env["REPO_PATH"] = str(root)
+            child_env["RLINF_REPO_PATH"] = str(root)
+            existing_pp = child_env.get("PYTHONPATH", "")
+            child_env["PYTHONPATH"] = (
+                f"{root}{os.pathsep}{existing_pp}" if existing_pp else str(root)
+            )
         cmd = [target_py, "-m", "rlinf.cli", "env", *raw_env_args]
-        if args.env_command == "serve":
+        inherited_stdio = stream is sys.stdout and err_stream is sys.stderr
+        if args.env_command == "serve" and inherited_stdio:
             os.execve(target_py, cmd, child_env)
+        if args.env_command == "install" and inherited_stdio:
+            proc = subprocess.run(cmd, env=child_env, check=False)
+            return proc.returncode
 
         proc = subprocess.run(
             cmd, env=child_env, capture_output=True, text=True, check=False
@@ -335,6 +366,7 @@ class EnvCLI:
                     mode=args.mode,
                     host=args.host,
                     port=args.port,
+                    dir_override=args.env_dir,
                     compression=args.compression,
                     overrides=args.overrides,
                 )

@@ -414,7 +414,7 @@ class ChannelWorker(Worker):
 
         # Phase A (out-of-band, without _comm_lock): abort matching links so any
         # blocked thread exits init/transport and releases _comm_lock.
-        for conn in list(self._rendezvous._name_conn_map.values()):
+        for _, conn in self._rendezvous.snapshot_local_connections():
             action, peer_spec = _classify(conn)
             if action is not None:
                 phase_a_actions[conn._name] = (action, peer_spec)
@@ -433,7 +433,7 @@ class ChannelWorker(Worker):
 
         conn_manager = ConnectionManager.get_proxy()
         with self._comm_lock:
-            for conn in list(self._rendezvous._name_conn_map.values()):
+            for _, conn in self._rendezvous.snapshot_local_connections():
                 action, peer_spec = _classify(conn)
                 prior = phase_a_actions.get(conn._name)
                 if (
@@ -472,6 +472,7 @@ class ChannelWorker(Worker):
             emit_scheduler_trace(
                 "ch_sender_fenced",
                 channel_name=self._group_name,
+                channel_rank=self._rank,
                 sender_addr=src_addr.get_name(),
                 min_valid_generation=new_min,
             )
@@ -516,6 +517,7 @@ class ChannelWorker(Worker):
                 emit_scheduler_trace(
                     "ch_put_fenced",
                     channel_name=self._group_name,
+                    channel_rank=self._rank,
                     sender_addr=src_addr.get_name(),
                     sender_generation=src_generation,
                     min_valid_generation=min_valid,
@@ -528,10 +530,18 @@ class ChannelWorker(Worker):
             if src_generation > min_valid:
                 self._min_valid_generation_by_sender[src_addr] = src_generation
                 advanced_to = src_generation
+                emit_scheduler_trace(
+                    "ch_sender_fenced",
+                    channel_name=self._group_name,
+                    channel_rank=self._rank,
+                    sender_addr=src_addr.get_name(),
+                    min_valid_generation=src_generation,
+                )
             if accept and advanced_to is None:
                 emit_scheduler_trace(
                     "ch_put_accepted",
                     channel_name=self._group_name,
+                    channel_rank=self._rank,
                     sender_addr=src_addr.get_name(),
                     sender_generation=src_generation,
                 )
@@ -548,6 +558,7 @@ class ChannelWorker(Worker):
                         emit_scheduler_trace(
                             "ch_put_fenced",
                             channel_name=self._group_name,
+                            channel_rank=self._rank,
                             sender_addr=src_addr.get_name(),
                             sender_generation=src_generation,
                             min_valid_generation=cur_min,
@@ -560,6 +571,7 @@ class ChannelWorker(Worker):
                     emit_scheduler_trace(
                         "ch_put_accepted",
                         channel_name=self._group_name,
+                        channel_rank=self._rank,
                         sender_addr=src_addr.get_name(),
                         sender_generation=src_generation,
                     )
@@ -795,6 +807,10 @@ class ChannelWorker(Worker):
         """
         self._validate_sender_generation(src_addr, src_generation, accept=False)
         tracked_entry: Optional[tuple[int, Any]] = None
+        # Yield before acquiring _comm_lock if on_concerned_worker_death is in
+        # Phase A for src_addr so we never starve or invert with the death handler.
+        while self._has_pending_death_handler([src_addr]):
+            await asyncio.sleep(0.002)
         # Hold _comm_lock across fence re-check, async recv enqueue, and
         # _inflight_put_recvs registration so a concurrent fence_sender /
         # on_concerned_worker_death (which advances the fence before taking
@@ -809,6 +825,7 @@ class ChannelWorker(Worker):
                         emit_scheduler_trace(
                             "ch_put_fenced",
                             channel_name=self._group_name,
+                            channel_rank=self._rank,
                             sender_addr=src_addr.get_name(),
                             sender_generation=src_generation,
                             min_valid_generation=min_valid,
@@ -836,6 +853,7 @@ class ChannelWorker(Worker):
                     emit_scheduler_trace(
                         "ch_put_fenced",
                         channel_name=self._group_name,
+                        channel_rank=self._rank,
                         sender_addr=src_addr.get_name(),
                         sender_generation=src_generation,
                         min_valid_generation=fenced_min,
@@ -858,9 +876,9 @@ class ChannelWorker(Worker):
             item, (key, weight) = await recv_work.async_wait()
         except (StaleGenerationError, asyncio.CancelledError):
             raise
-        except BaseException as exc:
+        except Exception as exc:
             self.log_warning(f"Channel put recv from {src_addr} failed: {exc}")
-            return
+            raise
         finally:
             if tracked_entry is not None:
                 with self._generation_fence_lock:

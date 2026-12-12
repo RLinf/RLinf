@@ -21,7 +21,9 @@ Zero Ray and zero ``aiohttp`` dependencies. Owns one :class:`CPUTensorGroup`
 
 from __future__ import annotations
 
+import itertools
 import logging
+import os
 import threading
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -30,6 +32,7 @@ import torch
 import torch.distributed as dist
 
 from ..hardware import AcceleratorType, AcceleratorUtil
+from ..trace import emit_scheduler_trace
 from .accel_plane import AccelPlane
 from .codec import BinaryFrameCodec
 from .cpu_plane import CPUTensorGroup, SocketStreamIO
@@ -58,6 +61,7 @@ class Transport:
     """Multi-channel transport owning CPU and accelerator data planes."""
 
     CPU: str = "cpu"
+    _instance_counter = itertools.count(1)
 
     def __init__(
         self,
@@ -86,6 +90,7 @@ class Transport:
         self._codec = codec or BinaryFrameCodec()
         self._logger = logger or logging.getLogger(__name__)
         self._is_initialized = False
+        self._init_in_progress = False
 
         accel_type = (
             spec.peers[0].accelerator_type if spec.peers else AcceleratorType.NO_ACCEL
@@ -118,8 +123,14 @@ class Transport:
         self._accel_plane: AccelPlane | None = None
         self._store: dist.Store | None = None
         self._aborted = False
+        self._closed = False
         self._abort_reason: str | None = None
         self._abort_lock = threading.Lock()
+        self._abort_event = threading.Event()
+        self._transport_id = (
+            f"{self._group_name}#p{os.getpid()}-r{rank}"
+            f"-t{next(Transport._instance_counter)}"
+        )
 
     @property
     def is_initialized(self) -> bool:
@@ -149,6 +160,13 @@ class Transport:
                 return
             self._aborted = True
             self._abort_reason = reason
+            self._abort_event.set()
+            emit_scheduler_trace(
+                "tr_abort",
+                transport_id=self._transport_id,
+                group_name=self._group_name,
+                reason=reason,
+            )
             accel_plane = self._accel_plane
             cpu_plane = self._cpu_plane
         if accel_plane is not None:
@@ -188,46 +206,111 @@ class Transport:
         handshake_timeout: timedelta | None = None,
         pg_group_name: str | None = None,
         options: ConnectionOptions | None = None,
+        abort_event: threading.Event | None = None,
     ) -> None:
         """Initialize the CPU plane immediately and arm lazy accelerator CCL init."""
-        effective_name = pg_group_name or self._group_name
-        connect_timeout = handshake_timeout or timeout
-        store.set_timeout(connect_timeout)
-        self._store = store
-        advertised_ip = (
-            self._spec.peers[self._rank].ip
-            if 0 <= self._rank < len(self._spec.peers)
-            else None
-        )
-        local_ip = SocketStreamIO.resolve_local_ip(advertised_ip)
-        cpu_store = dist.PrefixStore(f"rlinf_cpu_{effective_name}", store)
-        self._cpu_plane = CPUTensorGroup(
-            store=cpu_store,
-            rank=self._rank,
-            world_size=self._world_size,
-            num_channels=self._num_channels,
-            group_name=effective_name,
-            timeout=timeout,
-            connect_timeout_s=connect_timeout.total_seconds(),
-            local_ip=local_ip,
-            logger=self._logger,
-        )
-        if handshake_timeout is not None and handshake_timeout != timeout:
-            store.set_timeout(timeout)
-        self._accel_plane = AccelPlane(
-            rank=self._rank,
-            world_size=self._world_size,
-            num_channels=self._num_channels,
-            group_name=effective_name,
-            accel_type=self._accel_type,
-            ccl_backend=self._accel_ccl_backend,
-            store=store,
-            timeout=timeout,
-            handshake_timeout=handshake_timeout,
-            options=options or self._spec.options,
-            logger=self._logger,
-        )
-        self._is_initialized = True
+        with self._abort_lock:
+            if self._is_initialized or self._init_in_progress:
+                raise TransportError(
+                    f"Transport {self._group_name} has already been initialized."
+                )
+            if self._aborted or self._closed:
+                raise TransportError(
+                    f"Transport {self._group_name} was aborted or closed before init: {self._abort_reason}"
+                )
+            if abort_event is not None and abort_event.is_set():
+                self._aborted = True
+                self._abort_reason = "aborted before init"
+                self._abort_event.set()
+                raise TransportError(
+                    f"Transport {self._group_name} was aborted before init."
+                )
+            self._init_in_progress = True
+
+        try:
+            effective_name = pg_group_name or self._group_name
+            connect_timeout = handshake_timeout or timeout
+            store.set_timeout(connect_timeout)
+            advertised_ip = (
+                self._spec.peers[self._rank].ip
+                if 0 <= self._rank < len(self._spec.peers)
+                else None
+            )
+            local_ip = SocketStreamIO.resolve_local_ip(advertised_ip)
+            cpu_store = dist.PrefixStore(f"rlinf_cpu_{effective_name}", store)
+
+            # Combine local abort_event and optional caller abort_event so either
+            # unblocks CPUTensorGroup eager connect immediately.
+            class _CombinedAbortEvent:
+                def __init__(
+                    self, a: threading.Event, b: threading.Event | None
+                ) -> None:
+                    self._a = a
+                    self._b = b
+
+                def is_set(self) -> bool:
+                    return self._a.is_set() or (
+                        self._b is not None and self._b.is_set()
+                    )
+
+            combined_abort: Any = (
+                self._abort_event
+                if abort_event is None
+                else _CombinedAbortEvent(self._abort_event, abort_event)
+            )
+            cpu_plane = CPUTensorGroup(
+                store=cpu_store,
+                rank=self._rank,
+                world_size=self._world_size,
+                num_channels=self._num_channels,
+                group_name=effective_name,
+                timeout=timeout,
+                connect_timeout_s=connect_timeout.total_seconds(),
+                local_ip=local_ip,
+                logger=self._logger,
+                abort_event=combined_abort,
+            )
+            accel_plane = AccelPlane(
+                rank=self._rank,
+                world_size=self._world_size,
+                num_channels=self._num_channels,
+                group_name=effective_name,
+                accel_type=self._accel_type,
+                ccl_backend=self._accel_ccl_backend,
+                store=store,
+                timeout=timeout,
+                handshake_timeout=handshake_timeout,
+                options=options or self._spec.options,
+                logger=self._logger,
+            )
+            with self._abort_lock:
+                if (
+                    self._aborted
+                    or self._closed
+                    or (abort_event is not None and abort_event.is_set())
+                ):
+                    aborted_during_init = True
+                    reason = self._abort_reason or "aborted during init"
+                else:
+                    aborted_during_init = False
+                    self._store = store
+                    self._cpu_plane = cpu_plane
+                    self._accel_plane = accel_plane
+                    self._is_initialized = True
+                    emit_scheduler_trace(
+                        "tr_init",
+                        transport_id=self._transport_id,
+                        group_name=self._group_name,
+                    )
+            if aborted_during_init:
+                cpu_plane.close()
+                accel_plane.shutdown(peer_dead=True)
+                raise TransportError(
+                    f"Transport {self._group_name} was aborted during init: {reason}"
+                )
+        finally:
+            with self._abort_lock:
+                self._init_in_progress = False
 
     def _validate_channel(self, channel_id: int) -> None:
         if self._aborted:
@@ -477,15 +560,29 @@ class Transport:
     def shutdown(self, *, peer_dead: bool = False) -> None:
         """Tear down CPU and accelerator planes idempotently."""
         with self._abort_lock:
+            already_closed = self._closed
+            self._closed = True
             self._aborted = True
             if self._abort_reason is None:
                 self._abort_reason = "peer dead" if peer_dead else "shutdown"
-        self._is_initialized = False
-        if self._cpu_plane is not None:
-            self._cpu_plane.close()
-        if self._accel_plane is not None:
-            self._accel_plane.shutdown(peer_dead=peer_dead)
-        self._store = None
+            self._abort_event.set()
+            self._is_initialized = False
+            cpu_plane = self._cpu_plane
+            accel_plane = self._accel_plane
+            self._cpu_plane = None
+            self._accel_plane = None
+            self._store = None
+            if not already_closed:
+                emit_scheduler_trace(
+                    "tr_shutdown",
+                    transport_id=self._transport_id,
+                    group_name=self._group_name,
+                    peer_dead=peer_dead,
+                )
+        if cpu_plane is not None:
+            cpu_plane.close()
+        if accel_plane is not None:
+            accel_plane.shutdown(peer_dead=peer_dead)
 
     def close(self) -> None:
         """Alias for :meth:`shutdown` with ``peer_dead=False``."""

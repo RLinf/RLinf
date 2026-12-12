@@ -121,10 +121,14 @@ class EnvPool:
         self._warm_standby: deque[RuntimeInstance] = deque()
         self._active_sessions: dict[str, EnvSession] = {}
         self._batch_sessions: list[EnvSession] = []
+        self._remote_batch_active = False
         self._permit_cond: asyncio.Condition | None = None
         self._available_permits: int = num_envs
+        self._warming_count: int = 0
+        self._generation: int = 0
         self._start_lock: asyncio.Lock | None = None
         self._started = False
+        self._closing = False
         self._paused = False
 
     def _resolve_envd_binary(self, explicit: str | Path | None) -> Path | None:
@@ -244,9 +248,17 @@ class EnvPool:
         self._started = True
         return True
 
-    async def _reserve_permits(self, n: int, *, wait: bool = True) -> None:
-        assert self._permit_cond is not None
-        async with self._permit_cond:
+    def _ensure_permit_cond(self) -> asyncio.Condition:
+        if self._permit_cond is None:
+            self._permit_cond = asyncio.Condition()
+        return self._permit_cond
+
+    async def _reserve_permits(self, n: int, *, wait: bool = True) -> int:
+        cond = self._ensure_permit_cond()
+        async with cond:
+            gen = self._generation
+            if self._closing:
+                raise RuntimeError(f"EnvPool {self.name!r} is closing.")
             if not wait:
                 if self._available_permits < n:
                     raise RuntimeError(
@@ -254,16 +266,30 @@ class EnvPool:
                         f"{self._available_permits} of {self.num_envs} slots are free."
                     )
                 self._available_permits -= n
-                return
-            await self._permit_cond.wait_for(lambda: self._available_permits >= n)
+                return gen
+            await cond.wait_for(
+                lambda: (
+                    self._closing
+                    or self._generation != gen
+                    or self._available_permits >= n
+                )
+            )
+            if self._closing or self._generation != gen:
+                raise RuntimeError(f"EnvPool {self.name!r} was closed while waiting.")
             self._available_permits -= n
+            return gen
 
-    async def _release_permits(self, n: int = 1) -> None:
-        if self._permit_cond is None:
+    async def _release_permits(
+        self, n: int = 1, *, generation: int | None = None
+    ) -> None:
+        cond = self._permit_cond
+        if cond is None:
             return
-        async with self._permit_cond:
+        async with cond:
+            if generation is not None and generation != self._generation:
+                return
             self._available_permits = min(self.num_envs, self._available_permits + n)
-            self._permit_cond.notify_all()
+            cond.notify_all()
 
     async def start(self) -> None:
         """Initialize the pool backend and pre-warm configured standby slots."""
@@ -289,6 +315,7 @@ class EnvPool:
             if self._cluster is not None:
                 from .ray_pool import DistributedEnvPoolBackend
 
+                self._manifest = EnvRegistry.get(self.name, env_dir=self.dir)
                 backend = DistributedEnvPoolBackend(
                     env_name=self.name,
                     num_envs=self.num_envs,
@@ -333,37 +360,71 @@ class EnvPool:
             self._started = True
 
     async def _warm_local(self, count: int | None = None) -> int:
-        if self._driver is None or self._manifest is None:
+        driver = self._driver
+        manifest = self._manifest
+        if driver is None or manifest is None or self._closing:
             return 0
+        cond = self._ensure_permit_cond()
         target = self.num_envs if count is None else min(count, self.num_envs)
-        needed = max(0, target - len(self._warm_standby) - len(self._active_sessions))
-        if needed == 0:
-            return len(self._warm_standby)
+        async with cond:
+            if self._closing:
+                return 0
+            gen = self._generation
+            occupied = (
+                (self.num_envs - self._available_permits)
+                + len(self._warm_standby)
+                + self._warming_count
+            )
+            needed = max(0, target - occupied)
+            if needed == 0:
+                return len(self._warm_standby)
+            self._warming_count += needed
 
         async def _spawn_one() -> RuntimeInstance:
             lease = self._make_lease(lease_id=f"warm-{uuid.uuid4().hex[:10]}")
-            return await self._driver.spawn(self._manifest, lease)
+            return await driver.spawn(manifest, lease)
 
-        results = await asyncio.gather(
-            *(_spawn_one() for _ in range(needed)), return_exceptions=True
-        )
-        spawned: list[RuntimeInstance] = []
-        first_err: BaseException | None = None
-        for item in results:
-            if isinstance(item, BaseException):
-                if first_err is None:
-                    first_err = item
-            else:
-                spawned.append(item)
-        if first_err is not None:
-            for inst in spawned:
-                try:
-                    await self._driver.destroy(inst)
-                except Exception as exc:
-                    logger.warning("Cleanup after warm() failure failed: %s", exc)
-            raise first_err
-        self._warm_standby.extend(spawned)
-        return len(self._warm_standby)
+        try:
+            results = await asyncio.gather(
+                *(_spawn_one() for _ in range(needed)), return_exceptions=True
+            )
+            spawned: list[RuntimeInstance] = []
+            first_err: BaseException | None = None
+            for item in results:
+                if isinstance(item, BaseException):
+                    if first_err is None:
+                        first_err = item
+                else:
+                    spawned.append(item)
+            if first_err is not None:
+                for inst in spawned:
+                    try:
+                        await driver.destroy(inst)
+                    except Exception as exc:
+                        logger.warning("Cleanup after warm() failure failed: %s", exc)
+                raise first_err
+            async with cond:
+                if self._closing or self._generation != gen:
+                    to_destroy = spawned
+                else:
+                    headroom = max(
+                        0,
+                        target
+                        - (self.num_envs - self._available_permits)
+                        - len(self._warm_standby),
+                    )
+                    keep = spawned[:headroom]
+                    to_destroy = spawned[headroom:]
+                    self._warm_standby.extend(keep)
+            for inst in to_destroy:
+                with contextlib.suppress(Exception):
+                    await driver.destroy(inst)
+            return len(self._warm_standby)
+        finally:
+            async with cond:
+                if self._generation == gen:
+                    self._warming_count = max(0, self._warming_count - needed)
+                cond.notify_all()
 
     async def warm(self, count: int | None = None) -> int:
         """Pre-warm ``count`` standby instances into the local or cluster pool."""
@@ -437,67 +498,124 @@ class EnvPool:
         """Acquire a single isolated :class:`EnvSession` lease from the pool."""
         await self.start()
         if self._http_client is not None:
+            if base_workdir is not None:
+                raise ValueError(
+                    "base_workdir is only supported for local sandbox EnvPools, "
+                    "not remote HTTP endpoints."
+                )
             return await self._acquire_remote(task)
 
         if self._ray_backend is not None:
+            if base_workdir is not None:
+                raise ValueError(
+                    "base_workdir is only supported for local sandbox EnvPools, "
+                    "not distributed Ray cluster pools."
+                )
+            if self._closing:
+                raise RuntimeError(f"EnvPool {self.name!r} is closing.")
             sess = await self._ray_backend.acquire(task=task)
+            if self._closing:
+                with contextlib.suppress(Exception):
+                    await sess.close()
+                raise RuntimeError(f"EnvPool {self.name!r} was closed during acquire.")
             return self._track_session(sess)
 
         if self._vec_env is not None:
+            if base_workdir is not None:
+                raise ValueError(
+                    "base_workdir is not supported for vector-mode EnvPools."
+                )
             return self._acquire_vector_lane(task)
 
-        assert self._driver is not None
-        assert self._manifest is not None
-        await self._reserve_permits(1, wait=True)
+        driver = self._driver
+        manifest = self._manifest
+        assert driver is not None
+        assert manifest is not None
+        gen = await self._reserve_permits(1, wait=True)
+        inst: RuntimeInstance | None = None
         try:
-            if base_workdir is None and self._warm_standby:
-                inst = self._warm_standby.popleft()
-            else:
+            cond = self._ensure_permit_cond()
+            async with cond:
+                if self._closing or self._generation != gen:
+                    raise RuntimeError(
+                        f"EnvPool {self.name!r} was closed during acquire."
+                    )
+                if base_workdir is None and self._warm_standby:
+                    inst = self._warm_standby.popleft()
+            if inst is None:
                 lease = self._make_lease(
                     lease_id=f"s-{uuid.uuid4().hex[:10]}",
                     task=task,
                     base_workdir=Path(base_workdir) if base_workdir else None,
                 )
-                inst = await self._driver.spawn(self._manifest, lease)
+                inst = await driver.spawn(manifest, lease)
+            async with cond:
+                if self._closing or self._generation != gen:
+                    raise RuntimeError(
+                        f"EnvPool {self.name!r} was closed during acquire."
+                    )
+                session = self._wrap_local_instance(
+                    inst, task=task, generation=gen, driver=driver
+                )
+                self._active_sessions[session.session_id] = session
+                return session
         except BaseException:
-            await self._release_permits(1)
+            if inst is not None:
+                with contextlib.suppress(Exception):
+                    await driver.destroy(inst)
+            await self._release_permits(1, generation=gen)
             raise
-
-        session = self._wrap_local_instance(inst, task=task)
-        self._active_sessions[session.session_id] = session
-        return session
 
     def _wrap_local_instance(
         self,
         inst: RuntimeInstance,
         *,
         task: dict[str, Any] | None = None,
+        generation: int | None = None,
+        driver: RuntimeDriver | None = None,
     ) -> EnvSession:
-        assert self._driver is not None
+        active_driver = driver if driver is not None else self._driver
+        assert active_driver is not None
+        session_gen = self._generation if generation is None else generation
 
         async def _release(sess: EnvSession) -> None:
             self._active_sessions.pop(sess.session_id, None)
+            cond = self._ensure_permit_cond()
             try:
-                healthy = await inst.health()
-                if healthy and len(self._warm_standby) < self.warm_size:
-                    try:
-                        await inst.reset()
-                        self._warm_standby.append(inst)
-                        return
-                    except Exception as exc:
-                        logger.warning(
-                            "Resetting instance %r before recycle failed; destroying: %s",
-                            inst.instance_id,
-                            exc,
-                        )
-                await self._driver.destroy(inst)
+                should_try_recycle = False
+                async with cond:
+                    should_try_recycle = (
+                        not self._closing
+                        and self._generation == session_gen
+                        and len(self._warm_standby) < self.warm_size
+                    )
+                if should_try_recycle:
+                    healthy = await inst.health()
+                    if healthy:
+                        try:
+                            await inst.reset()
+                            async with cond:
+                                if (
+                                    not self._closing
+                                    and self._generation == session_gen
+                                    and len(self._warm_standby) < self.warm_size
+                                ):
+                                    self._warm_standby.append(inst)
+                                    return
+                        except Exception as exc:
+                            logger.warning(
+                                "Resetting instance %r before recycle failed; destroying: %s",
+                                inst.instance_id,
+                                exc,
+                            )
+                await active_driver.destroy(inst)
             finally:
-                await self._release_permits(1)
+                await self._release_permits(1, generation=session_gen)
 
         async def _fork(sess: EnvSession, n: int) -> list[EnvSession]:
-            assert self._driver is not None
             assert self._manifest is not None
-            await self._reserve_permits(n, wait=False)
+            fork_gen = await self._reserve_permits(n, wait=False)
+            cond = self._ensure_permit_cond()
             children: list[EnvSession] = []
             unassigned = n
             try:
@@ -507,14 +625,30 @@ class EnvPool:
                         task=sess.task,
                         base_workdir=inst.workdir,
                     )
-                    child_inst = await self._driver.spawn(self._manifest, lease)
-                    child = self._wrap_local_instance(child_inst, task=sess.task)
-                    self._active_sessions[child.session_id] = child
-                    children.append(child)
-                    unassigned -= 1
+                    child_inst = await active_driver.spawn(self._manifest, lease)
+                    async with cond:
+                        if self._closing or self._generation != fork_gen:
+                            closed_mid_fork = True
+                        else:
+                            closed_mid_fork = False
+                            child = self._wrap_local_instance(
+                                child_inst,
+                                task=sess.task,
+                                generation=fork_gen,
+                                driver=active_driver,
+                            )
+                            self._active_sessions[child.session_id] = child
+                            children.append(child)
+                            unassigned -= 1
+                    if closed_mid_fork:
+                        with contextlib.suppress(Exception):
+                            await active_driver.destroy(child_inst)
+                        raise RuntimeError(
+                            f"EnvPool {self.name!r} was closed during fork."
+                        )
             except BaseException:
                 if unassigned > 0:
-                    await self._release_permits(unassigned)
+                    await self._release_permits(unassigned, generation=fork_gen)
                 for child in children:
                     await child.close()
                 raise
@@ -532,7 +666,31 @@ class EnvPool:
             sess.task = dict(task)
         return sess
 
+    @staticmethod
+    def _to_scalar_bool(val: Any) -> bool:
+        if isinstance(val, bool):
+            return val
+        if hasattr(val, "numel") and callable(val.numel):
+            if int(val.numel()) != 1:
+                raise ValueError(
+                    f"Expected scalar boolean for single-lane step, got tensor with {val.numel()} elements."
+                )
+            return bool(val.item())
+        if hasattr(val, "size") and hasattr(val, "item"):
+            if int(val.size) != 1:
+                raise ValueError(
+                    f"Expected scalar boolean for single-lane step, got array with {val.size} elements."
+                )
+            return bool(val.item())
+        return bool(val)
+
     def _acquire_vector_lane(self, task: dict[str, Any] | None) -> EnvSession:
+        if self.num_envs > 1:
+            raise NotImplementedError(
+                f"EnvPool {self.name!r} runs a lockstep vector simulator with "
+                f"num_envs={self.num_envs}; use batch pool.reset()/pool.step() "
+                "instead of independent per-lane acquire()."
+            )
         if not self._free_vector_lanes:
             raise RuntimeError(
                 f"All {self.num_envs} vector lanes in EnvPool {self.name!r} are active."
@@ -544,7 +702,11 @@ class EnvPool:
             sess: EnvSession, t: dict[str, Any] | None, seed: int | None
         ) -> StepResult:
             del sess, t
-            obs = self._vec_env.reset(seed=seed)
+            obs = (
+                self._vec_env.reset()
+                if seed is None
+                else self._vec_env.reset(seed=seed)
+            )
             return StepResult(observation=obs)
 
         async def _step(sess: EnvSession, action: Any) -> StepResult:
@@ -557,8 +719,8 @@ class EnvPool:
                 return StepResult(
                     observation=obs,
                     reward=reward,
-                    done=bool(terminated),
-                    truncated=bool(truncated),
+                    done=self._to_scalar_bool(terminated),
+                    truncated=self._to_scalar_bool(truncated),
                     info=info if isinstance(info, dict) else {},
                 )
             if isinstance(res, tuple) and len(res) == 4:
@@ -566,7 +728,7 @@ class EnvPool:
                 return StepResult(
                     observation=obs,
                     reward=reward,
-                    done=bool(done),
+                    done=self._to_scalar_bool(done),
                     info=info if isinstance(info, dict) else {},
                 )
             return StepResult(observation=res)
@@ -615,7 +777,11 @@ class EnvPool:
         client = (
             self._http_client
             if worker_url == self.endpoint
-            else HTTPClient(worker_url, codec=self._codec)
+            else HTTPClient(
+                worker_url,
+                transport=self._transport,
+                codec=self._codec,
+            )
         )
         owns_client = client is not self._http_client
 
@@ -745,7 +911,9 @@ class EnvPool:
     ) -> Any:
         """Reset all ``num_envs`` lanes/sessions in batch."""
         await self.start()
+        self._paused = False
         if self._http_client is not None:
+            self._remote_batch_active = True
             raw = await self._http_client.post_frame(
                 "/reset",
                 {
@@ -784,7 +952,9 @@ class EnvPool:
         batching on Ray clusters, and concurrent async dispatch for sandboxes.
         """
         await self.start()
+        self._paused = False
         if self._http_client is not None:
+            self._remote_batch_active = True
             raw = await self._http_client.post_frame(
                 "/step",
                 {
@@ -813,6 +983,7 @@ class EnvPool:
     async def chunk_step(self, chunk_actions: Any) -> Any:
         """Execute a multi-step action chunk on a vectorized embodied environment."""
         await self.start()
+        self._paused = False
         if self._http_client is not None:
             return await self._http_client.post_frame(
                 "/chunk_step",
@@ -937,61 +1108,98 @@ class EnvPool:
                 f"Expected phase in ('rollout', 'actor_update'), got {phase!r}."
             )
 
-    async def close(self) -> None:
-        """Release all active sessions, destroy warm instances, and close clients."""
-        if self._heartbeat_task is not None:
-            self._heartbeat_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._heartbeat_task
-            self._heartbeat_task = None
-
+    async def release_batch_sessions(self) -> int:
+        """Close and release all batch sessions allocated by batch ``reset()``."""
+        if self._ray_backend is not None:
+            return await self._ray_backend.release_batch_sessions()
+        released = 0
         for sess in list(self._batch_sessions):
             try:
                 await sess.close()
+                released += 1
             except Exception as exc:
                 logger.warning(
                     "Closing batch session %r failed: %s", sess.session_id, exc
                 )
         self._batch_sessions.clear()
+        return released
 
-        for sess in list(self._active_sessions.values()):
-            try:
-                await sess.close()
-            except Exception as exc:
-                logger.warning(
-                    "Closing active session %r failed: %s", sess.session_id, exc
-                )
-        self._active_sessions.clear()
+    async def close(self) -> None:
+        """Release all active sessions, destroy warm instances, and close clients."""
+        cond = self._permit_cond
+        if cond is not None:
+            async with cond:
+                self._closing = True
+                self._generation += 1
+                self._warming_count = 0
+                cond.notify_all()
+        else:
+            self._closing = True
+            self._generation += 1
+            self._warming_count = 0
+        try:
+            if self._heartbeat_task is not None:
+                self._heartbeat_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._heartbeat_task
+                self._heartbeat_task = None
 
-        if self._driver is not None:
-            while self._warm_standby:
-                inst = self._warm_standby.popleft()
-                try:
-                    await self._driver.destroy(inst)
-                except Exception as exc:
-                    logger.warning(
-                        "Destroying warm instance %r failed: %s", inst.instance_id, exc
+            if self._http_client is not None and self._remote_batch_active:
+                self._remote_batch_active = False
+                with contextlib.suppress(Exception):
+                    await self._http_client.post_json(
+                        "/release",
+                        {"client_id": self._client_id, "batch": True},
                     )
 
-        if self._vec_env is not None:
-            close_fn = getattr(self._vec_env, "close", None)
-            if callable(close_fn):
-                close_fn()
-            self._vec_env = None
+            if self._ray_backend is not None:
+                await self._ray_backend.mark_closing()
 
-        if self._http_client is not None:
-            await self._http_client.close()
-            self._http_client = None
+            await self.release_batch_sessions()
 
-        if self._ray_backend is not None:
-            await self._ray_backend.close()
-            self._ray_backend = None
+            for sess in list(self._active_sessions.values()):
+                try:
+                    await sess.close()
+                except Exception as exc:
+                    logger.warning(
+                        "Closing active session %r failed: %s", sess.session_id, exc
+                    )
+            self._active_sessions.clear()
 
-        self._free_vector_lanes = deque(range(self.num_envs))
-        self._available_permits = self.num_envs
-        self._permit_cond = None
-        self._paused = False
-        self._started = False
+            if self._driver is not None:
+                while self._warm_standby:
+                    inst = self._warm_standby.popleft()
+                    try:
+                        await self._driver.destroy(inst)
+                    except Exception as exc:
+                        logger.warning(
+                            "Destroying warm instance %r failed: %s",
+                            inst.instance_id,
+                            exc,
+                        )
+
+            if self._vec_env is not None:
+                vec_env = self._vec_env
+                self._vec_env = None
+                close_fn = getattr(vec_env, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+            if self._http_client is not None:
+                await self._http_client.close()
+                self._http_client = None
+
+            if self._ray_backend is not None:
+                await self._ray_backend.close()
+                self._ray_backend = None
+
+            self._free_vector_lanes = deque(range(self.num_envs))
+            self._available_permits = self.num_envs
+            self._permit_cond = None
+            self._paused = False
+            self._started = False
+        finally:
+            self._closing = False
 
     async def __aenter__(self) -> EnvPool:
         await self.start()
@@ -1019,10 +1227,16 @@ class EnvPool:
             )
         return StepResult(observation=data)
 
+    _STEP_RESULT_KEYS = frozenset(
+        {"observation", "reward", "done", "truncated", "info"}
+    )
+
     @classmethod
     def _wire_to_batch_result(cls, data: Any) -> Any:
         if isinstance(data, StepResult):
             return data
+        if isinstance(data, dict) and data.keys() == cls._STEP_RESULT_KEYS:
+            return cls._dict_to_step_result(data)
         if isinstance(data, list):
             return [cls._wire_to_batch_result(item) for item in data]
         return data
@@ -1085,7 +1299,11 @@ class SyncEnvPool:
         if self._pool._try_start_local_vector_sync():
             self._direct_local = True
             return
-        self._run(self._pool.start())
+        try:
+            self._run(self._pool.start())
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def is_start(self) -> bool:
@@ -1110,6 +1328,7 @@ class SyncEnvPool:
         **kwargs: Any,
     ) -> Any:
         if self._direct_local and self._pool._vec_env is not None:
+            self._pool._paused = False
             if seed is not None:
                 kwargs["seed"] = seed
             return self._pool._vec_env.reset(*args, **kwargs)
@@ -1117,11 +1336,13 @@ class SyncEnvPool:
 
     def step(self, actions: Any) -> Any:
         if self._direct_local and self._pool._vec_env is not None:
+            self._pool._paused = False
             return self._pool._vec_env.step(actions)
         return self._run(self._pool.step(actions))
 
     def chunk_step(self, chunk_actions: Any) -> Any:
         if self._direct_local and self._pool._vec_env is not None:
+            self._pool._paused = False
             return self._pool._vec_env.chunk_step(chunk_actions)
         return self._run(self._pool.chunk_step(chunk_actions))
 
@@ -1135,6 +1356,8 @@ class SyncEnvPool:
 
     def pause(self) -> None:
         if self._direct_local and self._pool._vec_env is not None:
+            if self._pool._paused:
+                return
             fn = getattr(self._pool._vec_env, "offload", None)
             if callable(fn):
                 fn()
@@ -1144,6 +1367,8 @@ class SyncEnvPool:
 
     def resume(self) -> None:
         if self._direct_local and self._pool._vec_env is not None:
+            if not self._pool._paused:
+                return
             fn = getattr(self._pool._vec_env, "onload", None)
             if callable(fn):
                 fn()
@@ -1155,12 +1380,18 @@ class SyncEnvPool:
         vec_env = self._pool._vec_env
         if vec_env is not None:
             return getattr(vec_env, name)
-        if name == "offload":
-            return self.pause
-        if name == "onload":
-            return self.resume
-        if name == "seed":
-            return self._pool._seed_offset or 0
+        if (
+            self._pool._http_client is not None
+            or self._pool._ray_backend is not None
+            or self._pool.endpoint is not None
+            or self._pool._cluster is not None
+        ):
+            if name == "seed":
+                return self._pool._seed_offset or 0
+            if name == "offload":
+                return self.pause
+            if name == "onload":
+                return self.resume
         raise AttributeError(
             f"{type(self).__name__!r} object has no attribute {name!r}"
         )
@@ -1168,14 +1399,19 @@ class SyncEnvPool:
     def close(self) -> None:
         if self._direct_local:
             vec_env = self._pool._vec_env
-            if vec_env is not None:
-                close_fn = getattr(vec_env, "close", None)
-                if callable(close_fn):
-                    close_fn()
+            try:
+                if vec_env is not None:
+                    close_fn = getattr(vec_env, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+            finally:
                 self._pool._vec_env = None
-            self._pool._started = False
-            self._pool._paused = False
-            self._direct_local = False
+                self._pool._free_vector_lanes = deque(range(self._pool.num_envs))
+                self._pool._available_permits = self._pool.num_envs
+                self._pool._permit_cond = None
+                self._pool._started = False
+                self._pool._paused = False
+                self._direct_local = False
             return
         try:
             if self._loop is not None and not self._loop.is_closed():
@@ -1189,7 +1425,8 @@ class SyncEnvPool:
                 loop.call_soon_threadsafe(loop.stop)
                 if thread is not None and thread.is_alive():
                     thread.join(timeout=5.0)
-                loop.close()
+                if thread is None or not thread.is_alive():
+                    loop.close()
 
     def __enter__(self) -> SyncEnvPool:
         self.start()

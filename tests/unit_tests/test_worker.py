@@ -59,7 +59,12 @@ from rlinf.scheduler.manager.command_manager import CommandManager
 from rlinf.scheduler.manager.manager import Manager
 from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
 from rlinf.scheduler.transport import TransportError
-from rlinf.scheduler.worker.worker import WorkerCMD, WorkerCMDResponse, WorkerCMDType
+from rlinf.scheduler.worker.worker import (
+    WorkerCMD,
+    WorkerCMDResponse,
+    WorkerCMDType,
+    _TrackedRLock,
+)
 from rlinf.scheduler.worker.worker_group import WorkerGroup
 
 MAX_NON_NV_ACCELERATORS = 2
@@ -708,6 +713,7 @@ class TestWorkerShutdown:
         worker._worker_manager = mock.Mock()
         worker._rendezvous = None
         worker._http_servers = {}
+        worker._http_clients = {}
         worker._stop_cmd_dispatcher = mock.Mock()
         worker.log_warning = mock.Mock()
 
@@ -938,7 +944,7 @@ class TestCollectiveRaceGuards:
 
     def test_on_concerned_worker_death_waits_for_comm_lock(self):
         worker = object.__new__(Worker)
-        worker._comm_lock = threading.RLock()
+        worker._comm_lock = _TrackedRLock()
         worker._death_handler_lock = threading.Lock()
         worker._pending_death_peers = {}
         worker._handled_dead_unique_ids = {}
@@ -954,6 +960,7 @@ class TestCollectiveRaceGuards:
         conn._spec = None  # No spec so guard is bypassed
         worker._rendezvous = mock.Mock()
         worker._rendezvous._name_conn_map = {"cg-peer": conn}
+        worker._rendezvous.snapshot_local_connections.return_value = [("cg-peer", conn)]
 
         mock_conn_manager = mock.Mock()
 
@@ -1056,7 +1063,7 @@ class TestCollectiveRaceGuards:
 
     def test_on_concerned_worker_death_ignores_stale_group_incarnation(self):
         worker = object.__new__(Worker)
-        worker._comm_lock = threading.RLock()
+        worker._comm_lock = _TrackedRLock()
         worker._death_handler_lock = threading.Lock()
         worker._pending_death_peers = {}
         worker._handled_dead_unique_ids = {}
@@ -1072,6 +1079,7 @@ class TestCollectiveRaceGuards:
         conn._spec = types.SimpleNamespace(peers=[replacement_peer])
         worker._rendezvous = mock.Mock()
         worker._rendezvous._name_conn_map = {"cg-peer": conn}
+        worker._rendezvous.snapshot_local_connections.return_value = [("cg-peer", conn)]
 
         result = worker.on_concerned_worker_death(
             dead_worker_address, dead_unique_id="old_unique_id"
@@ -1183,7 +1191,7 @@ class TestCollectiveRaceGuards:
 
     def test_run_connection_op_with_retry_waits_for_comm_lock(self):
         worker = object.__new__(Worker)
-        worker._comm_lock = threading.RLock()
+        worker._comm_lock = _TrackedRLock()
         worker._death_handler_lock = threading.Lock()
         worker._pending_death_peers = {}
         worker._worker_manager = None

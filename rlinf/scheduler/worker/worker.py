@@ -68,6 +68,40 @@ if TYPE_CHECKING:
 WorkerClsType = TypeVar("WorkerClsType")
 
 
+class _TrackedRLock:
+    """Reentrant lock that tracks whether the calling thread currently owns it."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._local = threading.local()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        """Acquire the underlying reentrant lock and track per-thread nesting depth."""
+        acquired = (
+            self._lock.acquire(blocking)
+            if timeout == -1
+            else self._lock.acquire(blocking, timeout)
+        )
+        if acquired:
+            self._local.depth = getattr(self._local, "depth", 0) + 1
+        return acquired
+
+    def release(self) -> None:
+        """Release the underlying reentrant lock and decrement per-thread depth."""
+        self._lock.release()
+        self._local.depth = max(0, getattr(self._local, "depth", 1) - 1)
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.release()
+
+    def held_by_current_thread(self) -> bool:
+        """Return whether the calling thread currently holds this lock."""
+        return getattr(self._local, "depth", 0) > 0
+
+
 class WorkerCMDType(str, Enum):
     """Supported command types for side-channel worker command dispatch."""
 
@@ -556,7 +590,7 @@ class Worker(metaclass=WorkerMeta):
         self._setup_collective_resources()
 
         self._lock = threading.Lock()
-        self._comm_lock = threading.RLock()
+        self._comm_lock = _TrackedRLock()
         self._death_handler_lock = threading.Lock()
         self._pending_death_peers: dict[WorkerAddress, int] = {}
         # Local cmd queue for self-dispatched peer-liveness checks; deduplicated per group_name.
@@ -1047,14 +1081,21 @@ class Worker(metaclass=WorkerMeta):
             assert self._rendezvous is not None
             conn_mgr = self._rendezvous.connection_manager
 
-            def _on_start(url: str) -> None:
-                conn_mgr.register_http_endpoint(name, url)
+            async def _on_start(url: str) -> None:
+                await asyncio.to_thread(conn_mgr.register_http_endpoint, name, url)
 
-            def _on_close() -> None:
-                conn_mgr.unregister_http_endpoint(name)
+            async def _on_close() -> None:
+                self._http_servers.pop(name, None)
+                await asyncio.to_thread(conn_mgr.unregister_http_endpoint, name)
 
             on_start = _on_start
             on_close = _on_close
+        else:
+
+            def _on_close_local() -> None:
+                self._http_servers.pop(name, None)
+
+            on_close = _on_close_local
 
         server = HTTPServer(
             host=bind_host,
@@ -1123,6 +1164,14 @@ class Worker(metaclass=WorkerMeta):
                 )
 
         key = name or url_or_name
+        previous_client = self._http_clients.pop(key, None)
+        if previous_client is not None:
+            try:
+                previous_client.close_sync()
+            except Exception:
+                self.log_warning(
+                    f"Failed to close replaced HTTPClient {key!r}:\n{traceback.format_exc()}"
+                )
         local_device = (
             torch.device(
                 f"{self.torch_device_type}:{self.torch_platform.current_device()}"
@@ -2294,6 +2343,32 @@ class Worker(metaclass=WorkerMeta):
                 f"Failed to stop command dispatcher during shutdown:\n{traceback.format_exc()}"
             )
 
+        for client_name, client in list(self._http_clients.items()):
+            self._http_clients.pop(client_name, None)
+            try:
+                client.close_sync()
+            except Exception:
+                self.log_warning(
+                    f"Failed to close HTTPClient {client_name!r} during shutdown:\n{traceback.format_exc()}"
+                )
+
+        owned_servers = list(self._http_servers.items())
+        self._http_servers.clear()
+        for server_name, server in owned_servers:
+            try:
+                server.close_sync()
+            except Exception:
+                self.log_warning(
+                    f"Failed to close HTTPServer {server_name!r} during shutdown:\n{traceback.format_exc()}"
+                )
+            if self._rendezvous is not None:
+                try:
+                    self._rendezvous.connection_manager.unregister_http_endpoint(
+                        server_name
+                    )
+                except Exception:
+                    pass
+
         if self._rendezvous is not None:
             try:
                 # Permanently close local connections (without respawning work
@@ -2304,11 +2379,6 @@ class Worker(metaclass=WorkerMeta):
                 self.log_warning(
                     f"Failed to close connections during shutdown:\n{traceback.format_exc()}"
                 )
-            for name in list(self._http_servers.keys()):
-                try:
-                    self._rendezvous.connection_manager.unregister_http_endpoint(name)
-                except Exception:
-                    pass
 
     def _setup_managers(self):
         """When the Worker is not a Ray actor, we need to initialize Ray if it is not already initialized."""
@@ -2626,8 +2696,9 @@ class Worker(metaclass=WorkerMeta):
         next_warn_after_s = Cluster.COLLECTIVE_RETRY_WARN_INTERVAL_S
         start_time = time.monotonic()
         while True:
-            while self._has_pending_death_handler(worker_addresses):
-                time.sleep(0.002)
+            if not self._comm_lock.held_by_current_thread():
+                while self._has_pending_death_handler(worker_addresses):
+                    time.sleep(0.002)
             try:
                 with self._comm_lock:
                     result = operation()
@@ -2746,10 +2817,18 @@ class Worker(metaclass=WorkerMeta):
                 )
             except Exception:
                 current_epoch = initialized_epoch
-            transport_broken = conn._transport is not None and (
-                conn._transport.is_broken or conn._transport.is_aborted
-            )
+            transport_broken = conn.is_transport_broken()
             if current_epoch != initialized_epoch or transport_broken:
+                # Phase A (out-of-band, without _comm_lock): abort the local
+                # connection first so a caller blocked inside with _comm_lock
+                # unblocks promptly before Phase B acquires _comm_lock.
+                conn.abort_local(
+                    reason=(
+                        f"liveness check detected stale epoch "
+                        f"({initialized_epoch} != {current_epoch}) or broken transport"
+                    ),
+                    expected_epoch=initialized_epoch,
+                )
                 with self._comm_lock:
                     current_conn = self._rendezvous.get_local_connection(conn_name)
                     if (
@@ -2792,7 +2871,7 @@ class Worker(metaclass=WorkerMeta):
                     and peer.unique_id == dead_unique_id
                     for peer in spec.peers
                 )
-                for conn in list(rendezvous._name_conn_map.values())
+                for _, conn in rendezvous.snapshot_local_connections()
             )
             if not still_pinned_phase_a:
                 return {
@@ -2817,7 +2896,7 @@ class Worker(metaclass=WorkerMeta):
                     if dead_unique_id is not None
                     else None
                 )
-                for conn in list(rendezvous._name_conn_map.values()):
+                for _, conn in rendezvous.snapshot_local_connections():
                     if not any(
                         worker == dead_worker_address
                         for worker in conn._worker_addresses
@@ -2883,7 +2962,7 @@ class Worker(metaclass=WorkerMeta):
                 "dead_worker_address": dead_worker_address.get_name(),
                 "removed_groups": [],
             }
-        local_conns = self._rendezvous._name_conn_map
+        local_conns = dict(self._rendezvous.snapshot_local_connections())
 
         # Skip duplicate notifications for the same (peer, incarnation).
         if dead_unique_id is not None:
@@ -3012,6 +3091,17 @@ class Worker(metaclass=WorkerMeta):
             return self._rendezvous.create_connection(
                 worker_addresses, name=conn_name, force_recreate=force_recreate
             )
+
+    def abort_peer_connection(self, peer_addr: WorkerAddress, reason: str) -> None:
+        """Abort the local 2-rank peer connection with ``peer_addr`` if one exists."""
+        rendezvous = self._rendezvous
+        if rendezvous is None:
+            return
+        workers = sorted([self._worker_address, peer_addr])
+        conn_name = rendezvous.default_name(workers)
+        conn = rendezvous.get_local_connection(conn_name)
+        if conn is not None:
+            conn.abort_local(reason=reason)
 
     def _get_peer_connection(
         self, peer_addr: WorkerAddress, force_recreate: bool = False

@@ -765,16 +765,10 @@ class Channel:
             if send_work is None or send_work.done():
                 return
             send_work._fail_done(err)
-            collective = worker._collective
-            workers = sorted(
-                [worker.worker_address, channel_addr], key=lambda addr: addr.get_name()
+            worker.abort_peer_connection(
+                channel_addr,
+                reason=f"channel put to {channel_addr.get_name()} failed: {err}",
             )
-            group_name = collective._get_group_name(workers)
-            group = collective._name_group_map.get(group_name)
-            if group is not None:
-                group.abort_local(
-                    reason=f"channel put to {channel_addr.get_name()} failed: {err}"
-                )
 
         work.add_done_callback(_on_put_done)
 

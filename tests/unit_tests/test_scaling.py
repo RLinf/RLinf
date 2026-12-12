@@ -63,6 +63,7 @@ from rlinf.scheduler import (
     WorkerAddress,
 )
 from rlinf.scheduler.connection import ConnectionWorkQueue
+from rlinf.scheduler.worker.worker import _TrackedRLock
 from rlinf.scheduler.worker.worker_group import (
     WorkerGroupFunc,
     WorkerGroupFuncExecutionError,
@@ -2930,7 +2931,7 @@ class TestConnectionRaceGuardsDuringScaling:
     def test_concurrent_death_notification_and_send(self):
         """on_concerned_worker_death and send are serialized via _comm_lock."""
         worker = object.__new__(Worker)
-        worker._comm_lock = threading.RLock()
+        worker._comm_lock = _TrackedRLock()
         worker._death_handler_lock = threading.Lock()
         worker._pending_death_peers = {}
         worker._handled_dead_unique_ids = {}
@@ -2940,6 +2941,7 @@ class TestConnectionRaceGuardsDuringScaling:
         conn._spec = None
         worker._rendezvous = mock.Mock()
         worker._rendezvous._name_conn_map = {"cg-peer": conn}
+        worker._rendezvous.snapshot_local_connections.return_value = [("cg-peer", conn)]
         worker.log_debug = mock.Mock()
         worker.log_info = mock.Mock()
 
@@ -2981,7 +2983,7 @@ class TestConnectionRaceGuardsDuringScaling:
     def test_rebuild_retries_after_failure(self):
         """_run_connection_op_with_retry retries until the op succeeds."""
         worker = object.__new__(Worker)
-        worker._comm_lock = threading.RLock()
+        worker._comm_lock = _TrackedRLock()
         worker._death_handler_lock = threading.Lock()
         worker._pending_death_peers = {}
         worker._worker_manager = None
@@ -3007,7 +3009,7 @@ class TestConnectionRaceGuardsDuringScaling:
     def test_rebuild_waits_for_comm_lock_between_retries(self):
         """Retries wait for the comm lock instead of racing a reset path."""
         worker = object.__new__(Worker)
-        worker._comm_lock = threading.RLock()
+        worker._comm_lock = _TrackedRLock()
         worker._death_handler_lock = threading.Lock()
         worker._pending_death_peers = {}
         worker._worker_manager = None
@@ -3272,6 +3274,7 @@ class TestRendezvousCacheInvalidation:
         """reset_local_connection resets the connection in place and keeps it cached."""
         mock_conn = mock.Mock(spec=Connection)
         rendezvous = object.__new__(ClusterRendezvous)
+        rendezvous._map_lock = threading.RLock()
         rendezvous._name_conn_map = {"cg-test": mock_conn}
         rendezvous._conn_manager = mock.Mock()
 
@@ -3286,6 +3289,7 @@ class TestRendezvousCacheInvalidation:
         conn_b = mock.Mock(spec=Connection)
 
         rendezvous = object.__new__(ClusterRendezvous)
+        rendezvous._map_lock = threading.RLock()
         rendezvous._name_conn_map = {"cg-a": conn_a, "cg-b": conn_b}
         rendezvous._conn_manager = mock.Mock()
 
@@ -3884,6 +3888,7 @@ class TestFailureRecoveryConcurrency:
         conn_manager.get_connection.return_value = stale_spec
 
         rendezvous = object.__new__(ClusterRendezvous)
+        rendezvous._map_lock = threading.RLock()
         rendezvous._name_conn_map = {}
         rendezvous._conn_manager = conn_manager
         rendezvous._worker_manager = worker_manager
@@ -4386,6 +4391,7 @@ class TestMasterPortLifecycleOnFailedInit:
         conn._transport = mock.Mock()
         conn._transport.is_initialized = False
         conn._transport.is_aborted = False
+        conn._transport.is_broken = False
         return conn
 
     @staticmethod
@@ -5400,7 +5406,7 @@ class TestDynamicNodeJoinDiscovery:
     def test_on_concerned_worker_death_returns_removed_groups_dict(self):
         """on_concerned_worker_death must return a summary dict on the reset path."""
         worker = Worker.__new__(Worker)
-        worker._comm_lock = threading.RLock()
+        worker._comm_lock = _TrackedRLock()
         worker._death_handler_lock = threading.Lock()
         worker._pending_death_peers = {}
         worker._handled_dead_unique_ids = {}
@@ -5414,6 +5420,9 @@ class TestDynamicNodeJoinDiscovery:
         )
         worker._rendezvous = mock.MagicMock()
         worker._rendezvous._name_conn_map = {"cg-self-peer": fake_conn}
+        worker._rendezvous.snapshot_local_connections.return_value = [
+            ("cg-self-peer", fake_conn)
+        ]
 
         fake_cm = mock.MagicMock()
         with mock.patch(
@@ -5474,7 +5483,7 @@ class TestDynamicNodeJoinDiscovery:
     def test_check_connection_liveness_resets_on_epoch_advance(self):
         """Alive peer with an advanced connection epoch must still trigger local reset."""
         worker = Worker.__new__(Worker)
-        worker._comm_lock = threading.RLock()
+        worker._comm_lock = _TrackedRLock()
         worker._self_dispatch_lock = threading.Lock()
         worker._self_dispatched_groups = set()
         worker._worker_address = WorkerAddress("self", 0)
@@ -5483,6 +5492,9 @@ class TestDynamicNodeJoinDiscovery:
         fake_conn = mock.MagicMock()
         fake_conn._initialized_epoch = 0
         fake_conn._transport = mock.MagicMock(is_broken=False, is_aborted=False)
+        fake_conn.is_transport_broken.side_effect = lambda: bool(
+            fake_conn._transport.is_broken or fake_conn._transport.is_aborted
+        )
         fake_conn._spec = mock.MagicMock(
             peers=[
                 mock.MagicMock(address=worker._worker_address, unique_id="u-self"),
@@ -5597,6 +5609,7 @@ class TestDynamicNodeJoinDiscovery:
             )
         ]
         rdv = object.__new__(ClusterRendezvous)
+        rdv._map_lock = threading.RLock()
         rdv._name_conn_map = {"cg-close-all": conn}
 
         rdv.close_all_local_connections(peer_dead=True)
@@ -5604,15 +5617,10 @@ class TestDynamicNodeJoinDiscovery:
         assert rdv._name_conn_map == {}
         assert conn._closed is True
         assert all(not t.is_alive() for t in old_threads)
-        # No replacement threads were created.
-        assert [
-            q._thread
-            for q in (
-                *conn._send_work_queues,
-                *conn._recv_work_queues,
-                *conn._collective_work_queues,
-            )
-        ] == old_threads
+        # No replacement queues or threads were created; old queues were released.
+        assert conn._send_work_queues == []
+        assert conn._recv_work_queues == []
+        assert conn._collective_work_queues == []
 
     def test_stale_cached_spec_reresolves_and_reset_gen_fences_init(self):
         """Stale cached specs must re-resolve instead of skipping freshness/epoch checks."""
@@ -5739,7 +5747,7 @@ class TestDynamicNodeJoinDiscovery:
         worker._get_peer_connection(a2)
         assert captured == [[a2, a10]]
 
-        worker._comm_lock = threading.RLock()
+        worker._comm_lock = _TrackedRLock()
         worker._death_handler_lock = threading.Lock()
         worker._pending_death_peers = {}
         worker._worker_manager = None
@@ -5919,10 +5927,11 @@ class TestDynamicNodeJoinDiscovery:
         cm.register_connection(spec_ac)
 
         rdv = object.__new__(ClusterRendezvous)
+        rdv._map_lock = threading.RLock()
         rdv._name_conn_map = {conn_abc.name: conn_abc, conn_ac.name: conn_ac}
 
         worker = Worker.__new__(Worker)
-        worker._comm_lock = threading.RLock()
+        worker._comm_lock = _TrackedRLock()
         worker._death_handler_lock = threading.Lock()
         worker._pending_death_peers = {}
         worker._handled_dead_unique_ids = {}

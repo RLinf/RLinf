@@ -134,6 +134,10 @@ class EnvSession:
         self._closed = False
         self.task: dict[str, Any] = {}
 
+    def _require_open(self) -> None:
+        if self._closed:
+            raise RuntimeError(f"EnvSession {self.session_id!r} has been closed.")
+
     async def reset(
         self,
         *,
@@ -141,6 +145,7 @@ class EnvSession:
         seed: int | None = None,
     ) -> StepResult:
         """Reset the session to an initial state and return the first observation."""
+        self._require_open()
         self._step_count = 0
         if task is not None:
             self.task = dict(task)
@@ -156,6 +161,7 @@ class EnvSession:
 
     async def step(self, action: Any) -> StepResult:
         """Advance the session by one action or command."""
+        self._require_open()
         self._step_count += 1
         if self._step_handler is not None:
             return await self._step_handler(self, action)
@@ -207,6 +213,7 @@ class EnvSession:
         env: dict[str, str] | None = None,
     ) -> ExecResult:
         """Execute a command directly inside the underlying sandbox instance."""
+        self._require_open()
         if self._exec_handler is not None:
             return await self._exec_handler(self, command, timeout_s, cwd, env)
         if self.instance is not None:
@@ -219,6 +226,7 @@ class EnvSession:
 
     async def put_file(self, rel_path: str, content: bytes) -> None:
         """Write raw bytes into the session workspace."""
+        self._require_open()
         if self._put_file_handler is not None:
             await self._put_file_handler(self, rel_path, content)
             return
@@ -231,6 +239,7 @@ class EnvSession:
 
     async def get_file(self, rel_path: str) -> bytes:
         """Read raw bytes from the session workspace."""
+        self._require_open()
         if self._get_file_handler is not None:
             return await self._get_file_handler(self, rel_path)
         if self.instance is not None:
@@ -241,6 +250,7 @@ class EnvSession:
 
     async def list_tools(self) -> list[ToolSchema]:
         """List MCP-compatible tools exposed by this session."""
+        self._require_open()
         if self._tools_handler is not None:
             return await self._tools_handler(self)
         if self.instance is not None or self._exec_handler is not None:
@@ -259,6 +269,7 @@ class EnvSession:
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> ToolResult:
         """Invoke a named MCP tool on this session."""
+        self._require_open()
         if self._tool_call_handler is not None:
             return await self._tool_call_handler(self, name, arguments)
         if name == "exec" and (
@@ -280,6 +291,7 @@ class EnvSession:
 
     async def evaluate(self) -> EvalResult:
         """Run the environment's verifiable end-of-episode evaluator."""
+        self._require_open()
         if self._eval_handler is not None:
             return await self._eval_handler(self)
         return EvalResult(
@@ -288,6 +300,7 @@ class EnvSession:
 
     async def fork(self, n: int) -> list[EnvSession]:
         """Create ``n`` isolated CoW forks of the current session state."""
+        self._require_open()
         if n <= 0:
             raise ValueError(f"Expected fork count n > 0, got {n}.")
         if self._on_fork is None:
@@ -309,8 +322,24 @@ class EnvSession:
         if self._closed:
             return
         self._closed = True
-        if self._on_close is not None:
-            await self._on_close(self)
+        on_close = self._on_close
+        # Detach the underlying instance and all bound handlers BEFORE returning
+        # the instance to the pool so stale references cannot touch recycled sandboxes.
+        self.instance = None
+        self._on_close = None
+        self._on_fork = None
+        self._step_handler = None
+        self._reset_handler = None
+        self._state_handler = None
+        self._exec_handler = None
+        self._put_file_handler = None
+        self._get_file_handler = None
+        self._eval_handler = None
+        self._tools_handler = None
+        self._tool_call_handler = None
+        self._remote_endpoint = None
+        if on_close is not None:
+            await on_close(self)
 
     async def __aenter__(self) -> EnvSession:
         return self
@@ -356,6 +385,7 @@ class SyncEnvSession:
             ready.wait()
             self._loop = new_loop
             self._thread = thread
+        self._closed = False
 
     def _run(self, coro: Awaitable[Any]) -> Any:
         if self._loop.is_running():
@@ -395,15 +425,20 @@ class SyncEnvSession:
         return self._run(self._inner.evaluate())
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         try:
-            self._run(self._inner.close())
+            if not self._loop.is_closed():
+                self._run(self._inner.close())
         finally:
             if self._owns_loop and not self._loop.is_closed():
                 if self._loop.is_running():
                     self._loop.call_soon_threadsafe(self._loop.stop)
                 if self._thread is not None and self._thread.is_alive():
                     self._thread.join(timeout=5.0)
-                self._loop.close()
+                if self._thread is None or not self._thread.is_alive():
+                    self._loop.close()
 
     def __enter__(self) -> SyncEnvSession:
         return self

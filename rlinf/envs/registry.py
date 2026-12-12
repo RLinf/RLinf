@@ -28,6 +28,7 @@ import importlib
 import importlib.metadata
 import json
 import os
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar
@@ -44,6 +45,7 @@ class EnvRegistry:
 
     ENTRY_POINT_GROUP: ClassVar[str] = "rlinf.envs"
 
+    _LOCK: ClassVar[threading.RLock] = threading.RLock()
     _MANIFESTS: ClassVar[dict[str, EnvManifest]] = {}
     _ENTRY_POINTS_LOADED: ClassVar[bool] = False
     _LOADED_EXT_MODULES: ClassVar[set[str]] = set()
@@ -156,47 +158,52 @@ class EnvRegistry:
 
     @classmethod
     def _store(cls, manifest: EnvManifest, *, force: bool) -> None:
-        if manifest.name in cls._MANIFESTS and not force:
-            raise ValueError(
-                f"Environment {manifest.name!r} is already registered; pass "
-                "force=True to override."
-            )
-        cls._MANIFESTS[manifest.name] = manifest
+        with cls._LOCK:
+            if manifest.name in cls._MANIFESTS and not force:
+                raise ValueError(
+                    f"Environment {manifest.name!r} is already registered; pass "
+                    "force=True to override."
+                )
+            cls._MANIFESTS[manifest.name] = manifest
 
     @classmethod
     def unregister(cls, name: str) -> None:
         """Remove a registered environment manifest if present."""
-        cls._MANIFESTS.pop(name, None)
+        with cls._LOCK:
+            cls._MANIFESTS.pop(name, None)
 
     @classmethod
     def load_external(cls) -> None:
         """Load external environment plugins from entry points and ``RLINF_EXT_MODULE``."""
-        if not cls._ENTRY_POINTS_LOADED:
-            cls._ENTRY_POINTS_LOADED = True
-            for ep in importlib.metadata.entry_points(group=cls.ENTRY_POINT_GROUP):
-                try:
-                    loaded = ep.load()
-                    if isinstance(loaded, EnvManifest):
-                        cls.register(loaded, force=True)
-                    elif callable(loaded):
-                        maybe_manifest = loaded()
-                        if isinstance(maybe_manifest, EnvManifest):
-                            cls.register(maybe_manifest, force=True)
-                except Exception as exc:
-                    logger.warning(
-                        "Failed loading rlinf.envs entry point %r: %s", ep.name, exc
-                    )
+        with cls._LOCK:
+            if not cls._ENTRY_POINTS_LOADED:
+                for ep in importlib.metadata.entry_points(group=cls.ENTRY_POINT_GROUP):
+                    try:
+                        loaded = ep.load()
+                        if isinstance(loaded, EnvManifest):
+                            cls.register(loaded, force=True)
+                        elif callable(loaded):
+                            maybe_manifest = loaded()
+                            if isinstance(maybe_manifest, EnvManifest):
+                                cls.register(maybe_manifest, force=True)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed loading rlinf.envs entry point %r: %s", ep.name, exc
+                        )
+                cls._ENTRY_POINTS_LOADED = True
 
-        ext_mod_spec = os.environ.get("RLINF_EXT_MODULE", "").strip()
-        if ext_mod_spec:
-            for mod_name in (m.strip() for m in ext_mod_spec.split(",") if m.strip()):
-                if mod_name in cls._LOADED_EXT_MODULES:
-                    continue
-                mod = importlib.import_module(mod_name)
-                register_fn = getattr(mod, "register", None)
-                if callable(register_fn):
-                    register_fn()
-                cls._LOADED_EXT_MODULES.add(mod_name)
+            ext_mod_spec = os.environ.get("RLINF_EXT_MODULE", "").strip()
+            if ext_mod_spec:
+                for mod_name in (
+                    m.strip() for m in ext_mod_spec.split(",") if m.strip()
+                ):
+                    if mod_name in cls._LOADED_EXT_MODULES:
+                        continue
+                    mod = importlib.import_module(mod_name)
+                    register_fn = getattr(mod, "register", None)
+                    if callable(register_fn):
+                        register_fn()
+                    cls._LOADED_EXT_MODULES.add(mod_name)
 
     @staticmethod
     def _load_dir_manifest(name: str, env_dir: str | Path | None) -> EnvManifest | None:
@@ -243,8 +250,10 @@ class EnvRegistry:
             KeyError: If no environment matches ``name``.
         """
         cls.load_external()
-        if name in cls._MANIFESTS:
-            return cls._MANIFESTS[name]
+        with cls._LOCK:
+            registered = cls._MANIFESTS.get(name)
+        if registered is not None:
+            return registered
 
         from_dir = cls._load_dir_manifest(name, env_dir)
         if from_dir is not None:
@@ -266,7 +275,8 @@ class EnvRegistry:
     def list_envs(cls, *, env_dir: str | Path | None = None) -> list[str]:
         """Return sorted names of all discoverable environments."""
         cls.load_external()
-        names = set(cls._MANIFESTS) | set(cls._BUILTINS)
+        with cls._LOCK:
+            names = set(cls._MANIFESTS) | set(cls._BUILTINS)
         if env_dir is not None:
             registry_file = Path(env_dir) / "registry.json"
             if registry_file.is_file():

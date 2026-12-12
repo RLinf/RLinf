@@ -33,7 +33,6 @@ from rlinf.scheduler import (
     AsyncChannelCommWork,
     AsyncChannelWork,
     AsyncFuncWork,
-    BinaryFrameCodec,
     Channel,
     Cluster,
     Connection,

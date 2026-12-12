@@ -221,6 +221,7 @@ class CPUTensorChannel:
         self._queue: queue.Queue[tuple[Any, Future] | None] | None = None
         self._worker_thread: threading.Thread | None = None
         self._last_future: Future | None = None
+        self._closed = False
 
     def _ensure_worker(self) -> queue.Queue[tuple[Any, Future] | None]:
         if self._queue is None:
@@ -265,6 +266,8 @@ class CPUTensorChannel:
     def _submit_async(self, fn: Any) -> SocketDistWork:
         fut: Future = Future()
         with self._queue_lock:
+            if self._closed:
+                raise RuntimeError(f"CPUTensorChannel {self.group_name} is closed.")
             q = self._ensure_worker()
             self._last_future = fut
             q.put((fn, fut))
@@ -339,6 +342,7 @@ class CPUTensorChannel:
     def close(self) -> None:
         """Stop the optional async worker thread idempotently."""
         with self._queue_lock:
+            self._closed = True
             q = self._queue
             thread = self._worker_thread
             self._queue = None
@@ -425,6 +429,7 @@ class CPUTensorGroup:
         logger: logging.Logger | None = None,
         shm_threshold_bytes: int = DEFAULT_SHM_THRESHOLD_BYTES,
         shm_pool_bytes: int = DEFAULT_SHM_POOL_BYTES,
+        abort_event: threading.Event | None = None,
     ) -> None:
         """Initialize the CPU tensor group and exchange rank endpoints via ``store``."""
         self.rank = rank
@@ -442,6 +447,7 @@ class CPUTensorGroup:
         self._logger = logger or logging.getLogger(__name__)
         self._shm_threshold_bytes = shm_threshold_bytes
         self._shm_pool_bytes = shm_pool_bytes
+        self._abort_event = abort_event
         self._host_id = SocketStreamIO.get_host_id()
         self._closed = False
         self._resources_closed = False
@@ -731,6 +737,24 @@ class CPUTensorGroup:
             )
             t.start()
 
+    def _wait_store_key(self, store: Any, key: str, deadline: float) -> bytes:
+        """Poll ``store.check([key])`` with abort checks before calling ``store.get``."""
+        while True:
+            if self._closed or (
+                self._abort_event is not None and self._abort_event.is_set()
+            ):
+                raise RuntimeError(
+                    f"CPUTensorGroup {self.group_name} aborted while waiting for {key}."
+                )
+            if store.check([key]):
+                return store.get(key)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Timed out waiting for store key {key!r} on CPUTensorGroup {self.group_name}."
+                )
+            time.sleep(min(0.02, remaining))
+
     def _exchange_endpoints(self, store: Any) -> None:
         my_key = f"cpu_ep/{self.group_name}/{self.rank}"
         my_val = json.dumps(
@@ -742,11 +766,12 @@ class CPUTensorGroup:
             }
         )
         store.set(my_key, my_val)
+        deadline = time.monotonic() + max(self._connect_timeout_s, 1.0)
         for r in range(self.world_size):
             if r == self.rank:
                 self._peer_endpoints[r] = json.loads(my_val)
                 continue
-            raw = store.get(f"cpu_ep/{self.group_name}/{r}")
+            raw = self._wait_store_key(store, f"cpu_ep/{self.group_name}/{r}", deadline)
             text = (
                 raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
             )
@@ -754,7 +779,9 @@ class CPUTensorGroup:
         store.set(f"cpu_ep_done/{self.group_name}/{self.rank}", "1")
         for r in range(self.world_size):
             if r != self.rank:
-                store.get(f"cpu_ep_done/{self.group_name}/{r}")
+                self._wait_store_key(
+                    store, f"cpu_ep_done/{self.group_name}/{r}", deadline
+                )
 
     def _get_or_create_shm_pool(self) -> SHMBufferPool:
         with self._shm_lock:
@@ -838,14 +865,16 @@ class CPUTensorGroup:
                 )
                 deadline = time.monotonic() + self._connect_timeout_s
                 last_err: OSError | None = None
-                while time.monotonic() < deadline and not self._closed:
+                while time.monotonic() < deadline and not self._is_aborted():
                     for family, socktype, proto, _, sockaddr in infos:
+                        if self._is_aborted():
+                            break
                         s = socket.socket(family, socktype, proto)
                         try:
                             s.settimeout(
                                 min(
-                                    self._connect_timeout_s,
-                                    max(0.25, deadline - time.monotonic()),
+                                    0.25,
+                                    max(0.05, deadline - time.monotonic()),
                                 )
                             )
                             SocketStreamIO.tune_socket(s)
@@ -860,6 +889,10 @@ class CPUTensorGroup:
                         break
                     time.sleep(0.005)
                 if conn is None:
+                    if self._is_aborted():
+                        raise RuntimeError(
+                            f"CPUTensorGroup {self.group_name} was aborted while connecting to rank {dst_rank}."
+                        )
                     raise RuntimeError(
                         f"Failed to connect CPU channel to rank {dst_rank} "
                         f"({target_ip}:{target_port}): {last_err}"
@@ -882,6 +915,11 @@ class CPUTensorGroup:
                 self._outgoing_conns[key] = conn
             return conn
 
+    def _is_aborted(self) -> bool:
+        return self._closed or (
+            self._abort_event is not None and self._abort_event.is_set()
+        )
+
     def _get_incoming_socket(
         self,
         src_rank: int,
@@ -895,7 +933,7 @@ class CPUTensorGroup:
         deadline = time.monotonic() + wait_limit
         with self._incoming_cond:
             while key not in self._incoming_conns:
-                if self._closed:
+                if self._is_aborted():
                     raise RuntimeError("CPUTensorGroup is closed.")
                 if key in self._failed_incoming:
                     raise ConnectionResetError(
@@ -908,7 +946,8 @@ class CPUTensorGroup:
                         f"Timed out waiting for incoming CPU channel from rank {src_rank} "
                         f"on group {self.group_name}."
                     )
-                self._incoming_cond.wait(timeout=min(remaining, 1.0))
+                poll_s = 0.05 if self._abort_event is not None else 1.0
+                self._incoming_cond.wait(timeout=min(remaining, poll_s))
             return self._incoming_conns[key]
 
     def _evict_outgoing_socket(
@@ -1079,9 +1118,7 @@ class CPUTensorGroup:
                     dtype="u8",
                     shape=(nbytes,),
                 )
-                src_view = pool.get_tensor(ref, copy=False)
-                out[:] = memoryview(src_view.numpy()).cast("B")
-                del src_view
+                pool.copy_into(ref, memoryview(out))
                 SocketStreamIO.send_chunks(sock, [b"\x01"])
                 return out
 
@@ -1154,9 +1191,7 @@ class CPUTensorGroup:
                     dtype="u8",
                     shape=(nbytes,),
                 )
-                src_view = pool.get_tensor(ref, copy=False)
-                dst_owner.copy_(src_view)
-                del src_view
+                pool.copy_into(ref, dst_mv)
                 if not contig_target:
                     with torch.no_grad():
                         tensor.copy_(dst_owner.view(tensor.dtype).reshape(tensor.shape))
@@ -1224,10 +1259,10 @@ class CPUTensorGroup:
 
     def abort(self) -> None:
         """Unblock all pending socket I/O immediately without joining threads."""
-        if self._closed:
-            return
-        self._closed = True
         with self._incoming_cond:
+            if self._closed:
+                return
+            self._closed = True
             self._incoming_cond.notify_all()
             out_conns = list(self._outgoing_conns.values())
             in_conns = list(self._incoming_conns.values())
@@ -1244,9 +1279,10 @@ class CPUTensorGroup:
 
     def close(self) -> None:
         """Close all sockets, worker threads, and shared-memory mappings idempotently."""
-        if self._resources_closed:
-            return
-        self._resources_closed = True
+        with self._lock:
+            if self._resources_closed:
+                return
+            self._resources_closed = True
         self.abort()
 
         for ch in (*self.send_channels, *self.recv_channels, *self.collective_channels):

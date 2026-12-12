@@ -36,27 +36,61 @@ class ConnectionManager(Manager):
         self._master_port_epochs: dict[str, int] = {}
         self._barrier_members: dict[tuple[str, int], set[str]] = {}
         self._http_endpoints: dict[str, str] = {}
+        self._dead_unique_ids: set[str] = set()
 
-    def register_connection(self, spec: ConnectionSpec) -> ConnectionSpec:
+    def _record_dead_unique_id(
+        self,
+        dead_worker_address: WorkerAddress,
+        dead_unique_id: Optional[str],
+    ) -> None:
+        """Record a dead incarnation UID once and emit the corresponding trace."""
+        if dead_unique_id and dead_unique_id not in self._dead_unique_ids:
+            self._dead_unique_ids.add(dead_unique_id)
+            emit_scheduler_trace(
+                "coll_dead_uid_recorded",
+                dead_addr=dead_worker_address.get_name(),
+                dead_unique_id=dead_unique_id,
+            )
+
+    def register_connection(self, spec: ConnectionSpec) -> Optional[ConnectionSpec]:
         """Create or overwrite a :class:`ConnectionSpec` by name with a monotonic epoch.
 
         Overwriting an existing entry whose membership or incarnations changed
         (or that still carries stale barrier state) advances the connection epoch
         and clears all barrier members so in-flight rendezvous retry cleanly.
+        Rejects specs containing an incarnation already marked dead in this manager
+        without disrupting any live replacement registration.
         """
         name = spec.name
         existing = self._name_spec_map.get(name)
+        for peer in spec.peers:
+            if peer.unique_id and peer.unique_id in self._dead_unique_ids:
+                if existing is not None and any(
+                    p.unique_id == peer.unique_id for p in existing.peers
+                ):
+                    self.unregister_connection(name)
+                emit_scheduler_trace(
+                    "coll_group_register_rejected",
+                    pg_name=name,
+                    dead_unique_id=peer.unique_id,
+                    member_name=peer.name,
+                )
+                return None
         current_epoch = self._epochs.setdefault(name, 0)
         has_stale_barrier = (name, current_epoch) in self._barrier_members
-        self._name_spec_map[name] = spec
         if (
             existing is None
             or not spec.same_configuration(existing)
             or has_stale_barrier
         ):
+            self._name_spec_map[name] = spec
             current_epoch = self.advance_connection_epoch(name)
-        elif spec.master_port is None:
-            self._master_port_epochs.pop(name, None)
+        else:
+            # Preserve an already-published master port for the unchanged live epoch
+            # when a peer re-registers the identical configuration with master_port=None.
+            if spec.master_port is None and existing.master_port is not None:
+                spec = dataclasses.replace(spec, master_port=existing.master_port)
+            self._name_spec_map[name] = spec
         spec.epoch = current_epoch
         emit_scheduler_trace(
             "coll_group_register",
@@ -141,6 +175,7 @@ class ConnectionManager(Manager):
         Avoids the TOCTOU race where a replacement worker has already registered
         a fresh :class:`ConnectionSpec` under the same name.
         """
+        self._record_dead_unique_id(dead_worker_address, dead_unique_id)
         spec = self._name_spec_map.get(name)
         if spec is None:
             return False
@@ -183,6 +218,7 @@ class ConnectionManager(Manager):
         dead_unique_id: Optional[str] = None,
     ) -> int:
         """Atomically unregister all connections referencing a dead worker incarnation."""
+        self._record_dead_unique_id(dead_worker_address, dead_unique_id)
         removed = 0
         for name in list(self._name_spec_map.keys()):
             if dead_unique_id is not None:

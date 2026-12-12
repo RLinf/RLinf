@@ -34,13 +34,20 @@ from .connection import Connection, ConnectionWorkQueue
 from .spec import ConnectionOptions, ConnectionSpec, PeerSpec
 
 if TYPE_CHECKING:
-    from .http import HTTPClient, HTTPServer, TransportMode, WebSocketBinaryStream
+    from .http import (
+        HTTPClient,
+        HTTPServer,
+        RPCError,
+        TransportMode,
+        WebSocketBinaryStream,
+    )
     from .rendezvous import ClusterRendezvous
 
 _LAZY_EXPORTS: dict[str, str] = {
     "ClusterRendezvous": ".rendezvous",
     "HTTPClient": ".http",
     "HTTPServer": ".http",
+    "RPCError": ".http",
     "TransportMode": ".http",
     "WebSocketBinaryStream": ".http",
 }
@@ -63,6 +70,7 @@ __all__ = [
     "HTTPServer",
     "PeerCommunicationError",
     "PeerSpec",
+    "RPCError",
     "TransportMode",
     "WebSocketBinaryStream",
 ]

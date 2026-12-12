@@ -173,10 +173,25 @@ class SchedulerSpec:
         self.cmd_min_valid_gen: dict[str, int] = {}
         self.cmd_pending_reqs: dict[str, set[str]] = {}
 
-        self.ch_min_valid_gen: dict[tuple[str, str], int] = {}
+        self.ch_min_valid_gen: dict[tuple[str, Any, str], int] = {}
 
         self.coll_epoch: dict[str, int] = {}
+        self.coll_registered: set[str] = set()
         self.coll_port_by_epoch: dict[str, tuple[int, int]] = {}
+        self.cm_dead_uids: set[str] = set()
+        self.pg_shut_down: set[tuple[Any, str, str]] = set()
+
+        self.tr_initialized: set[tuple[Any, str]] = set()
+        self.tr_aborted: set[tuple[Any, str]] = set()
+        self.tr_shutdown: set[tuple[Any, str]] = set()
+
+        self.http_open_conns: dict[tuple[Any, str], set[str]] = {}
+        self.http_closed_conns: dict[tuple[Any, str], set[str]] = {}
+        self.http_open_ws: dict[tuple[Any, str], set[str]] = {}
+        self.http_closed_ws: dict[tuple[Any, str], set[str]] = {}
+        self.http_closed_servers: set[tuple[Any, str]] = set()
+        self.http_open_clients: set[tuple[Any, str]] = set()
+        self.http_closed_clients: set[tuple[Any, str]] = set()
 
         self.seen_ray_rank: dict[str, int] = {}
         self.seen_ray_hw: dict[str, list[int]] = {}
@@ -231,6 +246,9 @@ class SchedulerSpec:
                 )
             self.wm_slot_gen[addr] = max(prev_gen, gen)
             self.wm_min_valid_gen[addr] = max(min_gen, gen)
+        prev_active_uid = self.wm_active_uid.get(addr)
+        if prev_active_uid is not None and prev_active_uid != uid:
+            self.wm_dead_uids.add(prev_active_uid)
         self.wm_active_uid[addr] = uid
         self.wm_seen_uids.setdefault(addr, set()).add(uid)
 
@@ -267,6 +285,30 @@ class SchedulerSpec:
                     rec,
                 )
 
+    def _on_worker_update_rejected(self, idx: int, rec: dict[str, Any]) -> None:
+        addr = rec.get("addr")
+        uid = rec.get("unique_id")
+        gen = rec.get("generation")
+        if addr is None:
+            return
+        active_uid = self.wm_active_uid.get(addr)
+        active_gen = self.wm_slot_gen.get(addr)
+        uid_matches = active_uid is not None and uid == active_uid
+        gen_matches = (
+            not isinstance(gen, int)
+            or gen <= 0
+            or active_gen is None
+            or gen == active_gen
+        )
+        if uid_matches and gen_matches:
+            self._fail(
+                "T1",
+                idx,
+                f"WorkerManager falsely rejected update_worker_info for live "
+                f"incarnation {uid} (gen={gen}) at {addr}.",
+                rec,
+            )
+
     def _on_worker_unregister(self, idx: int, rec: dict[str, Any]) -> None:
         del idx
         addr = rec.get("addr")
@@ -297,18 +339,42 @@ class SchedulerSpec:
         gen = rec.get("generation")
         if addr is None:
             return
+        prev_uid = self.cmd_active_uid.get(addr)
+        prev_gen = self.cmd_active_gen.get(addr)
         if isinstance(gen, int) and gen > 0:
             min_gen = self.cmd_min_valid_gen.get(addr, 0)
-            if gen < min_gen:
+            if gen < min_gen or (
+                prev_uid is not None
+                and uid is not None
+                and uid != prev_uid
+                and prev_gen is not None
+                and gen <= prev_gen
+            ):
                 self._fail(
                     "GEN-2",
                     idx,
                     f"CommandManager accepted out-of-order generation {gen} at {addr} "
-                    f"(min_valid={min_gen}).",
+                    f"(prev_gen={prev_gen}, min_valid={min_gen}).",
                     rec,
                 )
             self.cmd_active_gen[addr] = max(self.cmd_active_gen.get(addr, 0), gen)
             self.cmd_min_valid_gen[addr] = max(min_gen, gen)
+        superseded = (prev_uid is not None and uid is not None and uid != prev_uid) or (
+            prev_gen is not None and isinstance(gen, int) and gen > 0 and gen > prev_gen
+        )
+        if superseded:
+            pending = self.cmd_pending_reqs.get(addr, set())
+            if pending:
+                self._fail(
+                    "T2",
+                    idx,
+                    f"CommandManager supersede of {addr} left unresolved pending "
+                    f"command requests: {sorted(pending)}.",
+                    rec,
+                )
+            self.cmd_pending_reqs.pop(addr, None)
+            if prev_uid is not None and prev_uid != uid:
+                self.cmd_dead_uids.add(prev_uid)
         if uid is None:
             return
         if uid in self.cmd_dead_uids:
@@ -319,6 +385,48 @@ class SchedulerSpec:
                 rec,
             )
         self.cmd_active_uid[addr] = uid
+
+    def _on_cmd_register_rejected(self, idx: int, rec: dict[str, Any]) -> None:
+        addr = rec.get("addr")
+        gen = rec.get("generation")
+        if addr is None or not isinstance(gen, int) or gen <= 0:
+            return
+        min_gen = self.cmd_min_valid_gen.get(addr, 0)
+        if gen >= min_gen:
+            self._fail(
+                "GEN-2",
+                idx,
+                f"CommandManager falsely rejected valid registration gen={gen} "
+                f"at {addr} (min_valid={min_gen}).",
+                rec,
+            )
+
+    def _on_cmd_rejected(self, idx: int, rec: dict[str, Any]) -> None:
+        addr = rec.get("addr")
+        target_uid = rec.get("target_unique_id")
+        target_gen = rec.get("target_generation")
+        if addr is None:
+            return
+        active_uid = self.cmd_active_uid.get(addr)
+        active_gen = self.cmd_active_gen.get(addr)
+        min_gen = self.cmd_min_valid_gen.get(addr, 0)
+        if active_uid is None:
+            return
+        uid_ok = target_uid is None or target_uid == active_uid
+        gen_ok = target_gen is None or (
+            isinstance(target_gen, int)
+            and active_gen is not None
+            and target_gen >= min_gen
+            and target_gen == active_gen
+        )
+        if uid_ok and gen_ok:
+            self._fail(
+                "T2",
+                idx,
+                f"CommandManager falsely rejected command for live incarnation "
+                f"{active_uid} (gen={active_gen}) at {addr}.",
+                rec,
+            )
 
     def _on_cmd_enqueued(self, idx: int, rec: dict[str, Any]) -> None:
         addr = rec.get("addr")
@@ -335,25 +443,23 @@ class SchedulerSpec:
                     rec,
                 )
             active = self.cmd_active_uid.get(addr)
-            if active is not None and active != target_uid:
+            if active is None or active != target_uid:
                 self._fail(
                     "T2",
                     idx,
-                    f"Command {req_id} enqueued for stale incarnation {target_uid} "
-                    f"at {addr} (active={active}).",
+                    f"Command {req_id} enqueued for stale or unregistered incarnation "
+                    f"{target_uid} at {addr} (active={active}).",
                     rec,
                 )
         if addr is not None and isinstance(target_gen, int):
             min_gen = self.cmd_min_valid_gen.get(addr, 0)
             active_gen = self.cmd_active_gen.get(addr)
-            if target_gen < min_gen or (
-                active_gen is not None and active_gen != target_gen
-            ):
+            if target_gen < min_gen or active_gen is None or active_gen != target_gen:
                 self._fail(
                     "GEN-2",
                     idx,
-                    f"Command {req_id} enqueued for stale generation {target_gen} "
-                    f"at {addr} (active={active_gen}, min_valid={min_gen}).",
+                    f"Command {req_id} enqueued for stale or unregistered generation "
+                    f"{target_gen} at {addr} (active={active_gen}, min_valid={min_gen}).",
                     rec,
                 )
         if addr is not None and not no_return and req_id is not None:
@@ -417,14 +523,54 @@ class SchedulerSpec:
             self.cmd_dead_uids.add(uid)
             if self.cmd_active_uid.get(addr) == uid:
                 self.cmd_active_uid.pop(addr, None)
+        else:
+            prev_uid = self.cmd_active_uid.pop(addr, None)
+            if prev_uid is not None:
+                self.cmd_dead_uids.add(prev_uid)
 
     # --- Protocol refinement actions: T3 (ConnectionManager) ---
+
+    def _on_coll_dead_uid_recorded(self, idx: int, rec: dict[str, Any]) -> None:
+        del idx
+        dead_uid = rec.get("dead_unique_id")
+        if dead_uid:
+            self.cm_dead_uids.add(dead_uid)
+
+    def _on_coll_group_register_rejected(self, idx: int, rec: dict[str, Any]) -> None:
+        pg_name = rec.get("pg_name")
+        dead_uid = rec.get("dead_unique_id")
+        if not dead_uid:
+            return
+        if dead_uid not in self.cm_dead_uids and dead_uid not in self.wm_dead_uids:
+            self._fail(
+                "T3",
+                idx,
+                f"ConnectionManager falsely rejected group {pg_name} for live "
+                f"incarnation {dead_uid}.",
+                rec,
+            )
+        self.cm_dead_uids.add(dead_uid)
 
     def _on_coll_group_register(self, idx: int, rec: dict[str, Any]) -> None:
         pg_name = rec.get("pg_name")
         epoch = rec.get("epoch")
         if pg_name is None or epoch is None:
             return
+        for member in rec.get("members") or []:
+            if isinstance(member, (list, tuple)) and len(member) >= 2:
+                m_uid = member[1]
+            elif isinstance(member, dict):
+                m_uid = member.get("unique_id")
+            else:
+                m_uid = None
+            if m_uid is not None and m_uid in self.cm_dead_uids:
+                self._fail(
+                    "T3",
+                    idx,
+                    f"Collective group {pg_name} registered member {m_uid} already "
+                    f"marked dead in ConnectionManager.",
+                    rec,
+                )
         prev = self.coll_epoch.get(pg_name)
         if prev is not None and epoch < prev:
             self._fail(
@@ -436,6 +582,7 @@ class SchedulerSpec:
         if prev is not None and epoch != prev:
             self.coll_port_by_epoch.pop(pg_name, None)
         self.coll_epoch[pg_name] = epoch
+        self.coll_registered.add(pg_name)
 
     def _on_coll_epoch_strict_advance(self, idx: int, rec: dict[str, Any]) -> None:
         pg_name = rec.get("pg_name")
@@ -453,6 +600,8 @@ class SchedulerSpec:
             )
         self.coll_epoch[pg_name] = new_epoch
         self.coll_port_by_epoch.pop(pg_name, None)
+        if rec.get("event") == "coll_group_unregister":
+            self.coll_registered.discard(pg_name)
 
     def _on_coll_port_set(self, idx: int, rec: dict[str, Any]) -> None:
         pg_name = rec.get("pg_name")
@@ -461,7 +610,14 @@ class SchedulerSpec:
         if pg_name is None or epoch is None:
             return
         active_epoch = self.coll_epoch.get(pg_name, 0)
-        if epoch != active_epoch:
+        if pg_name not in self.coll_registered:
+            self._fail(
+                "T3",
+                idx,
+                f"Master port set for unregistered group {pg_name} at epoch {epoch}.",
+                rec,
+            )
+        elif epoch != active_epoch:
             self._fail(
                 "T3",
                 idx,
@@ -471,6 +627,20 @@ class SchedulerSpec:
             )
         elif port is not None:
             self.coll_port_by_epoch[pg_name] = (epoch, port)
+
+    def _on_coll_port_rejected(self, idx: int, rec: dict[str, Any]) -> None:
+        pg_name = rec.get("pg_name")
+        epoch = rec.get("epoch")
+        if pg_name is None or epoch is None:
+            return
+        if pg_name in self.coll_registered and epoch == self.coll_epoch.get(pg_name):
+            self._fail(
+                "T3",
+                idx,
+                f"ConnectionManager falsely rejected master port for registered "
+                f"group {pg_name} at active epoch {epoch}.",
+                rec,
+            )
 
     # --- Protocol refinement actions: T4 / FT-1..FT-3 (Connection) ---
 
@@ -487,7 +657,17 @@ class SchedulerSpec:
         link.aborted_pending_reset = False
 
     def _on_pg_init_complete(self, idx: int, rec: dict[str, Any]) -> None:
-        key = (rec.get("worker_addr", ""), rec.get("pg_name", ""))
+        pid = rec.get("pid")
+        worker_addr = rec.get("worker_addr", "")
+        pg_name = rec.get("pg_name", "")
+        if (pid, worker_addr, pg_name) in self.pg_shut_down:
+            self._fail(
+                "CO-2",
+                idx,
+                f"Worker {worker_addr} initialized PG {pg_name} after pg_shutdown_complete.",
+                rec,
+            )
+        key = (worker_addr, pg_name)
         epoch = rec.get("epoch")
         link = self.links.setdefault(key, LinkState())
         if link.aborted_pending_reset:
@@ -712,6 +892,28 @@ class SchedulerSpec:
                 "AR-4",
                 idx,
                 f"Group {group_name} shut down with leaked pending_recovery_ranks={pending}.",
+                rec,
+            )
+        active_rec = sorted(
+            rank for g, rank in self.recovering_slots if g == group_name
+        )
+        if active_rec:
+            self._fail(
+                "AR-2",
+                idx,
+                f"Group {group_name} shut down with active recovering ranks={active_rec}.",
+                rec,
+            )
+        active_scaling = sorted(
+            rank
+            for g, rank in (self.scaling_down_slots | self.scaling_up_slots)
+            if g == group_name
+        )
+        if active_scaling:
+            self._fail(
+                "T5",
+                idx,
+                f"Group {group_name} shut down with active scaling ranks={active_scaling}.",
                 rec,
             )
 
@@ -968,17 +1170,32 @@ class SchedulerSpec:
         comm_id = rec.get("comm_id")
         if comm_id is None:
             return
+        if (pid, worker_addr, pg_name) in self.pg_shut_down:
+            self._fail(
+                "CO-2",
+                idx,
+                f"Enqueued async work {direction}:{comm_id} on {worker_addr}/{pg_name} after pg_shutdown_complete.",
+                rec,
+            )
+        cid = int(comm_id)
         key = (pid, worker_addr, pg_name, direction)
         inflight = self.wq_inflight.setdefault(key, set())
         settled = self.wq_settled.setdefault(key, set())
-        if comm_id in settled:
+        if cid in settled:
             self._fail(
                 "CO-1",
                 idx,
-                f"Re-enqueued already-settled async work {direction}:{comm_id} on {worker_addr}/{pg_name}.",
+                f"Re-enqueued already-settled async work {direction}:{cid} on {worker_addr}/{pg_name}.",
                 rec,
             )
-        inflight.add(int(comm_id))
+        if cid in inflight:
+            self._fail(
+                "CO-1",
+                idx,
+                f"Duplicate active enqueue for async work {direction}:{cid} on {worker_addr}/{pg_name}.",
+                rec,
+            )
+        inflight.add(cid)
 
     def _on_wq_requeue(self, idx: int, rec: dict[str, Any]) -> None:
         pid = rec.get("pid")
@@ -988,6 +1205,13 @@ class SchedulerSpec:
         comm_ids = [int(c) for c in (rec.get("comm_ids") or [])]
         if not comm_ids:
             return
+        if (pid, worker_addr, pg_name) in self.pg_shut_down:
+            self._fail(
+                "CO-2",
+                idx,
+                f"Requeued async work {direction}:{comm_ids} on {worker_addr}/{pg_name} after pg_shutdown_complete.",
+                rec,
+            )
         if comm_ids != sorted(set(comm_ids)):
             self._fail(
                 "CO-1",
@@ -1034,6 +1258,13 @@ class SchedulerSpec:
                 f"Async work {direction}:{cid} settled twice on {worker_addr}/{pg_name}.",
                 rec,
             )
+        elif cid not in inflight:
+            self._fail(
+                "CO-2",
+                idx,
+                f"Settled un-enqueued async work {direction}:{cid} on {worker_addr}/{pg_name}.",
+                rec,
+            )
         inflight.discard(cid)
         settled.add(cid)
 
@@ -1041,6 +1272,7 @@ class SchedulerSpec:
         pid = rec.get("pid")
         worker_addr = rec.get("worker_addr", "")
         pg_name = rec.get("pg_name", "")
+        self.pg_shut_down.add((pid, worker_addr, pg_name))
         for (rec_pid, w_addr, pg, direction), inflight in list(
             self.wq_inflight.items()
         ):
@@ -1120,12 +1352,16 @@ class SchedulerSpec:
         ch_name = rec.get("channel_name")
         if ch_name is None:
             return
-        recovering = list(rec.get("recovering_ranks") or [])
-        if recovering:
+        reported = list(rec.get("recovering_ranks") or [])
+        tracked = sorted(
+            rank for name, rank in self.ch_recovering_ranks if name == ch_name
+        )
+        active = sorted(set(reported) | set(tracked))
+        if active:
             self._fail(
                 "CH-1",
                 idx,
-                f"Channel {ch_name} closed while ranks {recovering} were still recovering.",
+                f"Channel {ch_name} closed while ranks {active} were still recovering.",
                 rec,
             )
         self.ch_closed_names.add(ch_name)
@@ -1190,7 +1426,7 @@ class SchedulerSpec:
         new_min = rec.get("min_valid_generation")
         if channel_name is None or sender_addr is None or not isinstance(new_min, int):
             return
-        key = (channel_name, sender_addr)
+        key = (channel_name, rec.get("channel_rank"), sender_addr)
         prev = self.ch_min_valid_gen.get(key, 0)
         if new_min < prev:
             self._fail(
@@ -1208,7 +1444,7 @@ class SchedulerSpec:
         gen = rec.get("sender_generation")
         if channel_name is None or sender_addr is None or not isinstance(gen, int):
             return
-        key = (channel_name, sender_addr)
+        key = (channel_name, rec.get("channel_rank"), sender_addr)
         min_valid = self.ch_min_valid_gen.get(key, 0)
         if gen < min_valid:
             self._fail(
@@ -1233,35 +1469,226 @@ class SchedulerSpec:
             or not isinstance(min_valid, int)
         ):
             return
-        if gen >= min_valid:
+        key = (channel_name, rec.get("channel_rank"), sender_addr)
+        tracked_min = self.ch_min_valid_gen.get(key, 0)
+        if gen >= min_valid or gen >= tracked_min or min_valid > tracked_min:
             self._fail(
                 "GEN-3",
                 idx,
-                f"Channel {channel_name} rejected non-stale put from {sender_addr} "
-                f"(gen={gen} >= min_valid={min_valid}).",
+                f"Channel {channel_name} rejected non-stale or unfenced put from "
+                f"{sender_addr} (gen={gen}, reported_min={min_valid}, tracked_min={tracked_min}).",
                 rec,
             )
+
+    # --- Transport & HTTP gateway invariants: TR-1, HTTP-1 ---
+
+    def _on_tr_init(self, idx: int, rec: dict[str, Any]) -> None:
+        tid = rec.get("transport_id")
+        if tid is None:
+            return
+        key = (rec.get("pid"), tid)
+        if key in self.tr_aborted or key in self.tr_shutdown:
+            self._fail(
+                "TR-1",
+                idx,
+                f"Transport {tid} completed init after abort or shutdown.",
+                rec,
+            )
+        elif key in self.tr_initialized:
+            self._fail(
+                "TR-1",
+                idx,
+                f"Transport {tid} initialized more than once.",
+                rec,
+            )
+        self.tr_initialized.add(key)
+
+    def _on_tr_abort(self, idx: int, rec: dict[str, Any]) -> None:
+        del idx
+        tid = rec.get("transport_id")
+        if tid is not None:
+            self.tr_aborted.add((rec.get("pid"), tid))
+
+    def _on_tr_shutdown(self, idx: int, rec: dict[str, Any]) -> None:
+        del idx
+        tid = rec.get("transport_id")
+        if tid is not None:
+            key = (rec.get("pid"), tid)
+            self.tr_aborted.add(key)
+            self.tr_shutdown.add(key)
+
+    def _on_http_conn_open(self, idx: int, rec: dict[str, Any]) -> None:
+        sid = rec.get("server_id")
+        cid = rec.get("conn_id")
+        if sid is None or cid is None:
+            return
+        key = (rec.get("pid"), sid)
+        if key in self.http_closed_servers:
+            self._fail(
+                "HTTP-1",
+                idx,
+                f"HTTPServer {sid} opened connection {cid} after http_server_close.",
+                rec,
+            )
+        open_set = self.http_open_conns.setdefault(key, set())
+        closed_set = self.http_closed_conns.setdefault(key, set())
+        if cid in open_set or cid in closed_set:
+            self._fail(
+                "HTTP-1",
+                idx,
+                f"HTTPServer {sid} reused or duplicated connection id {cid}.",
+                rec,
+            )
+        open_set.add(cid)
+
+    def _on_http_conn_close(self, idx: int, rec: dict[str, Any]) -> None:
+        sid = rec.get("server_id")
+        cid = rec.get("conn_id")
+        if sid is None or cid is None:
+            return
+        key = (rec.get("pid"), sid)
+        open_set = self.http_open_conns.setdefault(key, set())
+        closed_set = self.http_closed_conns.setdefault(key, set())
+        if cid not in open_set:
+            self._fail(
+                "HTTP-1",
+                idx,
+                f"HTTPServer {sid} closed unknown or already-closed connection {cid}.",
+                rec,
+            )
+        open_set.discard(cid)
+        closed_set.add(cid)
+
+    def _on_http_ws_open(self, idx: int, rec: dict[str, Any]) -> None:
+        sid = rec.get("server_id")
+        ws_id = rec.get("ws_id")
+        if sid is None or ws_id is None:
+            return
+        key = (rec.get("pid"), sid)
+        if key in self.http_closed_servers:
+            self._fail(
+                "HTTP-1",
+                idx,
+                f"HTTPServer {sid} opened WebSocket {ws_id} after http_server_close.",
+                rec,
+            )
+        open_set = self.http_open_ws.setdefault(key, set())
+        closed_set = self.http_closed_ws.setdefault(key, set())
+        if ws_id in open_set or ws_id in closed_set:
+            self._fail(
+                "HTTP-1",
+                idx,
+                f"HTTPServer {sid} reused or duplicated WebSocket id {ws_id}.",
+                rec,
+            )
+        open_set.add(ws_id)
+
+    def _on_http_ws_close(self, idx: int, rec: dict[str, Any]) -> None:
+        sid = rec.get("server_id")
+        ws_id = rec.get("ws_id")
+        if sid is None or ws_id is None:
+            return
+        key = (rec.get("pid"), sid)
+        open_set = self.http_open_ws.setdefault(key, set())
+        closed_set = self.http_closed_ws.setdefault(key, set())
+        if ws_id not in open_set:
+            self._fail(
+                "HTTP-1",
+                idx,
+                f"HTTPServer {sid} closed unknown or already-closed WebSocket {ws_id}.",
+                rec,
+            )
+        open_set.discard(ws_id)
+        closed_set.add(ws_id)
+
+    def _on_http_client_open(self, idx: int, rec: dict[str, Any]) -> None:
+        cid = rec.get("client_id")
+        if cid is None:
+            return
+        key = (rec.get("pid"), cid)
+        if key in self.http_open_clients or key in self.http_closed_clients:
+            self._fail(
+                "HTTP-1",
+                idx,
+                f"HTTPClient {cid} opened more than once.",
+                rec,
+            )
+        self.http_open_clients.add(key)
+
+    def _on_http_client_close(self, idx: int, rec: dict[str, Any]) -> None:
+        cid = rec.get("client_id")
+        if cid is None:
+            return
+        key = (rec.get("pid"), cid)
+        if key not in self.http_open_clients:
+            self._fail(
+                "HTTP-1",
+                idx,
+                f"HTTPClient {cid} closed without matching open or closed twice.",
+                rec,
+            )
+        self.http_open_clients.discard(key)
+        self.http_closed_clients.add(key)
+
+    def _on_http_server_close(self, idx: int, rec: dict[str, Any]) -> None:
+        sid = rec.get("server_id")
+        if sid is None:
+            return
+        key = (rec.get("pid"), sid)
+        leaked = sorted(self.http_open_conns.get(key, set()))
+        if leaked:
+            self._fail(
+                "HTTP-1",
+                idx,
+                f"HTTPServer {sid} closed with leaked active connection(s): {leaked}.",
+                rec,
+            )
+        leaked_ws = sorted(self.http_open_ws.get(key, set()))
+        if leaked_ws:
+            self._fail(
+                "HTTP-1",
+                idx,
+                f"HTTPServer {sid} closed with leaked active WebSocket(s): {leaked_ws}.",
+                rec,
+            )
+        self.http_closed_servers.add(key)
 
     _EVENT_HANDLERS: dict[
         str, Callable[["SchedulerSpec", int, dict[str, Any]], None]
     ] = {
         "worker_register": _on_worker_register,
         "worker_update_accepted": _on_worker_update_accepted,
+        "worker_update_rejected": _on_worker_update_rejected,
         "worker_unregister": _on_worker_unregister,
         "cmd_register_worker": _on_cmd_register_worker,
+        "cmd_register_rejected": _on_cmd_register_rejected,
         "cmd_enqueued": _on_cmd_enqueued,
+        "cmd_rejected": _on_cmd_rejected,
         "cmd_response": _on_cmd_response,
         "cmd_cleanup": _on_cmd_cleanup,
         "cmd_failed_on_unregister": _on_cmd_failed_on_unregister,
         "cmd_unregister_worker": _on_cmd_unregister_worker,
         "coll_group_register": _on_coll_group_register,
+        "coll_group_register_rejected": _on_coll_group_register_rejected,
+        "coll_dead_uid_recorded": _on_coll_dead_uid_recorded,
         "coll_group_unregister": _on_coll_epoch_strict_advance,
         "coll_epoch_advance": _on_coll_epoch_strict_advance,
         "coll_port_set": _on_coll_port_set,
+        "coll_port_rejected": _on_coll_port_rejected,
         "pg_oob_abort": _on_pg_oob_abort,
         "pg_reset_complete": _on_pg_reset_complete,
         "pg_init_complete": _on_pg_init_complete,
         "pg_shutdown_complete": _on_pg_shutdown_complete,
+        "tr_init": _on_tr_init,
+        "tr_abort": _on_tr_abort,
+        "tr_shutdown": _on_tr_shutdown,
+        "http_conn_open": _on_http_conn_open,
+        "http_conn_close": _on_http_conn_close,
+        "http_ws_open": _on_http_ws_open,
+        "http_ws_close": _on_http_ws_close,
+        "http_client_open": _on_http_client_open,
+        "http_client_close": _on_http_client_close,
+        "http_server_close": _on_http_server_close,
         "scale_down_start": _on_scale_down_start,
         "scale_down_end": _on_scale_down_end,
         "scale_down_rollback": _on_scale_down_rollback,
@@ -1338,8 +1765,8 @@ class SchedulerSpec:
             self.raise_if_violated()
         return len(new_records)
 
-    def assert_shutdown_quiescent(self) -> None:
-        """Assert that every tracked call on a shut-down group has completed."""
+    def assert_shutdown_quiescent(self, *, check_all_closed: bool = False) -> None:
+        """Assert that shut-down groups, channels, PGs, and HTTP servers have no leaks."""
         dangling = [
             (call_id, call.group_name)
             for call_id, call in self.ar_calls.items()
@@ -1350,6 +1777,74 @@ class SchedulerSpec:
                 f"Scheduler spec quiescence violated: {len(dangling)} call(s) "
                 f"never terminated after group_shutdown: {dangling[:5]}"
             )
+        dangling_recovery = [
+            slot for slot in self.recovering_slots if slot[0] in self.shutdown_groups
+        ]
+        if dangling_recovery:
+            raise SpecViolationError(
+                f"Scheduler spec quiescence violated: recovering slot(s) left active "
+                f"after group_shutdown: {dangling_recovery[:5]}"
+            )
+        dangling_scaling = [
+            slot
+            for slot in (self.scaling_down_slots | self.scaling_up_slots)
+            if slot[0] in self.shutdown_groups
+        ]
+        if dangling_scaling:
+            raise SpecViolationError(
+                f"Scheduler spec quiescence violated: scaling slot(s) left active "
+                f"after group_shutdown: {dangling_scaling[:5]}"
+            )
+        dangling_wq = [
+            (k, sorted(v))
+            for k, v in self.wq_inflight.items()
+            if v and (k[0], k[1], k[2]) in self.pg_shut_down
+        ]
+        if dangling_wq:
+            raise SpecViolationError(
+                f"Scheduler spec quiescence violated: inflight async work(s) left "
+                f"after pg_shutdown_complete: {dangling_wq[:5]}"
+            )
+        dangling_ch_rec = [
+            slot for slot in self.ch_recovering_ranks if slot[0] in self.ch_closed_names
+        ]
+        if dangling_ch_rec:
+            raise SpecViolationError(
+                f"Scheduler spec quiescence violated: channel recovery slot(s) left "
+                f"active after ch_close: {dangling_ch_rec[:5]}"
+            )
+        leaked_http = {
+            sid: sorted(conns)
+            for sid, conns in self.http_open_conns.items()
+            if sid in self.http_closed_servers and conns
+        }
+        if leaked_http:
+            raise SpecViolationError(
+                f"Scheduler spec quiescence violated: open HTTP connection(s) left "
+                f"after http_server_close: {leaked_http}"
+            )
+        leaked_ws = {
+            sid: sorted(wss)
+            for sid, wss in self.http_open_ws.items()
+            if sid in self.http_closed_servers and wss
+        }
+        if leaked_ws:
+            raise SpecViolationError(
+                f"Scheduler spec quiescence violated: open WebSocket(s) left "
+                f"after http_server_close: {leaked_ws}"
+            )
+        if check_all_closed:
+            leaked_tr = sorted(self.tr_initialized - self.tr_shutdown)
+            if leaked_tr:
+                raise SpecViolationError(
+                    f"Scheduler spec quiescence violated: transport(s) never shut down: "
+                    f"{leaked_tr[:5]}"
+                )
+            if self.http_open_clients:
+                raise SpecViolationError(
+                    f"Scheduler spec quiescence violated: HTTPClient(s) never closed: "
+                    f"{sorted(self.http_open_clients)[:5]}"
+                )
 
     def raise_if_violated(self) -> None:
         """Raise ``SpecViolationError`` if any invariant violation was recorded."""
@@ -1368,6 +1863,7 @@ def validate_scheduler_trace(
     trace: str | Iterable[dict[str, Any]],
     *,
     raise_on_error: bool = True,
+    check_quiescence: bool = True,
 ) -> list[SpecViolation]:
     """Validate a scheduler trace against ``SchedulerSpec``.
 
@@ -1376,6 +1872,8 @@ def validate_scheduler_trace(
             an iterable of already-loaded trace records.
         raise_on_error (bool): When True, raise ``SpecViolationError`` if any
             violation is found.
+        check_quiescence (bool): When True and ``raise_on_error`` is True,
+            also assert shutdown quiescence after replaying the trace.
 
     Returns:
         list[SpecViolation]: Detected invariant violations (empty when valid).
@@ -1386,4 +1884,6 @@ def validate_scheduler_trace(
         spec.step(rec, index=idx)
     if raise_on_error:
         spec.raise_if_violated()
+        if check_quiescence:
+            spec.assert_shutdown_quiescent()
     return spec.violations

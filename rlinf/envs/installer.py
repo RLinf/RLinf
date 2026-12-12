@@ -22,6 +22,7 @@ variables. Designed to plug directly into the unified ``rlinf`` CLI.
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import os
 import platform
@@ -29,6 +30,8 @@ import shutil
 import subprocess
 import tempfile
 import time
+import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
@@ -126,6 +129,20 @@ class EnvRegistryStore:
             if os.path.exists(tmp_name):
                 os.unlink(tmp_name)
             raise
+
+    def update(self, mutator: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+        """Perform an exclusive-locked read-modify-write on ``registry.json``."""
+        self.env_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = self.env_dir / ".registry.lock"
+        with open(lock_path, "a+", encoding="utf-8") as lock_fp:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+            try:
+                reg = self.read()
+                mutator(reg)
+                self.write(reg)
+                return reg
+            finally:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
 
 
 class EnvInstaller:
@@ -229,7 +246,15 @@ class EnvInstaller:
                 proc.stderr.strip()[:400],
             )
             return None
-        shutil.copy2(built, target)
+        fd, tmp_name = tempfile.mkstemp(prefix=".rlinf-envd-", dir=str(target.parent))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            shutil.copy2(built, tmp_path)
+            os.replace(tmp_path, target)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
         return target
 
     def execute(
@@ -282,39 +307,41 @@ class EnvInstaller:
                 plan.slot_dir.mkdir(parents=True, exist_ok=True)
 
             artifact = driver.prepare(plan.manifest, plan.env_dir)
+
+            envd_bin: Path | None = None
+            if plan.envd_target is not None:
+                envd_bin = self._maybe_build_local_envd(plan.envd_target)
+
+            record = InstalledEnvRecord(
+                name=plan.manifest.name,
+                runtime=plan.runtime_name,
+                slot_dir=str(plan.slot_dir),
+                manifest=plan.manifest.to_dict(),
+                installed_at=now,
+                envd_binary=str(envd_bin) if envd_bin else None,
+            )
+            store = EnvRegistryStore(plan.env_dir)
+
+            def _apply_record(reg: dict[str, Any]) -> None:
+                reg["envs"][record.name] = {
+                    "runtime": record.runtime,
+                    "slot_dir": record.slot_dir,
+                    "manifest": record.manifest,
+                    "installed_at": record.installed_at,
+                    "envd_binary": record.envd_binary,
+                    "artifact": {
+                        "path": str(artifact.path) if artifact.path else None,
+                        "image": artifact.image,
+                        "python_executable": artifact.python_executable,
+                    },
+                }
+
+            store.update(_apply_record)
+            return record
         except BaseException:
             if created_slot:
                 shutil.rmtree(plan.slot_dir, ignore_errors=True)
             raise
-
-        envd_bin: Path | None = None
-        if plan.envd_target is not None:
-            envd_bin = self._maybe_build_local_envd(plan.envd_target)
-
-        record = InstalledEnvRecord(
-            name=plan.manifest.name,
-            runtime=plan.runtime_name,
-            slot_dir=str(plan.slot_dir),
-            manifest=plan.manifest.to_dict(),
-            installed_at=now,
-            envd_binary=str(envd_bin) if envd_bin else None,
-        )
-        store = EnvRegistryStore(plan.env_dir)
-        reg = store.read()
-        reg["envs"][record.name] = {
-            "runtime": record.runtime,
-            "slot_dir": record.slot_dir,
-            "manifest": record.manifest,
-            "installed_at": record.installed_at,
-            "envd_binary": record.envd_binary,
-            "artifact": {
-                "path": str(artifact.path) if artifact.path else None,
-                "image": artifact.image,
-                "python_executable": artifact.python_executable,
-            },
-        }
-        store.write(reg)
-        return record
 
     async def verify(
         self,
@@ -335,7 +362,7 @@ class EnvInstaller:
             Path(entry["envd_binary"]) if entry and entry.get("envd_binary") else None
         )
         lease = LeaseSpec(
-            lease_id=f"verify-{name}",
+            lease_id=f"verify-{name}-{uuid.uuid4().hex[:8]}",
             resources=manifest.resources,
             env_dir=self.env_dir,
             envd_binary=envd_path,

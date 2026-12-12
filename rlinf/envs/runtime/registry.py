@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import importlib.metadata
+import threading
 from typing import Callable, ClassVar, TypeVar
 
 from rlinf.utils.logging import get_logger
@@ -34,6 +35,7 @@ class RuntimeRegistry:
 
     ENTRY_POINT_GROUP: ClassVar[str] = "rlinf.runtimes"
 
+    _LOCK: ClassVar[threading.RLock] = threading.RLock()
     _DRIVERS: ClassVar[dict[str, type[RuntimeDriver]]] = {}
     _BUILTINS_LOADED: ClassVar[bool] = False
     _ENTRY_POINTS_LOADED: ClassVar[bool] = False
@@ -50,13 +52,14 @@ class RuntimeRegistry:
         def _decorator(driver_cls: _DriverT) -> _DriverT:
             if not issubclass(driver_cls, RuntimeDriver):
                 raise TypeError(f"Expected RuntimeDriver subclass, got {driver_cls!r}.")
-            if name in cls._DRIVERS and not force:
-                raise ValueError(
-                    f"Runtime driver {name!r} is already registered; pass "
-                    "force=True to override."
-                )
-            driver_cls.name = name
-            cls._DRIVERS[name] = driver_cls
+            with cls._LOCK:
+                if name in cls._DRIVERS and not force:
+                    raise ValueError(
+                        f"Runtime driver {name!r} is already registered; pass "
+                        "force=True to override."
+                    )
+                driver_cls.name = name
+                cls._DRIVERS[name] = driver_cls
             return driver_cls
 
         return _decorator
@@ -64,26 +67,33 @@ class RuntimeRegistry:
     @classmethod
     def unregister(cls, name: str) -> None:
         """Remove a runtime driver registration if present."""
-        cls._DRIVERS.pop(name, None)
+        with cls._LOCK:
+            cls._DRIVERS.pop(name, None)
 
     @classmethod
     def _ensure_loaded(cls) -> None:
-        if not cls._BUILTINS_LOADED:
-            cls._BUILTINS_LOADED = True
-            from . import bwrap, container, nono, venv  # noqa: F401
+        with cls._LOCK:
+            if not cls._BUILTINS_LOADED:
+                from . import bwrap, container, nono, venv  # noqa: F401
 
-        if not cls._ENTRY_POINTS_LOADED:
-            cls._ENTRY_POINTS_LOADED = True
-            for ep in importlib.metadata.entry_points(group=cls.ENTRY_POINT_GROUP):
-                try:
-                    loaded = ep.load()
-                    if isinstance(loaded, type) and issubclass(loaded, RuntimeDriver):
-                        loaded.name = ep.name
-                        cls._DRIVERS.setdefault(ep.name, loaded)
-                except Exception as exc:
-                    logger.warning(
-                        "Failed loading rlinf.runtimes entry point %r: %s", ep.name, exc
-                    )
+                cls._BUILTINS_LOADED = True
+
+            if not cls._ENTRY_POINTS_LOADED:
+                for ep in importlib.metadata.entry_points(group=cls.ENTRY_POINT_GROUP):
+                    try:
+                        loaded = ep.load()
+                        if isinstance(loaded, type) and issubclass(
+                            loaded, RuntimeDriver
+                        ):
+                            loaded.name = ep.name
+                            cls._DRIVERS.setdefault(ep.name, loaded)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed loading rlinf.runtimes entry point %r: %s",
+                            ep.name,
+                            exc,
+                        )
+                cls._ENTRY_POINTS_LOADED = True
 
     @classmethod
     def get(cls, name: str) -> type[RuntimeDriver]:
@@ -93,25 +103,29 @@ class RuntimeRegistry:
             KeyError: If no runtime driver is registered under ``name``.
         """
         cls._ensure_loaded()
-        driver = cls._DRIVERS.get(name)
-        if driver is None:
-            known = sorted(cls._DRIVERS)
-            raise KeyError(
-                f"Unknown runtime driver {name!r}; registered drivers: {known}."
-            )
-        return driver
+        with cls._LOCK:
+            driver = cls._DRIVERS.get(name)
+            if driver is None:
+                known = sorted(cls._DRIVERS)
+                raise KeyError(
+                    f"Unknown runtime driver {name!r}; registered drivers: {known}."
+                )
+            return driver
 
     @classmethod
     def list_runtimes(cls) -> list[str]:
         """Return sorted names of all registered runtime drivers."""
         cls._ensure_loaded()
-        return sorted(cls._DRIVERS)
+        with cls._LOCK:
+            return sorted(cls._DRIVERS)
 
     @classmethod
     def probe_all(cls) -> dict[str, RuntimeCapabilities]:
         """Run :meth:`RuntimeDriver.probe` across every registered driver."""
         cls._ensure_loaded()
-        return {name: drv.probe() for name, drv in sorted(cls._DRIVERS.items())}
+        with cls._LOCK:
+            drivers = sorted(cls._DRIVERS.items())
+        return {name: drv.probe() for name, drv in drivers}
 
     @classmethod
     def resolve(

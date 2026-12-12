@@ -54,6 +54,7 @@ if TYPE_CHECKING:
         HTTPServer,
         PeerCommunicationError,
         PeerSpec,
+        RPCError,
         TransportMode,
         WebSocketBinaryStream,
     )
@@ -142,6 +143,7 @@ _EXPORTS: dict[str, str] = {
     "HTTPServer": ".connection",
     "PeerCommunicationError": ".connection",
     "PeerSpec": ".connection",
+    "RPCError": ".connection",
     "TransportMode": ".connection",
     "WebSocketBinaryStream": ".connection",
     # hardware
@@ -238,6 +240,7 @@ __all__ = [
     "PeerCommunicationError",
     "PeerSpec",
     "PlacementStrategy",
+    "RPCError",
     "SHMBufferPool",
     "SHMTensorRef",
     "StagingRingBuffer",
