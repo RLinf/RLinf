@@ -53,16 +53,20 @@ from rlinf.utils.distributed import (
     compute_rollout_metrics_dynamic,
     receive_balanced_groups,
 )
-from rlinf.utils.metric_utils import compute_dp_staleness_metrics
+from rlinf.utils.metric_utils import (
+    compute_dp_staleness_metrics,
+)
 from rlinf.utils.placement import (
     ModelParallelComponentPlacement,
     PlacementMode,
 )
 from rlinf.utils.torch_functionals import batch_pad_to_fixed_len
 from rlinf.utils.utils import (
+    MicrobatchLossContext,
     compute_entropy_from_logits,
     cpu_dict,
     cpu_weight_swap,
+    validate_valid_token_scale_cfg,
 )
 from rlinf.workers.actor.fsdp_actor_worker import (
     FSDPActor,
@@ -106,6 +110,16 @@ class MAFSDPActor(FSDPActor):
     def _use_streaming_pipeline(self) -> bool:
         """MAFSDPActor gathers the full step batch instead of streaming chunks."""
         return False
+
+    def _preserve_row_mean(self) -> bool:
+        """Keep per-row normalization when row-level or pack-traj scaling is active.
+
+        ``pack_traj_batch`` injects per-turn ``masked_count_all / masked_counts[i]``
+        factors intended for per-row ``masked_mean`` (matching static ``mbs=1``).
+        Enabling ``use_valid_token_scale=True`` resets folded ``loss_scales`` to
+        uniform action-token weights instead.
+        """
+        return bool(self.loss_scale_fns) or bool(self.pack_traj)
 
     def _receive_rollout_result(
         self, channel: Channel
@@ -319,6 +333,8 @@ class MAFSDPActor(FSDPActor):
         idx: int,
         m_batch: DynamicActorBatch,
         micro_batch_cnt: int,
+        *,
+        loss_ctx: Optional[MicrobatchLossContext] = None,
     ) -> dict[str, torch.Tensor]:
         """Run one dynamic-rollout micro-batch with trajectory loss scaling."""
         backward_ctx = self.before_micro_batch(
@@ -364,12 +380,15 @@ class MAFSDPActor(FSDPActor):
             ref_logprobs = m_batch["ref_logprobs"]
 
         loss_mask = self.get_response_loss_mask(m_batch)
+        loss_agg_func = (
+            loss_ctx.agg_func if loss_ctx is not None else self.loss_agg_func
+        )
 
         loss, mbs_metrics_data = policy_loss(
             **build_policy_loss_kwargs(
                 task_type=self.task_type,
                 algorithm_cfg=self.cfg.algorithm,
-                loss_agg_func=self.loss_agg_func,
+                loss_agg_func=loss_agg_func,
                 logprobs=logprobs,
                 old_logprobs=old_logprobs,
                 advantages=advantages,
@@ -379,35 +398,32 @@ class MAFSDPActor(FSDPActor):
             )
         )
 
-        entropy_loss = torch.tensor(0.0, device=self.torch_platform.current_device())
+        entropy_loss = torch.tensor(0.0, device=loss.device)
         if self.calculate_entropy:
-            entropy_loss = self.loss_agg_func(entropy, loss_mask)
+            entropy_loss = loss_agg_func(entropy, loss_mask)
             if self.calculate_entropy_loss:
                 loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 
-        kl_loss = torch.tensor(0.0, device=self.torch_platform.current_device())
+        kl_loss = torch.tensor(0.0, device=loss.device)
         if self.kl_beta > 0 and ref_logprobs is not None:
             kld = kl_penalty(logprobs, ref_logprobs, self.kl_penalty_type)
-            kl_loss = self.loss_agg_func(kld * m_batch["loss_scales"], loss_mask)
+            kl_loss = loss_agg_func(kld * m_batch["loss_scales"], loss_mask)
             loss = loss + kl_loss * self.kl_beta
-
-        # add to log
-        # scale loss for gradient accumulation and backprop
-        final_loss_metric = loss.detach()
-        loss = loss / self.gradient_accumulation
-
-        with backward_ctx:
-            self.grad_scaler.scale(loss).backward()
 
         mbs_metrics_data.update(
             {
-                "actor/final_loss": final_loss_metric,
                 "actor/entropy_loss": entropy_loss.detach(),
                 "actor/kl_loss": kl_loss.detach(),
             }
         )
-
-        return mbs_metrics_data
+        return self._scale_and_backward_microbatch(
+            loss=loss,
+            mbs_metrics_data=mbs_metrics_data,
+            loss_mask=loss_mask,
+            loss_ctx=loss_ctx,
+            backward_ctx=backward_ctx,
+            m_batch=m_batch,
+        )
 
     def _compute_rollout_metrics(self, batch: DynamicActorBatch):
         rollout_metrics_compute_data_group = self.get_rollout_metrics_group(batch)
@@ -486,12 +502,18 @@ class MAFSDPActor(FSDPActor):
             ),
             "data_parallel_world_size": torch.distributed.get_world_size(),
         }
+        use_valid_token_scale = validate_valid_token_scale_cfg(self.cfg.algorithm)
         for loss_scale_fn in self.loss_scale_fns:
             global_batch = loss_scale_fn(scale_context, global_batch)
         if self.pack_traj:
             global_batch = DynamicRolloutResult.pack_traj_batch(
                 scale_context, global_batch
             )
+            if use_valid_token_scale:
+                # Uniform token-weighted objectives weight action tokens equally across folded turns.
+                global_batch["loss_scales"] = [
+                    mask.float() for mask in global_batch["response_mask"]
+                ]
         restore_source_dp_normalization(
             global_batch,
             scale_context,

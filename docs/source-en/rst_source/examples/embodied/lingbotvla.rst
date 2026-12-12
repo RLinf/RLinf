@@ -105,7 +105,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model lingbotvla --env robotwin && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model lingbotvla --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support
          (cd RoboTwin && bash script/_download_assets.sh)
 
@@ -153,7 +154,7 @@ Setup and Run
 
          export ROBOTWIN_PATH=$PWD/RoboTwin
          export LINGBOT_VLA_PATH=$(python -c "import lingbotvla, os; print(os.path.dirname(lingbotvla.__path__[0]))")
-         bash examples/embodiment/run_embodiment.sh robotwin_click_bell_grpo_lingbotvla
+         rlinf train robotwin_click_bell_grpo_lingbotvla
 
       .. dropdown:: Advanced configuration (optional)
 
@@ -170,7 +171,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model lingbotvla --env robotwin && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model lingbotvla --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support
          (cd RoboTwin && bash script/_download_assets.sh)
 
@@ -205,7 +207,7 @@ Setup and Run
 
          export ROBOTWIN_PATH=$PWD/RoboTwin
          export LINGBOT_VLA_PATH=$(python -c "import lingbotvla, os; print(os.path.dirname(lingbotvla.__path__[0]))")
-         bash examples/sft/run_vla_sft.sh robotwin_sft_lingbotvla
+         rlinf train robotwin_sft_lingbotvla
 
       .. dropdown:: Advanced configuration (optional)
 

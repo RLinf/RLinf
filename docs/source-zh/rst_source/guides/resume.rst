@@ -97,7 +97,7 @@
    runner:
      resume_dir: ${runner.logger.log_path}/${runner.logger.experiment_name}/checkpoints/global_step_51
 
-用原来的启动脚本重新运行，检查日志中的恢复路径和步数。第 51 步已经完成，下一次更新是第 52 步。
+多机训练时，先确认所有节点都已启动 Ray。重新执行原来的 ``rlinf train`` 命令，检查日志中的恢复路径和步数。第 51 步已经完成，下一次更新是第 52 步。
 
 推理训练和 SuperMimic 还支持 ``runner.resume_dir: auto``\ 。推理训练会在 ``runner.logger.log_path`` 下的 ``checkpoints`` 中查找，确保日志路径指向原实验。它会检查 actor、按需保存的 critic 和 ``data/data.pt``\ 。SuperMimic 会检查 ``runner_state.json``\ 。找不到完整的 checkpoint 时，这两种任务都会从头训练。
 

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import os
 import warnings
 from collections.abc import Iterator
@@ -36,7 +37,11 @@ except ImportError:
     except ImportError:
         AutoModelForVision2Seq = None
 
-from rlinf.config import SupportedModel, torch_dtype_from_precision
+from rlinf.config import (
+    SupportedModel,
+    torch_dtype_from_precision,
+    validate_gradient_checkpointing_ratio,
+)
 from rlinf.hybrid_engines.fsdp import (
     FSDP,
     FSDPModule,
@@ -44,9 +49,12 @@ from rlinf.hybrid_engines.fsdp import (
 from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 from rlinf.hybrid_engines.fsdp.muon import build_muon
 from rlinf.hybrid_engines.fsdp.optim import (
+    StreamedAdamW,
     build_adamw,
     group_params_by_lr,
+    unwrap_optimizers,
     validate_adam_mixed_precision,
+    warmup_optimizer_state,
 )
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
 from rlinf.hybrid_engines.fsdp.strategy.checkpoint import (
@@ -64,10 +72,7 @@ from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Worker
 from rlinf.utils.attention import resolve_attn_implementation
 from rlinf.utils.logging import get_logger
-from rlinf.utils.utils import (
-    collect_param_names_need_sync,
-    warmup_optimizer_state,
-)
+from rlinf.utils.utils import collect_param_names_need_sync
 
 warnings.filterwarnings(
     "ignore",
@@ -94,7 +99,9 @@ class FSDPModelManager:
         self._cfg = cfg
         self._logger = get_logger()
         self.torch_dtype = torch_dtype_from_precision(self._cfg.model.precision)
-        if self._cfg.get("optim", {}).get("use_fp32_master_params", False):
+        if self._cfg.get("optim", {}).get(
+            "use_fp32_master_params", False
+        ) or self._cfg.get("optim", {}).get("streamed_adamw", False):
             self._logger.info(
                 "[FSDP] Using AdamW with FP32 optimizer state and master weights "
                 "while preserving model parameter dtypes."
@@ -325,24 +332,7 @@ class FSDPModelManager:
         module = self.model_provider_func()
 
         # Enable gradient checkpointing if configured
-        if self._cfg.fsdp_config.get("gradient_checkpointing", False):
-            use_reentrant = self._cfg.fsdp_config.get(
-                "gradient_checkpointing_use_reentrant", True
-            )
-            self._logger.info(
-                f"[FSDP] Enabling gradient checkpointing with use_reentrant={use_reentrant}"
-            )
-            if use_reentrant:
-                # use_reentrant=True is the default for HuggingFace models.
-                # We pass no arguments to stay compatible with openpi's
-                # PI0Pytorch.gradient_checkpointing_enable, which takes none.
-                module.gradient_checkpointing_enable()
-            else:
-                module.gradient_checkpointing_enable(
-                    gradient_checkpointing_kwargs={"use_reentrant": use_reentrant}
-                )
-        else:
-            self._logger.info("[FSDP] Gradient checkpointing is disabled")
+        self._configure_gradient_checkpointing(module)
 
         # here record the original trainable parameters' names before FSDP wrapping
         # persist buffers' names are also recorded, which will be used for weight syncing.
@@ -375,6 +365,87 @@ class FSDPModelManager:
         self.grad_scaler = self.build_grad_scaler(
             self._cfg.fsdp_config.grad_scaler.get("enabled", False), **kwargs
         )
+
+    def _configure_gradient_checkpointing(self, module: nn.Module) -> None:
+        """Enable full or selective per-layer gradient checkpointing on ``module``."""
+        if not self._cfg.fsdp_config.get("gradient_checkpointing", False):
+            self._logger.info("[FSDP] Gradient checkpointing is disabled")
+            return
+
+        use_reentrant = self._cfg.fsdp_config.get(
+            "gradient_checkpointing_use_reentrant", True
+        )
+        ckpt_ratio = validate_gradient_checkpointing_ratio(
+            self._cfg.fsdp_config.get("gradient_checkpointing_ratio", 1.0)
+        )
+        self._logger.info(
+            f"[FSDP] Enabling gradient checkpointing with use_reentrant={use_reentrant}, "
+            f"ratio={ckpt_ratio}"
+        )
+        if use_reentrant:
+            # use_reentrant=True is the default for HuggingFace models.
+            # We pass no arguments to stay compatible with openpi's
+            # PI0Pytorch.gradient_checkpointing_enable, which takes none.
+            module.gradient_checkpointing_enable()
+        else:
+            module.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": use_reentrant}
+            )
+        if ckpt_ratio < 1.0:
+            num_ckpt, total_layers = self._apply_selective_gradient_checkpointing(
+                module, ckpt_ratio
+            )
+            if total_layers == 0:
+                self._logger.warning(
+                    "[FSDP] Selective gradient checkpointing requires enabled "
+                    "per-layer GradientCheckpointingLayer modules (transformers >= 4.52); "
+                    f"found 0 (ratio={ckpt_ratio}), retaining full gradient checkpointing."
+                )
+            else:
+                self._logger.info(
+                    f"[FSDP] Selective gradient checkpointing applied: "
+                    f"{num_ckpt}/{total_layers} layers checkpointed (ratio={ckpt_ratio})"
+                )
+
+    @staticmethod
+    def _apply_selective_gradient_checkpointing(
+        module: nn.Module, ratio: float
+    ) -> tuple[int, int]:
+        """Keep gradient checkpointing enabled on a uniform ``ratio`` of enabled layers.
+
+        Must be called after ``module.gradient_checkpointing_enable(...)``.
+        Only narrows already-enabled HuggingFace ``GradientCheckpointingLayer``
+        submodules (never flips ``False -> True`` on skipped submodules and never
+        disables whole-backbone flags on models without per-layer classes).
+        On multi-tower VLMs where both vision and language blocks inherit
+        ``GradientCheckpointingLayer``, the unified ratio applies across all
+        enabled layers in module traversal order.
+        """
+        try:
+            from transformers.modeling_layers import GradientCheckpointingLayer
+        except ImportError:
+            return 0, 0
+
+        layers = [
+            m
+            for m in module.modules()
+            if isinstance(m, GradientCheckpointingLayer)
+            and getattr(m, "gradient_checkpointing", None) is True
+        ]
+        total = len(layers)
+        if total == 0:
+            return 0, 0
+
+        target = max(1, min(total, int(total * ratio + 0.5)))
+        num_ckpt = 0
+        for idx, layer in enumerate(layers):
+            keep_ckpt = math.ceil((idx + 1) * target / total - 1e-9) > math.ceil(
+                idx * target / total - 1e-9
+            )
+            layer.gradient_checkpointing = keep_ckpt
+            if keep_ckpt:
+                num_ckpt += 1
+        return num_ckpt, total
 
     def get_model_state_dict(self, cpu_offload: bool, full_state_dict: bool) -> dict:
         """
@@ -461,13 +532,24 @@ class FSDPModelManager:
 
         for name, component in components.items():
             path = os.path.normpath(os.path.join(load_path, name))
+            optimizers = component.optimizers
+            if not isinstance(optimizers, Optimizer):
+                optimizers = tuple(optimizers)
             self._strategy.load_checkpoint(
                 component.model,
-                component.optimizers,
+                optimizers,
                 component.lr_schedulers,
                 path,
                 checkpoint_format=component.checkpoint_format,
             )
+            for optimizer in unwrap_optimizers(optimizers):
+                if isinstance(optimizer, StreamedAdamW):
+                    optimizer.restore_host_state()
+                    if (
+                        Worker.torch_platform is not None
+                        and Worker.torch_platform.is_available()
+                    ):
+                        Worker.torch_platform.empty_cache()
             if name == "." and self.ema is not None:
                 self.ema.load_checkpoint(component.model, path)
         self.load_checkpoint_state(load_path)
@@ -517,7 +599,10 @@ class FSDPModelManager:
                     and not self._cfg.fsdp_config.get("cpu_offload", False)
                 ):
                     zero_weights = self.is_weight_offloaded and self.ema is None
-                    zero_optimizer = self.is_optimizer_offloaded
+                    # StreamedAdamW updates its host state in place after onload.
+                    zero_optimizer = self.is_optimizer_offloaded and not isinstance(
+                        self.optimizer, StreamedAdamW
+                    )
             yield CheckpointWriter(
                 save_path,
                 task,
@@ -609,6 +694,9 @@ class FSDPModelManager:
         """
         Offload optimizer states to CPU.
         """
+        if isinstance(self.optimizer, StreamedAdamW):
+            self.is_optimizer_offloaded = True
+            return
         self._strategy.offload_optimizer(self.optimizer)
         self.is_optimizer_offloaded = True
 
@@ -619,6 +707,9 @@ class FSDPModelManager:
         Args:
             device_id: the target device id to load optimizer states.
         """
+        if isinstance(self.optimizer, StreamedAdamW):
+            self.is_optimizer_offloaded = False
+            return
         self._strategy.onload_optimizer(self.optimizer, device_id)
         self.is_optimizer_offloaded = False
 
@@ -770,22 +861,26 @@ class FSDPModelManager:
         use_fp32_master_params = bool(
             self._cfg.optim.get("use_fp32_master_params", False)
         )
+        use_streamed_adamw = bool(self._cfg.optim.get("streamed_adamw", False))
 
         # Fused AdamW avoids a large foreach temp buffer during optimizer warmup
-        # for NO_SHARD models. Sharded scalar parameters cannot use this path.
+        # for NO_SHARD models. Sharded scalar parameters and StreamedAdamW cannot use this path.
         all_params = [*params_actor, *params_critic]
         use_fused_adamw = (
             not use_fp32_master_params
+            and not use_streamed_adamw
             and self._cfg.fsdp_config.get("sharding_strategy", "full_shard")
             == "no_shard"
             and Worker.torch_device_type == "cuda"
+            and Worker.torch_platform is not None
             and Worker.torch_platform.is_available()
             and not any(p.dim() == 0 for p in all_params)
         )
 
         if optimizer_type in ("adam", "adamw"):
             validate_adam_mixed_precision(
-                model, use_fp32_master_params=use_fp32_master_params
+                model,
+                use_fp32_master_params=use_fp32_master_params or use_streamed_adamw,
             )
             param_groups = group_params_by_lr(
                 list(zip(actor_params_names, params_actor)),
@@ -813,6 +908,10 @@ class FSDPModelManager:
                 eps=adam_eps,
                 weight_decay=weight_decay,
                 use_fp32_master_params=use_fp32_master_params,
+                streamed_adamw=use_streamed_adamw,
+                streamed_adamw_chunk_bytes=self._cfg.optim.get(
+                    "streamed_adamw_chunk_bytes", None
+                ),
                 fused=use_fused_adamw,
             )
         elif optimizer_type == "muon":

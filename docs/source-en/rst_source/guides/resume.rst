@@ -97,7 +97,7 @@ Point ``runner.resume_dir`` at the entire step directory. For the embodied run a
    runner:
      resume_dir: ${runner.logger.log_path}/${runner.logger.experiment_name}/checkpoints/global_step_51
 
-Relaunch with the original training script and check the resume path and step in the log. After step 51, the next update is step 52.
+For multi-node training, first make sure Ray is running on all nodes. Rerun the original ``rlinf train`` command and check the resume path and step in the log. After step 51, the next update is step 52.
 
 Reasoning and SuperMimic also support ``runner.resume_dir: auto``. Reasoning searches the ``checkpoints`` directory under ``runner.logger.log_path``, so point the logger at the original experiment. It checks for the actor, the critic if configured, and ``data/data.pt``. SuperMimic checks for ``runner_state.json``. Both start from scratch if they find no complete checkpoint.
 

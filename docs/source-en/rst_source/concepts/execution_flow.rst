@@ -16,7 +16,7 @@ The diagram below maps the launch script on the left to the driver process in th
 Stage 1: Configuration and Cluster Boot
 ---------------------------------------
 
-A launcher script (such as ``examples/embodiment/run_embodiment.sh`` or ``examples/reasoning/run_main_grpo_math.sh``) invokes a Python entry script (such as ``examples/embodiment/train_embodied_agent.py`` or ``examples/reasoning/main_grpo.py``). The entry script resolves and validates the Hydra YAML configuration, then initializes a singleton ``Cluster``.
+``rlinf train`` / ``rlinf eval`` (or a launcher script such as ``examples/embodiment/run_embodiment.sh``) invokes a Python entry script (such as ``examples/embodiment/train_embodied_agent.py`` or ``examples/reasoning/main_grpo.py``). The entry script resolves and validates the Hydra YAML configuration, then initializes a singleton ``Cluster``.
 
 ``Cluster`` connects to Ray, inspects the available nodes and accelerators, and starts the cluster-wide management actors that track node topology, worker lifecycles, and collective communication groups. On multi-node jobs, start Ray on every node first with a unique ``RLINF_NODE_RANK``, then run the entry script on the head node only.
 
