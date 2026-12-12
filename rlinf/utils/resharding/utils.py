@@ -743,3 +743,123 @@ def tpe_gather_fn_deepseek_v3(expert_params, tpe_size, tpe_group):
             # None-spec entries straight through.
             full_params[key] = (value.clone(), None)
     return full_params
+
+
+_FP8_SKIP_SUBSTRINGS = (
+    "embed_tokens",
+    "lm_head",
+    "word_embeddings",
+    "output_layer",
+    "visual.",
+    "mtp.",
+)
+_FP8_SKIP_SUFFIXES = (
+    ".mlp.gate.weight",
+    ".mlp.router.weight",
+)
+
+
+def _should_quantize_fp8_param(name: str, tensor: torch.Tensor) -> bool:
+    """Return True if a converted HF parameter should be FP8 block-quantized."""
+    if (
+        tensor.ndim != 2
+        or not tensor.is_floating_point()
+        or tensor.dtype == torch.float8_e4m3fn
+        or not name.endswith(".weight")
+    ):
+        return False
+    if any(token in name for token in _FP8_SKIP_SUBSTRINGS):
+        return False
+    if any(name.endswith(suffix) for suffix in _FP8_SKIP_SUFFIXES):
+        return False
+    return True
+
+
+@torch.no_grad()
+def quantize_fp8_blockwise(
+    tensor: torch.Tensor,
+    block_size: tuple[int, int] = (128, 128),
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a 2D ``[M, N]`` or batched 3D ``[B, M, N]`` tensor to E4M3 blockwise FP8.
+
+    Returns ``(q_weight, weight_scale_inv)`` where ``q_weight`` is ``float8_e4m3fn``
+    with the same shape as ``tensor`` and ``weight_scale_inv`` is ``float32`` with
+    shape ``[..., ceil(M / block_m), ceil(N / block_n)]`` such that
+    ``q_weight.float() * scale_inv`` reconstructs ``tensor``.
+    """
+    assert tensor.ndim in (2, 3), (
+        f"quantize_fp8_blockwise expects a 2D or 3D tensor, got shape {tuple(tensor.shape)}"
+    )
+    block_m, block_n = block_size
+    assert block_m > 0 and block_n > 0, (
+        f"block_size entries must be positive, got {block_size}"
+    )
+
+    m, n = tensor.shape[-2], tensor.shape[-1]
+    pad_m = (block_m - m % block_m) % block_m
+    pad_n = (block_n - n % block_n) % block_n
+    if pad_m or pad_n:
+        x = torch.zeros(
+            (*tensor.shape[:-2], m + pad_m, n + pad_n),
+            dtype=tensor.dtype,
+            device=tensor.device,
+        )
+        x[..., :m, :n] = tensor
+    else:
+        x = tensor.contiguous()
+
+    bm = (m + pad_m) // block_m
+    bn = (n + pad_n) // block_n
+    x_view = x.view(*tensor.shape[:-2], bm, block_m, bn, block_n)
+
+    fp8_max = float(torch.finfo(torch.float8_e4m3fn).max)
+    amax = (
+        x_view.abs().amax(dim=(-3, -1), keepdim=True).to(torch.float32).clamp_(min=1e-4)
+    )
+    scale_inv = amax / fp8_max
+    q_view = (
+        (x_view * (fp8_max / amax)).clamp_(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
+    )
+    q = q_view.view(*tensor.shape[:-2], m + pad_m, n + pad_n)
+    if pad_m or pad_n:
+        q = q[..., :m, :n].contiguous()
+    scale_inv = scale_inv.view(*tensor.shape[:-2], bm, bn).contiguous()
+    return q, scale_inv
+
+
+@torch.no_grad()
+def quantize_state_dict_fp8_blockwise(
+    state_dict: dict[str, torch.Tensor],
+    block_size: tuple[int, int] = (128, 128),
+) -> dict[str, torch.Tensor]:
+    """Quantize eligible 2D linear/MoE weights in an HF state dict to blockwise FP8.
+
+    Same-shape tensors (e.g. MoE expert matrices) are stacked and quantized in one
+    batched op to avoid per-expert kernel launch overhead.
+    """
+    out: dict[str, torch.Tensor] = {}
+    groups: dict[tuple, list[tuple[str, torch.Tensor]]] = {}
+    for name, tensor in state_dict.items():
+        if _should_quantize_fp8_param(name, tensor):
+            group_key = (tensor.shape, tensor.dtype, tensor.device)
+            groups.setdefault(group_key, []).append((name, tensor))
+        else:
+            out[name] = tensor
+
+    for entries in groups.values():
+        if len(entries) == 1:
+            name, tensor = entries[0]
+            q, scale_inv = quantize_fp8_blockwise(tensor, block_size=block_size)
+            out[name] = q
+            out[f"{name}_scale_inv"] = scale_inv
+        else:
+            stacked = torch.stack([tensor for _, tensor in entries], dim=0)
+            q_batch, scale_batch = quantize_fp8_blockwise(
+                stacked, block_size=block_size
+            )
+            for (name, _), q, scale_inv in zip(
+                entries, q_batch.unbind(0), scale_batch.unbind(0), strict=True
+            ):
+                out[name] = q
+                out[f"{name}_scale_inv"] = scale_inv
+    return out

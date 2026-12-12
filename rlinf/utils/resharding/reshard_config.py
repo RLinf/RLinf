@@ -98,6 +98,12 @@ class ReshardConfig:
     mm_enable_dp_encoder: bool = False
     """Whether each rollout vision encoder holds a full copy of its weights."""
 
+    rollout_quantization: Optional[str] = None
+    """Target rollout weight quantization (None or 'fp8' for blockwise E4M3)."""
+
+    fp8_weight_block_size: tuple[int, int] = (128, 128)
+    """Block size (M, N) used when ``rollout_quantization == 'fp8'``."""
+
     @property
     def rollout_vision_tp_size(self) -> int:
         """Vision TP is one for DP encoders, otherwise it follows attention TP."""
@@ -121,6 +127,22 @@ class ReshardConfig:
             raise ValueError(
                 "Please specify the model_type, valid options are `qwen2.5` and `llama2`."
             )
+
+        if self.rollout_quantization is not None:
+            if self.rollout_quantization != "fp8":
+                raise ValueError(
+                    "ReshardConfig.rollout_quantization supports None or 'fp8', "
+                    f"got {self.rollout_quantization!r}."
+                )
+            if (
+                len(self.fp8_weight_block_size) != 2
+                or self.fp8_weight_block_size[0] <= 0
+                or self.fp8_weight_block_size[1] <= 0
+            ):
+                raise ValueError(
+                    "ReshardConfig.fp8_weight_block_size must be a 2-tuple of positive "
+                    f"integers, got {self.fp8_weight_block_size!r}."
+                )
 
         if self.convert_fn is None and self.reshard_weights_format != "mcore":
             self._convertor = get_mg2hf_convertor(self.model_type, self, strict=True)

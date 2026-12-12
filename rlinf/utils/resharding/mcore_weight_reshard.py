@@ -30,6 +30,7 @@ from .reshard_config import ReshardConfig
 from .utils import (
     _apply_layer_offset,
     pp_merge_params,
+    quantize_state_dict_fp8_blockwise,
     reshard_tensor_by_rank,
 )
 
@@ -498,6 +499,10 @@ class MegatronCoreWeightReshard:
 
         if self.config.convert_fn is not None:
             out = self.config.convert_fn(out)
+        if self.config.rollout_quantization == "fp8":
+            out = quantize_state_dict_fp8_blockwise(
+                out, block_size=self.config.fp8_weight_block_size
+            )
         return out
 
     @staticmethod

@@ -570,6 +570,15 @@ class Scheduler(_Scheduler):
                 # validate_weight_first_sync compare hf weights with megatron weights,
                 # and if resume_dir is enabled, hf weights can't equal to megatron's.
                 validate_weight_first_sync = False
+            if (
+                validate_weight_first_sync
+                and self.cfg.rollout.get("sglang", {}).get("quantization", None)
+                == "fp8"
+            ):
+                self._rlinf_worker.log_warning(
+                    "Disabling validate_weight_first_sync for quantized FP8 rollout."
+                )
+                validate_weight_first_sync = False
             if validate_weight_first_sync:
                 self.weight_norm_dict = {"target": validate_weight_init(model)}
                 if self._sync_draft_model is not None:
