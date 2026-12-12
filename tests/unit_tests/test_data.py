@@ -2720,38 +2720,6 @@ def test_nonreset_collector_bootstraps_once_per_episode_after_reset(bootstrap_ty
     )
 
 
-def test_nonreset_collector_rejects_missing_preceding_chunk():
-    cfg = _config(
-        algorithm={"bootstrap_type": "standard"},
-        env={
-            "train": {
-                "auto_reset": False,
-                "rollout_epoch": 2,
-                "max_steps_per_rollout_epoch": 2,
-            }
-        },
-    )
-    collector = _make(cfg)
-    key = TrajectoryKey(3, 0, 0, 0, 1)
-    with pytest.raises(ValueError, match="Expected chunk 0 before chunk 1"):
-        _collect(collector, _policy(key), _env_part(key))
-
-    # Multi-epoch ordering guard must also reject chunk 1 of epoch 1 arriving
-    # before chunk 0 of epoch 1 (after epoch 0 completed).
-    collector = _make(cfg)
-    for chunk in range(2):
-        ep0_key = TrajectoryKey(3, 0, 0, 0, chunk)
-        initial = EnvTransition(dones=torch.zeros(1, 1, dtype=torch.bool))
-        _collect(
-            collector,
-            _policy(ep0_key),
-            _env_part(ep0_key, initial_transition=initial if chunk == 0 else None),
-        )
-    ep1_chunk1 = TrajectoryKey(3, 1, 0, 0, 1)
-    with pytest.raises(ValueError, match="Expected chunk 0 before chunk 1"):
-        _collect(collector, _policy(ep1_chunk1), _env_part(ep1_chunk1))
-
-
 def test_nonreset_collector_tracks_cumulative_dones_across_nonlatching_chunks():
     cfg = _config(
         algorithm={"bootstrap_type": "standard"},
@@ -2882,7 +2850,7 @@ def test_rollout_output_handles_out_of_order_multi_epoch_and_decoupled_chunks():
     assert "VALID_BOOTSTRAP_TYPES" in embodied_types.__all__
     assert "resolve_bootstrap_type" in embodied_types.__all__
 
-    # Multi-epoch out-of-order arrival: (epoch=0, chunk=0), (1, 0), (0, 1), (1, 1).
+    # Both final chunks arrive before the first chunks.
     cfg = _config(
         algorithm={"bootstrap_type": "standard", "gamma": 0.5},
         env={
@@ -2926,10 +2894,10 @@ def test_rollout_output_handles_out_of_order_multi_epoch_and_decoupled_chunks():
     e1_c1.transition.truncations[:] = True
     e1_c1.transition.rewards[:] = 4.0
 
-    assert _collect(collector, _policy(keys[0]), e0_c0) == []
-    assert _collect(collector, _policy(keys[2]), e1_c0) == []
     assert _collect(collector, _policy(keys[1]), e0_c1) == []
-    [(_, trajectory)] = _collect(collector, _policy(keys[3]), e1_c1)
+    assert _collect(collector, _policy(keys[3]), e1_c1) == []
+    assert _collect(collector, _policy(keys[0]), e0_c0) == []
+    [(_, trajectory)] = _collect(collector, _policy(keys[2]), e1_c0)
     # Ordered as (0,0), (0,1), (1,0), (1,1):
     # - (0,1) truncates after live (0,0), so bootstrap adds gamma * 4.0 = 2.0 -> 4.0
     # - (1,1) follows terminated (1,0), so previous_dones blocks bootstrap -> 4.0
