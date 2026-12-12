@@ -2824,6 +2824,7 @@ def validate_offline_cfg(cfg: DictConfig) -> DictConfig:
 
 
 def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
+    load_user_extension_module()
     assert cfg.actor.get("global_batch_size", None) is not None, (
         "the actor.global_batch_size is not set"
     )
@@ -2845,33 +2846,13 @@ def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
             # set the val_check_interval to -1 if there is no eval data or is not set
             cfg.runner.val_check_interval = cfg.runner.get("val_check_interval", -1)
 
+        from rlinf.workers.sft.registry import get_vla_sft_dataloader_registration
+
         model_type = cfg.actor.model.get("model_type", None)
-        if SupportedModel(model_type) == SupportedModel.OPENPI:
-            openpi_cfg = cfg.actor.model.openpi
-            history_cfg = cfg.data.get("short_memory")
-            if openpi_cfg.get("short_memory", False):
-                assert history_cfg is not None, (
-                    "actor.model.openpi.short_memory=True requires data.short_memory; "
-                    "got no history sampling configuration."
-                )
-            if history_cfg is not None:
-                assert not openpi_cfg.get("use_rlt", False), (
-                    "OpenPI use_rlt=True requires the RLT loader; "
-                    "got short_memory enabled in the model or data configuration."
-                )
-        elif SupportedModel(model_type) == SupportedModel.DREAMZERO:
-            from rlinf.models.embodiment.dreamzero.dreamzero_config import (
-                validate_dreamzero_sft_model_cfg,
-            )
-
-            cfg.actor.model = validate_dreamzero_sft_model_cfg(cfg.actor.model)
-
-        elif SupportedModel(model_type) == SupportedModel.COSMOS3:
-            from rlinf.models.embodiment.cosmos3.cosmos3_config import (
-                validate_cosmos3_sft_model_cfg,
-            )
-
-            cfg.actor.model = validate_cosmos3_sft_model_cfg(cfg.actor.model)
+        resolved_model_type = SupportedModel(model_type)
+        registration = get_vla_sft_dataloader_registration(resolved_model_type)
+        if registration is not None and registration.validate_cfg is not None:
+            registration.validate_cfg(cfg)
 
         _validate_steam_ensemble_cfg(cfg.actor)
 
