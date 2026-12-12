@@ -278,6 +278,8 @@ DreamZero 监督微调
         - 可选的 DROID 各视角 resize 覆盖。
       * - ``relative_action`` / ``relative_action_keys`` / ``relative_action_per_horizon``
         - 是否使用相对动作及作用维度；DROID 常对 ``joint_position`` 等开启 ``relative_action: True``。
+      * - ``compile_dit_blocks``
+        - 仅支持 CUDA，默认 ``False``。设为 ``True`` 后用 ``torch.compile`` 编译每个 DiT transformer block。配 ``droid_sft_dreamzero_14b`` 实测，8 张 A800、micro-batch 1 时每步耗时降低 16%，8 张 96 GB Blackwell（sm_120）、micro-batch 2 时降低 17.5%，显存峰值分别减少 1.4 GiB 和 9.9 GiB。刚开始训练时要编译 block，速度会慢一些。
 
    - ``precision``：推荐保持 ``precision: fp32`` 配合 ``actor.fsdp_config.mixed_precision``\ （``param_dtype``、``reduce_dtype``、``buffer_dtype: bf16``），使优化器状态和主权重保持 FP32，前向/反向在 BF16 计算。
    - ``is_lora``：是否 LoRA 微调（DreamZero SFT 示例多为全参 ``False``）。
