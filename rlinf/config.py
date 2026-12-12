@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import dataclasses
 import importlib.util
 import logging
@@ -1488,7 +1489,7 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
     """Require per-step observations when online LeRobot collection is enabled.
 
     The collector stores one observation/action pair per environment step.
-    RoboTwin, LIBERO, and Behavior envs share the field
+    RoboTwin, LIBERO, Behavior, and Bench2Dex envs share the field
     ``skip_intermediate_renders``; online LeRobot requires it to be false on
     every train env. Eval does not write the dataset.
     """
@@ -1510,6 +1511,7 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
         SupportedEnvType.ROBOTWIN: True,
         SupportedEnvType.LIBERO: False,
         SupportedEnvType.BEHAVIOR: False,
+        SupportedEnvType.BENCH2DEX: False,
     }
     train_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("train", None), "env.train")
     for path, train_env in train_env_cfgs.items():
@@ -1823,6 +1825,146 @@ def validate_refl_cfg(cfg: DictConfig) -> None:
         )
 
 
+def _openpi_task_name(openpi_cfg: Any) -> str:
+    task = openpi_cfg.get("task", "sft")
+    return str(task).lower() if task is not None else "sft"
+
+
+def _merge_openpi_rollout_cfg(
+    model_cfg: DictConfig, rollout_override: DictConfig
+) -> DictConfig:
+    """Merge rollout overrides onto actor.model without mutating actor.model.
+
+    Keeping ``actor.model`` intact on a deep copy of the root config prevents
+    self-referential interpolation cycles when ``rollout.model`` references
+    ``${actor.model.*}`` while preserving sibling/root interpolations.
+    """
+    base_data = (
+        OmegaConf.to_container(model_cfg, resolve=False)
+        if OmegaConf.is_config(model_cfg)
+        else copy.deepcopy(model_cfg)
+    )
+    override_data = (
+        OmegaConf.to_container(rollout_override, resolve=False)
+        if OmegaConf.is_config(rollout_override)
+        else copy.deepcopy(rollout_override)
+    )
+    if OmegaConf.is_config(model_cfg) and model_cfg._get_parent() is not None:
+        copied_root = copy.deepcopy(model_cfg._get_root())
+        if OmegaConf.is_dict(copied_root):
+            parent = copied_root
+            if (
+                "rollout" in copied_root
+                and not OmegaConf.is_interpolation(copied_root, "rollout")
+                and OmegaConf.is_dict(copied_root.get("rollout"))
+            ):
+                parent = copied_root.get("rollout")
+            OmegaConf.set_struct(parent, False)
+            key = "_validated_openpi_rollout_model"
+            parent[key] = base_data
+            rollout_cfg = parent[key]
+            OmegaConf.set_struct(rollout_cfg, False)
+            rollout_cfg.merge_with(override_data)
+            return rollout_cfg
+    rollout_cfg = OmegaConf.create(base_data)
+    OmegaConf.set_struct(rollout_cfg, False)
+    rollout_cfg.merge_with(override_data)
+    return rollout_cfg
+
+
+def validate_openpi_rl_cfg(
+    model_cfg: DictConfig, rollout_override: Optional[DictConfig] = None
+) -> None:
+    """Validate OpenPI RL options and matching training-time rollout settings."""
+    from rlinf.models.embodiment.openpi import resolve_num_steps
+    from rlinf.models.embodiment.openpi.rl_config import Pi0RLConfig
+
+    actor_openpi = model_cfg.get("openpi")
+    if actor_openpi is None or _openpi_task_name(actor_openpi) != "rl":
+        return
+    raw_rollout_openpi = (
+        None if rollout_override is None else rollout_override.get("openpi", None)
+    )
+    has_rollout_image_keys = (
+        raw_rollout_openpi is not None and "image_keys" in raw_rollout_openpi
+    )
+    actor_step_range = actor_openpi.get("stochastic_step_range")
+    has_rollout_step_range = False
+    if raw_rollout_openpi is not None and "stochastic_step_range" in raw_rollout_openpi:
+        has_rollout_step_range = (
+            OmegaConf.is_config(raw_rollout_openpi)
+            and OmegaConf.is_interpolation(raw_rollout_openpi, "stochastic_step_range")
+        ) or raw_rollout_openpi.get("stochastic_step_range") is not None
+    if (
+        actor_step_range is None
+        and not has_rollout_step_range
+        and not has_rollout_image_keys
+    ):
+        return
+    rollout_cfg = (
+        _merge_openpi_rollout_cfg(model_cfg, rollout_override)
+        if rollout_override is not None
+        else None
+    )
+    rollout_openpi = None if rollout_cfg is None else rollout_cfg.get("openpi")
+    if rollout_openpi is not None:
+        actor_keys = actor_openpi.get("image_keys")
+        rollout_keys = rollout_openpi.get("image_keys")
+        actor_norm = None if actor_keys is None else tuple(actor_keys)
+        rollout_norm = None if rollout_keys is None else tuple(rollout_keys)
+        if actor_norm != rollout_norm:
+            raise ValueError(
+                "Expected matching actor/rollout openpi.image_keys, "
+                f"got {actor_norm!r} and {rollout_norm!r}"
+            )
+    if actor_step_range is None and not has_rollout_step_range:
+        return
+    if rollout_cfg is not None and rollout_openpi is None:
+        raise ValueError(
+            "Expected matching actor/rollout OpenPI task='rl' and num_steps "
+            "when stochastic_step_range is configured, got rollout.model.openpi=None"
+        )
+    for openpi_cfg in (actor_openpi, rollout_openpi):
+        if (
+            openpi_cfg is not None
+            and openpi_cfg.get("stochastic_step_range") is not None
+        ):
+            break
+    else:
+        return
+
+    actor = Pi0RLConfig.from_model_config(model_cfg)
+    num_steps = resolve_num_steps(model_cfg)
+    actor.validate(num_steps)
+    if rollout_cfg is None:
+        return
+    rollout_steps = resolve_num_steps(rollout_cfg)
+    if _openpi_task_name(rollout_openpi) != "rl" or rollout_steps != num_steps:
+        raise ValueError(
+            "Expected matching actor/rollout OpenPI task='rl' and num_steps "
+            "when stochastic_step_range is configured"
+        )
+    rollout = Pi0RLConfig.from_model_config(rollout_cfg)
+    rollout.validate(rollout_steps)
+    for field in (
+        "stochastic_step_range",
+        "noise_method",
+        "noise_level",
+        "noise_logvar_range",
+        "joint_logprob",
+        "ignore_last",
+        "is_nft",
+        "train_expert_only",
+    ):
+        actor_value = getattr(actor, field)
+        rollout_value = getattr(rollout, field)
+        if actor_value != rollout_value:
+            raise ValueError(
+                f"Expected matching actor/rollout openpi.{field}, "
+                f"got {actor_value!r} and {rollout_value!r}"
+            )
+
+
 def validate_embodied_sglang_weight_sync_cfg(cfg: DictConfig) -> None:
     """Validate incremental updates to resident, unsharded serving parameters."""
     syncer = cfg.get("weight_syncer")
@@ -1899,7 +2041,19 @@ def validate_embodied_cfg(cfg):
     model_cfg = cfg.rollout.model if only_eval else cfg.actor.model
     algorithm_cfg = cfg.get("algorithm", {}) or {}
     if not only_eval and cfg.get("algorithm", None) is not None:
+        from rlinf.data.schema.embodied_types import resolve_bootstrap_type
+
         _validate_ppo_clip_cfg(cfg.algorithm)
+        train_env = cfg.get("env", {}).get("train")
+        auto_reset = bool(
+            OmegaConf.select(train_env, "auto_reset", default=False)
+            if train_env is not None
+            else False
+        )
+        resolve_bootstrap_type(cfg.algorithm, auto_reset=auto_reset)
+        for env_alg in (cfg.algorithm.get("envs") or {}).values():
+            if env_alg is not None:
+                resolve_bootstrap_type(env_alg, auto_reset=auto_reset)
     if not only_eval and algorithm_cfg.get("loss_type") == "embodied_refl":
         validate_refl_cfg(cfg)
     model_type = SupportedModel(model_cfg.model_type)
@@ -1943,6 +2097,15 @@ def validate_embodied_cfg(cfg):
         if not only_eval:
             build_prefix_off_policy_algorithm(cfg)
     if model_type == SupportedModel.OPENPI:
+        rollout_cfg = cfg.get("rollout", None)
+        rollout_override = (
+            None
+            if only_eval
+            or rollout_cfg is None
+            or rollout_cfg.get("rollout_backend") == "phyai"
+            else rollout_cfg.get("model", None)
+        )
+        validate_openpi_rl_cfg(model_cfg, rollout_override)
         if only_eval and model_cfg.openpi.get("short_memory", False):
             eval_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("eval", None), "env.eval")
             for env_path, env_cfg in eval_env_cfgs.items():
@@ -2191,6 +2354,10 @@ def validate_embodied_cfg(cfg):
             assert math.isfinite(noise_level) and noise_level >= 0, (
                 "Expected a finite, non-negative actor.model.openpi.noise_level "
                 f"for PhyAI training, got {noise_level}."
+            )
+            assert openpi_cfg.get("stochastic_step_range") is None, (
+                "Expected actor.model.openpi.stochastic_step_range=None for "
+                f"PhyAI training, got {openpi_cfg.get('stochastic_step_range')!r}."
             )
     with open_dict(cfg):
         cfg.runner.val_check_interval = cfg.runner.get("val_check_interval", -1)
@@ -2522,6 +2689,36 @@ def validate_embodied_cfg(cfg):
         assert stage_num == 1, (
             "enable_decoupled_mode requires rollout.pipeline_stage_num to be 1"
         )
+
+    for split in (
+        ("eval",) if only_eval else (("train", "eval") if enable_eval else ("train",))
+    ):
+        path = f"env.{split}"
+        mode_cfg = cfg.env.get(split)
+        env_cfgs = EnvLayout.env_cfgs(mode_cfg, path)
+        if not any(
+            env_cfg.env_type == SupportedEnvType.BENCH2DEX.value
+            for env_cfg in env_cfgs.values()
+        ):
+            continue
+
+        from rlinf.envs.sim.bench2dex.spec import validate_bench2dex_env_cfg
+
+        for spec in EnvLayout(mode_cfg, env_world_size, path).specs:
+            if spec.cfg.env_type == SupportedEnvType.BENCH2DEX.value:
+                validate_bench2dex_env_cfg(
+                    cfg,
+                    spec.cfg,
+                    model_cfg,
+                    len(spec.ranks),
+                    split,
+                    actor_world_size=(
+                        None
+                        if only_eval
+                        else component_placement.get_world_size("actor")
+                    ),
+                    env_name=spec.name,
+                )
 
     if enable_eval:
         assert cfg.env.get("eval", None) is not None, (

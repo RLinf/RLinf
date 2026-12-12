@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import random
 from typing import Any, Literal, Sequence
 
@@ -26,48 +25,17 @@ from rlinf.models.embodiment.modules.value_head import ValueHead
 from rlinf.models.embodiment.openpi.env_io import EnvIO
 from rlinf.models.embodiment.openpi.modules import gemma
 from rlinf.models.embodiment.openpi.modules.model import (
-    IMAGE_KEYS,
     Observation,
     preprocess_observation,
 )
 from rlinf.models.embodiment.openpi.pi0 import Pi0
 from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+from rlinf.models.embodiment.openpi.rl_config import Pi0RLConfig
 from rlinf.models.embodiment.openpi.sampling import rl_sampler
 from rlinf.models.embodiment.openpi.transforms.env import repack_env_obs
+from rlinf.utils.logging import get_logger
 
-
-@dataclasses.dataclass(frozen=True)
-class Pi0RLConfig:
-    """Static RL knobs read from ``actor.model.openpi`` in YAML."""
-
-    add_value_head: bool = False
-    noise_method: str = "flow_ode"
-    noise_level: float = 0.0
-    noise_logvar_range: tuple[float, float] = (0.08, 0.16)
-    joint_logprob: bool = False
-    ignore_last: bool = False
-    value_after_vlm: bool = False
-    value_vlm_mode: str = "mean_token"
-    value_head_hidden_sizes: tuple[int, ...] | None = None
-    detach_critic_input: bool = False
-    chunk_critic_input: bool = False
-    train_expert_only: bool = False
-    is_nft: bool = False
-    rl_mode: str = "default"
-    config_name: str = ""
-
-    def __post_init__(self) -> None:
-        if self.rl_mode not in {"default", "art"}:
-            raise ValueError(
-                f"openpi.rl_mode must be 'default' or 'art', got {self.rl_mode!r}"
-            )
-        if self.rl_mode == "art" and (
-            self.is_nft or self.noise_method != "flow_ode" or self.noise_level != 0
-        ):
-            raise ValueError(
-                "OpenPi ART requires is_nft=False, noise_method='flow_ode', "
-                "and noise_level=0.0"
-            )
+logger = get_logger()
 
 
 class Pi0RL(EnvIO, Pi0):
@@ -84,6 +52,7 @@ class Pi0RL(EnvIO, Pi0):
         config_name: str = "",
         state_indices: Sequence[int] | None = None,
     ):
+        rl_cfg.validate(num_steps)
         super().__init__(
             config,
             num_steps=num_steps,
@@ -94,6 +63,7 @@ class Pi0RL(EnvIO, Pi0):
         )
         self.model_action_dim = self.action_dim
         self.rl_cfg = rl_cfg
+        self._stochastic_step_range = rl_cfg.stochastic_step_bounds(num_steps)
         self.global_step = 0
         paligemma_width = gemma.get_config(config.paligemma_variant).width
         action_expert_width = gemma.get_config(config.action_expert_variant).width
@@ -140,6 +110,12 @@ class Pi0RL(EnvIO, Pi0):
             )
 
         self._mark_fsdp_wrap_names()
+        logger.info(
+            "openpi[rl]: stochastic_step_range=%s",
+            self._stochastic_step_range
+            if not (rl_cfg.joint_logprob or rl_cfg.is_nft or rl_cfg.rl_mode == "art")
+            else None,
+        )
 
     def train(self, mode: bool = True) -> Pi0RL:
         """Keep the frozen vision encoder identical in rollout and actor replay."""
@@ -230,7 +206,9 @@ class Pi0RL(EnvIO, Pi0):
         device = self.device
         io_spec = self._env_io(env_name)
         env_dim = self.action_env_dim if io_spec is None else io_spec.action_env_dim
-        observation = preprocess_observation(observation, train=False)
+        observation = preprocess_observation(
+            observation, train=False, image_keys=self.image_keys
+        )
         B = observation.state.shape[0]
         num_steps = self.num_steps
 
@@ -262,8 +240,8 @@ class Pi0RL(EnvIO, Pi0):
             chosen_per_step = torch.arange(num_steps, device=device)
             denoise_inds = chosen_per_step[None].expand(B, -1).contiguous()
         else:
-            hi = num_steps - 2 if rl_cfg.ignore_last else num_steps - 1
-            chosen = random.randint(0, max(hi, 0))
+            start, end = self._stochastic_step_range
+            chosen = random.randint(start, end - 1)
             denoise_inds = torch.full(
                 (B, num_steps), chosen, device=device, dtype=torch.long
             )
@@ -517,7 +495,7 @@ class Pi0RL(EnvIO, Pi0):
 
         Prefer raw ``observation/*`` tensors (OpenPI path): re-run
         ``input_transform`` then ``preprocess_observation``. Fall back to the
-        older ``obs_image__*`` layout, assembling cameras in ``IMAGE_KEYS``
+        older ``obs_image__*`` layout, assembling cameras in ``self.image_keys``
         order rather than ``dict`` iteration order.
         """
         has_raw_obs = any(key.startswith("observation/") for key in forward_inputs)
@@ -529,7 +507,7 @@ class Pi0RL(EnvIO, Pi0):
         else:
             images: dict[str, torch.Tensor] = {}
             image_masks: dict[str, torch.Tensor] = {}
-            for name in IMAGE_KEYS:
+            for name in self.image_keys:
                 image_key = f"obs_image__{name}"
                 if image_key in forward_inputs:
                     images[name] = forward_inputs[image_key]
@@ -550,7 +528,9 @@ class Pi0RL(EnvIO, Pi0):
                 tokenized_prompt=forward_inputs["tokenized_prompt"],
                 tokenized_prompt_mask=forward_inputs["tokenized_prompt_mask"],
             )
-        return preprocess_observation(observation, train=False)
+        return preprocess_observation(
+            observation, train=False, image_keys=self.image_keys
+        )
 
     def forward(self, forward_type: ForwardType = ForwardType.DEFAULT, **kwargs):
         if forward_type == ForwardType.DEFAULT:

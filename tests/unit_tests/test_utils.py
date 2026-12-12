@@ -4652,6 +4652,103 @@ def test_megatron_actor_init_resolves_optional_clip_ratio_c(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "launcher",
+    [
+        "examples/embodiment/run_embodiment.sh",
+        "examples/embodiment/run_async.sh",
+        "evaluations/run_eval.sh",
+    ],
+)
+@pytest.mark.parametrize(
+    "runtime_env,expected",
+    [
+        ({}, {"ISAAC_PATH": None, "EXP_PATH": None, "CARB_APP_PATH": None}),
+        (
+            {"ISAAC_PATH": "/sdk"},
+            {
+                "ISAAC_PATH": "/sdk",
+                "EXP_PATH": "/sdk/apps",
+                "CARB_APP_PATH": "/sdk/kit",
+            },
+        ),
+        (
+            {
+                "ISAAC_PATH": "/sdk",
+                "EXP_PATH": "/custom/apps",
+                "CARB_APP_PATH": "/custom/kit",
+            },
+            {
+                "ISAAC_PATH": "/sdk",
+                "EXP_PATH": "/custom/apps",
+                "CARB_APP_PATH": "/custom/kit",
+            },
+        ),
+    ],
+)
+def test_launchers_resolve_explicit_isaac_runtime(
+    tmp_path, launcher, runtime_env, expected
+):
+    import json
+
+    repo = Path(__file__).resolve().parents[2]
+    staged = tmp_path / "repo"
+    for relative in (launcher, "examples/embodiment/sim_env.sh"):
+        destination = staged / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text((repo / relative).read_text())
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    capture = tmp_path / "environment.json"
+    interpreter = bin_dir / "python"
+    interpreter.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        "pathlib.Path(os.environ['CAPTURE_ENV']).write_text(json.dumps({'environment': {key: os.environ.get(key) for key in ['ISAAC_PATH', 'EXP_PATH', 'CARB_APP_PATH']}, 'argv': sys.argv[1:]}))\n"
+    )
+    interpreter.chmod(0o755)
+    env = os.environ.copy()
+    for key in expected:
+        env.pop(key, None)
+    env.update(
+        runtime_env,
+        REPO_PATH=str(staged),
+        CAPTURE_ENV=str(capture),
+        PATH=str(bin_dir) + os.pathsep + env["PATH"],
+    )
+    config = "bench2dex_task22_openpi_pi05_eval"
+    if launcher == "evaluations/run_eval.sh":
+        relative = Path("evaluations/bench2dex") / f"{config}.yaml"
+        destination = staged / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text((repo / relative).read_text())
+        invocations = [["bench2dex", config], [config]]
+    else:
+        invocations = [[config]]
+    expected_path = (
+        "evaluations/bench2dex"
+        if launcher == "evaluations/run_eval.sh"
+        else "examples/embodiment/config"
+    )
+    for args in invocations:
+        capture.unlink(missing_ok=True)
+        result = subprocess.run(
+            ["bash", str(staged / launcher), *args],
+            cwd=staged,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        captured = json.loads(capture.read_text())
+        assert captured["environment"] == expected
+        command = captured["argv"]
+        assert command[command.index("--config-name") + 1] == config
+        config_path = command[command.index("--config-path") + 1].rstrip("/")
+        assert Path(config_path) == staged / expected_path
+
+
+@pytest.mark.parametrize(
     ("agg_name", "norm_constant"),
     [
         ("token-mean", None),

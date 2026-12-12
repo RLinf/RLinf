@@ -1521,6 +1521,935 @@ def test_openpi_eval_requires_history():
 
 
 @pytest.fixture
+def tiny_openpi_rl():
+    from rlinf.models.embodiment.openpi.modules.utils import (
+        set_torch_compile,
+        torch_compile_enabled,
+    )
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.rl_config import Pi0RLConfig
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL
+
+    bench2dex_image_keys = (
+        "base_0_rgb",
+        "base_1_rgb",
+        "left_wrist_0_rgb",
+        "right_wrist_0_rgb",
+    )
+
+    def _stub_input_transform(sample):
+        extra = np.asarray(sample["observation/extra_view_image"])
+        wrists = np.asarray(sample["observation/wrist_image"])
+        frames = (sample["observation/image"], extra[0], wrists[0], wrists[1])
+        return {
+            "image": {
+                key: np.asarray(frame, dtype=np.uint8)
+                for key, frame in zip(bench2dex_image_keys, frames, strict=True)
+            },
+            "image_mask": dict.fromkeys(bench2dex_image_keys, np.True_),
+            "state": np.asarray(sample["observation/state"], dtype=np.float32),
+            "tokenized_prompt": np.zeros(4, dtype=np.int64),
+            "tokenized_prompt_mask": np.ones(4, dtype=np.bool_),
+        }
+
+    def _stub_output_transform(sample):
+        return {"actions": np.asarray(sample["actions"], dtype=np.float32)[..., :2]}
+
+    compiled = torch_compile_enabled()
+    matmul_precision = torch.get_float32_matmul_precision()
+    set_torch_compile(False)
+
+    def build(**options):
+        torch.manual_seed(7)
+        cfg = OmegaConf.create(
+            {
+                "add_value_head": True,
+                "num_steps": 10,
+                "openpi": {
+                    "noise_method": "flow_sde",
+                    "noise_level": 0.3,
+                    "stochastic_step_range": [0, 5],
+                    "train_expert_only": True,
+                    "value_after_vlm": True,
+                    "value_head_hidden_sizes": [8],
+                    **options,
+                },
+            }
+        )
+        config = Pi0Config(
+            pi05=True,
+            action_dim=2,
+            action_horizon=2,
+            max_token_len=4,
+            paligemma_variant="dummy",
+            action_expert_variant="dummy",
+            dtype="float32",
+            image_keys=bench2dex_image_keys,
+        )
+        # Allocate only the dummy experts and the small real vision encoder.
+        with torch.device("meta"):
+            model = Pi0RL(
+                config,
+                num_steps=10,
+                action_chunk=2,
+                action_env_dim=2,
+                rl_cfg=Pi0RLConfig.from_model_config(cfg),
+            )
+        model.img = SigLIPViT(variant="mu/32", pool_type="none", num_classes=64)
+        model.to_empty(device="cpu")
+        for param in model.parameters():
+            torch.nn.init.normal_(param, std=0.02)
+        if model.rl_cfg.train_expert_only:
+            model.freeze_vlm()
+        model._input_transform_fn = _stub_input_transform
+        model._output_transform_fn = _stub_output_transform
+        observation = {
+            "main_images": torch.zeros(2, 224, 224, 3, dtype=torch.uint8),
+            "extra_view_images": torch.zeros(2, 1, 224, 224, 3, dtype=torch.uint8),
+            "wrist_images": torch.zeros(2, 2, 224, 224, 3, dtype=torch.uint8),
+            "states": torch.rand(2, 2),
+            "task_descriptions": ["move", "move"],
+        }
+        return model, observation
+
+    try:
+        yield build
+    finally:
+        set_torch_compile(compiled)
+        torch.set_float32_matmul_precision(matmul_precision)
+
+
+@pytest.mark.parametrize("bounds", [(0, 5), (2, 4), (9, 10)])
+def test_openpi_rl_replays_the_selected_stochastic_transition(tiny_openpi_rl, bounds):
+    from rlinf.models.embodiment.openpi.sampling import rl_sampler
+
+    model, env_obs = tiny_openpi_rl(stochastic_step_range=bounds)
+    model.eval()
+    saved_random_state = random.getstate()
+    try:
+        random.seed(3)
+        actions, sampled = model.predict_action_batch(
+            env_obs,
+            mode="train",
+            noise=torch.randn(2, 2, 2),
+            rng=torch.Generator().manual_seed(5),
+        )
+    finally:
+        random.setstate(saved_random_state)
+    inputs = sampled["forward_inputs"]
+    chains, indices = inputs["chains"], inputs["denoise_inds"]
+    assert actions.shape == (2, 2, 2)
+    assert chains.shape == (2, 11, 2, 2)
+    assert indices.unique().numel() == 1
+    chosen = indices[0, 0].item()
+    assert bounds[0] <= chosen < bounds[1]
+    observation = preprocess_observation(
+        model.env_obs_to_observation(env_obs), train=False, image_keys=model.image_keys
+    )
+    with torch.no_grad():
+        _, prefix_mask, cache = model.build_prefix_cache(observation)
+        times = rl_sampler.get_timesteps(10, "cpu")
+        for step in range(10):
+            suffix = model.run_suffix(
+                observation,
+                chains[:, step],
+                times[step].expand(2),
+                cache,
+                prefix_mask,
+            )
+            velocity = model.velocity_from_suffix(suffix)
+            ode_next = chains[:, step] - (times[step] - times[step + 1]) * velocity
+            if step == chosen:
+                assert not torch.allclose(chains[:, step + 1], ode_next)
+            else:
+                torch.testing.assert_close(chains[:, step + 1], ode_next)
+    wrapper = torch.nn.Sequential(model).train()
+    state = random.getstate()
+    replayed = model.default_forward(inputs)
+    assert random.getstate() == state
+    torch.testing.assert_close(replayed["logprobs"], sampled["prev_logprobs"])
+    torch.testing.assert_close(
+        (replayed["logprobs"] - sampled["prev_logprobs"]).exp(),
+        torch.ones_like(sampled["prev_logprobs"]),
+    )
+    loss = -replayed["logprobs"].mean() + replayed["values"].square().mean()
+    loss.backward()
+    assert wrapper.training and model.training and not model.img.training
+    assert all(p.grad is None for p in model.img.parameters())
+    for head in (model.action_out_proj, model.value_head):
+        assert any(
+            p.grad is not None and p.grad.abs().sum() > 0 for p in head.parameters()
+        )
+    assert all(
+        p.grad is None or torch.isfinite(p.grad).all() for p in model.parameters()
+    )
+
+
+def test_openpi_rl_joint_logprob_keeps_all_denoising_steps(tiny_openpi_rl):
+    model, env_obs = tiny_openpi_rl(stochastic_step_range=None, joint_logprob=True)
+    model.eval()
+    _, sampled = model.predict_action_batch(
+        env_obs, mode="train", rng=torch.Generator().manual_seed(2)
+    )
+    inputs = sampled["forward_inputs"]
+    torch.testing.assert_close(inputs["denoise_inds"], torch.arange(10).expand(2, -1))
+    model.train()
+    replayed = model.default_forward(inputs)
+    torch.testing.assert_close(replayed["logprobs"], sampled["prev_logprobs"])
+
+
+@pytest.mark.parametrize("train_expert_only", [True, False])
+def test_openpi_rl_frozen_vision_survives_training_switches(
+    tiny_openpi_rl, train_expert_only
+):
+    model, env_obs = tiny_openpi_rl(train_expert_only=train_expert_only)
+    wrapper = torch.nn.Sequential(model)
+    for training in (True, False, True):
+        assert wrapper.train(training) is wrapper
+        assert model.img.training is (training and not train_expert_only)
+        assert model.action_out_proj.training is training
+        assert model.value_head.training is training
+        if train_expert_only:
+            assert all(not p.requires_grad for p in model.img.parameters())
+    model.eval()
+    noise = torch.randn(2, 2, 2)
+    state = random.getstate()
+    first, _ = model.predict_action_batch(env_obs, mode="eval", noise=noise)
+    second, _ = model.predict_action_batch(env_obs, mode="eval", noise=noise)
+    assert random.getstate() == state
+    torch.testing.assert_close(first, second)
+
+
+@pytest.mark.parametrize(
+    "bounds,ignore_last,num_steps,expected",
+    [
+        (None, False, 10, (0, 10)),
+        (None, True, 10, (0, 9)),
+        (None, True, 1, (0, 1)),
+        ((0, 10), True, 10, (0, 9)),
+    ],
+)
+def test_openpi_rl_default_and_ignore_last_ranges(
+    bounds, ignore_last, num_steps, expected
+):
+    from rlinf.models.embodiment.openpi.rl_config import Pi0RLConfig
+
+    cfg = Pi0RLConfig(
+        stochastic_step_range=bounds, ignore_last=ignore_last, noise_method="flow_sde"
+    )
+    cfg.validate(num_steps)
+    assert cfg.stochastic_step_bounds(num_steps) == expected
+
+
+@pytest.mark.parametrize(
+    "options,error",
+    [
+        ({"stochastic_step_range": "first5"}, "stochastic_step_range"),
+        ({"stochastic_step_range": [True, 5]}, "integer bounds"),
+        ({"stochastic_step_range": [0, 5.0]}, "integer bounds"),
+        ({"stochastic_step_range": [0]}, "integer bounds"),
+        ({"stochastic_step_range": [-1, 5]}, "0 <= start < end"),
+        ({"stochastic_step_range": [5, 5]}, "0 <= start < end"),
+        ({"stochastic_step_range": [0, 11]}, "0 <= start < end"),
+        ({"num_steps": 4}, "0 <= start < end"),
+        ({"stochastic_step_range": [9, 10], "ignore_last": True}, "nonempty"),
+        ({"joint_logprob": True}, "single-transition"),
+        ({"is_nft": True}, "single-transition"),
+        ({"noise_method": "flow_ode"}, "stochastic noise_method"),
+    ],
+)
+def test_openpi_rl_factory_rejects_invalid_options_before_loading(
+    tmp_path, options, error
+):
+    from rlinf.models.embodiment.openpi import get_model as get_openpi_model
+    from rlinf.models.embodiment.openpi.modules.utils import (
+        set_torch_compile,
+        torch_compile_enabled,
+    )
+
+    (tmp_path / "full_weights.pt").write_bytes(b"not a checkpoint")
+    cfg = OmegaConf.create(
+        {
+            "model_path": str(tmp_path),
+            "precision": "fp32",
+            "num_action_chunks": 2,
+            "action_dim": 2,
+            "num_steps": 10,
+            "openpi": {
+                "task": "rl",
+                "config_name": "pi05_bench2dex",
+                "model_action_dim": 2,
+                "action_horizon": 2,
+                "paligemma_variant": "dummy",
+                "action_expert_variant": "dummy",
+                "stochastic_step_range": [0, 5],
+                "train_expert_only": True,
+                "noise_method": "flow_sde",
+                **options,
+            },
+        }
+    )
+    compiled = torch_compile_enabled()
+    try:
+        with pytest.raises(ValueError, match=error):
+            get_openpi_model(cfg)
+    finally:
+        set_torch_compile(compiled)
+
+
+@pytest.mark.parametrize(
+    "actor_override,rollout_override,error",
+    [
+        ({"num_steps": 4, "openpi": {"num_steps": 10}}, None, None),
+        ({"num_steps": 4, "openpi": {"num_steps": None}}, None, "0 <= start < end"),
+        ({"num_steps": 10.0}, None, "positive integer num_steps"),
+        (
+            {"openpi": {"stochastic_step_range": None}},
+            {"openpi": {"task": "eval", "num_steps": 8, "noise_level": 0.7}},
+            None,
+        ),
+        (
+            {"openpi": {"stochastic_step_range": None}},
+            {"openpi": {"stochastic_step_range": [0, 4]}},
+            "matching actor/rollout openpi.stochastic_step_range",
+        ),
+        ({"precision": "fp32"}, {"precision": "bf16"}, None),
+    ],
+)
+def test_openpi_rl_config_preserves_resolution_and_rollout_overrides(
+    actor_override, rollout_override, error
+):
+    from rlinf.config import validate_openpi_rl_cfg
+
+    model_cfg = OmegaConf.merge(
+        {
+            "num_steps": 10,
+            "openpi": {
+                "task": "rl",
+                "noise_method": "flow_sde",
+                "noise_level": 0.3,
+                "stochastic_step_range": [0, 5],
+                "train_expert_only": True,
+            },
+        },
+        actor_override,
+    )
+    rollout_cfg = (
+        None if rollout_override is None else OmegaConf.create(rollout_override)
+    )
+    if error is None:
+        validate_openpi_rl_cfg(model_cfg, rollout_cfg)
+    else:
+        with pytest.raises(ValueError, match=error):
+            validate_openpi_rl_cfg(model_cfg, rollout_cfg)
+
+
+def test_openpi_prefix_extraction_keeps_model_image_keys(monkeypatch):
+    from rlinf.models.embodiment.openpi import prefix
+
+    class _Stop(Exception):
+        pass
+
+    def preprocess(observation, *, train, image_keys):
+        assert image_keys == ("base_0_rgb", "base_1_rgb")
+        raise _Stop
+
+    monkeypatch.setattr(prefix, "preprocess_observation", preprocess)
+    model = SimpleNamespace(
+        image_keys=("base_0_rgb", "base_1_rgb"),
+        _stage2_requires_rlt=lambda: False,
+        env_obs_to_observation=lambda env_obs: env_obs,
+    )
+    with pytest.raises(_Stop):
+        prefix.OpenPiPrefixMixin.extract_prefix_obs.__wrapped__(model, {})
+
+
+def test_openpi_rl_stochastic_options_resolve_identically_for_actor_and_rollout():
+    from rlinf.config import validate_openpi_rl_cfg
+    from rlinf.models.embodiment.openpi.rl_config import Pi0RLConfig
+
+    actor_cfg = OmegaConf.create(
+        {
+            "num_steps": 10,
+            "openpi": {
+                "task": "rl",
+                "noise_method": "flow_sde",
+                "noise_level": 0.3,
+                "stochastic_step_range": [1, 4],
+            },
+        }
+    )
+    rollout_cfg = OmegaConf.create({"precision": "bf16"})
+    validate_openpi_rl_cfg(actor_cfg, rollout_cfg)
+    actor = Pi0RLConfig.from_model_config(actor_cfg)
+    rollout = Pi0RLConfig.from_model_config(OmegaConf.merge(actor_cfg, rollout_cfg))
+    assert actor == rollout
+    assert actor.stochastic_step_bounds(10) == (1, 4)
+
+
+def test_openpi_rl_validation_compares_rollout_only_keys_under_struct_mode():
+    from rlinf.config import validate_openpi_rl_cfg
+
+    actor_cfg = OmegaConf.create(
+        {
+            "num_steps": 10,
+            "openpi": {"task": "rl", "noise_method": "flow_sde", "noise_level": 0.3},
+        }
+    )
+    OmegaConf.set_struct(actor_cfg, True)
+
+    unrelated = OmegaConf.create({"eval_batch_size": 8})
+    OmegaConf.set_struct(unrelated, True)
+    validate_openpi_rl_cfg(actor_cfg, unrelated)
+
+    mismatch = OmegaConf.create({"openpi": {"stochastic_step_range": [0, 4]}})
+    OmegaConf.set_struct(mismatch, True)
+    with pytest.raises(ValueError, match="openpi.stochastic_step_range"):
+        validate_openpi_rl_cfg(actor_cfg, mismatch)
+
+
+def test_openpi_rl_validation_preserves_root_interpolations_under_struct_mode():
+    from rlinf.config import validate_openpi_rl_cfg
+
+    root_cfg = OmegaConf.create(
+        {
+            "actor": {
+                "model": {
+                    "num_steps": 10,
+                    "model_path": "${oc.env:RLINF_UNSET_ENV_SHOULD_NOT_RESOLVE}",
+                    "openpi": {
+                        "task": "rl",
+                        "num_steps": "${actor.model.num_steps}",
+                        "noise_method": "flow_sde",
+                        "noise_level": 0.3,
+                        "stochastic_step_range": [0, 4],
+                        "train_expert_only": True,
+                    },
+                }
+            },
+            "rollout": {
+                "model": {
+                    "eval_batch_size": 8,
+                }
+            },
+        }
+    )
+    OmegaConf.set_struct(root_cfg, True)
+
+    validate_openpi_rl_cfg(root_cfg.actor.model, root_cfg.rollout.model)
+    assert "eval_batch_size" not in root_cfg.actor.model
+    assert OmegaConf.is_struct(root_cfg.actor.model)
+
+    mismatch_rollout = OmegaConf.create({"openpi": {"num_steps": 5}})
+    OmegaConf.set_struct(mismatch_rollout, True)
+    with pytest.raises(ValueError, match="num_steps"):
+        validate_openpi_rl_cfg(root_cfg.actor.model, mismatch_rollout)
+
+
+def test_openpi_rl_validation_handles_rollout_actor_interpolations_null_and_case():
+    from rlinf.config import validate_openpi_rl_cfg
+
+    root_cfg = OmegaConf.create(
+        {
+            "actor": {
+                "model": {
+                    "num_steps": 10,
+                    "openpi": {
+                        "task": "RL",
+                        "noise_method": "flow_noise",
+                        "noise_level": 0.3,
+                        "noise_logvar_range": [0.08, 0.16],
+                        "stochastic_step_range": [0, 5],
+                        "train_expert_only": True,
+                    },
+                }
+            },
+            "rollout": {
+                "model": {
+                    "num_steps": "${actor.model.num_steps}",
+                    "openpi": {
+                        "task": "${actor.model.openpi.task}",
+                        "stochastic_step_range": "${actor.model.openpi.stochastic_step_range}",
+                    },
+                }
+            },
+        }
+    )
+    OmegaConf.set_struct(root_cfg, True)
+    # Self-referential ${actor.model.*} interpolations in rollout.model must
+    # resolve cleanly without cycles.
+    validate_openpi_rl_cfg(root_cfg.actor.model, root_cfg.rollout.model)
+
+    null_openpi_rollout = OmegaConf.create({"openpi": None})
+    with pytest.raises(ValueError, match="rollout.model.openpi=None"):
+        validate_openpi_rl_cfg(root_cfg.actor.model, null_openpi_rollout)
+
+    logvar_mismatch = OmegaConf.create({"openpi": {"noise_logvar_range": [0.05, 0.20]}})
+    with pytest.raises(ValueError, match="openpi.noise_logvar_range"):
+        validate_openpi_rl_cfg(root_cfg.actor.model, logvar_mismatch)
+
+    # Task / num_steps parity must report mismatch before rollout.validate().
+    task_mismatch = OmegaConf.create(
+        {"openpi": {"task": "eval", "noise_method": "flow_ode"}}
+    )
+    with pytest.raises(ValueError, match="OpenPI task='rl' and num_steps"):
+        validate_openpi_rl_cfg(root_cfg.actor.model, task_mismatch)
+
+
+def test_pi0_config_rejects_invalid_image_keys_and_resolve_num_steps():
+    from rlinf.models.embodiment.openpi import resolve_num_steps
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.rl_config import Pi0RLConfig
+
+    for bad_keys in (
+        "base_0_rgb",
+        b"base_0_rgb",
+        {"base_0_rgb": True},
+        (),
+        ("",),
+        ("base_0_rgb", "base_0_rgb"),
+        (123,),
+    ):
+        with pytest.raises(ValueError, match="image_keys"):
+            Pi0Config(image_keys=bad_keys)
+
+    assert resolve_num_steps(OmegaConf.create({"num_steps": 5, "openpi": {}})) == 5
+    assert (
+        resolve_num_steps(
+            OmegaConf.create({"num_steps": 5, "openpi": {"num_steps": 8}})
+        )
+        == 8
+    )
+    assert resolve_num_steps({"num_steps": 5, "openpi": {"num_steps": 7}}) == 7
+    for bad_steps in (None, True, 0, -1, 3.5):
+        with pytest.raises(ValueError, match="num_steps"):
+            resolve_num_steps(OmegaConf.create({"num_steps": bad_steps, "openpi": {}}))
+
+    plain_rl = Pi0RLConfig.from_model_config(
+        {
+            "add_value_head": True,
+            "openpi": {"noise_method": "flow_sde", "stochastic_step_range": [0, 4]},
+        }
+    )
+    assert plain_rl.add_value_head is True
+    assert plain_rl.stochastic_step_range == (0, 4)
+    with pytest.raises(ValueError, match="stochastic_step_range"):
+        Pi0RLConfig.from_model_config(
+            {"openpi": {"stochastic_step_range": b"\x00\x05"}}
+        )
+    with pytest.raises(ValueError, match="integer bounds"):
+        Pi0RLConfig(noise_method="flow_sde", stochastic_step_range=5).validate(10)
+    with pytest.raises(ValueError, match="integer bounds"):
+        Pi0RLConfig(
+            noise_method="flow_sde", stochastic_step_range=b"\x00\x05"
+        ).validate(10)
+
+
+def test_openpi_rl_validation_skips_deepcopy_when_stochastic_step_range_unset(
+    monkeypatch,
+):
+    import rlinf.config as rlinf_config
+
+    def fail_deepcopy(_obj):
+        raise AssertionError("deepcopy should not be called when step range is unset")
+
+    monkeypatch.setattr(rlinf_config.copy, "deepcopy", fail_deepcopy)
+    actor_cfg = OmegaConf.create(
+        {"num_steps": 10, "openpi": {"task": "rl", "noise_method": "flow_sde"}}
+    )
+    rollout_cfg = OmegaConf.create({"precision": "bf16"})
+    OmegaConf.set_struct(actor_cfg, True)
+    OmegaConf.set_struct(rollout_cfg, True)
+    rlinf_config.validate_openpi_rl_cfg(actor_cfg, rollout_cfg)
+    rlinf_config.validate_openpi_rl_cfg(actor_cfg, None)
+
+
+def test_validate_embodied_cfg_handles_missing_rollout_model_for_openpi(monkeypatch):
+    import rlinf.config as rlinf_config
+
+    class _ReachedValidation(Exception):
+        pass
+
+    captured = {}
+
+    def spy_validate_openpi_rl_cfg(model_cfg, rollout_override=None):
+        captured["model_cfg"] = model_cfg
+        captured["rollout_override"] = rollout_override
+        raise _ReachedValidation
+
+    monkeypatch.setattr(
+        rlinf_config, "validate_openpi_rl_cfg", spy_validate_openpi_rl_cfg
+    )
+    cfg = OmegaConf.create(
+        {
+            "runner": {"only_eval": False},
+            "rollout": {},
+            "actor": {
+                "model": {
+                    "model_type": "openpi",
+                    "num_steps": 10,
+                    "openpi": {"task": "rl"},
+                }
+            },
+            "algorithm": {},
+            "env": {},
+        }
+    )
+    OmegaConf.set_struct(cfg, True)
+    with pytest.raises(_ReachedValidation):
+        rlinf_config.validate_embodied_cfg(cfg)
+    assert captured["rollout_override"] is None
+
+
+def test_validate_openpi_rl_cfg_rejects_mismatched_image_keys():
+    import rlinf.config as rlinf_config
+
+    actor_cfg = OmegaConf.create(
+        {
+            "num_steps": 10,
+            "openpi": {
+                "task": "rl",
+                "noise_method": "flow_sde",
+                "image_keys": [
+                    "base_0_rgb",
+                    "base_1_rgb",
+                    "left_wrist_0_rgb",
+                    "right_wrist_0_rgb",
+                ],
+            },
+        }
+    )
+    matching_override = OmegaConf.create(
+        {
+            "openpi": {
+                "image_keys": [
+                    "base_0_rgb",
+                    "base_1_rgb",
+                    "left_wrist_0_rgb",
+                    "right_wrist_0_rgb",
+                ]
+            }
+        }
+    )
+    rlinf_config.validate_openpi_rl_cfg(actor_cfg, matching_override)
+
+    mismatched_override = OmegaConf.create(
+        {"openpi": {"image_keys": ["base_0_rgb", "left_wrist_0_rgb"]}}
+    )
+    with pytest.raises(ValueError, match=r"openpi\.image_keys"):
+        rlinf_config.validate_openpi_rl_cfg(actor_cfg, mismatched_override)
+
+
+def test_bench2dex_policy_inputs_outputs_and_quantile_normalization(monkeypatch):
+    import dataclasses
+    import importlib
+    import sys
+    import types
+
+    if importlib.util.find_spec("openpi") is None:
+        # External third-party openpi SDK is absent in CPU unit-test CI; stub its
+        # transform base classes so Bench2DexInputs/Outputs/Normalize still run.
+        openpi_mod = types.ModuleType("openpi")
+        transforms_mod = types.ModuleType("openpi.transforms")
+
+        @dataclasses.dataclass
+        class _NormStats:
+            mean: np.ndarray
+            std: np.ndarray
+            q01: np.ndarray | None = None
+            q99: np.ndarray | None = None
+
+        class _DataTransformFn:
+            pass
+
+        class _Normalize(_DataTransformFn):
+            def __init__(self, norm_stats, *, use_quantiles=False):
+                self.norm_stats = norm_stats
+                self.use_quantiles = use_quantiles
+
+            def __call__(self, data):
+                out = dict(data)
+                for key, stats in self.norm_stats.items():
+                    if key in out:
+                        out[key] = self._normalize_quantile(out[key], stats)
+                return out
+
+        class _Unnormalize(_DataTransformFn):
+            def __init__(self, norm_stats, *, use_quantiles=False):
+                self.norm_stats = norm_stats
+                self.use_quantiles = use_quantiles
+
+            def __call__(self, data):
+                out = dict(data)
+                for key, stats in self.norm_stats.items():
+                    if key in out:
+                        out[key] = self._unnormalize_quantile(out[key], stats)
+                return out
+
+        transforms_mod.DataTransformFn = _DataTransformFn
+        transforms_mod.Normalize = _Normalize
+        transforms_mod.Unnormalize = _Unnormalize
+        transforms_mod.NormStats = _NormStats
+        openpi_mod.transforms = transforms_mod
+        monkeypatch.setitem(sys.modules, "openpi", openpi_mod)
+        monkeypatch.setitem(sys.modules, "openpi.transforms", transforms_mod)
+        monkeypatch.delitem(
+            sys.modules,
+            "rlinf.models.embodiment.openpi.policies.bench2dex_policy",
+            raising=False,
+        )
+        norm_stats_cls = _NormStats
+    else:
+        from openpi.shared import normalize
+
+        norm_stats_cls = normalize.NormStats
+
+    from rlinf.models.embodiment.openpi.policies.bench2dex_policy import (
+        Bench2DexInputs,
+        Bench2DexNormalize,
+        Bench2DexOutputs,
+        Bench2DexUnnormalize,
+    )
+
+    inputs = Bench2DexInputs(action_dim=2)
+    frame = np.array([[[-0.2, 0.5, 1.3]]], dtype=np.float32)
+    packed = inputs(
+        {
+            "observation/image": frame,
+            "observation/extra_view_image": frame[None, ...],
+            "observation/wrist_image": np.stack([frame, frame], axis=0),
+            "observation/state": np.zeros(2, dtype=np.float32),
+            "prompt": "load the box",
+            "actions": np.ones((3, 2), dtype=np.float32),
+        }
+    )
+    assert packed["prompt"] == "load the box"
+    assert packed["actions"].shape == (3, 2)
+    for image in packed["image"].values():
+        assert image.dtype == np.uint8
+        assert image[0, 0].tolist() == [0, 127, 255]
+
+    rgba = np.zeros((2, 2, 4), dtype=np.uint8)
+    with pytest.raises(ValueError, match="Expected RGB image"):
+        inputs(
+            {
+                "observation/image": rgba,
+                "observation/extra_view_image": frame[None, ...],
+                "observation/wrist_image": np.stack([frame, frame], axis=0),
+                "observation/state": np.zeros(2, dtype=np.float32),
+            }
+        )
+
+    outputs = Bench2DexOutputs(action_dim=2)
+    sliced = outputs({"actions": np.array([[1.0, 2.0, 99.0, -5.0]], dtype=np.float32)})
+    np.testing.assert_allclose(sliced["actions"], [[1.0, 2.0]])
+    with pytest.raises(ValueError, match="below environment width"):
+        outputs({"actions": np.zeros((1, 1), dtype=np.float32)})
+
+    # Bench2DexNormalize and Bench2DexUnnormalize preserve padded coordinates.
+    stats = {
+        "state": norm_stats_cls(
+            mean=np.zeros(2),
+            std=np.ones(2),
+            q01=np.array([-2.0, 1.0]),
+            q99=np.array([2.0, 1.0]),
+        )
+    }
+    norm = Bench2DexNormalize(stats, use_quantiles=True)
+    unnorm = Bench2DexUnnormalize(stats, use_quantiles=True)
+    padded = np.array([1.0, 1.25, 0.0, 7.0], dtype=np.float32)
+    encoded = norm({"state": padded})["state"]
+    assert encoded[2:].tolist() == [0.0, 7.0]
+    decoded = unnorm({"state": encoded})["state"]
+    np.testing.assert_allclose(decoded, padded, atol=1e-5)
+
+
+def test_bench2dex_dataconfig_clears_top_level_norm_stats_and_validates_keys(
+    tmp_path,
+):
+    pytest.importorskip("openpi")
+    from openpi import transforms
+    from openpi.models import pi0_config
+    from openpi.shared import normalize
+    from openpi.training.config import AssetsConfig
+
+    from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
+    from rlinf.models.embodiment.openpi.dataconfig.bench2dex_dataconfig import (
+        Bench2DexDataConfig,
+    )
+    from rlinf.models.embodiment.openpi.transforms.pipeline import (
+        apply_openpi_model_overrides,
+        build_openpi_transforms,
+    )
+
+    stats_dir = tmp_path / "assets" / "dex2bench"
+    stats_dir.mkdir(parents=True)
+    stat = normalize.NormStats(
+        mean=np.zeros(2),
+        std=np.ones(2),
+        q01=np.array([-1.0, -2.0]),
+        q99=np.array([1.0, 2.0]),
+    )
+    normalize.save(stats_dir, {"state": stat})
+    upstream_model = pi0_config.Pi0Config(pi05=True, action_dim=4, action_horizon=2)
+    factory = Bench2DexDataConfig(
+        repo_id="bench2dex",
+        action_dim=2,
+        assets=AssetsConfig(assets_dir=str(tmp_path), asset_id="assets/dex2bench"),
+    )
+    with pytest.raises(ValueError, match="missing required key 'actions'"):
+        factory.create(tmp_path, upstream_model)
+
+    bad_quantile = normalize.NormStats(
+        mean=np.zeros(2),
+        std=np.ones(2),
+        q01=np.zeros(3),
+        q99=np.ones(3),
+    )
+    normalize.save(stats_dir, {"state": bad_quantile, "actions": stat})
+    with pytest.raises(ValueError, match="quantile norm widths"):
+        factory.create(tmp_path, upstream_model)
+
+    normalize.save(stats_dir, {"state": stat, "actions": stat})
+    data_cfg = factory.create(tmp_path, upstream_model)
+    assert data_cfg.norm_stats == {}
+    noop = transforms.Normalize(data_cfg.norm_stats, use_quantiles=True)
+    sample = {"state": np.array([0.5, 1.0], dtype=np.float32)}
+    np.testing.assert_allclose(noop(sample)["state"], sample["state"])
+
+    # Standalone get_openpi_config("pi05_bench2dex", model_path=...) works for
+    # SFT/co-training callers without passing runtime_model_config or action_dim,
+    # including 40-dim Task22 checkpoints exceeding default model.action_dim=32.
+    stat40 = normalize.NormStats(
+        mean=np.zeros(40),
+        std=np.ones(40),
+        q01=np.full(40, -1.0),
+        q99=np.full(40, 1.0),
+    )
+    task22_root = tmp_path / "task22"
+    task22_stats = task22_root / "assets" / "dex2bench"
+    task22_stats.mkdir(parents=True)
+    normalize.save(task22_stats, {"state": stat40, "actions": stat40})
+    standalone40 = get_openpi_config("pi05_bench2dex", model_path=str(task22_root))
+    standalone40_data = standalone40.data.create(
+        standalone40.assets_dirs, standalone40.model
+    )
+    assert standalone40_data.norm_stats == {}
+
+    standalone = get_openpi_config("pi05_bench2dex", model_path=str(tmp_path))
+    standalone_data = standalone.data.create(standalone.assets_dirs, standalone.model)
+    assert standalone_data.norm_stats == {}
+    assert standalone.model.max_token_len == 280
+    assert (
+        apply_openpi_model_overrides(
+            standalone.model, {"max_token_len": 200}
+        ).max_token_len
+        == 280
+    )
+    assert (
+        apply_openpi_model_overrides(
+            standalone.model, {"max_token_len": 320}
+        ).max_token_len
+        == 320
+    )
+
+    padded_stats = normalize.NormStats(
+        mean=np.zeros(4),
+        std=np.ones(4),
+        q01=np.full(4, -1.0),
+        q99=np.full(4, 1.0),
+    )
+    normalize.save(stats_dir, {"state": padded_stats, "actions": padded_stats})
+    data_kwargs = {"norm_stats_path": str(stats_dir / "norm_stats.json")}
+    in_t, out_t = build_openpi_transforms(
+        "",
+        "pi05_bench2dex",
+        data_kwargs=data_kwargs,
+        model_overrides={"action_dim": 4, "action_horizon": 2, "max_token_len": 200},
+        action_env_dim=2,
+        use_model_path_assets=False,
+    )
+    assert sum(isinstance(t, transforms.Normalize) for t in in_t) == 1
+    assert sum(isinstance(t, transforms.Unnormalize) for t in out_t) == 1
+    decoded = transforms.compose(out_t)(
+        {"actions": np.zeros((2, 4)), "state": np.zeros(2)}
+    )
+    assert decoded["actions"].shape == (2, 2)
+
+    with pytest.raises(ValueError, match="Expected data action_dim=2, got 3"):
+        build_openpi_transforms(
+            "",
+            "pi05_bench2dex",
+            data_kwargs={**data_kwargs, "action_dim": 3},
+            model_overrides={"action_dim": 4},
+            action_env_dim=2,
+            use_model_path_assets=False,
+        )
+
+
+@pytest.mark.parametrize("config_name", ["pi05_droid_polaris", "pi05_droid_robolab"])
+def test_openpi_droid_pipeline_with_eight_environment_actions(config_name):
+    transforms = pytest.importorskip("openpi.transforms")
+    from rlinf.models.embodiment.openpi.transforms.pipeline import (
+        build_openpi_transforms,
+    )
+
+    _, outputs = build_openpi_transforms(
+        "",
+        config_name,
+        action_env_dim=8,
+        use_model_path_assets=False,
+    )
+    model_actions = np.arange(15 * 32, dtype=np.float32).reshape(15, 32)
+    state = np.zeros(8, dtype=np.float32)
+
+    decoded = transforms.compose(outputs)(
+        {"actions": model_actions.copy(), "state": state}
+    )
+
+    np.testing.assert_array_equal(decoded["actions"], model_actions[:, :8])
+
+
+def test_shared_openpi_model_overrides_preserves_stateless_pi05_configs():
+    from rlinf.models.embodiment.openpi import _shared_openpi_model_overrides
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.transforms.pipeline import (
+        apply_openpi_model_overrides,
+    )
+
+    model = SimpleNamespace(
+        pi05=True,
+        action_dim=32,
+        action_horizon=10,
+        _config=Pi0Config(pi05=True, action_dim=32, action_horizon=10),
+    )
+    assert model._config.discrete_state_input is True
+
+    # When YAML omits openpi.discrete_state_input, overrides must NOT flip a
+    # registered stateless TrainConfig (discrete_state_input=False) to True.
+    stateless_cfg = OmegaConf.create({"openpi": {"config_name": "pi05_libero"}})
+    overrides = _shared_openpi_model_overrides(model, stateless_cfg)
+    assert "discrete_state_input" not in overrides
+    upstream = Pi0Config(
+        pi05=True, action_dim=32, action_horizon=10, discrete_state_input=False
+    )
+    assert (
+        apply_openpi_model_overrides(upstream, overrides).discrete_state_input is False
+    )
+
+    # Explicit YAML openpi.discrete_state_input=True is still forwarded.
+    explicit_cfg = OmegaConf.create(
+        {"openpi": {"config_name": "pi05_bench2dex", "discrete_state_input": True}}
+    )
+    explicit_overrides = _shared_openpi_model_overrides(model, explicit_cfg)
+    assert explicit_overrides["discrete_state_input"] is True
+    assert (
+        apply_openpi_model_overrides(upstream, explicit_overrides).discrete_state_input
+        is True
+    )
+
+
+@pytest.fixture
 def siglip_with_history():
     torch.manual_seed(0)
     vision = SigLIPViT(variant="mu/32", pool_type="none")
@@ -1686,33 +2615,49 @@ def test_siglip_time_encoding_preserves_timestamp_precision():
     )
 
 
-def test_openpi_prefix_preserves_camera_inputs(siglip_with_history):
+@pytest.mark.parametrize(
+    "camera_names",
+    [
+        pytest.param(
+            ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb"),
+            id="canonical-cameras",
+        ),
+        pytest.param(
+            ("side_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb"),
+            id="configured-cameras",
+        ),
+    ],
+)
+def test_openpi_prefix_preserves_camera_inputs(siglip_with_history, camera_names):
     from rlinf.models.embodiment.openpi.pi0 import Pi0
 
     vision = siglip_with_history.eval()
     masks = {
-        "base_0_rgb": torch.tensor([[False, True, True], [False, False, True]]),
+        camera_names[0]: torch.tensor([[False, True, True], [False, False, True]]),
         "left_wrist_0_rgb": torch.tensor([[False, False, True]] * 2),
         "right_wrist_0_rgb": torch.zeros(2, 3, dtype=torch.bool),
     }
     observation = Observation(
-        images={key: torch.randn(2, 3, 224, 224, 3) for key in masks},
+        images={key: torch.randn(2, 3, 224, 224, 3) for key in reversed(camera_names)},
         image_masks=masks,
         state=torch.zeros(2, 8),
         history_time_offsets=torch.tensor([[-0.2, -0.1, 0.0]] * 2),
     )
     policy = SimpleNamespace(
-        img=vision, _config=SimpleNamespace(short_memory=True), pcd=False
+        img=vision,
+        _config=SimpleNamespace(short_memory=True),
+        pcd=False,
+        image_keys=camera_names,
     )
     with torch.no_grad():
         expected = torch.cat(
             [
                 vision(
                     observation.images[name],
-                    frame_mask=mask,
+                    frame_mask=masks[name],
                     time_offsets=observation.history_time_offsets,
                 )[0]
-                for name, mask in masks.items()
+                for name in camera_names
             ],
             dim=1,
         )
@@ -1728,7 +2673,7 @@ def test_openpi_prefix_preserves_camera_inputs(siglip_with_history):
     assert decisions == [False, True, True]
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     expected_mask = torch.cat(
-        [mask[:, -1:].expand(-1, 49) for mask in masks.values()], dim=1
+        [masks[name][:, -1:].expand(-1, 49) for name in camera_names], dim=1
     )
     torch.testing.assert_close(input_mask, expected_mask)
 
@@ -4395,12 +5340,17 @@ def test_phyai_training_rejects_unsupported_algorithms(phyai_example_cfg, path, 
         ("actor.model.openpi.noise_level", -0.1, "noise_level.*got -0.1"),
         ("actor.model.openpi.noise_level", float("nan"), "noise_level.*got nan"),
         ("actor.model.openpi.num_images_in_input", 1, "num_images_in_input=2"),
+        (
+            "actor.model.openpi.stochastic_step_range",
+            [0, 2],
+            "stochastic_step_range=None",
+        ),
     ],
 )
 def test_phyai_training_validates_the_actor_model(
     phyai_example_cfg, path, value, message
 ):
-    OmegaConf.update(phyai_example_cfg, path, value)
+    OmegaConf.update(phyai_example_cfg, path, value, force_add=True)
 
     with pytest.raises(AssertionError, match=message):
         validate_embodied_cfg(phyai_example_cfg)

@@ -55,6 +55,9 @@ Supported Benchmark Subgroups
    * - ``behavior_*`` / ``behavior-*``
      - ``behavior``
      - BEHAVIOR-1K
+   * - ``bench2dex_*`` / ``bench2dex-*``
+     - ``bench2dex``
+     - Bench2Dex
    * - ``calvin_*`` / ``calvin-*``
      - ``calvin``
      - CALVIN (via config fallback)
@@ -116,6 +119,9 @@ Benchmark Environment Variables
    * - Benchmark
      - Environment Variable(s)
      - Notes
+   * - Bench2Dex
+     - ``BENCH2DEX_PATH``, ``BENCH2DEX_ASSETS_PATH``, ``BENCH2DEX_ANCHOR_DIR``, ``BENCH2DEX_PI05_PATH``
+     - See :doc:`../../examples/embodied/bench2dex`
    * - RoboTwin
      - ``ROBOTWIN_PATH=/path/to/RoboTwin``, ``ROBOT_PLATFORM=ALOHA``
      - Path to cloned RoboTwin checkout

@@ -1330,3 +1330,783 @@ def test_robodojo_and_robolab_reject_enable_offload(monkeypatch, config_name, en
         AssertionError, match=f"enable_offload must be false for {env_type}"
     ):
         validate_embodied_cfg(eval_offload_cfg)
+
+
+class _Bench2DexFakeRuntime:
+    """Minimal spawnable simulator stand-in exercising Bench2DexEnv contracts."""
+
+    def __init__(self, shard: int, stride: int, *, crash_on_chunk: bool = False):
+        self.episode_index = shard
+        self.episode_stride = stride
+        self.crash_on_chunk = crash_on_chunk
+        self.control_steps = 0
+        self.last_seed = None
+        self.last_reset_state_id = None
+        self.terminated = False
+
+    def _obs(self):
+        import numpy as np
+
+        frame = np.full((4, 4, 3), self.control_steps % 255, dtype=np.uint8)
+        return {
+            "images": {
+                "cam_stereo_left": frame,
+                "cam_stereo_right": frame,
+                "cam_wrist_left": frame,
+                "cam_wrist_right": frame,
+            },
+            "state": np.zeros(4, dtype=np.float32),
+            "instruction": "bench2dex test task",
+        }
+
+    def _info(self, *, done: bool = False):
+        info = {
+            "control_steps": self.control_steps,
+            "episode_return": float(done),
+            "success_once": done,
+            "episode_index": self.episode_index - self.episode_stride,
+            "seed": self.last_seed,
+            "reset_state_id": self.last_reset_state_id,
+        }
+        if done:
+            info["metrics"] = {"stable_success": True, "final_distance_m": 0.01}
+        return info
+
+    def reset(self, seed=None, *, reset_state_id=None):
+        self.last_seed = seed
+        self.last_reset_state_id = reset_state_id
+        self.control_steps = 0
+        self.terminated = False
+        self.episode_index += self.episode_stride
+        return self._obs(), self._info()
+
+    def chunk_step(self, actions, *, capture_intermediate_observations=True):
+        import os
+
+        if self.crash_on_chunk:
+            os._exit(42)
+        if self.terminated:
+            return []
+        transitions = []
+        for idx in range(len(actions)):
+            self.control_steps += 1
+            done = self.control_steps >= 2
+            self.terminated = done
+            capture = (
+                capture_intermediate_observations or idx == len(actions) - 1 or done
+            )
+            transitions.append(
+                (
+                    self._obs() if capture else None,
+                    1.0 if done else 0.0,
+                    done,
+                    False,
+                    self._info(done=done),
+                )
+            )
+            if done:
+                break
+        return transitions
+
+    def close(self):
+        return None
+
+
+def _bench2dex_failing_init_runtime():
+    raise RuntimeError("boom during Bench2Dex child init")
+
+
+def _bench2dex_fake_source(tmp_path):
+    import yaml
+
+    source = tmp_path / "bench2dex_src"
+    (source / "scenes").mkdir(parents=True)
+    (source / "robots").mkdir(parents=True)
+    (source / "scenes" / "test_task.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "description": "test task",
+                "metrics": {"expert_time_step": 60},
+            }
+        )
+    )
+    (source / "scenes" / "no_budget_task.yaml").write_text(
+        yaml.safe_dump({"description": "no budget", "metrics": {}})
+    )
+    (source / "robots" / "active_dof_maps.yml").write_text(
+        yaml.safe_dump(
+            {
+                "robots": {
+                    "test_bot": {
+                        "full_dof": 4,
+                        "active_dof": 4,
+                        "full_joint_names": ["j0", "j1", "j2", "j3"],
+                        "active_indices": [0, 1, 2, 3],
+                    }
+                }
+            }
+        )
+    )
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    return source, assets
+
+
+def _bench2dex_base_params(source, assets):
+    return {
+        "source_path": str(source),
+        "assets_path": str(assets),
+        "task": "test_task",
+        "embodiment": "test_bot",
+        "collect_config": "configs/collect/default.yaml",
+        "physics_dt": 0.0166666,
+        "control_decimation": 3,
+        "max_control_steps": None,
+        "success_reward_coef": 1.0,
+        "cameras": {
+            "main": "cam_stereo_left",
+            "extra": ["cam_stereo_right"],
+            "wrist": ["cam_wrist_left", "cam_wrist_right"],
+        },
+    }
+
+
+def test_bench2dex_spec_validation_and_episode_loading(tmp_path):
+    from rlinf.envs.sim.bench2dex.spec import (
+        Bench2DexSpec,
+        load_episodes,
+        validate_active_joint_targets,
+        validate_bench2dex_env_cfg,
+    )
+
+    source, assets = _bench2dex_fake_source(tmp_path)
+    params = _bench2dex_base_params(source, assets)
+
+    spec = Bench2DexSpec.from_config(params)
+    assert spec.action_dim == 4
+    assert spec.max_control_steps == 30
+
+    # Non-finite or non-positive physics_dt fails fast.
+    for bad_dt in (0.0, -0.01, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="physics_dt"):
+            Bench2DexSpec.from_config({**params, "physics_dt": bad_dt})
+
+    # Scene without expert_time_step uses fallback_control_steps.
+    no_budget = Bench2DexSpec.from_config(
+        {**params, "task": "no_budget_task"}, fallback_control_steps=12
+    )
+    assert no_budget.max_control_steps == 12
+
+    # Anchor pool + seeded manifest loading.
+    anchors = tmp_path / "anchors"
+    anchors.mkdir()
+    (anchors / "episode_000002.hdf5").write_bytes(b"a")
+    (anchors / "episode_000001.hdf5").write_bytes(b"b")
+    loaded = load_episodes({"anchor_dir": str(anchors)})
+    assert [ep.anchor_hdf5.name for ep in loaded] == [
+        "episode_000001.hdf5",
+        "episode_000002.hdf5",
+    ]
+    manifest = load_episodes(
+        {
+            "anchor_dir": str(anchors),
+            "episode_manifest": [
+                {"anchor_hdf5": str(anchors / "episode_000002.hdf5"), "seed": 77}
+            ],
+        }
+    )
+    assert len(manifest) == 1 and manifest[0].seed == 77
+
+    # validate_bench2dex_env_cfg rejects invalid success_reward_coef upfront.
+    cfg = OmegaConf.create(
+        {
+            "rollout": {"pipeline_stage_num": 1},
+            "env": {"enable_offload": False},
+            "runner": {},
+            "algorithm": {
+                "group_size": 1,
+                "adv_type": "gae",
+                "reward_type": "chunk_level",
+                "logprob_type": "chunk_level",
+            },
+        }
+    )
+    env_cfg = OmegaConf.create(
+        {
+            "total_num_envs": 2,
+            "auto_reset": False,
+            "ignore_terminations": False,
+            "use_fixed_reset_state_ids": False,
+            "max_episode_steps": 30,
+            "max_steps_per_rollout_epoch": 30,
+            "init_params": params,
+        }
+    )
+    model_cfg = OmegaConf.create(
+        {
+            "model_type": "openpi",
+            "action_dim": 4,
+            "num_action_chunks": 2,
+            "openpi": {
+                "config_name": "pi05_bench2dex",
+                "action_horizon": 2,
+                "model_action_dim": 4,
+                "image_keys": [
+                    "base_0_rgb",
+                    "base_1_rgb",
+                    "left_wrist_0_rgb",
+                    "right_wrist_0_rgb",
+                ],
+            },
+        }
+    )
+    validate_bench2dex_env_cfg(cfg, env_cfg, model_cfg, 1, "train", actor_world_size=1)
+    for bad_coef in (-1.0, float("nan"), float("inf"), True):
+        bad_env = OmegaConf.create(OmegaConf.to_container(env_cfg, resolve=True))
+        bad_env.init_params.success_reward_coef = bad_coef
+        with pytest.raises(ValueError, match="success_reward_coef"):
+            validate_bench2dex_env_cfg(
+                cfg, bad_env, model_cfg, 1, "train", actor_world_size=1
+            )
+
+    with pytest.raises(ValueError, match="finite"):
+        validate_active_joint_targets([[0.0, float("nan"), 0.0, 0.0]], action_dim=4)
+
+
+def test_bench2dex_evaluation_channels_and_sparse_asset_split():
+    from rlinf.envs.sim.bench2dex.evaluation import (
+        apply_asset_split,
+        configure_profile,
+        normalize_profile,
+    )
+
+    assert normalize_profile("cov") == "cov_only"
+    assert normalize_profile("inv") == "inv_only"
+    assert normalize_profile("inv+cov") == "inv_cov"
+    with pytest.raises(ValueError, match="Bench2Dex channel"):
+        normalize_profile("bogus")
+
+    cov_cfg = configure_profile({}, "cov")
+    assert cov_cfg["spatial"]["object_pose"]["enabled"] is True
+    assert cov_cfg["appearance"]["background"]["enabled"] is False
+
+    inv_cfg = configure_profile({}, "inv")
+    assert inv_cfg["appearance"]["background"]["enabled"] is True
+    assert inv_cfg["spatial"]["object_pose"]["enabled"] is False
+
+    # apply_asset_split must safely populate sparse configs without KeyError.
+    sparse = apply_asset_split({}, "seen")
+    assert sparse["asset_split"] == "seen"
+    assert sparse["appearance"]["background"]["asset_split"] == "seen"
+    assert sparse["appearance"]["table_surface"]["asset_split"] == "seen"
+    assert sparse["clutter"]["tabletop"]["asset_split"] == "seen"
+
+
+def test_bench2dex_gpu_routing_and_isaac_env_cleanup(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    from rlinf.envs.sim.bench2dex.runtime import (
+        _resolve_physical_gpu,
+        launch_bench2dex_app,
+    )
+    from rlinf.envs.sim.bench2dex.spec import Bench2DexSpec
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,5")
+    assert _resolve_physical_gpu("cuda:0") == 2
+    assert _resolve_physical_gpu("cuda:1") == 5
+    with pytest.raises(ValueError, match="outside CUDA_VISIBLE_DEVICES"):
+        _resolve_physical_gpu("cuda:2")
+    with pytest.raises(ValueError, match="nonnegative"):
+        _resolve_physical_gpu("cuda:-1")
+
+    source, assets = _bench2dex_fake_source(tmp_path)
+    params = _bench2dex_base_params(source, assets)
+    params["device"] = "cuda:1"
+    spec = Bench2DexSpec.from_config(params)
+
+    monkeypatch.setenv("ISAAC_PATH", "/stale/isaac")
+    monkeypatch.setenv("EXP_PATH", "/stale/exp")
+    monkeypatch.setenv("CARB_APP_PATH", "/stale/carb")
+
+    captured = {}
+
+    class _FakeAppLauncher:
+        def __init__(self, args):
+            captured["args"] = args
+            captured["env_cleared"] = all(
+                k not in os.environ for k in ("ISAAC_PATH", "EXP_PATH", "CARB_APP_PATH")
+            )
+            self.app = types.SimpleNamespace(close=lambda: None)
+
+    import importlib.util
+    import os
+
+    isaaclab_mod = types.ModuleType("isaaclab")
+    isaaclab_app_mod = types.ModuleType("isaaclab.app")
+    isaaclab_app_mod.AppLauncher = _FakeAppLauncher
+    isaaclab_mod.app = isaaclab_app_mod
+    utils_mod = types.ModuleType("utils")
+    rendering_mod = types.ModuleType("utils.isaac_rendering")
+    rendering_mod.configure_headless_camera_parity_experience = lambda *a, **k: None
+    utils_mod.isaac_rendering = rendering_mod
+
+    sdk_root = tmp_path / "fake_isaacsim"
+    (sdk_root / "kit").mkdir(parents=True)
+    orig_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a, **k: (
+            types.SimpleNamespace(submodule_search_locations=[str(sdk_root)])
+            if name == "isaacsim"
+            else orig_find_spec(name, *a, **k)
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "isaaclab", isaaclab_mod)
+    monkeypatch.setitem(sys.modules, "isaaclab.app", isaaclab_app_mod)
+    monkeypatch.setitem(sys.modules, "utils", utils_mod)
+    monkeypatch.setitem(sys.modules, "utils.isaac_rendering", rendering_mod)
+    monkeypatch.chdir(tmp_path)
+
+    _, kit_root = launch_bench2dex_app(params, spec, shard=0)
+    try:
+        assert captured["env_cleared"] is True
+        assert captured["args"].device == "cuda:1"
+        assert "--/renderer/activeGpu=5" in captured["args"].kit_args
+    finally:
+        if kit_root is not None:
+            import shutil
+
+            shutil.rmtree(kit_root, ignore_errors=True)
+
+
+def test_bench2dex_env_lifecycle_reset_step_and_chunk_contracts(tmp_path, monkeypatch):
+    from functools import partial
+
+    from rlinf.envs.sim.bench2dex import bench2dex_env as mod
+    from rlinf.envs.sim.bench2dex.venv import Bench2DexSubprocEnvWorker
+    from rlinf.envs.venv import EnvWorker, SubprocEnvWorker
+
+    # F7: worker inherits EnvWorker directly, not SubprocEnvWorker.
+    assert issubclass(Bench2DexSubprocEnvWorker, EnvWorker)
+    assert not issubclass(Bench2DexSubprocEnvWorker, SubprocEnvWorker)
+
+    source, assets = _bench2dex_fake_source(tmp_path)
+    params = _bench2dex_base_params(source, assets)
+
+    def _fake_make(_cfg, _seed, shard, shards):
+        return _Bench2DexFakeRuntime(shard, shards)
+
+    monkeypatch.setattr(mod, "make_bench2dex_runtime", _fake_make)
+
+    cfg = OmegaConf.create(
+        {
+            "seed": 11,
+            "auto_reset": False,
+            "ignore_terminations": False,
+            "use_fixed_reset_state_ids": False,
+            "skip_intermediate_renders": True,
+            "is_eval": True,
+            "rollout_epoch": 1,
+            "max_episode_steps": 30,
+            "init_params": params,
+        }
+    )
+    env = mod.Bench2DexEnv(
+        cfg, num_envs=2, seed_offset=0, total_num_processes=1, worker_info=None
+    )
+    try:
+        # F3: reset accepts Gymnasium options=None and forwards seed.
+        obs, info = env.reset(seed=123, options={"unused": True})
+        assert info["seed"] == [123, 123]
+        assert obs["states"].shape == (2, 4)
+
+        # Single-step contract via Bench2DexEnv.step().
+        step_obs, step_rew, step_term, step_trunc, step_info = env.step(
+            torch.zeros((2, 4))
+        )
+        assert step_obs["states"].shape == (2, 4)
+        assert step_rew.shape == (2,)
+        assert not step_term.any()
+        assert "action_steps" not in step_info
+
+        # F12 + F15: skip_intermediate_renders keeps len(obs) == len(infos) == 1
+        # and omits unconsumed action_steps.
+        chunk_obs, chunk_rew, chunk_term, _, chunk_infos = env.chunk_step(
+            torch.zeros((2, 3, 4))
+        )
+        assert len(chunk_obs) == 1
+        assert len(chunk_infos) == 1
+        assert chunk_rew.shape == (2, 3)
+        assert chunk_term.any()
+        assert "action_steps" not in chunk_infos[0]
+
+        # Multi-round eval rotation resets episode_index after completing 2 episodes.
+        _, round1_info = env.reset()
+        assert env._eval_round == 1
+        assert round1_info["episode_index"] == [0, 1]
+
+        # Offload rejects active episodes, succeeds once episodes terminate.
+        with pytest.raises(RuntimeError, match="completed episodes"):
+            env.offload()
+        env.chunk_step(torch.zeros((2, 2, 4)))
+        env.offload()
+        assert env.env is None
+        _, after_offload = env.reset()
+        assert after_offload["episode_index"] == [0, 1]
+    finally:
+        env.close()
+
+    # F4: closed env rejects reset(), step(), and chunk_step() without mutating eval round.
+    prev_round = env._eval_round
+    env._round_episodes_completed = env._episodes_per_round
+    with pytest.raises(RuntimeError, match="closed Bench2Dex"):
+        env.reset()
+    assert env._eval_round == prev_round
+    with pytest.raises(RuntimeError, match="closed Bench2Dex"):
+        env.step(torch.zeros((2, 4)))
+    with pytest.raises(RuntimeError, match="closed Bench2Dex"):
+        env.chunk_step(torch.zeros((2, 2, 4)))
+
+    # Subprocess crash (os._exit) and init-failure traceback propagation.
+    def _crashing_make(_cfg, _seed, shard, shards):
+        return _Bench2DexFakeRuntime(shard, shards, crash_on_chunk=(shard == 0))
+
+    monkeypatch.setattr(mod, "make_bench2dex_runtime", _crashing_make)
+    crash_env = mod.Bench2DexEnv(
+        cfg, num_envs=2, seed_offset=0, total_num_processes=1, worker_info=None
+    )
+    try:
+        crash_env.reset()
+        with pytest.raises(RuntimeError, match="exit code 42"):
+            crash_env.chunk_step(torch.zeros((2, 1, 4)))
+    finally:
+        crash_env.close()
+
+    # Init failure closes sibling workers via _close_workers and surfaces child traceback.
+    monkeypatch.setattr(
+        mod,
+        "make_bench2dex_runtime",
+        lambda _cfg, _seed, shard, shards: (
+            _bench2dex_failing_init_runtime()
+            if shard == 1
+            else _Bench2DexFakeRuntime(shard, shards)
+        ),
+    )
+    with pytest.raises(RuntimeError, match="boom during Bench2Dex child init"):
+        mod.Bench2DexEnv(
+            cfg, num_envs=2, seed_offset=0, total_num_processes=1, worker_info=None
+        )
+    del partial
+
+
+def test_bench2dex_run_all_channels_multi_chunk_and_fail_fast(tmp_path, monkeypatch):
+    import json
+    import sys
+    import types
+    from dataclasses import dataclass
+    from pathlib import Path
+
+    import evaluations.bench2dex.run_all_channels as runner
+
+    assert runner.parse_gpu_ids("2,3") == ["2", "3"]
+    with pytest.raises(ValueError, match="GPU IDs"):
+        runner.parse_gpu_ids("0,0")
+    assert runner.plan_batches(6, 2, 2, 4) == [(1, 4, 2, 2), (5, 2, 2, 2)]
+
+    # F48: non-zero / non-contiguous GPU IDs must be placed directly in
+    # component_placement instead of hardcoded 0..N-1.
+    cmd_23 = runner.channel_command(
+        tmp_path,
+        "bench2dex_task22_openpi_pi05_eval",
+        "none",
+        4,
+        1,
+        tmp_path / "out",
+        tmp_path,
+        0,
+        0,
+        "unseen",
+        [],
+        num_envs=2,
+        gpu_ids=["2", "3"],
+    )
+    assert r"+cluster.component_placement={env\, rollout:2\,3}" in cmd_23
+
+    # Stub external Bench2Dex benchmark.results module for multi-chunk summary merge.
+    @dataclass
+    class _Row:
+        scene: str
+        episode_index: int
+        success: bool
+
+    bench_pkg = types.ModuleType("benchmark")
+    results_mod = types.ModuleType("benchmark.results")
+
+    def _load(directory):
+        data = json.loads((directory / "rows.json").read_text())
+        return [_Row(**item) for item in data]
+
+    def _write(output, policy_name, rows):
+        output.mkdir(parents=True, exist_ok=True)
+        n = len(rows)
+        succ = sum(r.success for r in rows)
+        (output / "summary.json").write_text(
+            json.dumps(
+                {
+                    "metadata": {
+                        "policy_name": policy_name,
+                        "n_episodes": n,
+                        "successes": succ,
+                    },
+                    "core_metrics": {"completion": {"success_rate": succ / max(n, 1)}},
+                }
+            )
+        )
+
+    results_mod.load_episode_results = _load
+    results_mod.write_results = _write
+    bench_pkg.results = results_mod
+    monkeypatch.setitem(sys.modules, "benchmark", bench_pkg)
+    monkeypatch.setitem(sys.modules, "benchmark.results", results_mod)
+
+    calls = []
+
+    seen_envs = []
+
+    def _fake_run(cmd, env=None, check=False):
+        del check
+        calls.append(cmd)
+        seen_envs.append(env)
+        out_arg = next(
+            a for a in cmd if a.startswith("env.eval.init_params.output_dir=")
+        )
+        start = int(
+            next(
+                a for a in cmd if a.startswith("env.eval.init_params.start_episode=")
+            ).split("=")[1]
+        )
+        epochs = int(
+            next(a for a in cmd if a.startswith("env.eval.rollout_epoch=")).split("=")[
+                1
+            ]
+        )
+        envs = int(
+            next(a for a in cmd if a.startswith("env.eval.total_num_envs=")).split("=")[
+                1
+            ]
+        )
+        channel = next(
+            a
+            for a in cmd
+            if a.startswith("env.eval.init_params.generalization_profile=")
+        ).split("=")[1]
+        if channel == "cov_only":
+            return types.SimpleNamespace(returncode=1)
+        out_dir = Path(out_arg.split("=", 1)[1])
+        # Multi-GPU runs write per-rank shards under shards/<rank:06d>.
+        placement = next(
+            a for a in cmd if a.startswith("+cluster.component_placement=")
+        )
+        shard_count = placement.split(":", 1)[1].rstrip("}").count(r"\,") + 1
+        rows = [
+            {"scene": "s", "episode_index": start + i, "success": (start + i) % 2 == 1}
+            for i in range(epochs * envs)
+        ]
+        if shard_count == 1:
+            shard_dirs = [out_dir]
+        else:
+            shard_dirs = [
+                out_dir / "shards" / f"{rank:06d}" for rank in range(shard_count)
+            ]
+        for rank, sdir in enumerate(shard_dirs):
+            sdir.mkdir(parents=True, exist_ok=True)
+            (sdir / "rows.json").write_text(json.dumps(rows[rank::shard_count]))
+            (sdir / "summary.json").write_text(
+                json.dumps({"metadata": {"policy_name": "pi05"}})
+            )
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(runner.subprocess, "run", _fake_run)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    anchor_dir = tmp_path / "anchors"
+    anchor_dir.mkdir()
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    monkeypatch.setenv("BENCH2DEX_PATH", str(src_dir))
+    monkeypatch.setenv("BENCH2DEX_ANCHOR_DIR", str(anchor_dir))
+
+    # Multi-chunk run succeeds across 2 chunks on non-zero GPUs 2,3 and stops
+    # fail-fast on failing `cov` channel without launching `inv`.
+    out_root = tmp_path / "out_failfast"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_all_channels",
+            "bench2dex_task22_openpi_pi05_eval",
+            "--channels",
+            "none,cov,inv",
+            "--num-episodes",
+            "4",
+            "--num-envs",
+            "2",
+            "--episodes-per-process",
+            "2",
+            "--gpu-id",
+            "2,3",
+            "--output-root",
+            str(out_root),
+        ],
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        runner.main()
+    assert exc_info.value.code == 1
+    assert all(r"+cluster.component_placement={env\, rollout:2\,3}" in c for c in calls)
+    assert all("CUDA_VISIBLE_DEVICES" not in e for e in seen_envs)
+    tsv_lines = (out_root / "success_rates.tsv").read_text().strip().splitlines()
+    assert len(tsv_lines) == 3  # header + none (ok) + cov (failed); inv skipped
+    assert tsv_lines[1].startswith("none\tok\t4\t2\t")
+    assert tsv_lines[2].startswith("cov\tfailed\t")
+
+
+def test_bench2dex_clear_scene_detaches_annotators_then_destroys_hydra_textures(
+    monkeypatch,
+):
+    import sys
+    import types
+
+    from rlinf.envs.sim.bench2dex.runtime import Bench2DexRuntime
+
+    events = []
+
+    omni_mod = types.ModuleType("omni")
+    rep_pkg = types.ModuleType("omni.replicator")
+    rep_core = types.ModuleType("omni.replicator.core")
+
+    def _destroy(*args, **kwargs):
+        events.append(("destroy_hydra_textures", args, kwargs))
+
+    rep_core.vp_manager = types.SimpleNamespace(destroy_hydra_textures=_destroy)
+    rep_pkg.core = rep_core
+    omni_mod.replicator = rep_pkg
+    monkeypatch.setitem(sys.modules, "omni", omni_mod)
+    monkeypatch.setitem(sys.modules, "omni.replicator", rep_pkg)
+    monkeypatch.setitem(sys.modules, "omni.replicator.core", rep_core)
+
+    annotator = types.SimpleNamespace(
+        detach=lambda paths: events.append(("annotator.detach", list(paths)))
+    )
+    registry = {"rgb": [annotator]}
+    cam = types.SimpleNamespace(
+        _render_product_paths=["/Render/OmniverseKit/HydraTextures/Replicator"],
+        _rep_registry=registry,
+    )
+
+    rt = object.__new__(Bench2DexRuntime)
+    rt.camera_rig = types.SimpleNamespace(
+        _cameras={"cam0": cam},
+        close=lambda: events.append(("camera_rig.close",)),
+    )
+    rt.contact_reader = types.SimpleNamespace(
+        close=lambda: events.append(("contact_reader.close",))
+    )
+    rt.runtime = None
+    rt._clear_scene()
+
+    assert registry == {}
+    assert events == [
+        ("annotator.detach", ["/Render/OmniverseKit/HydraTextures/Replicator"]),
+        ("destroy_hydra_textures", (), {}),
+        ("camera_rig.close",),
+        ("contact_reader.close",),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("config_dir_rel", "config_name"),
+    [
+        ("examples/embodiment/config", "bench2dex_task22_ppo_openpi_pi05"),
+        ("examples/embodiment/config", "bench2dex_task22_critic_warmup_openpi_pi05"),
+        ("examples/embodiment/config", "bench2dex_task22_async_ppo_openpi_pi05"),
+        ("examples/embodiment/config", "bench2dex_task64_ppo_openpi_pi05"),
+        ("examples/embodiment/config", "bench2dex_task64_async_ppo_openpi_pi05"),
+        ("examples/embodiment/config", "bench2dex_task64_grpo_openpi_pi05"),
+        ("tests/e2e_tests/embodied", "bench2dex_ppo_openpi_pi05"),
+        ("tests/e2e_tests/embodied", "bench2dex_async_ppo_openpi_pi05"),
+        ("tests/e2e_tests/evaluations", "bench2dex_openpi_pi05_eval"),
+    ],
+)
+def test_bench2dex_recipes_compose_and_validate(
+    tmp_path, monkeypatch, config_dir_rel, config_name
+):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import yaml
+    from hydra import compose, initialize_config_dir
+
+    import rlinf.config as config_module
+
+    root = Path(__file__).resolve().parents[2]
+    source = tmp_path / "bench2dex_src"
+    (source / "scenes").mkdir(parents=True)
+    (source / "robots").mkdir(parents=True)
+    (source / "scenes" / "22_tool_box_loading.yaml").write_text(
+        yaml.safe_dump({"description": "t22", "metrics": {"expert_time_step": 1362}})
+    )
+    (source / "scenes" / "64_sports_ball_cup_sort.yaml").write_text(
+        yaml.safe_dump({"description": "t64", "metrics": {"expert_time_step": 1330}})
+    )
+    (source / "robots" / "active_dof_maps.yml").write_text(
+        yaml.safe_dump(
+            {
+                "robots": {
+                    "multi_panda_with_orca": {
+                        "full_dof": 40,
+                        "active_dof": 40,
+                        "full_joint_names": [f"j{i}" for i in range(40)],
+                        "active_indices": list(range(40)),
+                    },
+                    "multi_panda_with_allegro": {
+                        "full_dof": 32,
+                        "active_dof": 32,
+                        "full_joint_names": [f"j{i}" for i in range(32)],
+                        "active_indices": list(range(32)),
+                    },
+                }
+            }
+        )
+    )
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    anchors = tmp_path / "anchors"
+    anchors.mkdir()
+    monkeypatch.setenv("REPO_PATH", str(root))
+    monkeypatch.setenv("BENCH2DEX_PATH", str(source))
+    monkeypatch.setenv("BENCH2DEX_ASSETS_PATH", str(assets))
+    monkeypatch.setenv("BENCH2DEX_ANCHOR_DIR", str(anchors))
+    monkeypatch.setenv("BENCH2DEX_PI05_PATH", str(tmp_path / "pi05"))
+    monkeypatch.setattr(config_module, "Cluster", lambda: None)
+    monkeypatch.setattr(
+        config_module,
+        "EmbodiedComponentPlacement",
+        lambda _cfg, _cluster: SimpleNamespace(get_world_size=lambda _name: 1),
+    )
+
+    with initialize_config_dir(
+        config_dir=str(root / config_dir_rel), version_base=None
+    ):
+        cfg = compose(config_name=config_name)
+    validate_embodied_cfg(cfg)
+
+    # F13: invalid algorithm.bootstrap_type fails fast in validate_embodied_cfg.
+    if not (
+        cfg.runner.get("only_eval", False)
+        or cfg.runner.get("task_type") == "embodied_eval"
+    ):
+        bad_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+        bad_cfg.algorithm.bootstrap_type = "invalid_mode"
+        with pytest.raises(ValueError, match="Unsupported bootstrap_type"):
+            validate_embodied_cfg(bad_cfg)

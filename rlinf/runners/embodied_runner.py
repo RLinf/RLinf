@@ -27,6 +27,7 @@ from rlinf.data.schema.embodied_trajectory import (
     select_trajectory_collector,
     select_trajectory_dispatcher,
 )
+from rlinf.envs.layout import EnvLayout
 from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
@@ -666,6 +667,12 @@ class EmbodiedRunner:
             self._finish_run()
 
     def _run_steps(self, start_step: int, start_time: float) -> None:
+        wait_for_offload = self.session_server is None and any(
+            env_cfg.get("enable_offload", False)
+            for env_cfg in EnvLayout.env_cfgs(
+                self.cfg.env.get("train"), "env.train"
+            ).values()
+        )
         for _step in range(start_step, self.max_steps):
             # set global step
             self.actor.set_global_step(self.global_step).wait()
@@ -719,6 +726,9 @@ class EmbodiedRunner:
                             actor_recv_handle.wait()
                         if self.reward is not None:
                             reward_handle.wait()
+                        if wait_for_offload:
+                            # Release environment resources before actor onload.
+                            env_handle.wait()
                     finally:
                         if self._session_rollout_offload:
                             self._offload_rollout_after_step()
