@@ -31,6 +31,7 @@ add_value_head: False
 # openpi.* shape fields below; no config.json is read.
 openpi:
   embed_dtype: bf16
+  attention_backend: eager
   # Concrete openpi variant: eval / sft / rl. This template feeds SFT
   # experiments, so it defaults to `sft`.
   task: sft

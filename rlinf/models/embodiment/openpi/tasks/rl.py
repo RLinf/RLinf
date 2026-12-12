@@ -30,7 +30,7 @@ from rlinf.models.embodiment.openpi.modules.model import (
     Observation,
     preprocess_observation,
 )
-from rlinf.models.embodiment.openpi.pi0 import Pi0
+from rlinf.models.embodiment.openpi.pi0 import AttentionInputs, Pi0
 from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 from rlinf.models.embodiment.openpi.sampling import rl_sampler
 from rlinf.models.embodiment.openpi.transforms.env import repack_env_obs
@@ -245,6 +245,7 @@ class Pi0RL(EnvIO, Pi0):
             )
 
         prefix_out, prefix_mask, kv_cache = self.build_prefix_cache(observation)
+        attention = self.prepare_suffix_attention(prefix_mask, noise.shape[1])
         vlm_value = None
         if rl_cfg.add_value_head and rl_cfg.value_after_vlm:
             vlm_value = rl_sampler.value_from_prefix(
@@ -292,7 +293,7 @@ class Pi0RL(EnvIO, Pi0):
             t_val = float(timesteps[idx].item())
             t_tensor = torch.full((B,), t_val, device=device, dtype=torch.float32)
             suffix_act = self.run_suffix(
-                observation, x_t, t_tensor, kv_cache, prefix_mask
+                observation, x_t, t_tensor, kv_cache, prefix_mask, attention=attention
             )
             v_t = self.velocity_from_suffix(suffix_act).to(torch.float32)
             noise_std = None
@@ -375,6 +376,9 @@ class Pi0RL(EnvIO, Pi0):
                     kv_cache,
                     prefix_mask,
                     env_dim=env_dim,
+                    attention=(
+                        attention if noise.shape[1] == self.action_horizon else None
+                    ),
                 )
 
         return actions, {
@@ -392,6 +396,7 @@ class Pi0RL(EnvIO, Pi0):
         prefix_mask: torch.Tensor,
         *,
         env_dim: int | None = None,
+        attention: AttentionInputs | None = None,
     ) -> torch.Tensor:
         """Average the ODE endpoints of ``+reference_noise`` and ``-reference_noise``.
 
@@ -414,9 +419,15 @@ class Pi0RL(EnvIO, Pi0):
                 f"art_anchor_noise must broadcast to {shape}, "
                 f"got {tuple(reference_noise.shape)}."
             ) from error
+        if attention is None:
+            attention = self.prepare_suffix_attention(prefix_mask, self.action_horizon)
         endpoint_sum = sum(
             self._flow_ode_endpoint(
-                observation, sign * reference, kv_cache, prefix_mask
+                observation,
+                sign * reference,
+                kv_cache,
+                prefix_mask,
+                attention=attention,
             )
             for sign in (1.0, -1.0)
         )
@@ -430,9 +441,13 @@ class Pi0RL(EnvIO, Pi0):
         x_t: torch.Tensor,
         kv_cache: tuple,
         prefix_mask: torch.Tensor,
+        *,
+        attention: AttentionInputs | None = None,
     ) -> torch.Tensor:
         """Integrate the deterministic flow ODE from ``x_t`` with a cached prefix."""
         batch_size = x_t.shape[0]
+        if attention is None:
+            attention = self.prepare_suffix_attention(prefix_mask, x_t.shape[1])
         timesteps = rl_sampler.get_timesteps(self.num_steps, x_t.device)
         idx_step = torch.empty(batch_size, device=x_t.device, dtype=torch.long)
         for idx in range(self.num_steps):
@@ -443,7 +458,12 @@ class Pi0RL(EnvIO, Pi0):
                 dtype=torch.float32,
             )
             suffix_act = self.run_suffix(
-                observation, x_t, t_tensor, kv_cache, prefix_mask
+                observation,
+                x_t,
+                t_tensor,
+                kv_cache,
+                prefix_mask,
+                attention=attention,
             )
             v_t = self.velocity_from_suffix(suffix_act).to(torch.float32)
             idx_step.fill_(idx)
@@ -588,6 +608,7 @@ class Pi0RL(EnvIO, Pi0):
         prefix_out, prefix_mask, kv_cache = self._build_prefix_cache_for_actor(
             observation
         )
+        attention = self.prepare_suffix_attention(prefix_mask, chains.shape[-2])
 
         timesteps = rl_sampler.get_timesteps(self.num_steps, device)
         if rl_cfg.joint_logprob:
@@ -616,7 +637,12 @@ class Pi0RL(EnvIO, Pi0):
             chains_next = chains[arange_B, denoise_ind + 1]
             t_input = timesteps[denoise_ind].to(torch.float32)
             suffix_act = self.run_suffix(
-                observation, chains_pre, t_input, kv_cache, prefix_mask
+                observation,
+                chains_pre,
+                t_input,
+                kv_cache,
+                prefix_mask,
+                attention=attention,
             )
             v_t = self.velocity_from_suffix(suffix_act).to(torch.float32)
             noise_std = None
