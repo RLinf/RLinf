@@ -16,7 +16,7 @@ from typing import Any
 
 import torch
 from omegaconf import DictConfig
-from torchdata.stateful_dataloader import StatefulDataLoader
+from torch.distributed.checkpoint.stateful import Stateful
 
 from rlinf.config import SupportedModel
 from rlinf.data.datasets.common.epoch import forward_set_epoch
@@ -131,7 +131,7 @@ class FSDPVlaSftWorker(FSDPSftWorker):
 
     def _save_data_checkpoint(self, save_path: str) -> None:
         """Save per-rank data order and RNG state alongside the model checkpoint."""
-        if isinstance(self.data_loader, StatefulDataLoader):
+        if isinstance(self.data_loader, Stateful):
             state = self.data_loader.state_dict()
             state["_rlinf_data_epoch"] = self._data_epoch
 
@@ -157,17 +157,23 @@ class FSDPVlaSftWorker(FSDPSftWorker):
 
     def _load_data_checkpoint(self, load_path: str) -> None:
         """Restore data order before the RNG state used by the next model forward."""
-        if isinstance(self.data_loader, StatefulDataLoader):
-            all_states = torch.load(
-                os.path.join(load_path, "data.pt"), weights_only=False
-            )
+        if isinstance(self.data_loader, Stateful):
+            data_path = os.path.join(load_path, "data.pt")
+            rng_path = os.path.join(load_path, "rng.pt")
+            if not os.path.exists(data_path) and not os.path.exists(rng_path):
+                self.log_warning(
+                    f"Checkpoint {load_path} has no saved data position. "
+                    "Starting the data loader from the beginning."
+                )
+                return
+
+            all_states = torch.load(data_path, weights_only=False)
             state = all_states[self._rank]
             self._data_epoch = state.pop("_rlinf_data_epoch", 0)
             forward_set_epoch(self.data_loader, self._data_epoch)
             self.data_loader.load_state_dict(state)
             self.data_iter = iter(self.data_loader)
 
-            rng_path = os.path.join(load_path, "rng.pt")
             if os.path.exists(rng_path):
                 all_rng_states = torch.load(rng_path, weights_only=False)
                 set_rng_state(all_rng_states[self._rank])

@@ -1685,6 +1685,119 @@ def test_vla_sft_checkpoint_restores_data_order_and_rng(tmp_path, monkeypatch):
         set_rng_state(original_rng)
 
 
+def _openpi_sft_resume_rank(
+    rank: int, checkpoint_dir: Path, distributed_sampler: bool
+) -> None:
+    from torch.utils.data import DataLoader, DistributedSampler
+
+    from rlinf.data.datasets.common.epoch import forward_set_epoch
+    from rlinf.data.datasets.openpi import official_sft_data_loader
+    from rlinf.utils.logging import get_logger
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+
+    class OpenPITorchDataLoader:
+        def __init__(self):
+            dataset = [{"idx": i, "actions": [float(i)]} for i in range(40)]
+            sampler = (
+                DistributedSampler(dataset, seed=19) if distributed_sampler else None
+            )
+            self.torch_loader = DataLoader(
+                dataset,
+                batch_size=4,
+                sampler=sampler,
+                shuffle=sampler is None,
+                generator=torch.Generator().manual_seed(19),
+            )
+
+    def create_data_loader(config, *, framework, shuffle):
+        return SimpleNamespace(
+            _data_loader=OpenPITorchDataLoader(), data_config=lambda: config
+        )
+
+    def make_worker():
+        worker = object.__new__(FSDPVlaSftWorker)
+        worker._rank = rank
+        worker._world_size = torch.distributed.get_world_size()
+        worker._data_epoch = 0
+        worker._logger = get_logger()
+        worker._stacklevel = 1
+        worker.data_loader, _ = (
+            official_sft_data_loader.build_official_openpi_sft_dataloader(
+                None, worker._world_size, rank, None
+            )
+        )
+        worker.data_iter = iter(worker.data_loader)
+        return worker
+
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=(checkpoint_dir / "rendezvous").as_uri(),
+        rank=rank,
+        world_size=2,
+    )
+    try:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            openpi = ModuleType("openpi")
+            openpi.models = ModuleType("openpi.models")
+            openpi.models.model = ModuleType("openpi.models.model")
+            openpi.models.model.Observation = SimpleNamespace(
+                from_dict=lambda batch: batch["idx"]
+            )
+            openpi.training = ModuleType("openpi.training")
+            openpi.training.data_loader = ModuleType("openpi.training.data_loader")
+            openpi.training.data_loader.TorchDataLoader = OpenPITorchDataLoader
+            openpi.training.data_loader.create_data_loader = create_data_loader
+            for module in (
+                openpi,
+                openpi.models,
+                openpi.models.model,
+                openpi.training,
+                openpi.training.data_loader,
+            ):
+                monkeypatch.setitem(sys.modules, module.__name__, module)
+            monkeypatch.setattr(
+                official_sft_data_loader,
+                "build_official_openpi_sft_config",
+                lambda *args: None,
+            )
+
+            worker = make_worker()
+            worker._load_data_checkpoint(str(checkpoint_dir))
+            first_batch = next(worker.data_iter)[0]
+            torch.testing.assert_close(first_batch, next(make_worker().data_iter)[0])
+            list(worker.data_iter)
+
+            worker._data_epoch = 2
+            forward_set_epoch(worker.data_loader, worker._data_epoch)
+            worker.data_iter = iter(worker.data_loader)
+            for _ in range(3):
+                next(worker.data_iter)
+            worker._save_data_checkpoint(str(checkpoint_dir))
+            expected = [ids.tolist() for ids, _ in worker.data_iter]
+            forward_set_epoch(worker.data_loader, 3)
+            expected_next_epoch = [ids.tolist() for ids, _ in worker.data_loader]
+
+            resumed = make_worker()
+            resumed._load_data_checkpoint(str(checkpoint_dir))
+            assert [ids.tolist() for ids, _ in resumed.data_iter] == expected, (
+                f"Rank {rank} should continue with its remaining batches"
+            )
+            assert resumed._data_epoch == 2
+            forward_set_epoch(resumed.data_loader, 3)
+            assert [ids.tolist() for ids, _ in resumed.data_loader] == (
+                expected_next_epoch
+            ), f"Rank {rank} should keep the same batch order in the following epoch"
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.parametrize("distributed_sampler", [True, False])
+def test_openpi_sft_checkpoint_resumes_each_rank(tmp_path, distributed_sampler):
+    torch.multiprocessing.spawn(
+        _openpi_sft_resume_rank, args=(tmp_path, distributed_sampler), nprocs=2
+    )
+
+
 @pytest.mark.parametrize("with_policy_inputs", [False, True])
 @pytest.mark.parametrize("with_reset_mask", [False, True])
 def test_env_output_preserves_optional_fields_through_policy_transport(
