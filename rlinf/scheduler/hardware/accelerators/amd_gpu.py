@@ -242,6 +242,60 @@ def _renders_with_egl() -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Memory shared between workers
+#
+# Workers on one GPU pass tensors to each other through hipIpcGetMemHandle.
+# ROCr in ROCm 7.2 never reclaims an allocation exported that way, even after
+# PyTorch frees it, so the device memory stays in use until the process exits.
+# In its legacy IPC mode ROCr reclaims it, but that mode needs a KFD interface
+# that only the out-of-tree amdgpu driver has.
+#
+# ROCr reads the mode when HIP starts, which importing a worker's modules can
+# already do (torch.cuda.is_available() is enough), and a transfer fails unless
+# both ends run in the same mode. The mode is therefore chosen once per node
+# and put into the launch environment of every worker on it.
+# ---------------------------------------------------------------------------
+
+# ROCr compares the value with "1" (or "0" where the legacy mode is the
+# default), so an empty value reads as unset.
+IPC_MODE_LEGACY_ENV = "HSA_ENABLE_IPC_MODE_LEGACY"
+# PyTorch reports HIP 7.2 for every ROCm release with the defect (7.2.0 to
+# 7.2.4). A few builds without it report 7.2 as well and get the same mode.
+_HIP_VERSION_KEEPING_SHARED_MEMORY = ["7", "2"]
+# The out-of-tree amdgpu driver publishes its version here; the in-kernel
+# driver has no such file.
+_AMDGPU_DKMS_VERSION_FILE = "/sys/module/amdgpu/version"
+
+
+def _needs_legacy_ipc_mode() -> bool:
+    """Report whether workers on this node should use ROCr's legacy IPC mode.
+
+    Warns when the node keeps shared memory and its driver lacks the mode.
+
+    Returns:
+        ``True`` when this node's PyTorch runs on a HIP release that keeps
+        shared memory and the driver the legacy mode needs is loaded.
+    """
+    import torch
+
+    if torch.version.hip is None:
+        return False
+    if torch.version.hip.split(".")[:2] != _HIP_VERSION_KEEPING_SHARED_MEMORY:
+        return False
+    if os.path.exists(_AMDGPU_DKMS_VERSION_FILE):
+        return True
+    logger.warning(
+        "Workers that share a GPU on this node can run out of GPU memory: "
+        "PyTorch reports HIP %s, and ROCm 7.2 keeps the memory they pass to each "
+        "other until the sending worker exits. The in-kernel amdgpu driver does "
+        "not support the ROCr IPC mode that reclaims it. See 'GPU Memory Leak on "
+        "AMD ROCm 7.2' in the RLinf FAQ.",
+        torch.version.hip,
+    )
+    return False
+
+
+# ---------------------------------------------------------------------------
 # Module-level profiling state — toggled by the runner around gated steps.
 # Workers read this via AMDGPUManager.is_profiling_active().
 # ---------------------------------------------------------------------------
@@ -373,6 +427,17 @@ class AMDGPUManager(AcceleratorManager):
         # https://github.com/ray-project/ray/blob/5d6c40aba865b2b80ee4dc549e603e89817ad285/python/ray/_private/accelerators/amd_gpu.py#L128
 
         return env_vars
+
+    @staticmethod
+    def get_node_env_var() -> dict[str, str]:
+        """Get the environment variables every worker on this node starts with.
+
+        Returns:
+            Dict[str, str]: ``HSA_ENABLE_IPC_MODE_LEGACY=1`` when ROCr on this
+            node needs its legacy IPC mode to reclaim memory shared between
+            workers, otherwise nothing.
+        """
+        return {IPC_MODE_LEGACY_ENV: "1"} if _needs_legacy_ipc_mode() else {}
 
     @staticmethod
     def get_worker_local_env_var(visible_accelerators: list[int]) -> dict[str, str]:

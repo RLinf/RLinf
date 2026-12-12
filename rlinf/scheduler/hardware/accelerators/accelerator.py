@@ -205,6 +205,24 @@ class AcceleratorManager:
         return {}
 
     @staticmethod
+    def get_node_env_var() -> dict[str, str]:
+        """Get the environment variables every worker on this node starts with.
+
+        Runs on the node while the cluster is probed, so the values can depend
+        on its driver and runtime. They are part of each worker's launch
+        environment and so are set before the worker imports anything, which
+        ``get_worker_local_env_var`` cannot ensure. A value the user sets for
+        the node or the worker takes precedence. A worker that another worker
+        launches on a node without such a variable gets it as an empty string,
+        so the runtime must read an empty value as unset.
+
+        Returns:
+            Dict[str, str]: The environment variables to launch every worker on
+            this node with. Empty unless an accelerator overrides this.
+        """
+        return {}
+
+    @staticmethod
     def get_visible_devices() -> list[int]:
         """Get the visible device IDs.
 
@@ -433,6 +451,23 @@ class AcceleratorUtil:
         if accelerator_type in AcceleratorManager.manager_register:
             manager = AcceleratorManager.manager_register[accelerator_type]
             env_vars = manager.get_worker_local_env_var(visible_accelerators)
+        return env_vars
+
+    @staticmethod
+    def get_node_env_var(accelerator_type: AcceleratorType) -> dict[str, str]:
+        """Get the environment variables every worker on this node starts with.
+
+        Args:
+            accelerator_type (AcceleratorType): The type of the node's accelerators.
+
+        Returns:
+            Dict[str, str]: The environment variables to launch every worker on
+            this node with.
+        """
+        env_vars = {}
+        if accelerator_type in AcceleratorManager.manager_register:
+            manager = AcceleratorManager.manager_register[accelerator_type]
+            env_vars = manager.get_node_env_var()
         return env_vars
 
     @staticmethod

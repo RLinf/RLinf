@@ -859,7 +859,9 @@ class Cluster:
         )
         remote_cls = ray.remote(cls)
 
-        merged_env_vars = node.env_vars.copy()
+        # Start with what the node's accelerator needs. It stays out of
+        # node.env_vars, which a re-probe passes from the head node to every node.
+        merged_env_vars = {**node.accelerator_env_vars, **node.env_vars}
         path_env_merge_mode = self.get_path_env_merge_mode(merged_env_vars)
         # Update with user-specified env vars in node group configs
         cfg_node_env_vars = node_group.get_node_env_vars(node_rank)
@@ -936,6 +938,17 @@ class Cluster:
             for key, value in merged_env_vars.items()
             if key in explicit_env_keys or node.default_env_vars.get(key) != value
         }
+        # Ray also gives the worker the env vars of the worker that launches
+        # it, so a variable that an accelerator sets on some node is passed
+        # with this node's value. A node without a value gets an empty string.
+        accelerator_keys = {
+            key for any_node in nodes for key in any_node.accelerator_env_vars
+        }
+        if accelerator_keys:
+            runtime_env = ray.get_runtime_context().runtime_env
+            launching_env_vars = runtime_env.get("env_vars") or {}
+            for key in accelerator_keys & launching_env_vars.keys():
+                runtime_env_vars.setdefault(key, merged_env_vars.get(key, ""))
         runtime_env_worker = Cluster._combine_ray_runtime_env(
             Cluster._job_code_sync_fragment_for_child_runtime_env(
                 self._ray_code_sync_fragment

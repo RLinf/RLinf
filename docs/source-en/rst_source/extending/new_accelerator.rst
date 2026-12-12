@@ -140,7 +140,14 @@ Each static method answers one scheduler or runtime query:
 - ``get_torch_platform()`` returns the PyTorch backend module bound to ``self.torch_platform``.
 - ``get_device_type()`` returns the exact ``tensor.device.type`` string reported by PyTorch on your hardware (RLinf compares ``tensor.device.type`` against this value during weight sync and utilities).
 
-Override optional hooks on ``AcceleratorManager`` only when your platform needs them: ``get_worker_local_env_var()`` for node-local values resolved inside the worker (such as EGL or oneCCL topology in ``intel_gpu.py``), ``setup_worker_torch()`` for per-worker PyTorch patches, and the profiling methods (``modify_profiling_context()``, ``start_profiling()``, ``stop_profiling()``, ``profiling_range()``, ``get_profiling_env_vars()``) when adding profiler support. For shipped compact implementations, compare ``rlinf/scheduler/hardware/accelerators/biren_supa.py`` and ``rlinf/scheduler/hardware/accelerators/musa_gpu.py``.
+Override optional hooks on ``AcceleratorManager`` only when your platform needs them:
+
+- ``get_worker_local_env_var()`` resolves node-local values inside the worker, such as the EGL or oneCCL topology in ``intel_gpu.py``.
+- ``get_node_env_var()`` resolves node-local values that a worker needs in its environment before it imports anything, such as the ROCr IPC mode in ``amd_gpu.py``.
+- ``setup_worker_torch()`` installs per-worker PyTorch patches.
+- ``modify_profiling_context()``, ``start_profiling()``, ``stop_profiling()``, ``profiling_range()``, and ``get_profiling_env_vars()`` add profiler support.
+
+For shipped compact implementations, compare ``rlinf/scheduler/hardware/accelerators/biren_supa.py`` and ``rlinf/scheduler/hardware/accelerators/musa_gpu.py``.
 
 2. Register the Hardware Type and Discovery
 -------------------------------------------
