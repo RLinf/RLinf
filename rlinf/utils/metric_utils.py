@@ -380,6 +380,15 @@ def collect_trajectory_replay_metrics(
 
 METRIC_SUM_PREFIX = "__sum__/"
 
+GSPO_VALID_RESPONSES = "_gspo_valid_responses"
+_GSPO_RESPONSE_MEANS = (
+    "actor/ratio",
+    "actor/clipped_ratio",
+    "actor/approx_kl",
+    "actor/clip_fraction",
+)
+
+
 CRITIC_EXPLAINED_VARIANCE_KEY = "critic/explained_variance"
 CRITIC_EXPLAINED_VARIANCE_STATS_PREFIX = (
     f"{METRIC_SUM_PREFIX}_critic_explained_variance/"
@@ -415,6 +424,7 @@ TOKEN_WEIGHTED_METRIC_EMPTY_DEFAULTS: dict[str, float] = {
 # (actor/logprob_delta_{std,min,max}, actor/importance_sampling_weight_max) stay unweighted.
 TOKEN_WEIGHTED_METRIC_KEYS = frozenset(
     {
+        GSPO_VALID_RESPONSES,  # Sum the separate denominator for GSPO sequence means.
         "actor/ratio",
         "actor/ratio_abs",
         "actor/clipped_ratio",
@@ -699,14 +709,22 @@ def pop_critic_explained_variance_stats(
 def attach_token_weighted_metrics(
     metrics_data: dict[str, Any], mask: torch.Tensor
 ) -> None:
-    """Convert microbatch token-mean metrics to token-weighted sums in-place."""
+    """Weight token means by valid tokens and GSPO sequence means by valid responses."""
     matched_keys = [
         key for key in TOKEN_WEIGHTED_METRIC_KEYS if metrics_data.get(key) is not None
     ]
     if not matched_keys:
         return
     token_weight = mask.bool().sum().to(device=mask.device, dtype=torch.float32)
+    response_count = metrics_data.get(GSPO_VALID_RESPONSES)
     for key in matched_keys:
+        if key == GSPO_VALID_RESPONSES:
+            continue
+        weight = (
+            response_count
+            if response_count is not None and key in _GSPO_RESPONSE_MEANS
+            else token_weight
+        )
         val = metrics_data[key]
         tensor_val = (
             val.detach().to(device=token_weight.device, dtype=torch.float32)
@@ -714,8 +732,8 @@ def attach_token_weighted_metrics(
             else torch.as_tensor(val, device=token_weight.device, dtype=torch.float32)
         )
         metrics_data[key] = torch.where(
-            token_weight > 0.0,
-            tensor_val * token_weight,
+            weight > 0.0,
+            tensor_val * weight,
             token_weight.new_zeros(()),
         )
     metrics_data[TOKEN_METRIC_WEIGHT_KEY] = token_weight
@@ -741,20 +759,22 @@ def pop_token_weighted_metrics(
 def finalize_token_weighted_metrics(
     stats: dict[str, float | torch.Tensor],
 ) -> dict[str, float]:
-    """Divide summed token-weighted metrics by the global valid token count."""
+    """Divide metric sums by their global token or response count."""
     weight_val = stats.get(TOKEN_METRIC_WEIGHT_KEY, 0.0)
     total_weight = (
         float(weight_val.item())
         if isinstance(weight_val, torch.Tensor)
         else float(weight_val)
     )
+    response_count = float(stats.get(GSPO_VALID_RESPONSES, total_weight))
     result: dict[str, float] = {}
     for key, val in stats.items():
-        if key == TOKEN_METRIC_WEIGHT_KEY:
+        if key in (TOKEN_METRIC_WEIGHT_KEY, GSPO_VALID_RESPONSES):
             continue
         num = float(val.item()) if isinstance(val, torch.Tensor) else float(val)
         empty_default = TOKEN_WEIGHTED_METRIC_EMPTY_DEFAULTS.get(key, 0.0)
-        result[key] = num / total_weight if total_weight > 0.0 else empty_default
+        weight = response_count if key in _GSPO_RESPONSE_MEANS else total_weight
+        result[key] = num / weight if weight > 0.0 else empty_default
     return result
 
 
