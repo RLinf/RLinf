@@ -34,7 +34,7 @@ DreamZero SGLang 评测
 
 需要 CUDA 13.0 及以上版本。在 `sgl-project/sglang#30679 <https://github.com/sgl-project/sglang/pull/30679>`_ 合入上游前，将包含该 PR 的 SGLang 仓库放在 ``./sglang``，并在同一虚拟环境中安装 ``diffusion`` extra。
 
-中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
+中国大陆用户在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
 
 .. tab-set::
 
@@ -45,7 +45,8 @@ DreamZero SGLang 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env libero --model dreamzero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env libero --model dreamzero && source .venv/bin/activate
          pip install -e "./sglang/python[diffusion]"
 
       **2. 下载 LIBERO SFT Diffusers Checkpoint**
@@ -58,7 +59,7 @@ DreamZero SGLang 评测
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang \
+         rlinf eval libero_spatial_dreamzero_eval_sglang \
            rollout.model.model_path=./RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
 
 默认配置为 ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``，使用 `RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers <https://huggingface.co/RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers>`_。
@@ -107,7 +108,7 @@ DreamZero SGLang 评测
 
    .. code-block:: bash
 
-      bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang \
+      rlinf eval libero_spatial_dreamzero_eval_sglang \
         rollout.sglang.server.num_gpus=2 \
         rollout.sglang.server.cfg_parallel_degree=2 \
         rollout.model.model_path=./RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers

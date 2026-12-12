@@ -78,7 +78,7 @@ An example configuration for LLM math reasoning is shown below:
     # Core GRPO settings (recommended not to change)
     adv_type: grpo
     loss_type: actor
-    loss_agg_func: "token-mean"
+    loss_agg_func: "token-mean" # Global token mean; use "seq-mean-token-mean" for per-sequence GRPO
 
     # Algorithm parameters (typically require tuning)
     group_size: 16              # Number of responses sampled per prompt
@@ -92,8 +92,7 @@ An example configuration for LLM math reasoning is shown below:
 
     normalize_advantages: True
     early_stop_imp_ratio: 5.0   # Drop minibatches with extreme importance ratios for stability
-    use_valid_token_scale: False # Standard GRPO implementation.
-                                 # If True, advantages are divided by valid token count (DAPO trick).
+    use_valid_token_scale: False # Only needed for streaming pipeline mode or multi-agent pack_traj
 
 
 4. Notes

@@ -34,7 +34,7 @@ Cosmos3 SGLang 评测
 
 ``sglang`` 目标会安装 LIBERO 与带 ``diffusion`` extra 的 SGLang 0.5.19，固定 PyTorch 2.13.0 并按驱动选择 CUDA 12 或 CUDA 13 的 wheel。启动前，先按 :doc:`Cosmos3 SFT <../../examples/embodied/sft_cosmos3>` 将 SFT checkpoint 转换为 ``./model_diffusers``，并准备好 NVIDIA ``cosmos-framework`` 中的 ``libero_native_frame_wise_relative_rot6d.json`` 统计文件。
 
-中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
+中国大陆用户在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
 
 .. tab-set::
 
@@ -45,13 +45,14 @@ Cosmos3 SGLang 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model sglang --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model sglang --env libero && source .venv/bin/activate
 
       **2. 启动 LIBERO-Spatial 评测**
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_eval_sglang \
+         rlinf eval libero_spatial_cosmos3_eval_sglang \
            rollout.model.model_path=./model_diffusers \
            rollout.model.action_stats_path=./libero_native_frame_wise_relative_rot6d.json \
            env.eval.total_num_envs=128
@@ -125,6 +126,6 @@ Cosmos3 SGLang 评测
    * - 本地请求被代理拦截
      - 启动前导出 ``NO_PROXY=127.0.0.1,localhost``。
    * - LIBERO 渲染报错
-     - ``run_eval.sh`` 默认使用 EGL；无 EGL 时设置 ``MUJOCO_GL=osmesa`` 与 ``PYOPENGL_PLATFORM=osmesa``。
+     - ``rlinf eval`` 默认使用 EGL；无 EGL 时设置 ``MUJOCO_GL=osmesa`` 与 ``PYOPENGL_PLATFORM=osmesa``。
    * - 重跑前 GPU 未释放
      - 用 ``nvidia-smi`` 检查是否仍有残留 SGLang server 进程；独占机器上可执行 ``ray stop`` 清理 Ray 会话（共享机器上先用 ``ray status`` 确认无他人任务，因为 ``ray stop`` 会影响整机）。

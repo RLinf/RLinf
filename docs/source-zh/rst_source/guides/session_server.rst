@@ -59,7 +59,7 @@ Session Server 直接在 rollout 节点上收集多轮 Agent 轨迹并装配为�
 
 .. code-block:: bash
 
-   bash examples/agent/searchr1/run_train.sh train_qwen2.5_async_session_server \
+   rlinf train searchr1/train_qwen2.5_async_session_server \
      'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=0.0.0.0:8000
@@ -68,7 +68,7 @@ Session Server 直接在 rollout 节点上收集多轮 Agent 轨迹并装配为�
 
 .. code-block:: bash
 
-   bash examples/agent/searchr1/run_train.sh train_qwen2.5_fsdp_async_session_server \
+   rlinf train searchr1/train_qwen2.5_fsdp_async_session_server \
      'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=localhost:8000

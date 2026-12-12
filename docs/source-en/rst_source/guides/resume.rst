@@ -131,7 +131,7 @@ Resuming training
 
 3. **Relaunch exactly as before**
 
-   Run the same launch script as the original job (for example ``run_main_*.sh`` for reasoning or ``run_embodiment.sh`` for embodied tasks; on multi-node clusters, ensure Ray is already running across nodes first).
+   Run the same ``rlinf train`` command as the original job (on multi-node clusters, ensure Ray is already running across nodes first).
    RLinf detects ``resume_dir`` automatically and:
 
    * Restores model shards, optimizer, RNG, and dataloader state on every

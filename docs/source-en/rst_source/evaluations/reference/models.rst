@@ -78,4 +78,4 @@ Set ``rollout.model.model_path`` in YAML or on the command line to either a loca
 Standalone Eval Scripts
 -----------------------
 
-Some models also ship protocol-specific standalone scripts under ``toolkits/standalone_eval_scripts/``. Those scripts do not use RLinf's parallel environment workers; prefer ``evaluations/run_eval.sh`` whenever available.
+Some models also ship protocol-specific standalone scripts under ``toolkits/standalone_eval_scripts/``. Those scripts do not use RLinf's parallel environment workers; prefer ``rlinf eval`` whenever available.

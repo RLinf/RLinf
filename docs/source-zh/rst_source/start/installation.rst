@@ -3,20 +3,21 @@
 
 .. important::
 
-   **想直接运行具体任务？无需阅读本页。** 每个模型、仿真器、真机与 Agent 教程页都自带完整的安装和运行命令，直接前往对应教程即可；首次体验可直接从 :doc:`快速开始 <vla>` 起步。本页仅作为 ``install.sh`` 全局参数、预构建 Docker 镜像、国内加速与硬件档位的参考手册使用。
+   **想直接运行具体任务？无需阅读本页。** 每个模型、仿真器、真机与 Agent 教程页都自带完整的安装和运行命令，直接前往对应教程即可；首次体验可直接从 :doc:`快速开始 <vla>` 起步。本页作为 ``rlinf install`` 参数、多虚拟环境管理、预构建 Docker 镜像、国内加速与硬件档位的参考手册使用。
 
-使用 ``requirements/install.sh`` 在本地 ``uv`` 虚拟环境中安装 RLinf，或直接拉取 Docker Hub 预构建镜像。每个虚拟环境对应一套模型与环境组合，共存多套环境时传入 ``--venv <dir>`` 即可避免覆盖默认环境。
+先安装一次零依赖的 ``rlinf-cli`` 启动器，再通过 ``rlinf install``\ （底层调用 ``requirements/install.sh``）在本地创建 ``uv`` 虚拟环境，或直接拉取 Docker Hub 预构建镜像。每个虚拟环境对应一套模型与环境组合，共存多套环境时传入 ``--venv <dir>`` 即可避免覆盖默认环境。
 
 安装步骤
 --------
 
-先克隆仓库并进入根目录：
+先克隆仓库并安装一次 ``rlinf-cli``\ ：
 
 .. code-block:: bash
 
    git clone https://github.com/RLinf/RLinf.git && cd RLinf
+   pip install rlinf-cli          # 或：uv tool install rlinf-cli / pip install ./cli
 
-再按目标场景选择对应的安装命令：
+再按目标场景选择对应的安装命令（可运行 ``rlinf install --list`` 查看全部支持的目标、模型、环境、推理引擎与硬件平台）：
 
 .. tab-set::
 
@@ -27,8 +28,7 @@
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero
-         source .venv/bin/activate
+         rlinf install embodied --model openpi --env maniskill_libero
 
    .. tab-item:: 真机机器人
       :sync: realworld
@@ -38,20 +38,17 @@
       .. code-block:: bash
 
          # 机器人控制节点（驱动与传感器）
-         bash requirements/install.sh embodied --env franka
-         source .venv/bin/activate
+         rlinf install embodied --env franka
 
          # GPU 训练 / 推理节点（或单机同配 GPU 与机器人）
-         bash requirements/install.sh embodied --model openpi --env franka
-         source .venv/bin/activate
+         rlinf install embodied --model openpi --env franka
 
    .. tab-item:: Agent 与 LLM
       :sync: agentic
 
       .. code-block:: bash
 
-         bash requirements/install.sh agentic --engine sglang
-         source .venv/bin/activate
+         rlinf install agentic --engine sglang
 
    .. tab-item:: 预构建 Docker 镜像
       :sync: docker
@@ -78,11 +75,19 @@
 
       .. code-block:: bash
 
-         bash requirements/install.sh docs --venv .docs-venv
+         rlinf install docs --venv .docs-venv
 
 .. tip::
 
-   **国内镜像加速：** 在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
+   **使用 rlinf 命令无需手动激活：** ``rlinf`` 会自动识别 ``.venv``\ （或通过 ``--venv <dir>`` 指定目录）并加载其 ``bin/activate`` 导出变量。
+
+   **其他工具与 shell hook：** 交互终端中执行 ``rlinf install`` 会安装 shell hook（支持 bash、zsh、fish、pwsh），使 ``rlinf use <venv>`` 可在当前终端直接切换环境。运行 ``hf`` 或 Python 等独立工具前，重新加载终端并运行 ``rlinf use .venv``，或执行 ``source .venv/bin/activate``\ （详见 :doc:`../reference/cli`）。
+
+   **国内镜像加速：** 在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
+
+   **rlinf-cli 安装位置：** 在 Debian/Ubuntu 24.04+（启用 PEP 668 托管环境）上请使用 ``uv tool install rlinf-cli``\ （或 ``pipx install rlinf-cli``）。请将 ``rlinf-cli`` 安装在全局或独立工具环境中，避免装进会被 ``rlinf install`` 重建的 ``.venv``；发版前或离线环境下可直接从本地源码安装 ``pip install ./cli``\ （或 ``uv tool install ./cli``）。
+
+   **不安装 rlinf-cli 时：** 所有 ``rlinf install ...`` 命令也可直接替换为 ``bash requirements/install.sh ...``。
 
 支持的模型、环境与硬件平台
 --------------------------
@@ -104,7 +109,7 @@
    * - ``--env``\ （:doc:`世界模型 <../examples/world_model_index>`）
      - ``opensora``、``wan``
    * - ``--env``\ （:doc:`真机 <../examples/real_world_index>`）
-     - ``arx5``、``dosw1``、``dummy``、``franka``、``franka-ros``、``gim_arm``、``lekiwi``、``piper``、``so101``、``xsquare_turtle2``、``yam``\ （Robbyant R2 使用 RFrame 与 ROS 2，见 :doc:`../examples/embodied/r2`）
+     - ``arx5``、``dosw1``、``dummy``、``franka``、``franka-ros``、``gim_arm``、``lekiwi``、``piper``、``so101``、``ur5e``、``xsquare_turtle2``、``yam``\ （Robbyant R2 使用 RFrame 与 ROS 2，见 :doc:`../examples/embodied/r2`）
    * - ``--engine``
      - ``sglang``\ （``agentic`` 默认）、``vllm``\ （``agentic``）、``phyai``\ （``embodied`` 搭配 ``--model openpi --env libero``）
    * - ``--platform``
@@ -129,7 +134,7 @@
       * - ``--no-flash-attn`` / ``--no-apex``
         - 在不需要或无匹配 CUDA 编译工具链的主机上跳过 ``flash-attn`` 或 ``apex`` 编译。
 
-   运行 ``bash requirements/install.sh --help`` 查看全部版本覆盖参数。
+   运行 ``rlinf install --help``\ （或 ``rlinf install --list``）查看全部版本覆盖与目标参数。
 
 .. _hardware-and-software-requirements:
 
