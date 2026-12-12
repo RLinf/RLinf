@@ -27,6 +27,7 @@ than re-implementing the model, so behaviour matches the official repository.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from typing import Any, Optional, Sequence
 
@@ -34,6 +35,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from fastwam.models.wan22.fastwam import FastWAM
+from torch.distributed.tensor import DTensor
 
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 
@@ -43,6 +45,14 @@ DEFAULT_PROMPT = (
     "A video recorded from a robot's point of view executing the following "
     "instruction: {task}"
 )
+
+# Encode-overlap deferral (see rlinf.workers.sft.encode_overlap). The encode of
+# a batch runs on a side stream ahead of the training step; the proprio
+# encoder is FSDP-sharded and must run on the training thread inside the root
+# forward, so during a deferred build_inputs the raw proprio rides along in
+# the inputs dict under this key and sft_forward appends it before the loss.
+_PENDING_PROPRIO_KEY = "_fastwam_pending_proprio"
+_defer_state = threading.local()
 
 
 def _invert_gripper_action(action: np.ndarray) -> np.ndarray:
@@ -467,7 +477,15 @@ class FastWAMPolicy(FastWAM, BasePolicy):
         raise NotImplementedError(f"FastWAMPolicy does not support {forward_type}.")
 
     def build_inputs(self, sample, tiled: bool = False):
-        """Build upstream inputs and align cached text features with FSDP."""
+        """Build upstream inputs and align cached text features with FSDP.
+
+        When called through :meth:`prefetch_encode_fn`, the upstream proprio
+        append defers to the consuming forward and the raw proprio rides
+        along under ``_PENDING_PROPRIO_KEY``.
+        """
+        deferring = getattr(_defer_state, "active", False)
+        if deferring:
+            _defer_state.pending = None
         inputs = super().build_inputs(sample, tiled=tiled)
         text_embedding = getattr(self.video_expert, "text_embedding", None)
         if text_embedding is not None:
@@ -490,18 +508,59 @@ class FastWAMPolicy(FastWAM, BasePolicy):
             except StopIteration:
                 action_dtype = self.torch_dtype
             inputs["action"] = inputs["action"].to(dtype=action_dtype)
+        pending = _defer_state.pending if deferring else None
+        if deferring:
+            _defer_state.pending = None
+        if pending is not None:
+            inputs[_PENDING_PROPRIO_KEY] = pending
         return inputs
+
+    def prefetch_encode_fn(self, sample, tiled: bool = False):
+        """Encode one sample on the prefetcher thread, deferring the proprio append.
+
+        Entry point for
+        :class:`~rlinf.workers.sft.encode_overlap.AsyncEncodePrefetcher`: same
+        output as :meth:`build_inputs`, except the FSDP-sharded proprio
+        encoder does not run here — its raw input rides along under
+        ``_PENDING_PROPRIO_KEY`` until ``sft_forward`` appends it on the
+        training thread.
+        """
+        _defer_state.active = True
+        try:
+            return self.build_inputs(sample, tiled=tiled)
+        finally:
+            _defer_state.active = False
+
+    @property
+    def async_encode_safe(self) -> bool:
+        """Whether the encode path only reads replicated (non-sharded) params."""
+        return not any(isinstance(p, DTensor) for p in self.vae.parameters())
 
     def sft_forward(self, data: Any = None, **kwargs):
         """Supervised flow-matching loss over a FastWAM sample batch.
 
         ``data`` is a dict produced by FastWAM's ``RobotVideoDataset`` collate
         (``video``, ``action``, ``context``, ``context_mask`` and optional
-        ``proprio`` / ``*_is_pad``). Returns a dict with at least ``loss``.
+        ``proprio`` / ``*_is_pad``), or the output of ``build_inputs`` when
+        the batch was encoded ahead of time by the encode-overlap prefetcher.
+        Returns a dict with at least ``loss``.
         """
         if data is None:
             raise ValueError("FastWAMPolicy.sft_forward requires `data`.")
-        loss, metrics = self.training_loss(data)
+        if isinstance(data, dict) and "input_latents" in data:
+            if not hasattr(self, "training_loss_from_inputs"):
+                raise RuntimeError(
+                    "prebuilt inputs need FastWAM's training_loss_from_inputs; "
+                    "upgrade the fastwam dependency"
+                )
+            pending = data.pop(_PENDING_PROPRIO_KEY, None)
+            if pending is not None:
+                data["context"], data["context_mask"] = self._append_proprio_to_context(
+                    data["context"], data["context_mask"], pending
+                )
+            loss, metrics = self.training_loss_from_inputs(data)
+        else:
+            loss, metrics = self.training_loss(data)
         out = {"loss": loss}
         # Surface video / action sub-losses for logging (worker reads .item()).
         if isinstance(metrics, dict):
@@ -554,6 +613,12 @@ class FastWAMPolicy(FastWAM, BasePolicy):
 
     def _append_proprio_to_context(self, context, context_mask, proprio):
         """Append proprioception without letting FSDP change its input dtype."""
+        if getattr(_defer_state, "active", False):
+            # Deferred call from the prefetcher thread: the proprio encoder is
+            # FSDP-sharded, so stash the raw proprio and let sft_forward
+            # append it on the training thread inside the root forward.
+            _defer_state.pending = proprio
+            return context, context_mask
         if self.proprio_encoder is None or proprio is None:
             return context, context_mask
         if proprio.ndim != 2:
