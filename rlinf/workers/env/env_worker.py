@@ -448,6 +448,12 @@ class EnvWorker(Worker):
 
                 # Seeds and reset-state shards are split among the workers hosting
                 # this env, so it behaves as it would running alone on them.
+                worker_device = None
+                if stage_endpoint and self.torch_platform is not None:
+                    if self.torch_platform.is_available():
+                        worker_device = (
+                            f"{self.device_type}:{self.torch_platform.current_device()}"
+                        )
                 env = EnvPool(
                     env_cfg.env_type,
                     num_envs=num_envs_per_stage,
@@ -459,6 +465,7 @@ class EnvWorker(Worker):
                     total_num_processes=expected_stages,
                     worker_info=self.worker_info,
                     compression=compression,
+                    local_device=worker_device,
                 ).sync()
                 env.start()
                 env_list.append(env)

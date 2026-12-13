@@ -29,7 +29,6 @@ import signal
 import tempfile
 import threading
 import time
-from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
@@ -2649,15 +2648,13 @@ class TestConnectionWorkQueueShutdown:
     def test_shutdown_resets_stream_state(self):
         """After shutdown, internal stream state is cleared."""
         wq = self._make_queue()
-        wq._accel_stream = mock.MagicMock()
-        wq._stream_ctx = mock.MagicMock()
+        wq._accel_streams[0] = mock.MagicMock()
 
         shutdown_complete, replay_items = wq.discard_and_shutdown(timeout=2.0)
 
         assert shutdown_complete is True
         assert replay_items == []
-        assert wq._accel_stream is None
-        assert isinstance(wq._stream_ctx, nullcontext)
+        assert wq._accel_streams == {}
 
     def test_enqueue_during_shutdown_raises_transport_error(self):
         """Work enqueued while shutting_down raises TransportError so callers retry."""

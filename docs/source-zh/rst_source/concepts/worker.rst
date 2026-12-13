@@ -85,7 +85,7 @@ WorkerAddress
 ``Worker`` 提供三种通信方式：
 
 - **点对点通信**：``send(object, dst_group_name, dst_rank, async_op=False)`` 与 ``recv(src_group_name, src_rank, async_op=False)`` 用于传输任意 Python 对象或 CPU 与 GPU 混合张量；直接张量收发接口面向已预分配缓冲区的单张量高效传输。底层传输由 ``Connection`` 完成（见 :ref:`collectivegroup_p2p`）。
-- **Worker HTTP 服务**：``create_http_server(name, register=False)``\ （传入 ``register=True`` 时自动将地址登记到 ``ConnectionManager``）、``connect_http_server(url_or_name)`` 与配套关闭方法用于创建并连接基于同一调度连接层的 HTTP 端点（见 :doc:`http_transport`）。
+- **Worker HTTP 服务**：``create_http_server(name, register=False)``\ （传入 ``register=True`` 时自动将地址登记到集群连接管理器）、``connect_http_server(url_or_name)`` 与配套关闭方法用于创建并连接基于同一调度连接层的 HTTP 端点（见 :doc:`http_transport`）。
 - **数据通道（Channel）**：``create_channel(name, node_id=0, maxsize=0)`` 与 ``connect_channel(name)`` 连接到 FIFO 队列，供 worker 通过 ``put()``、``get()`` 与 ``get_batch()`` 交换数据（见 :doc:`channel`）。
 
 WorkerGroup

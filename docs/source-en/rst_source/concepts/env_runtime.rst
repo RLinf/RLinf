@@ -64,7 +64,7 @@ Different workloads need different isolation boundaries. RLinf models every isol
      - Docker / Podman container (``--network none``)
      - Full filesystem, process, and network isolation for agentic tasks
 
-For containers, RLinf bind-mounts a small static Rust binary (``rlinf-envd``) read-only into unmodified user images. The daemon runs commands, transfers files, and resets workspaces over a Unix socket, with no Python runtime required inside the container. When a session calls ``fork(n)``, drivers copy-on-write clone the workspace (reflink where supported, falling back to hardlink or copy) so sibling rollouts diverge without modifying the parent state.
+For containers, RLinf bind-mounts a small Rust daemon (``rlinf-envd``, compiled statically against musl when the Linux musl target is installed, or host-linked otherwise) read-only into unmodified user images. The daemon runs commands, transfers files, and resets workspaces over a Unix socket, with no Python runtime required inside the container. When a session calls ``fork(n)``, drivers copy-on-write clone the workspace (reflink where supported, falling back to a full copy) so sibling rollouts diverge without modifying the parent state.
 
 Pre-Warmed Serving and Cluster Distribution
 -------------------------------------------

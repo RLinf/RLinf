@@ -47,7 +47,7 @@ RLinf 的 HTTP 传输层通过标准 ``http://host:port`` 入口传输嵌套字�
 3. **CPU 与 GPU 混合载荷**：同一个嵌套字典、列表或 dataclass 同时包含 CPU tensor 与 GPU tensor 时，发送端单次递归拆分，两类张量分别走 CPU 数据面和加速卡数据面，不触发多余的主机与显存拷贝。
 4. **代理与外部兼容回退**\ （\ ``ws-stream`` → ``http-frame`` → ``http-json``\ ）：经过七层代理、仅开放 HTTP 端口时，自动退化到同端口二进制 WebSocket 或 ``RLF1`` HTTP 帧（支持 LZ4 / Zstd 压缩）；对接非 RLinf 服务时回退为标准 JSON。
 
-在双节点 NVIDIA A100-SXM4-80GB 上实测 16 MB（8 个 tensor）往返 p50 延迟对比如下（``client.negotiated_transport`` 返回 ``"connection"``\ ，括号内标注底层自动启用的数据面）：
+在双节点 NVIDIA A100-SXM4-80GB 上实测 16 MB（8 个 tensor）往返 p50 延迟对比如下（自动协商均选择 ``"connection"``\ ，括号内标注底层自动启用的数据面）：
 
 .. list-table::
    :header-rows: 1
@@ -92,7 +92,7 @@ RLinf 的 HTTP 传输层通过标准 ``http://host:port`` 入口传输嵌套字�
 自定义数据类型
 --------------
 
-如需免 pickle 传输自定义 dataclass，发送前调用 ``BinaryFrameCodec.register_wire_dataclass(...)`` 全局注册（或在独立 codec 实例上调用 ``codec.register_dataclass(...)``\ ）即可。
+如需免 pickle 传输自定义 dataclass，发送前在二进制帧编解码器上注册该 dataclass（全局注册或在独立 codec 实例上注册）即可。
 
 延伸阅读
 --------

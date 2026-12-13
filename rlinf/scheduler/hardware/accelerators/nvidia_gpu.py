@@ -417,6 +417,11 @@ class NvidiaGPUManager(AcceleratorManager):
         return env_vars
 
     @staticmethod
+    def get_ccl_env_vars() -> dict[str, str]:
+        """Return default NCCL environment variables via the accelerator manager hook."""
+        return NvidiaGPUManager.get_nccl_env_vars()
+
+    @staticmethod
     def get_accelerator_env_var(visible_accelerators: list[str]) -> dict[str, str]:
         """Get the environment variables related to the accelerator.
 

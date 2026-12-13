@@ -380,10 +380,15 @@ class ContainerRuntime(RuntimeDriver, CoWWorkspaceMixin):
             container_id = stdout_b.decode("utf-8").strip()
 
             if envd_client is not None:
-                ready = await envd_client.wait_ready(timeout_s=10.0)
+                ready = await self._wait_container_envd_ready(
+                    cli, container_id, envd_client, uds_path, timeout_s=10.0
+                )
                 if not ready:
+                    logs = await self._container_logs(cli, container_id)
+                    detail = f" Container output: {logs}" if logs else ""
                     raise RuntimeError(
-                        f"rlinf-envd inside container {container_id} did not become ready at {uds_path}."
+                        f"rlinf-envd inside container {container_id} did not become "
+                        f"ready at {uds_path}.{detail}"
                     )
         except BaseException:
             if proc is not None and proc.returncode is None:
@@ -418,6 +423,58 @@ class ContainerRuntime(RuntimeDriver, CoWWorkspaceMixin):
                     shutil.rmtree(instance._sock_dir, ignore_errors=True)
                 if instance._owns_workdir:
                     self.remove_workspace(instance.workdir)
+
+    @staticmethod
+    async def _container_logs(cli: str, container_id: str) -> str:
+        proc = await asyncio.create_subprocess_exec(
+            cli,
+            "logs",
+            "--tail",
+            "50",
+            container_id,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        out_b, _ = await proc.communicate()
+        return out_b.decode("utf-8", errors="replace").strip()[:1000]
+
+    @classmethod
+    async def _wait_container_envd_ready(
+        cls,
+        cli: str,
+        container_id: str,
+        envd_client: EnvdClient,
+        uds_path: Path,
+        *,
+        timeout_s: float = 10.0,
+    ) -> bool:
+        deadline = asyncio.get_running_loop().time() + timeout_s
+        while True:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return False
+            if await envd_client.wait_ready(timeout_s=min(0.25, remaining)):
+                return True
+            proc = await asyncio.create_subprocess_exec(
+                cli,
+                "inspect",
+                "-f",
+                "{{.State.Running}}",
+                container_id,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out_b, _ = await proc.communicate()
+            if (
+                proc.returncode == 0
+                and out_b.decode("utf-8", errors="replace").strip().lower() == "false"
+            ):
+                logs = await cls._container_logs(cli, container_id)
+                detail = f" Container output: {logs}" if logs else ""
+                raise RuntimeError(
+                    f"rlinf-envd container {container_id} exited before becoming "
+                    f"ready at {uds_path}.{detail}"
+                )
 
     @staticmethod
     async def _rm_container(cli: str, container_id: str) -> None:

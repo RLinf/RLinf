@@ -344,6 +344,7 @@ class EnvPool:
         envd_binary: str | Path | None = None,
         compression: CompressionCodec = "none",
         transport: TransportMode = "auto",
+        local_device: str | torch.device | None = None,
         heartbeat_interval_s: float = 30.0,
     ) -> None:
         if num_envs <= 0:
@@ -373,6 +374,14 @@ class EnvPool:
         self._codec = BinaryFrameCodec(compression=compression)
         self._codec.register_dataclass(StepResult)
         self._transport: TransportMode = transport
+        if local_device is not None:
+            self._local_device: torch.device | None = torch.device(local_device)
+        elif self.endpoint is not None:
+            from rlinf.scheduler.transport import AccelPlane
+
+            self._local_device = AccelPlane.current_device(init_if_needed=False)
+        else:
+            self._local_device = None
         self._heartbeat_interval_s = heartbeat_interval_s
 
         self._client_id = f"client-{uuid.uuid4().hex[:12]}"
@@ -595,7 +604,10 @@ class EnvPool:
 
             if self.endpoint is not None:
                 client = HTTPClient(
-                    self.endpoint, codec=self._codec, transport=self._transport
+                    self.endpoint,
+                    codec=self._codec,
+                    transport=self._transport,
+                    local_device=self._local_device,
                 )
                 try:
                     health = await client.get_json("/health")

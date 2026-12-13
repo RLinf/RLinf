@@ -332,7 +332,7 @@ class EnvRegistry:
         with cls._LOCK:
             names = set(cls._MANIFESTS) | set(cls._BUILTINS)
         if env_dir is not None:
-            registry_file = Path(env_dir) / "registry.json"
+            registry_file = Path(env_dir).expanduser() / "registry.json"
             if registry_file.is_file():
                 data = json.loads(registry_file.read_text(encoding="utf-8"))
                 names.update((data.get("envs") or {}).keys())

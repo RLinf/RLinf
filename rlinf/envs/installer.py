@@ -215,7 +215,45 @@ class EnvInstaller:
         )
 
     @staticmethod
-    def _maybe_build_local_envd(target: Path) -> Path | None:
+    def _detect_static_musl_target() -> str | None:
+        """Return an installed Linux musl Rust target triple for static ``rlinf-envd`` builds."""
+        if platform.system().lower() != "linux":
+            return None
+        machine = platform.machine().lower()
+        triple = {
+            "x86_64": "x86_64-unknown-linux-musl",
+            "amd64": "x86_64-unknown-linux-musl",
+            "aarch64": "aarch64-unknown-linux-musl",
+            "arm64": "aarch64-unknown-linux-musl",
+        }.get(machine)
+        if triple is None:
+            return None
+        rustup = shutil.which("rustup")
+        if rustup is not None:
+            proc = subprocess.run(
+                [rustup, "target", "list", "--installed"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0 and triple in proc.stdout.splitlines():
+                return triple
+        rustc = shutil.which("rustc")
+        if rustc is not None:
+            proc = subprocess.run(
+                [rustc, "--print", "sysroot"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                sysroot = Path(proc.stdout.strip())
+                if (sysroot / "lib" / "rustlib" / triple / "lib").is_dir():
+                    return triple
+        return None
+
+    @classmethod
+    def _maybe_build_local_envd(cls, target: Path) -> Path | None:
         if target.is_file():
             return target
         cargo = shutil.which("cargo")
@@ -224,21 +262,50 @@ class EnvInstaller:
             return None
         target.parent.mkdir(parents=True, exist_ok=True)
         build_dir = target.parent / ".envd-build"
+        musl_target = cls._detect_static_musl_target()
+        cmd = [
+            cargo,
+            "build",
+            "--release",
+            "--manifest-path",
+            str(crate_toml),
+            "--target-dir",
+            str(build_dir),
+        ]
+        if musl_target is not None:
+            cmd.extend(["--target", musl_target])
+            built = build_dir / musl_target / "release" / "rlinf-envd"
+        else:
+            built = build_dir / "release" / "rlinf-envd"
         proc = subprocess.run(
-            [
-                cargo,
-                "build",
-                "--release",
-                "--manifest-path",
-                str(crate_toml),
-                "--target-dir",
-                str(build_dir),
-            ],
+            cmd,
             capture_output=True,
             text=True,
             check=False,
         )
-        built = build_dir / "release" / "rlinf-envd"
+        if (proc.returncode != 0 or not built.is_file()) and musl_target is not None:
+            logger.warning(
+                "Static musl rlinf-envd build (%s) failed (rc=%s); falling back to host target: %s",
+                musl_target,
+                proc.returncode,
+                proc.stderr.strip()[:400],
+            )
+            musl_target = None
+            built = build_dir / "release" / "rlinf-envd"
+            proc = subprocess.run(
+                [
+                    cargo,
+                    "build",
+                    "--release",
+                    "--manifest-path",
+                    str(crate_toml),
+                    "--target-dir",
+                    str(build_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
         if proc.returncode != 0 or not built.is_file():
             logger.warning(
                 "Building local rlinf-envd failed (rc=%s): %s",
@@ -246,6 +313,11 @@ class EnvInstaller:
                 proc.stderr.strip()[:400],
             )
             return None
+        if musl_target is None and platform.system().lower() == "linux":
+            logger.info(
+                "Built host-linked rlinf-envd (install a static musl Rust target "
+                "such as x86_64-unknown-linux-musl for portable container binaries)."
+            )
         fd, tmp_name = tempfile.mkstemp(prefix=".rlinf-envd-", dir=str(target.parent))
         os.close(fd)
         tmp_path = Path(tmp_name)
@@ -256,6 +328,33 @@ class EnvInstaller:
             tmp_path.unlink(missing_ok=True)
             raise
         return target
+
+    def read_registry_entry(self, name: str) -> dict[str, Any] | None:
+        """Return a deep copy of an existing ``registry.json`` entry, or ``None``."""
+        reg = self._store.read()
+        entry = (reg.get("envs") or {}).get(name)
+        return json.loads(json.dumps(entry)) if isinstance(entry, dict) else None
+
+    def rollback_install(
+        self,
+        plan: EnvInstallPlan,
+        *,
+        previous_entry: dict[str, Any] | None = None,
+        remove_slot: bool = False,
+    ) -> None:
+        """Restore ``registry.json`` and optionally remove a newly created slot directory."""
+        store = EnvRegistryStore(plan.env_dir)
+
+        def _restore(reg: dict[str, Any]) -> None:
+            envs = reg.setdefault("envs", {})
+            if previous_entry is None:
+                envs.pop(plan.manifest.name, None)
+            else:
+                envs[plan.manifest.name] = previous_entry
+
+        store.update(_restore)
+        if remove_slot and plan.slot_dir.exists():
+            shutil.rmtree(plan.slot_dir, ignore_errors=True)
 
     def execute(
         self,

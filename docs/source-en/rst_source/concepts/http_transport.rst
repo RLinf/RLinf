@@ -33,7 +33,7 @@ Import the HTTP server and client directly from ``rlinf.scheduler``. Both sides 
 
    asyncio.run(main())
 
-Inside a scheduler worker, use the built-in lifecycle methods ``self.create_http_server(name, register=False)`` and ``self.connect_http_server(url_or_name)`` (along with the matching close methods). Setting ``register=True`` publishes the URL in ``ConnectionManager`` so peer workers can connect by name.
+Inside a scheduler worker, use the built-in lifecycle methods ``self.create_http_server(name, register=False)`` and ``self.connect_http_server(url_or_name)`` (along with the matching close methods). Setting ``register=True`` publishes the URL in the cluster connection manager so peer workers can connect by name.
 
 The ``/echo`` route accepts RLinf connections, binary WebSockets, ``RLF1`` HTTP frames, and standard ``application/json``. Clients such as ``curl`` or ``urllib`` receive plain JSON with no extra setup.
 
@@ -47,7 +47,7 @@ On the first ``post_frame`` call, ``transport="auto"`` performs one HTTP handsha
 3. **Mixed CPU and GPU payloads**: a single nested dictionary, list, or dataclass containing both CPU and GPU tensors splits in one pass so CPU tensors stay on the CPU plane and GPU tensors transfer directly over the accelerator plane with no redundant host copies.
 4. **Proxy and external fallback** (``ws-stream`` -> ``http-frame`` -> ``http-json``): when only the HTTP port is reachable through an L7 proxy, traffic stays on same-port binary WebSockets or ``RLF1`` HTTP frames (with optional LZ4 or Zstd compression), and falls back to plain JSON for external non-RLinf servers.
 
-Measured 16 MB round-trip p50 latency (8 tensors, 2x NVIDIA A100-SXM4-80GB nodes; ``client.negotiated_transport`` reports ``"connection"`` with the active data plane noted in parentheses):
+Measured 16 MB round-trip p50 latency (8 tensors, 2x NVIDIA A100-SXM4-80GB nodes; automatic negotiation selects ``"connection"`` with the active data plane noted in parentheses):
 
 .. list-table::
    :header-rows: 1
@@ -92,7 +92,7 @@ Cluster worker point-to-point communication, channels, and HTTP endpoints all sh
 Custom Wire Types
 -----------------
 
-To send custom dataclasses with zero pickle over HTTP or worker connections, call ``BinaryFrameCodec.register_wire_dataclass(...)`` before sending (or ``codec.register_dataclass(...)`` on a dedicated codec instance).
+To send custom dataclasses with zero pickle over HTTP or worker connections, register the dataclass on the binary frame codec before sending (globally or on a dedicated codec instance).
 
 Where to Go Next
 ----------------

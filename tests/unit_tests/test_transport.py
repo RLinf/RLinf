@@ -1543,3 +1543,84 @@ def test_http_connection_idle_does_not_exhaust_executor_or_timeout():
             executor.shutdown(wait=True)
 
     asyncio.run(_run())
+
+
+def test_cuda_ipc_unpack_respects_receiver_local_ordinal_and_ccl_env_hook():
+    """F1 & F11: CUDA IPC works across differing CUDA_VISIBLE_DEVICES masks & CCL hook dispatches via AcceleratorUtil."""
+    from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
+
+    nv_env = AcceleratorUtil.get_ccl_env_vars(AcceleratorType.NV_GPU)
+    assert "NCCL_CUMEM_ENABLE" in nv_env
+    assert AcceleratorUtil.get_ccl_env_vars(AcceleratorType.NO_ACCEL) == {}
+
+    if (
+        not torch.cuda.is_available()
+        or torch.cuda.device_count() < 2
+        or getattr(torch.version, "hip", None) is not None
+    ):
+        pytest.skip(
+            "At least 2 NVIDIA CUDA GPUs required for mismatched-mask CUDA IPC test"
+        )
+
+    server_code = "\n".join(
+        [
+            "import asyncio, signal, torch",
+            "from rlinf.scheduler import HTTPServer",
+            "async def main():",
+            "    torch.cuda.set_device(1)",
+            "    srv = HTTPServer(host='127.0.0.1', port=0, local_device=torch.device('cuda:1'))",
+            "    async def _echo(payload):",
+            "        return {'t': payload['t'] + 2.0}",
+            "    srv.add_frame_route('/echo', _echo)",
+            "    url = await srv.start()",
+            "    print(f'READY {url}', flush=True)",
+            "    stop = asyncio.Event()",
+            "    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)",
+            "    await stop.wait()",
+            "    await srv.close()",
+            "asyncio.run(main())",
+        ]
+    )
+    client_code = "\n".join(
+        [
+            "import asyncio, sys, torch",
+            "from rlinf.scheduler import HTTPClient",
+            "async def main():",
+            "    torch.cuda.set_device(0)",
+            "    async with HTTPClient(sys.argv[1], transport='connection', local_device=torch.device('cuda:0')) as cli:",
+            "        x = torch.arange(32768, dtype=torch.float32, device='cuda:0')",
+            "        reply = await cli.post_frame('/echo', {'t': x})",
+            "        assert reply['t'].device == torch.device('cuda:0'), f'Got {reply[\"t\"].device}'",
+            "        assert torch.equal(reply['t'].cpu(), x.cpu() + 2.0)",
+            "        print('MISMATCHED_MASK_IPC_OK')",
+            "asyncio.run(main())",
+        ]
+    )
+
+    srv_env = dict(os.environ, CUDA_VISIBLE_DEVICES="0,1")
+    cli_env = dict(os.environ, CUDA_VISIBLE_DEVICES="1")
+    srv_proc = subprocess.Popen(
+        [sys.executable, "-c", server_code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=srv_env,
+    )
+    try:
+        assert srv_proc.stdout is not None
+        ready = srv_proc.stdout.readline().strip()
+        assert ready.startswith("READY "), f"Server failed to start: {ready}"
+        url = ready.split(" ", 1)[1]
+        res = subprocess.run(
+            [sys.executable, "-c", client_code, url],
+            capture_output=True,
+            text=True,
+            timeout=45,
+            env=cli_env,
+            check=False,
+        )
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+        assert "MISMATCHED_MASK_IPC_OK" in res.stdout
+    finally:
+        srv_proc.terminate()
+        _cleanup_procs([srv_proc])

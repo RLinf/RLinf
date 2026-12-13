@@ -224,6 +224,15 @@ class AcceleratorManager:
         raise NotImplementedError
 
     @staticmethod
+    def get_ccl_env_vars() -> dict[str, str]:
+        """Return default CCL environment variables shared by workers and servers.
+
+        Returns:
+            dict[str, str]: Default CCL environment variables for this accelerator.
+        """
+        return {}
+
+    @staticmethod
     def get_ccl_socket_ifname_env_var() -> str:
         """Get the network socket interface name environment variable.
 
@@ -479,6 +488,21 @@ class AcceleratorUtil:
             manager = AcceleratorManager.manager_register[accelerator_type]
             return manager.get_ccl_backend()
         raise ValueError(f"Unsupported accelerator type: {accelerator_type}")
+
+    @staticmethod
+    def get_ccl_env_vars(accelerator_type: AcceleratorType) -> dict[str, str]:
+        """Return default CCL environment variables for ``accelerator_type``.
+
+        Args:
+            accelerator_type (AcceleratorType): The type of the accelerator.
+
+        Returns:
+            dict[str, str]: Default CCL environment variables to apply.
+        """
+        if accelerator_type in AcceleratorManager.manager_register:
+            manager = AcceleratorManager.manager_register[accelerator_type]
+            return manager.get_ccl_env_vars()
+        return {}
 
     @staticmethod
     def get_ccl_socket_ifname_env_var(accelerator_type: AcceleratorType):

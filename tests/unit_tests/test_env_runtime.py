@@ -635,7 +635,7 @@ def test_standalone_env_server_single_yaml_zero_pickle_and_reap(tmp_path):
             sandbox_pool,
             host="0.0.0.0",
             port=0,
-            lease_ttl_s=0.35,
+            lease_ttl_s=1.5,
             reap_interval_s=0.05,
         )
         async with sandbox_server:
@@ -657,7 +657,12 @@ def test_standalone_env_server_single_yaml_zero_pickle_and_reap(tmp_path):
                 assert res.observation["stdout"].strip() == "remote_ok"
 
                 # Simulate client crash without calling sess.close(): background reaper reclaims automatically.
-                await asyncio.sleep(0.5)
+                deadline = asyncio.get_running_loop().time() + 3.0
+                while (
+                    sandbox_pool.warm_count < 2
+                    and asyncio.get_running_loop().time() < deadline
+                ):
+                    await asyncio.sleep(0.05)
                 assert sandbox_pool.warm_count == 2
                 remote_pool._active_sessions.clear()
 
@@ -2474,3 +2479,161 @@ def test_directory_installed_env_prepare_actions_and_remote_session_batch_size(
                     assert exc_info.value.status == 400
 
     asyncio.run(_check_f7_remote_batch_size())
+
+
+def test_placement_parser_install_rollback_tilde_dir_endpoint_validation_and_gpu_device(
+    tmp_path: Path, monkeypatch
+):
+    """PR review F2, F4, F5, F9, F10: placement parser, install rollback, tilde dir, endpoint check, remote GPU device."""
+    import io
+    import json
+
+    from omegaconf import OmegaConf
+
+    from rlinf.cli.main import main as rlinf_cli_main
+    from rlinf.config import validate_env_runtime_cfg
+    from rlinf.envs.serve import EnvServeConfig
+
+    # F4: 3-part node-group placement specs with multipliers.
+    assert EnvServeConfig._infer_placement_world_size("group:0-3:2") == 8
+    assert EnvServeConfig._infer_placement_world_size("group:0:2") == 2
+    assert EnvServeConfig._infer_placement_world_size("group:0-3") == 4
+    assert EnvServeConfig._infer_placement_world_size("0-3:2") == 8
+    assert EnvServeConfig._infer_placement_world_size("0,2-3:2") == 5
+    assert EnvServeConfig._infer_placement_world_size("group:0-1:2,other:2:3") == 7
+
+    # F9: Top-level env.endpoint rejected when both train and eval are active without per-mode endpoints.
+    with pytest.raises(ValueError, match="Top-level env.endpoint"):
+        validate_env_runtime_cfg(
+            OmegaConf.create(
+                {
+                    "env": {
+                        "endpoint": "http://127.0.0.1:9000",
+                        "train": {"total_num_envs": 64},
+                        "eval": {"total_num_envs": 8},
+                    },
+                    "runner": {"val_check_interval": 1, "only_eval": False},
+                }
+            )
+        )
+    # Allowed when eval is disabled (val_check_interval=0) or per-mode endpoints are provided.
+    validate_env_runtime_cfg(
+        OmegaConf.create(
+            {
+                "env": {
+                    "endpoint": "http://127.0.0.1:9000",
+                    "train": {"total_num_envs": 64},
+                    "eval": {"total_num_envs": 8},
+                },
+                "runner": {"val_check_interval": 0, "only_eval": False},
+            }
+        )
+    )
+
+    # F5: Failed verification during `rlinf env install` rolls back registry.json and slot dir.
+    bad_src = tmp_path / "bad_verify_env"
+    bad_src.mkdir()
+    (bad_src / "manifest.yaml").write_text(
+        "name: unit_bad_verify_env\nmode: session\nruntime: venv\nverify_import: definitely_missing_pkg_xyz_999\n",
+        encoding="utf-8",
+    )
+    install_dir = tmp_path / "rollback_dir"
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    monkeypatch.setenv("_RLINF_ENV_DELEGATED", "1")
+    rc = rlinf_cli_main(
+        [
+            "env",
+            "install",
+            str(bad_src),
+            "--runtime",
+            "venv",
+            "--dir",
+            str(install_dir),
+        ],
+        stream=out_buf,
+        err_stream=err_buf,
+    )
+    assert rc == 1
+    assert "Installed unit_bad_verify_env" not in out_buf.getvalue()
+    assert not (install_dir / "envs" / "unit_bad_verify_env").exists()
+    reg_file = install_dir / "registry.json"
+    if reg_file.is_file():
+        reg_data = json.loads(reg_file.read_text(encoding="utf-8"))
+        assert "unit_bad_verify_env" not in (reg_data.get("envs") or {})
+
+    # F10: Tilde paths (`~/...`) work consistently in EnvRegistry.list_envs().
+    monkeypatch.setenv("HOME", str(tmp_path))
+    good_src = tmp_path / "tilde_env_src"
+    good_src.mkdir()
+    (good_src / "manifest.yaml").write_text(
+        "name: unit_tilde_env\nmode: session\nruntime: venv\n",
+        encoding="utf-8",
+    )
+    installer = EnvInstaller(env_dir="~/.rlinf_tilde_test")
+    plan = installer.resolve_plan(str(good_src), runtime="venv")
+    installer.execute(plan)
+    assert "unit_tilde_env" in EnvRegistry.list_envs(env_dir="~/.rlinf_tilde_test")
+
+    # F2: Remote SyncEnvPool preserves caller's active non-zero CUDA device on its background thread.
+    if torch.cuda.is_available() and torch.cuda.device_count() >= 2:
+
+        @EnvRegistry.register(
+            "unit_gpu_vec_f2", mode="vector", runtime="venv", force=True
+        )
+        class _GpuVecEnv:
+            def __init__(self, num_envs: int = 1, **_kw):
+                self.num_envs = num_envs
+
+            def reset(self):
+                return {"obs": torch.ones((self.num_envs, 4), device="cuda:0")}, {}
+
+            def step(self, actions):
+                t = torch.as_tensor(actions, device="cuda:0", dtype=torch.float32)
+                done = torch.zeros(self.num_envs, dtype=torch.bool, device="cuda:0")
+                return (
+                    {"obs": t + 1.0},
+                    torch.ones(self.num_envs, device="cuda:0"),
+                    done,
+                    done,
+                    {},
+                )
+
+        import threading
+
+        ready_ev = threading.Event()
+        stop_ev = threading.Event()
+        url_box: list[str] = []
+
+        def _serve_gpu() -> None:
+            async def _run_srv() -> None:
+                torch.cuda.set_device(0)
+                srv = EnvServer(
+                    EnvPool("unit_gpu_vec_f2", num_envs=2),
+                    host="127.0.0.1",
+                    port=0,
+                )
+                async with srv:
+                    url_box.append(srv.url)
+                    ready_ev.set()
+                    while not stop_ev.is_set():
+                        await asyncio.sleep(0.05)
+
+            asyncio.run(_run_srv())
+
+        srv_thread = threading.Thread(target=_serve_gpu, daemon=True)
+        srv_thread.start()
+        prev_dev = torch.cuda.current_device()
+        try:
+            assert ready_ev.wait(timeout=10.0)
+            torch.cuda.set_device(1)
+            with EnvPool(
+                "unit_gpu_vec_f2", num_envs=2, endpoint=url_box[0]
+            ).sync() as remote:
+                obs, _ = remote.reset()
+                assert obs["obs"].device == torch.device("cuda:1")
+        finally:
+            torch.cuda.set_device(prev_dev)
+            stop_ev.set()
+            srv_thread.join(timeout=5.0)
+            EnvRegistry.unregister("unit_gpu_vec_f2")

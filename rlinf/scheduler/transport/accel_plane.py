@@ -96,11 +96,9 @@ class AccelPlane:
     def apply_default_ccl_env(cls) -> None:
         """Align process-level CCL defaults (e.g. ``NCCL_CUMEM_ENABLE``) with RLinf workers."""
         accel_type, _ = cls.detect_host_ccl()
-        if accel_type != AcceleratorType.NV_GPU:
+        if accel_type == AcceleratorType.NO_ACCEL:
             return
-        from ..hardware.accelerators.nvidia_gpu import NvidiaGPUManager
-
-        for key, value in NvidiaGPUManager.get_nccl_env_vars().items():
+        for key, value in AcceleratorUtil.get_ccl_env_vars(accel_type).items():
             os.environ.setdefault(key, value)
 
     @classmethod
@@ -142,6 +140,28 @@ class AccelPlane:
             with contextlib.suppress(Exception):
                 return AcceleratorUtil.get_torch_platform(accel_type)
         return None
+
+    @classmethod
+    def current_device(cls, *, init_if_needed: bool = False) -> torch.device | None:
+        """Return the calling thread's active accelerator device, or ``None``.
+
+        When ``init_if_needed`` is ``False``, avoids initializing an accelerator
+        context on processes that have not touched the device.
+        """
+        dev_type = cls.current_device_type()
+        if dev_type is None or dev_type == "cpu":
+            return None
+        platform = cls.torch_platform_for(dev_type)
+        if platform is None:
+            return None
+        is_init_fn = getattr(platform, "is_initialized", None)
+        if not init_if_needed and callable(is_init_fn) and not is_init_fn():
+            return None
+        try:
+            idx = int(platform.current_device())
+        except Exception:
+            return None
+        return torch.device(f"{dev_type}:{idx}")
 
     @classmethod
     def device_uuid(
@@ -329,6 +349,15 @@ class AccelPlane:
                     if out is not None
                     else torch.empty(shape, dtype=dtype, device=dev)
                 )
+            if dev.index is not None:
+                local_device_idx = dev.index
+            else:
+                cur_dev = cls.current_device(init_if_needed=True)
+                local_device_idx = (
+                    cur_dev.index
+                    if cur_dev is not None and cur_dev.index is not None
+                    else 0
+                )
             remote_tensor = rebuild_cuda_tensor(
                 torch.Tensor,
                 torch.Size(shape),
@@ -336,7 +365,7 @@ class AccelPlane:
                 int(handle["offset"]),
                 torch.storage.TypedStorage,
                 dtype,
-                int(handle["storage_device"]),
+                local_device_idx,
                 handle["storage_handle"],
                 int(handle["storage_size_bytes"]),
                 int(handle["storage_offset_bytes"]),

@@ -4,15 +4,15 @@ Connection and P2P Communication
 This component provides point-to-point (P2P) and broadcast data transfer between workers with **strict ordering** and **async handles**, backed by RLinf's unified transport layer.
 It consists of two public-facing layers:
 
-- **ClusterRendezvous**: per-worker rendezvous helper that exchanges peer metadata through ``ConnectionManager`` and builds a symmetric connection specification for participating workers.
+- **ClusterRendezvous**: per-worker rendezvous helper that exchanges peer metadata through the cluster connection manager and builds a symmetric connection specification for participating workers.
 - **Connection**: a symmetric multi-rank communication endpoint that implements ordered P2P ``send``/``recv``, direct pre-allocated tensor transfer, and ``broadcast`` across CPU and accelerator planes.
 
 
 Connection Creation & Caching
 ----------------------------------------
 
-Each ``Worker`` owns a rendezvous helper and caches connections by peer set and connection name.
-When two or more workers first communicate via ``Worker.send``, ``Worker.recv``, or ``Worker.broadcast``, the master peer registers the participants with ``ConnectionManager`` to produce a symmetric specification (sorted peers, master address/port, and monotonic epoch), and each peer resolves its own rank and reuses the cached ``Connection`` on subsequent calls.
+Each worker caches connections by peer set and connection name.
+When workers first exchange data or broadcast, the master peer registers the participants with the cluster connection manager to build a symmetric specification (sorted peers, master address/port, and monotonic epoch). Each peer then resolves its rank and reuses the cached connection on subsequent calls.
 
 
 .. _collectivegroup_p2p:
@@ -271,8 +271,8 @@ All P2P APIs support asynchronous operation and return awaitable **work handles*
 
 - ``AsyncWork``: abstract base with ``wait()``, ``async_wait()``, ``then(func, *args, **kwargs)``, ``done()``, and chaining helpers (``get_next_work()``, ``get_last_work()``).
 - ``AsyncFuncWork``: executes a Python callback when its predecessor completes, records a CUDA event, and can be chained via ``then``. If the callback returns another ``AsyncWork``, completion is deferred until the **last** work in that chain finishes.
-- ``AsyncCollWork``: wraps a ``torch.distributed`` or CPU-plane socket work handle into our awaitable interface. It also supports ``then`` (single underlying work).
-- ``AsyncChannelWork``: wraps an ordered channel RPC future as an awaitable.
+- **Collective work handle**: wraps a ``torch.distributed`` or CPU-plane socket work handle into our awaitable interface, with single-step ``then`` chaining.
+- **Channel work handle**: wraps an ordered channel RPC future as an awaitable.
 
 Key properties:
 

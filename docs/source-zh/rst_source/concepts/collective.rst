@@ -3,14 +3,14 @@
 
 该组件在 RLinf 统一传输层之上，为 Worker 之间提供 **严格保序**、带 **异步句柄** 的点对点（P2P）和广播数据传输。它包含两个对外层：
 
-- **ClusterRendezvous**：每个 Worker 持有的建连协调器，通过 ``ConnectionManager`` 交换对端元信息，为参与通信的 Worker 构建对称连接规格。
+- **ClusterRendezvous**：每个 Worker 持有的建连协调器，通过集群连接管理器交换对端元信息，为参与通信的 Worker 构建对称连接规格。
 - **Connection**：对称的多 rank 通信端点，统一提供保序的 P2P ``send``/``recv``、直接预分配张量收发以及 ``broadcast``，自动路由 CPU 与加速器数据面。
 
 
 连接的创建与缓存
 ----------------------------------------
 
-每个 ``Worker`` 持有建连协调器，并按对端集合与连接名缓存连接。多个 Worker 首次通过 ``Worker.send``、``Worker.recv`` 或 ``Worker.broadcast`` 通信时，主对端向 ``ConnectionManager`` 注册参与者并生成对称规格（排序后的对端列表、master 地址/端口以及单调递增的 epoch），各对端据此确定本端 rank，后续调用直接复用已缓存的 ``Connection``。
+每个 Worker 持有建连协调器，并按对端集合与连接名缓存连接。多个 Worker 首次收发数据或广播时，主对端向集群连接管理器注册参与者并生成对称规格（排序后的对端列表、master 地址/端口以及单调递增的 epoch），各对端据此确定本端 rank，后续调用直接复用已缓存连接。
 
 
 .. _collectivegroup_p2p:
@@ -196,8 +196,8 @@ buffer pool 按 capacity 索引 idle buffer，并查找能够容纳请求的最�
 
 - ``AsyncWork``：抽象基类，包含 ``wait()``、``async_wait()``、``then(func, *args, **kwargs)``、``done()``，以及链式操作辅助函数（``get_next_work()``、``get_last_work()``）。  
 - ``AsyncFuncWork``：在前序任务完成时执行 Python 回调，记录一个 CUDA 事件，并可通过 ``then`` 进行链式调用。若回调返回另一个 ``AsyncWork``，则完成会延迟到链中最后的任务完成。  
-- ``AsyncCollWork``：将 ``torch.distributed`` 或 CPU 数据面 socket 工作句柄封装为可等待接口，也支持 ``then``\ （单一底层任务）。
-- ``AsyncChannelWork``：将有序 Channel RPC future 封装为可等待对象。
+- **集合与传输工作句柄**：将 ``torch.distributed`` 或 CPU 数据面 socket 工作句柄封装为可等待接口，也支持单步 ``then`` 链式回调。
+- **通道工作句柄**：将有序 Channel RPC future 封装为可等待对象。
 
 关键特性：
 

@@ -165,7 +165,17 @@ class EnvServeConfig:
                         os.environ[k] = prev
 
     @staticmethod
-    def _infer_placement_world_size(spec: Any) -> int | None:
+    def _is_rank_or_range_token(token: str) -> bool:
+        """Return True if ``token`` is a hardware rank (``0``) or range (``0-3``)."""
+        if token.isdigit():
+            return True
+        if "-" in token:
+            lo_s, hi_s = token.split("-", 1)
+            return lo_s.strip().isdigit() and hi_s.strip().isdigit()
+        return False
+
+    @classmethod
+    def _infer_placement_world_size(cls, spec: Any) -> int | None:
         """Infer worker count from a static ``component_placement`` entry."""
         if spec is None:
             return None
@@ -179,17 +189,18 @@ class EnvServeConfig:
             token = raw_token.strip()
             if not token:
                 continue
-            # Strip optional node-group prefix (e.g. "group:0-3") and process multiplier.
-            if ":" in token:
-                parts = token.split(":")
-                if parts[-1].isdigit() and len(parts) == 2 and "-" in parts[0]:
-                    range_part, mult = parts[0], int(parts[1])
-                elif parts[-1].isdigit() and len(parts) == 2 and parts[0].isdigit():
-                    range_part, mult = parts[0], int(parts[1])
-                else:
-                    range_part, mult = parts[-1], 1
+            parts = [p.strip() for p in token.split(":")]
+            # Strip an optional leading non-numeric node-group label (e.g. "group:0-3:2").
+            if len(parts) >= 2 and not cls._is_rank_or_range_token(parts[0]):
+                parts = parts[1:]
+            if len(parts) == 1:
+                range_part, mult = parts[0], 1
+            elif len(parts) == 2 and parts[1].isdigit():
+                range_part, mult = parts[0], int(parts[1])
+                if mult <= 0:
+                    return None
             else:
-                range_part, mult = token, 1
+                return None
             if "-" in range_part:
                 lo_s, hi_s = range_part.split("-", 1)
                 if not (lo_s.strip().isdigit() and hi_s.strip().isdigit()):

@@ -2737,6 +2737,32 @@ def validate_env_runtime_cfg(cfg: DictConfig) -> None:
                         f"Expected HTTP/HTTPS URL in {path}.endpoint, got {ep!r}."
                     )
 
+    top_endpoint = env_root.get("endpoint", None)
+    if top_endpoint is not None:
+        train_sub = env_root.get("train", None)
+        eval_sub = env_root.get("eval", None)
+        runner_cfg = cfg.get("runner", None)
+        eval_enabled = eval_sub is not None and (
+            runner_cfg is None
+            or runner_cfg.get("only_eval", False)
+            or int(runner_cfg.get("val_check_interval", 0)) > 0
+        )
+        train_enabled = train_sub is not None and (
+            runner_cfg is None or not runner_cfg.get("only_eval", False)
+        )
+        if (
+            train_enabled
+            and eval_enabled
+            and (
+                train_sub.get("endpoint", None) is None
+                or eval_sub.get("endpoint", None) is None
+            )
+        ):
+            raise ValueError(
+                "Top-level env.endpoint cannot be shared when both env.train and "
+                "env.eval are enabled; set env.train.endpoint and/or env.eval.endpoint separately."
+            )
+
 
 def resolve_robot_control_mode(robot: str) -> str:
     """Derive ManiSkill ``control_mode`` from a model ``policy_setup`` string."""
