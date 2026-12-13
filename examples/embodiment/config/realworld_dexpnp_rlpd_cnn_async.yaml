@@ -39,11 +39,10 @@ cluster:
         configs:
           - robot_ip: ROBOT_IP # Replace with your robot's IP address
             node_rank: 1
-            # Optional: set backend: franka_ros for ROS Noetic deployments (default: franky).
             camera_serials: ["SERIAL1", "SERIAL2"] # Replace with your RealSense serial numbers
             end_effector_type: ruiyan_hand
             end_effector_config:
-              port: /path/to/hand_port # e.g. /dev/ttyUSB0
+              port: /dev/ttyUSB0
               baudrate: 460800
               motor_ids: [1, 2, 3, 4, 5, 6]
               default_velocity: 2000
@@ -89,7 +88,7 @@ algorithm:
   entropy_tuning:
     alpha_type: softplus
     initial_alpha: 0.01
-    target_entropy: -6  # -action_dim / 2 = -12 / 2 = -6
+    target_entropy: -6  # -action_dim = -12 / 2 = -6
     optim:
       lr: 3.0e-4
       lr_scheduler: torch_constant
@@ -172,7 +171,7 @@ env:
         "SERIAL2": global
       # Optional per-camera crop regions [top, left, bottom, right] in raw coordinates:
       # camera_crop_regions:
-      #   "SERIAL1": [0.0, 0.0, 1.0, 1.0]
+      #   "SERIAL1": [0.4, 0.3, 0.85, 0.7]
       target_ee_pose: TARGET_EE_POSE # Replace with your target end-effector pose
       hand_target_state: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
       hand_reset_state: [0.4, 0.0, 0.0, 0.0, 0.0, 0.0]
@@ -243,7 +242,7 @@ reward:
   reward_weight: 1.0
   env_reward_weight: 0.0
   model:
-    model_path: "/path/to/reward_model_full_weights.pt"
+    model_path: REWARD_MODEL_PATH
     model_type: "resnet"
     camera_keys: ["wrist_1", "global"]
     pretrained: False
