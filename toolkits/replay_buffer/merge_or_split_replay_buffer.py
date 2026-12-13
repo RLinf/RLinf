@@ -88,6 +88,7 @@ def merge_replay_buffers(source_path: str, save_path: str, move_files: bool) -> 
     merged_index: dict[int, dict] = {}
     merged_id_list: list[int] = []
     total_samples = 0
+    transfers = []
     next_id = 0
     trajectory_format = None
     seed = None
@@ -136,12 +137,13 @@ def merge_replay_buffers(source_path: str, save_path: str, move_files: bool) -> 
 
             new_name = f"trajectory_{new_id}_{model_weights_id}{ext}"
             dst_path = os.path.join(save_path, new_name)
-            if move_files:
-                shutil.move(src_path, dst_path)
-            else:
-                shutil.copy2(src_path, dst_path)
+            transfers.append((src_path, dst_path))
 
             total_samples += int(info.get("num_samples", 0))
+
+    transfer = shutil.move if move_files else shutil.copy2
+    for src_path, dst_path in transfers:
+        transfer(src_path, dst_path)
 
     metadata_out = {
         "trajectory_format": trajectory_format or "pt",
@@ -196,6 +198,7 @@ def split_replay_buffer(
     merged_index: dict[int, dict] = {}
     merged_id_list: list[int] = []
     total_samples = 0
+    transfers = []
     next_id = 0
 
     for trajectory_id in selected_ids:
@@ -216,12 +219,13 @@ def split_replay_buffer(
 
         new_name = f"trajectory_{new_id}_{model_weights_id}{ext}"
         dst_path = os.path.join(save_path, new_name)
-        if move_files:
-            shutil.move(src_path, dst_path)
-        else:
-            shutil.copy2(src_path, dst_path)
+        transfers.append((src_path, dst_path))
 
         total_samples += int(info.get("num_samples", 0))
+
+    transfer = shutil.move if move_files else shutil.copy2
+    for src_path, dst_path in transfers:
+        transfer(src_path, dst_path)
 
     metadata_out = {
         "trajectory_format": trajectory_format,
@@ -274,7 +278,7 @@ def main() -> None:
     parser.add_argument(
         "--copy",
         action="store_true",
-        help="Copy files instead of moving them",
+        help="Copy files instead of moving them. All selected trajectories are located before transfer.",
     )
     args = parser.parse_args()
 
