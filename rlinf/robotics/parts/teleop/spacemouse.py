@@ -179,13 +179,7 @@ class SpaceMouse(TeleopDevice):
         info = {
             "left": self.right,
             "right": self.left,
-            "left_button_active": active,
-            "hand_intervening": active,
-            "arm_intervening": arm_active,
-            "right_click": bool(control["right_click"]),
-            "right_button_labels_only": self._labels_only,
             "manual_failure": self._ends_episode and bool(control["right_click"]),
-            "teleop_connected": bool(reading["connected"]),
         }
         return TeleopAction(
             parts=parts,
@@ -197,8 +191,8 @@ class SpaceMouse(TeleopDevice):
         """Publish hand gating and counted right clicks.
 
         Dexhand uses physical button index 1 for left and 0 for right.
-        ``left_button_active`` in step info is the effective hold/toggle state;
-        ``left``/``right`` are physical levels and ``right_click`` preserves taps.
+        ``hand_driving`` is the effective hold/toggle state; ``left``/``right``
+        in step info are physical levels and ``right_click`` preserves taps.
         Labels-only right clicks do not take control. Failure mode asks the
         intervention wrapper to terminate with zero reward and failed success.
         """
@@ -375,26 +369,17 @@ class SpaceMouseExpert:
         state = self.get_state()
         return state["twist"], state["buttons"].tolist()
 
-    def get_button_press_counts(self) -> tuple[int, int]:
-        """Return lifetime rising-edge counts in physical HID button order."""
-        counts = self.get_state()["press_counts"]
-        return int(counts[0]), int(counts[1])
-
 
 if __name__ == "__main__":
     import time
 
     def test_spacemouse() -> None:
-        """Log SpaceMouse readings at 10 Hz until interrupted."""
-        logger = get_logger()
+        """Print SpaceMouse readings at 10 Hz until interrupted."""
         spacemouse = SpaceMouseExpert()
-        try:
-            with np.printoptions(precision=3, suppress=True):
-                while True:
-                    action, buttons = spacemouse.get_action()
-                    logger.info("Spacemouse action: %s, buttons: %s", action, buttons)
-                    time.sleep(0.1)
-        finally:
-            spacemouse.close()
+        with np.printoptions(precision=3, suppress=True):
+            while True:
+                action, buttons = spacemouse.get_action()
+                print(f"Spacemouse action: {action}, buttons: {buttons}")
+                time.sleep(0.1)
 
     test_spacemouse()

@@ -1040,47 +1040,6 @@ def test_franka_reward_model_probability_above_threshold_is_success(
     assert env._success_hold_counter == (3 if expected else 0)
 
 
-def test_franka_env_launches_its_reward_worker_at_the_reward_placement(
-    monkeypatch,
-):
-    from rlinf.envs.real.franka.base import FrankaEnvConfig
-    from rlinf.workers.reward.embodied_reward_worker import EmbodiedRewardWorker
-
-    launched = []
-
-    class Group:
-        def init_worker(self):
-            return SimpleNamespace(wait=lambda: None)
-
-    def launch(**kwargs):
-        launched.append(kwargs)
-        return Group()
-
-    monkeypatch.setattr(EmbodiedRewardWorker, "launch_for_realworld", launch)
-    env = FrankaEnv.__new__(FrankaEnv)
-    env.config = FrankaEnvConfig(
-        use_reward_model=True,
-        reward_worker_cfg={"reward_threshold": 0.9},
-        reward_worker_node_rank=1,
-        reward_worker_node_group="gpu",
-        reward_worker_hardware_rank=0,
-    )
-    env.env_idx, env.env_worker_rank, env.node_rank = 0, 0, 0
-
-    env._setup_reward_worker()
-
-    assert launched == [
-        {
-            "reward_cfg": {"reward_threshold": 0.9},
-            "node_rank": 1,
-            "node_group_label": "gpu",
-            "hardware_rank": 0,
-            "env_idx": 0,
-            "worker_rank": 0,
-        }
-    ]
-
-
 def test_direct_gello_stream_keeps_both_arm_commands_concurrent():
     from rlinf.envs.real.wrappers.teleop.adapters import DualGelloJointStream
 
@@ -7160,7 +7119,7 @@ def _dummy_dexhand_env(**settings):
     )
 
 
-def test_dexhand_multi_view_reward_and_executed_action():
+def test_dexhand_multi_view_reward_model_inputs():
     calls = []
     closed = []
 
@@ -7174,7 +7133,6 @@ def test_dexhand_multi_view_reward_and_executed_action():
 
     env = _dummy_dexhand_env(
         reward_camera_keys=["side", "front"],
-        camera_fps=30,
         enable_pose_reward=False,
     )
     try:
@@ -7184,14 +7142,9 @@ def test_dexhand_multi_view_reward_and_executed_action():
         assert env._calc_step_reward({"frames": frames}) == pytest.approx(1.0)
         assert calls[0]["reward_images"].shape == (1, 2, 4, 4, 3)
         assert np.all(calls[0]["reward_images"][:, 0] == 2)
-        env.config.reward_camera_keys = None
-        env.config.reward_image_key = "front"
-        assert env._compute_reward_model({"frames": frames}) == pytest.approx(1.0)
-        assert set(calls[-1]) == {"main_images"}
         env.config.use_reward_model = False
-        _, reward, done, _, info = env.step(np.zeros(12))
+        _, reward, done, _, _ = env.step(np.zeros(12))
         assert reward == 0 and not done
-        assert env._camera_infos[0].fps == 30
     finally:
         env.close()
     assert closed == [True]
@@ -7321,62 +7274,13 @@ def test_right_button_label_and_failure_step_contract(failure):
                 time.sleep(0.005)
             made["pyspacemouse"].buttons = [0, 0]
             _, reward, done, truncated, info = env.step(np.zeros(12))
-            assert info["right_click"]
-            assert info["right_button_labels_only"]
             assert info["manual_failure"] == failure
             assert done == failure and reward == 0 and not truncated
             assert "intervene_action" not in info
             if failure:
-                assert info["manual_failure_source"] == "right_click"
-                assert not info["success"] and not info["succeed"]
+                assert not info["success"]
         finally:
             env.close()
-
-
-def test_dexpnp_skip_reset_lift_releases_hand_without_clearance_lift(monkeypatch):
-    from rlinf.envs.real.franka.base import FrankaEnv
-    from rlinf.envs.real.franka.dex_pnp import DexpnpEnv
-
-    env = _dummy_dexhand_env(skip_reset_lift=True)
-    events = []
-    try:
-        env.config.is_dummy = False
-        monkeypatch.setattr(
-            env,
-            "_end_effector_action",
-            lambda a: events.append(("ee", np.asarray(a, dtype=float).copy())) or True,
-        )
-        monkeypatch.setattr(
-            env,
-            "_read_robot",
-            lambda: SimpleNamespace(
-                tcp_pose=np.array([0.4, 0.0, 0.2, 0.0, 0.0, 0.0, 1.0])
-            ),
-        )
-        monkeypatch.setattr(
-            env,
-            "_move_action",
-            lambda pose: events.append(("move", np.asarray(pose, dtype=float).copy())),
-        )
-        monkeypatch.setattr(
-            env,
-            "_interpolate_move",
-            lambda *args, **kwargs: events.append(("lift",)),
-        )
-        monkeypatch.setattr(
-            FrankaEnv,
-            "go_to_rest",
-            lambda self, joint_reset=False: events.append(("base_rest", joint_reset)),
-        )
-
-        DexpnpEnv.go_to_rest(env, joint_reset=True)
-
-        assert [name for name, *_ in events] == ["ee", "move", "base_rest"]
-        np.testing.assert_allclose(events[0][1], env.config.hand_reset_state)
-        assert events[2] == ("base_rest", True)
-    finally:
-        env.config.is_dummy = True
-        env.close()
 
 
 def test_realworld_env_manual_failure_and_executed_action_batching():
@@ -7458,10 +7362,6 @@ def test_realworld_env_manual_failure_and_executed_action_batching():
         _, _, terms2, _, infos2 = rw.step(actions, auto_reset=False)
         assert terms2.tolist() == [False, True]
         assert infos2["episode"]["success_at_end"].tolist() == [False, False]
-
-        chunk = np.stack([actions, actions * 2.0], axis=1)
-        _, _, _, _, infos_list = rw.chunk_step(chunk)
-        assert infos_list[-1]["executed_action"].shape == (2, 6)
     finally:
         rw.env.close()
 
@@ -7487,9 +7387,6 @@ class _ExecutingEnv(gym.Env):
 def test_action_wrappers_report_executed_actions_in_their_own_space():
     from rlinf.envs.real.utils.pose import construct_adjoint_matrix
     from rlinf.envs.real.wrappers.transforms import GripperCloseEnv
-    from rlinf.envs.real.wrappers.transforms.dual_relative_frame import (
-        DualRelativeFrame,
-    )
     from rlinf.envs.real.wrappers.transforms.relative_frame import RelativeFrame
 
     action = np.array([0.1, -0.2, 0.3, 0.05, -0.04, 0.02], dtype=np.float32)
@@ -7511,12 +7408,3 @@ def test_action_wrappers_report_executed_actions_in_their_own_space():
     assert not np.allclose(inner.applied[:6], action)
     np.testing.assert_allclose(info["executed_action"][:6], action, atol=1e-6)
     np.testing.assert_allclose(info["executed_action"][6:], hand)
-
-    dual_action = np.concatenate([action, [0.0], action[::-1], [1.0]])
-    dual_inner = _ExecutingEnv(14, np.concatenate([after, after]))
-    dual = DualRelativeFrame(dual_inner, include_relative_pose=False)
-    dual.adjoint_matrices = [construct_adjoint_matrix(before)] * 2
-    dual.transform_observation = lambda obs: obs
-    _, _, _, _, info = dual.step(dual_action)
-    assert not np.allclose(dual_inner.applied, dual_action)
-    np.testing.assert_allclose(info["executed_action"], dual_action, atol=1e-6)

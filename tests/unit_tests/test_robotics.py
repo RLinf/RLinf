@@ -9439,9 +9439,7 @@ def test_ruiyan_required_feedback_and_command_pacing():
             np.testing.assert_allclose(hand.get_observation()["state"], 0.25)
             sdk.feedback_valid = False
             for read in (hand.get_state, hand.get_observation):
-                with pytest.raises(
-                    RuntimeError, match="stale_motor_ids=.*ages_s=.*missing_this_poll"
-                ):
+                with pytest.raises(RuntimeError, match="missing or stale"):
                     read()
         finally:
             hand.disconnect()
@@ -9516,17 +9514,17 @@ def test_spacemouse_toggle_counts_taps_and_disarms_after_reset_and_reconnect():
             "generation": generation,
         }
 
-    assert not mouse.drive({}, reading(True, 1)).info["hand_intervening"]
-    assert not mouse.drive({}, reading(False, 1)).info["hand_intervening"]
-    assert mouse.drive({}, reading(False, 2)).info["hand_intervening"]
+    assert not mouse.drive({}, reading(True, 1)).publishes["hand_driving"]
+    assert not mouse.drive({}, reading(False, 1)).publishes["hand_driving"]
+    assert mouse.drive({}, reading(False, 2)).publishes["hand_driving"]
     assert mouse.drive({}, reading(False, 4)).publishes["hand_rebaseline"]
-    assert not mouse.drive({}, reading(False, 5)).info["hand_intervening"]
-    assert mouse.drive({}, reading(False, 6)).info["hand_intervening"]
+    assert not mouse.drive({}, reading(False, 5)).publishes["hand_driving"]
+    assert mouse.drive({}, reading(False, 6)).publishes["hand_driving"]
     mouse.on_reset()
-    assert not mouse.drive({}, reading(True, 7)).info["hand_intervening"]
+    assert not mouse.drive({}, reading(True, 7)).publishes["hand_driving"]
     mouse.drive({}, reading(False, 7))
-    assert mouse.drive({}, reading(False, 8)).info["hand_intervening"]
-    assert not mouse.drive({}, reading(False, 8, 2)).info["hand_intervening"]
+    assert mouse.drive({}, reading(False, 8)).publishes["hand_driving"]
+    assert not mouse.drive({}, reading(False, 8, 2)).publishes["hand_driving"]
 
 
 def test_ruiyan_legacy_driver_signature_compatibility():
@@ -9626,7 +9624,7 @@ def test_spacemouse_reconnect_drops_motion_and_held_button():
         try:
             wait_for(lambda: reader.get_state()["connected"])
             sdk.buttons = [1, 0]
-            wait_for(lambda: reader.get_button_press_counts()[0] == 1)
+            wait_for(lambda: reader.get_state()["press_counts"][0] == 1)
             # Disconnect and reconnect while right button stays physically held.
             generation = reader.get_state()["generation"]
             sdk.connected = False
@@ -9639,13 +9637,13 @@ def test_spacemouse_reconnect_drops_motion_and_held_button():
                     and reader.get_state()["generation"] > generation
                 )
             )
-            assert reader.get_button_press_counts() == (1, 0)
+            assert reader.get_state()["press_counts"].tolist() == [1, 0]
             assert not reader.get_state()["buttons"][0]
             # Releasing re-arms; a fresh press increments the count.
             sdk.buttons = [0, 0]
             time.sleep(0.03)
             sdk.buttons = [1, 0]
-            wait_for(lambda: reader.get_button_press_counts()[0] == 2)
+            wait_for(lambda: reader.get_state()["press_counts"][0] == 2)
         finally:
             reader.close()
         reader.close()

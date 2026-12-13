@@ -38,15 +38,12 @@ def spacemouse() -> types.ModuleType:
     fake.twist = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     fake.buttons = (0, 0)
     fake.connected = True
-    fake.read_error = None
 
     class Device:
         def __init__(self):
             self.closed = False
 
         def read(self):
-            if fake.read_error is not None:
-                raise fake.read_error
             if not fake.connected:
                 raise OSError("SpaceMouse unplugged")
             if self.closed:
@@ -133,33 +130,16 @@ def glove() -> dict[str, types.ModuleType]:
             "pinky",
         )
         unit: str = "normalized"
-        lower: tuple = (0.0,) * 6
-        upper: tuple = (1.0,) * 6
 
         @property
         def action_dim(self):
             return len(self.joint_names)
-
-        def validate(self, values):
-            a = np.asarray(values, dtype=float)
-            if (
-                a.shape != (6,)
-                or not np.isfinite(a).all()
-                or np.any(a < 0)
-                or np.any(a > 1)
-            ):
-                raise ValueError("Invalid hand target")
-            return a
 
     class GloveSample:
         def __init__(self, values, sequence):
             self.adc = tuple(values)
             self.sequence = sequence
             self.timestamp = time.time()
-
-        def require_valid(self):
-            if not np.isfinite(self.adc).all():
-                raise ValueError("Invalid glove sample")
 
     driver_module = module("rlinf_dexhand.glove.driver")
     driver_module.values = np.zeros(6)
@@ -266,7 +246,6 @@ def glove() -> dict[str, types.ModuleType]:
         "rlinf_dexhand.pipeline",
         load_config=load_config,
         validate_config=validate_config,
-        make_retargeter=Retargeter,
     )
     package = module("rlinf_dexhand")
     inner = module("rlinf_dexhand.glove", GloveExpert=GloveExpert)
@@ -276,7 +255,6 @@ def glove() -> dict[str, types.ModuleType]:
         "rlinf_dexhand.glove": inner,
         "rlinf_dexhand.glove.driver": driver_module,
         "rlinf_dexhand.pipeline": pipeline,
-        "rlinf_dexhand.types": module("rlinf_dexhand.types", HandSpec=HandSpec),
     }
 
 

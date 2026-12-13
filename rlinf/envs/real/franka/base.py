@@ -100,7 +100,6 @@ class FrankaEnvConfig:
 
     camera_names: Optional[dict[str, str]] = None
     enable_camera_player: bool = True
-    camera_fps: int = 15
     # Per-camera [top, left, bottom, right] crop fractions, keyed by serial.
     camera_crop_regions: Optional[dict[str, list[float]]] = None
     # Whether the cameras also capture depth, alongside every colour frame.
@@ -172,14 +171,6 @@ class FrankaEnvConfig:
             raise ValueError(
                 "hand_action_scale must be a finite positive number, "
                 f"got {self.hand_action_scale!r}"
-            )
-        if (
-            isinstance(self.camera_fps, bool)
-            or not isinstance(self.camera_fps, int)
-            or self.camera_fps <= 0
-        ):
-            raise ValueError(
-                f"camera_fps must be a positive integer, got {self.camera_fps!r}"
             )
         if self.reward_camera_keys is not None and (
             not self.reward_camera_keys
@@ -858,7 +849,6 @@ class FrankaEnv(gym.Env):
                     name=name,
                     serial_number=serial,
                     camera_type=default_camera_type,
-                    fps=self.config.camera_fps,
                     crop_region=crop_region,
                     enable_depth=self.config.enable_camera_depth,
                 )

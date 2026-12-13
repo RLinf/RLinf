@@ -181,7 +181,7 @@ def balance_and_split_by_episode(
         fail_success_ratio: Ratio of fail:success frames (e.g., 2.0 means 2:1).
         random_seed: Optional random seed for deterministic split/sampling.
 
-    Returns:
+        Returns:
         Tuple of (train_images, train_labels, val_images, val_labels).
     """
     if not episodes:

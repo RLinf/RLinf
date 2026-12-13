@@ -8230,10 +8230,8 @@ def test_dexhand_yaml_configs_compose(monkeypatch):
 def test_frame_collector_spacemouse_right(tmp_path):
     """FrameCollector spacemouse_right mode writes multi-view episodes and splits."""
     import gymnasium as gym
-    from omegaconf import OmegaConf
 
     from examples.reward.realworld_collect_process_dataset import FrameCollector
-    from rlinf.data.datasets.reward_model import RewardDatasetPayload
 
     base_cfg = OmegaConf.create(
         {
@@ -8318,8 +8316,6 @@ def test_frame_collector_spacemouse_right(tmp_path):
 
 def test_data_collector_injects_reward_and_records_executed_action(tmp_path):
     """collect_real_data injects multi-view reward config and records executed_action."""
-    from omegaconf import OmegaConf
-
     from examples.embodiment import collect_real_data as crd
 
     cfg = OmegaConf.create(

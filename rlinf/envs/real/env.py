@@ -450,7 +450,6 @@ class RealWorldEnv(gym.Env):
         raw_chunk_terminations = []
         raw_chunk_truncations = []
 
-        raw_chunk_executed_actions = []
         raw_chunk_intervene_actions = []
         raw_chunk_intervene_flag = []
         raw_chunk_rlt_switch_flags = []
@@ -462,8 +461,6 @@ class RealWorldEnv(gym.Env):
             )
             obs_list.append(extracted_obs)
             infos_list.append(infos)
-            if "executed_action" in infos:
-                raw_chunk_executed_actions.append(infos["executed_action"])
             if "intervene_action" in infos:
                 raw_chunk_intervene_actions.append(infos["intervene_action"])
                 raw_chunk_intervene_flag.append(infos["intervene_flag"])
@@ -487,10 +484,6 @@ class RealWorldEnv(gym.Env):
         past_dones = torch.logical_or(past_terminations, past_truncations)
 
         infos_last = infos_list[-1] if infos_list else {}
-        if raw_chunk_executed_actions:
-            infos_last["executed_action"] = torch.stack(
-                raw_chunk_executed_actions, dim=1
-            ).reshape(self.num_envs, -1)
         if raw_chunk_intervene_actions:
             infos_last["intervene_action"] = torch.stack(
                 raw_chunk_intervene_actions, dim=1

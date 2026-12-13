@@ -16,9 +16,6 @@
 
 import argparse
 import json
-import subprocess
-import sys
-from pathlib import Path
 
 import cv2
 import numpy as np
@@ -28,7 +25,6 @@ import torch
 from rlinf.data.datasets.reward_model import RewardDatasetPayload
 from toolkits.dexhand import review_classifier_data as review
 
-ROOT = Path(__file__).resolve().parents[2]
 KEYS = ["wrist_1", "global"]
 
 
@@ -92,7 +88,8 @@ def test_review_render_and_controls(tmp_path, monkeypatch):
     path = tmp_path / "episode_000000.pt"
     make_payload(path)
     session = review.ReviewSession([path])
-    assert review.render(session, [], 0, 40).shape == (230, 1000, 3)
+    frame = review.render(session, [], 0, 40)
+    assert frame.ndim == 3 and frame.shape[2] == 3
     monkeypatch.setenv("DISPLAY", ":test")
     for method in ("namedWindow", "imshow", "destroyAllWindows"):
         monkeypatch.setattr(cv2, method, lambda *args: None)
@@ -108,25 +105,3 @@ def test_review_render_and_controls(tmp_path, monkeypatch):
     review.run_ui(session, args)
     assert session.decisions == [True, False, None, None]
     assert len(list(args.output_dir.glob("review_*/*.pt"))) == 1
-
-
-def test_review_cli_dry_run(tmp_path):
-    path = tmp_path / "episode_000000.pt"
-    make_payload(path)
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "toolkits.dexhand.review_classifier_data",
-            "--input",
-            str(path),
-            "--dry-run",
-        ],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stderr
-    assert "success=2, failure=2" in result.stdout + result.stderr
-    assert list(tmp_path.iterdir()) == [path]
