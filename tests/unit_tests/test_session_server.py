@@ -46,24 +46,28 @@ import asyncio
 import contextvars
 import importlib.util
 import json
+import pickle
+import subprocess
+import sys
 import threading
 import time
+from collections import defaultdict
 from types import SimpleNamespace
-from typing import Optional
+from typing import Any, Optional
 
 import aiohttp  # noqa: E402
 import pytest
+import torch
 
 # The session server's HTTP layer, its mock engine, and the SGLang module its
-# worker imports (for the default sampling params) need these packages. The
-# whole file skips without them, the config cases included: they build no
-# server, but they live with the rest of the component.
+# integration tests drive need fastapi and SGLang. Pure-CPU config, assembly,
+# payload, proxy, and EmbodiedEntry tests run everywhere without those extras.
 _HAS_SESSION_SERVER_DEPS = all(
     importlib.util.find_spec(name) is not None for name in ("fastapi", "sglang")
 )
-pytestmark = pytest.mark.skipif(
+_requires_session_server_deps = pytest.mark.skipif(
     not _HAS_SESSION_SERVER_DEPS,
-    reason="the session server needs fastapi and SGLang",
+    reason="the session server HTTP and mock-engine tests need fastapi and SGLang",
 )
 
 import requests  # noqa: E402
@@ -80,7 +84,20 @@ from rlinf.config import (  # noqa: E402
     validate_reasoning_eval_cfg,
     validate_session_server_cfg,
 )
+from rlinf.data.schema.embodied_types import (  # noqa: E402
+    EnvPart,
+    EnvTransition,
+    PolicyInput,
+    PolicyPart,
+    TrajectoryKey,
+    TrajectorySource,
+)
 from rlinf.data.schema.reasoning_results import GroupDelivery  # noqa: E402
+from rlinf.models.embodiment.sglang_adapter import (  # noqa: E402
+    EndpointSpec,
+    RequestContext,
+    SGLangEmbodiedAdapter,
+)
 from rlinf.scheduler import (  # noqa: E402
     Channel,
     Cluster,
@@ -95,8 +112,10 @@ from rlinf.workers.agent.agent_loop import (  # noqa: E402
     MultiAgentLoopOutput,
     MultiAgentLoopWorker,
 )
-from rlinf.workers.agent.session_server_client import (  # noqa: E402
-    SessionServerClient,
+from rlinf.workers.rollout.session_server.agentic_entry import (  # noqa: E402
+    AgenticEntry,
+    _GroupState,
+    _SessionState,
 )
 from rlinf.workers.rollout.session_server.assembly import (  # noqa: E402
     assemble_group_payload,
@@ -105,21 +124,28 @@ from rlinf.workers.rollout.session_server.assembly import (  # noqa: E402
 from rlinf.workers.rollout.session_server.chat_completions import (  # noqa: E402
     ChatConversation,
 )
+from rlinf.workers.rollout.session_server.embodied_entry import (  # noqa: E402
+    EmbodiedEntry,
+)
 from rlinf.workers.rollout.session_server.payload import (  # noqa: E402
     GroupPayload,
     PayloadCollector,
     PayloadPart,
     PayloadWriter,
     create_payload_channels,
+    estimate_payload_bytes,
     payload_channel_for,
 )
-
-if _HAS_SESSION_SERVER_DEPS:
-    from rlinf.workers.rollout.session_server.server_worker import (  # noqa: E402
-        SessionServerWorker,
-        _GroupState,
-        _SessionState,
-    )
+from rlinf.workers.rollout.session_server.proxy import (  # noqa: E402
+    ChannelSessionProxy,
+    HttpSessionProxy,
+    SessionEndpointSpec,
+    build_session_proxy,
+)
+from rlinf.workers.rollout.session_server.server_worker import (  # noqa: E402
+    SessionServerGroup,
+    SessionServerWorker,
+)
 from rlinf.workers.rollout.session_server.turns import (  # noqa: E402
     UnderreportedTruncation,
     classify_turns,
@@ -230,7 +256,7 @@ def _build_env(
         {
             # The chat entry caps a turn at runner.seq_length; a small value
             # keeps both the cap and the rejection reachable.
-            "runner": {"seq_length": SEQ_LENGTH},
+            "runner": {"task_type": "reasoning", "seq_length": SEQ_LENGTH},
             "algorithm": {
                 "group_size": GROUP_SIZE,
                 "sampling_params": {"do_sample": False, "max_new_tokens": 8},
@@ -317,24 +343,15 @@ def _build_env(
             for shard in range(2)
         ]
 
-    server = SessionServerWorker.create_group(server_cfg, 0).launch(
+    server = SessionServerWorker.create_group(server_cfg).launch(
         cluster,
         name=f"SessionServer{suffix}",
         placement_strategy=NodePlacementStrategy([0]),
     )
-    # serve() is resident: dispatch it and never wait on the handle.
-    server.serve(mock.url, agent_output, payload_channels)
+    server.init_worker().wait()
+    server.serve(mock.url, agent_output, payload_channels).wait()
     base_url = f"http://{server.get_server_address().wait()[0]}"
-
-    for _ in range(100):
-        try:
-            if requests.get(f"{base_url}/health", timeout=1).status_code == 200:
-                break
-        except requests.RequestException:
-            pass
-        time.sleep(0.1)
-    else:
-        pytest.fail("the session server did not come up")
+    assert requests.get(f"{base_url}/health", timeout=5).status_code == 200
 
     server.set_loaded_versions({0: LOADED_VERSION}).wait()
 
@@ -550,6 +567,28 @@ def payload_group_item(env, group_id, timeout_s=2.0):
     return None
 
 
+def _make_http_proxy(
+    base_urls: list[str],
+    *,
+    request_timeout_s: float = 30.0,
+    keepalive_timeout_s: float = 4.0,
+) -> HttpSessionProxy:
+    """Build an HttpSessionProxy from URLs for unit tests."""
+    return HttpSessionProxy(
+        [
+            SessionEndpointSpec(
+                rank=index,
+                node_rank=0,
+                transport="http",
+                http_url=url,
+                request_timeout_s=request_timeout_s,
+                keepalive_timeout_s=keepalive_timeout_s,
+            )
+            for index, url in enumerate(base_urls)
+        ]
+    )
+
+
 def _make_worker(worker_cls, verify, base_url):
     """A loop worker built without Worker.__init__, set up against the
     session server at ``base_url``.
@@ -575,6 +614,8 @@ def _make_worker(worker_cls, verify, base_url):
     worker.return_logprobs = not cfg.algorithm.recompute_logprobs
     worker.extra_keys_turn = None
     worker.extra_keys_traj = None
+    worker._rank = 0
+    worker._cluster_node_rank = 0
     worker._session_binding = contextvars.ContextVar(
         "rlinf_agent_session_binding", default=None
     )
@@ -584,9 +625,11 @@ def _make_worker(worker_cls, verify, base_url):
         None,
         None,
         None,
-        session_server_urls=[base_url],
-        session_server_generate_timeout_s=30.0,
-        session_server_keepalive_timeout_s=4.0,
+        session_proxy=_make_http_proxy(
+            [base_url],
+            request_timeout_s=30.0,
+            keepalive_timeout_s=4.0,
+        ),
     )
     return worker
 
@@ -644,7 +687,7 @@ class TestSessionServerConfig:
         )
         cfg_dict = {
             "cluster": {},
-            "runner": {"async_mode": True},
+            "runner": {"task_type": "reasoning", "async_mode": True},
             "actor": {"training_backend": training_backend},
             "rollout": {
                 "sglang": {"backend_type": "server"},
@@ -656,13 +699,46 @@ class TestSessionServerConfig:
             cfg_dict["reward"] = {"reward_type": reward_type}
         cfg = validate_session_server_cfg(OmegaConf.create(cfg_dict))
         assert cfg.session_server.enable is True
+        assert cfg.rollout.router.enable is True
         assert cfg.rollout.router.policy == "manual"
+
+    def test_agentic_session_server_rejects_channel_transport_and_disabled_router(self):
+        """Agentic configs reject non-HTTP transport and explicitly disabled router
+        at config validation time instead of failing during worker startup."""
+        channel_cfg = OmegaConf.create(
+            {
+                "runner": {"task_type": "reasoning", "async_mode": True},
+                "actor": {"training_backend": "fsdp"},
+                "rollout": {
+                    "sglang": {"backend_type": "server"},
+                    "pause_mode": "retract",
+                },
+                "session_server": {"enable": True, "transport": "channel"},
+            }
+        )
+        with pytest.raises(ValueError, match="session_server.transport"):
+            validate_session_server_cfg(channel_cfg)
+
+        disabled_router_cfg = OmegaConf.create(
+            {
+                "runner": {"task_type": "reasoning", "async_mode": True},
+                "actor": {"training_backend": "fsdp"},
+                "rollout": {
+                    "sglang": {"backend_type": "server"},
+                    "pause_mode": "retract",
+                    "router": {"enable": False},
+                },
+                "session_server": {"enable": True},
+            }
+        )
+        with pytest.raises(ValueError, match="rollout.router.enable"):
+            validate_session_server_cfg(disabled_router_cfg)
 
     def test_enabled_session_server_rejects_unsupported_backend(self):
         """An unsupported actor.training_backend is still rejected."""
         cfg = OmegaConf.create(
             {
-                "runner": {"async_mode": True},
+                "runner": {"task_type": "reasoning", "async_mode": True},
                 "actor": {"training_backend": "unknown_backend"},
                 "rollout": {
                     "sglang": {"backend_type": "server"},
@@ -691,7 +767,7 @@ class TestSessionServerConfig:
         )
         base_cfg = {
             "cluster": {},
-            "runner": {"async_mode": True},
+            "runner": {"task_type": "reasoning", "async_mode": True},
             "actor": {"training_backend": "fsdp"},
             "reward": {"reward_type": "custom_agent"},
             "agentloop": {"agentic_tokenizer": "glm47"},
@@ -884,6 +960,7 @@ class TestAssembly:
             assert getattr(assembled, field) == getattr(reference, field), field
 
 
+@_requires_session_server_deps
 class TestNormalCompletion:
     def test_group_is_released_fetched_and_assembled(self, env):
         request = next_request(env)
@@ -972,6 +1049,7 @@ class TestNormalCompletion:
         assert poll_channel(env.rollout, timeout_s=1) is None
 
 
+@_requires_session_server_deps
 class TestAgentLoopSessionTransport:
     """The agent loop over the session server, driven end to end.
 
@@ -1024,7 +1102,8 @@ class TestAgentLoopSessionTransport:
             verify_group_assembly(result, verify_record, env.server_cfg)
 
 
-class TestSessionServerClientRetry:
+@_requires_session_server_deps
+class TestHttpSessionProxyRetry:
     """Connection failures on the idempotent lifecycle calls are resent.
 
     A pooled connection the server has just closed surfaces as a reset on
@@ -1049,8 +1128,8 @@ class TestSessionServerClientRetry:
 
     @staticmethod
     def _transport(stub):
-        transport = SessionServerClient(
-            ["http://127.0.0.1:1"], generate_timeout_s=30.0, keepalive_timeout_s=4.0
+        transport = _make_http_proxy(
+            ["http://127.0.0.1:1"], request_timeout_s=30.0, keepalive_timeout_s=4.0
         )
         # The pool of real clients is unused: every call goes to the stub.
         transport._clients[0] = stub
@@ -1152,6 +1231,7 @@ class TwoTurnLogprobLoopWorker(MultiAgentLoopWorker):
         return output
 
 
+@_requires_session_server_deps
 class TestAbort:
     def test_late_response_after_abort_is_dropped_by_the_buffer(self, env):
         request = next_request(env)
@@ -1197,6 +1277,7 @@ class TestAbort:
         assert poll_channel(env.rollout, timeout_s=2) is None
 
 
+@_requires_session_server_deps
 class TestEqualRewardDrop:
     def test_equal_reward_group_is_dropped_and_payload_released(self, env):
         request = next_request(env)
@@ -1268,6 +1349,7 @@ class TestTurnClassification:
         assert counts.rewritten == 1
 
 
+@_requires_session_server_deps
 class TestRewriteMetric:
     """prefix_rewritten counts the turns that are recorded."""
 
@@ -1303,6 +1385,7 @@ class TestRewriteMetric:
         assert close(env, sid).status_code == 200
 
 
+@_requires_session_server_deps
 class TestUnderreportedTruncation:
     def test_close_fails_loud_on_under_reported_truncation(self, env):
         request = next_request(env)
@@ -1331,6 +1414,7 @@ class TestUnderreportedTruncation:
         assert metrics["dropped_groups"] == 0
 
 
+@_requires_session_server_deps
 class TestVerdictValidation:
     def test_close_rejects_unsupported_verdict_fields(self, env):
         """A verdict the session server does not support fails at close."""
@@ -1389,6 +1473,7 @@ class TestVerdictValidation:
         assert close(env, sid).status_code == 200
 
 
+@_requires_session_server_deps
 class TestNotTraining:
     def test_dropped_turn_is_assembled_out_and_next_turn_pairs_back(self):
         """A not_training turn stays in the payload but yields no sequence,
@@ -1531,6 +1616,7 @@ class TestNotTraining:
         assert result.extra_fields_train["idx_to_sub_traj"] == [0, 7]
 
 
+@_requires_session_server_deps
 class TestChatCompletions:
     """The chat entry: TITO, parsing, errors, concurrency, rollback."""
 
@@ -2307,7 +2393,7 @@ class ChatCompletionsTestLoopWorker(MultiAgentLoopWorker):
         from openai import AsyncOpenAI
 
         client = AsyncOpenAI(
-            base_url=self.session_server_client.session_base_url(
+            base_url=self.session_proxy.session_base_url(
                 binding.group_id, binding.session_id
             ),
             api_key="EMPTY",
@@ -2351,6 +2437,7 @@ class ChatCompletionsTestLoopWorker(MultiAgentLoopWorker):
         return None, close_fields, reward
 
 
+@_requires_session_server_deps
 class TestChatCompletionsAgentLoop:
     """The hook drives the chat endpoint; the runner does the rest."""
 
@@ -2381,6 +2468,8 @@ class TestChatCompletionsAgentLoop:
                 }
             )
         )
+        worker._rank = 0
+        worker._cluster_node_rank = 0
         worker._session_binding = contextvars.ContextVar(
             "rlinf_agent_session_binding", default=None
         )
@@ -2390,9 +2479,11 @@ class TestChatCompletionsAgentLoop:
             {},
             {},
             None,
-            session_server_urls=[env.base_url],
-            session_server_generate_timeout_s=30.0,
-            session_server_keepalive_timeout_s=4.0,
+            session_proxy=_make_http_proxy(
+                [env.base_url],
+                request_timeout_s=30.0,
+                keepalive_timeout_s=4.0,
+            ),
         )
 
         asyncio.run(
@@ -2428,7 +2519,7 @@ def _minimal_server_cfg(agentic_tokenizer: str):
     """A session server config, with the given agentic tokenizer family."""
     cfg = OmegaConf.create(
         {
-            "runner": {"seq_length": SEQ_LENGTH},
+            "runner": {"task_type": "reasoning", "seq_length": SEQ_LENGTH},
             "algorithm": {
                 "group_size": GROUP_SIZE,
                 "sampling_params": {"do_sample": False, "max_new_tokens": 8},
@@ -2457,52 +2548,113 @@ def _minimal_server_cfg(agentic_tokenizer: str):
     return cfg
 
 
+@_requires_session_server_deps
 class TestStartupFailure:
-    """A server whose chat entry cannot be built fails while starting.
+    """A server whose chat entry cannot be built fails fast in init_worker()."""
 
-    The worker object is driven directly, with the serving task and the
-    waiter in one event loop: in a worker group, a worker method that raises
-    signals the main process, which shuts the cluster down.
-    """
-
-    def test_a_bad_chat_entry_fails_serving(self):
-        """A chat entry that cannot be built ends serving with that error.
-
-        wait_until_serving() raises it, so the runner's liveness monitor ends
-        the run instead of the agent loop waiting for a server that never
-        listened; the cause is the startup error itself.
-        """
+    def test_a_bad_chat_entry_fails_init_worker(self):
+        """An unknown agentic tokenizer family fails immediately in init_worker(),
+        before serve() binds a port or the runner hands out a SessionProxy."""
         if not _chat_model_dir("qwen"):
             pytest.skip("set RLINF_TEST_QWEN25_MODEL_DIR to run the chat tests")
         server = SessionServerWorker.__new__(SessionServerWorker)
         server._cfg = _minimal_server_cfg("no_such_family")
         server._server_index = 0
-        server._host = "127.0.0.1"
-        server._port = find_available_port()
-        server._chat_template_kwargs = {}
-        server._http_server = SimpleNamespace(started=False)
-        server._http_server_task = None
-        server._serve_error = None
-        server._serve_ended = False
+        server.task_type = "agentic"
+        server._generate_timeout_s = 600.0
+        server._payload_put_timeout_s = 300.0
+        server._metrics = {
+            "session_server/forward_count": 0,
+            "session_server/forward_time_total_s": 0.0,
+        }
+        server._agentic_entry = None
         server._fatal_error = None
 
+        with pytest.raises(ValueError, match="no_such_family"):
+            asyncio.run(server.init_worker())
+
+    def test_fatal_serving_error_surfaces_in_wait_until_stopped(self):
+        """A fatal serving error recorded while serving wakes wait_until_stopped()
+        and re-raises for both HTTP and channel transports."""
+        for transport in ("http", "channel"):
+            server = SessionServerWorker.__new__(SessionServerWorker)
+            server._server_index = 0
+            server.task_type = "agentic" if transport == "http" else "embodied"
+            server._stopping = False
+            server._serve_error = None
+            server._fatal_error = None
+            server._http_server = None
+            server._http_server_task = None
+            server._channel_server_task = None
+            server.log_error = lambda msg: None
+
+            async def scenario(mode=transport, srv=server):
+                exited = asyncio.Event()
+                if mode == "http":
+
+                    class _FakeHttpServer:
+                        should_exit = False
+
+                    fake_http = _FakeHttpServer()
+                    srv._http_server = fake_http
+
+                    async def _fake_http_loop():
+                        while not fake_http.should_exit:
+                            await asyncio.sleep(0.01)
+                        exited.set()
+
+                    srv._http_server_task = asyncio.create_task(_fake_http_loop())
+                else:
+
+                    async def _fake_channel_loop():
+                        try:
+                            await asyncio.Event().wait()
+                        finally:
+                            exited.set()
+
+                    srv._channel_server_task = asyncio.create_task(_fake_channel_loop())
+
+                watcher = asyncio.create_task(srv.wait_until_stopped())
+                await asyncio.sleep(0.02)
+                assert not watcher.done()
+                srv._fail_serving("payload put", RuntimeError("channel dead"))
+                await asyncio.wait_for(exited.wait(), timeout=5.0)
+                with pytest.raises(RuntimeError, match="payload put failed"):
+                    await asyncio.wait_for(watcher, timeout=5.0)
+
+            asyncio.run(scenario())
+
+    def test_http_startup_failure_clears_http_server_task(self):
+        """If HTTP readiness fails in _start_http_server(), the failed task is
+        cleaned up so stop() does not re-raise and serve() is not wedged."""
+        server = SessionServerWorker.__new__(SessionServerWorker)
+        server._server_index = 0
+        server.task_type = "agentic"
+        server._host = "127.0.0.1"
+        server._port = 1
+        server._http_server = SimpleNamespace(started=False)
+        server._http_server_task = None
+        server._channel_server_task = None
+        server._stopping = False
+        server._serve_ended = False
+        server._serve_error = None
+        server._fatal_error = None
+
+        async def _boom_serve():
+            raise SystemExit(1)
+
+        server._http_server.serve = _boom_serve
+
         async def scenario():
-            serving = asyncio.create_task(
-                server.serve("http://127.0.0.1:1", None, [None])
-            )
-            try:
-                with pytest.raises(RuntimeError) as excinfo:
-                    await asyncio.wait_for(server.wait_until_serving(), timeout=30)
-                return excinfo.value
-            finally:
-                await asyncio.gather(serving, return_exceptions=True)
+            with pytest.raises(RuntimeError, match="stopped serving before accepting"):
+                await server._start_http_server()
+            assert server._http_server_task is None
+            assert isinstance(server._serve_error, RuntimeError)
 
-        error = asyncio.run(scenario())
-        assert isinstance(error.__cause__, ValueError)
-        assert server._serve_ended
-        assert server._serve_error is error.__cause__
+        asyncio.run(scenario())
 
 
+@_requires_session_server_deps
 class TestOneRequestAtATime:
     """A session serves one request at a time, on either endpoint."""
 
@@ -2653,6 +2805,7 @@ class TestOneRequestAtATime:
         assert result.extra_fields_train["idx_to_sub_traj"] == [0, 0]
 
 
+@_requires_session_server_deps
 class TestNoTrainedTurn:
     """A trajectory without a trained turn cannot be closed."""
 
@@ -2700,6 +2853,7 @@ class _DiscardingLoopWorker(TwoTurnLogprobLoopWorker):
         raise GroupDiscarded("context_length_exceeded")
 
 
+@_requires_session_server_deps
 class TestPayloadShards:
     """The payload shards are handed to groups in creation order."""
 
@@ -2749,6 +2903,7 @@ class _FailingPayloadCollector(PayloadCollector):
         yield from PayloadCollector.collect(self, item, key)
 
 
+@_requires_session_server_deps
 class TestFinalizePutFailure:
     """The finalize part's put fails after every earlier part has settled."""
 
@@ -2798,6 +2953,7 @@ class TestFinalizePutFailure:
             _stop_env(fail_env)
 
 
+@_requires_session_server_deps
 class TestPutFailure:
     """A background part put fails while the channel worker stays alive."""
 
@@ -2836,7 +2992,7 @@ class TestVoidCleanup:
         """Voiding drops each session's turns, prefix, chat conversation and
         declared verdict state, and the group's verification reference, so a
         discarded group holds no token buffers until its record expires."""
-        worker = SessionServerWorker.__new__(SessionServerWorker)
+        entry = AgenticEntry.__new__(AgenticEntry)
         recorded = []
 
         async def record_discard(group_id, reason):
@@ -2846,10 +3002,10 @@ class TestVoidCleanup:
             async def put(self, *args, **kwargs):
                 return True
 
-        worker._groups = {}
-        worker._metrics = {}
-        worker._report_discard = record_discard
-        worker._payload_writer = _Writer()
+        entry._groups = {}
+        entry._metrics = {}
+        entry._report_discard = record_discard
+        entry._payload_writer = _Writer()
 
         group = _GroupState(group_id=4501, task_name=TASK_NAME, group_size=1)
         session = _SessionState(session_id="sid", group_id=4501, traj_index=0)
@@ -2865,9 +3021,9 @@ class TestVoidCleanup:
         )
         group.sessions[0] = session
         group.verify_result = {"kept_lens": [3]}
-        worker._groups[group.group_id] = group
+        entry._groups[group.group_id] = group
 
-        asyncio.run(worker._void_group(group.group_id, "context_length_exceeded"))
+        asyncio.run(entry._void_group(group.group_id, "context_length_exceeded"))
 
         assert recorded == [(group.group_id, "context_length_exceeded")]
         assert group.discard_reason == "context_length_exceeded"
@@ -2982,3 +3138,3421 @@ class TestPayloadWriterFailures:
 async def _append_async(target, value):
     """Record a group id the way the writer's callback does."""
     target.append(value)
+
+
+class _ImmediateWork:
+    def __init__(self, coro):
+        self._coro = coro
+        self._done = False
+
+    def done(self) -> bool:
+        return self._done
+
+    async def async_wait(self):
+        try:
+            return await self._coro
+        finally:
+            self._done = True
+
+
+class _MemoryChannel:
+    """In-memory keyed asyncio channel matching RLinf Channel.put/get semantics."""
+
+    def __init__(
+        self,
+        *,
+        name: str = "MemoryChannel",
+        fail_put: Optional[BaseException] = None,
+    ):
+        self._queues: dict[Any, asyncio.Queue] = defaultdict(asyncio.Queue)
+        self._fail_put = fail_put
+        self.is_local: bool = False
+        self.name: str = name
+        self.items: list[tuple[Any, Any]] = []
+        self.removed_keys: list[Any] = []
+        self.put_gate: Optional[asyncio.Event] = None
+
+    def put(
+        self,
+        item: Any,
+        *,
+        key: Any = "default_queue",
+        weight: int = 0,
+        async_op: bool = True,
+    ):
+        del weight
+        assert async_op is True
+
+        async def _do_put():
+            if self.put_gate is not None:
+                await self.put_gate.wait()
+            if self._fail_put is not None:
+                raise self._fail_put
+            self.items.append((key, item))
+            await self._queues[key].put(item)
+
+        return _ImmediateWork(_do_put())
+
+    def get(self, *, key: Any = "default_queue", async_op: bool = True):
+        assert async_op is True
+        return _ImmediateWork(self._queues[key].get())
+
+    def remove_key(self, key: Any = "default_queue", async_op: bool = False):
+        queue = self._queues.pop(key, None)
+        self.removed_keys.append(key)
+        dropped = queue.qsize() if queue is not None else 0
+        if async_op:
+
+            async def _async_wait():
+                return dropped
+
+            return SimpleNamespace(
+                wait=lambda: dropped,
+                async_wait=_async_wait,
+                done=lambda: True,
+            )
+        return dropped
+
+
+class _FakeHTTPClient:
+    def __init__(self, server_id: int, delay_s: float = 0.0, fail: bool = False):
+        self.server_id = server_id
+        self.delay_s = delay_s
+        self.fail = fail
+        self.calls: list[tuple[str, dict[str, Any], bool, bool]] = []
+        self.closed = False
+
+    async def async_post(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        msgpack: bool = False,
+        response_msgpack: bool = False,
+        **kwargs,
+    ):
+        del kwargs
+        self.calls.append((path, payload, msgpack, response_msgpack))
+        if self.delay_s:
+            await asyncio.sleep(self.delay_s)
+        if self.fail:
+            raise RuntimeError(f"backend-{self.server_id} failed")
+        ids = payload["ids"]
+        return {
+            "actions": [[float(i), float(self.server_id)] for i in ids],
+            "values": [[float(i) * 0.5] for i in ids],
+        }
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class _DemoAdapter(SGLangEmbodiedAdapter):
+    supports_training = True
+    eval_endpoint = EndpointSpec(
+        "/v1/eval", request_msgpack=True, response_msgpack=False
+    )
+    train_endpoint = EndpointSpec(
+        "/v1/train", request_msgpack=False, response_msgpack=True
+    )
+
+    def __init__(self) -> None:
+        self.seen_contexts: list[RequestContext] = []
+        self.seen_obs_keys: list[set[str]] = []
+
+    def encode_request(self, env_obs, mode="eval", context=None):
+        self.seen_obs_keys.append(set(env_obs.keys()))
+        if context is not None:
+            self.seen_contexts.append(context)
+        return {"ids": env_obs["ids"].tolist(), "mode": mode}, {"ids": env_obs["ids"]}
+
+    def decode_response(self, response, state, mode="eval"):
+        actions = torch.tensor(response["actions"], dtype=torch.float32)
+        if mode == "train":
+            return actions, {
+                "prev_logprobs": torch.zeros(len(state["ids"]), 1),
+                "prev_values": torch.tensor(response["values"], dtype=torch.float32),
+                "forward_inputs": {"ids": state["ids"]},
+            }
+        return actions, {}
+
+
+def test_session_server_imports_cleanly_without_fastapi_uvicorn_or_sglang():
+    code = """
+import sys
+for pkg in ("fastapi", "uvicorn", "sglang", "sglang_router"):
+    sys.modules[pkg] = None
+
+from rlinf.workers.rollout.session_server import (
+    AgenticEntry,
+    ChannelSessionProxy,
+    EmbodiedEntry,
+    HttpSessionProxy,
+    SessionDiscardedError,
+    SessionEndpointSpec,
+    SessionProxy,
+    SessionServerGroup,
+    SessionServerWorker,
+)
+from rlinf.workers.rollout.session_server.payload import (
+    PayloadWriter,
+    estimate_payload_bytes,
+)
+
+assert SessionServerWorker.create_group.__name__ == "create_group"
+assert AgenticEntry.__name__ == "AgenticEntry"
+assert SessionDiscardedError("x").reason == "x"
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+
+def test_session_proxy_routing_and_pickle_roundtrip():
+    req_ch = _MemoryChannel()
+    resp_ch = _MemoryChannel()
+    specs = [
+        SessionEndpointSpec(
+            rank=0,
+            node_rank=0,
+            transport="channel",
+            req_channel=req_ch,
+            resp_channel=resp_ch,
+        ),
+        SessionEndpointSpec(
+            rank=1,
+            node_rank=0,
+            transport="channel",
+            req_channel=req_ch,
+            resp_channel=resp_ch,
+        ),
+        SessionEndpointSpec(
+            rank=2,
+            node_rank=1,
+            transport="channel",
+            req_channel=req_ch,
+            resp_channel=resp_ch,
+        ),
+    ]
+    proxy = build_session_proxy(specs)
+    assert isinstance(proxy, ChannelSessionProxy)
+
+    # Explicit routing_key uses modulo affinity across all ranks.
+    assert proxy.select_endpoint(routing_key=5).rank == 2
+    assert proxy.select_endpoint(routing_key=3).rank == 0
+
+    # Without routing_key, prefers same node_rank and balances by caller_rank.
+    proxy.bind_caller(rank=1, node_rank=0)
+    assert proxy.select_endpoint().rank == 1
+    proxy.bind_caller(rank=2, node_rank=0)
+    assert proxy.select_endpoint().rank == 0
+    proxy.bind_caller(rank=3, node_rank=1)
+    assert proxy.select_endpoint().rank == 2
+    # Unknown node_rank falls back to global modulo by caller_rank.
+    proxy.bind_caller(rank=4, node_rank=99)
+    assert proxy.select_endpoint().rank == 1
+
+    # HttpSessionProxy drops live clients on pickle roundtrip.
+    http_proxy = build_session_proxy(
+        [
+            SessionEndpointSpec(
+                rank=0, node_rank=0, transport="http", http_url="http://127.0.0.1:8030"
+            )
+        ]
+    )
+    assert isinstance(http_proxy, HttpSessionProxy)
+    http_proxy._clients[0] = object()
+    restored = pickle.loads(pickle.dumps(http_proxy))
+    assert restored._clients == {}
+    assert restored.endpoints[0].http_url == "http://127.0.0.1:8030"
+
+
+def test_session_server_group_get_proxy_collects_endpoints():
+    req_ch = _MemoryChannel()
+    resp_ch = _MemoryChannel()
+    specs = [
+        SessionEndpointSpec(
+            rank=1,
+            node_rank=1,
+            transport="channel",
+            req_channel=req_ch,
+            resp_channel=resp_ch,
+        ),
+        SessionEndpointSpec(
+            rank=0,
+            node_rank=0,
+            transport="channel",
+            req_channel=req_ch,
+            resp_channel=resp_ch,
+        ),
+    ]
+    group = SessionServerGroup.__new__(SessionServerGroup)
+    group.get_endpoint_spec = lambda: SimpleNamespace(wait=lambda: specs)
+    proxy = group.get_proxy()
+    assert isinstance(proxy, ChannelSessionProxy)
+    assert [spec.rank for spec in proxy.endpoints] == [0, 1]
+
+
+def test_session_server_get_endpoint_spec_returns_channel_names_and_proxy_reconnects(
+    monkeypatch,
+):
+    from rlinf.workers.rollout.session_server import proxy as proxy_mod
+
+    req_stub = SimpleNamespace(name="SessionReq", is_local=False)
+    resp_stub = SimpleNamespace(name="SessionResp", is_local=False)
+    worker = SessionServerWorker.__new__(SessionServerWorker)
+    worker._cfg = OmegaConf.create({})
+    worker._server_index = 0
+    worker._cluster_node_rank = 0
+    worker.task_type = "embodied"
+    worker._only_eval = True
+    worker._embodied_entry = EmbodiedEntry(
+        worker._cfg,
+        rank=0,
+        select_backend_client=lambda idx=None: _FakeHTTPClient(0),
+        backend_client_count=lambda: 1,
+        has_router=lambda: False,
+        get_min_loaded_version=lambda: 0,
+        record_forward=lambda dt: None,
+        only_eval=True,
+        http_max_retries=5,
+        http_retry_backoff_s=1.0,
+        adapter=_DemoAdapter(),
+    )
+    worker._transport = "channel"
+    worker._req_channel = req_stub
+    worker._resp_channel = resp_stub
+    worker._generate_timeout_s = 120.0
+    worker._payload_put_timeout_s = 300.0
+
+    spec = worker.get_endpoint_spec()
+    assert spec.req_channel is None
+    assert spec.resp_channel is None
+    assert spec.req_channel_name == "SessionReq"
+    assert spec.resp_channel_name == "SessionResp"
+    # Eval timeout covers retries (5) + linear backoff (15s) + 30s headroom.
+    assert spec.request_timeout_s == pytest.approx(120.0 * 6 + 15.0 + 30.0)
+    # Train timeout covers main + terminal inference + payload_put + 30s headroom.
+    worker._only_eval = False
+    assert worker.get_endpoint_spec().request_timeout_s == pytest.approx(
+        2.0 * 120.0 + 300.0 + 30.0
+    )
+    worker._only_eval = True
+    # Pure metadata must pickle without pulling in worker-bound Channel instances.
+    assert pickle.loads(pickle.dumps(spec)) == spec
+
+    connected_calls: list[tuple[str, Any]] = []
+    mem_channels = {"SessionReq": _MemoryChannel(), "SessionResp": _MemoryChannel()}
+
+    def _fake_connect(name: str, current_worker: Any):
+        connected_calls.append((name, current_worker))
+        return mem_channels[name]
+
+    monkeypatch.setattr(
+        proxy_mod.Channel,
+        "connect",
+        classmethod(lambda cls, name, cw: _fake_connect(name, cw)),
+    )
+    built = build_session_proxy([spec])
+    assert isinstance(built, ChannelSessionProxy)
+    assert built.endpoints[0].req_channel is mem_channels["SessionReq"]
+    assert built.endpoints[0].resp_channel is mem_channels["SessionResp"]
+    assert connected_calls == [("SessionReq", None), ("SessionResp", None)]
+
+
+def test_embodied_entry_direct_sharding_uses_explicit_context_and_no_private_obs_keys():
+    adapter = _DemoAdapter()
+    clients = [_FakeHTTPClient(0), _FakeHTTPClient(1)]
+    cfg = OmegaConf.create({"rollout": {}})
+    entry = EmbodiedEntry(
+        cfg,
+        rank=0,
+        select_backend_client=lambda idx=None: clients[
+            0 if idx is None else idx % len(clients)
+        ],
+        backend_client_count=lambda: len(clients),
+        has_router=lambda: False,
+        get_min_loaded_version=lambda: 1,
+        record_forward=lambda elapsed, count=1: None,
+        only_eval=False,
+        max_concurrent_requests=2,
+        adapter=adapter,
+    )
+
+    obs = {"ids": torch.tensor([10, 20, 30, 40])}
+    actions, _ = asyncio.run(entry.predict(obs, mode="eval", stage_id=2, reset=True))
+    assert actions[:, 0].tolist() == [10.0, 20.0, 30.0, 40.0]
+    assert sorted(ctx.shard_id for ctx in adapter.seen_contexts) == [0, 1]
+    assert all(ctx.stage_id == 2 and ctx.reset is True for ctx in adapter.seen_contexts)
+    # Never mutates env_obs with private _rlinf_* keys.
+    assert all(
+        not any(key.startswith("_rlinf_") for key in keys)
+        for keys in adapter.seen_obs_keys
+    )
+    assert clients[0].calls[0][0] == "/v1/eval"
+    assert clients[0].calls[0][2:] == (True, False)
+
+
+def test_embodied_entry_train_emits_parts_and_runs_bootstrap_only_when_required():
+    adapter = _DemoAdapter()
+    client = _FakeHTTPClient(0)
+    actor_channel = _MemoryChannel()
+    cfg = OmegaConf.create({"rollout": {"collect_prev_infos": True}})
+
+    async def run():
+        failures = []
+        writer = PayloadWriter(
+            [actor_channel],
+            max_pending_bytes=1024 * 1024,
+            put_timeout_s=5.0,
+            on_write_failure=lambda key: asyncio.sleep(0, failures.append(key)),
+            on_peer_failure=lambda exc: failures.append(exc),
+            size_fn=estimate_payload_bytes,
+        )
+        entry = EmbodiedEntry(
+            cfg,
+            rank=0,
+            select_backend_client=lambda idx=None: client,
+            backend_client_count=lambda: 1,
+            has_router=lambda: False,
+            get_min_loaded_version=lambda: 7,
+            record_forward=lambda elapsed, count=1: None,
+            only_eval=False,
+            adapter=adapter,
+        )
+
+        # Step 0: normal step with an EnvPart that does NOT require bootstrap inference.
+        source0 = TrajectorySource(key=TrajectoryKey(0, 0, 0, 0, 0), size=2)
+        env_part_no_boot = EnvPart(
+            sources=[source0],
+            transition=EnvTransition(rewards=torch.ones(2, 1)),
+            requires_inference=False,
+        )
+        policy_in = PolicyInput(
+            obs={"ids": torch.tensor([1, 2])},
+            sources=[source0],
+            env_parts=[env_part_no_boot],
+            request_sizes=[2],
+        )
+        actions = await entry.handle_train_request(policy_in, writer)
+        assert actions.tolist() == [[1.0, 0.0], [2.0, 0.0]]
+        assert len(client.calls) == 1
+        assert client.calls[0][0] == "/v1/train"
+        assert client.calls[0][2:] == (False, True)
+
+        # Final step (is_last=True) with EnvPart requiring bootstrap inference.
+        env_part_boot = EnvPart(
+            sources=[source0],
+            transition=EnvTransition(rewards=torch.ones(2, 1)),
+            next_obs={"ids": torch.tensor([8, 10])},
+            requires_inference=True,
+        )
+        final_in = PolicyInput(
+            obs={"ids": torch.tensor([1, 2])},
+            sources=[source0],
+            env_parts=[env_part_boot],
+            request_sizes=[2],
+            is_last=True,
+        )
+        final_reply = await entry.handle_train_request(final_in, writer)
+        assert final_reply is None
+        assert len(client.calls) == 2
+
+        await writer.flush()
+        emitted = [item for _, item in actor_channel.items]
+        assert isinstance(emitted[0], PolicyPart)
+        assert emitted[0].output.versions.unique().tolist() == [7.0]
+        assert isinstance(emitted[1], EnvPart)
+        assert emitted[1].final_prev_values is None
+        assert isinstance(emitted[2], EnvPart)
+        assert emitted[2].final_prev_values.tolist() == [[4.0], [5.0]]
+        assert emitted[2].bootstrap_values.tolist() == [[4.0], [5.0]]
+        assert failures == []
+        await writer.aclose()
+
+    asyncio.run(run())
+
+
+def test_payload_writer_tensor_bytes_backpressure_and_flush_fail_fast():
+    import numpy as np
+
+    source = TrajectorySource(key=TrajectoryKey(0, 0, 0, 0, 0), size=2)
+    big_tensor = torch.zeros(2, 1024, dtype=torch.float32)  # 8192 bytes
+    big_array = np.zeros((2, 1024), dtype=np.float32)  # 8192 bytes
+    assert estimate_payload_bytes({"arr": big_array}) >= 8192
+    part = PolicyPart(
+        sources=[source],
+        obs={"img": big_tensor, "arr": big_array},
+        external_actions=torch.zeros(2, 1),
+    )
+    assert estimate_payload_bytes(part) >= 16384
+
+    async def run_backpressure():
+        ch = _MemoryChannel()
+        ch.put_gate = asyncio.Event()
+        writer = PayloadWriter(
+            [ch],
+            max_pending_bytes=4096,
+            put_timeout_s=5.0,
+            on_write_failure=lambda key: asyncio.sleep(0),
+            on_peer_failure=lambda exc: None,
+            size_fn=estimate_payload_bytes,
+        )
+        emit_task = asyncio.create_task(writer.emit(0, part))
+        await asyncio.sleep(0.02)
+        # Exceeds 4096 budget, so emit awaits inline until channel unblocks,
+        # and concurrent flush() waits for that tracked settlement too.
+        assert not emit_task.done()
+        flush_task = asyncio.create_task(writer.flush())
+        await asyncio.sleep(0.02)
+        assert not flush_task.done()
+        assert writer.pending_bytes >= 8192
+        ch.put_gate.set()
+        nbytes, bg_task = await emit_task
+        await flush_task
+        assert nbytes >= 8192
+        assert bg_task is None
+        assert writer.pending_bytes == 0
+        await writer.aclose()
+
+    asyncio.run(run_backpressure())
+
+    async def run_fail_fast():
+        ch = _MemoryChannel(fail_put=RuntimeError("channel write boom"))
+        failed_keys = []
+        writer = PayloadWriter(
+            [ch],
+            max_pending_bytes=1024 * 1024,
+            put_timeout_s=5.0,
+            on_write_failure=lambda key: asyncio.sleep(0, failed_keys.append(key)),
+            on_peer_failure=lambda exc: None,
+            size_fn=estimate_payload_bytes,
+        )
+        await writer.emit(0, part)
+        with pytest.raises(RuntimeError, match="channel write boom"):
+            await writer.flush()
+        # Sticky _last_error: subsequent flush() also raises instead of succeeding.
+        with pytest.raises(RuntimeError, match="channel write boom"):
+            await writer.flush()
+        assert len(failed_keys) == 1
+        await writer.aclose()
+
+    asyncio.run(run_fail_fast())
+
+
+def test_channel_session_proxy_concurrent_rpc_and_error_propagation(monkeypatch):
+    from rlinf.workers.rollout.session_server import proxy as proxy_mod
+
+    async def run():
+        req_ch = _MemoryChannel(name="SessionReq")
+        resp_ch = _MemoryChannel(name="SessionResp")
+        channels = {"SessionReq": req_ch, "SessionResp": resp_ch}
+        monkeypatch.setattr(
+            proxy_mod.Channel,
+            "connect",
+            classmethod(lambda cls, name, cw: channels[name]),
+        )
+        cfg = OmegaConf.create(
+            {
+                "runner": {"task_type": "embodied_eval", "only_eval": True},
+                "rollout": {},
+                "session_server": {"transport": "channel"},
+            }
+        )
+        adapter = _DemoAdapter()
+        slow_client = _FakeHTTPClient(0, delay_s=0.05)
+        fast_client = _FakeHTTPClient(1, delay_s=0.0)
+        clients = [slow_client, fast_client]
+
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker.log_error = lambda msg: None
+        worker._cfg = cfg
+        worker._server_index = 0
+        worker._cluster_node_rank = 0
+        worker.task_type = "embodied"
+        worker._agentic_entry = None
+        worker._only_eval = True
+        worker._transport = "channel"
+        worker._generate_timeout_s = 10.0
+        worker._payload_put_timeout_s = 5.0
+        worker._max_pending_payload_bytes = 1024 * 1024
+        worker._loaded_versions = []
+        worker._router_client = None
+        worker._backend_clients = clients
+        worker._next_backend_index = 0
+        worker._payload_writer = None
+        worker._http_server = None
+        worker._http_server_task = None
+        worker._channel_server_task = None
+        worker._active_tasks = set()
+        worker._stopping = False
+        worker._fatal_error = None
+        worker._metrics = {
+            "session_server/forward_count": 0,
+            "session_server/forward_time_total_s": 0.0,
+        }
+        worker._embodied_entry = EmbodiedEntry(
+            cfg,
+            rank=0,
+            select_backend_client=lambda idx=None: clients[
+                0 if idx is None else idx % len(clients)
+            ],
+            backend_client_count=lambda: len(clients),
+            has_router=lambda: False,
+            get_min_loaded_version=worker.min_loaded_version,
+            record_forward=worker.record_forward,
+            only_eval=True,
+            adapter=adapter,
+        )
+
+        await worker.serve(req_channel=req_ch, resp_channel=resp_ch)
+        proxy = build_session_proxy([worker.get_endpoint_spec()])
+        proxy.bind_caller(rank=0, node_rank=0)
+
+        try:
+            # Fire two concurrent requests that finish out of order; verify no mix-up.
+            res0, res1 = await asyncio.gather(
+                proxy.embodied_eval({"ids": torch.tensor([11])}, routing_key=0),
+                proxy.embodied_eval({"ids": torch.tensor([22])}, routing_key=1),
+            )
+            assert res0.tolist() == [[11.0, 0.0]]
+            assert res1.tolist() == [[22.0, 1.0]]
+
+            # Remote failure propagates cleanly to caller.
+            fast_client.fail = True
+            with pytest.raises(RuntimeError, match="backend-1 failed"):
+                await proxy.embodied_eval({"ids": torch.tensor([33])}, routing_key=1)
+        finally:
+            await worker.stop()
+
+    asyncio.run(run())
+
+
+def test_session_server_and_runners_isolate_teardown_errors():
+    from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+
+    async def run_worker_stop():
+        events: list[str] = []
+
+        class _BoomWriter:
+            async def aclose(self):
+                events.append("writer.aclose")
+                raise RuntimeError("writer close failed")
+
+        class _Client:
+            def __init__(self, name: str):
+                self.name = name
+
+            async def aclose(self):
+                events.append(f"{self.name}.aclose")
+
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker.log_error = lambda msg: None
+        worker._stopping = False
+        worker._channel_server_task = None
+        worker._active_tasks = set()
+        worker._http_server_task = None
+        worker._http_server = None
+        worker._payload_writer = _BoomWriter()
+        worker._router_client = _Client("router")
+        worker._backend_clients = [_Client("backend0")]
+
+        with pytest.raises(RuntimeError, match="writer close failed"):
+            await worker.stop()
+        assert events == ["writer.aclose", "router.aclose", "backend0.aclose"]
+
+    asyncio.run(run_worker_stop())
+
+    for runner_cls in (EmbodiedRunner, EmbodiedEvalRunner):
+        events: list[str] = []
+
+        class _Done:
+            def wait(self):
+                return None
+
+        class _Fail:
+            def wait(self):
+                raise RuntimeError("session server crashed")
+
+        runner = runner_cls.__new__(runner_cls)
+        runner._session_stopped = False
+        runner._session_serve_handles = []
+        runner.logger = SimpleNamespace(warning=lambda msg: None)
+        runner.env = SimpleNamespace(
+            close_session_proxy=lambda: (
+                events.append("env.close_session_proxy") or _Done()
+            )
+        )
+        runner.session_server = SimpleNamespace(
+            stop=lambda: events.append("session_server.stop") or _Fail()
+        )
+        runner.session_router = SimpleNamespace(
+            stop=lambda: events.append("session_router.stop") or _Done()
+        )
+        runner.rollout = SimpleNamespace(
+            stop=lambda: events.append("rollout.stop") or _Done()
+        )
+        runner.metric_logger = SimpleNamespace(
+            finish=lambda: events.append("metric_logger.finish")
+        )
+        if runner_cls is EmbodiedRunner:
+            runner._log_stopped = False
+            runner.log_queue = SimpleNamespace(
+                put=lambda item: events.append("log_queue.put"),
+                join=lambda: None,
+            )
+            runner.log_thread = SimpleNamespace(join=lambda timeout=1.0: None)
+
+        with pytest.raises(RuntimeError, match="session server crashed"):
+            runner._finish_run()
+
+        assert "session_router.stop" in events
+        assert "rollout.stop" in events
+        assert "metric_logger.finish" in events
+
+
+def test_env_worker_proxy_train_eval_and_prefetch():
+    import contextlib
+
+    pytest.importorskip("gymnasium")
+
+    from rlinf.data.schema.embodied_types import EnvOutput
+    from rlinf.scheduler.hardware import AcceleratorType
+    from rlinf.utils.env_helpers import SmoothInterveneController
+    from rlinf.workers.env.env_worker import EnvAssignment, EnvWorker
+
+    class _FakeProxy:
+        def __init__(self):
+            self.bound = None
+            self.step_calls: list[tuple[PolicyInput, int]] = []
+            self.eval_calls: list[tuple[dict[str, Any], int, bool]] = []
+            self.closed = False
+
+        def bind_caller(self, *, rank: int, node_rank: int) -> None:
+            self.bound = (rank, node_rank)
+
+        async def embodied_step(self, policy_input: PolicyInput, *, stage_id: int = 0):
+            self.step_calls.append((policy_input, stage_id))
+            if policy_input.is_last or not policy_input.requires_inference:
+                return None
+            return torch.full((2, 4, 7), float(len(self.step_calls)))
+
+        async def embodied_eval(
+            self, obs: dict[str, Any], *, stage_id: int = 0, reset: bool = False
+        ):
+            self.eval_calls.append((obs, stage_id, reset))
+            return torch.full((2, 4, 7), float(len(self.eval_calls)))
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    async def run():
+        cfg = OmegaConf.create(
+            {
+                "env": {
+                    "train": {
+                        "total_num_envs": 2,
+                        "max_steps_per_rollout_epoch": 8,
+                        "auto_reset": True,
+                        "ignore_terminations": False,
+                    },
+                    "eval": {
+                        "total_num_envs": 2,
+                        "max_steps_per_rollout_epoch": 8,
+                        "auto_reset": True,
+                        "early_stop_on_done": False,
+                    },
+                },
+                "rollout": {"group_name": "RolloutGroup", "pipeline_stage_num": 1},
+            }
+        )
+        worker = EnvWorker.__new__(EnvWorker)
+        worker.cfg = cfg
+        worker._rank = 0
+        worker._cluster_node_rank = 1
+        worker._world_size = 1
+        worker._group_name = "EnvGroup"
+        worker._accelerator_type = AcceleratorType.NO_ACCEL
+        worker._timer_metrics = {}
+        worker.worker_timer = lambda *args, **kwargs: contextlib.nullcontext()
+        worker._session_proxy = None
+        worker._interact_task = None
+        worker._interact_future = None
+        worker._eval_future = None
+        worker._pending_proxy_tasks = {}
+        worker._pending_proxy_commits = []
+        worker._active_proxy_eval_tasks = {}
+        worker._prefetched_train_bootstrap = None
+        worker._trajectory_step = 3
+        worker._supplied_actions = {}
+        worker.stage_num = 1
+        worker.rollout_epoch = 1
+        worker.n_train_chunk_steps = 2
+        worker.train_num_envs_per_stage = 2
+        worker.train_batch_size = 2
+        worker.enable_online_lerobot = False
+        worker.collect_transitions = False
+        worker.collect_prev_infos = True
+        worker.collect_final_values = False
+        worker.enable_prefix = False
+        worker.export_trajectory_infos = False
+        worker.env_decoupled_mode = False
+        worker.obs_compression_cfg = None
+        worker._train_policy_obs_spec = None
+        worker._eval_policy_obs_spec = None
+        worker.train_assignment = EnvAssignment(
+            name=None, cfg=cfg.env.train, rank=0, world_size=1
+        )
+        worker.eval_assignment = EnvAssignment(
+            name=None, cfg=cfg.env.eval, rank=0, world_size=1
+        )
+        worker.eval_rollout_epoch = 2
+        worker.n_eval_chunk_steps = 2
+        worker.model_cfg = OmegaConf.create({"num_action_chunks": 4})
+        worker.eval_num_envs_per_stage = 2
+        worker.eval_batch_size = 2
+        worker.eval_enable_offload = False
+        worker.eval_prev_done = [torch.zeros(2, dtype=torch.bool)]
+        worker.smooth_intervene = SmoothInterveneController(
+            stage_num=1,
+            num_envs_per_stage=2,
+            num_action_chunks=0,
+            action_dim=0,
+            enabled=False,
+        )
+
+        proxy = _FakeProxy()
+        worker.set_session_proxy(proxy)
+        assert proxy.bound == (0, 1)
+
+        # Prefetch in proxy mode overlaps bootstrap_step() without firing RPC early.
+        bootstrap_out = [EnvOutput(obs={"state": torch.zeros(2, 3)})]
+        worker.bootstrap_step = lambda: bootstrap_out
+        worker.prefetch_train_bootstrap(rollout_channel=None)
+        assert worker._prefetched_train_bootstrap is bootstrap_out
+        assert proxy.step_calls == []
+
+        # Run interact consuming prefetched bootstrap over 2 chunk steps.
+        worker.env_list = [SimpleNamespace()]
+        worker._maybe_wait_env_delay = lambda stage_id: asyncio.sleep(0)
+        worker._train_policy_obs = lambda env_out, obs: obs
+        worker._build_policy_input = lambda env_out: PolicyInput(obs=env_out.obs)
+        worker._build_env_transition = lambda *args, **kwargs: EnvTransition()
+        worker.env_interact_step = lambda actions, stage_id: (
+            EnvOutput(
+                obs={"state": torch.ones(2, 3)},
+                transition=EnvTransition(dones=torch.zeros(2, dtype=torch.bool)),
+            ),
+            {"success": torch.ones(2)},
+            {},
+        )
+        worker.store_last_obs_and_intervened_info = lambda outs: None
+        worker.finish_rollout = lambda mode="train": None
+
+        metrics = await worker._run_interact_once(
+            input_channel=None,
+            rollout_channel=None,
+            reward_channel=None,
+            cooperative_yield=False,
+        )
+        assert "success" in metrics
+        # 1 bootstrap + 1 middle step + 1 final is_last commit = 3 proxy calls.
+        assert len(proxy.step_calls) == 3
+        assert proxy.step_calls[-1][0].is_last is True
+        assert worker._pending_proxy_tasks == {}
+        assert worker._pending_proxy_commits == []
+
+        # Eval with auto_reset=True and 2 epochs preserves cross-epoch prefetched task.
+        class _FakeEvalEnv:
+            def __init__(self):
+                self.reset_count = 0
+
+            def reset(self):
+                self.reset_count += 1
+                return {"state": torch.zeros(2, 3)}, {}
+
+        eval_env = _FakeEvalEnv()
+        worker.eval_env_list = [eval_env]
+        worker._build_rollout_input_data = lambda batch: batch
+        worker.env_evaluate_step = lambda actions, stage_id: (
+            EnvOutput(
+                obs={"state": torch.ones(2, 3)},
+                transition=EnvTransition(dones=torch.zeros(2, dtype=torch.bool)),
+            ),
+            {"success": torch.ones(2)},
+        )
+
+        eval_metrics = await worker.evaluate()
+        assert eval_env.reset_count == 1
+        # 2 epochs * 2 chunk steps = 4 eval calls total; only the initial reset sets reset=True.
+        assert len(proxy.eval_calls) == 4
+        assert [reset for _, _, reset in proxy.eval_calls] == [
+            True,
+            False,
+            False,
+            False,
+        ]
+        assert eval_metrics["success"].shape[0] == 8
+
+        # Eval with auto_reset=False across 2 epochs sends reset=True on every epoch reset.
+        proxy.eval_calls.clear()
+        eval_env.reset_count = 0
+        worker.eval_assignment = EnvAssignment(
+            name=None,
+            cfg=OmegaConf.create({"auto_reset": False, "early_stop_on_done": False}),
+            rank=0,
+            world_size=1,
+        )
+        worker.eval_rollout_epoch = 2
+        worker.n_eval_chunk_steps = 2
+        await worker.evaluate()
+        assert eval_env.reset_count == 2
+        assert [reset for _, _, reset in proxy.eval_calls] == [True, False, True, False]
+
+        # Eval with auto_reset=False and early_stop_on_done=True stops on step 0 without sentinel.
+        proxy.eval_calls.clear()
+        worker.eval_assignment = EnvAssignment(
+            name=None,
+            cfg=OmegaConf.create({"auto_reset": False, "early_stop_on_done": True}),
+            rank=0,
+            world_size=1,
+        )
+        worker.eval_rollout_epoch = 1
+        worker.n_eval_chunk_steps = 3
+        worker.env_evaluate_step = lambda actions, stage_id: (
+            EnvOutput(
+                obs={"state": torch.ones(2, 3)},
+                transition=EnvTransition(dones=torch.ones(2, dtype=torch.bool)),
+            ),
+            {"success": torch.ones(2)},
+        )
+        await worker.evaluate()
+        assert len(proxy.eval_calls) == 1
+        assert proxy.eval_calls[0][2] is True
+        assert all("eval_epoch_done" not in obs for obs, _, _ in proxy.eval_calls)
+
+        # Cooperative stop during proxy evaluation cancels in-flight sibling tasks and returns {}.
+        stage1_eval_cancelled = False
+        stage1_eval_gate = asyncio.Event()
+
+        class _StopProxy(_FakeProxy):
+            async def embodied_eval(
+                self, obs: dict[str, Any], *, stage_id: int = 0, reset: bool = False
+            ):
+                nonlocal stage1_eval_cancelled
+                assert worker._eval_future is not None
+                if stage_id == 0:
+                    worker.should_stop = True
+                    return torch.zeros((2, 4, 7))
+                try:
+                    await stage1_eval_gate.wait()
+                except asyncio.CancelledError:
+                    stage1_eval_cancelled = True
+                    raise
+                return torch.zeros((2, 4, 7))
+
+        worker.stage_num = 2
+        worker.eval_env_list = [_FakeEvalEnv(), _FakeEvalEnv()]
+        worker.eval_prev_done = [
+            torch.zeros(2, dtype=torch.bool),
+            torch.zeros(2, dtype=torch.bool),
+        ]
+        worker.should_stop = False
+        worker.set_session_proxy(_StopProxy())
+        stopped_metrics = await worker.evaluate()
+        assert stopped_metrics == {}
+        assert stage1_eval_cancelled is True
+        worker.should_stop = False
+
+        # Error during _run_interact_once cancels sibling in-flight proxy tasks cleanly.
+        stage1_train_cancelled = False
+        stage1_train_gate = asyncio.Event()
+
+        class _FailingTrainProxy(_FakeProxy):
+            async def embodied_step(
+                self, policy_input: PolicyInput, *, stage_id: int = 0
+            ):
+                nonlocal stage1_train_cancelled
+                del policy_input
+                if stage_id == 0:
+                    raise RuntimeError("stage-0 boom")
+                try:
+                    await stage1_train_gate.wait()
+                except asyncio.CancelledError:
+                    stage1_train_cancelled = True
+                    raise
+                return torch.zeros((2, 4, 7))
+
+        worker.env_list = [SimpleNamespace(), SimpleNamespace()]
+        worker.bootstrap_step = lambda: [
+            EnvOutput(obs={"state": torch.zeros(2, 3)}),
+            EnvOutput(obs={"state": torch.zeros(2, 3)}),
+        ]
+        worker.set_session_proxy(_FailingTrainProxy())
+        with pytest.raises(RuntimeError, match="stage-0 boom"):
+            await worker._run_interact_once(
+                input_channel=None,
+                rollout_channel=None,
+                reward_channel=None,
+                cooperative_yield=False,
+            )
+        assert stage1_train_cancelled is True
+        assert worker._pending_proxy_tasks == {}
+        assert worker._pending_proxy_commits == []
+
+        worker.set_session_proxy(proxy)
+        await worker.close_session_proxy()
+        assert proxy.closed is True
+        assert worker._session_proxy is None
+
+    asyncio.run(run())
+
+
+def test_multi_env_worker_caller_rank_isolates_backend_sharding_and_dreamzero_sessions(
+    monkeypatch,
+):
+    from pathlib import Path
+
+    dz_path = (
+        Path(__file__).resolve().parents[2]
+        / "rlinf/models/embodiment/dreamzero/sglang_adapter.py"
+    )
+    dz_spec = importlib.util.spec_from_file_location(
+        "rlinf.models.embodiment.dreamzero.sglang_adapter", dz_path
+    )
+    dz_module = importlib.util.module_from_spec(dz_spec)
+    monkeypatch.setitem(
+        sys.modules, "rlinf.models.embodiment.dreamzero.sglang_adapter", dz_module
+    )
+    dz_spec.loader.exec_module(dz_module)
+    DreamZeroSGLangAdapter = dz_module.DreamZeroSGLangAdapter
+
+    async def run():
+        from rlinf.workers.rollout.session_server import proxy as proxy_mod
+
+        req_ch = _MemoryChannel(name="SessionReq")
+        resp_ch = _MemoryChannel(name="SessionResp")
+        channels = {"SessionReq": req_ch, "SessionResp": resp_ch}
+        monkeypatch.setattr(
+            proxy_mod.Channel,
+            "connect",
+            classmethod(lambda cls, name, cw: channels[name]),
+        )
+        cfg = OmegaConf.create(
+            {
+                "runner": {"task_type": "embodied_eval", "only_eval": True},
+                "rollout": {},
+                "session_server": {"transport": "channel"},
+            }
+        )
+        adapter = _DemoAdapter()
+        clients = [_FakeHTTPClient(0), _FakeHTTPClient(1)]
+
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker.log_error = lambda msg: None
+        worker._cfg = cfg
+        worker._server_index = 0
+        worker._cluster_node_rank = 0
+        worker.task_type = "embodied"
+        worker._agentic_entry = None
+        worker._only_eval = True
+        worker._transport = "channel"
+        worker._generate_timeout_s = 10.0
+        worker._payload_put_timeout_s = 5.0
+        worker._max_pending_payload_bytes = 1024 * 1024
+        worker._loaded_versions = []
+        worker._router_client = None
+        worker._backend_clients = clients
+        worker._next_backend_index = 0
+        worker._payload_writer = None
+        worker._http_server = None
+        worker._http_server_task = None
+        worker._channel_server_task = None
+        worker._active_tasks = set()
+        worker._stopping = False
+        worker._fatal_error = None
+        worker._metrics = {
+            "session_server/forward_count": 0,
+            "session_server/forward_time_total_s": 0.0,
+        }
+        worker._embodied_entry = EmbodiedEntry(
+            cfg,
+            rank=0,
+            select_backend_client=lambda idx=None: clients[
+                0 if idx is None else idx % len(clients)
+            ],
+            backend_client_count=lambda: len(clients),
+            has_router=lambda: False,
+            get_min_loaded_version=worker.min_loaded_version,
+            record_forward=worker.record_forward,
+            only_eval=True,
+            adapter=adapter,
+        )
+
+        await worker.serve(req_channel=req_ch, resp_channel=resp_ch)
+        endpoint = worker.get_endpoint_spec()
+        proxy0 = build_session_proxy([endpoint])
+        proxy1 = build_session_proxy([endpoint])
+        proxy0.bind_caller(rank=0, node_rank=0)
+        proxy1.bind_caller(rank=1, node_rank=0)
+
+        try:
+            res0, res1 = await asyncio.gather(
+                proxy0.embodied_eval({"ids": torch.tensor([11])}),
+                proxy1.embodied_eval({"ids": torch.tensor([22])}),
+            )
+            assert res0.tolist() == [[11.0, 0.0]]
+            assert res1.tolist() == [[22.0, 1.0]]
+            assert sorted(ctx.caller_rank for ctx in adapter.seen_contexts) == [0, 1]
+        finally:
+            await worker.stop()
+
+    asyncio.run(run())
+
+    dz_adapter = DreamZeroSGLangAdapter.__new__(DreamZeroSGLangAdapter)
+    dz_adapter.rank = 0
+    dz_adapter._model = "dreamzero"
+    dz_adapter._seed = 1140
+    normalized = {
+        "state": torch.zeros(1, 7),
+        "_dreamzero_prompt_texts": ["pick up block"],
+    }
+    p0 = dz_adapter._build_payload(
+        normalized, RequestContext(caller_rank=0, shard_id=0, stage_id=0, reset=True)
+    )
+    p1 = dz_adapter._build_payload(
+        normalized, RequestContext(caller_rank=1, shard_id=0, stage_id=0, reset=True)
+    )
+    p_unbound = dz_adapter._build_payload(
+        normalized, RequestContext(caller_rank=None, shard_id=0, stage_id=0, reset=True)
+    )
+    assert p0["parameters"]["session_ids"] == ["rlinf-eval-r0-c0-s0-stage0-slot0"]
+    assert p1["parameters"]["session_ids"] == ["rlinf-eval-r0-c1-s0-stage0-slot0"]
+    assert p_unbound["parameters"]["session_ids"] == ["rlinf-eval-r0-s0-stage0-slot0"]
+
+
+def test_validate_session_server_cfg_embodied_single_source(monkeypatch):
+    from types import ModuleType
+
+    from rlinf.config import validate_embodied_cfg, validate_refl_cfg
+
+    monkeypatch.setitem(sys.modules, "sglang_router", ModuleType("sglang_router"))
+
+    def _base_cfg(
+        *, only_eval: bool = False, extra_ss=None, router=None, backend="sglang"
+    ):
+        return OmegaConf.create(
+            {
+                "runner": {
+                    "task_type": "embodied_eval" if only_eval else "embodied",
+                    "only_eval": only_eval,
+                },
+                "rollout": {
+                    "rollout_backend": backend,
+                    "sglang": {"backend_type": "server"},
+                    "router": router if router is not None else {"enable": False},
+                },
+                "session_server": {
+                    "enable": True,
+                    **(extra_ss or {}),
+                },
+            }
+        )
+
+    # Embodied defaults: transport="channel", num_servers=None, retries=0 (train) / 5 (eval).
+    train_cfg = validate_session_server_cfg(_base_cfg(only_eval=False))
+    assert train_cfg.session_server.transport == "channel"
+    assert train_cfg.session_server.num_servers is None
+    assert train_cfg.session_server.http_max_retries == 0
+
+    eval_cfg = validate_session_server_cfg(_base_cfg(only_eval=True))
+    assert eval_cfg.session_server.transport == "channel"
+    assert eval_cfg.session_server.http_max_retries == 5
+
+    # Explicit null numeric fields fall back to defaults instead of raising TypeError.
+    null_cfg = validate_session_server_cfg(
+        _base_cfg(
+            only_eval=True,
+            extra_ss={
+                "keep_alive_s": None,
+                "generate_timeout_s": None,
+                "engine_keep_alive_s": None,
+                "http_max_retries": None,
+                "http_retry_backoff_s": None,
+                "max_concurrent_requests": None,
+                "max_pending_payload_bytes": None,
+                "payload_put_timeout_s": None,
+            },
+            router={
+                "enable": True,
+                "pool_idle_timeout_secs": None,
+                "request_timeout_secs": None,
+            },
+        )
+    )
+    assert null_cfg.session_server.keep_alive_s == 5
+    assert null_cfg.session_server.engine_keep_alive_s == 120
+    assert null_cfg.session_server.http_max_retries == 5
+    assert null_cfg.rollout.router.request_timeout_secs == 600
+
+    # Non-numeric / boolean values raise ValueError naming the key.
+    with pytest.raises(ValueError, match="session_server.keep_alive_s"):
+        validate_session_server_cfg(_base_cfg(extra_ss={"keep_alive_s": True}))
+    with pytest.raises(ValueError, match="session_server.generate_timeout_s"):
+        validate_session_server_cfg(_base_cfg(extra_ss={"generate_timeout_s": "fast"}))
+
+    # Embodied training rejects non-zero http_max_retries and non-channel transport.
+    with pytest.raises(ValueError, match="http_max_retries=0"):
+        validate_session_server_cfg(_base_cfg(extra_ss={"http_max_retries": 2}))
+    with pytest.raises(ValueError, match="transport 'channel'"):
+        validate_session_server_cfg(_base_cfg(extra_ss={"transport": "http"}))
+
+    # Router validation runs only when rollout.router.enable is true.
+    router_cfg = validate_session_server_cfg(
+        _base_cfg(
+            extra_ss={"generate_timeout_s": 600},
+            router={"enable": True},
+        )
+    )
+    assert router_cfg.session_server.engine_keep_alive_s == 120
+    assert router_cfg.rollout.router.policy == "round_robin"
+    assert router_cfg.rollout.router.disable_health_check is True
+    assert router_cfg.rollout.router.disable_retries is True
+    assert router_cfg.rollout.router.request_timeout_secs == 600
+
+    with pytest.raises(ValueError, match="rollout.router.type"):
+        validate_session_server_cfg(_base_cfg(router={"enable": True, "type": "other"}))
+    with pytest.raises(ValueError, match="rollout.rollout_backend 'sglang'"):
+        validate_session_server_cfg(
+            _base_cfg(backend="huggingface", router={"enable": True})
+        )
+    with pytest.raises(ValueError, match="disable_health_check"):
+        validate_session_server_cfg(
+            _base_cfg(router={"enable": True, "disable_health_check": False})
+        )
+    with pytest.raises(ValueError, match="engine_keep_alive_s"):
+        validate_session_server_cfg(
+            _base_cfg(
+                extra_ss={"engine_keep_alive_s": 40},
+                router={"enable": True, "pool_idle_timeout_secs": 50},
+            )
+        )
+    # Direct mode (router disabled) requires engine_keep_alive_s > 4.
+    with pytest.raises(ValueError, match="engine_keep_alive_s"):
+        validate_session_server_cfg(
+            _base_cfg(
+                extra_ss={"engine_keep_alive_s": 4},
+                router={"enable": False},
+            )
+        )
+    with pytest.raises(ValueError, match="request_timeout_secs"):
+        validate_session_server_cfg(
+            _base_cfg(
+                extra_ss={"generate_timeout_s": 600},
+                router={"enable": True, "request_timeout_secs": 300},
+            )
+        )
+    with pytest.raises(ValueError, match="router.policy"):
+        validate_session_server_cfg(
+            _base_cfg(router={"enable": True, "policy": "power_of_two"})
+        )
+
+    # embodied_eval + huggingface + session_server.enable=true must be rejected.
+    bad_eval_hf = OmegaConf.create(
+        {
+            "runner": {"task_type": "embodied_eval", "only_eval": True},
+            "rollout": {
+                "rollout_backend": "huggingface",
+                "sglang": {"backend_type": "server"},
+                "model": {"model_type": "cosmos3"},
+            },
+            "session_server": {"enable": True},
+        }
+    )
+    with pytest.raises(ValueError, match="rollout.rollout_backend 'sglang'"):
+        validate_embodied_cfg(bad_eval_hf)
+
+    # ReFL rejects non-HuggingFace rollout backends.
+    with pytest.raises(ValueError, match="rollout_backend='huggingface'"):
+        validate_refl_cfg(
+            OmegaConf.create(
+                {
+                    "runner": {"task_type": "embodied", "only_eval": False},
+                    "algorithm": {"loss_type": "refl"},
+                    "rollout": {"rollout_backend": "sglang"},
+                }
+            )
+        )
+
+    # Missing sglang_router package is rejected when embodied router is enabled.
+    monkeypatch.setitem(sys.modules, "sglang_router", None)
+    with pytest.raises(ValueError, match="sglang_router"):
+        validate_session_server_cfg(_base_cfg(router={"enable": True}))
+
+    # validate_embodied_cfg must not silently bypass session_server/sglang validation.
+    with pytest.raises(ValueError, match="rollout.sglang"):
+        validate_embodied_cfg(
+            OmegaConf.create(
+                {
+                    "runner": {"task_type": "embodied", "only_eval": False},
+                    "rollout": {"rollout_backend": "sglang"},
+                }
+            )
+        )
+    with pytest.raises(ValueError, match="session_server.enable=true"):
+        validate_embodied_cfg(
+            OmegaConf.create(
+                {
+                    "runner": {"task_type": "embodied", "only_eval": False},
+                    "rollout": {
+                        "rollout_backend": "sglang",
+                        "sglang": {"backend_type": "server"},
+                    },
+                    "session_server": {"enable": False},
+                }
+            )
+        )
+
+
+def test_agentic_entry_pure_python_lifecycle_without_fastapi():
+    """AgenticEntry runs the full session lifecycle in pure Python without FastAPI."""
+    cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning", "seq_length": 64},
+            "algorithm": {"group_size": 1},
+            "rollout": {
+                "return_logprobs": True,
+                "router": {"max_idle_secs": 600.0},
+            },
+            "session_server": {
+                "enable": True,
+                "per_task": {},
+                "verify_assembly": False,
+                "chat_template_kwargs": {},
+            },
+        }
+    )
+
+    class _FakeBackendClient:
+        async def async_post(self, path, body, headers=None, timeout_s=None):
+            assert path == "/generate"
+            return {
+                "text": "ok",
+                "output_ids": [10, 11],
+                "meta_info": {
+                    "finish_reason": {"type": "stop"},
+                    "weight_version": 7,
+                    "cached_tokens": 1,
+                    "output_token_logprobs": [[-0.1, 10], [-0.2, 11]],
+                },
+            }
+
+    class _FakeOutputChannel:
+        def __init__(self):
+            self.items = []
+
+        def put(self, item, async_op=False):
+            self.items.append(item)
+            return _FakePutWork()
+
+    class _FakePayloadChannel:
+        name = "SessionPayload-0"
+
+    class _FakePayloadWriter:
+        num_shards = 1
+
+        def __init__(self):
+            self.parts = []
+
+        async def emit_part(self, shard, part):
+            self.parts.append((shard, part))
+            return 16, None
+
+        async def put(self, shard, key, part, await_completion=True, weight=0):
+            self.parts.append((shard, part))
+            return True
+
+        def channel_for(self, shard):
+            return _FakePayloadChannel()
+
+    metrics = {
+        "session_server/forward_count": 0,
+        "session_server/forward_time_total_s": 0.0,
+    }
+    forwards = []
+    entry = AgenticEntry(
+        cfg,
+        rank=0,
+        select_backend_client=lambda routing_key=None: _FakeBackendClient(),
+        get_min_loaded_version=lambda: 7,
+        record_forward=lambda elapsed, count: forwards.append((elapsed, count)),
+        fail_serving=lambda ctx, exc: (_ for _ in ()).throw(exc),
+        metrics=metrics,
+        sampling_params={"max_new_tokens": 8},
+    )
+    out_ch = _FakeOutputChannel()
+    writer = _FakePayloadWriter()
+    entry.bind_runtime(agent_output_channel=out_ch, payload_writer=writer)
+
+    async def scenario():
+        created = await entry.create_session(
+            {"group_id": 42, "traj_index": 0, "group_size": 1, "task_name": "searchr1"}
+        )
+        assert created.status_code == 200
+        sid = created.content["session_id"]
+
+        gen = await entry.generate(sid, {"input_ids": [1, 2, 3]})
+        assert gen.status_code == 200
+        assert gen.content["output_ids"] == [10, 11]
+        assert gen.content["weight_version"] == 7
+
+        closed = await entry.close_session(sid, {"kept_lens": {}})
+        assert closed.status_code == 200
+
+        rewarded = await entry.reward(sid, {"reward": 1.0})
+        assert rewarded.status_code == 200
+        assert rewarded.content == {"group_complete": True}
+
+    asyncio.run(scenario())
+    assert len(forwards) == 1
+    assert len(writer.parts) == 2
+    assert len(out_ch.items) == 1
+    assert out_ch.items[0].group_id == 42
+    assert out_ch.items[0].payload_ref.locator == "channel://SessionPayload-0"
+
+
+def test_agentic_session_server_endpoint_spec_payload_sharding_and_http_proxy():
+    """Verify endpoint timeout/keepalive/node_rank metadata, per-rank payload
+    channel selection, and HttpSessionProxy sticky routing + pickle roundtrip."""
+    import pickle
+
+    worker = SessionServerWorker.__new__(SessionServerWorker)
+    worker._cfg = OmegaConf.create(
+        {
+            "session_server": {
+                "per_task": {
+                    "short": {"generate_timeout_s": 100.0},
+                    "long": {"generate_timeout_s": 900.0},
+                }
+            }
+        }
+    )
+    worker.task_type = "agentic"
+    worker._transport = "http"
+    worker._server_index = 1
+    worker._cluster_node_rank = 3
+    worker._host = "127.0.0.1"
+    worker._port = 8031
+    worker._generate_timeout_s = 600.0
+    worker._payload_put_timeout_s = 120.0
+    worker._keep_alive_s = 6
+
+    spec = worker.get_endpoint_spec()
+    assert spec.rank == 1
+    assert spec.node_rank == 3
+    assert spec.http_url == "http://127.0.0.1:8031"
+    # max(600, 100, 900) + 120 + 30 = 1050.0
+    assert spec.request_timeout_s == 1050.0
+    assert spec.keepalive_timeout_s == 5.0
+
+    # Per-rank nested channel selection vs flat channel list.
+    ch0, ch1, ch2 = object(), object(), object()
+    assert worker._select_payload_channels([[ch0], [ch1, ch2]]) == [ch1, ch2]
+    assert worker._select_payload_channels([ch0, ch1]) == [ch0, ch1]
+
+    proxy = _make_http_proxy(
+        ["http://10.0.0.1:8030", "http://10.0.0.2:8031"],
+        request_timeout_s=spec.request_timeout_s,
+        keepalive_timeout_s=spec.keepalive_timeout_s,
+    )
+    restored = pickle.loads(pickle.dumps(proxy))
+    assert restored.keepalive_timeout_s == 5.0
+    assert restored.session_base_url(0, "s0") == "http://10.0.0.1:8030/sessions/s0/v1"
+    assert restored.session_base_url(1, "s1") == "http://10.0.0.2:8031/sessions/s1/v1"
+    assert restored.session_base_url(2, "s2") == "http://10.0.0.1:8030/sessions/s2/v1"
+
+
+def test_embodied_session_server_pure_adapter_dispatch_and_metrics():
+    from aiohttp import web
+
+    from rlinf.models.embodiment.sglang_adapter import (
+        EndpointSpec,
+        SGLangEmbodiedAdapter,
+    )
+
+    assert not hasattr(SGLangEmbodiedAdapter, "async_send_request")
+    assert not hasattr(SGLangEmbodiedAdapter, "async_request_actions")
+    assert not hasattr(SGLangEmbodiedAdapter, "async_build_request")
+    assert not hasattr(SessionServerWorker, "set_global_step")
+
+    class _PureAdapter(SGLangEmbodiedAdapter):
+        eval_endpoint = EndpointSpec("/v1/actions/generations", False, False)
+        train_endpoint = EndpointSpec("/rollout/generate", False, False)
+        supports_training = True
+
+        def request_groups(self, env_obs):
+            prompts = env_obs["task_descriptions"]
+            by_prompt: dict[str, list[int]] = {}
+            for idx, prompt in enumerate(prompts):
+                by_prompt.setdefault(prompt, []).append(idx)
+            return list(by_prompt.values())
+
+        def encode_request(self, env_obs, mode="eval", context=None):
+            del context
+            return {
+                "mode": mode,
+                "ids": env_obs["ids"].tolist(),
+                "prompts": env_obs["task_descriptions"],
+            }, {"ids": env_obs["ids"]}
+
+        def decode_response(self, response, state, mode="eval"):
+            if mode == "train":
+                return torch.tensor(response["actions"], dtype=torch.float32), {
+                    "prev_logprobs": torch.zeros(len(state["ids"]), 1),
+                    "forward_inputs": {"ids": state["ids"]},
+                }
+            return torch.tensor(response["actions"], dtype=torch.float32), {
+                "server": torch.tensor(response["server_ids"], dtype=torch.long)
+            }
+
+    async def run():
+        servers = []
+        urls = []
+        for server_id in range(2):
+
+            async def _make_handler(request, sid=server_id):
+                body = await request.json()
+                ids = body["ids"]
+                return web.json_response(
+                    {
+                        "actions": [[float(item), float(sid)] for item in ids],
+                        "server_ids": [sid for _ in ids],
+                    }
+                )
+
+            app = web.Application()
+            app.router.add_post("/v1/actions/generations", _make_handler)
+            app.router.add_post("/rollout/generate", _make_handler)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port = runner.addresses[0][1]
+            servers.append(runner)
+            urls.append(f"http://127.0.0.1:{port}")
+
+        cfg = OmegaConf.create(
+            {"runner": {"task_type": "embodied", "only_eval": False}, "rollout": {}}
+        )
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker._cfg = cfg
+        worker._server_index = 0
+        worker.task_type = "embodied"
+        worker._agentic_entry = None
+        worker._only_eval = False
+        worker._loaded_versions = []
+        worker._router_client = None
+        worker._backend_clients = []
+        worker._next_backend_index = 0
+        worker._payload_writer = None
+        worker._http_server = None
+        worker._http_server_task = None
+        worker._channel_server_task = None
+        worker._active_tasks = set()
+        worker._stopping = False
+        worker._metrics = {
+            "session_server/forward_count": 0,
+            "session_server/forward_time_total_s": 0.0,
+        }
+        entry = EmbodiedEntry(
+            cfg,
+            rank=0,
+            select_backend_client=worker.select_backend_client,
+            backend_client_count=lambda: len(worker._backend_clients),
+            has_router=lambda: worker._router_client is not None,
+            get_min_loaded_version=worker.min_loaded_version,
+            record_forward=worker.record_forward,
+            only_eval=False,
+            http_timeout_s=10.0,
+            http_max_retries=0,
+            http_retry_backoff_s=0.0,
+            max_concurrent_requests=4,
+            adapter=_PureAdapter(),
+        )
+        worker._embodied_entry = entry
+        try:
+            await worker.set_backend_endpoints(server_urls=urls)
+            obs = {
+                "ids": torch.tensor([10, 20, 30, 40]),
+                "task_descriptions": ["a", "b", "a", "b"],
+            }
+            with pytest.raises(RuntimeError, match="not ready for rollout"):
+                await entry.predict(obs, mode="train")
+
+            await worker.set_loaded_versions({0: 3, 1: 2})
+            assert worker.min_loaded_version() == 2
+
+            actions, info = await entry.predict(obs, mode="train")
+            assert actions[:, 0].tolist() == [10.0, 20.0, 30.0, 40.0]
+            assert sorted(set(actions[:, 1].tolist())) == [0.0, 1.0]
+            assert info["forward_inputs"]["ids"].tolist() == [10, 20, 30, 40]
+
+            metrics = await worker.get_metrics()
+            assert metrics["session_server/forward_count"] == 2
+            assert metrics["session_server/forward_time_total_s"] >= 0.0
+            drained = await worker.get_metrics()
+            assert drained["session_server/forward_count"] == 0
+        finally:
+            await worker.stop()
+            for runner in servers:
+                await runner.cleanup()
+
+    asyncio.run(run())
+
+
+def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+
+    events: list[tuple] = []
+
+    class _Done:
+        def __init__(self, value=None):
+            self._value = value
+
+        def done(self):
+            return True
+
+        def wait(self):
+            return self._value
+
+    class _Rollout:
+        def sync_model_from_actor(self):
+            events.append(("rollout.sync_model_from_actor",))
+            return _Done([5, 5])
+
+        def reload_model(self):
+            events.append(("rollout.reload_model",))
+            return _Done()
+
+        def offload_model(self):
+            events.append(("rollout.offload_model",))
+            return _Done()
+
+        def stop(self):
+            events.append(("rollout.stop",))
+            return _Done()
+
+    class _Actor:
+        def sync_model_to_rollout(self):
+            events.append(("actor.sync_model_to_rollout",))
+            return _Done()
+
+    class _SessionServer:
+        def set_loaded_versions(self, versions):
+            events.append(("session_server.set_loaded_versions", dict(versions)))
+            return _Done()
+
+        def get_metrics(self):
+            return _Done(
+                [
+                    {
+                        "session_server/forward_count": 3,
+                        "session_server/forward_time_total_s": 1.5,
+                    },
+                    {
+                        "session_server/forward_count": 5,
+                        "session_server/forward_time_total_s": 2.5,
+                    },
+                ]
+            )
+
+        def stop(self):
+            events.append(("session_server.stop",))
+            return _Done()
+
+    class _SessionRouter:
+        def stop(self):
+            events.append(("session_router.stop",))
+            return _Done()
+
+    class _Env:
+        def evaluate(self, input_channel, rollout_channel):
+            del input_channel, rollout_channel
+            events.append(("env.evaluate",))
+            return _Done([{"success_once": torch.tensor([1.0])}])
+
+        def execute_on(self, rank):
+            del rank
+            return self
+
+        def finalize_eval_results(self, env_results, step=None):
+            del env_results, step
+            return _Done([None])
+
+        def close_session_proxy(self):
+            events.append(("env.close_session_proxy",))
+            return _Done()
+
+    logged: list[dict] = []
+    runner = EmbodiedRunner.__new__(EmbodiedRunner)
+    runner.cfg = OmegaConf.create({"runner": {"only_eval": False}})
+    runner.global_step = 0
+    runner.max_steps = 1
+    runner.actor = _Actor()
+    runner.actor.worker_group_name = "ActorGroup"
+    runner.rollout = _Rollout()
+    runner.session_server = _SessionServer()
+    runner.session_server.worker_group_name = "SessionServer"
+    runner.session_router = _SessionRouter()
+    runner._rollout_data_worker = runner.session_server
+    runner._session_rollout_offload = True
+    runner._session_stopped = False
+    runner._log_stopped = False
+    runner._session_serve_handles = []
+    runner.env = _Env()
+    runner.env.worker_group_name = "EnvGroup"
+    runner.reward = None
+    runner.env_channel = object()
+    runner.rollout_channel = object()
+    runner.enable_per_worker_metric_log = False
+    runner.timer = SimpleNamespace(consume_durations=lambda: {})
+    runner.logger = SimpleNamespace(warning=lambda msg: None)
+    runner.metric_logger = SimpleNamespace(
+        log=lambda metrics, step: logged.append(dict(metrics)),
+        finish=lambda: events.append(("log.finish",)),
+    )
+    runner.log_queue = SimpleNamespace(
+        put=lambda item: events.append(("log_queue.put", item)),
+        join=lambda: None,
+    )
+    runner.log_thread = SimpleNamespace(join=lambda timeout=1.0: None)
+    runner.print_metrics_table_async = lambda *args, **kwargs: None
+
+    runner.update_rollout_weights()
+    runner.evaluate()
+
+    # Session-server cumulative metrics are summed across ranks, not averaged.
+    class _TimedHandle(_Done):
+        def consume_durations(self, return_per_rank=False):
+            return ({}, []) if return_per_rank else {}
+
+    runner._log_step_metrics(
+        step=0,
+        start_time=0.0,
+        start_step=0,
+        env_handle=_TimedHandle([{"success_once": torch.tensor([1.0])}]),
+        rollout_handle=None,
+        actor_training_handle=_TimedHandle(),
+        reward_handle=None,
+        actor_rollout_metrics=[{"loss": 1.0}],
+        actor_training_metrics=[{"loss": 0.5}],
+        eval_metrics={},
+    )
+    rollout_logged = logged[1]
+    assert rollout_logged["rollout/session_server/forward_count"] == 8
+    assert rollout_logged[
+        "rollout/session_server/forward_time_total_s"
+    ] == pytest.approx(4.0)
+    assert rollout_logged["rollout/session_server/forward_time_avg_s"] == pytest.approx(
+        0.5
+    )
+
+    # _wait_with_session_server surfaces a crashed session server immediately.
+    class _PendingEnv:
+        def done(self):
+            return False
+
+        def wait(self):
+            raise AssertionError("should not block on env handle after crash")
+
+    class _CrashedServe:
+        def done(self):
+            return True
+
+        def wait(self):
+            raise RuntimeError("session server crashed")
+
+    runner._session_serve_handles = [_CrashedServe()]
+    with pytest.raises(RuntimeError, match="session server crashed"):
+        runner._wait_with_session_server(_PendingEnv())
+
+    # _finish_run reaps serve handles and never masks an active primary error.
+    reaped: list[str] = []
+
+    class _ReapServe:
+        def wait(self):
+            reaped.append("waited")
+            raise RuntimeError("teardown serve error")
+
+    runner._session_serve_handles = [_ReapServe()]
+    try:
+        try:
+            raise ValueError("primary training failure")
+        finally:
+            runner._finish_run()
+    except ValueError as exc:
+        assert str(exc) == "primary training failure"
+    else:
+        raise AssertionError("Primary exception was unexpectedly suppressed")
+
+    # Second _finish_run call is idempotent and does not re-enqueue log sentinel.
+    runner._finish_run()
+    assert runner._session_serve_handles == []
+    assert reaped == ["waited"]
+
+    assert events == [
+        ("rollout.sync_model_from_actor",),
+        ("actor.sync_model_to_rollout",),
+        ("session_server.set_loaded_versions", {0: 5, 1: 5}),
+        ("rollout.reload_model",),
+        ("env.evaluate",),
+        ("rollout.offload_model",),
+        ("env.close_session_proxy",),
+        ("session_server.stop",),
+        ("session_router.stop",),
+        ("rollout.stop",),
+        ("log.finish",),
+        ("log_queue.put", None),
+        ("log.finish",),
+    ]
+
+
+def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
+    monkeypatch,
+):
+    from rlinf.runners import embodied_runner as er_mod
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+
+    created_channels: list[str] = []
+
+    class _FakeChannel:
+        @staticmethod
+        def create(name: str):
+            created_channels.append(name)
+            return SimpleNamespace(name=name)
+
+    monkeypatch.setattr(er_mod, "Channel", _FakeChannel)
+    monkeypatch.setattr(
+        er_mod,
+        "MetricLogger",
+        lambda cfg: SimpleNamespace(finish=lambda: None),
+    )
+
+    cfg = OmegaConf.create(
+        {
+            "cluster": {},
+            "env": {},
+            "runner": {
+                "max_epochs": 1,
+                "max_steps": 1,
+                "only_eval": False,
+                "val_check_interval": -1,
+                "save_interval": -1,
+                "resume_dir": None,
+                "weight_sync_interval": 1,
+                "logger": {"log_path": "/tmp/rlinf-test-log"},
+            },
+            "algorithm": {"rollout_epoch": 1},
+            "rollout": {"pipeline_stage_num": 1, "enable_offload": False},
+        }
+    )
+    runner = EmbodiedRunner(
+        cfg=cfg,
+        actor=SimpleNamespace(worker_group_name="Actor"),
+        rollout=SimpleNamespace(worker_group_name="Rollout"),
+        env=SimpleNamespace(worker_group_name="Env"),
+        session_server=SimpleNamespace(worker_group_name="SessionServer"),
+    )
+    assert runner.env_channel is None
+    assert runner.rollout_channel is None
+    assert created_channels == ["SessionReq", "SessionResp"]
+
+    # Early failure before env.set_session_proxy() skips env.close_session_proxy()
+    # so rollback never queues behind EnvWorker.init_worker().
+    from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
+    from rlinf.workers.rollout.sglang.launcher import start_embodied_session_server
+
+    class _Done:
+        def __init__(self, value=None):
+            self._value = value
+
+        def wait(self):
+            return self._value
+
+    class _Fail:
+        def __init__(self, message: str):
+            self._message = message
+
+        def wait(self):
+            raise RuntimeError(self._message)
+
+    def _forbid_close_proxy():
+        raise AssertionError(
+            "close_session_proxy must not be called before proxy is bound"
+        )
+
+    monkeypatch.setattr(
+        "rlinf.workers.rollout.sglang.launcher.connect_embodied_session_server",
+        lambda *args, **kwargs: None,
+    )
+
+    # (a) EmbodiedRunner.init_workers fails in rollout.init_worker().wait().
+    early_events: list[str] = []
+    runner.rollout = SimpleNamespace(
+        worker_group_name="Rollout",
+        init_worker=lambda: _Fail("rollout init boom"),
+        stop=lambda: early_events.append("rollout.stop") or _Done(),
+    )
+    runner.session_server = SimpleNamespace(
+        worker_group_name="SessionServer",
+        worker_info_list=[object()],
+        init_worker=lambda: _Done(),
+        stop=lambda: early_events.append("session_server.stop") or _Done(),
+    )
+    runner.session_router = SimpleNamespace(
+        worker_group_name="Router",
+        stop=lambda: early_events.append("session_router.stop") or _Done(),
+    )
+    runner.env = SimpleNamespace(
+        worker_group_name="Env",
+        init_worker=lambda: _Done(),
+        close_session_proxy=_forbid_close_proxy,
+    )
+    with pytest.raises(RuntimeError, match="rollout init boom"):
+        runner.init_workers()
+    assert early_events == [
+        "session_server.stop",
+        "session_router.stop",
+        "rollout.stop",
+    ]
+    assert runner._session_stopped is True
+    assert runner._log_stopped is True
+
+    # (b) EmbodiedEvalRunner.init_workers fails in env.init_worker().wait() after serve().
+    eval_events: list[str] = []
+    eval_runner = EmbodiedEvalRunner.__new__(EmbodiedEvalRunner)
+    eval_runner.session_req_channel = object()
+    eval_runner.session_resp_channel = object()
+    eval_runner._session_stopped = False
+    eval_runner._session_serve_handles = []
+    eval_runner.logger = SimpleNamespace(warning=lambda msg: None)
+    eval_runner.metric_logger = SimpleNamespace(finish=lambda: None)
+    eval_runner.rollout = SimpleNamespace(
+        init_worker=lambda: _Done(),
+        stop=lambda: eval_events.append("rollout.stop") or _Done(),
+    )
+    eval_runner.session_server = SimpleNamespace(
+        worker_info_list=[object()],
+        init_worker=lambda: _Done(),
+        serve=lambda **kwargs: _Done(),
+        execute_on=lambda rank: SimpleNamespace(
+            wait_until_stopped=lambda: SimpleNamespace(
+                wait=lambda: eval_events.append("serve.wait")
+            )
+        ),
+        stop=lambda: eval_events.append("session_server.stop") or _Done(),
+    )
+    eval_runner.session_router = SimpleNamespace(
+        stop=lambda: eval_events.append("session_router.stop") or _Done(),
+    )
+    eval_runner.env = SimpleNamespace(
+        init_worker=lambda: _Fail("env init boom"),
+        close_session_proxy=_forbid_close_proxy,
+    )
+    with pytest.raises(RuntimeError, match="env init boom"):
+        eval_runner.init_workers()
+    assert eval_events == [
+        "session_server.stop",
+        "serve.wait",
+        "session_router.stop",
+        "rollout.stop",
+    ]
+    assert eval_runner._session_stopped is True
+
+    # (c) Standalone start_embodied_session_server self-rollback skips close_session_proxy
+    # when env_init_handle.wait() fails before set_session_proxy().
+    standalone_events: list[str] = []
+    standalone_rollout = SimpleNamespace(
+        stop=lambda: standalone_events.append("rollout.stop") or _Done()
+    )
+    standalone_server = SimpleNamespace(
+        worker_info_list=[object()],
+        serve=lambda **kwargs: _Done(),
+        execute_on=lambda rank: SimpleNamespace(
+            wait_until_stopped=lambda: SimpleNamespace(
+                wait=lambda: standalone_events.append("serve.wait")
+            )
+        ),
+        stop=lambda: standalone_events.append("session_server.stop") or _Done(),
+    )
+    standalone_router = SimpleNamespace(
+        stop=lambda: standalone_events.append("session_router.stop") or _Done()
+    )
+    standalone_env = SimpleNamespace(close_session_proxy=_forbid_close_proxy)
+    with pytest.raises(RuntimeError, match="standalone env init boom"):
+        start_embodied_session_server(
+            session_server=standalone_server,
+            rollout_group=standalone_rollout,
+            env_group=standalone_env,
+            env_init_handle=_Fail("standalone env init boom"),
+            req_channel=object(),
+            resp_channel=object(),
+            session_router=standalone_router,
+        )
+    assert standalone_events == [
+        "session_server.stop",
+        "serve.wait",
+        "session_router.stop",
+        "rollout.stop",
+    ]
+
+    # Late failure after env.set_session_proxy() closes the bound env proxy first
+    # and tears down session server, router, rollout, and log worker once.
+    teardown_events: list[str] = []
+    runner._session_stopped = False
+    runner._session_serve_handles = []
+    runner.rollout = SimpleNamespace(
+        worker_group_name="Rollout",
+        init_worker=lambda: _Done(),
+        get_server_url=lambda: _Done(["http://127.0.0.1:30000"]),
+        stop=lambda: teardown_events.append("rollout.stop") or _Done(),
+    )
+    runner.session_server = SimpleNamespace(
+        worker_group_name="SessionServer",
+        worker_info_list=[object()],
+        init_worker=lambda: _Done(),
+        set_backend_endpoints=lambda **kwargs: _Done(),
+        serve=lambda **kwargs: _Done(),
+        execute_on=lambda rank: SimpleNamespace(
+            wait_until_stopped=lambda: SimpleNamespace(
+                wait=lambda: teardown_events.append("serve.wait")
+            )
+        ),
+        get_proxy=lambda: object(),
+        stop=lambda: teardown_events.append("session_server.stop") or _Done(),
+    )
+    runner.session_router = SimpleNamespace(
+        worker_group_name="Router",
+        stop=lambda: teardown_events.append("session_router.stop") or _Done(),
+    )
+    runner.env = SimpleNamespace(
+        worker_group_name="Env",
+        init_worker=lambda: _Done(),
+        set_session_proxy=lambda proxy: _Done(),
+        close_session_proxy=lambda: (
+            teardown_events.append("env.close_session_proxy") or _Done()
+        ),
+    )
+    runner.actor = SimpleNamespace(
+        worker_group_name="Actor",
+        init_worker=lambda: _Fail("actor init boom"),
+    )
+    with pytest.raises(RuntimeError, match="actor init boom"):
+        runner.init_workers()
+    assert teardown_events == [
+        "env.close_session_proxy",
+        "session_server.stop",
+        "serve.wait",
+        "session_router.stop",
+        "rollout.stop",
+    ]
+    assert runner._session_stopped is True
+    assert runner._log_stopped is True
+
+
+def test_http_server_has_no_embodied_pickle_routes_and_embodied_rejects_http():
+    import pathlib
+
+    http_server_src = (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "rlinf/workers/rollout/session_server/http_server.py"
+    ).read_text(encoding="utf-8")
+    assert "/v1/embodied/" not in http_server_src
+    assert "pickle" not in http_server_src
+
+    http_proxy = HttpSessionProxy(
+        [
+            SessionEndpointSpec(
+                rank=0,
+                node_rank=0,
+                transport="http",
+                http_url="http://127.0.0.1:8030",
+            )
+        ]
+    )
+    with pytest.raises(NotImplementedError):
+        asyncio.run(http_proxy.embodied_eval({"ids": torch.tensor([1])}))
+
+    worker = SessionServerWorker.__new__(SessionServerWorker)
+    worker.task_type = "embodied"
+    worker._transport = "http"
+    worker._embodied_entry = object()
+    with pytest.raises(ValueError, match="transport='channel'"):
+        asyncio.run(worker.serve())
+
+
+def test_channel_session_proxy_bounded_keys_stale_reply_and_resp_put_failure():
+    from rlinf.workers.rollout.session_server.proxy import (
+        EmbodiedInferRequest,
+        EmbodiedInferResponse,
+    )
+
+    # LocalChannel is rejected up front.
+    local_stub = SimpleNamespace(is_local=True, name=None)
+    with pytest.raises(ValueError, match="LocalChannel"):
+        ChannelSessionProxy(
+            [
+                SessionEndpointSpec(
+                    rank=0,
+                    node_rank=0,
+                    transport="channel",
+                    req_channel=local_stub,
+                    resp_channel=_MemoryChannel(),
+                )
+            ]
+        )
+
+    async def _run():
+        req_ch = _MemoryChannel()
+        resp_ch = _MemoryChannel()
+        proxy = ChannelSessionProxy(
+            [
+                SessionEndpointSpec(
+                    rank=0,
+                    node_rank=0,
+                    transport="channel",
+                    req_channel=req_ch,
+                    resp_channel=resp_ch,
+                    request_timeout_s=0.1,
+                )
+            ]
+        )
+        proxy.bind_caller(rank=2, node_rank=0)
+
+        # Repeated sequential RPCs reuse one bounded caller key ("caller:2:0").
+        seen_keys: list[str] = []
+
+        async def _responder(count: int):
+            for _ in range(count):
+                req = await req_ch.get(key=0, async_op=True).async_wait()
+                seen_keys.append(req.resp_key)
+                await resp_ch.put(
+                    EmbodiedInferResponse(
+                        req_id=req.req_id, actions=torch.zeros((1, 2))
+                    ),
+                    key=req.resp_key,
+                    async_op=True,
+                ).async_wait()
+
+        responder = asyncio.create_task(_responder(3))
+        for _ in range(3):
+            out = await proxy.embodied_eval({"ids": torch.tensor([1])})
+            assert out.shape == (1, 2)
+        await responder
+        assert seen_keys == ["caller:2:0", "caller:2:0", "caller:2:0"]
+        assert list(resp_ch._queues.keys()) == ["caller:2:0"]
+
+        # Stale late reply on the reused bounded key is discarded; matching reply wins.
+        await resp_ch.put(
+            EmbodiedInferResponse(req_id="stale-old-id", actions=torch.ones((1, 2))),
+            key="caller:2:0",
+            async_op=True,
+        ).async_wait()
+        responder2 = asyncio.create_task(_responder(1))
+        out2 = await proxy.embodied_eval({"ids": torch.tensor([1])})
+        await responder2
+        assert torch.equal(out2, torch.zeros((1, 2)))
+
+        # Timeout invokes remove_key, retires the timed-out slot (so a delayed
+        # async remove_key cannot collide with the next RPC's slot), and isolates
+        # cleanup errors without masking TimeoutError.
+        delayed_gate = asyncio.Event()
+        delayed_awaited: list[str] = []
+
+        def _delayed_remove_key(key="default_queue", async_op=False):
+            resp_ch.removed_keys.append(key)
+            assert async_op is True
+
+            async def _async_wait():
+                await delayed_gate.wait()
+                resp_ch._queues.pop(key, None)
+                delayed_awaited.append(key)
+                return 0
+
+            return SimpleNamespace(
+                wait=lambda: 0,
+                async_wait=_async_wait,
+                done=lambda: delayed_gate.is_set(),
+            )
+
+        orig_remove_key = resp_ch.remove_key
+        resp_ch.remove_key = _delayed_remove_key
+        with pytest.raises(asyncio.TimeoutError):
+            await proxy._rpc(
+                EmbodiedInferRequest(
+                    req_id="req-timeout", mode="eval", obs={"ids": torch.tensor([1])}
+                )
+            )
+        assert resp_ch.removed_keys[-1] == "caller:2:0"
+        # Drain the timed-out request from req_ch before running the next RPC.
+        stale_req = await req_ch.get(key=0, async_op=True).async_wait()
+        assert stale_req.req_id == "req-timeout"
+
+        # Next RPC allocates a fresh slot ("caller:2:1") so releasing the delayed
+        # remove_key("caller:2:0") mid-flight does not stall it.
+        async def _responder_next():
+            req = await req_ch.get(key=0, async_op=True).async_wait()
+            seen_keys.append(req.resp_key)
+            delayed_gate.set()
+            await asyncio.sleep(0)
+            await resp_ch.put(
+                EmbodiedInferResponse(
+                    req_id=req.req_id, actions=torch.full((1, 2), 3.0)
+                ),
+                key=req.resp_key,
+                async_op=True,
+            ).async_wait()
+
+        responder_next = asyncio.create_task(_responder_next())
+        out_next = await proxy.embodied_eval({"ids": torch.tensor([1])})
+        await responder_next
+        assert seen_keys[-1] == "caller:2:1"
+        assert torch.equal(out_next, torch.full((1, 2), 3.0))
+
+        # Failing remove_key during timeout cleanup does not mask TimeoutError.
+        def _failing_remove_key(key="default_queue", async_op=False):
+            resp_ch.removed_keys.append(key)
+            raise RuntimeError("cleanup boom")
+
+        resp_ch.remove_key = _failing_remove_key
+        with pytest.raises(asyncio.TimeoutError):
+            await proxy._rpc(
+                EmbodiedInferRequest(
+                    req_id="req-timeout-2", mode="eval", obs={"ids": torch.tensor([1])}
+                )
+            )
+        assert resp_ch.removed_keys[-1] == "caller:2:1"
+        resp_ch.remove_key = orig_remove_key
+
+        # aclose() awaits both pending delayed remove_key handles and final cleanup.
+        await proxy.aclose()
+        assert "caller:2:0" in delayed_awaited
+        assert resp_ch._queues == {}
+
+        # Server-side resp_channel.put failure triggers _fail_serving().
+        failing_resp = _MemoryChannel(fail_put=RuntimeError("resp channel dead"))
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker._server_index = 0
+        worker._stopping = False
+        worker._fatal_error = None
+        worker._http_server = None
+        worker._channel_server_task = None
+        worker._resp_channel = failing_resp
+        worker._embodied_entry = SimpleNamespace(
+            handle_eval_request=lambda *a, **k: asyncio.sleep(0, result=torch.zeros(1))
+        )
+        worker.log_error = lambda msg: None
+        with pytest.raises(RuntimeError, match="resp channel dead"):
+            await worker._handle_channel_request(
+                EmbodiedInferRequest(
+                    req_id="r1",
+                    resp_key="caller:0:0",
+                    mode="eval",
+                    obs={"ids": torch.tensor([1])},
+                )
+            )
+        assert worker._fatal_error is not None
+        assert "response channel put" in str(worker._fatal_error)
+
+    asyncio.run(_run())
+
+
+def test_embodied_session_server_stop_drains_inflight_and_eval_runner_shutdown():
+    from aiohttp import web
+
+    from rlinf.models.embodiment.sglang_adapter import (
+        EndpointSpec,
+        SGLangEmbodiedAdapter,
+    )
+    from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
+
+    class _SlowAdapter(SGLangEmbodiedAdapter):
+        eval_endpoint = EndpointSpec("/v1/actions/generations", False, False)
+
+        def encode_request(self, env_obs, mode="eval", context=None):
+            del mode, context
+            return {"ids": env_obs["ids"].tolist()}, {}
+
+        def decode_response(self, response, state, mode="eval"):
+            del state, mode
+            return torch.tensor(response["actions"], dtype=torch.float32), {}
+
+    async def run():
+        request_started = asyncio.Event()
+        release_request = asyncio.Event()
+        events: list[str] = []
+
+        async def _slow_handler(request):
+            await request.json()
+            request_started.set()
+            await release_request.wait()
+            return web.json_response({"actions": [[0.0]]})
+
+        app = web.Application()
+        app.router.add_post("/v1/actions/generations", _slow_handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = runner.addresses[0][1]
+
+        cfg = OmegaConf.create(
+            {"runner": {"task_type": "embodied_eval", "only_eval": True}, "rollout": {}}
+        )
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker._cfg = cfg
+        worker._server_index = 0
+        worker.task_type = "embodied"
+        worker._agentic_entry = None
+        worker._only_eval = True
+        worker._loaded_versions = []
+        worker._router_client = None
+        worker._backend_clients = []
+        worker._next_backend_index = 0
+        worker._payload_writer = None
+        worker._http_server = None
+        worker._http_server_task = None
+        worker._channel_server_task = None
+        worker._active_tasks = set()
+        worker._stopping = False
+        worker._metrics = {
+            "session_server/forward_count": 0,
+            "session_server/forward_time_total_s": 0.0,
+        }
+        worker._embodied_entry = EmbodiedEntry(
+            cfg,
+            rank=0,
+            select_backend_client=worker.select_backend_client,
+            backend_client_count=lambda: len(worker._backend_clients),
+            has_router=lambda: worker._router_client is not None,
+            get_min_loaded_version=worker.min_loaded_version,
+            record_forward=worker.record_forward,
+            only_eval=True,
+            http_timeout_s=10.0,
+            http_max_retries=0,
+            http_retry_backoff_s=0.0,
+            max_concurrent_requests=2,
+            adapter=_SlowAdapter(),
+        )
+
+        try:
+            await worker.set_backend_endpoints(server_urls=[f"http://127.0.0.1:{port}"])
+
+            orig_close = worker._close_backend_clients
+
+            async def _recording_close():
+                events.append("close_clients")
+                await orig_close()
+
+            worker._close_backend_clients = _recording_close
+
+            async def _in_flight():
+                try:
+                    await worker._handle_embodied_eval({"ids": torch.tensor([1])})
+                except asyncio.CancelledError:
+                    events.append("predict_cancelled")
+                    raise
+
+            predict_task = asyncio.create_task(_in_flight())
+            worker._active_tasks.add(predict_task)
+            predict_task.add_done_callback(worker._active_tasks.discard)
+            await request_started.wait()
+            await worker.stop()
+            assert predict_task.done()
+            assert events == ["predict_cancelled", "close_clients"]
+        finally:
+            release_request.set()
+            await runner.cleanup()
+
+    asyncio.run(run())
+
+    eval_events: list[str] = []
+
+    class _Done:
+        def wait(self):
+            return None
+
+    def _rec(name: str):
+        def _stop():
+            eval_events.append(name)
+            return _Done()
+
+        return SimpleNamespace(stop=_stop)
+
+    eval_runner = EmbodiedEvalRunner.__new__(EmbodiedEvalRunner)
+    eval_runner.env = SimpleNamespace(
+        close_session_proxy=lambda: (
+            eval_events.append("env.close_session_proxy") or _Done()
+        )
+    )
+    eval_runner.session_server = _rec("session_server.stop")
+    eval_runner.session_router = _rec("session_router.stop")
+    eval_runner.rollout = _rec("rollout.stop")
+    eval_runner._session_stopped = False
+    eval_runner._session_serve_handles = []
+    eval_runner.logger = SimpleNamespace(warning=lambda msg: None)
+    eval_runner.metric_logger = SimpleNamespace(
+        finish=lambda: eval_events.append("log.finish")
+    )
+
+    class _PendingEnv:
+        def done(self):
+            return False
+
+        def wait(self):
+            raise AssertionError("should not wait after session crash")
+
+    class _CrashedServe:
+        def done(self):
+            return True
+
+        def wait(self):
+            raise RuntimeError("eval session server crashed")
+
+    eval_runner._session_serve_handles = [_CrashedServe()]
+    with pytest.raises(RuntimeError, match="eval session server crashed"):
+        eval_runner._wait_with_session_server(_PendingEnv())
+
+    eval_runner._session_serve_handles = [_Done()]
+    eval_runner._finish_run()
+    eval_runner._finish_run()
+    assert eval_runner._session_serve_handles == []
+    assert eval_events == [
+        "env.close_session_proxy",
+        "session_server.stop",
+        "session_router.stop",
+        "rollout.stop",
+        "log.finish",
+        "log.finish",
+    ]
+
+
+def test_launch_sglang_session_server_wraps_by_node_group_size(monkeypatch):
+    from rlinf.workers.rollout.sglang.launcher import (
+        launch_sglang_session_server,
+    )
+
+    groups = {
+        "actor": SimpleNamespace(label="actor", node_ranks=[0, 1]),
+        "rollout": SimpleNamespace(label="rollout", node_ranks=[2, 3]),
+    }
+
+    class _FakeCluster:
+        def get_node_group(self, label=None):
+            return groups.get(label)
+
+        def get_node_info(self, rank):
+            del rank
+            return SimpleNamespace(num_accelerators=4, accelerator_type="NV_GPU")
+
+    captured: dict = {}
+
+    class _FakeGroupBuilder:
+        def launch(self, *, cluster, name, placement_strategy):
+            captured["name"] = name
+            captured["strategy"] = placement_strategy
+            captured["placements"] = placement_strategy.get_placement(cluster)
+            return SimpleNamespace(worker_group_name=name)
+
+    monkeypatch.setattr(
+        SessionServerWorker,
+        "create_group",
+        classmethod(lambda cls, cfg: _FakeGroupBuilder()),
+    )
+
+    cfg = OmegaConf.create(
+        {
+            "cluster": {"num_nodes": 4},
+            "runner": {"task_type": "embodied"},
+            "rollout": {"router": {"enable": False}},
+            "session_server": {
+                "num_servers": 4,
+                "node_group": "rollout",
+            },
+        }
+    )
+    rollout_placement = SimpleNamespace(
+        get_placement=lambda cluster: [
+            SimpleNamespace(cluster_node_rank=2),
+            SimpleNamespace(cluster_node_rank=3),
+        ]
+    )
+
+    session_server, session_router = launch_sglang_session_server(
+        cfg, _FakeCluster(), rollout_placement
+    )
+    assert session_server.worker_group_name == "SessionServer"
+    assert session_router is None
+    assert [p.cluster_node_rank for p in captured["placements"]] == [2, 2, 3, 3]
+
+    # Unknown session_server.node_group raises ValueError naming the label.
+    bad_group_cfg = OmegaConf.merge(
+        cfg, {"session_server": {"node_group": "nonexistent_group"}}
+    )
+    with pytest.raises(ValueError, match="nonexistent_group"):
+        launch_sglang_session_server(bad_group_cfg, _FakeCluster(), rollout_placement)
+
+
+def test_launch_sglang_session_server_agentic_enables_router_by_default(monkeypatch):
+    from rlinf.workers.rollout.sglang.launcher import (
+        launch_sglang_session_server,
+    )
+    from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
+
+    class _FakeCluster:
+        def get_node_group(self, label=None):
+            del label
+            return SimpleNamespace(label="node", node_ranks=[0, 1, 2, 3])
+
+        def get_node_info(self, rank):
+            del rank
+            return SimpleNamespace(num_accelerators=4, accelerator_type="NV_GPU")
+
+    launched: dict = {}
+
+    class _FakeGroupBuilder:
+        def __init__(self, kind):
+            self._kind = kind
+
+        def launch(self, *, cluster, name, placement_strategy):
+            launched[self._kind] = {
+                "name": name,
+                "placements": placement_strategy.get_placement(cluster),
+            }
+            return SimpleNamespace(worker_group_name=name)
+
+    monkeypatch.setattr(
+        SessionServerWorker,
+        "create_group",
+        classmethod(lambda cls, cfg: _FakeGroupBuilder("session_server")),
+    )
+    captured_router_cfg: dict = {}
+
+    def _capture_router_group(cls, config, router_cfg):
+        del cls, config
+        captured_router_cfg["router_cfg"] = router_cfg
+        return _FakeGroupBuilder("router")
+
+    monkeypatch.setattr(
+        SGLangRouterWorker,
+        "create_group",
+        classmethod(_capture_router_group),
+    )
+
+    cfg = OmegaConf.create(
+        {
+            "cluster": {"num_nodes": 4},
+            "runner": {"task_type": "reasoning"},
+            "rollout": {
+                "router": {
+                    "policy": "cache_aware",
+                    "request_timeout_secs": "${session_server.generate_timeout_s}",
+                }
+            },
+            "session_server": {
+                "enable": True,
+                "num_servers": 3,
+                "generate_timeout_s": 420,
+            },
+        }
+    )
+    rollout_placement = SimpleNamespace(
+        get_placement=lambda cluster: [
+            SimpleNamespace(cluster_node_rank=1),
+            SimpleNamespace(cluster_node_rank=2),
+        ]
+    )
+
+    session_server, session_router = launch_sglang_session_server(
+        cfg, _FakeCluster(), rollout_placement
+    )
+    assert session_server.worker_group_name == "SessionServer"
+    assert session_router is not None
+    assert session_router.worker_group_name == "SessionServerRouter"
+    assert captured_router_cfg["router_cfg"].request_timeout_secs == 420
+    assert [p.cluster_node_rank for p in launched["session_server"]["placements"]] == [
+        1,
+        1,
+        2,
+    ]
+    assert [p.cluster_node_rank for p in launched["router"]["placements"]] == [1]
+
+    # Precondition checks run before mutating worker state, and stop() clears _http_server.
+    async def _check_worker_lifecycle_and_http_retry():
+        from rlinf.utils.http_client import InferenceHTTPClient
+
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker.task_type = "embodied"
+        worker._embodied_entry = object()
+        worker._agentic_entry = None
+        worker._transport = "channel"
+        worker._channel_server_task = None
+        worker._http_server_task = None
+        worker._http_server = None
+        worker._payload_writer = None
+        worker._router_client = None
+        worker._backend_clients = []
+        worker._active_tasks = set()
+        worker._stopping = False
+        worker._fatal_error = None
+        worker._serve_error = None
+        worker._serve_ended = False
+        worker.log_error = lambda msg: None
+        with pytest.raises(ValueError, match="req_channel and resp_channel"):
+            await worker.serve(actor_channel=_MemoryChannel())
+        assert worker._payload_writer is None
+
+        fake_http = SimpleNamespace(should_exit=False)
+        worker._http_server = fake_http
+        await worker.stop()
+        assert fake_http.should_exit is True
+        assert worker._http_server is None
+
+        # Retryable 503 releases the response context before sleeping.
+        ctx_events: list[str] = []
+
+        class _Resp:
+            def __init__(self, status: int, body: dict):
+                self.status = status
+                self._body = body
+
+            async def __aenter__(self):
+                ctx_events.append(f"enter:{self.status}")
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                ctx_events.append(f"exit:{self.status}")
+                return False
+
+            async def read(self):
+                return b"busy"
+
+            async def json(self):
+                return self._body
+
+        responses = [_Resp(503, {}), _Resp(200, {"ok": True})]
+
+        class _FakeSession:
+            closed = False
+
+            def post(self, url, **kwargs):
+                del url, kwargs
+                return responses.pop(0)
+
+            async def close(self):
+                self.closed = True
+
+        orig_sleep = asyncio.sleep
+
+        async def _record_sleep(delay):
+            ctx_events.append(f"sleep:{delay}")
+            await orig_sleep(0)
+
+        client = InferenceHTTPClient("http://127.0.0.1:1")
+        client._session = _FakeSession()
+        monkeypatch.setattr(asyncio, "sleep", _record_sleep)
+        result = await client.async_post(
+            "/test", {}, max_retries=1, retry_backoff_s=0.1
+        )
+        assert result == {"ok": True}
+        assert ctx_events == [
+            "enter:503",
+            "exit:503",
+            "sleep:0.1",
+            "enter:200",
+            "exit:200",
+        ]
+        await client.aclose()
+
+    asyncio.run(_check_worker_lifecycle_and_http_retry())
+
+
+def test_embodied_session_server_single_env_non_grouped_pins_by_rank():
+    from aiohttp import web
+
+    from rlinf.models.embodiment.sglang_adapter import (
+        EndpointSpec,
+        SGLangEmbodiedAdapter,
+    )
+
+    class _NonGroupedAdapter(SGLangEmbodiedAdapter):
+        eval_endpoint = EndpointSpec("/v1/actions/generations", False, False)
+
+        def encode_request(self, env_obs, mode="eval", context=None):
+            del mode, context
+            return {"ids": env_obs["ids"].tolist()}, {}
+
+        def decode_response(self, response, state, mode="eval"):
+            del state, mode
+            return torch.tensor(response["actions"], dtype=torch.float32), {}
+
+    async def run():
+        runners = []
+        urls = []
+        for server_id in range(2):
+
+            async def _handler(request, sid=server_id):
+                body = await request.json()
+                return web.json_response(
+                    {"actions": [[float(item), float(sid)] for item in body["ids"]]}
+                )
+
+            app = web.Application()
+            app.router.add_post("/v1/actions/generations", _handler)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            runners.append(runner)
+            urls.append(f"http://127.0.0.1:{runner.addresses[0][1]}")
+
+        cfg = OmegaConf.create(
+            {"runner": {"task_type": "embodied_eval", "only_eval": True}, "rollout": {}}
+        )
+        workers = []
+        entries = []
+        try:
+            for rank in range(2):
+                worker = SessionServerWorker.__new__(SessionServerWorker)
+                worker._cfg = cfg
+                worker._server_index = rank
+                worker.task_type = "embodied"
+                worker._agentic_entry = None
+                worker._only_eval = True
+                worker._loaded_versions = []
+                worker._router_client = None
+                worker._backend_clients = []
+                worker._next_backend_index = 0
+                worker._payload_writer = None
+                worker._http_server = None
+                worker._http_server_task = None
+                worker._channel_server_task = None
+                worker._active_tasks = set()
+                worker._stopping = False
+                worker._metrics = {
+                    "session_server/forward_count": 0,
+                    "session_server/forward_time_total_s": 0.0,
+                }
+                entry = EmbodiedEntry(
+                    cfg,
+                    rank=rank,
+                    select_backend_client=worker.select_backend_client,
+                    backend_client_count=lambda: len(worker._backend_clients),
+                    has_router=lambda: worker._router_client is not None,
+                    get_min_loaded_version=worker.min_loaded_version,
+                    record_forward=worker.record_forward,
+                    only_eval=True,
+                    http_timeout_s=10.0,
+                    http_max_retries=0,
+                    http_retry_backoff_s=0.0,
+                    max_concurrent_requests=2,
+                    adapter=_NonGroupedAdapter(),
+                )
+                worker._embodied_entry = entry
+                await worker.set_backend_endpoints(server_urls=urls)
+                workers.append(worker)
+                entries.append(entry)
+
+            obs = {"ids": torch.tensor([7])}
+            act0, _ = await entries[0].predict(obs, mode="eval")
+            act1, _ = await entries[1].predict(obs, mode="eval")
+            assert act0.tolist() == [[7.0, 0.0]]
+            assert act1.tolist() == [[7.0, 1.0]]
+        finally:
+            for worker in workers:
+                await worker.stop()
+            for runner in runners:
+                await runner.cleanup()
+
+    asyncio.run(run())
+
+
+def test_env_worker_cooperative_stop_cancels_inflight_proxy_eval_and_commits():
+    import contextlib
+
+    pytest.importorskip("gymnasium")
+
+    from rlinf.data.schema.embodied_types import EnvOutput, PolicyInput
+    from rlinf.envs.layout import EnvAssignment
+    from rlinf.scheduler.hardware import AcceleratorType
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    async def _run():
+        cfg = OmegaConf.create(
+            {
+                "env": {
+                    "eval": {
+                        "total_num_envs": 1,
+                        "max_steps_per_rollout_epoch": 4,
+                        "auto_reset": True,
+                        "early_stop_on_done": False,
+                    },
+                },
+                "rollout": {"group_name": "RolloutGroup", "pipeline_stage_num": 1},
+            }
+        )
+        worker = EnvWorker.__new__(EnvWorker)
+        worker.cfg = cfg
+        worker._rank = 0
+        worker._cluster_node_rank = 0
+        worker._world_size = 1
+        worker._group_name = "EnvGroup"
+        worker._accelerator_type = AcceleratorType.NO_ACCEL
+        worker._timer_metrics = {}
+        worker.worker_timer = lambda *a, **k: contextlib.nullcontext()
+        worker.log_info = lambda msg: None
+        worker.should_stop = False
+        worker._interact_task = None
+        worker._interact_future = None
+        worker._eval_future = None
+        worker._pending_proxy_tasks = {}
+        worker._pending_proxy_commits = []
+        worker._active_proxy_eval_tasks = {}
+        worker.stage_num = 1
+        worker.eval_rollout_epoch = 1
+        worker.n_eval_chunk_steps = 1
+        worker.model_cfg = OmegaConf.create({"num_action_chunks": 4})
+        worker.eval_num_envs_per_stage = 1
+        worker.eval_enable_offload = False
+        worker.eval_prev_done = [torch.zeros(1, dtype=torch.bool)]
+        worker.obs_compression_cfg = None
+        worker.eval_assignment = EnvAssignment(
+            name=None, cfg=cfg.env.eval, rank=0, world_size=1
+        )
+        worker._build_rollout_input_data = lambda batch: batch
+
+        eval_started = asyncio.Event()
+        eval_cancelled = False
+        closed_envs: list[str] = []
+
+        class _HangingProxy:
+            async def embodied_eval(self, obs, *, stage_id=0, reset=False):
+                nonlocal eval_cancelled
+                del obs, stage_id, reset
+                eval_started.set()
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    eval_cancelled = True
+                    raise
+
+            async def aclose(self):
+                return None
+
+        class _CoopEnv:
+            supports_cooperative_stop = True
+
+            def reset(self):
+                return {"state": torch.zeros(1, 2)}, {}
+
+            def request_stop(self):
+                return None
+
+            def close(self):
+                closed_envs.append("closed")
+
+        worker._session_proxy = _HangingProxy()
+        worker.eval_env_list = [_CoopEnv()]
+
+        eval_task = asyncio.create_task(worker.evaluate())
+        await eval_started.wait()
+        await worker.close_eval_envs()
+        assert await eval_task == {}
+        assert eval_cancelled is True
+        assert closed_envs == ["closed"]
+
+        # close_session_proxy cancels any running _eval_future.
+        stuck = asyncio.create_task(asyncio.sleep(60))
+        worker._eval_future = stuck
+        await worker.close_session_proxy()
+        assert stuck.cancelled()
+        assert worker._eval_future is None
+
+        # _run_interact_once cancels sibling commits when one commit raises.
+        sibling_cancelled = False
+        sibling_started = asyncio.Event()
+
+        async def _sibling_commit():
+            nonlocal sibling_cancelled
+            sibling_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                sibling_cancelled = True
+                raise
+
+        async def _failing_commit():
+            await sibling_started.wait()
+            raise RuntimeError("commit failed")
+
+        worker._session_proxy = _HangingProxy()
+        worker.rollout_epoch = 1
+        worker.n_train_chunk_steps = 0
+        worker.stage_num = 1
+        worker.env_list = [SimpleNamespace()]
+        worker.train_assignment = EnvAssignment(
+            name=None,
+            cfg=OmegaConf.create({"auto_reset": True, "ignore_terminations": False}),
+            rank=0,
+            world_size=1,
+        )
+        worker._prefetched_train_bootstrap = [EnvOutput(obs={"state": torch.zeros(1)})]
+        worker._train_policy_obs = lambda out, obs: obs
+        worker._build_policy_input = lambda out: PolicyInput(obs=out.obs)
+        worker._supplied_actions = {}
+        worker._trajectory_step = 0
+        worker.enable_online_lerobot = False
+        worker._send_train_bootstrap = lambda *a, **k: None
+        worker.store_last_obs_and_intervened_info = lambda outs: None
+        worker.finish_rollout = lambda mode="train": None
+        worker._pending_proxy_commits = [
+            asyncio.create_task(_sibling_commit()),
+            asyncio.create_task(_failing_commit()),
+        ]
+        with pytest.raises(RuntimeError, match="commit failed"):
+            await worker._run_interact_once(None, None, None, cooperative_yield=False)
+        assert sibling_cancelled is True
+        assert worker._pending_proxy_commits == []
+
+        # _recv_actions keeps stage_num==1 RPC registered in _pending_proxy_tasks
+        # until await completes, so close_session_proxy() can cancel it.
+        train_rpc_started = asyncio.Event()
+        train_rpc_cancelled = False
+
+        async def _hanging_train_rpc():
+            nonlocal train_rpc_cancelled
+            train_rpc_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                train_rpc_cancelled = True
+                raise
+
+        worker._session_proxy = _HangingProxy()
+        worker.stage_num = 1
+        worker._pending_proxy_tasks = {
+            ("train", 0): asyncio.create_task(_hanging_train_rpc())
+        }
+        recv_task = asyncio.create_task(
+            worker._recv_actions(None, stage_id=0, mode="train")
+        )
+        await train_rpc_started.wait()
+        assert ("train", 0) in worker._pending_proxy_tasks
+        await worker.close_session_proxy()
+        with pytest.raises(asyncio.CancelledError):
+            await recv_task
+        assert train_rpc_cancelled is True
+        assert worker._pending_proxy_tasks == {}
+
+        # _evaluate_with_proxy returns {} on cooperative KeyboardInterrupt (e.g.
+        # ARX5StopRequested) and re-checks should_stop after env_evaluate_step.
+        class _StopInterrupt(KeyboardInterrupt):
+            pass
+
+        class _InterruptResetEnv:
+            supports_cooperative_stop = True
+
+            def reset(self):
+                worker.should_stop = True
+                raise _StopInterrupt("operator stop")
+
+        worker.should_stop = False
+        worker.eval_rollout_epoch = 1
+        worker.n_eval_chunk_steps = 2
+        worker._session_proxy = _HangingProxy()
+        worker.eval_env_list = [_InterruptResetEnv()]
+        assert await worker.evaluate() == {}
+
+        eval_rpc_calls = 0
+        finish_rollout_calls = 0
+
+        class _StepStopProxy:
+            async def embodied_eval(self, obs, *, stage_id=0, reset=False):
+                nonlocal eval_rpc_calls
+                del obs, stage_id, reset
+                eval_rpc_calls += 1
+                return torch.zeros((1, 4))
+
+            async def aclose(self):
+                return None
+
+        class _StepStopEnv:
+            supports_cooperative_stop = True
+
+            def reset(self):
+                return {"state": torch.zeros(1, 2)}, {}
+
+            def chunk_step(self, actions):
+                del actions
+                worker.should_stop = True
+                return (
+                    {"state": torch.zeros(1, 2)},
+                    torch.zeros(1),
+                    torch.zeros(1, dtype=torch.bool),
+                    torch.zeros(1, dtype=torch.bool),
+                    {},
+                )
+
+        def _step_and_stop(raw_actions, stage_id):
+            del raw_actions, stage_id
+            worker.should_stop = True
+            return (
+                EnvOutput(obs={"state": torch.zeros(1, 2)}),
+                {},
+            )
+
+        def _count_finish_rollout(mode="train"):
+            nonlocal finish_rollout_calls
+            del mode
+            finish_rollout_calls += 1
+
+        worker.should_stop = False
+        worker.eval_rollout_epoch = 1
+        worker.n_eval_chunk_steps = 2
+        worker._session_proxy = _StepStopProxy()
+        worker.eval_env_list = [_StepStopEnv()]
+        worker.env_evaluate_step = _step_and_stop
+        worker.finish_rollout = _count_finish_rollout
+        assert await worker.evaluate() == {}
+        assert eval_rpc_calls == 1
+        assert finish_rollout_calls == 0
+
+        # close_session_proxy cancels an active interact() suspended in a non-RPC
+        # await (_maybe_wait_env_delay) before clearing _session_proxy.
+        delay_entered = asyncio.Event()
+        delay_release = asyncio.Event()
+
+        async def _blocking_delay(stage_id):
+            del stage_id
+            delay_entered.set()
+            await delay_release.wait()
+
+        def _forbid_channel_fallback(*args, **kwargs):
+            raise AssertionError("interact() fell back to legacy channel after close")
+
+        worker.rollout_epoch = 1
+        worker.n_train_chunk_steps = 1
+        worker.stage_num = 1
+        worker.train_enable_offload = False
+        worker._session_proxy = _HangingProxy()
+        worker._prefetched_train_bootstrap = [EnvOutput(obs={"state": torch.zeros(1)})]
+        worker._build_env_transition = lambda out: SimpleNamespace()
+        worker._maybe_wait_env_delay = _blocking_delay
+        worker.recv_from = _forbid_channel_fallback
+        worker._publish_step = _forbid_channel_fallback
+        worker._send_train_bootstrap = lambda *a, **k: None
+        worker._pending_proxy_tasks = {}
+        worker._pending_proxy_commits = []
+
+        interact_task = asyncio.create_task(worker.interact(None, None, None))
+        await asyncio.wait_for(delay_entered.wait(), timeout=1.0)
+        assert worker._interact_future is not None
+        await worker.close_session_proxy()
+        delay_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await interact_task
+        assert worker._interact_future is None
+        assert worker._session_proxy is None
+
+    asyncio.run(_run())
+
+
+def test_agentic_session_server_rejects_max_concurrent_requests():
+    from omegaconf import OmegaConf
+
+    from rlinf.config import validate_session_server_cfg
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning", "async_mode": True},
+            "actor": {"training_backend": "fsdp"},
+            "rollout": {
+                "rollout_backend": "sglang",
+                "sglang": {"backend_type": "server"},
+                "pause_mode": "retract",
+            },
+            "agentloop": {"agentic_tokenizer": "default"},
+            "session_server": {
+                "enable": True,
+                "max_concurrent_requests": 4,
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="only used by embodied SGLang tasks"):
+        validate_session_server_cfg(cfg)
+
+
+def test_embodied_entry_bounds_concurrency_across_concurrent_predict_calls():
+    from omegaconf import OmegaConf
+
+    from rlinf.models.embodiment.sglang_adapter import (
+        EndpointSpec,
+        SGLangEmbodiedAdapter,
+    )
+    from rlinf.workers.rollout.session_server.embodied_entry import EmbodiedEntry
+
+    class _Adapter(SGLangEmbodiedAdapter):
+        eval_endpoint = EndpointSpec(path="/v1/actions/generations")
+
+        def encode_request(self, env_obs, mode="eval", context=None):
+            del mode, context
+            return {"obs": env_obs["state"].tolist()}, None
+
+        def decode_response(self, response, state, mode="eval"):
+            del state, mode
+            return torch.tensor(response["actions"], dtype=torch.float32), {}
+
+    active_http = 0
+    peak_http = 0
+
+    class _Client:
+        async def async_post(self, path, payload, **kwargs):
+            nonlocal active_http, peak_http
+            del path, kwargs
+            active_http += 1
+            peak_http = max(peak_http, active_http)
+            try:
+                await asyncio.sleep(0.02)
+                return {"actions": [[0.0] for _ in payload["obs"]]}
+            finally:
+                active_http -= 1
+
+    client = _Client()
+    cfg = OmegaConf.create({"rollout": {}})
+    entry = EmbodiedEntry(
+        cfg,
+        rank=0,
+        select_backend_client=lambda _idx: client,
+        backend_client_count=lambda: 1,
+        has_router=lambda: False,
+        get_min_loaded_version=lambda: 1,
+        record_forward=lambda _dt, _cnt: None,
+        only_eval=True,
+        max_concurrent_requests=2,
+        adapter=_Adapter(),
+    )
+
+    async def _run():
+        obs = {"state": torch.zeros(1, 2)}
+        await asyncio.gather(*(entry.predict(obs, mode="eval") for _ in range(6)))
+
+    asyncio.run(_run())
+    assert peak_http == 2
+
+
+def test_env_worker_eval_proxy_per_env_reset_and_early_stop_with_auto_reset():
+    import contextlib
+
+    pytest.importorskip("gymnasium")
+
+    from omegaconf import OmegaConf
+
+    from rlinf.data.schema.embodied_types import EnvOutput, EnvTransition
+    from rlinf.envs.layout import EnvAssignment
+    from rlinf.scheduler.hardware import AcceleratorType
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    async def _run():
+        cfg = OmegaConf.create(
+            {
+                "env": {
+                    "group_name": "EnvGroup",
+                    "eval": {
+                        "total_num_envs": 2,
+                        "max_steps_per_rollout_epoch": 8,
+                        "auto_reset": True,
+                        "early_stop_on_done": True,
+                    },
+                },
+                "rollout": {"group_name": "RolloutGroup", "pipeline_stage_num": 1},
+            }
+        )
+        worker = EnvWorker.__new__(EnvWorker)
+        worker.cfg = cfg
+        worker._rank = 0
+        worker._cluster_node_rank = 0
+        worker._world_size = 1
+        worker._group_name = "EnvGroup"
+        worker._accelerator_type = AcceleratorType.NO_ACCEL
+        worker._timer_metrics = {}
+        worker.worker_timer = lambda *a, **k: contextlib.nullcontext()
+        worker.log_info = lambda msg: None
+        worker.should_stop = False
+        worker._interact_task = None
+        worker._interact_future = None
+        worker._eval_future = None
+        worker._pending_proxy_tasks = {}
+        worker._pending_proxy_commits = []
+        worker._active_proxy_eval_tasks = {}
+        worker.stage_num = 1
+        worker.eval_rollout_epoch = 2
+        worker.n_eval_chunk_steps = 2
+        worker.model_cfg = OmegaConf.create({"num_action_chunks": 4})
+        worker.eval_num_envs_per_stage = 2
+        worker.eval_enable_offload = False
+        worker.eval_prev_done = [torch.zeros(2, dtype=torch.bool)]
+        worker.obs_compression_cfg = None
+        worker.eval_assignment = EnvAssignment(
+            name=None, cfg=cfg.env.eval, rank=0, world_size=1
+        )
+        worker._build_rollout_input_data = lambda batch: batch
+        worker._consume_action_payload = lambda payload, _env: payload
+        worker.finish_rollout = lambda mode="eval": None
+
+        recorded_resets: list[bool | list[bool]] = []
+        reset_calls = 0
+
+        class _Proxy:
+            async def embodied_eval(self, obs, *, stage_id=0, reset=False):
+                del obs, stage_id
+                recorded_resets.append(reset)
+                return torch.zeros(2, 4, 7)
+
+            async def aclose(self):
+                return None
+
+        class _Env:
+            supports_cooperative_stop = False
+
+            def reset(self):
+                nonlocal reset_calls
+                reset_calls += 1
+                return {"state": torch.zeros(2, 2)}, {}
+
+        step_idx = 0
+
+        def _eval_step(_actions, _stage_id):
+            nonlocal step_idx
+            step_idx += 1
+            if step_idx == 1:
+                # Epoch 0 step 0: env 0 done, env 1 still running -> triggers early_stop_on_done
+                dones = torch.tensor([[True], [False]])
+                return (
+                    EnvOutput(
+                        obs={"state": torch.zeros(2, 2)},
+                        final_obs={"state": torch.zeros(2, 2)},
+                        transition=EnvTransition(dones=dones),
+                    ),
+                    {},
+                )
+            if step_idx == 2:
+                # Epoch 1 step 0: neither env done -> submits step 1 with [False, False]
+                dones = torch.tensor([[False], [False]])
+                return (
+                    EnvOutput(
+                        obs={"state": torch.zeros(2, 2)},
+                        transition=EnvTransition(dones=dones),
+                    ),
+                    {},
+                )
+            # Epoch 1 step 1: env 1 done
+            dones = torch.tensor([[False], [True]])
+            return (
+                EnvOutput(
+                    obs={"state": torch.zeros(2, 2)},
+                    final_obs={"state": torch.zeros(2, 2)},
+                    transition=EnvTransition(dones=dones),
+                ),
+                {},
+            )
+
+        worker._session_proxy = _Proxy()
+        worker.eval_env_list = [_Env()]
+        worker.env_evaluate_step = _eval_step
+
+        await worker.evaluate()
+        assert reset_calls == 2
+        assert recorded_resets == [True, True, False]
+
+        # When early_stop_on_done=False and only one env finishes, emit a per-env mask.
+        recorded_resets.clear()
+        step_idx = 0
+        cfg.env.eval.early_stop_on_done = False
+        worker.eval_rollout_epoch = 1
+        worker.n_eval_chunk_steps = 2
+        await worker.evaluate()
+        assert recorded_resets == [True, [True, False]]
+
+    asyncio.run(_run())
+
+
+def test_session_server_cfg_bounds_decoupled_mode_and_task_types():
+    from rlinf.config import resolve_session_task_type, validate_session_server_cfg
+    from rlinf.workers.rollout.utils import get_rollout_backend_worker
+
+    assert (
+        resolve_session_task_type(
+            OmegaConf.create({"runner": {"task_type": "coding_online_rl"}})
+        )
+        == "agentic"
+    )
+    with pytest.raises(ValueError, match="Unsupported session server task_type"):
+        resolve_session_task_type(
+            OmegaConf.create({"runner": {"task_type": "agentic"}})
+        )
+
+    base_embodied = {
+        "runner": {
+            "task_type": "embodied_eval",
+            "only_eval": True,
+            "enable_decoupled_mode": False,
+        },
+        "rollout": {
+            "rollout_backend": "sglang",
+            "sglang": {"serving_mode": "embodied", "backend_type": "server"},
+            "router": {"enable": False},
+        },
+        "session_server": {
+            "enable": True,
+            "transport": "channel",
+            "generate_timeout_s": 60.0,
+            "payload_put_timeout_s": 30.0,
+            "max_pending_payload_bytes": 1024,
+            "http_max_retries": 0,
+            "http_retry_backoff_s": 0.0,
+            "engine_keep_alive_s": 10,
+        },
+    }
+    validate_session_server_cfg(OmegaConf.create(base_embodied))
+
+    decoupled_cfg = OmegaConf.create(base_embodied)
+    decoupled_cfg.runner.enable_decoupled_mode = True
+    with pytest.raises(ValueError, match="enable_decoupled_mode=False"):
+        validate_session_server_cfg(decoupled_cfg)
+
+    for key, bad_value, match in (
+        ("payload_shards", 0, "payload_shards"),
+        ("http_max_retries", -1, "http_max_retries"),
+        ("http_retry_backoff_s", -0.5, "http_retry_backoff_s"),
+        ("generate_timeout_s", 0.0, "generate_timeout_s"),
+        ("payload_put_timeout_s", -1.0, "payload_put_timeout_s"),
+        ("max_pending_payload_bytes", 0, "max_pending_payload_bytes"),
+    ):
+        bad_cfg = OmegaConf.create(base_embodied)
+        bad_cfg.session_server[key] = bad_value
+        with pytest.raises(ValueError, match=match):
+            validate_session_server_cfg(bad_cfg)
+
+    # Fractional float in integer field must raise instead of truncating.
+    frac_cfg = OmegaConf.create(base_embodied)
+    frac_cfg.session_server.http_max_retries = 1.9
+    with pytest.raises(ValueError, match="http_max_retries"):
+        validate_session_server_cfg(frac_cfg)
+
+    # router pool_idle_timeout_secs must be finite and >= 0.
+    for bad_idle in (float("nan"), -5.0):
+        router_cfg = OmegaConf.create(base_embodied)
+        router_cfg.rollout.router = {
+            "enable": True,
+            "type": "sglang",
+            "request_timeout_secs": 120.0,
+            "pool_idle_timeout_secs": bad_idle,
+        }
+        with pytest.raises(ValueError, match="pool_idle_timeout_secs"):
+            validate_session_server_cfg(router_cfg)
+
+    # per_task must be a mapping of mappings and writes back coerced timeout float.
+    bad_per_task = OmegaConf.create(base_embodied)
+    bad_per_task.session_server.per_task = {"task_a": 123}
+    with pytest.raises(ValueError, match="session_server.per_task.task_a"):
+        validate_session_server_cfg(bad_per_task)
+
+    good_per_task = OmegaConf.create(base_embodied)
+    good_per_task.session_server.per_task = {"task_a": {"generate_timeout_s": "45.5"}}
+    validated = validate_session_server_cfg(good_per_task)
+    assert validated.session_server.per_task.task_a.generate_timeout_s == 45.5
+    assert isinstance(
+        validated.session_server.per_task.task_a.generate_timeout_s, float
+    )
+
+    # Explicit null subsections must not raise AttributeError.
+    worker_cls = get_rollout_backend_worker(
+        OmegaConf.create(
+            {
+                "runner": {"task_type": "embodied_eval", "rtc": None},
+                "rollout": {"rollout_backend": "huggingface"},
+                "algorithm": None,
+            }
+        )
+    )
+    assert worker_cls.__name__ == "MultiStepRolloutWorker"
+
+
+def test_embodied_entry_direct_sharding_uses_all_backends_on_uneven_batch():
+    from rlinf.models.embodiment.sglang_adapter import (
+        EndpointSpec,
+        SGLangEmbodiedAdapter,
+    )
+
+    class _Adapter(SGLangEmbodiedAdapter):
+        eval_endpoint = EndpointSpec(path="/v1/actions/generations")
+
+        def __init__(self, cfg, rank):
+            del cfg, rank
+
+        def encode_request(self, env_obs, mode="eval", context=None):
+            del mode, context
+            return {"ids": env_obs["ids"].tolist()}, len(env_obs["ids"])
+
+        def decode_response(self, response, state, mode="eval"):
+            del state, mode
+            return torch.tensor(response["ids"], dtype=torch.float32).unsqueeze(-1), {}
+
+    class _Client:
+        def __init__(self, idx):
+            self.idx = idx
+            self.batches: list[list[int]] = []
+
+        async def async_post(self, path, payload, **kwargs):
+            del path, kwargs
+            self.batches.append(list(payload["ids"]))
+            return {"ids": payload["ids"]}
+
+    clients = [_Client(i) for i in range(4)]
+    recorded_counts: list[int] = []
+    cfg = OmegaConf.create(
+        {
+            "rollout": {
+                "model": {"model_type": "demo"},
+                "router": {"enable": False},
+            },
+            "session_server": {
+                "generate_timeout_s": 30.0,
+                "http_max_retries": 0,
+                "http_retry_backoff_s": 0.0,
+            },
+        }
+    )
+    entry = EmbodiedEntry(
+        cfg,
+        rank=0,
+        select_backend_client=lambda idx=None: clients[0 if idx is None else idx % 4],
+        backend_client_count=lambda: len(clients),
+        has_router=lambda: False,
+        get_min_loaded_version=lambda: 0,
+        record_forward=lambda _elapsed, count: recorded_counts.append(count),
+        only_eval=True,
+        adapter=_Adapter(cfg, 0),
+    )
+
+    actions, _ = asyncio.run(
+        entry.predict({"ids": torch.arange(5)}, mode="eval", caller_rank=0)
+    )
+    assert actions.squeeze(-1).tolist() == [0.0, 1.0, 2.0, 3.0, 4.0]
+    assert [len(c.batches[0]) for c in clients] == [2, 1, 1, 1]
+    assert recorded_counts == [4]

@@ -22,7 +22,7 @@
    * - :doc:`Trajectory Collector <../trajectory_collector>`
      - 具身算法中的 chunk 所有权、累积和 Actor 输出。
    * - :doc:`Session Server 架构 <../session_server_architecture>`
-     - 多轮 Agent 任务的控制面、数据面分离设计。
+     - 多轮 Agent 与具身工作流统一的 rollout 数据面架构。
    * - :doc:`连接与点对点通信 <../collective>`
      - 对称连接、双面点对点/广播传输与异步工作句柄。
    * - :doc:`HTTP 高性能传输 <../http_transport>`

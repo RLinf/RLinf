@@ -3555,6 +3555,11 @@ def test_config_policy_loss_spec_validation_with_ext_module(monkeypatch):
         "HybridComponentPlacement",
         lambda *_args, **_kwargs: SimpleNamespace(get_world_size=lambda _role: 1),
     )
+    monkeypatch.setattr(
+        cfg_mod,
+        "EmbodiedComponentPlacement",
+        lambda *_args, **_kwargs: SimpleNamespace(get_world_size=lambda _role: 1),
+    )
     monkeypatch.setattr(cfg_mod, "validate_rollout_cfg", lambda rollout, *_: rollout)
     monkeypatch.setattr(cfg_mod, "validate_fsdp_cfg", lambda actor: actor)
 
