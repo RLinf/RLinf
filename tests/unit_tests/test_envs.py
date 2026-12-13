@@ -564,7 +564,10 @@ def test_config_runs_listed_envs_only_on_the_hf_rollout_backend():
         {
             "runner": {"only_eval": False, "task_type": "embodied"},
             "actor": {"model": {"model_type": "openvla_oft"}},
-            "rollout": {"rollout_backend": "sglang"},
+            "rollout": {
+                "rollout_backend": "sglang",
+                "sglang": {"backend_type": "server"},
+            },
             "algorithm": {},
             "env": {
                 "eval": {
@@ -1306,7 +1309,7 @@ def test_robodojo_and_robolab_reject_enable_offload(monkeypatch, config_name, en
     monkeypatch.setattr(config_module, "Cluster", lambda: None)
     monkeypatch.setattr(
         config_module,
-        "HybridComponentPlacement",
+        "EmbodiedComponentPlacement",
         lambda _cfg, _cluster: SimpleNamespace(get_world_size=lambda _name: 1),
     )
     with initialize_config_dir(config_dir=str(config_dir), version_base=None):
@@ -1625,7 +1628,7 @@ def test_register_env_via_ext_module_validate_cfg_and_env_worker(monkeypatch):
     monkeypatch.setattr(config_module, "Cluster", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         config_module,
-        "HybridComponentPlacement",
+        "EmbodiedComponentPlacement",
         lambda *_args, **_kwargs: SimpleNamespace(get_world_size=lambda _role: 1),
     )
     monkeypatch.setattr(
@@ -1808,7 +1811,7 @@ def _stub_embodied_cfg_cluster(monkeypatch):
         return actor
 
     monkeypatch.setattr(config_module, "Cluster", _stub_cluster)
-    monkeypatch.setattr(config_module, "HybridComponentPlacement", _stub_placement)
+    monkeypatch.setattr(config_module, "EmbodiedComponentPlacement", _stub_placement)
     monkeypatch.setattr(config_module, "validate_rollout_cfg", _stub_validate_rollout)
     monkeypatch.setattr(config_module, "validate_fsdp_cfg", _stub_validate_fsdp)
 

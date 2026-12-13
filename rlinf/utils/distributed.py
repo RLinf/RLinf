@@ -1170,12 +1170,26 @@ def all_reduce_dict(
     dictionary, dtype=torch.float32, group=None, op=torch.distributed.ReduceOp.SUM
 ):
     keys = sorted(dictionary)
+    is_gloo = (
+        torch.distributed.is_initialized()
+        and torch.distributed.get_backend(group) == "gloo"
+    )
+    device = "cpu" if is_gloo else Worker.torch_platform.current_device()
     tensor = torch.as_tensor(
         [dictionary[k] for k in keys],
         dtype=dtype,
-        device=Worker.torch_platform.current_device(),
+        device=device,
     )
-    torch.distributed.all_reduce(tensor, op=op, group=group)
+    use_gloo_avg = op == torch.distributed.ReduceOp.AVG and is_gloo
+    reduce_op = torch.distributed.ReduceOp.SUM if use_gloo_avg else op
+    torch.distributed.all_reduce(tensor, op=reduce_op, group=group)
+    if use_gloo_avg:
+        world_size = torch.distributed.get_world_size(group)
+        tensor = (
+            tensor / world_size
+            if tensor.is_floating_point()
+            else torch.div(tensor, world_size, rounding_mode="trunc")
+        )
     return dict(zip(keys, tensor.tolist()))
 
 

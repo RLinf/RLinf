@@ -31,7 +31,7 @@
 
       2 节点 · 16 GPU（支持单节点覆盖）
 
-| **你将完成：** 安装已验证的 π₀-FAST 运行时 → 下载三个固定版本权重 → 启动 ``run_embodiment.sh``\ （或 ``run_eval.sh``）→ 观察 ``eval/success_once``。
+| **你将完成：** 安装已验证的 π₀-FAST 运行时 → 下载三个固定版本权重 → 运行 ``rlinf train``\ （或 ``rlinf eval``）→ 观察 ``eval/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 已获取 ``google/paligemma-3b-pt-224`` 的 Hugging Face 访问权限。
 
 任务
@@ -89,7 +89,8 @@
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         UV_TORCH_BACKEND=cu128 bash requirements/install.sh embodied \
+         pip install rlinf-cli
+         UV_TORCH_BACKEND=cu128 rlinf install embodied \
             --model pi0_fast --env libero \
             --python 3.12.12 --torch 2.11.0 --no-flash-attn && source .venv/bin/activate
 
@@ -127,10 +128,10 @@
       .. code-block:: bash
 
          # 2 节点（16 卡）参考配置：
-         bash examples/embodiment/run_embodiment.sh libero_10_grpo_pi0_fast
+         rlinf train libero_10_grpo_pi0_fast
 
          # 单节点快速启动（覆盖 cluster.num_nodes=1）：
-         bash examples/embodiment/run_embodiment.sh libero_10_grpo_pi0_fast cluster.num_nodes=1
+         rlinf train libero_10_grpo_pi0_fast cluster.num_nodes=1
 
    .. tab-item:: Baseline 评测
       :sync: eval
@@ -142,7 +143,8 @@
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         UV_TORCH_BACKEND=cu128 bash requirements/install.sh embodied \
+         pip install rlinf-cli
+         UV_TORCH_BACKEND=cu128 rlinf install embodied \
             --model pi0_fast --env libero \
             --python 3.12.12 --torch 2.11.0 --no-flash-attn && source .venv/bin/activate
 
@@ -168,7 +170,7 @@
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_10_pi0_fast_eval
+         rlinf eval libero_10_pi0_fast_eval
 
 .. dropdown:: 策略语义与进阶选项
 
