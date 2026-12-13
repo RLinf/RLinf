@@ -111,25 +111,11 @@ Setup and Run
       .. code-block:: bash
 
          python -m toolkits.realworld_check.test_franka_controller \
-           --robot-ip ROBOT_IP \
+           --robot-ip 192.168.1.10 \
            --end-effector-type ruiyan_hand \
            --hand-port /dev/ttyUSB0
 
-      Declare the Ruiyan hand under ``cluster.node_groups[*].hardware.configs[*]``:
-
-      .. code-block:: yaml
-
-         cluster:
-           node_groups:
-             - label: franka
-               node_ranks: 1
-               hardware:
-                 type: Franka
-                 configs:
-                   - robot_ip: ROBOT_IP
-                     node_rank: 1
-                     end_effector_type: ruiyan_hand
-                     end_effector_config: {port: /dev/ttyUSB0, require_feedback: true}
+      Set ``robot_ip``, ``camera_serials`` and ``end_effector_config.port`` in the Franka hardware entry of each shipped config.
 
       Configure ``teleop`` and ``glove_config`` under ``env.train`` or ``env.eval``:
 
@@ -177,7 +163,7 @@ Setup and Run
             * - ``examples/reward/config/dexhand_reward_training.yaml``
               - Multi-view ResNet reward model training over ``camera_keys``.
             * - ``examples/embodiment/config/realworld_collect_dexhand_data.yaml``
-              - Demonstration collection with Ruiyan hand, glove teleoperation, reward confirmation, and optional cross-node sync.
+              - Demonstration collection with Ruiyan hand, glove teleoperation, and reward-model confirmation.
             * - ``examples/embodiment/config/realworld_dexpnp_rlpd_cnn_async.yaml``
               - Two-node asynchronous RLPD CNN training with multi-view reward inference and left-button gated intervention.
             * - ``examples/embodiment/config/env/realworld_dex_pnp.yaml``
@@ -194,26 +180,26 @@ Setup and Run
             * - ``glove_config.release_behavior``
               - ``hold`` keeps the last glove target when idle; ``policy`` returns finger control to the policy on release.
             * - ``glove_config.intervention_mode``
-              - ``relative`` adds glove deltas to the current measured hand state on takeover; ``absolute`` tracks glove targets directly.
+              - ``relative`` adds glove deltas to the hand pose at takeover (the measured pose with ``release_behavior: policy``, the last glove command with ``hold``); ``absolute`` tracks glove targets directly.
 
          **Camera naming and crop regions**
 
-         Name and crop cameras by serial number:
+         Without ``camera_names``, cameras follow the ``camera_serials`` list order (``wrist_1``, then ``wrist_2``; serials are not sorted). To rename or crop views in ``override_cfg``:
 
          .. code-block:: yaml
 
             camera_names:
-              "SERIAL1": wrist_1
-              "SERIAL2": global
+              "SERIAL1": global
+              "SERIAL2": wrist_1
             camera_crop_regions:
-              "SERIAL1": [0.2, 0.1, 0.9, 0.8]
+              "SERIAL1": [0.4, 0.3, 0.85, 0.7]
 
          Keep ``main_image_key`` and ``reward.model.camera_keys`` aligned with the active names in ``camera_names``.
 
 Results and Troubleshooting
 ---------------------------
 
-Monitor ``env/success_once``, reward-model probabilities, and SAC losses in TensorBoard (``tensorboard --logdir ./logs``); see :doc:`Training metrics <../../reference/metrics>` for logging options.
+Monitor ``env/success_once``, reward-model predictions, and SAC losses in TensorBoard (``tensorboard --logdir ./logs``); see :doc:`Training metrics <../../reference/metrics>` for logging options.
 
 .. list-table::
    :header-rows: 1

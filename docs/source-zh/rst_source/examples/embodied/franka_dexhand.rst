@@ -111,25 +111,11 @@ Franka 灵巧手
       .. code-block:: bash
 
          python -m toolkits.realworld_check.test_franka_controller \
-           --robot-ip ROBOT_IP \
+           --robot-ip 192.168.1.10 \
            --end-effector-type ruiyan_hand \
            --hand-port /dev/ttyUSB0
 
-      在 ``cluster.node_groups[*].hardware.configs[*]`` 下声明睿研灵巧手：
-
-      .. code-block:: yaml
-
-         cluster:
-           node_groups:
-             - label: franka
-               node_ranks: 1
-               hardware:
-                 type: Franka
-                 configs:
-                   - robot_ip: ROBOT_IP
-                     node_rank: 1
-                     end_effector_type: ruiyan_hand
-                     end_effector_config: {port: /dev/ttyUSB0, require_feedback: true}
+      在每个随附配置的 Franka 硬件条目中填写 ``robot_ip``、``camera_serials`` 与 ``end_effector_config.port``。
 
       在 ``env.train`` 或 ``env.eval`` 下配置 ``teleop`` 与 ``glove_config``：
 
@@ -177,7 +163,7 @@ Franka 灵巧手
             * - ``examples/reward/config/dexhand_reward_training.yaml``
               - 按 ``camera_keys`` 训练多视角 ResNet 奖励模型。
             * - ``examples/embodiment/config/realworld_collect_dexhand_data.yaml``
-              - 睿研灵巧手示教采集，支持手套遥操作、奖励模型确认与可选跨节点同步。
+              - 睿研灵巧手示教采集，支持手套遥操作与奖励模型确认。
             * - ``examples/embodiment/config/realworld_dexpnp_rlpd_cnn_async.yaml``
               - 双节点异步 RLPD CNN 训练，集成多视角奖励推理与左键门控干预。
             * - ``examples/embodiment/config/env/realworld_dex_pnp.yaml``
@@ -194,26 +180,26 @@ Franka 灵巧手
             * - ``glove_config.release_behavior``
               - ``hold`` 在空闲时保持最后一次手套指令；``policy`` 在松开干预后交回 policy 控制。
             * - ``glove_config.intervention_mode``
-              - ``relative`` 接管时以当前实测手部位置叠加手套增量；``absolute`` 直接跟踪手套目标。
+              - ``relative`` 将手套增量叠加到接管时的手部位姿上（``release_behavior: policy`` 时为实测位姿，``hold`` 时为上一次手套指令）；``absolute`` 直接跟踪手套目标。
 
          **相机命名与裁剪区域**
 
-         按相机序列号自定义名称与裁剪区域：
+         未配置 ``camera_names`` 时，相机按 ``camera_serials`` 列表顺序命名（依次为 ``wrist_1``、``wrist_2``，不按序列号排序）。如需在 ``override_cfg`` 中自定义命名或裁剪区域：
 
          .. code-block:: yaml
 
             camera_names:
-              "SERIAL1": wrist_1
-              "SERIAL2": global
+              "SERIAL1": global
+              "SERIAL2": wrist_1
             camera_crop_regions:
-              "SERIAL1": [0.2, 0.1, 0.9, 0.8]
+              "SERIAL1": [0.4, 0.3, 0.85, 0.7]
 
          保持 ``main_image_key`` 和 ``reward.model.camera_keys`` 与 ``camera_names`` 中的启用相机名称一致。
 
 结果与常见问题
 --------------
 
-在 TensorBoard（``tensorboard --logdir ./logs``）中查看 ``env/success_once``、奖励模型预测概率与 SAC loss，日志配置见 :doc:`训练指标 <../../reference/metrics>`。
+在 TensorBoard（``tensorboard --logdir ./logs``）中监控 ``env/success_once``、奖励模型预测与 SAC loss；完整日志选项见 :doc:`训练指标 <../../reference/metrics>`。
 
 .. list-table::
    :header-rows: 1

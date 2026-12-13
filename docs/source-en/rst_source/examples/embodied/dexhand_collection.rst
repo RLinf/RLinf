@@ -50,7 +50,7 @@ Tasks
      - Train a multi-view ResNet classifier over ordered ``camera_keys`` with binary cross-entropy.
    * - Demo collection
      - ``realworld_collect_dexhand_data``
-     - Collect demonstrations with two-node reward confirmation, optional pauses between episodes, and cross-node SHA-256 sync.
+     - Collect demonstrations with two-node reward confirmation and optional pauses between episodes.
 
 Observation and Action
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -100,7 +100,7 @@ Setup and Run
 
       - Hold the SpaceMouse right button to label captured frames positive (``1``); release it to label frames negative (``0``). The right button never ends an episode.
       - Use the SpaceMouse puck, left button (hold or toggle per ``left_button_mode``), and data glove to drive the arm and fingers through both failures and task completions across multiple episodes.
-      - Collection stops as soon as ``runner.num_success_frames`` (default ``200``) positive frames are recorded. Pressing ``Ctrl+C`` finishes the current step and flushes the partial episode.
+      - Collection stops as soon as ``runner.num_success_frames`` (default ``200``) positive frames are recorded. ``Ctrl+C`` stops collection without saving the current episode or writing the train/val split.
 
       The script writes to a timestamped run directory, ``logs/<YYYYmmdd-HH:MM:SS>-dexhand_reward_model/`` (``<reward_run_dir>`` below). Episodes are saved under ``<reward_run_dir>/raw_episodes/`` and then split by episode into ``<reward_run_dir>/train.pt`` and ``val.pt``.
 
@@ -139,7 +139,7 @@ Setup and Run
 
       **4. Collect reward-guided demonstrations**
 
-      Start a two-node Ray cluster linking the Franka control node (rank 0) and the GPU node (rank 1) per :doc:`../../guides/realworld_robot`. Configure ``examples/embodiment/config/realworld_collect_dexhand_data.yaml`` with your robot IP, serial ports, camera serials, and ``reward.model.camera_keys``, then launch demonstration collection from the GPU node with the trained checkpoint:
+      Start a two-node Ray cluster linking the Franka control node (rank 0) and the GPU node (rank 1) per :doc:`../../guides/realworld_robot`. Configure ``examples/embodiment/config/realworld_collect_dexhand_data.yaml`` with your robot IP, serial ports, camera serials, and ``reward.model.camera_keys``, then launch demonstration collection with the trained checkpoint:
 
       .. code-block:: bash
 
@@ -199,7 +199,7 @@ Setup and Run
 Results and Troubleshooting
 ---------------------------
 
-Reward runs save raw episodes under ``raw_episodes/`` along with ``train.pt`` and ``val.pt``. Demonstration runs write replay buffers to ``demo_buffer/`` and optional episodes to ``pickle_episode/``.
+Reward runs save raw episodes under ``raw_episodes/`` along with ``train.pt`` and ``val.pt``. Demonstration runs write replay buffers to ``demo_buffer/`` and optional episodes to ``pickle_episode/`` on the Franka control node; copy ``demo_buffer/`` to the GPU node (or use shared storage) and set ``algorithm.demo_buffer.load_path``.
 
 Monitor training metrics in TensorBoard (``tensorboard --logdir ./logs``); see :doc:`Training metrics <../../reference/metrics>` for options, and continue to :doc:`franka_dexhand` for online RLPD training.
 
@@ -213,5 +213,3 @@ Monitor training metrics in TensorBoard (``tensorboard --logdir ./logs``); see :
      - Collect more episodes containing both positive and negative frames, or re-split with ``--split-by frame`` for quick iteration.
    * - Reward model rejects checkpoint on load
      - Match ``reward.model.camera_keys``, ``image_size``, and ``normalize`` to the values used during ``dexhand_reward_training``.
-   * - Cross-node sync fails with an existing-file error
-     - Use a fresh ``runner.logger.log_path`` or remove conflicting files on the destination node; identical files are skipped automatically.
