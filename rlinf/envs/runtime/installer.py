@@ -38,10 +38,10 @@ from typing import Any, ClassVar
 
 from rlinf.utils.logging import get_logger
 
+from .drivers import LeaseSpec, RuntimeCapabilities, RuntimeRegistry
 from .manifest import EnvManifest
 from .protocols.openenv import OpenEnvAdapter
 from .registry import EnvRegistry
-from .runtime import LeaseSpec, RuntimeCapabilities, RuntimeRegistry
 
 logger = get_logger()
 
@@ -257,7 +257,7 @@ class EnvInstaller:
         if target.is_file():
             return target
         cargo = shutil.which("cargo")
-        crate_toml = Path(__file__).resolve().parent / "runtime" / "envd" / "Cargo.toml"
+        crate_toml = Path(__file__).resolve().parent / "drivers" / "envd" / "Cargo.toml"
         if cargo is None or not crate_toml.is_file():
             return None
         target.parent.mkdir(parents=True, exist_ok=True)

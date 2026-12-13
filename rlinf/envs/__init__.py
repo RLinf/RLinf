@@ -229,21 +229,21 @@ def get_env_cls(env_type: str, env_cfg=None):
 
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
-    "EnvInstaller": (".installer", "EnvInstaller"),
-    "EnvManifest": (".manifest", "EnvManifest"),
-    "EnvPool": (".pool", "EnvPool"),
-    "EnvRegistry": (".registry", "EnvRegistry"),
-    "EnvServeConfig": (".serve", "EnvServeConfig"),
-    "EnvServer": (".serve", "EnvServer"),
-    "EnvSession": (".session", "EnvSession"),
-    "EnvState": (".session", "EnvState"),
-    "EvalResult": (".session", "EvalResult"),
-    "ResourceSpec": (".manifest", "ResourceSpec"),
-    "RuntimeRegistry": (".runtime", "RuntimeRegistry"),
-    "StepResult": (".session", "StepResult"),
-    "SyncEnvPool": (".pool", "SyncEnvPool"),
-    "ToolResult": (".session", "ToolResult"),
-    "ToolSchema": (".session", "ToolSchema"),
+    "EnvInstaller": (".runtime.installer", "EnvInstaller"),
+    "EnvManifest": (".runtime.manifest", "EnvManifest"),
+    "EnvPool": (".runtime.pool", "EnvPool"),
+    "EnvRegistry": (".runtime.registry", "EnvRegistry"),
+    "EnvServeConfig": (".runtime.serve", "EnvServeConfig"),
+    "EnvServer": (".runtime.serve", "EnvServer"),
+    "EnvSession": (".runtime.session", "EnvSession"),
+    "EnvState": (".runtime.session", "EnvState"),
+    "EvalResult": (".runtime.session", "EvalResult"),
+    "ResourceSpec": (".runtime.manifest", "ResourceSpec"),
+    "RuntimeRegistry": (".runtime.drivers", "RuntimeRegistry"),
+    "StepResult": (".runtime.session", "StepResult"),
+    "SyncEnvPool": (".runtime.pool", "SyncEnvPool"),
+    "ToolResult": (".runtime.session", "ToolResult"),
+    "ToolSchema": (".runtime.session", "ToolSchema"),
 }
 
 

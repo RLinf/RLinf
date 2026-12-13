@@ -30,7 +30,7 @@ import torch
 from rlinf.scheduler import Cluster, NodePlacementStrategy, PlacementStrategy, Worker
 from rlinf.utils.logging import get_logger
 
-from .runtime import ExecResult, RuntimeRegistry
+from .drivers import ExecResult, RuntimeRegistry
 from .session import EnvSession, StepResult
 
 logger = get_logger()

@@ -38,17 +38,17 @@ from rlinf.envs import (
     StepResult,
     SyncEnvPool,
 )
-from rlinf.envs.protocols import OpenEnvAdapter
 from rlinf.envs.runtime import (
     CoWWorkspaceMixin,
     EnvdClient,
     LeaseSpec,
+    OpenEnvAdapter,
     RuntimeCapabilities,
     RuntimeDriver,
     RuntimeInstance,
 )
-from rlinf.envs.runtime.bwrap import BwrapRuntime
-from rlinf.envs.runtime.nono import NonoRuntime
+from rlinf.envs.runtime.drivers.bwrap import BwrapRuntime
+from rlinf.envs.runtime.drivers.nono import NonoRuntime
 from rlinf.scheduler import HTTPClient, HTTPServer
 
 
@@ -104,8 +104,7 @@ def test_env_manifest_yaml_and_external_registration_paths(tmp_path, monkeypatch
     # 4. Out-of-tree RLINF_EXT_MODULE auto-discovery
     ext_mod_file = tmp_path / "my_ext_env_plugin.py"
     ext_mod_file.write_text(
-        "from rlinf.envs.manifest import EnvManifest\n"
-        "from rlinf.envs.registry import EnvRegistry\n"
+        "from rlinf.envs import EnvManifest, EnvRegistry\n"
         "def register():\n"
         "    EnvRegistry.register(EnvManifest(name='ext_module_env', mode='session', runtime='venv'), force=True)\n",
         encoding="utf-8",
@@ -260,7 +259,9 @@ def test_rust_envd_daemon_over_uds(tmp_path):
         pytest.skip("cargo not available on this host")
 
     repo_root = Path(__file__).resolve().parents[2]
-    cargo_toml = repo_root / "rlinf" / "envs" / "runtime" / "envd" / "Cargo.toml"
+    cargo_toml = (
+        repo_root / "rlinf" / "envs" / "runtime" / "drivers" / "envd" / "Cargo.toml"
+    )
     target_dir = tmp_path / "cargo-target"
     subprocess.run(
         [
@@ -1131,7 +1132,9 @@ def test_container_driver_live_docker_envd_cow_fork_and_zero_leak(tmp_path):
     if cargo is None:
         pytest.skip("cargo not available to build rlinf-envd")
     repo_root = Path(__file__).resolve().parents[2]
-    cargo_toml = repo_root / "rlinf" / "envs" / "runtime" / "envd" / "Cargo.toml"
+    cargo_toml = (
+        repo_root / "rlinf" / "envs" / "runtime" / "drivers" / "envd" / "Cargo.toml"
+    )
     target_dir = tmp_path / "cargo-target"
     subprocess.run(
         [
@@ -1472,7 +1475,7 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
     from omegaconf import OmegaConf
 
     from rlinf.config import resolve_embodied_env_defaults, validate_env_runtime_cfg
-    from rlinf.envs.ray_pool import DistributedEnvPoolBackend
+    from rlinf.envs.runtime.ray_pool import DistributedEnvPoolBackend
 
     # 1. Batch session reaping on client expiry (C6).
     async def _check_batch_reap() -> None:
@@ -2492,7 +2495,7 @@ def test_placement_parser_install_rollback_tilde_dir_endpoint_validation_and_gpu
 
     from rlinf.cli.main import main as rlinf_cli_main
     from rlinf.config import validate_env_runtime_cfg
-    from rlinf.envs.serve import EnvServeConfig
+    from rlinf.envs import EnvServeConfig
 
     # F4: 3-part node-group placement specs with multipliers.
     assert EnvServeConfig._infer_placement_world_size("group:0-3:2") == 8

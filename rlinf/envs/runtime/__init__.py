@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pluggable RuntimeDriver SPI and built-in isolation drivers."""
+"""Unified environment runtime: pools, sessions, serving, installer, and isolation drivers."""
 
-from .base import (
+from .drivers import (
     ArtifactRef,
     CoWWorkspaceMixin,
+    EnvdClient,
     ExecResult,
     IsolationLevel,
     LeaseSpec,
@@ -25,9 +26,39 @@ from .base import (
     RuntimeCapabilities,
     RuntimeDriver,
     RuntimeInstance,
+    RuntimeRegistry,
 )
-from .envd_client import EnvdClient
-from .registry import RuntimeRegistry
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "EnvInstaller": (".installer", "EnvInstaller"),
+    "EnvManifest": (".manifest", "EnvManifest"),
+    "EnvPool": (".pool", "EnvPool"),
+    "EnvRegistry": (".registry", "EnvRegistry"),
+    "EnvServeConfig": (".serve", "EnvServeConfig"),
+    "EnvServer": (".serve", "EnvServer"),
+    "EnvSession": (".session", "EnvSession"),
+    "EnvState": (".session", "EnvState"),
+    "EvalResult": (".session", "EvalResult"),
+    "OpenEnvAdapter": (".protocols", "OpenEnvAdapter"),
+    "ResourceSpec": (".manifest", "ResourceSpec"),
+    "StepResult": (".session", "StepResult"),
+    "SyncEnvPool": (".pool", "SyncEnvPool"),
+    "ToolResult": (".session", "ToolResult"),
+    "ToolSchema": (".session", "ToolSchema"),
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
+
+    module_name, attr_name = target
+    value = getattr(import_module(module_name, __name__), attr_name)
+    globals()[name] = value
+    return value
+
 
 __all__ = [
     "ArtifactRef",
@@ -42,4 +73,5 @@ __all__ = [
     "RuntimeDriver",
     "RuntimeInstance",
     "RuntimeRegistry",
+    *_LAZY_EXPORTS.keys(),
 ]

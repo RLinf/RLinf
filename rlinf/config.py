@@ -1511,7 +1511,7 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
         SupportedEnvType.LIBERO: False,
         SupportedEnvType.BEHAVIOR: False,
     }
-    from rlinf.envs.registry import EnvRegistry
+    from rlinf.envs import EnvRegistry
 
     train_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("train", None), "env.train")
     env_dir = cfg.env.train.get("dir", None) or cfg.env.get("dir", None) or ".rlinf"
@@ -2620,7 +2620,7 @@ def validate_embodied_cfg(cfg):
             SupportedEnvType.ROBODOJO,
             SupportedEnvType.ROBOLAB,
         }
-        from rlinf.envs.registry import EnvRegistry
+        from rlinf.envs import EnvRegistry
 
         env_root_dir = cfg.env.get("dir", None) or ".rlinf"
         train_mode_dir = (

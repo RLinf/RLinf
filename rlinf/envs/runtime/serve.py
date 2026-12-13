@@ -102,7 +102,7 @@ class EnvServeConfig:
         from omegaconf import OmegaConf
 
         resolved_path = config_path.resolve()
-        repo_root = Path(__file__).resolve().parents[2]
+        repo_root = Path(__file__).resolve().parents[3]
         with cls._HYDRA_LOCK:
             prev_env: dict[str, str | None] = {}
             defaults_env = {

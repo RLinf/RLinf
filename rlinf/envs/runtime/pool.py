@@ -42,15 +42,15 @@ from rlinf.scheduler import (
 )
 from rlinf.utils.logging import get_logger
 
-from .manifest import EnvManifest
-from .registry import EnvRegistry
-from .runtime import (
+from .drivers import (
     ExecResult,
     LeaseSpec,
     RuntimeDriver,
     RuntimeInstance,
     RuntimeRegistry,
 )
+from .manifest import EnvManifest
+from .registry import EnvRegistry
 from .session import EnvSession, StepResult
 
 logger = get_logger()
@@ -461,7 +461,7 @@ class EnvPool:
             return None
         from omegaconf import OmegaConf
 
-        from . import SupportedEnvType, get_env_cls
+        from .. import SupportedEnvType, get_env_cls
 
         try:
             SupportedEnvType(self.name)

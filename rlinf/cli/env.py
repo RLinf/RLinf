@@ -315,7 +315,7 @@ class EnvCLI:
         err_stream: TextIO,
     ) -> int:
         if args.env_command == "install":
-            from rlinf.envs.installer import EnvInstaller
+            from rlinf.envs import EnvInstaller
 
             installer = EnvInstaller(env_dir=args.env_dir)
             plan = installer.resolve_plan(
@@ -365,7 +365,7 @@ class EnvCLI:
             return 0
 
         if args.env_command == "doctor":
-            from rlinf.envs.installer import EnvInstaller
+            from rlinf.envs import EnvInstaller
 
             stream.write(
                 EnvInstaller(env_dir=args.env_dir).render_doctor(args.name) + "\n"
@@ -374,7 +374,7 @@ class EnvCLI:
             return 0
 
         if args.env_command == "list":
-            from rlinf.envs.registry import EnvRegistry
+            from rlinf.envs import EnvRegistry
 
             names = EnvRegistry.list_envs(env_dir=args.env_dir)
             if args.as_json:
@@ -386,7 +386,7 @@ class EnvCLI:
             return 0
 
         if args.env_command == "serve":
-            from rlinf.envs.serve import EnvServer
+            from rlinf.envs import EnvServer
 
             async def _serve_forever() -> int:
                 server = EnvServer.from_yaml(

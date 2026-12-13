@@ -416,7 +416,7 @@ def prepare_actions(
             raw_chunk_actions = raw_chunk_actions.float()
         raw_chunk_actions = raw_chunk_actions.numpy()
 
-    from rlinf.envs.registry import EnvRegistry
+    from rlinf.envs import EnvRegistry
 
     resolved_env_dir = (
         env_dir

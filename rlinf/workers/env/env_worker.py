@@ -353,7 +353,7 @@ class EnvWorker(Worker):
     def _inject_realworld_reward_cfg(self, env_cfg: DictConfig):
         if not (self.use_reward_model and self.use_realworld_reward):
             return
-        from rlinf.envs.registry import EnvRegistry
+        from rlinf.envs import EnvRegistry
 
         resolved = EnvRegistry.resolve_supported_env_type(
             env_cfg.env_type,
