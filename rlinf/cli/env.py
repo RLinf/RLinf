@@ -330,34 +330,20 @@ class EnvCLI:
                 stream.write(f"  - {step}\n")
             stream.flush()
 
-            previous_entry = installer.read_registry_entry(plan.manifest.name)
-            created_slot = not plan.slot_dir.exists()
-            record = installer.execute(plan, dry_run=args.dry_run)
+            record, report = installer.install(
+                plan, dry_run=args.dry_run, verify=not args.no_verify
+            )
             if args.dry_run:
                 stream.write("Dry run complete; no files modified.\n")
                 stream.flush()
                 return 0
 
-            if not args.no_verify:
-                try:
-                    report = installer.verify_sync(record.name, runtime=record.runtime)
-                except BaseException:
-                    installer.rollback_install(
-                        plan,
-                        previous_entry=previous_entry,
-                        remove_slot=created_slot,
-                    )
-                    raise
+            if report is not None:
                 status = "PASS" if report.passed else "FAIL"
                 stream.write(
                     f"Verify [{status}] ({report.runtime}, {report.duration_s:.2f}s): {report.detail}\n"
                 )
                 if not report.passed:
-                    installer.rollback_install(
-                        plan,
-                        previous_entry=previous_entry,
-                        remove_slot=created_slot,
-                    )
                     stream.flush()
                     return 1
             stream.write(f"Installed {record.name} -> {record.slot_dir}\n")

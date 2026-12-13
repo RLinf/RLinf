@@ -1624,3 +1624,90 @@ def test_cuda_ipc_unpack_respects_receiver_local_ordinal_and_ccl_env_hook():
     finally:
         srv_proc.terminate()
         _cleanup_procs([srv_proc])
+
+
+def test_state_dict_metadata_and_rlinf_http_json_tensor_requests():
+    """J-F1 & A-F3: OrderedDict._metadata preserved on binary transports & http-json tags tensors for RLinf."""
+    from torch.ao.quantization import MinMaxObserver
+
+    orig_obs = MinMaxObserver(eps=0.125)
+    orig_obs(torch.tensor([-2.0, 3.0], dtype=torch.float32))
+    orig_sd = orig_obs.state_dict()
+    assert hasattr(orig_sd, "_metadata")
+
+    # J-F1: Direct BinaryFrameCodec encode/decode and split/reassemble preserve _metadata.
+    codec = BinaryFrameCodec()
+    decoded_frame = codec.decode(codec.encode(orig_sd))
+    assert getattr(decoded_frame, "_metadata", None) == orig_sd._metadata
+    probe_frame = MinMaxObserver()
+    probe_frame.load_state_dict(decoded_frame, strict=True)
+    assert float(probe_frame.eps) == pytest.approx(0.125)
+
+    skel, cpu_ts, gpu_ts = codec.split_payload(orig_sd)
+    decoded_split = codec.reassemble_payload(skel, cpu_ts, gpu_ts)
+    assert getattr(decoded_split, "_metadata", None) == orig_sd._metadata
+    probe_split = MinMaxObserver()
+    probe_split.load_state_dict(decoded_split, strict=True)
+    assert float(probe_split.eps) == pytest.approx(0.125)
+
+    # m5: OrderedDict with non-scalar keys (tuple, bigint) round-trips in encode/decode.
+    from collections import OrderedDict
+
+    non_scalar_od = OrderedDict([((1, 2), "pair"), (1 << 80, "big")])
+    assert codec.decode(codec.encode(non_scalar_od)) == non_scalar_od
+
+    async def _run() -> None:
+        srv = HTTPServer(host="127.0.0.1", port=0)
+
+        async def _echo_sd(payload: Any) -> Any:
+            return payload
+
+        async def _add_one(payload: Any) -> dict[str, Any]:
+            return {"obs": payload["obs"] + 1.0}
+
+        srv.add_frame_route("/sd", _echo_sd)
+        srv.add_frame_route("/add", _add_one)
+        async with srv:
+            # J-F1: Versioned state_dict round-trip over connection, ws-stream, and http-frame.
+            for mode in ("connection", "ws-stream", "http-frame"):
+                async with HTTPClient(srv.url, transport=mode) as cli:
+                    restored = await cli.post_frame("/sd", orig_sd)
+                    assert getattr(restored, "_metadata", None) == orig_sd._metadata
+                    loaded = MinMaxObserver()
+                    loaded.load_state_dict(restored, strict=True)
+                    assert float(loaded.eps) == pytest.approx(0.125)
+
+            # A-F3: Explicit transport="http-json" against an RLinf server preserves Tensor inputs.
+            async with HTTPClient(srv.url, transport="http-json") as cli:
+                reply = await cli.post_frame(
+                    "/add", {"obs": torch.zeros((2, 2), dtype=torch.float32)}
+                )
+                assert isinstance(reply["obs"], torch.Tensor)
+                assert torch.equal(
+                    reply["obs"], torch.ones((2, 2), dtype=torch.float32)
+                )
+
+        # M1: Explicit transport="http-json" against an external non-RLinf JSON server sends plain JSON.
+        ext_app = web.Application()
+
+        async def _ext_sum(request: web.Request) -> web.Response:
+            data = await request.json()
+            return web.json_response({"sum": float(sum(data["x"]))})
+
+        ext_app.router.add_post("/sum", _ext_sum)
+        runner = web.AppRunner(ext_app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        try:
+            ext_port = site._server.sockets[0].getsockname()[1]
+            ext_url = f"http://127.0.0.1:{ext_port}"
+            async with HTTPClient(ext_url, transport="http-json") as ext_cli:
+                res = await ext_cli.post_frame(
+                    "/sum", {"x": torch.tensor([1.0, 2.0, 3.0])}
+                )
+                assert res == {"sum": 6.0}
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(_run())

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import contextlib
 import copy
 import inspect
 import time
@@ -389,6 +390,71 @@ class EnvWorker(Worker):
         override_cfg["reward_image_key"] = env_cfg.main_image_key
         setattr(env_cfg, "override_cfg", OmegaConf.create(override_cfg))
 
+    def _resolve_stage_endpoint(
+        self, endpoint_cfg: Any, stage_idx: int, expected_stages: int
+    ) -> str | None:
+        if not endpoint_cfg:
+            return None
+        if isinstance(endpoint_cfg, str):
+            if expected_stages > 1:
+                raise ValueError(
+                    "Single string env.endpoint requires env world_size * "
+                    f"pipeline_stage_num == 1, got {expected_stages}; "
+                    "pass a list of per-stage endpoints instead."
+                )
+            return endpoint_cfg
+        return str(endpoint_cfg[stage_idx])
+
+    def _resolve_worker_local_device(self) -> str | None:
+        if (
+            self.has_accelerator
+            and self.torch_platform is not None
+            and self.torch_platform.is_available()
+        ):
+            return f"{self.torch_device_type}:{self.torch_platform.current_device()}"
+        return None
+
+    def _wrap_stage_env(
+        self,
+        stage_box: list[Any],
+        assignment: EnvAssignment,
+        num_envs_per_stage: int,
+        insert_delay: bool,
+    ) -> Any:
+        env_cfg = assignment.cfg
+        if insert_delay and self.cfg.env.get("delay_sampler", None):
+            stage_box[0] = InsertDelay(stage_box[0], self.cfg.env.delay_sampler)
+        if env_cfg.video_cfg.save_video:
+            stage_box[0] = RecordVideo(
+                stage_box[0], env_cfg.video_cfg, video_sub_dir=assignment.name
+            )
+        if env_cfg.get("data_collection", None) and env_cfg.data_collection.get(
+            "enabled", False
+        ):
+            from rlinf.envs.wrappers import CollectEpisode
+
+            dc = env_cfg.data_collection
+            stage_box[0] = CollectEpisode(
+                stage_box[0],
+                save_dir=dc.save_dir,
+                rank=self._rank,
+                num_envs=num_envs_per_stage,
+                export_format=dc.get("export_format", "pickle_episode"),
+                robot_type=dc.get("robot_type", "panda"),
+                fps=dc.get("fps", 10),
+                only_success=dc.get("only_success", False),
+                finalize_interval=dc.get("finalize_interval", 100),
+                resume=bool(dc.get("resume", False)),
+                streaming=dc.get("streaming", False),
+            )
+        return stage_box[0]
+
+    def _close_env_safely(self, env: Any) -> None:
+        try:
+            env.close()
+        except Exception as exc:
+            self.log_warning(f"Failed closing env pool during cleanup: {exc}")
+
     def _setup_env_and_wrappers(
         self,
         assignment: EnvAssignment,
@@ -428,32 +494,17 @@ class EnvWorker(Worker):
                     f"world_size={assignment.world_size} * stage_num={self.stage_num}, "
                     f"got {len(endpoint_cfg)}."
                 )
-        env_list = []
 
-        try:
+        env_list: list[Any] = []
+        with contextlib.ExitStack() as cleanup_stack:
             for stage_id in range(self.stage_num):
                 stage_idx = assignment.rank * self.stage_num + stage_id
-                stage_endpoint = None
-                if endpoint_cfg:
-                    if isinstance(endpoint_cfg, str):
-                        if expected_stages > 1:
-                            raise ValueError(
-                                "Single string env.endpoint requires env world_size * "
-                                f"pipeline_stage_num == 1, got {assignment.world_size} * "
-                                f"{self.stage_num}; pass a list of per-stage endpoints instead."
-                            )
-                        stage_endpoint = endpoint_cfg
-                    else:
-                        stage_endpoint = str(endpoint_cfg[stage_idx])
-
-                # Seeds and reset-state shards are split among the workers hosting
-                # this env, so it behaves as it would running alone on them.
-                worker_device = None
-                if stage_endpoint and self.torch_platform is not None:
-                    if self.torch_platform.is_available():
-                        worker_device = (
-                            f"{self.device_type}:{self.torch_platform.current_device()}"
-                        )
+                stage_endpoint = self._resolve_stage_endpoint(
+                    endpoint_cfg, stage_idx, expected_stages
+                )
+                worker_device = (
+                    self._resolve_worker_local_device() if stage_endpoint else None
+                )
                 env = EnvPool(
                     env_cfg.env_type,
                     num_envs=num_envs_per_stage,
@@ -467,47 +518,16 @@ class EnvWorker(Worker):
                     compression=compression,
                     local_device=worker_device,
                 ).sync()
+                stage_box = [env]
+                cleanup_stack.callback(
+                    lambda box=stage_box: self._close_env_safely(box[0])
+                )
                 env.start()
-                env_list.append(env)
-                if insert_delay and self.cfg.env.get("delay_sampler", None):
-                    env_list[-1] = InsertDelay(env_list[-1], self.cfg.env.delay_sampler)
-                if env_cfg.video_cfg.save_video:
-                    env_list[-1] = RecordVideo(
-                        env_list[-1], env_cfg.video_cfg, video_sub_dir=assignment.name
-                    )
-                if env_cfg.get("data_collection", None) and getattr(
-                    env_cfg.data_collection, "enabled", False
-                ):
-                    from rlinf.envs.wrappers import CollectEpisode
-
-                    env_list[-1] = CollectEpisode(
-                        env_list[-1],
-                        save_dir=env_cfg.data_collection.save_dir,
-                        rank=self._rank,
-                        num_envs=num_envs_per_stage,
-                        export_format=getattr(
-                            env_cfg.data_collection, "export_format", "pickle_episode"
-                        ),
-                        robot_type=getattr(
-                            env_cfg.data_collection, "robot_type", "panda"
-                        ),
-                        fps=getattr(env_cfg.data_collection, "fps", 10),
-                        only_success=getattr(
-                            env_cfg.data_collection, "only_success", False
-                        ),
-                        finalize_interval=getattr(
-                            env_cfg.data_collection, "finalize_interval", 100
-                        ),
-                        resume=bool(getattr(env_cfg.data_collection, "resume", False)),
-                        streaming=getattr(env_cfg.data_collection, "streaming", False),
-                    )
-        except BaseException:
-            for created_env in env_list:
-                try:
-                    created_env.close()
-                except Exception:
-                    pass
-            raise
+                wrapped = self._wrap_stage_env(
+                    stage_box, assignment, num_envs_per_stage, insert_delay
+                )
+                env_list.append(wrapped)
+            cleanup_stack.pop_all()
         return env_list
 
     def _init_env(self):

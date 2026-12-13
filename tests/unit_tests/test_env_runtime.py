@@ -2497,13 +2497,30 @@ def test_placement_parser_install_rollback_tilde_dir_endpoint_validation_and_gpu
     from rlinf.config import validate_env_runtime_cfg
     from rlinf.envs import EnvServeConfig
 
-    # F4: 3-part node-group placement specs with multipliers.
-    assert EnvServeConfig._infer_placement_world_size("group:0-3:2") == 8
-    assert EnvServeConfig._infer_placement_world_size("group:0:2") == 2
-    assert EnvServeConfig._infer_placement_world_size("group:0-3") == 4
-    assert EnvServeConfig._infer_placement_world_size("0-3:2") == 8
-    assert EnvServeConfig._infer_placement_world_size("0,2-3:2") == 5
-    assert EnvServeConfig._infer_placement_world_size("group:0-1:2,other:2:3") == 7
+    # J-F4: Scheduler resource_ranks:process_ranks semantics & GenieSim shard counts.
+    assert EnvServeConfig._infer_placement_world_size("0-0:0-3") == 4
+    assert EnvServeConfig._infer_placement_world_size("0-0:0-1") == 2
+    assert EnvServeConfig._infer_placement_world_size("0-3") == 4
+    assert EnvServeConfig._infer_placement_world_size("0-1:0-3,2-3:4-7") == 8
+    assert (
+        EnvServeConfig._infer_placement_world_size(
+            {"node_group": "rollout", "placement": "0-0:0-3"}
+        )
+        == 4
+    )
+    monkeypatch.setenv("GENIESIM_HOST_0", "127.0.0.1")
+    repo_root = Path(__file__).resolve().parents[2]
+    for cfg_name, expected_shards in (
+        ("geniesim_multitask4_ppo_openpi_pi05.yaml", 4),
+        ("geniesim_multitask6_ppo_openpi_pi05.yaml", 6),
+        ("geniesim_multitask10_ppo_openpi_pi05.yaml", 12),
+    ):
+        cfg_path = repo_root / "examples" / "embodiment" / "config" / cfg_name
+        if cfg_path.is_file():
+            served_cfg = EnvServeConfig.from_yaml(cfg_path)
+            assert served_cfg.total_num_processes == expected_shards, (
+                f"{cfg_name}: expected {expected_shards} shards, got {served_cfg.total_num_processes}"
+            )
 
     # F9: Top-level env.endpoint rejected when both train and eval are active without per-mode endpoints.
     with pytest.raises(ValueError, match="Top-level env.endpoint"):
@@ -2574,7 +2591,7 @@ def test_placement_parser_install_rollback_tilde_dir_endpoint_validation_and_gpu
         encoding="utf-8",
     )
     installer = EnvInstaller(env_dir="~/.rlinf_tilde_test")
-    plan = installer.resolve_plan(str(good_src), runtime="venv")
+    plan = installer.resolve_plan("~/tilde_env_src/manifest.yaml", runtime="venv")
     installer.execute(plan)
     assert "unit_tilde_env" in EnvRegistry.list_envs(env_dir="~/.rlinf_tilde_test")
 
@@ -2640,3 +2657,327 @@ def test_placement_parser_install_rollback_tilde_dir_endpoint_validation_and_gpu
             stop_ev.set()
             srv_thread.join(timeout=5.0)
             EnvRegistry.unregister("unit_gpu_vec_f2")
+
+
+def test_env_worker_endpoint_reinstall_concurrent_lock_sync_affinity_and_ray_partial_batch(
+    tmp_path: Path, monkeypatch
+):
+    """A-F1, A-F2, A-F4, A-F5, J-F2, J-F3: EnvWorker endpoint, reinstall deps, concurrent lock, calling-thread affinity, Ray partial batch."""
+    import json
+    import subprocess
+    import threading
+    import zipfile
+
+    from omegaconf import OmegaConf
+
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    # A-F5: Calling SyncEnvPool.reset()/step() WITHOUT start() preserves calling-thread affinity.
+    caller_tid = threading.get_ident()
+    recorded_tids: list[int] = []
+
+    @EnvRegistry.register(
+        "unit_thread_affinity_vec", mode="vector", runtime="venv", force=True
+    )
+    class _ThreadAffinityVec:
+        def __init__(self, num_envs: int = 1, **_kw):
+            self.num_envs = num_envs
+            recorded_tids.append(threading.get_ident())
+
+        def reset(self):
+            recorded_tids.append(threading.get_ident())
+            return {"x": torch.zeros((self.num_envs, 1))}, {}
+
+        def step(self, actions):
+            recorded_tids.append(threading.get_ident())
+            done = torch.zeros(self.num_envs, dtype=torch.bool)
+            return (
+                {"x": torch.as_tensor(actions)},
+                torch.ones(self.num_envs),
+                done,
+                done,
+                {},
+            )
+
+    try:
+        sync_pool = EnvPool("unit_thread_affinity_vec", num_envs=2).sync()
+        try:
+            sync_pool.reset()
+            sync_pool.step(torch.ones((2, 1)))
+            assert sync_pool._direct_local is True
+            assert recorded_tids == [caller_tid, caller_tid, caller_tid]
+        finally:
+            sync_pool.close()
+
+        # m6: Wrapping an already-started local vector EnvPool preserves _direct_local.
+        prestarted = EnvPool("unit_thread_affinity_vec", num_envs=2)
+        asyncio.run(prestarted.start())
+        sp2 = prestarted.sync()
+        try:
+            assert sp2._direct_local is True
+            recorded_tids.clear()
+            sp2.reset()
+            assert recorded_tids == [caller_tid]
+        finally:
+            sp2.close()
+    finally:
+        EnvRegistry.unregister("unit_thread_affinity_vec")
+
+    # A-F1 & A-F4: EnvWorker._setup_env_and_wrappers with endpoint (and redirected worker_url local_device).
+    @EnvRegistry.register(
+        "unit_ew_served_vec", mode="vector", runtime="venv", force=True
+    )
+    class _ServedVecEnv:
+        def __init__(self, num_envs: int = 1, **_kw):
+            self.num_envs = num_envs
+            self._dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+
+        def reset(self):
+            return {"obs": torch.ones((self.num_envs, 2), device=self._dev)}, {}
+
+        def step(self, actions):
+            done = torch.zeros(self.num_envs, dtype=torch.bool, device=self._dev)
+            return (
+                {"obs": torch.ones((self.num_envs, 2), device=self._dev) * 2.0},
+                torch.ones(self.num_envs, device=self._dev),
+                done,
+                done,
+                {},
+            )
+
+    srv_ready = threading.Event()
+    srv_stop = threading.Event()
+    srv_port_box: list[int] = []
+
+    def _serve_vec() -> None:
+        async def _run_srv() -> None:
+            if torch.cuda.is_available():
+                torch.cuda.set_device(0)
+            # Advertise localhost while client connects via 127.0.0.1 to trigger A-F4 redirect path.
+            srv = EnvServer(
+                EnvPool("unit_ew_served_vec", num_envs=1),
+                host="127.0.0.1",
+                port=0,
+            )
+            async with srv:
+                srv._advertise_url = f"http://localhost:{srv.port}"
+                srv_port_box.append(srv.port)
+                srv_ready.set()
+                while not srv_stop.is_set():
+                    await asyncio.sleep(0.05)
+
+        asyncio.run(_run_srv())
+
+    t_srv = threading.Thread(target=_serve_vec, daemon=True)
+    t_srv.start()
+    try:
+        assert srv_ready.wait(timeout=10.0)
+        ep = f"http://127.0.0.1:{srv_port_box[0]}"
+
+        # A-F1: EnvWorker._setup_env_and_wrappers must use self.torch_device_type (never self.device_type).
+        mode_cfg = OmegaConf.create(
+            {
+                "env_type": "unit_ew_served_vec",
+                "total_num_envs": 1,
+                "endpoint": ep,
+                "video_cfg": {"save_video": False},
+            }
+        )
+        from rlinf.scheduler.hardware import AcceleratorType
+
+        worker = object.__new__(EnvWorker)
+        worker.cfg = OmegaConf.create({"env": {"train": mode_cfg}})
+        worker.stage_num = 1
+        worker._worker_info = None
+        worker._rank = 0
+        worker._accelerator_type = (
+            AcceleratorType.NV_GPU
+            if torch.cuda.is_available()
+            else AcceleratorType.NO_ACCEL
+        )
+        worker.torch_platform = torch.cuda if torch.cuda.is_available() else None
+        worker.torch_device_type = "cuda" if torch.cuda.is_available() else "cpu"
+        assignment = EnvLayout(mode_cfg, 1, "env.train").assign(0)
+        envs = worker._setup_env_and_wrappers(
+            assignment, mode_cfg=mode_cfg, num_envs_per_stage=1, insert_delay=False
+        )
+        try:
+            obs, _ = envs[0].reset()
+            assert obs["obs"].shape == (1, 2)
+        finally:
+            envs[0].close()
+
+        # A-F4: Redirected session client (127.0.0.1 -> localhost) preserves local_device="cuda:1".
+        if torch.cuda.is_available() and torch.cuda.device_count() >= 2:
+
+            async def _check_redirect_device() -> None:
+                async with EnvPool(
+                    "unit_ew_served_vec",
+                    num_envs=1,
+                    endpoint=ep,
+                    local_device="cuda:1",
+                ) as cli:
+                    sess = await cli.acquire()
+                    try:
+                        step_res = await sess.reset()
+                        assert step_res.observation[0]["obs"].device == torch.device(
+                            "cuda:1"
+                        )
+                    finally:
+                        await sess.close()
+
+            asyncio.run(_check_redirect_device())
+    finally:
+        srv_stop.set()
+        t_srv.join(timeout=5.0)
+        EnvRegistry.unregister("unit_ew_served_vec")
+
+    # A-F2 & J-F3: Reinstall with Python deps succeeds AND concurrent failed install never deletes a successful one.
+    whl_path = tmp_path / "rlinf_reinstall_demo-0.1.0-py3-none-any.whl"
+    with zipfile.ZipFile(whl_path, "w") as zf:
+        zf.writestr("rlinf_reinstall_demo.py", "VAL = 42\n")
+        zf.writestr(
+            "rlinf_reinstall_demo-0.1.0.dist-info/METADATA",
+            "Metadata-Version: 2.1\nName: rlinf-reinstall-demo\nVersion: 0.1.0\n",
+        )
+        zf.writestr(
+            "rlinf_reinstall_demo-0.1.0.dist-info/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        zf.writestr("rlinf_reinstall_demo-0.1.0.dist-info/RECORD", "")
+
+    good_src = tmp_path / "reinstall_good"
+    good_src.mkdir()
+    (good_src / "manifest.yaml").write_text(
+        f"name: unit_reinstall_demo\nmode: session\nruntime: venv\ndeps:\n  - {whl_path}\nverify_import: rlinf_reinstall_demo\n",
+        encoding="utf-8",
+    )
+    bad_src = tmp_path / "reinstall_bad"
+    bad_src.mkdir()
+    (bad_src / "manifest.yaml").write_text(
+        "name: unit_reinstall_demo\nmode: session\nruntime: venv\nverify_import: missing_mod_concurrent_999\n",
+        encoding="utf-8",
+    )
+
+    inst_dir = tmp_path / "reinstall_slots"
+    installer = EnvInstaller(env_dir=inst_dir)
+    plan1 = installer.resolve_plan(str(good_src), runtime="venv")
+    rec1, rep1 = installer.install(plan1, verify=True)
+    assert rep1 is not None and rep1.passed
+    # A-F2: Re-installing with deps into existing slot succeeds without uv venv exit code 2.
+    rec2, rep2 = installer.install(plan1, verify=True)
+    assert rep2 is not None and rep2.passed
+    assert Path(rec2.slot_dir).is_dir()
+
+    # J-F3: Concurrent failing install vs successful install serialized by per-env flock; good install survives.
+    env_vars = dict(os.environ, _RLINF_ENV_DELEGATED="1")
+    p_bad = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "rlinf.cli",
+            "env",
+            "install",
+            str(bad_src),
+            "--runtime",
+            "venv",
+            "--dir",
+            str(inst_dir),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env_vars,
+    )
+    p_good = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "rlinf.cli",
+            "env",
+            "install",
+            str(good_src),
+            "--runtime",
+            "venv",
+            "--dir",
+            str(inst_dir),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env_vars,
+    )
+    _, _ = p_bad.communicate(timeout=45)
+    _, _ = p_good.communicate(timeout=45)
+    assert p_bad.returncode == 1
+    assert p_good.returncode == 0
+    # Whether bad ran before or after good, good's slot & registry entry MUST remain intact.
+    assert (inst_dir / "envs" / "unit_reinstall_demo" / "bin" / "python").is_file()
+    reg_data = json.loads((inst_dir / "registry.json").read_text(encoding="utf-8"))
+    assert "unit_reinstall_demo" in (reg_data.get("envs") or {})
+
+    # J-F2, M2 & M3: Partial batch on Ray-backed server, remote reset(batch_size=k)->step(), and ndarray batch validation.
+    import numpy as np
+
+    from rlinf.envs.runtime.ray_pool import DistributedEnvPoolBackend
+    from rlinf.scheduler import Cluster, NodePlacementStrategy
+
+    with pytest.raises(ValueError, match="leading batch dimension"):
+        DistributedEnvPoolBackend._slice_shard_actions(
+            np.ones((5, 2), dtype=np.float32), 1, [4]
+        )
+
+    async def _check_ray_partial_batch() -> None:
+        cluster = Cluster(num_nodes=1)
+        ray_pool = EnvPool(
+            "python_sandbox",
+            num_envs=4,
+            runtime="venv",
+            dir=tmp_path / "ray_j2_dir",
+            scratch_dir=tmp_path / "ray_j2_scratch",
+            cluster=cluster,
+            placement=NodePlacementStrategy([0, 0]),
+            warm_size=0,
+        )
+        server = EnvServer(ray_pool, host="127.0.0.1", port=0)
+        async with server:
+            # J-F2: num_envs=2 remote client on 4-slot Ray server.
+            async with EnvPool(
+                "python_sandbox", num_envs=2, endpoint=server.url
+            ) as remote:
+                resets = await remote.reset()
+                assert len(resets) == 2
+                steps = await remote.step(
+                    [{"cmd": "echo ray_a"}, {"cmd": "echo ray_b"}]
+                )
+                assert len(steps) == 2
+                assert "ray_a" in steps[0].observation["stdout"]
+                assert "ray_b" in steps[1].observation["stdout"]
+
+            # M2: num_envs=4 remote client calling reset(batch_size=2) or step(batch_size=2) preserves batch_size.
+            async with EnvPool(
+                "python_sandbox", num_envs=4, endpoint=server.url
+            ) as remote4:
+                resets2 = await remote4.reset(
+                    batch_size=2, tasks=[{"id": "partial-task"}]
+                )
+                assert len(resets2) == 2
+                steps2 = await remote4.step(
+                    [{"cmd": "echo m2_a"}, {"cmd": "echo m2_b"}]
+                )
+                assert len(steps2) == 2
+
+            async with EnvPool(
+                "python_sandbox", num_envs=4, endpoint=server.url
+            ) as remote4_step_first:
+                s1 = await remote4_step_first.step(
+                    [{"cmd": "echo s1_a"}, {"cmd": "echo s1_b"}], batch_size=2
+                )
+                assert len(s1) == 2
+                s2 = await remote4_step_first.step(
+                    [{"cmd": "echo s2_a"}, {"cmd": "echo s2_b"}]
+                )
+                assert len(s2) == 2
+
+    asyncio.run(_check_ray_partial_batch())

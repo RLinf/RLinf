@@ -1248,6 +1248,7 @@ class HTTPClient:
         self._negotiated_transport: str | None = (
             None if transport == "auto" else transport
         )
+        self._json_tagged: bool | None = None
         self._codec = codec or BinaryFrameCodec()
         self._timeout_s = timeout_s
         self._send_ring = StagingRingBuffer(staging_ring_bytes)
@@ -1511,6 +1512,23 @@ class HTTPClient:
                         raise RuntimeError("HTTPClient has been closed.")
                     if self._ws_stream is None:
                         await self._open_ws_stream()
+            elif (
+                self._negotiated_transport == "http-json" and self._json_tagged is None
+            ):
+                async with self._negotiate_lock:
+                    if self._closed:
+                        raise RuntimeError("HTTPClient has been closed.")
+                    if self._json_tagged is None:
+                        session = await self._ensure_session()
+                        try:
+                            async with session.get(
+                                f"{self._base_url}{HTTPServer.TRANSPORT_INFO_PATH}"
+                            ) as resp:
+                                self._json_tagged = resp.status == 200
+                        except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+                            raise TransportError(
+                                f"Failed to reach {self._base_url} during transport probe: {exc}"
+                            ) from exc
             return self._negotiated_transport
 
         async with self._negotiate_lock:
@@ -1544,6 +1562,7 @@ class HTTPClient:
                         return "http-frame"
                     # Server is reachable over HTTP but does not implement RLinf
                     # transport negotiation (e.g. 404/405/501): latch plain JSON.
+                    self._json_tagged = False
                     self._negotiated_transport = "http-json"
                     return "http-json"
             except (aiohttp.ClientError, TimeoutError, OSError) as exc:
@@ -1669,11 +1688,15 @@ class HTTPClient:
         if mode == "http-json":
             session = await self._ensure_session()
             url = f"{self._base_url}{path}"
-            json_body = HTTPServer.to_json_compatible(payload, tag_bytes=True)
+            tagged = bool(self._json_tagged)
+            json_body = HTTPServer.to_json_compatible(
+                payload, tag_bytes=tagged, tag_tensors=tagged
+            )
+            headers = {HTTPServer.JSON_TAGGED_HEADER: "1"} if tagged else None
             async with session.post(
                 url,
                 json=json_body,
-                headers={HTTPServer.JSON_TAGGED_HEADER: "1"},
+                headers=headers,
                 timeout=self._call_timeout(timeout_s),
             ) as resp:
                 if resp.status >= 400:

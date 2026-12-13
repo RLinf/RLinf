@@ -22,6 +22,7 @@ variables. Designed to plug directly into the unified ``rlinf`` CLI.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fcntl
 import json
 import os
@@ -167,7 +168,7 @@ class EnvInstaller:
         )
 
     def _load_target_manifest(self, target: str | Path) -> EnvManifest:
-        candidate = Path(target)
+        candidate = Path(target).expanduser()
         if candidate.is_file():
             if candidate.name == "openenv.yaml":
                 return OpenEnvAdapter.parse_yaml(candidate)
@@ -329,32 +330,156 @@ class EnvInstaller:
             raise
         return target
 
-    def read_registry_entry(self, name: str) -> dict[str, Any] | None:
-        """Return a deep copy of an existing ``registry.json`` entry, or ``None``."""
-        reg = self._store.read()
-        entry = (reg.get("envs") or {}).get(name)
-        return json.loads(json.dumps(entry)) if isinstance(entry, dict) else None
+    @contextlib.contextmanager
+    def _env_lock(self, env_dir: Path, name: str):
+        """Serialize install, verify, and rollback operations per environment name."""
+        lock_dir = env_dir / ".locks"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in name)
+        lock_path = lock_dir / f"{safe_name}.lock"
+        with lock_path.open("a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
-    def rollback_install(
+    def _provision_slot(
+        self, plan: EnvInstallPlan, now: float
+    ) -> tuple[InstalledEnvRecord, Any]:
+        """Build the slot and runtime artifacts at ``plan.slot_dir`` (caller holds lock)."""
+        driver = RuntimeRegistry.get(plan.runtime_name)()
+        if plan.install_venv_deps:
+            uv_bin = shutil.which("uv")
+            if uv_bin is None:
+                raise RuntimeError(
+                    "`uv` is required to install isolated Python venv dependencies."
+                )
+            venv_cmd = [uv_bin, "venv", str(plan.slot_dir)]
+            if plan.manifest.python:
+                venv_cmd.extend(["--python", plan.manifest.python])
+            subprocess.run(venv_cmd, check=True)
+
+            pip_cmd = [
+                uv_bin,
+                "pip",
+                "install",
+                "--python",
+                str(plan.slot_dir / "bin" / "python"),
+            ]
+            if plan.use_mirror:
+                pip_cmd.extend(["--default-index", self.CN_PYPI_MIRROR])
+            pip_cmd.extend(plan.manifest.deps)
+            subprocess.run(pip_cmd, check=True)
+        else:
+            plan.slot_dir.mkdir(parents=True, exist_ok=True)
+
+        artifact = driver.prepare(plan.manifest, plan.env_dir)
+
+        envd_bin: Path | None = None
+        if plan.envd_target is not None:
+            envd_bin = self._maybe_build_local_envd(plan.envd_target)
+
+        record = InstalledEnvRecord(
+            name=plan.manifest.name,
+            runtime=plan.runtime_name,
+            slot_dir=str(plan.slot_dir),
+            manifest=plan.manifest.to_dict(),
+            installed_at=now,
+            envd_binary=str(envd_bin) if envd_bin else None,
+        )
+        return record, artifact
+
+    @staticmethod
+    def _commit_registry_record(
+        env_dir: Path, record: InstalledEnvRecord, artifact: Any
+    ) -> None:
+        store = EnvRegistryStore(env_dir)
+
+        def _apply_record(reg: dict[str, Any]) -> None:
+            reg["envs"][record.name] = {
+                "runtime": record.runtime,
+                "slot_dir": record.slot_dir,
+                "manifest": record.manifest,
+                "installed_at": record.installed_at,
+                "envd_binary": record.envd_binary,
+                "artifact": {
+                    "path": str(artifact.path) if artifact.path else None,
+                    "image": artifact.image,
+                    "python_executable": artifact.python_executable,
+                },
+            }
+
+        store.update(_apply_record)
+
+    def install(
         self,
         plan: EnvInstallPlan,
         *,
-        previous_entry: dict[str, Any] | None = None,
-        remove_slot: bool = False,
-    ) -> None:
-        """Restore ``registry.json`` and optionally remove a newly created slot directory."""
-        store = EnvRegistryStore(plan.env_dir)
+        dry_run: bool = False,
+        verify: bool = True,
+    ) -> tuple[InstalledEnvRecord, VerifyReport | None]:
+        """Run Stage 3 + optional Stage 4 atomically under a per-environment lock.
 
-        def _restore(reg: dict[str, Any]) -> None:
-            envs = reg.setdefault("envs", {})
-            if previous_entry is None:
-                envs.pop(plan.manifest.name, None)
+        An existing slot is moved aside into a backup directory before building
+        the new slot and restored if provisioning or verification fails.
+        ``registry.json`` is updated only after verification succeeds.
+        """
+        now = time.time()
+        if dry_run:
+            return (
+                InstalledEnvRecord(
+                    name=plan.manifest.name,
+                    runtime=plan.runtime_name,
+                    slot_dir=str(plan.slot_dir),
+                    manifest=plan.manifest.to_dict(),
+                    installed_at=now,
+                    envd_binary=str(plan.envd_target) if plan.envd_target else None,
+                ),
+                None,
+            )
+
+        plan.env_dir.mkdir(parents=True, exist_ok=True)
+        plan.slot_dir.parent.mkdir(parents=True, exist_ok=True)
+
+        with self._env_lock(plan.env_dir, plan.manifest.name):
+            backup_dir: Path | None = None
+            if plan.slot_dir.exists():
+                backup_dir = (
+                    plan.slot_dir.parent
+                    / f".backup-{plan.manifest.name}-{uuid.uuid4().hex[:8]}"
+                )
+                os.replace(plan.slot_dir, backup_dir)
+
+            def _restore_slot() -> None:
+                if plan.slot_dir.exists():
+                    shutil.rmtree(plan.slot_dir, ignore_errors=True)
+                if backup_dir is not None and backup_dir.exists():
+                    os.replace(backup_dir, plan.slot_dir)
+
+            try:
+                record, artifact = self._provision_slot(plan, now)
+                report: VerifyReport | None = None
+                if verify:
+                    report = self.verify_sync(
+                        record.name,
+                        runtime=record.runtime,
+                        manifest=plan.manifest,
+                        envd_binary=Path(record.envd_binary)
+                        if record.envd_binary
+                        else None,
+                    )
+                    if not report.passed:
+                        _restore_slot()
+                        return record, report
+                self._commit_registry_record(plan.env_dir, record, artifact)
+            except BaseException:
+                _restore_slot()
+                raise
             else:
-                envs[plan.manifest.name] = previous_entry
-
-        store.update(_restore)
-        if remove_slot and plan.slot_dir.exists():
-            shutil.rmtree(plan.slot_dir, ignore_errors=True)
+                if backup_dir is not None and backup_dir.exists():
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+                return record, report
 
     def execute(
         self,
@@ -363,110 +488,49 @@ class EnvInstaller:
         dry_run: bool = False,
     ) -> InstalledEnvRecord:
         """Stage 3 (Execute): install isolated env slot and update ``registry.json``."""
-        now = time.time()
-        if dry_run:
-            return InstalledEnvRecord(
-                name=plan.manifest.name,
-                runtime=plan.runtime_name,
-                slot_dir=str(plan.slot_dir),
-                manifest=plan.manifest.to_dict(),
-                installed_at=now,
-                envd_binary=str(plan.envd_target) if plan.envd_target else None,
-            )
-
-        plan.env_dir.mkdir(parents=True, exist_ok=True)
-        plan.slot_dir.parent.mkdir(parents=True, exist_ok=True)
-        created_slot = not plan.slot_dir.exists()
-
-        driver = RuntimeRegistry.get(plan.runtime_name)()
-        try:
-            if plan.install_venv_deps:
-                uv_bin = shutil.which("uv")
-                if uv_bin is None:
-                    raise RuntimeError(
-                        "`uv` is required to install isolated Python venv dependencies."
-                    )
-                venv_cmd = [uv_bin, "venv", str(plan.slot_dir)]
-                if plan.manifest.python:
-                    venv_cmd.extend(["--python", plan.manifest.python])
-                subprocess.run(venv_cmd, check=True)
-
-                pip_cmd = [
-                    uv_bin,
-                    "pip",
-                    "install",
-                    "--python",
-                    str(plan.slot_dir / "bin" / "python"),
-                ]
-                if plan.use_mirror:
-                    pip_cmd.extend(["--default-index", self.CN_PYPI_MIRROR])
-                pip_cmd.extend(plan.manifest.deps)
-                subprocess.run(pip_cmd, check=True)
-            else:
-                plan.slot_dir.mkdir(parents=True, exist_ok=True)
-
-            artifact = driver.prepare(plan.manifest, plan.env_dir)
-
-            envd_bin: Path | None = None
-            if plan.envd_target is not None:
-                envd_bin = self._maybe_build_local_envd(plan.envd_target)
-
-            record = InstalledEnvRecord(
-                name=plan.manifest.name,
-                runtime=plan.runtime_name,
-                slot_dir=str(plan.slot_dir),
-                manifest=plan.manifest.to_dict(),
-                installed_at=now,
-                envd_binary=str(envd_bin) if envd_bin else None,
-            )
-            store = EnvRegistryStore(plan.env_dir)
-
-            def _apply_record(reg: dict[str, Any]) -> None:
-                reg["envs"][record.name] = {
-                    "runtime": record.runtime,
-                    "slot_dir": record.slot_dir,
-                    "manifest": record.manifest,
-                    "installed_at": record.installed_at,
-                    "envd_binary": record.envd_binary,
-                    "artifact": {
-                        "path": str(artifact.path) if artifact.path else None,
-                        "image": artifact.image,
-                        "python_executable": artifact.python_executable,
-                    },
-                }
-
-            store.update(_apply_record)
-            return record
-        except BaseException:
-            if created_slot:
-                shutil.rmtree(plan.slot_dir, ignore_errors=True)
-            raise
+        record, _ = self.install(plan, dry_run=dry_run, verify=False)
+        return record
 
     async def verify(
         self,
         name: str,
         *,
         runtime: str | None = None,
+        manifest: EnvManifest | None = None,
+        envd_binary: Path | None = None,
     ) -> VerifyReport:
         """Stage 4 (Verify): run a live smoke check on an installed environment."""
         start = time.monotonic()
         reg = self._store.read()
         entry = (reg.get("envs") or {}).get(name)
-        manifest = EnvRegistry.get(name, env_dir=self.env_dir)
+        resolved_manifest = (
+            manifest
+            if manifest is not None
+            else EnvRegistry.get(name, env_dir=self.env_dir)
+        )
         chosen_runtime = runtime or (entry["runtime"] if entry else None)
-        driver_cls = RuntimeRegistry.resolve(manifest, override=chosen_runtime)
+        driver_cls = RuntimeRegistry.resolve(resolved_manifest, override=chosen_runtime)
         driver = driver_cls()
 
         envd_path = (
-            Path(entry["envd_binary"]) if entry and entry.get("envd_binary") else None
+            envd_binary
+            if manifest is not None
+            else (
+                envd_binary
+                or (
+                    Path(entry["envd_binary"])
+                    if entry and entry.get("envd_binary")
+                    else None
+                )
+            )
         )
         lease = LeaseSpec(
             lease_id=f"verify-{name}-{uuid.uuid4().hex[:8]}",
-            resources=manifest.resources,
+            resources=resolved_manifest.resources,
             env_dir=self.env_dir,
             envd_binary=envd_path,
         )
-        inst = await driver.spawn(manifest, lease)
+        inst = await driver.spawn(resolved_manifest, lease)
         try:
             healthy = await inst.health()
             if not healthy:
@@ -477,13 +541,13 @@ class EnvInstaller:
                     detail="instance health() returned False",
                     duration_s=time.monotonic() - start,
                 )
-            if manifest.verify_import:
+            if resolved_manifest.verify_import:
                 res = await inst.exec(
                     [
                         "python3",
                         "-c",
                         "import importlib, sys; importlib.import_module(sys.argv[1])",
-                        manifest.verify_import,
+                        resolved_manifest.verify_import,
                     ],
                     timeout_s=15.0,
                 )
@@ -510,9 +574,18 @@ class EnvInstaller:
         name: str,
         *,
         runtime: str | None = None,
+        manifest: EnvManifest | None = None,
+        envd_binary: Path | None = None,
     ) -> VerifyReport:
         """Synchronous convenience wrapper around :meth:`verify`."""
-        return asyncio.run(self.verify(name, runtime=runtime))
+        return asyncio.run(
+            self.verify(
+                name,
+                runtime=runtime,
+                manifest=manifest,
+                envd_binary=envd_binary,
+            )
+        )
 
     def render_doctor(self, name: str | None = None) -> str:
         """Format a human-readable host and environment diagnostic report."""

@@ -164,55 +164,58 @@ class EnvServeConfig:
                     else:
                         os.environ[k] = prev
 
-    @staticmethod
-    def _is_rank_or_range_token(token: str) -> bool:
-        """Return True if ``token`` is a hardware rank (``0``) or range (``0-3``)."""
-        if token.isdigit():
-            return True
-        if "-" in token:
-            lo_s, hi_s = token.split("-", 1)
-            return lo_s.strip().isdigit() and hi_s.strip().isdigit()
-        return False
-
     @classmethod
     def _infer_placement_world_size(cls, spec: Any) -> int | None:
-        """Infer worker count from a static ``component_placement`` entry."""
+        """Infer worker count from a static ``component_placement`` entry.
+
+        Uses the scheduler's :func:`parse_rank_config` parser and matches
+        :meth:`ComponentPlacement._parse_rank_map` (``resource_ranks:process_ranks``
+        and dict ``{"node_group": ..., "placement": ...}`` forms).
+        """
         if spec is None:
             return None
+        if isinstance(spec, dict):
+            spec = spec.get("placement")
+            if spec is None:
+                return None
         if isinstance(spec, int):
             return 1
         text = str(spec).strip()
         if not text or text.lower() == "all":
             return None
+
+        from rlinf.scheduler.cluster import parse_rank_config
+
         total = 0
         for raw_token in text.split(","):
             token = raw_token.strip()
             if not token:
                 continue
             parts = [p.strip() for p in token.split(":")]
-            # Strip an optional leading non-numeric node-group label (e.g. "group:0-3:2").
-            if len(parts) >= 2 and not cls._is_rank_or_range_token(parts[0]):
-                parts = parts[1:]
-            if len(parts) == 1:
-                range_part, mult = parts[0], 1
-            elif len(parts) == 2 and parts[1].isdigit():
-                range_part, mult = parts[0], int(parts[1])
-                if mult <= 0:
-                    return None
-            else:
+            if not (1 <= len(parts) <= 2):
                 return None
-            if "-" in range_part:
-                lo_s, hi_s = range_part.split("-", 1)
-                if not (lo_s.strip().isdigit() and hi_s.strip().isdigit()):
+            if len(parts) == 2:
+                process_str = parts[1]
+                if not process_str or process_str.lower() == "all":
                     return None
-                lo, hi = int(lo_s.strip()), int(hi_s.strip())
-                if hi < lo:
+                try:
+                    process_ranks = parse_rank_config(process_str)
+                except (AssertionError, ValueError):
                     return None
-                total += (hi - lo + 1) * mult
-            elif range_part.isdigit():
-                total += mult
+                if not process_ranks:
+                    return None
+                total += len(process_ranks)
             else:
-                return None
+                resource_str = parts[0]
+                if not resource_str or resource_str.lower() == "all":
+                    return None
+                try:
+                    resource_ranks = parse_rank_config(resource_str)
+                except (AssertionError, ValueError):
+                    return None
+                if not resource_ranks:
+                    return None
+                total += len(resource_ranks)
         return total if total > 0 else None
 
     @classmethod

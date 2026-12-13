@@ -396,6 +396,7 @@ class EnvPool:
         self._active_sessions: dict[str, EnvSession] = {}
         self._batch_sessions: list[EnvSession] = []
         self._remote_batch_active = False
+        self._remote_batch_size: int | None = None
         self._permit_cond: asyncio.Condition | None = None
         self._available_permits: int = num_envs
         self._warming_count: int = 0
@@ -658,6 +659,7 @@ class EnvPool:
                     env_cfg=self.env_cfg,
                     warm_size=self.warm_size,
                     envd_binary=self._envd_binary,
+                    is_vector=(self._manifest.mode == "vector"),
                 )
                 await backend.start()
                 self._ray_backend = backend
@@ -1116,6 +1118,7 @@ class EnvPool:
                 worker_url,
                 transport=self._transport,
                 codec=self._codec,
+                local_device=self._local_device,
             )
         )
         owns_client = client is not self._http_client
@@ -1249,22 +1252,24 @@ class EnvPool:
         await self.start()
         self._paused = False
         if self._http_client is not None:
+            requested_batch = self.num_envs if batch_size is None else int(batch_size)
             self._remote_batch_active = True
             raw = await self._http_client.post_frame(
                 "/reset",
                 {
                     "client_id": self._client_id,
                     "batch": True,
-                    "num_envs": self.num_envs
-                    if batch_size is None
-                    else int(batch_size),
+                    "num_envs": requested_batch,
                     "seed": seed,
                     "tasks": list(tasks) if tasks is not None else None,
                 },
             )
+            self._remote_batch_size = requested_batch
             return self._wire_to_batch_result(raw)
         if self._ray_backend is not None:
-            return await self._ray_backend.reset(seed=seed, tasks=tasks)
+            return await self._ray_backend.reset(
+                seed=seed, tasks=tasks, batch_size=batch_size
+            )
         if self._vec_env is not None:
             if batch_size is not None and int(batch_size) != self.num_envs:
                 raise ValueError(
@@ -1307,21 +1312,29 @@ class EnvPool:
         await self.start()
         self._paused = False
         if self._http_client is not None:
+            effective_batch = (
+                int(batch_size)
+                if batch_size is not None
+                else (
+                    self._remote_batch_size
+                    if self._remote_batch_size is not None
+                    else self.num_envs
+                )
+            )
             self._remote_batch_active = True
             raw = await self._http_client.post_frame(
                 "/step",
                 {
                     "client_id": self._client_id,
                     "batch": True,
-                    "num_envs": self.num_envs
-                    if batch_size is None
-                    else int(batch_size),
+                    "num_envs": effective_batch,
                     "actions": actions,
                 },
             )
+            self._remote_batch_size = effective_batch
             return self._wire_to_batch_result(raw)
         if self._ray_backend is not None:
-            return await self._ray_backend.step(actions)
+            return await self._ray_backend.step(actions, batch_size=batch_size)
         if self._vec_env is not None:
             if batch_size is not None and int(batch_size) != self.num_envs:
                 raise ValueError(
@@ -1542,6 +1555,7 @@ class EnvPool:
 
     async def release_batch_sessions(self) -> int:
         """Close and release all batch sessions allocated by batch ``reset()``."""
+        self._remote_batch_size = None
         if self._ray_backend is not None:
             return await self._ray_backend.release_batch_sessions()
         released = 0
@@ -1689,7 +1703,7 @@ class SyncEnvPool:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._is_start = True
-        self._direct_local = False
+        self._direct_local = bool(pool._started and pool._vec_env is not None)
 
     @property
     def env(self) -> Any:
@@ -1746,6 +1760,8 @@ class SyncEnvPool:
 
     @is_start.setter
     def is_start(self, value: bool) -> None:
+        if not self._pool._started:
+            self.start()
         self._is_start = bool(value)
         if self._direct_local and self._pool._vec_env is not None:
             setattr(self._pool._vec_env, "is_start", self._is_start)
@@ -1759,6 +1775,8 @@ class SyncEnvPool:
         tasks: Sequence[dict[str, Any]] | None = None,
         **kwargs: Any,
     ) -> Any:
+        if not self._pool._started:
+            self.start()
         if self._direct_local and self._pool._vec_env is not None:
             self._pool._paused = False
             if seed is not None:
@@ -1767,18 +1785,24 @@ class SyncEnvPool:
         return self._run(self._pool.reset(seed=seed, tasks=tasks))
 
     def step(self, actions: Any) -> Any:
+        if not self._pool._started:
+            self.start()
         if self._direct_local and self._pool._vec_env is not None:
             self._pool._paused = False
             return self._pool._vec_env.step(actions)
         return self._run(self._pool.step(actions))
 
     def chunk_step(self, chunk_actions: Any) -> Any:
+        if not self._pool._started:
+            self.start()
         if self._direct_local and self._pool._vec_env is not None:
             self._pool._paused = False
             return self._pool._run_local_vec_chunk_step(chunk_actions)
         return self._run(self._pool.chunk_step(chunk_actions))
 
     def update_reset_state_ids(self) -> None:
+        if not self._pool._started:
+            self.start()
         if self._direct_local and self._pool._vec_env is not None:
             fn = getattr(self._pool._vec_env, "update_reset_state_ids", None)
             if callable(fn):
@@ -1787,6 +1811,8 @@ class SyncEnvPool:
         self._run(self._pool.update_reset_state_ids())
 
     def pause(self) -> None:
+        if not self._pool._started:
+            self.start()
         if self._direct_local and self._pool._vec_env is not None:
             if self._pool._paused:
                 return
@@ -1798,6 +1824,8 @@ class SyncEnvPool:
         self._run(self._pool.pause())
 
     def resume(self) -> None:
+        if not self._pool._started:
+            self.start()
         if self._direct_local and self._pool._vec_env is not None:
             if not self._pool._paused:
                 return

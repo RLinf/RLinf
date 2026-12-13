@@ -186,13 +186,14 @@ class EnvPoolWorker(Worker):
         self,
         seed: int | None = None,
         tasks: list[dict[str, Any]] | None = None,
+        batch_size: int | None = None,
     ) -> Any:
-        """Reset all lanes on this shard."""
-        return await self._pool.reset(seed=seed, tasks=tasks)
+        """Reset up to ``batch_size`` lanes on this shard."""
+        return await self._pool.reset(seed=seed, tasks=tasks, batch_size=batch_size)
 
-    async def batch_step(self, actions: Any) -> Any:
-        """Step all lanes on this shard."""
-        return await self._pool.step(actions)
+    async def batch_step(self, actions: Any, batch_size: int | None = None) -> Any:
+        """Step ``batch_size`` active lanes on this shard."""
+        return await self._pool.step(actions, batch_size=batch_size)
 
     async def batch_chunk_step(self, chunk_actions: Any) -> Any:
         """Execute a multi-step action chunk on this shard."""
@@ -387,10 +388,7 @@ class DistributedEnvPoolBackend:
     def _slice_shard_actions(
         actions: Any, world_size: int, shard_sizes: list[int]
     ) -> list[Any]:
-        if world_size == 1:
-            return [actions]
-        if isinstance(actions, torch.Tensor):
-            return list(torch.split(actions, shard_sizes, dim=0))
+        expected_total = sum(shard_sizes)
         if isinstance(actions, dict):
             per_key = {
                 k: DistributedEnvPoolBackend._slice_shard_actions(
@@ -399,6 +397,30 @@ class DistributedEnvPoolBackend:
                 for k, v in actions.items()
             }
             return [{k: per_key[k][r] for k in actions} for r in range(world_size)]
+        if isinstance(actions, torch.Tensor):
+            if actions.ndim == 0 or int(actions.shape[0]) != expected_total:
+                raise ValueError(
+                    f"Expected leading batch dimension {expected_total} for actions "
+                    f"tensor, got shape {tuple(actions.shape)}."
+                )
+            if world_size == 1:
+                return [actions]
+            return list(torch.split(actions, shard_sizes, dim=0))
+        if isinstance(actions, np.ndarray):
+            if actions.ndim == 0 or int(actions.shape[0]) != expected_total:
+                raise ValueError(
+                    f"Expected leading batch dimension {expected_total} for actions "
+                    f"ndarray, got shape {actions.shape}."
+                )
+        elif isinstance(actions, Sequence) and not isinstance(
+            actions, (str, bytes, bytearray)
+        ):
+            if len(actions) != expected_total:
+                raise ValueError(
+                    f"Expected {expected_total} actions for batch step, got {len(actions)}."
+                )
+        if world_size == 1:
+            return [actions]
         slices: list[Any] = []
         pos = 0
         for size in shard_sizes:
@@ -420,9 +442,11 @@ class DistributedEnvPoolBackend:
         warm_size: int = 0,
         envd_binary: Path | None = None,
         group_name: str | None = None,
+        is_vector: bool = False,
     ) -> None:
         self.env_name = env_name
         self.num_envs = num_envs
+        self._is_vector = is_vector
         self._cluster = cluster
         self._placement = placement
         self._runtime = runtime
@@ -438,6 +462,7 @@ class DistributedEnvPoolBackend:
         self._shard_active: list[int] = []
         self._shard_sizes: list[int] = []
         self._active_ranks: list[int] = []
+        self._batch_shard_sizes: list[int] | None = None
         self._permit_cond: asyncio.Condition | None = None
         self._started = False
 
@@ -736,48 +761,127 @@ class DistributedEnvPoolBackend:
                 cond.notify_all()
             raise
 
+    def _compute_batch_shard_sizes(self, batch_size: int | None) -> list[int]:
+        """Distribute ``batch_size`` across active shards within each shard's capacity."""
+        capacities = [self._shard_sizes[r] for r in self._active_ranks]
+        if batch_size is None:
+            return capacities
+        target = int(batch_size)
+        if self._is_vector:
+            if target != self.num_envs:
+                raise ValueError(
+                    f"Expected batch_size={self.num_envs} for vector distributed EnvPool "
+                    f"{self.env_name!r}, got {target}."
+                )
+            return capacities
+        if target <= 0 or target > self.num_envs:
+            raise ValueError(
+                f"Expected 1 <= batch_size <= {self.num_envs} for distributed EnvPool "
+                f"{self.env_name!r}, got {target}."
+            )
+        remaining = target
+        assigned: list[int] = []
+        for cap in capacities:
+            take = min(cap, remaining)
+            assigned.append(take)
+            remaining -= take
+        return assigned
+
     async def reset(
         self,
         *,
         seed: int | None = None,
         tasks: Sequence[dict[str, Any]] | None = None,
+        batch_size: int | None = None,
     ) -> Any:
-        """Reset all worker shards in parallel and merge their outputs."""
+        """Reset ``batch_size`` (default all) lanes across worker shards and merge outputs."""
         await self.start()
         assert self._group is not None
-        active_sizes = [self._shard_sizes[r] for r in self._active_ranks]
-        task_slices = (
-            self._slice_shard_actions(
-                list(tasks), len(self._active_ranks), active_sizes
-            )
-            if tasks is not None
-            else [None] * len(self._active_ranks)
-        )
-        works = []
+        target_sizes = self._compute_batch_shard_sizes(batch_size)
+        nonzero_pairs = [
+            (rank, size)
+            for rank, size in zip(self._active_ranks, target_sizes)
+            if size > 0
+        ]
+        zero_ranks = [
+            rank for rank, size in zip(self._active_ranks, target_sizes) if size == 0
+        ]
+        nonzero_ranks = [rank for rank, _ in nonzero_pairs]
+        nonzero_sizes = [size for _, size in nonzero_pairs]
+        tasks_list = list(tasks) if tasks is not None else None
+        release_works = [
+            self._group.execute_on(rank).release_batch_sessions_shard()
+            for rank in zero_ranks
+        ]
+        reset_works = []
         offset = 0
-        for rank, size, rank_tasks in zip(
-            self._active_ranks, active_sizes, task_slices
-        ):
+        for rank, size in zip(nonzero_ranks, nonzero_sizes):
             r_seed = None if seed is None else seed + offset
-            works.append(self._group.execute_on(rank).batch_reset(r_seed, rank_tasks))
+            rank_tasks = (
+                tasks_list[offset : offset + size] if tasks_list is not None else None
+            )
+            reset_works.append(
+                self._group.execute_on(rank).batch_reset(
+                    r_seed, rank_tasks, batch_size=size
+                )
+            )
             offset += size
-        outputs = [(await w.async_wait())[0] for w in works]
-        return self._merge_shard_outputs(outputs, shard_sizes=active_sizes)
+        for w in release_works:
+            await w.async_wait()
+        outputs = [(await w.async_wait())[0] for w in reset_works]
+        self._batch_shard_sizes = target_sizes
+        return self._merge_shard_outputs(outputs, shard_sizes=nonzero_sizes)
 
-    async def step(self, actions: Any) -> Any:
-        """Slice ``actions`` across worker shards, step in parallel, and merge."""
+    async def step(self, actions: Any, *, batch_size: int | None = None) -> Any:
+        """Slice ``actions`` across active batch shards, step in parallel, and merge."""
         await self.start()
         assert self._group is not None
-        active_sizes = [self._shard_sizes[r] for r in self._active_ranks]
+        if self._is_vector:
+            if batch_size is not None and int(batch_size) != self.num_envs:
+                raise ValueError(
+                    f"Expected batch_size={self.num_envs} for vector distributed EnvPool "
+                    f"{self.env_name!r}, got {batch_size}."
+                )
+            active_sizes = [self._shard_sizes[r] for r in self._active_ranks]
+            action_slices = self._slice_shard_actions(
+                actions, len(self._active_ranks), active_sizes
+            )
+            works = [
+                self._group.execute_on(rank).batch_step(rank_actions, batch_size=size)
+                for rank, size, rank_actions in zip(
+                    self._active_ranks, active_sizes, action_slices
+                )
+            ]
+            outputs = [(await w.async_wait())[0] for w in works]
+            return self._merge_shard_outputs(outputs, shard_sizes=active_sizes)
+
+        if self._batch_shard_sizes is None:
+            await self.reset(batch_size=batch_size)
+        assert self._batch_shard_sizes is not None
+        expected_batch = sum(self._batch_shard_sizes)
+        if batch_size is not None and int(batch_size) != expected_batch:
+            raise ValueError(
+                f"Expected batch_size={expected_batch} for active batch in "
+                f"distributed EnvPool {self.env_name!r}, got {batch_size}."
+            )
+        nonzero_pairs = [
+            (rank, size)
+            for rank, size in zip(self._active_ranks, self._batch_shard_sizes)
+            if size > 0
+        ]
+        nonzero_ranks = [rank for rank, _ in nonzero_pairs]
+        nonzero_sizes = [size for _, size in nonzero_pairs]
         action_slices = self._slice_shard_actions(
-            actions, len(self._active_ranks), active_sizes
+            actions, len(nonzero_ranks), nonzero_sizes
         )
         works = [
-            self._group.execute_on(rank).batch_step(rank_actions)
-            for rank, rank_actions in zip(self._active_ranks, action_slices)
+            self._group.execute_on(rank).batch_step(rank_actions, batch_size=size)
+            for rank, size, rank_actions in zip(
+                nonzero_ranks, nonzero_sizes, action_slices
+            )
         ]
         outputs = [(await w.async_wait())[0] for w in works]
-        return self._merge_shard_outputs(outputs, shard_sizes=active_sizes)
+        return self._merge_shard_outputs(outputs, shard_sizes=nonzero_sizes)
 
     async def chunk_step(self, chunk_actions: Any) -> Any:
         """Slice ``chunk_actions`` across worker shards, step in parallel, and merge."""
@@ -850,6 +954,7 @@ class DistributedEnvPoolBackend:
 
     async def release_batch_sessions(self) -> int:
         """Release all batch sessions allocated across worker shards."""
+        self._batch_shard_sizes = None
         if self._group is None:
             return 0
         counts = await self._group.release_batch_sessions_shard().async_wait()

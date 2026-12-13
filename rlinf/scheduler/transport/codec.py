@@ -597,11 +597,15 @@ class BinaryFrameCodec:
             if not strict and isinstance(obj, (bytearray, memoryview)):
                 raw = bytes(obj)
                 return raw
-            if (
-                obj_type is dict
-                or obj_type is OrderedDict
-                or (not strict and isinstance(obj, dict))
-            ):
+            if obj_type is OrderedDict:
+                node: dict[str, Any] = {
+                    marker_key: "odict",
+                    "items": [[_transform(k), _transform(v)] for k, v in obj.items()],
+                }
+                if obj.__dict__:
+                    node["attrs"] = _transform(obj.__dict__)
+                return node
+            if obj_type is dict or (not strict and isinstance(obj, dict)):
                 if marker_key in obj:
                     raise ValueError(
                         f"Reserved wire marker key {marker_key!r} cannot appear in user dicts."
@@ -941,6 +945,13 @@ class BinaryFrameCodec:
                     return self.wire_name_to_dtype(str(obj["v"]))
                 if kind == "bigint":
                     return int(obj["v"])
+                if kind == "odict":
+                    od = OrderedDict(
+                        (_reconstruct(k), _reconstruct(v)) for k, v in obj["items"]
+                    )
+                    if "attrs" in obj:
+                        od.__dict__.update(_reconstruct(obj["attrs"]))
+                    return od
                 if kind == "dataclass":
                     wire_name = str(obj["type"])
                     dc_cls = self._resolve_dataclass_type(wire_name)
@@ -1177,10 +1188,13 @@ class BinaryFrameCodec:
                     "u8": True,
                 }
             if obj_type is OrderedDict:
-                return {
+                od_node: dict[str, Any] = {
                     marker_key: "odict",
                     "items": [[_split(k), _split(v)] for k, v in obj.items()],
                 }
+                if obj.__dict__:
+                    od_node["attrs"] = _split(obj.__dict__)
+                return od_node
             if obj_type is dict:
                 if all(_is_scalar_key(k) for k in obj.keys()):
                     out: dict[Any, Any] = {}
@@ -1292,9 +1306,12 @@ class BinaryFrameCodec:
                 if tag == "kv_dict":
                     return {_restore(k): _restore(v) for k, v in obj["items"]}
                 if tag == "odict":
-                    return OrderedDict(
+                    od = OrderedDict(
                         (_restore(k), _restore(v)) for k, v in obj["items"]
                     )
+                    if "attrs" in obj:
+                        od.__dict__.update(_restore(obj["attrs"]))
+                    return od
                 if tag == "dc":
                     dc_cls = self._resolve_dataclass_type(str(obj["n"]))
                     if dc_cls is None:
