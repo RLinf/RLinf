@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import os
+from importlib import import_module
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 import ray
@@ -64,6 +66,43 @@ class RoboLabProcess:
             self.close()
             raise
 
+    def _prepare_scene_and_extensions(
+        self, settings: dict, env_options: dict
+    ) -> tuple[Any, dict[str, type]]:
+        extensions = settings.get("extensions", {})
+        native_steps = settings.get("native_episode_steps")
+        if not extensions and native_steps is None:
+            return self.task, {}
+
+        from robolab.core.environments.config import parse_env_cfg
+
+        # Match the defaults create_env passes when given a task name.
+        env_cfg = parse_env_cfg(
+            self.task,
+            **env_options,
+            env_spacing=None,
+            eye=None,
+            lookat=None,
+            use_fabric=True,
+        )
+        classes = {}
+        for name, path in extensions.items():
+            module, cls_name = path.split(":")
+            cls = getattr(import_module(module), cls_name)
+            if not callable(cls):
+                raise TypeError(
+                    f"Expected a callable extension at {path}, found {cls!r}"
+                )
+            if (configure := getattr(cls, "configure", None)) is not None:
+                configure(env_cfg, settings)
+            classes[name] = cls
+
+        if native_steps is not None:
+            # Isaac rounds up, so keep the quotient away from the next step.
+            step_dt = env_cfg.sim.dt * env_cfg.decimation
+            env_cfg.episode_length_s = (native_steps - 0.5) * step_dt
+        return env_cfg, classes
+
     def _init_env(self, settings: dict) -> None:
         import omni.kit.app
         import omni.timeline
@@ -85,21 +124,28 @@ class RoboLabProcess:
         self.task = settings["task"]
         auto_register_droid_envs(task=self.task)
         set_output_dir(settings["output_dir"])
+        env_options = {
+            "device": settings.get("device", "cuda:0"),
+            "seed": settings["seed"],
+            "num_envs": settings["num_envs"],
+        }
+        scene, classes = self._prepare_scene_and_extensions(settings, env_options)
         self.env, env_cfg = create_env(
-            self.task,
-            device=settings.get("device", "cuda:0"),
-            seed=settings["seed"],
-            num_envs=settings["num_envs"],
+            scene,
+            **env_options,
             instruction_type=settings.get("instruction_type"),
             policy="rlinf",
             renderer=settings.get("renderer", "realtime"),
             rendering_mode=settings.get("rendering_mode"),
         )
+        self.extensions = {name: cls(self.env) for name, cls in classes.items()}
         self.prompt = instruction_text(env_cfg.instruction)
         self.timeline = omni.timeline.get_timeline_interface()
         self.kit_app = omni.kit.app.get_app()
         self.num_envs = settings["num_envs"]
         self.max_steps = settings["max_episode_steps"]
+        self.session_id = uuid4().hex
+        self.slot_episodes = np.full(self.num_envs, -1, dtype=np.int64)
         self.auto_reset = bool(settings.get("auto_reset", False))
         self.steps = np.zeros(self.num_envs, dtype=np.int32)
         self.finished = np.zeros(self.num_envs, dtype=bool)
@@ -115,6 +161,10 @@ class RoboLabProcess:
         return {
             "task_descriptions": [self.prompt] * self.num_envs,
             "max_episode_length": int(self.env.max_episode_length),
+            "extensions": {
+                name: getattr(ext, "version", None)
+                for name, ext in self.extensions.items()
+            },
             "action_bounds": {
                 "low": np.asarray(self.env.single_action_space.low),
                 "high": np.asarray(self.env.single_action_space.high),
@@ -152,6 +202,7 @@ class RoboLabProcess:
                     int(self.episode_indices[env_id]), env_ids=[env_id]
                 )
         indices = ids.cpu().numpy()
+        self.slot_episodes[indices] += 1
         self.steps[indices] = 0
         self.finished[indices] = False
         self.success[indices] = 0
@@ -231,6 +282,7 @@ class RoboLabProcess:
             self.last_obs, _ = self.env.reset(seed=seed)
             self.last_obs, _ = self.env.reset()
             self.run_index += 1
+            self.slot_episodes += 1
             self.episode_indices[:] = np.arange(self.num_envs)
             if self.env.recorder_manager is not None:
                 self.env.recorder_manager.set_hdf5_file(f"run_{self.run_index}.hdf5")
@@ -360,6 +412,32 @@ class RoboLabProcess:
         if self.last_obs is None:
             raise RuntimeError("Reset RoboLab before reading a camera")
         return self.last_obs["image_obs"][camera_name][env_id].detach().cpu().numpy()
+
+    def call_extension(
+        self,
+        name: str,
+        method: str,
+        kwargs: dict[str, Any] | None = None,
+        *,
+        env_id: int = 0,
+    ) -> Any:
+        """Run an extension method in the actor with the current slot state."""
+        if method.startswith("_"):
+            raise ValueError(f"Expected a public extension method, found {method!r}")
+        target = getattr(self.extensions[name], method)
+        episode_index = int(self.slot_episodes[env_id])
+        context = {
+            "env_id": env_id,
+            "episode_index": episode_index,
+            "episode_id": (
+                f"{self.session_id}:{env_id}:{episode_index}"
+                if episode_index >= 0
+                else None
+            ),
+            "control_steps": int(self.steps[env_id]),
+            "task_status": self.get_status()[env_id],
+        }
+        return target(context=context, **(kwargs or {}))
 
     def get_status(self) -> list[dict[str, Any]]:
         """Return native and RLinf termination status for every slot."""

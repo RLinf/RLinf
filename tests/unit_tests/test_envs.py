@@ -14,6 +14,9 @@
 
 """Heterogeneous env modes, and the observations env workers send the policy."""
 
+import math
+import sys
+from types import SimpleNamespace as Namespace
 from typing import Any
 
 import numpy as np
@@ -863,6 +866,10 @@ def test_robodojo_and_robolab_training_recipes_compose(
     config_dir = root / "examples/embodiment/config"
     with initialize_config_dir(config_dir=str(config_dir), version_base=None):
         cfg = compose(config_name=recipe)
+        if env_type == "robolab":
+            overrides = ["env.eval.init_params.native_episode_steps=500"]
+            overridden = compose(config_name=recipe, overrides=overrides)
+            assert overridden.env.eval.init_params.native_episode_steps == 500
     OmegaConf.resolve(cfg)
 
     assert cfg.env.train.env_type == env_type
@@ -1053,6 +1060,7 @@ def test_robolab_process_done_flags_and_partial_reset_contract():
         proc.success = np.zeros(1, dtype=np.float32)
         proc.score = np.zeros(1, dtype=np.float32)
         proc.episode_indices = np.arange(1, dtype=np.int64)
+        proc.slot_episodes = np.zeros(1, dtype=np.int64)
         proc.last_obs = _raw_obs(0.0)
         proc.episode_open = True
         return proc, events
@@ -1173,6 +1181,7 @@ def test_robolab_process_done_flags_and_partial_reset_contract():
     multi_proc.success = np.zeros(2, dtype=np.float32)
     multi_proc.score = np.zeros(2, dtype=np.float32)
     multi_proc.episode_indices = np.arange(2, dtype=np.int64)
+    multi_proc.slot_episodes = np.zeros(2, dtype=np.int64)
     multi_proc.last_obs = _multi_raw_obs([0.0, 0.0])
     multi_proc.episode_open = True
 
@@ -1183,6 +1192,147 @@ def test_robolab_process_done_flags_and_partial_reset_contract():
     assert multi_res["final_observation"]["states"][0, 0].item() == 20.0
     assert multi_res["observation"]["states"][0, 0].item() == 99.0
     assert multi_res["observation"]["states"][1, 0].item() == 3.0
+
+
+@pytest.fixture
+def robolab_runtime(monkeypatch):
+    from unittest.mock import Mock
+
+    from rlinf.envs.sim.robolab.robolab_process import RoboLabProcess
+
+    cfg = Namespace(
+        sim=Namespace(dt=1 / 120), decimation=8, episode_length_s=10, instruction="pick"
+    )
+    image = torch.zeros(2, 1, 1, 3)
+    arm, grip = torch.zeros(2, 7), torch.zeros(2, 1)
+    obs = {
+        "image_obs": {"over_shoulder_left_camera": image, "wrist_cam": image},
+        "proprio_obs": {"arm_joint_pos": arm, "gripper_pos": grip},
+    }
+    env = Mock(
+        device="cpu",
+        max_episode_length=150,
+        single_action_space=Namespace(low=-1, high=1),
+        episode_length_buf=torch.zeros(2),
+        active_env_ids=[0, 1],
+        recorder_manager=None,
+        _frozen_envs=torch.zeros(2, dtype=torch.bool),
+        _pre_step_frozen=torch.zeros(2, dtype=torch.bool),
+        reset=lambda **kw: (obs, {}),
+        step=lambda action: (obs, None, None, None, {}),
+        get_env_results=lambda: [{"success": None}] * 2,
+    )
+    sdk = Mock(instruction_text=str)
+    sdk.create_env.return_value = env, cfg
+    sdk.parse_env_cfg.return_value = cfg
+    sdk.image_tools.resize_with_pad = lambda img, h, w: img
+    for key in (
+        "omni",
+        "omni.kit",
+        "omni.kit.app",
+        "omni.timeline",
+        "robolab",
+        "robolab.constants",
+        "robolab.core.environments.config",
+        "robolab.core.environments.runtime",
+        "robolab.core.logging.results",
+        "robolab.core.task.instruction",
+        "robolab.registrations.droid.auto_env_registrations_jointpos",
+        "openpi_client",
+    ):
+        monkeypatch.setitem(sys.modules, key, sdk)
+    proc = object.__new__(RoboLabProcess.__ray_metadata__.modified_class)
+    settings = {"task": "pick", "output_dir": ".", "num_envs": 2, "seed": 0}
+    settings["max_episode_steps"] = 750
+    return proc, settings, cfg, env, sdk
+
+
+@pytest.mark.parametrize("limit", [None, 17, 250, 500, 1000, 2000, 4000, 6000])
+def test_robolab_native_timeout(robolab_runtime, limit):
+    proc, settings, cfg, _, sdk = robolab_runtime
+    overrides = {} if limit is None else {"native_episode_steps": limit}
+    proc._init_env({**settings, **overrides})
+    assert proc.ready()["extensions"] == {}
+    if limit is None:
+        sdk.parse_env_cfg.assert_not_called()
+        assert sdk.create_env.call_args.args == ("pick",) and cfg.episode_length_s == 10
+    else:
+        assert sdk.create_env.call_args.args == (cfg,)
+        assert math.ceil(cfg.episode_length_s / (cfg.sim.dt * cfg.decimation)) == limit
+
+
+def test_robolab_extensions(robolab_runtime, monkeypatch):
+    from rlinf.envs.sim.robolab.robolab_env import RoboLabEnv, _actor_environment
+
+    proc, settings, cfg, native, sdk = robolab_runtime
+
+    class Sensor:
+        version = "1"
+
+        @staticmethod
+        def configure(env_cfg, params):
+            assert env_cfg is cfg and params is settings
+            sdk.create_env.assert_not_called()
+            env_cfg.instruction = "configured"
+
+        def __init__(self, env):
+            assert env is native
+            assert sdk.create_env.call_args.args == (cfg,)
+
+        def read(self, *, context, key=None):
+            return context[key] if key else context
+
+    monkeypatch.setitem(sys.modules, "sensors", Namespace(Sensor=Sensor))
+    settings["extensions"] = {"sensor": "sensors:Sensor", "plain": "builtins:bool"}
+    proc._init_env(settings)
+    assert proc.prompt == "configured"
+    assert cfg.episode_length_s == 10
+    env = object.__new__(RoboLabEnv)
+    env._closed = True
+    env.num_envs = 2
+    env.extensions = proc.ready()["extensions"]
+    assert env.extensions == {"sensor": "1", "plain": None}
+    env._process = Namespace(call_extension=Namespace(remote=proc.call_extension))
+    monkeypatch.setattr("ray.get", lambda result: result)
+    monkeypatch.setenv("PYTHONPATH", "/plugins")
+    assert _actor_environment({"device": "cpu"})["PYTHONPATH"] == "/plugins"
+    with pytest.raises(KeyError):
+        env.call_extension("unknown", "read")
+    with pytest.raises(ValueError, match="env_id"):
+        env.call_extension("sensor", "read", env_id=2)
+    with pytest.raises(ValueError, match="public"):
+        env.call_extension("sensor", "_private")
+
+    def read(slot=0):
+        return env.call_extension("sensor", "read", env_id=slot)
+
+    before = read()
+    assert before["episode_index"] == -1 and before["episode_id"] is None
+    assert before["task_status"] == proc.get_status()[0]
+    proc.reset()
+    assert read()["episode_id"] == f"{proc.session_id}:0:0"
+    proc.chunk_step(np.zeros((2, 3, 8), dtype=np.float32))
+    assert env.call_extension("sensor", "read", {"key": "control_steps"}) == 3
+    proc.reset(env_ids=[1])
+    assert read(1)["env_id"] == 1
+    assert read(1)["episode_id"] == f"{proc.session_id}:1:1"
+    assert read(1)["control_steps"] == 0
+    assert read()["episode_index"] == 0
+    assert read()["control_steps"] == 3
+
+
+def test_robolab_invalid_init_params():
+    from rlinf.envs.sim.robolab.robolab_env import RoboLabEnv
+
+    bad_specs = [[], {"": "m:C"}, {"x": 3}, {"x": ":C"}, {"x": "m:"}, {"x": "a:b:c"}]
+    for field, values, match in (
+        ("extensions", bad_specs, "extension"),
+        ("native_episode_steps", [0, -1, 1.5, True, "750"], "native_episode_steps"),
+    ):
+        for value in values:
+            cfg = OmegaConf.create(_env("robolab", 1, init_params={field: value}))
+            with pytest.raises(ValueError, match=match):
+                RoboLabEnv(cfg, 1, 0, 1, None)
 
 
 def test_hetero_model_envs_config_validation(monkeypatch):

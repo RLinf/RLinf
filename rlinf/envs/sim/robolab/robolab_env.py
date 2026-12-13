@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 from typing import Any
@@ -73,6 +74,7 @@ def _actor_environment(settings: dict) -> dict[str, str]:
             "ISAAC_PATH",
             "EXP_PATH",
             "CARB_APP_PATH",
+            "PYTHONPATH",
         )
         if key in os.environ
     }
@@ -107,6 +109,26 @@ def _actor_environment(settings: dict) -> dict[str, str]:
     return env_vars
 
 
+def _validate_extensions(extensions: Any) -> Mapping[str, str]:
+    if extensions is None:
+        return {}
+    if not isinstance(extensions, Mapping):
+        raise ValueError(
+            f"Expected init_params.extensions mapping, found {extensions!r}"
+        )
+    for name, path in extensions.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"Expected a nonempty extension name, found {name!r}")
+        module, _, cls = path.partition(":") if isinstance(path, str) else ("", "", "")
+        if not cls.isidentifier() or not all(
+            p.isidentifier() for p in module.split(".")
+        ):
+            raise ValueError(
+                f"Expected 'module:Class' for extension {name!r}, found {path!r}"
+            )
+    return extensions
+
+
 class RoboLabEnv:
     """Expose a RoboLab Ray actor through RLinf's rollout environment contract."""
 
@@ -131,6 +153,17 @@ class RoboLabEnv:
             )
 
         settings = OmegaConf.to_container(cfg.init_params, resolve=True)
+        settings["extensions"] = _validate_extensions(settings.get("extensions"))
+        native_steps = settings.get("native_episode_steps")
+        if native_steps is not None and (
+            not isinstance(native_steps, int)
+            or isinstance(native_steps, bool)
+            or native_steps <= 0
+        ):
+            raise ValueError(
+                f"Expected init_params.native_episode_steps to be a positive integer "
+                f"or None, found {native_steps!r}"
+            )
         output_dir = Path(settings["output_dir"])
         settings["output_dir"] = str(
             output_dir if output_dir.is_absolute() else Path.cwd() / output_dir
@@ -158,6 +191,7 @@ class RoboLabEnv:
             self.task_descriptions = metadata["task_descriptions"]
             self.max_episode_length = metadata["max_episode_length"]
             self.action_bounds = metadata["action_bounds"]
+            self.extensions: dict[str, Any] = metadata["extensions"]
         except BaseException:
             self._kill_process()
             self._closed = True
@@ -263,6 +297,50 @@ class RoboLabEnv:
         if not 0 <= env_id < self.num_envs:
             raise ValueError(f"Expected env_id in [0, {self.num_envs}), found {env_id}")
         return ray.get(self._process.render_camera.remote(camera_name, env_id))
+
+    def call_extension(
+        self,
+        name: str,
+        method: str,
+        kwargs: dict[str, Any] | None = None,
+        *,
+        env_id: int = 0,
+    ) -> Any:
+        """Call a public extension method in the RoboLab actor.
+
+        Call this from Python code that holds the environment instance.
+        EnvWorker does not forward these calls. The actor supplies a
+        ``context`` keyword argument with five entries:
+
+        * ``env_id``: zero-based index of the selected slot.
+        * ``episode_index``: zero-based episode number for that slot, or -1
+          before its first reset.
+        * ``episode_id``: ``session_id:env_id:episode_index``, or None before reset.
+        * ``control_steps``: control steps executed since the slot's last reset.
+        * ``task_status``: the slot's entry in ``get_status()``.
+
+        Args:
+            name: Configured extension name. ``env.extensions[name]`` holds its
+                ``version`` attribute, or None if absent.
+            method: Public method name on the extension instance.
+            kwargs: Extra keyword arguments for the method, excluding ``context``.
+            env_id: Slot whose state to pass to the method.
+
+        Returns:
+            The value returned by the extension method.
+
+        Raises:
+            KeyError: The extension name is unknown.
+            ValueError: The slot is out of range or the method starts with
+                an underscore.
+        """
+        if name not in self.extensions:
+            raise KeyError(f"Unknown RoboLab extension: {name!r}")
+        if not 0 <= env_id < self.num_envs:
+            raise ValueError(f"Expected env_id in [0, {self.num_envs}), found {env_id}")
+        return ray.get(
+            self._process.call_extension.remote(name, method, kwargs, env_id=env_id)
+        )
 
     def get_camera_meta(self, camera_name: str, env_id: int = 0) -> dict[str, Any]:
         """Return the camera name and native image dimensions."""

@@ -154,6 +154,27 @@ Requires Linux, Python 3.11, ``uv``, and an NVIDIA GPU with a working Vulkan dri
 
    All 120 native limits are multiples of the 15-action chunk length. For custom limits, round ``max_steps_per_rollout_epoch`` up to a multiple of 15 (for example, episode limit 17 needs rollout budget 30).
 
+   ``max_episode_steps`` controls when RLinf truncates an episode. It leaves the task's native timeout unchanged.
+
+   To shorten or extend RoboLab's timeout, set ``env.eval.init_params.native_episode_steps`` to a positive integer number of control steps. RoboLab counts a timeout as a failure, so changing this limit can affect the success rate.
+
+.. dropdown:: Run Extensions in the RoboLab Actor
+
+   To read sensors or compute kinematics in the simulator process, add a name and a ``module:Class`` entry under ``env.eval.init_params.extensions``. Make the module importable on the actor's ``PYTHONPATH``.
+
+   .. code-block:: yaml
+
+      extensions:
+        sensors: "my_package.sensors:SensorReader"
+
+   The actor calls the optional ``configure(env_cfg, settings)`` hook before creating the environment, then constructs ``SensorReader(env)``. Check ``env.extensions["sensors"]`` for the plugin's ``version`` or ``None`` if absent.
+
+   From Python code that holds the environment instance, call ``env.call_extension("sensors", "read", env_id=0)``. EnvWorker does not forward these calls. Pass extra keyword arguments in ``kwargs``.
+
+   The actor supplies the ``context`` keyword argument to ``read``. The keys ``env_id``, ``episode_index``, and ``episode_id`` identify the slot and episode.
+
+   Use ``context["control_steps"]`` for the number of steps since reset and ``context["task_status"]`` for the current task status.
+
 Results and Troubleshooting
 ---------------------------
 
