@@ -178,8 +178,10 @@ Common options:
                            unless the model or environment selects its own recipe.
     --engine <name>        Rollout engine: sglang or vllm for target=agentic (default: sglang),
                            or sglang / phyai for target=embodied (phyai requires
-                           --model openpi --env libero; sglang supports standalone
-                           --env libero|maniskill_libero or --model cosmos3).
+                           Python >=3.12 and either --model openpi --env libero
+                           for the PI0.5 rollout or --model openvla-oft --env wan
+                           for the Wan world-model environment; sglang supports
+                           standalone --env libero|maniskill_libero or --model cosmos3).
                            One venv holds one engine -- they pin the
                            same kernel libraries to different versions, so run install.sh
                            twice with different --venv to get both.
@@ -400,14 +402,42 @@ validate_python_version() {
     fi
 }
 
+# PhyAI build that RLinf tests for each supported --engine phyai recipe; "-"
+# means the model/env pair has no PhyAI path. The Wan world-model plugin first
+# shipped after 0.2.0rc3, so the Wan recipe pins the nightly build that contains it.
+phyai_version_for_recipe() {
+    case "$MODEL:$ENV_NAME" in
+        openpi:libero)   echo "0.2.0rc1" ;;
+        openvla-oft:wan) echo "0.2.1.dev20261218" ;;
+        *)               echo "-" ;;
+    esac
+}
+
+# OpenVLA-OFT pins tensorflow==2.15.0, sentencepiece==0.1.99, and
+# tensorflow-graphics, which needs tensorflow-addons. None of them has cp312
+# wheels, but PhyAI requires Python >=3.12. Follow the MetaX Python 3.12 recipe:
+# drop tensorflow-addons, use the first TensorFlow line with cp312 wheels that
+# still accepts numpy<2, and the first sentencepiece release with cp312 wheels.
+# Runs after configure_platform, which resets the PLATFORM_* arrays. TensorFlow
+# 2.16 needs numpy<2 and the OpenVLA-OFT step downgrades numpy to 1.26, so keep
+# pandas on 2.x (pandas 3 needs numpy>=2). A numpy constraint is not possible
+# here because rlinf[agentic] pins numpy==2.2 in the same universal resolution.
+apply_engine_dependency_overrides() {
+    [ "$TARGET" = "embodied" ] && [ "$ENGINE" = "phyai" ] && [ "$MODEL" = "openvla-oft" ] || return 0
+    PLATFORM_EXCLUDE_DEPS+=("tensorflow-addons")
+    PLATFORM_EXTRA_OVERRIDES+=("tensorflow==2.16.1" "sentencepiece==0.2.0")
+    PLATFORM_EXTRA_CONSTRAINTS+=("pandas<3")
+    echo "[install.sh] OpenVLA-OFT with --engine phyai: overriding tensorflow==2.16.1 and sentencepiece==0.2.0, constraining pandas<3, and excluding tensorflow-addons for Python ${PYTHON_VERSION}."
+}
+
 validate_engine() {
     [ -z "$ENGINE" ] && return 0
 
     if [ "$TARGET" = "embodied" ]; then
         case "$ENGINE" in
             phyai)
-                if [ "$MODEL" != "openpi" ] || [ "$ENV_NAME" != "libero" ]; then
-                    echo "--engine phyai currently requires --model openpi --env libero." >&2
+                if [ "$(phyai_version_for_recipe)" = "-" ]; then
+                    echo "--engine phyai currently requires --model openpi --env libero or --model openvla-oft --env wan (got --model ${MODEL:-<none>} --env ${ENV_NAME:-<none>})." >&2
                     exit 1
                 fi
                 if [ "$PLATFORM" != "nvidia" ]; then
@@ -2993,7 +3023,8 @@ EOF
 }
 
 install_phyai_runtime() {
-    local phyai_version="0.2.0rc1"
+    local phyai_version
+    phyai_version=$(phyai_version_for_recipe)
     local cuda_line expected_cuda_major cudart_lib
     cuda_line=$(agentic_cuda_line)
     case "$cuda_line" in
@@ -3036,11 +3067,20 @@ PYEOF
         "phyai-kernel==${phyai_version}" \
         "phyai-ext==${phyai_version}" \
         --index https://mingti-org.github.io/phyai/simple/
-    install_engine_requirements "$SCRIPT_DIR/agentic/phyai_${phyai_version}_http.txt"
-    env -u UV_TORCH_BACKEND uv pip install --no-deps \
-        "phyai-gateway==${phyai_version}" \
-        "phyai-utils-tools==${phyai_version}" \
-        --index https://mingti-org.github.io/phyai/simple/
+    if [ "$MODEL" = "openpi" ]; then
+        # PI0.5 also serves HTTP evaluation through the PhyAI Gateway.
+        install_engine_requirements "$SCRIPT_DIR/agentic/phyai_${phyai_version}_http.txt"
+        env -u UV_TORCH_BACKEND uv pip install --no-deps \
+            "phyai-gateway==${phyai_version}" \
+            "phyai-utils-tools==${phyai_version}" \
+            --index https://mingti-org.github.io/phyai/simple/
+    else
+        # wan22_wm reuses PhyAI's Cosmos3 Wan VAE, whose package imports
+        # phyai-utils-tools; the Wan recipe does not need the HTTP Gateway.
+        env -u UV_TORCH_BACKEND uv pip install --no-deps \
+            "phyai-utils-tools==${phyai_version}" \
+            --index https://mingti-org.github.io/phyai/simple/
+    fi
 
     export CUDNN_FRONTEND_CUDART_LIB_NAME="$cudart_lib"
     if grep -q '^export CUDNN_FRONTEND_CUDART_LIB_NAME=' "$VENV_DIR/bin/activate" 2>/dev/null; then
@@ -3049,19 +3089,31 @@ PYEOF
         echo "export CUDNN_FRONTEND_CUDART_LIB_NAME=${cudart_lib}" >> "$VENV_DIR/bin/activate"
     fi
 
-    python - "$torch_before" "$transformers_before" <<'PYEOF'
+    python - "$torch_before" "$transformers_before" "$MODEL" <<'PYEOF'
 import sys
 from importlib.metadata import version
 
-import phyai_gateway
 import phyai_utils_tools
 import torch
 import transformers
 from phyai.engine import Engine, EngineArgs
-from phyai.models.pi05.main_pi05 import PI05Args
-from phyai.models.pi05.scheduler_pi05 import PI05Request, PI05RolloutRequest
 
-expected_torch, expected_transformers = sys.argv[1:]
+expected_torch, expected_transformers, model = sys.argv[1:]
+if model == "openpi":
+    import phyai_gateway
+    from phyai.models.pi05.main_pi05 import PI05Args
+    from phyai.models.pi05.scheduler_pi05 import PI05Request, PI05RolloutRequest
+
+    assert all((PI05Args, PI05Request, PI05RolloutRequest))
+    assert phyai_gateway.__name__ == "phyai_gateway"
+    packages = ("phyai", "phyai-kernel", "phyai-ext", "phyai-gateway", "phyai-utils-tools")
+else:
+    from phyai.models.wan22_wm.main_wan22_wm import Wan22WMArgs
+    from phyai.models.wan22_wm.requests_wan22_wm import Wan22WMRequest
+
+    assert all((Wan22WMArgs, Wan22WMRequest))
+    packages = ("phyai", "phyai-kernel", "phyai-ext", "phyai-utils-tools")
+
 if torch.__version__ != expected_torch:
     raise SystemExit(
         f"PhyAI installation changed Torch: {expected_torch} -> {torch.__version__}."
@@ -3071,16 +3123,12 @@ if transformers.__version__ != expected_transformers:
         "PhyAI installation changed Transformers: "
         f"{expected_transformers} -> {transformers.__version__}."
     )
-assert all((Engine, EngineArgs, PI05Args, PI05Request, PI05RolloutRequest))
-assert phyai_gateway.__name__ == "phyai_gateway"
+assert all((Engine, EngineArgs))
 assert phyai_utils_tools.__name__ == "phyai_utils_tools"
+versions = ", ".join(f"{name}={version(name)}" for name in packages)
 print(
-    "[install.sh] PhyAI import smoke passed; "
-    f"phyai={version('phyai')}, phyai-kernel={version('phyai-kernel')}, "
-    f"phyai-ext={version('phyai-ext')}, "
-    f"phyai-gateway={version('phyai-gateway')}, "
-    f"phyai-utils-tools={version('phyai-utils-tools')}, "
-    f"torch={torch.__version__}, transformers={transformers.__version__}."
+    "[install.sh] PhyAI import check passed; "
+    f"{versions}, torch={torch.__version__}, transformers={transformers.__version__}."
 )
 PYEOF
 }
@@ -5244,6 +5292,7 @@ main() {
         agentic_requirements_file "$(effective_engine)" "$(effective_engine_version)" >/dev/null
     fi
     apply_env_torch_source
+    apply_engine_dependency_overrides
     setup_mirror
     apply_torch_override
 

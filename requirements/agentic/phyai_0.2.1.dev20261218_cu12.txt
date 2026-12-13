@@ -1,0 +1,10 @@
+# PhyAI 0.2.1.dev20261218 on CUDA 12 (Torch 2.11.0+cu128).
+-r phyai_0.2.1.dev20261218_common.txt
+
+# CUDA 12 FlashInfer closure for Python 3.12 and Torch 2.11.0+cu128.
+flashinfer-python[cu12]==0.7.4
+nvidia-cudnn-frontend==1.32.0
+nvidia-cutlass-dsl==4.8.0
+cuda-tile==1.6.0
+nccl4py==0.5.0
+nccl-extensions==0.1.0

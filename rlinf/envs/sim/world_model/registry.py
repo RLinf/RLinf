@@ -39,6 +39,7 @@ _REGISTRY: dict[str, type] = {}
 #: on import. Looked up one name at a time so unused backends stay unloaded.
 _BUILTIN_MODULES: dict[str, str] = {
     "wan": "rlinf.envs.sim.world_model.backend.wan",
+    "phyai_wan": "rlinf.envs.sim.world_model.backend.phyai_wan",
     "opensora": "rlinf.envs.sim.world_model.backend.opensora",
     "bwm": "rlinf.envs.sim.world_model.backend.bwm",
 }

@@ -721,6 +721,7 @@ class EmbodiedRunner:
                         if rollout_handle is not None:
                             actor_recv_handle.wait()
                             rollout_handle.wait()
+                            env_handle.wait()
                         else:
                             self._wait_with_session_server(env_handle)
                             self.session_server.flush().wait()

@@ -423,6 +423,7 @@ jobs:
             embodied_phyai: &embodied_phyai
               - 'rlinf/workers/rollout/phyai/**'
               - 'rlinf/workers/rollout/embodied_http_worker.py'
+              - 'rlinf/envs/sim/world_model/backend/phyai_wan.py'
               - 'requirements/agentic/phyai_*.txt'
               - 'tests/e2e_tests/embodied/*phyai*'
               - 'tests/e2e_tests/evaluations/*phyai*'
