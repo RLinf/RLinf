@@ -476,7 +476,7 @@ class Channel:
                     live_actors[rank] = ray.get_actor(
                         worker_info.actor_name, namespace=Cluster.NAMESPACE
                     )
-                except Exception:
+                except (ValueError, ray.exceptions.RayError):
                     continue
             if live_actors:
                 with self._actors_lock:
@@ -486,7 +486,7 @@ class Channel:
                         next(iter(self._channel_actors_by_rank.values())),
                     )
                 return
-        except Exception:
+        except (ray.exceptions.RayError, ValueError, RuntimeError):
             # Manager may lag during recovery; fall back to WorkerGroup snapshot.
             pass
         with self._actors_lock:
@@ -514,7 +514,7 @@ class Channel:
                 and worker_info.alive
                 and Worker.check_worker_alive(worker_info.actor_name)
             )
-        except Exception:
+        except (ray.exceptions.RayError, ValueError, RuntimeError, OSError):
             return False
 
     def _start_recovery_thread(self) -> None:

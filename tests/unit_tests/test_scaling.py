@@ -1842,6 +1842,7 @@ class TestWorkerGroupScaleUpRankAssignment:
         alive_info = mock.Mock(alive=True)
         dead_info = mock.Mock(alive=False)
         worker_manager = mock.Mock()
+        worker_manager.get_group_ranks.return_value = [0]
         worker_manager.get_worker_info.side_effect = [alive_info, dead_info]
 
         with mock.patch(
@@ -1860,6 +1861,7 @@ class TestWorkerGroupScaleUpRankAssignment:
         group._scale_down_impl = mock.Mock()
 
         worker_manager = mock.Mock()
+        worker_manager.get_group_ranks.return_value = []
         worker_manager.get_worker_info.return_value = None
 
         with mock.patch(
@@ -4271,7 +4273,7 @@ class TestRendezvousAbortEscape:
         group = self._make_group()
         group._coll_manager.get_collective_group_epoch.return_value = 3
         group._collective._worker_manager.get_worker_info.return_value = mock.Mock(
-            alive=True
+            alive=True, actor_name=""
         )
 
         # Should not raise.
@@ -4324,7 +4326,7 @@ class TestRendezvousAbortEscape:
         group = self._make_group(cur_addr=cur_addr, peer_addr=peer_addr)
         group._coll_manager.get_collective_group_epoch.return_value = 3
         group._collective._worker_manager.get_worker_info.return_value = mock.Mock(
-            alive=True
+            alive=True, actor_name=""
         )
 
         group._raise_if_rendezvous_should_abort(barrier_epoch=3)

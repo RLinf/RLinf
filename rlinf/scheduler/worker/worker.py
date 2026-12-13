@@ -1164,6 +1164,40 @@ class Worker(metaclass=WorkerMeta):
             target_generations=target_generations or None,
         )
 
+    def _resolve_routing_groups(
+        self, peer_group_name: str
+    ) -> tuple[list[int] | None, list[int] | None, int, int]:
+        """Resolve active ranks and effective world sizes for local and peer groups."""
+        from .routing import get_group_active_ranks, get_group_world_size
+
+        peer_world_size = get_group_world_size(self._worker_manager, peer_group_name)
+        local_active_ranks = get_group_active_ranks(
+            self._worker_manager, self.worker_address.root_group_name
+        )
+        peer_active_ranks = get_group_active_ranks(
+            self._worker_manager, peer_group_name
+        )
+        effective_local_active = (
+            local_active_ranks if self._rank in local_active_ranks else None
+        )
+        effective_peer_active = peer_active_ranks or None
+        effective_local_ws = (
+            len(effective_local_active)
+            if effective_local_active is not None
+            else self._world_size
+        )
+        effective_peer_ws = (
+            len(effective_peer_active)
+            if effective_peer_active is not None
+            else peer_world_size
+        )
+        return (
+            effective_local_active,
+            effective_peer_active,
+            effective_local_ws,
+            effective_peer_ws,
+        )
+
     def send_to(
         self,
         group_name: str,
@@ -1240,8 +1274,6 @@ class Worker(metaclass=WorkerMeta):
         from .routing import (
             build_send_plan,
             decoupled_build_send_plan,
-            get_group_active_ranks,
-            get_group_world_size,
             infer_batch_size,
             split_batch,
         )
@@ -1261,22 +1293,12 @@ class Worker(metaclass=WorkerMeta):
         if not enable_p2p and channel is None:
             raise ValueError("send_to requires ``channel`` when enable_p2p is False.")
 
-        world_size = get_group_world_size(self._worker_manager, group_name)
-        src_active_ranks = get_group_active_ranks(
-            self._worker_manager, self.worker_address.root_group_name
-        )
-        dst_active_ranks = get_group_active_ranks(self._worker_manager, group_name)
-        effective_src_active_ranks = (
-            src_active_ranks if self._rank in src_active_ranks else None
-        )
-        effective_src_world_size = (
-            len(effective_src_active_ranks)
-            if effective_src_active_ranks is not None
-            else self._world_size
-        )
-        effective_dst_world_size = (
-            len(dst_active_ranks) if dst_active_ranks else world_size
-        )
+        (
+            effective_src_active_ranks,
+            effective_dst_active_ranks,
+            effective_src_world_size,
+            effective_dst_world_size,
+        ) = self._resolve_routing_groups(group_name)
         if batch_size is None:
             batch_size = infer_batch_size(data) * effective_src_world_size
 
@@ -1288,7 +1310,7 @@ class Worker(metaclass=WorkerMeta):
                 src_world_size=effective_src_world_size,
                 dst_world_size=effective_dst_world_size,
                 src_active_ranks=effective_src_active_ranks,
-                dst_active_ranks=dst_active_ranks or None,
+                dst_active_ranks=effective_dst_active_ranks,
                 tag=tag if mode is None else f"{mode}_{tag}",
                 route_key=route_key,
                 batch_size=batch_size,
@@ -1465,8 +1487,6 @@ class Worker(metaclass=WorkerMeta):
         from .routing import (
             build_recv_plan,
             decoupled_build_recv_plan,
-            get_group_active_ranks,
-            get_group_world_size,
             merge_batches,
             validate_batch_size,
         )
@@ -1474,23 +1494,22 @@ class Worker(metaclass=WorkerMeta):
         if not enable_p2p and channel is None:
             raise ValueError("recv_from requires ``channel`` when enable_p2p is False.")
 
-        world_size = get_group_world_size(self._worker_manager, group_name)
-        src_active_ranks = get_group_active_ranks(self._worker_manager, group_name)
-        dst_active_ranks = get_group_active_ranks(
-            self._worker_manager, self.worker_address.root_group_name
-        )
+        (
+            effective_dst_active_ranks,
+            effective_src_active_ranks,
+            effective_dst_world_size,
+            effective_src_world_size,
+        ) = self._resolve_routing_groups(group_name)
 
         if not decoupled_mode:
             plan = build_recv_plan(
                 src_group_name=group_name,
                 dst_group_name=self.worker_address.root_group_name,
                 dst_rank=self._rank,
-                src_world_size=world_size,
-                dst_world_size=self._world_size,
-                src_active_ranks=src_active_ranks or None,
-                dst_active_ranks=(
-                    dst_active_ranks if self._rank in dst_active_ranks else None
-                ),
+                src_world_size=effective_src_world_size,
+                dst_world_size=effective_dst_world_size,
+                src_active_ranks=effective_src_active_ranks,
+                dst_active_ranks=effective_dst_active_ranks,
                 tag=tag,
                 route_key=route_key,
                 batch_size=batch_size,
@@ -1519,8 +1538,8 @@ class Worker(metaclass=WorkerMeta):
                 src_group_name=group_name,
                 dst_group_name=self.worker_address.root_group_name,
                 recv_rank=recv_rank,
-                src_world_size=self._world_size,
-                dst_world_size=world_size,
+                src_world_size=effective_dst_world_size,
+                dst_world_size=effective_src_world_size,
                 tag=tag,
                 route_key=route_key,
                 batch_size=batch_size,
@@ -1623,26 +1642,22 @@ class Worker(metaclass=WorkerMeta):
         Returns:
             The channel keys for every shard in this rank's send plan.
         """
-        from .routing import (
-            build_send_plan,
-            get_group_active_ranks,
-            get_group_world_size,
-        )
+        from .routing import build_send_plan
 
-        src_active_ranks = get_group_active_ranks(
-            self._worker_manager, self.worker_address.root_group_name
-        )
-        dst_active_ranks = get_group_active_ranks(self._worker_manager, group_name)
+        (
+            effective_src_active_ranks,
+            effective_dst_active_ranks,
+            effective_src_world_size,
+            effective_dst_world_size,
+        ) = self._resolve_routing_groups(group_name)
         plan = build_send_plan(
             src_group_name=self.worker_address.root_group_name,
             dst_group_name=group_name,
             src_rank=self._rank,
-            src_world_size=self._world_size,
-            dst_world_size=get_group_world_size(self._worker_manager, group_name),
-            src_active_ranks=(
-                src_active_ranks if self._rank in src_active_ranks else None
-            ),
-            dst_active_ranks=dst_active_ranks or None,
+            src_world_size=effective_src_world_size,
+            dst_world_size=effective_dst_world_size,
+            src_active_ranks=effective_src_active_ranks,
+            dst_active_ranks=effective_dst_active_ranks,
             tag=tag,
             route_key=route_key,
             batch_size=batch_size,
@@ -1679,41 +1694,35 @@ class Worker(metaclass=WorkerMeta):
         Returns:
             The channel keys for every shard in this rank's receive plan.
         """
-        from .routing import (
-            build_recv_plan,
-            decoupled_build_recv_plan,
-            get_group_active_ranks,
-            get_group_world_size,
-        )
+        from .routing import build_recv_plan, decoupled_build_recv_plan
 
-        world_size = get_group_world_size(self._worker_manager, group_name)
+        (
+            effective_dst_active_ranks,
+            effective_src_active_ranks,
+            effective_dst_world_size,
+            effective_src_world_size,
+        ) = self._resolve_routing_groups(group_name)
         if decoupled_mode:
             plan = decoupled_build_recv_plan(
                 src_group_name=group_name,
                 dst_group_name=self.worker_address.root_group_name,
                 recv_rank=self._rank,
-                src_world_size=self._world_size,
-                dst_world_size=world_size,
+                src_world_size=effective_dst_world_size,
+                dst_world_size=effective_src_world_size,
                 tag=tag,
                 route_key=route_key,
                 batch_size=batch_size,
                 recv_queue_size=recv_queue_size,
             )
         else:
-            src_active_ranks = get_group_active_ranks(self._worker_manager, group_name)
-            dst_active_ranks = get_group_active_ranks(
-                self._worker_manager, self.worker_address.root_group_name
-            )
             plan = build_recv_plan(
                 src_group_name=group_name,
                 dst_group_name=self.worker_address.root_group_name,
                 dst_rank=self._rank,
-                src_world_size=world_size,
-                dst_world_size=self._world_size,
-                src_active_ranks=src_active_ranks or None,
-                dst_active_ranks=(
-                    dst_active_ranks if self._rank in dst_active_ranks else None
-                ),
+                src_world_size=effective_src_world_size,
+                dst_world_size=effective_dst_world_size,
+                src_active_ranks=effective_src_active_ranks,
+                dst_active_ranks=effective_dst_active_ranks,
                 tag=tag,
                 route_key=route_key,
                 batch_size=batch_size,
@@ -1905,7 +1914,7 @@ class Worker(metaclass=WorkerMeta):
                 handle = ray.get_actor(name=worker_name, namespace=Cluster.NAMESPACE)
             except ValueError:
                 return False
-            except Exception:
+            except ray.exceptions.RayError:
                 return True
             actor_id_obj = getattr(handle, "_actor_id", None)
             if actor_id_obj is not None and hasattr(actor_id_obj, "hex"):
@@ -1917,7 +1926,7 @@ class Worker(metaclass=WorkerMeta):
                         actor_info = ray_state.actors(actor_id=actor_id_hex)
                         if isinstance(actor_info, dict) and "State" in actor_info:
                             return actor_info["State"] != "DEAD"
-                except Exception:
+                except (ray.exceptions.RayError, RuntimeError, OSError, ImportError):
                     pass
             return True
 
@@ -1973,8 +1982,10 @@ class Worker(metaclass=WorkerMeta):
         finally:
             try:
                 command_manager.cleanup_request(request_id)
-            except Exception:
-                pass
+            except (ray.exceptions.RayError, ValueError, RuntimeError) as exc:
+                cls.logger.debug(
+                    f"Failed to clean up command request {request_id}: {exc}"
+                )
         return sorted(responses, key=lambda response: response.rank)
 
     @classmethod
@@ -2437,7 +2448,7 @@ class Worker(metaclass=WorkerMeta):
                 continue
             try:
                 info = worker_manager.get_worker_info(address)
-            except Exception:
+            except (ray.exceptions.RayError, ValueError, RuntimeError):
                 continue
             if info is None:
                 continue
@@ -2449,7 +2460,7 @@ class Worker(metaclass=WorkerMeta):
                 try:
                     if not Worker.check_worker_alive(info.actor_name):
                         return True
-                except Exception:
+                except (ray.exceptions.RayError, RuntimeError):
                     pass
         return False
 
@@ -2548,14 +2559,14 @@ class Worker(metaclass=WorkerMeta):
         for peer_address, recorded_unique_id, recorded_generation in peer_entries:
             try:
                 current_info = self._worker_manager.get_worker_info(peer_address)
-            except Exception:
+            except (ray.exceptions.RayError, ValueError, RuntimeError):
                 continue
 
             actor_alive = True
             if current_info is not None and current_info.actor_name:
                 try:
                     actor_alive = Worker.check_worker_alive(current_info.actor_name)
-                except Exception:
+                except (ray.exceptions.RayError, RuntimeError):
                     actor_alive = True
 
             peer_is_dead = (
@@ -2595,7 +2606,7 @@ class Worker(metaclass=WorkerMeta):
                         group_name
                     )
                 )
-            except Exception:
+            except (ray.exceptions.RayError, ValueError, RuntimeError):
                 current_epoch = initialized_epoch
             mc_group = group._mc_group
             mc_aborted = mc_group is not None and mc_group.is_aborted
@@ -2611,8 +2622,14 @@ class Worker(metaclass=WorkerMeta):
                                 self._collective._coll_manager.advance_collective_group_epoch(
                                     group_name, expected_epoch=initialized_epoch
                                 )
-                            except Exception:
-                                pass
+                            except (
+                                ray.exceptions.RayError,
+                                ValueError,
+                                RuntimeError,
+                            ) as exc:
+                                self.log_debug(
+                                    f"Failed to advance epoch for {group_name}: {exc}"
+                                )
                         current_group.reset_on_failure(peer_dead=True)
 
         return {"group_name": group_name, "dead_peers": dead_peers}
@@ -2654,8 +2671,11 @@ class Worker(metaclass=WorkerMeta):
             if any(worker == dead_worker_address for worker in group._worker_addresses):
                 try:
                     group.abort_for_dead_peer(dead_worker_address, dead_unique_id)
-                except Exception:
-                    pass
+                except (RuntimeError, ValueError, OSError) as exc:
+                    self.log_warning(
+                        f"Failed to abort collective group {group._group_name} for "
+                        f"dead peer {dead_worker_address.get_name()}: {exc}"
+                    )
 
         with self._comm_lock:
             # Skip duplicate notifications for the same (peer, incarnation).

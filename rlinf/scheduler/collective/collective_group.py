@@ -25,6 +25,7 @@ from pickle import Pickler, Unpickler
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
 
+import ray
 import torch
 import torch.distributed as dist
 from ray.cloudpickle import Pickler as CloudPickler
@@ -1956,8 +1957,11 @@ class CollectiveGroup:
         if stale_mc is not None:
             try:
                 stale_mc.shutdown(peer_dead=True)
-            except Exception:
-                pass
+            except (RuntimeError, OSError, MCProcessGroupError) as exc:
+                self._logger.debug(
+                    f"Ignoring stale process-group shutdown error for "
+                    f"{self._group_name}: {exc}"
+                )
         if aborted_before_init:
             raise MCProcessGroupError(
                 f"Collective group {self._group_name} was aborted before init."
@@ -2047,8 +2051,11 @@ class CollectiveGroup:
             if stale_mc_on_abort is not None:
                 try:
                     stale_mc_on_abort.shutdown(peer_dead=True)
-                except Exception:
-                    pass
+                except (RuntimeError, OSError, MCProcessGroupError) as exc:
+                    self._logger.debug(
+                        f"Ignoring aborted process-group shutdown error for "
+                        f"{self._group_name}: {exc}"
+                    )
             raise MCProcessGroupError(
                 f"Collective group {self._group_name} was aborted during init."
             )
@@ -2076,8 +2083,15 @@ class CollectiveGroup:
         self,
         dead_worker_address: WorkerAddress,
         dead_unique_id: Optional[str] = None,
+        *,
+        _visited: Optional[set[int]] = None,
     ) -> bool:
         """Out-of-band abort to unblock stalled sync/async collectives without waiting on ``_comm_lock``."""
+        if _visited is None:
+            _visited = set()
+        if id(self) in _visited:
+            return False
+        _visited.add(id(self))
         with self._state_trace_lock:
             group_info = self._group_info
             if group_info is None:
@@ -2108,11 +2122,15 @@ class CollectiveGroup:
         if mc_group is not None:
             mc_group.abort(reason=f"peer {dead_worker_address.get_name()} died")
         for sub_group in list(self._ipc_sub_groups.values()):
-            if sub_group is not None:
-                sub_group.abort_for_dead_peer(dead_worker_address, dead_unique_id)
+            if sub_group is not None and sub_group is not self:
+                sub_group.abort_for_dead_peer(
+                    dead_worker_address, dead_unique_id, _visited=_visited
+                )
         for sub_group, _ in list(self._diff_dev_broadcast_sub_groups.values()):
-            if sub_group is not None:
-                sub_group.abort_for_dead_peer(dead_worker_address, dead_unique_id)
+            if sub_group is not None and sub_group is not self:
+                sub_group.abort_for_dead_peer(
+                    dead_worker_address, dead_unique_id, _visited=_visited
+                )
         return True
 
     def reset_on_failure(
@@ -2339,6 +2357,8 @@ class CollectiveGroup:
                                 )
                             )
 
+                from .multi_channel_pg import MCProcessGroupError
+
                 for sub_group in sub_groups_to_reset:
                     if sub_group is not None and sub_group is not self:
                         try:
@@ -2347,8 +2367,16 @@ class CollectiveGroup:
                                 peer_dead=peer_dead,
                                 recreate_queues=recreate_queues,
                             )
-                        except Exception:
-                            pass
+                        except (
+                            RuntimeError,
+                            OSError,
+                            ValueError,
+                            MCProcessGroupError,
+                        ) as exc:
+                            self._logger.debug(
+                                f"Ignoring sub-group reset error in "
+                                f"{self._group_name}: {exc}"
+                            )
 
                 if not recreate_queues:
                     emit_scheduler_trace(
@@ -2399,12 +2427,18 @@ class CollectiveGroup:
                 self._coll_manager.advance_collective_group_epoch(
                     group_name, expected_epoch=barrier_epoch
                 )
-            except Exception:
-                pass
+            except (ray.exceptions.RayError, ValueError, RuntimeError) as exc:
+                self._logger.debug(
+                    f"Failed to advance epoch for {group_name} during reset: {exc}"
+                )
+        from .multi_channel_pg import MCProcessGroupError
+
         try:
             mc_group.shutdown(peer_dead=peer_dead)
-        except Exception:
-            pass
+        except (RuntimeError, OSError, MCProcessGroupError) as exc:
+            self._logger.debug(
+                f"Ignoring process-group shutdown error for {group_name}: {exc}"
+            )
 
     def _raise_if_rendezvous_should_abort(
         self, barrier_epoch: int, *, joined_barrier: bool = True
@@ -2450,8 +2484,11 @@ class CollectiveGroup:
                     self._coll_manager.advance_collective_group_epoch(
                         aborted_group_name, expected_epoch=barrier_epoch
                     )
-                except Exception:
-                    pass
+                except (ray.exceptions.RayError, ValueError, RuntimeError) as exc:
+                    self._logger.debug(
+                        f"Failed to advance epoch for aborted group "
+                        f"{aborted_group_name}: {exc}"
+                    )
             raise MCProcessGroupError(
                 f"Collective group {aborted_group_name} was aborted during rendezvous"
             )
@@ -2478,7 +2515,7 @@ class CollectiveGroup:
             if info is not None and info.alive and info.actor_name:
                 try:
                     actor_alive = Worker.check_worker_alive(info.actor_name)
-                except Exception:
+                except (ray.exceptions.RayError, RuntimeError):
                     actor_alive = True
             if info is None or not info.alive or not actor_alive:
                 stale_group_name = self._group_info.group_name
@@ -2491,8 +2528,10 @@ class CollectiveGroup:
                         self._coll_manager.advance_collective_group_epoch(
                             stale_group_name, expected_epoch=barrier_epoch
                         )
-                    except Exception:
-                        pass
+                    except (ray.exceptions.RayError, ValueError, RuntimeError) as exc:
+                        self._logger.debug(
+                            f"Failed to advance epoch for {stale_group_name}: {exc}"
+                        )
                 raise MCProcessGroupError(
                     f"Peer {address.get_name()} became unreachable during "
                     f"rendezvous of collective group {stale_group_name}"

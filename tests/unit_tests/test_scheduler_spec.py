@@ -21,6 +21,7 @@ import signal
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -40,6 +41,7 @@ from scheduler_spec import (
 )
 
 from rlinf.scheduler import (
+    Channel,
     Cluster,
     FlexiblePlacementStrategy,
     NodePlacementStrategy,
@@ -298,6 +300,66 @@ class ElasticProbeWorker(Worker):
             return ("returned", time.monotonic() - t0, out)
         except Exception as exc:
             return ("raised", time.monotonic() - t0, type(exc).__name__, str(exc))
+
+
+class _DelayedRecoveryProbeWorker(ElasticProbeWorker):
+    """Probe worker supporting registration gating, crash injection, and decoupled routing."""
+
+    def __init__(self, delay_file: str | None = None):
+        if delay_file and os.path.exists(delay_file):
+            deadline = time.monotonic() + 15.0
+            while os.path.exists(delay_file) and time.monotonic() < deadline:
+                time.sleep(0.05)
+        super().__init__()
+        self.batch_router: dict[str, list[str]] = {}
+
+    def crash_if_first(self, marker_file: str) -> tuple[int, int]:
+        if self._rank == 0 and not os.path.exists(marker_file):
+            Path(marker_file).write_text("crashed", encoding="utf-8")
+            os._exit(1)
+        return (self._rank, self._world_size)
+
+    def crash_now(self) -> None:
+        os._exit(1)
+
+    def raise_value_error(self) -> None:
+        raise ValueError("intentional method error")
+
+    def send_decoupled_batch(
+        self, dst_group: str, channel: Channel, tag: str, batch_size: int = 4
+    ) -> bool:
+        self.send_to(
+            group_name=dst_group,
+            data=torch.arange(batch_size),
+            channel=channel,
+            tag=tag,
+            batch_size=batch_size,
+            decoupled_mode=True,
+        )
+        return True
+
+    def recv_decoupled_batch(
+        self, src_group: str, channel: Channel, tag: str, batch_size: int = 4
+    ) -> list[int]:
+        self.batch_router.setdefault(tag, [])
+        tensor = self.recv_from(
+            group_name=src_group,
+            channel=channel,
+            tag=tag,
+            batch_size=batch_size,
+            decoupled_mode=True,
+        )
+        return tensor.tolist()
+
+    def recv_decoupled_plan_keys(
+        self, src_group: str, tag: str, batch_size: int = 4
+    ) -> list[Any]:
+        return self.get_recv_plan_key(
+            group_name=src_group,
+            tag=tag,
+            batch_size=batch_size,
+            decoupled_mode=True,
+        )
 
 
 class TestSchedulerSpecModels:
@@ -3281,8 +3343,13 @@ class TestSchedulerRuntimeVerification:
         sub_reset_started = threading.Event()
 
         class _SlowSubGroup:
-            def reset_on_failure(self, peer_dead: bool = True) -> None:
-                del peer_dead
+            def reset_on_failure(
+                self,
+                drain_timeout: float = 5.0,
+                peer_dead: bool = True,
+                recreate_queues: bool = True,
+            ) -> None:
+                del drain_timeout, peer_dead, recreate_queues
                 sub_reset_started.set()
                 time.sleep(0.15)
 
@@ -3315,6 +3382,7 @@ class TestSchedulerRuntimeVerification:
         finally:
             cg.reset_on_failure(peer_dead=True, recreate_queues=False)
 
+        assert sub_reset_started.is_set()
         records = load_scheduler_trace(trace_path)
         events = [r["event"] for r in records[:3]]
         assert events == ["pg_oob_abort", "pg_reset_complete", "pg_init_complete"]
@@ -4787,10 +4855,8 @@ class TestSchedulerRuntimeVerification:
         actor_b = mock.Mock(name="actor_b")
         wg_c._workers = [WorkerGroup.WorkerRank(actor_a, 0)]
         wg_c.sync_worker_state = mock.Mock(return_value=[])
-        wg_c._scale_down_impl = (
-            lambda ranks, force=False, clear_auto_recovery=True: setattr(
-                wg_c, "_workers", [w for w in wg_c._workers if w.rank not in ranks]
-            )
+        wg_c._scale_down_impl = lambda ranks, force=False, clear_auto_recovery=True: (
+            setattr(wg_c, "_workers", [w for w in wg_c._workers if w.rank not in ranks])
         )
         release_failure = threading.Event()
         ref_a = object()
@@ -5655,6 +5721,404 @@ class TestSchedulerRuntimeVerification:
         finally:
             sender_g.shutdown()
             recv_g.shutdown()
+
+    def test_live_concurrent_scale_down_and_scale_up_during_auto_recovery(
+        self, cluster, tmp_path
+    ):
+        """Concurrent scale_down/scale_up during recovery converges all survivors to consistent world_size."""
+        import uuid
+
+        tag = uuid.uuid4().hex[:8]
+        delay_file = str(tmp_path / f"delay_reg_{tag}")
+        marker_file = str(tmp_path / f"crashed_{tag}")
+        wg = _DelayedRecoveryProbeWorker.create_group(delay_file).launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0, 0]),
+            name=f"conc_scale_rec_{tag}",
+            max_restarts=2,
+            max_func_retries=2,
+            failover=False,
+        )
+        try:
+            Path(delay_file).write_text("hold", encoding="utf-8")
+            orig_uid0 = wg._workers[0].unique_id
+            res = wg.crash_if_first(marker_file)
+
+            # Wait until rank 0's replacement is in _workers & _recovering_ranks
+            # but still paused before registering in WorkerManager.
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                with wg._membership_lock:
+                    uid_by_rank = {w.rank: w.unique_id for w in wg._workers}
+                if (
+                    0 in wg._snapshot_recovering_ranks()
+                    and 0 in uid_by_rank
+                    and uid_by_rank[0] != orig_uid0
+                ):
+                    break
+                time.sleep(0.05)
+            else:
+                pytest.fail(
+                    "Timed out waiting for rank 0 replacement to enter recovery"
+                )
+
+            scale_errors: list[BaseException] = []
+
+            def _do_concurrent_scaling():
+                try:
+                    wg.scale_down([1], force=False)
+                    wg.scale_up(NodePlacementStrategy([0]))
+                except BaseException as exc:
+                    scale_errors.append(exc)
+
+            scale_thread = threading.Thread(target=_do_concurrent_scaling)
+            scale_thread.start()
+            time.sleep(0.5)
+            Path(delay_file).unlink(missing_ok=True)
+            scale_thread.join(timeout=20.0)
+            assert not scale_thread.is_alive(), "Concurrent scaling thread hung"
+            res.wait()
+
+            assert not scale_errors, (
+                f"Concurrent scaling during auto-recovery failed: {scale_errors!r}"
+            )
+            rank_ws = sorted(wg.get_rank_and_world_size().wait())
+            assert len(rank_ws) == 3
+            assert all(ws == 3 for _, ws in rank_ws), (
+                f"Expected consistent world_size=3 after concurrent recovery + scaling, got {rank_ws}"
+            )
+        finally:
+            Path(delay_file).unlink(missing_ok=True)
+            wg.shutdown()
+
+    def test_live_stale_handle_rejects_scale_down_scale_up_and_update_state(
+        self, cluster
+    ):
+        """A superseded WorkerGroup.from_group_name() handle cannot corrupt live membership or hang."""
+        import uuid
+
+        from rlinf.scheduler.worker.worker_group import WorkerGroup
+
+        group_name = f"stale_handle_{uuid.uuid4().hex[:8]}"
+        wg = _DelayedRecoveryProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name=group_name,
+            failover=False,
+        )
+        try:
+            stale = WorkerGroup.from_group_name(_DelayedRecoveryProbeWorker, group_name)
+            wg.scale_down([0], force=False)
+            wg.scale_up(NodePlacementStrategy([0]))
+
+            # Every mutating/publishing call on the superseded handle must fail fast.
+            for action in (
+                lambda: stale.scale_down([0], force=False),
+                lambda: stale.scale_down([0], force=True),
+                lambda: stale.scale_down([1], force=False),
+                lambda: stale.update_state(),
+                lambda: stale.update_state(ranks=[0]),
+                lambda: stale.update_state(ranks=[1]),
+                lambda: stale.scale_up(NodePlacementStrategy([0])),
+                lambda: stale.sync_worker_state(force=False),
+                lambda: stale.shutdown(),
+            ):
+                done = threading.Event()
+                outcome: list[BaseException | None] = []
+
+                def _run(fn=action):
+                    try:
+                        fn()
+                        outcome.append(None)
+                    except BaseException as exc:
+                        outcome.append(exc)
+                    finally:
+                        done.set()
+
+                t = threading.Thread(target=_run, daemon=True)
+                t.start()
+                assert done.wait(timeout=5.0), "Stale handle call hung"
+                assert isinstance(outcome[0], RuntimeError), (
+                    f"Expected RuntimeError on stale handle, got {outcome[0]!r}"
+                )
+
+            # Stale PRUNE must not kill live ranks of the owner group.
+            from rlinf.scheduler import ErrorPolicy
+
+            assert stale.execute_on(1).on_error(
+                ErrorPolicy.PRUNE
+            ).raise_value_error().wait() == [None]
+
+            # Live workers and manager membership must remain completely untouched.
+            assert sorted(wg.get_rank_and_world_size().wait()) == [(0, 2), (1, 2)]
+        finally:
+            wg.shutdown()
+
+    def test_live_decoupled_send_recv_and_plan_keys_after_forced_scale_down(
+        self, cluster
+    ):
+        """Decoupled recv_from and get_recv_plan_key match send_to active rank counts after forced scale-down."""
+        import uuid
+
+        tag = uuid.uuid4().hex[:8]
+        src_name = f"decoupled_src_{tag}"
+        dst_name = f"decoupled_dst_{tag}"
+        src = _DelayedRecoveryProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name=src_name,
+            failover=False,
+        )
+        dst = _DelayedRecoveryProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name=dst_name,
+            failover=False,
+        )
+        ch = Channel.create(f"decoupled_ch_{tag}")
+        try:
+            src.scale_down([1], force=True)
+
+            # Plan keys on the receiver reflect the single active producer rank.
+            keys = dst.recv_decoupled_plan_keys(src_name, "t", 4).wait()[0]
+            assert len(keys) == 1
+
+            # Two consecutive batches transfer cleanly without blocking or batch-size mismatch.
+            for _ in range(2):
+                assert src.send_decoupled_batch(dst_name, ch, "t", 4).wait() == [True]
+                received = dst.recv_decoupled_batch(src_name, ch, "t", 4).wait()[0]
+                assert received == [0, 1, 2, 3]
+        finally:
+            ch.close()
+            src.shutdown()
+            dst.shutdown()
+
+    def test_live_raise_policy_actor_death_clears_auto_recovery_and_preserves_normal_exception(
+        self, cluster
+    ):
+        """ErrorPolicy.RAISE clears auto_recovery on actor death so peers fail fast, but preserves live actors on normal exceptions."""
+        import uuid
+
+        from rlinf.scheduler import ErrorPolicy, WorkerGroupFuncExecutionError
+        from rlinf.scheduler.manager import WorkerManager
+
+        group_name = f"raise_death_{uuid.uuid4().hex[:8]}"
+        wg = _DelayedRecoveryProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name=group_name,
+            max_restarts=2,
+            max_func_retries=2,
+            failover=False,
+        )
+        try:
+            wm = WorkerManager.get_proxy()
+            addr0 = WorkerAddress(group_name, 0)
+
+            # 1. Normal method exception under RAISE keeps actor alive with auto_recovery=True.
+            with pytest.raises(WorkerGroupFuncExecutionError):
+                wg.execute_on(0).on_error(ErrorPolicy.RAISE).raise_value_error().wait()
+            info_after_err = wm.get_worker_info(addr0)
+            assert info_after_err is not None
+            assert info_after_err.alive is True
+            assert info_after_err.auto_recovery is True
+
+            # 2. Actor death under RAISE clears auto_recovery without pruning wg._workers,
+            #    so an in-flight peer collective fails fast instead of hanging.
+            recv_handle = (
+                wg.execute_on(1)
+                .on_error(ErrorPolicy.RAISE)
+                .recv_obj_catch(group_name, 0)
+            )
+            time.sleep(0.3)
+            with pytest.raises(WorkerGroupFuncExecutionError):
+                wg.execute_on(0).on_error(ErrorPolicy.RAISE).crash_now().wait()
+
+            info_after_death = wm.get_worker_info(addr0)
+            assert info_after_death is not None
+            assert info_after_death.alive is False
+            assert info_after_death.auto_recovery is False
+            assert 0 in wg._active_ranks()
+
+            status, elapsed, exc_type, _ = recv_handle.wait()[0]
+            assert status == "raised"
+            assert exc_type == "MCProcessGroupError"
+            assert elapsed < 5.0, (
+                f"Peer recv waited {elapsed:.2f}s after RAISE actor death"
+            )
+        finally:
+            wg.shutdown()
+
+    def test_abort_for_dead_peer_handles_self_subgroup_and_wm_unregister_logs_safely(
+        self, monkeypatch
+    ):
+        """abort_for_dead_peer avoids self-recursion and WorkerManager.unregister_worker logs without hanging."""
+        from unittest import mock
+
+        from rlinf.scheduler.collective.collective_group import CollectiveGroup
+        from rlinf.scheduler.manager.coll_manager import CollectiveManager
+        from rlinf.scheduler.manager.command_manager import CommandManager
+        from rlinf.scheduler.manager.worker_manager import WorkerNode
+
+        # 1. Self-referential sub-groups in a 2-worker CollectiveGroup must not recurse infinitely.
+        addr0 = WorkerAddress("cg_self", 0)
+        addr1 = WorkerAddress("cg_self", 1)
+        cg = CollectiveGroup.__new__(CollectiveGroup)
+        cg._group_name = "cg-self-cycle"
+        cg._cur_worker_address = addr1
+        cg._worker_addresses = [addr0, addr1]
+        cg._state_trace_lock = threading.Lock()
+        cg._aborted_event = threading.Event()
+        cg._initialized_epoch = 1
+        cg._mc_group = mock.Mock()
+        cg._group_info = mock.Mock(
+            workers=[
+                mock.Mock(address=addr0, unique_id="u0"),
+                mock.Mock(address=addr1, unique_id="u1"),
+            ]
+        )
+        cg._ipc_sub_groups = {0: cg}
+        cg._diff_dev_broadcast_sub_groups = {0: (cg, 0)}
+
+        assert cg.abort_for_dead_peer(addr0, "u0") is True
+        cg._mc_group.abort.assert_called_once()
+
+        # 2. WorkerManager.unregister_worker logs cleanly and fails fast when sibling managers are unavailable.
+        wm = WorkerManager(start_liveness_thread=False)
+        waddr = WorkerAddress("wm_log_test", 0)
+        winfo = WorkerInfo(
+            address=waddr,
+            actor_name="wm_log_test:0",
+            rank=0,
+            group_world_size=1,
+            cluster_node_rank=0,
+            accelerator_type=AcceleratorType.NO_ACCEL,
+            accelerator_model="",
+            accelerator_rank=-1,
+            node_ip="127.0.0.1",
+            node_port=12345,
+            available_accelerators=[],
+            hardware_infos=[],
+            unique_id="uid-wm-1",
+            generation=1,
+        )
+        root = WorkerNode(WorkerAddress("wm_log_test", ()))
+        root.add_child(0, winfo)
+        wm._root_workers.append(root)
+        wm._slot_generations[waddr] = 1
+
+        monkeypatch.setattr(
+            CollectiveManager,
+            "get_proxy",
+            classmethod(
+                lambda cls, no_wait=False: (_ for _ in ()).throw(ValueError("missing"))
+            ),
+        )
+        monkeypatch.setattr(
+            CommandManager,
+            "get_proxy",
+            classmethod(
+                lambda cls, no_wait=False: (_ for _ in ()).throw(ValueError("missing"))
+            ),
+        )
+        wm.unregister_worker(waddr, unique_id="uid-wm-1", generation=1)
+        assert winfo.alive is False
+
+    def test_live_evicted_rank_graceful_scale_down_updates_survivor_world_size(
+        self, cluster, tmp_path
+    ):
+        """Graceful scale_down on a rank already evicted by auto-recovery still refreshes survivor world_size."""
+        import uuid
+
+        tag = uuid.uuid4().hex[:8]
+        delay_file = str(tmp_path / f"delay_evict_{tag}")
+        marker_file = str(tmp_path / f"crash_evict_{tag}")
+        wg = _DelayedRecoveryProbeWorker.create_group(delay_file).launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name=f"evict_sd_{tag}",
+            max_restarts=2,
+            max_func_retries=2,
+            failover=False,
+        )
+        try:
+            Path(delay_file).write_text("hold", encoding="utf-8")
+            res = wg.crash_if_first(marker_file)
+
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if 0 in wg._snapshot_recovering_ranks():
+                    break
+                time.sleep(0.05)
+            else:
+                pytest.fail("Timed out waiting for rank 0 to enter recovery")
+
+            scale_thread = threading.Thread(
+                target=lambda: wg.scale_down([0], force=False)
+            )
+            scale_thread.start()
+            time.sleep(0.3)
+            Path(delay_file).unlink(missing_ok=True)
+            scale_thread.join(timeout=20.0)
+            assert not scale_thread.is_alive(), "scale_down([0], force=False) hung"
+            with pytest.raises(Exception):
+                res.wait()
+
+            assert wg.get_rank_and_world_size().wait() == [(1, 1)]
+        finally:
+            Path(delay_file).unlink(missing_ok=True)
+            wg.shutdown()
+
+    def test_live_recovery_with_unrelated_dead_sibling_and_resolved_call_prune_cleanup(
+        self, cluster, tmp_path
+    ):
+        """Auto-recovery succeeds despite an unrelated dead idle rank, and resolved calls don't block PRUNE cleanup."""
+        import uuid
+
+        from rlinf.scheduler import ErrorPolicy
+        from rlinf.scheduler.manager import WorkerManager
+
+        tag = uuid.uuid4().hex[:8]
+        marker_file = str(tmp_path / f"dead_sib_{tag}")
+        wg = _DelayedRecoveryProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0, 0]),
+            name=f"dead_sib_rec_{tag}",
+            max_restarts=1,
+            max_func_retries=1,
+            failover=False,
+        )
+        try:
+            # 1. Kill idle rank 1 via RAISE; explicit update_state(ranks=[2]) and
+            #    auto-recovery of rank 0 must both succeed without rolling back rank 0.
+            with pytest.raises(Exception):
+                wg.execute_on(1).on_error(ErrorPolicy.RAISE).crash_now().wait()
+            wg.update_state(ranks=[2])
+            assert wg.execute_on(0).crash_if_first(marker_file).wait() == [(0, 2)]
+
+            # 2. If another FAILOVER call already resolved rank 0 (only rank 2 still slow),
+            #    PRUNE on rank 0 must clear auto_recovery=False and refresh survivor world_size.
+            wg.sync_worker_state(force=True)
+            slow_call = wg.execute_on(0, 2).sleep_for(0.0)
+            # Launch a slow call where rank 0 finishes immediately and rank 2 sleeps 1.5s.
+            slow_call.wait()
+            slow_rank2 = wg.execute_on(2).sleep_for(1.5)
+            # Mark a multi-rank call with rank 0 already resolved in _resolved_ranks.
+            multi = wg.execute_on(0, 2).get_rank_and_world_size()
+            multi.wait()
+            # Exercise _can_attempt_recovery directly on resolved/cancelled ranks.
+            assert multi._can_attempt_recovery(0) is False
+
+            assert wg.execute_on(0).on_error(ErrorPolicy.PRUNE).crash_now().wait() == [
+                None
+            ]
+            slow_rank2.wait()
+            wm = WorkerManager.get_proxy()
+            info0 = wm.get_worker_info(WorkerAddress(f"dead_sib_rec_{tag}", 0))
+            assert info0 is not None and not info0.alive and not info0.auto_recovery
+            assert wg.get_rank_and_world_size().wait() == [(2, 1)]
+        finally:
+            wg.shutdown()
 
 
 if __name__ == "__main__":

@@ -18,6 +18,10 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+import ray
+
+from rlinf.utils.logging import get_logger
+
 from ..hardware import AcceleratorType, HardwareInfo
 from ..trace import emit_scheduler_trace
 from .manager import Manager
@@ -314,6 +318,7 @@ class WorkerManager(Manager):
         """Initialize the WorkerManager."""
         super().__init__()
         WorkerManager.manager = self
+        self._logger = get_logger()
         self._root_workers: list[WorkerNode] = []
         # Map from concerned worker to watcher workers
         self._concerned_worker_map: dict[WorkerAddress, set[WorkerAddress]] = {}
@@ -394,7 +399,7 @@ class WorkerManager(Manager):
                         watcher_alive = self._is_worker_actor_alive(
                             watcher_info.actor_name
                         )
-                    except Exception:
+                    except (ray.exceptions.RayError, ValueError, RuntimeError, OSError):
                         watcher_alive = False
             if not watcher_alive:
                 # Watcher is itself mid-restart (or permanently gone).  We
@@ -506,7 +511,7 @@ class WorkerManager(Manager):
             else:
                 try:
                     watcher_alive = self._is_worker_actor_alive(watcher_info.actor_name)
-                except Exception:
+                except (ray.exceptions.RayError, ValueError, RuntimeError, OSError):
                     watcher_alive = False
         if not watcher_alive:
             with self._liveness_lock:
@@ -566,7 +571,7 @@ class WorkerManager(Manager):
                 try:
                     if self._is_worker_actor_alive(actor_name):
                         continue
-                except Exception:
+                except (ray.exceptions.RayError, ValueError, RuntimeError, OSError):
                     continue
                 confirmed_dead.append((address, unique_id))
 
@@ -646,13 +651,16 @@ class WorkerManager(Manager):
                     # Sync so CommandManager already knows (unique_id, generation)
                     # before callers can dispatch fenced commands (e.g. scale_up -> update_state).
                     # CommandManager never calls back into WorkerManager, so this cannot deadlock.
-                    CommandManager.get_proxy().register_worker(
+                    CommandManager.get_proxy(no_wait=True).register_worker(
                         worker_address,
                         worker_info.unique_id,
                         generation=new_generation,
                     )
-                except Exception:
-                    pass
+                except (ray.exceptions.RayError, ValueError, RuntimeError) as exc:
+                    self._logger.debug(
+                        f"Failed to register worker {worker_address.get_name()} "
+                        f"with CommandManager: {exc}"
+                    )
             emit_scheduler_trace(
                 "worker_register",
                 addr=worker_address.get_name(),
@@ -877,20 +885,26 @@ class WorkerManager(Manager):
                         ).unregister_collective_groups_for_dead_worker(
                             worker_address, dead_unique_id=dead_unique_id
                         )
-                    except Exception:
-                        pass
+                    except (ray.exceptions.RayError, ValueError, RuntimeError) as exc:
+                        self._logger.debug(
+                            f"Failed to unregister collective groups for dead worker "
+                            f"{worker_address.get_name()}: {exc}"
+                        )
                     try:
                         # Sync so CommandManager fails any pending requests for the
                         # dead incarnation before lifecycle_lock releases and a
                         # replacement generation can register (T2). CommandManager
                         # never calls back into WorkerManager, so this cannot deadlock.
-                        CommandManager.get_proxy().unregister_worker(
+                        CommandManager.get_proxy(no_wait=True).unregister_worker(
                             worker_address,
                             unique_id=dead_unique_id,
                             generation=dead_generation,
                         )
-                    except Exception:
-                        pass
+                    except (ray.exceptions.RayError, ValueError, RuntimeError) as exc:
+                        self._logger.debug(
+                            f"Failed to unregister worker {worker_address.get_name()} "
+                            f"from CommandManager: {exc}"
+                        )
             notify_request: tuple[str, int] | None = None
             if should_notify:
                 notify_request = self._notify_concerned_workers(
