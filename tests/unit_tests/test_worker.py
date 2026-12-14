@@ -36,6 +36,7 @@ import ray
 from omegaconf import OmegaConf
 
 import rlinf.scheduler.hardware.accelerators.intel_gpu as intel_module
+import rlinf.scheduler.hardware.accelerators.kunlun_xpu as kunlun_module
 import rlinf.scheduler.hardware.accelerators.nvidia_gpu as nv_module
 from rlinf.scheduler import (
     AcceleratorType,
@@ -49,6 +50,7 @@ from rlinf.scheduler import (
 from rlinf.scheduler.cluster.utils import DistributedRayLogCollector
 from rlinf.scheduler.hardware import AcceleratorUtil
 from rlinf.scheduler.hardware.accelerators.intel_gpu import IntelGPUManager
+from rlinf.scheduler.hardware.accelerators.kunlun_xpu import KunlunXPUManager
 from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NvidiaGPUManager
 from rlinf.scheduler.manager.coll_manager import CollectiveManager
 from rlinf.scheduler.manager.manager import Manager
@@ -1170,3 +1172,105 @@ def test_clear_stub_import_preserves_real_flash_attn_module():
     Patcher.clear_stub_import("flash_attn")
 
     assert sys.modules["flash_attn"] is real_flash_attn
+
+
+class TestXprofilerProfiling:
+    @pytest.fixture(autouse=True)
+    def reset_state(self, monkeypatch):
+        monkeypatch.setattr(kunlun_module, "_kunlun_profiling_active", False)
+        monkeypatch.setenv("XPU_ENABLE_PROFILER_TRACING", "1")
+        monkeypatch.setenv("XPROFILER_PYBIND_DISABLE_DEVICES", "0")
+        with (
+            patch("torch.cuda.profiler.start") as start,
+            patch("torch.cuda.profiler.stop") as stop,
+        ):
+            self.start_api = start
+            self.stop_api = stop
+            yield
+
+    def test_start_stop_are_idempotent(self):
+        assert not KunlunXPUManager.is_profiling_active()
+
+        KunlunXPUManager.stop_profiling()
+        KunlunXPUManager.start_profiling(step_idx=3)
+        KunlunXPUManager.start_profiling(step_idx=3)
+        assert KunlunXPUManager.is_profiling_active()
+
+        KunlunXPUManager.stop_profiling()
+        KunlunXPUManager.stop_profiling()
+        assert not KunlunXPUManager.is_profiling_active()
+        self.start_api.assert_called_once_with()
+        self.stop_api.assert_called_once_with()
+
+        KunlunXPUManager.start_profiling(step_idx=5)
+        KunlunXPUManager.stop_profiling()
+        assert self.start_api.call_count == self.stop_api.call_count == 2
+
+    @pytest.mark.parametrize("operation", ["start", "stop"])
+    def test_api_failure_preserves_annotation_state(self, operation):
+        if operation == "stop":
+            KunlunXPUManager.start_profiling()
+            self.stop_api.side_effect = RuntimeError("expected")
+            action = KunlunXPUManager.stop_profiling
+        else:
+            self.start_api.side_effect = RuntimeError("expected")
+            action = KunlunXPUManager.start_profiling
+        with pytest.raises(RuntimeError, match="expected"):
+            action()
+        assert KunlunXPUManager.is_profiling_active() == (operation == "stop")
+
+    def test_start_ignores_workers_without_tracing(self, monkeypatch):
+        monkeypatch.delenv("XPU_ENABLE_PROFILER_TRACING")
+
+        KunlunXPUManager.start_profiling(step_idx=3)
+
+        assert not KunlunXPUManager.is_profiling_active()
+        self.start_api.assert_not_called()
+        self.stop_api.assert_not_called()
+
+    def test_range_is_transparent_when_inactive(self):
+        with (
+            patch("torch.cuda.nvtx.range_push") as push,
+            patch("torch.cuda.nvtx.range_pop") as pop,
+        ):
+            with KunlunXPUManager.profiling_range("inactive"):
+                result = 42
+
+        assert result == 42
+        push.assert_not_called()
+        pop.assert_not_called()
+
+    def test_range_emits_nvtx_only_while_active(self):
+        with (
+            patch("torch.cuda.nvtx.range_push") as push,
+            patch("torch.cuda.nvtx.range_pop") as pop,
+        ):
+            KunlunXPUManager.start_profiling()
+            with KunlunXPUManager.profiling_range("actor/train"):
+                pass
+            KunlunXPUManager.stop_profiling()
+            with KunlunXPUManager.profiling_range("actor/after"):
+                pass
+
+        push.assert_called_once_with("actor/train")
+        pop.assert_called_once_with()
+
+    def test_nested_ranges_close_on_exception(self):
+        nvtx = mock.Mock()
+        KunlunXPUManager.start_profiling()
+
+        with (
+            patch("torch.cuda.nvtx.range_push", nvtx.range_push),
+            patch("torch.cuda.nvtx.range_pop", nvtx.range_pop),
+        ):
+            with pytest.raises(ValueError, match="expected"):
+                with KunlunXPUManager.profiling_range("outer"):
+                    with KunlunXPUManager.profiling_range("inner"):
+                        raise ValueError("expected")
+
+        assert nvtx.mock_calls == [
+            mock.call.range_push("outer"),
+            mock.call.range_push("inner"),
+            mock.call.range_pop(),
+            mock.call.range_pop(),
+        ]
