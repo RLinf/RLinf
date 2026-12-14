@@ -24,6 +24,8 @@ This module owns external-action request construction and per-stage state.
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 from omegaconf import DictConfig, OmegaConf
 
@@ -70,6 +72,7 @@ class SmoothInterveneController:
         enable_train: bool,
         train_num_envs_per_stage: int,
     ) -> SmoothInterveneController:
+        """Validate online collection and build the per-stage controller."""
         enabled = bool(
             enable_train
             and OmegaConf.select(cfg, "env.train.smooth_intervene", default=False)
@@ -100,38 +103,11 @@ class SmoothInterveneController:
                 raise ValueError(
                     "smooth_intervene requires exactly one env per EnvWorker stage"
                 )
-            # Imported here so a worker that never touches real hardware does
-            # not pay for the realworld env package at import time.
             from rlinf.envs.real.wrappers.teleop.config import (
-                resolve_teleop_devices,
+                validate_smooth_intervention,
             )
-            from rlinf.robotics.parts.teleop import TeleopDevice
 
-            # Every registered device, so a config naming a real one that this
-            # check then rejects says why -- rather than reporting it as a
-            # device that does not exist.
-            devices = resolve_teleop_devices(
-                OmegaConf.select(cfg, "env.train") or {},
-                supported=TeleopDevice.names(),
-            )
-            named = [d if isinstance(d, str) else next(iter(dict(d))) for d in devices]
-            episode_wrapper = OmegaConf.select(cfg, "env.train.so101_episode_wrapper")
-            so101_hg_dagger = (
-                named == ["so101_leader"] and episode_wrapper == "hg_dagger"
-            )
-            if "so101_leader" in named and episode_wrapper != "hg_dagger":
-                raise ValueError(
-                    "smooth_intervene with SO-101 leader requires "
-                    "env.train.so101_episode_wrapper=hg_dagger"
-                )
-            if not named or (
-                not all(name == "pico" for name in named) and not so101_hg_dagger
-            ):
-                raise ValueError(
-                    "smooth_intervene requires PICO teleop or exactly one "
-                    "SO-101 leader with the hg_dagger episode wrapper; "
-                    f"got {named!r}"
-                )
+            validate_smooth_intervention(cfg.env.train)
         model_path = "actor.model" if enable_train else "rollout.model"
         return cls(
             stage_num=stage_num,
@@ -204,7 +180,7 @@ class SmoothInterveneController:
         intervene_flags: torch.Tensor | None,
         dones: torch.Tensor,
         *,
-        env=None,
+        env: Any = None,
     ) -> bool:
         """Update and return whether the next chunk should skip inference."""
         if not self.enabled:
@@ -213,9 +189,8 @@ class SmoothInterveneController:
         if bool(dones.any().item()):
             continue_smooth = False
         else:
-            env_control_state = get_env_attr(env, "smooth_intervention_active")
-            if callable(env_control_state):
-                env_control_state = env_control_state()
+            get_state = get_env_attr(env, "smooth_intervention_active")
+            env_control_state = get_state() if get_state is not None else None
             continue_smooth = (
                 should_continue_smooth_intervene(intervene_flags, dones)
                 if env_control_state is None

@@ -3245,8 +3245,12 @@ def test_lerobot_frame_records_executed_action(executed, expected):
     assert not frame.intervene_flag
 
 
-@pytest.mark.parametrize("pre_record", [False, True])
-def test_collect_episode_exports_only_executed_steps(tmp_path, pre_record):
+@pytest.mark.parametrize(
+    "pre_record, boundary_reward", [(False, True), (False, False), (True, False)]
+)
+def test_collect_episode_exports_only_executed_steps(
+    tmp_path, pre_record, boundary_reward
+):
     actions = np.arange(10, 51, 10).reshape(1, 5, 1).repeat(2, axis=0)
     mask = np.array([[True, True, False, False, False], [True] * 5])
     dones = np.zeros_like(mask)
@@ -3264,6 +3268,7 @@ def test_collect_episode_exports_only_executed_steps(tmp_path, pre_record):
     }
     obs = [actions[:, i] for i in range(4)] + [np.array([[101], [102]])]
     env = SimpleNamespace(
+        rewards_at_chunk_end=boundary_reward,
         reset=lambda **kwargs: (np.zeros((2, 1)), {}),
         chunk_step=lambda _: (
             obs,
@@ -3294,7 +3299,9 @@ def test_collect_episode_exports_only_executed_steps(tmp_path, pre_record):
             )
             if not (env_idx == 0 and pre_record):
                 assert episode["terminated"][-1]
-                assert episode["rewards"][-1] == (1 if env_idx == 0 else 4)
+                assert episode["rewards"][-1] == (
+                    int(boundary_reward) if env_idx == 0 else 4
+                )
                 assert (
                     episode["infos"][-1]["intervene_action"].item()
                     == expected_actions[-1]
@@ -3307,35 +3314,35 @@ def test_collect_episode_exports_only_executed_steps(tmp_path, pre_record):
 def test_collector_ignores_done_for_an_env_with_no_executed_actions(
     tmp_path, per_step_obs
 ):
-    actions = np.ones((2, 2, 1))
-    valid = np.array([[False, False], [True, True]])
-    end_info = {
-        "valid_action_mask": valid,
-        "final_observation": actions[:, -1],
-        "final_info": {},
-    }
-    observations = [actions[:, 0], actions[:, 1]] if per_step_obs else [actions[:, 1]]
-    infos = [{}, end_info] if per_step_obs else [end_info]
-    env = SimpleNamespace(
-        chunk_step=lambda _: (
-            observations,
-            actions[:, :, 0],
-            ~valid,
-            np.zeros_like(valid),
-            infos,
-        ),
+    def chunk_step(actions):
+        first = actions[0, 0, 0] == 1
+        mask = np.ones((2, 2), dtype=bool)
+        mask[0] = not first
+        dones = np.zeros_like(mask)
+        dones[:, -1] = [True, not first]
+        obs = [actions[:, 0], actions[:, 1]] if per_step_obs else [actions[:, 1]]
+        infos = [{} for _ in obs]
+        infos[-1] = {"valid_action_mask": mask}
+        return obs, actions[:, :, 0], dones, np.zeros_like(mask), infos
+
+    collector = CollectEpisode(
+        SimpleNamespace(chunk_step=chunk_step), str(tmp_path), num_envs=2
     )
-    collector = CollectEpisode(env, str(tmp_path), num_envs=2)
     try:
-        collector.chunk_step(actions)
-        assert collector._episode_ids == [0, 0]
-        assert collector._pending_obs[0] is None
-        assert [len(buf["actions"]) for buf in collector._buffers] == [
-            0,
-            len(observations),
-        ]
+        for start in (1, 3):
+            collector.chunk_step(
+                np.array([start, start + 1]).reshape(1, 2, 1).repeat(2, axis=0)
+            )
     finally:
         collector.close()
+
+    for idx, expected in enumerate(([3, 4], [1, 2, 3, 4])):
+        [file] = tmp_path.rglob(f"*_env_{idx}_*.pkl")
+        episode = pickle.loads(file.read_bytes())
+        assert episode["episode_id"] == 0
+        assert np.asarray(episode["actions"]).ravel().tolist() == (
+            expected if per_step_obs else expected[1::2]
+        )
 
 
 def test_offline_lerobot_export_reuses_canonical_frame_conversion():
@@ -3660,7 +3667,7 @@ def test_streaming_keeps_aborted_and_unfinished_takes_but_not_discards(tmp_path)
     assert takes == [(2, False), (2, True), (2, False)]
 
 
-def test_lerobot_v2_resumes_with_null_episode_length(tmp_path):
+def test_lerobot_v2_resumes_with_null_episode_length(tmp_path, monkeypatch):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -3682,6 +3689,11 @@ def test_lerobot_v2_resumes_with_null_episode_length(tmp_path):
     }
     _, [episode] = RollingLeRobotDataset._load_archived_shard_episodes(tmp_path)
     assert [frame["state"].item() for frame in episode] == [1.0]
+
+    # A missing reader must not make a valid archive look corrupt.
+    monkeypatch.setitem(sys.modules, "pyarrow.parquet", None)
+    with pytest.raises(ImportError, match="pyarrow"):
+        RollingLeRobotDataset.archived_shard_info(tmp_path)
 
 
 def test_lerobot_v3_archive_metadata_can_resume(tmp_path):
@@ -3769,8 +3781,8 @@ def test_lerobot_resume_reserves_incomplete_shard_ids(tmp_path, caplog):
     assert partial.is_dir() and str(partial) in caplog.text
 
 
-def test_lerobot_archive_error_stops_training(tmp_path):
-    """A failed write retains pending episodes and reaches the training caller."""
+def test_lerobot_archive_error_preserves_pending_episodes(tmp_path):
+    """Keep the pending episode and original error when the archive cannot be written."""
     import logging
     import threading
 
@@ -3793,12 +3805,9 @@ def test_lerobot_archive_error_stops_training(tmp_path):
     )
     actor._rank = 0
     actor._logger = logging.getLogger(__name__)
-    actor.device = "cpu"
     actor._accelerator_type = None
     actor._timer_metrics = {}
-    actor._lerobot_loader = None
-    actor._lerobot_archive_error = actor._lerobot_resume_error = None
-    actor._lerobot_recv_error = None
+    actor._lerobot_archive_error = None
     actor._last_lerobot_episode_time = actor._pending_archive_path = None
     actor._pending_archive_episodes = []
     actor._pending_archive_lock = threading.RLock()
@@ -3825,26 +3834,7 @@ def test_lerobot_archive_error_stops_training(tmp_path):
     assert actor._pending_archive_episodes == [episode]
     assert actor._lerobot_io_stats()["recv/last_episode_age_s"] >= 0
     assert actor._lerobot_io_stats()["archive/errors"] == 1
-    actor.enable_online_lerobot = True
-    actor.is_weight_offloaded = False
-    actor.is_optimizer_offloaded = False
-    checkpoint_calls = []
-    actor._strategy = SimpleNamespace(
-        save_checkpoint=lambda **kwargs: checkpoint_calls.append(kwargs)
-    )
-    torch.distributed.init_process_group(
-        "gloo", init_method=(tmp_path / "group").as_uri(), world_size=1, rank=0
-    )
-    try:
-        with pytest.raises(RuntimeError, match="archive or resume failed") as err:
-            actor._skip_lerobot_training()
-        assert err.value.__cause__ is caught.value
-        with pytest.raises(RuntimeError, match="archive or resume failed") as ckpt_err:
-            actor.save_checkpoint(str(tmp_path / "ckpt"), step=1)
-        assert ckpt_err.value.__cause__ is caught.value
-        assert not checkpoint_calls
-    finally:
-        torch.distributed.destroy_process_group()
+    assert actor._lerobot_archive_error is caught.value
 
 
 def test_policy_input_compression_preserves_attached_env_parts(monkeypatch):
@@ -4771,26 +4761,13 @@ def test_smooth_intervention_requires_online_lerobot_dagger():
 
 @pytest.mark.parametrize("wrapper", ["hg_dagger", "start_end"])
 def test_smooth_intervention_requires_hg_dagger_for_so101_leader(wrapper):
-    from rlinf.robotics.parts.teleop import SO101Leader
-
-    del SO101Leader
-    cfg = OmegaConf.create(
-        {
-            "actor": {"model": {"num_action_chunks": 2, "action_dim": 6}},
-            "algorithm": {
-                "loss_type": "embodied_dagger",
-                "dagger": {"online_lerobot": {"enabled": True}},
-            },
-            "env": {
-                "train": {
-                    "smooth_intervene": True,
-                    "env_type": "real",
-                    "teleop": [{"so101_leader": {"port": "/dev/unused"}}],
-                    "so101_episode_wrapper": wrapper,
-                }
-            },
-        }
-    )
+    cfg = _config()
+    cfg.algorithm.loss_type = "embodied_dagger"
+    cfg.algorithm.dagger.online_lerobot.enabled = True
+    cfg.env.train.smooth_intervene = True
+    cfg.env.train.env_type = "real"
+    cfg.env.train.teleop = [{"so101_leader": {"port": "/dev/unused"}}]
+    cfg.env.train.so101_episode_wrapper = wrapper
 
     def controller():
         return SmoothInterveneController.from_cfg(

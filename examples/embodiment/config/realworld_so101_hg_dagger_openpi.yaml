@@ -96,10 +96,8 @@ env:
   train:
     smooth_intervene: true
     rollout_epoch: 1
-    auto_reset: true
     ignore_terminations: false
     total_num_envs: 1
-    no_gripper: false
     teleop:
       - so101_leader:
           port: /path/to/leader_serial_port
@@ -126,13 +124,9 @@ env:
   eval:
     rollout_epoch: 1
     total_num_envs: 1
-    auto_reset: true
     ignore_terminations: false
-    no_gripper: false
-    teleop: none
     keyboard_reward_wrapper: eval_control
     max_steps_per_rollout_epoch: 1000
-    max_episode_steps: 1000
     override_cfg:
       max_num_steps: 1000
       task_description: ${env.train.override_cfg.task_description}
@@ -178,15 +172,10 @@ actor:
   model:
     model_path: /path/to/checkpoint
     precision: fp32
-    num_action_chunks: 20
-    action_dim: 6
     openpi:
       task: dagger
       embed_dtype: bf16
-      config_name: pi05_so101_joint
-      discrete_state_input: true
       train_expert_only: true
-      action_chunk: ${actor.model.num_action_chunks}
     openpi_data:
       norm_stats_path: /path/to/norm_stats.json
   optim:

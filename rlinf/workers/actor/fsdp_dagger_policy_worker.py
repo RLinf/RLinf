@@ -290,6 +290,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
 
     @Worker.timer("actor/recv_traj")
     async def recv_rollout_trajectories(self, input_channel: Channel) -> None:
+        """Receive this round's online episodes or replay trajectories."""
         clear_memory(sync=False)
 
         if not self.enable_online_lerobot:
@@ -325,8 +326,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                 break
             received_any = True
             for ep_frames in episodes:
-                if ep_frames:
-                    self._append_lerobot_episode(ep_frames)
+                self._append_lerobot_episode(ep_frames)
         return received_any
 
     async def recv_lerobot_rollout_trajectories(self, input_channel: Channel) -> None:
@@ -368,15 +368,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
 
     @Worker.timer("append_lerobot_episode")
     def _append_lerobot_episode(self, ep_frames: list[dict]) -> None:
-        """Append one received episode to memory and queue it for archive output.
-        The memory append is the training path. The pending archive buffer is
-        flushed to disk every
-        ``algorithm.dagger.online_lerobot.finalize_interval`` episodes.
-
-        Args:
-            ep_frames: List of per-step frame dicts as produced by
-                ``CollectEpisode._buffer_to_lerobot_ep``.
-        """
+        """Make an episode available for training and queue it for the next shard."""
         if not ep_frames:
             return
         self._last_lerobot_episode_time = time.monotonic()
@@ -422,6 +414,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
     def _write_lerobot_archive(
         self, archive_path: str, pending_episodes: list[list[dict]]
     ) -> None:
+        """Write and finalize one shard before the caller releases its pending episodes."""
         from rlinf.data.storage.lerobot import LeRobotDatasetWriter
 
         writer = LeRobotDatasetWriter()
@@ -646,7 +639,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         return reduced_metrics
 
     def _lerobot_io_stats(self) -> dict[str, float | int]:
-        """Return elapsed seconds since a received episode, or -1 before the first."""
+        """Report archive failures and the age of the last episode (-1 before the first)."""
         last = self._last_lerobot_episode_time
         return {
             "recv/last_episode_age_s": time.monotonic() - last
@@ -656,6 +649,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         }
 
     def _sync_lerobot_status(self, local_ready: int = 1) -> int:
+        """Return all-rank readiness or raise on every rank if any receiver or I/O failed."""
         local_error = (
             self._lerobot_archive_error
             or self._lerobot_resume_error
@@ -728,7 +722,8 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         """Skip advantage computation for supervised DAgger updates."""
         return {}
 
-    def save_checkpoint(self, save_base_path, step):
+    def save_checkpoint(self, save_base_path: str, step: int) -> None:
+        """Flush online episodes on every rank before saving the training state."""
         if self.is_weight_offloaded:
             self.load_param_and_grad(self.device)
             self.is_weight_offloaded = False

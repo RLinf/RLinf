@@ -1871,6 +1871,9 @@ def _check_dagger_lerobot_ranks(rank, root):
                 )
                 assert metrics["lerobot_dataset/archive/errors"] == 1
         with pytest.raises(RuntimeError, match="archive or resume failed") as error:
+            actor._skip_lerobot_training()
+        assert error.value.__cause__ is actor._lerobot_archive_error
+        with pytest.raises(RuntimeError, match="archive or resume failed") as error:
             actor.save_checkpoint(str(root / "ckpt"), step=1)
         assert error.value.__cause__ is actor._lerobot_archive_error
         assert not (root / "ckpt").exists()

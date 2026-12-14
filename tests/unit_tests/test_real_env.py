@@ -1653,8 +1653,8 @@ def test_keyboard_reopens_its_stable_path_after_a_connection_reset(monkeypatch, 
     assert listener.pop_pressed_keys() == ["a"]
 
 
-def _keyboard_session(monkeypatch, queued):
-    """Build a keyboard session that replays queued key batches."""
+def _mock_keyboard(monkeypatch, queued=()):
+    """Replay queued batches in place of a physical keyboard."""
     from rlinf.envs.real.wrappers.episode import session as session_module
 
     class FakeListener:
@@ -1670,6 +1670,12 @@ def _keyboard_session(monkeypatch, queued):
 
     monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
 
+
+def _keyboard_session(monkeypatch, queued):
+    from rlinf.envs.real.wrappers.episode.session import KeyboardSession
+
+    _mock_keyboard(monkeypatch, queued)
+
     class Env(gym.Env):
         def __init__(self):
             self.resets = 0
@@ -1681,7 +1687,7 @@ def _keyboard_session(monkeypatch, queued):
         def step(self, action):
             return {}, 0.0, False, False, {}
 
-    return session_module.KeyboardSession(Env())
+    return KeyboardSession(Env())
 
 
 def test_repeat_presses_within_the_debounce_window_are_dropped(monkeypatch):
@@ -1702,17 +1708,9 @@ def test_presses_queued_between_episodes_do_not_leak(monkeypatch):
 
 
 def test_start_end_c_sets_success_so_collect_episode_can_flush(monkeypatch):
-    from rlinf.envs.real.wrappers.episode import session as session_module
     from rlinf.envs.real.wrappers.episode.start_end import KeyboardStartEndWrapper
 
-    class FakeListener:
-        def __init__(self, device=None):
-            self.batches = [["a"], ["c"]]
-
-        def pop_pressed_keys(self):
-            return self.batches.pop(0) if self.batches else []
-
-    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+    _mock_keyboard(monkeypatch, [["a"], ["c"]])
 
     class Env(gym.Env):
         def reset(self, seed=None, options=None):
@@ -1736,14 +1734,6 @@ def test_start_end_c_sets_success_so_collect_episode_can_flush(monkeypatch):
 
 def test_so101_start_end_preserves_abort_lockout_and_episode_accounting(monkeypatch):
     from rlinf.envs.real.so101.wrappers import SO101StartEndWrapper
-    from rlinf.envs.real.wrappers.episode import session as session_module
-
-    class FakeListener:
-        def __init__(self, device=None):
-            self.batches = [[], ["a"], ["a"], ["a"], ["a"], ["c"]]
-
-        def pop_pressed_keys(self):
-            return self.batches.pop(0) if self.batches else []
 
     class Env(gym.Env):
         def __init__(self):
@@ -1759,7 +1749,7 @@ def test_so101_start_end_preserves_abort_lockout_and_episode_accounting(monkeypa
             self.actions.append(action)
             return {}, 0.25, False, False, {}
 
-    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+    _mock_keyboard(monkeypatch, [[], ["a"], ["a"], ["a"], ["a"], ["c"]])
     env = SO101StartEndWrapper(Env())
     env.DEBOUNCE_S = 0.0
     env.reset()
@@ -1797,14 +1787,6 @@ def test_so101_start_end_preserves_abort_lockout_and_episode_accounting(monkeypa
 
 def test_so101_hold_bypasses_inner_teleop_intervention(monkeypatch):
     from rlinf.envs.real.so101.wrappers import SO101StartEndWrapper
-    from rlinf.envs.real.wrappers.episode import session as session_module
-
-    class FakeListener:
-        def __init__(self, device=None):
-            self.batches = [[]]
-
-        def pop_pressed_keys(self):
-            return self.batches.pop(0) if self.batches else []
 
     class Device(TeleopDevice):
         group = SimpleNamespace(devices=())
@@ -1832,7 +1814,7 @@ def test_so101_hold_bypasses_inner_teleop_intervention(monkeypatch):
             self.actions.append(np.asarray(action).copy())
             return {}, 0.0, False, False, {}
 
-    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+    _mock_keyboard(monkeypatch)
     inner = Env()
     wrapper = SO101StartEndWrapper(TeleopIntervention(inner, Device()))
     wrapper.reset()
@@ -1845,16 +1827,8 @@ def test_so101_hold_bypasses_inner_teleop_intervention(monkeypatch):
 def test_so101_idle_leader_hold_is_recorded_as_the_executed_action(monkeypatch):
     from rlinf.data.schema.embodied_types import LeRobotFrame
     from rlinf.envs.real.so101.wrappers import SO101StartEndWrapper
-    from rlinf.envs.real.wrappers.episode import session as session_module
 
     idle_action = np.array([0.2, -0.3, 0.4, 0.5, -0.6, 0.7])
-
-    class FakeListener:
-        def __init__(self, device=None):
-            self.batches = [[], ["a"], []]
-
-        def pop_pressed_keys(self):
-            return self.batches.pop(0) if self.batches else []
 
     class Device(TeleopDevice):
         group = SimpleNamespace(devices=())
@@ -1862,6 +1836,9 @@ def test_so101_idle_leader_hold_is_recorded_as_the_executed_action(monkeypatch):
         def context_from(self, env):
             del env
             return {}
+
+        def get_hold_action(self, env, fallback_action=None):
+            return idle_action
 
         def read(self, env, policy_action):
             del env, policy_action
@@ -1890,7 +1867,7 @@ def test_so101_idle_leader_hold_is_recorded_as_the_executed_action(monkeypatch):
                 {},
             )
 
-    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+    _mock_keyboard(monkeypatch, [[], ["a"], []])
     env = Env()
     wrapper = SO101StartEndWrapper(TeleopIntervention(env, Device()))
     wrapper.DEBOUNCE_S = 0.0
@@ -1926,19 +1903,17 @@ def test_so101_hg_dagger_selects_its_episode_wrapper():
     )
 
 
-def test_realworld_env_exposes_optional_wrapper_smooth_control_state():
-    """Expose a nested episode wrapper's optional smooth-control decision."""
+def test_realworld_env_exposes_optional_wrapper_smooth_control_state(so101_hg_dagger):
+    """Forward the SO-101 wrapper's next-chunk decision."""
     from rlinf.envs.real.env import RealWorldEnv
 
-    class EpisodeWrapper:
-        def get_wrapper_attr(self, name):
-            if name == "smooth_intervention_active":
-                return lambda: True
-            raise AttributeError(name)
-
+    wrapper, _, _ = so101_hg_dagger
     env = object.__new__(RealWorldEnv)
-    env.env = SimpleNamespace(envs=[EpisodeWrapper()])
-
+    env.env = SimpleNamespace(envs=[wrapper])
+    wrapper.listener.batches = [["a"]]
+    wrapper.step(np.zeros(1))
+    assert env.smooth_intervention_active() is False
+    wrapper.listener.batches = [["Key.space"]]
     assert env.smooth_intervention_active() is True
 
 
@@ -2009,14 +1984,6 @@ def test_realworld_chunk_retains_the_actual_terminal_step(timeout, stop_chunk):
 @pytest.fixture
 def so101_hg_dagger(monkeypatch):
     from rlinf.envs.real.so101.wrappers import SO101HGDAggerWrapper
-    from rlinf.envs.real.wrappers.episode import session as session_module
-
-    class FakeListener:
-        def __init__(self, device=None):
-            self.batches = []
-
-        def pop_pressed_keys(self):
-            return self.batches.pop(0) if self.batches else []
 
     class Leader:
         manual_start_hold_seconds = 0.0
@@ -2071,15 +2038,27 @@ def so101_hg_dagger(monkeypatch):
 
         def step(self, action):
             self.actions.append(np.asarray(action).copy())
-            return {}, 0.0, False, False, {}
+            return {}, 0.0, False, False, {"executed_action": self.actions[-1]}
 
-    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+    _mock_keyboard(monkeypatch)
     inner = Env()
     leader = Leader()
     wrapper = SO101HGDAggerWrapper(TeleopIntervention(inner, Device(leader)))
     wrapper.DEBOUNCE_S = 0.0
     wrapper.reset()
     return wrapper, inner, leader
+
+
+def test_so101_failed_hold_never_sends_a_policy_action(so101_hg_dagger):
+    wrapper, inner, _ = so101_hg_dagger
+
+    def failed_hold(env, fallback_action=None):
+        raise AttributeError("missing follower pose")
+
+    wrapper.env.device.get_hold_action = failed_hold
+    with pytest.raises(AttributeError, match="missing follower pose"):
+        wrapper.step(np.array([99.0]))
+    assert not inner.actions
 
 
 def test_so101_hg_dagger_switches_control_at_next_action_step(so101_hg_dagger):
@@ -2415,15 +2394,7 @@ def test_so101_hg_dagger_leader_aligns_to_follower_before_manual_handover():
 def _so101_random_reset_stack(monkeypatch):
     from rlinf.envs.real.so101 import SO101ReachEnv
     from rlinf.envs.real.so101.wrappers import SO101StartEndWrapper
-    from rlinf.envs.real.wrappers.episode import session as session_module
     from rlinf.envs.real.wrappers.teleop.composed import ComposedTeleop
-
-    class FakeListener:
-        def __init__(self, device=None):
-            self.batches = [[]]
-
-        def pop_pressed_keys(self):
-            return self.batches.pop(0) if self.batches else []
 
     class Group:
         parts = ()
@@ -2441,7 +2412,7 @@ def _so101_random_reset_stack(monkeypatch):
         def abort_reset(self, context):
             del context
 
-    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+    _mock_keyboard(monkeypatch)
     inner = SO101ReachEnv(
         {
             "is_dummy": True,
@@ -2500,17 +2471,9 @@ def test_so101_random_reset_restores_config_after_context_failure(monkeypatch):
 
 @pytest.mark.parametrize(("key", "success"), [("b", False), ("c", True)])
 def test_eval_control_scores_only_the_operator_outcome(monkeypatch, key, success):
-    from rlinf.envs.real.wrappers.episode import session as session_module
     from rlinf.envs.real.wrappers.episode.eval_control import KeyboardEvalControlWrapper
 
-    class FakeListener:
-        def __init__(self, device=None):
-            self.batches = [[], [key]]
-
-        def pop_pressed_keys(self):
-            return self.batches.pop(0) if self.batches else []
-
-    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+    _mock_keyboard(monkeypatch, [[], [key]])
 
     class Env(gym.Env):
         def reset(self, seed=None, options=None):

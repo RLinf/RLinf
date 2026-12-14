@@ -73,6 +73,7 @@ class KeyboardEvalControlWrapper(KeyboardSession):
     def step(
         self, action: ActType
     ) -> tuple[ObsType, SupportsFloat, bool, bool, dict[str, Any]]:
+        """Use the operator's success or failure key to score and end the rollout."""
         if not self._running:
             # Same as the reset wait: keep Pico live until 'a'.
             self._idle_env_step(self._last_obs, {})

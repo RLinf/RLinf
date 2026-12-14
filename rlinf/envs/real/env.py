@@ -28,7 +28,7 @@ from omegaconf import DictConfig, OmegaConf
 from torch import Tensor
 
 from rlinf.envs.real.venv import NoAutoResetSyncVectorEnv
-from rlinf.envs.utils import to_tensor, valid_action_mask_from_counts
+from rlinf.envs.utils import get_env_attr, to_tensor, valid_action_mask_from_counts
 from rlinf.robotics.discovery import RobotInfo
 from rlinf.scheduler import WorkerInfo
 
@@ -45,9 +45,7 @@ EnvInfos = dict[str, Any]
 StepResult = tuple[Observation, Tensor, Tensor, Tensor, EnvInfos]
 
 #: The same, one entry per step of an action chunk.
-ChunkStepResult = tuple[
-    list[Observation], list[Tensor], list[Tensor], list[Tensor], list[EnvInfos]
-]
+ChunkStepResult = tuple[list[Observation], Tensor, Tensor, Tensor, list[EnvInfos]]
 
 
 class RealWorldEnv(gym.Env):
@@ -209,20 +207,9 @@ class RealWorldEnv(gym.Env):
         return np.stack(holds, axis=0)
 
     def smooth_intervention_active(self) -> bool | None:
-        """Return whether a nested teleop wrapper still owns control."""
-        states = []
-        for env in self.env.envs:
-            try:
-                get_state = env.get_wrapper_attr("smooth_intervention_active")
-            except AttributeError:
-                continue
-            if callable(get_state):
-                state = get_state()
-            else:
-                state = get_state
-            if state is not None:
-                states.append(bool(state))
-        return any(states) if states else None
+        """Return the robot's next-chunk decision, or None for flag-based control."""
+        get_state = get_env_attr(self.env.envs[0], "smooth_intervention_active")
+        return get_state() if get_state is not None else None
 
     @property
     def action_space(self) -> gym.Space:
@@ -437,6 +424,7 @@ class RealWorldEnv(gym.Env):
                 on_begin()
 
     def chunk_step(self, chunk_actions: np.ndarray) -> ChunkStepResult:
+        """Execute a chunk and mask unused slots after an explicit episode stop."""
         # Shape: [num_envs, chunk_steps, action_dim].
         chunk_size = chunk_actions.shape[1]
         obs_list = []

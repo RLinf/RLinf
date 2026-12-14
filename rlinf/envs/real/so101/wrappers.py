@@ -20,7 +20,7 @@ import math
 import threading
 import time
 from contextlib import nullcontext
-from typing import Any, Iterator, SupportsFloat
+from typing import Any, SupportsFloat
 
 import numpy as np
 from gymnasium import Env
@@ -34,6 +34,7 @@ class SO101StartEndWrapper(KeyboardStartEndWrapper):
     """Collect SO-101 demonstrations with explicit leader handover."""
 
     LOG_PREFIX = "[SO-101]"
+    RECORD_HOLDS_AS_INTERVENTIONS = True
 
     def _teleop_attr(self, name: str) -> Any:
         """Return an optional lifecycle hook from the SO-101 leader."""
@@ -54,9 +55,7 @@ class SO101StartEndWrapper(KeyboardStartEndWrapper):
         except AttributeError:
             return {}
         context = composed.context_from(self.env)
-        # The minimal PR leaves the common ComposedTeleop context unchanged.
-        # Collect reset targets through SO-101's own environment getters so
-        # the leader can synchronize its reset without widening that API.
+        # The leader and follower share one reset target, including random resets.
         for key in (
             "reset_joint_positions",
             "reset_gripper_position",
@@ -71,8 +70,11 @@ class SO101StartEndWrapper(KeyboardStartEndWrapper):
                 context[key] = getter()
         return context
 
-    def _countdown(self, message: str, seconds: float) -> None:
+    def _countdown(self, message: str) -> None:
         """Give the operator time to change hand position safely."""
+        seconds = self._teleop_attr("manual_start_hold_seconds")
+        if not seconds:
+            return
         deadline = time.monotonic() + seconds
         while True:
             remaining = deadline - time.monotonic()
@@ -86,29 +88,12 @@ class SO101StartEndWrapper(KeyboardStartEndWrapper):
         hold = self._teleop_attr("hold_for_reset")
         if hold is not None:
             hold(self._teleop_context())
-        seconds = self._teleop_attr("manual_start_hold_seconds")
-        if seconds is None:
-            return
-        seconds = float(seconds)
-        if seconds < 0 or not math.isfinite(seconds):
-            raise ValueError("manual_start_hold_seconds must be finite and nonnegative")
-        if seconds and wait_for_operator:
-            self._countdown("Keep hands clear; reset starts in", seconds)
-
-    def _countdown_before_manual(self) -> None:
-        """Wait for the configured preparation interval before manual control."""
-        seconds = self._teleop_attr("manual_start_hold_seconds")
-        if seconds is None:
-            return
-        seconds = float(seconds)
-        if seconds < 0 or not math.isfinite(seconds):
-            raise ValueError("manual_start_hold_seconds must be finite and nonnegative")
-        if seconds:
-            self._countdown("Manual control starts in", seconds)
+        if wait_for_operator:
+            self._countdown("Keep hands clear; reset starts in")
 
     def before_recording_start(self) -> None:
         """Release the leader after the handover countdown."""
-        self._countdown_before_manual()
+        self._countdown("Manual control starts in")
         release = self._teleop_attr("release_for_manual")
         if release is not None:
             release(self._teleop_context())
@@ -171,22 +156,10 @@ class SO101StartEndWrapper(KeyboardStartEndWrapper):
 
     def _hold_action(self, action: ActType) -> ActType:
         """Use the follower pose while the absolute-position leader is idle."""
-        try:
-            hold = self.env.get_wrapper_attr("get_hold_action")
-        except AttributeError:
-            return action
-        try:
-            return hold(action)
-        except AttributeError:
-            return action
+        return self.env.get_wrapper_attr("get_hold_action")(action)
 
     def _abort_allowed(self) -> bool:
         return time.monotonic() - self._recording_since >= self.ABORT_LOCKOUT_S
-
-    def _record_hold(self, info: dict[str, Any], action: ActType) -> None:
-        """Store the executed hold in the offline demonstration."""
-        info["intervene_action"] = action
-        info["intervene_flag"] = np.ones(1, dtype=bool)
 
     def _begin_action_step(self) -> list[str]:
         return list(self.presses())
@@ -201,7 +174,6 @@ class SO101StartEndWrapper(KeyboardStartEndWrapper):
         if started:
             self.before_recording_start()
             self._recording = True
-            self._recording_since = time.monotonic()
         elif aborted:
             self.before_recording_abort()
             self._recording = False
@@ -225,9 +197,9 @@ class SO101StartEndWrapper(KeyboardStartEndWrapper):
         # reach task's joint-distance reward.
         reward = 0.0
         idle_hold_action = info.pop("so101_idle_hold_action", None)
-        if hold:
-            self._record_hold(info, action)
-        elif self._recording and idle_hold_action is not None:
+        if hold and self.RECORD_HOLDS_AS_INTERVENTIONS:
+            idle_hold_action = action
+        if idle_hold_action is not None:
             info["intervene_action"] = idle_hold_action
             info["intervene_flag"] = np.ones(1, dtype=bool)
         terminated = aborted
@@ -247,18 +219,7 @@ class SO101StartEndWrapper(KeyboardStartEndWrapper):
             self._last_segment_ts = -math.inf
 
         for key in pressed:
-            if key == "a":
-                if aborted:
-                    reward = 0.0
-                elif not self._recording and not started:
-                    event = "abort"
-                    self._recording = False
-                    self._recording_since = -math.inf
-                    record_reset = True
-                    self._last_segment_ts = -math.inf
-                    terminated = True
-                    reward = 0.0
-            elif key == "b" and self._recording:
+            if key == "b" and self._recording:
                 now = time.monotonic()
                 if now - self._last_segment_ts >= self.SEGMENT_DEBOUNCE_S:
                     event = "segment"
@@ -289,6 +250,8 @@ class SO101StartEndWrapper(KeyboardStartEndWrapper):
 
 class SO101HGDAggerWrapper(SO101StartEndWrapper):
     """Switch SO-101 control between policy and leader at action-step boundaries."""
+
+    RECORD_HOLDS_AS_INTERVENTIONS = False
 
     def __init__(self, env: Env) -> None:
         """Initialize policy-owned control and clear pending handovers."""
@@ -332,36 +295,19 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
         """Wait for a fresh prediction instead of entering a chunk mid-motion."""
         self._hold_action_chunk = True
 
-    def before_recording_abort(self) -> None:
-        """Hold the leader before reset; wait only if it owns control."""
-        was_manual = self._control_mode == "manual"
-        self._hold_before_reset(wait_for_operator=was_manual)
+    def _hold_before_reset(self, *, wait_for_operator: bool = True) -> None:
+        """Wait for the operator only when ending a manual intervention."""
+        super()._hold_before_reset(
+            wait_for_operator=wait_for_operator and self._control_mode == "manual"
+        )
         self._set_control_mode("policy")
-
-    def before_recording_success(self) -> None:
-        """Hold the leader before reset; wait only if it owns control."""
-        was_manual = self._control_mode == "manual"
-        self._hold_before_reset(wait_for_operator=was_manual)
-        self._set_control_mode("policy")
-
-    def presses(self) -> Iterator[str]:
-        """Queue Space for the next action step and pass episode keys through."""
-        self._poll_control_keys()
-        yield from self._take_deferred_keys()
-
-    def _take_deferred_keys(self) -> list[str]:
-        pending, self._deferred_keys = self._deferred_keys, []
-        return pending
 
     def _begin_action_step(self) -> list[str]:
         self._poll_control_keys()
         self._apply_pending_space()
         # Alignment may have queued an episode-ending key for this same step.
-        return self._take_deferred_keys()
-
-    def _record_hold(self, info: dict[str, Any], action: ActType) -> None:
-        """A safety hold is executed by the follower without operator input."""
-        info.setdefault("executed_action", action)
+        pending, self._deferred_keys = self._deferred_keys, []
+        return pending
 
     def _poll_control_keys(self, *, accept_space: bool = True) -> None:
         """Preserve episode keys and toggle once per Space key-down event."""
@@ -400,7 +346,7 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
             self.env.unwrapped.hold_for_takeover()
             context = self._teleop_context()
             align(context)
-            self._countdown_before_manual()
+            self._countdown("Manual control starts in")
             self._poll_control_keys(accept_space=False)
             if self._terminal_key_pending():
                 self._hold_action_chunk = True
@@ -420,17 +366,10 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
     def _step_with_hold(
         self, action: ActType, *, hold: bool
     ) -> tuple[ObsType, SupportsFloat, bool, bool, dict[str, Any]]:
-        """Report handback holds as executed actions until the next policy chunk."""
-        if hold:
-            return super()._step_with_hold(action, hold=True)
-        if not self._hold_action_chunk:
-            return self.env.step(action)
-
-        action = self._hold_action(action)
-        obs, reward, terminated, truncated, info = self.env.step(action)
-        if "intervene_action" not in info:
-            info.setdefault("executed_action", action)
-        return obs, reward, terminated, truncated, info
+        """Hold the follower until a fresh policy chunk arrives."""
+        if self._hold_action_chunk and not hold:
+            action = self._hold_action(action)
+        return super()._step_with_hold(action, hold=hold)
 
     def on_action_chunk_begin(self) -> None:
         """Apply a pending handover after the previous action chunk completes."""
@@ -456,8 +395,7 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
         obs, reward, terminated, truncated, info = super().step(action)
 
         if self._control_mode == "manual" and "intervene_action" in info:
-            if "executed_action" in info:
-                info["intervene_action"] = info["executed_action"]
+            info["intervene_action"] = info["executed_action"]
             info["intervene_flag"] = np.ones(1, dtype=bool)
 
         if info["keyboard_event"] in {"abort", "end_success"}:

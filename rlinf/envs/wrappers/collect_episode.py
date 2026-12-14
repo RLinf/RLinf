@@ -32,6 +32,7 @@ import numpy as np
 import torch
 
 from rlinf.data.schema.embodied_types import LeRobotFrame
+from rlinf.envs.utils import get_env_attr
 from rlinf.utils.logging import get_logger
 
 #: Per-episode stores CollectEpisode writes, each into its own subdirectory.
@@ -348,11 +349,18 @@ class CollectEpisode(gym.Wrapper):
         self._maybe_flush(terminated, truncated)
         return obs, reward, terminated, truncated, info
 
-    def chunk_step(self, chunk_actions):
-        """Execute a chunk of actions, recording each sub-step individually.
+    def chunk_step(
+        self, chunk_actions: torch.Tensor | np.ndarray
+    ) -> tuple[
+        Any,
+        torch.Tensor | np.ndarray,
+        torch.Tensor | np.ndarray,
+        torch.Tensor | np.ndarray,
+        dict | list[dict] | tuple[dict, ...],
+    ]:
+        """Record the executed steps for which the environment returns observations.
 
-        Both pickle and lerobot formats receive step-level records for maximum
-        data fidelity.
+        A single observation for a masked chunk belongs to the last executed action.
 
         Args:
             chunk_actions: Action chunk, typically a tensor of shape
@@ -390,24 +398,23 @@ class CollectEpisode(gym.Wrapper):
                 f"Expected a [num_envs, chunk_size] valid_action_mask for "
                 f"{self.num_envs} envs and {len(observations)} observations, got {mask.shape}"
             )
-        if mask is not None and mask.shape[1] == len(observations):
-            # Done and reset data arrive at the chunk boundary, even for a shorter episode.
+        if mask is not None:
             last_step = mask.sum(axis=1) - 1
-            ending = np.arange(len(observations)) == last_step[:, None]
+            if len(observations) == 1 and mask.shape[1] > 1:
+                rows = np.arange(self.num_envs)
+                chunk_actions = chunk_actions[rows, last_step][:, None]
+                record_rewards = rewards[rows, last_step][:, None]
+                ending = mask[:, :1]
+            else:
+                ending = np.arange(len(observations)) == last_step[:, None]
             record_term = ending & self._to_numpy(terminations).reshape(
                 self.num_envs, -1
             ).any(axis=1, keepdims=True)
             record_trunc = ending & self._to_numpy(truncations).reshape(
                 self.num_envs, -1
             ).any(axis=1, keepdims=True)
-            # Some environments report a single reward at the chunk boundary.
-            # Keep per-step rewards where they are when the env supplies them.
-            if rewards.shape == mask.shape and not mask[:, -1].all():
-                values = self._to_numpy(rewards)
-                boundary_only = ~values[:, :-1].any(axis=1, keepdims=True)
-                record_rewards = np.where(
-                    (record_term | record_trunc) & boundary_only, values[:, -1:], values
-                )
+            if get_env_attr(self.env, "rewards_at_chunk_end", False):
+                record_rewards = np.where(ending, self._to_numpy(rewards)[:, -1:], 0)
             chunk_end = (observations[-1], end_info)
 
         def step_values(batch, index):

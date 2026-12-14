@@ -750,26 +750,15 @@ class LerobotOutput(TrajectoryOutput):
         received = sum(
             self._lerobot_scope(key) == scope for key in self._completed_keys
         )
-        if received == 1:
-            _logger.info(
-                "Online LeRobot step %s source %s: received 1/%d chunks; "
-                "completed episodes are sent at the rollout step boundary.",
-                chunk.key.step_id,
-                chunk.source,
-                expected,
-            )
         if received != expected:
             return
 
         shards_per_source = self._geometry.shards_per_source(env_rank)
         episodes = accumulator.drain_episodes()
         _logger.info(
-            "Online LeRobot step %s source %s: received %d/%d chunks, "
-            "emitting %d episodes; pending_frames=%d.",
+            "Online LeRobot step %s source %s: %d accepted episodes, %d pending frames.",
             chunk.key.step_id,
             chunk.source,
-            expected,
-            expected,
             len(episodes),
             accumulator.pending_frames,
         )
@@ -1008,6 +997,7 @@ class LeRobotEpisodeAccumulator:
         if step.info_flag("segment_advance"):
             state.segment_id += 1
 
+        frame = None
         if not pre_record:
             frame = self._converter.to_frame(
                 step,
@@ -1021,10 +1011,12 @@ class LeRobotEpisodeAccumulator:
         if not step.done:
             return
 
-        for info in (step.info, step.completion_info):
-            success = LeRobotFrame.success_from_info(info)
-            if success is not None:
-                state.success = state.success or success
+        if frame is None:
+            # A terminal hold can close a successful episode without adding a frame.
+            state.success = state.success or any(
+                LeRobotFrame.success_from_info(info)
+                for info in (step.info, step.completion_info)
+            )
 
         should_emit = not self.only_success or (state.success and step.terminated)
         if should_emit and self.intervene_step_filter > 0:
@@ -1036,14 +1028,6 @@ class LeRobotEpisodeAccumulator:
             episode = state.finish()
             if episode:
                 self._episodes.append(episode)
-                _logger.info(
-                    "Online LeRobot episode accepted: env=%d frames=%d success=%s; "
-                    "%d completed episodes await the rollout step boundary.",
-                    step.env_index,
-                    len(episode),
-                    state.success,
-                    len(self._episodes),
-                )
         elif state.frames:
             _logger.info(
                 "Online LeRobot episode filtered: env=%d frames=%d success=%s "

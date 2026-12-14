@@ -411,11 +411,8 @@ class RollingLeRobotDataset(Dataset):
         if not info_path.is_file() or not data_dir.is_dir():
             return None
 
-        try:
-            import pyarrow as pa
-            import pyarrow.parquet as pq
-        except ImportError:
-            return None
+        import pyarrow as pa
+        import pyarrow.parquet as pq
 
         try:
             with info_path.open() as f:
@@ -447,7 +444,15 @@ class RollingLeRobotDataset(Dataset):
                 frames_by_file[parquet_path] = (
                     frames_by_file.get(parquet_path, 0) + episode_frames
                 )
-            except Exception:  # noqa: BLE001
+            except (
+                ArithmeticError,
+                AttributeError,
+                LookupError,
+                TypeError,
+                ValueError,
+                OSError,
+                pa.ArrowException,
+            ):
                 return None
 
         try:
