@@ -15,8 +15,10 @@
 # Override of Ray's NPUAcceleratorManager
 # https://github.com/ray-project/ray/blob/161849364a784442cc659fb9780f1a6adee85fce/python/ray/_private/accelerators/npu.py
 
+import importlib.abc
 import logging
 import os
+import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -118,6 +120,85 @@ def install_npu_sdpa_mask_cast() -> bool:
     return True
 
 
+_LLAMA_ROTARY_MODULE_NAME = "transformers.models.llama.modeling_llama"
+
+
+def _patch_llama_rotary_module(modeling_llama, torch_npu) -> bool:
+    """Replace ``modeling_llama.apply_rotary_pos_emb`` with the fused NPU op."""
+    if getattr(modeling_llama.apply_rotary_pos_emb, "_rlinf_npu_fused", False):
+        return True
+
+    def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
+        cos = cos.unsqueeze(unsqueeze_dim)
+        sin = sin.unsqueeze(unsqueeze_dim)
+        return (
+            torch_npu.npu_rotary_mul(q, cos, sin),
+            torch_npu.npu_rotary_mul(k, cos, sin),
+        )
+
+    apply_rotary_pos_emb._rlinf_npu_fused = True
+    modeling_llama.apply_rotary_pos_emb = apply_rotary_pos_emb
+    logger.info("NPU fused rotary embedding installed for Llama models.")
+    return True
+
+
+class _LlamaRotaryPatchLoader(importlib.abc.Loader):
+    """Loader wrapper that applies the NPU fused rotary patch right after exec."""
+
+    def __init__(self, wrapped_loader, torch_npu, finder):
+        self._wrapped_loader = wrapped_loader
+        self._torch_npu = torch_npu
+        self._finder = finder
+
+    def create_module(self, spec):
+        create = getattr(self._wrapped_loader, "create_module", None)
+        if create is not None:
+            return create(spec)
+        return None
+
+    def exec_module(self, module):
+        self._wrapped_loader.exec_module(module)
+        _patch_llama_rotary_module(module, self._torch_npu)
+        try:
+            sys.meta_path.remove(self._finder)
+        except ValueError:
+            pass
+
+
+class _LlamaRotaryPatchFinder(importlib.abc.MetaPathFinder):
+    """Deferred import hook that patches HF Llama rotary only when imported.
+
+    Installing this hook during worker startup avoids cold-importing the entire
+    ``transformers`` package on every Ray worker (e.g. scheduler, comm, or env
+    workers that never instantiate a Llama-family model).
+    """
+
+    def __init__(self, torch_npu):
+        self._torch_npu = torch_npu
+        self._in_progress = False
+
+    def find_spec(self, fullname, path, target=None):
+        if fullname != _LLAMA_ROTARY_MODULE_NAME or self._in_progress:
+            return None
+        self._in_progress = True
+        try:
+            for finder in list(sys.meta_path):
+                if finder is self:
+                    continue
+                find_spec = getattr(finder, "find_spec", None)
+                if find_spec is None:
+                    continue
+                spec = find_spec(fullname, path, target)
+                if spec is not None and spec.loader is not None:
+                    spec.loader = _LlamaRotaryPatchLoader(
+                        spec.loader, self._torch_npu, self
+                    )
+                    return spec
+            return None
+        finally:
+            self._in_progress = False
+
+
 def install_npu_fused_rotary() -> bool:
     """Serve HF Llama's rotary embedding from ``npu_rotary_mul`` (3x faster).
 
@@ -133,20 +214,33 @@ def install_npu_fused_rotary() -> bool:
         from transformers.models.llama import modeling_llama
     except ImportError:
         return False
-    if getattr(modeling_llama.apply_rotary_pos_emb, "_rlinf_npu_fused", False):
+    return _patch_llama_rotary_module(modeling_llama, torch_npu)
+
+
+def install_npu_fused_rotary_lazy() -> bool:
+    """Install the NPU fused rotary patch immediately if loaded, or lazily on import.
+
+    Avoids eagerly importing ``transformers`` on workers that never use HF Llama
+    models while guaranteeing that any subsequent import of
+    ``transformers.models.llama.modeling_llama`` receives the fused rotary patch.
+    """
+    import torch
+
+    if not (hasattr(torch, "npu") and torch.npu.is_available()):
+        return False
+    try:
+        import torch_npu
+    except ImportError:
+        return False
+
+    existing = sys.modules.get(_LLAMA_ROTARY_MODULE_NAME)
+    if existing is not None:
+        return _patch_llama_rotary_module(existing, torch_npu)
+
+    if any(isinstance(finder, _LlamaRotaryPatchFinder) for finder in sys.meta_path):
         return True
 
-    def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
-        cos = cos.unsqueeze(unsqueeze_dim)
-        sin = sin.unsqueeze(unsqueeze_dim)
-        return (
-            torch_npu.npu_rotary_mul(q, cos, sin),
-            torch_npu.npu_rotary_mul(k, cos, sin),
-        )
-
-    apply_rotary_pos_emb._rlinf_npu_fused = True
-    modeling_llama.apply_rotary_pos_emb = apply_rotary_pos_emb
-    logger.info("NPU fused rotary embedding installed for Llama models.")
+    sys.meta_path.insert(0, _LlamaRotaryPatchFinder(torch_npu))
     return True
 
 
@@ -241,9 +335,9 @@ class AscendNPUManager(AcceleratorManager):
 
     @staticmethod
     def setup_worker_torch() -> None:
-        """Install the fused-kernel SDPA and rotary-embedding routes."""
+        """Install the fused-kernel SDPA and lazy rotary-embedding routes."""
         install_npu_sdpa_mask_cast()
-        install_npu_fused_rotary()
+        install_npu_fused_rotary_lazy()
 
     @staticmethod
     def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):

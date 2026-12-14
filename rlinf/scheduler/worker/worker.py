@@ -1775,6 +1775,45 @@ class Worker(metaclass=WorkerMeta):
         AcceleratorUtil.stop_profiling(self._accelerator_type)
 
     @staticmethod
+    def list_alive_worker_names(limit: int = 10000) -> set[str] | None:
+        """Return names of all non-DEAD Ray actors in a single State API call.
+
+        Args:
+            limit (int): Maximum number of actor records to request. If the
+                response reaches ``limit``, returns ``None`` so callers fall
+                back to per-actor lookups rather than trusting a truncated set.
+
+        Returns:
+            set[str] | None: Set of actor names whose state is not ``DEAD``, or
+            ``None`` if the Ray State API is unavailable or truncated.
+        """
+        try:
+            with without_http_proxies():
+                actors = ray.util.state.list_actors(
+                    filters=[("STATE", "!=", "DEAD")],
+                    limit=limit,
+                )
+            if len(actors) >= limit:
+                return None
+            alive_names: set[str] = set()
+            for actor in actors:
+                name = (
+                    actor.get("name")
+                    if isinstance(actor, dict)
+                    else getattr(actor, "name", None)
+                )
+                if name:
+                    alive_names.add(name)
+            return alive_names
+        except Exception:
+            return None
+
+    @classmethod
+    def _is_default_check_worker_alive(cls) -> bool:
+        """Return True if ``check_worker_alive`` has not been overridden/patched."""
+        return cls.check_worker_alive is _DEFAULT_CHECK_WORKER_ALIVE
+
+    @staticmethod
     def check_worker_alive(worker_name: str) -> bool:
         """Check if a worker is alive.
 
@@ -2517,3 +2556,6 @@ class Worker(metaclass=WorkerMeta):
         group_name = getattr(self, "_group_name", self.__class__.__name__)
         rank = getattr(self, "_rank", "?")
         return f"{group_name}(rank={rank})"
+
+
+_DEFAULT_CHECK_WORKER_ALIVE = Worker.check_worker_alive
