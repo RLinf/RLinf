@@ -286,7 +286,7 @@ SD3 的输入为 ``forward_inputs={"prompts": prompts}``，其中 ``prompts`` �
 
    export PYTHONPATH="<ext_dir>:$PYTHONPATH"
    export RLINF_EXT_MODULE=my_refl_ext
-   bash examples/diffusion/run_diffusion.sh sd3_refl_imagereward \
+   rlinf train sd3_refl_imagereward \
      "${REFL_ARGS[@]}" \
      actor.refl_reward_model.type=custom_image_reward
 

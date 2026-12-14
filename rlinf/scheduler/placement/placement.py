@@ -221,8 +221,15 @@ class PlacementStrategy:
         self,
         cluster: Cluster,
         isolate_accelerator: bool = True,
+        worker_group_name: Optional[str] = None,
     ) -> list[Placement]:
         return None
+
+    def _format_worker_group_prefix(self, worker_group_name: Optional[str]) -> str:
+        """Return a consistent log prefix for placement generation."""
+        if worker_group_name is None:
+            return ""
+        return f"Worker group {worker_group_name}: "
 
 
 class ComponentPlacement:

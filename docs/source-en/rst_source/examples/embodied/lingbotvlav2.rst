@@ -102,7 +102,8 @@ LingbotVLA 1.0 and 2.0 both install a Python package named ``lingbotvla``, so ea
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model lingbotvlav2 --env robotwin && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model lingbotvlav2 --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support
          (cd RoboTwin && bash script/_download_assets.sh)
 
@@ -147,7 +148,7 @@ LingbotVLA 1.0 and 2.0 both install a Python package named ``lingbotvla``, so ea
 
          export ROBOTWIN_PATH=$PWD/RoboTwin
          export ROBOTWIN_ASSETS_PATH=$ROBOTWIN_PATH
-         bash examples/embodiment/run_embodiment.sh robotwin_click_bell_ppo_lingbotvlav2
+         rlinf train robotwin_click_bell_ppo_lingbotvlav2
 
       .. dropdown:: Advanced configuration (optional)
 
