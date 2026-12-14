@@ -52,6 +52,7 @@ from rlinf.scheduler import (
     Channel,
     Cluster,
     CommMapper,
+    ComponentPlacement,
     Worker,
     split_channel_message,
 )
@@ -72,7 +73,7 @@ class MultiStepRolloutWorker(Worker):
     _model_env_names: frozenset[str] = frozenset()
     _evaluate_task: asyncio.Task | None = None
 
-    def __init__(self, cfg: DictConfig):
+    def __init__(self, cfg: DictConfig, placement: Optional[ComponentPlacement] = None):
         Worker.__init__(self)
 
         self.cfg = cfg
@@ -93,7 +94,11 @@ class MultiStepRolloutWorker(Worker):
         self.num_pipeline_stages = cfg.rollout.pipeline_stage_num
         self.enable_offload = self.cfg.rollout.get("enable_offload", False)
 
-        self.placement = HybridComponentPlacement(cfg, Cluster())
+        self.placement = (
+            placement
+            if placement is not None
+            else HybridComponentPlacement(cfg, Cluster())
+        )
 
         rollout_world_size = self.placement.get_world_size("rollout")
         self.actor_weight_src_rank = 0
@@ -235,6 +240,11 @@ class MultiStepRolloutWorker(Worker):
         if self.cfg.runner.get("ckpt_path", None):
             model_dict = torch.load(self.cfg.runner.ckpt_path)
             self.hf_model.load_state_dict(model_dict)
+
+        if isinstance(self.hf_model, BasePolicy):
+            self.hf_model.prepare_for_inference(
+                torch.device(f"{self.torch_device_type}:{self.device}")
+            )
 
         self.prefix_runtime = PrefixRolloutRuntime.build(
             self.cfg, self.hf_model, device=f"{self.torch_device_type}:{self.device}"
@@ -646,6 +656,7 @@ class MultiStepRolloutWorker(Worker):
             SupportedModel.CNN_POLICY,
             SupportedModel.CFG_MODEL,
             SupportedModel.MOLMOACT2,
+            SupportedModel.COSMOS3,
             SupportedModel.PSI0,
             SupportedModel.LINGBOTVLAV2,
         ]:

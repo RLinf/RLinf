@@ -247,7 +247,9 @@ def infer_obs_batch_size(obs_batch: dict[str, Any]) -> int:
     """
     obs = obs_batch["obs"] if "obs" in obs_batch else obs_batch
     for value in obs.values():
-        if isinstance(value, torch.Tensor):
+        if isinstance(value, torch.Tensor) and value.dim() > 0:
+            return value.shape[0]
+        if isinstance(value, np.ndarray) and value.ndim > 0:
             return value.shape[0]
         if isinstance(value, list):
             return len(value)
