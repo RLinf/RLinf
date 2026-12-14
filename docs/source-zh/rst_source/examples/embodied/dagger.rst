@@ -7,7 +7,7 @@ DAgger
 
    一个 DAgger 训练循环。
 
-**DAgger** （Dataset Aggregation）是一种模仿学习算法：它让学生策略与环境交互，再让专家策略对访问到的状态重新标注，并持续聚合这些带专家标签的轨迹用于后续训练。本页介绍 RLinf 中基于模拟器的具身 DAgger 工作流，支持 MLP 和 Pi0 模型，以及 **同步** 和 **异步** 两种训练流程。
+**DAgger** （Dataset Aggregation）是一种模仿学习算法：它让学生策略与环境交互，再让专家策略对访问到的状态重新标注，并持续聚合这些带专家标签的轨迹用于后续训练。RLinf 的 MLP 和 Pi0 示例支持同步与异步 DAgger，下面的 Cosmos3-Edge LIBERO-10 示例使用异步训练和在线 LeRobot 数据采集。
 
 真实世界中 Franka 的 HG-DAgger 全流程请参考 :doc:`hg-dagger`。
 
@@ -27,7 +27,7 @@ DAgger
    .. grid-item-card:: 模型
       :text-align: center
 
-      MLP · π₀
+      MLP · π₀ · Cosmos3-Edge
 
    .. grid-item-card:: 环境 / 数据
       :text-align: center
@@ -64,6 +64,9 @@ DAgger
    * - π₀
      - LIBERO-Spatial（在线 LeRobot）
      - ``libero_spatial_dagger_openpi_lerobot.yaml``
+   * - Cosmos3-Edge
+     - LIBERO-10（异步，在线 LeRobot）
+     - ``libero_10_dagger_cosmos3.yaml``
 
 DAgger 工作原理
 ----------------------------------------
@@ -194,6 +197,57 @@ DAgger 工作原理
 
          # 同步模式（异步模式换为 run_async.sh）
          bash examples/embodiment/run_embodiment.sh maniskill_dagger_mlp
+
+   .. tab-item:: LIBERO-10（Cosmos3-Edge）
+      :sync: cosmos3-libero
+
+      **安装环境**
+
+      在 RLinf 仓库根目录运行。安装脚本会配置 LIBERO 与 Cosmos3 训练依赖，包括
+      ``cosmos-framework``。
+
+      .. code-block:: bash
+
+         bash requirements/install.sh embodied --model cosmos3 --env libero
+         source .venv/bin/activate
+
+      **准备权重和动作归一化统计**
+
+      准备已转换为 PyTorch Distributed Checkpoint（DCP）格式的 Cosmos3-Edge
+      基座权重、Wan2.2 VAE 权重，以及两份兼容的 Cosmos3-Edge LIBERO SFT 权重。
+      学生权重用于初始化待训练策略，专家权重用于为 rollout 动作打标签。
+      DCP 转换和 SFT 流程见 :doc:`sft_cosmos3`。
+
+      在 ``examples/embodiment/config/libero_10_dagger_cosmos3.yaml`` 中，将
+      ``actor.model.model_path``、``rollout.model.model_path`` 和
+      ``rollout.expert_model.model_path`` 均指向 Edge DCP 目录。将
+      ``runner.ckpt_path`` 和 ``runner.expert_ckpt_path`` 分别指向学生和专家的
+      ``actor/model_state_dict/full_weights.pt`` 文件。将
+      ``algorithm.dagger.online_lerobot.data_path`` 指向本次运行用于归档在线
+      episode 的可写目录。
+
+      在 ``examples/embodiment/config/model/cosmos3.yaml`` 中，将
+      ``wan_vae_path`` 指向 ``Wan2.2_VAE.pth``，并将 ``action_stats_path``
+      指向已安装的 ``cosmos_framework/data/generator/action/normalizer_stats/``
+      下的 ``libero_native_frame_wise_relative_rot6d.json``。训练、学生 rollout
+      和专家推理使用同一份动作统计。如果使用本地 Cosmos3-Edge processor，
+      启动前将 ``COSMOS_TOKENIZER_PATH`` 指向其目录。
+
+      **启动训练和评估**
+
+      该示例使用单节点。在仓库根目录使用 LIBERO 平台启动异步训练：
+
+      .. code-block:: bash
+
+         RAY_ADDRESS=local bash examples/embodiment/run_async.sh libero_10_dagger_cosmos3 LIBERO
+
+      每次运行的日志写入 ``logs/<timestamp>-libero_10_dagger_cosmos3/``。
+      默认 ``runner.val_check_interval: 100``，每 100 个训练 step 在 LIBERO-10
+      上评估一次学生策略。打开 TensorBoard，选择 ``eval/success_once`` 查看评估成功率曲线。
+
+      .. code-block:: bash
+
+         tensorboard --logdir "$PWD/logs"
 
 .. dropdown:: 在线 LeRobot DAgger
 

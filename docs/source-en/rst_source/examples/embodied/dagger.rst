@@ -10,8 +10,9 @@ DAgger
 **DAgger** (Dataset Aggregation) is an imitation-learning algorithm that lets
 the student policy interact with the environment, asks an expert policy to
 relabel the visited states, and aggregates those expert-labeled trajectories
-for further training. This page documents RLinf's simulator-based embodied DAgger workflow. Current DAgger support covers MLP and Pi0 models, and both
-**sync** and **async** training pipelines.
+for further training. RLinf provides synchronous and asynchronous DAgger for MLP
+and Pi0. The Cosmos3-Edge LIBERO-10 example below uses asynchronous training
+with online LeRobot collection.
 
 For the real-world Franka pipeline, see :doc:`hg-dagger`.
 
@@ -31,7 +32,7 @@ DAgger-finetune an embodied policy: the student acts, an expert relabels visited
    .. grid-item-card:: Models
       :text-align: center
 
-      MLP · π₀
+      MLP · π₀ · Cosmos3-Edge
 
    .. grid-item-card:: Environments / Data
       :text-align: center
@@ -68,6 +69,9 @@ Supported Configurations
    * - π₀
      - LIBERO-Spatial (online LeRobot)
      - ``libero_spatial_dagger_openpi_lerobot.yaml``
+   * - Cosmos3-Edge
+     - LIBERO-10 (async, online LeRobot)
+     - ``libero_10_dagger_cosmos3.yaml``
 
 How DAgger Works
 ----------------
@@ -201,6 +205,61 @@ Setup and Run
 
          # Sync mode (or use run_async.sh for async mode)
          bash examples/embodiment/run_embodiment.sh maniskill_dagger_mlp
+
+   .. tab-item:: LIBERO-10 (Cosmos3-Edge)
+      :sync: cosmos3-libero
+
+      **Install the environment**
+
+      Run from the RLinf repository root. The installer sets up LIBERO and the
+      Cosmos3 training dependencies, including ``cosmos-framework``.
+
+      .. code-block:: bash
+
+         bash requirements/install.sh embodied --model cosmos3 --env libero
+         source .venv/bin/activate
+
+      **Prepare checkpoints and action statistics**
+
+      Use a Cosmos3-Edge base checkpoint converted to PyTorch Distributed
+      Checkpoint (DCP) format, the Wan2.2 VAE weights, and two compatible
+      Cosmos3-Edge LIBERO SFT weight files. Use the student weights to initialize
+      the trainable policy and the expert weights to label its rollouts. See
+      :doc:`sft_cosmos3` for the DCP conversion and SFT workflow.
+
+      In ``examples/embodiment/config/libero_10_dagger_cosmos3.yaml``, set
+      ``actor.model.model_path``, ``rollout.model.model_path``, and
+      ``rollout.expert_model.model_path`` to the Edge DCP directory. Set
+      ``runner.ckpt_path`` and ``runner.expert_ckpt_path`` to the student and expert
+      ``actor/model_state_dict/full_weights.pt`` files, respectively. Set
+      ``algorithm.dagger.online_lerobot.data_path`` to a writable directory
+      for this run's online episode archives.
+
+      In ``examples/embodiment/config/model/cosmos3.yaml``, set
+      ``wan_vae_path`` to ``Wan2.2_VAE.pth`` and ``action_stats_path`` to
+      ``libero_native_frame_wise_relative_rot6d.json`` under the installed
+      ``cosmos_framework/data/generator/action/normalizer_stats/`` directory.
+      Use the same action statistics for training, student rollout, and expert
+      inference. If you have a local Cosmos3-Edge processor directory, point
+      ``COSMOS_TOKENIZER_PATH`` to it before launching.
+
+      **Launch and evaluate**
+
+      The example uses a single node. From the repository root, start the
+      asynchronous runner with the LIBERO platform:
+
+      .. code-block:: bash
+
+         RAY_ADDRESS=local bash examples/embodiment/run_async.sh libero_10_dagger_cosmos3 LIBERO
+
+      The launcher writes each run to ``logs/<timestamp>-libero_10_dagger_cosmos3/``.
+      With the default ``runner.val_check_interval: 100``, the runner evaluates
+      the student on LIBERO-10 every 100 training steps. Open TensorBoard and
+      select ``eval/success_once`` to follow the evaluation success rate.
+
+      .. code-block:: bash
+
+         tensorboard --logdir "$PWD/logs"
 
 .. dropdown:: Online LeRobot DAgger
 
