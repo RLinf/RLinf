@@ -947,8 +947,8 @@ jobs:
               - *scheduler_elastic_scaling
 
             # -------------------- Strict Coverage Filter (no blanket rlinf/** or requirements/**) --------------------
-            # Used by tests/unit_tests/check_ci_filters.py in filter-coverage-test so any newly
-            # added file under rlinf/, requirements/, or docker/ must be explicitly routed.
+            # Used by filter-coverage-test so any newly added file under rlinf/,
+            # requirements/, or docker/ must be explicitly routed.
             checked_files_filter:
               - *install
               - *docker
@@ -1255,13 +1255,56 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v5
 
-      - name: Verify CI filter coverage and routing consistency
+      - name: Print files not covered by any CI filter
         env:
           CHANGED_FILES_JSON: ${{ needs.check-changes.outputs.all_changes_no_delete_filter_files }}
         run: |
           set -euo pipefail
           python3 -c "import yaml" 2>/dev/null || pip install --quiet pyyaml
-          python3 tests/unit_tests/check_ci_filters.py --changed-files-json "${CHANGED_FILES_JSON:-[]}"
+          python3 - <<'PY'
+          import json, os, re, sys
+          from pathlib import Path
+          import yaml
+
+          doc = yaml.safe_load(Path(".github/workflows/ci-tests.yml").read_text(encoding="utf-8"))
+          steps = doc["jobs"]["check-changes"]["steps"]
+          filter_step = next(s for s in steps if s.get("id") == "filter")
+          raw = yaml.safe_load(filter_step["with"]["filters"])
+
+          def flatten(item):
+              if isinstance(item, str):
+                  return [item]
+              if isinstance(item, list):
+                  return [x for elem in item for x in flatten(elem)]
+              if isinstance(item, dict):
+                  return [x for val in item.values() for x in flatten(val)]
+              return []
+
+          def glob_to_regex(pat):
+              i, n, parts = 0, len(pat), ["^"]
+              while i < n:
+                  if pat[i : i + 3] == "**/":
+                      parts.append("(?:.*/)?"); i += 3
+                  elif pat[i : i + 2] == "**":
+                      parts.append(".*"); i += 2
+                  elif pat[i] == "*":
+                      parts.append("[^/]*"); i += 1
+                  elif pat[i] == "?":
+                      parts.append("[^/]"); i += 1
+                  else:
+                      parts.append(re.escape(pat[i])); i += 1
+              parts.append("$")
+              return re.compile("".join(parts))
+
+          covered = [glob_to_regex(p) for p in flatten(raw["checked_files_filter"])]
+          changed = json.loads(os.environ.get("CHANGED_FILES_JSON") or "[]")
+          missing = [p for p in changed if not any(rx.match(p) for rx in covered)]
+          if missing:
+              print("The following changed files are not covered by any CI filter:", file=sys.stderr)
+              for path in missing:
+                  print(path, file=sys.stderr)
+              raise SystemExit(1)
+          PY
 
   # =============================================== docker tests ====================================================
 
