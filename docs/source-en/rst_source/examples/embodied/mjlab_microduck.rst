@@ -104,8 +104,8 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash requirements/install.sh --no-flash-attn embodied --env mjlab
-         source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env mjlab --no-flash-attn && source .venv/bin/activate
 
       .. note::
 
@@ -117,11 +117,11 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh mjlab_microduck_ppo_mlp
+         rlinf train mjlab_microduck_ppo_mlp
 
       This loads ``examples/embodiment/config/mjlab_microduck_ppo_mlp.yaml`` (with environment defaults in ``examples/embodiment/config/env/mjlab_microduck.yaml``) and trains with 4096 parallel environments on one GPU.
 
-      To train another task, update ``task_id`` in ``examples/embodiment/config/env/mjlab_microduck.yaml`` (for example ``Mjlab-Velocity-Rough-Backlash-MicroDuck``) and re-run ``run_embodiment.sh``.
+      To train another task, update ``task_id`` in ``examples/embodiment/config/env/mjlab_microduck.yaml`` (for example ``Mjlab-Velocity-Rough-Backlash-MicroDuck``) and re-run ``rlinf train``.
 
       For a quick check or a GPU with less memory, lower ``env.train.total_num_envs``, ``actor.micro_batch_size``, and ``actor.global_batch_size`` together in ``examples/embodiment/config/mjlab_microduck_ppo_mlp.yaml``.
 
@@ -130,7 +130,7 @@ Setup and Run
 Visualization and Results
 -------------------------
 
-``run_embodiment.sh`` writes training logs and checkpoints under ``<train_log_path>`` (``./logs/<timestamp>-mjlab_microduck_ppo_mlp``). Launch TensorBoard from the repository root:
+``rlinf train`` writes training logs and checkpoints under ``<train_log_path>`` (``./logs/<timestamp>-mjlab_microduck_ppo_mlp``). Launch TensorBoard from the repository root:
 
 .. code:: bash
 
@@ -158,11 +158,11 @@ The curves below show a 5000-step ``Mjlab-Velocity-Flat-MicroDuck`` run on one R
 Evaluation
 ----------
 
-Run standalone evaluation on a saved actor checkpoint with ``evaluations/run_eval.sh`` (see :doc:`Evaluation CLI <../../evaluations/reference/cli>` for full CLI options):
+Run standalone evaluation on a saved actor checkpoint with ``rlinf eval`` (see :doc:`Evaluation CLI <../../evaluations/reference/cli>` for full CLI options):
 
 .. code:: bash
 
-   bash evaluations/run_eval.sh mjlab mjlab_microduck_ppo_mlp_eval \
+   rlinf eval mjlab_microduck_ppo_mlp_eval \
        runner.ckpt_path=<train_log_path>/mjlab_microduck_ppo_mlp/checkpoints/global_step_5000/actor/model_state_dict/full_weights.pt
 
 Standalone evaluation writes outputs under ``./logs/<timestamp>-mjlab_microduck_ppo_mlp_eval`` and saves videos in its ``video/eval`` subdirectory by default. Override ``env.eval.video_cfg.save_video=false`` to skip rendering, ``env.eval.task_id=<task_id>`` to evaluate another Microduck task, or ``env.eval.play_mode=true`` to switch from the training disturbance preset (3--6 s pushes on flat velocity) to the headless stress-test preset (no interactive viewer):
@@ -189,7 +189,7 @@ For heavier custom Microduck builds that replace the Dynamixel XL330 servos and 
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh mjlab_microduck_hd1910_ppo_mlp
+   rlinf train mjlab_microduck_hd1910_ppo_mlp
 
 After training, check closed-loop upright preload, push recovery, and walking in standalone MuJoCo with ``toolkits/mjlab/verify_hd1910_mujoco.py``, render a preview clip with ``toolkits/mjlab/render_hd1910_video.py``, and export to ONNX with ``toolkits/mjlab/export_onnx.py`` (see ``toolkits/mjlab/README.md``).
 

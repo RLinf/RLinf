@@ -104,8 +104,8 @@ mjlab（Microduck）强化学习
 
       .. code-block:: bash
 
-         bash requirements/install.sh --no-flash-attn embodied --env mjlab
-         source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env mjlab --no-flash-attn && source .venv/bin/activate
 
       .. note::
 
@@ -117,11 +117,11 @@ mjlab（Microduck）强化学习
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh mjlab_microduck_ppo_mlp
+         rlinf train mjlab_microduck_ppo_mlp
 
       这条命令加载 ``examples/embodiment/config/mjlab_microduck_ppo_mlp.yaml`` 和 ``examples/embodiment/config/env/mjlab_microduck.yaml``\ ，默认在单张 GPU 上以 4096 个并行环境训练。
 
-      切换到其他 Microduck 任务时，修改 ``examples/embodiment/config/env/mjlab_microduck.yaml`` 中的 ``task_id``\ （例如 ``Mjlab-Velocity-Rough-Backlash-MicroDuck``\ ），再重新运行 ``run_embodiment.sh``\ 。
+      切换到其他 Microduck 任务时，修改 ``examples/embodiment/config/env/mjlab_microduck.yaml`` 中的 ``task_id``\ （例如 ``Mjlab-Velocity-Rough-Backlash-MicroDuck``\ ），再重新运行 ``rlinf train``\ 。
 
       如果要快速验证或显存较小，可以在 ``examples/embodiment/config/mjlab_microduck_ppo_mlp.yaml`` 中同步调小 ``env.train.total_num_envs``\ 、\ ``actor.micro_batch_size`` 和 ``actor.global_batch_size``\ 。
 
@@ -130,7 +130,7 @@ mjlab（Microduck）强化学习
 可视化与结果
 ------------
 
-``run_embodiment.sh`` 默认把训练日志和 checkpoint 写入 ``<train_log_path>``\ （\ ``./logs/<timestamp>-mjlab_microduck_ppo_mlp``\ ）。在仓库根目录启动 TensorBoard：
+``rlinf train`` 默认把训练日志和 checkpoint 写入 ``<train_log_path>``\ （\ ``./logs/<timestamp>-mjlab_microduck_ppo_mlp``\ ）。在仓库根目录启动 TensorBoard：
 
 .. code:: bash
 
@@ -158,11 +158,11 @@ mjlab（Microduck）强化学习
 评估
 ----
 
-使用 ``evaluations/run_eval.sh`` 单独评估已保存的 actor checkpoint（完整 CLI 参数见 :doc:`评测 CLI <../../evaluations/reference/cli>`\ ）：
+使用 ``rlinf eval`` 单独评估已保存的 actor checkpoint（完整 CLI 参数见 :doc:`评测 CLI <../../evaluations/reference/cli>`\ ）：
 
 .. code:: bash
 
-   bash evaluations/run_eval.sh mjlab mjlab_microduck_ppo_mlp_eval \
+   rlinf eval mjlab_microduck_ppo_mlp_eval \
        runner.ckpt_path=<train_log_path>/mjlab_microduck_ppo_mlp/checkpoints/global_step_5000/actor/model_state_dict/full_weights.pt
 
 单独评估将结果写入 ``./logs/<timestamp>-mjlab_microduck_ppo_mlp_eval``\ ，默认在 ``video/eval`` 子目录录制评估视频。追加 ``env.eval.video_cfg.save_video=false`` 可关闭录像，追加 ``env.eval.task_id=<task_id>`` 可评估其他 Microduck 任务，追加 ``env.eval.play_mode=true`` 可从训练扰动配置（平地速度每 3–6 秒随机推力）切换到无头压力测试预设（不打开交互式窗口）：
@@ -189,7 +189,7 @@ mjlab（Microduck）强化学习
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh mjlab_microduck_hd1910_ppo_mlp
+   rlinf train mjlab_microduck_hd1910_ppo_mlp
 
 训练完成后，可用 ``toolkits/mjlab/verify_hd1910_mujoco.py`` 在纯 MuJoCo 中验证竖直偏置、抗推与行走表现，用 ``toolkits/mjlab/render_hd1910_video.py`` 渲染多场景预览视频，再通过 ``toolkits/mjlab/export_onnx.py`` 导出 ONNX 部署到真机（用法见 ``toolkits/mjlab/README.md``\ ）。
 
