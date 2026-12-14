@@ -66,13 +66,21 @@ QAM 的工作方式
    .. tab-item:: NVIDIA CUDA
       :sync: cuda
 
+      **1. 安装环境**
+
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git
          cd RLinf
-         bash requirements/install.sh embodied --env ogbench
+         pip install rlinf-cli || pip install ./cli
+         rlinf install embodied --env ogbench
          source .venv/bin/activate
-         bash examples/embodiment/run_offline_rl.sh ogbench_qam_offline actor.seed=10001
+
+      **2. 启动训练**
+
+      .. code-block:: bash
+
+         rlinf train ogbench_qam_offline actor.seed=10001
 
 默认使用单卡训练 100 万步，每 5 万步评估 50 个回合，每 25 万步保存一次检查点。请为数据、日志和检查点至少预留 1 GiB。
 
@@ -82,7 +90,7 @@ QAM 的工作方式
 
    .. code-block:: bash
 
-      bash examples/embodiment/run_offline_rl.sh ogbench_qam_offline \
+      rlinf train ogbench_qam_offline \
         actor.use_fsdp_wrap=true cluster.component_placement.actor=0-1 actor.micro_batch_size=128
 
 .. dropdown:: 恢复训练或并行评估
@@ -91,9 +99,19 @@ QAM 的工作方式
 
    .. code-block:: bash
 
-      ckpt=$(ls -dt "$PWD"/logs/*-ogbench_qam_offline/ogbench_qam_offline/checkpoints/global_step_250000 | head -1)
-      bash examples/embodiment/run_offline_rl.sh ogbench_qam_offline runner.resume_dir="$ckpt"
-      bash examples/embodiment/run_offline_rl.sh ogbench_qam_offline runner.resume_dir="$ckpt" runner.only_eval=true \
+      ckpt=$(ls -dt "$PWD"/logs/*-ogbench_qam_offline/qam-antmaze-offline/checkpoints/global_step_250000 | head -1)
+
+   **恢复训练**
+
+   .. code-block:: bash
+
+      rlinf train ogbench_qam_offline runner.resume_dir="$ckpt"
+
+   **仅评估**
+
+   .. code-block:: bash
+
+      rlinf train ogbench_qam_offline runner.resume_dir="$ckpt" runner.only_eval=true \
         env.eval.total_num_envs=2 env.eval.early_stop_on_done=false
 
 .. dropdown:: 训练多个独立种子
@@ -101,7 +119,7 @@ QAM 的工作方式
    .. code-block:: bash
 
       for seed in 10001 20002 30003; do
-        bash examples/embodiment/run_offline_rl.sh ogbench_qam_offline actor.seed="$seed"
+        rlinf train ogbench_qam_offline actor.seed="$seed"
       done
 
 可视化与结果

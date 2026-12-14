@@ -66,13 +66,21 @@ Setup and Run
    .. tab-item:: NVIDIA CUDA
       :sync: cuda
 
+      **1. Install**
+
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git
          cd RLinf
-         bash requirements/install.sh embodied --env ogbench
+         pip install rlinf-cli || pip install ./cli
+         rlinf install embodied --env ogbench
          source .venv/bin/activate
-         bash examples/embodiment/run_offline_rl.sh ogbench_qam_offline actor.seed=10001
+
+      **2. Launch**
+
+      .. code-block:: bash
+
+         rlinf train ogbench_qam_offline actor.seed=10001
 
 The native single-GPU run makes 1,000,000 updates. It evaluates 50 episodes every 50,000 updates and saves a checkpoint every 250,000 updates. Allow at least 1 GiB for data, logs, and checkpoints.
 
@@ -82,7 +90,7 @@ The native single-GPU run makes 1,000,000 updates. It evaluates 50 episodes ever
 
    .. code-block:: bash
 
-      bash examples/embodiment/run_offline_rl.sh ogbench_qam_offline \
+      rlinf train ogbench_qam_offline \
         actor.use_fsdp_wrap=true cluster.component_placement.actor=0-1 actor.micro_batch_size=128
 
 .. dropdown:: Resume or evaluate a checkpoint
@@ -91,9 +99,19 @@ The native single-GPU run makes 1,000,000 updates. It evaluates 50 episodes ever
 
    .. code-block:: bash
 
-      ckpt=$(ls -dt "$PWD"/logs/*-ogbench_qam_offline/ogbench_qam_offline/checkpoints/global_step_250000 | head -1)
-      bash examples/embodiment/run_offline_rl.sh ogbench_qam_offline runner.resume_dir="$ckpt"
-      bash examples/embodiment/run_offline_rl.sh ogbench_qam_offline runner.resume_dir="$ckpt" runner.only_eval=true \
+      ckpt=$(ls -dt "$PWD"/logs/*-ogbench_qam_offline/qam-antmaze-offline/checkpoints/global_step_250000 | head -1)
+
+   **Resume training**
+
+   .. code-block:: bash
+
+      rlinf train ogbench_qam_offline runner.resume_dir="$ckpt"
+
+   **Evaluate only**
+
+   .. code-block:: bash
+
+      rlinf train ogbench_qam_offline runner.resume_dir="$ckpt" runner.only_eval=true \
         env.eval.total_num_envs=2 env.eval.early_stop_on_done=false
 
 .. dropdown:: Train independent seeds
@@ -101,7 +119,7 @@ The native single-GPU run makes 1,000,000 updates. It evaluates 50 episodes ever
    .. code-block:: bash
 
       for seed in 10001 20002 30003; do
-        bash examples/embodiment/run_offline_rl.sh ogbench_qam_offline actor.seed="$seed"
+        rlinf train ogbench_qam_offline actor.seed="$seed"
       done
 
 Visualization and Results
