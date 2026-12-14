@@ -32,8 +32,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import check_ci_tests  # noqa: E402
 import route  # noqa: E402
 
 INSTALL = "requirements/install.sh"
@@ -233,25 +235,6 @@ def check_docker_layers(added: frozenset[int] | None) -> list[route.Finding]:
     return findings
 
 
-def check_e2e_wiring(change: route.Change) -> list[route.Finding]:
-    name = Path(change.path).stem
-    workflows = (route.REPO_ROOT / ".github" / "workflows").glob("*.yml")
-    if any(
-        re.search(rf"\b{re.escape(name)}\b", w.read_text(encoding="utf-8"))
-        for w in workflows
-    ):
-        return []
-    return [
-        route.Finding(
-            "major",
-            change.path,
-            None,
-            "install/e2e-wiring",
-            "no workflow under .github/workflows runs this config; add it to the job that tests it",
-        )
-    ]
-
-
 def main() -> int:
     args = route.check_parser(__doc__.splitlines()[0]).parse_args()
     selection = route.select("install", args)
@@ -259,7 +242,9 @@ def main() -> int:
     for change in selection.changes:
         if change.status == "D":
             continue
-        if change.path.startswith("requirements/") and change.path.endswith(".sh"):
+        if change.path.startswith(
+            ("requirements/", "tests/e2e_tests/", ".github/scripts/")
+        ) and change.path.endswith(".sh"):
             findings += check_syntax(change.path)
         if change.path == INSTALL:
             current = (route.REPO_ROOT / INSTALL).read_text(encoding="utf-8")
@@ -267,12 +252,22 @@ def main() -> int:
             findings += check_docker_stages(selection, current)
         if change.path == DOCKERFILE:
             findings += check_docker_layers(selection.lines(change))
-        if (
-            (change.status == "A" or selection.all_lines)
-            and change.path.startswith("tests/e2e_tests/")
-            and change.path.endswith(".yaml")
-        ):
-            findings += check_e2e_wiring(change)
+        if change.path.startswith("tests/e2e_tests/") and change.path.endswith(".yaml"):
+            if change.status == "A" or selection.all_lines:
+                findings += check_ci_tests.check_e2e_wiring(change, route.REPO_ROOT)
+            cfg_lines = (
+                (route.REPO_ROOT / change.path).read_text(encoding="utf-8").splitlines()
+            )
+            findings += selection.relevant(
+                check_ci_tests.check_e2e_config(change.path, cfg_lines)
+            )
+        if check_ci_tests.is_test_workflow(change.path):
+            wf_lines = (
+                (route.REPO_ROOT / change.path).read_text(encoding="utf-8").splitlines()
+            )
+            findings += selection.relevant(
+                check_ci_tests.check_workflow(change.path, wf_lines, route.REPO_ROOT)
+            )
     return route.report("install", findings)
 
 

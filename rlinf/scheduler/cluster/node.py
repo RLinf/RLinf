@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import importlib
 import os
 import sys
@@ -61,6 +62,9 @@ class NodeInfo:
 
     env_vars: dict[str, str]
     """Environment variables set on the node by the scheduler."""
+
+    alive: bool = True
+    """Whether the node is currently alive in the Ray cluster."""
 
     hardware_resources: list[HardwareResource] = field(default_factory=list)
     """List of hardware resources available on the node."""
@@ -281,7 +285,14 @@ class NodeProbe:
     This class launches one _RemoteNodeProbe actor on each node in the Ray cluster to collect hardware and environment information.
     """
 
-    def __init__(self, cluster_num_nodes: int, cluster_cfg: Optional[ClusterConfig]):
+    def __init__(
+        self,
+        cluster_num_nodes: int,
+        cluster_cfg: Optional[ClusterConfig],
+        existing_nodes: Optional[list[NodeInfo]] = None,
+        ignored_node_ids: Optional[set[str]] = None,
+        head_env_vars: Optional[dict[str, str]] = None,
+    ):
         """Launch the HardwareEnumerator on the specified nodes."""
         from .cluster import Cluster
 
@@ -293,7 +304,12 @@ class NodeProbe:
         self._nodes: list[NodeInfo] = []
         self._cluster_cfg = cluster_cfg
 
-        node_infos = Cluster.get_alive_nodes()
+        ignored = ignored_node_ids or set()
+        node_infos = [
+            node_info
+            for node_info in Cluster.get_alive_nodes()
+            if node_info["NodeID"] not in ignored
+        ]
         num_nodes = len(node_infos)
         hardware_policy_modules = list(
             dict.fromkeys(policy.__module__ for policy in Hardware.policy_registry)
@@ -305,7 +321,6 @@ class NodeProbe:
                     scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
                         node_id=node_ray_id, soft=False
                     ),
-                    name=f"NodeProbe_{node_ray_id}",
                 ).remote(
                     node_info,
                     num_nodes,
@@ -317,43 +332,40 @@ class NodeProbe:
                 raise Cluster.NamespaceConflictError
             self._probes.append(probe)
 
-        handles = []
-        for probe in self._probes:
-            handles.append(probe.get_node_info.remote())
-        self._nodes = ray.get(handles)
+        try:
+            handles = []
+            for probe in self._probes:
+                handles.append(probe.get_node_info.remote())
+            self._nodes = ray.get(handles)
+        finally:
+            for probe in self._probes:
+                ray.kill(probe, no_restart=True)
 
+        if head_env_vars is not None:
+            # NodeProbe was invoked from a Manager actor whose runtime_env
+            # injects Manager.ENV_LIST (e.g. CLUSTER_NAMESPACE, RAY_ADDRESS)
+            # into child _RemoteNodeProbe actors. Strip those inherited keys
+            # from default_env_vars so Cluster.allocate does not mistakenly
+            # assume the target node's native raylet env already provides them.
+            from ..manager.manager import Manager
+
+            for node in self._nodes:
+                for key in Manager.ENV_LIST:
+                    node.default_env_vars.pop(key, None)
+
+        has_explicit_node_ranks = all(
+            node_info.node_rank != -1 for node_info in self._nodes
+        )
         self._sort_nodes(cluster_num_nodes)
-        self._configure_node_envs()
-
-        # Node groups
-        self._node_groups: list[NodeGroupInfo] = []
-        if self._cluster_cfg is not None and self._cluster_cfg.node_groups is not None:
-            for node_group_cfg in self._cluster_cfg.node_groups:
-                group_nodes: list[NodeInfo] = []
-                for node in self._nodes:
-                    if node.node_rank in node_group_cfg.node_ranks:
-                        group_nodes.append(node)
-                if len(group_nodes) > 0:
-                    node_group_info = NodeGroupInfo(
-                        label=node_group_cfg.label,
-                        nodes=group_nodes,
-                        hardware_type=node_group_cfg.hardware_type,
-                        env_configs=node_group_cfg.env_configs,
-                        ignore_hardware=node_group_cfg.ignore_hardware,
-                    )
-                    self._node_groups.append(node_group_info)
-
-        # Default node group including all nodes
-        self._node_groups.append(
-            NodeGroupInfo(label=NodeGroupInfo.DEFAULT_GROUP_LABEL, nodes=self._nodes)
-        )
-        # Reserved "node" label for node-level placement
-        node_group = NodeGroupInfo(
-            label=NodeGroupInfo.NODE_PLACEMENT_GROUP_LABEL,
-            nodes=self._nodes,
-            ignore_hardware=True,
-        )
-        self._node_groups.append(node_group)
+        self._configure_node_envs(head_env_vars=head_env_vars)
+        self._node_groups = self._build_node_groups()
+        if existing_nodes is not None:
+            self._nodes, self._node_groups = self.merge_node_snapshots(
+                copy.deepcopy(existing_nodes),
+                self._nodes,
+                self._node_groups,
+                match_by_rank=has_explicit_node_ranks,
+            )
 
         assert len({group.label for group in self._node_groups}) == len(
             self._node_groups
@@ -395,22 +407,170 @@ class NodeProbe:
         )
         return head_node
 
-    def _configure_node_envs(self):
+    def _build_node_groups(self) -> list[NodeGroupInfo]:
+        """Build node groups from the current probed node snapshot."""
+        node_groups: list[NodeGroupInfo] = []
+        if self._cluster_cfg is not None and self._cluster_cfg.node_groups is not None:
+            for node_group_cfg in self._cluster_cfg.node_groups:
+                group_nodes = [
+                    node
+                    for node in self._nodes
+                    if node.node_rank in node_group_cfg.node_ranks
+                ]
+                if len(group_nodes) > 0:
+                    node_groups.append(
+                        NodeGroupInfo(
+                            label=node_group_cfg.label,
+                            nodes=group_nodes,
+                            hardware_type=node_group_cfg.hardware_type,
+                            env_configs=node_group_cfg.env_configs,
+                            ignore_hardware=node_group_cfg.ignore_hardware,
+                        )
+                    )
+
+        node_groups.append(
+            NodeGroupInfo(label=NodeGroupInfo.DEFAULT_GROUP_LABEL, nodes=self._nodes)
+        )
+        node_groups.append(
+            NodeGroupInfo(
+                label=NodeGroupInfo.NODE_PLACEMENT_GROUP_LABEL,
+                nodes=self._nodes,
+                ignore_hardware=True,
+            )
+        )
+        return node_groups
+
+    @staticmethod
+    def merge_node_snapshots(
+        previous_nodes: list[NodeInfo],
+        refreshed_nodes: list[NodeInfo],
+        refreshed_node_groups: list[NodeGroupInfo],
+        match_by_rank: bool = False,
+    ) -> tuple[list[NodeInfo], list[NodeGroupInfo]]:
+        """Merge the latest live probe into a stable node-rank snapshot."""
+        merged_nodes_by_rank: dict[int, NodeInfo] = {}
+        previous_by_ray_id = {node.ray_id: node for node in previous_nodes}
+        previous_by_rank = {node.node_rank: node for node in previous_nodes}
+        previous_by_ip: dict[str, list[NodeInfo]] = {}
+        for node in previous_nodes:
+            previous_by_ip.setdefault(node.node_ip, []).append(node)
+        matched_previous_ranks: set[int] = set()
+        next_rank = max((node.node_rank for node in previous_nodes), default=-1) + 1
+
+        # Pass 1: preserve ranks of still-alive Ray nodes by exact ray_id so
+        # nodes sharing an IP never steal each other's ranks.
+        unmatched_nodes: list[NodeInfo] = []
+        for node in refreshed_nodes:
+            matched_previous = previous_by_ray_id.get(node.ray_id)
+            if matched_previous is not None:
+                stable_rank = matched_previous.node_rank
+                matched_previous_ranks.add(stable_rank)
+                node.node_rank = stable_rank
+                node.alive = True
+                merged_nodes_by_rank[stable_rank] = node
+            else:
+                unmatched_nodes.append(node)
+
+        # Pass 2: assign ranks to newly joined or restarted Ray nodes.
+        for node in unmatched_nodes:
+            matched_previous = None
+            if (
+                match_by_rank
+                and node.node_rank != -1
+                and node.node_rank in previous_by_rank
+                and node.node_rank not in matched_previous_ranks
+            ):
+                matched_previous = previous_by_rank[node.node_rank]
+            if matched_previous is None:
+                ip_candidates = [
+                    prev
+                    for prev in previous_by_ip.get(node.node_ip, [])
+                    if prev.node_rank not in matched_previous_ranks
+                ]
+                if len(ip_candidates) == 1:
+                    matched_previous = ip_candidates[0]
+
+            if matched_previous is not None:
+                stable_rank = matched_previous.node_rank
+                matched_previous_ranks.add(stable_rank)
+            elif (
+                match_by_rank
+                and node.node_rank >= 0
+                and node.node_rank not in merged_nodes_by_rank
+                and node.node_rank not in previous_by_rank
+            ):
+                stable_rank = node.node_rank
+                next_rank = max(next_rank, stable_rank + 1)
+            else:
+                while (
+                    next_rank in merged_nodes_by_rank or next_rank in previous_by_rank
+                ):
+                    next_rank += 1
+                stable_rank = next_rank
+                next_rank += 1
+
+            node.node_rank = stable_rank
+            node.alive = True
+            merged_nodes_by_rank[stable_rank] = node
+
+        for node in previous_nodes:
+            if node.node_rank in merged_nodes_by_rank:
+                continue
+            node.alive = False
+            merged_nodes_by_rank[node.node_rank] = node
+
+        merged_nodes = [
+            merged_nodes_by_rank[node_rank]
+            for node_rank in sorted(merged_nodes_by_rank.keys())
+        ]
+        merged_node_groups = NodeProbe._remap_node_groups(
+            refreshed_node_groups,
+            merged_nodes_by_rank,
+        )
+        return merged_nodes, merged_node_groups
+
+    @staticmethod
+    def _remap_node_groups(
+        refreshed_node_groups: list[NodeGroupInfo],
+        merged_nodes_by_rank: dict[int, NodeInfo],
+    ) -> list[NodeGroupInfo]:
+        """Rebuild node groups using the merged node objects."""
+        merged_node_groups: list[NodeGroupInfo] = []
+        for group in refreshed_node_groups:
+            group_nodes = [
+                merged_nodes_by_rank[node.node_rank]
+                for node in group.nodes
+                if node.node_rank in merged_nodes_by_rank
+                and merged_nodes_by_rank[node.node_rank].alive
+            ]
+            merged_node_groups.append(
+                NodeGroupInfo(
+                    label=group.label,
+                    nodes=group_nodes,
+                    hardware_type=group.hardware_type,
+                    ignore_hardware=group.ignore_hardware,
+                    env_configs=group.env_configs,
+                )
+            )
+        return merged_node_groups
+
+    def _configure_node_envs(self, head_env_vars: Optional[dict[str, str]] = None):
         """Configure each node's environments based on the cluster configuration.
 
         The environment variables follow the following precedence, with the later ones overriding the previous ones if set:
         1. Default environment variables on the node (set before ray start).
         2. Environment variables set between ray start and RLinf initialization on the head node (usually via bash scripts). These env vars are likely set by users intended to configure all nodes in the cluster.
-        3. The env_vars field in the ClusterConfig, which are set in yaml config files to configure each node in the cluster. This is set in Cluster.allocate.
+        3. Scheduler environment variables managed by RLinf.
+        4. The env_vars field in the ClusterConfig, which are set in yaml config files to configure each node in the cluster. This is set in Cluster.allocate.
         """
-        from .cluster import Cluster
+        from .cluster import Cluster, ClusterEnvVar
 
-        # Overwrite the head node's python interpreter path as the current interpreter unless specified in the cluster config
+        # Overwrite the the head node's python interpreter path as the current interpreter unless specified in the cluster config
         self.head_node.python_interpreter_path = sys.executable
 
         # First find env vars set between ray start and RLinf initialization on the head node
         head_node_default_env_vars = self.head_node.default_env_vars
-        current_env_vars = os.environ
+        current_env_vars = head_env_vars if head_env_vars is not None else os.environ
         modified_env_vars = {}
         for key, value in current_env_vars.items():
             if (
@@ -430,6 +590,16 @@ class NodeProbe:
                 mode=Cluster.get_path_env_merge_mode(node.env_vars),
             )
 
+            # Add scheduler env vars if they are not already set.
+            for env_var in ClusterEnvVar:
+                env_var_name = Cluster.get_full_env_var_name(env_var)
+                if env_var_name not in node.env_vars:
+                    default_value = Cluster.DEFAULT_SYS_ENV_VAR[env_var]
+                    if env_var_name in os.environ:
+                        node.env_vars[env_var_name] = os.environ[env_var_name]
+                    elif default_value is not None:
+                        node.env_vars[env_var_name] = default_value
+
     def _sort_nodes(self, cluster_num_nodes: int):
         """Sort the node info list by node rank if available, otherwise by accelerator type and IP."""
         from .cluster import Cluster, ClusterEnvVar
@@ -441,16 +611,9 @@ class NodeProbe:
                 f"{Cluster.get_full_env_var_name(ClusterEnvVar.NODE_RANK)} should not be smaller than 0, but got: {[node_info.node_rank for node_info in self._nodes if node_info.node_rank < 0]}"
             )
 
-            # NODE_RANK should be smaller than the number of nodes
-            assert all(
-                node_info.node_rank < len(self._nodes) for node_info in self._nodes
-            ), (
-                f"{Cluster.get_full_env_var_name(ClusterEnvVar.NODE_RANK)} should be smaller than the number of nodes {len(self._nodes)}, but got: {[node_info.node_rank for node_info in self._nodes if node_info.node_rank >= len(self._nodes)]}"
-            )
-
             self._nodes.sort(key=lambda x: x.node_rank)
             # Handle num_nodes configuration mismatch with actual node number
-            if len(self._nodes) > cluster_num_nodes:
+            if cluster_num_nodes > 0 and len(self._nodes) > cluster_num_nodes:
                 assert self.head_node.node_rank < cluster_num_nodes, (
                     f"The cluster is initialized with {cluster_num_nodes} nodes, but detected {len(self._nodes)} nodes have joined the ray cluster. The head node where you run the main process has node rank {self.head_node.node_rank}, which is not within the configured number of nodes. Please check your cluster configuration."
                 )
@@ -483,16 +646,18 @@ class NodeProbe:
                 node_rank += 1
 
         # Handle num_nodes configuration mismatch with actual node number
-        if len(self._nodes) > cluster_num_nodes:
+        if cluster_num_nodes > 0 and len(self._nodes) > cluster_num_nodes:
             warnings.warn(
                 f"The cluster is initialized with {cluster_num_nodes} nodes, but detected {len(self._nodes)} nodes have joined the ray cluster. So only the first {cluster_num_nodes} nodes are used."
             )
-            self._nodes = self._nodes[:cluster_num_nodes]
+            self._nodes = [
+                node for node in self._nodes if node.node_rank < cluster_num_nodes
+            ]
 
-        # Node ranks should be unique, continuous from 0 to num_nodes - 1
+        # Node ranks should be unique.
         node_ranks = [node_info.node_rank for node_info in self._nodes]
-        assert sorted(node_ranks) == list(range(len(self._nodes))), (
-            f"{Cluster.get_full_env_var_name(ClusterEnvVar.NODE_RANK)} should be unique and continuous from 0 to {len(self._nodes) - 1}, but got: {node_ranks}"
+        assert len(set(node_ranks)) == len(node_ranks), (
+            f"{Cluster.get_full_env_var_name(ClusterEnvVar.NODE_RANK)} should be unique, but got: {node_ranks}"
         )
 
 
@@ -517,7 +682,7 @@ class _RemoteNodeProbe:
             raise ValueError(
                 f"Invalid NODE_RANK value: {Cluster.get_sys_env_var(ClusterEnvVar.NODE_RANK)}. Must be an integer."
             )
-        if num_nodes == 1:
+        if num_nodes == 1 and node_rank == -1:
             node_rank = 0
 
         # Node label
@@ -576,6 +741,7 @@ class _RemoteNodeProbe:
             python_interpreter_path=python_interpreter_path,
             default_env_vars=os.environ.copy(),
             env_vars=os.environ.copy(),
+            alive=True,
             hardware_resources=hardware_resources,
             profiler_backends=profiler_backends,
         )

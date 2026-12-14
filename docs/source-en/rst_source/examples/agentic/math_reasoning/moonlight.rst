@@ -29,13 +29,13 @@ Overview
 
       8×A100 (TP=8, EP=8)
 
-| **What you'll do:** install ``agentic`` deps → download Moonlight-16B and AReaL-boba data → launch ``run_main_grpo_math.sh`` → monitor reward in TensorBoard.
+| **What you'll do:** install ``agentic`` deps → download Moonlight-16B and AReaL-boba data → launch ``rlinf train`` → monitor reward in TensorBoard.
 | **Prerequisites:** :doc:`Installation & Hardware </rst_source/start/installation>` · 8×A100 GPUs · NVIDIA driver ≥ 580 and CUDA 13.3 toolkit (``nvcc``).
 
 Setup and Run
 -------------
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__.
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__.
 
 .. tab-set::
 
@@ -48,7 +48,8 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
 
       **2. Download**
 
@@ -65,7 +66,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash examples/reasoning/run_main_grpo_math.sh moonlight-16b-grpo-megatron \
+         rlinf train moonlight-16b-grpo-megatron \
            rollout.model.model_path=./Moonlight-16B-A3B-Instruct \
            actor.tokenizer.tokenizer_model=./Moonlight-16B-A3B-Instruct \
            data.train_data_paths='["./AReaL-boba-Data/AReaL-boba-106k.jsonl"]' \

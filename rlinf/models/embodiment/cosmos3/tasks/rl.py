@@ -27,13 +27,13 @@ from omegaconf import DictConfig
 from torch.distributed.fsdp._common_utils import clean_tensor_name
 
 from rlinf.models.embodiment.base_policy import ForwardType
-from rlinf.models.embodiment.cosmos3.cosmos3_policy import Cosmos3Policy
+from rlinf.models.embodiment.cosmos3.cosmos3_action_model import Cosmos3ActionModel
 from rlinf.models.embodiment.cosmos3.env_io import Cosmos3EnvIO
 from rlinf.models.embodiment.cosmos3.sampling import rl_sampler
 from rlinf.models.embodiment.modules.value_head import ValueHead
 
 
-class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
+class Cosmos3RL(Cosmos3EnvIO, Cosmos3ActionModel):
     """Generate joint video/actions and score one stored stochastic action step.
 
     Future video follows the ODE. One action update uses Flow-SDE, with the
@@ -44,10 +44,10 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
     def __init__(self, model: torch.nn.Module, model_cfg: DictConfig):
         super().__init__(
             model,
+            model_cfg=model_cfg,
             lr_multipliers=dict(model_cfg.get("lr_multipliers", {})),
             ema_enabled=False,
         )
-        self.model_cfg = model_cfg
         self.rl_cfg = model_cfg.cosmos3
         self.num_steps = int(model_cfg.get("num_inference_steps", 4))
         self.action_chunk = int(model_cfg.num_action_chunks)
@@ -71,7 +71,7 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
         if forward_type == ForwardType.DEFAULT:
             return self.default_forward(**kwargs)
         if forward_type == ForwardType.SFT:
-            return self.sft_forward(**kwargs)
+            return super().default_forward(**kwargs)
         raise NotImplementedError(
             f"Cosmos3RL does not support forward_type={forward_type}."
         )

@@ -56,7 +56,10 @@ from rlinf.scheduler.collective.collective_group import (
     CollectiveGroup,
     TensorData,
 )
-from rlinf.scheduler.collective.multi_channel_pg import MultiChannelProcessGroup
+from rlinf.scheduler.collective.multi_channel_pg import (
+    MCProcessGroupError,
+    MultiChannelProcessGroup,
+)
 from rlinf.scheduler.collective.tensor_buffer_pool import TensorBufferPool
 from rlinf.scheduler.collective.tensor_compression import (
     LZ4CodecProvider,
@@ -1028,7 +1031,7 @@ class CommCollectiveWorker(Worker):
 @pytest.fixture(scope="module")
 def cluster():
     """Provides a ClusterResource instance for the tests."""
-    return Cluster(
+    cluster_instance = Cluster(
         cluster_cfg=OmegaConf.create(
             {
                 "num_nodes": 1,
@@ -1044,6 +1047,7 @@ def cluster():
             }
         )
     )
+    yield cluster_instance
 
 
 def _close_worker_groups(*groups) -> None:
@@ -1058,7 +1062,7 @@ def _close_worker_groups(*groups) -> None:
         if hasattr(Worker.torch_platform, "ipc_collect"):
             Worker.torch_platform.ipc_collect()
     for group in groups:
-        group._close()
+        group.shutdown()
 
 
 @pytest.fixture(scope="class")
@@ -2151,14 +2155,15 @@ class TestMultiChannelProcessGroupFailures:
         error = RuntimeError("connection closed by peer")
         multi_channel_group._recv_gloo_process_groups = [_BroadcastFailureGroup(error)]
 
-        with pytest.raises(RuntimeError) as exc_info:
+        # This fork wraps collective-op failures for its retry machinery.
+        with pytest.raises(MCProcessGroupError) as exc_info:
             multi_channel_group.recv(
                 torch.empty(1),
                 device=CollectiveGroup.CPU,
                 channel_id=0,
             )
 
-        assert exc_info.value is error
+        assert exc_info.value.__cause__ is error
         self._assert_failure_log(caplog, str(error))
 
     def test_recv_propagates_synchronous_wait_failure(
@@ -2169,14 +2174,15 @@ class TestMultiChannelProcessGroupFailures:
         error = RuntimeError("timed out waiting for recv")
         multi_channel_group._recv_gloo_process_groups = [_WaitFailureGroup(error)]
 
-        with pytest.raises(RuntimeError) as exc_info:
+        # This fork wraps collective-op failures for its retry machinery.
+        with pytest.raises(MCProcessGroupError) as exc_info:
             multi_channel_group.recv(
                 torch.empty(1),
                 device=CollectiveGroup.CPU,
                 channel_id=0,
             )
 
-        assert exc_info.value is error
+        assert exc_info.value.__cause__ is error
         self._assert_failure_log(caplog, str(error))
 
 
@@ -2324,6 +2330,93 @@ finally:
 """,
             str(tmp_path),
             timeout=75,
+        )
+
+    def test_init_with_prebound_tcp_store(self) -> None:
+        """Rank 0 can bind TCPStore(port=0) first and share store.port with peers."""
+        _run_isolated(
+            """
+from datetime import timedelta
+import logging
+import multiprocessing
+from types import SimpleNamespace
+
+import torch
+import torch.distributed as dist
+from rlinf.scheduler.collective.collective_group import CollectiveGroup
+from rlinf.scheduler.collective.multi_channel_pg import MultiChannelProcessGroup
+from rlinf.scheduler.hardware import AcceleratorType
+
+
+def worker_main(rank: int, port_queue) -> None:
+    timeout = timedelta(seconds=15)
+    if rank == 0:
+        store = dist.TCPStore(
+            host_name="127.0.0.1",
+            port=0,
+            world_size=2,
+            is_master=True,
+            timeout=timeout,
+            wait_for_workers=False,
+        )
+        assert store.port > 0
+        port_queue.put(store.port)
+    else:
+        port = port_queue.get(timeout=15)
+        store = dist.TCPStore(
+            host_name="127.0.0.1",
+            port=port,
+            world_size=2,
+            is_master=False,
+            timeout=timeout,
+            wait_for_workers=False,
+        )
+
+    if store.add("__rlinf_init_workers__", 1) == 2:
+        store.set("__rlinf_init_ready__", "1")
+    store.wait(["__rlinf_init_ready__"], timeout)
+
+    worker = SimpleNamespace(
+        accelerator_type=AcceleratorType.NO_ACCEL,
+        accelerator_model="CPU",
+    )
+    group = MultiChannelProcessGroup(
+        cur_rank=rank,
+        num_channels=2,
+        group_info=SimpleNamespace(workers=[worker, worker]),
+        logger=logging.getLogger(f"test-prebound-{rank}"),
+    )
+    group.init(
+        world_size=2,
+        rank=rank,
+        group_name="prebound-tcp-store",
+        store=store,
+    )
+
+    if rank == 0:
+        group.send(torch.tensor([3.0, 7.0]), CollectiveGroup.CPU, channel_id=0)
+    else:
+        out = torch.zeros(2)
+        group.recv(out, CollectiveGroup.CPU, channel_id=0)
+        assert torch.equal(out, torch.tensor([3.0, 7.0]))
+
+
+ctx = multiprocessing.get_context("fork")
+port_queue = ctx.Queue()
+children = [ctx.Process(target=worker_main, args=(rank, port_queue)) for rank in range(2)]
+try:
+    for child in children:
+        child.start()
+    for child in children:
+        child.join(30)
+    assert all(child.exitcode == 0 for child in children), [child.exitcode for child in children]
+finally:
+    for child in children:
+        if child.is_alive():
+            child.terminate()
+        child.join()
+""",
+            timeout=60,
         )
 
 
@@ -4081,8 +4174,8 @@ def test_close_worker_groups_collects_ipc_before_closing_groups(monkeypatch):
         ipc_collect=lambda: events.append("ipc_collect"),
     )
     monkeypatch.setattr(Worker, "torch_platform", fake_platform)
-    group_a = SimpleNamespace(_close=lambda: events.append("close_a"))
-    group_b = SimpleNamespace(_close=lambda: events.append("close_b"))
+    group_a = SimpleNamespace(shutdown=lambda: events.append("close_a"))
+    group_b = SimpleNamespace(shutdown=lambda: events.append("close_b"))
 
     _close_worker_groups(group_a, group_b)
 

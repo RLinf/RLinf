@@ -139,6 +139,8 @@ def build_openpi_transforms(
     config_name: str,
     data_kwargs: dict[str, Any] | None = None,
     model_overrides: dict[str, Any] | None = None,
+    *,
+    use_model_path_assets: bool = True,
 ) -> tuple[Sequence, Sequence]:
     """Build ``(input_transforms, output_transforms)`` for ``config_name``.
 
@@ -151,13 +153,19 @@ def build_openpi_transforms(
     to pin the stats file. When it is empty, OpenPI loads
     ``{assets_dir}/{asset_id}/norm_stats.json`` from the TrainConfig (after
     ``model_path`` is applied) and missing files skip normalization.
+
+    Set ``use_model_path_assets=False`` for extra per-env pipelines so they do
+    not inherit the shared checkpoint's norm stats.
     """
     import openpi.transforms as transforms
 
     from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
 
+    resolved_model_path = (
+        str(model_path) if use_model_path_assets and model_path else None
+    )
     train_config = get_openpi_config(
-        config_name, model_path=str(model_path), data_kwargs=data_kwargs
+        config_name, model_path=resolved_model_path, data_kwargs=data_kwargs
     )
     upstream_model_config = apply_openpi_model_overrides(
         train_config.model, model_overrides

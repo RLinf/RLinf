@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Policy transforms for dual-Franka TCP rot6d SFT.
+"""Policy transforms for dual-arm TCP rot6d SFT and evaluation.
 
 state = [L_grip, R_grip, L_xyz(3), L_rot6d(6), R_xyz(3), R_rot6d(6)].
 actions[:20] = per-arm [xyz(3), rot6d(6), grip(1)] (training layout).
@@ -24,7 +24,8 @@ import numpy as np
 from openpi import transforms
 from openpi.models import model as _model
 
-_STATE_SLICE_DIM = 20  # padded to action_dim downstream
+_STATE_SLICE_DIM = 20
+_CAMERA_NAMES = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
 
 
 def _parse_image(image) -> np.ndarray:
@@ -50,7 +51,7 @@ def _rearrange_state(state: np.ndarray) -> np.ndarray:
 
 
 def _extract_extra_views(data: dict) -> tuple[np.ndarray, np.ndarray]:
-    """Return (base, right_wrist) from stacked (inference) or split (training)."""
+    """Return the two extra views in the environment's sorted camera order."""
     stacked = data.get("observation/extra_view_image")
     if stacked is not None:
         extra = np.asarray(stacked)
@@ -62,35 +63,43 @@ def _extract_extra_views(data: dict) -> tuple[np.ndarray, np.ndarray]:
 
 
 @dataclasses.dataclass(frozen=True)
-class DualFrankaTcpRot6dInputs(transforms.DataTransformFn):
-    """Feeds dual-Franka TCP rot6d observations into pi0 / pi05."""
+class DualArmTcpRot6dInputs(transforms.DataTransformFn):
+    """Feed dual-arm TCP rot6d observations into pi0 / pi05."""
 
-    action_dim: int
+    action_dim: int | None = None
     model_type: _model.ModelType = _model.ModelType.PI0
+    main_image_key: str = "left_wrist_0_rgb"
+    pad_in_input: bool = True
+
+    def __post_init__(self) -> None:
+        if self.main_image_key not in _CAMERA_NAMES:
+            raise ValueError(
+                f"Expected main_image_key in {_CAMERA_NAMES}, "
+                f"got {self.main_image_key!r}."
+            )
+        if self.pad_in_input and self.action_dim is None:
+            raise ValueError("action_dim is required when pad_in_input is True.")
 
     def __call__(self, data: dict) -> dict:
         state = _rearrange_state(data["observation/state"])
-        state = transforms.pad_to_dim(state, self.action_dim)
+        if self.pad_in_input:
+            state = transforms.pad_to_dim(state, self.action_dim)
 
-        left_wrist_image = _parse_image(data["observation/image"])
-        base_image, right_wrist_image = _extract_extra_views(data)
+        # Collection stores the main camera separately and sorts the other names.
+        extra_names = [key for key in _CAMERA_NAMES if key != self.main_image_key]
+        images = {self.main_image_key: _parse_image(data["observation/image"])}
+        images.update(zip(extra_names, _extract_extra_views(data), strict=True))
 
         inputs = {
             "state": state,
-            "image": {
-                "base_0_rgb": base_image,
-                "left_wrist_0_rgb": left_wrist_image,
-                "right_wrist_0_rgb": right_wrist_image,
-            },
-            "image_mask": {
-                "base_0_rgb": np.True_,
-                "left_wrist_0_rgb": np.True_,
-                "right_wrist_0_rgb": np.True_,
-            },
+            "image": {key: images[key] for key in _CAMERA_NAMES},
+            "image_mask": dict.fromkeys(_CAMERA_NAMES, np.True_),
         }
 
         if "actions" in data:
-            actions = transforms.pad_to_dim(data["actions"], self.action_dim)
+            actions = np.asarray(data["actions"])
+            if self.pad_in_input:
+                actions = transforms.pad_to_dim(actions, self.action_dim)
             inputs["actions"] = actions
 
         if "prompt" in data:
@@ -103,7 +112,7 @@ class DualFrankaTcpRot6dInputs(transforms.DataTransformFn):
 
 
 @dataclasses.dataclass(frozen=True)
-class DualFrankaTcpRot6dOutputs(transforms.DataTransformFn):
+class DualArmTcpRot6dOutputs(transforms.DataTransformFn):
     """Recover 20-d rot6d action from padded model output."""
 
     output_action_dim: int = 20

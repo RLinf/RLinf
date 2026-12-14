@@ -40,7 +40,7 @@ WideSeek-R1
 安装与运行
 ----------
 
-中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像（含 Hopper+ 的 FA4 版本）见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__；``install.sh agentic`` 会按 GPU 架构自动选择 FA2 或 FA4。
+中国大陆用户在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像（含 Hopper+ 的 FA4 版本）见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__；``rlinf install agentic`` 会按 GPU 架构自动选择 FA2 或 FA4。
 
 .. tab-set::
 
@@ -52,7 +52,8 @@ WideSeek-R1
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
 
       **2. 配置搜索后端**
 
@@ -116,7 +117,7 @@ WideSeek-R1
 
       .. code-block:: bash
 
-         bash examples/agent/wideseek_r1/run_train.sh train_qwen3_hybrid \
+         rlinf train wideseek_r1/train_qwen3_hybrid \
            rollout.model.model_path=./Qwen3-4B \
            data.train_data_paths=./WideSeek-R1-train-data/hybrid_20k.jsonl \
            agentloop.llm_ip=127.0.0.1
@@ -151,13 +152,13 @@ WideSeek-R1
       .. code-block:: bash
 
          # WideSearch（在线 Serper/Jina 工具，data.is_markdown=True）
-         bash examples/agent/wideseek_r1/run_eval.sh eval_qwen3_widesearch \
+         rlinf eval wideseek_r1/eval_qwen3_widesearch \
            rollout.model.model_path=./WideSeek-R1-4b \
            data.val_data_paths=./WideSeek-R1-test-data \
            agentloop.llm_ip=127.0.0.1
 
          # 标准 QA（离线 Qdrant 工具，data.is_markdown=False）
-         bash examples/agent/wideseek_r1/run_eval.sh eval_qwen3_qa \
+         rlinf eval wideseek_r1/eval_qwen3_qa \
            rollout.model.model_path=./WideSeek-R1-4b \
            data.val_data_paths=./ASearcher-test-data \
            agentloop.llm_ip=127.0.0.1

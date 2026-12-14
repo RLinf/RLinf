@@ -31,6 +31,22 @@ from .collective_group import (
 )
 
 
+class MCProcessGroupError(Exception):
+    """Error raised when a MultiChannelProcessGroup operation fails."""
+
+    def __init__(self, message: str):
+        """Initialize the MCProcessGroupError.
+
+        Args:
+            message (str): The error message.
+        """
+        self.message = message
+
+    def __str__(self) -> str:
+        """Return the error message."""
+        return self.message
+
+
 def _empty_pinned(
     shape: torch.Size, dtype: torch.dtype, device_type: str
 ) -> torch.Tensor:
@@ -151,20 +167,22 @@ class MultiChannelProcessGroup:
 
     def init(
         self,
-        init_method: str,
-        world_size: int,
-        rank: int,
-        group_name: str,
+        init_method: Optional[str] = None,
+        world_size: int = -1,
+        rank: int = -1,
+        group_name: str = "",
         options: Optional[CollectiveGroupOptions] = None,
+        store: Optional[dist.Store] = None,
     ):
         """Initialize a MultiChannelProcessGroup. The parameters are of the same meaning as the torch.distributed.init_process_group function.
 
         Args:
-            init_method (str): The initialization method for the process group.
+            init_method (Optional[str]): The initialization method for the process group.
             world_size (int): The total number of processes in the group.
             rank (int): The rank of the current process in the group.
             group_name (str): The name of the group.
             options (Optional[CollectiveGroupOptions]): The options for the collective group.
+            store (Optional[dist.Store]): Pre-bound store to use instead of ``init_method``.
 
         """
         from ..cluster import Cluster
@@ -173,6 +191,20 @@ class MultiChannelProcessGroup:
         timeout = Cluster.get_collective_timeout()
         self._logger.debug(f"Setting timeout to {timeout} for group {group_name}")
 
+        base_group_name = (
+            group_name + f"{self._accel_ccl_backend}_send_0"
+            if not self._no_accel_ccl
+            else group_name + "gloo_send_0"
+        )
+        if store is not None:
+            # Keep the caller's connect timeout during PG construction so a
+            # mid-init peer crash fails promptly instead of blocking for RLINF_TIMEOUT.
+            base_store = dist.PrefixStore(base_group_name, store)
+            base_init_method = None
+        else:
+            base_store = None
+            base_init_method = init_method
+
         if not self._no_accel_ccl:
             pg_options = AcceleratorUtil.get_accel_pg_options(self._accel_type, options)
             if pg_options is not None:
@@ -180,10 +212,11 @@ class MultiChannelProcessGroup:
             # Create accelerator CCL groups and split GLOO groups from them
             base_group = MultiChannelProcessGroup._create_process_group(
                 backend=self._accel_ccl_backend,  # Only NCCL group supports splitting
-                init_method=init_method,
+                init_method=base_init_method,
                 world_size=world_size,
                 rank=rank,
-                group_name=group_name + f"{self._accel_ccl_backend}_send_0",
+                store=base_store,
+                group_name=base_group_name,
                 timeout=timeout,
                 pg_options=pg_options,
                 # device_id=torch.device(f"cuda:{torch.cuda.current_device()}"),
@@ -259,10 +292,11 @@ class MultiChannelProcessGroup:
             # GLOO does not support splitting, only reuse its store
             base_group = MultiChannelProcessGroup._create_process_group(
                 backend="gloo",
-                init_method=init_method,
+                init_method=base_init_method,
                 world_size=world_size,
                 rank=rank,
-                group_name=group_name + "gloo_send_0",
+                store=base_store,
+                group_name=base_group_name,
                 timeout=timeout,
             )
             base_store = torch.distributed.distributed_c10d._get_process_group_store(
@@ -316,7 +350,160 @@ class MultiChannelProcessGroup:
                 self._send_gloo_process_groups,
             )
 
+        if store is not None:
+            store.set_timeout(timeout)
+
         self._is_initialized = True
+
+    def shutdown(self, peer_dead: bool = False):
+        """Best-effort destroy all process groups owned by this multi-channel group.
+
+        Args:
+            peer_dead: When True the peer is known to be unreachable.
+                ``dist.destroy_process_group`` is skipped for accelerator CCL
+                backends (it can hang when the peer is dead) and the process
+                groups are force-removed instead.  For GLOO backends the full
+                ``destroy_process_group`` is always called because GLOO
+                shutdown is local and does not require peer participation.
+        """
+        accel_ccl_groups: list[dist.ProcessGroup] = []
+        gloo_groups: list[dist.ProcessGroup] = []
+        seen_accel_ids: set[int] = set()
+        seen_gloo_ids: set[int] = set()
+
+        for process_group_list in (
+            self._send_accel_ccl_process_groups,
+            self._recv_accel_ccl_process_groups,
+            self._collective_accel_ccl_process_groups,
+        ):
+            for i, process_group in enumerate(process_group_list):
+                if process_group is not None:
+                    if id(process_group) not in seen_accel_ids:
+                        seen_accel_ids.add(id(process_group))
+                        accel_ccl_groups.append(process_group)
+                    process_group_list[i] = None
+
+        for process_group_list in (
+            self._send_gloo_process_groups,
+            self._recv_gloo_process_groups,
+            self._collective_gloo_process_groups,
+        ):
+            for i, process_group in enumerate(process_group_list):
+                if process_group is not None:
+                    if (
+                        id(process_group) not in seen_gloo_ids
+                        and id(process_group) not in seen_accel_ids
+                    ):
+                        seen_gloo_ids.add(id(process_group))
+                        gloo_groups.append(process_group)
+                    process_group_list[i] = None
+
+        for process_group in gloo_groups:
+            try:
+                if peer_dead and MultiChannelProcessGroup._is_nccl_pg(process_group):
+                    MultiChannelProcessGroup._force_unregister_process_group(
+                        process_group
+                    )
+                else:
+                    dist.destroy_process_group(process_group)
+            except Exception:
+                # If destroy_process_group fails (e.g. the PG is in a bad
+                # state), fall back to force-unregister so the registry is
+                # at least cleaned up and a replacement PG can be created.
+                try:
+                    MultiChannelProcessGroup._force_unregister_process_group(
+                        process_group
+                    )
+                except Exception:
+                    pass
+
+        for process_group in accel_ccl_groups:
+            try:
+                if peer_dead:
+                    MultiChannelProcessGroup._force_unregister_process_group(
+                        process_group
+                    )
+                else:
+                    dist.destroy_process_group(process_group)
+            except Exception:
+                try:
+                    MultiChannelProcessGroup._force_unregister_process_group(
+                        process_group
+                    )
+                except Exception:
+                    pass
+
+        self._is_initialized = False
+
+    @staticmethod
+    def _is_nccl_pg(pg) -> bool:
+        """Return True if *pg* uses an accelerator CCL backend rather than GLOO."""
+        try:
+            return dist.get_backend(pg) != dist.Backend.GLOO
+        except Exception:
+            pass
+        try:
+            from torch.distributed import ProcessGroupNCCL
+
+            return isinstance(pg, ProcessGroupNCCL)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _force_unregister_process_group(pg) -> None:
+        """Remove *pg* from PyTorch's global registries and abort its backend.
+
+        ``dist.destroy_process_group`` calls ``_shutdown_backend`` which, for
+        NCCL, invokes ``ncclCommDestroy`` — a *collective* operation that
+        requires all ranks and hangs when a peer is dead.  This helper instead
+        calls ``abort()`` (which issues ``ncclCommAbort``, a *local*
+        force-teardown that does not need peer participation) and then cleans
+        the PyTorch registry entries so a new PG with the same name can be
+        created later.
+        """
+        # Abort the accelerator CCL backend locally to free device communicators
+        # without requiring peer participation.
+        try:
+            if hasattr(pg, "abort"):
+                pg.abort()
+            elif hasattr(pg, "_get_backend"):
+                from ..worker import Worker
+
+                backend = pg._get_backend(torch.device(Worker.torch_device_type))
+                if hasattr(backend, "abort"):
+                    backend.abort()
+        except Exception:
+            pass
+
+        try:
+            from torch.distributed.distributed_c10d import _world
+
+            tag = _world.pg_to_tag.get(pg)
+            _world.pg_map.pop(pg, None)
+            _world.pg_names.pop(pg, None)
+            _world.pg_group_ranks.pop(pg, None)
+            _world.pg_backend_config.pop(pg, None)
+            _world.pg_coalesce_state.pop(pg, None)
+            _world.pg_to_tag.pop(pg, None)
+            if tag is not None:
+                for tag_key in [tag, ""] if tag.startswith("ptd:") else [tag]:
+                    tag_set = _world.tags_to_pg.get(tag_key)
+                    if tag_set is not None:
+                        try:
+                            tag_set.remove(pg)
+                        except (ValueError, KeyError):
+                            pass
+
+            try:
+                from torch.distributed.distributed_c10d import (
+                    _unregister_process_group,
+                )
+
+                _unregister_process_group(pg.group_name)
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     def send(
         self, tensor: torch.Tensor, device: str, channel_id: int, async_op: bool = False
@@ -523,7 +710,9 @@ class MultiChannelProcessGroup:
             pg_name = dist._get_process_group_name(group)
             msg = f"Broadcast failed on ProcessGroup {pg_name} rank {self._cur_rank} with error: {error}. Args - tensor: {tensor}, src: {src}, group: {group}, async_op: {async_op}."
             self._logger.error(msg)
-            raise
+            # The retry machinery keys on this type to reissue the op while a dead
+            # peer is replaced; re-raising the original instead makes it hang.
+            raise MCProcessGroupError(msg) from error
 
     @staticmethod
     def _create_process_group(
@@ -569,8 +758,13 @@ class MultiChannelProcessGroup:
 
         # backward compatible API
         if store is None:
+            from ..cluster import Cluster
+
+            connect_timeout = timedelta(
+                seconds=Cluster.GROUP_RENDEZVOUS_CONNECT_TIMEOUT_S
+            )
             rendezvous_iterator = rendezvous(
-                init_method, rank, world_size, timeout=timeout
+                init_method, rank, world_size, timeout=connect_timeout
             )
             store, rank, world_size = next(rendezvous_iterator)
             store.set_timeout(timeout)

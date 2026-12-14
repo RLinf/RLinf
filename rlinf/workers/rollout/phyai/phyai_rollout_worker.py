@@ -54,7 +54,7 @@ from rlinf.models.embodiment.openpi.transforms.env import repack_env_obs
 from rlinf.models.embodiment.openpi.transforms.pipeline import (
     build_openpi_transforms,
 )
-from rlinf.scheduler import Channel, Cluster, Worker
+from rlinf.scheduler import Channel, Cluster, ComponentPlacement, Worker
 from rlinf.utils.ckpt_convertor.openpi.openpi_to_openpi_pytorch import (
     new_to_old_state_dict,
 )
@@ -134,7 +134,9 @@ class PhyAIRolloutWorker(Worker):
             overrides; evaluation reads ``rollout.model``.
     """
 
-    def __init__(self, cfg: DictConfig) -> None:
+    def __init__(
+        self, cfg: DictConfig, placement: ComponentPlacement | None = None
+    ) -> None:
         Worker.__init__(self)
 
         self._phyai_cfg = cfg.rollout.get("phyai", {})
@@ -155,7 +157,11 @@ class PhyAIRolloutWorker(Worker):
         )
         self.num_pipeline_stages = int(cfg.rollout.pipeline_stage_num)
         self.enable_offload = bool(cfg.rollout.get("enable_offload", False))
-        self.placement = HybridComponentPlacement(cfg, Cluster())
+        self.placement = (
+            placement
+            if placement is not None
+            else HybridComponentPlacement(cfg, Cluster())
+        )
 
         rollout_world_size = self.placement.get_world_size("rollout")
         self.actor_weight_src_rank = 0

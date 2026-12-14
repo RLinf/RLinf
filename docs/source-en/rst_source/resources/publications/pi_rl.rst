@@ -93,7 +93,7 @@ Quick Start
 
 **Full guide:** :doc:`../../examples/embodied/pi0`
 
-**Run:** ``bash examples/embodiment/run_embodiment.sh <CONFIG_NAME>`` (configs in ``examples/embodiment/config/``)
+**Run:** ``rlinf train <CONFIG_NAME>`` (configs in ``examples/embodiment/config/``)
 
 **Model Selection:**
 

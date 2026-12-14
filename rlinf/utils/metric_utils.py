@@ -16,8 +16,8 @@ import math
 import os
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
 import torch
@@ -25,6 +25,7 @@ import torch.distributed
 
 if TYPE_CHECKING:
     from rlinf.data.schema.embodied_types import Trajectory
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 
 
 @dataclass
@@ -151,6 +152,118 @@ def compute_staleness_metrics(
     )
 
     return metrics
+
+
+def extract_versioned_trajectory_records(
+    rollout_results: Sequence["DynamicRolloutResult"],
+) -> Optional[list[VersionedTrajectoryRecord]]:
+    """Extract per-trajectory weight-version records from rollout results.
+
+    Returns None when any result lacks versions (synchronous training).
+    Group indices are the position of each result in the local list, so they
+    are unique within a rank; :func:`compute_dp_staleness_metrics` offsets
+    them per rank after gathering.
+    """
+    records: list[VersionedTrajectoryRecord] = []
+    for result_index, rollout_result in enumerate(rollout_results):
+        if (
+            rollout_result is None
+            or rollout_result.version_start is None
+            or rollout_result.version_end is None
+        ):
+            return None
+        num_trajectories = (
+            max(rollout_result.idx_to_traj) + 1 if rollout_result.idx_to_traj else 0
+        )
+        earliest_versions: list[Optional[int]] = [None] * num_trajectories
+        completion_versions: list[Optional[int]] = [None] * num_trajectories
+        generated_tokens = [0] * num_trajectories
+        call_counts = [0] * num_trajectories
+        cross_version_calls = [0] * num_trajectories
+        turn_rewards = [0.0] * num_trajectories
+        turn_counts = [0] * num_trajectories
+        token_weighted_version_start_sums = [0] * num_trajectories
+        for turn_index, traj_index in enumerate(rollout_result.idx_to_traj):
+            turn_tokens = rollout_result.response_lengths[turn_index]
+            version_start = rollout_result.version_start[turn_index]
+            version_end = rollout_result.version_end[turn_index]
+            earliest_versions[traj_index] = (
+                version_start
+                if earliest_versions[traj_index] is None
+                else min(earliest_versions[traj_index], version_start)
+            )
+            completion_versions[traj_index] = (
+                version_end
+                if completion_versions[traj_index] is None
+                else max(completion_versions[traj_index], version_end)
+            )
+            generated_tokens[traj_index] += turn_tokens
+            call_counts[traj_index] += 1
+            cross_version_calls[traj_index] += int(version_start != version_end)
+            turn_rewards[traj_index] += rollout_result.rewards[turn_index]
+            turn_counts[traj_index] += 1
+            token_weighted_version_start_sums[traj_index] += version_start * turn_tokens
+        for traj_index in range(num_trajectories):
+            records.append(
+                VersionedTrajectoryRecord(
+                    group_index=result_index,
+                    earliest_version=earliest_versions[traj_index],
+                    completion_version=completion_versions[traj_index],
+                    generated_tokens=generated_tokens[traj_index],
+                    call_count=call_counts[traj_index],
+                    cross_version_calls=cross_version_calls[traj_index],
+                    reward=turn_rewards[traj_index] / max(turn_counts[traj_index], 1),
+                    token_weighted_version_start_sum=(
+                        token_weighted_version_start_sums[traj_index]
+                    ),
+                )
+            )
+    return records
+
+
+def compute_dp_staleness_metrics(
+    rollout_results: Sequence["DynamicRolloutResult"],
+    version: Optional[int],
+    dp_group: Optional[torch.distributed.ProcessGroup],
+) -> Optional[dict[str, float]]:
+    """Compute staleness metrics over all DP ranks, or None to skip.
+
+    Model-parallel ranks hold broadcast copies of the same results, so records
+    are gathered only across ``dp_group`` and group indices are offset by rank
+    to stay unique. If any DP rank lacks versions, all ranks skip (the
+    has-version flag is gathered first).
+    """
+    if version is None or dp_group is None:
+        return None
+
+    local_records = extract_versioned_trajectory_records(rollout_results)
+    dp_world_size = torch.distributed.get_world_size(dp_group)
+    has_version_list: list[Optional[bool]] = [None] * dp_world_size
+    torch.distributed.all_gather_object(
+        has_version_list, local_records is not None, group=dp_group
+    )
+    if not all(flag is True for flag in has_version_list):
+        return None
+
+    local_records = local_records or []
+    records_by_rank: list[Optional[list[VersionedTrajectoryRecord]]] = [
+        None
+    ] * dp_world_size
+    torch.distributed.all_gather_object(records_by_rank, local_records, group=dp_group)
+    # Offset group indices by the number of records on preceding ranks
+    # (deterministic on every rank) so groups from different DP ranks stay
+    # distinct.
+    all_records: list[VersionedTrajectoryRecord] = []
+    group_index_offset = 0
+    for rank_records in records_by_rank:
+        for record in rank_records:
+            all_records.append(
+                replace(record, group_index=group_index_offset + record.group_index)
+            )
+        group_index_offset += (
+            max((record.group_index for record in rank_records), default=-1) + 1
+        )
+    return compute_staleness_metrics(all_records, version)
 
 
 def mean_bool_tensor_rate(
@@ -290,6 +403,43 @@ CRITIC_EXPLAINED_VARIANCE_STAT_KEYS = (
     CRITIC_EXPLAINED_VARIANCE_RETURNS_SQ_SUM_KEY,
     CRITIC_EXPLAINED_VARIANCE_ERRORS_SUM_KEY,
     CRITIC_EXPLAINED_VARIANCE_ERRORS_SQ_SUM_KEY,
+)
+TOKEN_METRIC_WEIGHT_KEY = "_metric_token_weight"
+TOKEN_WEIGHTED_METRIC_EMPTY_DEFAULTS: dict[str, float] = {
+    "actor/logprob_finite_fraction": 1.0,
+}
+
+# Linear per-token mean metrics aggregated by valid-token weights across microbatches
+# and DP ranks. The four logprob_* mean diagnostics match exact finite-token means
+# whenever actor/logprob_finite_fraction == 1.0, while non-linear diagnostics
+# (actor/logprob_delta_{std,min,max}, actor/importance_sampling_weight_max) stay unweighted.
+TOKEN_WEIGHTED_METRIC_KEYS = frozenset(
+    {
+        "actor/ratio",
+        "actor/ratio_abs",
+        "actor/clipped_ratio",
+        "actor/dual_cliped_ratio",
+        "actor/approx_kl",
+        "actor/clip_fraction",
+        "actor/dual_clip_fraction",
+        "actor/proximal_ratio",
+        "actor/clipped_proximal_ratio",
+        "actor/proximal_approx_kl",
+        "actor/behav_clip_fraction",
+        "actor/behav_approx_kl",
+        "actor/importance_sampling_weight",
+        "actor/importance_sampling_clip_fraction",
+        "actor/recomputed_logprob_abs_diff",
+        "actor/rollout_train_kl",
+        "actor/logprob_delta_mean",
+        "actor/logprob_delta_abs",
+        "actor/logprob_new_mean",
+        "actor/logprob_old_mean",
+        "actor/logprob_finite_fraction",
+        "actor/opd_reward",
+        "actor/opd_reverse_kl",
+        "critic/value_clip_ratio",
+    }
 )
 
 
@@ -510,33 +660,102 @@ def compute_critic_explained_variance_from_stats(
     return 1 - errors_centered_sq_sum / returns_centered_sq_sum
 
 
+def _sum_metric_values(value: object) -> torch.Tensor:
+    if isinstance(value, list):
+        items = [item for item in value if item is not None]
+        if not items:
+            return torch.tensor(0.0)
+        device = next(
+            (item.device for item in items if isinstance(item, torch.Tensor)),
+            torch.device("cpu"),
+        )
+        tensors = [
+            item.detach().to(device=device, dtype=torch.float32)
+            if isinstance(item, torch.Tensor)
+            else torch.as_tensor(item, device=device, dtype=torch.float32)
+            for item in items
+        ]
+        return torch.stack(tensors).sum()
+    if isinstance(value, torch.Tensor):
+        return value.detach().float()
+    if value is None:
+        return torch.tensor(0.0)
+    return torch.as_tensor(value, dtype=torch.float32)
+
+
 def pop_critic_explained_variance_stats(
     metrics: dict[str, object],
 ) -> dict[str, torch.Tensor]:
     """Pop hidden critic explained-variance stats and sum list values."""
-
-    def sum_metric_values(value: object) -> torch.Tensor:
-        if isinstance(value, list):
-            if not value:
-                return torch.tensor(0.0)
-            tensors = [
-                item.detach()
-                if isinstance(item, torch.Tensor)
-                else torch.as_tensor(item)
-                for item in value
-            ]
-            return torch.stack([tensor.float() for tensor in tensors]).sum()
-        if isinstance(value, torch.Tensor):
-            return value.detach().float()
-        return torch.as_tensor(value, dtype=torch.float32)
-
     stats = {}
     for key in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS:
         if key in metrics:
-            stats[key] = sum_metric_values(metrics.pop(key))
+            stats[key] = _sum_metric_values(metrics.pop(key))
     if stats:
         metrics.pop(CRITIC_EXPLAINED_VARIANCE_KEY, None)
     return stats
+
+
+def attach_token_weighted_metrics(
+    metrics_data: dict[str, Any], mask: torch.Tensor
+) -> None:
+    """Convert microbatch token-mean metrics to token-weighted sums in-place."""
+    matched_keys = [
+        key for key in TOKEN_WEIGHTED_METRIC_KEYS if metrics_data.get(key) is not None
+    ]
+    if not matched_keys:
+        return
+    token_weight = mask.bool().sum().to(device=mask.device, dtype=torch.float32)
+    for key in matched_keys:
+        val = metrics_data[key]
+        tensor_val = (
+            val.detach().to(device=token_weight.device, dtype=torch.float32)
+            if isinstance(val, torch.Tensor)
+            else torch.as_tensor(val, device=token_weight.device, dtype=torch.float32)
+        )
+        metrics_data[key] = torch.where(
+            token_weight > 0.0,
+            tensor_val * token_weight,
+            token_weight.new_zeros(()),
+        )
+    metrics_data[TOKEN_METRIC_WEIGHT_KEY] = token_weight
+
+
+def pop_token_weighted_metrics(
+    metrics: dict[str, object],
+) -> dict[str, torch.Tensor]:
+    """Pop token-weighted metric sums and weight totals from microbatch lists."""
+    if TOKEN_METRIC_WEIGHT_KEY not in metrics:
+        return {}
+    stats = {
+        TOKEN_METRIC_WEIGHT_KEY: _sum_metric_values(
+            metrics.pop(TOKEN_METRIC_WEIGHT_KEY)
+        )
+    }
+    for key in list(metrics.keys()):
+        if key in TOKEN_WEIGHTED_METRIC_KEYS:
+            stats[key] = _sum_metric_values(metrics.pop(key))
+    return stats
+
+
+def finalize_token_weighted_metrics(
+    stats: dict[str, float | torch.Tensor],
+) -> dict[str, float]:
+    """Divide summed token-weighted metrics by the global valid token count."""
+    weight_val = stats.get(TOKEN_METRIC_WEIGHT_KEY, 0.0)
+    total_weight = (
+        float(weight_val.item())
+        if isinstance(weight_val, torch.Tensor)
+        else float(weight_val)
+    )
+    result: dict[str, float] = {}
+    for key, val in stats.items():
+        if key == TOKEN_METRIC_WEIGHT_KEY:
+            continue
+        num = float(val.item()) if isinstance(val, torch.Tensor) else float(val)
+        empty_default = TOKEN_WEIGHTED_METRIC_EMPTY_DEFAULTS.get(key, 0.0)
+        result[key] = num / total_weight if total_weight > 0.0 else empty_default
+    return result
 
 
 def _normalize_metric_shard(shard: object) -> torch.Tensor:
