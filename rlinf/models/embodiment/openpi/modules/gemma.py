@@ -196,8 +196,8 @@ class Embedder(nn.Module):
         self.embedding = nn.Embedding(vocab_size, embed_dim)
         nn.init.normal_(self.embedding.weight)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.encode(x)
+    def forward(self, x: torch.Tensor, *, decode: bool = False) -> torch.Tensor:
+        return self.decode(x) if decode else self.encode(x)
 
     def encode(self, x: torch.Tensor) -> torch.Tensor:
         x = self.embedding(x)
@@ -205,7 +205,7 @@ class Embedder(nn.Module):
         return x
 
     def decode(self, x: torch.Tensor) -> torch.Tensor:
-        return F.linear(x, self.embedding.weight)
+        return F.linear(x.to(self.embedding.weight.dtype), self.embedding.weight)
 
 
 # TODO: try use sdpa_attn
@@ -625,6 +625,10 @@ class Module(nn.Module):
     def embed(self, tokens: torch.Tensor) -> torch.Tensor:
         """Embed token indices."""
         return self.embedder(tokens).to(self.embed_dtype)
+
+    def decode(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Project hidden states to vocabulary logits through the tied embedder."""
+        return self.embedder(hidden, decode=True)
 
     def forward(
         self,
