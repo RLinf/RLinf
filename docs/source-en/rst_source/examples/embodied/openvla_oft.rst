@@ -121,7 +121,8 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -139,7 +140,7 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_goal_grpo_openvlaoft
+         rlinf train libero_goal_grpo_openvlaoft
 
       The script loads the named YAML, creates actor, rollout, and environment workers according to ``cluster.component_placement``, and starts GRPO. Adjust placement and batch sizes for your devices; see :doc:`../../concepts/placement` and :doc:`../../resources/faq`.
 
@@ -162,7 +163,8 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform amd --rocm 6.4 embodied --model openvla-oft --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform amd --rocm 6.4 embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -182,7 +184,7 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_goal_grpo_openvlaoft
+         rlinf train libero_goal_grpo_openvlaoft
 
       **ManiSkill on AMD ROCm**
 
@@ -190,7 +192,8 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform amd --rocm 6.4 embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform amd --rocm 6.4 embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       Configure CPU simulation:
 
@@ -200,7 +203,7 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openvlaoft
+         rlinf train maniskill_ppo_openvlaoft
 
    .. tab-item:: Huawei Ascend CANN
       :sync: ascend
@@ -221,7 +224,8 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform ascend embodied --model openvla-oft --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       .. include:: _ascend_torch.rst
 
@@ -243,7 +247,7 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_goal_grpo_openvlaoft
+         rlinf train libero_goal_grpo_openvlaoft
 
       **ManiSkill on Huawei Ascend CANN**
 
@@ -251,7 +255,8 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform ascend embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       Configure CPU simulation:
 
@@ -261,7 +266,7 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openvlaoft
+         rlinf train maniskill_ppo_openvlaoft
 
    .. tab-item:: Moore Threads MUSA
       :sync: musa
@@ -276,7 +281,8 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform musa embodied --model openvla-oft --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform musa embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       RLinf detects MUSA devices and assigns them through the same placement configuration used on other GPU backends.
 
@@ -298,7 +304,7 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_goal_grpo_openvlaoft
+         rlinf train libero_goal_grpo_openvlaoft
 
       **ManiSkill on Moore Threads MUSA**
 
@@ -308,7 +314,8 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform musa embodied --venv openvla-oft --model openvla-oft --env libero && source openvla-oft/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform musa embodied --venv openvla-oft --model openvla-oft --env libero && source openvla-oft/bin/activate
 
       Configure CPU simulation:
 
@@ -318,7 +325,7 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openvlaoft
+         rlinf train maniskill_ppo_openvlaoft
 
 Visualization and Results
 -------------------------

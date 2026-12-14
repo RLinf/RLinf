@@ -32,7 +32,7 @@ ManiSkill OOD evaluation measures VLA policy generalization on out-of-distributi
 Setup and Run
 -------------
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
 
 .. tab-set::
 
@@ -43,7 +43,8 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -57,7 +58,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh maniskill maniskill_ood_openvlaoft_eval \
+         rlinf eval maniskill_ood_openvlaoft_eval \
            rollout.model.model_path=./Openvla-oft-SFT-libero10-trajall \
            rollout.model.lora_path=./RLinf-OpenVLAOFT-ManiSkill-Base-Lora
 
@@ -70,7 +71,8 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -209,7 +211,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
    .. code-block:: bash
 
-      bash evaluations/run_eval.sh maniskill maniskill_ood_openvlaoft_eval \
+      rlinf eval maniskill_ood_openvlaoft_eval \
         env.eval.init_params.id=PutOnPlateInScene25VisionImage-v1 \
         env.eval.init_params.obj_set=test \
         env.eval.total_num_envs=32 \
