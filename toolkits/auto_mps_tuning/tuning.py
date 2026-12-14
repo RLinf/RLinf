@@ -78,21 +78,36 @@ def _validate_int(
 
 @contextmanager
 def _handle_sigterm() -> Iterator[None]:
-    """Convert SIGTERM into SystemExit(143) so child and MPS cleanup runs."""
+    """Convert SIGTERM into SystemExit(143) and guard teardown from repeat signals."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
 
-    def _raise_sigterm(_signum, _frame):
-        # Ignore repeated SIGTERM while finally blocks unwind child and MPS state.
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        raise SystemExit(128 + signal.SIGTERM)
+    teardown_started = False
+    previous_sigint = signal.getsignal(signal.SIGINT)
 
-    previous = signal.signal(signal.SIGTERM, _raise_sigterm)
+    def _handle_shutdown_signal(signum, frame):
+        nonlocal teardown_started
+        if teardown_started:
+            return
+        teardown_started = True
+        if signum == signal.SIGTERM:
+            raise SystemExit(128 + signal.SIGTERM)
+        if callable(previous_sigint):
+            previous_sigint(signum, frame)
+
+    previous_sigterm = signal.signal(signal.SIGTERM, _handle_shutdown_signal)
+    if callable(previous_sigint):
+        signal.signal(signal.SIGINT, _handle_shutdown_signal)
+    else:
+        previous_sigint = None
     try:
         yield
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        teardown_started = True
+        signal.signal(signal.SIGTERM, previous_sigterm)
+        if previous_sigint is not None:
+            signal.signal(signal.SIGINT, previous_sigint)
 
 
 def _run_child(

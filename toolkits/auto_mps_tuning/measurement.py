@@ -55,16 +55,25 @@ def run_mps(
     env = runner_kwargs["env"]
     teardown_started = False
     previous_sigterm = None
+    previous_sigint = None
     if threading.current_thread() is threading.main_thread():
+        previous_sigint = signal.getsignal(signal.SIGINT)
 
-        def _raise_sigterm(_signum, _frame):
+        def _handle_shutdown_signal(signum, frame):
             nonlocal teardown_started
             if teardown_started:
                 return
             teardown_started = True
-            raise SystemExit(128 + signal.SIGTERM)
+            if signum == signal.SIGTERM:
+                raise SystemExit(128 + signal.SIGTERM)
+            if callable(previous_sigint):
+                previous_sigint(signum, frame)
 
-        previous_sigterm = signal.signal(signal.SIGTERM, _raise_sigterm)
+        previous_sigterm = signal.signal(signal.SIGTERM, _handle_shutdown_signal)
+        if callable(previous_sigint):
+            signal.signal(signal.SIGINT, _handle_shutdown_signal)
+        else:
+            previous_sigint = None
     try:
         if trial:
             if runner_cls is not EmbodiedRunner or (
@@ -104,6 +113,8 @@ def run_mps(
         finally:
             if previous_sigterm is not None:
                 signal.signal(signal.SIGTERM, previous_sigterm)
+            if previous_sigint is not None:
+                signal.signal(signal.SIGINT, previous_sigint)
 
 
 class CalibrationRunner(EmbodiedRunner):

@@ -20,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -419,18 +420,23 @@ def test_daemon_shutdown_errors_and_client_drain(fake_mps, monkeypatch, caplog):
             proc.wait()
 
 
-@pytest.mark.parametrize("outcome", ["error", "sigterm", "sigint_sigterm"])
+@pytest.mark.parametrize(
+    "outcome", ["error", "sigterm", "sigint_sigterm", "sigterm_sigint"]
+)
 def test_run_mps_dispatch_and_teardown(monkeypatch, outcome):
     events = []
+    tid = threading.get_ident()
 
     def group(name, fail=False):
         def h(tag, err=False):
-            return SimpleNamespace(
-                wait=lambda: (
-                    events.append(tag),
-                    (_ for _ in ()).throw(RuntimeError(tag)) if err else None,
-                )
-            )
+            def wait():
+                events.append(tag)
+                if outcome == "sigterm_sigint" and tag == "s:rw":
+                    signal.pthread_kill(tid, signal.SIGINT)
+                if err:
+                    raise RuntimeError(tag)
+
+            return SimpleNamespace(wait=wait)
 
         return SimpleNamespace(
             verify_mps_client=lambda: h(f"v:{name}"), stop=lambda: h(f"s:{name}", fail)
@@ -441,18 +447,21 @@ def test_run_mps_dispatch_and_teardown(monkeypatch, outcome):
 
         def run():
             events.append("run")
-            if outcome == "error":
-                raise RuntimeError("boom")
-            if outcome == "sigint_sigterm":
-                sigs = {signal.SIGINT, signal.SIGTERM}
-                signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
-                try:
-                    os.kill(os.getpid(), signal.SIGINT)
-                    os.kill(os.getpid(), signal.SIGTERM)
-                finally:
-                    signal.pthread_sigmask(signal.SIG_UNBLOCK, sigs)
-                return
-            os.kill(os.getpid(), signal.SIGTERM)
+            try:
+                if outcome == "error":
+                    raise RuntimeError("boom")
+                if outcome == "sigint_sigterm":
+                    sigs = {signal.SIGINT, signal.SIGTERM}
+                    signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
+                    try:
+                        signal.pthread_kill(tid, signal.SIGINT)
+                        signal.pthread_kill(tid, signal.SIGTERM)
+                    finally:
+                        signal.pthread_sigmask(signal.SIG_UNBLOCK, sigs)
+                    return
+                signal.pthread_kill(tid, signal.SIGTERM)
+            finally:
+                events.append("finish")
 
         return SimpleNamespace(init_workers=lambda: events.append("init"), run=run)
 
@@ -464,12 +473,14 @@ def test_run_mps_dispatch_and_teardown(monkeypatch, outcome):
         ),
     )
     monkeypatch.setenv(SESSION_ENV, "{}")
-    prev_sig = signal.getsignal(signal.SIGTERM)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    prev_sigint = signal.getsignal(signal.SIGINT)
     cfg = OmegaConf.create({"mps": {"enabled": False, "managed": True}})
     ctx = {
         "error": pytest.raises(RuntimeError, match="boom"),
         "sigterm": pytest.raises(SystemExit),
         "sigint_sigterm": pytest.raises(KeyboardInterrupt),
+        "sigterm_sigint": pytest.raises(SystemExit),
     }[outcome]
     with ctx as exc:
         run_mps(
@@ -477,7 +488,7 @@ def test_run_mps_dispatch_and_teardown(monkeypatch, outcome):
             cluster=SimpleNamespace(
                 stop_distributed_log_collector=lambda: (
                     events.append("log"),
-                    os.kill(os.getpid(), signal.SIGTERM)
+                    signal.pthread_kill(tid, signal.SIGTERM)
                     if outcome == "error"
                     else None,
                 )
@@ -494,9 +505,10 @@ def test_run_mps_dispatch_and_teardown(monkeypatch, outcome):
             },
             aux_groups=(group("rw", True), group("rt"), None),
         )
-    assert (outcome != "sigterm" or exc.value.code == 143) and signal.getsignal(
-        signal.SIGTERM
-    ) == prev_sig
+    assert (outcome not in {"sigterm", "sigterm_sigint"} or exc.value.code == 143) and (
+        signal.getsignal(signal.SIGTERM) == prev_sigterm
+        and signal.getsignal(signal.SIGINT) == prev_sigint
+    )
     assert events == [
         (
             "cls",
@@ -514,6 +526,7 @@ def test_run_mps_dispatch_and_teardown(monkeypatch, outcome):
         "v:r",
         "v:e",
         "run",
+        "finish",
         "s:rw",
         "s:rt",
         "log",
@@ -714,7 +727,10 @@ def test_launch_config_signal_cleanup(config, fake_mps, tmp_path, sig, pg):
         f"        tmp = Path({str(state_file)!r} + '.tmp')\n"
         f"        tmp.write_text(json.dumps({{'pid': os.getpid(), 'pipe': json.loads(os.environ['RLINF_MPS_SESSION'])['pipe_directory']}}))\n"
         f"        tmp.replace({str(state_file)!r})\n"
-        f"        while True: {wait_loop}\n"
+        f"        try:\n"
+        f"            while True: {wait_loop}\n"
+        f"        finally:\n"
+        f"            log('finish')\n"
         f"    return SimpleNamespace(init_workers=lambda: None, run=run)\n"
         f"run_mps(\n"
         f"    cfg=OmegaConf.create({{'mps': {{'enabled': False, 'managed': True}}}}),\n"
@@ -750,7 +766,7 @@ def test_launch_config_signal_cleanup(config, fake_mps, tmp_path, sig, pg):
         (os.killpg if pg else os.kill)(launcher.pid, sig)
         rc = launcher.wait(timeout=15)
         assert rc == 143 if sig == signal.SIGTERM else rc != 0
-        assert events_file.read_text().splitlines() == ["aux", "log", "ray"]
+        assert events_file.read_text().splitlines() == ["finish", "aux", "log", "ray"]
         assert not pipes.parent.exists()
         with pytest.raises(ProcessLookupError):
             os.kill(state["pid"], 0)
