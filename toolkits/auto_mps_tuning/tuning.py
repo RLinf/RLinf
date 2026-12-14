@@ -17,6 +17,7 @@
 import json
 import math
 import select
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable
@@ -323,6 +324,8 @@ def validate_tuning(cfg: DictConfig) -> tuple[dict[str, int] | None, dict | None
     if int(cfg.cluster.get("num_nodes", 1)) != 1:
         raise ValueError("Managed MPS requires a single node")
     names = [(cfg.get(side) or {}).get("group_name") for side in ("env", "rollout")]
+    if not all(isinstance(name, str) and name.strip() for name in names):
+        raise ValueError("MPS requires non-empty env.group_name and rollout.group_name")
     other_names = [
         (cfg.get(side) or {}).get("group_name") for side in ("actor", "reward")
     ]
@@ -342,6 +345,12 @@ def validate_tuning(cfg: DictConfig) -> tuple[dict[str, int] | None, dict | None
             else _validate_int(f"mps.{side}_percentage", value, minimum=1, maximum=100)
             for side, value in percentages.items()
         }, None
+    env_train = (cfg.get("env") or {}).get("train") or {}
+    if env_train.get("envs") is not None:
+        raise ValueError(
+            "Automatic MPS tuning requires a single-env env.train config; "
+            "use fixed MPS quotas"
+        )
     loss_type = (cfg.get("algorithm") or {}).get("loss_type")
     if loss_type in _UNSUPPORTED_AUTO_TUNING_LOSS_TYPES:
         raise ValueError(
@@ -421,10 +430,11 @@ def validate_tuning(cfg: DictConfig) -> tuple[dict[str, int] | None, dict | None
     if (
         isinstance(timeout, bool)
         or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
         or timeout <= 0
     ):
         raise ValueError(
-            f"mps.auto_tuning.trial_timeout_s must be > 0, got {timeout!r}"
+            f"mps.auto_tuning.trial_timeout_s must be finite and > 0, got {timeout!r}"
         )
     return None, settings
 
@@ -481,7 +491,9 @@ def tune_before_training(cfg, log_dir: Path, training_script: Path) -> dict | No
     if settings["window_chunks"] is not None:
         settings["window_chunks"] = min(settings["window_chunks"], full_chunks)
     root = log_dir / "mps_tuning"
-    root.mkdir(exist_ok=True)
+    if root.exists():
+        shutil.rmtree(root)
+    root.mkdir(parents=True)
     resources = None
 
     index = 0
@@ -496,7 +508,9 @@ def tune_before_training(cfg, log_dir: Path, training_script: Path) -> dict | No
         )
         label = "-".join(f"{side}{cap}" for side, cap in caps.items())
         directory = root / f"{index:02d}-{phase}-{label}"
-        directory.mkdir()
+        if directory.exists():
+            shutil.rmtree(directory)
+        directory.mkdir(parents=True)
         config = trial_config(cfg, directory, trial_settings or settings)
         OmegaConf.save(config, directory / "input.yaml")
         command = [

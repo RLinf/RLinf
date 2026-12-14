@@ -15,9 +15,11 @@
 """Run-local NVIDIA MPS lifecycle and pre-CUDA worker selection."""
 
 import fcntl
+import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -28,6 +30,22 @@ from pathlib import Path
 from rlinf.utils.logging import get_logger
 
 SESSION_ENV = "RLINF_MPS_SESSION"
+
+# Linux sockaddr_un.sun_path is 108 bytes including NUL; keep CUDA_MPS_PIPE_DIRECTORY
+# at or below 90 bytes so libcuda/MPS control socket suffixes always fit.
+_MAX_MPS_PIPE_DIR_BYTES = 90
+_CLIENT_SHUTDOWN_GRACE_S = 2.0
+_CLIENT_SHUTDOWN_TERM_S = 5.0
+_CLIENT_SHUTDOWN_KILL_S = 2.0
+_CLIENT_POLL_INTERVAL_S = 0.1
+
+
+def _short_temp_dir(reserve_bytes: int) -> Path:
+    """Return a temp base directory short enough for UNIX domain socket paths."""
+    candidate = Path(tempfile.gettempdir()).resolve()
+    if len(os.fsencode(str(candidate))) + 1 + reserve_bytes <= _MAX_MPS_PIPE_DIR_BYTES:
+        return candidate
+    return Path("/tmp")
 
 
 def _control(environment: dict[str, str], command: str) -> str:
@@ -51,6 +69,115 @@ def _pids(output: str) -> set[int]:
     return {int(line) for line in output.splitlines() if line.strip().isdigit()}
 
 
+def _active_clients(environment: dict[str, str]) -> set[int]:
+    """Return client PIDs currently attached to servers of this private MPS daemon."""
+    clients: set[int] = set()
+    for server in _pids(_control(environment, "get_server_list")):
+        clients |= _pids(_control(environment, f"get_client_list {server}"))
+    return clients
+
+
+def _env_pipe_pids(pipe_dir: str, *, exclude: set[int]) -> set[int]:
+    """Find non-MPS processes still carrying this private daemon's pipe directory."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return set()
+    target = os.fsencode(f"CUDA_MPS_PIPE_DIRECTORY={pipe_dir}")
+    pids: set[int] = set()
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return set()
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid <= 1 or pid in exclude:
+            continue
+        pdir = proc_root / entry
+        try:
+            stat_fields = (pdir / "stat").read_text().rsplit(")", 1)[1].split()
+            if stat_fields and stat_fields[0] == "Z":
+                continue
+            environ = (pdir / "environ").read_bytes()
+            if target not in environ.split(b"\x00"):
+                continue
+            cmdline = (pdir / "cmdline").read_bytes().split(b"\x00", 1)[0]
+            exe = os.path.basename(cmdline.decode(errors="ignore"))
+            if exe.startswith("nvidia-cuda-mps"):
+                continue
+        except OSError:
+            continue
+        pids.add(pid)
+    return pids
+
+
+def _lingering_client_pids(
+    environment: dict[str, str], *, exclude: set[int]
+) -> set[int]:
+    """Return attached MPS clients and child processes holding this daemon's pipe."""
+    servers = _pids(_control(environment, "get_server_list"))
+    attached: set[int] = set()
+    for server in servers:
+        attached |= _pids(_control(environment, f"get_client_list {server}"))
+    env_holders = _env_pipe_pids(
+        environment["CUDA_MPS_PIPE_DIRECTORY"],
+        exclude=exclude | servers,
+    )
+    return {
+        pid
+        for pid in (attached | env_holders)
+        if pid > 1 and pid not in exclude and pid not in servers
+    }
+
+
+def _wait_clients_empty(
+    environment: dict[str, str], timeout_s: float, *, exclude: set[int]
+) -> set[int]:
+    """Poll until no other clients remain attached, returning any lingering PIDs."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        remaining = _lingering_client_pids(environment, exclude=exclude)
+        if not remaining:
+            return set()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return remaining
+        time.sleep(min(_CLIENT_POLL_INTERVAL_S, left))
+
+
+def _signal_clients(pids: set[int], sig: signal.Signals) -> None:
+    for pid in sorted(pids):
+        try:
+            os.kill(pid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+
+def _drain_clients(environment: dict[str, str]) -> None:
+    """Wait briefly for private MPS clients to disconnect, then terminate stragglers."""
+    exclude = {os.getpid(), os.getppid()}
+    remaining = _wait_clients_empty(
+        environment, _CLIENT_SHUTDOWN_GRACE_S, exclude=exclude
+    )
+    if not remaining:
+        return
+    get_logger().warning(
+        f"MPS clients {sorted(remaining)} still attached at shutdown; sending SIGTERM"
+    )
+    _signal_clients(remaining, signal.SIGTERM)
+    remaining = _wait_clients_empty(
+        environment, _CLIENT_SHUTDOWN_TERM_S, exclude=exclude
+    )
+    if not remaining:
+        return
+    get_logger().warning(
+        f"MPS clients {sorted(remaining)} ignored SIGTERM; sending SIGKILL"
+    )
+    _signal_clients(remaining, signal.SIGKILL)
+    _wait_clients_empty(environment, _CLIENT_SHUTDOWN_KILL_S, exclude=exclude)
+
+
 def wait_for_clients(
     environment: dict[str, str], expected: set[int], timeout_s: float = 30
 ) -> None:
@@ -58,15 +185,13 @@ def wait_for_clients(
     deadline = time.monotonic() + timeout_s
     missing = expected.copy()
     while missing:
-        servers = _pids(_control(environment, "get_server_list"))
-        for server in servers:
-            missing -= _pids(_control(environment, f"get_client_list {server}"))
+        missing -= _active_clients(environment)
         if not missing:
             return
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(f"CUDA clients {sorted(missing)} did not attach to MPS")
-        time.sleep(min(0.1, remaining))
+        time.sleep(min(_CLIENT_POLL_INTERVAL_S, remaining))
 
 
 def verify_current_process(
@@ -134,7 +259,10 @@ def mps_daemon(log_dir: Path) -> Iterator[tuple[dict[str, str], dict[str, str]]]
     devices = _inventory()
     directory = Path(log_dir).resolve() / "mps"
     directory.mkdir(parents=True, exist_ok=True)
-    pipe_root = Path(tempfile.mkdtemp(prefix="rlinf-mps-"))
+    # Reserve 24 bytes for "rlinf-mps-XXXXXXXX/pipes".
+    pipe_root = Path(
+        tempfile.mkdtemp(prefix="rlinf-mps-", dir=str(_short_temp_dir(24)))
+    )
     pipes = pipe_root / "pipes"
     pipes.mkdir()
     environment = disabled_mps_environment(pipe_root)
@@ -161,6 +289,7 @@ def mps_daemon(log_dir: Path) -> Iterator[tuple[dict[str, str], dict[str, str]]]
         try:
             if started:
                 try:
+                    _drain_clients(environment)
                     _control(environment, "quit")
                 except subprocess.TimeoutExpired:
                     get_logger().warning(
@@ -206,9 +335,9 @@ def disabled_mps_environment(log_dir: Path) -> dict[str, str]:
         for key, value in os.environ.items()
         if not key.startswith("CUDA_MPS_") and key != SESSION_ENV
     }
-    environment["CUDA_MPS_PIPE_DIRECTORY"] = str(
-        Path(log_dir).resolve() / "mps-disabled"
-    )
+    digest = hashlib.sha256(os.fsencode(str(Path(log_dir).resolve()))).hexdigest()[:12]
+    name = f"rlinf-mps-disabled-{digest}"
+    environment["CUDA_MPS_PIPE_DIRECTORY"] = str(_short_temp_dir(len(name)) / name)
     return environment
 
 

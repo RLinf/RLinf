@@ -17,6 +17,7 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from contextlib import nullcontext
@@ -225,10 +226,30 @@ pipes = Path(os.environ["CUDA_MPS_PIPE_DIRECTORY"])
 command = "-d" if "-d" in sys.argv else sys.stdin.read().strip()
 with open(os.environ["FAKE_MPS_COMMANDS"], "a") as log:
     log.write(f"{pipes} {command}\n")
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    stat = Path(f"/proc/{pid}/stat")
+    if stat.exists():
+        try:
+            fields = stat.read_text().rsplit(")", 1)[1].split()
+            if fields and fields[0] == "Z":
+                return False
+        except OSError:
+            return False
+    return True
+
 if command == "get_server_list":
     print(1234)
 elif command.startswith("get_client_list"):
-    print((pipes / "client").read_text())
+    client_file = pipes / "client"
+    if client_file.exists():
+        for line in client_file.read_text().splitlines():
+            s = line.strip()
+            if s.isdigit() and _pid_alive(int(s)):
+                print(s)
 """
     )
     for name in ("nvidia-smi", "nvidia-cuda-mps-control"):
@@ -625,7 +646,28 @@ def test_validate_tuning_rejects_unsupported_modes_and_bounds(config):
         with pytest.raises(ValueError, match="mps.env_percentage"):
             validate_tuning(bad)
 
-    # Invalid auto_tuning parameters (including min_percentage=100)
+    # Missing / empty group_name rejected in both auto and fixed modes (F4)
+    for side in ("env", "rollout"):
+        for bad_name in (None, "", "   "):
+            bad = OmegaConf.create(OmegaConf.to_container(config, resolve=False))
+            bad[side].group_name = bad_name
+            with pytest.raises(ValueError, match="non-empty env.group_name"):
+                validate_tuning(bad)
+            bad.mps.rollout_percentage = 85
+            with pytest.raises(ValueError, match="non-empty env.group_name"):
+                validate_tuning(bad)
+
+    # Heterogeneous env.train.envs rejected in auto mode, allowed in fixed mode (F4)
+    het = OmegaConf.create(OmegaConf.to_container(config, resolve=False))
+    het.env.train.envs = [{"name": "maniskill"}, {"name": "libero"}]
+    with pytest.raises(ValueError, match="single-env"):
+        validate_tuning(het)
+    het.mps.rollout_percentage = 85
+    caps, settings = validate_tuning(het)
+    assert caps == {"env": 100, "rollout": 85}
+    assert settings is None
+
+    # Invalid auto_tuning parameters (including min_percentage=100 and non-finite timeout)
     for key, bad_val in (
         ("min_percentage", 0),
         ("min_percentage", 100),
@@ -633,6 +675,9 @@ def test_validate_tuning_rejects_unsupported_modes_and_bounds(config):
         ("measure_windows", 0),
         ("warmup_windows", -1),
         ("trial_timeout_s", 0),
+        ("trial_timeout_s", float("nan")),
+        ("trial_timeout_s", float("inf")),
+        ("trial_timeout_s", float("-inf")),
     ):
         bad = OmegaConf.create(OmegaConf.to_container(config, resolve=False))
         bad.mps.auto_tuning[key] = bad_val
@@ -688,7 +733,15 @@ int cuCtxCreate_v2(void **context, unsigned flags, int device) {
     }
     *context = (void *)1; return 0;
 }
-int cuCtxDestroy_v2(void *context) { return 0; }
+int cuCtxDestroy_v2(void *context) {
+    char *pipe_dir = getenv("CUDA_MPS_PIPE_DIRECTORY");
+    if (pipe_dir) {
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/client", pipe_dir);
+        unlink(path);
+    }
+    return 0;
+}
 """)
     subprocess.run(
         [
@@ -817,3 +870,118 @@ else:
         stopped = [path for path, *command in records if command == ["quit"]]
         assert started == stopped
         assert all(not Path(path).exists() for path in started)
+
+
+def test_short_mps_pipe_directories_with_long_paths(
+    fake_mps, fake_cuda, monkeypatch, tmp_path
+):
+    """Keep CUDA_MPS_PIPE_DIRECTORY under Linux's 108-byte sun_path limit (F1)."""
+    long_log_dir = tmp_path / ("a" * 60) / ("b" * 60) / "mps_tuning" / "resource_probe"
+    long_log_dir.mkdir(parents=True)
+    long_tmp = tmp_path / ("t" * 60) / ("u" * 60)
+    long_tmp.mkdir(parents=True)
+    assert len(str(long_log_dir)) > 120
+    assert len(str(long_tmp)) > 120
+
+    monkeypatch.setenv("TMPDIR", str(long_tmp))
+    monkeypatch.setattr("tempfile.tempdir", None)
+
+    disabled_env = disabled_mps_environment(long_log_dir)
+    disabled_pipe = disabled_env["CUDA_MPS_PIPE_DIRECTORY"]
+    assert len(os.fsencode(disabled_pipe)) <= 90
+    assert disabled_pipe.startswith("/tmp/rlinf-mps-disabled-")
+    assert not Path(disabled_pipe).exists()
+
+    with mps_session(long_log_dir, group_caps={"Env": 80}) as environment:
+        session = json.loads(environment[SESSION_ENV])
+        pipes = Path(session["pipe_directory"])
+        assert len(os.fsencode(str(pipes))) <= 90
+        assert str(pipes).startswith("/tmp/rlinf-mps-")
+        assert pipes.is_dir()
+    assert not pipes.parent.exists()
+
+    resources = discover_resources(long_log_dir, 95)
+    assert len(resources["devices"]) == 2
+    assert resources["physical_sms"] == 108
+
+
+@pytest.mark.parametrize("tracking", ["client_list", "env_pipe"])
+@pytest.mark.parametrize("ignore_sigterm", [False, True])
+def test_mps_daemon_drains_lingering_clients(
+    fake_mps, monkeypatch, caplog, tracking, ignore_sigterm
+):
+    """Terminate lingering private MPS clients before quit via SIGTERM/SIGKILL (F2)."""
+    import rlinf.scheduler.hardware.accelerators.mps as mps_mod
+
+    monkeypatch.setattr(mps_mod, "_CLIENT_SHUTDOWN_GRACE_S", 0.05)
+    monkeypatch.setattr(mps_mod, "_CLIENT_SHUTDOWN_TERM_S", 0.30)
+    monkeypatch.setattr(mps_mod, "_CLIENT_SHUTDOWN_KILL_S", 0.30)
+    monkeypatch.setattr(mps_mod, "_CLIENT_POLL_INTERVAL_S", 0.02)
+
+    child_code = (
+        "import signal, time; "
+        + ("signal.signal(signal.SIGTERM, signal.SIG_IGN); " if ignore_sigterm else "")
+        + "print('ready', flush=True); time.sleep(60)"
+    )
+    proc = None
+    try:
+        with mps_session(fake_mps, group_caps={"Env": 80}) as environment:
+            pipes = Path(json.loads(environment[SESSION_ENV])["pipe_directory"])
+            child_env = dict(os.environ)
+            if tracking == "env_pipe":
+                child_env["CUDA_MPS_PIPE_DIRECTORY"] = str(pipes)
+            proc = subprocess.Popen(
+                [sys.executable, "-c", child_code],
+                stdout=subprocess.PIPE,
+                env=child_env,
+                text=True,
+            )
+            assert proc.stdout.readline().strip() == "ready"
+            if tracking == "client_list":
+                (pipes / "client").write_text(str(proc.pid))
+        rc = proc.wait(timeout=5)
+        expected_sig = signal.SIGKILL if ignore_sigterm else signal.SIGTERM
+        assert rc == -expected_sig
+        assert "sending SIGTERM" in caplog.text
+        if ignore_sigterm:
+            assert "sending SIGKILL" in caplog.text
+        else:
+            assert "sending SIGKILL" not in caplog.text
+        assert not pipes.parent.exists()
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_launcher_reuses_existing_mps_tuning_directory(
+    config, fake_mps, fake_cuda, monkeypatch
+):
+    """Clear stale mps_tuning directories while preserving outer log_dir files (F3)."""
+    log_dir = Path(config.runner.logger.log_path)
+    stale_trial = log_dir / "mps_tuning" / "01-native-rollout100-env100"
+    stale_trial.mkdir(parents=True)
+    (stale_trial / "stale.txt").write_text("old")
+    outer_log = log_dir / "run_embodiment.log"
+    outer_log.write_text("outer-log")
+
+    script = fake_mps / "training_reuse.py"
+    script.write_text(r"""
+import json, os, sys
+from pathlib import Path
+from omegaconf import OmegaConf
+args = sys.argv
+cfg = OmegaConf.load(Path(args[args.index("--config-path") + 1]) / (args[args.index("--config-name") + 1] + ".yaml"))
+if cfg.mps.get("trial", False):
+    session = json.loads(os.environ.get("RLINF_MPS_SESSION", "null"))
+    window = 11 if session else 9
+    (Path(cfg.runner.logger.log_path) / "measurement.json").write_text(
+        json.dumps({"window_s": window, "service_s": {"rollout": 2, "env": 5}})
+    )
+else:
+    sys.exit(0)
+""")
+    assert launch_config(config, script) == 0
+    assert not (stale_trial / "stale.txt").exists()
+    assert (stale_trial / "measurement.json").exists()
+    assert outer_log.read_text() == "outer-log"
