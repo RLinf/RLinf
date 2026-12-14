@@ -177,31 +177,31 @@ Setup and Run
          bash requirements/install.sh embodied --model cosmos3 --env libero
          source .venv/bin/activate
 
-      **2. Prepare the checkpoints**
+      **2. Configure the model paths**
 
-      Follow :doc:`Cosmos3 SFT <sft_cosmos3>` to prepare the DCP base checkpoint, Wan2.2 VAE and LIBERO SFT weights. PPO loads the SFT weights directly.
+      Follow :doc:`Cosmos3 SFT <sft_cosmos3>` to prepare the DCP base checkpoint, Wan2.2 VAE and LIBERO SFT weights. Keep ``config.json`` in the DCP directory or its ``model/`` subdirectory.
 
-      In ``examples/embodiment/config/model/cosmos3_ppo.yaml``, set these paths to match the tokenizer, VAE and action normalization statistics used for SFT. This example uses Cosmos3-Nano and the statistics bundled with the default installation.
+      In ``examples/embodiment/config/model/cosmos3_ppo.yaml``, set the paths for your installation. The actor and rollout share ``model_path``. Use the same tokenizer, VAE and action normalization statistics as in SFT.
 
       .. code-block:: yaml
 
-         tokenizer_path: ${oc.env:COSMOS_ASSETS}/Cosmos3-Nano
-         wan_vae_path: ${oc.env:COSMOS_ASSETS}/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
+         model_path: /path/to/Cosmos3-Nano-DCP
+         tokenizer_path: /path/to/Cosmos3-Nano
+         wan_vae_path: /path/to/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
          action_stats_path: ${oc.env:VIRTUAL_ENV}/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+      In ``examples/embodiment/config/libero_spatial_ppo_cosmos3.yaml``, set ``runner.ckpt_path`` to the LIBERO SFT weights for the step you want to load. PPO reads ``full_weights.pt`` directly.
+
+      .. code-block:: yaml
+
+         runner:
+           ckpt_path: /path/to/checkpoints/global_step_500/actor/model_state_dict/full_weights.pt
 
       **3. Launch**
 
-      Set ``COSMOS_ASSETS`` to the directory containing the downloaded assets and ``SFT_STEP`` to the saved step directory. Use the same DCP base for the actor and rollout. Keep ``config.json`` in the DCP directory or its ``model/`` subdirectory.
-
       .. code-block:: bash
 
-         export COSMOS_ASSETS="$PWD"
-         BASE="$COSMOS_ASSETS/Cosmos3-Nano-DCP"
-         SFT_STEP="$PWD/checkpoints/global_step_500"
-         bash examples/embodiment/run_embodiment.sh libero_spatial_ppo_cosmos3 \
-           actor.model.model_path="$BASE" \
-           rollout.model.model_path="$BASE" \
-           runner.ckpt_path="$SFT_STEP/actor/model_state_dict/full_weights.pt"
+         bash examples/embodiment/run_embodiment.sh libero_spatial_ppo_cosmos3
 
       Track ``env/success_once`` in TensorBoard. The launcher writes the training log to ``logs/<timestamp>-libero_spatial_ppo_cosmos3/run_embodiment.log``.
 
