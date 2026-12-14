@@ -54,7 +54,8 @@ class Cosmos3DAgger(Cosmos3EnvIO, Cosmos3ActionModel):
 
     def build_dagger_dataset(self, **kwargs: Any) -> Cosmos3RollingLeRobotDataset:
         """Sample full action and video windows for the joint objective."""
-        joint = self.model_cfg.get("sft_objective") == "joint"
+        kwargs["chunk_size"] = self.action_horizon
+        joint = self.model_cfg.get("sft_objective", "joint") == "joint"
         window_size = kwargs.get("window_size")
         return Cosmos3RollingLeRobotDataset(
             **kwargs,
@@ -176,11 +177,11 @@ class Cosmos3DAgger(Cosmos3EnvIO, Cosmos3ActionModel):
 
         cfg = self.model_cfg
         device = self.device
-        horizon = int(cfg.get("num_frames", 17)) - 1
+        horizon = self.action_horizon
         image_size = int(cfg.get("image_size", 256))
         fps = int(cfg.get("fps", 20))
 
-        joint = cfg.get("sft_objective") == "joint"
+        joint = cfg.get("sft_objective", "joint") == "joint"
         cameras = [(batch["image"], batch["vision_images"] if joint else None)]
         if batch.get("wrist_image") is not None:
             cameras.append(

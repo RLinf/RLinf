@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 import torch
-import torch.nn.functional as F
 
 from rlinf.models.embodiment.cosmos3.transforms import (
     CONCAT_VIEW_DESCRIPTION,
@@ -34,6 +33,11 @@ class Cosmos3EnvIO:
     """Handle native rollout I/O and provide the policy's LIBERO action normalizer."""
 
     _action_normalizer = None
+
+    @property
+    def action_horizon(self) -> int:
+        """Predict one action per transition between video frames."""
+        return int(self.model_cfg.get("num_frames", 17)) - 1
 
     def _get_action_normalizer(self):
         """Resolve the shared, unclamped LIBERO rot6d training/inference stats."""
@@ -54,9 +58,7 @@ class Cosmos3EnvIO:
             )
         return self._action_normalizer
 
-    def _prepare_rollout_batch(
-        self, env_obs: dict[str, Any]
-    ) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+    def _prepare_rollout_batch(self, env_obs: dict[str, Any]) -> dict[str, Any]:
         from cosmos_framework.data.generator.action.utils.json_formatter import (
             ActionPromptJsonFormatter,
         )
@@ -81,7 +83,7 @@ class Cosmos3EnvIO:
 
         cfg = self.model_cfg
         action_model_mode = cfg.get("action_model_mode", "wam")
-        horizon = int(cfg.get("num_frames", 17)) - 1
+        horizon = self.action_horizon
         image_size = int(cfg.get("image_size", 256))
         fps = int(cfg.get("fps", 20))
         action_dim = int(self.omni.config.max_action_dim)
@@ -144,27 +146,7 @@ class Cosmos3EnvIO:
         }
         batch["image_size"] = torch.cat([item["image_size"] for item in items])
 
-        # Fixed-width text keeps replay tensors concatenable across rollout calls.
-        tokens = self.omni.tokenize_text(
-            batch[self.omni.input_caption_key], pad_token_id=-1, device=self.device
-        )
-        max_length = int(cfg.get("max_prompt_length", 1024))
-        token_mask = tokens != -1
-        forward_inputs = {
-            "observation/image": cameras[0].clone(),
-            "tokenized_prompt": F.pad(
-                tokens.clamp_min(0), (0, max_length - tokens.shape[1])
-            ),
-            "tokenized_prompt_mask": F.pad(
-                token_mask, (0, max_length - tokens.shape[1])
-            ),
-        }
-        if len(cameras) == 2:
-            forward_inputs["observation/wrist_image"] = cameras[1].clone()
-        if env_obs.get("states") is not None:
-            states = torch.as_tensor(env_obs["states"])
-            forward_inputs["observation/state"] = states.detach().clone()
-        return batch, forward_inputs
+        return batch
 
     @torch.no_grad()
     def predict_action_batch(
@@ -177,7 +159,7 @@ class Cosmos3EnvIO:
         guidance: float | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
-        """Generate LIBERO actions and replay inputs using the native Cosmos sampler.
+        """Generate LIBERO actions and expert labels using the native Cosmos sampler.
 
         Args:
             env_obs: Batched RGB cameras, task descriptions and optional states.
@@ -198,7 +180,7 @@ class Cosmos3EnvIO:
 
         cfg = self.model_cfg
         normalizer = self._get_action_normalizer()
-        batch, forward_inputs = self._prepare_rollout_batch(env_obs)
+        batch = self._prepare_rollout_batch(env_obs)
         batch_size = len(batch["action"])
         horizon = batch["action"][0][0].shape[0]
         chunk = int(cfg.get("num_action_chunks", horizon))
@@ -246,11 +228,12 @@ class Cosmos3EnvIO:
         actions = torch.cat(
             [raw_actions[..., :3], rotation, raw_actions[..., 9:10]], dim=-1
         )[:, :chunk].contiguous()
-        forward_inputs["action"] = actions.reshape(batch_size, -1).clone()
-        forward_inputs["model_action"] = model_actions.reshape(batch_size, -1).clone()
         return actions, {
             "prev_logprobs": None,
             "prev_values": None,
-            "forward_inputs": forward_inputs,
+            "forward_inputs": {
+                "action": actions.reshape(batch_size, -1).clone(),
+                "model_action": model_actions.reshape(batch_size, -1).clone(),
+            },
             "model_actions": model_actions,
         }

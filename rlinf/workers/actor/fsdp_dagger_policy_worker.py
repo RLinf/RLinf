@@ -468,7 +468,8 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             return self.update_buffer_one_epoch()
         return self.update_lerobot_one_epoch()
 
-    def _sample_replay_batches(self):
+    def update_buffer_one_epoch(self):
+        """Run one replay-buffer update epoch for DAgger."""
         global_batch_size_per_rank = (
             self.cfg.actor.global_batch_size // self._world_size
         )
@@ -487,11 +488,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                 drq.apply_drq(batch["curr_obs"], pad=4)
                 drq.apply_drq(batch["next_obs"], pad=4)
             train_micro_batch_list[idx] = batch
-        return train_micro_batch_list
 
-    def update_buffer_one_epoch(self):
-        """Run one replay-buffer update epoch for DAgger."""
-        train_micro_batch_list = self._sample_replay_batches()
         self.optimizer.zero_grad()
         gbs_actor_loss = []
         for mb_idx, batch in enumerate(train_micro_batch_list):
@@ -518,7 +515,9 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             "actor/grad_norm": actor_grad_norm,
         }
 
-    def _sample_lerobot_batches(self):
+    def update_lerobot_one_epoch(self):
+        """Run one LeRobot update epoch."""
+
         with self.worker_timer("prepare_micro_batches"):
             with self._lerobot_loader_lock:
                 num_batches = len(self._lerobot_loader)
@@ -527,19 +526,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                 ]
             for idx, batch in enumerate(train_micro_batch_list):
                 train_micro_batch_list[idx] = self._stage_lerobot_batch(batch)
-        return train_micro_batch_list
 
-    def _stage_lerobot_batch(self, batch):
-        batch = put_tensor_device(batch, device=self.device)
-        if self.enable_drq:
-            drq.apply_drq(batch["curr_obs"], pad=4)
-        return batch
-
-    def update_lerobot_one_epoch(self):
-        """Run one LeRobot update epoch."""
-
-        train_micro_batch_list = self._sample_lerobot_batches()
-        num_batches = len(train_micro_batch_list)
         self.optimizer.zero_grad()
         gbs_actor_loss = []
 
@@ -558,25 +545,32 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                 self.grad_scaler.scale(actor_loss).backward()
             gbs_actor_loss.append(actor_loss.item() * num_batches)
 
+        optimizer_metrics = self._step_lerobot_optimizer()
+
+        with self._lerobot_loader_lock:
+            self._data_epoch += 1
+            if hasattr(self._lerobot_loader.sampler, "set_epoch"):
+                self._lerobot_loader.sampler.set_epoch(self._data_epoch)
+            self._lerobot_iter = iter(self._lerobot_loader)
+        return {"dagger/actor_loss": np.mean(gbs_actor_loss), **optimizer_metrics}
+
+    def _stage_lerobot_batch(self, batch):
+        batch = put_tensor_device(batch, device=self.device)
+        if self.enable_drq:
+            drq.apply_drq(batch["curr_obs"], pad=4)
+        return batch
+
+    def _step_lerobot_optimizer(self) -> dict:
         actor_grad_norm = self.model.clip_grad_norm_(
             max_norm=self.cfg.actor.optim.clip_grad
         )
         self.optimizer.step()
         self.lr_scheduler.step()
 
-        self._advance_lerobot_epoch()
         return {
-            "dagger/actor_loss": np.mean(gbs_actor_loss),
             "actor/lr": self.optimizer.param_groups[0]["lr"],
             "actor/grad_norm": actor_grad_norm,
         }
-
-    def _advance_lerobot_epoch(self):
-        with self._lerobot_loader_lock:
-            self._data_epoch += 1
-            if hasattr(self._lerobot_loader.sampler, "set_epoch"):
-                self._lerobot_loader.sampler.set_epoch(self._data_epoch)
-            self._lerobot_iter = iter(self._lerobot_loader)
 
     def process_train_metrics(self, metrics):
         """Aggregate DAgger training and replay-buffer metrics."""
@@ -676,12 +670,11 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         for _ in range(update_epoch):
             metrics_data = self.update_one_epoch()
             append_to_dict(metrics, metrics_data)
-            if not metrics_data.get("dagger/update_skipped", False):
-                self.update_step += 1
+            self.update_step += 1
 
-        self.torch_platform.synchronize()
+        torch.cuda.synchronize()
         torch.distributed.barrier()
-        self.torch_platform.empty_cache()
+        torch.cuda.empty_cache()
         return self.process_train_metrics(metrics)
 
     @Worker.timer("actor/compute_adv")

@@ -50,7 +50,6 @@ algorithm:
       only_success: True
       robot_type: "panda"
       fps: 10
-      training_action_horizon: 16
       finalize_interval: 8
       data_path: /path/to/dataset
       rolling_lerobot_window_size: 20000

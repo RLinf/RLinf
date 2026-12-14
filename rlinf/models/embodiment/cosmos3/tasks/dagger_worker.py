@@ -15,15 +15,12 @@
 """FSDP workers for online Cosmos3 DAgger training."""
 
 import asyncio
-import queue
 import threading
-import time
 from pathlib import Path
 
-import numpy as np
 import torch
-from torch.distributed.fsdp._common_utils import clean_tensor_name
 
+from rlinf.models.embodiment.cosmos3.weight_mapping import strip_wrapper_prefixes
 from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
 from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (
     AsyncEmbodiedDAGGERFSDPPolicy,
@@ -36,19 +33,20 @@ class Cosmos3DAggerActor(EmbodiedDAGGERFSDPPolicy):
 
     def __init__(self, cfg):
         super().__init__(cfg)
+        if not self.enable_online_lerobot:
+            raise ValueError(
+                "Cosmos3 DAgger requires algorithm.dagger.online_lerobot.enabled=True."
+            )
         self._lerobot_ingest_lock = threading.RLock()
 
     def init_worker(self) -> None:
         super().init_worker()
         # Cosmos activation checkpoint wrappers omit their prefixes in the state dict.
         self.param_names_need_sync = [
-            clean_tensor_name(name) for name in self.param_names_need_sync
+            strip_wrapper_prefixes(name) for name in self.param_names_need_sync
         ]
 
     def _make_lerobot_dataset(self, **kwargs):
-        kwargs["chunk_size"] = self._online_lerobot_cfg().get(
-            "training_action_horizon", kwargs["chunk_size"]
-        )
         return self.model.build_dagger_dataset(**kwargs)
 
     def _stage_lerobot_batch(self, batch):
@@ -71,6 +69,24 @@ class Cosmos3DAggerActor(EmbodiedDAGGERFSDPPolicy):
             )
         return super()._discover_lerobot_resume_shards()
 
+    def _select_lerobot_resume_shards(self, valid_shards: list[dict]) -> list[dict]:
+        if not self.dataset.require_full_window:
+            return super()._select_lerobot_resume_shards(valid_shards)
+
+        # Each episode loses up to one action horizon of possible window starts.
+        horizon = self.dataset.chunk_size
+        windows = [
+            {
+                **shard,
+                "num_frames": max(
+                    0, shard["num_frames"] - horizon * shard["num_episodes"]
+                ),
+            }
+            for shard in valid_shards
+        ]
+        selected = super()._select_lerobot_resume_shards(windows)
+        return valid_shards[-len(selected) :]
+
     def _append_lerobot_episode(self, ep_frames):
         # Checkpointing must not rotate the shard while an episode is being appended.
         with self._lerobot_ingest_lock:
@@ -80,30 +96,7 @@ class Cosmos3DAggerActor(EmbodiedDAGGERFSDPPolicy):
         with self._lerobot_ingest_lock:
             return super()._archive_pending_lerobot_episodes()
 
-    def update_buffer_one_epoch(self):
-        batches = [batch["forward_inputs"] for batch in self._sample_replay_batches()]
-        return self._update_sft_batches(batches)
-
-    def update_lerobot_one_epoch(self):
-        result = self._update_sft_batches(self._sample_lerobot_batches())
-        self._advance_lerobot_epoch()
-        return result
-
-    def _update_sft_batches(self, batches: list[dict]) -> dict:
-        num_batches = len(batches)
-        self.optimizer.zero_grad()
-        losses = []
-        for idx, batch in enumerate(batches):
-            backward_ctx = self.before_micro_batch(
-                self.model, is_last_micro_batch=(idx + 1) == num_batches
-            )
-            with backward_ctx:
-                with self.amp_context:
-                    actor_loss = self.forward_actor(batch)
-                actor_loss = actor_loss / num_batches
-                self.grad_scaler.scale(actor_loss).backward()
-            losses.append(actor_loss.detach())
-
+    def _step_lerobot_optimizer(self) -> dict:
         grad_norm, _ = self.optimizer_step()
         successful = bool(torch.isfinite(torch.as_tensor(grad_norm)))
         if successful:
@@ -112,8 +105,6 @@ class Cosmos3DAggerActor(EmbodiedDAGGERFSDPPolicy):
         self.optimizer.zero_grad(set_to_none=True)
 
         return {
-            "dagger/actor_loss": np.mean([loss.item() for loss in losses])
-            * num_batches,
             "dagger/update_skipped": float(not successful),
             "actor/lr": self.optimizer.param_groups[0]["lr"],
             "actor/grad_norm": grad_norm,
@@ -136,13 +127,8 @@ class Cosmos3AsyncDAggerActor(AsyncEmbodiedDAGGERFSDPPolicy, Cosmos3DAggerActor)
         if self.should_stop or input_channel is None:
             return
         if self._receiver_future is None:
-            if self.enable_online_lerobot:
-                receive = self._recv_lerobot_thread_main
-            else:
-                self._recv_queue = queue.Queue()
-                receive = self._recv_rollout_thread_main
             self._receiver_future = asyncio.get_running_loop().run_in_executor(
-                None, receive, input_channel
+                None, self._recv_lerobot_thread_main, input_channel
             )
         await asyncio.shield(self._receiver_future)
 
@@ -152,42 +138,11 @@ class Cosmos3AsyncDAggerActor(AsyncEmbodiedDAGGERFSDPPolicy, Cosmos3DAggerActor)
         finally:
             self._archive_pending_lerobot_episodes()
 
-    def _recv_rollout_thread_main(self, input_channel):
-        split_num = self._rollout_geometry.shards_per_actor()
-        while not self.should_stop:
-            try:
-                for _ in range(split_num):
-                    trajectory = input_channel.get_nowait()
-                    self._recv_queue.put(trajectory)
-            except asyncio.QueueEmpty:
-                time.sleep(0.1)
-
-    async def _wait_for_replay_buffer_ready(self, min_buffer_size: int):
-        while not self.should_stop:
-            self._drain_received_trajectories(
-                max_trajectories=self.cfg.actor.get("recv_drain_max_trajectories", 1024)
-            )
-            if await self.replay_buffer.is_ready_async(min_buffer_size):
-                break
-            await asyncio.sleep(1)
-        if self.should_stop:
-            raise asyncio.CancelledError
-
-    async def run_training(self):
-        if self.should_stop:
-            return {}
-        try:
-            return await super().run_training()
-        except asyncio.CancelledError:
-            if self.should_stop:
-                return {}
-            raise
-
     async def stop(self):
         self.should_stop = True
         if self._receiver_future is not None:
             await asyncio.shield(self._receiver_future)
-        elif self.enable_online_lerobot:
+        else:
             await asyncio.to_thread(self._archive_pending_lerobot_episodes)
 
 
