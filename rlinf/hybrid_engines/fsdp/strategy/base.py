@@ -194,7 +194,32 @@ class FSDPStrategyBase(ABC):
         writer: CheckpointWriter | None = None,
         full_weights_filename: str = "full_weights.pt",
     ) -> None:
-        """Collect sharded training state and optionally export full weights on rank zero."""
+        """
+        Save the training state checkpoint and optionally export full model weights.
+
+        Assumes:
+            The strategy implements ``get_fsdp_version()`` and the optimizers have
+            initialized their state. For distributed training, all ranks must
+            call this method in the same order after process group initialization.
+
+        Args:
+            model (Union[FSDP, FSDPModule]): The FSDP-wrapped model to save.
+            optimizers (Union[Optimizer, Iterable[Optimizer]]): One or more
+                optimizers whose state is saved with the model.
+            lr_schedulers (Union[LRScheduler, Iterable[LRScheduler]]): The
+                learning rate schedulers associated with the optimizers.
+            save_path (str): The directory for this model's checkpoint.
+            save_full_model_weights (bool): Whether to gather the full model
+                weights and export them on rank zero.
+            checkpoint_format (str): Use "dcp" for a distributed checkpoint or
+                "local_shard" for one file per rank.
+            writer (CheckpointWriter | None): The writer shared across checkpoint
+                components. By default, writes finish before this method returns.
+                With an asynchronous writer, the caller must wait for pending
+                writes before reusing the staging buffers.
+            full_weights_filename (str): The filename for the optional export
+                under ``save_path/model_state_dict/``. Defaults to "full_weights.pt".
+        """
         writer = writer or CheckpointWriter(save_path)
         if writer.task is None:
             if (
