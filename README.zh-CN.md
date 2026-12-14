@@ -34,18 +34,24 @@ RLinf 是一个灵活且可扩展的开源框架，专为具身智能和智能�
 
 ## 快速开始
 
-使用 `requirements/install.sh` 本地安装（如需保留多套模型与环境组合，追加 `--venv <dir>`；也可前往 [Docker Hub](https://hub.docker.com/r/rlinf/rlinf) 拉取预构建镜像）：
+先安装轻量级 `rlinf-cli` 启动器，再用 `rlinf` 创建环境并启动训练（保留多套模型与环境组合时追加 `--venv <dir>`；预构建镜像见 [Docker Hub](https://hub.docker.com/r/rlinf/rlinf)）：
 
 ```bash
 git clone https://github.com/RLinf/RLinf.git && cd RLinf
-bash requirements/install.sh embodied --env maniskill_libero && source .venv/bin/activate
-bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp
+pip install rlinf-cli
+rlinf install embodied --env maniskill_libero
+rlinf train maniskill_ppo_mlp
 ```
 
-上述命令会在单张 GPU 上启动 ManiSkill3 PPO MLP 训练。接下来可以阅读 [快速熟悉 RLinf](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/start/walkthrough.html) 了解框架与仓库结构，或直接浏览 [具身示例](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/index.html) 与 [智能体示例](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/agentic/index.html)。
+上述命令会在单张 GPU 上启动 ManiSkill3 PPO MLP 训练，`rlinf` 会自动识别 `.venv` 并加载其环境变量，无需手动 `source .venv/bin/activate`。运行 `rlinf list` 可浏览配方，`rlinf doctor` 可检查本地环境。接下来可以阅读 [快速熟悉 RLinf](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/start/walkthrough.html) 了解框架与仓库结构，或直接浏览 [具身示例](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/index.html) 与 [智能体示例](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/agentic/index.html)。
 
 ## 最新动态
 
+- [2026/12] 🔥 RLinf 支持天数智芯（Iluvatar CoreX）GPU。支持的模型与环境组合见[硬件支持矩阵](#硬件支持)，PR：[天数智芯 GPU 支持（#1966）](https://github.com/RLinf/RLinf/pull/1966)。
+- [2026/12] 🔥 RLinf 支持用 SGLang rollout 后端对 Cosmos3-Edge 做 Diffusion-NFT 强化学习训练，LIBERO-Spatial 独立评测成功率从 SFT 的 83.4% 提升至 98.0%，rollout 吞吐达 Hugging Face 的 1.71 倍。文档：[Cosmos3 Diffusion-NFT](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/diffusion_nft.html#diffusion-nft-cosmos3)、[Cosmos3 监督微调](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/sft_cosmos3.html)、[Cosmos3 SGLang 评测](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/evaluations/guides/cosmos3_sglang.html)。
+- [2026/12] 🔥 RLinf 支持运行期弹性扩缩容与容错：训练中途可动态增减 worker、加入新 Ray 节点，worker、通信组或数据通道崩溃后也能自动恢复，无需重启作业。文档：[弹性扩缩容与容错指南](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/guides/elastic_scaling.html)、[弹性扩缩容与容错原理](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/concepts/elastic_scaling.html)。
+- [2026/12] 🔥 RLinf 推出 `rlinf` 命令行工具（`pip install rlinf-cli`），用统一命令管理环境、浏览配方，并启动训练、评测与数据采集。文档：[CLI 参考](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/reference/cli.html)。
+- [2026/12] 🔥 RLinf 支持 UR5e 笛卡尔空间演示数据采集、OpenPI π₀.₅ 监督微调和真机评测。文档：[UR5e](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/ur5e.html)。
 - [2026/12] 🔥 RLinf 支持用 FSDP2 在 LIBERO 上全参数微调 OpenWAM。文档：[OpenWAM SFT](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/sft_openwam.html)。
 - [2026/12] 🔥 RLinf 支持在 LIBERO 上用 DiffusionART 训练 OpenPI π₀，提供自然锚点和状态聚类两种分组方式。使用自然锚点分组训练单任务，第 50 轮 Object 0 达 99.3% ± 1.2%，LIBERO Spatial 10 个任务中有 8 个达到 86.0%–100.0%；Spatial 全部 10 个任务联合训练第 200 轮，自然锚点达到 74.0%（峰值 75.0%），状态聚类达到 72.6%（峰值 77.6%）。文档：[LIBERO DiffusionART](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/diffusion_art.html#diffusion-art-libero)。
 - [2026/12] 🔥 RLinf 支持在 RoboDojo 和 RoboLab 上用 PPO 训练 OpenPI π₀.₅。文档：[RoboDojo](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/robodojo.html)、[RoboLab](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/robolab.html)。
@@ -166,6 +172,8 @@ bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp
 RLinf具有高度灵活性，可支持多种强化学习训练工作流（PPO、GRPO、SAC等），同时隐藏了分布式编程的复杂性。用户无需修改代码即可轻松将强化学习训练扩展至大量GPU节点，满足强化学习训练日益增长的计算需求。
 
 这种高灵活性使 RLinf 能够探索更高效的调度与执行模式。在具身强化学习中，混合执行模式的吞吐量可达现有框架的 **2.434** 倍。
+
+RLinf 同时支持[运行期弹性扩缩容与容错](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/guides/elastic_scaling.html)：训练中途可动态增减 GPU 和节点，单个 worker 或数据通道故障后自动恢复，无需重启整个作业。
 
 ### 训练与 Rollout 引擎
 
@@ -388,6 +396,7 @@ RLinf 支持监督微调（SFT）、仿真强化学习和真机强化学习。�
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/so101.html">SO101</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/r2.html">Robbyant R2</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/lekiwi.html">LeKiwi</a> ✅</li>
+              <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/ur5e.html">UR5e</a> ✅</li>
               <li>更多…</li>
             </ul>
           </li>
@@ -421,6 +430,7 @@ RLinf 支持监督微调（SFT）、仿真强化学习和真机强化学习。�
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/steam.html">STEAM</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/rlt.html">RLT</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/opd.html">OPD</a> ✅</li>
+              <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/diffusion_nft.html">Diffusion-NFT</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/diffusion_art.html">DiffusionART</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/refl.html">ReFL</a> ✅</li>
             </ul>
@@ -442,23 +452,23 @@ RLinf 支持监督微调（SFT）、仿真强化学习和真机强化学习。�
 
 ### 硬件支持
 
-RLinf 用统一的底层接口屏蔽异构硬件差异，同一套训练栈可运行在 NVIDIA、AMD、Intel GPU 以及华为昇腾、摩尔线程、昆仑芯、沐曦、壁仞等加速卡上。跨节点迁移训练任务无需改动模型与算法代码；加速卡厂商只需适配精简的设备与通信接口，不必单独维护分支。
+RLinf 用统一的底层接口屏蔽异构硬件差异，同一套训练栈可运行在 NVIDIA、AMD、Intel GPU 以及华为昇腾、摩尔线程、昆仑芯、沐曦、壁仞、天数智芯等加速卡上。跨节点迁移训练任务无需改动模型与算法代码；加速卡厂商只需适配精简的设备与通信接口，不必单独维护分支。
 
 点击模型或环境链接查看训练示例及已提供的硬件配置说明。✅ 表示已验证的组合（覆盖同行全部环境）；`—` 表示尚未测试，并非不支持。
 
-| 模型 | 环境 | NVIDIA CUDA | 华为昇腾 CANN | 摩尔线程 MUSA | AMD ROCm | Intel XPU | 昆仑芯 XPU | 沐曦 MACA | 壁仞 SUPA |
-|---|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| [OpenVLA](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/maniskill.html) | ManiSkill | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | — |
-| [OpenVLA-OFT](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/openvla_oft.html#openvla-oft-hardware) | LIBERO · ManiSkill | ✅ | ✅ | ✅ | ✅ | — | — | — | — |
-| [OpenVLA-OFT](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/openvla_oft.html) | [Wan 世界模型](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/wan.html#wan-hardware) | ✅ | ✅ | ✅ | ✅ | — | ✅ | — | — |
-| [OpenVLA-OFT](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/openvla_oft.html) · [π₀ / π₀.₅](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/pi0.html) · [LingbotVLA 1.0](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/lingbotvla.html) | [RoboTwin](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/robotwin.html#robotwin-hardware) | ✅ | — | — | ✅ | — | — | — | — |
-| [GR00T N1.5](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/gr00t.html#gr00t-hardware) | LIBERO · ManiSkill | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | — |
-| [GR00T N1.7](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/gr00t.html) | LIBERO · ManiSkill | ✅ | — | — | — | ✅ | — | — | — |
-| [π₀ / π₀.₅ (OpenPI)](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/pi0.html#pi0-hardware) | LIBERO | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
-| [π₀ / π₀.₅ (OpenPI)](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/pi0.html#pi0-hardware) | ManiSkill | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | — |
-| [π₀ / π₀.₅ (OpenPI)](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/sft_openpi.html) | SFT（LeRobot 数据集） | ✅ | — | — | — | — | — | — | ✅ |
-| [StarVLA (QwenOFT)](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/starvla.html#starvla-hardware) | LIBERO | ✅ | ✅ | — | — | — | — | — | — |
-| [DreamZero](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/sft_dreamzero.html#sft-dreamzero-hardware) | SFT（LeRobot 数据集） | ✅ | ✅ | — | — | — | — | — | — |
+| 模型 | 环境 | NVIDIA CUDA | 华为昇腾 CANN | 摩尔线程 MUSA | AMD ROCm | Intel XPU | 昆仑芯 XPU | 沐曦 MACA | 壁仞 SUPA | 天数智芯 CoreX |
+|---|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| [OpenVLA](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/maniskill.html) | ManiSkill | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | — | — |
+| [OpenVLA-OFT](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/openvla_oft.html#openvla-oft-hardware) | LIBERO · ManiSkill | ✅ | ✅ | ✅ | ✅ | — | — | — | — | — |
+| [OpenVLA-OFT](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/openvla_oft.html) | [Wan 世界模型](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/wan.html#wan-hardware) | ✅ | ✅ | ✅ | ✅ | — | ✅ | — | — | — |
+| [OpenVLA-OFT](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/openvla_oft.html) · [π₀ / π₀.₅](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/pi0.html) · [LingbotVLA 1.0](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/lingbotvla.html) | [RoboTwin](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/robotwin.html#robotwin-hardware) | ✅ | — | — | ✅ | — | — | — | — | — |
+| [GR00T N1.5](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/gr00t.html#gr00t-hardware) | LIBERO · ManiSkill | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | — | — |
+| [GR00T N1.7](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/gr00t.html) | LIBERO · ManiSkill | ✅ | — | — | — | ✅ | — | — | — | — |
+| [π₀ / π₀.₅ (OpenPI)](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/pi0.html#pi0-hardware) | LIBERO | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | — |
+| [π₀ / π₀.₅ (OpenPI)](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/pi0.html#pi0-hardware) | ManiSkill | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | — | — |
+| [π₀ / π₀.₅ (OpenPI)](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/sft_openpi.html#sft-openpi-hardware) | SFT（LeRobot 数据集） | ✅ | — | — | — | — | — | — | ✅ | ✅ |
+| [StarVLA (QwenOFT)](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/starvla.html#starvla-hardware) | LIBERO | ✅ | ✅ | — | — | — | — | — | — | — |
+| [DreamZero](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/sft_dreamzero.html#sft-dreamzero-hardware) | SFT（LeRobot 数据集） | ✅ | ✅ | — | — | — | — | — | — | — |
 
 ## 基于 RLinf 的社区项目精选
 我们非常高兴地看到围绕 RLinf 构建或集成的项目生态系统正在蓬勃发展，涵盖具身智能、机器人技术以及长时序智能体系统等领域。以下是一些优秀的社区项目：

@@ -29,13 +29,13 @@ Moonlight-16B（MoE GRPO）
 
       8×A100（TP=8、EP=8）
 
-| **你将完成：** 安装 ``agentic`` 依赖 → 下载 Moonlight-16B 模型与 AReaL-boba 数据集 → 运行 ``run_main_grpo_math.sh`` → 在 TensorBoard 查看 Reward 曲线。
+| **你将完成：** 安装 ``agentic`` 依赖 → 下载 Moonlight-16B 模型与 AReaL-boba 数据集 → 运行 ``rlinf train`` → 在 TensorBoard 查看 Reward 曲线。
 | **前置条件：** :doc:`安装与硬件参考 </rst_source/start/installation>` · 8×A100 GPU · NVIDIA 驱动 ≥ 580 及 CUDA 13.3 工具链（``nvcc``）。
 
 安装与运行
 ----------
 
-中国大陆用户可在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。
+中国大陆用户可在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。
 
 .. tab-set::
 
@@ -48,7 +48,8 @@ Moonlight-16B（MoE GRPO）
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
 
       **2. 下载模型与数据**
 
@@ -65,7 +66,7 @@ Moonlight-16B（MoE GRPO）
 
       .. code-block:: bash
 
-         bash examples/reasoning/run_main_grpo_math.sh moonlight-16b-grpo-megatron \
+         rlinf train moonlight-16b-grpo-megatron \
            rollout.model.model_path=./Moonlight-16B-A3B-Instruct \
            actor.tokenizer.tokenizer_model=./Moonlight-16B-A3B-Instruct \
            data.train_data_paths='["./AReaL-boba-Data/AReaL-boba-106k.jsonl"]' \

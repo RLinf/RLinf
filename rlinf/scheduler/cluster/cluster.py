@@ -31,12 +31,11 @@ from omegaconf import DictConfig, OmegaConf
 from packaging import version as vs
 from ray._private import ray_logging
 from ray.actor import ActorHandle
-from ray.util.state import list_actors
 
 from ..hardware.accelerators.accelerator import ProfileConfig
 from .config import ClusterConfig, CollectiveConfig
 from .node import NodeGroupInfo, NodeInfo, NodeProbe
-from .utils import DistributedRayLogCollector, without_http_proxies
+from .utils import DistributedRayLogCollector
 
 ray_version = version("ray")
 assert vs.parse(ray_version) >= vs.parse("2.47.0"), (
@@ -118,12 +117,18 @@ class PathEnvMergeMode(str, Enum):
 class Cluster:
     """A singleton class that manages the cluster resources for Ray workers."""
 
+    _cluster_cfg: Optional[DictConfig] = None
+
     SYS_NAME = "RLinf"
     NAMESPACE = SYS_NAME
     LOGGING_LEVEL = os.getenv(
         f"{SYS_NAME.upper()}_{ClusterEnvVar.LOG_LEVEL.value}", "INFO"
     ).upper()
     TIMEOUT_WARN_TIME = 3600000
+    COLLECTIVE_RETRY_WARN_INTERVAL_S = 5.0
+    MANAGER_CALL_TIMEOUT_S = 10.0
+    GROUP_MEMBERSHIP_WAIT_TIMEOUT_S = 120.0
+    GROUP_RENDEZVOUS_CONNECT_TIMEOUT_S = 30.0
     DEFAULT_SYS_ENV_VAR = {
         ClusterEnvVar.CATCH_FAILURE: "0",
         ClusterEnvVar.LOG_LEVEL: "INFO",
@@ -194,6 +199,7 @@ class Cluster:
         if self._has_initialized:
             return
         self._setup_logger()
+        self._requested_num_nodes = 0
         self._distributed_log_collector: Optional[DistributedRayLogCollector] = None
         self._ray_code_sync_fragment: Optional[dict[str, Any]] = None
         self._runtime_code_sync_strip_roots: tuple[str, ...] = ()
@@ -228,6 +234,14 @@ class Cluster:
 
         self._has_initialized = True
 
+    def __getstate__(self) -> dict:
+        """Return a Ray/pickle-safe state."""
+        return self.__dict__.copy()
+
+    def __setstate__(self, state: dict) -> None:
+        """Restore cluster state after unpickling."""
+        self.__dict__.update(state)
+
     def _setup_logger(self):
         # Add logger
         self._logger = logging.getLogger(Cluster.SYS_NAME)
@@ -247,11 +261,11 @@ class Cluster:
     def _get_manager_node(nodes: list[NodeInfo]) -> NodeInfo:
         """Return the alive node that hosts all global manager actors."""
         manager_node = next(
-            (node for node in nodes if node.node_rank == 0),
+            (node for node in nodes if node.node_rank == 0 and node.alive),
             None,
         )
         assert manager_node is not None, (
-            "All managers must be launched on node rank 0, "
+            "All managers must be launched on alive node rank 0, "
             "but node rank 0 is unavailable."
         )
         return manager_node
@@ -321,10 +335,13 @@ class Cluster:
             raise ValueError(
                 f"num_nodes ({num_nodes}) passed in Cluster init does not match the number of nodes in configuration ({self._cluster_cfg.num_nodes}). Please ensure they are consistent."
             )
-        self._num_nodes = (
+        self._requested_num_nodes = (
             self._cluster_cfg.num_nodes if self._cluster_cfg is not None else num_nodes
         )
-        assert self._num_nodes >= 0, "num_nodes must be greater than or equal to 0."
+        assert self._requested_num_nodes >= 0, (
+            "num_nodes must be greater than or equal to 0."
+        )
+        cluster_target_nodes = self._requested_num_nodes
 
         self._ray_code_sync_fragment, self._runtime_code_sync_strip_roots = (
             Cluster._prepare_ray_code_sync_runtime_env_fragment()
@@ -367,28 +384,31 @@ class Cluster:
             self._distributed_log_collector.start()
 
         # If num_nodes is 0, infer the number of nodes from the connected Ray cluster
-        if self._num_nodes == 0:
-            self._num_nodes = len(Cluster.get_alive_nodes())
+        if cluster_target_nodes == 0:
+            cluster_target_nodes = len(Cluster.get_alive_nodes())
 
         # Wait for the cluster to be ready
-        while len(Cluster.get_alive_nodes()) < self._num_nodes:
+        while len(Cluster.get_alive_nodes()) < cluster_target_nodes:
             self._logger.warning(
-                f"Waiting for {self._num_nodes} nodes to be ready, currently {len(Cluster.get_alive_nodes())} nodes available."
+                f"Waiting for {cluster_target_nodes} nodes to be ready, currently {len(Cluster.get_alive_nodes())} nodes available."
             )
             time.sleep(1)
 
-        # Get node info
-        self._node_probe = NodeProbe(self._num_nodes, self._cluster_cfg)
-        self._nodes = self._node_probe.nodes
-        self._node_groups = self._node_probe.node_groups
+        # Get node info (NodeManager does not exist yet; probe runs locally here)
+        node_probe = NodeProbe(cluster_target_nodes, self._cluster_cfg)
+        initial_nodes = node_probe.nodes
+        initial_node_groups = node_probe.node_groups
+        init_num_accelerators = sum(
+            node.num_accelerators for node in initial_nodes if node.alive
+        )
 
         self._logger.info(
-            f"{Cluster.SYS_NAME} is running on a cluster with {len(self._nodes)} node{'s' if len(self._nodes) > 1 else ''} and {self.num_accelerators} accelerator{'s' if self.num_accelerators > 1 else ''}. The nodes' details are: "
+            f"{Cluster.SYS_NAME} is running on a cluster with {len(initial_nodes)} node{'s' if len(initial_nodes) > 1 else ''} and {init_num_accelerators} accelerator{'s' if init_num_accelerators > 1 else ''}. The nodes' details are: "
             + "\n"
-            + "\n".join(str(node) for node in self._nodes)
+            + "\n".join(str(node) for node in initial_nodes)
             + "\n"
             + "Node groups' details are: \n"
-            + "\n".join(str(group) for group in self._node_groups)
+            + "\n".join(str(group) for group in initial_node_groups)
         )
 
         # Resolve net emulation before the env vars are pushed to the nodes, so that
@@ -402,12 +422,10 @@ class Cluster:
         else:
             net_emu_cfg = None
 
-        # Set environment variables
-        self._set_scheduler_env_vars()
-
         # Launch managers
         from ..manager import (
             CollectiveManager,
+            CommandManager,
             DeviceLockManager,
             Manager,
             NetEmulationManager,
@@ -419,25 +437,29 @@ class Cluster:
 
         try:
             runtime_env = {"env_vars": Manager.get_runtime_env_vars()}
-            manager_node = self._get_manager_node(self._nodes)
-            self._worker_manager = self._launch_manager_actor(
+            manager_node = self._get_manager_node(initial_nodes)
+            self._worker_manager_actor = self._launch_manager_actor(
                 WorkerManager, manager_node, runtime_env
             )
-            self._coll_manager = self._launch_manager_actor(
+            self._command_manager_actor = self._launch_manager_actor(
+                CommandManager, manager_node, runtime_env
+            )
+            self._coll_manager_actor = self._launch_manager_actor(
                 CollectiveManager, manager_node, runtime_env
             )
-            self._node_manager = self._launch_manager_actor(
+            self._node_manager_actor = self._launch_manager_actor(
                 NodeManager,
                 manager_node,
                 runtime_env,
-                self._nodes,
-                self._node_groups,
+                initial_nodes,
+                initial_node_groups,
                 self._cluster_cfg,
+                self._requested_num_nodes,
             )
-            self._device_lock_manager = self._launch_manager_actor(
+            self._device_lock_manager_actor = self._launch_manager_actor(
                 DeviceLockManager, manager_node, runtime_env
             )
-            self._port_lock_manager = self._launch_manager_actor(
+            self._port_lock_manager_actor = self._launch_manager_actor(
                 PortLockManager, manager_node, runtime_env
             )
             # Optional tracer manager, launched only when tracing is enabled
@@ -454,23 +476,14 @@ class Cluster:
         except ValueError:
             raise Cluster.NamespaceConflictError
 
+        self._node_manager = NodeManager.get_proxy()
+
         def signal_handler(sig, frame):
             # Exit the main process if SIGUSR1 is received, which is sent by the worker group when an exception occurs.
             sys.stdout.flush()
             sys.stderr.flush()
             if self._distributed_log_collector is not None:
                 self._distributed_log_collector.stop()
-
-            with without_http_proxies():
-                alive_actors = list_actors(
-                    filters=[
-                        ("STATE", "=", "ALIVE"),
-                        ("RAY_NAMESPACE", "=", Cluster.NAMESPACE),
-                    ]
-                )
-            for actor_state in alive_actors:
-                actor = ray.get_actor(actor_state.name)
-                ray.kill(actor, no_restart=True)
 
             if ray.is_initialized():
                 # Mimic ray's sleep before shutdown to ensure log messages are flushed
@@ -511,28 +524,60 @@ class Cluster:
         except ValueError:
             ray.shutdown()
             raise ConnectionError
-        self._nodes, self._node_groups, self._cluster_cfg = (
-            self._node_manager.get_nodes()
-        )
-        self._num_nodes = len(self._nodes)
+        nodes, node_groups, cluster_cfg = self._node_manager.get_nodes()
+        # Workers reach Cluster() with no arguments and land here; the
+        # collective_config/profiling properties read this.
+        self._cluster_cfg = cluster_cfg
+        self._requested_num_nodes = sum(1 for node in nodes if node.alive)
+
+    def _try_reconnect_node_manager(self) -> bool:
+        """Reconnect NodeManager proxy if the previous actor handle is stale."""
+        from ..manager.node_manager import NodeManager
+
+        try:
+            NodeManager.proxy = None
+            self._node_manager = NodeManager.get_proxy(no_wait=True)
+            return True
+        except Exception as e:
+            self._logger.warning(f"Failed to reconnect NodeManager proxy: {e}")
+            return False
+
+    def _get_node_state_from_manager(
+        self,
+    ) -> tuple[list[NodeInfo], list[NodeGroupInfo], Optional[ClusterConfig]]:
+        """Fetch the current node snapshot from :class:`NodeManager`.
+
+        Node-derived cluster state is read through this path (including
+        :attr:`_nodes`) so the driver process stays consistent with the
+        authoritative manager.
+        """
+        if not hasattr(self, "_node_manager") or self._node_manager is None:
+            raise RuntimeError(
+                "Cluster node manager is not initialized; cannot read node state."
+            )
+        try:
+            nodes, node_groups, cluster_cfg = self._node_manager.get_nodes()
+        except Exception as e:
+            # Manager proxies cache actor handles. If NodeManager actor restarts,
+            # the cached handle becomes stale and must be reacquired by name.
+            message = str(e)
+            if "Can't find actor" in message or "ActorDiedError" in message:
+                if not self._try_reconnect_node_manager():
+                    raise
+                nodes, node_groups, cluster_cfg = self._node_manager.get_nodes()
+            else:
+                raise
+        return nodes, node_groups, cluster_cfg
+
+    @property
+    def _nodes(self) -> list[NodeInfo]:
+        """Node list from :class:`NodeManager` (fresh on each access)."""
+        return self._get_node_state_from_manager()[0]
 
     @staticmethod
     def get_full_env_var_name(var: ClusterEnvVar) -> str:
         """Get the full environment variable name with system prefix."""
         return f"{Cluster.SYS_NAME.upper()}_{var.value}"
-
-    def _set_scheduler_env_vars(self):
-        """Set default environment variables for the system."""
-        env_var_list = list(ClusterEnvVar._value2member_map_.values())
-        for node in self._nodes:
-            for env_var in env_var_list:
-                env_var_name = Cluster.get_full_env_var_name(env_var)
-                if env_var_name in os.environ and env_var_name not in node.env_vars:
-                    node.env_vars[env_var_name] = os.environ[env_var_name]
-                elif (
-                    default_value := Cluster.DEFAULT_SYS_ENV_VAR[env_var]
-                ) is not None and env_var_name not in node.env_vars:
-                    node.env_vars[env_var_name] = default_value
 
     @staticmethod
     def get_sys_env_var(
@@ -571,9 +616,15 @@ class Cluster:
         return timedelta(minutes=minutes)
 
     @property
+    def num_alive_nodes(self):
+        """Get the number of alive nodes in the cluster."""
+        nodes, _, _ = self._get_node_state_from_manager()
+        return sum(1 for node in nodes if node.alive)
+
+    @property
     def num_nodes(self):
-        """Get the number of nodes in the cluster."""
-        return self._num_nodes
+        """Get the number of nodes in the cluster. Alive and dead."""
+        return len(self._nodes)
 
     @property
     def collective_config(self) -> Optional["CollectiveConfig"]:
@@ -588,24 +639,35 @@ class Cluster:
     @property
     def num_accelerators(self):
         """Get the number of accelerators in the cluster."""
+        return sum(node.num_accelerators for node in self._nodes if node.alive)
+
+    @property
+    def accelerator_capacity(self) -> int:
+        """Get the total accelerator slots reserved by stable node ranks."""
         return sum(node.num_accelerators for node in self._nodes)
 
     @property
     def accelerator_ranks(self) -> list[list[int]]:
         """Get the global accelerator ranks for each node in the cluster."""
+        nodes = list(self._nodes)
+        if not nodes:
+            return []
         node_start_accel_rank = 0
-        node_accel_ranks = []
-        for node in self._nodes:
-            node_accel_ranks.append(
-                list(
-                    range(
-                        node_start_accel_rank,
-                        node_start_accel_rank + node.num_accelerators,
-                    )
+        max_node_rank = max(node.node_rank for node in nodes)
+        node_accel_ranks = [[] for _ in range(max_node_rank + 1)]
+        for node in nodes:
+            node_accel_ranks[node.node_rank] = list(
+                range(
+                    node_start_accel_rank,
+                    node_start_accel_rank + node.num_accelerators,
                 )
             )
             node_start_accel_rank += node.num_accelerators
         return node_accel_ranks
+
+    def get_node_accelerator_ranks(self, node_rank: int) -> list[int]:
+        """Get the stable global accelerator ranks for one node rank."""
+        return self.accelerator_ranks[node_rank]
 
     @staticmethod
     def get_alive_nodes():
@@ -626,22 +688,21 @@ class Cluster:
         if label is None:
             label = NodeGroupInfo.DEFAULT_GROUP_LABEL
         label = str(label)
-        return next((ng for ng in self._node_groups if ng.label == label), None)
+        _, node_groups, _ = self._get_node_state_from_manager()
+        return next((ng for ng in node_groups if ng.label == label), None)
 
     def get_node_info(self, node_rank: int):
         """Get the NodeInfo of a specific node rank."""
-        if node_rank < 0 or node_rank >= self._num_nodes:
+        nodes_by_rank = {node.node_rank: node for node in self._nodes}
+        if node_rank not in nodes_by_rank:
             raise ValueError(
-                f"Invalid node_id: {node_rank}. Must be between 0 and {self._num_nodes - 1}."
+                f"Invalid node_id: {node_rank}. Available node ranks are: {sorted(nodes_by_rank.keys())}."
             )
-        assert self._nodes[node_rank].node_rank == node_rank, (
-            f"Nodes are not correctly sorted in the cluster. The {node_rank}-th node's node_rank is {self._nodes[node_rank].node_rank}."
-        )
-        return self._nodes[node_rank]
+        return nodes_by_rank[node_rank]
 
     def get_node_ip(self, node_rank: int) -> str:
         """Get the IP address of a specific node by its rank."""
-        return self._nodes[node_rank].node_ip
+        return self.get_node_info(node_rank).node_ip
 
     @staticmethod
     def _sanitize_worker_name_for_path(worker_name: str) -> str:
@@ -781,13 +842,21 @@ class Cluster:
             ray.ObjectRef: A reference to the allocated remote class instance.
 
         """
-        if node_rank < 0 or node_rank >= self._num_nodes:
+        nodes, node_groups, _ = self._get_node_state_from_manager()
+        nodes_by_rank = {node.node_rank: node for node in nodes}
+        if node_rank not in nodes_by_rank:
             raise ValueError(
-                f"Invalid node_id: {node_rank}. Must be between 0 and {self._num_nodes - 1}."
+                f"Invalid node_id: {node_rank}. Available node ranks are: {sorted(nodes_by_rank.keys())}."
             )
 
-        node = self._nodes[node_rank]
-        node_group = self.get_node_group(node_group_label)
+        node = nodes_by_rank[node_rank]
+        assert node.alive, f"Cannot allocate worker on dead node rank {node_rank}."
+        node_group = next(
+            (ng for ng in node_groups if ng.label == node_group_label), None
+        )
+        assert node_group is not None, (
+            f"Node group '{node_group_label}' not found in the cluster."
+        )
         remote_cls = ray.remote(cls)
 
         merged_env_vars = node.env_vars.copy()
@@ -813,7 +882,7 @@ class Cluster:
         if cfg_python_path is not None:
             python_interpreter_path = cfg_python_path
         if interpreter_override is not None:
-            if self._num_nodes == 1:
+            if len(nodes) == 1:
                 interpreter_override = os.path.abspath(interpreter_override)
                 if not os.path.isfile(interpreter_override):
                     raise FileNotFoundError(
@@ -861,10 +930,11 @@ class Cluster:
                 merged_env_vars,
                 self._runtime_code_sync_strip_roots,
             )
+        explicit_env_keys = set(env_vars.keys()) | set(cfg_node_env_vars.keys())
         runtime_env_vars = {
             key: value
             for key, value in merged_env_vars.items()
-            if node.default_env_vars.get(key) != value
+            if key in explicit_env_keys or node.default_env_vars.get(key) != value
         }
         runtime_env_worker = Cluster._combine_ray_runtime_env(
             Cluster._job_code_sync_fragment_for_child_runtime_env(
