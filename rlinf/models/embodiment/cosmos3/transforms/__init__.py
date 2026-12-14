@@ -27,23 +27,20 @@ CONCAT_VIEW_DESCRIPTION = (
 )
 
 
-def as_uint8_bhwc(images: Any, *, device: torch.device | str = "cpu") -> torch.Tensor:
-    """Convert one batched RGB camera stream to uint8 BHWC."""
+def prepare_camera_frames(
+    images: Any, image_size: int, *, device="cpu"
+) -> torch.Tensor:
+    """Convert a batch of RGB frames to uint8 BCHW at the policy resolution."""
     if isinstance(images, (list, tuple)):
         images = torch.stack([torch.as_tensor(image) for image in images])
-    images = torch.as_tensor(images).detach().to(device)
-    if images.ndim == 5 and images.shape[1] == 1:
-        images = images[:, 0]
-    if images.shape[-1] != 3 and images.shape[1] == 3:
-        images = images.permute(0, 2, 3, 1)
-    if images.is_floating_point() and images.amax() <= 1:
-        images = images * 255
-    return images.to(torch.uint8).contiguous()
-
-
-def resize_camera_frames(frames: torch.Tensor, image_size: int) -> torch.Tensor:
-    """Resize a BHWC camera batch and return BCHW frames."""
-    frames = frames.permute(0, 3, 1, 2)
+    frames = torch.as_tensor(images).detach().to(device, non_blocking=True)
+    if frames.ndim == 5 and frames.shape[1] == 1:
+        frames = frames[:, 0]
+    if frames.shape[-1] == 3:
+        frames = frames.permute(0, 3, 1, 2)
+    if frames.is_floating_point() and frames.amax() <= 1:
+        frames = frames * 255
+    frames = frames.to(torch.uint8)
     if frames.shape[-2:] == (image_size, image_size):
         return frames
     return F.interpolate(

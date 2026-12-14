@@ -1495,13 +1495,21 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
     enabled = bool(
         OmegaConf.select(cfg, "algorithm.dagger.online_lerobot.enabled", default=False)
     )
-    if not enabled:
-        return
     only_eval = (
         cfg.runner.get("only_eval", False)
         or cfg.runner.get("task_type") == "embodied_eval"
     )
     if only_eval:
+        return
+
+    if not enabled:
+        if (
+            OmegaConf.select(cfg, "actor.model.model_type") == "cosmos3"
+            and cfg.actor.model.get("task") == "dagger"
+        ):
+            raise ValueError(
+                "Cosmos3 DAgger requires algorithm.dagger.online_lerobot.enabled=True."
+            )
         return
 
     # RoboTwin skips intermediate renders unless the config turns them back on.

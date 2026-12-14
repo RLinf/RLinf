@@ -17,11 +17,10 @@
 from __future__ import annotations
 
 import bisect
-import json
 import math
 import random
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -33,22 +32,14 @@ from rlinf.data.datasets.dagger.in_memory_store import InMemoryArrowStore
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.models.embodiment.cosmos3.cosmos3_action_model import Cosmos3ActionModel
 from rlinf.models.embodiment.cosmos3.env_io import Cosmos3EnvIO
-from rlinf.models.embodiment.cosmos3.transforms import (
-    CONCAT_VIEW_DESCRIPTION,
-    as_uint8_bhwc,
-    resize_camera_frames,
-)
+from rlinf.models.embodiment.cosmos3.transforms import prepare_camera_frames
 from rlinf.models.embodiment.cosmos3.weight_mapping import strip_wrapper_prefixes
-from rlinf.utils.logging import get_logger
 from rlinf.utils.nested_dict_process import put_tensor_device
-
-logger = get_logger()
 
 
 class Cosmos3DAgger(Cosmos3EnvIO, Cosmos3ActionModel):
     """Train the native Cosmos3 policy on expert-labeled LeRobot windows."""
 
-    requires_online_lerobot = True
     # The native state dict omits activation-checkpoint wrapper prefixes.
     rollout_sync_param_name = staticmethod(strip_wrapper_prefixes)
 
@@ -57,20 +48,20 @@ class Cosmos3DAgger(Cosmos3EnvIO, Cosmos3ActionModel):
     ) -> torch.Tensor:
         return super().forward(forward_type=forward_type, **kwargs)["loss"]
 
-    def build_dagger_dataset(self, **kwargs: Any) -> Cosmos3RollingLeRobotDataset:
-        """Sample full action and video windows for the joint objective."""
+    @property
+    def _joint(self) -> bool:
+        return self.model_cfg.get("sft_objective", "joint") == "joint"
+
+    def build_dagger_dataset(self, **kwargs: Any) -> RollingLeRobotDataset:
+        """Only joint supervision needs a complete video alongside each action chunk."""
         kwargs["chunk_size"] = self.action_horizon
-        joint = self.model_cfg.get("sft_objective", "joint") == "joint"
-        window_size = kwargs.get("window_size")
+        if not self._joint:
+            return RollingLeRobotDataset(**kwargs)
         return Cosmos3RollingLeRobotDataset(
             **kwargs,
-            vision_horizon=kwargs["chunk_size"] if joint else 0,
-            require_full_window=joint,
             keep_uint8_images=(
-                joint
-                and not kwargs.get("require_all_intervene", False)
-                and window_size is not None
-                and int(window_size) > 0
+                not kwargs.get("require_all_intervene", False)
+                and int(kwargs.get("window_size") or 0) > 0
             ),
         )
 
@@ -78,24 +69,9 @@ class Cosmos3DAgger(Cosmos3EnvIO, Cosmos3ActionModel):
         self, batch: dict[str, Any], device: torch.device | str | int
     ) -> dict[str, Any]:
         """Stage actions now and transfer camera frames when packing each video."""
-        prepared = {
-            key: batch[key]
-            for key in (
-                "task",
-                "image",
-                "wrist_image",
-                "vision_images",
-                "vision_wrist_images",
-                "vision_valid",
-                "actions_is_pad",
-            )
-            if key in batch
-        }
-        if "actions" in batch:
-            prepared["actions"] = put_tensor_device(batch["actions"], device=device)
-        return prepared
+        return {**batch, "actions": put_tensor_device(batch["actions"], device=device)}
 
-    def set_global_step(self, step: int, *, update_ema: bool = True) -> None:
+    def set_global_step(self, step: int) -> None:
         """The DAgger optimizer owns the model step independently of rollout versions."""
 
     def on_dagger_optimizer_step(self, step: int, *, restored: bool = False) -> None:
@@ -129,8 +105,11 @@ class Cosmos3DAgger(Cosmos3EnvIO, Cosmos3ActionModel):
             ],
             dim=-1,
         )
-        normalizer = self._get_action_normalizer()
-        normalized = normalizer.normalize_action(raw10).detach().to(dtype=torch.float32)
+        normalized = (
+            self._action_normalizer.normalize_action(raw10)
+            .detach()
+            .to(dtype=torch.float32)
+        )
         actions = pad_action_to_max_dim(
             normalized, int(self.omni.config.max_action_dim)
         )
@@ -162,9 +141,6 @@ class Cosmos3DAgger(Cosmos3EnvIO, Cosmos3ActionModel):
         from cosmos_framework.data.generator.action.domain_utils import (
             get_domain_id,
         )
-        from cosmos_framework.data.generator.action.json_formatter import (
-            ActionPromptJsonFormatter,
-        )
         from cosmos_framework.data.generator.action.pose_utils import (
             compute_idle_frames,
         )
@@ -186,27 +162,41 @@ class Cosmos3DAgger(Cosmos3EnvIO, Cosmos3ActionModel):
         image_size = int(cfg.get("image_size", 256))
         fps = int(cfg.get("fps", 20))
 
-        joint = cfg.get("sft_objective", "joint") == "joint"
-        cameras = [(batch["image"], batch["vision_images"] if joint else None)]
-        if batch.get("wrist_image") is not None:
-            cameras.append(
-                (
-                    batch["wrist_image"],
-                    batch.get("vision_wrist_images") if joint else None,
-                )
-            )
-        batch_size = len(cameras[0][0])
+        frame_count = horizon + 1 if self._joint else 1
+        keys = (
+            ("vision_images", "vision_wrist_images")
+            if self._joint
+            else ("image", "wrist_image")
+        )
+        batch_size = len(batch[keys[0]])
+        views = []
+        for key in keys:
+            if key not in batch:
+                continue
+            frames = torch.as_tensor(batch[key])
+            if self._joint:
+                frames = frames.flatten(0, 1)
+            views.append(prepare_camera_frames(frames, image_size, device=device))
+        viewpoint = "concat_view" if len(views) == 2 else "third_person_view"
+        video = torch.cat(views, dim=-1) if len(views) > 1 else views[0]
+        del views, frames
+        height, width = video.shape[-2:]
+        resolution = cfg.get("resolution")
+        if resolution is None:
+            resolution = get_vision_data_resolution((height, width))
+        target_w, target_h = find_closest_target_size(height, width, resolution)
+        resized = reflection_pad_to_target(
+            {"video": video}, ["video"], True, target_w, target_h
+        )
+        videos = (
+            resized["video"]
+            .unflatten(0, (batch_size, frame_count))
+            .transpose(1, 2)
+            .contiguous()
+        )
         tasks = batch["task"]
         if isinstance(tasks, str):
             tasks = [tasks] * batch_size
-
-        valid = (
-            torch.as_tensor(batch["vision_valid"], device="cpu").tolist()
-            if joint
-            else [False] * batch_size
-        )
-        viewpoint = "concat_view" if len(cameras) == 2 else "third_person_view"
-        formatter = ActionPromptJsonFormatter()
         fps_tensor = torch.tensor(fps, dtype=torch.long)
         domain_id = torch.tensor(get_domain_id("libero"), dtype=torch.long)
         spec = build_action_spec(Pos(), Rot("rot6d"), Gripper())
@@ -225,86 +215,23 @@ class Cosmos3DAgger(Cosmos3EnvIO, Cosmos3ActionModel):
             )
         ]
         dropout_rate = float(cfg.get("sft_cfg_dropout_rate", 0.1))
-        prepared = {}
-        for use_clip in (True, False):
-            indices = [
-                index for index, has_clip in enumerate(valid) if has_clip == use_clip
-            ]
-            if not indices:
-                continue
-            frame_count = horizon + 1 if use_clip else 1
-            views = []
-            for current, clip in cameras:
-                if use_clip:
-                    frames = torch.as_tensor(clip).to(device, non_blocking=True)
-                    if len(indices) != batch_size:
-                        frames = frames[indices]
-                    frames = frames.flatten(0, 1)
-                    # Cached camera frames already have the target uint8 NCHW layout.
-                    if (
-                        frames.dtype == torch.uint8
-                        and frames.shape[1:] == (3, image_size, image_size)
-                        and frames.shape[-1] != 3
-                        and frames.is_contiguous()
-                    ):
-                        views.append(frames)
-                        continue
-                    frames = as_uint8_bhwc(frames, device=device)
-                else:
-                    frames = as_uint8_bhwc(current, device=device)[indices]
-                views.append(resize_camera_frames(frames, image_size))
-
-            video = torch.cat(views, dim=-1) if len(views) > 1 else views[0]
-            del views, frames
-            height, width = video.shape[-2:]
-            resolution = cfg.get("resolution")
-            if resolution is None:
-                resolution = get_vision_data_resolution((height, width))
-            target_w, target_h = find_closest_target_size(height, width, resolution)
-            resized = reflection_pad_to_target(
-                {"video": video}, ["video"], True, target_w, target_h
+        captions = []
+        for task, video, idle in zip(tasks, videos, idle_frames, strict=True):
+            task = random.choice(
+                [part.strip() for part in task.split(" | ") if part.strip()] or [task]
             )
-            video = (
-                resized["video"]
-                .unflatten(0, (len(indices), frame_count))
-                .transpose(1, 2)
-                .contiguous()
+            caption = self._action_caption(
+                task, video, resized["image_size"], fps_tensor, viewpoint, idle
             )
-            for index, sample in zip(indices, video, strict=True):
-                caption_data = {
-                    "ai_caption": random.choice(
-                        [
-                            part.strip()
-                            for part in tasks[index].split(" | ")
-                            if part.strip()
-                        ]
-                        or [tasks[index]]
-                    ),
-                    "viewpoint": viewpoint,
-                    "video": sample,
-                    "image_size": resized["image_size"],
-                    "conditioning_fps": fps_tensor,
-                    "idle_frames": idle_frames[index],
-                    "idle_frames_total": horizon,
-                    "mode": "policy",
-                }
-                if len(cameras) == 2:
-                    caption_data["additional_view_description"] = (
-                        CONCAT_VIEW_DESCRIPTION
-                    )
-                caption = json.dumps(formatter(caption_data)["ai_caption"])
-                if dropout_rate > 0 and random.random() < dropout_rate:
-                    caption = ""
-                plan = build_sequence_plan_from_mode(
-                    mode="policy", video_length=frame_count, action_length=horizon
-                )
-                prepared[index] = (sample, resized["image_size"], plan, caption)
+            if dropout_rate > 0 and random.random() < dropout_rate:
+                caption = ""
+            captions.append(caption)
 
-        videos, sizes, plans, captions = zip(
-            *(prepared[i] for i in range(batch_size)), strict=True
+        plan = build_sequence_plan_from_mode(
+            mode="policy", video_length=frame_count, action_length=horizon
         )
         tokens = self.omni.tokenize_text(
-            list(captions),
+            captions,
             pad_token_id=-1,
             device="cpu",
             is_video=False,
@@ -316,8 +243,8 @@ class Cosmos3DAgger(Cosmos3EnvIO, Cosmos3ActionModel):
             "text_token_ids": [
                 [row[row != -1].to(dtype=torch.long).contiguous()] for row in tokens
             ],
-            "image_size": torch.stack(sizes),
-            "sequence_plan": list(plans),
+            "image_size": torch.stack([resized["image_size"]] * batch_size),
+            "sequence_plan": [plan] * batch_size,
             "mode": ["policy"] * batch_size,
             "raw_action_dim": [torch.tensor(10, dtype=torch.long)] * batch_size,
             "conditioning_fps": [fps_tensor] * batch_size,
@@ -328,17 +255,8 @@ class Cosmos3DAgger(Cosmos3EnvIO, Cosmos3ActionModel):
 class Cosmos3InMemoryArrowStore(InMemoryArrowStore):
     """Add same-episode video windows and optional CHW uint8 camera storage."""
 
-    def __init__(
-        self,
-        chunk_size: int = 1,
-        action_sequence_keys: list[str] | None = None,
-        fps: int = 10,
-        image_transforms: Callable | None = None,
-        vision_horizon: int = 0,
-        keep_uint8_images: bool = False,
-    ) -> None:
-        super().__init__(chunk_size, action_sequence_keys, fps, image_transforms)
-        self._vision_horizon = vision_horizon
+    def __init__(self, *, keep_uint8_images: bool, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
         self._keep_uint8_images = keep_uint8_images
         self._episode_images: deque[dict[str, torch.Tensor]] = deque()
 
@@ -380,54 +298,22 @@ class Cosmos3InMemoryArrowStore(InMemoryArrowStore):
 
     def __getitem__(self, local_idx: int) -> dict[str, Any]:
         item = super().__getitem__(local_idx)
-        if not self._keep_uint8_images and not self._vision_horizon:
-            return item
-
         local_idx = max(0, min(local_idx, self._total_frames - 1))
         ep_idx = bisect.bisect_right(self._ep_to, local_idx)
         local_frame = local_idx - self._ep_from[ep_idx]
-        images = self._episode_images[ep_idx] if self._keep_uint8_images else {}
-        for key, frames in images.items():
-            image = frames[local_frame].clone()
-            if self._image_transforms is not None:
-                image = self._image_transforms(image)
-            item[key] = image
-
-        if self._vision_horizon:
-            valid = local_idx + self._vision_horizon < self._ep_to[ep_idx]
-            self._add_vision_window(
-                item, self._episode_datasets[ep_idx], images, local_frame, valid
-            )
-        return item
-
-    def _add_vision_window(
-        self,
-        item: dict[str, Any],
-        ep_ds: Any,
-        images: dict[str, torch.Tensor],
-        local_frame: int,
-        valid: bool,
-    ) -> None:
+        end = local_frame + self._chunk_size + 1
         image_to_window = {"image": "vision_images"}
         if "wrist_image" in self._image_keys:
             image_to_window["wrist_image"] = "vision_wrist_images"
 
-        item["vision_valid"] = valid
-        if not valid:
-            for image_key, window_key in image_to_window.items():
-                item[window_key] = (
-                    item[image_key]
-                    .unsqueeze(0)
-                    .expand(self._vision_horizon + 1, -1, -1, -1)
-                )
-            return
+        if self._keep_uint8_images:
+            images = self._episode_images[ep_idx]
+            for key, window_key in image_to_window.items():
+                item[window_key] = images[key][local_frame:end]
+                item[key] = item[window_key][0]
+            return item
 
-        end = local_frame + self._vision_horizon + 1
-        if images:
-            for image_key, window_key in image_to_window.items():
-                item[window_key] = images[image_key][local_frame:end].clone()
-            return
-
+        ep_ds = self._episode_datasets[ep_idx]
         future_frames = ep_ds.select_columns(list(image_to_window))[
             local_frame + 1 : end
         ]
@@ -436,58 +322,40 @@ class Cosmos3InMemoryArrowStore(InMemoryArrowStore):
             if self._image_transforms is not None:
                 frames = [self._image_transforms(frame) for frame in frames]
             item[window_key] = torch.stack([item[image_key], *frames])
+        return item
 
 
 class Cosmos3RollingLeRobotDataset(RollingLeRobotDataset):
-    """Extend action chunks with same-episode future camera frames.
+    """Sample complete same-episode clips with one more frame than actions."""
 
-    Args:
-        vision_horizon: Number of future frames after the current observation.
-        keep_uint8_images: Cache decoded uint8 camera frames in each shard.
-        require_full_window: Limit sampling to complete action and vision windows.
-    """
-
-    def __init__(
-        self,
-        *args: Any,
-        vision_horizon: int = 0,
-        keep_uint8_images: bool = False,
-        require_full_window: bool = False,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(*args, **kwargs)
-        self._vision_horizon = vision_horizon
+    def __init__(self, *, keep_uint8_images: bool, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
         self._keep_uint8_images = keep_uint8_images
-        self.require_full_window = bool(require_full_window)
-        if self.require_full_window and self._valid_physical_indices is None:
-            self._valid_physical_indices = []
-            self._valid_physical_set = set()
+        self._valid_physical_indices = []
+        self._valid_physical_set = set()
 
     def archived_shard_info(self, path):
         """Count usable window starts when choosing shards for resume."""
         info = super().archived_shard_info(path)
-        if info is not None and self.require_full_window:
+        if info is not None:
             info["num_frames"] = max(
-                0, info["num_frames"] - self._vision_horizon * info["num_episodes"]
+                0, info["num_frames"] - self.chunk_size * info["num_episodes"]
             )
         return info
 
     def _new_in_memory_store(self) -> InMemoryArrowStore:
-        if not self._vision_horizon and not self._keep_uint8_images:
-            return super()._new_in_memory_store()
         return Cosmos3InMemoryArrowStore(
             chunk_size=self._shard_cache_chunk_size,
             action_sequence_keys=self._shard_cache_action_keys,
             fps=self._shard_cache_fps,
             image_transforms=self.image_transforms,
-            vision_horizon=self._vision_horizon,
             keep_uint8_images=self._keep_uint8_images,
         )
 
     def _update_window_sampling_bounds(self) -> None:
         # The parent calls this under the sampling lock after append or restore,
         # before it exposes the new bounds or evicts a shard.
-        if self.require_full_window and self._sub_datasets:
+        if self._sub_datasets:
             store = self._in_memory_shards[self._sub_datasets[-1]]
             base = self._cumulative_lengths[-2]
             self._index_complete_windows(
@@ -495,38 +363,17 @@ class Cosmos3RollingLeRobotDataset(RollingLeRobotDataset):
             )
         super()._update_window_sampling_bounds()
 
-    def _evict_stale_shards(self) -> int:
-        """Evict shards before the sampling window while keeping the latest writable."""
-        if not self._in_memory_shards or not self._window_enabled():
-            return 0
-        n_evicted = 0
-        for ds_idx, path in enumerate(self._sub_datasets):
-            # The latest shard can receive episodes even if none is usable yet.
-            if ds_idx == len(self._sub_datasets) - 1:
-                break
-            shard_end = self._cumulative_lengths[ds_idx + 1]
-            if (
-                shard_end <= self._window_physical_start
-                and self._in_memory_shards.pop(path, None) is not None
-            ):
-                n_evicted += 1
-        if n_evicted:
-            logger.debug(
-                "[RollingLeRobotDataset] evicted %d shard(s) from shard cache "
-                "(window_physical_start=%d)",
-                n_evicted,
-                self._window_physical_start,
-            )
-        return n_evicted
+        # Keep the latest writable shard until it has a complete clip.
+        if self._sub_datasets and not self._valid_physical_indices:
+            self._window_physical_start = self._cumulative_lengths[-2]
 
     def _index_complete_windows(self, episodes: list[tuple[int, int]]) -> None:
         """Restrict the newest episodes to complete action and video windows."""
         indices = self._valid_physical_indices
         suffix = bisect.bisect_left(indices, episodes[0][0])
-        length = max(int(self.chunk_size), self._vision_horizon + 1)
         starts = []
         for first, end in episodes:
-            stop = max(first, end - length + 1)
+            stop = max(first, end - self.chunk_size)
             if self.require_all_intervene:
                 # The parent has already checked the expert flag for each chunk.
                 left = bisect.bisect_left(indices, first, suffix)
@@ -542,17 +389,13 @@ class Cosmos3RollingLeRobotDataset(RollingLeRobotDataset):
     def _append_valid_indices_for_store(
         self, store: InMemoryArrowStore, physical_base: int
     ) -> None:
-        if self.require_full_window and physical_base == 0:
+        if physical_base == 0:
             self._valid_physical_indices.clear()
             self._valid_physical_set.clear()
         super()._append_valid_indices_for_store(store, physical_base)
-        if self.require_full_window:
-            self._index_complete_windows(
-                [
-                    (physical_base + start, physical_base + end)
-                    for start, end in zip(store._ep_from, store._ep_to, strict=True)
-                ]
-            )
-
-    def get_stats(self) -> dict[str, Any]:
-        return {**super().get_stats(), "require_full_window": self.require_full_window}
+        self._index_complete_windows(
+            [
+                (physical_base + start, physical_base + end)
+                for start, end in zip(store._ep_from, store._ep_to, strict=True)
+            ]
+        )

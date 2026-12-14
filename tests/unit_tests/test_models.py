@@ -4537,7 +4537,10 @@ def test_phyai_gateway_auto_launch_config_validation(phyai_example_cfg):
 
 def test_dagger_worker_uses_model_training_window_and_default_chunk(tmp_path):
     from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
-    from rlinf.models.embodiment.cosmos3.tasks.dagger import Cosmos3DAgger
+    from rlinf.models.embodiment.cosmos3.tasks.dagger import (
+        Cosmos3DAgger,
+        Cosmos3RollingLeRobotDataset,
+    )
     from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (
         AsyncEmbodiedDAGGERFSDPPolicy,
     )
@@ -4561,12 +4564,54 @@ def test_dagger_worker_uses_model_training_window_and_default_chunk(tmp_path):
     worker.model = Cosmos3DAgger(worker.model, model_cfg=worker.cfg.actor.model)
     worker.setup_dagger_components()
     assert worker.dataset.chunk_size == 16
-    assert worker.dataset.require_full_window
+    assert isinstance(worker.dataset, Cosmos3RollingLeRobotDataset)
     assert worker.cfg.actor.model.num_action_chunks == 10
 
-    worker.enable_online_lerobot = False
+    worker.cfg.actor.model.sft_objective = "action_only"
+    worker.setup_dagger_components()
+    assert type(worker.dataset) is RollingLeRobotDataset
+    assert worker.dataset.chunk_size == 16
+
+
+def test_cosmos3_dagger_requires_online_lerobot():
+    from rlinf.config import validate_online_lerobot_env_cfg
+
+    cfg = OmegaConf.create(
+        {
+            "actor": {"model": {"model_type": "cosmos3", "task": "dagger"}},
+            "runner": {"only_eval": False},
+        }
+    )
     with pytest.raises(ValueError, match="online_lerobot.enabled"):
-        worker.setup_dagger_components()
+        validate_online_lerobot_env_cfg(cfg)
+    cfg.runner.only_eval = True
+    validate_online_lerobot_env_cfg(cfg)
+
+
+def test_cosmos3_dagger_windows_stay_within_one_episode(tmp_path):
+    pytest.importorskip("lerobot")
+    from rlinf.models.embodiment.cosmos3.tasks.dagger import Cosmos3DAgger
+
+    model = Cosmos3DAgger(torch.nn.Linear(1, 1), model_cfg={"num_frames": 3})
+    dataset = model.build_dagger_dataset(
+        root_dir=tmp_path, in_memory_mode=True, window_size=2
+    )
+    frames = [
+        {
+            "image": np.full((4, 4, 3), i, dtype=np.uint8),
+            "actions": np.zeros(7, dtype=np.float32),
+        }
+        for i in range(6)
+    ]
+    dataset.append_episode_to_memory(tmp_path / "id_0", frames[:2])
+    assert len(dataset) == 0
+    assert dataset.get_stats()["shard_cache_shards"] == 1
+    dataset.append_episode_to_memory(tmp_path / "id_0", frames[2:])
+    assert len(dataset) == 2
+    assert dataset[0]["vision_images"][:, 0, 0, 0].tolist() == [2, 3, 4]
+    dataset.append_episode_to_memory(tmp_path / "id_2", frames)
+    assert dataset.get_stats()["shard_cache_shards"] == 1
+    assert dataset[1]["vision_images"][:, 0, 0, 0].tolist() == [3, 4, 5]
 
 
 def test_cosmos3_dagger_joint_policy_round_trip(monkeypatch):
@@ -4601,7 +4646,6 @@ def test_cosmos3_dagger_joint_policy_round_trip(monkeypatch):
             "task": ["open the drawer"],
             "image": video[:, 0],
             "vision_images": video,
-            "vision_valid": [True],
             "actions": actions,
             "actions_is_pad": torch.zeros(1, 16, dtype=torch.bool),
         }

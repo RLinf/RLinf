@@ -166,17 +166,3 @@ def validate_cosmos3_sft_model_cfg(model_cfg: DictConfig) -> DictConfig:
         assert model_path, "Cosmos3 SFT requires actor.model.model_path"
 
     return model_cfg
-
-
-def configure_dagger_objective(model_config, cfg: DictConfig) -> None:
-    """Select native loss weights without changing the Cosmos loss implementation."""
-    objective = cfg.get("sft_objective", "joint")
-    rf_config = model_config.rectified_flow_training_config
-    if objective == "joint":
-        rf_config.normalize_loss_by_active = False
-        return
-    rf_config.normalize_loss_by_active = True
-    # The current image remains a clean condition. Preserve native dummy graph
-    # connections and MoE regularization, while disabling both vision FM weights.
-    rf_config.loss_scale = 0.0
-    rf_config.image_loss_scale = 0.0

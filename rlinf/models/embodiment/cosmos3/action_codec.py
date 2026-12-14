@@ -159,11 +159,13 @@ class Cosmos3ActionCodec:
         return p
 
     @staticmethod
-    def extract_tasks(env_obs: Mapping[str, Any]) -> list[str]:
+    def extract_tasks(env_obs: Mapping[str, Any], batch_size: int = 1) -> list[str]:
         """Extract instruction strings from an env observation dict."""
         for key in ("task_descriptions", "task", "language", "language_instruction"):
             tasks = env_obs.get(key)
             if tasks is not None:
+                if isinstance(tasks, str):
+                    return [tasks] * batch_size
                 if isinstance(tasks, torch.Tensor):
                     tasks = tasks.tolist()
                 return [str(t) for t in tasks]

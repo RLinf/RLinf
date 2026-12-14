@@ -115,12 +115,12 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                 shard_id = int(child.name.removeprefix("id_"))
             except ValueError:
                 continue
-            # An unfinished archive still occupies its directory.
-            self._next_lerobot_archive_id = max(
-                self._next_lerobot_archive_id, shard_id + 1
-            )
             shard_info = self.dataset.archived_shard_info(child)
             if shard_info is None:
+                # An unfinished archive still occupies its directory.
+                self._next_lerobot_archive_id = max(
+                    self._next_lerobot_archive_id, shard_id + 1
+                )
                 self.log_info(f"Skipping invalid LeRobot resume shard: {child}")
                 continue
             valid_shards.append(
@@ -266,10 +266,6 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         """Initialize DAgger-specific replay buffer state."""
         seed = self.cfg.actor.get("seed", 1234)
         if not self.enable_online_lerobot:
-            if getattr(self.model, "requires_online_lerobot", False):
-                raise ValueError(
-                    f"{type(self.model).__name__} requires algorithm.dagger.online_lerobot.enabled=True."
-                )
             auto_save_path = self.cfg.algorithm.replay_buffer.get(
                 "auto_save_path", None
             )
@@ -567,22 +563,13 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                 self.grad_scaler.scale(actor_loss).backward()
             gbs_actor_loss.append(actor_loss.item() * num_batches)
 
-        metrics = {"dagger/actor_loss": np.mean(gbs_actor_loss)}
-        on_step = getattr(self.model, "on_dagger_optimizer_step", None)
-        if on_step is None:
-            actor_grad_norm = self.model.clip_grad_norm_(
-                max_norm=self.cfg.actor.optim.clip_grad
-            )
-            self.optimizer.step()
+        actor_grad_norm, _ = self.optimizer_step()
+        successful = bool(torch.isfinite(torch.as_tensor(actor_grad_norm)))
+        if successful:
             self.lr_scheduler.step()
-        else:
-            actor_grad_norm, _ = self.optimizer_step()
-            successful = bool(torch.isfinite(torch.as_tensor(actor_grad_norm)))
-            metrics["dagger/update_skipped"] = float(not successful)
-            if successful:
-                self.lr_scheduler.step()
-                on_step(self.lr_scheduler.last_epoch)
-            self.optimizer.zero_grad(set_to_none=True)
+            if hasattr(self.model, "on_dagger_optimizer_step"):
+                self.model.on_dagger_optimizer_step(self.lr_scheduler.last_epoch)
+        self.optimizer.zero_grad(set_to_none=True)
 
         with self._lerobot_loader_lock:
             self._data_epoch += 1
@@ -591,7 +578,8 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             self._lerobot_iter = iter(self._lerobot_loader)
 
         return {
-            **metrics,
+            "dagger/actor_loss": np.mean(gbs_actor_loss),
+            "dagger/update_skipped": float(not successful),
             "actor/lr": self.optimizer.param_groups[0]["lr"],
             "actor/grad_norm": actor_grad_norm,
         }

@@ -37,7 +37,6 @@ from rlinf.models.embodiment.cosmos3.checkpoint_loader import (
 from rlinf.models.embodiment.cosmos3.cosmos3_action_model import Cosmos3ActionModel
 from rlinf.models.embodiment.cosmos3.cosmos3_config import (
     build_cosmos3_config,
-    configure_dagger_objective,
     cosmos_framework_root,
 )
 from rlinf.models.embodiment.cosmos3.cosmos3_policy import Cosmos3Policy
@@ -201,21 +200,21 @@ def get_model(cfg: DictConfig, torch_dtype=None):
     from cosmos_framework.utils.lazy_config import instantiate
 
     model_path = cfg.get("model_path")
-    is_dagger = cfg.get("task") == "dagger"
-    model_cls = Cosmos3ActionModel
-    if is_dagger:
-        from rlinf.models.embodiment.cosmos3.tasks.dagger import Cosmos3DAgger
-
-        model_cls = Cosmos3DAgger
 
     # Native architecture configs contain paths relative to cosmos-framework.
     cosmos_root = cosmos_framework_root()
     with contextlib.chdir(cosmos_root):
-        cosmos3_cfg = build_cosmos3_config(
-            cfg, data_type="libero_10" if is_dagger else "libero_all"
-        )
-        if is_dagger:
-            configure_dagger_objective(cosmos3_cfg.model.config, cfg)
+        cosmos3_cfg = build_cosmos3_config(cfg)
+        model_cls = Cosmos3ActionModel
+        if cfg.get("task") == "dagger":
+            from rlinf.models.embodiment.cosmos3.tasks.dagger import Cosmos3DAgger
+
+            model_cls = Cosmos3DAgger
+            if cfg.get("sft_objective", "joint") != "joint":
+                # Action-only supervision conditions on a single clean image.
+                flow = cosmos3_cfg.model.config.rectified_flow_training_config
+                flow.normalize_loss_by_active = True
+                flow.loss_scale = flow.image_loss_scale = 0.0
 
         # Disable cosmos internal FSDP/CP/CFGP at any world size; RLinf FSDP owns
         # fully_shard. enable_inference_mode avoids degrees=1 re-enabling cosmos
@@ -242,11 +241,7 @@ def get_model(cfg: DictConfig, torch_dtype=None):
         wan_vae_path = cfg.get("wan_vae_path") or os.environ.get("WAN_VAE_PATH")
         if wan_vae_path:
             try:
-                tokenizer = cosmos3_cfg.model.config.tokenizer
-                tokenizer.vae_path = str(wan_vae_path)
-                if is_dagger:
-                    tokenizer.bucket_name = ""
-                    tokenizer.object_store_credential_path_pretrained = ""
+                cosmos3_cfg.model.config.tokenizer.vae_path = str(wan_vae_path)
             except Exception:  # noqa: BLE001
                 logger.warning(
                     "Cosmos3: could not set tokenizer.vae_path=%s", wan_vae_path
