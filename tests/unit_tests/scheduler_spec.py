@@ -173,7 +173,7 @@ class SchedulerSpec:
         self.cmd_min_valid_gen: dict[str, int] = {}
         self.cmd_pending_reqs: dict[str, set[str]] = {}
 
-        self.ch_min_valid_gen: dict[tuple[str, str], int] = {}
+        self.ch_min_valid_gen: dict[tuple[str, int, str], int] = {}
 
         self.coll_epoch: dict[str, int] = {}
         self.coll_port_by_epoch: dict[str, tuple[int, int]] = {}
@@ -1205,7 +1205,7 @@ class SchedulerSpec:
         new_min = rec.get("min_valid_generation")
         if channel_name is None or sender_addr is None or not isinstance(new_min, int):
             return
-        key = (channel_name, sender_addr)
+        key = (channel_name, rec.get("channel_rank", 0), sender_addr)
         prev = self.ch_min_valid_gen.get(key, 0)
         if new_min < prev:
             self._fail(
@@ -1223,7 +1223,7 @@ class SchedulerSpec:
         gen = rec.get("sender_generation")
         if channel_name is None or sender_addr is None or not isinstance(gen, int):
             return
-        key = (channel_name, sender_addr)
+        key = (channel_name, rec.get("channel_rank", 0), sender_addr)
         min_valid = self.ch_min_valid_gen.get(key, 0)
         if gen < min_valid:
             self._fail(

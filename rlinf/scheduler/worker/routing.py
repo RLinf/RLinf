@@ -323,13 +323,8 @@ def get_group_world_size(manager_proxy: Any, group_name: str) -> int:
 
 
 def get_group_active_ranks(manager_proxy: Any, group_name: str) -> list[int]:
-    """Return sorted active ranks of a worker group, falling back to dense range."""
-    if manager_proxy is None:
-        return []
-    active_ranks = manager_proxy.get_group_ranks(group_name)
-    if isinstance(active_ranks, (list, tuple)) and active_ranks:
-        return sorted(int(r) for r in active_ranks)
-    return []
+    """Return sorted active ranks of a worker group (empty if none are active)."""
+    return sorted(int(r) for r in manager_proxy.get_group_ranks(group_name))
 
 
 def build_send_plan(

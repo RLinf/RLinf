@@ -381,15 +381,16 @@ class TestWorkerGroup:
     def test_worker_group_pickle_excludes_runtime_locks(self):
         worker_group = DistributedTestWorker.create_group()
         worker_group._inflight_results["call"] = mock.Mock()
-        worker_group._recovering_ranks.add(1)
+        worker_group._active_recovery_ranks.add(1)
         worker_group._pending_recovery_ranks.add(2)
 
         restored = pickle.loads(pickle.dumps(worker_group))
 
         assert restored.worker_cls_name == worker_group.worker_cls_name
         assert restored.worker_group_name == worker_group.worker_group_name
+        assert restored._is_owner is False
         assert restored._inflight_results == {}
-        assert restored._recovering_ranks == set()
+        assert restored._active_recovery_ranks == set()
         assert restored._pending_recovery_ranks == set()
 
     def test_shutdown_worker_waits_for_actor_death(self):

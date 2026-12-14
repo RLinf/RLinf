@@ -1897,10 +1897,12 @@ class TestWorkerGroupAutoRecovery:
         group = EchoWorker.create_group()
         group._worker_group_name = "auto_recovery_group"
         group._membership_lock = threading.RLock()
+        group._lifecycle_lock = threading.RLock()
         group._inflight_results_lock = threading.RLock()
         group._inflight_results = {}
-        group._recovery_condition = threading.Condition()
-        group._recovering_ranks = set()
+        group._recovery_state_lock = threading.Lock()
+        group._active_recovery_ranks = set()
+        group._is_owner = True
         healthy_worker = mock.Mock()
         failed_worker = mock.Mock()
         group._workers = [
@@ -2078,10 +2080,11 @@ class TestWorkerGroupAutoRecovery:
 
         def concurrent_remove():
             entered_scale_down_impl.wait(timeout=1)
-            with group._membership_lock:
-                group._workers = [
-                    worker for worker in group._workers if worker.rank != 0
-                ]
+            with group._lifecycle_lock:
+                with group._membership_lock:
+                    group._workers = [
+                        worker for worker in group._workers if worker.rank != 0
+                    ]
                 concurrent_mutation_done.set()
 
         with mock.patch.object(
@@ -2195,7 +2198,9 @@ class TestWorkerGroupAutoRecovery:
         with (
             mock.patch.object(Worker, "logger", mock.Mock()),
             mock.patch.object(
-                group, "_launch_placements", side_effect=RuntimeError("node vanished")
+                group,
+                "_create_workers_from_placements",
+                side_effect=RuntimeError("node vanished"),
             ) as launch_mock,
         ):
             recovered_ranks = group._recover_failed_workers([0])
@@ -2798,7 +2803,6 @@ class TestCollectiveWorkQueueShutdown:
         wq = self._make_queue()
         started = threading.Event()
         release = threading.Event()
-        replayed: list = []
 
         def blocked_work():
             started.set()
@@ -2814,17 +2818,15 @@ class TestCollectiveWorkQueueShutdown:
         wq.enqueue(work, comm_id=7)
         assert started.wait(5)
 
-        shutdown_complete, replay_items = wq.discard_and_shutdown(
-            timeout=0.2, on_late_replay=replayed.extend
+        shutdown_complete, pending_items = wq.discard_and_shutdown(
+            timeout=0.2, return_pending_on_timeout=True
         )
         assert shutdown_complete is False
-        assert replay_items == []
+        assert [item[1] for item in pending_items] == [7]
 
         release.set()
-        deadline = time.time() + 10
-        while not replayed and time.time() < deadline:
-            time.sleep(0.01)
-        assert [item[1] for item in replayed] == [7]
+        wq._thread.join(timeout=5.0)
+        assert not wq._thread.is_alive()
 
 
 class TestCollectiveGroupResetOnFailure:
@@ -2879,20 +2881,23 @@ class TestCollectiveGroupResetOnFailure:
         assert next(group._recv_comm_id_iter) == 10
         assert next(group._broadcast_comm_id_iter) == 10
 
-    def test_late_replay_reaches_the_queue_that_replaced_the_stuck_one(self):
-        """Work handed back after a reset belongs to the current queue."""
+    def test_wedged_queue_timeout_fails_unsettled_items_and_replaces_cleanly(self):
+        """A wedged queue whose drain times out fails its unsettled work instead of late-replaying out of order."""
+        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
+
         group = self._make_group()
-        replay = group._late_replay_handler("_send_work_queues", 0, "send")
         stale_queue = group._send_work_queues[0]
-        group._reset_work_queues()
+        unsettled = AsyncFuncWork(lambda: None)
+        stale_queue.discard_and_shutdown = mock.MagicMock(
+            return_value=(False, [(unsettled, 11, None)])
+        )
+
+        group.reset_on_failure()
+
         current_queue = group._send_work_queues[0]
         assert current_queue is not stale_queue
-
-        work = AsyncFuncWork(lambda: None)
-        with mock.patch.object(current_queue, "enqueue") as enqueue:
-            replay([(work, 11, None)])
-
-        enqueue.assert_called_once_with(work, 11, None)
+        with pytest.raises(MCProcessGroupError, match="timed out"):
+            unsettled.wait()
 
     def test_reset_shuts_down_all_work_queues(self):
         group = self._make_group()
@@ -4262,8 +4267,7 @@ class TestRendezvousAbortEscape:
         group._collective._worker_manager = mock.Mock()
         group._aborted_event = threading.Event()
         group._reset_lock = threading.Lock()
-        group._state_trace_lock = threading.Lock()
-        group._queue_lock = threading.Lock()
+        group._state_lock = threading.Lock()
         group._shut_down = False
         group._resetting_count = 0
         return group
@@ -4384,11 +4388,9 @@ class TestMasterPortLifecycleOnFailedInit:
         group._cur_worker_address = cur_addr
         group._worker_addresses = worker_addresses
         group._rank = rank
-        group._lock = threading.RLock()
         group._reset_lock = threading.Lock()
-        group._queue_lock = threading.Lock()
         group._init_lock = threading.Lock()
-        group._state_trace_lock = threading.Lock()
+        group._state_lock = threading.Lock()
         group._aborted_event = threading.Event()
         group._shut_down = False
         group._resetting_count = 0
@@ -5465,7 +5467,6 @@ class TestDynamicNodeJoinDiscovery:
         wq.enqueue(pending_work, 1)
 
         orig_join = wq._thread.join
-        late_items_seen: list = []
 
         def release_during_join(timeout=None):
             release.set()
@@ -5473,11 +5474,10 @@ class TestDynamicNodeJoinDiscovery:
 
         wq._thread.join = release_during_join
         done, returned = wq.discard_and_shutdown(
-            timeout=0.01, on_late_replay=late_items_seen.extend
+            timeout=0.01, return_pending_on_timeout=True
         )
         assert done is True
         assert [comm_id for _, comm_id, _ in returned] == [1]
-        assert late_items_seen == []
 
     def test_reset_master_port_info_respects_expected_port(self):
         """Conditional reset_master_port_info must not clear a port published by a newer epoch."""

@@ -3718,7 +3718,7 @@ def _make_fake_group(worker_specs):
     group = object.__new__(CollectiveGroup)
     group._group_name = "test-cg"
     group._group_info = SimpleNamespace(workers=workers)
-    group._state_trace_lock = threading.Lock()
+    group._state_lock = threading.Lock()
     return group
 
 

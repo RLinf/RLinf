@@ -138,7 +138,7 @@ class CommandManager(Manager):
             )
             if superseded:
                 # A newer incarnation replaced an active one before unregister ran;
-                # fail orphaned pending waiters (T2), then drop stale queues and
+                # fail orphaned pending waiters, then drop stale queues and
                 # owned response queues (after pending collection so self-targeted
                 # requests cannot re-create leaked response queues).
                 self._request_queue_map.pop(worker_address, None)

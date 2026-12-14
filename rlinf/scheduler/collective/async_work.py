@@ -327,7 +327,6 @@ class AsyncFuncWork(AsyncWork):
     def _reset_for_retry(self) -> None:
         """Reset transient state so the work can be executed again."""
         self._result = None
-        self._next_work = None
         self._cuda_event = None
 
     def _execute_once(self) -> Any:
@@ -589,8 +588,12 @@ class AsyncChannelWork(AsyncWork):
     # Last future per key in execution loop
     last_future_per_key: dict[str, Future] = {}
 
-    # Pool for error/retry handling; _on_remote_done runs on Ray's IO thread where ray.get deadlocks.
+    # Separate executors for error/recovery retries (which can block waiting for
+    # actor recreation) and chained ordered _execute callbacks (which run off
+    # Ray's IO thread so on_execute hooks never deadlock on ray.get()). Keeping
+    # them separate prevents a dead recovering channel from starving healthy ones.
     _retry_executor: Optional[ThreadPoolExecutor] = None
+    _chain_executor: Optional[ThreadPoolExecutor] = None
     _retry_executor_lock: threading.Lock = threading.Lock()
     _work_id_counter = itertools.count(1)
 
@@ -604,6 +607,16 @@ class AsyncChannelWork(AsyncWork):
                 )
             return cls._retry_executor
 
+    @classmethod
+    def _get_chain_executor(cls) -> ThreadPoolExecutor:
+        with cls._retry_executor_lock:
+            if cls._chain_executor is None:
+                cls._chain_executor = ThreadPoolExecutor(
+                    max_workers=4,
+                    thread_name_prefix="channel-chain",
+                )
+            return cls._chain_executor
+
     def __init__(
         self,
         channel_name: str,
@@ -612,7 +625,7 @@ class AsyncChannelWork(AsyncWork):
         method: str,
         *args,
         channel_actor_getter: Optional[Callable[[], ray.actor.ActorHandle]] = None,
-        on_retry: Optional[Callable[[], None]] = None,
+        on_execute: Optional[Callable[["AsyncChannelWork"], None]] = None,
         retry_interval_s: float = 1.0,
         ordered: bool = True,
         **kwargs,
@@ -626,8 +639,8 @@ class AsyncChannelWork(AsyncWork):
             method (str): The method to call on the channel actor.
             *args: Positional arguments to pass to the method.
             channel_actor_getter: Waits for a refreshed actor after owner-side recovery.
-            on_retry: Optional hook called right before re-issuing the RPC on a
-                replacement channel actor.
+            on_execute: Optional hook invoked with this work right after each
+                RPC submission (both initial execution and recovery retry).
             retry_interval_s: Sleep before refreshing a failed actor handle.
             ordered: Whether to serialize this operation per ``channel_key``.
             **kwargs: Keyword arguments to pass to the method.
@@ -636,20 +649,23 @@ class AsyncChannelWork(AsyncWork):
         self._work_id = f"ch-{next(AsyncChannelWork._work_id_counter)}"
         self._channel_actor = channel_actor
         self._channel_actor_getter = channel_actor_getter
-        self._on_retry = on_retry
+        self._on_execute = on_execute
         self._retry_interval_s = retry_interval_s
         self._ordered = ordered
         self._method = method
         self._args = args
         self._kwargs = kwargs
         self._future = Future()
+        self._settled: bool = False
+        self._cancel_event = threading.Event()
         self._next_work = None
         self._prev_future: Optional[Future] = None
         self._pending_failure: Optional[Exception] = None
         self._pending_cancel: bool = False
 
         if self._ordered:
-            # Enqueue the operation
+            # Enqueue the operation under the global key lock, then kick off or
+            # chain execution outside the lock so callbacks never run locked.
             with AsyncChannelWork.lock:
                 emit_scheduler_trace(
                     "ch_work_enqueue",
@@ -659,14 +675,18 @@ class AsyncChannelWork(AsyncWork):
                 )
                 last_fut = AsyncChannelWork.last_future_per_key.get(self._channel_key)
                 self._prev_future = last_fut
-                # Recorded before the call is issued: a call that has already
-                # finished runs _complete right here, and _complete removes the
-                # entry only if it finds its own future.
                 AsyncChannelWork.last_future_per_key[self._channel_key] = self._future
-                if last_fut is None:
-                    self._execute()
-                else:
-                    last_fut.then(lambda _: self._execute())
+            if last_fut is None:
+                self._execute()
+            elif self._on_execute is not None:
+                # Chained callbacks may run on Ray's IO thread where an
+                # on_execute hook that initializes a collective group must not
+                # block on ray.get().
+                last_fut.then(
+                    lambda _: self._get_chain_executor().submit(self._execute)
+                )
+            else:
+                last_fut.then(lambda _: self._execute())
         else:
             emit_scheduler_trace(
                 "ch_work_enqueue",
@@ -697,51 +717,63 @@ class AsyncChannelWork(AsyncWork):
         ):
             del AsyncChannelWork.last_future_per_key[self._channel_key]
 
+    def _claim_settle_locked(self, *, status: str) -> bool:
+        """Claim single-settlement under AsyncChannelWork.lock before completing future."""
+        if self._settled or self._future.done():
+            return False
+        self._settled = True
+        self._cancel_event.set()
+        self._cleanup_key_entry()
+        emit_scheduler_trace(
+            "ch_work_settle",
+            channel_key=self._channel_key,
+            work_id=self._work_id,
+            ordered=self._ordered,
+            status=status,
+        )
+        return True
+
     def _settle_result(self, result: Any, *, status: str = "ok") -> None:
         with AsyncChannelWork.lock:
-            self._cleanup_key_entry()
-            if not self._future.done():
-                emit_scheduler_trace(
-                    "ch_work_settle",
-                    channel_key=self._channel_key,
-                    work_id=self._work_id,
-                    ordered=self._ordered,
-                    status=status,
-                )
-                self._future.set_result(result)
+            should_settle = self._claim_settle_locked(status=status)
+        if should_settle:
+            self._future.set_result(result)
 
     def _settle_exception(self, exc: Exception) -> None:
         with AsyncChannelWork.lock:
-            self._cleanup_key_entry()
-            if not self._future.done():
-                emit_scheduler_trace(
-                    "ch_work_settle",
-                    channel_key=self._channel_key,
-                    work_id=self._work_id,
-                    ordered=self._ordered,
-                    status="failed",
-                )
-                self._future.set_exception(exc)
+            should_settle = self._claim_settle_locked(status="failed")
+        if should_settle:
+            self._future.set_exception(exc)
 
     def _execute(self):
+        pending_exc: Optional[Exception] = None
+        pending_cancel = False
         with AsyncChannelWork.lock:
             self._prev_future = None
-            if self._future.done():
+            if self._settled or self._future.done():
                 return
             if self._pending_failure is not None:
                 exc = self._pending_failure
                 self._pending_failure = None
-                self._settle_exception(exc)
-                return
-            if self._pending_cancel:
+                if self._claim_settle_locked(status="failed"):
+                    pending_exc = exc
+            elif self._pending_cancel:
                 self._pending_cancel = False
-                self._settle_result(None, status="cancelled")
-                return
+                if self._claim_settle_locked(status="cancelled"):
+                    pending_cancel = True
+        if pending_exc is not None:
+            self._future.set_exception(pending_exc)
+            return
+        if pending_cancel:
+            self._future.set_result(None)
+            return
         try:
             method = getattr(self._channel_actor, self._method)
             future: ConcurrentFuture = method.remote(
                 *self._args, **self._kwargs
             ).future()
+            if self._on_execute is not None:
+                self._on_execute(self)
             future.add_done_callback(self._complete)
         except Exception as error:
             if self._channel_actor_getter is not None and self._is_recoverable_error(
@@ -758,7 +790,8 @@ class AsyncChannelWork(AsyncWork):
             result = future.result()
         except Exception as exc:
             if (
-                not self._future.done()
+                not self._settled
+                and not self._future.done()
                 and self._channel_actor_getter is not None
                 and self._is_recoverable_error(exc)
             ):
@@ -773,7 +806,7 @@ class AsyncChannelWork(AsyncWork):
         self._settle_result(result)
 
     def _handle_remote_error(self, error: Exception) -> None:
-        if self._future.done():
+        if self._settled or self._future.done():
             return
         if self._channel_actor_getter is None or not self._is_recoverable_error(error):
             self._settle_exception(error)
@@ -784,16 +817,13 @@ class AsyncChannelWork(AsyncWork):
             f"{error}; refreshing channel worker and retrying."
         )
         try:
-            time.sleep(self._retry_interval_s)
-            if self._future.done():
+            if self._cancel_event.wait(timeout=self._retry_interval_s):
+                return
+            if self._settled or self._future.done():
                 return
             self._channel_actor = self._channel_actor_getter()
-            if self._future.done():
-                return
-            if self._on_retry is not None:
-                self._on_retry()
             with AsyncChannelWork.lock:
-                if self._future.done():
+                if self._settled or self._future.done():
                     return
                 emit_scheduler_trace(
                     "ch_work_retry",
@@ -806,8 +836,10 @@ class AsyncChannelWork(AsyncWork):
 
     def cancel(self) -> None:
         """Mark this channel RPC work settled so late actor errors do not retry."""
+        self._cancel_event.set()
+        should_settle = False
         with AsyncChannelWork.lock:
-            if self._future.done():
+            if self._settled or self._future.done():
                 return
             if (
                 self._ordered
@@ -817,7 +849,9 @@ class AsyncChannelWork(AsyncWork):
                 if self._pending_failure is None:
                     self._pending_cancel = True
                 return
-            self._settle_result(None, status="cancelled")
+            should_settle = self._claim_settle_locked(status="cancelled")
+        if should_settle:
+            self._future.set_result(None)
 
     def fail(self, exc: Exception) -> None:
         """Fail this work with ``exc`` while its future is still pending.
@@ -825,11 +859,13 @@ class AsyncChannelWork(AsyncWork):
         The remote call this work issued may still be in flight, and may
         complete later; the first outcome to arrive wins, so a settled future
         is left alone. Ordered non-head works defer settlement until their
-        predecessor finishes so per-key FIFO ordering (CH-2) and the key's
-        tail pointer stay intact.
+        predecessor finishes so per-key FIFO ordering and the key's tail
+        pointer stay intact.
         """
+        self._cancel_event.set()
+        should_settle = False
         with AsyncChannelWork.lock:
-            if self._future.done():
+            if self._settled or self._future.done():
                 return
             if (
                 self._ordered
@@ -839,7 +875,9 @@ class AsyncChannelWork(AsyncWork):
                 if self._pending_failure is None and not self._pending_cancel:
                     self._pending_failure = exc
                 return
-            self._settle_exception(exc)
+            should_settle = self._claim_settle_locked(status="failed")
+        if should_settle:
+            self._future.set_exception(exc)
 
     def then(self, func: Callable, *args, **kwargs) -> "AsyncFuncWork":
         """Set a callback function to be called when the channel work completes."""
@@ -892,7 +930,17 @@ class AsyncChannelCommWork(AsyncWork):
     # later data from them is dropped, and new gets fail immediately with that
     # error instead of waiting forever on a failed peer.
     failed_peers: dict[tuple[str, int], Exception] = {}
+    _settling_futures: set[int] = set()
     store_lock = threading.Lock()  # Protect store access
+
+    @classmethod
+    def _claim_future_locked(cls, future: Future) -> bool:
+        """Claim single-settlement of ``future`` under ``store_lock``."""
+        fid = id(future)
+        if future.done() or fid in cls._settling_futures:
+            return False
+        cls._settling_futures.add(fid)
+        return True
 
     @classmethod
     def get_peer_failure(cls, peer: tuple[str, int]) -> Optional[Exception]:
@@ -982,11 +1030,7 @@ class AsyncChannelCommWork(AsyncWork):
             if isinstance(self._request_work, AsyncChannelWork):
                 request_work = self._request_work
 
-                def _cancel_request_on_data(fut: Future) -> None:
-                    try:
-                        fut.wait()
-                    except Exception:
-                        return
+                def _cancel_request_on_data(_fut: Future) -> None:
                     request_work.cancel()
 
                 self._data_future.add_done_callback(_cancel_request_on_data)
@@ -996,15 +1040,23 @@ class AsyncChannelCommWork(AsyncWork):
         # Recvs from a channel rank are matched to gets by query_id, not order.
         # Once any recv or remote call fails, remaining gets on this peer may
         # never receive data, so fail all of them and mark the peer failed to
-        # drop late in-flight recvs. Other channel ranks are unaffected.
+        # drop late in-flight recvs. Settle futures outside store_lock so done
+        # callbacks never invert lock order with AsyncChannelWork.lock.
+        to_fail: list[Future] = []
         with AsyncChannelCommWork.store_lock:
             pending = AsyncChannelCommWork.channel_data_store.pop(self._peer, {})
             for future in pending.values():
-                if not future.done():
-                    future.set_exception(exc)
-            if not self._data_future.done():
-                self._data_future.set_exception(exc)
+                if AsyncChannelCommWork._claim_future_locked(future):
+                    to_fail.append(future)
+            if AsyncChannelCommWork._claim_future_locked(self._data_future):
+                to_fail.append(self._data_future)
             AsyncChannelCommWork.failed_peers.setdefault(self._peer, exc)
+        for future in to_fail:
+            try:
+                future.set_exception(exc)
+            finally:
+                with AsyncChannelCommWork.store_lock:
+                    AsyncChannelCommWork._settling_futures.discard(id(future))
 
     def _on_call_done(self, future: ConcurrentFuture) -> None:
         """Surface a remote ChannelWorker failure to all pending gets on this peer."""
@@ -1027,16 +1079,23 @@ class AsyncChannelCommWork(AsyncWork):
         except Exception as exc:
             self._fail_peer(exc)
             return
+        data_future: Optional[Future] = None
         with AsyncChannelCommWork.store_lock:
             if self._peer in AsyncChannelCommWork.failed_peers:
                 # The rank failed earlier: this data cannot be trusted, and
                 # storing it would leave an entry no get ever takes.
                 return
-            data_future = AsyncChannelCommWork.channel_data_store.setdefault(
+            candidate = AsyncChannelCommWork.channel_data_store.setdefault(
                 self._peer, {}
             ).setdefault(query_id, Future())
-            if not data_future.done():
+            if AsyncChannelCommWork._claim_future_locked(candidate):
+                data_future = candidate
+        if data_future is not None:
+            try:
                 data_future.set_result(data)
+            finally:
+                with AsyncChannelCommWork.store_lock:
+                    AsyncChannelCommWork._settling_futures.discard(id(data_future))
 
     async def async_wait(self):
         """Async wait for the work to complete.

@@ -760,17 +760,21 @@ class WorkerManager(Manager):
                         return
                 raise ValueError(f"Worker {worker_address.get_name()} not found.")
 
+    @staticmethod
+    def _clear_dead_subtree_auto_recovery(node: WorkerNode) -> None:
+        """Disable ``auto_recovery`` on non-alive entries in ``node``'s subtree."""
+        if node._worker_info is not None and not node._worker_info.alive:
+            node._worker_info.auto_recovery = False
+        for child in node._nodes:
+            WorkerManager._clear_dead_subtree_auto_recovery(child)
+
     def clear_worker_auto_recovery(self, worker_address: WorkerAddress) -> None:
-        """Disable ``auto_recovery`` on a dead worker entry so peers fail fast."""
+        """Disable ``auto_recovery`` on a dead worker and its dead descendants."""
         with self._liveness_lock:
             for root in self._root_workers:
                 node = WorkerNode.find_node(root, worker_address)
-                if (
-                    node is not None
-                    and node._worker_info is not None
-                    and not node._worker_info.alive
-                ):
-                    node._worker_info.auto_recovery = False
+                if node is not None:
+                    self._clear_dead_subtree_auto_recovery(node)
                     return
 
     def unregister_worker(
@@ -831,7 +835,7 @@ class WorkerManager(Manager):
                         # Already marked dead for this incarnation.
                         if not node._worker_info.alive:
                             if clear_auto_recovery:
-                                node._worker_info.auto_recovery = False
+                                self._clear_dead_subtree_auto_recovery(node)
                             return
                         if clear_auto_recovery:
                             node._worker_info.auto_recovery = False
@@ -893,7 +897,7 @@ class WorkerManager(Manager):
                     try:
                         # Sync so CommandManager fails any pending requests for the
                         # dead incarnation before lifecycle_lock releases and a
-                        # replacement generation can register (T2). CommandManager
+                        # replacement generation can register. CommandManager
                         # never calls back into WorkerManager, so this cannot deadlock.
                         CommandManager.get_proxy(no_wait=True).unregister_worker(
                             worker_address,
@@ -915,7 +919,11 @@ class WorkerManager(Manager):
                 )
 
         for child_address, child_unique_id in live_descendants:
-            self.unregister_worker(child_address, unique_id=child_unique_id)
+            self.unregister_worker(
+                child_address,
+                unique_id=child_unique_id,
+                clear_auto_recovery=clear_auto_recovery,
+            )
         return notify_request
 
     def register_concerned_workers(

@@ -2634,6 +2634,25 @@ class Worker(metaclass=WorkerMeta):
 
         return {"group_name": group_name, "dead_peers": dead_peers}
 
+    def _is_death_already_handled(
+        self, dead_worker_address: WorkerAddress, dead_unique_id: str | None
+    ) -> bool:
+        """Return True when this incarnation's death was handled and no group pins it."""
+        if dead_unique_id is None:
+            return False
+        already_handled = self._handled_dead_unique_ids.get(dead_worker_address)
+        if already_handled is None or dead_unique_id not in already_handled:
+            return False
+        still_pinned = any(
+            (group_info := group._group_info) is not None
+            and any(
+                wi.address == dead_worker_address and wi.unique_id == dead_unique_id
+                for wi in group_info.workers
+            )
+            for group in list(self._collective._name_group_map.values())
+        )
+        return not still_pinned
+
     def on_concerned_worker_death(
         self,
         dead_worker_address: WorkerAddress,
@@ -2645,28 +2664,11 @@ class Worker(metaclass=WorkerMeta):
         # Phase A (out-of-band, without _comm_lock): abort any stalled NCCL/rendezvous
         # collective referencing the dead peer so a main thread holding _comm_lock
         # unblocks promptly instead of starving this handler.
-        already_handled_phase_a = (
-            self._handled_dead_unique_ids.get(dead_worker_address)
-            if dead_unique_id is not None
-            else None
-        )
-        if (
-            already_handled_phase_a is not None
-            and dead_unique_id in already_handled_phase_a
-        ):
-            still_pinned_phase_a = any(
-                (group_info := group._group_info) is not None
-                and any(
-                    wi.address == dead_worker_address and wi.unique_id == dead_unique_id
-                    for wi in group_info.workers
-                )
-                for group in list(self._collective._name_group_map.values())
-            )
-            if not still_pinned_phase_a:
-                return {
-                    "dead_worker_address": dead_worker_address.get_name(),
-                    "removed_groups": [],
-                }
+        if self._is_death_already_handled(dead_worker_address, dead_unique_id):
+            return {
+                "dead_worker_address": dead_worker_address.get_name(),
+                "removed_groups": [],
+            }
         for group in list(self._collective._name_group_map.values()):
             if any(worker == dead_worker_address for worker in group._worker_addresses):
                 try:
@@ -2679,24 +2681,11 @@ class Worker(metaclass=WorkerMeta):
 
         with self._comm_lock:
             # Skip duplicate notifications for the same (peer, incarnation).
-            if dead_unique_id is not None:
-                already_handled = self._handled_dead_unique_ids.get(dead_worker_address)
-                if already_handled is not None and dead_unique_id in already_handled:
-                    # The collective group is still pinned to the dead worker, so we should not skip reset
-                    still_pinned = any(
-                        (group_info := group._group_info) is not None
-                        and any(
-                            worker_info.address == dead_worker_address
-                            and worker_info.unique_id == dead_unique_id
-                            for worker_info in group_info.workers
-                        )
-                        for group in list(self._collective._name_group_map.values())
-                    )
-                    if not still_pinned:
-                        return {
-                            "dead_worker_address": dead_worker_address.get_name(),
-                            "removed_groups": [],
-                        }
+            if self._is_death_already_handled(dead_worker_address, dead_unique_id):
+                return {
+                    "dead_worker_address": dead_worker_address.get_name(),
+                    "removed_groups": [],
+                }
 
             related_group_names: list[str] = []
             for group_name, group in list(self._collective._name_group_map.items()):

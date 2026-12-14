@@ -2216,9 +2216,11 @@ class TestPeerCommunicationFailure:
         group._group_name = name
         group._logger = logging.getLogger(f"test.{name}")
         group._direction_failures = {"send": None, "recv": None}
-        group._queue_lock = threading.Lock()
+        group._state_lock = threading.Lock()
+        group._aborted_event = threading.Event()
         group._shut_down = False
-        group._blocking_detached_queues = {}
+        group._resetting_count = 0
+        group._pending_reset_enqueues = {}
         return group
 
     @staticmethod
@@ -2297,7 +2299,8 @@ class TestPeerCommunicationFailure:
         group._direction_failures["send"] = ValueError("link down")
         group._send_comm_id_iter = iter(range(CollectiveGroup.POOL_SIZE))
         group._send_work_queues = [
-            SimpleNamespace(done=True) for _ in range(CollectiveGroup.POOL_SIZE)
+            SimpleNamespace(done=True, shutting_down=False)
+            for _ in range(CollectiveGroup.POOL_SIZE)
         ]
         sent = []
         group._atomic_send = lambda work, **kwargs: sent.append(kwargs["comm_id"])
@@ -2748,8 +2751,8 @@ class TestPeerCommunicationFailure:
                     work(None)
                 return work
 
-            channel._current_worker.recv = (
-                lambda name, rank, async_op=True: _make_empty_recv()
+            channel._current_worker.recv = lambda name, rank, async_op=True: (
+                _make_empty_recv()
             )
             with pytest.raises(asyncio.QueueEmpty):
                 channel.get_nowait()
@@ -2765,8 +2768,8 @@ class TestPeerCommunicationFailure:
                 work(None)
                 return work
 
-            channel._current_worker.recv = (
-                lambda name, rank, async_op=True: _make_value_recv()
+            channel._current_worker.recv = lambda name, rank, async_op=True: (
+                _make_value_recv()
             )
             assert channel.get_nowait() == "nowait_payload"
 
@@ -2921,6 +2924,7 @@ def test_queued_summary_routes_through_call_channel_actor():
     """queued_summary must use _call_channel_actor so it survives channel recovery."""
     channel = Channel.__new__(Channel)
     channel._local_channel = None
+    channel._actors_lock = threading.RLock()
     channel._channel_actors_by_rank = {0: object(), 1: object()}
     called_ranks: list[int] = []
 
