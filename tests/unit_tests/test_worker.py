@@ -2163,7 +2163,10 @@ class TestIluvatarGPUManager:
             )
             is None
         )
-        assert tensor.to(False).dtype == torch.bool
+        # torch_musa patches Tensor.to with isinstance(args[0], int), which
+        # treats bool as a device index and rejects tensor.to(False).
+        if not hasattr(torch, "musa"):
+            assert tensor.to(False).dtype == torch.bool
 
         import numpy as np
 
