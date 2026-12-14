@@ -239,6 +239,8 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         )
         _install_transforms(model, cfg, config_name)
     elif task == "dsrl":
+        import torch
+
         from rlinf.models.embodiment.openpi.tasks.dsrl import (
             Pi0DSRL,
             Pi0DSRLConfig,
@@ -271,7 +273,17 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
                 OmegaConf.select(model_cfg, "dsrl_state_latent_dim", default=64)
             ),
             hidden_dims=tuple(int(x) for x in hidden),
+            architecture=str(
+                OmegaConf.select(model_cfg, "dsrl_architecture", default="compact")
+            ),
+            color_jitter=bool(
+                OmegaConf.select(model_cfg, "dsrl_color_jitter", default=True)
+            ),
         )
+        if dsrl_cfg.architecture == "reference" and target_dtype == torch.float16:
+            raise ValueError(
+                "Reference SAC requires FP32 trainable heads; global OpenPI FP16 casts those heads"
+            )
         model = Pi0DSRL(
             pi0_config,
             **runtime,

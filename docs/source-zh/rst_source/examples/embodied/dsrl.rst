@@ -7,7 +7,7 @@ DSRL
 
    DSRL 在噪声空间中操控冻结的扩散策略。
 
-使用 **DSRL（Diffusion Steering via Reinforcement Learning）** 对预训练的 **Pi0 扩散策略** 做强化学习微调。DSRL 在潜在噪声空间中训练轻量 SAC 智能体来引导冻结的 Pi0 策略，仅需约 500K 可训练参数。
+使用 **DSRL（Diffusion Steering via Reinforcement Learning）** 对预训练的 **Pi0 扩散策略** 做强化学习微调。DSRL 在潜在噪声空间中训练轻量 SAC 智能体来引导冻结的 Pi0 策略，紧凑版本约需 500K 可训练参数。
 
 相关论文： `Steering Your Diffusion Policy with Latent Space Reinforcement Learning <https://arxiv.org/abs/2506.15799>`_ （CoRL 2025, Wagenmaker et al.）
 
@@ -131,6 +131,41 @@ DSRL 与 :doc:`pi0` 共用 OpenPI 环境与模型依赖。
 
          rlinf train libero_spatial_dsrl_openpi
 
+   .. tab-item:: OpenPI π₀.₅（参考实现）
+
+      这个可选的 PyTorch 版本在单张 A800 上使用 8 个环境训练 Spatial Task0。网络来自罗熙在 RLinf-Striding 中的实现，对齐 jaxrl2 参考实现，可训练参数约 256 万。
+
+      OpenPI 与 LIBERO 的安装步骤见 :doc:`pi0`。公开配方使用 `RLinf 发布的 π₀.₅ LIBERO SFT 权重 <https://huggingface.co/RLinf/RLinf-Pi05-LIBERO-SFT/tree/45ccfcc4e28634f1576ebf78cab0fbe2fd82432d>`_、随附的 ``physical-intelligence/libero/norm_stats.json`` 和 ``pi05_libero``，其中 ``discrete_state_input=False``。
+
+      .. code-block:: bash
+
+         MODEL_DIR="$PWD/models/RLinf-Pi05-LIBERO-SFT"
+         RECIPE=libero_spatial_dsrl_reference_openpi_pi05_public
+         hf download RLinf/RLinf-Pi05-LIBERO-SFT --revision 45ccfcc4e28634f1576ebf78cab0fbe2fd82432d --local-dir "$MODEL_DIR"
+         rlinf train "$RECIPE" --log-dir "$PWD/runs/reference" -- actor.model.model_path="$MODEL_DIR"
+
+      同步 Runner 每十轮评估并保存一次。将 ``SNAPSHOT`` 指向已经写完的外轮目录，可在独立进程中评估已保存的 Actor，或从该外轮继续训练。评估使用 Task0 的八个有序初态。Actor 更新前使用高斯先验，更新后采用随机策略。
+
+      .. code-block:: bash
+
+         SNAPSHOT="$PWD/runs/reference/$RECIPE/checkpoints/global_step_10"
+         rlinf eval "$RECIPE" --log-dir "$PWD/runs/reference-eval" -- actor.model.model_path="$MODEL_DIR" runner.ckpt_path="$SNAPSHOT/actor/model_state_dict/full_weights.pt"
+         rlinf train "$RECIPE" --log-dir "$PWD/runs/reference-resumed" -- actor.model.model_path="$MODEL_DIR" runner.resume_dir="$SNAPSHOT"
+
+      持有私有 SFT600 资产时，可用历史配方 ``libero_spatial_dsrl_reference_openpi_pi05``，分别指定 ``actor.model.model_path`` 和 ``actor.model.openpi_data.norm_stats_path``。该配方采用 ``pi05_libero_state``、``discrete_state_input=True`` 和 SFT600 自身的归一化统计。
+
+      .. dropdown:: 训练设置
+
+         此配置预测并执行 10 步动作，使用 4 步 Euler 去噪。actor、critic、target critic 和可学习温度采用 FP32；冻结的 decoder 沿用 OpenPI 的选择性混合精度。训练轮换初态。
+
+         保持 ``env.train.ignore_terminations=False``，让成功终止标志进入 Query 奖励计算。回合长度须能被实际动作块长度整除，本例分别为 400 和 10。
+
+         全局累计有效模型查询（query）超过 500 次后，每轮每新增一次 query，执行 5 次 SAC 更新。每个环境仅统计到该轮首个回合结束为止的 query。rollout 收到首次更新后的 actor 前，使用标准高斯先验探索。
+
+      .. warning::
+
+         默认 Replay 异步落盘，已逐出缓存的轨迹依赖 `PR #1976 <https://github.com/RLinf/RLinf/pull/1976>`_ 等待写入完成。恢复时须使用原 Actor rank 数。新存档按 rank 保存待处理的有效 Query 数和 Worker 更新计数。旧存档缺少这两项，恢复时从零计数。Replay 采样、随机策略、图像增强和环境的随机流仍可能与未中断训练不同。
+
 .. dropdown:: 进阶配置（可选）
 
    ``libero_spatial_dsrl_openpi.yaml`` 中主要的默认 DSRL、SAC 与环境超参数如下：
@@ -173,6 +208,8 @@ DSRL 与 :doc:`pi0` 共用 OpenPI 环境与模型依赖。
 
 可视化与结果
 ----------------------------------------
+
+历史 SFT600 Reference 在单张 A800 上训练，第 90 和 130 轮的独立评估均在八个固定 Task0 初态取得 8/8。最终第 140 轮存档包含 104,675 次 SAC 更新，该轮评估为 7/8。更早的参考实现在 173,455 次更新时取得 8/8，最终模型保存于 174,730 次更新。以上为私有 SFT600 的历史随机评估；公开权重在这份整合代码上的学习表现仍待 GPU 验证。
 
 运行 ``tensorboard --logdir ./logs --port 6006`` 查看 ``env/success_once`` 曲线，通过 ``env.eval.video_cfg.save_video=True`` 开启评测视频录制，完整指标和日志后端配置见 :doc:`训练指标 <../../reference/metrics>`。
 
