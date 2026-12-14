@@ -28,9 +28,9 @@ Pick the guide that matches your model family and training or rollout backend.
    * - :doc:`Weight Synchronization <../weight_syncer>`
      - Optimize or customize actor-to-rollout model weight transfer
      - ``WeightSyncer`` (FSDP + HF Rollout)
-   * - :doc:`Model Checkpoints <../checkpoint>`
-     - Save additional networks, data cursors, or custom assets
-     - FSDP worker hooks and Megatron save lifecycle
+   * - :doc:`Checkpoint Design and Integration <../checkpoint>`
+     - Coordinate saves and restores across worker groups and add custom training state
+     - FSDP and Megatron
 
 .. toctree::
    :hidden:
@@ -41,4 +41,4 @@ Pick the guide that matches your model family and training or rollout backend.
    LLM Model (Megatron-Bridge) <../mbridge>
    LLM Model (Manual Megatron) <../new_model_megatron>
    Weight Synchronization <../weight_syncer>
-   Model Checkpoints <../checkpoint>
+   Checkpoint Design and Integration <../checkpoint>

@@ -57,7 +57,6 @@ class OfflineRunner:
         self.global_step = 0
         self._checkpoint_manager = CheckpointManager(
             max_ckpt_to_keep=self.cfg.runner.get("max_ckpt_to_keep", None),
-            enable_per_step_save=self.cfg.runner.get("enable_per_step_save", False),
         )
 
         self.set_max_steps()
@@ -319,10 +318,7 @@ class OfflineRunner:
                     self.update_rollout_weights()
                     eval_metrics = {f"eval/{k}": v for k, v in self.evaluate().items()}
                     self.metric_logger.log(data=eval_metrics, step=_step)
-            self._checkpoint_manager.maybe_save(
-                save_model,
-                lambda is_temp: self._save_checkpoint(is_temporary=is_temp),
-            )
+            self._maybe_save_checkpoint(save_model)
 
             time_metrics = self.timer.consume_durations()
             time_metrics = {f"time/{k}": v for k, v in time_metrics.items()}
@@ -366,30 +362,25 @@ class OfflineRunner:
         self.log_queue.join()
         self.log_thread.join(timeout=1.0)
 
-    def _save_checkpoint(self, is_temporary: bool = False):
+    def _maybe_save_checkpoint(self, save_model: bool) -> None:
+        self._checkpoint_manager.poll()
+        if save_model:
+            self._save_checkpoint()
+        elif self.cfg.runner.get("enable_per_step_save", False):
+            self._save_checkpoint(is_temporary=True)
+
+    def _save_checkpoint(self, is_temporary: bool = False) -> None:
         self.logger.info(f"Saving checkpoint at step {self.global_step}.")
-        base_output_dir = os.path.join(
+        checkpoint_dir = os.path.join(
             self.cfg.runner.logger.log_path,
             self.cfg.runner.logger.experiment_name,
-            f"checkpoints/global_step_{self.global_step}",
+            "checkpoints",
+            f"global_step_{self.global_step}",
         )
-        self._checkpoint_manager.prepare_save(
-            base_output_dir, is_temporary=is_temporary
-        )
-        actor_save_path = os.path.join(base_output_dir, "actor")
-        os.makedirs(actor_save_path, exist_ok=True)
-        actor_handle = self.actor.save_checkpoint(
-            actor_save_path, self.global_step, is_temporary=is_temporary
-        )
-        is_async = self._checkpoint_manager.wait_for_save(self.actor, actor_handle)
-        self._checkpoint_manager.register_save(
-            checkpoints_dir=os.path.dirname(base_output_dir),
-            step=self.global_step,
-            is_temporary=is_temporary,
-            async_workers=[self.actor] if is_async else (),
-            keep_steps={self.global_step},
-            checkpoint_dir=base_output_dir,
-        )
+        with self._checkpoint_manager.begin_save(
+            checkpoint_dir, self.global_step, is_temporary=is_temporary
+        ) as checkpoint:
+            checkpoint.save_worker(self.actor, "actor")
 
     def set_max_steps(self):
         self.num_steps_per_epoch = 1

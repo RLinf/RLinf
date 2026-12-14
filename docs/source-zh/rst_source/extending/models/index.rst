@@ -28,9 +28,9 @@
    * - :doc:`自定义权重同步 <../weight_syncer>`
      - 定制或优化 Actor 到 Rollout 的模型权重传输
      - ``WeightSyncer``\ （FSDP + HF Rollout）
-   * - :doc:`接入模型 checkpoint <../checkpoint>`
-     - 保存额外网络、数据游标或自定义资源
-     - FSDP worker 扩展接口和 Megatron 保存流程
+   * - :doc:`Checkpoint 设计与接入 <../checkpoint>`
+     - 协调多个 worker 保存和恢复 checkpoint，添加自定义训练状态
+     - FSDP 和 Megatron
 
 .. toctree::
    :hidden:
@@ -41,4 +41,4 @@
    LLM 模型（Megatron-Bridge） <../mbridge>
    LLM 模型（手动 Megatron） <../new_model_megatron>
    自定义权重同步 <../weight_syncer>
-   接入模型 checkpoint <../checkpoint>
+   Checkpoint 设计与接入 <../checkpoint>

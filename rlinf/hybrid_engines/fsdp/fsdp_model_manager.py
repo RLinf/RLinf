@@ -522,7 +522,7 @@ class FSDPModelManager:
 
     def load_checkpoint(self, load_path: str) -> None:
         """Restore the same model bundles and auxiliary state used for saving."""
-        self.finalize_async_checkpoint(blocking=True)
+        self.wait_checkpoint()
         components = self._checkpoint_components()
         if "." in components:
             if self.is_weight_offloaded:
@@ -554,22 +554,19 @@ class FSDPModelManager:
                 self.ema.load_checkpoint(component.model, path)
         self.load_checkpoint_state(load_path)
 
-    def poll_async_checkpoint(self) -> bool:
-        """Report completion or raise the background write error."""
+    def poll_checkpoint(self) -> bool:
+        """Return whether writes have finished, propagating any write error."""
         return self._checkpoint_task is None or self._checkpoint_task.poll()
 
-    def finalize_async_checkpoint(
-        self, blocking: bool = True, terminate: bool = False
-    ) -> bool:
-        """Drain writes before reusing storage, optionally releasing the writer."""
-        if not blocking:
-            return self.poll_async_checkpoint()
+    def wait_checkpoint(self) -> None:
+        """Wait for outstanding writes before reusing checkpoint storage."""
         if self._checkpoint_task is not None:
-            if terminate:
-                self._checkpoint_task.close()
-            else:
-                self._checkpoint_task.wait()
-        return True
+            self._checkpoint_task.wait()
+
+    def close_checkpoint(self) -> None:
+        """Wait for outstanding writes and release the checkpoint queue."""
+        if self._checkpoint_task is not None:
+            self._checkpoint_task.close()
 
     @contextmanager
     def _checkpoint_writer(
@@ -609,7 +606,7 @@ class FSDPModelManager:
         self, save_path: str, step: int = 0, is_temporary: bool = False
     ) -> bool:
         """Capture all components and return whether the worker has pending writes."""
-        self.finalize_async_checkpoint(blocking=True)
+        self.wait_checkpoint()
         components = self._checkpoint_components()
         primary = components.get(".")
         export = (
@@ -652,7 +649,7 @@ class FSDPModelManager:
             self.save_checkpoint_assets(save_path)
         except BaseException:
             try:
-                self.finalize_async_checkpoint(blocking=True, terminate=True)
+                self.close_checkpoint()
             except BaseException:
                 get_logger().exception(
                     "Failed to close the checkpoint writer after a save error."

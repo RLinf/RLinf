@@ -55,7 +55,6 @@ class SFTRunner:
         self.global_step = 0
         self._checkpoint_manager = CheckpointManager(
             max_ckpt_to_keep=self.cfg.runner.get("max_ckpt_to_keep", None),
-            enable_per_step_save=self.cfg.runner.get("enable_per_step_save", False),
         )
         early_stop_cfg = cfg.runner.get("early_stop", None)
         self.early_stop = (
@@ -110,10 +109,7 @@ class SFTRunner:
                     run_time_exceeded=False,
                 )
 
-                self._checkpoint_manager.maybe_save(
-                    save_model,
-                    lambda is_temp: self._save_checkpoint(is_temporary=is_temp),
-                )
+                self._maybe_save_checkpoint(save_model)
 
                 should_stop = False
                 if eval_model:
@@ -187,43 +183,36 @@ class SFTRunner:
         logger.info(f"Eval metrics: {evaluate_metrics}")
         self.metric_logger.finish()
 
+    def _maybe_save_checkpoint(self, save_model: bool) -> None:
+        self._checkpoint_manager.poll()
+        if save_model:
+            self._save_checkpoint()
+        elif self.cfg.runner.get("enable_per_step_save", False):
+            self._save_checkpoint(is_temporary=True)
+
     def _save_checkpoint(
-        self, is_best: bool = False, is_temporary: bool = False
+        self, is_temporary: bool = False, *, is_best: bool = False
     ) -> None:
-        checkpoint_root = os.path.join(
-            self.cfg.runner.logger.log_path,
-            self.cfg.runner.logger.experiment_name,
-        )
+        log = self.cfg.runner.logger
+        checkpoint_root = os.path.join(log.log_path, log.experiment_name, "checkpoints")
         if is_best:
-            base_output_dir = os.path.join(checkpoint_root, "checkpoints/best_model")
+            checkpoint_dir = os.path.join(checkpoint_root, "best_model")
             is_temporary = False
         else:
-            base_output_dir = os.path.join(
-                checkpoint_root,
-                f"checkpoints/global_step_{self.global_step}",
+            checkpoint_dir = os.path.join(
+                checkpoint_root, f"global_step_{self.global_step}"
             )
-        self._checkpoint_manager.prepare_save(
-            base_output_dir, is_temporary=is_temporary
-        )
-        actor_save_path = os.path.join(base_output_dir, "actor")
-        os.makedirs(actor_save_path, exist_ok=True)
-        actor_handle = self.actor.save_checkpoint(
-            actor_save_path, self.global_step, is_temporary=is_temporary
-        )
-        is_async = self._checkpoint_manager.wait_for_save(self.actor, actor_handle)
+        with self._checkpoint_manager.begin_save(
+            checkpoint_dir,
+            self.global_step,
+            is_temporary=is_temporary,
+            prune=not is_best,
+        ) as checkpoint:
+            checkpoint.save_worker(self.actor, "actor")
         if is_best and self.early_stop is not None:
             logger.info(
-                f"Saving best model (val_acc={self.early_stop.best_val_acc:.4f}) to {base_output_dir}"
+                f"Saving best model (val_acc={self.early_stop.best_val_acc:.4f}) to {checkpoint_dir}"
             )
-        self._checkpoint_manager.register_save(
-            checkpoints_dir=os.path.dirname(base_output_dir),
-            step=None if is_best else self.global_step,
-            is_temporary=is_temporary,
-            async_workers=[self.actor] if is_async else (),
-            prune=not is_best,
-            keep_steps={self.global_step},
-            checkpoint_dir=base_output_dir,
-        )
 
     def set_max_steps(self) -> None:
         self.num_steps_per_epoch = self.actor.get_max_steps_per_epoch().wait()[0]

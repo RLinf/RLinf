@@ -624,7 +624,7 @@ class MegatronModelManager:
 
     def optimizer_step(self, increment):
         if self._checkpoint_task.pending and self._has_cpu_resident_optimizer():
-            self.finalize_async_checkpoint(blocking=True)
+            self.wait_checkpoint()
 
         success, grad_norm, num_zeros_in_grad = self.optimizer.step()
         self._cpu_staging.invalidate()
@@ -731,7 +731,7 @@ class MegatronModelManager:
 
     def _wait_for_in_flight_async_save(self) -> None:
         if self._checkpoint_task.pending:
-            self.finalize_async_checkpoint(blocking=True)
+            self.wait_checkpoint()
 
     def _has_cpu_resident_optimizer(self) -> bool:
         for opt in _CpuOffloadStaging.iter_optimizers(self.optimizer):
@@ -744,23 +744,19 @@ class MegatronModelManager:
                 return True
         return False
 
-    def poll_async_checkpoint(self) -> bool:
-        """Check whether all active ranks have finished writing."""
+    def poll_checkpoint(self) -> bool:
+        """Return whether writes have finished, propagating any write error."""
         return not self.is_running or self._checkpoint_task.poll()
 
-    def finalize_async_checkpoint(
-        self, blocking: bool = True, terminate: bool = False
-    ) -> bool:
-        """Drain outstanding writes and optionally shut down the native queue."""
-        if not self.is_running:
-            return True
-        if not blocking:
-            return self.poll_async_checkpoint()
-        if terminate:
-            self._checkpoint_task.close()
-        else:
+    def wait_checkpoint(self) -> None:
+        """Wait for outstanding writes before reusing checkpoint storage."""
+        if self.is_running:
             self._checkpoint_task.wait()
-        return True
+
+    def close_checkpoint(self) -> None:
+        """Wait for outstanding writes and release the checkpoint queue."""
+        if self.is_running:
+            self._checkpoint_task.close()
 
     @contextmanager
     def _preserve_residency_on_gpu(
@@ -797,7 +793,7 @@ class MegatronModelManager:
         if not self.is_running:
             return False
 
-        self.finalize_async_checkpoint(blocking=True)
+        self.wait_checkpoint()
 
         if self.mbridge and self._cfg.megatron.save_hf_ckpt and not is_temporary:
             with self._preserve_residency_on_gpu(weights=True, optimizer=False):
@@ -862,7 +858,7 @@ class MegatronModelManager:
         return is_async
 
     def load_checkpoint(self, load_path):
-        self.finalize_async_checkpoint(blocking=True)
+        self.wait_checkpoint()
         with self._preserve_residency_on_gpu():
             args = get_args()
             args.load = load_path

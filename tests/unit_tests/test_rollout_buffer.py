@@ -21,7 +21,6 @@ coroutines over fake channels. No Ray or sglang is launched.
 """
 
 import asyncio
-import os
 import tempfile
 from types import SimpleNamespace
 from unittest import mock
@@ -696,21 +695,11 @@ class TestCheckpoint:
             second = next(iter(reloaded.buffer.dataloader))["idx"].tolist()
             assert second[0] == first[0] + 4
 
-    def test_data_pt_is_written_atomically(self):
-        """save_checkpoint leaves no .tmp file behind."""
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            worker = self._make_worker(_cfg(rollout_batch_size=4))
-            asyncio.run(worker.save_checkpoint(tmp_dir))
-            assert os.path.isfile(os.path.join(tmp_dir, "data.pt"))
-            assert not os.path.exists(os.path.join(tmp_dir, "data.pt.tmp"))
-
-    def test_save_checkpoint_publish_false_leaves_tmp_only(self):
-        """Deferred publish writes data.pt.tmp without creating data.pt."""
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            worker = self._make_worker(_cfg(rollout_batch_size=4))
-            asyncio.run(worker.save_checkpoint(tmp_dir, publish=False))
-            assert os.path.isfile(os.path.join(tmp_dir, "data.pt.tmp"))
-            assert not os.path.exists(os.path.join(tmp_dir, "data.pt"))
+    def test_save_checkpoint_creates_data_directory(self, tmp_path):
+        worker = self._make_worker(_cfg(rollout_batch_size=4))
+        data_dir = tmp_path / "data"
+        asyncio.run(worker.save_checkpoint(str(data_dir)))
+        assert (data_dir / "data.pt").is_file()
 
     def test_missing_state_warns(self):
         """Without data.pt the dataset restarts, with a warning."""

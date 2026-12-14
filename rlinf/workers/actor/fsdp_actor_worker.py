@@ -462,6 +462,16 @@ class FSDPActor(FSDPModelManager, Worker):
             dbs_indices = None
         return micro_batches_iter, micro_batch_cnt, dbs_indices
 
+    def offload_weight_and_optimizer(self) -> None:
+        """Release the actor's devices before a colocated worker loads its state."""
+        if not self.enable_offload:
+            return
+        with self.device_lock:
+            if not self.is_weight_offloaded:
+                self.offload_param_and_grad()
+            if not self.is_optimizer_offloaded:
+                self.offload_optimizer()
+
     def _load_weight_and_optimizer(self) -> None:
         # Acquire the GPUs to ensure that no one is using them before loading models
         # Otherwise, it may lead to OOM

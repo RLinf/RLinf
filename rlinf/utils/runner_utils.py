@@ -16,8 +16,8 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from functools import wraps
 from typing import Any, Optional, Union
 
@@ -286,60 +286,64 @@ def cleanup_old_checkpoints(
     return deleted_paths
 
 
-@dataclass
-class _PendingCheckpoint:
-    """Deferred completion callback and pruning for async checkpoints."""
+def _checkpoint_statuses(results: Any) -> list[bool] | tuple[bool, ...]:
+    if (
+        not isinstance(results, (list, tuple))
+        or not results
+        or not all(isinstance(result, bool) for result in results)
+    ):
+        raise RuntimeError(
+            f"Expected a boolean checkpoint status from every rank, got {results!r}."
+        )
+    return results
 
-    workers: list[Any]
-    checkpoints_dir: str
-    max_ckpt_to_keep: Optional[int]
-    keep_steps: set[int]
-    step: Optional[int] = None
-    is_temporary: bool = False
-    on_complete: Optional[Callable[[], None]] = None
-    prune: bool = True
-    checkpoint_dir: Optional[str] = None
-    is_complete_fn: Optional[Callable[[str], bool]] = None
 
-    def poll(self) -> bool:
-        """Commit and return True if every async worker has finished writing."""
-        for worker in self.workers:
-            results = worker.poll_async_checkpoint().wait()
-            if not all(results):
-                return False
-        self.commit()
-        return True
+class CheckpointTransaction:
+    """One runner save, open for submissions only inside ``begin_save()``."""
 
-    def finalize(self) -> None:
-        """Block until every worker finishes writing, then commit."""
-        for worker in self.workers:
-            results = worker.finalize_async_checkpoint(
-                blocking=True, terminate=False
+    def __init__(
+        self,
+        checkpoint_dir: str,
+        step: int,
+        is_temporary: bool,
+        prune: bool,
+    ) -> None:
+        self._closed = False
+        self.checkpoint_dir = checkpoint_dir
+        self.step = step
+        self.is_temporary = is_temporary
+        self._prune = prune
+        self._workers: dict[int, Any] = {}
+        self._submitted = False
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise RuntimeError(
+                "Expected an active checkpoint transaction, found a closed one."
+            )
+
+    def save_worker(self, worker: Any, path: str) -> None:
+        """Capture one worker group's state under the checkpoint directory.
+
+        Args:
+            worker: Training worker group implementing the checkpoint RPCs.
+            path: Worker subdirectory, for example ``actor`` or ``critic``.
+        """
+        self._check_open()
+        try:
+            directory = os.path.join(self.checkpoint_dir, path)
+            os.makedirs(directory, exist_ok=True)
+            results = worker.save_checkpoint(
+                directory, self.step, is_temporary=self.is_temporary
             ).wait()
-            if not all(results):
-                raise RuntimeError(
-                    f"Checkpoint writes still pending after finalize: {results}."
-                )
-        self.commit()
-
-    def commit(self) -> None:
-        """Publish completion markers and prune superseded checkpoints."""
-        if self.on_complete is not None:
-            self.on_complete()
-        if self.checkpoint_dir is not None:
-            mark_checkpoint_complete(self.checkpoint_dir)
-        if self.step is not None:
-            cleanup_temporary_checkpoints(
-                self.checkpoints_dir,
-                before_step=self.step,
-            )
-        if self.prune and not self.is_temporary:
-            cleanup_old_checkpoints(
-                self.checkpoints_dir,
-                self.max_ckpt_to_keep,
-                keep_steps=self.keep_steps,
-                is_complete_fn=self.is_complete_fn,
-            )
+            if any(_checkpoint_statuses(results)):
+                self._workers[id(worker)] = worker
+        except BaseException:
+            # A failed RPC can leave writes running on other ranks.
+            self._workers[id(worker)] = worker
+            self._closed = True
+            raise
+        self._submitted = True
 
 
 class CheckpointManager:
@@ -348,32 +352,76 @@ class CheckpointManager:
     def __init__(
         self,
         max_ckpt_to_keep: Optional[int] = None,
-        enable_per_step_save: bool = False,
         is_complete_fn: Optional[Callable[[str], bool]] = None,
     ) -> None:
         self.max_ckpt_to_keep = max_ckpt_to_keep
-        self.enable_per_step_save = enable_per_step_save
         self.is_complete_fn = is_complete_fn
-        self._pending: Optional[_PendingCheckpoint] = None
+        self._active: CheckpointTransaction | None = None
+        self._pending: CheckpointTransaction | None = None
         self._async_workers: dict[int, Any] = {}
 
-    @staticmethod
-    def is_async_save_result(save_results: Any) -> bool:
-        """Return whether a worker-group ``save_checkpoint`` call left async writes running."""
-        return isinstance(save_results, (list, tuple)) and any(
-            bool(result) for result in save_results
-        )
+    @contextmanager
+    def begin_save(
+        self,
+        checkpoint_dir: str,
+        step: int,
+        *,
+        is_temporary: bool = False,
+        prune: bool = True,
+    ) -> Iterator[CheckpointTransaction]:
+        """Finish the previous save and track this step's worker writes.
 
-    def wait_for_save(self, worker: Any, handle: Any) -> bool:
-        """Track launched writes even if a later worker fails before registration."""
+        Args:
+            checkpoint_dir: Directory for this checkpoint.
+            step: Completed training step passed to every worker.
+            is_temporary: Skip optional exports for a temporary recovery point.
+            prune: Whether this save participates in step retention.
+
+        Yields:
+            A transaction that publishes on successful exit or after pending writes.
+        """
+        if self._active is not None:
+            raise RuntimeError(
+                "Expected one checkpoint transaction, found a nested save."
+            )
+        self.wait()
+        checkpoint = CheckpointTransaction(
+            os.path.normpath(checkpoint_dir), step, is_temporary, prune
+        )
+        mark_checkpoint_incomplete(checkpoint.checkpoint_dir)
+        mark_temporary_checkpoint(checkpoint.checkpoint_dir, is_temporary)
+        self._active = checkpoint
         try:
-            is_async = self.is_async_save_result(handle.wait())
+            yield checkpoint
+            checkpoint._check_open()
+            if not checkpoint._submitted:
+                raise RuntimeError("Expected at least one checkpoint worker, got none.")
         except BaseException:
-            self._async_workers[id(worker)] = worker
+            self.abort()
             raise
-        if is_async:
-            self._async_workers[id(worker)] = worker
-        return is_async
+        finally:
+            checkpoint._closed = True
+            self._active = None
+
+        if checkpoint._workers:
+            self._async_workers.update(checkpoint._workers)
+            self._pending = checkpoint
+        else:
+            self._commit(checkpoint)
+
+    def _commit(self, checkpoint: CheckpointTransaction) -> None:
+        mark_checkpoint_complete(checkpoint.checkpoint_dir)
+        if not checkpoint._prune:
+            return
+        root = os.path.dirname(checkpoint.checkpoint_dir)
+        cleanup_temporary_checkpoints(root, before_step=checkpoint.step)
+        if not checkpoint.is_temporary:
+            cleanup_old_checkpoints(
+                root,
+                self.max_ckpt_to_keep,
+                keep_steps={checkpoint.step},
+                is_complete_fn=self.is_complete_fn,
+            )
 
     @property
     def has_pending(self) -> bool:
@@ -381,23 +429,32 @@ class CheckpointManager:
         return self._pending is not None
 
     def poll(self) -> bool:
-        """Poll any pending async checkpoint and commit it once all ranks finish."""
-        if self._pending is None:
-            return True
+        """Publish the pending checkpoint once every rank finishes writing."""
         pending, self._pending = self._pending, None
-        if pending.poll():
+        if pending is None:
             return True
-        self._pending = pending
-        return False
+        for worker in pending._workers.values():
+            results = worker.poll_checkpoint().wait()
+            if not all(_checkpoint_statuses(results)):
+                self._pending = pending
+                return False
+        self._commit(pending)
+        return True
 
-    def finalize(self) -> None:
-        """Wait for a successful save. Failed saves must never be published on retry."""
+    def wait(self) -> None:
+        """Wait for the pending save without releasing reusable worker queues."""
         pending, self._pending = self._pending, None
         if pending is not None:
-            pending.finalize()
+            for worker in pending._workers.values():
+                worker.wait_checkpoint().wait()
+            self._commit(pending)
 
     def abort(self) -> None:
         """Leave the incomplete marker in place and preserve the training exception."""
+        if self._active is not None:
+            self._active._closed = True
+            self._async_workers.update(self._active._workers)
+            self._active = None
         self._pending = None
         try:
             self.close()
@@ -408,98 +465,23 @@ class CheckpointManager:
 
     def close(self) -> None:
         """Terminate every queue, publishing only if all ranks completed successfully."""
+        if self._active is not None:
+            raise RuntimeError(
+                "Expected to close after saving, found an open transaction."
+            )
         pending, self._pending = self._pending, None
         workers, self._async_workers = self._async_workers, {}
         first_error = None
         for worker in workers.values():
             try:
-                results = worker.finalize_async_checkpoint(
-                    blocking=True, terminate=True
-                ).wait()
-                if not all(results):
-                    raise RuntimeError(
-                        f"Checkpoint writes still pending at shutdown: {results}."
-                    )
+                worker.close_checkpoint().wait()
             except BaseException as error:
                 if first_error is None:
                     first_error = error
         if first_error is not None:
             raise first_error
         if pending is not None:
-            pending.commit()
-
-    def maybe_save(self, save_model: bool, save_fn: Callable[[bool], None]) -> None:
-        """Poll any pending save, then trigger a permanent or temporary save."""
-        self.poll()
-        if save_model:
-            save_fn(False)
-        elif self.enable_per_step_save:
-            save_fn(True)
-
-    def prepare_save(
-        self,
-        checkpoint_dir: str,
-        *,
-        is_temporary: bool = False,
-        invalidate_files: Iterable[str] = (),
-    ) -> None:
-        """Finalize prior async saves and mark ``checkpoint_dir`` in progress."""
-        self.finalize()
-        mark_checkpoint_incomplete(checkpoint_dir)
-        for path in invalidate_files:
-            if os.path.exists(path):
-                os.remove(path)
-        mark_temporary_checkpoint(checkpoint_dir, is_temporary)
-
-    def register_save(
-        self,
-        *,
-        checkpoints_dir: str,
-        step: Optional[int],
-        is_temporary: bool = False,
-        async_workers: Iterable[Any] = (),
-        on_complete: Optional[Callable[[], None]] = None,
-        prune: bool = True,
-        keep_steps: Optional[set[int]] = None,
-        checkpoint_dir: Optional[str] = None,
-        is_complete_fn: Optional[Callable[[str], bool]] = None,
-    ) -> None:
-        """Register a completed or in-flight save for commit and cleanup."""
-        workers = list(async_workers)
-        resolved_keep_steps = (
-            set(keep_steps)
-            if keep_steps is not None
-            else ({step} if step is not None else set())
-        )
-        resolved_checkpoint_dir = (
-            checkpoint_dir
-            if checkpoint_dir is not None
-            else (
-                os.path.join(checkpoints_dir, f"global_step_{step}")
-                if step is not None
-                else None
-            )
-        )
-        pending = _PendingCheckpoint(
-            workers=workers,
-            checkpoints_dir=checkpoints_dir,
-            max_ckpt_to_keep=self.max_ckpt_to_keep,
-            keep_steps=resolved_keep_steps,
-            step=step,
-            is_temporary=is_temporary,
-            on_complete=on_complete,
-            prune=prune,
-            checkpoint_dir=resolved_checkpoint_dir,
-            is_complete_fn=(
-                self.is_complete_fn if is_complete_fn is None else is_complete_fn
-            ),
-        )
-        if not workers:
-            pending.commit()
-            return
-        for worker in workers:
-            self._async_workers[id(worker)] = worker
-        self._pending = pending
+            self._commit(pending)
 
 
 class EarlyStopController:

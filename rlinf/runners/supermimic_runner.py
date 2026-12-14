@@ -196,7 +196,7 @@ class SuperMimicRunner(EmbodiedRunner):
         )
 
     def _latest_checkpoint(self) -> str | None:
-        """Newest ``global_step_<N>`` whose runner state was written last."""
+        """Newest completed step with runner state."""
         root = self._checkpoint_root()
         if not os.path.isdir(root):
             return None
@@ -241,33 +241,14 @@ class SuperMimicRunner(EmbodiedRunner):
     def _save_checkpoint(self, is_temporary: bool = False) -> None:
         self.logger.info(f"Saving checkpoint at step {self.global_step}.")
         base = os.path.join(self._checkpoint_root(), f"global_step_{self.global_step}")
-        state_path = os.path.join(base, _RUNNER_STATE)
-        self._checkpoint_manager.prepare_save(
-            base,
-            is_temporary=is_temporary,
-            invalidate_files=(state_path,),
-        )
-        actor_path = os.path.join(base, "actor")
-        os.makedirs(actor_path, exist_ok=True)
-        actor_handle = self.actor.save_checkpoint(
-            actor_path, self.global_step, is_temporary=is_temporary
-        )
-        is_async = self._checkpoint_manager.wait_for_save(self.actor, actor_handle)
-        self.env.save_checkpoint(os.path.join(base, "env")).wait()
-        state = {"anchor": self.anchor, "env_steps": self.env_steps}
-        tmp_path = f"{state_path}.tmp"
-        with open(tmp_path, "w") as file:
-            json.dump(state, file, indent=2)
-        self._checkpoint_manager.register_save(
-            checkpoints_dir=self._checkpoint_root(),
-            step=self.global_step,
-            is_temporary=is_temporary,
-            async_workers=[self.actor] if is_async else (),
-            on_complete=lambda tmp=tmp_path, final=state_path: os.replace(tmp, final),
-            keep_steps={self.global_step},
-            checkpoint_dir=base,
-            is_complete_fn=self._is_complete_checkpoint,
-        )
+        with self._checkpoint_manager.begin_save(
+            base, self.global_step, is_temporary=is_temporary
+        ) as checkpoint:
+            checkpoint.save_worker(self.actor, "actor")
+            self.env.save_checkpoint(os.path.join(base, "env")).wait()
+            state = {"anchor": self.anchor, "env_steps": self.env_steps}
+            with open(os.path.join(base, _RUNNER_STATE), "w") as file:
+                json.dump(state, file, indent=2)
 
     # -------------------------------------------------------------- training
 

@@ -14,6 +14,7 @@
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -188,10 +189,9 @@ def test_async_agent_runner_save_checkpoint_prunes_only_after_success(tmp_path: 
         handle.wait.return_value = [False]
         return handle
 
-    def _fake_buffer_save(path: str, publish: bool = True):
+    def _fake_buffer_save(path: str):
         os.makedirs(path, exist_ok=True)
-        filename = "data.pt" if publish else "data.pt.tmp"
-        Path(path, filename).write_bytes(b"ok")
+        Path(path, "data.pt").write_bytes(b"ok")
         handle = MagicMock()
         handle.wait.return_value = None
         return handle
@@ -212,7 +212,7 @@ def test_async_agent_runner_save_checkpoint_prunes_only_after_success(tmp_path: 
     ]
 
     # If saving fails before completion, existing checkpoints must stay intact.
-    def _failing_buffer_save(path: str, publish: bool = True):
+    def _failing_buffer_save(path: str):
         handle = MagicMock()
         handle.wait.side_effect = RuntimeError("disk full")
         return handle
@@ -226,7 +226,7 @@ def test_async_agent_runner_save_checkpoint_prunes_only_after_success(tmp_path: 
     assert (ckpt_root / "global_step_6").is_dir()
 
 
-def test_reasoning_runner_async_save_defers_publish_and_pruning(tmp_path: Path):
+def test_reasoning_runner_saves_cursor_before_async_commit_and_pruning(tmp_path: Path):
     pytest.importorskip("pandas")
     from rlinf.runners.reasoning_runner import ReasoningRunner
 
@@ -270,29 +270,86 @@ def test_reasoning_runner_async_save_defers_publish_and_pruning(tmp_path: Path):
 
     runner.actor = MagicMock()
     runner.actor.save_checkpoint.side_effect = _fake_actor_save
-    runner.actor.poll_async_checkpoint.side_effect = _fake_poll
+    runner.actor.poll_checkpoint.side_effect = _fake_poll
 
     runner.global_steps = 4
     runner._save_checkpoint()
 
     step4 = ckpt_root / "global_step_4"
-    assert (step4 / "data" / "data.pt.tmp").is_file()
-    assert not (step4 / "data" / "data.pt").exists()
+    data_path = step4 / "data" / "data.pt"
+    assert torch.load(data_path, weights_only=True) == {"step": 4}
+    assert (step4 / ".in_progress").is_file()
     assert not runner._is_complete_checkpoint(str(step4))
     assert old_ckpt.is_dir()
 
-    # Still in flight on rank 0 -> neither published nor pruned.
-    runner._checkpoint_manager.poll()
-    assert not (step4 / "data" / "data.pt").exists()
+    # Steps without a save must still poll all outstanding writes.
+    runner.global_steps = 5
+    runner._maybe_save_checkpoint(save_model=False)
+    assert not (ckpt_root / "global_step_5").exists()
+    assert not runner._is_complete_checkpoint(str(step4))
     assert old_ckpt.is_dir()
 
-    # All ranks finished -> data.pt published atomically and old ckpt pruned.
+    # Commit the original cursor even though training has advanced.
     poll_state["results"] = [True, True]
-    runner._checkpoint_manager.poll()
-    assert (step4 / "data" / "data.pt").is_file()
-    assert not (step4 / "data" / "data.pt.tmp").exists()
+    runner.global_steps = 6
+    runner._maybe_save_checkpoint(save_model=False)
+    assert not (ckpt_root / "global_step_6").exists()
+    assert torch.load(data_path, weights_only=True) == {"step": 4}
+    assert not (step4 / ".in_progress").exists()
     assert runner._is_complete_checkpoint(str(step4))
     assert not old_ckpt.exists()
+
+
+@pytest.mark.parametrize("collocated", [True, False])
+@pytest.mark.parametrize(
+    "async_workers", [(), ("actor",), ("critic",), ("actor", "critic")]
+)
+def test_reasoning_checkpoint_hands_off_actor_devices(
+    tmp_path, collocated, async_workers
+):
+    pytest.importorskip("pandas")
+    from rlinf.runners.reasoning_runner import ReasoningRunner
+
+    events = []
+
+    class RemoteWorker:
+        def save_checkpoint(self, path, step, is_temporary):
+            name = Path(path).name
+            events.append(f"save {name}")
+
+            def wait():
+                events.append(f"captured {name}")
+                return [name in async_workers]
+
+            return SimpleNamespace(wait=wait)
+
+        def offload_weight_and_optimizer(self):
+            return SimpleNamespace(wait=lambda: events.append("offloaded"))
+
+        def wait_checkpoint(self):
+            return SimpleNamespace(wait=lambda: events.append("finished"))
+
+    runner = ReasoningRunner.__new__(ReasoningRunner)
+    runner.cfg = OmegaConf.create(
+        {"runner": {"output_dir": str(tmp_path), "experiment_name": "exp"}}
+    )
+    runner._checkpoint_manager = CheckpointManager()
+    runner.component_placement = SimpleNamespace(is_collocated=collocated)
+    runner.actor, runner.critic = RemoteWorker(), RemoteWorker()
+    runner.train_dataloader = SimpleNamespace(state_dict=lambda: {"step": 4})
+    runner.global_steps = 4
+    runner._save_checkpoint()
+
+    expected = ["save actor", "captured actor"]
+    if collocated:
+        expected.append("offloaded")
+    expected.extend(["save critic", "captured critic"])
+    assert events == expected
+    path = tmp_path / "exp" / "checkpoints" / "global_step_4"
+    assert runner._is_complete_checkpoint(str(path)) == (not async_workers)
+    runner._checkpoint_manager.wait()
+    assert events.count("finished") == len(async_workers)
+    assert runner._is_complete_checkpoint(str(path))
 
 
 def test_async_agent_runner_async_save_finalizes_previous_before_next(tmp_path: Path):
@@ -318,22 +375,22 @@ def test_async_agent_runner_async_save_finalizes_previous_before_next(tmp_path: 
         handle.wait.return_value = [True]
         return handle
 
-    def _fake_finalize(blocking: bool = True, terminate: bool = False):
+    def _fake_wait():
         handle = MagicMock()
-        handle.wait.return_value = [True]
+        handle.wait.return_value = [None]
         return handle
 
-    def _fake_buffer_save(path: str, publish: bool = True):
+    def _fake_buffer_save(path: str):
         os.makedirs(path, exist_ok=True)
-        filename = "data.pt" if publish else "data.pt.tmp"
-        Path(path, filename).write_bytes(b"ok")
+        Path(path, "data.pt").write_bytes(b"ok")
         handle = MagicMock()
         handle.wait.return_value = None
         return handle
 
     runner.actor = MagicMock()
     runner.actor.save_checkpoint.side_effect = _fake_actor_save
-    runner.actor.finalize_async_checkpoint.side_effect = _fake_finalize
+    runner.actor.wait_checkpoint.side_effect = _fake_wait
+    runner.actor.close_checkpoint.side_effect = _fake_wait
     runner.rollout_buffer = MagicMock()
     runner.rollout_buffer.save_checkpoint.side_effect = _fake_buffer_save
 
@@ -341,20 +398,36 @@ def test_async_agent_runner_async_save_finalizes_previous_before_next(tmp_path: 
 
     runner.global_steps = 2
     runner._save_checkpoint()
-    assert (ckpt_root / "global_step_2" / "data" / "data.pt.tmp").is_file()
-    assert not (ckpt_root / "global_step_2" / "data" / "data.pt").exists()
+    step2 = ckpt_root / "global_step_2"
+    assert (step2 / "data" / "data.pt").is_file()
+    assert not runner._is_complete_checkpoint(str(step2))
 
     # Starting step 4 finalizes step 2 first and leaves step 4 pending.
     runner.global_steps = 4
     runner._save_checkpoint()
-    assert (ckpt_root / "global_step_2" / "data" / "data.pt").is_file()
-    assert (ckpt_root / "global_step_4" / "data" / "data.pt.tmp").is_file()
-    assert not (ckpt_root / "global_step_4" / "data" / "data.pt").exists()
+    step4 = ckpt_root / "global_step_4"
+    assert runner._is_complete_checkpoint(str(step2))
+    assert (step4 / "data" / "data.pt").is_file()
+    assert not runner._is_complete_checkpoint(str(step4))
 
     # Finalizing on exit publishes step 4 and prunes step 2.
     runner._checkpoint_manager.close()
     assert sorted(p.name for p in ckpt_root.iterdir()) == ["global_step_4"]
-    assert (ckpt_root / "global_step_4" / "data" / "data.pt").is_file()
+    assert runner._is_complete_checkpoint(str(step4))
+
+
+@pytest.mark.parametrize("results", [None, [], [True, None], False])
+def test_incomplete_worker_submission_cannot_publish(tmp_path, results):
+    manager = CheckpointManager()
+    path = tmp_path / "global_step_1"
+    with pytest.raises(RuntimeError, match="Expected"):
+        with manager.begin_save(str(path), step=1) as checkpoint:
+            if results is not None:
+                worker = MagicMock()
+                worker.save_checkpoint.return_value.wait.return_value = results
+                checkpoint.save_worker(worker, "actor")
+    manager.close()
+    assert (path / ".in_progress").exists()
 
 
 def test_checkpoint_manager_close_terminates_worker_after_poll_completed(
@@ -364,30 +437,25 @@ def test_checkpoint_manager_close_terminates_worker_after_poll_completed(
     worker = MagicMock()
     poll_handle = MagicMock()
     poll_handle.wait.return_value = [True]
-    worker.poll_async_checkpoint.return_value = poll_handle
+    worker.poll_checkpoint.return_value = poll_handle
 
-    finalize_handle = MagicMock()
-    finalize_handle.wait.return_value = [True]
-    worker.finalize_async_checkpoint.return_value = finalize_handle
-
-    manager.register_save(
-        checkpoints_dir=str(tmp_path),
-        step=1,
-        async_workers=[worker],
-    )
+    worker.save_checkpoint.return_value.wait.return_value = [True]
+    path = tmp_path / "global_step_1"
+    with manager.begin_save(str(path), step=1) as checkpoint:
+        checkpoint.save_worker(worker, "actor")
+    assert (path / ".in_progress").is_file()
     assert manager.has_pending
     assert manager.poll() is True
+    assert not (path / ".in_progress").exists()
     assert not manager.has_pending
 
     # Even after poll() cleared _pending, close() must still terminate the worker queue.
     manager.close()
-    worker.finalize_async_checkpoint.assert_called_once_with(
-        blocking=True, terminate=True
-    )
+    worker.close_checkpoint.assert_called_once_with()
 
     # Repeated close() is a no-op.
     manager.close()
-    worker.finalize_async_checkpoint.assert_called_once()
+    worker.close_checkpoint.assert_called_once()
 
 
 def test_validate_megatron_cfg_async_save_and_dist_ckpt_defaults():
@@ -482,9 +550,7 @@ def test_per_step_temporary_save_replaces_old_temp_and_preserves_permanent(
 
     runner = ReasoningRunner.__new__(ReasoningRunner)
     runner.critic = None
-    runner._checkpoint_manager = CheckpointManager(
-        max_ckpt_to_keep=1, enable_per_step_save=True
-    )
+    runner._checkpoint_manager = CheckpointManager(max_ckpt_to_keep=1)
     runner.cfg = OmegaConf.create(
         {
             "runner": {
@@ -549,9 +615,7 @@ def test_async_per_step_save_deletes_previous_temp_only_after_new_completes(
 
     runner = ReasoningRunner.__new__(ReasoningRunner)
     runner.critic = None
-    runner._checkpoint_manager = CheckpointManager(
-        max_ckpt_to_keep=2, enable_per_step_save=True
-    )
+    runner._checkpoint_manager = CheckpointManager(max_ckpt_to_keep=2)
     runner.cfg = OmegaConf.create(
         {
             "runner": {
@@ -582,15 +646,16 @@ def test_async_per_step_save_deletes_previous_temp_only_after_new_completes(
         handle.wait.return_value = [poll_ready["ready"]]
         return handle
 
-    def _fake_finalize(blocking: bool = True, terminate: bool = False):
+    def _fake_wait():
         handle = MagicMock()
-        handle.wait.return_value = [True]
+        handle.wait.return_value = [None]
         return handle
 
     runner.actor = MagicMock()
     runner.actor.save_checkpoint.side_effect = _fake_actor_save
-    runner.actor.poll_async_checkpoint.side_effect = _fake_poll
-    runner.actor.finalize_async_checkpoint.side_effect = _fake_finalize
+    runner.actor.poll_checkpoint.side_effect = _fake_poll
+    runner.actor.wait_checkpoint.side_effect = _fake_wait
+    runner.actor.close_checkpoint.side_effect = _fake_wait
 
     ckpt_root = tmp_path / "exp" / "checkpoints"
 
@@ -818,7 +883,7 @@ def test_megatron_collocated_save_preserves_gpu_residency_and_skips_duplicate_d2
     assert mgr.is_optimizer_offloaded is True
     assert mgr._checkpoint_task.pending is True
 
-    assert not mgr.poll_async_checkpoint()
+    assert not mgr.poll_checkpoint()
     assert finalize_calls == [(False, False)]
 
     # 3. Next training step invalidates synced flags after optimizer_step;
@@ -833,8 +898,8 @@ def test_megatron_collocated_save_preserves_gpu_residency_and_skips_duplicate_d2
 
     mgr.offload_model_weights_and_grad(offload_grad=False, offload_weight=True)
     assert finalize_calls == [(False, False), (True, False)]
-    assert mgr.poll_async_checkpoint()
-    assert mgr.finalize_async_checkpoint(terminate=True)
+    assert mgr.poll_checkpoint()
+    assert mgr.close_checkpoint() is None
     assert finalize_calls[-1] == (True, True)
     assert buffer_alloc_or_reuse_calls == 2
     assert torch.equal(module.weight.cpu_data, torch.full((2, 4), 3.0))
@@ -1052,10 +1117,10 @@ def test_fsdp_model_manager_offload_aware_async_save_skips_redundant_onload(tmp_
     mgr = _cpu_checkpoint_manager(manager_type=OffloadedManager)
     mgr.is_weight_offloaded = mgr.is_optimizer_offloaded = True
     assert mgr.save_checkpoint(str(tmp_path / "temp"), is_temporary=True)
-    mgr.finalize_async_checkpoint()
+    mgr.wait_checkpoint()
     assert events == []
     assert mgr.save_checkpoint(str(tmp_path / "perm"))
-    mgr.finalize_async_checkpoint(terminate=True)
+    mgr.close_checkpoint()
     assert events == ["onload", "offload"]
     assert mgr.is_weight_offloaded and mgr.is_optimizer_offloaded
 
@@ -1088,7 +1153,7 @@ def test_cpu_training_cannot_reuse_offloaded_snapshot_storage(tmp_path, monkeypa
             mgr.model.weight.add_(10)
     finally:
         gate.set()
-        mgr.finalize_async_checkpoint(terminate=True)
+        mgr.close_checkpoint()
     saved = torch.load(
         tmp_path / "local_shard_checkpoint/checkpoint_rank_0.pt", weights_only=False
     )
@@ -1171,20 +1236,20 @@ def test_async_save_waits_before_updating_shared_optimizer_state(
                 assert stepping.wait(timeout=5)
                 with pytest.raises(TimeoutError):
                     update.result(timeout=0.1)
-                assert not mgr.poll_async_checkpoint()
+                assert not mgr.poll_checkpoint()
                 torch.testing.assert_close(moment, expected)
             finally:
                 gate.set()
             update.result(timeout=10)
         assert saved_moments == [moment.data_ptr()]
         assert not torch.equal(moment, expected)
-        assert mgr.poll_async_checkpoint()
+        assert mgr.poll_checkpoint()
         mgr.load_checkpoint(str(tmp_path))
         torch.testing.assert_close(mgr.second.state[param]["exp_avg"], expected)
         assert mgr.second.state[param]["step"].item() == 1
     finally:
         gate.set()
-        mgr.finalize_async_checkpoint(terminate=True)
+        mgr.close_checkpoint()
         dist.destroy_process_group()
 
 
@@ -1217,10 +1282,10 @@ def test_async_save_does_not_block_step_after_optimizer_onload(tmp_path, monkeyp
         mgr.optimizer.zero_grad(set_to_none=True)
         mgr.optimizer.step()
         mgr.optimizer.state[mgr.model.weight]["step"].add_(1)
-        assert not mgr.poll_async_checkpoint()
+        assert not mgr.poll_checkpoint()
     finally:
         gate.set()
-        mgr.finalize_async_checkpoint(terminate=True)
+        mgr.close_checkpoint()
     assert saved_steps == [1]
 
 
@@ -1243,7 +1308,7 @@ def test_async_save_error_prevents_optimizer_update(tmp_path, monkeypatch):
         mgr.optimizer.step()
     torch.testing.assert_close(mgr.model.weight, expected)
     with pytest.raises(OSError, match="disk full"):
-        mgr.finalize_async_checkpoint(terminate=True)
+        mgr.close_checkpoint()
     mgr.optimizer.step()
     assert not torch.equal(mgr.model.weight, expected)
 
@@ -1263,9 +1328,9 @@ def test_fsdp_async_checkpoint_exception_propagates():
     task.submit(finished.set)
     assert finished.wait(timeout=5)
     with pytest.raises(OSError, match="disk full"):
-        mgr.poll_async_checkpoint()
+        mgr.poll_checkpoint()
     with pytest.raises(OSError, match="disk full"):
-        mgr.finalize_async_checkpoint(terminate=True)
+        mgr.close_checkpoint()
     assert not task.pending
 
 
@@ -1374,7 +1439,7 @@ with torch.no_grad():
 sched.step()
 ema.update(model)
 
-assert mgr.finalize_async_checkpoint(blocking=True, terminate=True) is True
+assert mgr.close_checkpoint() is None
 if rank == 0:
     assert os.path.isfile(os.path.join(save_dir, "model_state_dict", "full_weights.pt"))
     assert os.path.isfile(os.path.join(save_dir, "model_state_dict", "raw_full_weights.pt"))
@@ -1494,7 +1559,7 @@ with torch.no_grad():
     for p in model.parameters():
         p.add_(99.0)
 ema.update(model)
-mgr.finalize_async_checkpoint(blocking=True, terminate=True)
+mgr.close_checkpoint()
 dist.barrier()
 
 mgr.load_checkpoint(save_dir)
@@ -1594,7 +1659,7 @@ mgr.load_optimizer = lambda *a, **kw: onload_calls.append("o")
 
 assert mgr.save_checkpoint(save_dir, step=2, is_temporary=True) is True
 assert onload_calls == []
-mgr.finalize_async_checkpoint(blocking=True, terminate=True)
+mgr.close_checkpoint()
 dist.barrier()
 
 mgr.load_param_and_grad = orig_load_w
@@ -1667,13 +1732,11 @@ def test_embodied_offline_supermimic_runners_use_checkpoint_manager(tmp_path: Pa
     embodied.metric_logger = MagicMock()
     embodied.log_queue = MagicMock()
     embodied.log_thread = MagicMock()
-    embodied._checkpoint_manager = CheckpointManager(
-        max_ckpt_to_keep=1, enable_per_step_save=True
-    )
+    embodied._checkpoint_manager = CheckpointManager(max_ckpt_to_keep=1)
     embodied.actor = MagicMock()
     embodied.actor.save_checkpoint.return_value = _DoneHandle([True])
-    embodied.actor.poll_async_checkpoint.return_value = _DoneHandle([False])
-    embodied.actor.finalize_async_checkpoint.return_value = _DoneHandle([True])
+    embodied.actor.poll_checkpoint.return_value = _DoneHandle([False])
+    embodied.actor.close_checkpoint.return_value = _DoneHandle([None])
 
     embodied._maybe_save_checkpoint(save_model=False)
     step3_dir = tmp_path / "emb" / "exp" / "checkpoints" / "global_step_3"
@@ -1682,9 +1745,7 @@ def test_embodied_offline_supermimic_runners_use_checkpoint_manager(tmp_path: Pa
 
     embodied._finish_run()
     assert embodied._checkpoint_manager.has_pending is False
-    embodied.actor.finalize_async_checkpoint.assert_called_with(
-        blocking=True, terminate=True
-    )
+    embodied.actor.close_checkpoint.assert_called_with()
     embodied.metric_logger.finish.assert_called_once()
 
     # 2. OfflineRunner: registers async save and closes on _finish_run.
@@ -1706,15 +1767,15 @@ def test_embodied_offline_supermimic_runners_use_checkpoint_manager(tmp_path: Pa
     offline._checkpoint_manager = CheckpointManager(max_ckpt_to_keep=1)
     offline.actor = MagicMock()
     offline.actor.save_checkpoint.return_value = _DoneHandle([True])
-    offline.actor.finalize_async_checkpoint.return_value = _DoneHandle([True])
+    offline.actor.close_checkpoint.return_value = _DoneHandle([None])
 
-    offline._save_checkpoint(is_temporary=False)
+    offline._maybe_save_checkpoint(save_model=True)
     assert offline._checkpoint_manager.has_pending is True
     offline._finish_run()
     assert offline._checkpoint_manager.has_pending is False
     offline.metric_logger.finish.assert_called_once()
 
-    # 3. SuperMimicRunner: defers runner_state.json publish until async actor finishes.
+    # 3. SuperMimic saves the runner state while the actor writes.
     sm = SuperMimicRunner.__new__(SuperMimicRunner)
     sm.cfg = OmegaConf.create(
         {
@@ -1736,17 +1797,16 @@ def test_embodied_offline_supermimic_runners_use_checkpoint_manager(tmp_path: Pa
     sm.env = MagicMock()
     sm.actor.save_checkpoint.return_value = _DoneHandle([True])
     sm.env.save_checkpoint.return_value = _DoneHandle([None])
-    sm.actor.poll_async_checkpoint.return_value = _DoneHandle([False])
-    sm.actor.finalize_async_checkpoint.return_value = _DoneHandle([True])
+    sm.actor.poll_checkpoint.return_value = _DoneHandle([False])
+    sm.actor.close_checkpoint.return_value = _DoneHandle([None])
 
     sm._save_checkpoint(is_temporary=False)
     sm_step_dir = Path(sm._checkpoint_root()) / "global_step_4"
-    assert not (sm_step_dir / _RUNNER_STATE).exists()
-    assert (sm_step_dir / f"{_RUNNER_STATE}.tmp").is_file()
+    assert (sm_step_dir / _RUNNER_STATE).is_file()
+    assert sm._latest_checkpoint() is None
 
     sm._finish_run()
-    assert (sm_step_dir / _RUNNER_STATE).is_file()
-    assert not (sm_step_dir / f"{_RUNNER_STATE}.tmp").exists()
+    assert sm._latest_checkpoint() == str(sm_step_dir)
 
 
 def test_fsdp_async_save_uses_zero_copy_ahead_filesystem_writer(tmp_path, monkeypatch):
@@ -1776,7 +1836,7 @@ def test_fsdp_async_save_uses_zero_copy_ahead_filesystem_writer(tmp_path, monkey
     with pytest.raises(RuntimeError, match="Start"):
         mgr._checkpoint_task.submit(lambda: None)
     assert mgr.save_checkpoint(str(tmp_path), is_temporary=True)
-    mgr.finalize_async_checkpoint(terminate=True)
+    mgr.close_checkpoint()
     assert recorded == [("dcp_checkpoint", 2, 0), ("ema_checkpoint", 2, 0)]
 
 
@@ -1799,7 +1859,7 @@ def test_fsdp_checkpoint_rollback_and_extra_state_dict(tmp_path):
         )
         path = tmp_path / str(asynchronous)
         assert manager.save_checkpoint(str(path), step=2) is asynchronous
-        manager.finalize_async_checkpoint(terminate=True)
+        manager.close_checkpoint()
         assert torch.load(path / "extra.pt", weights_only=True)["w"].item() == 2
 
 
@@ -1864,7 +1924,7 @@ def test_sac_save_checkpoint_exports_target_without_cpu_offload_and_multirank_ro
         worker._strategy = _FakeStrategy()
         save_dir = tmp_path / f"sac_{is_async}"
         worker.save_checkpoint(str(save_dir), step=1, is_temporary=True)
-        worker.finalize_async_checkpoint(blocking=True, terminate=True)
+        worker.close_checkpoint()
         assert seen_target_calls == [{"cpu_offload": False, "full_state_dict": True}]
         loaded = torch.load(
             save_dir / "sac_components" / "target_model" / "checkpoint_rank_1.pt",
@@ -2022,10 +2082,12 @@ import os, sys, torch, torch.nn as nn, torch.distributed as dist
 from torch.distributed import checkpoint as dcp
 from torch.distributed.checkpoint.state_dict import StateDictOptions, get_state_dict
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-from torch.distributed.fsdp import fully_shard
+from torch.distributed.fsdp import CPUOffload, fully_shard
 from torch.distributed.tensor import DTensor
 from torch.distributed._shard.sharded_tensor import ShardedTensor
-from rlinf.hybrid_engines.fsdp.strategy.checkpoint import FSDPAsyncStagingPool
+from rlinf.hybrid_engines.fsdp.strategy.checkpoint import (
+    CheckpointWriter, FSDPAsyncStagingPool, FSDPCheckpointTask,
+)
 from rlinf.hybrid_engines.fsdp.utils import create_device_mesh, gradient_reduction_group
 
 rank = int(os.environ["RANK"])
@@ -2065,6 +2127,28 @@ for tag, model, expected_cls in models:
         storage_writer=dcp.FileSystemWriter(os.path.join(save_dir, tag)),
         process_group=gloo_pg,
     )
+
+# After backward, native CPU offload parks shards on the host even though
+# FSDP1 unshards on the accelerator during a full export.
+torch.manual_seed(42)
+layer = nn.Linear(8, 4)
+expected = {k: v.clone() for k, v in layer.state_dict().items()}
+model = FSDP(layer, device_id=rank, use_orig_params=True, cpu_offload=CPUOffload(offload_params=True))
+model(torch.randn(2, 8, device="cuda")).sum().backward()
+assert all(p.device.type == "cpu" for p in model.parameters())
+for asynchronous in (False, True):
+    task = FSDPCheckpointTask(pin_memory=True, thread_count=1) if asynchronous else None
+    path = os.path.join(save_dir, f"full_{asynchronous}.pt")
+    if task is not None:
+        task.start()
+    try:
+        CheckpointWriter(save_dir, task).write_full(model, path, torch.save)
+    finally:
+        if task is not None:
+            task.close()
+    if rank == 0:
+        saved = torch.load(path, weights_only=True)
+        torch.testing.assert_close(saved, expected)
 
 dist.barrier()
 dist.destroy_process_group()
@@ -2149,7 +2233,7 @@ def test_incomplete_checkpoint_never_evicts_complete_and_same_step_invalidates(
     assert (ckpt_root / "global_step_100").is_dir()
     assert (ckpt_root / "global_step_105").is_dir()
 
-    # Overwriting step 100 invalidates stale data/data.pt immediately until commit.
+    # A failed retry leaves the old cursor behind, but the step is incomplete.
     def _failing_actor_save(path: str, step: int, is_temporary: bool = False):
         raise RuntimeError("save crashed")
 
@@ -2157,6 +2241,7 @@ def test_incomplete_checkpoint_never_evicts_complete_and_same_step_invalidates(
     runner.global_steps = 100
     with pytest.raises(RuntimeError, match="save crashed"):
         runner._save_checkpoint()
+    assert (ckpt_root / "global_step_100" / "data" / "data.pt").is_file()
     assert not runner._is_complete_checkpoint(str(ckpt_root / "global_step_100"))
 
     # 2. SuperMimicRunner: half-written step 110 does not evict step 100 and is skipped by _latest_checkpoint.
@@ -2192,12 +2277,12 @@ def test_incomplete_checkpoint_never_evicts_complete_and_same_step_invalidates(
     assert (sm_root / "global_step_105").is_dir()
     assert sm._latest_checkpoint() == str(sm_root / "global_step_105")
 
-    # Overwriting step 105 while failing invalidates runner_state.json so resume falls back to step 100.
+    # Auto resume skips the failed retry even with the old runner state present.
     sm.actor.save_checkpoint.side_effect = RuntimeError("mid-save crash")
     sm.global_step = 105
     with pytest.raises(RuntimeError, match="mid-save crash"):
         sm._save_checkpoint()
-    assert not (sm_root / "global_step_105" / _RUNNER_STATE).exists()
+    assert (sm_root / "global_step_105" / _RUNNER_STATE).is_file()
     assert sm._latest_checkpoint() == str(sm_root / "global_step_100")
 
 
@@ -2264,7 +2349,7 @@ def test_async_components_isolate_full_ema_extra_and_sibling_state(
     try:
         try:
             assert mgr.save_checkpoint(str(tmp_path), step=9)
-            assert not mgr.poll_async_checkpoint()
+            assert not mgr.poll_checkpoint()
             with torch.no_grad():
                 mgr.model.running.fill_(8.0)
                 mgr.critic.running.fill_(99.0)
@@ -2272,7 +2357,7 @@ def test_async_components_isolate_full_ema_extra_and_sibling_state(
                 mgr.ema.params["weight"].zero_()
         finally:
             gate.set()
-        mgr.finalize_async_checkpoint(terminate=True)
+        mgr.close_checkpoint()
         model_dir = tmp_path / "model_state_dict"
         saved = torch.load(model_dir / "full_weights.pt", weights_only=True)
         saved_raw = torch.load(model_dir / "raw_full_weights.pt", weights_only=True)
@@ -2286,7 +2371,7 @@ def test_async_components_isolate_full_ema_extra_and_sibling_state(
         torch.testing.assert_close(mgr.model.weight, raw)
         assert torch.all(mgr.ema.params["weight"] == 42)
     finally:
-        mgr.finalize_async_checkpoint(terminate=True)
+        mgr.close_checkpoint()
         dist.destroy_process_group()
 
 
@@ -2306,7 +2391,7 @@ def test_duplicate_checkpoint_components_rejected_before_writing(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("failure", ["poll", "finalize", "close", "training"])
+@pytest.mark.parametrize("failure", ["poll", "wait", "close", "training"])
 def test_failed_checkpoint_cannot_publish_on_close_or_resume(tmp_path, failure):
     from rlinf.utils.runner_utils import (
         abort_checkpoints_on_error,
@@ -2317,26 +2402,22 @@ def test_failed_checkpoint_cannot_publish_on_close_or_resume(tmp_path, failure):
     old = _make_step_dir(tmp_path, 1)
     path = _make_step_dir(tmp_path, 2)
     assert checkpoint_resume_step(str(old)) == 1
-    manager.prepare_save(str(path))
     worker = MagicMock()
     peer = MagicMock()
     for remote in [worker, peer]:
-        remote.finalize_async_checkpoint.return_value.wait.return_value = [True]
+        remote.save_checkpoint.return_value.wait.return_value = [True]
+        remote.close_checkpoint.return_value.wait.return_value = [None]
     if failure == "poll":
-        worker.poll_async_checkpoint.return_value.wait.side_effect = OSError(
-            "disk full"
-        )
-    elif failure in ("finalize", "close"):
-        worker.finalize_async_checkpoint.return_value.wait.side_effect = OSError(
-            "disk full"
-        )
-    published = []
-    manager.register_save(
-        checkpoints_dir=str(tmp_path),
-        step=2,
-        async_workers=[worker, peer],
-        on_complete=lambda: published.append(True),
-    )
+        worker.poll_checkpoint.return_value.wait.side_effect = OSError("disk full")
+    elif failure == "wait":
+        worker.wait_checkpoint.return_value.wait.side_effect = OSError("disk full")
+    elif failure == "close":
+        worker.close_checkpoint.return_value.wait.side_effect = OSError("disk full")
+    with manager.begin_save(str(path), step=2) as checkpoint:
+        checkpoint.save_worker(worker, "actor")
+        checkpoint.save_worker(peer, "critic")
+        (path / "data").mkdir()
+        (path / "data" / "data.pt").write_bytes(b"cursor")
 
     class Runner:
         _checkpoint_manager = manager
@@ -2350,42 +2431,32 @@ def test_failed_checkpoint_cannot_publish_on_close_or_resume(tmp_path, failure):
     with pytest.raises(OSError, match="disk full|training failed"):
         Runner().run()
     manager.close()
-    assert not published and old.exists()
+    assert (path / ".in_progress").is_file()
+    assert (path / "data" / "data.pt").is_file()
+    assert old.exists()
     assert not manager.has_pending
-    peer.finalize_async_checkpoint.assert_called_once_with(
-        blocking=True, terminate=True
-    )
+    peer.close_checkpoint.assert_called_once_with()
     with pytest.raises(RuntimeError, match="incomplete"):
         checkpoint_resume_step(str(path))
 
 
-def test_failed_critic_save_drains_actor_before_registration(tmp_path):
-    from rlinf.utils.runner_utils import (
-        abort_checkpoints_on_error,
-        checkpoint_resume_step,
-    )
+def test_failed_critic_save_drains_actor_on_transaction_exit(tmp_path):
+    from rlinf.utils.runner_utils import checkpoint_resume_step
 
     path = _make_step_dir(tmp_path, 3)
     actor, critic = MagicMock(), MagicMock()
     actor.save_checkpoint.return_value.wait.return_value = [True]
     critic.save_checkpoint.return_value.wait.side_effect = OSError("critic failed")
     for worker in (actor, critic):
-        worker.finalize_async_checkpoint.return_value.wait.return_value = [True]
+        worker.close_checkpoint.return_value.wait.return_value = [None]
 
-    class Runner:
-        _checkpoint_manager = CheckpointManager()
-
-        @abort_checkpoints_on_error
-        def run(self):
-            self._checkpoint_manager.prepare_save(str(path))
-            for worker in (actor, critic):
-                self._checkpoint_manager.wait_for_save(worker, worker.save_checkpoint())
-
+    manager = CheckpointManager()
     with pytest.raises(OSError, match="critic failed"):
-        Runner().run()
+        with manager.begin_save(str(path), step=3) as checkpoint:
+            checkpoint.save_worker(actor, "actor")
+            checkpoint.save_worker(critic, "critic")
+    manager.close()
     for worker in (actor, critic):
-        worker.finalize_async_checkpoint.assert_called_once_with(
-            blocking=True, terminate=True
-        )
+        worker.close_checkpoint.assert_called_once_with()
     with pytest.raises(RuntimeError, match="incomplete"):
         checkpoint_resume_step(str(path))

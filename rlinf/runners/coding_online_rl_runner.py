@@ -84,7 +84,6 @@ class CodingOnlineRLRunner:
         self.global_steps = 0
         self._checkpoint_manager = CheckpointManager(
             max_ckpt_to_keep=self.cfg.runner.get("max_ckpt_to_keep", None),
-            enable_per_step_save=self.cfg.runner.get("enable_per_step_save", False),
         )
 
         # Build dataloader and compute `max_steps`
@@ -176,29 +175,24 @@ class CodingOnlineRLRunner:
 
         return flops_metrics
 
-    def _save_checkpoint(self, is_temporary: bool = False):
-        base_output_dir = os.path.join(
+    def _maybe_save_checkpoint(self, save_model: bool) -> None:
+        self._checkpoint_manager.poll()
+        if save_model:
+            self._save_checkpoint()
+        elif self.cfg.runner.get("enable_per_step_save", False):
+            self._save_checkpoint(is_temporary=True)
+
+    def _save_checkpoint(self, is_temporary: bool = False) -> None:
+        checkpoint_dir = os.path.join(
             self.cfg.runner.output_dir,
             self.cfg.runner.experiment_name,
-            f"checkpoints/global_step_{self.global_steps}",
+            "checkpoints",
+            f"global_step_{self.global_steps}",
         )
-        self._checkpoint_manager.prepare_save(
-            base_output_dir, is_temporary=is_temporary
-        )
-        actor_save_path = os.path.join(base_output_dir, "actor")
-
-        # actor
-        actor_handle = self.actor.save_checkpoint(
-            actor_save_path, self.global_steps, is_temporary=is_temporary
-        )
-        is_async = self._checkpoint_manager.wait_for_save(self.actor, actor_handle)
-        self._checkpoint_manager.register_save(
-            checkpoints_dir=os.path.dirname(base_output_dir),
-            step=self.global_steps,
-            is_temporary=is_temporary,
-            async_workers=[self.actor] if is_async else (),
-            checkpoint_dir=base_output_dir,
-        )
+        with self._checkpoint_manager.begin_save(
+            checkpoint_dir, self.global_steps, is_temporary=is_temporary
+        ) as checkpoint:
+            checkpoint.save_worker(self.actor, "actor")
 
     def _sync_weights(self):
         self.online_router.sync_model_start()
@@ -264,10 +258,7 @@ class CodingOnlineRLRunner:
                     run_time_exceeded=run_time_exceeded,
                 )
 
-                self._checkpoint_manager.maybe_save(
-                    save_model,
-                    lambda is_temp: self._save_checkpoint(is_temporary=is_temp),
-                )
+                self._maybe_save_checkpoint(save_model)
 
                 if is_train_end:
                     logging.info(

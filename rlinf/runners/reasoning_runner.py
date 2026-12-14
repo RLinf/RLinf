@@ -36,7 +36,6 @@ from rlinf.utils.runner_utils import (
     check_progress,
     checkpoint_resume_step,
     is_incomplete_checkpoint,
-    local_mkdir_safe,
 )
 from rlinf.utils.timers import Timer
 
@@ -148,7 +147,6 @@ class ReasoningRunner:
         self.global_steps = 0
         self._checkpoint_manager = CheckpointManager(
             max_ckpt_to_keep=self.cfg.runner.get("max_ckpt_to_keep", None),
-            enable_per_step_save=self.cfg.runner.get("enable_per_step_save", False),
             is_complete_fn=self._is_complete_checkpoint,
         )
 
@@ -373,12 +371,7 @@ class ReasoningRunner:
         return flops_metrics
 
     def _is_complete_checkpoint(self, checkpoint_dir: str) -> bool:
-        """Return whether a ``global_step_<N>`` directory finished writing.
-
-        ``_save_checkpoint`` marks the directory in progress before writing,
-        writes the actor and optional critic, and publishes ``data/data.pt``
-        atomically on commit.
-        """
+        """Require a finished step with all model directories and dataloader state."""
         if is_incomplete_checkpoint(checkpoint_dir):
             return False
         if not os.path.isdir(os.path.join(checkpoint_dir, "actor")):
@@ -390,68 +383,34 @@ class ReasoningRunner:
         return os.path.isfile(os.path.join(checkpoint_dir, "data", "data.pt"))
 
     def _maybe_save_checkpoint(self, save_model: bool) -> None:
-        """Poll any pending async save, then trigger permanent or temporary save."""
-        self._checkpoint_manager.maybe_save(
-            save_model, lambda is_temp: self._save_checkpoint(is_temporary=is_temp)
-        )
+        self._checkpoint_manager.poll()
+        if save_model:
+            self._save_checkpoint()
+        elif self.cfg.runner.get("enable_per_step_save", False):
+            self._save_checkpoint(is_temporary=True)
 
-    def _save_checkpoint(self, is_temporary: bool = False):
-        base_output_dir = os.path.join(
+    def _save_checkpoint(self, is_temporary: bool = False) -> None:
+        checkpoint_dir = os.path.join(
             self.cfg.runner.output_dir,
             self.cfg.runner.experiment_name,
-            f"checkpoints/global_step_{self.global_steps}",
+            "checkpoints",
+            f"global_step_{self.global_steps}",
         )
-        dataloader_local_path = os.path.join(base_output_dir, "data", "data.pt")
-        self._checkpoint_manager.prepare_save(
-            base_output_dir,
-            is_temporary=is_temporary,
-            invalidate_files=(dataloader_local_path,),
-        )
+        with self._checkpoint_manager.begin_save(
+            checkpoint_dir, self.global_steps, is_temporary=is_temporary
+        ) as checkpoint:
+            checkpoint.save_worker(self.actor, "actor")
+            if self.critic is not None:
+                if self.component_placement.is_collocated:
+                    # The critic may need to reload its weights on the actor's GPUs.
+                    self.actor.offload_weight_and_optimizer().wait()
+                checkpoint.save_worker(self.critic, "critic")
 
-        async_workers = []
-        # actor
-        actor_save_path = os.path.join(base_output_dir, "actor")
-        actor_handle = self.actor.save_checkpoint(
-            actor_save_path, self.global_steps, is_temporary=is_temporary
-        )
-        if self._checkpoint_manager.wait_for_save(self.actor, actor_handle):
-            async_workers.append(self.actor)
-
-        # critic
-        if self.critic:
-            critic_save_path = os.path.join(base_output_dir, "critic")
-            critic_handle = self.critic.save_checkpoint(
-                critic_save_path, self.global_steps, is_temporary=is_temporary
+            data_dir = os.path.join(checkpoint_dir, "data")
+            os.makedirs(data_dir, exist_ok=True)
+            torch.save(
+                self.train_dataloader.state_dict(), os.path.join(data_dir, "data.pt")
             )
-            if self._checkpoint_manager.wait_for_save(self.critic, critic_handle):
-                async_workers.append(self.critic)
-
-        # data
-        data_save_path = os.path.join(base_output_dir, "data")
-        local_mkdir_safe(data_save_path)
-        dataloader_local_path = os.path.join(data_save_path, "data.pt")
-        dataloader_tmp_path = f"{dataloader_local_path}.tmp"
-        dataloader_state_dict = self.train_dataloader.state_dict()
-        # Publish atomically so an interrupted save cannot leave a truncated
-        # data.pt behind, which auto resume reads as a complete checkpoint.
-        try:
-            torch.save(dataloader_state_dict, dataloader_tmp_path)
-        except BaseException:
-            if os.path.exists(dataloader_tmp_path):
-                os.remove(dataloader_tmp_path)
-            raise
-
-        self._checkpoint_manager.register_save(
-            checkpoints_dir=os.path.dirname(base_output_dir),
-            step=self.global_steps,
-            is_temporary=is_temporary,
-            async_workers=async_workers,
-            on_complete=lambda tmp=dataloader_tmp_path, final=dataloader_local_path: (
-                os.replace(tmp, final)
-            ),
-            checkpoint_dir=base_output_dir,
-            is_complete_fn=self._is_complete_checkpoint,
-        )
 
     def _set_max_steps(self):
         self.num_steps_per_epoch = len(self.train_dataloader)

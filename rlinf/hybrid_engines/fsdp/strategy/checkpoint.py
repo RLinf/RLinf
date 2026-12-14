@@ -87,7 +87,7 @@ def atomic_torch_save(
 class FSDPAsyncStagingPool:
     """Reusable CPU staging buffers for FSDP asynchronous checkpoint saving.
 
-    Callers must invoke ``finalize_async_checkpoint(blocking=True)`` before
+    Callers must invoke ``wait_checkpoint()`` before
     staging a new checkpoint so cached buffers are never overwritten while a
     background write is still reading them.
     """
@@ -531,10 +531,9 @@ class CheckpointWriter:
         self, model: torch.nn.Module, path: str, npu_save: Callable[[Any, str], None]
     ) -> None:
         """Gather full weights and publish an independent CPU export on rank zero."""
-        # FSDP1's offload context frees the gathered storage on exit even on CPU.
-        on_cpu = isinstance(model, FSDP) and all(
-            p.device.type == "cpu" for p in model.parameters()
-        )
+        # FSDP1 can keep shards on the host while unsharding on an accelerator.
+        # Only CPU execution must avoid offloading the gathered storage to itself.
+        on_cpu = isinstance(model, FSDP) and model.compute_device.type == "cpu"
         state = get_model_state_dict(
             model,
             options=StateDictOptions(full_state_dict=True, cpu_offload=not on_cpu),

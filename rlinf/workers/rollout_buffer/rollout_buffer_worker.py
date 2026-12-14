@@ -31,7 +31,6 @@ from rlinf.data.schema.reasoning_results import (
 )
 from rlinf.scheduler import Channel, Worker
 from rlinf.utils.down_sampling import rewards_all_equal
-from rlinf.utils.runner_utils import local_mkdir_safe
 from rlinf.workers.rollout.session_server.payload import payload_channel_for
 
 
@@ -464,10 +463,8 @@ class RolloutBufferWorker(Worker):
     finished `DynamicRolloutResult` passes through here on its way to the
     actor; with the session server only the group metadata travels here,
     the payload waits in its channel, and the release puts a
-    `GroupDelivery` pointing at it on the actor's channel. The dataloader, the admission
-    capacity and the buffer state live in this worker, so a checkpoint
-    counts as complete only after its `data/data.pt` (written last)
-    exists.
+    `GroupDelivery` pointing at it on the actor's channel. This worker owns
+    the live dataloader and saves its position in `data/data.pt`.
     """
 
     def __init__(self, cfg: DictConfig, train_dataset: Dataset):
@@ -733,12 +730,8 @@ class RolloutBufferWorker(Worker):
     async def get_metrics(self) -> dict:
         return self.buffer.get_step_metrics()
 
-    async def save_checkpoint(self, path: str, publish: bool = True):
-        """Write the dataloader state to `path/data.pt` atomically.
-
-        When ``publish`` is False, writes only ``data.pt.tmp`` so an async
-        actor checkpoint can publish ``data.pt`` once its weights land on disk.
-        """
+    async def save_checkpoint(self, path: str) -> None:
+        """Write the dataloader state to ``path/data.pt``."""
         if self._pending_fetch is not None:
             await self._pending_fetch
         state_dict = self.buffer.dataloader.state_dict()
@@ -763,17 +756,8 @@ class RolloutBufferWorker(Worker):
             f"will skip {skipped} prompts that were issued ahead of the "
             f"resume point."
         )
-        local_mkdir_safe(path)
-        local_path = os.path.join(path, "data.pt")
-        tmp_path = f"{local_path}.tmp"
-        try:
-            torch.save(state_dict, tmp_path)
-            if publish:
-                os.replace(tmp_path, local_path)
-        except BaseException:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-            raise
+        os.makedirs(path, exist_ok=True)
+        torch.save(state_dict, os.path.join(path, "data.pt"))
 
     async def load_checkpoint(self, path: str, start_step: int):
         """Load the dataloader state; `start_step` is accepted for the

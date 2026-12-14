@@ -955,8 +955,8 @@ def test_update_spans_evaluate_at_each_boundary_and_sum_their_times(monkeypatch)
     runner = object.__new__(SuperMimicRunner)
     runner._checkpoint_manager = CheckpointManager()
     runner.global_step, runner.max_steps = 8, 100
-    runner.cfg = SimpleNamespace(
-        runner=SimpleNamespace(val_check_interval=10, save_interval=-1)
+    runner.cfg = OmegaConf.create(
+        {"runner": {"val_check_interval": 10, "save_interval": -1}}
     )
     calls = []
     runner.actor = SimpleNamespace(

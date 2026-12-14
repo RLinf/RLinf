@@ -298,56 +298,21 @@ class AsyncAgentRunner(AgentRunner):
                 metrics_list.append(record["metrics"])
         return aggregate_agent_metrics(metrics_list)
 
-    def _save_checkpoint(self, is_temporary: bool = False):
-        """Save the actor first and the buffer worker's dataloader last.
-
-        `data/data.pt` written by the buffer worker is the completeness
-        marker auto resume checks for, so it must exist only after the
-        actor checkpoint has landed.
-        """
-        base_output_dir = os.path.join(
+    def _save_checkpoint(self, is_temporary: bool = False) -> None:
+        """Save the actor and the rollout buffer's live dataloader."""
+        checkpoint_dir = os.path.join(
             self.cfg.runner.output_dir,
             self.cfg.runner.experiment_name,
-            f"checkpoints/global_step_{self.global_steps}",
+            "checkpoints",
+            f"global_step_{self.global_steps}",
         )
-        self._checkpoint_manager.prepare_save(
-            base_output_dir,
-            is_temporary=is_temporary,
-            invalidate_files=(os.path.join(base_output_dir, "data", "data.pt"),),
-        )
-
-        # actor
-        actor_save_path = os.path.join(base_output_dir, "actor")
-        actor_handle = self.actor.save_checkpoint(
-            actor_save_path, self.global_steps, is_temporary=is_temporary
-        )
-        is_async = self._checkpoint_manager.wait_for_save(self.actor, actor_handle)
-
-        # data (dataloader state of the rollout buffer worker)
-        data_save_path = os.path.join(base_output_dir, "data")
-        self.rollout_buffer.save_checkpoint(data_save_path, publish=not is_async).wait()
-
-        on_complete = None
-        if is_async:
-            tmp_data_path = os.path.join(data_save_path, "data.pt.tmp")
-            final_data_path = os.path.join(data_save_path, "data.pt")
-
-            def _publish_data(
-                tmp: str = tmp_data_path, final: str = final_data_path
-            ) -> None:
-                os.replace(tmp, final)
-
-            on_complete = _publish_data
-
-        self._checkpoint_manager.register_save(
-            checkpoints_dir=os.path.dirname(base_output_dir),
-            step=self.global_steps,
-            is_temporary=is_temporary,
-            async_workers=[self.actor] if is_async else (),
-            on_complete=on_complete,
-            checkpoint_dir=base_output_dir,
-            is_complete_fn=self._is_complete_checkpoint,
-        )
+        with self._checkpoint_manager.begin_save(
+            checkpoint_dir, self.global_steps, is_temporary=is_temporary
+        ) as checkpoint:
+            checkpoint.save_worker(self.actor, "actor")
+            self.rollout_buffer.save_checkpoint(
+                os.path.join(checkpoint_dir, "data")
+            ).wait()
 
     def _load_buffer_checkpoint(self):
         """Hand the resume directory to the buffer worker.

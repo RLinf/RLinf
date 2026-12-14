@@ -51,7 +51,7 @@ from rlinf.utils.metric_utils import (
     compute_rollout_metrics,
     compute_staleness_metrics,
 )
-from rlinf.utils.runner_utils import CheckpointManager
+from rlinf.utils.runner_utils import CheckpointManager, checkpoint_resume_step
 from rlinf.utils.torch_functionals import batch_pad_to_fixed_len
 from rlinf.utils.utils import masked_mean
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
@@ -916,7 +916,7 @@ class _StubRunner(ReasoningRunner):
 
 class _ImmediateHandle:
     def wait(self):
-        return None
+        return [False]
 
 
 class _Actor:
@@ -997,6 +997,15 @@ def test_auto_resume_selects_the_newest_complete_checkpoint(
     assert _resolve_auto_resume(tmp_path) == expected
 
 
+def test_auto_resume_skips_pending_step_with_dataloader_state(tmp_path):
+    root = tmp_path / "checkpoints"
+    previous = _write_checkpoint(root, 40, complete=True)
+    pending = _write_checkpoint(root, 80, complete=True)
+    (pending / ".in_progress").touch()
+
+    assert _resolve_auto_resume(tmp_path) == str(previous)
+
+
 def test_checkpoint_requires_the_critic_only_when_configured(tmp_path):
     checkpoints_dir = tmp_path / "checkpoints"
     checkpoints_dir.mkdir()
@@ -1006,43 +1015,36 @@ def test_checkpoint_requires_the_critic_only_when_configured(tmp_path):
     assert not _StubRunner(critic=object())._is_complete_checkpoint(str(checkpoint))
 
 
-def test_dataloader_state_is_published_atomically(tmp_path, monkeypatch):
+def test_checkpoint_saves_dataloader_state(tmp_path):
     runner = _saving_runner(tmp_path)
-    written_paths = []
-
-    def save(_state, path):
-        written_paths.append(path)
-        Path(path).write_bytes(b"complete")
-
-    monkeypatch.setattr("rlinf.runners.reasoning_runner.torch.save", save)
-
-    ReasoningRunner._save_checkpoint(runner)
+    runner._save_checkpoint()
 
     checkpoint = tmp_path / "experiment" / "checkpoints" / "global_step_8"
-    final_path = checkpoint / "data" / "data.pt"
-    assert written_paths == [f"{final_path}.tmp"]
-    assert final_path.read_bytes() == b"complete"
-    assert not Path(f"{final_path}.tmp").exists()
+    state = torch.load(checkpoint / "data" / "data.pt", weights_only=True)
+    assert state == runner.train_dataloader.state_dict()
     assert runner._is_complete_checkpoint(str(checkpoint))
 
 
-def test_interrupted_dataloader_save_does_not_publish_completion(tmp_path, monkeypatch):
+def test_interrupted_dataloader_save_blocks_resume(tmp_path, monkeypatch):
     runner = _saving_runner(tmp_path)
+    log_path = tmp_path / "experiment"
+    previous = _write_checkpoint(log_path / "checkpoints", 7, complete=True)
 
     def interrupted_save(_state, path):
         Path(path).write_bytes(b"partial")
         raise RuntimeError("interrupted")
 
-    monkeypatch.setattr("rlinf.runners.reasoning_runner.torch.save", interrupted_save)
+    monkeypatch.setattr("torch.save", interrupted_save)
 
     with pytest.raises(RuntimeError, match="interrupted"):
-        ReasoningRunner._save_checkpoint(runner)
+        runner._save_checkpoint()
 
-    checkpoint = tmp_path / "experiment" / "checkpoints" / "global_step_8"
-    final_path = checkpoint / "data" / "data.pt"
-    assert not final_path.exists()
-    assert not Path(f"{final_path}.tmp").exists()
-    assert not runner._is_complete_checkpoint(str(checkpoint))
+    checkpoint = log_path / "checkpoints" / "global_step_8"
+    assert (checkpoint / "data" / "data.pt").read_bytes() == b"partial"
+    assert (checkpoint / ".in_progress").is_file()
+    assert _resolve_auto_resume(log_path) == str(previous)
+    with pytest.raises(RuntimeError, match="incomplete"):
+        checkpoint_resume_step(str(checkpoint))
 
 
 _REDIRECTED_ENTRYPOINT = textwrap.dedent(

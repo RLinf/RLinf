@@ -1197,7 +1197,7 @@ class MegatronWorker(MegatronModelManager, Worker):
             self.log_info(
                 f"[ElasticMegatron-Info] start resharing with new_parallel_strategy = {new_parallel_strategy}"
             )
-        self.finalize_async_checkpoint(blocking=True)
+        self.wait_checkpoint()
         training_states, _ = self.trainer_resharding_func(
             new_parallel_strategy=new_parallel_strategy
         )
