@@ -197,7 +197,7 @@ DreamZero 监督微调
 
          .. code-block:: bash
 
-            bash examples/sft/run_vla_sft.sh libero_sft_dreamzero_5b
+            rlinf train libero_sft_dreamzero_5b
 
          在 8 张 A800 GPU 上训练 LIBERO（PyTorch 2.13.0、CUDA 12.9），完成编译与缓存预热后，稳态 ``time/step`` 从 1.73 秒降至 1.23 秒（约 1.4 倍加速）。
 
@@ -210,18 +210,18 @@ DreamZero 监督微调
               - 作用与用法
             * - ``actor.model.checkpoint_every_n_blocks``
               - ``1``
-              - 启用梯度检查点后，设为 ``2`` 会每隔一个 transformer block 做一次检查点，用更多显存换取更快的反向传播；显存不足时改回 ``1``。
+              - 启用 gradient checkpointing 后，设为 ``2`` 会每隔一个 transformer block 做一次 checkpoint，用更多显存换取更快的反向传播；显存不足时改回 ``1``。
             * - ``actor.model.sft_prompt_cache_size``
               - ``0``
-              - 每个训练 rank 在 CPU 内存中缓存冻结 T5 文本特征的条数（64 条约占 256 MiB）。所有 rank 缓存预热后能加快重复 prompt 的数据集训练；prompt 很少重复时保持 ``0``。
+              - 每个 rank 在 CPU 内存中缓存的冻结 T5 prompt embedding 条数（64 条约占 256 MiB）。所有 rank 缓存预热后可加快重复 prompt 的训练；prompt 很少重复时保持 ``0``。
             * - ``actor.model.sft_skip_unused_condition_vae``
               - ``false``
               - WAN2.2 模型配置 ``concat_first_frame_latent: false`` 时，SFT 阶段跳过未使用的首帧条件 VAE 编码，CLIP 与训练视频编码保持不变。
             * - ``actor.optim.fused_adamw``
               - ``false``
-              - 在 CUDA FSDP2 上启用 PyTorch 原生 fused AdamW（须将 ``actor.fsdp_config.cpu_offload`` 与 ``actor.optim.use_fp32_master_params`` 保持为 ``false``\ ）。默认的 ``install.sh`` CUDA 环境（PyTorch 2.11.0）支持 fused AdamW；如果自定义或旧版 PyTorch 不支持对 FSDP2 分片参数使用 fused AdamW，启动时会报错，改回 ``false`` 即可。
+              - 在 CUDA FSDP2 上启用 PyTorch 原生 fused AdamW（须关闭 ``cpu_offload``、``use_fp32_master_params`` 与 ``streamed_adamw``\ ）。默认的 ``rlinf install`` CUDA 环境（PyTorch 2.11.0）支持 fused AdamW；若旧版或自定义 PyTorch 不支持 FSDP2 分片参数的 fused AdamW，启动时会报错，保持关闭即可。
 
-         使用 ``runner.resume_dir`` 续训会沿用 checkpoint 中保存的优化器配置。需要从已有权重重新开始并启用 fused AdamW 时，将 ``actor.model.model_path`` 设为 checkpoint 目录，同时保持 ``runner.resume_dir`` 为空。
+         使用 ``runner.resume_dir`` 续训会沿用 checkpoint 中保存的 optimizer 配置。需要从已有权重重新开始并启用 fused AdamW 时，将 ``actor.model.model_path`` 设为 checkpoint 目录，同时保持 ``runner.resume_dir`` 为空。
 
    .. tab-item:: 华为昇腾 CANN
       :sync: ascend

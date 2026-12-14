@@ -2772,6 +2772,7 @@ def _make_fsdp_optimizer_manager(
     *,
     fused_adamw: object,
     use_fp32_master_params: bool = False,
+    streamed_adamw: bool = False,
     cpu_offload: bool = False,
     sharding_strategy: str = "full_shard",
     optimizer: str = "adamw",
@@ -2789,6 +2790,7 @@ def _make_fsdp_optimizer_manager(
                 "adam_eps": 1e-8,
                 "weight_decay": 0.0,
                 "use_fp32_master_params": use_fp32_master_params,
+                "streamed_adamw": streamed_adamw,
                 "fused_adamw": fused_adamw,
             },
             "fsdp_config": {
@@ -2834,6 +2836,11 @@ def test_validate_fsdp_cfg_fused_adamw():
             "optim.fused_adamw does not support use_fp32_master_params=true",
         ),
         (
+            {"fused_adamw": True, "streamed_adamw": True},
+            None,
+            "optim.fused_adamw does not support optim.streamed_adamw=true",
+        ),
+        (
             {"fused_adamw": True},
             {"cpu_offload": True},
             "optim.fused_adamw does not support fsdp_config.cpu_offload=true",
@@ -2864,10 +2871,18 @@ def test_fused_adamw_accepts_cuda_fsdp2_and_passes_fused_flag(
     seen: dict[str, object] = {}
 
     def fake_build_adamw(
-        params, *, eps, weight_decay, use_fp32_master_params=False, fused=False
+        params,
+        *,
+        eps,
+        weight_decay,
+        use_fp32_master_params=False,
+        streamed_adamw=False,
+        streamed_adamw_chunk_bytes=None,
+        fused=False,
     ):
         seen["fused"] = fused
         seen["use_fp32_master_params"] = use_fp32_master_params
+        seen["streamed_adamw"] = streamed_adamw
         opt = torch.optim.AdamW(params, eps=eps, weight_decay=weight_decay)
         for group in opt.param_groups:
             group["fused"] = fused
@@ -2877,7 +2892,11 @@ def test_fused_adamw_accepts_cuda_fsdp2_and_passes_fused_flag(
     manager = _make_fsdp_optimizer_manager(fused_adamw=True)
     optimizer = manager.build_optimizer(model)
 
-    assert seen == {"fused": True, "use_fp32_master_params": False}
+    assert seen == {
+        "fused": True,
+        "use_fp32_master_params": False,
+        "streamed_adamw": False,
+    }
     assert all(group.get("fused") for group in optimizer.param_groups)
 
 
@@ -2887,6 +2906,7 @@ def test_fused_adamw_accepts_cuda_fsdp2_and_passes_fused_flag(
         ("non_cuda", "device_type='cpu'"),
         ("not_fsdp2", "expected FSDPModule, got Linear"),
         ("fp32_master", "use_fp32_master_params=True"),
+        ("streamed_adamw", "streamed_adamw=True"),
         ("cpu_offload", "cpu_offload=True"),
         ("scalar_param", "scalar (0-d) parameters present"),
     ],
@@ -2917,6 +2937,7 @@ def test_fused_adamw_rejects_failing_prerequisites_with_specific_reasons(
     manager = _make_fsdp_optimizer_manager(
         fused_adamw=True,
         use_fp32_master_params=(case == "fp32_master"),
+        streamed_adamw=(case == "streamed_adamw"),
         cpu_offload=(case == "cpu_offload"),
     )
 
@@ -2970,7 +2991,14 @@ def test_no_shard_auto_fused_adamw_disabled_when_cpu_offload_enabled(
     seen: dict[str, object] = {}
 
     def fake_build_adamw(
-        params, *, eps, weight_decay, use_fp32_master_params=False, fused=False
+        params,
+        *,
+        eps,
+        weight_decay,
+        use_fp32_master_params=False,
+        streamed_adamw=False,
+        streamed_adamw_chunk_bytes=None,
+        fused=False,
     ):
         seen["fused"] = fused
         return torch.optim.AdamW(params, eps=eps, weight_decay=weight_decay)
@@ -3018,6 +3046,9 @@ def test_muon_fused_adamw_verifies_sub_optimizer_and_rejects_empty_adamw(
     from rlinf.hybrid_engines.fsdp import muon as muon_mod
     from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer
 
+    model_with_bias = _make_fsdp2_model(bias=True)
+    model_no_bias = _make_fsdp2_model(bias=False)
+
     monkeypatch.setattr(Worker, "torch_device_type", "cuda", raising=False)
     monkeypatch.setattr(
         Worker,
@@ -3027,7 +3058,6 @@ def test_muon_fused_adamw_verifies_sub_optimizer_and_rejects_empty_adamw(
     )
 
     # 1. Mixed 2D + 1D parameters route bias to AdamW with fused=True.
-    model_with_bias = _make_fsdp2_model(bias=True)
     seen: dict[str, object] = {}
 
     def fake_build_adamw(
@@ -3057,7 +3087,6 @@ def test_muon_fused_adamw_verifies_sub_optimizer_and_rejects_empty_adamw(
 
     # 3. If all trainable parameters are 2D (no AdamW sub-optimizer), do not
     # vacuously accept fused_adamw=True.
-    model_no_bias = _make_fsdp2_model(bias=False)
     monkeypatch.setattr(muon_mod, "build_adamw", fake_build_adamw)
     with pytest.raises(ValueError, match="requires at least one AdamW parameter group"):
         manager.build_optimizer(model_no_bias)

@@ -199,7 +199,7 @@ Reference SFT configs under ``examples/sft/config/``:
 
          .. code-block:: bash
 
-            bash examples/sft/run_vla_sft.sh libero_sft_dreamzero_5b
+            rlinf train libero_sft_dreamzero_5b
 
          For LIBERO on 8× A800 GPUs (PyTorch 2.13.0, CUDA 12.9), steady-state ``time/step`` (after compilation and cache warmup) drops from 1.73 s to 1.23 s (~1.4× speedup).
 
@@ -221,7 +221,7 @@ Reference SFT configs under ``examples/sft/config/``:
               - When the WAN2.2 model sets ``concat_first_frame_latent: false``, skips the unused first-frame condition VAE pass during SFT while keeping CLIP and video encoding active.
             * - ``actor.optim.fused_adamw``
               - ``false``
-              - Uses PyTorch fused AdamW on CUDA FSDP2 (keep ``actor.fsdp_config.cpu_offload`` and ``actor.optim.use_fp32_master_params`` set to ``false``). Supported by the default ``install.sh`` CUDA environment (PyTorch 2.11.0); older or custom PyTorch builds without fused DTensor AdamW support raise an error at startup, in which case keep ``false``.
+              - Uses PyTorch fused AdamW on CUDA FSDP2 (keep ``cpu_offload``, ``use_fp32_master_params``, and ``streamed_adamw`` disabled). Supported by the default ``rlinf install`` CUDA environment (PyTorch 2.11.0); older or custom PyTorch builds without fused DTensor AdamW support raise an error at startup, in which case leave it disabled.
 
          When resuming with ``runner.resume_dir``, RLinf restores the saved optimizer settings from the checkpoint. To start a fresh fused-AdamW optimizer from existing weights, set ``actor.model.model_path`` to the checkpoint directory and leave ``runner.resume_dir`` unset.
 
