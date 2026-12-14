@@ -2,9 +2,16 @@ name: Agent/Reason End-to-End Tests
 
 on:
   workflow_call:
+    inputs:
+      filters:
+        description: "JSON object of active target filter flags"
+        required: false
+        type: string
+        default: '{"all":"true"}'
 
 jobs:
   reason-qwen-grpo-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).fsdp == 'true' || fromJSON(inputs.filters).vllm == 'true' || fromJSON(inputs.filters).reasoning == 'true' || fromJSON(inputs.filters).session_unit == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -104,6 +111,7 @@ jobs:
 
 
   agentlightning-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).agent_common == 'true' || fromJSON(inputs.filters).agentlightning == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -147,6 +155,7 @@ jobs:
 
 
   reason-qwen-algorithms-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).reasoning == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -190,6 +199,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   rstar2-qwen-grpo-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).agent_common == 'true' || fromJSON(inputs.filters).rstar2 == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -282,6 +292,7 @@ jobs:
           rm -rf code-judge/
 
   searchr1-qwen-grpo-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).fsdp == 'true' || fromJSON(inputs.filters).agent_common == 'true' || fromJSON(inputs.filters).searchr1 == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -295,17 +306,6 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
           python3 -m rlinf.cli install agentic
-
-      - name: Test Megatron actor scoring
-        timeout-minutes: 10
-        env:
-          CUDA_VISIBLE_DEVICES: ""
-        run: |
-          export PYTHONPATH="$(pwd):${PYTHONPATH:-}"
-          source .venv/bin/activate
-          python -c "import megatron.training; import torch.distributed as dist; assert dist.is_gloo_available()"
-          python -m pytest -q tests/unit_tests/test_ma_megatron_actor.py
-          python -m pytest -q tests/unit_tests/test_utils.py -k "valid_token_scaling or critic_packing"
 
       - name: Train with SGLang Megatron Collocated mode
         timeout-minutes: 20
@@ -343,6 +343,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   wideseek-r1-qwen-grpo-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).agent_common == 'true' || fromJSON(inputs.filters).wideseek == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -391,6 +392,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   qwen-vl-grpo-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).fsdp == 'true' || fromJSON(inputs.filters).vllm == 'true' || fromJSON(inputs.filters).reasoning == 'true' || fromJSON(inputs.filters).vlm == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -458,6 +460,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   qwen3-vl-grpo-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).fsdp == 'true' || fromJSON(inputs.filters).reasoning == 'true' || fromJSON(inputs.filters).vlm == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -488,6 +491,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   qwen-moe-grpo-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).reasoning == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -588,6 +592,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   fusco-moe-qwen-grpo-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).reasoning == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -643,6 +648,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   megatron-bridge-grpo-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).reasoning == 'true' || fromJSON(inputs.filters).mbridge_unit == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -667,20 +673,37 @@ jobs:
         run: |
           source .venv/bin/activate
           export PYTHONPATH="$(pwd):$(pwd)/tests/unit_tests:${PYTHONPATH:-}"
-          python -c "import megatron.bridge, sglang; import torch.distributed as dist; assert dist.is_gloo_available()"
+          python -c "import megatron.bridge, megatron.training, sglang; import torch.distributed as dist; assert dist.is_gloo_available()"
           RLINF_CPU_TEST_XML_DIR="$(mktemp -d)"
           export RLINF_CPU_TEST_XML_DIR
           trap 'rm -rf "$RLINF_CPU_TEST_XML_DIR"' EXIT
-          for suite in test_ma_megatron_actor test_ckpt_convertor; do
-            python -m pytest "tests/unit_tests/${suite}.py" -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/${suite}.xml"
-          done
+          names=(test_ma_megatron_actor test_ckpt_convertor test_model_config test_sglang_sync)
+          pids=()
+          python -m pytest tests/unit_tests/test_ma_megatron_actor.py -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_ma_megatron_actor.xml" >"$RLINF_CPU_TEST_XML_DIR/test_ma_megatron_actor.log" 2>&1 &
+          pids+=($!)
+          python -m pytest tests/unit_tests/test_ckpt_convertor.py -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_ckpt_convertor.xml" >"$RLINF_CPU_TEST_XML_DIR/test_ckpt_convertor.log" 2>&1 &
+          pids+=($!)
           python -m pytest \
             tests/unit_tests/test_utils.py::TestMegatronModelConfig \
             tests/unit_tests/test_utils.py::test_valid_token_scaling_preserves_unsplit_gradient \
             tests/unit_tests/test_utils.py::test_critic_packing_preserves_values_loss_and_optimizer_update \
             tests/unit_tests/test_utils.py::test_critic_targets_are_fixed_real_length_rows \
-            -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_model_config.xml"
-          python -m pytest tests/unit_tests/test_weight_syncer.py::TestMegatronSGLangWeightSync -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_sglang_sync.xml"
+            -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_model_config.xml" >"$RLINF_CPU_TEST_XML_DIR/test_model_config.log" 2>&1 &
+          pids+=($!)
+          python -m pytest tests/unit_tests/test_weight_syncer.py::TestMegatronSGLangWeightSync -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_sglang_sync.xml" >"$RLINF_CPU_TEST_XML_DIR/test_sglang_sync.log" 2>&1 &
+          pids+=($!)
+          failed=0
+          for i in "${!names[@]}"; do
+            name="${names[$i]}"
+            rc=0
+            wait "${pids[$i]}" || rc=$?
+            echo "=== ${name} (exit=${rc}) ==="
+            cat "$RLINF_CPU_TEST_XML_DIR/${name}.log"
+            if [ "$rc" -ne 0 ]; then
+              failed=1
+            fi
+          done
+          [ "$failed" -eq 0 ] || exit 1
           python - <<'PYTHON'
           import os
           from pathlib import Path

@@ -124,6 +124,7 @@ class AcceleratorType(str, Enum):
     KUNLUN_XPU = "KUNLUN_XPU"
     BIREN_GPU = "BIREN_GPU"
     METAX_GPU = "METAX_GPU"
+    ILUVATAR_GPU = "ILUVATAR_GPU"
 
 
 class AcceleratorManager:
@@ -396,6 +397,7 @@ class AcceleratorUtil:
         AcceleratorType.KUNLUN_XPU,
         AcceleratorType.BIREN_GPU,
         AcceleratorType.METAX_GPU,
+        AcceleratorType.ILUVATAR_GPU,
     ]
 
     @staticmethod

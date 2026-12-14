@@ -26,7 +26,9 @@
 1. 实现加速卡管理器
 -------------------
 
-RLinf 将所有厂商相关的加速卡逻辑收敛在 ``rlinf/scheduler/hardware/accelerators/`` 下。worker 代码统一调用 ``self.torch_platform``\ （在非 worker 代码中使用 ``Worker.torch_platform``），替代直接调用 ``torch.cuda``。worker 启动时，``Worker._env_setup_before_init()`` 会通过 ``AcceleratorUtil.get_torch_platform()`` 和 ``AcceleratorUtil.get_device_type()`` 解析已注册后端，并调用 ``setup_worker_torch()``，从而让 FSDP、Megatron 与 rollout worker 在 NVIDIA、AMD、Ascend、MUSA、Kunlun、Biren、MetaX 与 Intel 后端上保持一致。
+RLinf 将所有厂商相关的加速卡逻辑收敛在 ``rlinf/scheduler/hardware/accelerators/`` 下。worker 代码统一调用 ``self.torch_platform``\ （在非 worker 代码中使用 ``Worker.torch_platform``），替代直接调用 ``torch.cuda``。
+
+worker 启动时，已注册的后端通过 ``AcceleratorUtil.get_torch_platform()`` 和 ``AcceleratorUtil.get_device_type()`` 解析平台与设备类型，并调用 ``setup_worker_torch()``，从而让 FSDP、Megatron 与 rollout worker 在 NVIDIA、AMD、Ascend、MUSA、Kunlun、Biren、MetaX、Intel 与 Iluvatar 后端上保持一致。
 
 新建后端模块（例如 ``rlinf/scheduler/hardware/accelerators/example_accel.py``），实现对应的 ``ProfileConfig`` 子类与 ``AcceleratorManager`` 子类。厂商运行库必须在方法内部延迟导入，确保 CPU 机器及其他平台导入模块时不报错：
 
@@ -191,7 +193,7 @@ RLinf 将所有厂商相关的加速卡逻辑收敛在 ``rlinf/scheduler/hardwar
 
 .. code-block:: bash
 
-   SUPPORTED_PLATFORMS=("nvidia" "amd" "ascend" "musa" "kunlun" "biren" "metax" "example")
+   SUPPORTED_PLATFORMS=("nvidia" "amd" "ascend" "musa" "kunlun" "biren" "metax" "iluvatar" "example")
 
    configure_example() {
        configure_vendor_torch_platform example "is this an Example runtime container?"
