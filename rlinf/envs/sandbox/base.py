@@ -17,7 +17,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
+import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -214,6 +217,16 @@ class ProcessGroupMixin:
             pass
 
     @staticmethod
+    async def terminate_process(proc: asyncio.subprocess.Process | None) -> None:
+        """Kill and reap an asyncio subprocess if still running (idempotent)."""
+        if proc is None or proc.returncode is not None:
+            return
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        with contextlib.suppress(ProcessLookupError):
+            await proc.wait()
+
+    @staticmethod
     async def run_subprocess_exec(
         argv: Sequence[str],
         *,
@@ -273,6 +286,27 @@ class Sandbox(ABC):
         "LC_ALL",
         "TERM",
     )
+    SAFE_ENV_KEY_RE: ClassVar[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+    @staticmethod
+    def validate_rel_path(rel_path: str, *, context: str) -> str:
+        """Reject absolute or parent-traversal relative paths for remote/guest I/O."""
+        p = Path(rel_path)
+        if p.is_absolute() or ".." in p.parts:
+            raise ValueError(f"Path {rel_path!r} escapes {context}.")
+        return rel_path
+
+    @classmethod
+    def format_shell_env_exports(cls, env: Mapping[str, str] | None) -> str:
+        """Format validated ``export KEY=VAL`` statements for POSIX shells."""
+        if not env:
+            return ""
+        parts: list[str] = []
+        for k, v in env.items():
+            if not cls.SAFE_ENV_KEY_RE.match(k):
+                raise ValueError(f"Invalid environment variable name: {k!r}.")
+            parts.append(f"export {k}={shlex.quote(str(v))}")
+        return "; ".join(parts)
 
     def __init__(
         self,

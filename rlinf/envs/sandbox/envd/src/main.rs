@@ -20,10 +20,11 @@
 //! images.
 
 use std::env;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::io::FromRawFd;
+use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -39,6 +40,19 @@ const OP_FS_GET: u8 = 0x04;
 const OP_RESET: u8 = 0x05;
 const OP_SHUTDOWN: u8 = 0x06;
 const OP_TUNNEL: u8 = 0x07;
+const OP_WAKEUP: u8 = 0x08;
+
+const AF_VSOCK: i32 = 40;
+const SOCK_STREAM: i32 = 1;
+const SOCK_CLOEXEC: i32 = 0x80000;
+const VMADDR_CID_ANY: u32 = 0xFFFF_FFFF;
+const CLOCK_REALTIME: i32 = 0;
+const F_GETFD: i32 = 1;
+const F_SETFD: i32 = 2;
+const FD_CLOEXEC: i32 = 1;
+const F_GETFL: i32 = 3;
+const F_SETFL: i32 = 4;
+const O_NONBLOCK: i32 = 0x800;
 
 const STATUS_OK: u8 = 0x00;
 const STATUS_ERR: u8 = 0x01;
@@ -55,11 +69,35 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 // PID-1 zombie reaping (`waitpid(-1)`) cannot steal its exit status.
 static EXEC_LOCK: RwLock<()> = RwLock::new(());
 
+#[repr(C)]
+struct SockaddrVm {
+    svm_family: u16,
+    svm_reserved1: u16,
+    svm_port: u32,
+    svm_cid: u32,
+    svm_flags: u8,
+    svm_zero: [u8; 3],
+}
+
+#[repr(C)]
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
 extern "C" {
     fn setsid() -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+    fn bind(sockfd: i32, addr: *const SockaddrVm, addrlen: u32) -> i32;
+    fn listen(sockfd: i32, backlog: i32) -> i32;
+    fn accept(sockfd: i32, addr: *mut SockaddrVm, addrlen: *mut u32) -> i32;
+    fn close(fd: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn clock_settime(clk_id: i32, tp: *const Timespec) -> i32;
+    fn getpid() -> i32;
 }
 
 extern "C" fn handle_sigterm(_sig: i32) {
@@ -109,7 +147,25 @@ fn read_bytes<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> io::Result<&'a 
     Ok(slice)
 }
 
-fn send_frame(stream: &mut UnixStream, body: &[u8]) -> io::Result<()> {
+fn read_u64_le(buf: &[u8], pos: &mut usize) -> io::Result<u64> {
+    if *pos + 8 > buf.len() {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated u64"));
+    }
+    let val = u64::from_le_bytes([
+        buf[*pos],
+        buf[*pos + 1],
+        buf[*pos + 2],
+        buf[*pos + 3],
+        buf[*pos + 4],
+        buf[*pos + 5],
+        buf[*pos + 6],
+        buf[*pos + 7],
+    ]);
+    *pos += 8;
+    Ok(val)
+}
+
+fn send_frame<S: Write>(stream: &mut S, body: &[u8]) -> io::Result<()> {
     let len_bytes = (body.len() as u32).to_le_bytes();
     stream.write_all(&len_bytes)?;
     stream.write_all(body)?;
@@ -498,7 +554,53 @@ fn handle_tunnel(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn handle_connection(mut stream: UnixStream, workspace_root: PathBuf) {
+/// Post-snapshot restore hook: sync wall clock, mix fresh entropy, reap zombies.
+fn handle_wakeup(payload: &[u8]) -> Vec<u8> {
+    let mut pos = 0usize;
+    let unix_epoch_ms = match read_u64_le(payload, &mut pos) {
+        Ok(v) => v,
+        Err(e) => return encode_err(&e.to_string()),
+    };
+    let entropy_len = match read_u32_le(payload, &mut pos) {
+        Ok(v) => v as usize,
+        Err(e) => return encode_err(&e.to_string()),
+    };
+    let entropy = match read_bytes(payload, &mut pos, entropy_len) {
+        Ok(b) => b,
+        Err(e) => return encode_err(&e.to_string()),
+    };
+
+    let mut clock_synced = 0u8;
+    if unix_epoch_ms > 0 {
+        let ts = Timespec {
+            tv_sec: (unix_epoch_ms / 1000) as i64,
+            tv_nsec: ((unix_epoch_ms % 1000) * 1_000_000) as i64,
+        };
+        if unsafe { clock_settime(CLOCK_REALTIME, &ts as *const Timespec) } == 0 {
+            clock_synced = 1;
+        }
+    }
+
+    let mut entropy_mixed = 0u8;
+    if !entropy.is_empty() {
+        if let Ok(mut f) = OpenOptions::new().write(true).open("/dev/urandom") {
+            if f.write_all(entropy).is_ok() {
+                entropy_mixed = 1;
+            }
+        }
+    }
+
+    reap_zombies();
+    let pid = unsafe { getpid() } as u32;
+    let mut out = Vec::with_capacity(7);
+    out.push(STATUS_OK);
+    out.push(clock_synced);
+    out.push(entropy_mixed);
+    out.extend_from_slice(&pid.to_le_bytes());
+    out
+}
+
+fn handle_connection<S: Read + Write>(mut stream: S, workspace_root: PathBuf) {
     let mut len_buf = [0u8; 4];
     loop {
         if stream.read_exact(&mut len_buf).is_err() {
@@ -525,6 +627,7 @@ fn handle_connection(mut stream: UnixStream, workspace_root: PathBuf) {
             OP_FS_GET => handle_fs_get(payload, &workspace_root),
             OP_RESET => handle_reset(&workspace_root),
             OP_TUNNEL => handle_tunnel(payload),
+            OP_WAKEUP => handle_wakeup(payload),
             OP_SHUTDOWN => {
                 SHUTDOWN.store(true, Ordering::SeqCst);
                 let _ = send_frame(&mut stream, &[STATUS_OK]);
@@ -538,17 +641,129 @@ fn handle_connection(mut stream: UnixStream, workspace_root: PathBuf) {
     }
 }
 
+fn set_cloexec(fd: i32) {
+    unsafe {
+        let flags = fcntl(fd, F_GETFD);
+        if flags >= 0 {
+            fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+        }
+    }
+}
+
+fn clear_nonblock(fd: i32) {
+    unsafe {
+        let flags = fcntl(fd, F_GETFL);
+        if flags >= 0 {
+            fcntl(fd, F_SETFL, flags & !O_NONBLOCK);
+        }
+    }
+}
+
+fn serve_vsock(port: u32, workspace_root: PathBuf) {
+    let mut fd = unsafe { socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        fd = unsafe { socket(AF_VSOCK, SOCK_STREAM, 0) };
+        if fd >= 0 {
+            set_cloexec(fd);
+        }
+    }
+    if fd < 0 {
+        eprintln!(
+            "Failed to create AF_VSOCK socket: {}",
+            io::Error::last_os_error()
+        );
+        std::process::exit(1);
+    }
+    let addr = SockaddrVm {
+        svm_family: AF_VSOCK as u16,
+        svm_reserved1: 0,
+        svm_port: port,
+        svm_cid: VMADDR_CID_ANY,
+        svm_flags: 0,
+        svm_zero: [0u8; 3],
+    };
+    if unsafe {
+        bind(
+            fd,
+            &addr as *const SockaddrVm,
+            std::mem::size_of::<SockaddrVm>() as u32,
+        )
+    } < 0
+    {
+        eprintln!(
+            "Failed to bind AF_VSOCK port {port}: {}",
+            io::Error::last_os_error()
+        );
+        unsafe { close(fd) };
+        std::process::exit(1);
+    }
+    if unsafe { listen(fd, 64) } < 0 {
+        eprintln!(
+            "Failed to listen on AF_VSOCK port {port}: {}",
+            io::Error::last_os_error()
+        );
+        unsafe { close(fd) };
+        std::process::exit(1);
+    }
+    unsafe {
+        let flags = fcntl(fd, F_GETFL);
+        if flags >= 0 {
+            fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        }
+    }
+
+    while !SHUTDOWN.load(Ordering::SeqCst) {
+        reap_zombies();
+        let mut peer = SockaddrVm {
+            svm_family: 0,
+            svm_reserved1: 0,
+            svm_port: 0,
+            svm_cid: 0,
+            svm_flags: 0,
+            svm_zero: [0u8; 3],
+        };
+        let mut peer_len = std::mem::size_of::<SockaddrVm>() as u32;
+        let client_fd = unsafe { accept(fd, &mut peer as *mut SockaddrVm, &mut peer_len) };
+        if client_fd >= 0 {
+            set_cloexec(client_fd);
+            clear_nonblock(client_fd);
+            let stream = unsafe { File::from_raw_fd(client_fd) };
+            let ws = workspace_root.clone();
+            thread::spawn(move || handle_connection(stream, ws));
+        } else {
+            let err = io::Error::last_os_error();
+            match err.kind() {
+                io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => continue,
+                _ => break,
+            }
+        }
+    }
+    reap_zombies();
+    unsafe { close(fd) };
+}
+
 fn main() {
     unsafe {
         signal(SIGTERM, handle_sigterm);
     }
     let args: Vec<String> = env::args().collect();
     let mut uds_path: Option<String> = None;
+    let mut vsock_port: Option<u32> = None;
     let mut workspace = String::from("/workspace");
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--uds" && i + 1 < args.len() {
             uds_path = Some(args[i + 1].clone());
+            i += 2;
+        } else if args[i] == "--vsock" && i + 1 < args.len() {
+            match args[i + 1].parse::<u32>() {
+                Ok(p) if p > 0 => vsock_port = Some(p),
+                _ => {
+                    eprintln!("Invalid --vsock port: '{}'", args[i + 1]);
+                    std::process::exit(2);
+                }
+            }
             i += 2;
         } else if args[i] == "--workspace" && i + 1 < args.len() {
             workspace = args[i + 1].clone();
@@ -557,12 +772,20 @@ fn main() {
             i += 1;
         }
     }
-    let uds = uds_path.unwrap_or_else(|| {
-        eprintln!("Usage: rlinf-envd --uds <socket_path> [--workspace <dir>]");
-        std::process::exit(2);
-    });
     let workspace_root = PathBuf::from(&workspace);
     let _ = fs::create_dir_all(&workspace_root);
+
+    if let Some(port) = vsock_port {
+        serve_vsock(port, workspace_root);
+        return;
+    }
+
+    let uds = uds_path.unwrap_or_else(|| {
+        eprintln!(
+            "Usage: rlinf-envd (--uds <socket_path> | --vsock <port>) [--workspace <dir>]"
+        );
+        std::process::exit(2);
+    });
 
     let sock_path = Path::new(&uds);
     if sock_path.exists() {
@@ -587,6 +810,14 @@ fn main() {
             }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(5));
+            }
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                continue;
             }
             Err(_) => break,
         }

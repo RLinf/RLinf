@@ -27,25 +27,53 @@ from .base import (
 )
 from .bwrap import BwrapSandbox
 from .container import ContainerSandbox
+from .desktop import LiteDesktopSandbox, RedroidSandbox
 from .envd import EnvdClient
 from .nono import NonoSandbox
 from .registry import SandboxRegistry
+from .remote import AdbSandbox, CloudSandbox, K8sSandbox, RemoteSandbox
 from .venv import VenvSandbox
+from .vm import (
+    CrosvmSandbox,
+    FirecrackerSandbox,
+    QemuSandbox,
+    QMPClient,
+    SnapshotRef,
+    SnapshotStore,
+    UDSHttpClient,
+    VMSandboxBase,
+    VsockCIDAllocator,
+)
 
 __all__ = [
+    "AdbSandbox",
     "ArtifactRef",
     "BwrapSandbox",
+    "CloudSandbox",
     "CoWWorkspaceMixin",
     "ContainerSandbox",
+    "CrosvmSandbox",
     "EnvdClient",
     "ExecResult",
+    "FirecrackerSandbox",
     "IsolationLevel",
+    "K8sSandbox",
     "LeaseSpec",
+    "LiteDesktopSandbox",
     "LocalWorkspaceSandbox",
     "NonoSandbox",
     "ProcessGroupMixin",
+    "QMPClient",
+    "QemuSandbox",
+    "RedroidSandbox",
+    "RemoteSandbox",
     "Sandbox",
     "SandboxCapabilities",
     "SandboxRegistry",
+    "SnapshotRef",
+    "SnapshotStore",
+    "UDSHttpClient",
+    "VMSandboxBase",
     "VenvSandbox",
+    "VsockCIDAllocator",
 ]

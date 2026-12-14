@@ -76,7 +76,15 @@ class SandboxRegistry:
     def _ensure_loaded(cls) -> None:
         with cls._LOCK:
             if not cls._BUILTINS_LOADED:
-                from . import bwrap, container, nono, venv  # noqa: F401
+                from . import (  # noqa: F401
+                    bwrap,
+                    container,
+                    desktop,
+                    nono,
+                    remote,
+                    venv,
+                    vm,
+                )
 
                 cls._BUILTINS_LOADED = True
 
