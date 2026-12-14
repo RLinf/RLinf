@@ -5174,7 +5174,7 @@ def test_all_reduce_dict_emulates_avg_on_gloo(tmp_path):
 
 
 def test_activation_to_func_resolves_approx_gelu_and_openai_gelu():
-    from rlinf.config import activation_to_func, gelu_impl
+    from rlinf.config import activation_to_func, erf_gelu, gelu_impl
 
     x = torch.tensor([-1.5, 0.0, 1.5])
     approx_fn = activation_to_func("approx-gelu")
@@ -5186,6 +5186,10 @@ def test_activation_to_func_resolves_approx_gelu_and_openai_gelu():
     assert callable(openai_fn)
     torch.testing.assert_close(openai_fn(x), gelu_impl(x))
 
+    assert activation_to_func("approx-gelu", onnx_safe=True) is erf_gelu
+    with pytest.raises(ValueError, match="Unsupported activation"):
+        activation_to_func("unknown-act")
+
 
 def test_megatron_config_builders_raise_value_errors(monkeypatch):
     import dataclasses
@@ -5193,41 +5197,39 @@ def test_megatron_config_builders_raise_value_errors(monkeypatch):
 
     from rlinf.config import _build_model_parallel_config, build_transformer_config
 
-    if importlib.util.find_spec("megatron") is None:
+    @dataclasses.dataclass
+    class _FakeModelParallelConfig:
+        fp16: bool = False
+        bf16: bool = False
 
-        @dataclasses.dataclass
-        class _FakeModelParallelConfig:
-            fp16: bool = False
-            bf16: bool = False
+    @dataclasses.dataclass
+    class _FakeTransformerConfig:
+        num_layers: int = 1
 
-        @dataclasses.dataclass
-        class _FakeTransformerConfig:
-            num_layers: int = 1
-
-        megatron = types.ModuleType("megatron")
-        core = types.ModuleType("megatron.core")
-        mp_mod = types.ModuleType("megatron.core.model_parallel_config")
-        mp_mod.ModelParallelConfig = _FakeModelParallelConfig
-        tf_pkg = types.ModuleType("megatron.core.transformer")
-        tf_mod = types.ModuleType("megatron.core.transformer.transformer_config")
-        tf_mod.TransformerConfig = _FakeTransformerConfig
-        utils_mod = types.ModuleType("megatron.core.utils")
-        utils_mod.init_method_normal = lambda std: None
-        utils_mod.scaled_init_method_normal = lambda std, num_layers: None
-        training = types.ModuleType("megatron.training")
-        gv_mod = types.ModuleType("megatron.training.global_vars")
-        gv_mod.get_timers = lambda: None
-        for name, mod in (
-            ("megatron", megatron),
-            ("megatron.core", core),
-            ("megatron.core.model_parallel_config", mp_mod),
-            ("megatron.core.transformer", tf_pkg),
-            ("megatron.core.transformer.transformer_config", tf_mod),
-            ("megatron.core.utils", utils_mod),
-            ("megatron.training", training),
-            ("megatron.training.global_vars", gv_mod),
-        ):
-            monkeypatch.setitem(sys.modules, name, mod)
+    megatron = types.ModuleType("megatron")
+    core = types.ModuleType("megatron.core")
+    mp_mod = types.ModuleType("megatron.core.model_parallel_config")
+    mp_mod.ModelParallelConfig = _FakeModelParallelConfig
+    tf_pkg = types.ModuleType("megatron.core.transformer")
+    tf_mod = types.ModuleType("megatron.core.transformer.transformer_config")
+    tf_mod.TransformerConfig = _FakeTransformerConfig
+    utils_mod = types.ModuleType("megatron.core.utils")
+    utils_mod.init_method_normal = lambda std: None
+    utils_mod.scaled_init_method_normal = lambda std, num_layers: None
+    training = types.ModuleType("megatron.training")
+    gv_mod = types.ModuleType("megatron.training.global_vars")
+    gv_mod.get_timers = lambda: None
+    for name, mod in (
+        ("megatron", megatron),
+        ("megatron.core", core),
+        ("megatron.core.model_parallel_config", mp_mod),
+        ("megatron.core.transformer", tf_pkg),
+        ("megatron.core.transformer.transformer_config", tf_mod),
+        ("megatron.core.utils", utils_mod),
+        ("megatron.training", training),
+        ("megatron.training.global_vars", gv_mod),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
 
     with pytest.raises(ValueError, match="precision not found"):
         _build_model_parallel_config(OmegaConf.create({}))

@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -225,6 +226,27 @@ def compute_gae_dynamic_advantages_and_returns(
     return turn_advantages, turn_returns
 
 
+def _normalize_group(
+    values: torch.Tensor,
+    dim: Optional[int | tuple[int, ...]] = None,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Standardize ``values`` along ``dim``, using zero std for singleton groups."""
+    dims = (
+        tuple(range(values.ndim))
+        if dim is None
+        else (dim,)
+        if isinstance(dim, int)
+        else dim
+    )
+    count = math.prod(values.shape[d] for d in dims)
+    if count == 0:
+        return torch.zeros_like(values)
+    mean = values.mean(dim=dims, keepdim=True)
+    std = values.std(dim=dims, keepdim=True) if count > 1 else torch.zeros_like(mean)
+    return (values - mean) / (std + eps)
+
+
 @register_advantage("grpo", requires_group_baseline=True)
 def compute_grpo_advantages(
     rewards: torch.Tensor,
@@ -244,20 +266,7 @@ def compute_grpo_advantages(
         torch.Tensor: advantages
     """
     grouped_rewards = rewards.view(-1, group_size)
-
-    grouped_reward_mean = grouped_rewards.mean(dim=-1, keepdim=True).expand_as(
-        grouped_rewards
-    )
-    if group_size > 1:
-        grouped_reward_std = grouped_rewards.std(dim=-1, keepdim=True).expand_as(
-            grouped_rewards
-        )
-    else:
-        grouped_reward_std = torch.zeros_like(grouped_rewards)
-
-    advantages = grouped_rewards - grouped_reward_mean
-    advantages = advantages / (grouped_reward_std + 1e-6)
-
+    advantages = _normalize_group(grouped_rewards, dim=-1)
     advantages = (torch.zeros_like(loss_mask) + advantages.view(1, -1)) * loss_mask
 
     return advantages, None
@@ -294,23 +303,14 @@ def compute_grpo_video_advantages(
     grouped_rewards = rewards.reshape(num_steps, -1, group_size)
     advantage_mode = kwargs.get("advantage_mode")
     if advantage_mode == "frame":
-        grouped_reward_mean = grouped_rewards.mean(dim=-1, keepdim=True)
-        grouped_reward_std = (
-            grouped_rewards.std(dim=-1, keepdim=True)
-            if group_size > 1
-            else torch.zeros_like(grouped_reward_mean)
-        )
+        reduce_dim: int | tuple[int, ...] = -1
     elif advantage_mode == "video":
-        grouped_reward_mean = grouped_rewards.mean(dim=(0, 2), keepdim=True)
-        grouped_reward_std = (
-            grouped_rewards.std(dim=(0, 2), keepdim=True)
-            if num_steps * group_size > 1
-            else torch.zeros_like(grouped_reward_mean)
-        )
+        reduce_dim = (0, 2)
     else:
         raise ValueError(f"Unsupported grpo_video advantage_mode: {advantage_mode}")
-    advantages = (grouped_rewards - grouped_reward_mean) / (grouped_reward_std + 1e-6)
-    advantages = advantages.reshape(num_steps, batch_size)
+    advantages = _normalize_group(grouped_rewards, dim=reduce_dim).reshape(
+        num_steps, batch_size
+    )
     return advantages * loss_mask, None
 
 
@@ -355,28 +355,13 @@ def compute_grpo_turn_advantages(
         # Step 1: Average rewards per trajectory.
         trajectory_rewards = trajectory_rewards / trajectory_counts.clamp(min=1).float()
 
-        # Step 2: reshape to [num_questions, group_size] for per-question GRPO.
+        # Step 2: reshape to [num_questions, group_size] and normalize per question.
         trajectory_rewards_grouped = trajectory_rewards.view(num_questions, group_size)
+        normalized_trajectory_rewards = _normalize_group(
+            trajectory_rewards_grouped, dim=-1
+        ).view(-1)
 
-        # Step 3: compute per-question mean and std.
-        per_question_mean = trajectory_rewards_grouped.mean(
-            dim=-1, keepdim=True
-        )  # [num_questions, 1]
-        per_question_std = (
-            trajectory_rewards_grouped.std(dim=-1, keepdim=True)
-            if group_size > 1
-            else torch.zeros_like(per_question_mean)
-        )  # [num_questions, 1]
-
-        # Step 4: normalize within each question group.
-        normalized_trajectory_rewards = (
-            trajectory_rewards_grouped - per_question_mean
-        ) / (per_question_std + 1e-6)  # [num_questions, group_size]
-
-        # Step 5: flatten back to [num_trajectories].
-        normalized_trajectory_rewards = normalized_trajectory_rewards.view(-1)
-
-        # Step 6: broadcast trajectory advantages to all turns in that trajectory.
+        # Step 3: broadcast trajectory advantages to all turns in that trajectory.
         for turn_idx, traj_idx in enumerate(idx_to_traj):
             turn_advantages[turn_idx] = normalized_trajectory_rewards[traj_idx]
 
@@ -391,21 +376,9 @@ def compute_grpo_turn_advantages(
         # Step 2: normalize turn rewards within each question group.
         for question_idx in range(num_questions):
             question_mask = turn_to_question == question_idx
-            question_turn_rewards = rewards_flat[question_mask]
-            if question_turn_rewards.numel() <= 1:
-                continue
-
-            # Step 3: compute mean and std for all turns in this question.
-            question_mean = question_turn_rewards.mean()
-            question_std = question_turn_rewards.std()
-
-            # Step 4: normalize turn rewards within the question.
-            normalized_question_rewards = (question_turn_rewards - question_mean) / (
-                question_std + 1e-6
+            turn_advantages[question_mask] = _normalize_group(
+                rewards_flat[question_mask]
             )
-
-            # Step 5: write normalized turn-level advantages back.
-            turn_advantages[question_mask] = normalized_question_rewards
 
     else:
         raise ValueError(

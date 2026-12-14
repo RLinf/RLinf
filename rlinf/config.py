@@ -280,42 +280,33 @@ def activation_to_func(
         Callable: the activation function.
     """
 
-    supported_activations = [
-        "gelu",
-        "geglu",
-        "reglu",
-        "swiglu",
-        "squared-relu",
-        "fast-geglu",
-        "fast-swiglu",
-        "fast-reglu",
-        "approx-gelu",
-    ]
-
-    if activation not in supported_activations:
+    activation_funcs: dict[str, Callable] = {
+        "gelu": F.gelu,
+        "geglu": F.gelu,
+        "fast-geglu": F.gelu,
+        "reglu": F.relu,
+        "fast-reglu": F.relu,
+        "swiglu": F.silu,
+        "fast-swiglu": F.silu,
+        "squared-relu": squared_relu,
+        "approx-gelu": approx_gelu,
+    }
+    if activation not in activation_funcs:
         raise ValueError(
-            f"Unsupported activation {activation}. Supported activations: {supported_activations} "
+            f"Unsupported activation {activation}. "
+            f"Supported activations: {list(activation_funcs)}"
         )
 
     # Give openai_gelu precedence over other activations if set, for HF compatibility.
     # Normally this is off and shouldn't affect regular model training.
     if openai_gelu:
-        activation_func = gelu_impl
-    elif activation in ["gelu", "geglu", "fast-geglu"]:
-        activation_func = F.gelu
-    elif onnx_safe:
-        activation_func = erf_gelu
-    elif activation in ["reglu", "fast-reglu"]:
-        activation_func = F.relu
-    elif activation in ["swiglu", "fast-swiglu"]:
-        # SiLU or sigmoid linear unit is the same as swish with beta = 1 (which is what https://arxiv.org/pdf/2002.05202.pdf uses.)
-        activation_func = F.silu
-    elif activation == "squared-relu":
-        activation_func = squared_relu
-    elif activation == "approx-gelu":
-        activation_func = approx_gelu
-
-    return activation_func
+        return gelu_impl
+    fn = activation_funcs[activation]
+    if fn is F.gelu:
+        return fn
+    if onnx_safe:
+        return erf_gelu
+    return fn
 
 
 def _inherit_rollout_model_path(

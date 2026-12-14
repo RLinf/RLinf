@@ -657,7 +657,7 @@ def safe_normalize(
     Returns ``array`` unchanged when no valid entries are selected, and uses a
     zero standard deviation when only one valid entry is selected.
     """
-    valid_array = array[loss_mask]
+    valid_array = array if loss_mask is None else array[loss_mask]
     if valid_array.numel() > 0:
         mean = valid_array.mean()
         # Sample std is NaN for a single element, which happens when one env
