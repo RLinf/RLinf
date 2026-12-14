@@ -719,13 +719,15 @@ class WorkerGroup(Generic[WorkerClsType]):
         """
         with self._membership_lock:
             rank_set = set(ranks)
+            workers_to_remove: list[WorkerGroup.WorkerRank] = []
             remaining_workers: list[WorkerGroup.WorkerRank] = []
             for worker_info in self._workers:
                 if worker_info.rank in rank_set:
-                    self._shutdown_worker(worker_info, force=force)
+                    workers_to_remove.append(worker_info)
                 else:
                     remaining_workers.append(worker_info)
 
+            self._shutdown_workers(workers_to_remove, force=force)
             self._workers = remaining_workers
             if not force:
                 self.update_state()
@@ -836,16 +838,147 @@ class WorkerGroup(Generic[WorkerClsType]):
         # Ray's dashboard/list_actors can report DEAD slightly before GCS frees
         # the named-actor slot; wait until GCS releases the name so immediate
         # auto-recovery relaunch does not fail with "name is already taken".
-        if ray.is_initialized():
-            while time.monotonic() - start_time < 30:
-                try:
-                    ray.get_actor(actor_name)
-                except ValueError:
-                    break
-                except Exception:
-                    break
-                time.sleep(0.01)
+        self._wait_for_gcs_actor_release([actor_name], start_time=start_time)
         self._unregister_worker(worker_info.rank, unique_id=unique_id)
+
+    @staticmethod
+    def _wait_for_gcs_actor_release(
+        actor_names: list[str], start_time: float, timeout_s: float = 30.0
+    ) -> None:
+        """Wait until Ray GCS releases the named-actor slots for ``actor_names``."""
+        if not ray.is_initialized() or not actor_names:
+            return
+        pending_names = list(actor_names)
+        while pending_names and time.monotonic() - start_time < timeout_s:
+            still_registered: list[str] = []
+            for actor_name in pending_names:
+                try:
+                    ray.get_actor(actor_name, namespace=Cluster.NAMESPACE)
+                except ValueError:
+                    continue
+                except Exception:
+                    continue
+                still_registered.append(actor_name)
+            pending_names = still_registered
+            if pending_names:
+                time.sleep(0.01)
+
+    def _shutdown_workers(
+        self, workers: list["WorkerGroup.WorkerRank"], force: bool = False
+    ) -> None:
+        """Shutdown multiple workers concurrently and unregister all of them.
+
+        Falls back to ``_shutdown_worker`` for a single worker to keep behavior
+        identical for single-rank calls and tests that patch per-worker helpers.
+        """
+        if not workers:
+            return
+        if len(workers) == 1:
+            self._shutdown_worker(workers[0], force=force)
+            return
+
+        from ..manager import WorkerManager
+
+        wm = WorkerManager.get_proxy()
+        entries: list[tuple[WorkerGroup.WorkerRank, str, str | None]] = []
+        for worker_info in workers:
+            worker_address = WorkerAddress.from_parent_name_rank(
+                self._worker_group_name, worker_info.rank
+            )
+            actor_name = worker_address.get_name()
+            info = wm.get_worker_info(worker_address)
+            unique_id: str | None = info.unique_id if info is not None else None
+            entries.append((worker_info, actor_name, unique_id))
+
+        if not force:
+            remaining_map: dict[Any, str] = {}
+            for worker_info, actor_name, _ in entries:
+                if hasattr(worker_info.worker, "_shutdown"):
+                    try:
+                        ref = worker_info.worker._shutdown.remote()
+                        remaining_map[ref] = actor_name
+                    except Exception:
+                        pass
+            if remaining_map:
+                deadline = time.monotonic() + self.SHUTDOWN_RPC_TIMEOUT_S
+                timed_out_names: list[str] = []
+                try:
+                    while remaining_map:
+                        timeout = deadline - time.monotonic()
+                        if timeout <= 0:
+                            timed_out_names = list(remaining_map.values())
+                            break
+                        ready, _ = ray.wait(
+                            list(remaining_map.keys()),
+                            num_returns=len(remaining_map),
+                            timeout=timeout,
+                        )
+                        if not ready:
+                            timed_out_names = list(remaining_map.values())
+                            break
+                        for ref in ready:
+                            remaining_map.pop(ref, None)
+                            try:
+                                ray.get(ref, timeout=0)
+                            except Exception:
+                                pass
+                except Exception:
+                    timed_out_names = []
+                for actor_name in timed_out_names:
+                    Worker.logger.warning(
+                        f"Timed out waiting for worker {actor_name} graceful shutdown "
+                        f"after {self.SHUTDOWN_RPC_TIMEOUT_S}s; proceeding with ray.kill()."
+                    )
+
+        for worker_info, _, _ in entries:
+            try:
+                ray.kill(worker_info.worker)
+            except Exception:
+                pass
+
+        start_time = time.monotonic()
+        pending_alive = [actor_name for _, actor_name, _ in entries]
+        use_batch = Worker._is_default_check_worker_alive()
+        state_api_available = use_batch
+        while pending_alive:
+            if state_api_available:
+                alive_names = Worker.list_alive_worker_names()
+                if alive_names is not None:
+                    still_alive: list[str] = []
+                    for name in pending_alive:
+                        if name in alive_names or Worker.check_worker_alive(name):
+                            still_alive.append(name)
+                    pending_alive = still_alive
+                else:
+                    # State API / dashboard unavailable; switch to direct GCS check.
+                    state_api_available = False
+                    pending_alive = [
+                        name
+                        for name in pending_alive
+                        if Worker._check_worker_alive_via_gcs(name)
+                    ]
+            else:
+                checker = (
+                    Worker._check_worker_alive_via_gcs
+                    if use_batch
+                    else Worker.check_worker_alive
+                )
+                pending_alive = [name for name in pending_alive if checker(name)]
+            if not pending_alive:
+                break
+            if time.monotonic() - start_time >= 30:
+                for actor_name in pending_alive:
+                    Worker.logger.warning(
+                        f"Timed out waiting for worker {actor_name} to terminate after ray.kill()."
+                    )
+                break
+            time.sleep(0.01)
+
+        self._wait_for_gcs_actor_release(
+            [actor_name for _, actor_name, _ in entries], start_time=start_time
+        )
+        for worker_info, _, unique_id in entries:
+            self._unregister_worker(worker_info.rank, unique_id=unique_id)
 
     def update_state(self, ranks: Optional[list[int]] = None):
         """Refresh worker-group state after membership changes.
@@ -889,8 +1022,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         with self._membership_lock:
             if self._http_server is not None:
                 self.stop_http_server()
-            for worker_info in self._workers:
-                self._shutdown_worker(worker_info)
+            self._shutdown_workers(list(self._workers))
             self._workers.clear()
 
     def _create_workers(self):
