@@ -255,21 +255,19 @@ class CollectiveWorkQueue:
             self._requeue_items = []
         return True, replay_items
 
+    def _dequeue_next(self) -> tuple[Any, int, Optional[torch.Event]]:
+        """Dequeue the next item, marking the queue idle before blocking."""
+        with self._lock:
+            try:
+                return self._work_queue.get_nowait()
+            except Empty:
+                self._idle_event.set()
+        return self._work_queue.get()
+
     def _run_queue(self):
         try:
             while True:
-                work: Any
-                comm_id: int
-                event: Optional[torch.Event]
-                with self._lock:
-                    try:
-                        work, comm_id, event = self._work_queue.get(block=False)
-                        empty = False
-                    except Empty:
-                        self._idle_event.set()
-                        empty = True
-                if empty:
-                    work, comm_id, event = self._work_queue.get()
+                work, comm_id, event = self._dequeue_next()
 
                 if work is CollectiveWorkQueue._SHUTDOWN_SENTINEL:
                     return

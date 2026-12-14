@@ -2529,6 +2529,190 @@ class TestWorkerGroupAutoRecovery:
             assert 0 in exhausted._terminal_ranks
 
 
+class TestCollectiveWorkQueue:
+    """Unit tests for CollectiveWorkQueue idle synchronization."""
+
+    @pytest.fixture
+    def queue(self):
+        """Create a CPU-only work queue and shut it down after the test."""
+        work_queue = CollectiveWorkQueue(
+            CollectiveWorkQueue.SEND,
+            logging.getLogger("test.collective_work_queue"),
+            worker=types.SimpleNamespace(has_accelerator=False),
+        )
+        yield work_queue
+        work_queue.discard_and_shutdown(timeout=5.0)
+
+    def test_idle_when_empty(self, queue: CollectiveWorkQueue):
+        """A newly created queue is idle and wait_until_idle returns immediately."""
+        assert queue.done is True
+        queue.wait_until_idle()
+        assert queue.done is True
+
+    def test_wait_until_idle_blocks_until_work_completes(
+        self, queue: CollectiveWorkQueue
+    ):
+        """wait_until_idle stays blocked while enqueued work is running."""
+        started = threading.Event()
+        release = threading.Event()
+        waiter_returned = threading.Event()
+        finished = []
+
+        def _work():
+            started.set()
+            assert release.wait(timeout=5.0), "Expected release signal within 5s"
+            finished.append("done")
+
+        queue.enqueue(AsyncFuncWork(_work), comm_id=0)
+        assert started.wait(timeout=5.0), "Expected queued work to start within 5s"
+        assert queue.done is False
+
+        waiter = threading.Thread(
+            target=lambda: (queue.wait_until_idle(), waiter_returned.set())
+        )
+        waiter.start()
+
+        assert not waiter_returned.wait(timeout=0.05), (
+            "Expected wait_until_idle to remain blocked before work finishes"
+        )
+        release.set()
+        waiter.join(timeout=5.0)
+        assert not waiter.is_alive(), (
+            "Expected wait_until_idle thread to exit within 5s"
+        )
+        assert waiter_returned.is_set()
+        assert finished == ["done"]
+        assert queue.done is True
+
+    def test_wait_until_idle_drains_multiple_items_in_order(
+        self, queue: CollectiveWorkQueue
+    ):
+        """wait_until_idle waits for all queued items and preserves FIFO order."""
+        started = threading.Event()
+        release = threading.Event()
+        executed: list[int] = []
+
+        def _first():
+            started.set()
+            assert release.wait(timeout=5.0), "Expected release signal within 5s"
+            executed.append(0)
+
+        queue.enqueue(AsyncFuncWork(_first), comm_id=0)
+        assert started.wait(timeout=5.0), "Expected first work to start within 5s"
+        for comm_id in (1, 2, 3):
+            queue.enqueue(
+                AsyncFuncWork(lambda cid=comm_id: executed.append(cid)),
+                comm_id=comm_id,
+            )
+
+        release.set()
+        queue.wait_until_idle()
+        assert executed == [0, 1, 2, 3], (
+            f"Expected FIFO execution [0, 1, 2, 3], got {executed}"
+        )
+        assert queue.done is True
+
+    def test_repeated_enqueue_and_wait_has_no_lost_wakeup(
+        self, queue: CollectiveWorkQueue
+    ):
+        """Back-to-back enqueue and wait_until_idle cycles never drop a wakeup."""
+        executed: list[int] = []
+        comm_id = 0
+
+        for step in range(200):
+            batch_size = (step % 3) + 1
+            for _ in range(batch_size):
+                cid = comm_id
+                comm_id += 1
+                queue.enqueue(
+                    AsyncFuncWork(lambda c=cid: executed.append(c)),
+                    comm_id=cid,
+                )
+            queue.wait_until_idle()
+            assert queue.done is True
+            assert len(executed) == comm_id, (
+                f"Expected {comm_id} completed items after wait_until_idle, got {len(executed)}"
+            )
+
+        assert executed == list(range(comm_id))
+
+    def test_wait_until_idle_does_not_busy_spin(self, queue: CollectiveWorkQueue):
+        """Waiting on an active queue blocks on an event instead of spinning CPU."""
+        started = threading.Event()
+        release = threading.Event()
+        cpu_elapsed: list[float] = []
+
+        def _work():
+            started.set()
+            assert release.wait(timeout=5.0), "Expected release signal within 5s"
+
+        def _waiter():
+            t0 = time.thread_time()
+            queue.wait_until_idle()
+            cpu_elapsed.append(time.thread_time() - t0)
+
+        queue.enqueue(AsyncFuncWork(_work), comm_id=0)
+        assert started.wait(timeout=5.0), "Expected queued work to start within 5s"
+
+        waiter = threading.Thread(target=_waiter)
+        waiter.start()
+        time.sleep(0.15)
+        release.set()
+        waiter.join(timeout=5.0)
+
+        assert not waiter.is_alive(), "Expected waiter thread to finish within 5s"
+        assert len(cpu_elapsed) == 1
+        assert cpu_elapsed[0] < 0.05, (
+            f"Expected blocking wait to use < 0.05s thread CPU time over a 0.15s wait, "
+            f"got {cpu_elapsed[0]:.4f}s"
+        )
+
+    def test_wait_until_idle_unblocks_on_shutdown(self, queue: CollectiveWorkQueue):
+        """wait_until_idle unblocks when discard_and_shutdown stops the queue."""
+        started = threading.Event()
+        release = threading.Event()
+        waiter_returned = threading.Event()
+
+        def _work():
+            started.set()
+            assert release.wait(timeout=5.0), "Expected release signal within 5s"
+
+        queue.enqueue(AsyncFuncWork(_work), comm_id=0)
+        queue.enqueue(AsyncFuncWork(lambda: None), comm_id=1)
+        assert started.wait(timeout=5.0), "Expected queued work to start within 5s"
+
+        waiter = threading.Thread(
+            target=lambda: (queue.wait_until_idle(), waiter_returned.set())
+        )
+        waiter.start()
+        assert not waiter_returned.wait(timeout=0.05)
+
+        shutdown_result: list[tuple[bool, list]] = []
+        shutdown_thread = threading.Thread(
+            target=lambda: shutdown_result.append(
+                queue.discard_and_shutdown(timeout=5.0)
+            )
+        )
+        shutdown_thread.start()
+        deadline = time.monotonic() + 5.0
+        while not queue.shutting_down and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert queue.shutting_down
+
+        release.set()
+        shutdown_thread.join(timeout=5.0)
+        waiter.join(timeout=5.0)
+
+        assert not shutdown_thread.is_alive()
+        assert len(shutdown_result) == 1
+        shutdown_complete, replay_items = shutdown_result[0]
+        assert shutdown_complete is True
+        assert [comm_id for _, comm_id, _ in replay_items] == [1]
+        assert not waiter.is_alive()
+        assert waiter_returned.is_set()
+        assert queue.done is True
+
+
 class TestCollectiveWorkQueueShutdown:
     """Unit tests for CollectiveWorkQueue.discard_and_shutdown behaviour."""
 

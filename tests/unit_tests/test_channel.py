@@ -2303,8 +2303,12 @@ class TestPeerCommunicationFailure:
         sent = []
         group._atomic_send = lambda work, **kwargs: sent.append(kwargs["comm_id"])
 
-        with pytest.raises(PeerCommunicationError) as excinfo:
-            group.send("item", async_op=False)
+        try:
+            with pytest.raises(PeerCommunicationError) as excinfo:
+                group.send("item", async_op=False)
+        finally:
+            for work_queue in group._send_work_queues:
+                work_queue.discard_and_shutdown(timeout=2.0)
 
         assert sent == []
         assert "an earlier send in collective group direction_group failed" in str(
