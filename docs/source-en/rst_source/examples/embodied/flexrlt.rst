@@ -182,7 +182,7 @@ For the EXPO update rule, see :doc:`the algorithm reference <../../reference/alg
            rollout.prefix_feature_model.model_path="$FEATURE" \
            rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS"
 
-      Start EXPO training. TensorBoard records critic updates under ``prefix/update_step`` and evaluation success under ``eval/success_once``.
+      Start EXPO training. TensorBoard records critic updates under ``train/prefix/update_step`` and evaluation success under ``eval/success_once``.
 
       .. code-block:: bash
 
@@ -214,7 +214,7 @@ For the EXPO update rule, see :doc:`the algorithm reference <../../reference/alg
          FEATURE="$PWD/data/joint/global_step_1000/actor"
          STATS="$FEATURE/maniskill_peginsertionside_joint/norm_stats.json"
 
-      Start EXPO training. TensorBoard records critic updates under ``prefix/update_step`` and evaluation success under ``eval/success_once``.
+      Start EXPO training. TensorBoard records critic updates under ``train/prefix/update_step`` and evaluation success under ``eval/success_once``.
 
       .. code-block:: bash
 
@@ -279,12 +279,14 @@ The curves below compare RL Token (TD3, 8 GPUs) with FlexRLT (4 GPUs, frozen Ï€â
 EXPO-FT: ManiSkill EEF Pre-Insertion (1 mm)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+For EXPO fine-tuning (EXPO-FT), we trained the actor and critic on two RTX 6000D GPUs with ``maniskill_prefix_expo_openpi_pi05_eef_preinsert_async``. The SFT policy stayed frozen.
+
 .. figure:: https://raw.githubusercontent.com/lancel-nv/RLinf/2c14949a6d7390811c733de63f9524edfb4053f6/pic/expo_preinsert_eval_first_100k_five_seeds.png
    :alt: Evaluation success rates for the frozen SFT policy and EXPO checkpoints every 20,000 critic updates
    :width: 100%
 
-   Every checkpoint was evaluated on the same five environment seeds, with 10 episodes per seed. The frozen SFT policy succeeded in 20/50 episodes (40%). EXPO reached 60% at 40,000 critic updates, fell to 44% at 80,000, and rose to 78% (39 of 50 episodes) at 100,000, a gain of 38 percentage points over SFT.
+   Every checkpoint was evaluated on the same five environment seeds, with 10 episodes per seed. The frozen SFT policy succeeded in 20/50 episodes (40%). EXPO reached 60% at 40,000 critic updates, fell to 44% at 80,000, and rose to 78% (39/50) at 100,000, a gain of 38 percentage points over SFT.
 
-To reproduce the figure, set ``env.eval.rollout_epoch=1`` and run each checkpoint with ``env.eval.seed`` set to 2026, 3026, 4026, 5026 and 6026 in turn. Combine the successes across all 50 episodes.
+For the figure, we set ``env.eval.rollout_epoch=1`` and ``env.eval.use_fixed_reset_state_ids=true``. We ran each checkpoint once for each value of ``env.eval.seed``: 2026, 3026, 4026, 5026 and 6026.
 
-Two evaluations of the 800,000-update checkpoint on the same five seeds yielded 72% (36/50) and 78% (39/50).
+EXPO samples actions during evaluation. Two runs of the 800,000-update checkpoint with the same five environment seeds yielded 72% (36/50) and 78% (39/50).

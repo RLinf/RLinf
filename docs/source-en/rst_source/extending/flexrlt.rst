@@ -213,24 +213,24 @@ Export ``RLINF_EXT_MODULE`` so every Ray worker loads your registrations, then l
 EXPO Extension Hooks
 --------------------
 
-The feature model supplies the candidate actions. The algorithm selects an action and declares which features it needs for training and rollout.
+The built-in ``OpenPiPrefixMixin`` supplies candidate actions. ``PrefixEXPOAlgorithm`` selects an action and declares what it needs for training and rollout.
 
 .. list-table::
    :header-rows: 1
 
-   * - Class
+   * - Interface or settings class
      - Method or flag
      - Contract
-   * - ``OpenPiPrefixMixin``
+   * - ``PrefixFeatureModel``
      - ``extract_prefix_obs(env_obs, *, num_candidates=None)``
      - Return candidates shaped ``[batch, proposals, steps, actions]``. The first is the reference chunk.
-   * - ``PrefixEXPOAlgorithm``
+   * - ``PrefixOffPolicyAlgorithm``
      - ``predict_action_batch(model, obs, *, mode)``
      - Rank proposals and return the selected actions and rollout data.
-   * - ``PrefixEXPOAlgorithm``
+   * - ``PrefixOffPolicyAlgorithm``
      - ``alpha_loss(context, batch)``
      - Return a scalar loss for the entropy temperature.
-   * - ``PrefixEXPOAlgorithm``
+   * - ``PrefixOffPolicyAlgorithm``
      - ``rollout_state_dict(online, target)``
      - Combine the online actor and target critic weights.
    * - ``PrefixAlgorithmRequirements``

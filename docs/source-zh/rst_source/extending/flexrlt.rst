@@ -213,24 +213,24 @@ Rollout 期间，冻结 VLA 把原始观测编码为 ``{z_rl, proprio, ref_chunk
 扩展 EXPO
 ---------
 
-特征模型提供候选动作。算法负责选择动作，并声明训练和 rollout 需要哪些功能。
+在内置实现中，``OpenPiPrefixMixin`` 提供候选动作，``PrefixEXPOAlgorithm`` 选择动作并声明训练和 rollout 所需的功能。
 
 .. list-table::
    :header-rows: 1
 
-   * - 类
+   * - 接口或配置类
      - 方法或开关
      - 用途
-   * - ``OpenPiPrefixMixin``
+   * - ``PrefixFeatureModel``
      - ``extract_prefix_obs(env_obs, *, num_candidates=None)``
      - 返回形状为 ``[batch, proposals, steps, actions]`` 的候选动作，第一组用作参考动作块。
-   * - ``PrefixEXPOAlgorithm``
+   * - ``PrefixOffPolicyAlgorithm``
      - ``predict_action_batch(model, obs, *, mode)``
      - 给候选动作打分，返回选中的动作和 rollout 数据。
-   * - ``PrefixEXPOAlgorithm``
+   * - ``PrefixOffPolicyAlgorithm``
      - ``alpha_loss(context, batch)``
      - 返回用于更新熵温度的标量损失。
-   * - ``PrefixEXPOAlgorithm``
+   * - ``PrefixOffPolicyAlgorithm``
      - ``rollout_state_dict(online, target)``
      - 合并在线 actor 和目标 critic 的权重。
    * - ``PrefixAlgorithmRequirements``

@@ -30,7 +30,7 @@ FlexRLT
       STEAM（4 卡）· EXPO（2 卡）
 
 | **STEAM 流程：** 安装 OpenPI + ManiSkill → 下载权重与 Backbone → 启动 ``maniskill_prefix_stage2_td3_mlp_steam`` → 观察 ``env/success_once``。
-| **前置条件：** :doc:`环境安装 </rst_source/start/installation>` · STEAM 使用 4 张 NVIDIA GPU（建议单卡 80 GB），EXPO 使用 2 张。 下载末端预插入任务的基座权重需要 ``gsutil``。
+| **前置条件：** :doc:`环境安装 </rst_source/start/installation>` · STEAM 使用 4 张 NVIDIA GPU（建议单卡 80 GB），EXPO 使用 2 张。下载末端预插入任务的基座权重需要 ``gsutil``。
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/flexrlt_flow_zh.png
    :alt: FlexRLT 的采集、可选 STEAM 路由、replay 和 actor-critic 更新流程
@@ -182,7 +182,7 @@ EXPO 的更新规则见 :doc:`算法参考 <../../reference/algorithms/expo>`。
            rollout.prefix_feature_model.model_path="$FEATURE" \
            rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS"
 
-      启动 EXPO 训练。TensorBoard 中的 ``prefix/update_step`` 记录 critic 更新次数，``eval/success_once`` 记录评测成功率。
+      启动 EXPO 训练。TensorBoard 中的 ``train/prefix/update_step`` 记录 critic 更新次数，``eval/success_once`` 记录评测成功率。
 
       .. code-block:: bash
 
@@ -214,7 +214,7 @@ EXPO 的更新规则见 :doc:`算法参考 <../../reference/algorithms/expo>`。
          FEATURE="$PWD/data/joint/global_step_1000/actor"
          STATS="$FEATURE/maniskill_peginsertionside_joint/norm_stats.json"
 
-      启动 EXPO 训练。TensorBoard 中的 ``prefix/update_step`` 记录 critic 更新次数，``eval/success_once`` 记录评测成功率。
+      启动 EXPO 训练。TensorBoard 中的 ``train/prefix/update_step`` 记录 critic 更新次数，``eval/success_once`` 记录评测成功率。
 
       .. code-block:: bash
 
@@ -279,12 +279,14 @@ EXPO 的更新规则见 :doc:`算法参考 <../../reference/algorithms/expo>`。
 EXPO-FT：ManiSkill 末端预插入（1 mm）
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+本次 EXPO 微调（EXPO-FT）使用 ``maniskill_prefix_expo_openpi_pi05_eef_preinsert_async`` 配置，在两张 RTX 6000D 上训练 actor 和 critic。SFT policy 的权重保持冻结。
+
 .. figure:: https://raw.githubusercontent.com/lancel-nv/RLinf/2c14949a6d7390811c733de63f9524edfb4053f6/pic/expo_preinsert_eval_first_100k_five_seeds.png
-   :alt: 冻结的 SFT 模型及 EXPO 每 2 万次 critic 更新后的评测成功率
+   :alt: 冻结的 SFT policy 及 EXPO 每 2 万次 critic 更新后的评测成功率
    :width: 100%
 
-   各点均使用相同的 5 个环境种子，每个种子评测 10 个回合。冻结的 SFT 模型在 50 个回合中成功 20 次（40%）。EXPO 的成功率在 4 万次 critic 更新时达到 60%，8 万次时回落到 44%，10 万次时为 78%（39/50），比 SFT 高 38 个百分点。
+   各点均使用相同的 5 个环境种子，每个种子评测 10 个回合。冻结的 SFT policy 的成功率为 40%（20/50）。EXPO 的成功率在 4 万次 critic 更新时达到 60%，8 万次时回落到 44%，10 万次时为 78%（39/50），比 SFT 高 38 个百分点。
 
-要复现图中结果，设 ``env.eval.rollout_epoch=1``，将 ``env.eval.seed`` 依次设为 2026、3026、4026、5026 和 6026。每个 checkpoint 分别评测，再汇总 50 个回合的成功次数。
+图中各次评测均设置 ``env.eval.rollout_epoch=1`` 和 ``env.eval.use_fixed_reset_state_ids=true``。将 ``env.eval.seed`` 依次设为 2026、3026、4026、5026 和 6026，每个 checkpoint 在每个种子下评测一次。
 
-在同一组种子上评测 80 万次更新的 checkpoint，两次成功率分别为 72%（36/50）和 78%（39/50）。
+EXPO 在评测时也会随机采样动作。用同一组环境种子两次评测 80 万次更新的 checkpoint，成功率分别为 72%（36/50）和 78%（39/50）。
