@@ -33,10 +33,6 @@ runner:
   save_interval: 100
   resume_dir: null
   ckpt_path: /path/to/model
-  ckpt_load_kwargs:
-    map_location: cpu
-    mmap: true
-    weights_only: true
   weight_sync_interval: 1
 
 algorithm:

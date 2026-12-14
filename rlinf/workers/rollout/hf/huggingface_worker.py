@@ -225,9 +225,7 @@ class MultiStepRolloutWorker(Worker):
             )
 
         if self.cfg.runner.get("ckpt_path", None):
-            model_dict = torch.load(
-                self.cfg.runner.ckpt_path, **self.cfg.runner.get("ckpt_load_kwargs", {})
-            )
+            model_dict = torch.load(self.cfg.runner.ckpt_path)
             self.hf_model.load_state_dict(model_dict)
 
         self.prefix_runtime = PrefixRolloutRuntime.build(
