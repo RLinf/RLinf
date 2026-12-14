@@ -265,7 +265,7 @@ LLM and agent actors pass dense ``[batch, seq_len]`` tensors to ``policy_loss()`
 Loss Aggregation
 ~~~~~~~~~~~~~~~~
 
-LLM and agent actors support built-in aggregators ``token-mean``, ``seq-mean-token-sum``, ``seq-mean-token-mean``, and ``seq-mean-token-sum-norm`` (embodied tasks and synchronous SearchR1 PPO require ``token-mean``).
+LLM actors, agent actors, and Megatron critics support built-in aggregators ``token-mean``, ``seq-mean-token-sum``, ``seq-mean-token-mean``, and ``seq-mean-token-sum-norm`` (embodied tasks and synchronous SearchR1 PPO require ``token-mean``).
 
 ``seq-mean-token-sum-norm`` divides each sequence's masked token sum by a fixed constant (the actor's response length by default, or ``values.shape[-1]`` in standalone calls). Override it with ``algorithm.loss_agg_norm_constant``:
 
@@ -299,6 +299,10 @@ Register a custom aggregator ``(values, mask) -> torch.Tensor`` with ``@register
            return masked_mean(values, mask) * scale
 
        return _agg
+
+**Design note on micro-batch normalization**: Dynamic batching packs unequal sequence and token counts into each micro-batch, while Megatron and FSDP average gradients uniformly across micro-batches and DP ranks. To avoid changing every ``policy_loss`` signature, workers normalize the four built-in aggregators externally—``token-mean`` rescales by global valid tokens across the minibatch, and ``seq-mean-*`` (plus multi-agent row/turn scaling) reduces each sequence independently and rescales by row count so static and dynamic batching optimize the exact same objective.
+
+Because RLinf cannot infer the normalization semantics of arbitrary custom callables, aggregators registered with ``@register_loss_agg`` run as-is without automatic rescaling (and ``algorithm.use_valid_token_scale: True`` requires built-in ``token-mean``). If you pair a custom aggregator with dynamic batching, make sure its output does not assume fixed sequence or token counts per micro-batch.
 
 Verify a loss and aggregator locally on CPU without launching Ray:
 
