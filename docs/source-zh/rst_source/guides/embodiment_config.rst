@@ -143,11 +143,11 @@ algorithm
 用 KL 早停控制 Actor 更新幅度
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-同一批 rollout 数据反复用于更新时，policy 可能在一轮内变化过大。Actor 在第一次 optimizer step 前记录一组固定动作块的去噪转移分布，之后每一步都在同一组转移上比较当前分布和最初记录的分布，计算平均条件 KL。KL 达到目标后结束本轮更新，触发早停的这一步仍然生效。
+同一个 rollout batch 反复用于更新时，policy 可能在一轮内变化过大。Actor 在第一次 optimizer step 前记录一组固定 action chunk 的去噪转移分布，之后每一步都在同一组转移上比较当前分布和最初记录的分布，计算平均条件 KL。KL 达到目标后结束本轮更新，触发早停的这一步仍然生效。
 
 KL 早停仅适用于同步 FSDP 的 OpenPI PPO 或 GRPO 训练（OpenPI 配置见 :doc:`../examples/embodied/pi0`），配置需满足以下条件：
 
-- 奖励和 log-prob 均按动作块计算：``algorithm.reward_type: chunk_level``、``algorithm.logprob_type: chunk_level``。
+- 奖励和 log-prob 均按 action chunk 计算：``algorithm.reward_type: chunk_level``、``algorithm.logprob_type: chunk_level``。
 - OpenPI 使用噪声强度大于 0 的 Flow-SDE：``actor.model.openpi.noise_method: flow_sde``、``actor.model.openpi.noise_level > 0``。
 - 关闭 joint log-prob 与 NFT 模式：``actor.model.openpi.joint_logprob: false``、``actor.model.openpi.is_nft: false``。
 
@@ -173,7 +173,7 @@ KL 早停仅适用于同步 FSDP 的 OpenPI PPO 或 GRPO 训练（OpenPI 配置�
    * - 参数
      - 说明
    * - ``algorithm.kl_stop.enabled``
-     - 是否在每批 rollout 数据的多轮更新中启用 KL 早停。默认关闭（``false``）；启用后若没有有效动作块可供测量，仍按配置执行全部更新。
+     - 是否在每个 rollout batch 的多轮更新中启用 KL 早停。默认关闭（``false``）；启用后若没有有效 action chunk 可供测量，仍按配置执行全部更新。
    * - ``algorithm.kl_stop.target_kl``
      - 触发早停的条件 KL 目标，启用时设为有限正数。
    * - ``algorithm.kl_stop.cache_prefix``

@@ -153,7 +153,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         if kl_stop.get("enabled", False):
             self._update_kl_probe = UpdateKLProbe(
                 self._score_update_kl_probe,
-                target_kl=kl_stop.target_kl,
+                target_kl=kl_stop["target_kl"],
                 group=torch.distributed.group.WORLD,
                 cache_prefix=kl_stop.get("cache_prefix", False),
             )

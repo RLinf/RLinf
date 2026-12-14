@@ -22,18 +22,9 @@ import torch
 import torch.distributed as dist
 
 
-@dataclass
-class _CapturedBatch:
-    inputs: Any
-    mean: torch.Tensor
-    std: torch.Tensor
-    valid: torch.Tensor
-
-
-@dataclass
+@dataclass(frozen=True)
 class _ProbeBatch:
     inputs: Any
-    count: int
     mean: torch.Tensor
     std: torch.Tensor
     stochastic: torch.Tensor
@@ -57,7 +48,7 @@ class UpdateKLProbe:
         self._cache_prefix = cache_prefix
         self.capture_kwargs: dict[str, Any] = {"denoise_probe": "capture"}
         self._remaining = 0
-        self._captured: list[_CapturedBatch] = []
+        self._captured: list[_ProbeBatch] = []
         self._reference: list[_ProbeBatch] | None = None
         self.valid_count = 0
         self._first_kl = 0.0
@@ -65,7 +56,7 @@ class UpdateKLProbe:
         self.stopped = False
 
     def configure_capture(self, choose_cache: Callable[[bool], str]) -> None:
-        """Resolve the model's replay cache before the optimizer freezes parameters."""
+        """Resolve the model's replay cache before FSDP wraps parameters."""
         self.capture_kwargs["replay_cache"] = choose_cache(self._cache_prefix)
 
     def begin_round(self, batch_size_per_rank: int) -> None:
@@ -91,10 +82,19 @@ class UpdateKLProbe:
         self._remaining -= count
         mean = stats["denoise_mean"][:count]
         std = stats["denoise_std"][:count]
-        valid = (std > 0).flatten(1).any(dim=1)
+        stochastic = std > 0
+        valid = stochastic.flatten(1).any(dim=1)
         if loss_mask is not None:
             valid &= loss_mask[:count].reshape(count).to(valid)
-        self._captured.append(_CapturedBatch(stats["probe_inputs"], mean, std, valid))
+        self._captured.append(
+            _ProbeBatch(
+                inputs=stats["probe_inputs"],
+                mean=mean,
+                std=torch.where(stochastic, std, 1.0),
+                stochastic=stochastic,
+                valid=valid,
+            )
+        )
 
     def finish_reference(self) -> None:
         """Assemble the reference after the first gradient accumulation."""
@@ -103,28 +103,14 @@ class UpdateKLProbe:
         valid_count = valid.sum()
         dist.all_reduce(valid_count, group=self._group)
         self.valid_count = int(valid_count.item())
-        if self.valid_count == 0:
-            self._reference = None
-            self._captured.clear()
-            return
-        self._reference = [
-            _ProbeBatch(
-                inputs=batch.inputs,
-                count=batch.mean.size(0),
-                mean=batch.mean,
-                std=torch.where(batch.std > 0, batch.std, 1.0),
-                stochastic=batch.std > 0,
-                valid=batch.valid,
-            )
-            for batch in self._captured
-        ]
+        self._reference = list(self._captured) if self.valid_count > 0 else None
         self._captured.clear()
 
     @contextmanager
     def check(self) -> Iterator[None]:
         """Reduce the current KL while the caller handles host-only bookkeeping."""
         reference = self._reference
-        if not reference or self.valid_count == 0:
+        if not reference:
             yield
             return
 
@@ -132,7 +118,7 @@ class UpdateKLProbe:
         # with differing action dimensions do not need cross-batch concatenation.
         kl_sum: torch.Tensor | None = None
         for entry in reference:
-            mean = self._score(entry.inputs)["denoise_mean"][: entry.count]
+            mean = self._score(entry.inputs)["denoise_mean"][: entry.mean.size(0)]
             shift = (mean - entry.mean) / entry.std
             chunk_kl = 0.5 * shift.square().masked_fill(~entry.stochastic, 0).sum(
                 dim=tuple(range(1, shift.ndim))

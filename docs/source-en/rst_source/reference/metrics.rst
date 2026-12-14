@@ -47,7 +47,7 @@ Policy and value optimization statistics logged every actor update (on-policy PP
      - Number of optimizer steps executed in the round before stopping or reaching the budget.
      - Consistently ``1`` indicates the target is hit on the first step; equal to the full budget means early stopping did not trigger.
    * - ``train/actor/kl_stop/stopped``
-     - ``1`` if KL early stopping ended the round early, ``0`` otherwise.
+     - ``1`` if KL reached ``target_kl`` during the round, ``0`` otherwise.
      - Sustained ``0`` means ``target_kl`` is looser than normal update drift.
    * - ``train/actor/kl_stop/used_frac``
      - Fraction of scheduled optimizer steps executed in the round (``steps_used / step_budget``).

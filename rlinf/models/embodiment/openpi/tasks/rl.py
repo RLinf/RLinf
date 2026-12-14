@@ -84,7 +84,7 @@ class _DenoiseProbeInputs:
         *,
         image_features: ImageFeatures | None,
         prefix_kv: PrefixKV | None,
-        env_dim: int | None = None,
+        env_dim: int,
     ) -> None:
         self.chains = chains
         self.denoise_inds = denoise_inds
@@ -628,17 +628,16 @@ class Pi0RL(EnvIO, Pi0):
         image_features = None
         prefix_kv = None
         capture_prefix_kv = denoise_probe == "capture" and replay_cache == "prefix"
-        io_spec = self._env_io(env_name)
-        env_dim = self.action_env_dim if io_spec is None else io_spec.action_env_dim
         if isinstance(forward_inputs, _DenoiseProbeInputs):
             chains = forward_inputs.chains
             denoise_inds = forward_inputs.denoise_inds
             observation = forward_inputs.observation
             image_features = forward_inputs.image_features
             prefix_kv = forward_inputs.prefix_kv
-            if forward_inputs.env_dim is not None:
-                env_dim = forward_inputs.env_dim
+            env_dim = forward_inputs.env_dim
         else:
+            io_spec = self._env_io(env_name)
+            env_dim = self.action_env_dim if io_spec is None else io_spec.action_env_dim
             chains = forward_inputs["chains"]
             denoise_inds = forward_inputs["denoise_inds"]
             observation = self._observation_from_forward_inputs(
