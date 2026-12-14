@@ -77,7 +77,7 @@ SO-101 配置、SFT 与 HG-DAgger
 
 .. warning::
 
-   硬件模式下，启动脚本会沿限速平滑轨迹将从臂折叠至 ``[0, -99, 95, 65, 0]`` 度休止姿态（默认 30 度/秒；可用 ``--reset-speed 10`` 降速，或用 ``--no-reset`` 跳过启动复位）。启动前请清空折叠路径。RLinf worker 不会交互式标定机械臂，请先在运行账号下完成标定，且不可用主臂标定文件替代从臂标定。
+   运行硬件自检脚本时，从臂会沿限速平滑轨迹折叠至 ``[0, -99, 95, 65, 0]`` 度休止姿态（默认 30 度/秒；可用 ``--reset-speed 10`` 降速，或用 ``--no-reset`` 跳过启动复位）。启动前请清空折叠路径。RLinf worker 不会交互式标定机械臂，请先在运行账号下完成标定，且不可用主臂标定文件替代从臂标定。
 
 .. dropdown:: 新电机或更换电机的 ID 配置
 
@@ -237,7 +237,7 @@ SO-101 配置、SFT 与 HG-DAgger
          * - YAML 配置位置
            - 需要填写或核对的值
          * - ``actor.model``
-           - 将 ``model_path`` 和 ``openpi_data.norm_stats_path`` 设为 SFT checkpoint 和对应的归一化统计文件。两台主机都要能按这些路径读取文件。
+           - 将 ``model_path`` 和 ``openpi_data.norm_stats_path`` 设为 SFT checkpoint 和对应的归一化统计文件。``norm_stats`` 下应仅包含 ``state`` 和 ``actions``。两台主机都要能按这些路径读取文件。
          * - ``env.train.override_cfg``
            - 在 ``task_description`` 中填写 SFT 使用的任务指令。核对复位关节角 ``reset_joint_qpos``\ （弧度）和夹爪开度 ``reset_gripper_position``\ （0 至 1）。默认五个关节均回到零位，夹爪保持当前开度。
          * - ``env.train.teleop``
@@ -247,6 +247,10 @@ SO-101 配置、SFT 与 HG-DAgger
 
       按 :doc:`/rst_source/guides/realworld_robot` 将 rank 0（head 节点）与 rank 1（机械臂主机）接入同一 Ray 集群。
 
+      .. warning::
+
+         复位时两臂都会移动。按空格接管时，电机会带动主臂对齐从臂。请先清空两臂的运动路径，等对齐和倒计时结束后再握住主臂。
+
       在 rank 0 的仓库根目录启动训练：
 
       .. code-block:: bash
@@ -255,13 +259,9 @@ SO-101 配置、SFT 与 HG-DAgger
 
       **2. 用主臂接管**
 
-      .. warning::
-
-         复位时两臂都会移动。按空格接管时，电机会带动主臂对齐从臂。请先清空两臂的运动路径，等对齐和倒计时结束后再握住主臂。
-
       每次复位后，等到 HG-DAgger 就绪提示再操作键盘：
 
-      * 按 ``a`` 让 policy 开始执行任务。执行中再次按下会放弃当前 episode。
+      * 按 ``a`` 开始，从臂保持当前姿态，等 policy 给出下一次预测再执行。执行中再次按 ``a`` 会放弃当前 episode。
       * 按空格键用主臂接管。对齐和倒计时期间，再按空格键也无效。倒计时结束后，再按一次即可将控制权交回 policy。
       * 按 ``c`` 将 episode 标记为成功，从臂保持当前姿态以安全结束 episode。归档截至按键前的最后一个动作。
 
@@ -294,7 +294,7 @@ SO-101 配置、SFT 与 HG-DAgger
          * ``algorithm.dagger.online_lerobot.min_frames`` 默认为 ``1``，便于用一个合格窗口验证首次更新；正式训练可提高门槛，先积累更多纠正片段再开始更新。
          * ``env.train.override_cfg.camera_reopen_attempts`` 决定相机丢帧时每一步最多尝试读取和重新打开多少次，次数用尽后该步报错。
 
-         归档写入后，进入归档根目录（默认为运行目录下的 ``online_lerobot``）或合并后的数据集根目录，统计总帧数、人工操作帧数及占比：
+         在仓库根目录运行以下命令，将 ``root`` 改为在线归档或合并后的数据集目录。统计总帧数、人工操作帧数及占比时，脚本会跳过不完整的分片。
 
          .. code-block:: bash
 
@@ -302,10 +302,16 @@ SO-101 配置、SFT 与 HG-DAgger
             from pathlib import Path
             import numpy as np
             import pyarrow.parquet as pq
+            from rlinf.data.datasets.dagger import RollingLeRobotDataset
 
-            files = sorted(Path.cwd().glob("**/data/**/*.parquet"))
+            root = Path("./logs/20261214-100000-so101_site/online_lerobot")
+            shards = [root] if (root / "meta").is_dir() else root.glob("rank_*/id_*")
+            files = []
+            for shard in shards:
+                if RollingLeRobotDataset.archived_shard_info(shard):
+                    files.extend(shard.glob("data/**/*.parquet"))
             if not files:
-                raise SystemExit(f"No archived frame files in {Path.cwd()}")
+                raise SystemExit(f"No finalized data in {root}")
             flags = pq.read_table(files, columns=["intervene_flag"]).column(0)
             human = np.asarray(flags.to_pylist(), dtype=bool).reshape(-1)
             print(f"frames={human.size} teleoperated={human.sum()} share={human.mean():.1%}")

@@ -77,7 +77,7 @@ For an unassembled arm, follow the `LeRobot SO-101 guide <https://huggingface.co
 
 .. warning::
 
-   On hardware, startup moves the follower to the folded rest pose ``[0, -99, 95, 65, 0]`` degrees along a paced trajectory (30 deg/s default; use ``--reset-speed 10`` for slower motion or ``--no-reset`` to skip startup movement). Clear that motion path before launching. RLinf workers do not run interactive calibration—calibrate the follower under the runtime account beforehand and never reuse the leader's calibration file for the follower.
+   The hardware check moves the follower to the folded rest pose ``[0, -99, 95, 65, 0]`` degrees along a paced trajectory (30 deg/s default; use ``--reset-speed 10`` for slower motion or ``--no-reset`` to skip startup movement). Clear that motion path before launching. RLinf workers do not run interactive calibration—calibrate the follower under the runtime account beforehand and never reuse the leader's calibration file for the follower.
 
 .. dropdown:: Motor ID assignment for new or replaced servos
 
@@ -244,7 +244,7 @@ Setup and Run
          * - YAML section
            - Site settings
          * - ``actor.model``
-           - Set ``model_path`` and ``openpi_data.norm_stats_path`` to the SFT checkpoint and its statistics. Both nodes must be able to read these paths.
+           - Set ``model_path`` and ``openpi_data.norm_stats_path`` to the SFT checkpoint and its statistics. The ``norm_stats`` object should contain only ``state`` and ``actions``. Both nodes must be able to read these paths.
          * - ``env.train.override_cfg``
            - Use the SFT instruction for ``task_description``. Check ``reset_joint_qpos`` (radians) and ``reset_gripper_position`` (0 to 1). By default all five joints return to zero and the gripper keeps its opening.
          * - ``env.train.teleop``
@@ -254,6 +254,12 @@ Setup and Run
 
       Follow :doc:`/rst_source/guides/realworld_robot` to connect rank 0 (head) and rank 1 (robot) to the same Ray cluster.
 
+      .. warning::
+
+         Both arms move during reset. Pressing Space powers the leader's motors
+         to move it into the follower's pose. Clear both motion paths and keep your hands off the
+         leader until alignment and the manual-control countdown finish.
+
       From the repository root on rank 0, launch training:
 
       .. code-block:: bash
@@ -262,15 +268,9 @@ Setup and Run
 
       **2. Take over during a rollout**
 
-      .. warning::
-
-         Both arms move during reset. Pressing Space powers the leader's motors
-         to move it into the follower's pose. Clear both motion paths and keep your hands off the
-         leader until alignment and the manual-control countdown finish.
-
       Wait for the HG-DAgger ready message after each reset, then use these keys:
 
-      * ``a`` starts a policy rollout. During a rollout, it discards the episode.
+      * Press ``a`` to start. The follower holds its pose until the next policy prediction. During a rollout, ``a`` discards the episode.
       * Press ``Space`` to take over with the leader. The system ignores further Space presses during alignment and the countdown. After the countdown, press ``Space`` again to return control to the policy.
       * ``c`` marks the episode successful and holds the follower's pose to end the episode safely. The archive ends at the last action before this safety hold.
 
@@ -307,7 +307,7 @@ Setup and Run
          * ``algorithm.dagger.online_lerobot.min_frames`` defaults to ``1`` so you can verify the first update with one eligible window; raise it to collect more corrections before updates start.
          * ``env.train.override_cfg.camera_reopen_attempts`` sets the per-step camera read and reopen budget before a step fails.
 
-         From an archive root (``online_lerobot`` by default) or a merged dataset root, print total frames, teleoperated frames, and their share:
+         From the repository root, set ``root`` to the online archive or a merged dataset. This counts frames and the share driven by the leader, skipping incomplete shards.
 
          .. code-block:: bash
 
@@ -315,10 +315,16 @@ Setup and Run
             from pathlib import Path
             import numpy as np
             import pyarrow.parquet as pq
+            from rlinf.data.datasets.dagger import RollingLeRobotDataset
 
-            files = sorted(Path.cwd().glob("**/data/**/*.parquet"))
+            root = Path("./logs/20261214-100000-so101_site/online_lerobot")
+            shards = [root] if (root / "meta").is_dir() else root.glob("rank_*/id_*")
+            files = []
+            for shard in shards:
+                if RollingLeRobotDataset.archived_shard_info(shard):
+                    files.extend(shard.glob("data/**/*.parquet"))
             if not files:
-                raise SystemExit(f"No archived frame files in {Path.cwd()}")
+                raise SystemExit(f"No finalized data in {root}")
             flags = pq.read_table(files, columns=["intervene_flag"]).column(0)
             human = np.asarray(flags.to_pylist(), dtype=bool).reshape(-1)
             print(f"frames={human.size} teleoperated={human.sum()} share={human.mean():.1%}")
