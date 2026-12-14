@@ -300,7 +300,7 @@ Patch 模式的压缩只作用于后续的增量 patch 本身，而不是完整�
 - ``transport_device: cuda``
 - 运行环境已安装 ``nvidia-nvcomp-cu12``
 
-如果你是通过 ``bash requirements/install.sh embodied ...`` 安装具身环境，该依赖会自动随具身公共依赖安装。
+如果你是通过 ``rlinf install embodied ...`` 安装具身环境，该依赖会自动随具身公共依赖安装。
 
 
 什么时候 patch 不合适

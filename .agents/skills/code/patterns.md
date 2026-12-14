@@ -59,6 +59,7 @@ Expect:
 
 Flag:
 
+- Module-level mutable state, sprawling module-level globals/tables, or procedural bags of standalone functions outside utility modules (`utils/`) where a cohesive class with methods/`@staticmethod` belongs.
 - Wrapper functions or classes that only forward one call.
 - Parallel vocabularies and unused compatibility shims: two names, classes, config keys, or re-export alias files for one internal concept whose only callers are tests or comments.
 - Dynamic machinery where a direct constructor or method works: string dispatch through `getattr`, `setattr` patching, `importlib` tricks, monkey-patches.

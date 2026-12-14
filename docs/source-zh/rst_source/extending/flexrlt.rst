@@ -196,7 +196,7 @@ Rollout 期间，冻结 VLA 把原始观测编码为 ``{z_rl, proprio, ref_chunk
 .. code-block:: bash
 
    export RLINF_EXT_MODULE=flexrlt_ext
-   bash examples/embodiment/run_embodiment.sh my_flexrlt_custom
+   rlinf train my_flexrlt_custom
 
 参考细则
 --------
