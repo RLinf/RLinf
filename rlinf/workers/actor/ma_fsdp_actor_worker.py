@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 from omegaconf import DictConfig
@@ -23,6 +23,10 @@ from rlinf.algorithms.registry import (
     calculate_adv_and_returns,
     get_loss_scales,
     policy_loss,
+)
+from rlinf.algorithms.score_centering import (
+    build_score_centering_kwargs,
+    gather_train_head_logprobs,
 )
 from rlinf.algorithms.utils import (
     build_dynamic_advantage_kwargs,
@@ -77,6 +81,13 @@ from rlinf.workers.rollout.session_server.assembly import receive_rollout_result
 class MAFSDPActor(FSDPActor):
     """FSDP actor for multi-agent dynamic rollouts."""
 
+    _score_centering: bool = False
+
+    @staticmethod
+    def _is_reinforce_loss(algorithm_cfg: Any) -> bool:
+        loss_type = algorithm_cfg.get("loss_type", None)
+        return isinstance(loss_type, str) and loss_type.lower() == "reinforce"
+
     def __init__(
         self,
         cfg: DictConfig,
@@ -106,6 +117,7 @@ class MAFSDPActor(FSDPActor):
         loss_scales = self.cfg.algorithm.get("loss_scales", [])
         self.loss_scale_fns = get_loss_scales(loss_scales)
         self.pack_traj = self.cfg.actor.get("pack_traj", True)
+        self._score_centering = bool(self.cfg.algorithm.get("score_centering", False))
 
     def _use_streaming_pipeline(self) -> bool:
         """MAFSDPActor gathers the full step batch instead of streaming chunks."""
@@ -189,7 +201,14 @@ class MAFSDPActor(FSDPActor):
         self,
         m_batch: DynamicActorBatch,
         calculate_entropy: bool = False,
-    ) -> TokenRows | tuple[TokenRows, TokenRows]:
+        *,
+        collect_heads: bool = False,
+    ) -> (
+        TokenRows
+        | tuple[TokenRows, TokenRows]
+        | tuple[TokenRows, Optional[list[torch.Tensor]]]
+        | tuple[TokenRows, TokenRows, Optional[list[torch.Tensor]]]
+    ):
         """Return probabilities and optional entropy aligned with each token row."""
         device = self.torch_platform.current_device()
         rows = [row.to(device) for row in m_batch["input_ids"]]
@@ -260,6 +279,23 @@ class MAFSDPActor(FSDPActor):
                     torch.cat((row.new_zeros(1), row[: n - 1]))
                     for row, n in zip(values, lengths)
                 ]
+        if collect_heads:
+            train_head_rows = (
+                gather_train_head_logprobs(
+                    logits,
+                    m_batch["response_mask"],
+                    m_batch["rollout_topk_ids"],
+                    lengths=lengths,
+                    packed=self.enable_dynamic_batch_size,
+                )
+                if "rollout_topk_ids" in m_batch
+                else None
+            )
+            return (
+                (logprobs, entropy, train_head_rows)
+                if calculate_entropy
+                else (logprobs, train_head_rows)
+            )
         return (logprobs, entropy) if calculate_entropy else logprobs
 
     def inference_step(
@@ -342,16 +378,24 @@ class MAFSDPActor(FSDPActor):
             is_last_micro_batch=(idx + 1) == micro_batch_cnt,
         )
         # batch for forward
-        logprobs, entropy = self.forward_batch(m_batch, True)
+        device = self.torch_platform.current_device()
+        train_head_rows: Optional[list[torch.Tensor]] = None
+        if self._score_centering:
+            logprobs, entropy, train_head_rows = self.forward_batch(
+                m_batch, True, collect_heads=True
+            )
+        else:
+            logprobs, entropy = self.forward_batch(m_batch, True)
 
         width = self.cfg.actor.model.encoder_seq_length
         outputs = DynamicRolloutResult.materialize_actor_batch(
             {"logprobs": logprobs, "entropy": entropy},
             width,
             0,
-            self.torch_platform.current_device(),
+            device,
         )
         logprobs, entropy = outputs["logprobs"], outputs["entropy"]
+        raw_topk_logprobs = m_batch.get("rollout_topk_logprobs")
         m_batch = DynamicRolloutResult.materialize_actor_batch(
             {
                 key: value
@@ -368,12 +412,16 @@ class MAFSDPActor(FSDPActor):
             },
             width,
             0,
-            self.torch_platform.current_device(),
+            device,
         )
         # batch for backward
         old_logprobs = m_batch.get("recomputed_logprobs")
         if old_logprobs is None:
-            old_logprobs = m_batch["rollout_logprobs"]
+            old_logprobs = (
+                m_batch.get("rollout_logprobs")
+                if self._is_reinforce_loss(self.cfg.algorithm)
+                else m_batch["rollout_logprobs"]
+            )
         advantages = m_batch["advantages"] * m_batch["loss_scales"]
         ref_logprobs = None
         if "ref_logprobs" in m_batch:
@@ -383,6 +431,18 @@ class MAFSDPActor(FSDPActor):
         loss_agg_func = (
             loss_ctx.agg_func if loss_ctx is not None else self.loss_agg_func
         )
+
+        extra_loss_kwargs: dict[str, Any] = {}
+        if self._score_centering:
+            extra_loss_kwargs.update(
+                build_score_centering_kwargs(
+                    logprobs,
+                    loss_mask,
+                    train_head_rows,
+                    raw_topk_logprobs,
+                    device=device,
+                )
+            )
 
         loss, mbs_metrics_data = policy_loss(
             **build_policy_loss_kwargs(
@@ -395,6 +455,7 @@ class MAFSDPActor(FSDPActor):
                 loss_mask=loss_mask,
                 ref_logprobs=ref_logprobs,
                 rollout_logprobs=m_batch.get("rollout_logprobs"),
+                **extra_loss_kwargs,
             )
         )
 
@@ -474,9 +535,11 @@ class MAFSDPActor(FSDPActor):
             global_batch, rollout_results = self.get_step_batch(input_channel)
         finally:
             self._payload_channels = None
-        assert (
-            "recomputed_logprobs" in global_batch or "rollout_logprobs" in global_batch
-        )
+        if not self._is_reinforce_loss(self.cfg.algorithm):
+            assert (
+                "recomputed_logprobs" in global_batch
+                or "rollout_logprobs" in global_batch
+            )
 
         global_batch = self.compute_advantages_and_returns(global_batch)
         global_batch["loss_scales"] = [

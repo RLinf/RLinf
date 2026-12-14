@@ -53,6 +53,7 @@ from rlinf.workers.rollout.session_server.payload import (
     PayloadDiscard,
     PayloadPart,
     PayloadWriter,
+    extract_topk_logprobs,
     payload_key_for,
     payload_locator_for,
     routing_key_for,
@@ -212,6 +213,7 @@ class AgenticEntry:
 
             self._sampling_params = SGLangWorker.get_default_sampling_params(cfg)
         self._return_logprob = bool(cfg.rollout.return_logprobs)
+        self._topk_log_probs = int(session_server_cfg.get("topk_log_probs", 0))
         self._discard_record_ttl_s = float(cfg.rollout.router.max_idle_secs)
         self._verify_assembly = bool(session_server_cfg.verify_assembly)
         self._chat_template_kwargs = dict(session_server_cfg.chat_template_kwargs)
@@ -515,7 +517,11 @@ class AgenticEntry:
         forwarded = dict(body_fields or {})
         forwarded["input_ids"] = input_ids
         forwarded["sampling_params"] = self._merged_sampling_params(sampling_overrides)
-        forwarded["return_logprob"] = self._return_logprob
+        topk_num = self._topk_log_probs
+        need_topk = topk_num > 0
+        forwarded["return_logprob"] = self._return_logprob or need_topk
+        if need_topk:
+            forwarded["top_logprobs_num"] = topk_num
 
         try:
             result = await self._forward_generate(
@@ -573,7 +579,28 @@ class AgenticEntry:
             return None, (410, f"group {session.group_id} was discarded")
 
         logprobs = None
-        if self._return_logprob:
+        topk_ids = None
+        topk_logprobs = None
+        if need_topk:
+            try:
+                token_lps, topk_ids, topk_logprobs = extract_topk_logprobs(
+                    meta_info, output_ids, topk_num
+                )
+            except ValueError as exc:
+                return None, (500, f"invalid engine top-K logprobs: {exc}")
+            if self._return_logprob:
+                if len(output_ids) == 0 and token_lps is None:
+                    logprobs = []
+                elif token_lps is None or len(token_lps) != len(output_ids):
+                    return None, (
+                        500,
+                        "engine omitted or mismatched output_token_logprobs "
+                        f"(got {None if token_lps is None else len(token_lps)}, "
+                        f"expected {len(output_ids)})",
+                    )
+                else:
+                    logprobs = token_lps
+        elif self._return_logprob:
             token_logprobs = meta_info.get("output_token_logprobs") or []
             logprobs = [float(item[0]) for item in token_logprobs]
 
@@ -589,6 +616,8 @@ class AgenticEntry:
             weight_version=weight_version,
             finish_reason=dict(finish_reason),
             prev_kept_len=prev_kept_len,
+            topk_ids=topk_ids,
+            topk_logprobs=topk_logprobs,
         )
         await self._emit_part(session, part)
         if group.discard_reason is not None:

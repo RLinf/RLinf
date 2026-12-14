@@ -230,6 +230,9 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
       * - ``verify_assembly``
         - ``False``
         - 与直连 channel 装配结果逐项比对（仅限 token-ID Agent）。
+      * - ``topk_log_probs``
+        - ``0``
+        - 为 Agentic score centering 采集的每 token top-K 候选对数概率数量（``0`` 表示不采集）。
       * - ``chat_template_kwargs``
         - ``{}``
         - 固定传给 ``/v1/chat/completions`` 模板的参数（如 ``clear_thinking``）。
