@@ -1,12 +1,12 @@
 Resume Training
 ===============
 
-After an interruption, resume from the latest checkpoint that finished writing. Start with a working training config. For multi-node jobs, make sure every node can read and write the same checkpoint path.
+Configure periodic and per-step checkpoints, enable asynchronous background writes, and resume interrupted training from the latest complete step. Start with a working training config. For multi-node jobs, use a shared path that every node can read and write.
 
 Set the Save Interval
 ---------------------
 
-Merge these settings into your runner config to keep the last 3 periodic checkpoints, spaced 50 steps apart. This example also saves a temporary checkpoint at each intervening step. If you run validation, use a save interval divisible by the validation interval.
+Merge these settings into your runner config to save periodic checkpoints every 50 steps, keep the latest 3 complete periodic checkpoints, and write a temporary checkpoint at each intervening step. If you enable validation, set ``runner.save_interval`` to a multiple of ``runner.val_check_interval``.
 
 .. code-block:: yaml
 
@@ -15,7 +15,7 @@ Merge these settings into your runner config to keep the last 3 periodic checkpo
      max_ckpt_to_keep: 3
      enable_per_step_save: true
 
-RLinf removes older temporary checkpoints only after a later step finishes writing. Temporary checkpoints support training resume but skip FSDP full weight exports and Megatron-Bridge Hugging Face exports.
+RLinf also saves a periodic checkpoint on the final step or when the run hits ``max_run_time``. Setting ``runner.max_ckpt_to_keep`` to ``null`` or a nonpositive value keeps all periodic checkpoints; temporary checkpoints do not count toward this limit, and RLinf removes an older temporary checkpoint once a later step finishes writing. Temporary checkpoints support full resume but skip FSDP full-weight and Megatron-Bridge Hugging Face exports.
 
 Enable Asynchronous Saving
 --------------------------
@@ -32,7 +32,9 @@ Merge the block for your training backend into the actor config. If a separate w
            fsdp_config:
              async_save: true
 
-      Each rank takes a snapshot before a background thread writes it. Full weight export requires a parameter gather and extra CPU memory on rank 0 for the snapshot. If you only need to resume training, set ``actor.fsdp_config.save_full_model_weights`` to ``false``.
+      Each rank copies training state to CPU memory and writes to disk in the background while training continues. For distributed checkpoints, raise ``actor.fsdp_config.async_save_thread_count`` to use more writer threads per rank.
+
+      If you only need resumable checkpoints or want lower rank-0 CPU memory, set ``actor.fsdp_config.save_full_model_weights`` to ``false``. You can extract full weights from shards later with :doc:`convertor`.
 
    .. tab-item:: Megatron
 
@@ -44,27 +46,29 @@ Merge the block for your training backend into the actor config. If a separate w
              ckpt_format: torch_dist
              async_save: true
 
-      Megatron writes distributed checkpoints through its native async queue. Megatron-Bridge still exports Hugging Face weights synchronously. If you only need to resume training, set ``actor.megatron.save_hf_ckpt`` to ``false``.
+      Megatron async saving requires ``use_dist_ckpt: true`` and a distributed checkpoint format (``torch_dist``, ``torch_dcp``, or ``fsdp_dtensor``).
 
-Training can overlap background writes. Each save waits for the previous one to finish. If training stalls at every step, turn off per-step saves and keep periodic saves. See :doc:`basic_config` for scheduling and :doc:`agentic_config` for backend options.
+      Use ``actor.megatron.async_strategy`` to switch between the ``mcore`` and ``nvrx`` async queues. Megatron-Bridge still exports Hugging Face weights synchronously on periodic saves (skipped on temporary saves), so set ``actor.megatron.save_hf_ckpt`` to ``false`` if you only need to resume training.
+
+Background writes overlap the next training steps, and each new save waits for the previous one to finish; on normal exit or early stop, RLinf commits any pending save before stopping workers. If training stalls waiting on disk I/O at every step, disable ``runner.enable_per_step_save`` or raise ``actor.fsdp_config.async_save_thread_count`` for FSDP. See :doc:`basic_config` and :doc:`agentic_config` for all scheduling and backend options.
 
 Choose a Complete Checkpoint
 ----------------------------
 
-Look for ``checkpoints/global_step_<N>`` in the original run's output directory. The number ``N`` counts completed training steps.
+Look for ``checkpoints/global_step_<N>`` in the original run's output directory, where ``N`` counts completed training steps.
 
 .. list-table::
    :header-rows: 1
-   :widths: 35 65
+   :widths: 40 60
 
    * - Task
      - Checkpoint root
-   * - Embodied training, offline RL, SFT
+   * - Embodied training, offline RL, SFT, SuperMimic, ReFL
      - ``${runner.logger.log_path}/${runner.logger.experiment_name}/checkpoints``
-   * - Reasoning and Agent training
+   * - Reasoning, Agent, and Coding Online RL training
      - ``${runner.output_dir}/${runner.experiment_name}/checkpoints``
 
-Suppose training stops while step 52 is writing. Use ``ls -la`` inside each step directory to check for hidden markers.
+Suppose training stops while step 52 is writing. Run ``ls -la`` inside each step directory to inspect hidden markers and pick the latest complete snapshot.
 
 .. list-table::
    :header-rows: 1
@@ -85,29 +89,32 @@ Suppose training stops while step 52 is writing. Use ``ls -la`` inside each step
 
 .. warning::
 
-   Leave ``.in_progress`` in place. Other ranks or workers may still have outstanding writes even if the weights are present. Removing the marker bypasses the resume check.
+   Leave ``.in_progress`` in place. Other ranks or workers may still have outstanding writes even if the weights are present, and removing the marker bypasses the resume check.
 
 Restart the Job
 ---------------
 
-Point ``runner.resume_dir`` at the entire step directory. For the embodied run above, use the following setting.
+Point ``runner.resume_dir`` at the entire step directory, either in your YAML config or as a ``runner.resume_dir=...`` CLI override. For the embodied run above, set the following option.
 
 .. code-block:: yaml
 
    runner:
      resume_dir: ${runner.logger.log_path}/${runner.logger.experiment_name}/checkpoints/global_step_51
 
-For multi-node training, first make sure Ray is running on all nodes. Rerun the original ``rlinf train`` command and check the resume path and step in the log. After step 51, the next update is step 52.
+For multi-node training, make sure Ray is running on all nodes first. Rerun the original ``rlinf train`` command and confirm the resume path and step in the log. After step 51, the next update is step 52.
 
-Reasoning and SuperMimic also support ``runner.resume_dir: auto``. Reasoning searches the ``checkpoints`` directory under ``runner.logger.log_path``, so point the logger at the original experiment. It checks for the actor, the critic if configured, and ``data/data.pt``. SuperMimic checks for ``runner_state.json``. Both start from scratch if they find no complete checkpoint.
+Reasoning, Agent (including async agent), and SuperMimic also support ``runner.resume_dir: auto``, which picks the latest complete step (skipping directories with ``.in_progress``) or starts from scratch if none exists.
+
+* Reasoning and Agent: point ``runner.logger.log_path`` at the original experiment directory so RLinf searches its ``checkpoints`` folder for ``actor/``, ``critic/`` when configured, and ``data/data.pt``.
+* SuperMimic: RLinf searches the experiment's ``checkpoints`` folder for ``runner_state.json``.
 
 Identify Training State and Exported Weights
 ---------------------------------------------
 
 Keep the whole step directory for training, including the model, optimizer, learning rate scheduler, random number generator state, and task-specific files. For inference weights, see :doc:`convertor`.
 
-* FSDP stores training shards under ``actor/dcp_checkpoint/`` by default. With an exponential moving average (EMA), it also saves ``ema_checkpoint/``. Full exports put EMA weights in ``model_state_dict/full_weights.pt`` and live weights in ``raw_full_weights.pt`` alongside it. Without EMA, the first file holds the live weights.
-* SAC and DAgger use ``local_shard`` when ``actor.fsdp_config.use_orig_params`` is true. IQL saves separate shards for the policy, critic, and value models. Keep every ``local_shard_checkpoint/checkpoint_rank_<rank>.pt`` file under each model. Resume with the same model, FSDP version, world size, sharding config, and rank-to-shard mapping.
-* Megatron writes training state under ``actor/``. The layout depends on the checkpoint format. Keep the iteration directories and the file that tracks the saved iteration. The Megatron-Bridge export in ``hf_checkpoint/`` holds model files for inference.
+* FSDP stores training shards under ``actor/dcp_checkpoint/`` by default. With exponential moving average (EMA) enabled, it also saves ``actor/ema_checkpoint/``, writes EMA weights to ``actor/model_state_dict/full_weights.pt``, and writes live weights to ``actor/model_state_dict/raw_full_weights.pt`` alongside it; without EMA, ``full_weights.pt`` holds the live weights.
+* SAC, DAgger, and IQL store rank-local shards (``local_shard_checkpoint/checkpoint_rank_<rank>.pt``) under each model directory in ``actor/`` (for IQL: policy, critic, and value subdirectories). Keep all rank files and resume with the same model, FSDP version, world size, sharding config, and rank mapping.
+* Megatron writes training state under ``actor/`` in the layout of your checkpoint format. Keep the iteration directories and the file tracking the saved iteration. The Megatron-Bridge export under ``actor/hf_checkpoint/`` holds model files for inference.
 
 To include another network or a data cursor, see :doc:`../extending/checkpoint`.

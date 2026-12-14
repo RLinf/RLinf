@@ -10,54 +10,54 @@ Checkpoint 设计与接入
 
 .. list-table::
    :header-rows: 1
-   :widths: 22 35 43
+   :widths: 20 40 40
 
    * - 层次
      - 接口或类
      - 职责
    * - 训练循环
      - runner 的保存和恢复方法
-     - 选定步数和目录，安排各组 worker 的调用顺序，保存任务进度。
+     - 选定步数和目录，安排各组 worker 的调用顺序，并保存任务进度。
    * - 跨步协调
-     - ``CheckpointManager``
-     - 跟踪写入进度，确认哪些 checkpoint 可用于续训，并清理旧目录。
+     - ``CheckpointManager``\ （``rlinf/utils/runner_utils.py``\ ）
+     - 跟踪写入进度，确认可恢复的 checkpoint，并清理旧目录。
    * - 单步保存
-     - ``CheckpointTransaction``
-     - 跟踪本次保存涉及的 worker 组，向各组传递相同的步数和临时保存标志。
+     - ``CheckpointTransaction``\ （``rlinf/utils/runner_utils.py``\ ）
+     - 跟踪本次保存涉及的 worker 组，向各组传入相同的步数和临时标志。
    * - 训练组件
      - actor、critic 等 worker
-     - 每个 rank 保存和恢复自己负责的状态，向 runner 报告写入进度。
+     - 每个 rank 保存和恢复自己负责的状态，并向 runner 报告写入进度。
    * - 训练后端
-     - ``FSDPModelManager`` 和 ``MegatronModelManager``
-     - 实现 worker 的保存与加载接口，准备快照，保护训练中会被改写的数据。
+     - ``FSDPModelManager``\ （``rlinf/hybrid_engines/fsdp/fsdp_model_manager.py``\ ）和 ``MegatronModelManager``\ （``rlinf/hybrid_engines/megatron/megatron_model_manager.py``\ ）
+     - 实现 worker 的保存与加载接口，并保护快照不被后续训练改写。
    * - 后台写入
-     - ``CheckpointTask``
+     - ``CheckpointTask``\ （``rlinf/utils/checkpoint.py``\ ）
      - 管理本进程的写入队列，将完成状态和异常传回 worker。
 
-异步保存时，第 50 步的快照入队后，第 51 步的训练可以和写盘重叠。图中以一次轮询就确认写完为例。
+第 N 步训练结束并把快照入队后，第 N+1 步的训练可以和后台写盘并行执行。图中以一次轮询就确认写完为例。
 
 .. raw:: html
 
    <div style="overflow-x:auto;margin:1.25rem 0">
-     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 846" width="100%" role="img" aria-label="第 50 步快照入队后，worker 返回写入状态。第 51 步训练与后台写盘重叠，所有 rank 写完后管理器才发布第 50 步。" font-family="Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" style="display:block;min-width:780px">
+     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 966" width="100%" role="img" aria-label="第 N 步完成训练后，worker 捕获快照并入队，第 N+1 步训练与后台写盘并行执行，所有 rank 写完后管理器才提交第 N 步。" font-family="Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" style="display:block;min-width:780px">
        <defs>
          <marker id="ckpt-zh-call" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 1 L10 5 L0 9Z" fill="#2563eb"/></marker>
          <marker id="ckpt-zh-reply" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 1 L10 5 L0 9Z" fill="#0d9488"/></marker>
          <marker id="ckpt-zh-queue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 1 L10 5 L0 9Z" fill="#ea580c"/></marker>
          <marker id="ckpt-zh-train" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 1 L10 5 L0 9Z" fill="#7c3aed"/></marker>
        </defs>
-       <rect x="2" y="2" width="1116" height="842" rx="17" fill="#fff" stroke="#dbe3ed" stroke-width="1.5"/>
+       <rect x="2" y="2" width="1116" height="962" rx="17" fill="#fff" stroke="#dbe3ed" stroke-width="1.5"/>
        <text x="26" y="40" text-anchor="start" font-size="23" font-weight="700" fill="#0f172a">异步 checkpoint 的保存时序</text>
-       <path d="M690 34H724" stroke="#2563eb" stroke-width="2.3" marker-end="url(#ckpt-zh-call)"/>
+       <path d="M690 34H724" fill="none" stroke="#2563eb" stroke-width="2.3" marker-end="url(#ckpt-zh-call)"/>
        <text x="734" y="39" text-anchor="start" font-size="15" fill="#475569">调用</text>
-       <path d="M805 34H839" stroke="#0d9488" stroke-width="2.3" stroke-dasharray="7 5" marker-end="url(#ckpt-zh-reply)"/>
+       <path d="M805 34H839" fill="none" stroke="#0d9488" stroke-width="2.3" stroke-dasharray="7 5" marker-end="url(#ckpt-zh-reply)"/>
        <text x="849" y="39" text-anchor="start" font-size="15" fill="#475569">返回</text>
-       <path d="M924 34H958" stroke="#ea580c" stroke-width="2.3" marker-end="url(#ckpt-zh-queue)"/>
+       <path d="M924 34H958" fill="none" stroke="#ea580c" stroke-width="2.3" marker-end="url(#ckpt-zh-queue)"/>
        <text x="968" y="39" text-anchor="start" font-size="15" fill="#475569">后台写入</text>
        <!-- Runner, transaction, worker group and per-rank queue -->
-       <rect x="118" y="68" width="200" height="64" rx="10" fill="#0f172a" stroke="#0f172a" stroke-width="1.6"/>
-       <text x="218" y="94" text-anchor="middle" font-size="18" font-weight="700" fill="#fff">Runner</text>
-       <text x="218" y="117" text-anchor="middle" font-size="14.5" fill="#fff">训练循环</text>
+       <rect x="118" y="68" width="200" height="64" rx="10" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.6"/>
+       <text x="218" y="94" text-anchor="middle" font-size="18" font-weight="700" fill="#312e81">Runner</text>
+       <text x="218" y="117" text-anchor="middle" font-size="14.5" fill="#312e81">训练循环</text>
        <rect x="338" y="68" width="264" height="64" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
        <text x="470" y="94" text-anchor="middle" font-size="18" font-weight="700" fill="#1e40af">CheckpointManager</text>
        <text x="470" y="117" text-anchor="middle" font-size="14.5" fill="#1e40af">CheckpointTransaction</text>
@@ -67,81 +67,102 @@ Checkpoint 设计与接入
        <rect x="889" y="68" width="210" height="64" rx="10" fill="#fff7ed" stroke="#ea580c" stroke-width="1.6"/>
        <text x="994" y="94" text-anchor="middle" font-size="18" font-weight="700" fill="#9a3412">CheckpointTask</text>
        <text x="994" y="117" text-anchor="middle" font-size="14.5" fill="#9a3412">每个进程的写入队列</text>
-       <rect x="18" y="148" width="1084" height="307" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.25"/>
-       <rect x="18" y="148" width="90" height="307" rx="11" fill="#dbeafe" stroke="#bfdbfe" stroke-width="1.25"/>
-       <text x="63" y="296.5" text-anchor="middle" font-size="16" font-weight="700" fill="#1e40af">第 50 步</text>
-       <text x="63" y="320.5" text-anchor="middle" font-size="14" fill="#1e40af">捕获快照</text>
-       <rect x="18" y="464" width="1084" height="150" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.25"/>
-       <rect x="18" y="464" width="90" height="150" rx="11" fill="#ede9fe" stroke="#ddd6fe" stroke-width="1.25"/>
-       <text x="63" y="534" text-anchor="middle" font-size="16" font-weight="700" fill="#5b21b6">第 51 步</text>
-       <text x="63" y="558" text-anchor="middle" font-size="14" fill="#5b21b6">并行执行</text>
-       <rect x="18" y="624" width="1084" height="200" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.25"/>
-       <rect x="18" y="624" width="90" height="200" rx="11" fill="#ccfbf1" stroke="#99f6e4" stroke-width="1.25"/>
-       <text x="63" y="719" text-anchor="middle" font-size="16" font-weight="700" fill="#0f766e">第 50 步</text>
-       <text x="63" y="743" text-anchor="middle" font-size="14" fill="#0f766e">提交结果</text>
-       <path d="M218 132V758" stroke="#94a3b8" stroke-width="1.7" stroke-dasharray="6 5"/>
-       <path d="M470 132V758" stroke="#93c5fd" stroke-width="1.7" stroke-dasharray="6 5"/>
-       <path d="M750 132V758" stroke="#5eead4" stroke-width="1.7" stroke-dasharray="6 5"/>
-       <path d="M994 132V758" stroke="#fdba74" stroke-width="1.7" stroke-dasharray="6 5"/>
-       <!-- Step 50 -->
-       <path d="M218 188H470" stroke="#2563eb" stroke-width="2.3" marker-end="url(#ckpt-zh-call)"/>
-       <text x="344" y="179" text-anchor="middle" font-size="16" font-weight="700" fill="#1e40af">poll()</text>
-       <path d="M218 206H430V232H218" stroke="#2563eb" stroke-width="2.3" marker-end="url(#ckpt-zh-call)"/>
-       <text x="344" y="223" text-anchor="middle" font-size="16" font-weight="700" fill="#1e40af">_save_checkpoint()</text>
-       <path d="M218 276H470" stroke="#2563eb" stroke-width="2.3" marker-end="url(#ckpt-zh-call)"/>
-       <text x="344" y="267" text-anchor="middle" font-size="16" font-weight="700" fill="#1e40af">begin_save()</text>
-       <path d="M218 320H470" stroke="#2563eb" stroke-width="2.3" marker-end="url(#ckpt-zh-call)"/>
-       <text x="344" y="311" text-anchor="middle" font-size="16" font-weight="700" fill="#1e40af">save_worker()</text>
-       <path d="M470 320H750" stroke="#2563eb" stroke-width="2.3" marker-end="url(#ckpt-zh-call)"/>
-       <text x="610" y="311" text-anchor="middle" font-size="16" font-weight="700" fill="#1e40af">save_checkpoint()</text>
-       <rect x="490" y="242" width="287" height="40" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.25"/>
-       <text x="633" y="268" text-anchor="middle" font-size="15" font-weight="700" fill="#1e40af">创建 .in_progress 标记</text>
-       <rect x="540" y="160" width="535" height="70" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25"/>
-       <text x="562" y="187" text-anchor="start" font-size="16" font-weight="700" fill="#0f766e">FSDP</text>
-       <text x="688" y="187" text-anchor="start" font-size="15" fill="#0f172a">按 ModelCheckpoint 声明准备状态</text>
-       <text x="562" y="213" text-anchor="start" font-size="16" font-weight="700" fill="#0f766e">Megatron</text>
-       <text x="688" y="213" text-anchor="start" font-size="15" fill="#0f172a">准备分布式训练状态</text>
-       <path d="M750 356H994" stroke="#ea580c" stroke-width="2.3" marker-end="url(#ckpt-zh-queue)"/>
-       <text x="872" y="347" text-anchor="middle" font-size="16" font-weight="700" fill="#9a3412">快照入队</text>
-       <!-- The queue runs while training resumes -->
-       <path d="M750 415H470" stroke="#0d9488" stroke-width="2.3" stroke-dasharray="7 5" marker-end="url(#ckpt-zh-reply)"/>
-       <text x="610" y="406" text-anchor="middle" font-size="16" font-weight="700" fill="#0f766e">True · 仍有写入</text>
-       <path d="M470 442H218" stroke="#0d9488" stroke-width="2.3" stroke-dasharray="7 5" marker-end="url(#ckpt-zh-reply)"/>
-       <text x="344" y="433" text-anchor="middle" font-size="16" font-weight="700" fill="#0f766e">退出保存块，保留事务</text>
-       <rect x="131" y="476" width="713" height="125" rx="10" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.4"/>
-       <text x="150" y="499" text-anchor="start" font-size="17" font-weight="700" fill="#5b21b6">训练继续</text>
-       <rect x="151" y="506" width="178" height="42" rx="8" fill="#fff" stroke="#a78bfa" stroke-width="1.25"/>
-       <text x="240" y="533" text-anchor="middle" font-size="16" font-weight="700" fill="#5b21b6">前向传播</text>
-       <rect x="377" y="506" width="178" height="42" rx="8" fill="#fff" stroke="#a78bfa" stroke-width="1.25"/>
-       <text x="466" y="533" text-anchor="middle" font-size="16" font-weight="700" fill="#5b21b6">反向传播</text>
-       <rect x="601" y="506" width="216" height="42" rx="8" fill="#fff" stroke="#a78bfa" stroke-width="1.25"/>
-       <text x="709" y="533" text-anchor="middle" font-size="16" font-weight="700" fill="#5b21b6">优化器更新</text>
-       <path d="M329 527H375" stroke="#7c3aed" stroke-width="2.3" marker-end="url(#ckpt-zh-train)"/>
-       <path d="M555 527H599" stroke="#7c3aed" stroke-width="2.3" marker-end="url(#ckpt-zh-train)"/>
-       <text x="150" y="581" text-anchor="start" font-size="15" fill="#5b21b6">若更新会改写快照引用的 CPU 状态，先等写盘完成。</text>
-       <rect x="891" y="375" width="206" height="226" rx="10" fill="#fff7ed" stroke="#fb923c" stroke-width="1.5"/>
-       <path d="M994 356V373" stroke="#ea580c" stroke-width="2.3"/>
-       <text x="994" y="405" text-anchor="middle" font-size="17" font-weight="700" fill="#9a3412">写入第 50 步</text>
-       <g transform="translate(8 0)" fill="#ffedd5" stroke="#ea580c" stroke-width="2"><path d="M964 431v33c0 12 44 12 44 0v-33"/><ellipse cx="986" cy="431" rx="22" ry="8"/><path d="M964 442c0 11 44 11 44 0m-44 11c0 11 44 11 44 0" fill="none"/></g>
-       <text x="994" y="502" text-anchor="middle" font-size="15" font-weight="700" fill="#9a3412">FSDP 后台线程</text>
-       <text x="994" y="528" text-anchor="middle" font-size="14" fill="#9a3412">或</text>
-       <text x="994" y="553" text-anchor="middle" font-size="15" font-weight="700" fill="#9a3412">Megatron 原生队列</text>
-       <!-- Publication follows a successful poll -->
-       <path d="M218 664H470" stroke="#2563eb" stroke-width="2.3" marker-end="url(#ckpt-zh-call)"/>
-       <text x="344" y="655" text-anchor="middle" font-size="16" font-weight="700" fill="#1e40af">poll()</text>
-       <path d="M470 664H750" stroke="#2563eb" stroke-width="2.3" marker-end="url(#ckpt-zh-call)"/>
-       <text x="610" y="655" text-anchor="middle" font-size="15" font-weight="700" fill="#1e40af">poll_checkpoint()</text>
-       <path d="M750 664H994" stroke="#2563eb" stroke-width="2.3" marker-end="url(#ckpt-zh-call)"/>
-       <text x="872" y="655" text-anchor="middle" font-size="16" font-weight="700" fill="#1e40af">poll()</text>
-       <path d="M994 708H750" stroke="#0d9488" stroke-width="2.3" stroke-dasharray="7 5" marker-end="url(#ckpt-zh-reply)"/>
-       <text x="872" y="699" text-anchor="middle" font-size="16" font-weight="700" fill="#0f766e">True · 写入完成</text>
-       <path d="M750 708H470" stroke="#0d9488" stroke-width="2.3" stroke-dasharray="7 5" marker-end="url(#ckpt-zh-reply)"/>
-       <text x="610" y="699" text-anchor="middle" font-size="16" font-weight="700" fill="#0f766e">全部 rank 成功</text>
-       <text x="610" y="806" text-anchor="middle" font-size="15" fill="#475569">若仍有写入，保留事务，下次轮询再检查。</text>
-       <rect x="131" y="729" width="646" height="44" rx="9" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.25"/>
-       <text x="454" y="757" text-anchor="middle" font-size="16" font-weight="700" fill="#065f46">移除 .in_progress  →  第 50 步可恢复</text>
-       <rect x="790" y="729" width="298" height="44" rx="9" fill="#fef2f2" stroke="#fca5a5" stroke-width="1.25"/>
-       <text x="939" y="757" text-anchor="middle" font-size="15" font-weight="700" fill="#b91c1c">写入失败则保留 .in_progress</text>
+       <!-- Phase bands -->
+       <rect x="18" y="148" width="1084" height="112" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.25"/>
+       <rect x="18" y="148" width="90" height="112" rx="11" fill="#e0e7ff" stroke="#c7d2fe" stroke-width="1.25"/>
+       <text x="63" y="199" text-anchor="middle" font-size="16" font-weight="700" fill="#3730a3">第 N 步</text>
+       <text x="63" y="221" text-anchor="middle" font-size="14" fill="#3730a3">训练</text>
+       <rect x="18" y="270" width="1084" height="308" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.25"/>
+       <rect x="18" y="270" width="90" height="308" rx="11" fill="#dbeafe" stroke="#bfdbfe" stroke-width="1.25"/>
+       <text x="63" y="418" text-anchor="middle" font-size="16" font-weight="700" fill="#1e40af">第 N 步</text>
+       <text x="63" y="442" text-anchor="middle" font-size="14" fill="#1e40af">捕获快照</text>
+       <rect x="18" y="588" width="1084" height="150" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.25"/>
+       <rect x="18" y="588" width="90" height="150" rx="11" fill="#ede9fe" stroke="#ddd6fe" stroke-width="1.25"/>
+       <text x="63" y="658" text-anchor="middle" font-size="16" font-weight="700" fill="#5b21b6">第 N+1 步</text>
+       <text x="63" y="682" text-anchor="middle" font-size="14" fill="#5b21b6">并行执行</text>
+       <rect x="18" y="748" width="1084" height="200" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.25"/>
+       <rect x="18" y="748" width="90" height="200" rx="11" fill="#ccfbf1" stroke="#99f6e4" stroke-width="1.25"/>
+       <text x="63" y="843" text-anchor="middle" font-size="16" font-weight="700" fill="#0f766e">第 N 步</text>
+       <text x="63" y="867" text-anchor="middle" font-size="14" fill="#0f766e">提交结果</text>
+       <!-- Lifelines -->
+       <path d="M218 132V882" fill="none" stroke="#a5b4fc" stroke-width="1.7" stroke-dasharray="6 5"/>
+       <path d="M470 132V882" fill="none" stroke="#93c5fd" stroke-width="1.7" stroke-dasharray="6 5"/>
+       <path d="M750 132V882" fill="none" stroke="#5eead4" stroke-width="1.7" stroke-dasharray="6 5"/>
+       <path d="M994 132V882" fill="none" stroke="#fdba74" stroke-width="1.7" stroke-dasharray="6 5"/>
+       <!-- Phase 1: Step N Train -->
+       <rect x="131" y="162" width="713" height="84" rx="10" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.4"/>
+       <text x="150" y="185" text-anchor="start" font-size="17" font-weight="700" fill="#5b21b6">第 N 步训练更新</text>
+       <rect x="151" y="194" width="178" height="40" rx="8" fill="#fff" stroke="#a78bfa" stroke-width="1.25"/>
+       <text x="240" y="220" text-anchor="middle" font-size="16" font-weight="700" fill="#5b21b6">前向传播</text>
+       <rect x="377" y="194" width="178" height="40" rx="8" fill="#fff" stroke="#a78bfa" stroke-width="1.25"/>
+       <text x="466" y="220" text-anchor="middle" font-size="16" font-weight="700" fill="#5b21b6">反向传播</text>
+       <rect x="601" y="194" width="216" height="40" rx="8" fill="#fff" stroke="#a78bfa" stroke-width="1.25"/>
+       <text x="709" y="220" text-anchor="middle" font-size="16" font-weight="700" fill="#5b21b6">优化器更新</text>
+       <path d="M329 214H375" fill="none" stroke="#7c3aed" stroke-width="2.3" marker-end="url(#ckpt-zh-train)"/>
+       <path d="M555 214H599" fill="none" stroke="#7c3aed" stroke-width="2.3" marker-end="url(#ckpt-zh-train)"/>
+       <rect x="891" y="174" width="206" height="60" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25" stroke-dasharray="5 4"/>
+       <text x="994" y="199" text-anchor="middle" font-size="15.5" font-weight="700" fill="#64748b">空闲</text>
+       <text x="994" y="221" text-anchor="middle" font-size="13.5" fill="#64748b">（或仍在写第 N-1 步）</text>
+       <!-- Phase 2: Step N Capture -->
+       <path d="M218 308H470" fill="none" stroke="#2563eb" stroke-width="2.3" marker-end="url(#ckpt-zh-call)"/>
+       <text x="344" y="299" text-anchor="middle" font-size="16" font-weight="700" fill="#1e40af">poll()</text>
+       <path d="M218 324 H416 V358 H222" fill="none" stroke="#2563eb" stroke-width="2.2" marker-end="url(#ckpt-zh-call)"/>
+       <rect x="240" y="329" width="156" height="24" rx="6" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+       <text x="318" y="346" text-anchor="middle" font-size="14.5" font-weight="700" fill="#1e40af">_save_checkpoint()</text>
+       <path d="M218 396H470" fill="none" stroke="#2563eb" stroke-width="2.3" marker-end="url(#ckpt-zh-call)"/>
+       <text x="344" y="387" text-anchor="middle" font-size="16" font-weight="700" fill="#1e40af">begin_save()</text>
+       <path d="M218 440H470" fill="none" stroke="#2563eb" stroke-width="2.3" marker-end="url(#ckpt-zh-call)"/>
+       <text x="344" y="431" text-anchor="middle" font-size="16" font-weight="700" fill="#1e40af">save_worker()</text>
+       <path d="M470 440H750" fill="none" stroke="#2563eb" stroke-width="2.3" marker-end="url(#ckpt-zh-call)"/>
+       <text x="610" y="431" text-anchor="middle" font-size="16" font-weight="700" fill="#1e40af">save_checkpoint()</text>
+       <rect x="490" y="366" width="236" height="40" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.25"/>
+       <text x="608" y="391" text-anchor="middle" font-size="14.5" font-weight="700" fill="#1e40af">创建 .in_progress 标记</text>
+       <rect x="540" y="282" width="535" height="68" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25"/>
+       <text x="562" y="309" text-anchor="start" font-size="16" font-weight="700" fill="#0f766e">FSDP</text>
+       <text x="688" y="309" text-anchor="start" font-size="15" fill="#0f172a">按 ModelCheckpoint 声明准备状态</text>
+       <text x="562" y="335" text-anchor="start" font-size="16" font-weight="700" fill="#0f766e">Megatron</text>
+       <text x="688" y="335" text-anchor="start" font-size="15" fill="#0f172a">准备分布式训练状态</text>
+       <path d="M750 478H994" fill="none" stroke="#ea580c" stroke-width="2.3" marker-end="url(#ckpt-zh-queue)"/>
+       <text x="872" y="469" text-anchor="middle" font-size="16" font-weight="700" fill="#9a3412">快照入队</text>
+       <path d="M750 536H470" fill="none" stroke="#0d9488" stroke-width="2.3" stroke-dasharray="7 5" marker-end="url(#ckpt-zh-reply)"/>
+       <text x="610" y="527" text-anchor="middle" font-size="16" font-weight="700" fill="#0f766e">True · 仍有写入</text>
+       <path d="M470 564H218" fill="none" stroke="#0d9488" stroke-width="2.3" stroke-dasharray="7 5" marker-end="url(#ckpt-zh-reply)"/>
+       <text x="344" y="555" text-anchor="middle" font-size="16" font-weight="700" fill="#0f766e">退出保存块，保留事务</text>
+       <!-- Phase 3: Step N+1 Overlap & Background Write -->
+       <rect x="131" y="600" width="713" height="125" rx="10" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.4"/>
+       <text x="150" y="623" text-anchor="start" font-size="17" font-weight="700" fill="#5b21b6">第 N+1 步训练继续</text>
+       <rect x="151" y="630" width="178" height="42" rx="8" fill="#fff" stroke="#a78bfa" stroke-width="1.25"/>
+       <text x="240" y="657" text-anchor="middle" font-size="16" font-weight="700" fill="#5b21b6">前向传播</text>
+       <rect x="377" y="630" width="178" height="42" rx="8" fill="#fff" stroke="#a78bfa" stroke-width="1.25"/>
+       <text x="466" y="657" text-anchor="middle" font-size="16" font-weight="700" fill="#5b21b6">反向传播</text>
+       <rect x="601" y="630" width="216" height="42" rx="8" fill="#fff" stroke="#a78bfa" stroke-width="1.25"/>
+       <text x="709" y="657" text-anchor="middle" font-size="16" font-weight="700" fill="#5b21b6">优化器更新</text>
+       <path d="M329 651H375" fill="none" stroke="#7c3aed" stroke-width="2.3" marker-end="url(#ckpt-zh-train)"/>
+       <path d="M555 651H599" fill="none" stroke="#7c3aed" stroke-width="2.3" marker-end="url(#ckpt-zh-train)"/>
+       <text x="150" y="705" text-anchor="start" font-size="15" fill="#5b21b6">若更新会改写快照引用的 CPU 状态，先等写盘完成。</text>
+       <rect x="891" y="497" width="206" height="228" rx="10" fill="#fff7ed" stroke="#fb923c" stroke-width="1.5"/>
+       <path d="M994 478V497" fill="none" stroke="#ea580c" stroke-width="2.3"/>
+       <text x="994" y="527" text-anchor="middle" font-size="17" font-weight="700" fill="#9a3412">写入第 N 步</text>
+       <g transform="translate(8 122)" fill="#ffedd5" stroke="#ea580c" stroke-width="2"><path d="M964 431v33c0 12 44 12 44 0v-33"/><ellipse cx="986" cy="431" rx="22" ry="8"/><path d="M964 442c0 11 44 11 44 0m-44 11c0 11 44 11 44 0" fill="none"/></g>
+       <text x="994" y="624" text-anchor="middle" font-size="15" font-weight="700" fill="#9a3412">FSDP 后台线程</text>
+       <text x="994" y="650" text-anchor="middle" font-size="14" fill="#9a3412">或</text>
+       <text x="994" y="675" text-anchor="middle" font-size="15" font-weight="700" fill="#9a3412">Megatron 原生队列</text>
+       <!-- Phase 4: Step N Commit -->
+       <path d="M218 788H470" fill="none" stroke="#2563eb" stroke-width="2.3" marker-end="url(#ckpt-zh-call)"/>
+       <text x="344" y="779" text-anchor="middle" font-size="16" font-weight="700" fill="#1e40af">poll()</text>
+       <path d="M470 788H750" fill="none" stroke="#2563eb" stroke-width="2.3" marker-end="url(#ckpt-zh-call)"/>
+       <text x="610" y="779" text-anchor="middle" font-size="15" font-weight="700" fill="#1e40af">poll_checkpoint()</text>
+       <path d="M750 788H994" fill="none" stroke="#2563eb" stroke-width="2.3" marker-end="url(#ckpt-zh-call)"/>
+       <text x="872" y="779" text-anchor="middle" font-size="16" font-weight="700" fill="#1e40af">poll()</text>
+       <path d="M994 832H750" fill="none" stroke="#0d9488" stroke-width="2.3" stroke-dasharray="7 5" marker-end="url(#ckpt-zh-reply)"/>
+       <text x="872" y="823" text-anchor="middle" font-size="16" font-weight="700" fill="#0f766e">True · 写入完成</text>
+       <path d="M750 832H470" fill="none" stroke="#0d9488" stroke-width="2.3" stroke-dasharray="7 5" marker-end="url(#ckpt-zh-reply)"/>
+       <text x="610" y="823" text-anchor="middle" font-size="16" font-weight="700" fill="#0f766e">全部 rank 成功</text>
+       <rect x="131" y="853" width="646" height="44" rx="9" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.25"/>
+       <text x="454" y="881" text-anchor="middle" font-size="16" font-weight="700" fill="#065f46">移除 .in_progress  →  第 N 步可恢复</text>
+       <rect x="790" y="853" width="298" height="44" rx="9" fill="#fef2f2" stroke="#fca5a5" stroke-width="1.25"/>
+       <text x="939" y="881" text-anchor="middle" font-size="15" font-weight="700" fill="#b91c1c">写入失败则保留 .in_progress</text>
+       <text x="610" y="930" text-anchor="middle" font-size="15" fill="#475569">若仍有写入，保留事务，下次轮询再检查。</text>
      </svg>
    </div>
 
@@ -257,25 +278,12 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
            checkpoint.save_worker(self.critic, "critic")
 
        data_path = path / "data" / "data.pt"
-       data_path.parent.mkdir(exist_ok=True)
+       data_path.parent.mkdir(parents=True, exist_ok=True)
        torch.save(self.train_dataloader.state_dict(), data_path)
 
 进入下一步训练前，runner 会把数据游标同步写入 ``data/data.pt``\ 。此时 actor 和 critic 可能还在后台写盘。
 
 同卡部署时，先等 actor 生成快照，再按配置卸载状态，给 critic 腾出显存。
-
-第 50 步写盘期间，目录结构如下。
-
-.. code-block:: text
-
-   global_step_50/
-   ├── .in_progress
-   ├── actor/
-   ├── critic/
-   └── data/
-       └── data.pt
-
-恢复训练时，目录里只要还有 ``.in_progress`` 标记，就跳过这一步，即使文件已经齐全。管理器确认所有文件都写入成功后，才会移除标记。
 
 同步保存的组件也要在事务内等到写完。例如，SuperMimic 先等环境保存完毕，再写入 ``runner_state.json``\ 。
 
@@ -301,15 +309,15 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
    * - ``abort() -> None``
      - 出错时等待队列结束并释放资源，放弃本步发布，保留未完成标记。
 
-如果事务块中的代码抛出异常，管理器会调用 ``abort()`` 并重新抛出原异常。\ ``poll()`` 和 ``wait()`` 出错时也这样处理。
+事务块、``poll()`` 或 ``wait()`` 抛出异常时，管理器会调用 ``abort()`` 清理队列，再把原异常继续向上抛出。
 
-训练在其他环节出错时，尚未提交的 checkpoint 会保留未完成标记。如果捕获异常后还要复用 worker，先调用 ``abort()`` 清理队列。
+如果训练在其他阶段出错，尚未提交的 checkpoint 会保留 ``.in_progress`` 标记。若捕获异常后还要继续使用这批 worker，先调用 ``abort()`` 再恢复训练。
 
-带有 ``.temporary`` 标记的 checkpoint 写完后也能用于续训。新一步提交后，管理器删除步数更小的临时目录。定期保存还会按保留数量清理旧的完整 checkpoint。SFT 保存最佳模型时使用 ``prune=False``\ ，跳过这两项清理。
+带有 ``.temporary`` 标记的 checkpoint 写完后同样可用于续训，直到下一次提交删掉步数更小的临时目录。定期提交还会按 ``max_ckpt_to_keep`` 清理多余的完整定期 checkpoint。如果保存时需要保留临时目录并跳过数量清理（如保存最优模型），向 ``begin_save()`` 传入 ``prune=False``\ 。
 
-恢复时，将整个 ``global_step_<N>`` 目录传给 ``checkpoint_resume_step()``\ 。它从目录名解析步数，拒绝带未完成标记或缺少 actor 目录的路径。任务所需的其他文件由 runner 检查。
+恢复时将整个 ``global_step_<N>`` 目录传给 ``checkpoint_resume_step()``\ ，它会解析步数并拒绝带有 ``.in_progress`` 或缺少 ``actor/`` 目录的路径，任务专用的其余文件由 runner 自行检查。
 
-例如，推理训练自动恢复时从步数最大的目录开始查找，要求 actor 目录和数据文件齐全，配置了 critic 还要有对应目录。加载时依次恢复 actor、可选的 critic 和数据加载器。
+以推理 PPO 为例，恢复时按 actor、可选 critic 和数据加载器的顺序加载。
 
 实现训练 worker
 ---------------
@@ -336,7 +344,7 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
    * - ``load_checkpoint(load_path)``
      - 从本组的子目录恢复模型和训练状态。runner 等待整个组加载完成。
 
-保存和轮询时，每个 rank 都要返回明确的布尔值。写入失败时直接抛出异常，不能用 ``False`` 表示失败。
+保存和轮询时，每个 rank 都要返回明确的布尔值。写入失败时直接抛出异常；返回 ``False`` 只表示状态（``save_checkpoint`` 中表示已写完，``poll_checkpoint`` 中表示仍在写入），并不表示失败。
 
 实现示例
 ~~~~~~~~
@@ -390,11 +398,11 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
    * - 多个模型或多组优化器
      - ``get_checkpoint_components()``
      - 框架按同一份组件列表逐个加载
-   * - 计数器、数据游标等额外状态
-     - ``get_checkpoint_state(step)``
+   * - 计数器、数据游标等额外状态字典
+     - ``get_checkpoint_state(step)``\ （支持异步）
      - 在 ``load_checkpoint_state(load_path)`` 中读取
-   * - 有自己存储格式的回放缓冲区等资源
-     - ``save_checkpoint_assets(save_path)`` 同步写入
+   * - 回放缓冲区等自定义格式资源
+     - ``save_checkpoint_assets(save_path)``\ （同步写入）
      - 在同一个加载接口中恢复
 
 实现示例
@@ -432,49 +440,26 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
 
 将这个 mixin 放在训练 worker 基类列表中的 ``EmbodiedFSDPActor`` 前面，也可以直接把三个方法写到 worker 中。
 
-每个 ``ModelCheckpoint`` 依次指定路径、模型、优化器和学习率调度器。没有优化器或调度器就传空列表。默认格式为 ``dcp``\ 。如果恢复时保持相同的分片布局，也可以设置 ``checkpoint_format="local_shard"``\ ，让各 rank 分别存文件。示例中的 ``export_full_weights=False`` 只关闭完整权重导出，critic 仍会保存训练分片。
+每个 ``ModelCheckpoint`` 依次指定路径、模型、优化器和学习率调度器。没有优化器或调度器就传空列表。默认格式为 ``dcp``\ 。如果恢复时保持相同的分片布局，也可以设置 ``checkpoint_format="local_shard"``\ ，让各 rank 分别存文件。\ ``export_full_weights=False`` 只关闭完整权重导出，仍会为 critic 保存训练分片。
 
 调用顺序
 ~~~~~~~~
 
-1. 所有 rank 按相同顺序返回组件。路径相对于 worker 的保存目录。各组件的路径必须互不重复，且每步保持一致。``.`` 代表主模型，沿用管理器的卸载和 EMA 设置。覆盖这个方法会替换整个组件列表。要保留默认的主模型，可以在 ``super().get_checkpoint_components()`` 返回的列表中追加组件。
-2. 框架先保存各组件，再为额外状态创建快照。每个 rank 写自己的游标文件。共享文件只由一个 rank 返回对应条目。收集数据时如果用到集合通信，所有 rank 都要参与。
-3. 框架调用资源保存接口。自定义格式的文件要在该方法返回前写完，写入错误应直接抛出。
-4. 恢复时，框架先加载所有组件和主模型的 EMA，再调用额外状态加载接口。示例要求每个 rank 都能读到自己的游标文件。
+1. 所有 rank 必须按相同顺序返回组件，且每个组件的相对路径互不重复、每步保持一致。主模型使用 ``"."``\ ，沿用管理器的 offload 策略和 EMA 设置。覆盖该方法会替换整个组件列表，若要保留主模型，可以在 ``super().get_checkpoint_components()`` 的返回值后追加新组件。
+2. 保存各组件后，框架会将 ``get_checkpoint_state(step)`` 返回的 ``{relative_filename: state_dict}`` 快照到 CPU 并通过 ``torch.save`` 写入（开启 ``async_save`` 时在后台异步写盘）。每个 rank 写入各自的游标文件；若写入共享文件，只由一个 rank 返回对应条目，但涉及集合通信时所有 rank 仍需参与。
+3. 随后框架同步调用 ``save_checkpoint_assets(save_path)``\ ，并在 ``save_checkpoint()`` 返回前完成自定义格式文件（如回放缓冲区或 JSON 文件）的写入，写入失败直接抛出异常。
+4. 恢复时，框架先加载所有组件和主模型的 EMA，再调用 ``load_checkpoint_state(load_path)``\ 。本示例要求每个 rank 都能读到各自的游标文件。
 
 多优化器的例子见 ``rlinf/workers/actor/fsdp_sac_policy_worker.py``\ 。要把多个网络分别存到不同目录，可参考 ``rlinf/workers/actor/fsdp_iql_policy_worker.py``\ 。
 
 后端如何保护快照
 ----------------
 
-FSDP worker 用 ``ModelCheckpoint`` 声明要保存的模型。后端负责创建写入器和管理队列。下表列出扩展后端时会用到的类。
+FSDP 和 Megatron 的异步任务都继承 ``CheckpointTask``\ （``rlinf/utils/checkpoint.py``\ ）。worker 的轮询、等待和关闭操作直接委托给任务的 ``poll()``\ 、``wait()`` 和 ``close()``\ ，基类会记录后台写盘异常，并在后续轮询和等待时再次抛出。
 
-.. list-table::
-   :header-rows: 1
-   :widths: 36 64
+接入新后端时，提交异步写入后将 ``pending`` 设为 ``True``\ ，并实现 ``_drain(blocking)`` 返回队列是否已清空（阻塞等待成功时必须返回 ``True``\ ）。释放资源写在 ``_release()`` 中，即使等待阶段出错也会执行清理。
 
-   * - 类
-     - 负责的状态
-   * - ``Checkpoint``
-     - 在 FSDP 训练状态与字典之间转换，包含模型、优化器、学习率调度器、FSDP 版本和随机数状态。
-   * - ``CheckpointWriter``
-     - 负责单次 FSDP 保存，按相对路径区分训练分片、EMA、完整权重和附加文件。
-   * - ``FSDPAsyncStagingPool``
-     - 按路径复用 CPU 缓冲区。设备上的数据复制完成后，后台线程才能读取。
-   * - ``FSDPCheckpointTask``
-     - 用单个后台线程按顺序执行写入。分布式 checkpoint（DCP）使用独立的 Gloo 通信组。
-   * - ``_CpuOffloadStaging``
-     - Megatron 复用已同步的 CPU 权重和优化器缓冲区，覆盖前等待上次写入完成。
-   * - ``MegatronCheckpointTask``
-     - 查询和等待 Megatron 原生分布式保存队列，关闭时释放队列资源。Megatron-Bridge 的 Hugging Face 权重仍同步导出。
-
-两个后端的异步任务都继承 ``CheckpointTask``\ 。worker 的查询、等待和关闭方法分别调用任务的 ``poll()``\ 、``wait()`` 和 ``close()``\ 。基类会记录写入异常，后续查询和等待都会再次抛出。
-
-接入新后端时，提交异步写入后将任务的 ``pending`` 设为 ``True``\ 。用 ``_drain(blocking)`` 报告队列是否已清空。阻塞等待成功时必须返回真。关闭任务时，即使等待失败，框架也会调用 ``_release()`` 释放资源。
-
-后台写盘期间，训练可以继续前向和反向传播。FSDP 会复制 CPU 标量计数器。如果快照借用了优化器的非标量 CPU 张量，框架会在 ``optimizer.step()`` 前检查该优化器。只要还有这类 CPU 张量，就等写盘完成再更新。如果它们都已替换为设备上的张量，就无需等待。
-
-Megatron 在更新含 CPU 子优化器的混合优化器前也会等待未完成的写入。FSDP worker 要声明所有优化器，Megatron worker 要通过 ``optimizer_step()`` 更新。
+后台写盘期间可以继续前向和反向传播；若后台仍在读取 CPU 优化器张量，后端会在 ``optimizer.step()`` 前自动等待写盘完成。请在 FSDP worker 中声明全部优化器，并在 Megatron 中通过 ``optimizer_step()`` 执行优化器更新。
 
 .. warning::
 

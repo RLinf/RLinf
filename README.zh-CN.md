@@ -47,6 +47,7 @@ rlinf train maniskill_ppo_mlp
 
 ## 最新动态
 
+- [2026/12] 🔥 RLinf 支持在 FSDP 和 Megatron 训练中异步保存 checkpoint、按步写入临时快照，并按保留上限自动清理旧目录。文档：[断点续训](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/guides/resume.html)、[Checkpoint 设计与接入](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/extending/checkpoint.html)。
 - [2026/12] 🔥 RLinf 支持运行期弹性扩缩容与容错：训练中途可动态增减 worker、加入新 Ray 节点，worker、通信组或数据通道崩溃后也能自动恢复，无需重启作业。文档：[弹性扩缩容与容错指南](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/guides/elastic_scaling.html)、[弹性扩缩容与容错原理](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/concepts/elastic_scaling.html)。
 - [2026/12] 🔥 RLinf 推出 `rlinf` 命令行工具（`pip install rlinf-cli`），用统一命令管理环境、浏览配方，并启动训练、评测与数据采集。文档：[CLI 参考](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/reference/cli.html)。
 - [2026/12] 🔥 RLinf 支持 UR5e 笛卡尔空间演示数据采集、OpenPI π₀.₅ 监督微调和真机评测。文档：[UR5e](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/ur5e.html)。

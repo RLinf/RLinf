@@ -55,6 +55,9 @@
    * - 定制 Actor 到 Rollout 的权重同步链路
      - ``WeightSyncer`` 传输层
      - :doc:`自定义权重同步 <weight_syncer>`
+   * - 自定义 checkpoint 状态或接入异步保存
+     - ``CheckpointManager`` / ``ModelCheckpoint``
+     - :doc:`Checkpoint 设计与接入 <checkpoint>`
    * - 新增基于规则的文本 Reward
      - ``register_reward``
      - :doc:`基于规则的 Reward <rule_reward>`
@@ -97,7 +100,7 @@
       :link: models/index
       :link-type: doc
 
-      集中覆盖全部模型接入与同步：FSDP 具身模型、SFT 模型、SGLang 具身 Rollout 模型、Megatron-Bridge / 手动 Megatron LLM 与权重同步。
+      接入 FSDP 具身策略、SFT 模型、SGLang 具身 Rollout 模型、Megatron LLM、自定义权重同步或 checkpoint 扩展。
 
    .. grid-item-card:: 5. 新增 Reward
       :link: rewards/index

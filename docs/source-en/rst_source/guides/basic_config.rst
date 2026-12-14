@@ -129,9 +129,9 @@ runner
    * - ``runner.enable_per_step_save``
      - Boolean, default ``false``. Save a temporary checkpoint on steps between periodic saves.
    * - ``runner.max_ckpt_to_keep``
-     - Integer or ``null``. Limit the number of complete periodic checkpoints. The default ``null`` and nonpositive values disable this limit.
+     - Integer or ``null``. Maximum number of complete periodic checkpoints to keep. The default ``null`` and nonpositive values keep all checkpoints.
    * - ``runner.resume_dir``
-     - Path to a complete step directory. Leave unset to start from scratch. See :doc:`resume`.
+     - Path to a complete step directory, or ``auto`` (Reasoning, Agent, and SuperMimic only) to pick the latest complete step. Leave unset to start from scratch. See :doc:`resume`.
    * - ``runner.seq_length``
      - Total sequence length (prompt + generated response) fed into models.
 

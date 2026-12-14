@@ -95,6 +95,8 @@ After the script finishes, the Hugging Face format model files are written under
 Megatron Convertor Script
 --------------------------
 
+If you use Megatron-Bridge with ``actor.megatron.save_hf_ckpt: true``, periodic saves already write Hugging Face model files to ``actor/hf_checkpoint/``. Run manual conversion only when you disable that export or do not use Megatron-Bridge.
+
 The Megatron checkpoint file structure is as follows:
 
 .. code-block:: text

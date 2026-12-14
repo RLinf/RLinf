@@ -124,9 +124,9 @@ runner
    * - ``runner.enable_per_step_save``
      - 布尔值，默认 ``false``\ 。开启后，两次定期保存之间的每一步都写临时 checkpoint。
    * - ``runner.max_ckpt_to_keep``
-     - 整数或 ``null``\ 。限制保留的完整定期 checkpoint 数量。默认值 ``null`` 和非正数都表示不限制。
+     - 整数或 ``null``\ 。完整定期 checkpoint 的最大保留数量。默认值 ``null`` 和非正数表示全部保留。
    * - ``runner.resume_dir``
-     - 已写完的训练步目录。留空表示从头训练，详见 :doc:`resume`\ 。
+     - 已写完的训练步目录，也可设为 ``auto``\ （推理、Agent 和 SuperMimic 支持自动恢复最近写完的步骤）。留空表示从头训练，详见 :doc:`resume`\ 。
    * - ``runner.seq_length``
      - 输入到模型的总序列长度（提示 + 生成）。
 

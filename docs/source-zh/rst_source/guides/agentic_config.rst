@@ -560,15 +560,21 @@ actor
    * - ``actor.megatron.distributed_timeout_minutes``
      - 后端通信超时。
    * - ``actor.megatron.ckpt_format``
-     - 检查点格式（例如 ``torch``）。
+     - checkpoint 格式（``torch``\ 、``torch_dist``\ 、``torch_dcp`` 或 ``fsdp_dtensor``\ ）。
    * - ``actor.megatron.use_dist_ckpt``
-     - 使用分布式（分片）检查点。
+     - 开启分布式（分片）checkpoint。
    * - ``actor.megatron.async_save``
-     - 布尔值，默认 ``false``\ 。异步保存需要开启分布式 checkpoint，格式可选 ``torch_dist``\ 、``torch_dcp`` 或 ``fsdp_dtensor``\ 。
+     - 布尔值，默认 ``false``\ 。开启后在后台异步写盘；需启用分布式 checkpoint，格式可选 ``torch_dist``\ 、``torch_dcp`` 或 ``fsdp_dtensor``\ 。
    * - ``actor.megatron.async_strategy``
-     - 异步队列的实现，可选 ``mcore``\ （默认）或 ``nvrx``\ 。
+     - 异步队列实现，可选 ``mcore``\ （默认）或 ``nvrx``\ 。
+   * - ``actor.megatron.ckpt_fully_parallel_save``
+     - 布尔值，默认 ``false``\ 。按数据并行 rank 分片并行写入分布式 checkpoint。
+   * - ``actor.megatron.ckpt_fully_parallel_save_process_group``
+     - 全并行分布式保存使用的通信组，可选 ``dp``\ （默认）或 ``ep_dp``\ 。
+   * - ``actor.megatron.dist_ckpt_strictness``
+     - 加载分布式 checkpoint 时的严格程度（默认 ``assume_ok_unexpected``\ ）。
    * - ``actor.megatron.save_hf_ckpt``
-     - 布尔值，默认 ``true``\ 。使用 Megatron-Bridge 定期保存时导出 Hugging Face 权重。
+     - 布尔值，默认 ``true``\ 。定期保存时用 Megatron-Bridge 导出 Hugging Face 权重。
    * - ``actor.megatron.tp_comm_bootstrap_backend``
      - 用于 TP 引导的后端（例如 ``nccl``）。
    * - ``actor.megatron.tp_comm_overlap_cfg``
@@ -618,11 +624,11 @@ actor
    * - ``actor.fsdp_config.async_save``
      - 布尔值，默认 ``false``\ 。开启后在后台写入快照，详见 :doc:`resume`\ 。
    * - ``actor.fsdp_config.async_save_pinned_memory``
-     - 布尔值，默认 ``true``\ 。符合条件的快照缓冲区使用锁页内存。
+     - 布尔值，默认 ``true``\ 。异步保存的快照缓冲区使用锁页内存。
    * - ``actor.fsdp_config.async_save_thread_count``
-     - 正整数，默认 ``1``\ 。指定异步保存 DCP 时每个 rank 写文件的线程数。
+     - 正整数，默认 ``1``\ 。异步保存 DCP 时每个 rank 的写文件线程数。
    * - ``actor.fsdp_config.save_full_model_weights``
-     - 布尔值，默认 ``true``\ 。定期保存时，为允许导出的组件另存完整权重。
+     - 布尔值，默认 ``true``\ 。定期保存时导出完整模型权重。
    * - ``actor.fsdp_config.sharding_strategy``
      - 分片策略：``full_shard``、``shard_grad_op``、``hybrid_shard`` 或 ``no_shard``。
    * - ``actor.fsdp_config.cpu_offload``

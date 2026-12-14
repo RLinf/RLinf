@@ -95,6 +95,8 @@ pt 格式转换到 safetensors 格式
 Megatron 转换脚本
 ---------------------
 
+使用 Megatron-Bridge 并开启 ``actor.megatron.save_hf_ckpt: true`` 时，定期保存已把 Hugging Face 权重写入 ``actor/hf_checkpoint/``\ 。关闭该导出或未使用 Megatron-Bridge 时，再按以下步骤手动转换。
+
 Megatron checkpoint 文件结构如下：
 
 .. code-block:: text
