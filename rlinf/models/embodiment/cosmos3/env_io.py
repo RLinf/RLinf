@@ -23,7 +23,10 @@ from typing import Any, Literal
 
 import torch
 
-from rlinf.models.embodiment.cosmos3.action_codec import Cosmos3ActionCodec
+from rlinf.models.embodiment.cosmos3.action_codec import (
+    Cosmos3ActionCodec,
+    encode_prompts,
+)
 from rlinf.models.embodiment.cosmos3.transforms import (
     CONCAT_VIEW_DESCRIPTION,
     prepare_camera_frames,
@@ -104,10 +107,9 @@ class Cosmos3EnvIO:
         tasks = self._codec().extract_tasks(env_obs)
         batch = self._build_batch(
             images.permute(0, 2, 3, 1),
-            tasks,
+            encode_prompts(tasks, int(self._option("prompt_bytes", 512))),
             device=self.device,
             horizon=self.action_horizon,
-            viewpoint=viewpoint,
         )
         captions = []
         for i, video in enumerate(batch[self.omni.input_video_key]):
@@ -164,9 +166,9 @@ class Cosmos3EnvIO:
         elif isinstance(seed, int):
             seed = [seed] * batch_size
 
-        predictions = self._sample_actions(
+        predictions = self.omni.generate_samples_from_batch(
             batch,
-            seeds=seed,
+            seed=seed,
             num_steps=int(
                 num_steps
                 if num_steps is not None
@@ -176,7 +178,7 @@ class Cosmos3EnvIO:
             guidance=float(
                 guidance if guidance is not None else cfg.get("guidance", 1.0)
             ),
-        )
+        )["action"]
         normalized = torch.stack(
             [p.squeeze(0) if p.ndim == 3 else p for p in predictions]
         ).to(self.device, dtype=torch.float32)

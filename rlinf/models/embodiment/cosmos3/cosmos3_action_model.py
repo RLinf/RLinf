@@ -327,11 +327,10 @@ class Cosmos3ActionModel(Cosmos3Policy, nn.Module, BasePolicy):
     def _build_batch(
         self,
         images: torch.Tensor,
-        prompts: torch.Tensor | list[str],
+        prompts: torch.Tensor,
         *,
         device: torch.device | None = None,
         horizon: int | None = None,
-        viewpoint: str | None = None,
     ) -> dict:
         from cosmos_framework.inference.action import build_action_batch
         from cosmos_framework.inference.args import ModelMode
@@ -342,19 +341,16 @@ class Cosmos3ActionModel(Cosmos3Policy, nn.Module, BasePolicy):
         mode_kwargs = {"model_mode": model_mode} if model_mode is not None else {}
         if horizon is None:
             horizon = int(self._option("num_action_chunks", 16))
-        if isinstance(prompts, torch.Tensor):
-            prompts = decode_prompts(prompts)
         resolution = self._option("resolution", "256")
         batches = []
-        for image, prompt in zip(images, prompts, strict=True):
+        for image, prompt in zip(images, decode_prompts(prompts), strict=True):
             batches.append(
                 build_action_batch(
                     video=image.cpu().permute(2, 0, 1).unsqueeze(1).contiguous(),
                     action=torch.zeros(horizon, int(self.omni.config.max_action_dim)),
                     raw_action_dim=int(self._option("raw_action_dim", 10)),
                     prompt=prompt,
-                    view_point=viewpoint
-                    or self._option("action_view_point", "ego_view"),
+                    view_point=str(self._option("action_view_point", "ego_view")),
                     domain_name=str(self._option("domain_name", "libero")),
                     action_chunk_size=horizon,
                     fps=int(self._option("fps", 20)),
@@ -373,19 +369,17 @@ class Cosmos3ActionModel(Cosmos3Policy, nn.Module, BasePolicy):
         self._set_device(compute_device)
         self._ensure_vision_device_patch()
         batch = self._build_batch(images, prompts, device=compute_device)
-        return self._sample_actions(
-            batch,
-            seeds=[int(self._option("seed", 1140))] * images.shape[0],
-            num_steps=int(self._option("num_inference_steps", 30)),
-            guidance=float(self._option("guidance", 1.5)),
-            shift=float(self._option("shift", 10.0)),
-        )
-
-    def _sample_actions(self, batch, *, seeds, num_steps, guidance, shift):
+        n = images.shape[0]
+        steps = int(self._option("num_inference_steps", 30))
+        shift = float(self._option("shift", 10.0))
         output = self.omni.generate_samples_from_batch(
-            batch, seed=seeds, num_steps=num_steps, shift=shift, guidance=guidance
+            batch,
+            seed=[int(self._option("seed", 1140))] * n,
+            num_steps=steps,
+            shift=shift,
+            guidance=float(self._option("guidance", 1.5)),
         )
-        if len(output.get("action", [])) != len(seeds):
+        if len(output.get("action", [])) != n:
             raise RuntimeError("Cosmos3 native eval returned no action batch")
         return output["action"]
 
