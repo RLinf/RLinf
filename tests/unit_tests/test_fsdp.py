@@ -301,6 +301,190 @@ def test_clip_grad_scales_dtensor_shards_in_place(single_rank_env):
     )
 
 
+def test_fp32_master_adamw_accumulates_bf16_dtensor_updates(single_rank_env):
+    from torch.distributed.tensor import DTensor, Shard
+
+    from rlinf.hybrid_engines.fsdp.optim import build_adamw
+
+    mesh = create_device_mesh(1)
+    initial = torch.full((2, 2), 0.02, dtype=torch.bfloat16)
+    weight = nn.Parameter(DTensor.from_local(initial.clone(), mesh, [Shard(0)]))
+    reference = nn.Parameter(initial.float())
+    optimizer = build_adamw(
+        [{"params": [weight], "lr": 1e-6, "betas": (0.9, 0.99)}],
+        eps=1e-8,
+        weight_decay=0.01,
+        use_fp32_master_params=True,
+    )
+    reference_optimizer = torch.optim.AdamW(
+        [reference],
+        lr=1e-6,
+        betas=(0.9, 0.99),
+        eps=1e-8,
+        weight_decay=0.01,
+        foreach=False,
+        fused=False,
+    )
+    for _ in range(180):
+        weight.grad = torch.full_like(weight, 0.01)
+        reference.grad = torch.full_like(initial, 0.01).float()
+        optimizer.step()
+        reference_optimizer.step()
+    torch.testing.assert_close(
+        weight.to_local(), reference.detach().bfloat16(), rtol=0, atol=0
+    )
+    assert torch.all(weight.to_local() != initial)
+    for key in ("fp32_master_param", "exp_avg", "exp_avg_sq"):
+        state = optimizer.state[weight][key]
+        assert isinstance(state, DTensor)
+        assert state.dtype == torch.float32
+        assert state.placements == weight.placements
+        expected = (
+            reference.detach()
+            if key == "fp32_master_param"
+            else reference_optimizer.state[reference][key]
+        )
+        torch.testing.assert_close(state.to_local(), expected, rtol=0, atol=0)
+
+
+def _check_fp32_master_fsdp2_checkpoint(
+    rank, rendezvous, checkpoint_dir, reshard_after_forward
+):
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint.state_dict import (
+        StateDictOptions,
+        get_state_dict,
+        set_state_dict,
+    )
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+    from torch.distributed.tensor import DTensor, Replicate, Shard
+
+    from rlinf.hybrid_engines.fsdp.optim import build_adamw, warmup_optimizer_state
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=90),
+    )
+    try:
+        mesh = init_device_mesh("cpu", (2,))
+
+        def build():
+            model = nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+            nn.init.constant_(model.weight, 0.02)
+            fully_shard(
+                model,
+                mesh=mesh,
+                reshard_after_forward=reshard_after_forward,
+                mp_policy=MixedPrecisionPolicy(
+                    param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16
+                ),
+            )
+            optimizer = build_adamw(
+                [{"params": list(model.parameters()), "lr": 1e-4}],
+                eps=1e-8,
+                weight_decay=0.01,
+                use_fp32_master_params=True,
+            )
+            warmup_optimizer_state(optimizer)
+            return model, optimizer
+
+        def step(target_model, target_optimizer, step_idx):
+            # Populate sharded DTensor gradients directly instead of running CPU
+            # FSDP2 forward/backward hooks: PyTorch 2.6 CPU Stream lacks
+            # record_event (Ascend CI) and torch_musa FSDP2 hooks assume MUSA streams.
+            target_optimizer.zero_grad()
+            gen = torch.Generator().manual_seed(42 + step_idx)
+            full_grad = torch.randn(
+                target_model.weight.shape,
+                dtype=target_model.weight.dtype,
+                generator=gen,
+            )
+            target_model.weight.grad = DTensor.from_local(
+                full_grad,
+                device_mesh=target_model.weight.device_mesh,
+                placements=(Replicate(),) * target_model.weight.device_mesh.ndim,
+                run_check=False,
+            ).redistribute(
+                device_mesh=target_model.weight.device_mesh,
+                placements=target_model.weight.placements,
+            )
+            assert isinstance(target_model.weight.grad, DTensor)
+            target_optimizer.step()
+
+        model, optimizer = build()
+        for idx in range(3):
+            step(model, optimizer, idx)
+        options = StateDictOptions(full_state_dict=False, cpu_offload=True)
+        model_state, optimizer_state = get_state_dict(model, optimizer, options=options)
+        dcp.save(
+            {"model": model_state, "optimizer": optimizer_state},
+            checkpoint_id=checkpoint_dir,
+        )
+
+        resumed_model, resumed_optimizer = build()
+        resumed_state, resumed_opt_state = get_state_dict(
+            resumed_model, resumed_optimizer, options=options
+        )
+        dcp.load(
+            {"model": resumed_state, "optimizer": resumed_opt_state},
+            checkpoint_id=checkpoint_dir,
+        )
+        set_state_dict(
+            resumed_model,
+            resumed_optimizer,
+            model_state_dict=resumed_state,
+            optim_state_dict=resumed_opt_state,
+            options=options,
+        )
+        step(model, optimizer, 3)
+        step(resumed_model, resumed_optimizer, 3)
+        torch.testing.assert_close(
+            model.weight.full_tensor(),
+            resumed_model.weight.full_tensor(),
+            rtol=0,
+            atol=0,
+        )
+        for key in ("fp32_master_param", "exp_avg", "exp_avg_sq"):
+            current = optimizer.state[model.weight][key]
+            resumed = resumed_optimizer.state[resumed_model.weight][key]
+            for state in (current, resumed):
+                assert isinstance(state, DTensor)
+                assert state.dtype == torch.float32
+                assert state.placements == (Shard(0),)
+                assert state.to_local().shape == (2, 4)
+            torch.testing.assert_close(
+                current.to_local(), resumed.to_local(), rtol=0, atol=0
+            )
+        torch.testing.assert_close(
+            optimizer.state[model.weight]["step"],
+            resumed_optimizer.state[resumed_model.weight]["step"],
+            rtol=0,
+            atol=0,
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("reshard_after_forward", [True, False])
+def test_fp32_master_adamw_fsdp2_checkpoint_on_two_cpu_ranks(
+    tmp_path, reshard_after_forward
+):
+    torch.multiprocessing.spawn(
+        _check_fp32_master_fsdp2_checkpoint,
+        args=(
+            str(tmp_path / "rendezvous"),
+            str(tmp_path / "checkpoint"),
+            reshard_after_forward,
+        ),
+        nprocs=2,
+        join=True,
+    )
+
+
 class _DomainTable(torch.nn.Module):
     """Reads its embedding weights directly, like cosmos ``DomainAwareLinear``."""
 
@@ -6787,3 +6971,190 @@ def test_fsdp_actor_all_masked_microbatch_and_minibatch(tmp_path, monkeypatch):
         assert empty_m["actor/rollout_train_kl"] == pytest.approx(0.0)
         for g in empty_g:
             assert torch.isfinite(g).all() and g.abs().max().item() == 0.0
+
+
+def test_validate_fsdp_cfg_gradient_checkpointing_ratio(caplog):
+    import logging
+
+    from rlinf.config import validate_fsdp_cfg
+
+    def _make_cfg(**extra_fsdp):
+        return OmegaConf.create(
+            {
+                "fsdp_config": {
+                    "strategy": "fsdp2",
+                    "sharding_strategy": "full_shard",
+                    "gradient_checkpointing": True,
+                    "mixed_precision": {},
+                    "amp_autocast": {"enabled": False, "precision": "bf16"},
+                    "grad_scaler": {"enabled": False},
+                    **extra_fsdp,
+                }
+            }
+        )
+
+    assert validate_fsdp_cfg(
+        _make_cfg()
+    ).fsdp_config.gradient_checkpointing_ratio == pytest.approx(1.0)
+    assert validate_fsdp_cfg(
+        _make_cfg(gradient_checkpointing_ratio=None)
+    ).fsdp_config.gradient_checkpointing_ratio == pytest.approx(1.0)
+    assert validate_fsdp_cfg(
+        _make_cfg(gradient_checkpointing_ratio=1)
+    ).fsdp_config.gradient_checkpointing_ratio == pytest.approx(1.0)
+    assert validate_fsdp_cfg(
+        _make_cfg(gradient_checkpointing_ratio=0.5)
+    ).fsdp_config.gradient_checkpointing_ratio == pytest.approx(0.5)
+
+    with caplog.at_level(logging.WARNING):
+        cfg_disabled = validate_fsdp_cfg(
+            _make_cfg(gradient_checkpointing=False, gradient_checkpointing_ratio=0.5)
+        )
+    assert cfg_disabled.fsdp_config.gradient_checkpointing_ratio == pytest.approx(0.5)
+    assert any("has no effect" in rec.message for rec in caplog.records)
+
+    for bad_ratio in (0.0, -0.25, 1.25, float("nan"), float("inf"), True, False, "0.5"):
+        with pytest.raises(ValueError, match="gradient_checkpointing_ratio"):
+            validate_fsdp_cfg(_make_cfg(gradient_checkpointing_ratio=bad_ratio))
+
+
+def test_selective_gradient_checkpointing_ratios_and_safety():
+    from unittest.mock import MagicMock
+
+    import torch.utils.checkpoint as torch_ckpt
+
+    modeling_layers = pytest.importorskip("transformers.modeling_layers")
+    GradientCheckpointingLayer = modeling_layers.GradientCheckpointingLayer
+
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    class _RealCkptLayer(GradientCheckpointingLayer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(4, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.proj(x)
+
+    class _CompositeModel(nn.Module):
+        def __init__(self, num_enabled: int, num_skipped: int = 0) -> None:
+            super().__init__()
+            self.gradient_checkpointing = False
+            self.layers = nn.ModuleList([_RealCkptLayer() for _ in range(num_enabled)])
+            self.skipped_layers = nn.ModuleList(
+                [_RealCkptLayer() for _ in range(num_skipped)]
+            )
+            self.enable_calls: list[dict] = []
+
+        def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
+            self.enable_calls.append({"kwargs": gradient_checkpointing_kwargs})
+            self.gradient_checkpointing = True
+            use_reentrant = (gradient_checkpointing_kwargs or {}).get(
+                "use_reentrant", True
+            )
+            for layer in self.layers:
+                layer.gradient_checkpointing = True
+                layer._gradient_checkpointing_func = (
+                    lambda fn, *args, ur=use_reentrant: (
+                        torch_ckpt.checkpoint(fn, *args, use_reentrant=ur)
+                    )
+                )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            for layer in self.layers:
+                x = layer(x)
+            for layer in self.skipped_layers:
+                x = layer(x)
+            return x
+
+    # 1. Uniform interleaving across 64 layers (0.75, 0.5) and full (1.0).
+    model_75 = _CompositeModel(64)
+    model_75.gradient_checkpointing_enable()
+    num_ckpt, total = FSDPModelManager._apply_selective_gradient_checkpointing(
+        model_75, 0.75
+    )
+    assert (num_ckpt, total) == (48, 64)
+    assert model_75.gradient_checkpointing is True
+    flags_75 = [layer.gradient_checkpointing for layer in model_75.layers]
+    assert flags_75[0] is True
+    for start in range(0, 64, 4):
+        assert sum(flags_75[start : start + 4]) == 3
+
+    model_50 = _CompositeModel(64)
+    model_50.gradient_checkpointing_enable()
+    num_ckpt, total = FSDPModelManager._apply_selective_gradient_checkpointing(
+        model_50, 0.5
+    )
+    assert (num_ckpt, total) == (32, 64)
+    flags_50 = [layer.gradient_checkpointing for layer in model_50.layers]
+    for start in range(0, 64, 2):
+        assert sum(flags_50[start : start + 2]) == 1
+
+    model_100 = _CompositeModel(16)
+    model_100.gradient_checkpointing_enable()
+    assert FSDPModelManager._apply_selective_gradient_checkpointing(model_100, 1.0) == (
+        16,
+        16,
+    )
+    assert all(layer.gradient_checkpointing for layer in model_100.layers)
+
+    # 2. Small ratios (< 1/N) and 1-layer models always keep at least 1 layer checkpointed.
+    model_small = _CompositeModel(16)
+    model_small.gradient_checkpointing_enable()
+    assert FSDPModelManager._apply_selective_gradient_checkpointing(
+        model_small, 0.01
+    ) == (1, 16)
+    assert model_small.layers[0].gradient_checkpointing is True
+
+    model_one = _CompositeModel(1)
+    model_one.gradient_checkpointing_enable()
+    assert FSDPModelManager._apply_selective_gradient_checkpointing(model_one, 0.5) == (
+        1,
+        1,
+    )
+    assert model_one.layers[0].gradient_checkpointing is True
+
+    # 3. Skipped submodules (gradient_checkpointing=False, no _gradient_checkpointing_func)
+    # are never flipped to True and forward/backward runs cleanly via _configure_gradient_checkpointing.
+    mgr = object.__new__(FSDPModelManager)
+    mgr._logger = MagicMock()
+    mgr._cfg = OmegaConf.create(
+        {
+            "fsdp_config": {
+                "gradient_checkpointing": True,
+                "gradient_checkpointing_use_reentrant": False,
+                "gradient_checkpointing_ratio": 0.5,
+            }
+        }
+    )
+    composite = _CompositeModel(num_enabled=8, num_skipped=2)
+    mgr._configure_gradient_checkpointing(composite)
+    assert composite.enable_calls == [{"kwargs": {"use_reentrant": False}}]
+    assert sum(layer.gradient_checkpointing for layer in composite.layers) == 4
+    assert all(
+        layer.gradient_checkpointing is False for layer in composite.skipped_layers
+    )
+    x = torch.randn(2, 4, requires_grad=True)
+    composite(x).sum().backward()
+    assert x.grad is not None
+
+    # 4. Whole-backbone / multi-tower models without GradientCheckpointingLayer keep
+    # full gradient checkpointing intact (never silently disabled) and log a warning.
+    class _WholeBackboneModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.llm = nn.Linear(4, 4)
+            self.img = nn.Linear(4, 4)
+            self.llm.gradient_checkpointing = False
+            self.img.gradient_checkpointing = False
+
+        def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
+            self.llm.gradient_checkpointing = True
+            self.img.gradient_checkpointing = True
+
+    whole = _WholeBackboneModel()
+    mgr._logger.reset_mock()
+    mgr._configure_gradient_checkpointing(whole)
+    assert whole.llm.gradient_checkpointing is True
+    assert whole.img.gradient_checkpointing is True
+    assert mgr._logger.warning.called
