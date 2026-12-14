@@ -46,6 +46,18 @@ def main(cfg) -> None:
     cluster = Cluster(cluster_cfg=cfg.cluster)
     component_placement = ModelParallelComponentPlacement(cfg, cluster)
 
+    # Launch DynamicScheduler before rollout/inference/actor because their
+    # __init__ connects to the scheduler channels it creates.
+    if component_placement._placement_mode == PlacementMode.AUTO:
+        scheduler_placement_strategy = NodePlacementStrategy(node_ranks=[0])
+        scheduler = SchedulerWorker.create_group(cfg, component_placement).launch(
+            cluster=cluster,
+            name="DynamicScheduler",
+            placement_strategy=scheduler_placement_strategy,
+        )
+    else:
+        scheduler = None
+
     # Rollout group
     rollout_worker_cls = get_rollout_backend_worker(cfg)
     rollout_placement_strategy = component_placement.get_strategy("rollout")
@@ -121,17 +133,6 @@ def main(cfg) -> None:
         )
     else:
         critic_group = None
-
-    # Dynamic Scheduler group
-    if component_placement._placement_mode == PlacementMode.AUTO:
-        scheduler_placement_strategy = NodePlacementStrategy(node_ranks=[0])
-        scheduler = SchedulerWorker.create_group(cfg, component_placement).launch(
-            cluster=cluster,
-            name="DynamicScheduler",
-            placement_strategy=scheduler_placement_strategy,
-        )
-    else:
-        scheduler = None
 
     tokenizer = hf_tokenizer(cfg.actor.tokenizer.tokenizer_model)
     if cfg.data.type == VLM_DATA_TYPE:

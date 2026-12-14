@@ -48,6 +48,7 @@ from rlinf.algorithms.supermimic.objectives import (
 from rlinf.algorithms.supermimic.replay import TransitionRing
 from rlinf.envs.sim.g1_mimic.tasks.motion import build_motion_library
 from rlinf.hybrid_engines.fsdp import FSDPModule
+from rlinf.hybrid_engines.fsdp.optim import warmup_optimizer_state
 from rlinf.hybrid_engines.fsdp.utils import (
     clip_grad_by_total_norm_,
     get_grad_norm,
@@ -70,10 +71,7 @@ from rlinf.utils.compile_cache import run_compiled
 from rlinf.utils.cuda_graph import CUDAGraphManager, GraphCaptureSpec
 from rlinf.utils.precision import torch_dtype_from_precision
 from rlinf.utils.profiler import PyTorchProfiler
-from rlinf.utils.utils import (
-    seed_everything,
-    warmup_optimizer_state,
-)
+from rlinf.utils.utils import seed_everything
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 
 WORLD_MODEL = ForwardType.SUPERMIMIC_WORLD_MODEL

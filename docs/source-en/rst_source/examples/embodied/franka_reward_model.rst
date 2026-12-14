@@ -101,7 +101,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       **2. Collect expert demos and reward labels**
 
@@ -113,7 +114,7 @@ Setup and Run
 
         .. code-block:: bash
 
-           bash examples/reward/realworld_collect_process_dataset.sh realworld_collect_dataset
+           rlinf collect realworld_collect_dataset
 
       - **Approach 2 — Fixed-pose labeling (target-driven):** Set ``env.eval.override_cfg.success_hold_steps: 20`` during collection (move slowly for diverse failure frames and make small motions while holding the target pose for diverse success frames), then convert ``.pkl`` episodes to ``train.pt`` / ``val.pt``:
 
@@ -126,7 +127,7 @@ Setup and Run
 
       **3. Train the ResNet reward model**
 
-      Train the classifier with ``examples/reward/run_reward_training.sh`` following :doc:`../../extending/reward_model` (for real-world datasets, lower ``runner.early_stop.min_delta`` to ``1e-6``). You can also test live reward inference during SpaceMouse teleoperation without RL per :doc:`../../extending/reward_model`.
+      Train the classifier with ``rlinf train reward_training`` following :doc:`../../extending/reward_model` (for real-world datasets, lower ``runner.early_stop.min_delta`` to ``1e-6``). You can also test live reward inference during SpaceMouse teleoperation without RL per :doc:`../../extending/reward_model`.
 
       **4. Launch real-world RL**
 
@@ -144,7 +145,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_realworld_async.sh realworld_charger_sac_cnn_async_standalone_reward
+         rlinf train realworld_charger_sac_cnn_async_standalone_reward
 
       .. dropdown:: Advanced configuration (optional)
 
@@ -187,7 +188,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       **2. Collect dual-view episodes**
 
@@ -212,7 +214,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/collect_data.sh realworld_collect_data
+         rlinf collect realworld_collect_data
 
       **3. Preprocess and fine-tune Qwen3-VL-4B (LoRA)**
 
@@ -240,7 +242,7 @@ Setup and Run
       .. code-block:: bash
 
          export VLM_TREND_REWARD_DATA_ROOT=/path/to/processed_vlm_trend_reward_data
-         bash examples/sft/run_vlm_sft.sh qwen3vl_sft_vlm_trend_reward
+         rlinf train qwen3vl_sft_vlm_trend_reward
 
       Record the exported LoRA checkpoint path (for example ``checkpoints/global_step_3000``).
 
@@ -257,7 +259,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_realworld_async.sh realworld_peginsertion_rlpd_cnn_async_vlm_reward
+         rlinf train realworld_peginsertion_rlpd_cnn_async_vlm_reward
 
       .. dropdown:: Advanced configuration (optional)
 
