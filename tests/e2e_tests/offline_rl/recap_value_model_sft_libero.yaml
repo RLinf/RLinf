@@ -1,4 +1,4 @@
-# Usage: bash tests/e2e_tests/offline_rl/run_recap_value_model_sft.sh recap_value_model_sft_libero
+# Usage: rlinf train --family offline_rl --subgroup recap tests/e2e_tests/offline_rl/recap_value_model_sft_libero.yaml
 
 defaults:
   - model/recap_value_model@actor.model

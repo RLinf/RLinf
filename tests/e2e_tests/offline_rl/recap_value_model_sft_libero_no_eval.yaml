@@ -1,4 +1,4 @@
-# Usage: bash tests/e2e_tests/offline_rl/run_recap_value_model_sft.sh recap_value_model_sft_libero_no_eval
+# Usage: rlinf train --family offline_rl --subgroup recap tests/e2e_tests/offline_rl/recap_value_model_sft_libero_no_eval.yaml
 #
 # Regression test for: Timer 'run_eval' has not been recorded.
 # Trigger condition: val_check_interval > 0 AND eval_data_paths is empty.

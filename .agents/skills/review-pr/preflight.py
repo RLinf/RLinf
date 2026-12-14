@@ -72,6 +72,51 @@ FEATURE_SWITCH_RE = re.compile(
 )
 UTILITY_PATH_RE = re.compile(r"(?:^|/)(?:utils?|helpers?|common)(?:/|_|\.py$)")
 
+ALLOWED_NON_CLI_E2E_SH = frozenset(
+    {
+        "tests/e2e_tests/auto_placement/run.sh",
+        "tests/e2e_tests/elastic_scaling/run.sh",
+        "tests/e2e_tests/offline_rl/run_steam_compute_advantages.sh",
+    }
+)
+ALLOWED_NON_CLI_DOC_SH = (
+    "examples/agent/tools/",
+    "examples/offline_rl/advantage_labeling/recap/process/run_compute_",
+    "examples/offline_rl/advantage_labeling/steam/process/run_compute_",
+    "examples/reasoning/run_placement_autotune.sh",
+)
+CLI_BYPASS_EXEMPT_DOCS = (
+    "start/installation.rst",
+    "reference/cli.rst",
+    "evaluations/reference/cli.rst",
+    "extending/new_accelerator.rst",
+    "resources/release_",
+)
+CLI_BYPASS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "install-sh-bypass",
+        re.compile(r"(?:^|[;&|]\s*)(?:bash\s+|\./)?requirements/install\.sh\b"),
+    ),
+    ("python-m-rlinf-cli", re.compile(r"\bpython3?\s+-m\s+rlinf\.cli\b")),
+    (
+        "e2e-run-sh-bypass",
+        re.compile(r"\b(tests/e2e_tests/[A-Za-z0-9_/-]+\.sh)\b"),
+    ),
+    (
+        "example-run-sh-bypass",
+        re.compile(
+            r"\b(?:bash\s+|\./)?(examples/[A-Za-z0-9_/-]+/run_[A-Za-z0-9_-]+\.sh|evaluations/run_eval\.sh)\b"
+        ),
+    ),
+    (
+        "bare-example-python",
+        re.compile(
+            r"\bpython3?\s+(?:\S*/)?examples/[A-Za-z0-9_/-]+/"
+            r"(?:train_[A-Za-z0-9_]+|eval_[A-Za-z0-9_]+|main_[A-Za-z0-9_]+|collect_[A-Za-z0-9_]+|train|eval|main)\.py\b"
+        ),
+    ),
+)
+
 
 def _elif_chain_len(node: ast.If) -> int:
     depth = 1
@@ -315,6 +360,68 @@ def _scan_docs_signals(
     }
 
 
+def _scan_cli_bypass_signals(
+    repo_root: Path, merge_base: str, head: str, changed_files: set[str]
+) -> list[dict[str, object]]:
+    """Flag added lines in CI test workflows, e2e tests, or docs that bypass rlinf-cli."""
+    targets = sorted(
+        f
+        for f in changed_files
+        if (
+            (
+                f.startswith(".github/workflows/")
+                and f.endswith("-tests.yml")
+                and f != ".github/workflows/ci-tests.yml"
+            )
+            or f.startswith(("docs/", "tests/e2e_tests/"))
+            or f in ("README.md", "README.zh-CN.md", "AGENTS.md")
+        )
+        and not any(ex in f for ex in CLI_BYPASS_EXEMPT_DOCS)
+    )
+    if not targets:
+        return []
+
+    hits: list[dict[str, object]] = []
+    for path in targets:
+        diff = _git(
+            repo_root, "diff", "-U0", f"{merge_base}..{head}", "--", path, check=False
+        )
+        cur_line = 0
+        for raw in diff.splitlines():
+            if raw.startswith("@@"):
+                m = re.search(r"\+(\d+)", raw)
+                cur_line = int(m.group(1)) if m else 0
+                continue
+            if not raw.startswith("+") or raw.startswith("+++"):
+                continue
+            text = raw[1:].strip()
+            lineno = cur_line
+            cur_line += 1
+            if not text or text.startswith("#"):
+                continue
+            for kind, pat in CLI_BYPASS_PATTERNS:
+                m = pat.search(text)
+                if not m:
+                    continue
+                if kind == "e2e-run-sh-bypass" and m.group(1) in ALLOWED_NON_CLI_E2E_SH:
+                    continue
+                if kind == "example-run-sh-bypass" and (
+                    m.group(1).startswith(ALLOWED_NON_CLI_DOC_SH)
+                    or "evaluations/run_eval.sh mani-ood" in text
+                ):
+                    continue
+                hits.append(
+                    {
+                        "path": path,
+                        "line": lineno,
+                        "kind": kind,
+                        "snippet": text[:120],
+                    }
+                )
+                break
+    return hits[:20]
+
+
 def _git(repo_root: Path, *args: str, check: bool = True) -> str:
     proc = subprocess.run(
         ["git", *args],
@@ -519,6 +626,9 @@ def build_brief(
     design_signals = _scan_design_structure(repo_root, head, changed_py)
     tooling_signals = _scan_tooling_signals(repo_root, diff_start, head, changed_files)
     docs_signals = _scan_docs_signals(repo_root, head, changed_files)
+    cli_bypass_signals = _scan_cli_bypass_signals(
+        repo_root, diff_start, head, changed_files
+    )
 
     total_changed_lines = total_added + total_deleted
     needs_blind_pass = bool(
@@ -540,6 +650,7 @@ def build_brief(
         "design_signals": design_signals,
         "tooling_signals": tooling_signals,
         "docs_signals": docs_signals,
+        "cli_bypass_signals": cli_bypass_signals,
         "untouched_consumers": untouched,
         "recent_main_history": history,
     }
@@ -603,6 +714,17 @@ def _render_text(brief: dict[str, object]) -> str:
                 for d in docs_signals["dense_pages"]  # type: ignore[attr-defined]
             )
             lines.append(f"  - dense paragraphs: {top_dense}")
+
+    cli_bypass: list[dict[str, object]] = brief["cli_bypass_signals"]  # type: ignore[assignment]
+    if cli_bypass:
+        lines.append("")
+        lines.append(
+            f"CLI-first bypass signals ({len(cli_bypass)} added line(s) bypassing rlinf-cli):"
+        )
+        for item in cli_bypass:
+            lines.append(
+                f"  - {item['path']}:{item['line']} [{item['kind']}] `{item['snippet']}`"
+            )
 
     untouched: list[dict[str, object]] = brief["untouched_consumers"]  # type: ignore[assignment]
     lines.append("")

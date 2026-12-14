@@ -1,4 +1,4 @@
-# Usage: bash tests/e2e_tests/offline_rl/run_steam_value_model_sft.sh steam_value_model_sft_libero
+# Usage: rlinf train --family offline_rl --subgroup steam tests/e2e_tests/offline_rl/steam_value_model_sft_libero.yaml
 
 defaults:
   - model/steam_value_model@actor.model

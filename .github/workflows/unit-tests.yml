@@ -16,7 +16,8 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install --no-flash-attn embodied --env dummy
+          pip install -U --pre rlinf-cli
+          rlinf install --no-flash-attn embodied --env dummy
           source .venv/bin/activate
           uv pip install "transformers<=5.9.0" qdrant-client fastapi uvicorn
 
@@ -107,7 +108,8 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_LOCK_TIMEOUT=7200
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install --platform amd --no-flash-attn embodied --env dummy
+          pip install -U --pre rlinf-cli
+          rlinf install --platform amd --no-flash-attn embodied --env dummy
           source .venv/bin/activate
           uv pip install "transformers<=5.9.0"
 
@@ -153,7 +155,8 @@ jobs:
       - name: Create CANN environment and install dependencies
         run: |
           source .github/scripts/ascend_ci_workspace.sh setup
-          python3 -m rlinf.cli install --platform ascend --no-flash-attn embodied --env dummy
+          pip install -U --pre rlinf-cli
+          rlinf install --platform ascend --no-flash-attn embodied --env dummy
           source .venv/bin/activate
           uv pip install "transformers<=5.9.0" qdrant-client fastapi uvicorn
 
@@ -205,7 +208,8 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install --platform musa embodied --env dummy
+          pip install -U --pre rlinf-cli
+          rlinf install --platform musa embodied --env dummy
           source .venv/bin/activate
           uv pip install "transformers<=5.9.0"
 
@@ -277,7 +281,8 @@ jobs:
           export UV_LOCK_TIMEOUT=7200
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install --platform amd embodied --model openvla --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform amd embodied --model openvla --env maniskill_libero
 
       - name: OpenVLA accelerator unit test
         timeout-minutes: 40
@@ -307,7 +312,8 @@ jobs:
           export UV_LOCK_TIMEOUT=7200
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install --platform amd embodied --model openvla-oft --env libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform amd embodied --model openvla-oft --env libero
 
       - name: OpenVLA-OFT accelerator unit test
         timeout-minutes: 40
@@ -335,7 +341,8 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install --platform musa embodied --model openvla --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform musa embodied --model openvla --env maniskill_libero
 
       - name: OpenVLA accelerator unit test
         timeout-minutes: 60
@@ -366,7 +373,8 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install --platform musa embodied --model openvla-oft --env libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform musa embodied --model openvla-oft --env libero
 
       - name: OpenVLA-OFT accelerator unit test
         timeout-minutes: 60
@@ -395,7 +403,8 @@ jobs:
         run: |
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           source .github/scripts/ascend_ci_workspace.sh setup
-          python3 -m rlinf.cli install --platform ascend embodied --model openvla --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform ascend embodied --model openvla --env maniskill_libero
 
       - name: OpenVLA accelerator unit test
         timeout-minutes: 60
@@ -422,7 +431,8 @@ jobs:
         run: |
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           source .github/scripts/ascend_ci_workspace.sh setup
-          python3 -m rlinf.cli install --platform ascend embodied --model openvla-oft --env libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform ascend embodied --model openvla-oft --env libero
 
       - name: OpenVLA-OFT accelerator unit test
         timeout-minutes: 60

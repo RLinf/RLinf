@@ -205,7 +205,21 @@ class VenvResolver:
                             continue
                         parsed[key] = val
                     for key, val in parsed.items():
-                        if base_env.get(key) != val:
+                        if base_env.get(key) == val:
+                            continue
+                        if key == "PYTHONPATH" and base_env.get("PYTHONPATH"):
+                            # Keep caller-specified PYTHONPATH entries ahead of
+                            # entries prepended by bin/activate (e.g. MEGATRON_PATH).
+                            caller_entries = [
+                                p for p in base_env["PYTHONPATH"].split(os.pathsep) if p
+                            ]
+                            activate_entries = [p for p in val.split(os.pathsep) if p]
+                            merged: list[str] = []
+                            for entry in [*caller_entries, *activate_entries]:
+                                if entry not in merged:
+                                    merged.append(entry)
+                            env[key] = os.pathsep.join(merged)
+                        else:
                             env[key] = val
             except (OSError, subprocess.TimeoutExpired):
                 pass
@@ -350,7 +364,16 @@ class LaunchPlanner:
         env.pop("_RLINF_CLI_DELEGATED", None)
         env.pop("_RLINF_DOCTOR_DELEGATED", None)
         env["REPO_PATH"] = str(self.repo_root)
-        self._prepend_pythonpath(env, [str(self.repo_root)])
+        env.setdefault("HYDRA_FULL_ERROR", "1")
+        base_pythonpath = [str(self.repo_root)]
+        if env.get("RLINF_ROBOT_MOCKS"):
+            for mock_dir in (
+                self.repo_root / "tests",
+                self.repo_root / "tests/robot_mocks",
+            ):
+                if mock_dir.is_dir():
+                    base_pythonpath.append(str(mock_dir))
+        self._prepend_pythonpath(env, base_pythonpath)
 
         handlers = {
             "embodied_sim": self._apply_embodied_sim_env,

@@ -619,267 +619,360 @@ def test_execute_launch_plan_forwards_sigterm_to_child(tmp_path):
     assert marker.read_text(encoding="utf-8") == str(int(signal.SIGTERM))
 
 
-def test_e2e_shell_wrappers_invoke_rlinf_cli(tmp_path):
-    # Verify all 20 e2e shell scripts work via `python -m rlinf.cli` even when
-    # no `rlinf` console script exists on PATH (Docker / --no-install-rlinf).
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    py_shim = bin_dir / "python"
-    py_shim.symlink_to(sys.executable)
-
-    # Filter out any directory containing an `rlinf` binary so PATH has no `rlinf`.
-    filtered_path = os.pathsep.join(
-        p
-        for p in os.environ.get("PATH", "").split(os.pathsep)
-        if p and not (Path(p) / "rlinf").exists()
-    )
-    env = dict(os.environ)
-    env["PATH"] = f"{bin_dir}:{filtered_path}"
-    env["REPO_PATH"] = str(REPO_ROOT)
+def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
+    # Verify representative e2e YAML configs across all families launch directly
+    # through the rlinf-cli entry point with no shell wrapper or manual venv activation.
+    cli_launcher = [
+        sys.executable,
+        "-c",
+        "import sys; sys.path.insert(0, 'cli'); from rlinf_cli import main; raise SystemExit(main())",
+    ]
 
     cases = [
         (
             [
-                "bash",
-                "tests/e2e_tests/embodied/run.sh",
-                "maniskill_sac_mlp",
+                "train",
+                "--family",
+                "embodied",
+                "tests/e2e_tests/embodied/maniskill_sac_mlp.yaml",
                 "--dry-run",
                 "runner.max_epochs=1",
             ],
+            {},
             "train_embodied_agent.py",
             "maniskill_sac_mlp",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/embodied/run.sh",
-                "maniskill_async_ppo_openpi_pi05_musa",
-                "osmesa",
+                "train",
+                "--family",
+                "embodied",
+                "tests/e2e_tests/embodied/maniskill_async_ppo_openpi_pi05_musa.yaml",
                 "--dry-run",
             ],
-            "train_embodied_agent.py",
+            {"MUJOCO_GL": "osmesa", "PYOPENGL_PLATFORM": "osmesa"},
+            "MUJOCO_GL=osmesa",
             "maniskill_async_ppo_openpi_pi05_musa",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/embodied/run.sh",
-                "realworld_dual_franka_mock_sac_cnn",
+                "train",
+                "--family",
+                "embodied",
+                "tests/e2e_tests/embodied/realworld_dual_franka_mock_sac_cnn.yaml",
                 "--dry-run",
             ],
-            "RLINF_ROBOT_MOCKS=1",
+            {"RLINF_ROBOT_MOCKS": "1"},
+            "tests/robot_mocks",
             "realworld_dual_franka_mock_sac_cnn",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/embodied/run_eval.sh",
-                "maniskill_sac_mlp",
-                "egl",
+                "eval",
+                "tests/e2e_tests/embodied/maniskill_sac_mlp.yaml",
                 "--dry-run",
             ],
+            {},
             "eval_embodied_agent.py",
             "maniskill_sac_mlp",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/offline_rl/run_recap_value_model_sft.sh",
-                "recap_value_model_sft_libero",
-                "egl",
+                "train",
+                "--family",
+                "offline_rl",
+                "--subgroup",
+                "recap",
+                "tests/e2e_tests/offline_rl/recap_value_model_sft_libero.yaml",
                 "--dry-run",
             ],
+            {},
             "train_value.py",
             "recap_value_model_sft_libero",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/offline_rl/run_steam_value_model_sft.sh",
-                "steam_value_model_sft_libero",
-                "egl",
+                "train",
+                "--family",
+                "offline_rl",
+                "--subgroup",
+                "steam",
+                "tests/e2e_tests/offline_rl/steam_value_model_sft_libero.yaml",
                 "--dry-run",
             ],
+            {},
             "train_steam.py",
             "steam_value_model_sft_libero",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/dynamic_scheduler/run.sh",
-                "qwen2.5-1.5b-grpo-dynamic-mg-sgl",
+                "train",
+                "--family",
+                "reasoning",
+                "tests/e2e_tests/dynamic_scheduler/qwen2.5-1.5b-grpo-dynamic-mg-sgl.yaml",
                 "--dry-run",
             ],
+            {},
             "main_grpo.py",
             "qwen2.5-1.5b-grpo-dynamic-mg-sgl",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/agent/coding_online_rl/run.sh",
+                "train",
+                "--family",
+                "agent",
+                "--subgroup",
+                "coding_online_rl",
+                "tests/e2e_tests/agent/coding_online_rl/qwen2.5-1.5b-ppo.yaml",
                 "--dry-run",
             ],
+            {},
             "main_coding_online_rl.py",
             "qwen2.5-1.5b-ppo",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/agent/rstar2/run.sh",
+                "train",
+                "--family",
+                "agent",
+                "--subgroup",
+                "rstar2",
+                "tests/e2e_tests/agent/rstar2/qwen2.5-1.5b-megatron.yaml",
                 "--dry-run",
             ],
+            {},
             "main_rstar2.py",
             "qwen2.5-1.5b-megatron",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/agent/wideseek/run-train.sh",
+                "train",
+                "--family",
+                "agent",
+                "--subgroup",
+                "wideseek_r1",
+                "tests/e2e_tests/agent/wideseek/qwen3-train.yaml",
                 "--dry-run",
             ],
+            {},
             "examples/agent/wideseek_r1/train.py",
             "qwen3-train",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/agent/wideseek/run-eval.sh",
+                "eval",
+                "--family",
+                "agent",
+                "--subgroup",
+                "wideseek_r1",
+                "tests/e2e_tests/agent/wideseek/qwen3-eval.yaml",
                 "--dry-run",
             ],
+            {},
             "examples/agent/wideseek_r1/eval.py",
             "qwen3-eval",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/agentlightning/run.sh",
+                "train",
+                "--family",
+                "agent",
+                "--subgroup",
+                "calc_x",
+                "tests/e2e_tests/agentlightning/qwen2.5-1.5b-multiturn.yaml",
                 "--dry-run",
             ],
+            {},
             "examples/agent/agentlightning/calc_x/main.py",
             "qwen2.5-1.5b-multiturn",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/embodied/run_async.sh",
-                "maniskill_sac_mlp_async",
-                "egl",
+                "train",
+                "--family",
+                "embodied",
+                "--async",
+                "tests/e2e_tests/embodied/maniskill_sac_mlp_async.yaml",
                 "--dry-run",
             ],
+            {},
             "train_async.py",
             "maniskill_sac_mlp_async",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/embodied/run_offline.sh",
-                "d4rl_iql_mujoco",
-                "egl",
+                "train",
+                "--family",
+                "offline_rl",
+                "--subgroup",
+                "embodied",
+                "tests/e2e_tests/embodied/d4rl_iql_mujoco.yaml",
                 "--dry-run",
             ],
+            {},
             "train_offline_rl.py",
             "d4rl_iql_mujoco",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/evaluations/run.sh",
-                "maniskill_sac_mlp_async_decoupled_eval",
-                "egl",
+                "eval",
+                "tests/e2e_tests/evaluations/maniskill_sac_mlp_async_decoupled_eval.yaml",
                 "--dry-run",
             ],
+            {},
             "eval_embodied_agent.py",
             "maniskill_sac_mlp_async_decoupled_eval",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/sft/run_vla_sft.sh",
-                "maniskill_sft_openpi",
-                "egl",
+                "train",
+                "--family",
+                "sft",
+                "--subgroup",
+                "vla",
+                "tests/e2e_tests/sft/maniskill_sft_openpi.yaml",
                 "--dry-run",
             ],
+            {},
             "train_vla_sft.py",
             "maniskill_sft_openpi",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/sft/run_vlm_sft.sh",
-                "robo2vlm_sft_train",
-                "egl",
+                "train",
+                "--family",
+                "sft",
+                "--subgroup",
+                "vlm",
+                "tests/e2e_tests/sft/robo2vlm_sft_train.yaml",
                 "--dry-run",
             ],
+            {},
             "train_vlm_sft.py",
             "robo2vlm_sft_train",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/sft/run_reward_training.sh",
-                "resnet_reward_training",
+                "train",
+                "--family",
+                "reward",
+                "tests/e2e_tests/sft/resnet_reward_training.yaml",
                 "--dry-run",
             ],
+            {},
             "train_reward_model.py",
             "resnet_reward_training",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/offline_rl/run_cfg_rl.sh",
-                "recap_cfg_openpi_libero",
-                "egl",
+                "train",
+                "--family",
+                "offline_rl",
+                "--subgroup",
+                "cfg_rl",
+                "tests/e2e_tests/offline_rl/recap_cfg_openpi_libero.yaml",
                 "--dry-run",
             ],
+            {},
             "train_cfg.py",
             "recap_cfg_openpi_libero",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/reasoning/run.sh",
-                "qwen2.5-1.5b-ppo-collocated-mg-sgl.yaml",
+                "train",
+                "--family",
+                "reasoning",
+                "tests/e2e_tests/reasoning/qwen2.5-1.5b-ppo-collocated-mg-sgl.yaml",
                 "--dry-run",
             ],
+            {},
             "main_grpo.py",
             "qwen2.5-1.5b-ppo-collocated-mg-sgl",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/agent/searchr1/run-train.sh",
-                "qwen2.5-1.5b-megatron",
+                "train",
+                "--family",
+                "agent",
+                "--subgroup",
+                "searchr1",
+                "tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-megatron.yaml",
                 "--dry-run",
             ],
+            {},
             "examples/agent/searchr1/train.py",
             "qwen2.5-1.5b-megatron",
         ),
         (
             [
-                "bash",
-                "tests/e2e_tests/agent/searchr1/run-eval.sh",
-                "qwen2.5-1.5b-eval",
+                "eval",
+                "--family",
+                "agent",
+                "--subgroup",
+                "searchr1",
+                "tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-eval.yaml",
                 "--dry-run",
             ],
+            {},
             "examples/agent/searchr1/eval.py",
             "qwen2.5-1.5b-eval",
         ),
     ]
 
-    for cmd, expected_token, expected_cfg in cases:
+    for cli_args, extra_env, expected_token, expected_cfg in cases:
+        env = dict(os.environ)
+        env.pop("RLINF_ROBOT_MOCKS", None)
+        env.update(extra_env)
         proc = subprocess.run(
-            cmd,
+            [*cli_launcher, *cli_args],
             cwd=REPO_ROOT,
             env=env,
             capture_output=True,
             text=True,
             check=False,
         )
-        assert proc.returncode == 0, f"{cmd} failed:\n{proc.stderr}"
+        assert proc.returncode == 0, f"{cli_args} failed:\n{proc.stderr}"
         assert expected_token in proc.stdout, (
-            f"Expected {expected_token!r} in output of {cmd}:\n{proc.stdout}"
+            f"Expected {expected_token!r} in output of {cli_args}:\n{proc.stdout}"
         )
         assert f"--config-name {expected_cfg}" in proc.stdout
+
+
+def test_load_activate_env_preserves_caller_pythonpath_precedence(tmp_path):
+    venv = tmp_path / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "activate").write_text(
+        'export PYTHONPATH="/venv/megatron:$PYTHONPATH"\n'
+        'export CUSTOM_VENV_FLAG="from_activate"\n',
+        encoding="utf-8",
+    )
+    loaded = VenvResolver.load_activate_env(
+        venv,
+        {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "PYTHONPATH": "/caller/megatron:/caller/extra",
+        },
+    )
+    parts = loaded["PYTHONPATH"].split(os.pathsep)
+    assert parts[:3] == ["/caller/megatron", "/caller/extra", "/venv/megatron"]
+    assert loaded["CUSTOM_VENV_FLAG"] == "from_activate"
+
+
+def test_build_env_adds_robot_mocks_pythonpath_only_when_enabled():
+    spec = CATALOG.resolve(
+        "tests/e2e_tests/embodied/realworld_dual_franka_mock_sac_cnn.yaml",
+        RecipeMode.TRAIN,
+        family=RecipeFamily.EMBODIED,
+    )
+    without_mocks = PLANNER.build_plan(spec, base_env={})
+    without_parts = without_mocks.env["PYTHONPATH"].split(os.pathsep)
+    assert str(REPO_ROOT / "tests/robot_mocks") not in without_parts
+
+    with_mocks = PLANNER.build_plan(spec, base_env={"RLINF_ROBOT_MOCKS": "1"})
+    with_parts = with_mocks.env["PYTHONPATH"].split(os.pathsep)
+    assert with_parts[0] == str(REPO_ROOT)
+    assert str(REPO_ROOT / "tests") in with_parts
+    assert str(REPO_ROOT / "tests/robot_mocks") in with_parts
 
 
 def test_doctor_runs_cleanly_and_surfaces_resource_env(monkeypatch):
@@ -1321,13 +1414,21 @@ def test_execute_install_plan_prints_activation_and_propagates_exit_code(
 
 def test_all_ci_workflow_install_commands_resolve_cleanly():
     workflows_dir = REPO_ROOT / ".github/workflows"
-    install_re = re.compile(r"python3\s+-m\s+rlinf\.cli\s+install([^\n]*)")
+    install_re = re.compile(r"(?:^|\n)\s*rlinf\s+install([^\n]*)")
+    bypass_re = re.compile(
+        r"\b(?:python3?\s+-m\s+rlinf\.cli|requirements/install\.sh)\b"
+    )
     checked = 0
-    for wf_path in sorted(workflows_dir.glob("*.yml")):
+    for wf_path in sorted(workflows_dir.glob("*-tests.yml")):
+        if wf_path.name == "ci-tests.yml":
+            continue
         data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
         for job_name, job_spec in (data.get("jobs") or {}).items():
             for step in job_spec.get("steps") or []:
                 run_block = (step.get("run") or "").replace("\\\n", " ")
+                assert not bypass_re.search(run_block), (
+                    f"{wf_path.name}:{job_name} bypasses rlinf-cli: {run_block}"
+                )
                 for match in install_re.finditer(run_block):
                     argv = ["install", *shlex.split(match.group(1)), "--dry-run"]
                     out = io.StringIO()
@@ -2076,9 +2177,9 @@ def test_placement_fails_loudly_without_pyyaml_and_omits_delete_when_absent(
     monkeypatch.setattr(
         importlib.util,
         "find_spec",
-        lambda name, *a, **kw: None
-        if name == "yaml"
-        else orig_find_spec(name, *a, **kw),
+        lambda name, *a, **kw: (
+            None if name == "yaml" else orig_find_spec(name, *a, **kw)
+        ),
     )
     with pytest.raises(ValueError, match="PyYAML is required"):
         PLANNER.build_plan(
@@ -2573,14 +2674,16 @@ def test_find_repo_root_honors_repo_path_env(tmp_path, monkeypatch):
     assert RecipeCatalog.find_repo_root() == checkout_a.resolve()
 
 
-def test_embodied_e2e_wrappers_pin_embodied_family(tmp_path):
-    run_sh = (REPO_ROOT / "tests/e2e_tests/embodied/run.sh").read_text(encoding="utf-8")
-    run_async_sh = (REPO_ROOT / "tests/e2e_tests/embodied/run_async.sh").read_text(
+def test_embodied_e2e_workflows_pin_embodied_family(tmp_path):
+    wf_text = (REPO_ROOT / ".github/workflows/embodied-e2e-tests.yml").read_text(
         encoding="utf-8"
     )
-    assert "train --family embodied" in run_sh
-    assert "collect --family embodied" in run_sh
-    assert "train --family embodied --async" in run_async_sh
+    assert "pip install -U --pre rlinf-cli" in wf_text
+    assert "rlinf train --family embodied" in wf_text
+    assert "rlinf collect --family embodied" in wf_text
+    assert "rlinf train --family embodied --async" in wf_text
+    assert "tests/e2e_tests/embodied/run" not in wf_text
+    assert "python3 -m rlinf.cli" not in wf_text
 
     # Verify explicit --family embodied prevents filename-substring misrouting.
     tricky_yaml = tmp_path / "embodied_sft_offline_smoke.yaml"

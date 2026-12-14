@@ -1,4 +1,4 @@
-# Usage: bash tests/e2e_tests/offline_rl/run_cfg_rl.sh steam_cfg_openpi_libero
+# Usage: rlinf train --family offline_rl --subgroup cfg_rl tests/e2e_tests/offline_rl/steam_cfg_openpi_libero.yaml
 
 defaults:
   - model/pi0_5@actor.model

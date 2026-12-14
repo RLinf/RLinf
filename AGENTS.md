@@ -13,13 +13,14 @@ RLinf is a distributed reinforcement learning framework for embodied and agentic
 
 ## Setup and commands
 
-`requirements/install.sh` builds a uv virtual environment (`.venv` unless `--venv` says otherwise) for one target: `embodied`, `agentic`, or `docs`. `--platform` selects a non-NVIDIA accelerator (`amd`, `ascend`, `musa`, `kunlun`, `biren`).
+Install the `rlinf-cli` launcher once, then use `rlinf install` (backed by `requirements/install.sh`) to build a uv virtual environment (`.venv` unless `--venv` says otherwise) for `embodied`, `agentic`, or `docs`. `--platform` selects a non-NVIDIA accelerator (`amd`, `ascend`, `musa`, `kunlun`, `biren`).
 
 ```bash
-bash requirements/install.sh embodied --model <model> --env <env>
-bash requirements/install.sh agentic --engine sglang            # or vllm
-bash requirements/install.sh --no-flash-attn embodied --env dummy  # the unit-test CI environment
-bash requirements/install.sh docs --venv .docs-venv
+pip install rlinf-cli
+rlinf install embodied --model <model> --env <env>
+rlinf install agentic --engine sglang            # or vllm
+rlinf install --no-flash-attn embodied --env dummy  # the unit-test CI environment
+rlinf install docs --venv .docs-venv
 ```
 
 Lint runs through pre-commit: Ruff lint and format, plus Conventional Commit and sign-off checks on the commit message.
@@ -37,10 +38,11 @@ pytest tests/unit_tests/test_worker.py; ray stop
 pytest --doctest-modules rlinf/scheduler
 ```
 
-Embodied end-to-end tests need GPUs and model assets. `<config>` is a file name in `tests/e2e_tests/embodied/` without `.yaml`; the optional second argument is the render backend (default `egl`). Use `run_async.sh` for async configs.
+End-to-end tests need GPUs and model assets and run directly through `rlinf` without manual venv activation (pass `--async` for async configs, `--venv <dir>` for non-default venvs, `MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa` for OSMesa, and `RLINF_ROBOT_MOCKS=1` for mock robot configs):
 
 ```bash
-REPO_PATH=$(pwd) bash tests/e2e_tests/embodied/run.sh <config>
+rlinf train --family embodied tests/e2e_tests/embodied/<config>.yaml
+rlinf eval tests/e2e_tests/evaluations/<config>.yaml
 ```
 
 Docs must build in both languages with no new warnings. The docs check builds both the way Read the Docs does and checks the changed pages:

@@ -37,6 +37,22 @@ ALWAYS_ONLY_RE = re.compile(r"^(?:\$\{\{\s*)?always\(\s*\)(?:\s*\}\})?$")
 E2E_CALL_RE = re.compile(
     r"tests/e2e_tests/((?:[^\s/]+/)*[^\s/]+)/([^\s/]+\.sh)(?:\s+(\S+))?(.*)"
 )
+RLINF_E2E_CALL_RE = re.compile(
+    r"\brlinf\s+(train|eval|collect)\b[^\n]*?\b(tests/e2e_tests/((?:[^\s/]+/)*[^\s/]+)/([^\s/]+\.ya?ml))(.*)"
+)
+ALLOWED_NON_CLI_E2E_SCRIPTS = frozenset(
+    {
+        "tests/e2e_tests/auto_placement/run.sh",
+        "tests/e2e_tests/elastic_scaling/run.sh",
+        "tests/e2e_tests/offline_rl/run_steam_compute_advantages.sh",
+    }
+)
+CLI_MODULE_BYPASS_RE = re.compile(r"\bpython3?\s+-m\s+rlinf\.cli\b")
+INSTALL_SH_BYPASS_RE = re.compile(r"\brequirements/install\.sh\b")
+RLINF_CLI_INSTALL_RE = re.compile(
+    r"\b(?:pip3?|python3?\s+-m\s+pip|uv\s+tool)\s+install\b[^\n]*\brlinf-cli\b"
+)
+TOPLEVEL_VENV_ACTIVATE_RE = re.compile(r"^source\s+\S*\.venv[^\s/]*/bin/activate\b")
 PATH_OVERRIDE_RE = re.compile(
     r"(?:^|\s)[\"']?[\w.]*(?:checkpoint|ckpt|tokenizer|model_path|pretrained|"
     r"data_path|dataset_path|weights?_path|lora_path)[\w.]*=",
@@ -706,6 +722,30 @@ def check_workflow(path: str, lines: list[str], repo_root: Path) -> list[route.F
             or "uv venv" in step.run_text
             for step in job.steps
         )
+        has_rlinf_install = any("rlinf install" in step.run_text for step in job.steps)
+        has_cli_pkg_install = any(
+            RLINF_CLI_INSTALL_RE.search(step.run_text) for step in job.steps
+        )
+        if has_rlinf_install and not has_cli_pkg_install:
+            first_install_line = next(
+                (
+                    ln
+                    for step in job.steps
+                    for ln, raw in step.run_lines
+                    if "rlinf install" in raw and not raw.strip().startswith("#")
+                ),
+                job.line,
+            )
+            findings.append(
+                route.Finding(
+                    "major",
+                    path,
+                    first_install_line,
+                    "install/ci-cli-bypass",
+                    f"job '{job.name}' runs 'rlinf install' without installing "
+                    "'rlinf-cli' first (add 'pip install -U --pre rlinf-cli')",
+                )
+            )
         if _is_self_hosted(job.runs_on):
             if any(".venv" in step.run_text for step in job.steps):
                 self_hosted_venv_jobs += 1
@@ -809,13 +849,36 @@ def check_workflow(path: str, lines: list[str], repo_root: Path) -> list[route.F
                         )
                     )
 
-            # 3. Run-body checks: uv cache prune, vars/secrets, timeouts, runner calls.
+            # 3. Run-body checks: uv cache prune, vars/secrets, CLI bypasses, timeouts, runner calls.
             has_e2e_call = False
             has_pytest = False
+            has_rlinf_launch = False
             for lineno, raw_line in step.run_lines:
                 stripped = raw_line.strip()
                 if stripped.startswith("#"):
                     continue
+                if INSTALL_SH_BYPASS_RE.search(stripped):
+                    findings.append(
+                        route.Finding(
+                            "major",
+                            path,
+                            lineno,
+                            "install/ci-cli-bypass",
+                            "CI test step calls 'requirements/install.sh' directly; "
+                            "install 'rlinf-cli' ('pip install -U --pre rlinf-cli') and run 'rlinf install ...'",
+                        )
+                    )
+                if CLI_MODULE_BYPASS_RE.search(stripped):
+                    findings.append(
+                        route.Finding(
+                            "major",
+                            path,
+                            lineno,
+                            "install/ci-cli-bypass",
+                            "CI test step invokes 'python -m rlinf.cli' directly; "
+                            "install 'rlinf-cli' ('pip install -U --pre rlinf-cli') and run 'rlinf ...'",
+                        )
+                    )
                 if UV_CACHE_PRUNE_RE.search(stripped):
                     findings.append(
                         route.Finding(
@@ -839,8 +902,29 @@ def check_workflow(path: str, lines: list[str], repo_root: Path) -> list[route.F
                     )
                 if "tests/e2e_tests/" in stripped:
                     has_e2e_call = True
+                if re.search(r"\brlinf\s+(?:train|eval|collect)\b", stripped):
+                    has_rlinf_launch = True
+                    has_e2e_call = True
                 if PYTEST_RE.search(stripped):
                     has_pytest = True
+
+            if has_rlinf_launch:
+                for lineno, raw_line in step.run_lines:
+                    stripped = raw_line.strip()
+                    if stripped.startswith("#"):
+                        continue
+                    if TOPLEVEL_VENV_ACTIVATE_RE.match(stripped):
+                        findings.append(
+                            route.Finding(
+                                "major",
+                                path,
+                                lineno,
+                                "install/ci-cli-bypass",
+                                "manual 'source .venv*/bin/activate' in an 'rlinf' launch step "
+                                "bypasses rlinf-cli venv resolution; drop activation and pass "
+                                "'--venv <dir>' when targeting a non-default venv",
+                            )
+                        )
 
             if (has_e2e_call or has_pytest) and (
                 step.timeout_minutes is None and job.timeout_minutes is None
@@ -870,7 +954,7 @@ def check_workflow(path: str, lines: list[str], repo_root: Path) -> list[route.F
                             lineno,
                             "install/ci-runner-call",
                             "manual path existence check in e2e test step; put staged "
-                            "/workspace/dataset/... paths in the e2e YAML and run run.sh directly",
+                            "/workspace/dataset/... paths in the e2e YAML and run 'rlinf' directly",
                         )
                     )
                 if STRICT_UNSET_RE.search(stripped):
@@ -888,6 +972,53 @@ def check_workflow(path: str, lines: list[str], repo_root: Path) -> list[route.F
             for lineno, cmd in step.joined_run_lines():
                 if cmd.startswith("#"):
                     continue
+
+                cli_match = RLINF_E2E_CALL_RE.search(cmd)
+                if cli_match:
+                    rel_cfg_arg = cli_match.group(2)
+                    extra = (cli_match.group(5) or "").strip()
+                    if extra and PATH_OVERRIDE_RE.search(extra):
+                        findings.append(
+                            route.Finding(
+                                "major",
+                                path,
+                                lineno,
+                                "install/ci-runner-call",
+                                "model/checkpoint/tokenizer path passed as CLI override; "
+                                "put the staged /workspace/dataset/... path in the e2e YAML instead",
+                            )
+                        )
+                    cfg_file = repo_root / rel_cfg_arg
+                    if not cfg_file.is_file():
+                        findings.append(
+                            route.Finding(
+                                "major",
+                                path,
+                                lineno,
+                                "install/ci-runner-call",
+                                f"e2e config '{rel_cfg_arg}' does not exist",
+                            )
+                        )
+                        continue
+                    cfg_lines = cfg_file.read_text(encoding="utf-8").splitlines()
+                    for _, key_path, resolved in _config_output_dirs(cfg_lines):
+                        if _is_ci_safe_log_path(resolved):
+                            continue
+                        top_dir = resolved.lstrip("./").split("/", 1)[0]
+                        if top_dir and top_dir not in cleanup_text:
+                            rel_cfg = cfg_file.relative_to(repo_root).as_posix()
+                            findings.append(
+                                route.Finding(
+                                    "major",
+                                    path,
+                                    lineno,
+                                    "install/ci-cleanup",
+                                    f"{rel_cfg} writes {key_path}='{resolved}' which is not "
+                                    f"removed by '{job.name}' Clean up step; write under ../results instead",
+                                )
+                            )
+                    continue
+
                 match = E2E_CALL_RE.search(cmd)
                 if not match:
                     continue
@@ -897,7 +1028,19 @@ def check_workflow(path: str, lines: list[str], repo_root: Path) -> list[route.F
                     match.group(3),
                     (match.group(4) or "").strip(),
                 )
-                script_path = repo_root / "tests" / "e2e_tests" / subdir / script
+                rel_script = f"tests/e2e_tests/{subdir}/{script}"
+                if rel_script not in ALLOWED_NON_CLI_E2E_SCRIPTS:
+                    findings.append(
+                        route.Finding(
+                            "major",
+                            path,
+                            lineno,
+                            "install/ci-cli-bypass",
+                            f"e2e step invokes wrapper script '{rel_script}' instead of "
+                            "'rlinf train/eval/collect <config.yaml>'; call 'rlinf' directly",
+                        )
+                    )
+                script_path = repo_root / rel_script
                 if not script_path.is_file():
                     findings.append(
                         route.Finding(
@@ -905,7 +1048,7 @@ def check_workflow(path: str, lines: list[str], repo_root: Path) -> list[route.F
                             path,
                             lineno,
                             "install/ci-runner-call",
-                            f"e2e runner script 'tests/e2e_tests/{subdir}/{script}' does not exist",
+                            f"e2e runner script '{rel_script}' does not exist",
                         )
                     )
 
@@ -916,7 +1059,7 @@ def check_workflow(path: str, lines: list[str], repo_root: Path) -> list[route.F
                             path,
                             lineno,
                             "install/ci-runner-call",
-                            "model/checkpoint/tokenizer path passed as CLI override to run.sh; "
+                            "model/checkpoint/tokenizer path passed as CLI override; "
                             "put the staged /workspace/dataset/... path in the e2e YAML instead",
                         )
                     )
