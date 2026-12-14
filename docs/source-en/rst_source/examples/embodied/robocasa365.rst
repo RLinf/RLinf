@@ -40,7 +40,7 @@ Train and evaluate OpenPI π₀ on RoboCasa365 benchmark splits selected via the
 
       1 node · 8 GPUs
 
-| **You'll do:** install → download RoboCasa365 assets + π₀ checkpoint → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install → download RoboCasa365 assets + π₀ checkpoint → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · RoboCasa365 kitchen assets · an OpenPI π₀ checkpoint.
 
 Tasks
@@ -91,7 +91,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robocasa365 && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env robocasa365 && source .venv/bin/activate
 
       **2a. Download Assets & Checkpoint**
 
@@ -142,16 +143,16 @@ Setup and Run
 
          * - Workflow
            - Config
-           - Launcher
+           - Command
          * - PPO Training (OpenDrawer)
            - ``examples/embodiment/config/robocasa365_opendrawer_ppo_openpi.yaml``
-           - ``examples/embodiment/run_embodiment.sh``
+           - ``rlinf train robocasa365_opendrawer_ppo_openpi``
          * - Evaluation
            - ``evaluations/robocasa365/robocasa365_eval_openpi.yaml``
-           - ``evaluations/run_eval.sh``
+           - ``rlinf eval robocasa365_eval_openpi``
          * - Short E2E Test
            - ``tests/e2e_tests/embodied/robocasa365_ppo_openpi.yaml``
-           - ``tests/e2e_tests/embodied/run.sh``
+           - ``rlinf train tests/e2e_tests/embodied/robocasa365_ppo_openpi.yaml``
 
       .. include:: _model_path.rst
 
@@ -160,7 +161,7 @@ Setup and Run
       .. code-block:: bash
 
          export ROBOCASA_ASSETS_PATH="$PWD/robocasa_assets"
-         bash examples/embodiment/run_embodiment.sh robocasa365_opendrawer_ppo_openpi actor.model.model_path=$PWD/RLinf-pi0-robocasa-pretrain-human300
+         rlinf train robocasa365_opendrawer_ppo_openpi actor.model.model_path=$PWD/RLinf-pi0-robocasa-pretrain-human300
 
       .. dropdown:: Advanced configuration (optional)
 
@@ -188,7 +189,7 @@ Setup and Run
 
            .. code-block:: bash
 
-              bash evaluations/run_eval.sh robocasa365 robocasa365_eval_openpi \
+              rlinf eval robocasa365_eval_openpi \
                 env.eval.task_soup=composite_unseen \
                 env.eval.task_mode=composite
 

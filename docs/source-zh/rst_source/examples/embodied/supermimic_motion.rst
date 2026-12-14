@@ -41,7 +41,7 @@ G1 动作数据准备
 
          export MUJOCO_GL=disabled
          export SUPERMIMIC_MOTION_PATH=./data/my_clips
-         bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord \
+         rlinf train supermimic_lafan1_gencoord \
              env.train.num_clips=null
 
       评测超过 40 条片段时的容量配置见 :doc:`../../evaluations/guides/supermimic`。如果目录包含 ``manifest.json``，加载器会校验每条片段的 SHA-256 并拒绝未登记文件；不含 ``manifest.json`` 时仅检查张量形状与数值合法性。
