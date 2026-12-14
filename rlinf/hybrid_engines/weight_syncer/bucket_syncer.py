@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator
 
 import torch
+from torch.distributed.fsdp._common_utils import clean_tensor_name
 from torch.distributed.tensor import DTensor
 
 from rlinf.scheduler import Worker
@@ -217,6 +218,10 @@ class BucketWeightSyncer(WeightSyncer):
         def iter_named_items() -> Iterator[tuple[str, torch.Tensor | DTensor]]:
             for key in self.param_names_need_sync:
                 value = state_dict.get(key)
+                if value is None:
+                    # Checkpoint wrappers can disappear from exported state dict keys.
+                    key = clean_tensor_name(key)
+                    value = state_dict.get(key)
                 if value is None:
                     continue
                 bucket_key = self._bucket_key(key, has_visual)

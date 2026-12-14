@@ -190,12 +190,6 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         if needed, offload model parameters and optimizer states to CPU.
         """
         self.setup_model_and_optimizer()
-        if OmegaConf.select(self.cfg.actor.model, "cosmos3.task") == "rl":
-            # Cosmos activation checkpointing strips wrapper names on state dict export.
-            self.param_names_need_sync = [
-                name.replace("_checkpoint_wrapped_module.", "")
-                for name in self.param_names_need_sync
-            ]
 
         if self.enable_offload:
             self.offload_param_and_grad()
@@ -207,9 +201,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             model = super().model_provider_func()
 
         if self.cfg.runner.get("ckpt_path", None):
-            model_dict = torch.load(
-                self.cfg.runner.ckpt_path, **self.cfg.runner.get("ckpt_load_kwargs", {})
-            )
+            model_dict = torch.load(self.cfg.runner.ckpt_path)
             model.load_state_dict(model_dict)
 
         return model
@@ -1065,9 +1057,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             "loss_type": self.cfg.algorithm.loss_type,
             "logprob_type": self.cfg.algorithm.logprob_type,
             "reward_type": self.cfg.algorithm.reward_type,
-            "single_action_dim": self.cfg.actor.model.get(
-                "logprob_action_dim", self.cfg.actor.model.get("action_dim", 7)
-            ),
+            "single_action_dim": self.cfg.actor.model.get("action_dim", 7),
             "logprobs": output_dict["logprobs"],
             "values": output_dict.get("values", None),
             "old_logprobs": prev_logprobs,

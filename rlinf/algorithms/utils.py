@@ -406,6 +406,9 @@ def preprocess_loss_inputs(
             versions = versions.reshape(bsz, -1, single_action_dim)[..., 0]
 
     elif logprob_type == "chunk_level":
+        # A policy can score more coordinates than it sends to the environment.
+        if logprobs.ndim == 3:
+            single_action_dim = logprobs.size(-1)
         # logprobs, old_logprobs: [bsz, num_action_chunks, action_dim] -> [bsz]
         logprobs = logprobs.reshape(bsz, -1, single_action_dim).sum(dim=[1, 2])
         old_logprobs = old_logprobs.reshape(bsz, -1, single_action_dim).sum(dim=[1, 2])

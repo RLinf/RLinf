@@ -115,7 +115,7 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Use the PPO time grid; evaluation omits the stochastic action step."""
         del kwargs
-        replay = self.replay_observation(env_obs)
+        replay = self.preprocess_observation(env_obs)
         batch_size = replay["observation/image"].shape[0]
         if mode != "train":
             compute_values = False

@@ -28,7 +28,9 @@ class Cosmos3EnvIO:
 
     _task_bytes_limit = 4096
 
-    def replay_observation(self, env_obs: dict[str, Any]) -> dict[str, torch.Tensor]:
+    def preprocess_observation(
+        self, env_obs: dict[str, Any]
+    ) -> dict[str, torch.Tensor]:
         """Store exact task strings and cameras in batch-first replay tensors."""
         image = env_obs["main_images"].cpu().contiguous()
         tasks = env_obs["task_descriptions"]
