@@ -24,7 +24,7 @@ def require_transition_stats(policy: Any) -> None:
     """Check that a loaded policy can return Gaussian transition statistics."""
     validate = getattr(policy, "validate_transition_stats", None)
     if validate is None:
-        raise ValueError(
+        raise NotImplementedError(
             f"KL clipping requires transition statistics, unsupported by {type(policy).__name__}."
         )
     validate()

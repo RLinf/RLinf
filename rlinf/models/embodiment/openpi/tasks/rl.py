@@ -409,17 +409,14 @@ class Pi0RL(EnvIO, Pi0):
         return actions, result
 
     def _transition_stats(
-        self, mean: torch.Tensor, std: torch.Tensor, *, env_dim: int | None = None
+        self, mean: torch.Tensor, std: torch.Tensor, *, env_dim: int
     ) -> dict[str, torch.Tensor]:
-        action_dim = self.action_env_dim if env_dim is None else env_dim
-        action_slice = (
-            slice(None),
-            slice(self.action_chunk),
-            slice(action_dim),
-        )
         return {
-            "mean": mean[action_slice].detach().float().contiguous(),
-            "std": std[action_slice].detach().float().contiguous(),
+            "mean": mean[:, : self.action_chunk, :env_dim]
+            .detach()
+            .float()
+            .contiguous(),
+            "std": std[:, : self.action_chunk, :env_dim].detach().float().contiguous(),
         }
 
     def _art_anchor(

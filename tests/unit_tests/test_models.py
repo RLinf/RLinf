@@ -10132,14 +10132,28 @@ def test_pi0_rl_validate_transition_stats_rejects_unsupported(
     monkeypatch, rl_overrides
 ):
     from rlinf.algorithms.kl_clip import require_transition_stats
+    from rlinf.models.embodiment.base_policy import BasePolicy
+
+    class _DummyPolicy(BasePolicy):
+        def default_forward(self, **kwargs):
+            return {}
+
+        def predict_action_batch(self, **kwargs):
+            return None
 
     model, _ = _tiny_pi0_rl(monkeypatch, **rl_overrides)
     with pytest.raises(
         ValueError, match="OpenPI transition statistics require Flow-SDE"
     ):
         require_transition_stats(model)
-    with pytest.raises(ValueError, match="KL clipping requires transition statistics"):
+    with pytest.raises(
+        NotImplementedError, match="KL clipping requires transition statistics"
+    ):
         require_transition_stats(object())
+    with pytest.raises(
+        NotImplementedError, match="_DummyPolicy does not support transition statistics"
+    ):
+        require_transition_stats(_DummyPolicy())
 
 
 @pytest.mark.parametrize("main_key", ["base_0_rgb", "left_wrist_0_rgb"])

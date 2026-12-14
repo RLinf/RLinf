@@ -140,12 +140,10 @@ class BasePolicy(ABC):
         )
 
     @abstractmethod
-    def default_forward(self, *, return_transition_stats: bool = False, **kwargs): ...
+    def default_forward(self, **kwargs): ...
 
     @abstractmethod
-    def predict_action_batch(
-        self, *, return_transition_stats: bool = False, **kwargs
-    ): ...
+    def predict_action_batch(self, **kwargs): ...
 
     def supports_value_only_bootstrap(self) -> bool:
         """Return whether this policy instance can run ``predict_value_batch``."""
