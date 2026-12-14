@@ -266,7 +266,10 @@ Setup and Run
       In the November 20 Cosmos3-Edge DAgger run, the last logged student
       evaluation reached **80.86%** at step 1,800. The student's highest logged
       success rate was **82.81%** at step 1,200. The expert checkpoint's success
-      rate was **83.00%**. The figure shows the historical training run from
+      rate was **83.00%**. An expert with a higher success rate could help the
+      student achieve a higher success rate after DAgger training if it provides
+      more reliable action labels on the states the student visits.
+      The figure shows the historical training run from
       step 100 through step 1,800.
 
       .. figure:: /_static/images/cosmos3_dagger_libero_10_success.png
