@@ -129,8 +129,6 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
     def run(self):
         start_step = self.global_step
         start_time = time.time()
-        if start_step:
-            self.actor.set_global_step(start_step).wait()
         self.rollout.set_global_step(self.global_step).wait()
         self.env.set_global_step(self.global_step).wait()
         # Rollout must start from the actor's exact initial/resumed weights, so
@@ -300,4 +298,3 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
         env_handle.wait()
         rollout_handle.wait()
         actor_handle.wait()
-        self._finish_run()

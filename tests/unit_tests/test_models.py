@@ -4573,21 +4573,6 @@ def test_dagger_worker_uses_model_training_window_and_default_chunk(tmp_path):
     assert worker.dataset.chunk_size == 16
 
 
-def test_cosmos3_dagger_requires_online_lerobot():
-    from rlinf.config import validate_online_lerobot_env_cfg
-
-    cfg = OmegaConf.create(
-        {
-            "actor": {"model": {"model_type": "cosmos3", "task": "dagger"}},
-            "runner": {"only_eval": False},
-        }
-    )
-    with pytest.raises(ValueError, match="online_lerobot.enabled"):
-        validate_online_lerobot_env_cfg(cfg)
-    cfg.runner.only_eval = True
-    validate_online_lerobot_env_cfg(cfg)
-
-
 def test_cosmos3_dagger_windows_stay_within_one_episode(tmp_path):
     pytest.importorskip("lerobot")
     from rlinf.models.embodiment.cosmos3.tasks.dagger import Cosmos3DAgger

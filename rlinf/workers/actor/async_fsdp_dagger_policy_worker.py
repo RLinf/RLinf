@@ -148,7 +148,6 @@ class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
         torch.cuda.synchronize()
         torch.distributed.barrier()
         torch.cuda.empty_cache()
-        self.version += 1
         return self.process_train_metrics(metrics)
 
     async def stop(self):
@@ -158,6 +157,4 @@ class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
             await asyncio.to_thread(recv_thread.join, 5)
         lerobot_thread = getattr(self, "_recv_lerobot_thread", None)
         if lerobot_thread is not None and lerobot_thread.is_alive():
-            await asyncio.to_thread(lerobot_thread.join)
-        if self.enable_online_lerobot:
-            await asyncio.to_thread(self._archive_pending_lerobot_episodes)
+            await asyncio.to_thread(lerobot_thread.join, 5)
