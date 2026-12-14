@@ -25,6 +25,32 @@ from typing import Any
 from ..sandbox.base import ExecResult, Sandbox
 
 
+class EnvFault(RuntimeError):
+    """Isolated sandbox fault decoupled from the RL trainer process.
+
+    Raised when a single environment instance crashes, OOMs, or loses its
+    control channel so training loops can discard the rollout group and
+    replace the instance without tearing down the job.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        session_id: str,
+        env_name: str,
+        sandbox: str,
+        cause: BaseException | None = None,
+        recoverable: bool = True,
+    ) -> None:
+        super().__init__(message)
+        self.session_id = session_id
+        self.env_name = env_name
+        self.sandbox = sandbox
+        self.cause = cause
+        self.recoverable = recoverable
+
+
 @dataclass
 class StepResult:
     """Standard transition result aligned with OpenEnv and Gymnasium."""
@@ -113,6 +139,7 @@ class EnvSession:
         ]
         | None = None,
         remote_endpoint: str | None = None,
+        group_id: str | None = None,
     ) -> None:
         self.session_id = session_id
         self.env_name = env_name
@@ -130,9 +157,29 @@ class EnvSession:
         self._tools_handler = tools_handler
         self._tool_call_handler = tool_call_handler
         self._remote_endpoint = remote_endpoint
+        self.group_id = group_id
+        self.faulted = False
         self._step_count = 0
         self._closed = False
         self.task: dict[str, Any] = {}
+
+    async def _raise_if_instance_faulted(self, exc: BaseException) -> None:
+        if self.instance is None:
+            return
+        try:
+            alive = await self.instance.health()
+        except Exception:
+            alive = False
+        if not alive:
+            self.faulted = True
+            raise EnvFault(
+                f"Environment instance {self.session_id!r} "
+                f"({self.env_name}/{self.sandbox_name}) faulted: {exc}",
+                session_id=self.session_id,
+                env_name=self.env_name,
+                sandbox=self.sandbox_name,
+                cause=exc,
+            ) from exc
 
     def _require_open(self) -> None:
         if self._closed:
@@ -152,7 +199,11 @@ class EnvSession:
         if self._reset_handler is not None:
             return await self._reset_handler(self, task, seed)
         if self.instance is not None:
-            await self.instance.reset()
+            try:
+                await self.instance.reset()
+            except (OSError, EOFError, ConnectionError, RuntimeError) as exc:
+                await self._raise_if_instance_faulted(exc)
+                raise
             return StepResult(
                 observation={"workdir": str(self.instance.workdir), "task": self.task},
                 info={"session_id": self.session_id},
@@ -176,7 +227,11 @@ class EnvSession:
                 if isinstance(action, dict)
                 else 30.0
             )
-            res = await self.instance.exec(cmd, timeout_s=timeout_s)
+            try:
+                res = await self.instance.exec(cmd, timeout_s=timeout_s)
+            except (OSError, EOFError, ConnectionError, RuntimeError) as exc:
+                await self._raise_if_instance_faulted(exc)
+                raise
             return StepResult(
                 observation={
                     "exit_code": res.exit_code,
@@ -217,9 +272,13 @@ class EnvSession:
         if self._exec_handler is not None:
             return await self._exec_handler(self, command, timeout_s, cwd, env)
         if self.instance is not None:
-            return await self.instance.exec(
-                command, timeout_s=timeout_s, cwd=cwd, env=env
-            )
+            try:
+                return await self.instance.exec(
+                    command, timeout_s=timeout_s, cwd=cwd, env=env
+                )
+            except (OSError, EOFError, ConnectionError, RuntimeError) as exc:
+                await self._raise_if_instance_faulted(exc)
+                raise
         raise RuntimeError(
             f"EnvSession {self.session_id!r} ({self.sandbox_name}) does not expose shell exec."
         )
@@ -231,7 +290,11 @@ class EnvSession:
             await self._put_file_handler(self, rel_path, content)
             return
         if self.instance is not None:
-            await self.instance.put_file(rel_path, content)
+            try:
+                await self.instance.put_file(rel_path, content)
+            except (OSError, EOFError, ConnectionError, RuntimeError) as exc:
+                await self._raise_if_instance_faulted(exc)
+                raise
             return
         raise RuntimeError(
             f"EnvSession {self.session_id!r} does not expose workspace file I/O."
@@ -243,7 +306,11 @@ class EnvSession:
         if self._get_file_handler is not None:
             return await self._get_file_handler(self, rel_path)
         if self.instance is not None:
-            return await self.instance.get_file(rel_path)
+            try:
+                return await self.instance.get_file(rel_path)
+            except (OSError, EOFError, ConnectionError, RuntimeError) as exc:
+                await self._raise_if_instance_faulted(exc)
+                raise
         raise RuntimeError(
             f"EnvSession {self.session_id!r} does not expose workspace file I/O."
         )

@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unified environment pool, Ray sharding, HTTP serving, and OpenEnv adapter."""
+"""Unified environment pool, Ray sharding, HTTP serving, OpenEnv, and EnvHub adapters."""
 
+from .envhub import EnvHubAdapter
 from .openenv import OpenEnvAdapter
-from .pool import EnvPool, SyncEnvPool
+from .pool import EnvPool, MultiEnvPool, SyncEnvPool
 from .serve import EnvServeConfig, EnvServer
 from .session import (
+    EnvFault,
     EnvSession,
     EnvState,
     EvalResult,
@@ -28,12 +30,15 @@ from .session import (
 )
 
 __all__ = [
+    "EnvFault",
+    "EnvHubAdapter",
     "EnvPool",
     "EnvServeConfig",
     "EnvServer",
     "EnvSession",
     "EnvState",
     "EvalResult",
+    "MultiEnvPool",
     "OpenEnvAdapter",
     "StepResult",
     "SyncEnvPool",

@@ -31,7 +31,7 @@ from rlinf.scheduler import Cluster, NodePlacementStrategy, PlacementStrategy, W
 from rlinf.utils.logging import get_logger
 
 from ..sandbox import ExecResult, Sandbox, SandboxRegistry
-from .session import EnvSession, StepResult
+from .session import EnvSession, EvalResult, StepResult
 
 logger = get_logger()
 
@@ -161,6 +161,10 @@ class EnvPoolWorker(Worker):
     async def get_file_lease(self, lease_id: str, rel_path: str) -> bytes:
         """Read a file from an active lease workspace."""
         return await self._leases[lease_id].get_file(rel_path)
+
+    async def evaluate_lease(self, lease_id: str) -> EvalResult:
+        """Evaluate an active lease on this shard."""
+        return await self._leases[lease_id].evaluate()
 
     async def fork_lease(self, lease_id: str, n: int) -> list[dict[str, Any]]:
         """CoW-fork an active lease into ``n`` sibling leases on this shard."""
@@ -728,6 +732,13 @@ class DistributedEnvPoolBackend:
             )
             return res[0]
 
+        async def _evaluate(sess: EnvSession) -> EvalResult:
+            del sess
+            res = (
+                await self._group.execute_on(rank).evaluate_lease(lease_id).async_wait()
+            )
+            return res[0]
+
         async def _fork(sess: EnvSession, n: int) -> list[EnvSession]:
             cond = self._ensure_permit_cond()
             async with cond:
@@ -793,6 +804,7 @@ class DistributedEnvPoolBackend:
             exec_handler=_exec,
             put_file_handler=_put_file,
             get_file_handler=_get_file,
+            eval_handler=_evaluate,
             on_fork=_fork,
             on_close=_close,
         )

@@ -41,7 +41,7 @@ from rlinf.scheduler import (
 from rlinf.utils.logging import get_logger
 
 from ..sandbox import Sandbox
-from .pool import EnvPool
+from .pool import EnvPool, MultiEnvPool
 from .session import EnvSession, StepResult
 
 logger = get_logger()
@@ -65,6 +65,7 @@ class EnvServeConfig:
     total_num_processes: int = 1
     cluster_slice: dict[str, Any] = field(default_factory=dict)
     env_cfg: dict[str, Any] = field(default_factory=dict)
+    sub_envs: dict[str, EnvServeConfig] = field(default_factory=dict)
 
     _SERVE_ONLY_KEYS: ClassVar[frozenset[str]] = frozenset(
         {
@@ -76,6 +77,7 @@ class EnvServeConfig:
             "dir",
             "scratch_dir",
             "transport_compression",
+            "envs",
         }
     )
 
@@ -257,9 +259,6 @@ class EnvServeConfig:
         mode_block = (
             env_block.get(mode) if isinstance(env_block.get(mode), dict) else env_block
         )
-        env_name = mode_block.get("env_type")
-        if not env_name:
-            raise ValueError(f"Expected 'env.{mode}.env_type' in {config_path}.")
 
         cluster_raw = raw.get("cluster") if isinstance(raw.get("cluster"), dict) else {}
         cluster_slice: dict[str, Any] = {}
@@ -302,18 +301,6 @@ class EnvServeConfig:
                 f"got shard_index={shard_index}."
             )
 
-        total_num_envs_val = mode_block.get("total_num_envs")
-        if total_num_envs_val is not None:
-            total_num_envs = int(total_num_envs_val)
-            if total_num_envs % total_shards != 0:
-                raise ValueError(
-                    f"env.{mode}.total_num_envs ({total_num_envs}) must be divisible "
-                    f"by num_shards ({total_shards})."
-                )
-            num_envs = total_num_envs // total_shards
-        else:
-            num_envs = 1
-
         sandbox_obj = resolve_env_sandbox(
             mode_block.get("sandbox"), sandboxes, path=f"env.{mode}"
         )
@@ -329,14 +316,6 @@ class EnvServeConfig:
         scratch_dir = mode_block.get("scratch_dir")
         if scratch_dir is None:
             scratch_dir = env_block.get("scratch_dir")
-        raw_warm_size = mode_block.get("warm_size")
-        if raw_warm_size is None:
-            raw_warm_size = env_block.get("warm_size")
-        if raw_warm_size is None and sandbox_obj is not None:
-            raw_warm_size = sandbox_obj.warm_size
-        warm_size = num_envs if raw_warm_size is None else int(raw_warm_size)
-        if warm_size < 0:
-            raise ValueError(f"Expected warm_size >= 0, got {warm_size!r}.")
 
         host = "0.0.0.0"
         port = 9090
@@ -377,6 +356,120 @@ class EnvServeConfig:
         if port_override is not None:
             port = port_override
 
+        raw_sub_envs = mode_block.get("envs")
+        if isinstance(raw_sub_envs, dict) and raw_sub_envs:
+            sub_configs: dict[str, EnvServeConfig] = {}
+            total_num = 0
+            total_warm = 0
+            for alias, sub_block in raw_sub_envs.items():
+                if not isinstance(sub_block, dict):
+                    raise ValueError(
+                        f"Expected mapping for env.{mode}.envs.{alias} in {config_path}."
+                    )
+                sub_name = sub_block.get("env_type")
+                if not sub_name:
+                    raise ValueError(
+                        f"Expected 'env.{mode}.envs.{alias}.env_type' in {config_path}."
+                    )
+                sub_total_val = sub_block.get("total_num_envs")
+                if sub_total_val is not None:
+                    sub_total = int(sub_total_val)
+                    if sub_total % total_shards != 0:
+                        raise ValueError(
+                            f"env.{mode}.envs.{alias}.total_num_envs ({sub_total}) must be "
+                            f"divisible by num_shards ({total_shards})."
+                        )
+                    sub_num = sub_total // total_shards
+                else:
+                    sub_num = 1
+                sub_sandbox = resolve_env_sandbox(
+                    sub_block.get("sandbox"),
+                    sandboxes,
+                    path=f"env.{mode}.envs.{alias}",
+                )
+                if sub_sandbox is None and sandbox_obj is not None:
+                    sub_sandbox = sandbox_obj.clone()
+                raw_sub_warm = sub_block.get("warm_size")
+                if raw_sub_warm is None and sub_sandbox is not None:
+                    raw_sub_warm = sub_sandbox.warm_size
+                sub_warm = sub_num if raw_sub_warm is None else int(raw_sub_warm)
+                if sub_warm < 0:
+                    raise ValueError(
+                        f"Expected warm_size >= 0 for env.{mode}.envs.{alias}, got {sub_warm!r}."
+                    )
+                sub_dir = (
+                    str(dir_override)
+                    if dir_override is not None
+                    else str(sub_block.get("dir") or env_dir)
+                )
+                sub_scratch = sub_block.get("scratch_dir")
+                if sub_scratch is None:
+                    sub_scratch = scratch_dir
+                sub_extra = {
+                    k: v for k, v in sub_block.items() if k not in cls._SERVE_ONLY_KEYS
+                }
+                resolve_embodied_env_defaults(str(sub_name), sub_extra, raw, mode=mode)
+                sub_configs[str(alias)] = cls(
+                    env_name=str(sub_name),
+                    num_envs=sub_num,
+                    sandbox=sub_sandbox,
+                    dir=sub_dir,
+                    scratch_dir=str(sub_scratch) if sub_scratch is not None else None,
+                    host=host,
+                    port=port,
+                    warm_size=sub_warm,
+                    shard_index=shard_index,
+                    num_shards=total_shards,
+                    seed_offset=shard_index,
+                    total_num_processes=total_shards,
+                    cluster_slice=cluster_slice,
+                    env_cfg=sub_extra,
+                )
+                total_num += sub_num
+                total_warm += sub_warm
+            return cls(
+                env_name="multi",
+                num_envs=total_num,
+                dir=env_dir,
+                scratch_dir=str(scratch_dir) if scratch_dir is not None else None,
+                host=host,
+                port=port,
+                warm_size=total_warm,
+                shard_index=shard_index,
+                num_shards=total_shards,
+                seed_offset=shard_index,
+                total_num_processes=total_shards,
+                cluster_slice=cluster_slice,
+                sub_envs=sub_configs,
+            )
+
+        env_name = mode_block.get("env_type")
+        if not env_name:
+            raise ValueError(
+                f"Expected 'env.{mode}.env_type' (or 'env.{mode}.envs') in {config_path}."
+            )
+
+        total_num_envs_val = mode_block.get("total_num_envs")
+        if total_num_envs_val is not None:
+            total_num_envs = int(total_num_envs_val)
+            if total_num_envs % total_shards != 0:
+                raise ValueError(
+                    f"env.{mode}.total_num_envs ({total_num_envs}) must be divisible "
+                    f"by num_shards ({total_shards})."
+                )
+            num_envs = total_num_envs // total_shards
+        else:
+            num_envs = 1
+
+        raw_warm_size = mode_block.get("warm_size")
+        if raw_warm_size is None:
+            raw_warm_size = env_block.get("warm_size")
+        if raw_warm_size is None and sandbox_obj is not None:
+            raw_warm_size = sandbox_obj.warm_size
+        warm_size = num_envs if raw_warm_size is None else int(raw_warm_size)
+        if warm_size < 0:
+            raise ValueError(f"Expected warm_size >= 0, got {warm_size!r}.")
+
         extra_cfg = {
             k: v for k, v in mode_block.items() if k not in cls._SERVE_ONLY_KEYS
         }
@@ -403,12 +496,27 @@ class EnvServeConfig:
 class EnvServer:
     """Standalone pre-warmed HTTP + Connection binary-frame environment server."""
 
-    def _coerce_vector_actions(self, actions: Any) -> Any:
+    def _coerce_vector_actions(
+        self, actions: Any, target_pool: EnvPool | MultiEnvPool | None = None
+    ) -> Any:
         """Convert plain JSON numeric lists to tensors only for vector pools, preserving dtype."""
+        pool = self.pool if target_pool is None else target_pool
+        if isinstance(pool, MultiEnvPool):
+            if isinstance(actions, dict):
+                out: dict[str, Any] = {}
+                for k, v in actions.items():
+                    try:
+                        sub = pool.resolve_pool(str(k))
+                    except KeyError:
+                        out[k] = v
+                    else:
+                        out[k] = self._coerce_vector_actions(v, target_pool=sub)
+                return out
+            return actions
         if not isinstance(actions, list) or not actions:
             return actions
-        if self.pool._vec_env is None and (
-            self.pool._manifest is None or self.pool._manifest.mode != "vector"
+        if pool._vec_env is None and (
+            pool._manifest is None or pool._manifest.mode != "vector"
         ):
             return actions
         try:
@@ -421,7 +529,7 @@ class EnvServer:
 
     def __init__(
         self,
-        pool: EnvPool,
+        pool: EnvPool | MultiEnvPool,
         *,
         host: str = "127.0.0.1",
         port: int = 0,
@@ -430,7 +538,7 @@ class EnvServer:
         reap_interval_s: float | None = None,
         compression: CompressionCodec = "none",
     ) -> None:
-        self.pool = pool
+        self.pool: EnvPool | MultiEnvPool = pool
         self.lease_ttl_s = lease_ttl_s
         self._advertise_url = advertise_url.rstrip("/") if advertise_url else None
         self._reap_interval_s = (
@@ -482,19 +590,40 @@ class EnvServer:
         placement = (
             cfg.cluster_slice.get("env_placement") if cluster is not None else None
         )
-        pool = EnvPool(
-            cfg.env_name,
-            num_envs=cfg.num_envs,
-            sandbox=cfg.sandbox,
-            dir=cfg.dir,
-            cluster=cluster,
-            placement=placement,
-            scratch_dir=cfg.scratch_dir,
-            env_cfg=cfg.env_cfg,
-            seed_offset=cfg.seed_offset,
-            total_num_processes=cfg.total_num_processes,
-            warm_size=cfg.warm_size,
-        )
+        pool: EnvPool | MultiEnvPool
+        if cfg.sub_envs:
+            pool = MultiEnvPool(
+                {
+                    alias: EnvPool(
+                        sub.env_name,
+                        num_envs=sub.num_envs,
+                        sandbox=sub.sandbox,
+                        dir=sub.dir,
+                        cluster=cluster,
+                        placement=placement,
+                        scratch_dir=sub.scratch_dir,
+                        env_cfg=sub.env_cfg,
+                        seed_offset=sub.seed_offset,
+                        total_num_processes=sub.total_num_processes,
+                        warm_size=sub.warm_size,
+                    )
+                    for alias, sub in cfg.sub_envs.items()
+                }
+            )
+        else:
+            pool = EnvPool(
+                cfg.env_name,
+                num_envs=cfg.num_envs,
+                sandbox=cfg.sandbox,
+                dir=cfg.dir,
+                cluster=cluster,
+                placement=placement,
+                scratch_dir=cfg.scratch_dir,
+                env_cfg=cfg.env_cfg,
+                seed_offset=cfg.seed_offset,
+                total_num_processes=cfg.total_num_processes,
+                warm_size=cfg.warm_size,
+            )
         return cls(
             pool,
             host=cfg.host,
@@ -572,6 +701,8 @@ class EnvServer:
                 logger.warning("EnvServer background reaper tick failed: %s", exc)
 
     def _is_vector_pool(self) -> bool:
+        if isinstance(self.pool, MultiEnvPool):
+            return False
         return self.pool._vec_env is not None or (
             self.pool._manifest is not None and self.pool._manifest.mode == "vector"
         )
@@ -657,6 +788,20 @@ class EnvServer:
     def _register_routes(self) -> None:
         async def _health(request: web.Request) -> dict[str, Any]:
             del request
+            if isinstance(self.pool, MultiEnvPool):
+                return {
+                    "status": "ok",
+                    "env": self.pool.name,
+                    "mode": "multi",
+                    "num_envs": self.pool.num_envs,
+                    "sub_pools": sorted(self.pool.pools),
+                    "seed_offset": 0,
+                    "total_num_processes": 1,
+                    "warm": self.pool.warm_count,
+                    "active": len(self._leases),
+                    "batch_owner": self._batch_owner,
+                    "transport": self._http.transport_capabilities(),
+                }
             mode = "vector" if self._is_vector_pool() else "session"
             return {
                 "status": "ok",
@@ -679,21 +824,27 @@ class EnvServer:
                 "transport": self._http.transport_capabilities(),
             }
 
+        async def _stats(request: web.Request) -> dict[str, Any]:
+            del request
+            return self.pool.pool_stats()
+
         async def _acquire(request: web.Request) -> Any:
             body = await request.json()
             if self._stopping:
                 return web.Response(status=503, text="EnvServer is stopping.")
-            requested_name = body.get("name")
-            if requested_name is not None and requested_name != self.pool.name:
-                return web.Response(
-                    status=400,
-                    text=(
-                        f"EnvServer serves {self.pool.name!r}, "
-                        f"cannot acquire {requested_name!r}."
-                    ),
-                )
+            requested_name = body.get("pool") or body.get("name")
             client_id = self._normalize_client_id(body.get("client_id"))
+            group_id = body.get("group_id")
             self._touch_client(client_id)
+            if not isinstance(self.pool, MultiEnvPool):
+                if requested_name is not None and requested_name != self.pool.name:
+                    return web.Response(
+                        status=400,
+                        text=(
+                            f"EnvServer serves {self.pool.name!r}, "
+                            f"cannot acquire {requested_name!r}."
+                        ),
+                    )
             if self._is_vector_pool():
                 async with self._pool_lock:
                     if self._batch_owner is not None and self._batch_owner != client_id:
@@ -710,7 +861,19 @@ class EnvServer:
                                 ),
                             )
             try:
-                sess = await self.pool.acquire(task=body.get("task"))
+                if isinstance(self.pool, MultiEnvPool):
+                    try:
+                        sess = await self.pool.acquire(
+                            pool=str(requested_name) if requested_name else None,
+                            task=body.get("task"),
+                            group_id=group_id,
+                        )
+                    except KeyError as exc:
+                        return web.Response(status=400, text=str(exc))
+                else:
+                    sess = await self.pool.acquire(
+                        task=body.get("task"), group_id=group_id
+                    )
             except RuntimeError as exc:
                 if self._stopping:
                     return web.Response(status=503, text=str(exc))
@@ -759,6 +922,21 @@ class EnvServer:
                     await asyncio.shield(sess.close())
                 raise
             return resp
+
+        async def _cancel_group(request: web.Request) -> dict[str, Any]:
+            body = await request.json()
+            cid = self._normalize_client_id(body.get("client_id"))
+            self._touch_client(cid)
+            group_id = str(body["group_id"])
+            cancelled = 0
+            for lid, sess in list(self._leases.items()):
+                if sess.group_id == group_id and self._lease_owner.get(lid) == cid:
+                    self._leases.pop(lid, None)
+                    self._lease_owner.pop(lid, None)
+                    with contextlib.suppress(Exception):
+                        await sess.close()
+                    cancelled += 1
+            return {"cancelled": cancelled, "group_id": group_id}
 
         async def _release(request: web.Request) -> Any:
             body = await request.json()
@@ -918,17 +1096,42 @@ class EnvServer:
 
         async def _chunk_step_frame(payload: dict[str, Any]) -> Any:
             client_id = payload.get("client_id")
-            actions = self._coerce_vector_actions(payload["actions"])
+            target_pool: EnvPool | MultiEnvPool = self.pool
+            if isinstance(target_pool, MultiEnvPool):
+                pool_alias = payload.get("pool")
+                if not pool_alias:
+                    raise RPCError(
+                        400, "chunk_step on MultiEnvPool requires 'pool' alias."
+                    )
+                try:
+                    target_pool = target_pool.resolve_pool(str(pool_alias))
+                except KeyError as exc:
+                    raise RPCError(400, str(exc)) from exc
+            actions = self._coerce_vector_actions(
+                payload["actions"], target_pool=target_pool
+            )
             return await self._run_batch_op_locked(
-                client_id, lambda: self.pool.chunk_step(actions)
+                client_id, lambda: target_pool.chunk_step(actions)
             )
 
         async def _update_reset_state_ids(request: web.Request) -> Any:
             body = await request.json()
             client_id = body.get("client_id")
+            target_pool: EnvPool | MultiEnvPool = self.pool
+            if isinstance(target_pool, MultiEnvPool):
+                pool_alias = body.get("pool")
+                if not pool_alias:
+                    return web.Response(
+                        status=400,
+                        text="update_reset_state_ids on MultiEnvPool requires 'pool' alias.",
+                    )
+                try:
+                    target_pool = target_pool.resolve_pool(str(pool_alias))
+                except KeyError as exc:
+                    return web.Response(status=400, text=str(exc))
             try:
                 await self._run_batch_op_locked(
-                    client_id, self.pool.update_reset_state_ids
+                    client_id, target_pool.update_reset_state_ids
                 )
             except RPCError as exc:
                 return web.Response(status=exc.status, text=exc.message)
@@ -938,13 +1141,40 @@ class EnvServer:
             body = await request.json()
             client_id = body.get("client_id")
             value = bool(body.get("value", True))
+            target_pool: EnvPool | MultiEnvPool = self.pool
+            if isinstance(target_pool, MultiEnvPool):
+                pool_alias = body.get("pool")
+                if not pool_alias:
+                    return web.Response(
+                        status=400,
+                        text="set_is_start on MultiEnvPool requires 'pool' alias.",
+                    )
+                try:
+                    target_pool = target_pool.resolve_pool(str(pool_alias))
+                except KeyError as exc:
+                    return web.Response(status=400, text=str(exc))
             try:
                 await self._run_batch_op_locked(
-                    client_id, lambda: self.pool.set_is_start(value)
+                    client_id, lambda: target_pool.set_is_start(value)
                 )
             except RPCError as exc:
                 return web.Response(status=exc.status, text=exc.message)
             return {"ok": True}
+
+        async def _evaluate(request: web.Request) -> Any:
+            body = await request.json()
+            client_id = body.get("client_id")
+            self._touch_client(client_id)
+            lease_id = str(body["lease_id"])
+            sess, status, err = self._require_lease_for_client(lease_id, client_id)
+            if sess is None:
+                return web.Response(status=status, text=err)
+            ev = await sess.evaluate()
+            return {
+                "score": float(ev.score),
+                "passed": bool(ev.passed),
+                "details": dict(ev.details),
+            }
 
         async def _put_file_frame(payload: dict[str, Any]) -> dict[str, Any]:
             client_id = payload.get("client_id")
@@ -976,12 +1206,15 @@ class EnvServer:
             return {"content": content}
 
         self._http.add_json_route("GET", "/health", _health)
+        self._http.add_json_route("GET", "/stats", _stats)
         self._http.add_json_route("POST", "/acquire", _acquire)
         self._http.add_json_route("POST", "/release", _release)
+        self._http.add_json_route("POST", "/cancel_group", _cancel_group)
         self._http.add_json_route("POST", "/heartbeat", _heartbeat)
         self._http.add_json_route("POST", "/prefetch", _prefetch)
         self._http.add_json_route("POST", "/phase", _phase)
         self._http.add_json_route("POST", "/exec", _exec)
+        self._http.add_json_route("POST", "/evaluate", _evaluate)
         self._http.add_json_route("POST", "/fork", _fork)
         self._http.add_json_route(
             "POST", "/update_reset_state_ids", _update_reset_state_ids
