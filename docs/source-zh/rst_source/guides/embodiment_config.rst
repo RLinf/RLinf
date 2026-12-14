@@ -594,7 +594,9 @@ RLinf 可在训练前为 env 和 rollout worker 自动选择配额：先通过�
 
 MPS 管理要求单节点、Volta 或更新架构的 NVIDIA GPU、``PATH`` 中存在 ``nvidia-cuda-mps-control``，以及进程内（in-process）CUDA 仿真器（如 ManiSkill）。不支持 MIG 设备；使用子进程或 CPU 仿真器（如 LIBERO、CALVIN、Habitat）时，env worker 进程内不会创建 CUDA 上下文，会在 MPS 接入校验阶段超时。
 
-自动调优还要求可见 GPU 同构、env 与 rollout 的 placement 相同、rollout 至少有两个 pipeline stage，且使用基于 HuggingFace 后端的标准同步具身训练 rollout。使用 ``runner.use_training_pipeline``、reward model、ReFL、SuperMimic、RLT、prefix off-policy 训练或其他进程内 CUDA rollout 后端（如 PhyAI engine）时请改用固定配额；子进程 rollout 后端（如 SGLang）暂不支持。校准使用冻结权重，整体训练收益需结合端到端耗时评估。
+自动调优还要求可见 GPU 同构、env 与 rollout 的 placement 相同、单环境 ``env.train`` 配置、rollout 至少有两个 pipeline stage，且使用基于 HuggingFace 后端的标准同步具身训练 rollout。
+
+使用 ``runner.use_training_pipeline``、异构多环境（``env.train.envs``）、reward model、ART、ReFL、SuperMimic、RLT、prefix off-policy 训练或其他进程内 CUDA rollout 后端（如 PhyAI engine）时请改用固定配额；子进程 rollout 后端（如 SGLang）暂不支持。校准使用冻结权重，整体训练收益需结合端到端耗时评估。
 
 校准与训练产物均写入 ``runner.logger.log_path`` 目录下：
 

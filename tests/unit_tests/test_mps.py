@@ -56,8 +56,8 @@ from toolkits.auto_mps_tuning.tuning import (
     "physical_sms,sm_step,expected",
     [
         (100, 1, [100, 97, 94, 96, 98]),
-        (108, 2, [100, 93, 88, 91, 95]),
-        (120, 4, [100, 87, 74, 80, 90]),
+        (108, 2, [100, 95, 89, 93, 97]),
+        (120, 4, [100, 90, 80, 87, 94]),
         (256, 2, [100, 97, 94, 96, 98]),
     ],
 )
@@ -601,6 +601,7 @@ def test_run_mps_uses_runner_cls_and_teardown_order(monkeypatch, runner_fails):
 def test_validate_tuning_rejects_unsupported_modes_and_bounds(config):
     # Unsupported runners / feature models / in-process rollout backends rejected in auto mode, allowed in fixed mode
     for field, value, pattern in [
+        ("algorithm.loss_type", "embodied_art", "embodied_art"),
         ("algorithm.loss_type", "embodied_refl", "embodied_refl"),
         ("algorithm.loss_type", "supermimic", "supermimic"),
         ("algorithm.loss_type", "prefix_off_policy", "prefix_off_policy"),
@@ -646,7 +647,7 @@ def test_validate_tuning_rejects_unsupported_modes_and_bounds(config):
         with pytest.raises(ValueError, match="mps.env_percentage"):
             validate_tuning(bad)
 
-    # Missing / empty group_name rejected in both auto and fixed modes (F4)
+    # Missing / empty group_name rejected in both auto and fixed modes
     for side in ("env", "rollout"):
         for bad_name in (None, "", "   "):
             bad = OmegaConf.create(OmegaConf.to_container(config, resolve=False))
@@ -657,7 +658,7 @@ def test_validate_tuning_rejects_unsupported_modes_and_bounds(config):
             with pytest.raises(ValueError, match="non-empty env.group_name"):
                 validate_tuning(bad)
 
-    # Heterogeneous env.train.envs rejected in auto mode, allowed in fixed mode (F4)
+    # Heterogeneous env.train.envs rejected in auto mode, allowed in fixed mode
     het = OmegaConf.create(OmegaConf.to_container(config, resolve=False))
     het.env.train.envs = [{"name": "maniskill"}, {"name": "libero"}]
     with pytest.raises(ValueError, match="single-env"):
@@ -875,7 +876,7 @@ else:
 def test_short_mps_pipe_directories_with_long_paths(
     fake_mps, fake_cuda, monkeypatch, tmp_path
 ):
-    """Keep CUDA_MPS_PIPE_DIRECTORY under Linux's 108-byte sun_path limit (F1)."""
+    """Keep CUDA_MPS_PIPE_DIRECTORY under Linux's 108-byte sun_path limit."""
     long_log_dir = tmp_path / ("a" * 60) / ("b" * 60) / "mps_tuning" / "resource_probe"
     long_log_dir.mkdir(parents=True)
     long_tmp = tmp_path / ("t" * 60) / ("u" * 60)
@@ -910,7 +911,7 @@ def test_short_mps_pipe_directories_with_long_paths(
 def test_mps_daemon_drains_lingering_clients(
     fake_mps, monkeypatch, caplog, tracking, ignore_sigterm
 ):
-    """Terminate lingering private MPS clients before quit via SIGTERM/SIGKILL (F2)."""
+    """Terminate lingering private MPS clients before quit via SIGTERM/SIGKILL."""
     import rlinf.scheduler.hardware.accelerators.mps as mps_mod
 
     monkeypatch.setattr(mps_mod, "_CLIENT_SHUTDOWN_GRACE_S", 0.05)
@@ -957,7 +958,7 @@ def test_mps_daemon_drains_lingering_clients(
 def test_launcher_reuses_existing_mps_tuning_directory(
     config, fake_mps, fake_cuda, monkeypatch
 ):
-    """Clear stale mps_tuning directories while preserving outer log_dir files (F3)."""
+    """Clear stale mps_tuning directories while preserving outer log_dir files."""
     log_dir = Path(config.runner.logger.log_path)
     stale_trial = log_dir / "mps_tuning" / "01-native-rollout100-env100"
     stale_trial.mkdir(parents=True)
@@ -985,3 +986,183 @@ else:
     assert not (stale_trial / "stale.txt").exists()
     assert (stale_trial / "measurement.json").exists()
     assert outer_log.read_text() == "outer-log"
+
+
+@pytest.mark.parametrize(
+    "levels,optimum",
+    [
+        ([80, 84, 88, 92, 96, 98, 100], 96),
+        ([88, 89, 91, 93, 95, 97, 99, 100], 89),
+        ([88, 89, 91, 93, 95, 97, 99, 100], 99),
+    ],
+)
+def test_search_steps_by_level_index_across_non_uniform_gaps(levels, optimum):
+    """Index-based stepping climbs across non-uniform gaps and 1%-spaced levels."""
+    calls = []
+
+    def measure(caps):
+        quota = caps["rollout"]
+        calls.append(quota)
+        return {
+            "window_s": 10 + (quota - optimum) ** 2,
+            "service_s": {"rollout": 2, "env": 5},
+        }
+
+    search = search_pair(
+        measure,
+        mps_baseline=measure({"rollout": 100, "env": 100}),
+        min_percentage=levels[0],
+        max_trials=24,
+        levels=levels,
+    )
+    assert search["best"]["caps"]["rollout"] == optimum
+    assert len(calls) == len(set(calls))
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_launch_config_graceful_cleanup_on_signals(config, fake_mps, tmp_path, sig):
+    """SIGINT and SIGTERM let formal training run SIGTERM cleanup and quit MPS."""
+    config.mps.env_percentage = 100
+    config.mps.rollout_percentage = 80
+    cfg_path = tmp_path / "launch_cfg.yaml"
+    OmegaConf.save(config, cfg_path)
+
+    state_file = tmp_path / "child_state.json"
+    cleanup_file = tmp_path / "child_cleanup.txt"
+    child_script = tmp_path / "formal_child.py"
+    child_script.write_text(
+        f"""
+import json, os, signal, sys, time
+from pathlib import Path
+
+def _on_term(_signum, _frame):
+    Path({str(cleanup_file)!r}).write_text("cleaned")
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, _on_term)
+session = json.loads(os.environ["RLINF_MPS_SESSION"])
+Path({str(state_file)!r}).write_text(
+    json.dumps({{"pid": os.getpid(), "pipe": session["pipe_directory"]}})
+)
+while True:
+    time.sleep(0.05)
+"""
+    )
+
+    launcher_code = (
+        "from pathlib import Path; from omegaconf import OmegaConf; "
+        "from toolkits.auto_mps_tuning.tuning import launch_config; "
+        f"raise SystemExit(launch_config(OmegaConf.load({str(cfg_path)!r}), Path({str(child_script)!r})))"
+    )
+    launcher = subprocess.Popen(
+        [sys.executable, "-c", launcher_code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        import time
+
+        deadline = time.monotonic() + 15
+        while not state_file.exists():
+            assert launcher.poll() is None, (
+                f"Launcher exited early ({launcher.returncode}): {launcher.stderr.read()}"
+            )
+            assert time.monotonic() < deadline, "Timed out waiting for child startup"
+            time.sleep(0.05)
+
+        state = json.loads(state_file.read_text())
+        child_pid = state["pid"]
+        pipes = Path(state["pipe"])
+        assert pipes.is_dir()
+
+        os.kill(launcher.pid, sig)
+        returncode = launcher.wait(timeout=15)
+        if sig == signal.SIGTERM:
+            assert returncode == 128 + signal.SIGTERM
+        else:
+            assert returncode != 0
+
+        assert cleanup_file.exists(), "Child did not run SIGTERM cleanup handler"
+        assert not pipes.parent.exists(), "MPS pipe_root was not cleaned up"
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
+        commands = [
+            line.split()
+            for line in (fake_mps / "commands.log").read_text().splitlines()
+        ]
+        assert any(cmd == ["quit"] and path == str(pipes) for path, *cmd in commands)
+    finally:
+        if launcher.poll() is None:
+            launcher.kill()
+            launcher.wait()
+
+
+def test_run_mps_runs_teardown_on_sigterm(monkeypatch):
+    """SIGTERM inside run_mps triggers aux/log-collector/ray teardown."""
+    events = []
+
+    class _FakeHandle:
+        def __init__(self, label):
+            self._label = label
+
+        def wait(self):
+            events.append(self._label)
+
+    class _FakeGroup:
+        def __init__(self, name):
+            self._name = name
+
+        def stop(self):
+            return _FakeHandle(f"stop:{self._name}")
+
+    class _TermRunner:
+        def __init__(self, **_kwargs):
+            pass
+
+        def init_workers(self):
+            events.append("init_workers")
+
+        def run(self):
+            events.append("run")
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    class _FakeCluster:
+        def stop_distributed_log_collector(self):
+            events.append("stop_log_collector")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ray",
+        SimpleNamespace(
+            is_initialized=lambda: True,
+            shutdown=lambda: events.append("ray_shutdown"),
+        ),
+    )
+    monkeypatch.delenv(SESSION_ENV, raising=False)
+    previous_handler = signal.getsignal(signal.SIGTERM)
+    cfg = OmegaConf.create({"mps": {"enabled": False, "managed": True}})
+    with pytest.raises(SystemExit) as exc_info:
+        run_mps(
+            cfg=cfg,
+            cluster=_FakeCluster(),
+            runner_cls=_TermRunner,
+            runner_kwargs={
+                "cfg": cfg,
+                "actor": _FakeGroup("actor"),
+                "rollout": _FakeGroup("rollout"),
+                "env": _FakeGroup("env"),
+                "reward": None,
+            },
+            aux_groups=(_FakeGroup("reward"),),
+        )
+    assert exc_info.value.code == 128 + signal.SIGTERM
+    assert signal.getsignal(signal.SIGTERM) == previous_handler
+    assert events == [
+        "init_workers",
+        "run",
+        "stop:reward",
+        "stop_log_collector",
+        "ray_shutdown",
+    ]

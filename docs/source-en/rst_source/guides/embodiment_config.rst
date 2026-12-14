@@ -637,13 +637,15 @@ as ManiSkill). MIG devices are unsupported, and subprocess or CPU simulators
 env worker process and time out during MPS attachment verification.
 
 Automatic tuning additionally requires homogeneous visible GPUs, matching
-env/rollout placement, at least two rollout pipeline stages, and standard
-synchronous embodied rollouts with the HuggingFace backend. Use fixed quotas
-for ``runner.use_training_pipeline``, reward-model runs, ReFL, SuperMimic,
-RLT, or prefix off-policy training, or other in-process CUDA rollout backends
-(such as PhyAI engine; subprocess rollout backends such as SGLang are
-unsupported). Calibration uses frozen weights; assess overall training
-performance with end-to-end timings.
+env/rollout placement, a single-environment ``env.train`` configuration, at
+least two rollout pipeline stages, and standard synchronous embodied rollouts
+with the HuggingFace backend. Use fixed quotas for
+``runner.use_training_pipeline``, heterogeneous multi-environment
+(``env.train.envs``) configs, reward-model runs, ART, ReFL, SuperMimic, RLT,
+or prefix off-policy training, or other in-process CUDA rollout backends (such
+as PhyAI engine; subprocess rollout backends such as SGLang are unsupported).
+Calibration uses frozen weights; assess overall training performance with
+end-to-end timings.
 
 Calibration and training write outputs under ``runner.logger.log_path``:
 

@@ -16,7 +16,9 @@
 
 import json
 import os
+import signal
 import statistics
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -51,6 +53,14 @@ def run_mps(
     trial = bool((cfg.get("mps") or {}).get("trial", False))
     rollout = runner_kwargs["rollout"]
     env = runner_kwargs["env"]
+    previous_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+
+        def _raise_sigterm(_signum, _frame):
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            raise SystemExit(128 + signal.SIGTERM)
+
+        previous_sigterm = signal.signal(signal.SIGTERM, _raise_sigterm)
     try:
         if trial:
             if runner_cls is not EmbodiedRunner or (
@@ -85,6 +95,8 @@ def run_mps(
             )
         if ray.is_initialized():
             ray.shutdown()
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 class CalibrationRunner(EmbodiedRunner):

@@ -18,9 +18,12 @@ import json
 import math
 import select
 import shutil
+import signal
 import subprocess
 import sys
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from omegaconf import DictConfig, OmegaConf, open_dict
@@ -35,7 +38,14 @@ from rlinf.utils.logging import get_logger
 
 FULL_CAPS = {"rollout": 100, "env": 100}
 _UNSUPPORTED_AUTO_TUNING_LOSS_TYPES = frozenset(
-    {"embodied_refl", "supermimic", "prefix_off_policy", "rlt_ac", "rlt_td3"}
+    {
+        "embodied_art",
+        "embodied_refl",
+        "supermimic",
+        "prefix_off_policy",
+        "rlt_ac",
+        "rlt_td3",
+    }
 )
 
 
@@ -66,6 +76,48 @@ def _validate_int(
     return value
 
 
+@contextmanager
+def _handle_sigterm() -> Iterator[None]:
+    """Convert SIGTERM into SystemExit(143) so child and MPS cleanup runs."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def _raise_sigterm(_signum, _frame):
+        # Ignore repeated SIGTERM while finally blocks unwind child and MPS state.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise SystemExit(128 + signal.SIGTERM)
+
+    previous = signal.signal(signal.SIGTERM, _raise_sigterm)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _run_child(
+    command: list[str],
+    env: dict[str, str],
+    *,
+    stdout=None,
+    stderr=None,
+    timeout: float | None = None,
+) -> int:
+    """Run a child process, sending SIGTERM before escalating to SIGKILL on unwind."""
+    with subprocess.Popen(command, stdout=stdout, stderr=stderr, env=env) as process:
+        try:
+            return process.wait(timeout=timeout)
+        finally:
+            if process.poll() is None:
+                # Allow cleanup after SIGTERM before forcing the child to exit.
+                process.terminate()
+                try:
+                    process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
 def launch_config(cfg: DictConfig, training_script: Path) -> int:
     """Tune a composed configuration and launch training with session-owned quotas.
 
@@ -80,29 +132,30 @@ def launch_config(cfg: DictConfig, training_script: Path) -> int:
     cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
     log_dir = Path(cfg.runner.logger.log_path).resolve()
     log_dir.mkdir(parents=True, exist_ok=True)
-    caps = tune_before_training(cfg, log_dir, training_script)
-    with open_dict(cfg):
-        cfg.mps = {"enabled": False, "managed": bool(caps)}
-        cfg.runner.logger.log_path = str(log_dir)
-        cfg.hydra = {
-            "run": {"dir": str(log_dir)},
-            "output_subdir": None,
-            "job": {"chdir": False},
-        }
-    # Freeze the composed configuration so edits during calibration cannot change training.
-    OmegaConf.save(cfg, log_dir / "training.yaml", resolve=True)
-    command = [
-        sys.executable,
-        str(training_script),
-        "--config-path",
-        str(log_dir),
-        "--config-name",
-        "training",
-    ]
-    with mps_session(log_dir, group_caps=_resolve_group_caps(cfg, caps)) as environment:
-        returncode = subprocess.run(
-            command, env=_child_launch_environment(environment)
-        ).returncode
+    with _handle_sigterm():
+        caps = tune_before_training(cfg, log_dir, training_script)
+        with open_dict(cfg):
+            cfg.mps = {"enabled": False, "managed": bool(caps)}
+            cfg.runner.logger.log_path = str(log_dir)
+            cfg.hydra = {
+                "run": {"dir": str(log_dir)},
+                "output_subdir": None,
+                "job": {"chdir": False},
+            }
+        # Freeze the composed configuration so edits during calibration cannot change training.
+        OmegaConf.save(cfg, log_dir / "training.yaml", resolve=True)
+        command = [
+            sys.executable,
+            str(training_script),
+            "--config-path",
+            str(log_dir),
+            "--config-name",
+            "training",
+        ]
+        with mps_session(
+            log_dir, group_caps=_resolve_group_caps(cfg, caps)
+        ) as environment:
+            returncode = _run_child(command, _child_launch_environment(environment))
     return returncode if returncode >= 0 else 128 - returncode
 
 
@@ -219,23 +272,22 @@ def search_pair(
     mps_baseline: dict,
     min_percentage: int,
     max_trials: int,
-    sm_by_percentage: dict[int, int],
+    sm_by_percentage: dict[int, int] | None = None,
     levels: list[int],
 ) -> dict:
-    """Search with a measured SM-granularity step and a coarse step three times larger.
+    """Search over distinct measured SM levels with coarse 3-level and fine 1-level steps.
 
     Inputs have already passed configuration and measurement validation.
     The supplied 100/100 baseline counts toward max_trials.
     """
+    del sm_by_percentage
     target = min(("rollout", "env"), key=mps_baseline["service_s"].get)
     baseline = {**mps_baseline, "caps": FULL_CAPS.copy()}
     cache = {100: baseline}
-    sms = sorted(set(sm_by_percentage.values()))
-    sm_step = min(upper - lower for lower, upper in zip(sms, sms[1:]))
-    percentage_step = math.ceil(100 * sm_step / sm_by_percentage[100])
+    search_levels = [level for level in levels if min_percentage <= level <= 100]
 
-    def evaluate(quota):
-        quota = max(level for level in levels if level <= quota)
+    def evaluate(position: int):
+        quota = search_levels[position]
         if quota in cache:
             return cache[quota]
         if len(cache) >= max_trials:
@@ -246,26 +298,27 @@ def search_pair(
         cache[quota] = measured
         return measured
 
-    best_quota, best = 100, baseline
-    quota = 100
-    while quota > min_percentage:
-        quota = max(min_percentage, quota - 3 * percentage_step)
-        candidate = evaluate(quota)
+    best_position = search_levels.index(100)
+    best = baseline
+    position = best_position
+    while position > 0:
+        position = max(0, position - 3)
+        candidate = evaluate(position)
         if candidate is None or candidate["window_s"] > best["window_s"]:
             break
         if candidate["window_s"] < best["window_s"]:
-            best_quota, best = candidate["caps"][target], candidate
+            best_position, best = position, candidate
 
     while True:
         neighbors = []
-        for quota in (best_quota - percentage_step, best_quota + percentage_step):
-            if min_percentage <= quota <= 100:
-                candidate = evaluate(quota)
+        for position in (best_position - 1, best_position + 1):
+            if 0 <= position < len(search_levels):
+                candidate = evaluate(position)
                 if candidate is not None and candidate["window_s"] < best["window_s"]:
-                    neighbors.append((candidate["caps"][target], candidate))
+                    neighbors.append((position, candidate))
         if not neighbors:
             break
-        best_quota, best = min(neighbors, key=lambda pair: pair[1]["window_s"])
+        best_position, best = min(neighbors, key=lambda pair: pair[1]["window_s"])
 
     return {
         "target": target,
@@ -528,28 +581,19 @@ def tune_before_training(cfg, log_dir: Path, training_script: Path) -> dict | No
             ) as environment,
             (directory / "run.log").open("w") as log,
         ):
-            with subprocess.Popen(
-                command,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                env=_child_launch_environment(environment),
-            ) as process:
-                try:
-                    returncode = process.wait(timeout=settings["trial_timeout_s"])
-                except subprocess.TimeoutExpired as error:
-                    raise TimeoutError(
-                        f"MPS trial exceeded {settings['trial_timeout_s']}s; "
-                        f"inspect {directory / 'run.log'}"
-                    ) from error
-                finally:
-                    if process.poll() is None:
-                        # Allow cleanup after SIGTERM before forcing the driver to exit.
-                        process.terminate()
-                        try:
-                            process.wait(timeout=15)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            process.wait()
+            try:
+                returncode = _run_child(
+                    command,
+                    _child_launch_environment(environment),
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    timeout=settings["trial_timeout_s"],
+                )
+            except subprocess.TimeoutExpired as error:
+                raise TimeoutError(
+                    f"MPS trial exceeded {settings['trial_timeout_s']}s; "
+                    f"inspect {directory / 'run.log'}"
+                ) from error
             if returncode:
                 raise RuntimeError(
                     f"MPS trial exited {returncode}; inspect {directory / 'run.log'}"
