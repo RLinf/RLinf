@@ -228,3 +228,6 @@ This example builds on:
 - `pollen-robotics/microduck_rl <https://github.com/pollen-robotics/microduck_rl>`__ for the Microduck robot models, task definitions, reward and domain-randomization recipes, and sim2real setup (code under Apache-2.0; 3D robot meshes under CC BY-NC-SA 4.0).
 - `mujocolab/mjlab <https://github.com/mujocolab/mjlab>`__ for the MuJoCo Warp RL environment framework.
 - `Rhoban/bam <https://github.com/Rhoban/bam>`__ for the BAM Dynamixel XL330 actuator model.
+- `fanhao375/microduck-replica <https://github.com/fanhao375/microduck-replica>`__ and `fanhao375/microduck-replica-cad <https://github.com/fanhao375/microduck-replica-cad>`__ for the Feetech HD-1910 + Radxa Cubie A7Z hardware BOM, CAD models, assembly manual, and electronics reference behind the HD-1910 Sim2Real build.
+- `UnitClaw/microduck-WWrobot <https://github.com/UnitClaw/microduck-WWrobot>`__ and `tianjin66/microduck-step-3d-models-ai-stl <https://github.com/tianjin66/microduck-step-3d-models-ai-stl>`__ for community Microduck parts lists and 3D mechanical references.
+- `Radxa Cubie A7Z documentation <https://docs.radxa.com/en/cubie/a7z/hardware-use/hardware-info>`__ and `Waveshare Bus Servo Adapter (A) documentation <https://docs.waveshare.com/Bus_Servo_Adapter_A/Product-Wiring-Example>`__ for board pinout and TTL servo bus wiring references.

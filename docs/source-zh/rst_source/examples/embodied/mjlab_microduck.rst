@@ -223,8 +223,11 @@ mjlab（Microduck）强化学习
 致谢
 ----
 
-本示例基于以下开源项目构建：
+本示例基于以下开源项目与硬件资料构建：
 
 - `pollen-robotics/microduck_rl <https://github.com/pollen-robotics/microduck_rl>`__\ ：提供 Microduck 机器人模型、任务定义、奖励与域随机化配置以及 sim2real 方案（代码采用 Apache-2.0 协议，3D 机器人网格采用 CC BY-NC-SA 4.0 协议）。
 - `mujocolab/mjlab <https://github.com/mujocolab/mjlab>`__\ ：提供基于 MuJoCo Warp 的强化学习环境框架。
 - `Rhoban/bam <https://github.com/Rhoban/bam>`__\ ：提供 BAM Dynamixel XL330 执行器模型。
+- `fanhao375/microduck-replica <https://github.com/fanhao375/microduck-replica>`__ 与 `fanhao375/microduck-replica-cad <https://github.com/fanhao375/microduck-replica-cad>`__\ ：提供飞特 HD-1910 + Radxa Cubie A7Z 硬件方案的 BOM、CAD 模型、装配说明书及电控与散热参考资料。
+- `UnitClaw/microduck-WWrobot <https://github.com/UnitClaw/microduck-WWrobot>`__ 与 `tianjin66/microduck-step-3d-models-ai-stl <https://github.com/tianjin66/microduck-step-3d-models-ai-stl>`__\ ：提供社区 Microduck 零件清单与 3D 结构参考模型。
+- `Radxa Cubie A7Z 硬件文档 <https://docs.radxa.com/en/cubie/a7z/hardware-use/hardware-info>`__ 与 `微雪 Bus Servo Adapter (A) 接线文档 <https://docs.waveshare.com/Bus_Servo_Adapter_A/Product-Wiring-Example>`__\ ：提供 40-Pin 排针引脚与串口总线舵机驱动板接线参考。
