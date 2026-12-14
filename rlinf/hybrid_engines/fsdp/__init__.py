@@ -17,9 +17,19 @@ import torch
 from packaging import version
 
 try:
-    from torch.distributed.tensor import DTensor
+    from torch.distributed.tensor import DTensor, Replicate
 except ImportError:
-    from torch.distributed._tensor import DTensor  # noqa: F401
+    from torch.distributed._tensor import DTensor, Replicate  # noqa: F401
+
+
+def to_local_if_dtensor(tensor: torch.Tensor | DTensor) -> torch.Tensor:
+    """Return the local shard of ``tensor`` if it is a ``DTensor``.
+
+    Taken and modified from: https://github.com/NVIDIA/Megatron-LM/blob/605f618f237cda8fa80132bc2ccff933512d5a0d/megatron/core/utils.py#L746
+    """
+    with torch.no_grad():
+        return tensor.to_local() if isinstance(tensor, DTensor) else tensor
+
 
 if version.parse(torch.__version__) >= version.parse("2.6.0"):
     from torch.distributed.fsdp import (

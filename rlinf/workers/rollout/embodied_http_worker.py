@@ -18,10 +18,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, Literal, Optional
 
+import numpy as np
 import torch
 from omegaconf import DictConfig
 
-from rlinf.scheduler import Worker
+from rlinf.scheduler import ComponentPlacement, Worker
 from rlinf.utils.obs_compression import decompress_obs, infer_obs_batch_size
 
 
@@ -38,8 +39,10 @@ class EmbodiedRolloutRouterWorker(Worker):
     def __init__(
         self,
         config: DictConfig,
+        placement: Optional[ComponentPlacement] = None,
         config_rollout: Optional[DictConfig] = None,
     ) -> None:
+        del placement
         Worker.__init__(self)
         self.cfg = config
         self.cfg_rollout = (
@@ -55,7 +58,11 @@ class EmbodiedRolloutRouterWorker(Worker):
 
         self._validate_eval_config(config)
         eval_env_cfg = config.env.get("eval", None)
-        self.num_pipeline_stages = int(config.rollout.pipeline_stage_num)
+        self.num_pipeline_stages = int(
+            self.cfg_rollout.get(
+                "pipeline_stage_num", config.rollout.pipeline_stage_num
+            )
+        )
         total_eval = int(eval_env_cfg.total_num_envs) if eval_env_cfg else 0
         self.eval_batch_size = (
             total_eval // self.num_pipeline_stages
@@ -103,7 +110,9 @@ class EmbodiedRolloutRouterWorker(Worker):
 
         self._init_http_server()
         self.http_client = InferenceHTTPClient(self.http_server_url)
-        http_cfg = self.cfg.rollout.get(self.http_config_key, {})
+        http_cfg = self.cfg_rollout.get(self.http_config_key, None)
+        if http_cfg is None:
+            http_cfg = self.cfg.rollout.get(self.http_config_key, {})
         self._http_timeout_s = float(
             http_cfg.get("http_timeout_s", http_cfg.get("timeout_s", 120.0))
         )
@@ -146,6 +155,8 @@ class EmbodiedRolloutRouterWorker(Worker):
                 merged[key] = None
             elif isinstance(first, torch.Tensor):
                 merged[key] = torch.cat(values, dim=0)
+            elif isinstance(first, np.ndarray):
+                merged[key] = np.concatenate(values, axis=0)
             elif isinstance(first, list):
                 merged[key] = [item for value in values for item in value]
             else:
