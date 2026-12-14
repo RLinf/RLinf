@@ -2556,9 +2556,60 @@ def test_resolve_venv_prefers_repo_venv_over_system_python_with_hydra(
     assert Path(py_sys).resolve() == default_py.resolve()
     assert venv_dir == (fake_repo / ".venv").resolve()
 
-    # An active Conda environment with hydra is preserved over <repo_root>/.venv.
+    # Repository .venv beats an external pre-activated VIRTUAL_ENV (e.g. Docker /opt/venv/openvla)
+    # and strips the old venv's bin/ from PATH when loading .venv/bin/activate.
+    ext_venv = tmp_path / "opt_venv_openvla"
+    ext_py = ext_venv / "bin" / "python"
+    ext_py.parent.mkdir(parents=True)
+    ext_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    ext_py.chmod(0o755)
+    (fake_repo / ".venv" / "bin" / "activate").write_text(
+        f'export VIRTUAL_ENV="{fake_repo / ".venv"}"\n'
+        f'export PATH="{fake_repo / ".venv" / "bin"}:$PATH"\n'
+        'export RLINF_REPO_VENV_MARKER="from_repo_venv"\n',
+        encoding="utf-8",
+    )
+    py_over_ext, venv_over_ext = VenvResolver.resolve_python(
+        fake_repo, base_env={"VIRTUAL_ENV": str(ext_venv)}
+    )
+    assert Path(py_over_ext).resolve() == default_py.resolve()
+    assert venv_over_ext == (fake_repo / ".venv").resolve()
+    loaded_env = VenvResolver.load_activate_env(
+        venv_over_ext,
+        {
+            "VIRTUAL_ENV": str(ext_venv),
+            "PATH": f"{ext_venv / 'bin'}:/usr/bin:/bin",
+        },
+    )
+    assert loaded_env["VIRTUAL_ENV"] == str((fake_repo / ".venv").resolve())
+    assert loaded_env["RLINF_REPO_VENV_MARKER"] == "from_repo_venv"
+    assert str(ext_venv / "bin") not in loaded_env["PATH"].split(os.pathsep)
+
+    # An active VIRTUAL_ENV inside the repository (e.g. .venv-openpi via `rlinf use`)
+    # still takes precedence over <repo_root>/.venv.
+    alt_repo_venv = fake_repo / ".venv-openpi"
+    alt_repo_py = alt_repo_venv / "bin" / "python"
+    alt_repo_py.parent.mkdir(parents=True)
+    alt_repo_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    alt_repo_py.chmod(0o755)
+    py_repo_alt, venv_repo_alt = VenvResolver.resolve_python(
+        fake_repo, base_env={"VIRTUAL_ENV": str(alt_repo_venv)}
+    )
+    assert Path(py_repo_alt).resolve() == alt_repo_py.resolve()
+    assert venv_repo_alt == alt_repo_venv.resolve()
+
+    # Without <repo_root>/.venv, external VIRTUAL_ENV (e.g. Docker switch_env) and
+    # active Conda environments with hydra are preserved.
+    fake_repo_no_venv = tmp_path / "repo_no_venv"
+    fake_repo_no_venv.mkdir()
+    py_ext_fallback, venv_ext_fallback = VenvResolver.resolve_python(
+        fake_repo_no_venv, base_env={"VIRTUAL_ENV": str(ext_venv)}
+    )
+    assert Path(py_ext_fallback).resolve() == ext_py.resolve()
+    assert venv_ext_fallback == ext_venv.resolve()
+
     py_conda, conda_venv = VenvResolver.resolve_python(
-        fake_repo, base_env={"CONDA_PREFIX": "/opt/conda/envs/rlinf"}
+        fake_repo_no_venv, base_env={"CONDA_PREFIX": "/opt/conda/envs/rlinf"}
     )
     assert py_conda == sys.executable
     assert conda_venv is None
@@ -2730,7 +2781,7 @@ def test_direct_venv_interpreter_loads_activate_exports_without_virtual_env(tmp_
         f"py1, vd1 = VenvResolver.resolve_python(Path({str(fake_repo_no_venv)!r}), base_env={{}})\n"
         f"assert vd1 == Path({str(direct_venv)!r}).resolve(), (py1, vd1)\n"
         f"py2, vd2 = VenvResolver.resolve_python(Path({str(fake_repo_with_venv)!r}), base_env={{}})\n"
-        f"assert vd2 == Path({str(direct_venv)!r}).resolve(), (py2, vd2)\n"
+        f"assert vd2 == Path({str(fake_repo_with_venv / '.venv')!r}).resolve(), (py2, vd2)\n"
         "spec = RecipeCatalog(repo).resolve('maniskill_ppo_mlp', RecipeMode.TRAIN)\n"
         "plan = LaunchPlanner(repo).build_plan(spec, base_env={'PATH': '/usr/bin:/bin'})\n"
         "assert plan.env.get('RLINF_DIRECT_ACTIVATE_TEST') == 'loaded_from_prefix', plan.env\n"

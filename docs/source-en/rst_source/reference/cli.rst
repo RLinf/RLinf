@@ -11,7 +11,7 @@ Install the zero-dependency launcher once:
 
 On Debian/Ubuntu 24.04+ (PEP 668 externally managed Python), prefer ``uv tool install rlinf-cli``. Install ``rlinf-cli`` globally or in a separate tool environment rather than inside ``.venv`` (which ``rlinf install`` recreates); from an unreleased checkout, run ``pip install ./cli``.
 
-Commands resolve the target virtual environment in order of precedence—explicit ``--venv``, active ``VIRTUAL_ENV``, then repository ``.venv``—load its ``bin/activate`` exports, and run against the current RLinf checkout. You can also run one-off without installing globally via ``uvx --from rlinf-cli rlinf <subcommand>``.
+Commands resolve the target virtual environment in order of precedence—explicit ``--venv``, an active ``VIRTUAL_ENV`` inside the repository, repository ``.venv``, or an external active venv—load its activation exports, and run against the current RLinf checkout. You can also run one-off without installing globally via ``uvx --from rlinf-cli rlinf <subcommand>``.
 
 Subcommands
 -----------

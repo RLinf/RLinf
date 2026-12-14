@@ -11,7 +11,7 @@ CLI 参考
 
 在 Debian/Ubuntu 24.04+（启用 PEP 668 托管环境）上建议使用 ``uv tool install rlinf-cli``。请将 ``rlinf-cli`` 安装在全局或独立工具环境中，避免装进会被 ``rlinf install`` 重建的 ``.venv``；使用未发版源码时可执行 ``pip install ./cli``。
 
-各子命令按优先级解析目标虚拟环境（显式 ``--venv`` > 当前已激活的 ``VIRTUAL_ENV`` > 仓库根目录 ``.venv``），加载其 ``bin/activate`` 导出变量，并在当前 RLinf 仓库中执行。也可以不全局安装，直接用 ``uvx --from rlinf-cli rlinf <subcommand>`` 临时调用。
+各子命令按优先级解析目标虚拟环境（显式 ``--venv`` > 仓库内已激活的 ``VIRTUAL_ENV`` > 仓库根目录 ``.venv`` > 外部已激活虚拟环境），自动加载其激活环境变量，并在当前 RLinf 仓库中执行。也可以不全局安装，直接用 ``uvx --from rlinf-cli rlinf <subcommand>`` 临时调用。
 
 子命令一览
 ----------

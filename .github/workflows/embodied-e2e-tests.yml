@@ -685,7 +685,7 @@ jobs:
           export MUJOCO_GL=osmesa
           export PYOPENGL_PLATFORM=osmesa
           rlinf train tests/e2e_tests/embodied/libero_10_ppo_openpi_pi05_musa.yaml
-          .venv/bin/ray stop
+          PATH="$PWD/.venv/bin:$PATH" ray stop
 
       - name: Clean up
         if: always()
@@ -718,7 +718,7 @@ jobs:
           export MUJOCO_GL=osmesa
           export PYOPENGL_PLATFORM=osmesa
           rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_gr00t.yaml
-          .venv/bin/ray stop
+          PATH="$PWD/.venv/bin:$PATH" ray stop
 
       - name: Clean up
         if: always()
@@ -749,7 +749,7 @@ jobs:
           export MUJOCO_GL=osmesa
           export PYOPENGL_PLATFORM=osmesa
           rlinf train tests/e2e_tests/embodied/libero_10_ppo_openpi_pi05_musa.yaml
-          .venv/bin/ray stop
+          PATH="$PWD/.venv/bin:$PATH" ray stop
 
       - name: ManiSkill PPO OpenPI Pi05 test
         timeout-minutes: 60
@@ -760,7 +760,7 @@ jobs:
           export MUJOCO_GL=osmesa
           export PYOPENGL_PLATFORM=osmesa
           rlinf train tests/e2e_tests/embodied/maniskill_async_ppo_openpi_pi05_musa.yaml
-          .venv/bin/ray stop
+          PATH="$PWD/.venv/bin:$PATH" ray stop
 
       - name: Clean up
         if: always()
@@ -791,7 +791,7 @@ jobs:
           export MUJOCO_GL=osmesa
           export PYOPENGL_PLATFORM=osmesa
           rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_gr00t.yaml
-          .venv/bin/ray stop
+          PATH="$PWD/.venv/bin:$PATH" ray stop
 
       - name: Clean up
         if: always()
@@ -963,7 +963,7 @@ jobs:
           export MUJOCO_GL=osmesa
           export PYOPENGL_PLATFORM=osmesa
           rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_gr00t.yaml
-          .venv/bin/ray stop
+          PATH="$PWD/.venv/bin:$PATH" ray stop
 
       - name: Clean up
         if: always()
@@ -993,7 +993,7 @@ jobs:
           export MUJOCO_GL=osmesa
           export PYOPENGL_PLATFORM=osmesa
           rlinf train tests/e2e_tests/embodied/libero_10_ppo_openpi_pi05_musa.yaml
-          .venv/bin/ray stop
+          PATH="$PWD/.venv/bin:$PATH" ray stop
 
       - name: Clean up
         if: always()
@@ -1177,7 +1177,7 @@ jobs:
         timeout-minutes: 10
         run: |
           unset PYTHONPATH
-          .venv/bin/ray stop --force || true
+          PATH="$PWD/.venv/bin:$PATH" ray stop --force || true
           rlinf eval tests/e2e_tests/evaluations/libero_spatial_pi05_eval_phyai.yaml
 
       - name: Clean up
@@ -1485,7 +1485,7 @@ jobs:
           export MUJOCO_GL=osmesa
           export PYOPENGL_PLATFORM=osmesa
           rlinf train tests/e2e_tests/embodied/libero_10_grpo_starvla.yaml
-          .venv/bin/ray stop
+          PATH="$PWD/.venv/bin:$PATH" ray stop
 
       - name: Clean up
         if: always()

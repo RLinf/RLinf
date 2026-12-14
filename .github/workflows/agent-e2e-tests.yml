@@ -466,7 +466,7 @@ jobs:
         timeout-minutes: 20
         run: |
           cleanup() {
-            .venv/bin/ray stop --force || true
+            PATH="$PWD/.venv/bin:$PATH" ray stop --force || true
             rm -rf /workspace/results/grpo-moe-CI-test-seqmlp-2.5b/converted_ckpts/
           }
           cleanup
@@ -477,7 +477,7 @@ jobs:
         timeout-minutes: 20
         run: |
           cleanup() {
-            .venv/bin/ray stop --force || true
+            PATH="$PWD/.venv/bin:$PATH" ray stop --force || true
             rm -rf /workspace/results/grpo-moe-CI-test-seqmlp-2.5b/converted_ckpts/
           }
           cleanup
@@ -488,7 +488,7 @@ jobs:
         timeout-minutes: 20
         run: |
           cleanup() {
-            .venv/bin/ray stop --force || true
+            PATH="$PWD/.venv/bin:$PATH" ray stop --force || true
             rm -rf /workspace/results/grpo-moe-CI-test-seqmlp-2.5b/converted_ckpts/
           }
           cleanup
@@ -499,7 +499,7 @@ jobs:
         timeout-minutes: 20
         run: |
           cleanup() {
-            .venv/bin/ray stop --force || true
+            PATH="$PWD/.venv/bin:$PATH" ray stop --force || true
             rm -rf /workspace/results/grpo-moe-CI-test-seqmlp-2.5b/converted_ckpts/
           }
           cleanup
@@ -510,7 +510,7 @@ jobs:
         timeout-minutes: 20
         run: |
           cleanup() {
-            .venv/bin/ray stop --force || true
+            PATH="$PWD/.venv/bin:$PATH" ray stop --force || true
             rm -rf /workspace/results/grpo-moe-CI-test-seqmlp-2.5b/converted_ckpts/
           }
           cleanup
@@ -521,7 +521,7 @@ jobs:
         timeout-minutes: 20
         run: |
           cleanup() {
-            .venv/bin/ray stop --force || true
+            PATH="$PWD/.venv/bin:$PATH" ray stop --force || true
             rm -rf /workspace/results/grpo-qwen3-4b-CI-test/converted_ckpts/
           }
           cleanup
@@ -575,7 +575,7 @@ jobs:
         run: |
           export FUSCO_SO_PATH=/workspace/dataset/FUSCO/libfusco-torch2.11.so
           cleanup() {
-            .venv/bin/ray stop --force || true
+            PATH="$PWD/.venv/bin:$PATH" ray stop --force || true
             rm -rf /workspace/results/grpo-moe-CI-test-seqmlp-2.5b/converted_ckpts/
           }
           cleanup
