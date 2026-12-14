@@ -70,7 +70,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env yam && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env yam && source .venv/bin/activate
 
       **Merge shards and compute norm stats on the YAM controller** (set ``YAM_COLLECTION`` to the run directory containing ``lerobot_dataset/``):
 
@@ -137,7 +138,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh realworld_dual_yam_sft_openpi_pi05 \
+         rlinf train realworld_dual_yam_sft_openpi_pi05 \
              data.train_data_paths="$YAM_DATASET" \
              actor.model.model_path="$YAM_MODELS/pi05_base_openpi" \
              actor.model.openpi_data.norm_stats_path="$YAM_DATASET/norm_stats.json"
@@ -169,7 +170,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh realworld_dual_yam_openpi_pi05_eval \
+         rlinf eval realworld_dual_yam_openpi_pi05_eval \
              rollout.model.model_path="$YAM_CHECKPOINT" \
              rollout.model.openpi_data.norm_stats_path="$YAM_DATASET/norm_stats.json"
 
@@ -203,4 +204,4 @@ Monitor SFT curves on the GPU node with ``tensorboard --logdir logs --port 6006`
    * - Grippers move unexpectedly on eval startup
      - Expected when SDK ``gripper_limits`` are unset; keep grippers empty and clear during startup calibration.
    * - RPent controller conflicts with native eval
-     - Stop ``run_eval.sh`` completely before starting RPent so only one process controls the CAN interfaces.
+     - Stop ``rlinf eval`` completely before starting RPent so only one process controls the CAN interfaces.

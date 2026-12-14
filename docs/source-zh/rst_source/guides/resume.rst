@@ -104,7 +104,7 @@ DCP 将训练状态保存到一组分布式 checkpoint 文件（``.distcp``）�
 
 3. **按原方式重新启动**
 
-   运行与原任务相同的启动脚本（例如推理任务使用 ``run_main_*.sh``，具身任务使用 ``run_embodiment.sh``；多机集群需先确保各节点已启动 Ray）。RLinf 会自动检测 ``resume_dir`` 并：
+   使用与原任务相同的 ``rlinf train`` 命令重启（多机集群需先确保各节点已启动 Ray）。RLinf 会自动检测 ``resume_dir`` 并：
 
    * 在每个节点/rank 上恢复模型分片、优化器、RNG 和 dataloader 状态。
    * 从 ``global_step_50`` 继续计数，下一个保存的 checkpoint 将是 ``global_step_100``\ （因为 ``save_interval`` 为 50）。
