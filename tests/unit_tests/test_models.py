@@ -1535,9 +1535,7 @@ def test_openpi_flash_attention_3_configuration():
     assert metadata.backend == "flash_attention_3"
 
 
-@pytest.mark.parametrize("mode", ["joint", "prefix", "masked_prefix", "cached_suffix"])
-@pytest.mark.parametrize("backend", ["flash_attention_2", "flash_attention_3"])
-def test_openpi_flash_attention_outputs_and_gradients(mode, backend):
+def _require_flash_attention(backend: str):
     required = os.environ.get("RLINF_REQUIRED_FLASH_ATTENTION") == backend
     if not torch.cuda.is_available() or torch.version.hip is not None:
         if required:
@@ -1555,6 +1553,13 @@ def test_openpi_flash_attention_outputs_and_gradients(mode, backend):
         assert torch.cuda.get_device_capability()[0] == 9, (
             "FA3 coverage requires Hopper"
         )
+    return flash_attn
+
+
+@pytest.mark.parametrize("mode", ["joint", "prefix", "masked_prefix", "cached_suffix"])
+@pytest.mark.parametrize("backend", ["flash_attention_2", "flash_attention_3"])
+def test_openpi_flash_attention_outputs_and_gradients(mode, backend):
+    flash_attn = _require_flash_attention(backend)
     from rlinf.models.embodiment.openpi.modules import gemma
     from rlinf.models.embodiment.openpi.modules.flash_attention import (
         prepare_flash_attention,
@@ -1695,22 +1700,7 @@ def test_openpi_flash_attention_outputs_and_gradients(mode, backend):
 @pytest.mark.parametrize("checkpointing", [False, True])
 @pytest.mark.parametrize("backend", ["flash_attention_2", "flash_attention_3"])
 def test_openpi_flash_attention_outputs_and_gradients_module(backend, checkpointing):
-    required = os.environ.get("RLINF_REQUIRED_FLASH_ATTENTION") == backend
-    if not torch.cuda.is_available() or torch.version.hip is not None:
-        if required:
-            pytest.fail(f"{backend} coverage requires a CUDA GPU")
-        pytest.skip("FlashAttention numerical coverage requires a CUDA GPU")
-    package = (
-        "flash_attn"
-        if backend == "flash_attention_2"
-        else "flash_attn_3.flash_attn_interface"
-    )
-    if required:
-        importlib.import_module(package)
-    else:
-        pytest.importorskip(package)
-    if required and backend == "flash_attention_3":
-        assert torch.cuda.get_device_capability()[0] == 9
+    _require_flash_attention(backend)
 
     from rlinf.models.embodiment.openpi.modules import gemma
     from rlinf.models.embodiment.openpi.modules.flash_attention import (

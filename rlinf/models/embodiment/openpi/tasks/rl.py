@@ -442,12 +442,10 @@ class Pi0RL(EnvIO, Pi0):
         kv_cache: tuple,
         prefix_mask: torch.Tensor,
         *,
-        attention: AttentionInputs | None = None,
+        attention: AttentionInputs,
     ) -> torch.Tensor:
         """Integrate the deterministic flow ODE from ``x_t`` with a cached prefix."""
         batch_size = x_t.shape[0]
-        if attention is None:
-            attention = self.prepare_suffix_attention(prefix_mask, x_t.shape[1])
         timesteps = rl_sampler.get_timesteps(self.num_steps, x_t.device)
         idx_step = torch.empty(batch_size, device=x_t.device, dtype=torch.long)
         for idx in range(self.num_steps):
