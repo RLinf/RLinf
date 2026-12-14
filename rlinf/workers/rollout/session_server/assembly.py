@@ -209,6 +209,7 @@ def assemble_group_payload(
                 processor,
                 response_budget=response_budget,
                 pixel_dtype=pixel_dtype,
+                expect_topk=rollout_topk_ids is not None,
             )
             for name, values in traj_fields.items():
                 assert len(values) == 1, (
@@ -226,6 +227,22 @@ def assemble_group_payload(
             if return_logprobs:
                 assert rollout_logprobs is not None
                 rollout_logprobs.append(seq["rollout_logprobs"])
+            if seq["rollout_topk_ids"] is not None:
+                if rollout_topk_ids is None:
+                    assert len(idx_to_traj) == 1, (
+                        f"group {payload.group_id} has inconsistent topk_ids "
+                        "presence across trajectories"
+                    )
+                    rollout_topk_ids = []
+                    rollout_topk_logprobs = []
+                assert rollout_topk_logprobs is not None
+                rollout_topk_ids.append(seq["rollout_topk_ids"])
+                rollout_topk_logprobs.append(seq["rollout_topk_logprobs"])
+            elif rollout_topk_ids is not None:
+                raise AssertionError(
+                    f"trajectory {traj_index} of group {payload.group_id} is "
+                    "missing topk_ids / topk_logprobs"
+                )
             multi_modal_inputs.append(seq["multi_modal_inputs"])
             is_end.append(seq["is_end"])
             rewards.append(seq["reward"])

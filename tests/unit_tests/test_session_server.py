@@ -8337,3 +8337,132 @@ class TestMultimodalSessionServer:
         )
         TokenizerManager._normalize_mm_content_hashes(req)
         assert req.mm_content_hashes == [f"sha256:{dig}", None]
+
+    def test_multimodal_assembly_with_topk_score_centering(self):
+        from rlinf.algorithms.score_centering import (
+            build_score_centering_kwargs,
+            gather_train_head_logprobs,
+        )
+        from rlinf.workers.rollout.session_server.assembly import assemble_group_payload
+        from rlinf.workers.rollout.session_server.payload import (
+            GroupPayload,
+            PayloadPart,
+        )
+
+        class _FakeProc:
+            def __call__(
+                self, text, images=None, return_tensors="pt", padding=True, **_kw
+            ):
+                del return_tensors, padding
+                ids = [ord(c) % 16 for c in text[0]]
+                out = {"input_ids": torch.tensor([ids], dtype=torch.long)}
+                if images is not None:
+                    out["pixel_values"] = torch.ones((len(images), 3))
+                    out["image_grid_thw"] = torch.tensor([[1, 1, 1]] * len(images))
+                return out
+
+        img0 = _mm_real_png_b64((10, 20, 30))
+        parts = [
+            PayloadPart(
+                group_id=9,
+                traj_index=0,
+                turn_index=0,
+                input_ids=[],
+                output_ids=[4, 5],
+                logprobs=[-0.2, -0.3],
+                topk_ids=[[4, 1], [5, 2]],
+                topk_logprobs=[[-0.2, -1.5], [-0.3, -1.7]],
+                version_start=1,
+                weight_version=1,
+                finish_reason={"type": "stop"},
+                delta_text="AB",
+                image_data=[img0],
+                output_text="a0",
+                prompt_tokens=2,
+            ),
+            PayloadPart(
+                group_id=9,
+                traj_index=0,
+                turn_index=1,
+                input_ids=[],
+                output_ids=[6, 7],
+                logprobs=[-0.4, -0.5],
+                topk_ids=[[6, 3], [7, 0]],
+                topk_logprobs=[[-0.4, -1.6], [-0.5, -1.8]],
+                version_start=1,
+                weight_version=2,
+                finish_reason={"type": "stop"},
+                delta_text="CD",
+                image_data=None,
+                output_text="a1",
+                prompt_tokens=6,
+            ),
+            PayloadPart(
+                group_id=9,
+                traj_index=-1,
+                turn_index=-1,
+                input_ids=[],
+                output_ids=[],
+                logprobs=None,
+                version_start=1,
+                weight_version=2,
+                finish_reason={},
+                last=True,
+                rewards=[1.0],
+                verdicts={
+                    0: {
+                        "kept_lens": {0: 2, 1: 1},
+                        "continues_prev": [False, True],
+                        "is_end": {0: False, 1: True},
+                        "not_training": {},
+                        "extra_fields_train": {},
+                    }
+                },
+            ),
+        ]
+        result = assemble_group_payload(
+            GroupPayload(group_id=9, parts=parts),
+            return_logprobs=False,
+            expect_topk=True,
+            processor=_FakeProc(),
+        )
+        assert result.rollout_logprobs is None
+        assert result.response_mask == [[False, False, True, True, False, False, True]]
+        assert result.rollout_topk_ids == [[[4, 1], [5, 2], [6, 3]]]
+        assert result.rollout_topk_logprobs == [
+            [
+                pytest.approx([-0.2, -1.5]),
+                pytest.approx([-0.3, -1.7]),
+                pytest.approx([-0.4, -1.6]),
+            ]
+        ]
+
+        actor_batch = result.to_actor_batch()
+        logits = torch.randn(1, 7, 16, requires_grad=True)
+        train_heads = gather_train_head_logprobs(
+            logits,
+            actor_batch["response_mask"],
+            actor_batch["rollout_topk_ids"],
+            lengths=[7],
+            packed=False,
+        )
+        assert train_heads[0].shape == (3, 2)
+        sc_kwargs = build_score_centering_kwargs(
+            torch.zeros(1, 7, dtype=torch.float32),
+            actor_batch["response_mask"][0].unsqueeze(0),
+            train_heads,
+            actor_batch["rollout_topk_logprobs"],
+            device=torch.device("cpu"),
+        )
+        assert sc_kwargs["sc_correction"].shape == (1, 7)
+
+        # Missing top-K on multimodal parts fails fast when expect_topk=True.
+        parts[1].topk_ids = None
+        parts[1].topk_logprobs = None
+        with pytest.raises(AssertionError, match="missing topk_ids"):
+            assemble_group_payload(
+                GroupPayload(group_id=9, parts=parts),
+                return_logprobs=False,
+                expect_topk=True,
+                processor=_FakeProc(),
+            )

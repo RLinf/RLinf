@@ -186,6 +186,7 @@ def assemble_multimodal_trajectory(
     processor: Any,
     response_budget: Optional[int] = None,
     pixel_dtype: Optional[str] = None,
+    expect_topk: bool = False,
 ) -> dict[str, Any]:
     """Fold one multimodal/text-mode trajectory into a single episode sequence.
 
@@ -222,6 +223,8 @@ def assemble_multimodal_trajectory(
     v_starts: list[int] = []
     v_ends: list[int] = []
     turn_is_end = False
+    seq_topk_ids: Optional[list[list[int]]] = [] if expect_topk else None
+    seq_topk_logprobs: Optional[list[list[float]]] = [] if expect_topk else None
 
     last_pos = len(trained_turns) - 1
     for turn_pos, part in enumerate(trained_turns):
@@ -311,11 +314,39 @@ def assemble_multimodal_trajectory(
         else:
             turn_lps = part.logprobs[:kept] if part.logprobs is not None else None
 
+        prev_resp_count = len(episode.response_positions)
         episode.append_assistant_response(
             response_ids=part.output_ids[:kept],
             response_text=part.output_text or "",
             token_logprobs=turn_lps,
         )
+        added_resp = len(episode.response_positions) - prev_resp_count
+        has_part_topk = part.topk_ids is not None and part.topk_logprobs is not None
+        assert (part.topk_ids is None) == (part.topk_logprobs is None), (
+            f"trajectory {traj_index} turn {part.turn_index} of group "
+            f"{group_id} has mismatched topk_ids / topk_logprobs presence"
+        )
+        if has_part_topk:
+            assert len(part.topk_ids) >= kept and len(part.topk_logprobs) >= kept, (
+                f"trajectory {traj_index} turn {part.turn_index} of group "
+                f"{group_id} has top-K length "
+                f"{len(part.topk_ids)}/{len(part.topk_logprobs)} < kept {kept}"
+            )
+            if seq_topk_ids is None:
+                assert turn_pos == 0, (
+                    f"trajectory {traj_index} of group {group_id} has "
+                    "inconsistent topk_ids presence across turns"
+                )
+                seq_topk_ids = []
+                seq_topk_logprobs = []
+            assert seq_topk_logprobs is not None
+            seq_topk_ids.extend(part.topk_ids[:added_resp])
+            seq_topk_logprobs.extend(part.topk_logprobs[:added_resp])
+        elif seq_topk_ids is not None:
+            raise AssertionError(
+                f"trajectory {traj_index} turn {part.turn_index} of group "
+                f"{group_id} is missing topk_ids / topk_logprobs"
+            )
         v_starts.append(part.version_start)
         v_ends.append(part.weight_version)
         turn_is_end = bool(ended.get(part.turn_index, False))
@@ -341,6 +372,8 @@ def assemble_multimodal_trajectory(
         "response_length": resp_len,
         "response_mask": resp_mask,
         "rollout_logprobs": seq_logprobs,
+        "rollout_topk_ids": seq_topk_ids,
+        "rollout_topk_logprobs": seq_topk_logprobs,
         "multi_modal_inputs": mm_inputs,
         "is_end": turn_is_end,
         "reward": reward,
