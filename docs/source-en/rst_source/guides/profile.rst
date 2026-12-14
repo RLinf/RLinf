@@ -6,9 +6,9 @@ different levels:
 
 - **GPU profiling** (``cluster.profiling``): low-level, system profiling of
   *individual* worker processes. It wraps selected worker groups with a
-  backend-specific profiler (``nsys``/``rocprof-sys``) to capture CUDA kernels,
-  memory traffic, NVTX ranges, and CPU activity. Use it to answer "what is one
-  GPU/process doing, kernel by kernel?".
+  backend-specific profiler (``nsys``/``rocprof-sys``/``xprofiler``) to capture
+  accelerator kernels, memory traffic, NVTX ranges, and CPU activity. Use it to
+  answer "what is one device/process doing, kernel by kernel?".
 - **Tracing** (``cluster.tracer``): a lightweight, high-level timeline of RLinf's
   own timed sections *across all workers and the runner* — steps, phases, and
   worker RPCs such as ``generate``, ``run_training``, and ``interact``. It has
@@ -23,6 +23,7 @@ command. The backend is selected by the required ``backend`` field:
 
 - ``nsight`` — NVIDIA Nsight Systems (``nsys profile``)
 - ``rocprof_sys`` — AMD ROCm Systems Profiler (``rocprof-sys-python``)
+- ``xprofiler`` — Kunlun XPU Xprofiler (``xprofiler``)
 
 All backends share the same common fields (``enabled``, ``worker_groups``,
 ``steps``, ``output_dir``). Backend-specific options live under their own keys.
@@ -59,7 +60,7 @@ These fields apply to every profiling backend:
      - Description
    * - ``backend``
      - *(required)*
-     - Profiling backend: ``"nsight"`` or ``"rocprof_sys"``.
+     - Profiling backend: ``"nsight"``, ``"rocprof_sys"``, or ``"xprofiler"``.
    * - ``enabled``
      - ``true``
      - Master switch. Set to ``false`` to disable without removing the config.
@@ -184,6 +185,9 @@ When ``steps`` is set:
 - The embodied runner calls ``torch.cuda.profiler.start()`` before each listed
   step and ``torch.cuda.profiler.stop()`` after it.
 - The resulting trace covers only those steps.
+- For ``xprofiler``, device activity is captured for the full worker lifetime.
+  Setting ``steps`` marks each listed step with a step NVTX range and enables
+  worker NVTX annotations only during those steps.
 
 
 NVIDIA: Nsight Systems (``backend: nsight``)
@@ -399,6 +403,80 @@ RLinf automatically derives ``ROCPROFSYS_OUTPUT_PATH`` and
 ``ROCPROFSYS_OUTPUT_PREFIX`` from ``output_dir``; values provided in ``env``
 take precedence.
 
+
+Kunlun: Xprofiler
+-----------------
+
+Minimal Configuration
+~~~~~~~~~~~~~~~~~~~~~
+
+Make sure ``xprofiler`` is on ``PATH`` in each worker's environment, then add
+it to your run config:
+
+.. code-block:: yaml
+
+   cluster:
+     profiling:
+       backend: xprofiler
+       enabled: true
+       worker_groups: [ActorGroup, RolloutGroup, EnvGroup]
+
+RLinf launches each matching worker under ``xprofiler`` and writes per-worker
+``.json`` and ``.csv`` reports to ``output_dir``.
+
+Configure Xprofiler Options
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Backend-specific fields for ``xprofiler``:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 18 22 60
+
+   * - Field
+     - Default
+     - Description
+   * - ``options``
+     - ``xpu: all``, ``r: 500``
+     - Key-value CLI options (``-r 500`` for single-character keys, ``--xpu=all`` for longer ones). ``e`` and ``report-csv-file`` default to files under ``output_dir``. Set any default flag (such as ``cpu: false``) here to disable it.
+   * - ``flags``
+     - ``report``, ``xputx``, ``cpu``
+     - Extra CLI flags that take no value (``-s`` for single-character names, ``--flag`` for longer ones). Do not repeat keys from ``options``.
+   * - ``socket_dir``
+     - ``/tmp``
+     - Absolute directory for per-worker temporary sockets. Keep it short so ``<socket_dir>/xp.XXXXXX/xprofiler.sock`` stays under 108 bytes.
+   * - ``library_path``
+     - ``null``
+     - Absolute path to the NVTX injection library. Sets ``NVTX_INJECTION64_PATH`` in the worker environment.
+   * - ``env``
+     - ``null``
+     - Extra environment variables merged into the worker environment. Path variables such as ``LD_LIBRARY_PATH`` append to existing values.
+
+Example overriding options, NVTX injection, and worker environment variables:
+
+.. code-block:: yaml
+
+   cluster:
+     profiling:
+       backend: xprofiler
+       worker_groups: [ActorGroup, RolloutGroup]
+       steps: [3]
+       options:
+         xpu: "0"
+         r: 700
+         cpu: false
+       flags: [s]
+       library_path: /opt/xprofiler/so/libxpuToolsExt.so
+       env:
+         LD_LIBRARY_PATH: /opt/xprofiler/lib
+
+.. note::
+
+   RLinf manages ``--socket-path`` and internal socket environment variables
+   automatically. Use ``socket_dir`` for sockets and ``library_path`` for NVTX
+   injection; do not override those managed settings manually.
+
+
 Recommended Workflow
 ------------------------------
 
@@ -427,6 +505,13 @@ AMD first pass:
 
 - Verify ``rocprof-sys-python`` is on ``PATH`` in each worker's environment.
 - Check ``output_dir`` for ``.json`` or binary trace files after the run.
+
+Kunlun first pass:
+
+- Start from the minimal ``xprofiler`` config above and add ``steps: [3]`` to
+  mark the step you want to inspect.
+- After the run, check ``output_dir`` for per-worker ``.json`` and ``.csv``
+  reports.
 
 
 Tracing

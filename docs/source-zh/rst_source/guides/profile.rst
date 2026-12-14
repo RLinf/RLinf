@@ -3,7 +3,7 @@ Profiling 性能剖析
 
 RLinf 提供两种互补的性能理解工具，面向不同层次：
 
-- **GPU Profiling**\ （``cluster.profiling``）：对\ *单个*\ worker 进程的低层系统级 profiling。它用特定后端的 profiler（``nsys``/``rocprof-sys``）包装指定的 worker group，采集 CUDA kernel、显存流量、NVTX range 和 CPU 活动。用于回答“某个 GPU/进程逐个 kernel 在做什么？”。
+- **GPU Profiling**\ （``cluster.profiling``）：对\ *单个*\ worker 进程的低层系统级 profiling。它用特定后端的 profiler（``nsys``、``rocprof-sys`` 或 ``xprofiler``）包装指定的 worker group，采集加速器 kernel、显存流量、NVTX range 和 CPU 活动，用于查看单个设备或进程逐个 kernel 的执行情况。
 - **Tracing**\ （``cluster.tracer``）：\ *跨所有 worker 和 runner*\ 的 RLinf 自身计时区间的高层时间线——step、阶段，以及生成、训练与环境交互等 worker RPC。开销极低，用于回答“各 worker 的阶段如何重叠、关键路径在哪？”。见下文 `Tracing`_。
 
 两者相互独立，可同时开启。本页其余部分介绍 GPU Profiling；Tracing 见文末。
@@ -12,6 +12,7 @@ RLinf 支持使用特定 profiling 工具包装指定的 worker group。通过�
 
 - ``nsight`` — NVIDIA Nsight Systems（``nsys profile``）
 - ``rocprof_sys`` — AMD ROCm Systems Profiler（``rocprof-sys-python``）
+- ``xprofiler`` — 昆仑芯 XPU Xprofiler（``xprofiler``）
 
 所有后端共享相同的公共字段（``enabled``、``worker_groups``、``steps``、``output_dir``）。后端专属选项各自独立。
 
@@ -45,7 +46,7 @@ RLinf 支持使用特定 profiling 工具包装指定的 worker group。通过�
      - 说明
    * - ``backend``
      - *（必填）*
-     - 后端标识：``"nsight"`` 或 ``"rocprof_sys"``。
+     - 后端标识：``"nsight"``、``"rocprof_sys"`` 或 ``"xprofiler"``。
    * - ``enabled``
      - ``true``
      - 总开关。设置为 ``false`` 可临时关闭，无需删除配置。
@@ -160,6 +161,7 @@ Hydra CLI：
 - 对于 ``nsight`` 后端，RLinf 会自动把 ``capture-range=cudaProfilerApi`` 和 ``capture-range-end=stop`` 注入 ``options``。
 - 具身 runner 会在每个列出的 step 之前调用 ``torch.cuda.profiler.start()``，在该 step 之后调用 ``torch.cuda.profiler.stop()``。
 - 最终的 trace 大小由列出的几个 step 决定，与训练总时长无关。
+- ``xprofiler`` 后端会采集整个 worker 生命周期的设备活动；设置 ``steps`` 后，RLinf 只在指定的 step 标记 step 级 NVTX 区间，并仅在这些 step 中启用 worker NVTX 注解。
 
 
 NVIDIA：Nsight Systems（``backend: nsight``）
@@ -365,6 +367,75 @@ RLinf 会把每个匹配 worker 的 Python 解释器包装成：
 RLinf 会自动从 ``output_dir`` 推导 ``ROCPROFSYS_OUTPUT_PATH`` 和 ``ROCPROFSYS_OUTPUT_PREFIX``；``env`` 中显式设置的值优先级更高。
 
 
+昆仑芯：Xprofiler
+-----------------
+
+最小配置
+~~~~~~~~
+
+先确认每个 worker 环境的 ``PATH`` 中包含 ``xprofiler``，再在运行配置中启用它：
+
+.. code-block:: yaml
+
+   cluster:
+     profiling:
+       backend: xprofiler
+       enabled: true
+       worker_groups: [ActorGroup, RolloutGroup, EnvGroup]
+
+RLinf 会用 ``xprofiler`` 启动每个匹配的 worker，并将各自的 ``.json`` 和 ``.csv`` 报告写入 ``output_dir``。
+
+配置 Xprofiler 参数
+~~~~~~~~~~~~~~~~~~~
+
+``xprofiler`` 专属字段如下：
+
+.. list-table::
+   :header-rows: 1
+   :widths: 18 22 60
+
+   * - 字段
+     - 默认值
+     - 说明
+   * - ``options``
+     - ``xpu: all``、``r: 500``
+     - 带值的 CLI 参数（单字符 key 转为 ``-r 500``，多字符 key 转为 ``--xpu=all``）。``e`` 和 ``report-csv-file`` 默认指向 ``output_dir`` 下的文件。把默认开关设为 ``false``\ （如 ``cpu: false``）即可关闭。
+   * - ``flags``
+     - ``report``、``xputx``、``cpu``
+     - 额外的不带值 CLI 开关（单字符转为 ``-s``，多字符转为 ``--flag``）。不能与 ``options`` 重名。
+   * - ``socket_dir``
+     - ``/tmp``
+     - 存放每个 worker 临时 socket 的绝对路径。路径不要太长，确保 ``<socket_dir>/xp.XXXXXX/xprofiler.sock`` 短于 108 字节。
+   * - ``library_path``
+     - ``null``
+     - NVTX 注入库的绝对路径。设置后会在 worker 环境中导出 ``NVTX_INJECTION64_PATH``。
+   * - ``env``
+     - ``null``
+     - 注入 worker 的额外环境变量。``LD_LIBRARY_PATH`` 等路径变量会追加到现有值后。
+
+覆盖参数、NVTX 注入库与环境变量的示例：
+
+.. code-block:: yaml
+
+   cluster:
+     profiling:
+       backend: xprofiler
+       worker_groups: [ActorGroup, RolloutGroup]
+       steps: [3]
+       options:
+         xpu: "0"
+         r: 700
+         cpu: false
+       flags: [s]
+       library_path: /opt/xprofiler/so/libxpuToolsExt.so
+       env:
+         LD_LIBRARY_PATH: /opt/xprofiler/lib
+
+.. note::
+
+   RLinf 会自动管理 ``--socket-path`` 和内部 socket 环境变量。配置 socket 目录用 ``socket_dir``，配置 NVTX 注入库用 ``library_path``，不要手动覆盖这些受管设置。
+
+
 推荐使用方式
 ------------------------------
 
@@ -391,6 +462,11 @@ AMD 第一轮定位：
 
 - 确认 ``rocprof-sys-python`` 已经在每个 worker 环境的 ``PATH`` 中。
 - 运行结束后检查 ``output_dir`` 下的 ``.json`` 或二进制 trace 文件。
+
+昆仑芯第一轮定位：
+
+- 以上方最小 ``xprofiler`` 配置起步，加上 ``steps: [3]`` 标记待排查的 step。
+- 运行结束后，查看 ``output_dir`` 下各 worker 的 ``.json`` 和 ``.csv`` 报告。
 
 
 Tracing

@@ -68,13 +68,21 @@ class XprofilerConfig(ProfileConfig):
         """Normalize Xprofiler options and flags after parsing YAML."""
         super().__post_init__()
         if not os.path.isabs(self.socket_dir):
-            raise ValueError("Xprofiler socket_dir must be an absolute path.")
+            raise ValueError(
+                f"Xprofiler socket_dir must be an absolute path. Got: {self.socket_dir!r}"
+            )
         self.socket_dir = os.path.normpath(self.socket_dir)
         socket_path = os.path.join(self.socket_dir, "xp.XXXXXX", "xprofiler.sock")
-        if len(os.fsencode(socket_path)) >= 108:
-            raise ValueError("Xprofiler socket path must be shorter than 108 bytes.")
+        socket_path_len = len(os.fsencode(socket_path))
+        if socket_path_len >= 108:
+            raise ValueError(
+                "Xprofiler socket path must be shorter than 108 bytes. "
+                f"Got {socket_path_len} bytes for {socket_path!r}"
+            )
         if self.library_path is not None and not os.path.isabs(self.library_path):
-            raise ValueError("Xprofiler library_path must be an absolute path.")
+            raise ValueError(
+                f"Xprofiler library_path must be an absolute path. Got: {self.library_path!r}"
+            )
 
         if self.flags is not None:
             flags = self.flags
@@ -141,10 +149,12 @@ class XprofilerConfig(ProfileConfig):
                 "XPUTX_LISTEN_ADDR",
                 "XPROFILER_PYBIND_DISABLE_DEVICES",
             }
-            if managed.intersection(self.env):
+            managed_conflicts = sorted(managed.intersection(self.env))
+            if managed_conflicts:
                 raise ValueError(
                     "Configure Xprofiler connections through socket_dir and "
-                    "library_path; env must not override tracing connection settings."
+                    "library_path; env must not override tracing connection settings. "
+                    f"Got: {managed_conflicts}"
                 )
 
     def check(self) -> bool:
@@ -156,7 +166,6 @@ class XprofilerConfig(ProfileConfig):
     def to_cli_tokens(
         self,
         default_output_prefix: Optional[str] = None,
-        socket_dir: Optional[str] = None,
     ) -> list[str]:
         """Render Xprofiler options into CLI tokens."""
         flags = list(
@@ -175,7 +184,7 @@ class XprofilerConfig(ProfileConfig):
                 flags.remove(flag_name)
         options.setdefault("xpu", "all")
         options.setdefault("r", "500")
-        options["socket-path"] = socket_dir or self.socket_dir
+        options["socket-path"] = self.socket_dir
         if default_output_prefix is not None:
             profile_prefix = default_output_prefix.removesuffix("_%p").replace("%p", "")
             options.setdefault("e", profile_prefix + ".json")
@@ -379,7 +388,7 @@ class KunlunXPUManager(AcceleratorManager):
 
     @staticmethod
     def start_profiling(step_idx: Optional[int] = None) -> None:
-        """Mark a selected step with the PyTorch profiler API and enable NVTX."""
+        """Open a step NVTX range and enable worker NVTX annotations."""
         global _kunlun_profiling_active
         if _kunlun_profiling_active:
             return
@@ -401,7 +410,7 @@ class KunlunXPUManager(AcceleratorManager):
 
     @staticmethod
     def stop_profiling() -> None:
-        """Mark the step end with the PyTorch profiler API and disable NVTX."""
+        """Close the step NVTX range and disable worker NVTX annotations."""
         global _kunlun_profiling_active
         if not _kunlun_profiling_active:
             return

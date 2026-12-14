@@ -834,8 +834,11 @@ def test_xprofiler_cluster_config_rejects_custom_executable():
     ("kwargs", "error", "message"),
     [
         ({"socket_dir": "relative"}, ValueError, "socket_dir"),
+        ({"library_path": "relative/lib.so"}, ValueError, "library_path"),
         ({"options": {"socket-path": "/custom"}}, ValueError, "configure socket_dir"),
+        ({"flags": ["socket-path"]}, ValueError, "configure socket_dir"),
         ({"flags": ["xpu"]}, ValueError, "requiring values"),
+        ({"options": {"cpu": "maybe"}}, ValueError, "must be true or false"),
         (
             {"flags": ["cpu"], "options": {"cpu": False}},
             AssertionError,
@@ -949,6 +952,15 @@ def test_xprofiler_get_profiling_env_vars(tmp_path):
     assert "XPUTX_LISTEN_ADDR" not in env_vars
     env_vars["CUSTOM_VALUE"] = "changed"
     assert cfg.env == before
+
+    cfg_without_lib = XprofilerConfig(
+        worker_groups=["actor"],
+        output_dir=str(tmp_path),
+    )
+    env_vars_without_lib = Cluster.get_profiling_env_vars_for_worker(
+        "actor:0", cfg_without_lib
+    )
+    assert "NVTX_INJECTION64_PATH" not in env_vars_without_lib
 
 
 def test_xprofiler_wrapper_isolates_sockets_and_inherits_merged_env(
