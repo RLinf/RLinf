@@ -135,11 +135,19 @@ USE_MIRRORS=0
 # where it defaults to https://gh-proxy.com/ (see setup_mirror).
 GITHUB_PREFIX="${GITHUB_PREFIX:-}"
 NO_ROOT=0
-NO_INSTALL_RLINF_CMD="--no-install-project"
+# Install RLinf editable by default inside a full repository checkout so the
+# `rlinf` CLI entry point is available in the venv. Docker builds only copy
+# pyproject.toml and requirements/, so they automatically stay --no-install-project.
+REPO_ROOT="$(dirname "$SCRIPT_DIR")"
+if [ -d "$REPO_ROOT/rlinf" ] && [ -f "$REPO_ROOT/README.md" ] && [ -f "$REPO_ROOT/LICENSE" ]; then
+    NO_INSTALL_RLINF_CMD=""
+else
+    NO_INSTALL_RLINF_CMD="--no-install-project"
+fi
 SUPPORTED_TARGETS=("embodied" "agentic" "docs")
 SUPPORTED_ENGINES=("sglang" "vllm" "phyai")
-SUPPORTED_MODELS=("openvla" "openvla-oft" "openpi" "psi0" "pi0_fast" "gr00t" "gr00t_n1d6" "gr00t_n1d7" "dexbotic" "starvla" "lingbotvla" "lingbotvlav2" "dreamzero" "fastwam" "cosmos3" "qwen3_vl" "abot_m0" "molmoact2" "evo1" "diffusion" "sglang")
-SUPPORTED_ENVS=("behavior" "maniskill_libero" "libero" "metaworld" "calvin" "isaaclab" "robocasa" "robocasa365" "franka" "franka-ros" "frankasim" "robotwin" "robodojo" "habitat" "opensora" "wan" "genesis" "geniesim" "xsquare_turtle2" "liberopro" "liberoplus" "roboverse" "embodichain" "d4rl" "mujoco_warp" "dosw1" "gim_arm" "so101" "lekiwi" "piper" "arx5" "yam" "dummy" "polaris" "supermimic" "simple" "robolab" "dexjoco")
+SUPPORTED_MODELS=("openvla" "openvla-oft" "openpi" "psi0" "pi0_fast" "gr00t" "gr00t_n1d6" "gr00t_n1d7" "dexbotic" "starvla" "lingbotvla" "lingbotvlav2" "dreamzero" "fastwam" "cosmos3" "openwam" "qwen3_vl" "abot_m0" "molmoact2" "evo1" "diffusion")
+SUPPORTED_ENVS=("behavior" "maniskill_libero" "libero" "metaworld" "calvin" "isaaclab" "robocasa" "robocasa365" "franka" "franka-ros" "frankasim" "robotwin" "robodojo" "habitat" "opensora" "wan" "genesis" "geniesim" "xsquare_turtle2" "liberopro" "liberoplus" "roboverse" "embodichain" "d4rl" "mujoco_warp" "dosw1" "gim_arm" "so101" "lekiwi" "piper" "arx5" "ur5e" "yam" "dummy" "polaris" "supermimic" "simple" "robolab" "dexjoco")
 
 #=======================Utility Functions=======================
 
@@ -168,13 +176,15 @@ Common options:
                            +rocm<version> wheel on https://download.pytorch.org/whl/torch/,
                            unless the model or environment selects its own recipe.
     --engine <name>        Rollout engine: sglang or vllm for target=agentic (default: sglang),
-                           or phyai for target=embodied (requires --model openpi --env libero).
+                           or sglang / phyai for target=embodied (phyai requires
+                           --model openpi --env libero; sglang supports standalone
+                           --env libero|maniskill_libero or --model cosmos3).
                            One venv holds one engine -- they pin the
                            same kernel libraries to different versions, so run install.sh
                            twice with different --venv to get both.
     --sglang <version>     Override sglang version (e.g., 0.5.4). Must be one of the
                            versions in requirements/agentic/; torch is derived from it.
-                           Applies to target agentic and to --model sglang / qwen3_vl.
+                           Applies to target agentic, embodied --engine sglang, and --model qwen3_vl.
     --vllm <version>       Override vllm version (e.g., 0.23.0). Must be one of the
                            versions in requirements/agentic/.
     --transformers <version> Override transformers version (e.g., 4.57.1). Patches
@@ -210,7 +220,8 @@ Common options:
     --no-natten            Skip natten install. Useful when no SHI-Labs wheel matches the
                            installed torch x cuda x python combo; install manually from
                            https://whl.natten.org instead.
-    --install-rlinf        Install RLinf itself into the python.
+    --install-rlinf        Install RLinf itself into the python (default in a repo checkout).
+    --no-install-rlinf     Skip installing RLinf itself (--no-install-project).
 EOF
 }
 
@@ -331,6 +342,10 @@ parse_args() {
                 NO_INSTALL_RLINF_CMD=""
                 shift
                 ;;
+            --no-install-rlinf)
+                NO_INSTALL_RLINF_CMD="--no-install-project"
+                shift
+                ;;
             --no-flash-attn)
                 DISABLE_FLASH_ATTN=1
                 shift
@@ -386,24 +401,45 @@ validate_engine() {
     [ -z "$ENGINE" ] && return 0
 
     if [ "$TARGET" = "embodied" ]; then
-        if [ "$ENGINE" != "phyai" ]; then
-            echo "target=embodied supports only --engine phyai." >&2
-            exit 1
-        fi
-        if [ "$MODEL" != "openpi" ] || [ "$ENV_NAME" != "libero" ]; then
-            echo "--engine phyai currently requires --model openpi --env libero." >&2
-            exit 1
-        fi
-        if [ "$PLATFORM" != "nvidia" ]; then
-            echo "--engine phyai currently requires --platform nvidia." >&2
-            exit 1
-        fi
-        local py_major py_minor _py_patch
-        IFS='.' read -r py_major py_minor _py_patch <<< "$PYTHON_VERSION"
-        if [ "$py_major" -lt 3 ] || { [ "$py_major" -eq 3 ] && [ "$py_minor" -lt 12 ]; }; then
-            echo "--engine phyai requires Python >=3.12 (got ${PYTHON_VERSION})." >&2
-            exit 1
-        fi
+        case "$ENGINE" in
+            phyai)
+                if [ "$MODEL" != "openpi" ] || [ "$ENV_NAME" != "libero" ]; then
+                    echo "--engine phyai currently requires --model openpi --env libero." >&2
+                    exit 1
+                fi
+                if [ "$PLATFORM" != "nvidia" ]; then
+                    echo "--engine phyai currently requires --platform nvidia." >&2
+                    exit 1
+                fi
+                local py_major py_minor _py_patch
+                IFS='.' read -r py_major py_minor _py_patch <<< "$PYTHON_VERSION"
+                if [ "$py_major" -lt 3 ] || { [ "$py_major" -eq 3 ] && [ "$py_minor" -lt 12 ]; }; then
+                    echo "--engine phyai requires Python >=3.12 (got ${PYTHON_VERSION})." >&2
+                    exit 1
+                fi
+                ;;
+            sglang)
+                if [ -n "$MODEL" ] && [ "$MODEL" != "cosmos3" ]; then
+                    echo "--engine sglang under target=embodied currently supports --model cosmos3 or no --model (got --model ${MODEL})." >&2
+                    exit 1
+                fi
+                if [ -n "$SGLANG_VERSION" ] && [ "$SGLANG_VERSION" != "$EMBODIED_SGLANG_VERSION" ]; then
+                    echo "--engine sglang under target=embodied pins SGLang ${EMBODIED_SGLANG_VERSION} (got --sglang ${SGLANG_VERSION})." >&2
+                    exit 1
+                fi
+                case "$ENV_NAME" in
+                    libero|maniskill_libero) ;;
+                    *)
+                        echo "--engine sglang under target=embodied currently requires --env libero or --env maniskill_libero (got '${ENV_NAME}')." >&2
+                        exit 1
+                        ;;
+                esac
+                ;;
+            *)
+                echo "target=embodied supports only --engine sglang or --engine phyai." >&2
+                exit 1
+                ;;
+        esac
     elif [ "$TARGET" = "agentic" ]; then
         if [ "$ENGINE" = "phyai" ]; then
             echo "--engine phyai is supported only with target=embodied." >&2
@@ -1570,7 +1606,7 @@ restore_pyproject() {
 }
 
 AGENTIC_DEFAULT_ENGINE="sglang"
-# agentic is validated with 0.5.12.post1 (torch 2.11); `--model sglang` uses 0.5.19 (torch 2.13).
+# agentic is validated with 0.5.12.post1 (torch 2.11); embodied `--engine sglang` uses 0.5.19 (torch 2.13).
 AGENTIC_DEFAULT_SGLANG_VERSION="0.5.12.post1"
 EMBODIED_SGLANG_VERSION="0.5.19"
 
@@ -1657,7 +1693,29 @@ install_engine_requirements() {
             "$req" > "$rewritten_req"
         pip_req="$rewritten_req"
     fi
-    env -u UV_TORCH_BACKEND uv pip install "${index_args[@]}" -r "$pip_req"
+    # Keep the venv's already-installed torch stack pinned so extra-index
+    # resolution cannot silently downgrade torch/torchvision/triton.
+    local constraint_file="" constraint_args=()
+    constraint_file=$(mktemp)
+    PLATFORM_TORCH_INDEX="${PLATFORM_TORCH_INDEX:-}" python - <<'EOF' > "$constraint_file"
+import importlib.metadata as md
+import os
+
+has_torch_index = bool(os.environ.get("PLATFORM_TORCH_INDEX"))
+for pkg in ("torch", "torchvision", "torchaudio", "torchcodec", "triton"):
+    try:
+        ver = md.version(pkg)
+    except md.PackageNotFoundError:
+        continue
+    if not has_torch_index and "+" in ver:
+        ver = ver.split("+", 1)[0]
+    print(f"{pkg}=={ver}")
+EOF
+    if [ -s "$constraint_file" ]; then
+        constraint_args=(-c "$constraint_file")
+    fi
+    env -u UV_TORCH_BACKEND uv pip install "${index_args[@]}" "${constraint_args[@]}" -r "$pip_req"
+    rm -f "$constraint_file"
     [ -n "$rewritten_req" ] && rm -f "$rewritten_req"
     if [ -n "$engine_specs" ]; then
         engine_req=$(mktemp)
@@ -1717,7 +1775,7 @@ apply_agentic_torch_default() {
     local torch_ver
     torch_ver=$(agentic_torch_for_engine)
     if [ "$torch_ver" = "2.13.0" ]; then
-        echo "[install.sh] $(effective_engine) $(effective_engine_version) runs on torch ${torch_ver}, which the agentic Megatron stack is not built for; it is installed by 'embodied --model sglang'." >&2
+        echo "[install.sh] $(effective_engine) $(effective_engine_version) runs on torch ${torch_ver}, which the agentic Megatron stack is not built for; it is installed by 'embodied --engine sglang'." >&2
         exit 1
     fi
     # --torch wins; on AMD, configure_amd derives torch from the ROCm version.
@@ -1733,18 +1791,21 @@ apply_model_default_torch() {
     [ "$TARGET" = "embodied" ] || return 0
     [ -z "$TORCH_VERSION" ] || return 0
     local model_torch="-"
-    case "$MODEL" in
-        openpi)
-            if [ "$ENV_NAME" = "yam" ] || [ "$ENV_NAME" = "arx5" ]; then
-                # OpenPI 0.1.1 requires torch 2.7.1; sync its matching vision/codec stack.
-                model_torch="2.7.1"
-            fi
-            ;;
-        sglang) model_torch=$(sglang_torch_version "${SGLANG_VERSION:-$EMBODIED_SGLANG_VERSION}") ;;
-    esac
+    if [ "$ENGINE" = "sglang" ]; then
+        model_torch=$(sglang_torch_version "${SGLANG_VERSION:-$EMBODIED_SGLANG_VERSION}")
+    else
+        case "$MODEL" in
+            openpi)
+                if [ "$ENV_NAME" = "yam" ] || [ "$ENV_NAME" = "arx5" ] || [ "$ENV_NAME" = "ur5e" ]; then
+                    # OpenPI 0.1.1 requires torch 2.7.1; sync its matching vision/codec stack.
+                    model_torch="2.7.1"
+                fi
+                ;;
+        esac
+    fi
     [ "$model_torch" != "-" ] || return 0
     TORCH_VERSION="$model_torch"
-    echo "[install.sh] Model '${MODEL}' pins torch ${TORCH_VERSION}; overriding the project default (pass --torch to override)."
+    echo "[install.sh] Embodied target (${MODEL:-env-only}${ENGINE:+, engine=${ENGINE}}) pins torch ${TORCH_VERSION}; overriding the project default (pass --torch to override)."
 }
 
 apply_torch_override() {
@@ -2099,7 +2160,7 @@ create_and_sync_venv() {
     if [ "$MODEL" = "diffusion" ]; then
         sync_args+=(--inexact)
     fi
-    uv sync --active "${sync_args[@]}" "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
+    uv sync --active "${sync_args[@]}" "${PLATFORM_UV_SYNC_ARGS[@]}" --no-install-project
 }
 
 install_flash_attn() {
@@ -2291,7 +2352,6 @@ install_natten() {
     # torch x cuda x python combo. Build the wheel name from the installed
     # torch / cuda / python, like install_apex / install_flash_attn.
     # Example: natten-0.21.6+torch2110cu130-cp311-cp311-linux_x86_64.whl
-    local natten_version="0.21.6"
     local py_major py_minor
     py_major=$(python - <<'EOF'
 import sys
@@ -2312,6 +2372,10 @@ import torch
 print(torch.__version__.split("+")[0].replace(".", ""))
 EOF
 )
+    local natten_version="0.21.6"
+    if [ "${torch_full:-0}" -ge 2130 ] 2>/dev/null; then
+        natten_version="0.21.7"
+    fi
     cu_full=$(python - <<'EOF'
 import torch
 v = (torch.version.cuda or "").split(".")
@@ -2436,7 +2500,7 @@ install_qwen3_vl_sglang_deps() {
         exit 1
     fi
 
-    uv sync --extra agentic --inexact --active "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
+    uv sync --extra agentic --inexact --active "${PLATFORM_UV_SYNC_ARGS[@]}" --no-install-project
     install_sglang "$SGLANG_VERSION"
     uv pip install "transformers==${TRANSFORMERS_VERSION}"
     python - "$TORCH_VERSION" "$SGLANG_VERSION" "$TRANSFORMERS_VERSION" <<'EOF'
@@ -2470,7 +2534,7 @@ install_common_embodied_deps() {
     if [ "$MODEL" = "diffusion" ]; then
         sync_args+=(--inexact)
     fi
-    uv sync --extra embodied --active "${sync_args[@]}" "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
+    uv sync --extra embodied --active "${sync_args[@]}" "${PLATFORM_UV_SYNC_ARGS[@]}" --no-install-project
     if [ -n "$PLATFORM_COMMON_REQ_EXCLUDE_RE" ]; then
         { grep -Ev "$PLATFORM_COMMON_REQ_EXCLUDE_RE" "$SCRIPT_DIR/embodied/envs/common.txt" || [ $? -eq 1 ]; } \
             | uv pip install -r -
@@ -2825,6 +2889,14 @@ EOF
             install_common_embodied_deps
             uv pip install "rlinf-openpi==0.1.1"
             install_so101_env
+            install_flash_attn
+            ;;
+        ur5e)
+            create_and_sync_venv
+            install_common_embodied_deps
+            install_ur5e_env
+            uv pip install "rlinf-openpi==0.1.1"
+            use_opencv_gui_wheel
             install_flash_attn
             ;;
         polaris)
@@ -3497,13 +3569,23 @@ install_fastwam_model() {
 
 install_cosmos3_deps() {
     local cosmos_path
-    cosmos_path=$(clone_or_reuse_repo COSMOS_FRAMEWORK_PATH "$VENV_DIR/cosmos-framework" https://github.com/NVIDIA/cosmos-framework.git)
+    # Skip Git LFS demo media (assets/, *.mp4, *.png); training only uses Python code and JSON stats.
+    cosmos_path=$(GIT_LFS_SKIP_SMUDGE=1 clone_or_reuse_repo COSMOS_FRAMEWORK_PATH "$VENV_DIR/cosmos-framework" "${GITHUB_PREFIX}https://github.com/NVIDIA/cosmos-framework.git")
     if [ -z "${COSMOS_FRAMEWORK_PATH:-}" ]; then
-        # Revision the Cosmos3 examples are validated with.
-        git -C "$cosmos_path" checkout "${COSMOS3_GIT_REF:-0460be81f16883aa380e716dc6f58c1189481172}" >&2
+        # Revision the Cosmos3 Nano and Edge examples are validated with.
+        GIT_LFS_SKIP_SMUDGE=1 git -C "$cosmos_path" checkout "${COSMOS3_GIT_REF:-09f23119ea92c707207bba55565e7a09d16896a2}" >&2
     fi
 
-    uv pip install -r "$SCRIPT_DIR/embodied/models/cosmos3.txt"
+    if [ "$ENGINE" = "sglang" ]; then
+        # lerobot==0.3.3 caps torch<2.8.0 in metadata; install it --no-deps
+        # alongside its non-torch runtime deps so the SGLang torch stack stays intact.
+        sed '/^lerobot==/d' "$SCRIPT_DIR/embodied/models/cosmos3.txt" \
+            | uv pip install -r -
+        uv pip install "datasets<=3.6.0,>=2.19.0" "draccus==0.10.0" "jsonlines>=4.0.0" "deepdiff<9.0.0,>=7.0.1"
+        uv pip install --no-deps "lerobot==0.3.3"
+    else
+        uv pip install -r "$SCRIPT_DIR/embodied/models/cosmos3.txt"
+    fi
     python -m pip install -e "$cosmos_path" --no-deps --ignore-requires-python
 
     # Cosmos3 targets Python 3.12; on 3.11 `from typing import override` fails
@@ -3537,19 +3619,53 @@ install_cosmos3_model() {
             install_common_embodied_deps
             install_${ENV_NAME}_env
             install_cosmos3_deps
-            install_flash_attn
             ;;
         "")
             create_and_sync_venv
             install_common_embodied_deps
             install_cosmos3_deps
-            install_flash_attn
             ;;
         *)
             echo "Environment '$ENV_NAME' is not supported for Cosmos3 model." >&2
             exit 1
             ;;
     esac
+    if [ "$ENGINE" != "sglang" ]; then
+        install_flash_attn
+    fi
+}
+
+install_openwam_deps() {
+    local openwam_path
+    openwam_path=$(clone_or_reuse_repo OPENWAM_PATH "$VENV_DIR/openwam" "${GITHUB_PREFIX}https://github.com/OpenWAM-Official/OpenWAM.git")
+    if [ -z "${OPENWAM_PATH:-}" ]; then
+        git -C "$openwam_path" checkout "${OPENWAM_GIT_REF:-a8992b613fdb5b1c4649f53b3a914379c49e3892}" >&2
+    fi
+
+    uv pip install -r "$SCRIPT_DIR/embodied/models/openwam.txt"
+    # --no-deps: OpenWAM pins transformers>=5.5 and deepspeed<0.19, neither of which
+    # it actually needs. See embodied/models/openwam.txt for the analysis.
+    uv pip install -e "$openwam_path" --no-deps
+}
+
+install_openwam_model() {
+    create_and_sync_venv
+    install_common_embodied_deps
+
+    case "$ENV_NAME" in
+        maniskill_libero|libero)
+            install_${ENV_NAME}_env
+            ;;
+        "")
+            ;;
+        *)
+            echo "Environment '$ENV_NAME' is not supported for OpenWAM model." >&2
+            exit 1
+            ;;
+    esac
+
+    install_openwam_deps
+    install_flash_attn
 }
 
 install_diffusion_model() {
@@ -3590,22 +3706,22 @@ install_qwen3_vl_model() {
     install_flash_attn
 }
 
-# SGLang server venv for embodied eval (Cosmos3 via sglang[diffusion]).
-install_sglang_model() {
-    create_and_sync_venv
-    install_common_embodied_deps
-
-    case "$ENV_NAME" in
-        maniskill_libero|libero)
-            install_${ENV_NAME}_env
-            ;;
-        *)
-            echo "Environment '$ENV_NAME' is not supported for the SGLang model server." >&2
-            exit 1
-            ;;
-    esac
-
-    install_sglang "${SGLANG_VERSION:-$EMBODIED_SGLANG_VERSION}" diffusion
+# SGLang Diffusion runtime for embodied evaluation and action RL (--engine sglang).
+install_embodied_sglang_runtime() {
+    local version="${SGLANG_VERSION:-$EMBODIED_SGLANG_VERSION}"
+    install_sglang "$version" diffusion
+    local sglang_path sglang_ref="${SGLANG_COSMOS3_GIT_REF:-cf565fafbcb833d7f156f08ff29bd9e5e65c2b3a}"
+    sglang_path=$(clone_or_reuse_repo SGLANG_COSMOS3_PATH "$VENV_DIR/sglang-cosmos3" \
+        "${GITHUB_PREFIX}https://github.com/FxxxxU/sglang.git" --filter=blob:none --no-checkout)
+    if [ -z "${SGLANG_COSMOS3_PATH:-}" ] || [ ! -d "$sglang_path/python" ]; then
+        if ! git -C "$sglang_path" cat-file -e "$sglang_ref^{commit}" 2>/dev/null; then
+            git -C "$sglang_path" fetch --depth 1 origin "$sglang_ref" >&2
+        fi
+        git -C "$sglang_path" checkout --detach "$sglang_ref" >&2
+    fi
+    uv pip install "setuptools>=61.0" "setuptools-scm>=8.0" wheel
+    SETUPTOOLS_SCM_PRETEND_VERSION="$version" SGLANG_BUILD_RUST_EXTS=none \
+        uv pip install --no-deps --no-build-isolation -e "$sglang_path/python"
     uv pip uninstall pynvml || true
 }
 
@@ -3640,7 +3756,7 @@ install_env_only() {
     # A robot host trains in its env venv, so it takes the same embodied extra,
     # training dependencies and system libraries as a model install.
     case "$ENV_NAME" in
-        franka|franka-ros|so101|lekiwi|piper|dosw1|gim_arm|xsquare_turtle2|yam|arx5)
+        franka|franka-ros|so101|lekiwi|piper|dosw1|gim_arm|xsquare_turtle2|yam|arx5|ur5e)
             install_common_embodied_deps
             ;;
     esac
@@ -3660,6 +3776,9 @@ install_env_only() {
             ;;
         franka-ros)
             install_franka_ros_realworld_env
+            ;;
+        ur5e)
+            install_ur5e_env
             ;;
         xsquare_turtle2)
             install_xsquare_turtle2_env
@@ -3735,7 +3854,7 @@ install_env_only() {
 #=======================ENV INSTALLERS=======================
 
 install_dummy_env() {
-    uv sync --extra embodied --active "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
+    uv sync --extra embodied --active "${PLATFORM_UV_SYNC_ARGS[@]}" --no-install-project
 }
 
 # LIBERO and its forks cache absolute paths in ~/.libero, ~/.liberopro and
@@ -3919,7 +4038,7 @@ install_mujoco_warp_env() {
 
 install_d4rl_env() {
     # Install base embodied dependencies first (gym/gymnasium/transformers stack).
-    uv sync --extra embodied --active "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
+    uv sync --extra embodied --active "${PLATFORM_UV_SYNC_ARGS[@]}" --no-install-project
 
     uv pip install "cython<3.0"
     uv pip install "gym==0.23.1"
@@ -4305,6 +4424,14 @@ install_arx5_env() {
     use_opencv_gui_wheel
 }
 
+install_ur5e_env() {
+    uv pip install -r "$SCRIPT_DIR/embodied/envs/ur5e.txt"
+    install_lerobot -r "$SCRIPT_DIR/embodied/envs/ur5e.txt"
+    # The SDK's example dependencies and NumPy pin conflict with OpenPI.
+    uv pip install --no-deps "pyorbbecsdk2==2.1.2"
+    use_opencv_gui_wheel
+}
+
 install_piper_env() {
     uv pip install -r "$SCRIPT_DIR/embodied/envs/piper.txt"
     local index_args=()
@@ -4644,10 +4771,6 @@ install_dosw1_env() {
         echo "[dosw1] WARNING: DOSW1 airbot_api source not found at '$dosw1_api_path'." >&2
         echo "[dosw1] WARNING: Skipping 'airbot_api' install. Set DOSW1_API_PATH to the source directory if you need the local SDK." >&2
     fi
-
-    local repo_root
-    repo_root="$(dirname "$SCRIPT_DIR")"
-    uv pip install -e "$repo_root" --no-deps
 }
 
 install_yam_env() {
@@ -4929,7 +5052,7 @@ install_agentic() {
     local engine_req
     engine_req=$(agentic_requirements_file "$engine" "$engine_ver")
 
-    uv sync --extra agentic --active "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
+    uv sync --extra agentic --active "${PLATFORM_UV_SYNC_ARGS[@]}" --no-install-project
     if [ "$engine" = "sglang" ]; then
         install_sglang "$engine_ver"
     else
@@ -5094,11 +5217,11 @@ main() {
                 cosmos3)
                     install_cosmos3_model
                     ;;
+                openwam)
+                    install_openwam_model
+                    ;;
                 qwen3_vl)
                     install_qwen3_vl_model
-                    ;;
-                sglang)
-                    install_sglang_model
                     ;;
                 diffusion)
                     install_diffusion_model
@@ -5112,6 +5235,8 @@ main() {
             esac
             if [ "$ENGINE" = "phyai" ]; then
                 install_phyai_runtime
+            elif [ "$ENGINE" = "sglang" ]; then
+                install_embodied_sglang_runtime
             fi
             ;;
         agentic)
@@ -5135,6 +5260,10 @@ main() {
     # Env/model installs may have changed the protobuf runtime or gencode.
     echo "[install.sh] Ensuring ${RAY_COMPAT_DEPS[*]} for Ray dashboard/agent"
     uv pip install "${RAY_COMPAT_DEPS[@]}"
+    restore_pyproject
+    if [ -z "$NO_INSTALL_RLINF_CMD" ]; then
+        uv pip install -e "$REPO_ROOT" --no-deps
+    fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

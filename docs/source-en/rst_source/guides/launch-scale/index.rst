@@ -36,6 +36,12 @@ Pick these guides when scaling a working single-node run across multiple machine
 
       Combine tensor, pipeline, context, data, and expert parallelism for large LLMs.
 
+   .. grid-item-card:: Elastic Scaling and Fault Tolerance
+      :link: ../elastic_scaling
+      :link-type: doc
+
+      Scale worker groups, add nodes mid-run, and recover from worker or channel crashes.
+
    .. grid-item-card:: Dynamic Scheduling
       :link: ../dynamic_scheduling
       :link-type: doc
@@ -50,4 +56,5 @@ Pick these guides when scaling a working single-node run across multiple machine
    Cloud-Edge Training <../cloud_edge>
    Auto Placement <../auto_placement>
    5D Parallelism <../5D>
+   Elastic Scaling and Fault Tolerance <../elastic_scaling>
    Dynamic Scheduling <../dynamic_scheduling>

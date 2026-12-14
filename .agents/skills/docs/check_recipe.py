@@ -67,9 +67,11 @@ DIRTY_TAB_TITLE = re.compile(
     re.IGNORECASE,
 )
 LAUNCH_SCRIPT = re.compile(
+    r"\brlinf\s+(?:train|eval|collect)\b|"
     r"\brun_(?:embodiment|eval|vla_sft|reasoning|agent|diffusion|sft|realworld_async)\.sh\b|"
     r"\bexamples/embodiment/train_embodied_agent\.py\b"
 )
+INSTALL_CMD = re.compile(r"\brlinf\s+install\b|requirements/install\.sh")
 BARE_TRAIN_EMBODIED = re.compile(
     r"\bpython3?\s+(?:\S*/)?examples/embodiment/train_embodied_agent\.py\b"
 )
@@ -78,7 +80,7 @@ ROOT_DATA_PATH = re.compile(r"(?:^|[\s=\"'])/data/(?:[^\s\"']*|$)")
 SEQUENTIAL_ROBOT_PAGE = re.compile(
     r"/(?:franka|dual_franka|arx5|dosw1|gim_arm|lekiwi|piper|r2|so101|"
     r"xsquare_turtle2|hg-dagger|dagger|data_collection|teleoperation|"
-    r"supermimic_motion)[^/]*\.rst$"
+    r"supermimic_motion|recap|rlt|steam|video_models)[^/]*\.rst$"
 )
 BASH_ARRAY = re.compile(r"^\s*[A-Z_][A-Z0-9_]*=\(")
 HYDRA_OVERRIDE = re.compile(r"\b[a-z_][a-z0-9_]*\.[a-z0-9_.]+=\S+")
@@ -91,10 +93,15 @@ CLI_PATH_OVERRIDE = re.compile(
     r"(?:actor|rollout)\.model\.model_path=|data\.train_data_paths="
 )
 EVAL_RUN_CMD = re.compile(
-    r"evaluations/run_eval\.sh\s+(?:[a-z0-9_-]+\s+)?([A-Za-z0-9_/-]+)"
+    r"(?:evaluations/run_eval\.sh\s+(?:[a-z0-9_-]+\s+)?|"
+    r"\brlinf\s+eval\s+(?:--(?:venv|log-dir|benchmark|family|subgroup|placement)\s+\S+\s+|"
+    r"--(?:dry-run|check)\s+)*(?:[a-z0-9_-]+/)?)"
+    r"([A-Za-z0-9_.-]+)"
 )
 ANY_RUN_CMD = re.compile(
-    r"(?:examples/[A-Za-z0-9_/-]+/run_[A-Za-z0-9_]+\.sh\s+|"
+    r"(?:\brlinf\s+(?:train|eval|collect)\s+(?:--(?:venv|log-dir|benchmark|family|subgroup|placement)\s+\S+\s+|"
+    r"--(?:async|dry-run|check)\s+)*(?:[a-z0-9_-]+/)?|"
+    r"examples/[A-Za-z0-9_/-]+/run_[A-Za-z0-9_]+\.sh\s+|"
     r"examples/embodiment/train_embodied_agent\.py[^\n]*--config-name(?:=|\s+))"
     r"([A-Za-z0-9_./-]+)"
 )
@@ -325,17 +332,29 @@ def _check_multinode_trap(
             nm = re.search(r"^\s*num_nodes:\s*(\d+)", cfg_text, re.MULTILINE)
             if nm and int(nm.group(1)) > 1:
                 n = nm.group(1)
-                mentioned = any(
-                    tok in source
-                    for tok in (
-                        f"{n} node",
-                        f"{n}-node",
-                        f"{n} 节点",
-                        f"{n} 个节点",
-                        f"num_nodes={n}",
-                        f"num_nodes: {n}",
-                        "cluster.num_nodes=1",
+                node_tokens = [
+                    f"{n} node",
+                    f"{n}-node",
+                    f"{n} 节点",
+                    f"{n} 个节点",
+                    f"num_nodes={n}",
+                    f"num_nodes: {n}",
+                    "cluster.num_nodes=1",
+                ]
+                if n == "2":
+                    node_tokens.extend(
+                        [
+                            "two-node",
+                            "two nodes",
+                            "双节点",
+                            "两节点",
+                            "两台机器",
+                            "两台主机",
+                        ]
                     )
+                mentioned = any(
+                    tok in source.lower() if tok.isascii() else tok in source
+                    for tok in node_tokens
                 )
                 if not mentioned:
                     findings.append(
@@ -372,17 +391,48 @@ def check_page(path: Path, rel: str) -> list[route.Finding]:
     skip = bool(SKIP_NAME.search(rel)) and not is_single_page_recipe_index
     is_recipe = bool(RECIPE_OR_EVAL_PAGE.match(rel) and not skip)
     is_cmd_page = bool(COMMAND_CHECK_PAGE.match(rel) and not skip)
-    if not is_recipe and not is_cmd_page:
+    is_extending = bool("/rst_source/extending/" in rel and not skip)
+    if not is_recipe and not is_cmd_page and not is_extending:
         return findings
 
     cutoff = len(lines)
     blocks = _iter_code_blocks(lines, cutoff)
-    has_install_in_tabset = False
-    has_launch_in_tabset = False
-    first_outside_launch_line: int | None = None
 
     def add(severity: str, line: int | None, rule: str, message: str) -> None:
         findings.append(route.Finding(severity, rel, line, rule, message))
+
+    if is_extending:
+        first_ext_install: int | None = None
+        for block in blocks:
+            if block["lang"] not in ("bash", "sh", "shell", "console", ""):
+                continue
+            for lineno, raw in block["body"]:
+                stripped = raw.strip()
+                if not stripped.startswith("#") and re.search(
+                    r"\brlinf\s+install\b", stripped
+                ):
+                    first_ext_install = lineno
+                    break
+            if first_ext_install is not None:
+                break
+        if (
+            first_ext_install is not None
+            and "rlinf-cli" not in source
+            and "_setup_common.rst" not in source
+        ):
+            add(
+                "major",
+                first_ext_install,
+                "docs/cli-prerequisite",
+                "page runs ``rlinf install`` without mentioning ``rlinf-cli``; "
+                "add ``pip install rlinf-cli`` or link ``start/installation``",
+            )
+        return findings
+
+    has_install_in_tabset = False
+    has_launch_in_tabset = False
+    first_outside_launch_line: int | None = None
+    first_rlinf_install_line: int | None = None
 
     if is_recipe:
         for lineno in _find_nested_tabsets(lines, cutoff):
@@ -541,7 +591,7 @@ def check_page(path: Path, rel: str) -> list[route.Finding]:
                             "major",
                             lineno,
                             "docs/command-launcher",
-                            "use ``bash examples/embodiment/run_embodiment.sh <config>`` "
+                            "use ``rlinf train <recipe>`` "
                             "instead of invoking ``train_embodied_agent.py`` directly",
                         )
                     if PLACEHOLDER_PATH.search(stripped) and not re.search(
@@ -571,10 +621,12 @@ def check_page(path: Path, rel: str) -> list[route.Finding]:
                         ):
                             first_outside_launch_line = lineno
 
-                if "requirements/install.sh" in stripped and not stripped.startswith(
-                    "#"
-                ):
+                if INSTALL_CMD.search(stripped) and not stripped.startswith("#"):
                     has_install = True
+                    if first_rlinf_install_line is None and re.search(
+                        r"\brlinf\s+install\b", stripped
+                    ):
+                        first_rlinf_install_line = lineno
                     if block["in_tabset"]:
                         has_install_in_tabset = True
                     if PLACEHOLDER.search(stripped):
@@ -582,7 +634,7 @@ def check_page(path: Path, rel: str) -> list[route.Finding]:
                             "major",
                             lineno,
                             "docs/command-placeholder",
-                            "install.sh command contains a <...> placeholder; "
+                            "install command contains a <...> placeholder; "
                             "provide a directly copy-pasteable command",
                         )
 
@@ -618,6 +670,23 @@ def check_page(path: Path, rel: str) -> list[route.Finding]:
                 prev_non_empty = stripped
 
             if (
+                re.search(r"\brlinf\s+install\b", text)
+                and (
+                    re.search(r"git\s+clone\b[^\n]*RLinf\.git", text)
+                    or re.search(r"--platform\s+\S+", text)
+                )
+                and "rlinf-cli" not in text
+                and "pip install ./cli" not in text
+            ):
+                add(
+                    "major",
+                    block["line"],
+                    "docs/cli-prerequisite",
+                    "native install block runs ``rlinf install`` without "
+                    "``pip install rlinf-cli``; add it so fresh machines do not hit command not found",
+                )
+
+            if (
                 (has_install or has_hf)
                 and not block["in_tabset"]
                 and not block["in_dropdown"]
@@ -626,7 +695,7 @@ def check_page(path: Path, rel: str) -> list[route.Finding]:
                     "major",
                     block["line"],
                     "docs/command-tabset",
-                    "wrap install.sh and hf download commands in ``.. tab-set::`` "
+                    "wrap install and hf download commands in ``.. tab-set::`` "
                     "(even for a single option) and group companion setup/download commands together",
                 )
 
@@ -698,6 +767,21 @@ def check_page(path: Path, rel: str) -> list[route.Finding]:
             "docs/command-tabset",
             "Setup and Run ``.. tab-set::`` wraps install only while launch commands sit outside; "
             "keep Install, Download/Prepare, and Launch together inside one unified ``.. tab-set::``",
+        )
+
+    if (
+        (is_recipe or is_cmd_page)
+        and not rel.endswith("start/installation.rst")
+        and first_rlinf_install_line is not None
+        and "rlinf-cli" not in source
+        and "_setup_common.rst" not in source
+    ):
+        add(
+            "major",
+            first_rlinf_install_line,
+            "docs/cli-prerequisite",
+            "page runs ``rlinf install`` without mentioning ``rlinf-cli`` or including "
+            "``_setup_common.rst``; add ``pip install rlinf-cli`` or link ``start/installation``",
         )
 
     return findings
