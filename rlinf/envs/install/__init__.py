@@ -20,6 +20,7 @@ from importlib import import_module
 from typing import Any
 
 from .manifest import EnvManifest, EnvMode, ResourceSpec
+from .manifests import BuiltinManifestCatalog
 
 _INSTALLER_EXPORTS = (
     "EnvInstallPlan",
@@ -41,6 +42,7 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "BuiltinManifestCatalog",
     "EnvManifest",
     "EnvMode",
     "ResourceSpec",

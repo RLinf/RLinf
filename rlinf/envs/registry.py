@@ -38,6 +38,7 @@ from rlinf.scheduler.cluster.utils import load_user_extension_module
 from rlinf.utils.logging import get_logger
 
 from .install.manifest import EnvManifest, EnvMode, ResourceSpec
+from .install.manifests import BuiltinManifestCatalog
 
 logger = get_logger()
 
@@ -50,29 +51,7 @@ class EnvRegistry:
     _LOCK: ClassVar[threading.RLock] = threading.RLock()
     _MANIFESTS: ClassVar[dict[str, EnvManifest]] = {}
     _ENTRY_POINTS_LOADED: ClassVar[bool] = False
-    _BUILTINS: ClassVar[dict[str, EnvManifest]] = {
-        "python_sandbox": EnvManifest(
-            name="python_sandbox",
-            mode="session",
-            sandbox="nono",
-            command=("python3",),
-            network=False,
-        ),
-        "swe_bench": EnvManifest(
-            name="swe_bench",
-            mode="session",
-            sandbox="container",
-            network=False,
-            resources=ResourceSpec(cpu=2.0, memory_mb=4096, pids_limit=512),
-        ),
-        "osworld": EnvManifest(
-            name="osworld",
-            mode="session",
-            sandbox="crosvm",
-            network=False,
-            resources=ResourceSpec(cpu=2.0, memory_mb=4096, kvm=True, disk_mb=8192),
-        ),
-    }
+    _BUILTINS: ClassVar[dict[str, EnvManifest]] = BuiltinManifestCatalog.all()
 
     @classmethod
     def register(

@@ -36,7 +36,7 @@ from .launcher import VenvResolver
 
 
 class EnvCLI:
-    """Subcommand controller for ``rlinf env <install|doctor|list|serve>``."""
+    """Subcommand controller for ``rlinf env <install|doctor|list|serve|snapshot>``."""
 
     @staticmethod
     def register_subparser(
@@ -60,7 +60,7 @@ class EnvCLI:
         )
         p_install.add_argument(
             "target",
-            help="Environment name or path to a manifest.yaml / openenv.yaml directory.",
+            help="Environment name, envhub:// or openenv:// URI, or path to manifest.yaml / openenv.yaml / pyproject.toml.",
         )
         p_install.add_argument(
             "--dir",
@@ -69,8 +69,16 @@ class EnvCLI:
             help="Root directory for isolated envs and sandboxes (default: .rlinf).",
         )
         p_install.add_argument(
+            "--cache-dir",
+            dest="cache_dir",
+            help="Optional shared read-only cache directory for large VM images, snapshots, and EnvHub repos.",
+        )
+        p_install.add_argument(
             "--sandbox",
-            help="Explicit sandbox type override (venv, nono, bwrap, container).",
+            help=(
+                "Explicit sandbox type override (venv, nono, bwrap, container, "
+                "lite_desktop, redroid, crosvm, qemu, firecracker, remote, k8s, cloud, adb)."
+            ),
         )
         p_install.add_argument(
             "--use-mirror",
@@ -196,6 +204,44 @@ class EnvCLI:
             "overrides",
             nargs="*",
             help="Optional Hydra overrides applied when composing a training YAML.",
+        )
+
+        # rlinf env snapshot
+        p_snap = env_sub.add_parser(
+            "snapshot",
+            help="List or remove golden VM snapshots stored under --dir.",
+        )
+        p_snap.add_argument(
+            "action",
+            choices=("list", "remove"),
+            help="Snapshot management action.",
+        )
+        p_snap.add_argument(
+            "env_name",
+            nargs="?",
+            help="Optional environment name filter (required for 'remove').",
+        )
+        p_snap.add_argument(
+            "snapshot_id",
+            nargs="?",
+            help="Snapshot ID (required for 'remove').",
+        )
+        p_snap.add_argument(
+            "--dir",
+            dest="env_dir",
+            default=".rlinf",
+            help="Root directory containing sandboxes/snapshots (default: .rlinf).",
+        )
+        p_snap.add_argument(
+            "--json",
+            dest="as_json",
+            action="store_true",
+            help="Emit machine-readable JSON for 'list'.",
+        )
+        p_snap.add_argument(
+            "--venv",
+            type=Path,
+            help="RLinf core virtual environment used to run snapshot commands.",
         )
 
     @staticmethod
@@ -325,8 +371,10 @@ class EnvCLI:
             installer = EnvInstaller(env_dir=args.env_dir)
             plan = installer.resolve_plan(
                 args.target,
+                cache_dir=args.cache_dir,
                 sandbox=sandbox_override,
                 use_mirror=args.use_mirror,
+                dry_run=args.dry_run,
             )
             stream.write(
                 f"Env install plan: {plan.manifest.name} (sandbox={plan.sandbox_name}, dir={plan.env_dir})\n"
@@ -408,6 +456,38 @@ class EnvCLI:
                 return 0
 
             return asyncio.run(_serve_forever())
+
+        if args.env_command == "snapshot":
+            from rlinf.envs.sandbox import SnapshotStore
+
+            store = SnapshotStore(args.env_dir)
+            if args.action == "list":
+                snaps = store.list(env_name=args.env_name)
+                if args.as_json:
+                    stream.write(
+                        json.dumps(
+                            {"snapshots": [s.to_dict() for s in snaps]}, indent=2
+                        )
+                        + "\n"
+                    )
+                else:
+                    for s in snaps:
+                        stream.write(f"{s.env_name}/{s.snapshot_id} ({s.sandbox})\n")
+                stream.flush()
+                return 0
+            if args.action == "remove":
+                if not args.env_name or not args.snapshot_id:
+                    err_stream.write(
+                        "error: 'rlinf env snapshot remove' requires <env_name> <snapshot_id>\n"
+                    )
+                    err_stream.flush()
+                    return 2
+                removed = store.remove(args.env_name, args.snapshot_id)
+                stream.write(
+                    f"{'Removed' if removed else 'Not found'}: {args.env_name}/{args.snapshot_id}\n"
+                )
+                stream.flush()
+                return 0 if removed else 1
 
         err_stream.write(f"error: unknown env subcommand {args.env_command!r}\n")
         err_stream.flush()
