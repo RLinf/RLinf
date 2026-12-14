@@ -249,6 +249,33 @@ DAgger 工作原理
 
          tensorboard --logdir "$PWD/logs"
 
+      **LIBERO-10 参考实验结果**
+
+      11 月 20 日的 Cosmos3-Edge DAgger 实验中，学生最后一次记录的评估成功率在
+      第 1,800 步达到 **80.86%**，最高记录为第 1,200 步的 **82.81%**。
+      专家检查点的成功率为 **83.00%**。下图展示该次历史训练从第 100 步到第
+      1,800 步的评估结果。
+
+      .. figure:: /_static/images/cosmos3_dagger_libero_10_success.png
+         :alt: Cosmos3-Edge 学生策略在 LIBERO-10 上第 100 步到第 1,800 步的评估成功率
+         :width: 85%
+
+         LIBERO-10 DAgger 实验的 TensorBoard 指标 ``eval/success_once``。
+
+      该次运行使用 ``libero_10_dagger_cosmos3``，关键配置如下。
+
+      - **模型与检查点** · Cosmos3-Edge DCP 基座，学生使用 LIBERO SFT 第 6,000 步权重，
+        专家使用第 12,000 步权重。使用 WAM 模式、joint 训练目标、每个 rollout
+        chunk 10 个动作、30 步推理，并使用上文所述的动作统计。
+      - **训练** · 单节点 8 张 A800 80 GB GPU，FSDP2 和 BF16 模型参数，
+        micro/global batch size 为 64/512，每轮更新 4 个 epoch，学习率为
+        ``5e-5``，seed 为 42。
+      - **DAgger 采集** · 指数 beta 调度，初始值 1.0、衰减系数 0.999、下限
+        0.05。在线 LeRobot 仅保留成功 episode，训练动作窗长为 16，滑动窗口
+        为 20,000，开始训练的阈值为 ``min_frames=1024``。
+      - **LIBERO-10 评估** · 16 个训练环境和 256 个评估环境，每个 episode 最多
+        512 步，每 100 个训练 step 评估一次学生策略。
+
 .. dropdown:: 在线 LeRobot DAgger
 
    三份经典配置将专家标注轨迹存入内存 **replay buffer**。``libero_spatial_dagger_openpi_lerobot.yaml`` 提供 **在线 LeRobot** 路径：以 LeRobot 格式收集完整 episode，经内存流式传给 actor，并按帧级滑动窗口训练。

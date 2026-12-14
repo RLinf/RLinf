@@ -261,6 +261,37 @@ Setup and Run
 
          tensorboard --logdir "$PWD/logs"
 
+      **Reference LIBERO-10 result**
+
+      In the November 20 Cosmos3-Edge DAgger run, the last logged student
+      evaluation reached **80.86%** at step 1,800. The student's highest logged
+      success rate was **82.81%** at step 1,200. The expert checkpoint's success
+      rate was **83.00%**. The figure shows the historical training run from
+      step 100 through step 1,800.
+
+      .. figure:: /_static/images/cosmos3_dagger_libero_10_success.png
+         :alt: Cosmos3-Edge student evaluation success rate on LIBERO-10 from step 100 to step 1,800
+         :width: 85%
+
+         TensorBoard ``eval/success_once`` for the LIBERO-10 DAgger run.
+
+      The run used ``libero_10_dagger_cosmos3`` with these settings:
+
+      - **Models and checkpoints** · Cosmos3-Edge DCP base, LIBERO SFT student
+        from step 6,000, and expert from step 12,000. The run used WAM mode,
+        the joint objective, 10-action rollout chunks, 30 inference steps,
+        and the action statistics specified above.
+      - **Training** · One node with eight A800 80 GB GPUs, FSDP2 with BF16
+        model parameters, micro/global batches of 64/512, four update
+        epochs, learning rate ``5e-5``, and seed 42.
+      - **DAgger collection** · Exponential beta schedule with initial beta
+        1.0, decay 0.999, and minimum 0.05. Online LeRobot kept successful episodes
+        with training action horizon 16, rolling window 20,000, and warm-up
+        threshold ``min_frames=1024``.
+      - **LIBERO-10 evaluation** · 16 training and 256 evaluation environments,
+        at most 512 steps per episode, and student evaluation every 100 training
+        steps.
+
 .. dropdown:: Online LeRobot DAgger
 
    The classic configs store expert-labeled trajectories in an in-memory **replay buffer**. ``libero_spatial_dagger_openpi_lerobot.yaml`` adds an **online LeRobot** path that collects completed episodes in LeRobot format, streams them to the actor in memory, and trains from a frame-level rolling window.
