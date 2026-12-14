@@ -1821,27 +1821,48 @@ def test_blocking_weight_sync_allows_bucket_syncer() -> None:
     )
 
 
-def test_async_embodied_runner_startup_sync_is_blocking() -> None:
-    import queue
-    import threading
+def test_async_embodied_runner_startup_sync_is_blocking(monkeypatch, tmp_path) -> None:
+    import rlinf.runners.async_embodied_runner as async_embodied_mod
+    import rlinf.runners.embodied_runner as embodied_mod
 
-    runner = object.__new__(AsyncEmbodiedRunner)
-    runner.global_step = 0
+    monkeypatch.setattr(
+        embodied_mod.Channel, "create", staticmethod(lambda name, **kw: f"ch:{name}")
+    )
+    monkeypatch.setattr(
+        async_embodied_mod.Channel,
+        "create",
+        staticmethod(lambda name, **kw: f"ch:{name}"),
+    )
+
+    cfg = OmegaConf.create(
+        {
+            "actor": {"sync_weight_no_wait": True},
+            "rollout": {},
+            "env": {},
+            "cluster": {},
+            "runner": {
+                "weight_sync_interval": 1,
+                "max_epochs": 1,
+                "val_check_interval": -1,
+                "logger": {
+                    "log_path": str(tmp_path),
+                    "project_name": "test",
+                    "experiment_name": "async_embodied",
+                    "logger_backends": [],
+                },
+            },
+        }
+    )
+
+    runner = AsyncEmbodiedRunner(
+        cfg=cfg,
+        actor=_LifecycleWorker(),
+        rollout=_LifecycleWorker(),
+        env=_LifecycleWorker(),
+        reward=None,
+    )
     runner.max_steps = 0
-    runner.actor = _LifecycleWorker()
-    runner.rollout = _LifecycleWorker()
-    runner.env = _LifecycleWorker()
-    runner.reward = None
-    runner.env_channel = None
-    runner.rollout_channel = None
-    runner.reward_channel = None
-    runner.actor_channel = None
-    runner.env_metric_channel = None
-    runner.rollout_metric_channel = None
-    runner.metric_logger = SimpleNamespace(finish=MagicMock())
-    runner.log_queue = queue.Queue()
-    runner.log_thread = threading.Thread(target=runner._log_worker, daemon=True)
-    runner.log_thread.start()
+    runner.metric_logger.finish = MagicMock(wraps=runner.metric_logger.finish)
     runner.update_rollout_weights = MagicMock()
     runner.drain_pending_rollout_weight_sync = MagicMock()
 

@@ -3037,97 +3037,13 @@ def test_build_lr_scheduler_ignores_legacy_warmup_style_with_warning():
     assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-3)
 
 
-def test_fsdp_sft_worker_reloads_offloaded_state_before_train_and_eval(monkeypatch):
-    from contextlib import nullcontext
-
-    import rlinf.workers.sft.fsdp_sft_worker as sft_mod
-    from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
-
-    monkeypatch.setattr(sft_mod, "all_reduce_dict", lambda metrics, op=None: metrics)
-
-    events = []
-
-    class _RecordingStrategy:
-        def onload_param_and_grad(self, model, device, onload_grad):
-            events.append(("load_param", device, onload_grad))
-
-        def onload_optimizer(self, optimizer, device):
-            events.append(("load_optim", device))
-
-        def clip_grad_norm_(self, model, norm_type=2.0, max_norm=1.0):
-            return 0.0
-
-    class _TinySftWorker(FSDPSftWorker):
-        def build_dataloader(self, data_paths, eval_dataset=False):
-            raise NotImplementedError
-
-        def get_train_model_output(self, batch):
-            assert not self.is_weight_offloaded
-            assert not self.is_optimizer_offloaded
-            events.append(("train_forward",))
-            loss = (self.model(batch) ** 2).mean()
-            return loss, {"loss": loss.detach().item()}
-
-        def get_eval_model_output(self, batch):
-            assert not self.is_weight_offloaded
-            events.append(("eval_forward",))
-            return 1
-
-    worker = object.__new__(_TinySftWorker)
-    worker._strategy = _RecordingStrategy()
-    worker._cfg = OmegaConf.create({"optim": {"clip_grad": 1.0}})
-    worker.device = torch.device("cpu")
-    worker.ema = None
-    worker.model = torch.nn.Linear(2, 1)
-    worker.optimizer = torch.optim.SGD(worker.model.parameters(), lr=1e-2)
-    worker.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(
-        worker.optimizer, lambda _: 1.0
-    )
-    worker.grad_scaler = torch.amp.GradScaler(enabled=False)
-    worker.optimizer_steps = 0
-    worker.critic_warmup_steps = 0
-    worker.gradient_accumulation = 1
-    worker.eval_batch_size = 1
-    worker.global_step = 0
-    worker._data_epoch = 0
-    worker._data_iter_offset = 0
-    worker.data_loader = torch.utils.data.DataLoader(
-        [torch.ones(2), torch.ones(2)], batch_size=1
-    )
-    worker.data_iter = iter(worker.data_loader)
-    worker.eval_data_loader = torch.utils.data.DataLoader([torch.ones(2)], batch_size=1)
-    worker.worker_timer = lambda *args, **kwargs: nullcontext()
-    worker.before_micro_batch = lambda model, is_last_micro_batch: nullcontext()
-    worker.is_weight_offloaded = True
-    worker.is_optimizer_offloaded = True
-
-    eval_metrics = worker.run_eval()
-    assert eval_metrics == {"eval_accuracy": 1.0}
-    assert events == [("load_param", torch.device("cpu"), False), ("eval_forward",)]
-    assert not worker.is_weight_offloaded
-    assert worker.is_optimizer_offloaded
-
-    events.clear()
-    worker.is_weight_offloaded = True
-    worker.is_optimizer_offloaded = True
-
-    worker.run_training()
-    assert events == [
-        ("load_param", torch.device("cpu"), False),
-        ("load_optim", torch.device("cpu")),
-        ("train_forward",),
-    ]
-    assert not worker.is_weight_offloaded
-    assert not worker.is_optimizer_offloaded
-
-    # A second step skips redundant reloads once state is on device.
-    events.clear()
-    worker.run_training()
-    assert events == [("train_forward",)]
-
-
-@pytest.mark.parametrize("cpu_offload", [False, True])
-def test_fsdp_sft_worker_init_offload_respects_cpu_offload(monkeypatch, cpu_offload):
+def _make_recording_sft_worker(
+    monkeypatch,
+    *,
+    cpu_offload: bool = False,
+    is_offloaded: bool = False,
+    setup_model: bool = True,
+):
     from contextlib import nullcontext
 
     import rlinf.workers.sft.fsdp_sft_worker as sft_mod
@@ -3166,11 +3082,14 @@ def test_fsdp_sft_worker_init_offload_respects_cpu_offload(monkeypatch, cpu_offl
             self.grad_scaler = torch.amp.GradScaler(enabled=False)
 
         def get_train_model_output(self, batch):
+            assert not self.is_weight_offloaded
+            assert not self.is_optimizer_offloaded
             events.append(("train_forward",))
             loss = (self.model(batch) ** 2).mean()
             return loss, {"loss": loss.detach().item()}
 
         def get_eval_model_output(self, batch):
+            assert not self.is_weight_offloaded
             events.append(("eval_forward",))
             return 1
 
@@ -3196,8 +3115,8 @@ def test_fsdp_sft_worker_init_offload_respects_cpu_offload(monkeypatch, cpu_offl
     worker.global_step = 0
     worker._data_epoch = 0
     worker._data_iter_offset = 0
-    worker.is_weight_offloaded = False
-    worker.is_optimizer_offloaded = False
+    worker.is_weight_offloaded = is_offloaded
+    worker.is_optimizer_offloaded = is_offloaded
     worker.data_loader = torch.utils.data.DataLoader(
         [torch.ones(2), torch.ones(2)], batch_size=1
     )
@@ -3205,6 +3124,46 @@ def test_fsdp_sft_worker_init_offload_respects_cpu_offload(monkeypatch, cpu_offl
     worker.eval_data_loader = torch.utils.data.DataLoader([torch.ones(2)], batch_size=1)
     worker.worker_timer = lambda *args, **kwargs: nullcontext()
     worker.before_micro_batch = lambda model, is_last_micro_batch: nullcontext()
+    if setup_model:
+        worker.setup_model_and_optimizer()
+    return worker, events
+
+
+def test_fsdp_sft_worker_reloads_offloaded_state_before_train_and_eval(monkeypatch):
+    worker, events = _make_recording_sft_worker(
+        monkeypatch, is_offloaded=True, setup_model=True
+    )
+
+    eval_metrics = worker.run_eval()
+    assert eval_metrics == {"eval_accuracy": 1.0}
+    assert events == [("load_param", torch.device("cpu"), False), ("eval_forward",)]
+    assert not worker.is_weight_offloaded
+    assert worker.is_optimizer_offloaded
+
+    events.clear()
+    worker.is_weight_offloaded = True
+    worker.is_optimizer_offloaded = True
+
+    worker.run_training()
+    assert events == [
+        ("load_param", torch.device("cpu"), False),
+        ("load_optim", torch.device("cpu")),
+        ("train_forward",),
+    ]
+    assert not worker.is_weight_offloaded
+    assert not worker.is_optimizer_offloaded
+
+    # A second step skips redundant reloads once state is on device.
+    events.clear()
+    worker.run_training()
+    assert events == [("train_forward",)]
+
+
+@pytest.mark.parametrize("cpu_offload", [False, True])
+def test_fsdp_sft_worker_init_offload_respects_cpu_offload(monkeypatch, cpu_offload):
+    worker, events = _make_recording_sft_worker(
+        monkeypatch, cpu_offload=cpu_offload, is_offloaded=False, setup_model=False
+    )
 
     worker.init_worker()
     worker.run_eval()
