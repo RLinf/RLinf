@@ -238,8 +238,8 @@ def install_autodoc_mock_shims() -> None:
     orig_obj_getattr = _MockObject.__getattr__
 
     def _mock_object_getattr(self: _MockObject, key: str) -> Any:
-        # Python 3.12+ functools.wraps also copies __type_params__ as a tuple.
-        if key in ("__signature__", "__wrapped__", "__type_params__"):
+        # inspect.signature() inspects __signature__ and loops over __wrapped__.
+        if key in ("__signature__", "__wrapped__"):
             raise AttributeError(key)
         return orig_obj_getattr(self, key)
 
