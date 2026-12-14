@@ -14,7 +14,6 @@ wan_vae_path: /path/to/model
 tokenizer_path: /path/to/model
 
 action_dim: 7
-logprob_action_dim: 10
 num_action_chunks: 5
 num_frames: 17
 image_size: 256

@@ -27,6 +27,7 @@ class Cosmos3EnvIO:
     """Translate tensor-only replay observations to native Cosmos WAM batches."""
 
     _task_bytes_limit = 4096
+    _native_action_dim = 10  # LIBERO translation, two rotation columns, gripper.
 
     def preprocess_observation(
         self, env_obs: dict[str, Any]
@@ -93,7 +94,7 @@ class Cosmos3EnvIO:
             item = build_action_batch(
                 video=image.unsqueeze(1),
                 action=torch.zeros(horizon, int(self.omni.config.max_action_dim)),
-                raw_action_dim=10,
+                raw_action_dim=self._native_action_dim,
                 prompt=task,
                 view_point=viewpoint,
                 domain_name="libero",
@@ -143,7 +144,7 @@ class Cosmos3EnvIO:
                 stats_path=self.model_cfg.action_stats_path,
                 stats_key="global_raw",
                 apply_forward_clamp=False,
-                expected_dim=10,
+                expected_dim=self._native_action_dim,
             )
         return self._action_normalizer
 
@@ -153,7 +154,9 @@ class Cosmos3EnvIO:
             convert_rotation,
         )
 
-        raw = self._get_action_normalizer().denormalize_action(normalized[..., :10])
+        raw = self._get_action_normalizer().denormalize_action(
+            normalized[..., : self._native_action_dim]
+        )
         rotation = convert_rotation(
             raw[..., 3:9], input_format="rot6d", output_format="axisangle"
         )

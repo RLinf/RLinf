@@ -17,13 +17,14 @@
 from __future__ import annotations
 
 import random
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from functools import partial
 from typing import Any, Literal
 
 import torch
 import torch.nn.functional as F
 from omegaconf import DictConfig
+from torch.distributed.fsdp._common_utils import clean_tensor_name
 
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.models.embodiment.cosmos3.cosmos3_policy import Cosmos3Policy
@@ -50,7 +51,6 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
         self.rl_cfg = model_cfg.cosmos3
         self.num_steps = int(model_cfg.get("num_inference_steps", 4))
         self.action_chunk = int(model_cfg.num_action_chunks)
-        self.logprob_action_dim = int(model_cfg.logprob_action_dim)
         self._action_normalizer = None
         self.value_head = ValueHead(
             input_dim=int(model.net.hidden_size),
@@ -59,6 +59,13 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
             activation="relu",
             bias_last=True,
         ).float()
+
+    def named_parameters(
+        self, *args, **kwargs
+    ) -> Iterator[tuple[str, torch.nn.Parameter]]:
+        """Match the names exported by Cosmos checkpoint wrappers in state_dict."""
+        for name, param in super().named_parameters(*args, **kwargs):
+            yield clean_tensor_name(name), param
 
     def forward(self, forward_type: ForwardType = ForwardType.DEFAULT, **kwargs):
         if forward_type == ForwardType.DEFAULT:
@@ -87,14 +94,17 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
         )
         if sample is None:
             sample = mean + std * torch.randn_like(mean)
-        chunk, dim = self.action_chunk, self.logprob_action_dim
+        chunk, dim = self.action_chunk, self._native_action_dim
         logprobs = rl_sampler.gaussian_logprob(
             sample[:, :chunk, :dim],
             mean[:, :chunk, :dim],
             std[:, :chunk, :dim],
             mask=context.actions(context.free_mask)[:, :chunk, :dim],
         )
-        return sample, logprobs.contiguous()
+        # Chunk PPO sums all coordinates. Pair the two Rot6D columns to keep
+        # seven slots per step without changing the sampled transition.
+        position, first, second, gripper = logprobs.split((3, 3, 3, 1), dim=-1)
+        return sample, torch.cat((position, first + second, gripper), dim=-1)
 
     def _context(
         self, replay: dict[str, torch.Tensor], seeds: list[int]
@@ -143,7 +153,7 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
                 context.actions(next_state).copy_(sample)
                 replay["wam_state"] = state
                 replay["wam_action_next"] = sample[
-                    ..., : self.logprob_action_dim
+                    ..., : self._native_action_dim
                 ].contiguous()
                 replay["denoise_inds"] = indices
             state = rl_sampler.enforce_condition(context, next_state)
