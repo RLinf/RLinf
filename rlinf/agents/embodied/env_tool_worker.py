@@ -59,7 +59,7 @@ def encode_rgb_to_png_b64(image: Any) -> str:
 
 
 class LiberoEpisodeBackend:
-    """One stateful LIBERO simulator instance driven by relative VLM actions."""
+    """One stateful LIBERO simulator instance driven by VLM tool commands."""
 
     def __init__(
         self,
@@ -73,8 +73,8 @@ class LiberoEpisodeBackend:
         enable_milestone_verifier: bool = False,
         stagnation_max_turns: Optional[int] = None,
         stagnation_dist_delta_m: float = 0.02,
-        enable_depth_tools: bool = False,
-        overlay_coord_ruler: bool = False,
+        enable_depth_tools: bool = True,
+        overlay_coord_ruler: bool = True,
     ) -> None:
         self._spec = dict(spec)
         self._camera_height = int(camera_height)
@@ -391,11 +391,8 @@ class LiberoEpisodeBackend:
         return {"error": f"unsupported query tool {tool!r}"}
 
     def step(self, action: Optional[dict[str, Any]]) -> dict[str, Any]:
-        """Execute one macro action (PEAR v1 or embodied v2) inside the simulator."""
-        from rlinf.envs.sim.libero.vlm_controller import (
-            execute_action,
-            execute_v2_command,
-        )
+        """Execute one motion tool command inside the simulator."""
+        from rlinf.envs.sim.libero.vlm_controller import execute_command
 
         if self._env is None or self._done:
             return {
@@ -410,23 +407,15 @@ class LiberoEpisodeBackend:
                 "remaining_native_budget": self._remaining_native_budget,
             }
 
-        is_v2_cmd = isinstance(action, dict) and "tool" in action
         with self._no_render():
-            if is_v2_cmd:
-                result = execute_v2_command(
-                    self._env,
-                    action,
-                    native_budget=self._remaining_native_budget,
-                    last_gripper_cmd=self._last_gripper_cmd,
-                )
-                if "last_gripper_cmd" in result:
-                    self._last_gripper_cmd = str(result["last_gripper_cmd"])
-            else:
-                result = execute_action(
-                    self._env,
-                    action,
-                    native_budget=self._remaining_native_budget,
-                )
+            result = execute_command(
+                self._env,
+                action,
+                native_budget=self._remaining_native_budget,
+                last_gripper_cmd=self._last_gripper_cmd,
+            )
+            if "last_gripper_cmd" in result:
+                self._last_gripper_cmd = str(result["last_gripper_cmd"])
         self._remaining_native_budget = max(
             self._remaining_native_budget - int(result["native_steps"]), 0
         )
@@ -715,19 +704,8 @@ class EmbodiedEnvToolWorker(ToolWorker):
         self._stagnation_dist_delta_m = float(
             embodied_cfg.get("stagnation_dist_delta_m", 0.02)
         )
-        self._protocol_version = str(
-            embodied_cfg.get("protocol_version", "pear_v1")
-        ).lower()
-        self._enable_depth_tools = bool(
-            embodied_cfg.get(
-                "enable_depth_tools", self._protocol_version == "embodied_v2"
-            )
-        )
-        self._overlay_coord_ruler = bool(
-            embodied_cfg.get(
-                "overlay_coord_ruler", self._protocol_version == "embodied_v2"
-            )
-        )
+        self._enable_depth_tools = bool(embodied_cfg.get("enable_depth_tools", True))
+        self._overlay_coord_ruler = bool(embodied_cfg.get("overlay_coord_ruler", True))
         self._egl_device_ids: list[int] = (
             _parse_egl_device_ids(embodied_cfg.get("egl_device_ids", None))
             if os.environ.get("MUJOCO_GL", "egl").lower() == "egl"
@@ -846,12 +824,6 @@ class EmbodiedEnvToolWorker(ToolWorker):
                 spec,
                 self._acquire_libero_slot,
                 self._release_libero_slot,
-            )
-        if embodiment == "robodojo":
-            from rlinf.envs.sim.robodojo.vlm_action import execute_action
-
-            raise NotImplementedError(
-                f"RoboDojo backend requires Isaac Sim / cuRobo ({execute_action.__module__})"
             )
         raise ValueError(f"Unsupported embodied_env embodiment: {embodiment!r}")
 

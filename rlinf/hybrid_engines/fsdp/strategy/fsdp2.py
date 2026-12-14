@@ -83,7 +83,7 @@ class FSDP2Strategy(FSDPStrategyBase):
             cast_forward_inputs=cast_forward_inputs,
         )
         # FP32 modules always cast incoming bf16 activations (e.g. pixel_values)
-        # up to fp32 on entry, matching PEAR patch 0027.
+        # up to fp32 on entry so vision encoders stay numerically stable.
         fp32_mp_policy = (
             MixedPrecisionPolicy(
                 param_dtype=torch.float32,

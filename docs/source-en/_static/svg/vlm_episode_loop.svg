@@ -35,11 +35,11 @@
   <circle cx="292" cy="108" r="12" fill="#7c3aed"/>
   <text x="292" y="112" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">2</text>
   <text x="312" y="113" font-size="13" font-weight="700" fill="#4c1d95">Reason &amp; Write</text>
-  <text x="286" y="140" font-size="12" fill="#334155">Qwen3.8 · xhigh thinking</text>
+  <text x="286" y="140" font-size="12" fill="#334155">Qwen3.8 · reasoning VLM</text>
   <text x="286" y="160" font-size="11.5" fill="#475569">&lt;think&gt; … &lt;/think&gt;</text>
   <rect x="286" y="172" width="212" height="36" rx="6" fill="#ffffff" stroke="#ddd6fe" stroke-width="1.2"/>
-  <text x="296" y="188" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#5b21b6">{"arm":{"x":2.0,...},</text>
-  <text x="296" y="202" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#5b21b6"> "gripper":{"width":-8}}</text>
+  <text x="296" y="188" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#5b21b6">{"tool":"move_to",</text>
+  <text x="296" y="202" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#5b21b6"> "xyz":[12,-4,18],...}</text>
 
   <line x1="512" y1="156" x2="544" y2="156" stroke="#0f172a" stroke-width="2.5" marker-end="url(#ep-dark)"/>
 
@@ -51,7 +51,7 @@
   <text x="562" y="142" font-size="12" fill="#334155">Closed-loop PD + OSC</text>
   <text x="562" y="162" font-size="11.5" fill="#475569">Run sim until settle,</text>
   <text x="562" y="180" font-size="11.5" fill="#475569">stall, success, or budget.</text>
-  <text x="562" y="204" font-size="11" fill="#64748b">Invalid JSON → end</text>
+  <text x="562" y="204" font-size="11" fill="#64748b">Query / invalid → feedback</text>
 
   <!-- done branch -->
   <path d="M 758 130 L 818 130" fill="none" stroke="#b45309" stroke-width="2.5" marker-end="url(#ep-amber)"/>

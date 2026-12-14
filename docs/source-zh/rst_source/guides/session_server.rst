@@ -303,7 +303,7 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
         - 通过内容寻址的 ``GET /media/<sha256>`` URL 向推理端提供多模态图像（配合 ``rollout.sglang.mm_preprocess_cache_size_mb > 0`` 与 ``trust_mm_content_hashes: True``，在标准 ``SGLangRouterWorker`` 路径下实现跨轮 O(1) 预处理缓存命中）。
       * - ``topk_log_probs``
         - ``0``
-        - 大于 ``0`` 时从 SGLang 采集并记录逐 token top-K 候选 logprob（供 PEAR score centering 使用）。
+        - 大于 ``0`` 时从 SGLang 采集并记录逐 token top-K 候选 logprob（供 score centering 使用）。
 
    采样侧 payload 落盘由 ``rollout_buffer.persist_dir``\ （默认 ``null``，纯内存零磁盘 I/O）与 ``rollout_buffer.persist_shared_fs``\ （默认 ``True``，Actor 直接读取落盘文件；节点本地盘设为 ``False``，由采样侧 Payload Channel Worker 按需读取并发送）控制。
 

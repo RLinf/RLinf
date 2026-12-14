@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Text protocol for an embodied VLM policy: prompts, JSON actions, LIBERO schema."""
+"""Text protocol for an embodied VLM policy: prompts, JSON tool calls, LIBERO schema."""
 
 from __future__ import annotations
 
@@ -25,14 +25,7 @@ LIBERO_SCHEMA: dict[str, tuple[str, ...]] = {
     "arm": ("x", "y", "z", "roll", "pitch", "yaw"),
     "gripper": ("width",),
 }
-ROBODOJO_SCHEMA: dict[str, tuple[str, ...]] = {
-    "left_arm": ("x", "y", "z", "roll", "pitch", "yaw"),
-    "right_arm": ("x", "y", "z", "roll", "pitch", "yaw"),
-    "left_gripper": ("width",),
-    "right_gripper": ("width",),
-}
 LIBERO_CAMERAS: tuple[str, ...] = ("agentview", "wrist")
-ROBODOJO_CAMERAS: tuple[str, ...] = ("head", "left_wrist", "right_wrist")
 STATE_DECIMALS: dict[str, int] = {
     "x": 1,
     "y": 1,
@@ -42,9 +35,11 @@ STATE_DECIMALS: dict[str, int] = {
     "yaw": 2,
     "width": 1,
 }
+ACTION_TOOLS: tuple[str, ...] = ("move_to", "move_delta", "set_gripper")
+QUERY_TOOLS: tuple[str, ...] = ("pixel_to_3d", "zoom_crop")
 TURN_REMINDER = (
-    "The current camera frames follow. End your response with one json block "
-    "containing the next action."
+    "The current camera frames follow. End your response with one fenced json block "
+    "containing the next tool call."
 )
 JSON_BLOCK_PATTERN = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL)
 _THINK_CLOSE = "</think>"
@@ -102,79 +97,15 @@ def mirror_instruction(text: str) -> str:
     )
 
 
-LIBERO_ENVIRONMENT = """- agentview: a fixed camera; the robot's base is at the top of its image, +x points toward the bottom of the image and +y toward its left.
-- wrist: a camera on the gripper; with the gripper pointing straight down at yaw 0, +x points toward the top of its image and +y toward its right.
-- the episode ends by itself as soon as the task is done: while observations keep coming, the task is not done yet.
-"""
-
-ROBODOJO_ENVIRONMENT = """- head, left_wrist and right_wrist are the three cameras.
-- left_arm and right_arm are the two arms. left_gripper and right_gripper are their grippers.
-- the episode ends by itself as soon as the task is done: while observations keep coming, the task is not done yet.
-"""
-
-_SYSTEM_TEMPLATE = """You are controlling a robot. Each turn you see the robot's current state and its camera images, and you respond with the next action.
-
-## OBSERVATION
-
-The robot is made of named parts, and each part has named quantities you can set. Every turn begins with the current value of every such quantity, grouped by part, followed by the camera images:
-
-{"<part>": {"<quantity>": <value>, ...}, ...}
-
-Lengths are in centimeters and angles in radians; any other quantity is a plain number. Nothing beyond these names is given about what each quantity corresponds to.
-
-## ACTION
-
-The action changes the listed quantities by these amounts:
-
-{"<part>": {"<quantity>": <change>, ...}, ...}
-
-Write the change of every quantity; 0 leaves a quantity as it is.
-
-## EXECUTION
-
-The action ends once every target is reached and the robot is at rest. If something keeps a target from being reached, the robot stops there and the action ends. Either way, you then receive the next observation.
-
-## RESPONSE FORMAT
-
-End your response with exactly one fenced json block containing the action, and nothing after it:
-
-```json
-<action>
-```
-
-{environment}## TASK
-
-{instruction}
-"""
-
-
 class InvalidAction(ValueError):
-    """A JSON block that is not an action for the active schema."""
-
-
-def system_prompt(instruction: str, schema: dict[str, tuple[str, ...]]) -> str:
-    """Return the system prompt for one embodiment and task instruction."""
-    if schema == ROBODOJO_SCHEMA:
-        environment = f"## ENVIRONMENT\n\n{ROBODOJO_ENVIRONMENT}\n"
-    else:
-        environment = f"## ENVIRONMENT\n\n{LIBERO_ENVIRONMENT}\n"
-    return _SYSTEM_TEMPLATE.replace("{environment}", environment).replace(
-        "{instruction}", instruction
-    )
-
-
-def cameras_for_schema(schema: dict[str, tuple[str, ...]]) -> tuple[str, ...]:
-    """Return ordered camera names matching PEAR's EnvironmentTool.CAMERAS."""
-    if schema == ROBODOJO_SCHEMA:
-        return ROBODOJO_CAMERAS
-    return LIBERO_CAMERAS
+    """A JSON block that is not a valid tool command for the active schema."""
 
 
 def round_state(
     state: dict[str, dict[str, float]],
     decimals: dict[str, int] | None = None,
 ) -> dict[str, dict[str, float]]:
-    """Round state values to PEAR's display precision, avoiding -0.0 and fp32 drift."""
+    """Round state values to display precision, avoiding -0.0 and fp32 drift."""
     precision = STATE_DECIMALS if decimals is None else decimals
     return {
         part: {
@@ -187,30 +118,6 @@ def round_state(
         }
         for part, quantities in state.items()
     }
-
-
-def turn_text(state: dict[str, dict[str, float]]) -> str:
-    """Return the user-turn text that precedes the camera frames."""
-    return json.dumps(round_state(state)) + "\n\n" + TURN_REMINDER
-
-
-def build_user_content(
-    state: dict[str, dict[str, float]],
-    images: list[Any],
-    cameras: tuple[str, ...] | list[str] | None = None,
-) -> list[dict[str, Any]]:
-    """Build PEAR-format user content: JSON state + reminder, then ``[camera]`` + frame."""
-    camera_names = LIBERO_CAMERAS if cameras is None else tuple(cameras)
-    if len(images) != len(camera_names):
-        raise ValueError(
-            f"Expected {len(camera_names)} images for cameras {camera_names}, "
-            f"got {len(images)}"
-        )
-    blocks: list[dict[str, Any]] = [{"type": "text", "text": turn_text(state)}]
-    for name, image in zip(camera_names, images):
-        blocks.append({"type": "text", "text": f"[{name}]"})
-        blocks.append({"type": "image", "image": image})
-    return blocks
 
 
 def answer_text(text: str) -> str:
@@ -232,46 +139,6 @@ def extract_json_block(text: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise InvalidAction("the json block must be an object")
     return value
-
-
-def check_action(action: Any, schema: dict[str, tuple[str, ...]]) -> None:
-    """Raise InvalidAction unless every schema quantity is a finite number."""
-    if not isinstance(action, dict) or set(action) != set(schema):
-        raise InvalidAction(
-            f"the json block must map exactly the parts {', '.join(schema)}"
-        )
-    for part, quantities in schema.items():
-        values = action[part]
-        if not isinstance(values, dict) or set(values) != set(quantities):
-            raise InvalidAction(f"{part} must give exactly {', '.join(quantities)}")
-        for name, value in values.items():
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise InvalidAction(f"{part}.{name} must be a finite number")
-            if not math.isfinite(float(value)):
-                raise InvalidAction(f"{part}.{name} must be a finite number")
-
-
-def parse_action(
-    text: str, schema: dict[str, tuple[str, ...]] | None = None
-) -> dict[str, Any]:
-    """Parse and validate one JSON macro action."""
-    schema = LIBERO_SCHEMA if schema is None else schema
-    action = extract_json_block(text)
-    check_action(action, schema)
-    return action
-
-
-# ---------------------------------------------------------------------------
-# Embodied v2 protocol: unified JSON tool-dispatch + structured feedback
-# ---------------------------------------------------------------------------
-
-PROTOCOL_VERSIONS: tuple[str, ...] = ("pear_v1", "embodied_v2")
-V2_ACTION_TOOLS: tuple[str, ...] = ("move_to", "move_delta", "set_gripper")
-V2_QUERY_TOOLS: tuple[str, ...] = ("pixel_to_3d", "zoom_crop")
-V2_TURN_REMINDER = (
-    "The current camera frames follow. End your response with one fenced json block "
-    "containing the next tool call."
-)
 
 
 def draw_coord_ruler(
@@ -318,14 +185,14 @@ def draw_coord_ruler(
     return np.asarray(pil, dtype=np.uint8)
 
 
-def system_prompt_v2(
+def system_prompt(
     instruction: str,
     *,
     enable_depth_tools: bool = True,
     enable_zoom_crop: bool = False,
     overlay_coord_ruler: bool = True,
 ) -> str:
-    """Return the embodied v2 system prompt with explicit coordinates and tool schema."""
+    """Return the embodied system prompt with explicit coordinates and tool schema."""
     ruler_note = (
         "Yellow coordinate rulers on the top/left edges mark normalized coordinates "
         "u, v in [0, 1000] (top-left is (0, 0), u increases right, v increases down)."
@@ -392,7 +259,7 @@ def system_prompt_v2(
     )
 
 
-def build_v2_user_content(
+def build_user_content(
     state: dict[str, dict[str, float]],
     images: list[Any],
     cameras: tuple[str, ...] | list[str] | None = None,
@@ -400,7 +267,7 @@ def build_v2_user_content(
     feedback: dict[str, Any] | None = None,
     budget_left_pct: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Build embodied v2 observation turn content: state + feedback JSON, then frames."""
+    """Build observation turn content: state + feedback JSON, then tagged frames."""
     camera_names = LIBERO_CAMERAS if cameras is None else tuple(cameras)
     if len(images) != len(camera_names):
         raise ValueError(
@@ -413,7 +280,7 @@ def build_v2_user_content(
     elif budget_left_pct is not None:
         header["budget_left_pct"] = int(budget_left_pct)
     blocks: list[dict[str, Any]] = [
-        {"type": "text", "text": json.dumps(header) + "\n\n" + V2_TURN_REMINDER}
+        {"type": "text", "text": json.dumps(header) + "\n\n" + TURN_REMINDER}
     ]
     for name, image in zip(camera_names, images):
         blocks.append({"type": "text", "text": f"[{name}]"})
@@ -421,12 +288,12 @@ def build_v2_user_content(
     return blocks
 
 
-def build_v2_tool_reply_content(
+def build_tool_reply_content(
     payload: dict[str, Any],
     images: list[Any] | None = None,
     image_label: str = "zoom_crop",
 ) -> list[dict[str, Any]]:
-    """Build an embodied v2 query-tool reply (text-only or single zoomed image)."""
+    """Build a query-tool reply (text-only or single zoomed image)."""
     blocks: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(payload)}]
     if images:
         for image in images:
@@ -444,20 +311,20 @@ def _require_finite_number(value: Any, field: str) -> float:
     return out
 
 
-def parse_v2_command(
+def parse_command(
     text: str,
     *,
     enable_depth_tools: bool = True,
     enable_zoom_crop: bool = False,
     cameras: tuple[str, ...] = LIBERO_CAMERAS,
 ) -> dict[str, Any]:
-    """Parse and strictly validate one embodied v2 JSON tool command."""
+    """Parse and strictly validate one embodied JSON tool command."""
     cmd = extract_json_block(text)
     if "tool" not in cmd or not isinstance(cmd["tool"], str):
         raise InvalidAction("the json block must contain a string 'tool' field")
 
     tool = cmd["tool"].strip()
-    allowed = set(V2_ACTION_TOOLS)
+    allowed = set(ACTION_TOOLS)
     if enable_depth_tools:
         allowed.add("pixel_to_3d")
     if enable_zoom_crop:

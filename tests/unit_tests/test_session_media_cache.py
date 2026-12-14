@@ -604,8 +604,7 @@ class TestSessionServerStatelessMediaUrls:
 
     def test_vlm_agent_loop_converts_transient_5xx_to_group_discarded(self):
         from rlinf.agents.embodied.protocol import (
-            LIBERO_SCHEMA,
-            cameras_for_schema,
+            LIBERO_CAMERAS,
             chat_template_kwargs,
         )
         from rlinf.agents.embodied.vlm_agent_loop import EmbodiedVLMAgentLoopWorker
@@ -630,8 +629,7 @@ class TestSessionServerStatelessMediaUrls:
 
         def _make_agent(status_code: int):
             agent = EmbodiedVLMAgentLoopWorker.__new__(EmbodiedVLMAgentLoopWorker)
-            agent._schema = LIBERO_SCHEMA
-            agent._cameras = cameras_for_schema(LIBERO_SCHEMA)
+            agent._cameras = LIBERO_CAMERAS
             agent._reasoning_effort = "medium"
             agent._template_kwargs = chat_template_kwargs("medium")
             agent._response_budget = 1024

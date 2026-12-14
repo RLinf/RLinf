@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch VLM-as-Policy. Default config: libero_gso_grpo_pear_sglang.
+# Launch VLM-as-Policy. Default config: libero_gso_grpo_qwen3_8_sglang.
 # Usage: bash examples/embodiment/run_vlm_policy.sh [config_name] [hydra overrides...]
 set -euo pipefail
 
@@ -19,7 +19,7 @@ export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 export HF_HUB_DISABLE_TELEMETRY=1
 
-CONFIG_NAME="${CONFIG_NAME:-libero_gso_grpo_pear_sglang}"
+CONFIG_NAME="${CONFIG_NAME:-libero_gso_grpo_qwen3_8_sglang}"
 if [[ $# -gt 0 && "$1" != *=* ]]; then
   CONFIG_NAME="$1"
   shift

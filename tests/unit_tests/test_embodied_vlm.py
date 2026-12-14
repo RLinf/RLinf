@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for embodied v2 protocol, depth tools, length penalty, and grpo_std_floor."""
+"""Unit tests for embodied VLM protocol, depth tools, controller, length penalty, and grpo_std_floor."""
 
 from __future__ import annotations
 
@@ -27,11 +27,11 @@ import torch
 
 from rlinf.agents.embodied.protocol import (
     InvalidAction,
-    build_v2_tool_reply_content,
-    build_v2_user_content,
+    build_tool_reply_content,
+    build_user_content,
     draw_coord_ruler,
-    parse_v2_command,
-    system_prompt_v2,
+    parse_command,
+    system_prompt,
 )
 from rlinf.agents.embodied.vlm_agent_loop import (
     EmbodiedVLMAgentLoopWorker,
@@ -43,11 +43,11 @@ from rlinf.algorithms.advantages import (
     compute_grpo_turn_advantages,
 )
 from rlinf.algorithms.utils import build_dynamic_advantage_kwargs
-from rlinf.envs.sim.libero.vlm_controller import infer_gripper_status
+from rlinf.envs.sim.libero.vlm_controller import execute_command, infer_gripper_status
 from rlinf.workers.agent.agent_loop import SessionBinding
 
 
-def test_parse_v2_command_batch_and_single_pixel_to_3d():
+def test_parse_command_batch_and_single_pixel_to_3d():
     text = (
         "<think>locate bowl and plate</think>\n"
         '```json\n{"tool": "pixel_to_3d", "points": ['
@@ -55,7 +55,7 @@ def test_parse_v2_command_batch_and_single_pixel_to_3d():
         '{"label": "plate", "camera": "agentview", "u": 700, "v": 520}'
         "]}\n```"
     )
-    cmd = parse_v2_command(text, enable_depth_tools=True, enable_zoom_crop=False)
+    cmd = parse_command(text, enable_depth_tools=True, enable_zoom_crop=False)
     assert cmd["tool"] == "pixel_to_3d"
     assert len(cmd["points"]) == 2
     assert cmd["points"][0] == {
@@ -69,42 +69,40 @@ def test_parse_v2_command_batch_and_single_pixel_to_3d():
     single_txt = (
         '```json\n{"tool": "pixel_to_3d", "camera": "wrist", "u": 500, "v": 500}\n```'
     )
-    cmd2 = parse_v2_command(single_txt, enable_depth_tools=True)
+    cmd2 = parse_command(single_txt, enable_depth_tools=True)
     assert len(cmd2["points"]) == 1
     assert cmd2["points"][0]["camera"] == "wrist"
 
 
-def test_parse_v2_command_rejects_disabled_zoom_and_invalid_ranges():
+def test_parse_command_rejects_disabled_zoom_and_invalid_ranges():
     zoom_txt = '```json\n{"tool": "zoom_crop", "camera": "agentview", "bbox": [100, 100, 500, 500]}\n```'
     with pytest.raises(InvalidAction, match="unsupported tool"):
-        parse_v2_command(zoom_txt, enable_depth_tools=True, enable_zoom_crop=False)
+        parse_command(zoom_txt, enable_depth_tools=True, enable_zoom_crop=False)
 
-    cmd_zoom = parse_v2_command(
-        zoom_txt, enable_depth_tools=True, enable_zoom_crop=True
-    )
+    cmd_zoom = parse_command(zoom_txt, enable_depth_tools=True, enable_zoom_crop=True)
     assert cmd_zoom["tool"] == "zoom_crop"
 
     bad_uv = '```json\n{"tool": "pixel_to_3d", "points": [{"camera": "agentview", "u": 1200, "v": 500}]}\n```'
     with pytest.raises(InvalidAction, match="within \\[0, 1000\\]"):
-        parse_v2_command(bad_uv)
+        parse_command(bad_uv)
 
     bad_move = '```json\n{"tool": "move_to"}\n```'
     with pytest.raises(InvalidAction, match="at least one axis"):
-        parse_v2_command(bad_move)
+        parse_command(bad_move)
 
     bad_grip = '```json\n{"tool": "set_gripper", "state": "half"}\n```'
     with pytest.raises(InvalidAction, match="open.*close"):
-        parse_v2_command(bad_grip)
+        parse_command(bad_grip)
 
 
-def test_draw_coord_ruler_and_v2_prompt_and_content():
+def test_draw_coord_ruler_and_prompt_and_content():
     img = np.zeros((512, 512, 3), dtype=np.uint8)
     ruled = draw_coord_ruler(img)
     assert ruled.shape == (512, 512, 3)
     assert ruled.dtype == np.uint8
     assert int(ruled.sum()) > 0
 
-    prompt = system_prompt_v2(
+    prompt = system_prompt(
         "put the bowl on the plate",
         enable_depth_tools=True,
         enable_zoom_crop=False,
@@ -125,23 +123,28 @@ def test_draw_coord_ruler_and_v2_prompt_and_content():
         "gripper_status": "open",
         "budget_left_pct": 90,
     }
-    blocks = build_v2_user_content(state, ["b64_a", "b64_w"], feedback=fb)
+    blocks = build_user_content(state, ["b64_a", "b64_w"], feedback=fb)
     assert len(blocks) == 5
     parsed_hdr = json.loads(blocks[0]["text"].split("\n\n")[0])
     assert parsed_hdr["feedback"]["outcome"] == "reached"
 
-    reply_blocks = build_v2_tool_reply_content(
+    reply_blocks = build_tool_reply_content(
         {"tool_result": "pixel_to_3d", "points": []}
     )
     assert len(reply_blocks) == 1
     assert reply_blocks[0]["type"] == "text"
 
 
-def test_infer_gripper_status():
+def test_infer_gripper_status_and_execute_command_none():
     assert infer_gripper_status(7.9, "open") == "open"
     assert infer_gripper_status(0.1, "close") == "closed_empty"
     assert infer_gripper_status(3.8, "close") == "holding_object"
     assert infer_gripper_status(7.8, "close") == "closed_empty"
+
+    res = execute_command(None, None, native_budget=100)
+    assert res["done"] is True
+    assert res["outcome"] == "parse"
+    assert res["reward"] == 0.0
 
 
 def test_length_penalized_success_reward():
@@ -222,7 +225,7 @@ def test_grpo_std_floor_prevents_all_success_explosion():
     assert math.isclose(float(dyn_adv[8][1]), float(adv_floored[8]), abs_tol=1e-5)
 
 
-def test_vlm_agent_loop_v2_mixed_query_error_and_action_turns():
+def test_vlm_agent_loop_mixed_query_error_and_action_turns():
     """End-to-end async loop check: Turn 0 (2 imgs) -> pixel_to_3d (text-only) -> format retry -> move_to -> success."""
 
     class _DummyTok:
@@ -372,10 +375,6 @@ def test_vlm_agent_loop_v2_mixed_query_error_and_action_turns():
     agent.tokenizer = agent._processor.tokenizer
     agent.session_proxy = _FakeProxy()
     agent._call_env_tool = _fake_call_env
-    agent._schema = {
-        "arm": ("x", "y", "z", "roll", "pitch", "yaw"),
-        "gripper": ("width",),
-    }
     agent._cameras = ("agentview", "wrist")
     agent._template_kwargs = {"enable_thinking": True, "reasoning_effort": "xhigh"}
     agent._response_budget = 80000
@@ -383,7 +382,6 @@ def test_vlm_agent_loop_v2_mixed_query_error_and_action_turns():
     agent._max_turn_new_tokens = 8192
     agent._tokens_per_image_estimate = 256
     agent._enable_milestone_verifier = False
-    agent._protocol_version = "embodied_v2"
     agent._enable_depth_tools = True
     agent._enable_zoom_crop = False
     agent._overlay_coord_ruler = True
@@ -428,7 +426,7 @@ def test_vlm_agent_loop_v2_mixed_query_error_and_action_turns():
     assert ef["gen_tokens"][-1] == float(total_gen)
 
 
-def test_assemble_multimodal_trajectory_v2_mixed_image_and_text_only_turns():
+def test_assemble_multimodal_trajectory_mixed_image_and_text_only_turns():
     """Verify real Qwen3.8 AutoProcessor + read-side assembly on 2-img -> text-only -> 2-img turns."""
     from pathlib import Path
 
@@ -464,10 +462,10 @@ def test_assemble_multimodal_trajectory_v2_mixed_image_and_text_only_turns():
 
     u0 = {
         "role": "user",
-        "content": build_v2_user_content(state, [img_a, img_b], budget_left_pct=100),
+        "content": build_user_content(state, [img_a, img_b], budget_left_pct=100),
     }
     t0 = proc.apply_chat_template(
-        [{"role": "system", "content": system_prompt_v2("pick up the bowl")}, u0],
+        [{"role": "system", "content": system_prompt("pick up the bowl")}, u0],
         tokenize=False,
         add_generation_prompt=True,
         **tkwargs,
@@ -480,7 +478,7 @@ def test_assemble_multimodal_trajectory_v2_mixed_image_and_text_only_turns():
 
     u1 = {
         "role": "user",
-        "content": build_v2_tool_reply_content(
+        "content": build_tool_reply_content(
             {
                 "tool_result": "pixel_to_3d",
                 "points": [{"pos_cm": {"x": 40.0, "y": 0.0, "z": 5.0}}],
@@ -496,7 +494,7 @@ def test_assemble_multimodal_trajectory_v2_mixed_image_and_text_only_turns():
 
     u2 = {
         "role": "user",
-        "content": build_v2_user_content(state, [img_a, img_b], feedback=fb),
+        "content": build_user_content(state, [img_a, img_b], feedback=fb),
     }
     _, d2 = render_incremental_user_delta(proc, u2, tkwargs)
     out2_txt = (

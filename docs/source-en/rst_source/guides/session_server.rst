@@ -303,7 +303,7 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
         - Serve multimodal turn images via content-addressed ``GET /media/<sha256>`` URLs (paired with ``rollout.sglang.mm_preprocess_cache_size_mb > 0`` and ``trust_mm_content_hashes: True`` for O(1) cross-turn preprocess cache hits through ``SGLangRouterWorker``).
       * - ``topk_log_probs``
         - ``0``
-        - When ``> 0``, request and record per-token top-K candidate log-probabilities from SGLang (used by PEAR score centering).
+        - When ``> 0``, request and record per-token top-K candidate log-probabilities from SGLang (used by score centering).
 
    Rollout-side payload disk spilling is controlled by ``rollout_buffer.persist_dir`` (default ``null``, keeping zero-disk-I/O in-memory payload queues) and ``rollout_buffer.persist_shared_fs`` (default ``True``: actors read spilled files directly; set ``False`` for node-local disks so rollout-side payload channel workers stream them on demand).
 

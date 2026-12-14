@@ -26,20 +26,14 @@ from omegaconf import DictConfig
 from rlinf.agents.embodied.env_tool_worker import EmbodiedEnvToolWorker
 from rlinf.agents.embodied.protocol import (
     DEFAULT_REASONING_EFFORT,
-    LIBERO_SCHEMA,
-    PROTOCOL_VERSIONS,
-    ROBODOJO_SCHEMA,
-    V2_QUERY_TOOLS,
+    LIBERO_CAMERAS,
+    QUERY_TOOLS,
     InvalidAction,
+    build_tool_reply_content,
     build_user_content,
-    build_v2_tool_reply_content,
-    build_v2_user_content,
-    cameras_for_schema,
     chat_template_kwargs,
-    parse_action,
-    parse_v2_command,
+    parse_command,
     system_prompt,
-    system_prompt_v2,
 )
 from rlinf.agents.tool_call.schema import ToolChannelRequest, ToolChannelResponse
 from rlinf.data.multimodal_episode import render_incremental_user_delta
@@ -98,8 +92,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
        without prior-turn re-tokenization), and the new turn's PNG camera
        images (or ``None`` for text-only query tool replies) to
        ``SessionServerWorker``.
-    3. Parses the returned action/tool command (PEAR v1 JSON or embodied v2
-       unified JSON tool-dispatch) and steps or queries the simulator.
+    3. Parses the returned JSON tool command and steps or queries the simulator.
     4. Always closes the simulator session in ``finally`` (including on
        ``GroupDiscarded`` or cancellation) and returns ``(None, close_fields,
        reward)`` so ``MultiAgentLoopWorker._run_session_server_group`` closes
@@ -107,10 +100,10 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
     """
 
     # Class-level defaults preserve compatibility with tests using __new__.
-    _protocol_version: str = "pear_v1"
-    _enable_depth_tools: bool = False
+    _cameras: tuple[str, ...] = LIBERO_CAMERAS
+    _enable_depth_tools: bool = True
     _enable_zoom_crop: bool = False
-    _overlay_coord_ruler: bool = False
+    _overlay_coord_ruler: bool = True
     _max_query_turns_per_action: int = 3
     _max_query_turns_per_episode: int = 16
     _max_format_errors_per_episode: int = 2
@@ -130,10 +123,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         self._model_path = str(model_cfg.model_path)
         self._trust_remote_code = bool(model_cfg.get("trust_remote_code", True))
         self._embodiment = str(model_cfg.get("embodiment", "libero")).lower()
-        self._schema = (
-            ROBODOJO_SCHEMA if self._embodiment == "robodojo" else LIBERO_SCHEMA
-        )
-        self._cameras = cameras_for_schema(self._schema)
+        self._cameras = LIBERO_CAMERAS
         self._reasoning_effort = str(
             model_cfg.get("reasoning_effort", DEFAULT_REASONING_EFFORT)
         )
@@ -176,18 +166,9 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         self._efficiency_budget_turns = int(
             embodied_cfg.get("efficiency_budget_turns", 64)
         )
-        self._protocol_version = str(
-            embodied_cfg.get("protocol_version", "pear_v1")
-        ).lower()
-        if self._protocol_version not in PROTOCOL_VERSIONS:
-            raise ValueError(
-                f"protocol_version must be one of {PROTOCOL_VERSIONS}, "
-                f"got {self._protocol_version!r}"
-            )
-        is_v2 = self._protocol_version == "embodied_v2"
-        self._enable_depth_tools = bool(embodied_cfg.get("enable_depth_tools", is_v2))
+        self._enable_depth_tools = bool(embodied_cfg.get("enable_depth_tools", True))
         self._enable_zoom_crop = bool(embodied_cfg.get("enable_zoom_crop", False))
-        self._overlay_coord_ruler = bool(embodied_cfg.get("overlay_coord_ruler", is_v2))
+        self._overlay_coord_ruler = bool(embodied_cfg.get("overlay_coord_ruler", True))
         self._max_query_turns_per_action = int(
             agentloop_cfg.get("max_query_turns_per_action", 3)
         )
@@ -289,31 +270,23 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         tool_reply_payload: Optional[dict[str, Any]] = None,
     ) -> str:
         processor = self._processor_or_load()
-        is_v2 = self._protocol_version == "embodied_v2"
-        if is_v2:
-            if tool_reply_payload is not None:
-                user_content = build_v2_tool_reply_content(
-                    tool_reply_payload, image_data
-                )
-            else:
-                assert state is not None and image_data is not None
-                user_content = build_v2_user_content(
-                    state,
-                    image_data,
-                    self._cameras,
-                    feedback=feedback,
-                    budget_left_pct=budget_left_pct,
-                )
-            sys_txt = system_prompt_v2(
-                instruction,
-                enable_depth_tools=self._enable_depth_tools,
-                enable_zoom_crop=self._enable_zoom_crop,
-                overlay_coord_ruler=self._overlay_coord_ruler,
-            )
+        if tool_reply_payload is not None:
+            user_content = build_tool_reply_content(tool_reply_payload, image_data)
         else:
             assert state is not None and image_data is not None
-            user_content = build_user_content(state, image_data, self._cameras)
-            sys_txt = system_prompt(instruction, self._schema)
+            user_content = build_user_content(
+                state,
+                image_data,
+                self._cameras,
+                feedback=feedback,
+                budget_left_pct=budget_left_pct,
+            )
+        sys_txt = system_prompt(
+            instruction,
+            enable_depth_tools=self._enable_depth_tools,
+            enable_zoom_crop=self._enable_zoom_crop,
+            overlay_coord_ruler=self._overlay_coord_ruler,
+        )
 
         user_msg = {"role": "user", "content": user_content}
         if turn_index == 0:
@@ -363,7 +336,6 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         episode_grasped = False
         episode_lifted = False
         stagnated = False
-        is_v2 = self._protocol_version == "embodied_v2"
         query_turns = 0
         consec_queries = 0
         format_errors = 0
@@ -480,89 +452,76 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                     else str(gen_resp.get("text") or "")
                 )
 
-                if not is_v2:
-                    try:
-                        action = parse_action(parsed_text, self._schema)
-                    except InvalidAction:
-                        format_errors += 1
+                try:
+                    cmd = parse_command(
+                        parsed_text,
+                        enable_depth_tools=self._enable_depth_tools,
+                        enable_zoom_crop=self._enable_zoom_crop,
+                        cameras=self._cameras,
+                    )
+                except InvalidAction as exc:
+                    format_errors += 1
+                    if format_errors > self._max_format_errors_per_episode:
                         is_end[turn_index] = True
                         invalid_action = True
                         reward = 0.0
                         break
-                    step_payload: dict[str, Any] = {"action": action}
-                else:
-                    try:
-                        cmd = parse_v2_command(
-                            parsed_text,
-                            enable_depth_tools=self._enable_depth_tools,
-                            enable_zoom_crop=self._enable_zoom_crop,
-                            cameras=self._cameras,
-                        )
-                    except InvalidAction as exc:
-                        format_errors += 1
-                        if format_errors > self._max_format_errors_per_episode:
-                            is_end[turn_index] = True
-                            invalid_action = True
-                            reward = 0.0
-                            break
-                        is_end[turn_index] = False
-                        turn_index += 1
+                    is_end[turn_index] = False
+                    turn_index += 1
+                    tool_reply_payload = {
+                        "error": "invalid_tool_call",
+                        "message": str(exc),
+                    }
+                    image_data = None
+                    feedback = None
+                    continue
+
+                if cmd["tool"] in QUERY_TOOLS:
+                    if (
+                        consec_queries >= self._max_query_turns_per_action
+                        or query_turns >= self._max_query_turns_per_episode
+                    ):
                         tool_reply_payload = {
-                            "error": "invalid_tool_call",
-                            "message": str(exc),
+                            "error": "query_limit_reached",
+                            "message": (
+                                "Execute a physical action (move_to, move_delta, "
+                                "or set_gripper) before querying again."
+                            ),
                         }
                         image_data = None
-                        feedback = None
-                        continue
-
-                    if cmd["tool"] in V2_QUERY_TOOLS:
-                        if (
-                            consec_queries >= self._max_query_turns_per_action
-                            or query_turns >= self._max_query_turns_per_episode
-                        ):
+                    else:
+                        inflight_step_task = asyncio.create_task(
+                            self._call_env_tool(
+                                env_session_id,
+                                "execute",
+                                {"query": cmd},
+                                route_key=env_route_key,
+                            )
+                        )
+                        q_resp = await asyncio.shield(inflight_step_task)
+                        inflight_step_task = None
+                        if not q_resp.success:
+                            raise GroupDiscarded(f"env_query_failed: {q_resp.result}")
+                        q_res = q_resp.result or {}
+                        if "error" in q_res:
                             tool_reply_payload = {
-                                "error": "query_limit_reached",
-                                "message": (
-                                    "Execute a physical action (move_to, move_delta, "
-                                    "or set_gripper) before querying again."
-                                ),
+                                "error": f"{cmd['tool']}_failed",
+                                "message": str(q_res["error"]),
                             }
                             image_data = None
                         else:
-                            inflight_step_task = asyncio.create_task(
-                                self._call_env_tool(
-                                    env_session_id,
-                                    "execute",
-                                    {"query": cmd},
-                                    route_key=env_route_key,
-                                )
-                            )
-                            q_resp = await asyncio.shield(inflight_step_task)
-                            inflight_step_task = None
-                            if not q_resp.success:
-                                raise GroupDiscarded(
-                                    f"env_query_failed: {q_resp.result}"
-                                )
-                            q_res = q_resp.result or {}
-                            if "error" in q_res:
-                                tool_reply_payload = {
-                                    "error": f"{cmd['tool']}_failed",
-                                    "message": str(q_res["error"]),
-                                }
-                                image_data = None
-                            else:
-                                tool_reply_payload = q_res["payload"]
-                                q_imgs = q_res.get("image_data")
-                                image_data = list(q_imgs) if q_imgs else None
-                            query_turns += 1
-                            consec_queries += 1
-                        is_end[turn_index] = False
-                        turn_index += 1
-                        feedback = None
-                        continue
+                            tool_reply_payload = q_res["payload"]
+                            q_imgs = q_res.get("image_data")
+                            image_data = list(q_imgs) if q_imgs else None
+                        query_turns += 1
+                        consec_queries += 1
+                    is_end[turn_index] = False
+                    turn_index += 1
+                    feedback = None
+                    continue
 
-                    consec_queries = 0
-                    step_payload = {"action": cmd}
+                consec_queries = 0
+                step_payload = {"action": cmd}
 
                 inflight_step_task = asyncio.create_task(
                     self._call_env_tool(
@@ -661,15 +620,10 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         close_fields: dict[str, Any] = {"kept_lens": kept_lens, "is_end": is_end}
         extra_fields_train: dict[str, list[float]] = {
             "episode_success": [1.0 if episode_success else 0.0] * num_turns,
+            "gen_tokens": [float(gen_tokens)] * num_turns,
+            "query_turns": [float(query_turns)] * num_turns,
+            "format_errors": [float(format_errors)] * num_turns,
         }
-        if is_v2 or self._length_penalty_alpha > 0.0:
-            extra_fields_train.update(
-                {
-                    "gen_tokens": [float(gen_tokens)] * num_turns,
-                    "query_turns": [float(query_turns)] * num_turns,
-                    "format_errors": [float(format_errors)] * num_turns,
-                }
-            )
         if self._enable_milestone_verifier:
             if invalid_action and not episode_success:
                 reward = 0.0

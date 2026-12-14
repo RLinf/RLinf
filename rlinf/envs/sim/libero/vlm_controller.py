@@ -12,12 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Relative LIBERO macro-action controller for a VLM policy.
+"""Closed-loop LIBERO macro-action controller for a VLM policy.
 
-One model action is a relative Cartesian/gripper command. The controller turns
-it into robosuite OSC steps and stops when the target is reached, the arm is
-blocked, the task ends, or the native-step budget expires. The motion law is
-PD offsets, OSC decoupling, and the Panda gripper command.
+Turns a validated tool command (``move_to``, ``move_delta``, or
+``set_gripper``) into robosuite OSC steps and stops when the target is
+reached, the arm is blocked, the task ends, or the native-step budget expires.
 """
 
 from __future__ import annotations
@@ -55,33 +54,13 @@ STALL_STEP_N = 6
 MAX_ACTION_STEP_N = 100
 
 
-def apply_deltas(
-    measured: dict[str, float], action: dict[str, dict[str, float]]
-) -> dict[str, float]:
-    """Add centimeter/radian deltas to the measured arm quantities."""
-    targets = dict(measured)
-    for name, change in action["arm"].items():
-        targets[name] = float(targets[name]) + float(change)
-    return targets
-
-
-def gripper_command(width_delta: float) -> float | None:
-    """Map a width delta to the fully-open, fully-closed, or hold target.
-
-    Positive opens (``+1``), negative closes (``-1``), and zero holds.
-    """
-    if float(width_delta) == 0.0:
-        return None
-    return float(np.sign(width_delta))
-
-
 def native_grip_direction(
     opening: float, opening_target: float | None, grip_rate: float = GRIP_RATE
 ) -> float:
     """Return the Panda command that walks the gripper opening toward its target.
 
-    The command is ``1`` while the opening is above the
-    target and ``-1`` while it is below. A zero command holds the gripper.
+    The command is ``1`` while the opening is above the target and ``-1`` while
+    it is below. A zero command holds the gripper.
     """
     if opening_target is None:
         return 0.0
@@ -249,33 +228,93 @@ def observe_state(env: Any) -> dict[str, dict[str, float]]:
 
 
 class MotionController:
-    """Closed-loop OSC execution of one relative VLM action."""
+    """Closed-loop OSC execution of one embodied motion tool command.
+
+    Supports:
+    - ``move_to``: absolute robot-base target coordinates (cm) & optional angles (rad)
+    - ``move_delta``: relative Cartesian displacement (cm) & base-frame incremental
+      rotation matrix multiplication (avoiding Euler-angle gimbal coupling)
+    - ``set_gripper``: explicit discrete ``"open"`` / ``"close"`` holding arm pose
+    """
+
+    WORKSPACE_LIMITS_CM: tuple[tuple[float, float], ...] = (
+        (-10.0, 105.0),
+        (-65.0, 65.0),
+        (-20.0, 95.0),
+    )
 
     def __init__(
-        self, scene: Any, observation: dict[str, np.ndarray], action: dict[str, Any]
+        self, scene: Any, observation: dict[str, np.ndarray], cmd: dict[str, Any]
     ) -> None:
         import robosuite.utils.transform_utils as transform
 
         self.scene = scene
         self.gripper = scene.robots[0].gripper
-        targets = measure_quantities(scene, observation)
-        for quantity, change in action["arm"].items():
-            targets[quantity] += float(change)
+        measured = measure_quantities(scene, observation)
         base_pos, base_rot = _base(scene)
-        self.pos_target = base_pos + base_rot @ (
-            np.array([targets["x"], targets["y"], targets["z"]]) / 100.0
+        tool_pos, tool_quat, _ = _tool(observation)
+        curr_rot_base = base_rot.T @ transform.quat2mat(tool_quat)
+
+        tool = str(cmd["tool"])
+        target_pos_cm = np.array(
+            [measured["x"], measured["y"], measured["z"]], dtype=np.float64
         )
-        self.quat_target = transform.mat2quat(
-            base_rot
-            @ rpy_to_matrix(
-                np.array([targets["roll"], targets["pitch"], targets["yaw"]])
-            )
-        )
-        self.opening_target = gripper_command(action["gripper"]["width"])
+        target_rot_base = curr_rot_base.copy()
+        opening_target: float | None = None
+
+        if tool == "move_to":
+            for idx, axis in enumerate(("x", "y", "z")):
+                if cmd.get(axis) is not None:
+                    target_pos_cm[idx] = float(cmd[axis])
+            if any(cmd.get(a) is not None for a in ("roll", "pitch", "yaw")):
+                rpy = np.array(
+                    [
+                        float(cmd["roll"])
+                        if cmd.get("roll") is not None
+                        else measured["roll"],
+                        float(cmd["pitch"])
+                        if cmd.get("pitch") is not None
+                        else measured["pitch"],
+                        float(cmd["yaw"])
+                        if cmd.get("yaw") is not None
+                        else measured["yaw"],
+                    ],
+                    dtype=np.float64,
+                )
+                target_rot_base = rpy_to_matrix(rpy)
+        elif tool == "move_delta":
+            dx = float(cmd.get("dx", 0.0) or 0.0)
+            dy = float(cmd.get("dy", 0.0) or 0.0)
+            dz = float(cmd.get("dz", 0.0) or 0.0)
+            target_pos_cm = target_pos_cm + np.array([dx, dy, dz], dtype=np.float64)
+            droll = float(cmd.get("droll", 0.0) or 0.0)
+            dpitch = float(cmd.get("dpitch", 0.0) or 0.0)
+            dyaw = float(cmd.get("dyaw", 0.0) or 0.0)
+            if abs(droll) > 1e-9 or abs(dpitch) > 1e-9 or abs(dyaw) > 1e-9:
+                target_rot_base = (
+                    rpy_to_matrix(np.array([droll, dpitch, dyaw])) @ curr_rot_base
+                )
+        elif tool == "set_gripper":
+            gstate = str(cmd["state"]).strip().lower()
+            if gstate == "open":
+                opening_target = 1.0
+            elif gstate == "close":
+                opening_target = -1.0
+            else:
+                raise ValueError(f"Unsupported gripper state: {gstate!r}")
+        else:
+            raise ValueError(f"Unsupported motion tool: {tool!r}")
+
+        for idx, (lo, hi) in enumerate(self.WORKSPACE_LIMITS_CM):
+            target_pos_cm[idx] = float(np.clip(target_pos_cm[idx], lo, hi))
+
+        self.pos_target = base_pos + base_rot @ (target_pos_cm / 100.0)
+        self.quat_target = transform.mat2quat(base_rot @ target_rot_base)
+        self.opening_target = opening_target
         self.width_target = (
             None
-            if self.opening_target is None
-            else GRIP_SPAN_CM * (self.opening_target + 1.0) / 2.0
+            if opening_target is None
+            else GRIP_SPAN_CM * (opening_target + 1.0) / 2.0
         )
         self.observation = observation
         self.pos, self.quat, self.gap = _tool(observation)
@@ -422,146 +461,6 @@ class MotionController:
         return outcome
 
 
-def execute_action(
-    env: Any,
-    action: dict[str, dict[str, float]] | None,
-    *,
-    native_budget: int,
-) -> dict[str, Any]:
-    """Execute one macro action inside the simulator process."""
-    if action is None:
-        return {
-            "observation": None,
-            "reward": 0.0,
-            "success": False,
-            "done": True,
-            "outcome": "parse",
-            "native_steps": 0,
-            "native_actions": [],
-        }
-    scene = _robosuite_env(env)
-    observation = scene._get_observations()
-    if int(native_budget) <= 0:
-        return {
-            "observation": observation,
-            "reward": 0.0,
-            "success": False,
-            "done": True,
-            "outcome": "budget",
-            "native_steps": 0,
-            "native_actions": [],
-            "state": observe_state(env),
-        }
-    controller = MotionController(scene, observation, action)
-    observation, actions, rewards, done, outcome = controller.move(int(native_budget))
-    success = bool(done) and sum(rewards) > 0.0
-    return {
-        "observation": observation,
-        "reward": 1.0 if success else 0.0,
-        "success": success,
-        "done": done,
-        "outcome": outcome,
-        "native_steps": len(actions),
-        "native_actions": actions,
-        "state": _round_state(measure_quantities(scene, observation)),
-    }
-
-
-class MotionControllerV2(MotionController):
-    """Closed-loop OSC execution of one embodied v2 tool command.
-
-    Supports:
-    - ``move_to``: absolute robot-base target coordinates (cm) & optional angles (rad)
-    - ``move_delta``: relative Cartesian displacement (cm) & base-frame incremental
-      rotation matrix multiplication (avoiding Euler-angle gimbal coupling)
-    - ``set_gripper``: explicit discrete ``"open"`` / ``"close"`` holding arm pose
-    """
-
-    WORKSPACE_LIMITS_CM: tuple[tuple[float, float], ...] = (
-        (-10.0, 105.0),
-        (-65.0, 65.0),
-        (-20.0, 95.0),
-    )
-
-    def __init__(
-        self, scene: Any, observation: dict[str, np.ndarray], cmd: dict[str, Any]
-    ) -> None:
-        import robosuite.utils.transform_utils as transform
-
-        self.scene = scene
-        self.gripper = scene.robots[0].gripper
-        measured = measure_quantities(scene, observation)
-        base_pos, base_rot = _base(scene)
-        tool_pos, tool_quat, _ = _tool(observation)
-        curr_rot_base = base_rot.T @ transform.quat2mat(tool_quat)
-
-        tool = str(cmd["tool"])
-        target_pos_cm = np.array(
-            [measured["x"], measured["y"], measured["z"]], dtype=np.float64
-        )
-        target_rot_base = curr_rot_base.copy()
-        opening_target: float | None = None
-
-        if tool == "move_to":
-            for idx, axis in enumerate(("x", "y", "z")):
-                if cmd.get(axis) is not None:
-                    target_pos_cm[idx] = float(cmd[axis])
-            if any(cmd.get(a) is not None for a in ("roll", "pitch", "yaw")):
-                rpy = np.array(
-                    [
-                        float(cmd["roll"])
-                        if cmd.get("roll") is not None
-                        else measured["roll"],
-                        float(cmd["pitch"])
-                        if cmd.get("pitch") is not None
-                        else measured["pitch"],
-                        float(cmd["yaw"])
-                        if cmd.get("yaw") is not None
-                        else measured["yaw"],
-                    ],
-                    dtype=np.float64,
-                )
-                target_rot_base = rpy_to_matrix(rpy)
-        elif tool == "move_delta":
-            dx = float(cmd.get("dx", 0.0) or 0.0)
-            dy = float(cmd.get("dy", 0.0) or 0.0)
-            dz = float(cmd.get("dz", 0.0) or 0.0)
-            target_pos_cm = target_pos_cm + np.array([dx, dy, dz], dtype=np.float64)
-            droll = float(cmd.get("droll", 0.0) or 0.0)
-            dpitch = float(cmd.get("dpitch", 0.0) or 0.0)
-            dyaw = float(cmd.get("dyaw", 0.0) or 0.0)
-            if abs(droll) > 1e-9 or abs(dpitch) > 1e-9 or abs(dyaw) > 1e-9:
-                target_rot_base = (
-                    rpy_to_matrix(np.array([droll, dpitch, dyaw])) @ curr_rot_base
-                )
-        elif tool == "set_gripper":
-            gstate = str(cmd["state"]).strip().lower()
-            if gstate == "open":
-                opening_target = 1.0
-            elif gstate == "close":
-                opening_target = -1.0
-            else:
-                raise ValueError(f"Unsupported gripper state: {gstate!r}")
-        else:
-            raise ValueError(f"Unsupported embodied v2 motion tool: {tool!r}")
-
-        for idx, (lo, hi) in enumerate(self.WORKSPACE_LIMITS_CM):
-            target_pos_cm[idx] = float(np.clip(target_pos_cm[idx], lo, hi))
-
-        self.pos_target = base_pos + base_rot @ (target_pos_cm / 100.0)
-        self.quat_target = transform.mat2quat(base_rot @ target_rot_base)
-        self.opening_target = opening_target
-        self.width_target = (
-            None
-            if opening_target is None
-            else GRIP_SPAN_CM * (opening_target + 1.0) / 2.0
-        )
-        self.observation = observation
-        self.pos, self.quat, self.gap = _tool(observation)
-        self.vel, self.ang_vel = self._velocity()
-        self.progress = ActionProgress()
-
-
 def infer_gripper_status(width_cm: float, last_gripper_cmd: str) -> str:
     """Infer proprioceptive gripper holding status without simulator oracle."""
     if str(last_gripper_cmd).lower() == "close":
@@ -571,14 +470,14 @@ def infer_gripper_status(width_cm: float, last_gripper_cmd: str) -> str:
     return "open"
 
 
-def execute_v2_command(
+def execute_command(
     env: Any,
     cmd: dict[str, Any] | None,
     *,
     native_budget: int,
     last_gripper_cmd: str = "open",
 ) -> dict[str, Any]:
-    """Execute one embodied v2 motion command and return structured feedback."""
+    """Execute one motion command inside the simulator and return structured feedback."""
     if cmd is None:
         return {
             "observation": None,
@@ -611,7 +510,7 @@ def execute_v2_command(
                 ),
             },
         }
-    controller = MotionControllerV2(scene, observation, cmd)
+    controller = MotionController(scene, observation, cmd)
     observation, actions, rewards, done, outcome = controller.move(int(native_budget))
     success = bool(done) and sum(rewards) > 0.0
     curr_state = _round_state(measure_quantities(scene, observation))
