@@ -56,6 +56,7 @@ class BasePolicy(ABC):
         - iql_forward
         - predict_value_batch
         - prepare_dagger_sft_batch
+        - prepare_for_inference
         - prepare_nft_reference_model
 
     Per-env I/O for heterogeneous runs:
@@ -118,6 +119,10 @@ class BasePolicy(ABC):
         raise NotImplementedError(
             f"{self.__class__.__name__} does not support DAgger SFT training."
         )
+
+    def prepare_for_inference(self, device: Any) -> None:
+        """Prepare the policy instance on ``device`` before rollout inference."""
+        del device
 
     def prepare_nft_reference_model(self) -> None:
         """Release state unused by NFT forward on a cached reference model."""

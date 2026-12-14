@@ -3765,6 +3765,7 @@ def test_embodied_eval_runner_stops_decoupled_evaluation_service():
     def _make_runner(env_error: Exception | None = None):
         runner = object.__new__(EmbodiedEvalRunner)
         runner.cfg = OmegaConf.create({"runner": {"enable_decoupled_mode": True}})
+        runner.session_server = None
         runner.env_channel = Mock()
         runner.rollout_channel = Mock()
         runner.logger = Mock()
@@ -4327,6 +4328,7 @@ def test_decoupled_gather_returns_a_partial_batch_at_the_deadline():
 def test_env_uses_mode_qualified_decoupled_response_tag():
     env = object.__new__(EnvWorker)
     env.cfg = SimpleNamespace(rollout=SimpleNamespace(group_name="RolloutGroup"))
+    env._session_proxy = None
     env.env_decoupled_mode = True
     env.train_batch_size = 32
     env._supplied_actions = {}
@@ -4363,6 +4365,7 @@ def test_async_env_worker_stop_cancels_pending_action_receive():
         worker._prefetched_train_bootstrap = None
         worker._trajectory_step = 0
         worker.cfg = SimpleNamespace(rollout=SimpleNamespace(group_name="RolloutGroup"))
+        worker.rollout_group_name = worker.cfg.rollout.group_name
         worker.env_decoupled_mode = True
         worker.train_batch_size = 4
         worker._supplied_actions = {}
@@ -4399,6 +4402,7 @@ def test_env_evaluate_uses_async_channel_receive():
     env._accelerator_type = AcceleratorType.NO_ACCEL
     env._timer_metrics = {}
     env.cfg = SimpleNamespace(rollout=SimpleNamespace(group_name="RolloutGroup"))
+    env._session_proxy = None
     env.env_decoupled_mode = True
     env.eval_rollout_epoch = 1
     env.stage_num = 1
@@ -4493,6 +4497,7 @@ def test_smooth_intervention_requires_online_lerobot_dagger():
 def test_env_runs_its_own_actions_after_intervention_continues():
     env = object.__new__(EnvWorker)
     env.cfg = OmegaConf.create({"rollout": {"group_name": "rollout"}})
+    env.rollout_group_name = env.cfg.rollout.group_name
     env._trajectory_step = 0
     env._rank = 0
     env.train_num_envs_per_stage = 1
@@ -5405,6 +5410,7 @@ def test_decoupled_final_completion_sends_final_on_step_route():
     env.env_decoupled_mode = True
     env.collect_final_values = False
     env.cfg = OmegaConf.create({"rollout": {"group_name": "RolloutGroup"}})
+    env.rollout_group_name = env.cfg.rollout.group_name
     env.train_batch_size = 1
     env._policy_input_split_fn = None
     env._supplied_actions = {}
@@ -6388,6 +6394,7 @@ def test_env_receives_actions_and_feedback_in_both_modes(
 
     env = object.__new__(EnvWorker)
     env.cfg = SimpleNamespace(rollout=SimpleNamespace(group_name="RolloutGroup"))
+    env.rollout_group_name = env.cfg.rollout.group_name
     env.env_decoupled_mode = decoupled
     env.train_batch_size = 4
     env.eval_batch_size = 8

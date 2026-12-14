@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import os
 import warnings
 from typing import ContextManager, Optional, Union
@@ -21,6 +22,7 @@ import torch.nn as nn
 from omegaconf import DictConfig
 from torch.distributed.fsdp.sharded_grad_scaler import ShardedGradScaler
 from torch.distributed.tensor import DTensor
+from torch.multiprocessing.reductions import reduce_tensor
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 from transformers import AutoConfig, AutoModelForCausalLM
@@ -34,7 +36,11 @@ except ImportError:
     except ImportError:
         AutoModelForVision2Seq = None
 
-from rlinf.config import SupportedModel, torch_dtype_from_precision
+from rlinf.config import (
+    SupportedModel,
+    torch_dtype_from_precision,
+    validate_gradient_checkpointing_ratio,
+)
 from rlinf.hybrid_engines.fsdp import (
     FSDP,
     FSDPModule,
@@ -309,24 +315,7 @@ class FSDPModelManager:
         module = self.model_provider_func()
 
         # Enable gradient checkpointing if configured
-        if self._cfg.fsdp_config.get("gradient_checkpointing", False):
-            use_reentrant = self._cfg.fsdp_config.get(
-                "gradient_checkpointing_use_reentrant", True
-            )
-            self._logger.info(
-                f"[FSDP] Enabling gradient checkpointing with use_reentrant={use_reentrant}"
-            )
-            if use_reentrant:
-                # use_reentrant=True is the default for HuggingFace models.
-                # We pass no arguments to stay compatible with openpi's
-                # PI0Pytorch.gradient_checkpointing_enable, which takes none.
-                module.gradient_checkpointing_enable()
-            else:
-                module.gradient_checkpointing_enable(
-                    gradient_checkpointing_kwargs={"use_reentrant": use_reentrant}
-                )
-        else:
-            self._logger.info("[FSDP] Gradient checkpointing is disabled")
+        self._configure_gradient_checkpointing(module)
 
         # here record the original trainable parameters' names before FSDP wrapping
         # persist buffers' names are also recorded, which will be used for weight syncing.
@@ -360,6 +349,87 @@ class FSDPModelManager:
             self._cfg.fsdp_config.grad_scaler.get("enabled", False), **kwargs
         )
 
+    def _configure_gradient_checkpointing(self, module: nn.Module) -> None:
+        """Enable full or selective per-layer gradient checkpointing on ``module``."""
+        if not self._cfg.fsdp_config.get("gradient_checkpointing", False):
+            self._logger.info("[FSDP] Gradient checkpointing is disabled")
+            return
+
+        use_reentrant = self._cfg.fsdp_config.get(
+            "gradient_checkpointing_use_reentrant", True
+        )
+        ckpt_ratio = validate_gradient_checkpointing_ratio(
+            self._cfg.fsdp_config.get("gradient_checkpointing_ratio", 1.0)
+        )
+        self._logger.info(
+            f"[FSDP] Enabling gradient checkpointing with use_reentrant={use_reentrant}, "
+            f"ratio={ckpt_ratio}"
+        )
+        if use_reentrant:
+            # use_reentrant=True is the default for HuggingFace models.
+            # We pass no arguments to stay compatible with openpi's
+            # PI0Pytorch.gradient_checkpointing_enable, which takes none.
+            module.gradient_checkpointing_enable()
+        else:
+            module.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": use_reentrant}
+            )
+        if ckpt_ratio < 1.0:
+            num_ckpt, total_layers = self._apply_selective_gradient_checkpointing(
+                module, ckpt_ratio
+            )
+            if total_layers == 0:
+                self._logger.warning(
+                    "[FSDP] Selective gradient checkpointing requires enabled "
+                    "per-layer GradientCheckpointingLayer modules (transformers >= 4.52); "
+                    f"found 0 (ratio={ckpt_ratio}), retaining full gradient checkpointing."
+                )
+            else:
+                self._logger.info(
+                    f"[FSDP] Selective gradient checkpointing applied: "
+                    f"{num_ckpt}/{total_layers} layers checkpointed (ratio={ckpt_ratio})"
+                )
+
+    @staticmethod
+    def _apply_selective_gradient_checkpointing(
+        module: nn.Module, ratio: float
+    ) -> tuple[int, int]:
+        """Keep gradient checkpointing enabled on a uniform ``ratio`` of enabled layers.
+
+        Must be called after ``module.gradient_checkpointing_enable(...)``.
+        Only narrows already-enabled HuggingFace ``GradientCheckpointingLayer``
+        submodules (never flips ``False -> True`` on skipped submodules and never
+        disables whole-backbone flags on models without per-layer classes).
+        On multi-tower VLMs where both vision and language blocks inherit
+        ``GradientCheckpointingLayer``, the unified ratio applies across all
+        enabled layers in module traversal order.
+        """
+        try:
+            from transformers.modeling_layers import GradientCheckpointingLayer
+        except ImportError:
+            return 0, 0
+
+        layers = [
+            m
+            for m in module.modules()
+            if isinstance(m, GradientCheckpointingLayer)
+            and getattr(m, "gradient_checkpointing", None) is True
+        ]
+        total = len(layers)
+        if total == 0:
+            return 0, 0
+
+        target = max(1, min(total, int(total * ratio + 0.5)))
+        num_ckpt = 0
+        for idx, layer in enumerate(layers):
+            keep_ckpt = math.ceil((idx + 1) * target / total - 1e-9) > math.ceil(
+                idx * target / total - 1e-9
+            )
+            layer.gradient_checkpointing = keep_ckpt
+            if keep_ckpt:
+                num_ckpt += 1
+        return num_ckpt, total
+
     def get_model_state_dict(self, cpu_offload: bool, full_state_dict: bool) -> dict:
         """
         Get the model state dict according to the specified options.
@@ -379,7 +449,7 @@ class FSDPModelManager:
 
     def load_model_with_state_dict(
         self,
-        state_dict: dict,
+        state_dict: dict[str, torch.Tensor | DTensor],
         cpu_offload: bool,
         full_state_dict: bool,
     ) -> None:
@@ -879,6 +949,59 @@ class FSDPModelManager:
         return self._strategy.before_micro_batch(
             model=model, is_last_micro_batch=is_last_micro_batch
         )
+
+    def send_hf_weights(
+        self,
+        state_dict: dict,
+        dst_group_name: str,
+        dst_ranks: list[tuple[int, int]],
+        *,
+        use_cuda_ipc: bool = False,
+        dtype: torch.dtype | None = None,
+        cpu_offload: bool = False,
+        version: int | None = None,
+        rename_vlm_keys: bool = False,
+    ) -> None:
+        """Gather full parameter tensors and send buckets to rollout receivers.
+
+        All FSDP ranks participate, including ranks with no send targets.
+        The first bucket carries its count and an optional policy version.
+        """
+        has_visual = rename_vlm_keys and any("visual." in name for name in state_dict)
+        buckets = self.divide_model_to_bucket(state_dict, has_visual)
+        if not buckets:
+            raise ValueError("Server weight synchronization requires nonempty state")
+        if use_cuda_ipc and cpu_offload:
+            raise ValueError("CUDA IPC weight synchronization requires GPU tensors")
+        handles = []
+        for index, bucket in enumerate(buckets):
+            buffer = {}
+            for name, tensor in bucket.items():
+                if isinstance(tensor, DTensor):
+                    tensor = tensor.full_tensor()
+                if not dst_ranks:
+                    continue
+                if dtype is not None and tensor.is_floating_point():
+                    tensor = tensor.to(dtype)
+                if cpu_offload:
+                    tensor = tensor.cpu()
+                buffer[name] = reduce_tensor(tensor) if use_cuda_ipc else tensor
+            if not dst_ranks:
+                continue
+            if index == 0:
+                buffer["bucket_length"] = torch.tensor(
+                    [len(buckets)], device="cpu" if cpu_offload else self.device
+                )
+                if version is not None:
+                    buffer["weight_version"] = int(version)
+            for handle in handles:
+                handle.wait()
+            handles = [
+                self.send(buffer, dst_group_name, list(rank), async_op=True)
+                for rank in dst_ranks
+            ]
+        for handle in handles:
+            handle.wait()
 
     def divide_model_to_bucket(self, state_dict, agent_and_has_visual=False):
         bucket_capacity = self.bucket_capacity
