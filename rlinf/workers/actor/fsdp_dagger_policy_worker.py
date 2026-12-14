@@ -39,8 +39,6 @@ from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 
 
 class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
-    _make_lerobot_dataset = RollingLeRobotDataset
-
     def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
         self.replay_buffer = None
@@ -78,7 +76,10 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             raise ValueError(
                 "algorithm.dagger.online_lerobot.lerobot_num_workers must be non-negative."
             )
-        self.dataset = self._make_lerobot_dataset(
+        build_dataset = getattr(
+            self.model, "build_dagger_dataset", RollingLeRobotDataset
+        )
+        self.dataset = build_dataset(
             root_dir=self.cfg.algorithm.dagger.online_lerobot.data_path,
             chunk_size=self.cfg.actor.model.num_action_chunks,
             min_frames=online_lerobot_cfg.get("min_frames", 1),
@@ -114,6 +115,10 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                 shard_id = int(child.name.removeprefix("id_"))
             except ValueError:
                 continue
+            # An unfinished archive still occupies its directory.
+            self._next_lerobot_archive_id = max(
+                self._next_lerobot_archive_id, shard_id + 1
+            )
             shard_info = self.dataset.archived_shard_info(child)
             if shard_info is None:
                 self.log_info(f"Skipping invalid LeRobot resume shard: {child}")
@@ -245,6 +250,11 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
 
     def init_worker(self):
         super().setup_model_and_optimizer()
+        sync_name = getattr(self.model, "rollout_sync_param_name", None)
+        if sync_name is not None:
+            self.param_names_need_sync = [
+                sync_name(name) for name in self.param_names_need_sync
+            ]
         self.setup_dagger_components()
         if self.cfg.actor.get("enable_offload", False):
             self.offload_param_and_grad()
@@ -256,6 +266,10 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         """Initialize DAgger-specific replay buffer state."""
         seed = self.cfg.actor.get("seed", 1234)
         if not self.enable_online_lerobot:
+            if getattr(self.model, "requires_online_lerobot", False):
+                raise ValueError(
+                    f"{type(self.model).__name__} requires algorithm.dagger.online_lerobot.enabled=True."
+                )
             auto_save_path = self.cfg.algorithm.replay_buffer.get(
                 "auto_save_path", None
             )
@@ -382,20 +396,18 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         """
         if not ep_frames:
             return
+        # A checkpoint must not rotate the archive while a frame batch is appended.
         with self._pending_archive_lock:
             archive_path = self._current_archive_path()
-        self.dataset.append_episode_to_memory(archive_path, ep_frames)
-        should_archive = False
-        with self._pending_archive_lock:
+            self.dataset.append_episode_to_memory(archive_path, ep_frames)
             self._pending_archive_episodes.append(ep_frames)
             self._next_lerobot_archive_id += 1
             finalize_interval = OmegaConf.select(
                 self.cfg, "algorithm.dagger.online_lerobot.finalize_interval", default=8
             )
-            if finalize_interval > 0 and len(self._pending_archive_episodes) >= int(
-                finalize_interval
-            ):
-                should_archive = True
+            should_archive = finalize_interval > 0 and len(
+                self._pending_archive_episodes
+            ) >= int(finalize_interval)
         if should_archive:
             self._archive_pending_lerobot_episodes()
 
@@ -555,21 +567,37 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         return {"dagger/actor_loss": np.mean(gbs_actor_loss), **optimizer_metrics}
 
     def _stage_lerobot_batch(self, batch):
+        stage = getattr(self.model, "stage_lerobot_sft_batch", None)
+        if stage is not None and not self.enable_drq:
+            return stage(batch, self.device)
         batch = put_tensor_device(batch, device=self.device)
         if self.enable_drq:
             drq.apply_drq(batch["curr_obs"], pad=4)
         return batch
 
     def _step_lerobot_optimizer(self) -> dict:
-        actor_grad_norm = self.model.clip_grad_norm_(
-            max_norm=self.cfg.actor.optim.clip_grad
-        )
-        self.optimizer.step()
-        self.lr_scheduler.step()
+        on_step = getattr(self.model, "on_dagger_optimizer_step", None)
+        if on_step is None:
+            grad_norm = self.model.clip_grad_norm_(
+                max_norm=self.cfg.actor.optim.clip_grad
+            )
+            self.optimizer.step()
+            self.lr_scheduler.step()
+            return {
+                "actor/lr": self.optimizer.param_groups[0]["lr"],
+                "actor/grad_norm": grad_norm,
+            }
 
+        grad_norm, _ = self.optimizer_step()
+        successful = bool(torch.isfinite(torch.as_tensor(grad_norm)))
+        if successful:
+            self.lr_scheduler.step()
+            on_step(self.lr_scheduler.last_epoch)
+        self.optimizer.zero_grad(set_to_none=True)
         return {
+            "dagger/update_skipped": float(not successful),
             "actor/lr": self.optimizer.param_groups[0]["lr"],
-            "actor/grad_norm": actor_grad_norm,
+            "actor/grad_norm": grad_norm,
         }
 
     def process_train_metrics(self, metrics):
@@ -724,3 +752,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                 load_base_path, f"dagger_components/replay_buffer/rank_{self._rank}"
             )
             self.replay_buffer.load_checkpoint(buffer_load_path)
+        elif hasattr(self.model, "on_dagger_optimizer_step"):
+            self.update_step = max(0, int(self.lr_scheduler.last_epoch))
+            self.optimizer_steps = self.update_step
+            self.model.on_dagger_optimizer_step(self.update_step, restored=True)

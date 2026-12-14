@@ -1735,6 +1735,7 @@ class _LifecycleWorker:
     """Worker-group stub for a zero-step runner lifecycle."""
 
     def set_global_step(self, global_step: int) -> _Handle:
+        self.global_step = global_step
         return _Handle()
 
     def interact(self, **kwargs) -> _Handle:
@@ -1821,10 +1822,11 @@ def test_blocking_weight_sync_allows_bucket_syncer() -> None:
     )
 
 
-def test_async_embodied_runner_startup_sync_is_blocking() -> None:
+@pytest.mark.parametrize("start_step", [0, 23])
+def test_async_embodied_runner_startup_sync_is_blocking(start_step) -> None:
     runner = object.__new__(AsyncEmbodiedRunner)
-    runner.global_step = 0
-    runner.max_steps = 0
+    runner.global_step = start_step
+    runner.max_steps = start_step
     runner.actor = _LifecycleWorker()
     runner.rollout = _LifecycleWorker()
     runner.env = _LifecycleWorker()
@@ -1837,11 +1839,17 @@ def test_async_embodied_runner_startup_sync_is_blocking() -> None:
     runner.rollout_metric_channel = None
     runner.update_rollout_weights = MagicMock()
     runner.drain_pending_rollout_weight_sync = MagicMock()
+    runner.session_server = None
+    runner.metric_logger = MagicMock()
+    runner._log_stopped = True
 
     runner.run()
 
     runner.update_rollout_weights.assert_called_once_with()
     runner.drain_pending_rollout_weight_sync.assert_called_once_with()
+    runner.metric_logger.finish.assert_called_once_with()
+    if start_step:
+        assert runner.actor.global_step == start_step
 
 
 def test_rollout_request_completes_only_after_weights_are_applied() -> None:

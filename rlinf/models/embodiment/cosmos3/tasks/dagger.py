@@ -38,6 +38,7 @@ from rlinf.models.embodiment.cosmos3.transforms import (
     as_uint8_bhwc,
     resize_camera_frames,
 )
+from rlinf.models.embodiment.cosmos3.weight_mapping import strip_wrapper_prefixes
 from rlinf.utils.logging import get_logger
 from rlinf.utils.nested_dict_process import put_tensor_device
 
@@ -46,6 +47,10 @@ logger = get_logger()
 
 class Cosmos3DAgger(Cosmos3EnvIO, Cosmos3ActionModel):
     """Train the native Cosmos3 policy on expert-labeled LeRobot windows."""
+
+    requires_online_lerobot = True
+    # The native state dict omits activation-checkpoint wrapper prefixes.
+    rollout_sync_param_name = staticmethod(strip_wrapper_prefixes)
 
     def forward(
         self, forward_type: ForwardType = ForwardType.SFT, **kwargs: Any
@@ -457,6 +462,15 @@ class Cosmos3RollingLeRobotDataset(RollingLeRobotDataset):
         if self.require_full_window and self._valid_physical_indices is None:
             self._valid_physical_indices = []
             self._valid_physical_set = set()
+
+    def archived_shard_info(self, path):
+        """Count usable window starts when choosing shards for resume."""
+        info = super().archived_shard_info(path)
+        if info is not None and self.require_full_window:
+            info["num_frames"] = max(
+                0, info["num_frames"] - self._vision_horizon * info["num_episodes"]
+            )
+        return info
 
     def _new_in_memory_store(self) -> InMemoryArrowStore:
         if not self._vision_horizon and not self._keep_uint8_images:

@@ -4535,6 +4535,40 @@ def test_phyai_gateway_auto_launch_config_validation(phyai_example_cfg):
     validate_embodied_cfg(phyai_example_cfg)
 
 
+def test_dagger_worker_uses_model_training_window_and_default_chunk(tmp_path):
+    from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
+    from rlinf.models.embodiment.cosmos3.tasks.dagger import Cosmos3DAgger
+    from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (
+        AsyncEmbodiedDAGGERFSDPPolicy,
+    )
+
+    worker = object.__new__(AsyncEmbodiedDAGGERFSDPPolicy)
+    worker.cfg = OmegaConf.create(
+        {
+            "actor": {"model": {"num_action_chunks": 10, "num_frames": 17}},
+            "algorithm": {"dagger": {"online_lerobot": {"data_path": str(tmp_path)}}},
+        }
+    )
+    worker._rank = 0
+    worker._logger = logging.getLogger(__name__)
+    worker._stacklevel = 1
+    worker.enable_online_lerobot = True
+    worker.model = torch.nn.Linear(1, 1)
+    worker.setup_dagger_components()
+    assert type(worker.dataset) is RollingLeRobotDataset
+    assert worker.dataset.chunk_size == 10
+
+    worker.model = Cosmos3DAgger(worker.model, model_cfg=worker.cfg.actor.model)
+    worker.setup_dagger_components()
+    assert worker.dataset.chunk_size == 16
+    assert worker.dataset.require_full_window
+    assert worker.cfg.actor.model.num_action_chunks == 10
+
+    worker.enable_online_lerobot = False
+    with pytest.raises(ValueError, match="online_lerobot.enabled"):
+        worker.setup_dagger_components()
+
+
 def test_cosmos3_dagger_joint_policy_round_trip(monkeypatch):
     """Exercise the installed Cosmos action APIs without loading model weights."""
     pytest.importorskip("cosmos_framework")
