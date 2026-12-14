@@ -29,12 +29,12 @@ RMBench 评测
 
       :doc:`RMBench 训练 <../../examples/embodied/rmbench>`
 
-**前置条件：** :doc:`环境安装 </rst_source/start/installation>` · 1 张 NVIDIA GPU（≥ 24 GB 显存）及用于编译 CuRobo 的 CUDA Toolkit，并备好 :doc:`RMBench 训练 <../../examples/embodied/rmbench>` 中的 ``.venv`` 环境、RMBench 仓库、SFT checkpoint 与 ``norm_stats.json``。
+**前置条件：** :doc:`环境安装 </rst_source/start/installation>` · 1 张 NVIDIA GPU（≥ 24 GB 显存）及用于编译 CuRobo 的 CUDA Toolkit，并备好 :doc:`RMBench 训练 <../../examples/embodied/rmbench>` 中的 ``rlinf-cli``、``.venv`` 环境、RMBench 仓库、SFT checkpoint 与 ``norm_stats.json``。
 
 安装与运行
 ----------
 
-中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在下载资产前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
+中国大陆用户在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在下载资产前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
 
 .. tab-set::
 
@@ -49,7 +49,7 @@ RMBench 评测
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --env rmbench --venv .rmbench-venv
+         rlinf install embodied --env rmbench --venv .rmbench-venv
          source .rmbench-venv/bin/activate
 
       **2. 下载仿真资产**
@@ -67,13 +67,13 @@ RMBench 评测
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh rmbench rmbench_openpi_pi05_eval \
+         rlinf eval rmbench_openpi_pi05_eval \
            env.eval.init_params.rmbench_path="$PWD/RMBench" \
            env.eval.init_params.sim_python="$PWD/.rmbench-venv/bin/python" \
            rollout.model.model_path="$PWD/logs/<timestamp>-rmbench_sft_openpi_pi05/rmbench_pi05_short_memory_sft/checkpoints/global_step_<N>" \
            rollout.model.openpi_data.norm_stats_path="$PWD/rmbench_lerobot/norm_stats.json"
 
-      OpenPI policy 通过 ``rollout.model.openpi.eval_seed`` 固定动作采样随机种子。开启 Short Memory 后，模拟器会记录每个控制步的观测（含 action chunk 内部步），按 15 Hz 间隔 53 步提取 8 帧。
+      OpenPI policy 通过 ``rollout.model.openpi.eval_seed`` 固定 action 采样的 seed。开启 Short Memory 后，模拟器会记录每个控制步的 observation（含 action chunk 内部步），按 15 Hz 间隔 53 步提取 8 帧。
 
 .. dropdown:: 切换任务、当前帧对照与保存视频（可选）
 
@@ -92,11 +92,11 @@ RMBench 评测
 
    * - 现象
      - 处理
-   * - ``install.sh`` 编译 CuRobo 报错
+   * - ``rlinf install`` 编译 CuRobo 报错
      - 确认主机具备 NVIDIA GPU 与版本匹配的 CUDA Toolkit（``nvcc``\ ），再在 ``.rmbench-venv`` 中安装。
    * - 提示资产缺失或 Python 路径错误
      - 运行 ``_download_assets.sh`` 后，传入 ``env.eval.init_params.rmbench_path="$PWD/RMBench"`` 与 ``env.eval.init_params.sim_python="$PWD/.rmbench-venv/bin/python"``。
-   * - 回合在最后一个 action chunk 结束前被截断
+   * - episode 在最后一个 action chunk 结束前被截断
      - 将 ``env.eval.max_episode_steps`` 对齐 ``_eval_step_limit.yml``\ ，并把 ``env.eval.max_steps_per_rollout_epoch`` 向上取整到 32 的倍数。
    * - 并行环境数或 reset 参数校验失败
-     - 保持 ``env.eval.total_num_envs=1``\ 、``env.eval.auto_reset=false`` 与 ``env.eval.ignore_terminations=false``\ ，以保证种子筛选顺序。
+     - 保持 ``env.eval.total_num_envs=1``\ 、``env.eval.auto_reset=false`` 与 ``env.eval.ignore_terminations=false``\ ，以保证 seed 筛选顺序。

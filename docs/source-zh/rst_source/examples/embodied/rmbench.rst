@@ -1,7 +1,7 @@
 RMBench π₀.₅ Short Memory 微调
 ==============================
 
-使用公开的 Aloha 演示数据微调 RoboTwin π₀.₅ checkpoint，并在 `RMBench <https://rmbench.github.io/>`__ 模拟器中评测。RMBench 考察 policy 能否利用历史观测完成任务，例如在物体被遮挡后仍记住它的位置。
+使用公开的 Aloha 演示数据微调 RoboTwin π₀.₅ checkpoint，并在 `RMBench <https://rmbench.github.io/>`__ 模拟器中评测。RMBench 考察 policy 能否利用历史 observation 完成任务，例如在物体被遮挡后仍记住它的位置。
 
 概览
 ----
@@ -46,9 +46,9 @@ policy 根据头部与双腕相机的 8 帧历史 RGB 图像、本体关节状�
    * - 公开的 ``demo_clean`` 数据
      - 10 个任务目录，共 500 条演示
    * - 训练集
-     - 450 条演示，298,032 帧
+     - 450 个 episode，298,032 帧
    * - 验证集
-     - 50 条演示，32,509 帧
+     - 50 个 episode，32,509 帧
 
 观测与动作
 ~~~~~~~~~~
@@ -59,12 +59,12 @@ policy 根据头部与双腕相机的 8 帧历史 RGB 图像、本体关节状�
 
    * - 字段
      - 说明
-   * - 观测
+   * - Observation
      - 头部和双腕相机的 RGB 图像、当前关节和夹爪位置，以及语言指令。
    * - 历史
      - 原始数据为 15 Hz；每个相机每隔 53 步取一帧，共取 8 帧（含当前帧），覆盖约 24.7 秒。
-   * - 动作
-     - 每次预测 32 步 14 维 Aloha 目标（双臂各 6 个关节和 1 个夹爪）；训练使用关节增量和绝对夹爪位置。
+   * - Action
+     - 每次预测 32 步的 14 维 Aloha action chunk（双臂各 6 个关节和 1 个夹爪）；训练使用关节增量和绝对夹爪位置。
 
 Short Memory 如何使用历史帧见 :doc:`Short Memory <pi0/short_memory>`。
 
@@ -85,13 +85,14 @@ Short Memory 如何使用历史帧见 :doc:`Short Memory <pi0/short_memory>`。
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env rmbench && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env rmbench && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RMBench.git
          git -C RMBench checkout 7d1cdfc7661c273a7a5c5f6126e2d1a7f0a3f4b7
 
       **2. 准备演示数据**
 
-      下载指定版本的 `RMBench 演示数据 <https://huggingface.co/datasets/TianxingChen/RMBench/tree/5d8ff21038fba32ea549e9eee8497aaba9aab5cf>`__\ ，并将 HDF5 演示转换为 LeRobot v2.1 格式（按任务划分训练集与验证集，仅用训练集计算 ``rmbench_lerobot/norm_stats.json``\ ）：
+      下载指定版本的 `RMBench 演示数据 <https://huggingface.co/datasets/TianxingChen/RMBench/tree/5d8ff21038fba32ea549e9eee8497aaba9aab5cf>`__\ ，并将 HDF5 episode 转换为 LeRobot v2.1 格式（按任务划分训练集与验证集，仅用训练集计算 ``rmbench_lerobot/norm_stats.json``\ ）：
 
       .. code-block:: bash
 
@@ -116,7 +117,7 @@ Short Memory 如何使用历史帧见 :doc:`Short Memory <pi0/short_memory>`。
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh rmbench_sft_openpi_pi05 \
+         rlinf train rmbench_sft_openpi_pi05 \
            data.train_data_paths="$PWD/rmbench_lerobot/train" \
            actor.model.model_path="$PWD/checkpoints/rmbench_base" \
            actor.model.openpi_data.norm_stats_path="$PWD/rmbench_lerobot/norm_stats.json"

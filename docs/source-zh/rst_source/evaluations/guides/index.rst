@@ -40,7 +40,7 @@
       :link: rmbench
       :link-type: doc
 
-      用带 Short Memory 的 π₀.₅ 评测需要记忆历史观测的双臂操作任务。
+      用带 Short Memory 的 π₀.₅ 评测需要记忆历史 observation 的双臂操作任务。
 
    .. grid-item-card:: RoboLab
       :link: robolab

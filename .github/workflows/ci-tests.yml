@@ -270,9 +270,11 @@ jobs:
               - 'examples/embodiment/config/libero_object_0_art_cluster_openpi.yaml'
               - 'examples/embodiment/config/libero_spatial_0_art_openpi.yaml'
               - 'examples/embodiment/config/libero_spatial_0_art_cluster_openpi.yaml'
-              # test_data.py loads these scripts to test dataset preparation.
+              # test_data.py and test_envs.py load these scripts and configs.
               - 'examples/reward/preprocess_reward_dataset.py'
               - 'toolkits/rmbench/**'
+              - 'evaluations/rmbench/*.yaml'
+              - 'examples/sft/config/rmbench_sft_openpi_pi05.yaml'
               # The OpenWAM adapter, SFT worker and toolkits have unit tests.
               - 'rlinf/models/embodiment/openwam/**'
               - 'rlinf/workers/sft/**'

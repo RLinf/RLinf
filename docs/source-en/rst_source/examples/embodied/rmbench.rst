@@ -85,7 +85,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env rmbench && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env rmbench && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RMBench.git
          git -C RMBench checkout 7d1cdfc7661c273a7a5c5f6126e2d1a7f0a3f4b7
 
@@ -116,7 +117,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh rmbench_sft_openpi_pi05 \
+         rlinf train rmbench_sft_openpi_pi05 \
            data.train_data_paths="$PWD/rmbench_lerobot/train" \
            actor.model.model_path="$PWD/checkpoints/rmbench_base" \
            actor.model.openpi_data.norm_stats_path="$PWD/rmbench_lerobot/norm_stats.json"

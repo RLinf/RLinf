@@ -29,12 +29,12 @@ Evaluate a fine-tuned π₀.₅ Short Memory checkpoint on bimanual Aloha manipu
 
       :doc:`RMBench Training <../../examples/embodied/rmbench>`
 
-**Prerequisites:** :doc:`Installation </rst_source/start/installation>` · 1 NVIDIA GPU (≥ 24 GB VRAM) with CUDA toolkit installed to build CuRobo, plus the ``.venv`` environment, RMBench checkout, SFT checkpoint, and ``norm_stats.json`` from :doc:`RMBench Training <../../examples/embodied/rmbench>`.
+**Prerequisites:** :doc:`Installation </rst_source/start/installation>` · 1 NVIDIA GPU (≥ 24 GB VRAM) with CUDA toolkit installed to build CuRobo, plus ``rlinf-cli``, the ``.venv`` environment, RMBench checkout, SFT checkpoint, and ``norm_stats.json`` from :doc:`RMBench Training <../../examples/embodied/rmbench>`.
 
 Setup and Run
 -------------
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before downloading assets.
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before downloading assets.
 
 .. tab-set::
 
@@ -49,7 +49,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --env rmbench --venv .rmbench-venv
+         rlinf install embodied --env rmbench --venv .rmbench-venv
          source .rmbench-venv/bin/activate
 
       **2. Download the Assets**
@@ -67,7 +67,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh rmbench rmbench_openpi_pi05_eval \
+         rlinf eval rmbench_openpi_pi05_eval \
            env.eval.init_params.rmbench_path="$PWD/RMBench" \
            env.eval.init_params.sim_python="$PWD/.rmbench-venv/bin/python" \
            rollout.model.model_path="$PWD/logs/<timestamp>-rmbench_sft_openpi_pi05/rmbench_pi05_short_memory_sft/checkpoints/global_step_<N>" \
@@ -92,7 +92,7 @@ The terminal prints ``eval/success_once``; logs and videos go to ``logs/<timesta
 
    * - Symptom
      - Fix
-   * - CuRobo CUDA build fails during ``install.sh``
+   * - CuRobo CUDA build fails during ``rlinf install``
      - Verify an NVIDIA GPU and matching CUDA toolkit (``nvcc``) are available before building ``.rmbench-venv``.
    * - Missing assets or wrong Python interpreter
      - Pass ``env.eval.init_params.rmbench_path="$PWD/RMBench"`` and ``env.eval.init_params.sim_python="$PWD/.rmbench-venv/bin/python"`` after running ``_download_assets.sh``.
