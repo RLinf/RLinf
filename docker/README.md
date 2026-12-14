@@ -209,10 +209,10 @@ docker run -it --ipc=host --shm-size=100g --net=host --uts=host --privileged=tru
 Every platform builds the same model set. The shared `requirements/sys_deps.sh`
 installs OSMesa for software rendering. Since MetaX GPUs have no EGL support,
 run MuJoCo-based embodied e2e tests with the OSMesa backend, e.g.
-`MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa rlinf train --family embodied tests/e2e_tests/embodied/libero_10_ppo_openpi_pi05_metax.yaml`.
+`MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa rlinf train tests/e2e_tests/embodied/libero_10_ppo_openpi_pi05_metax.yaml`.
 ManiSkill tests also pass on MetaX with the CPU physics backend — SAPIEN has
 no MACA build, so `sim_backend=cpu` and a single env are required, e.g.
-`MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa rlinf train --family embodied tests/e2e_tests/embodied/maniskill_async_ppo_openvla.yaml env.train.init_params.sim_backend=cpu env.eval.init_params.sim_backend=cpu env.train.total_num_envs=1 env.eval.total_num_envs=1`.
+`MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa rlinf train tests/e2e_tests/embodied/maniskill_async_ppo_openvla.yaml env.train.init_params.sim_backend=cpu env.eval.init_params.sim_backend=cpu env.train.total_num_envs=1 env.eval.total_num_envs=1`.
 
 # Using the Docker Image
 

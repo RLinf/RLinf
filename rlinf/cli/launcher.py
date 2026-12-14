@@ -307,10 +307,10 @@ class LaunchPlanner:
         if extra_pp:
             self._prepend_pythonpath(env, extra_pp)
 
-        if recipe.subgroup == "robocasa365" or "robocasa365" in recipe.name.lower():
+        if recipe.scope == "robocasa365" or "robocasa365" in recipe.name.lower():
             env.setdefault("NUMBA_DISABLE_JIT", "1")
         env.setdefault("ROBOT_PLATFORM", "LIBERO")
-        if recipe.subgroup == "libero" or "libero" in recipe.name.lower():
+        if recipe.scope == "libero" or "libero" in recipe.name.lower():
             libero_type = env.setdefault("LIBERO_TYPE", "standard")
             if libero_type == "pro":
                 env.setdefault("LIBERO_PERTURBATION", "all")
@@ -611,7 +611,7 @@ class LaunchPlanner:
             log_stem = (
                 "eval_embodiment.log"
                 if recipe.mode == RecipeMode.EVAL
-                else f"run_{recipe.family.value}.log"
+                else f"run_{recipe.runner.replace('/', '_')}.log"
             )
             resolved_log_file = resolved_log_dir / log_stem
             if not self._has_override_key(overrides, "runner.logger.log_path"):
@@ -645,7 +645,7 @@ class LaunchPlanner:
     def format_dry_run(cls, plan: LaunchPlan) -> str:
         """Format a human-readable shell preview of ``plan``."""
         lines = [
-            f"# recipe: {plan.recipe.family.value}/{plan.recipe.mode.value} ({plan.recipe.qualified_name})",
+            f"# recipe: {plan.recipe.runner} ({plan.recipe.mode.value}: {plan.recipe.qualified_name})",
             f"# config: {plan.recipe.config_file}",
         ]
         if plan.missing_searchpath_env:
@@ -726,7 +726,7 @@ class LaunchPlanner:
             return proc.returncode
 
         out.write(
-            f"[rlinf] Config OK: {plan.recipe.family.value}/{plan.recipe.mode.value} "
+            f"[rlinf] Config OK: {plan.recipe.runner} ({plan.recipe.mode.value}) "
             f"({plan.recipe.qualified_name})\n"
         )
         if plan.missing_body_env:
@@ -775,7 +775,7 @@ class LaunchPlanner:
 
         log_note = f" | Logs: {plan.log_file}" if plan.log_file is not None else ""
         out.write(
-            f"[rlinf] Launching {plan.recipe.family.value}/{plan.recipe.mode.value}: "
+            f"[rlinf] Launching {plan.recipe.runner} ({plan.recipe.mode.value}): "
             f"{plan.recipe.qualified_name}{log_note}\n"
         )
         out.flush()

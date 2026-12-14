@@ -69,14 +69,14 @@ jobs:
         run: |
           export PYTHONPATH=/workspace/dataset/Megatron-LM-011:/workspace/dataset/params_resharding_release
           cd rlinf
-          rlinf train --family reasoning tests/e2e_tests/dynamic_scheduler/qwen2.5-1.5b-grpo-dynamic-mg-sgl.yaml
+          rlinf train tests/e2e_tests/dynamic_scheduler/qwen2.5-1.5b-grpo-dynamic-mg-sgl.yaml
 
       - name: Megatron vLLM
         timeout-minutes: 20
         run: |
           export PYTHONPATH=/workspace/dataset/Megatron-LM-011:/workspace/dataset/params_resharding_release
           cd rlinf
-          rlinf train --venv .venv-vllm --family reasoning tests/e2e_tests/dynamic_scheduler/qwen2.5-1.5b-grpo-dynamic-mg-vllm.yaml
+          rlinf train --venv .venv-vllm tests/e2e_tests/dynamic_scheduler/qwen2.5-1.5b-grpo-dynamic-mg-vllm.yaml
 
       - name: Clean up
         if: always()

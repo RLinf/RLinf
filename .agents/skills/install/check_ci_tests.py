@@ -22,10 +22,16 @@ while ``--all-lines`` audits whole files.
 from __future__ import annotations
 
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import route
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+from rlinf.cli.catalog import RUNNER_SPECS  # noqa: E402
 
 # --------------------------------------------------------------------------- #
 # Patterns shared by workflow and e2e config checks.
@@ -47,6 +53,13 @@ ALLOWED_NON_CLI_E2E_SCRIPTS = frozenset(
         "tests/e2e_tests/offline_rl/run_steam_compute_advantages.sh",
     }
 )
+ALLOWED_NON_CLI_E2E_CONFIGS = frozenset(
+    {
+        "tests/e2e_tests/auto_placement/qwen2.5-1.5b-grpo.yaml",
+        "tests/e2e_tests/offline_rl/steam_compute_advantages_ensemble_libero.yaml",
+    }
+)
+REMOVED_CLI_FLAG_RE = re.compile(r"\s--(?:family|subgroup)(?:=|\s|$)")
 CLI_MODULE_BYPASS_RE = re.compile(r"\bpython3?\s+-m\s+rlinf\.cli\b")
 INSTALL_SH_BYPASS_RE = re.compile(r"\brequirements/install\.sh\b")
 RLINF_CLI_INSTALL_RE = re.compile(
@@ -480,6 +493,34 @@ def check_e2e_config(path: str, lines: list[str]) -> list[route.Finding]:
     findings: list[route.Finding] = []
     entries, list_items = parse_yaml_entries(lines)
     by_path: dict[str, YamlEntry] = {e.path: e for e in entries}
+
+    # 0. Explicit runner.type on CLI-launched e2e YAMLs.
+    if path not in ALLOWED_NON_CLI_E2E_CONFIGS:
+        runner_type_entry = by_path.get("runner.type")
+        if runner_type_entry is None or not runner_type_entry.value:
+            runner_entry = by_path.get("runner")
+            findings.append(
+                route.Finding(
+                    "major",
+                    path,
+                    runner_entry.line if runner_entry is not None else 1,
+                    "install/e2e-runner-type",
+                    "e2e YAML is missing 'runner.type'; declare an explicit runner "
+                    f"(e.g. 'embodied', 'embodied/async', 'reasoning', 'sft/vla'; "
+                    f"supported: {', '.join(RUNNER_SPECS)})",
+                )
+            )
+        elif runner_type_entry.value not in RUNNER_SPECS:
+            findings.append(
+                route.Finding(
+                    "major",
+                    path,
+                    runner_type_entry.line,
+                    "install/e2e-runner-type",
+                    f"unknown runner.type '{runner_type_entry.value}'; "
+                    f"supported runners: {', '.join(RUNNER_SPECS)}",
+                )
+            )
 
     # 1. Path placeholders and non-CI machine-specific absolute paths.
     for entry in entries:
@@ -975,6 +1016,17 @@ def check_workflow(path: str, lines: list[str], repo_root: Path) -> list[route.F
 
                 cli_match = RLINF_E2E_CALL_RE.search(cmd)
                 if cli_match:
+                    if REMOVED_CLI_FLAG_RE.search(cmd):
+                        findings.append(
+                            route.Finding(
+                                "major",
+                                path,
+                                lineno,
+                                "install/ci-runner-call",
+                                "removed CLI flag '--family' / '--subgroup' in e2e step; "
+                                "declare 'runner.type' in the e2e YAML (or use '--runner' to override)",
+                            )
+                        )
                     rel_cfg_arg = cli_match.group(2)
                     extra = (cli_match.group(5) or "").strip()
                     if extra and PATH_OVERRIDE_RE.search(extra):

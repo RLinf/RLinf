@@ -24,7 +24,7 @@ jobs:
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          rlinf train --family offline_rl --subgroup steam tests/e2e_tests/offline_rl/steam_value_model_sft_libero.yaml
+          rlinf train tests/e2e_tests/offline_rl/steam_value_model_sft_libero.yaml
 
       - name: STEAM compute ensemble advantages test
         timeout-minutes: 30
@@ -38,25 +38,25 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family offline_rl --subgroup cfg_rl tests/e2e_tests/offline_rl/steam_cfg_openpi_libero.yaml
+          rlinf train tests/e2e_tests/offline_rl/steam_cfg_openpi_libero.yaml
 
       - name: RECAP value model SFT test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family offline_rl --subgroup recap tests/e2e_tests/offline_rl/recap_value_model_sft_libero.yaml
+          rlinf train tests/e2e_tests/offline_rl/recap_value_model_sft_libero.yaml
 
       - name: RECAP value model SFT test without eval data
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family offline_rl --subgroup recap tests/e2e_tests/offline_rl/recap_value_model_sft_libero_no_eval.yaml
+          rlinf train tests/e2e_tests/offline_rl/recap_value_model_sft_libero_no_eval.yaml
 
       - name: RECAP CFG OpenPI 0.5 test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family offline_rl --subgroup cfg_rl tests/e2e_tests/offline_rl/recap_cfg_openpi_libero.yaml
+          rlinf train tests/e2e_tests/offline_rl/recap_cfg_openpi_libero.yaml
 
       - name: Clean up
         if: always()

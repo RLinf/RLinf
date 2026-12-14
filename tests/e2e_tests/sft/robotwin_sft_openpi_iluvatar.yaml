@@ -1,7 +1,7 @@
 # One-step OpenPI π0.5 SFT config for a CoreX node with the vendor CoreX PyTorch.
 # GitHub-hosted CI has no CoreX runner, so stage the dataset and checkpoint at
 # the paths below on that node, then run:
-#   REPO_PATH=$(pwd) bash tests/e2e_tests/sft/run_vla_sft.sh robotwin_sft_openpi_iluvatar
+#   rlinf train tests/e2e_tests/sft/robotwin_sft_openpi_iluvatar.yaml
 defaults:
   - model/pi0_5@actor.model
   - hybrid_engines/openpi_fsdp@actor.fsdp_config
@@ -21,6 +21,7 @@ cluster:
     actor,env,rollout: 0-1
 
 runner:
+  type: sft/vla
   task_type: sft
   logger:
     log_path: "../results"

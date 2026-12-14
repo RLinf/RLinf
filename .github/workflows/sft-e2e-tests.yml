@@ -31,7 +31,7 @@ jobs:
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          rlinf train --family sft --subgroup vla tests/e2e_tests/sft/libero_sft_openwam.yaml
+          rlinf train tests/e2e_tests/sft/libero_sft_openwam.yaml
 
       - name: OpenWAM LIBERO evaluation
         timeout-minutes: 25
@@ -72,7 +72,7 @@ jobs:
         run: |
           unset PYTHONPATH
           export DREAMZERO_PATH=/workspace/dataset/DreamZero/dreamzero
-          rlinf train --family sft --subgroup vla tests/e2e_tests/sft/droid_sft_wan22.yaml
+          rlinf train tests/e2e_tests/sft/droid_sft_wan22.yaml
 
       - name: Clean up
         if: always()
@@ -102,7 +102,7 @@ jobs:
           cd "$ASCEND_WORK_DIR"
           unset PYTHONPATH
           export DREAMZERO_PATH="${DREAMZERO_PATH:-/workspace/dataset/DreamZero/dreamzero}"
-          rlinf train --family sft --subgroup vla tests/e2e_tests/sft/droid_sft_wan22_ascend.yaml
+          rlinf train tests/e2e_tests/sft/droid_sft_wan22_ascend.yaml
           .venv/bin/ray stop
 
       - name: Clean up
@@ -131,13 +131,13 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family sft --subgroup vla tests/e2e_tests/sft/maniskill_sft_openpi.yaml
+          rlinf train tests/e2e_tests/sft/maniskill_sft_openpi.yaml
 
       - name: SFT ManiSkill RLT Stage1 OpenPI Pi05 test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family sft --subgroup vla tests/e2e_tests/sft/maniskill_rlt_stage1_sft_openpi_pi05.yaml
+          rlinf train tests/e2e_tests/sft/maniskill_rlt_stage1_sft_openpi_pi05.yaml
 
       - name: Clean up
         if: always()
@@ -169,7 +169,7 @@ jobs:
         run: |
           unset PYTHONPATH
           export DIFFSYNTH_MODEL_BASE_PATH=/workspace/dataset/
-          rlinf train --family sft --subgroup vla tests/e2e_tests/sft/libero_sft_fastwam.yaml
+          rlinf train tests/e2e_tests/sft/libero_sft_fastwam.yaml
 
       - name: FastWAM LIBERO batch evaluation
         timeout-minutes: 25
@@ -213,7 +213,7 @@ jobs:
           unset PYTHONPATH
           export OMNIGIBSON_DATA_PATH=/workspace/dataset/behavior-datasets
           export ISAAC_PATH=/workspace/dataset/isaac-sim
-          rlinf train --family sft --subgroup vla tests/e2e_tests/sft/behavior_openpi_sft.yaml
+          rlinf train tests/e2e_tests/sft/behavior_openpi_sft.yaml
 
       - name: Clean up
         if: always()
@@ -243,20 +243,20 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family sft --subgroup vlm tests/e2e_tests/sft/robo2vlm_sft_train.yaml
+          rlinf train tests/e2e_tests/sft/robo2vlm_sft_train.yaml
 
       - name: SFT Robo2vlm Eval test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family sft --subgroup vlm tests/e2e_tests/sft/robo2vlm_sft_eval.yaml
+          rlinf train tests/e2e_tests/sft/robo2vlm_sft_eval.yaml
       
       - name: SFT Megatron-bridge Eval test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
           export CUDA_DEVICE_MAX_CONNECTIONS=1
-          rlinf train --family sft --subgroup vlm tests/e2e_tests/sft/robo2vlm_sft_megatron_bridge_train.yaml
+          rlinf train tests/e2e_tests/sft/robo2vlm_sft_megatron_bridge_train.yaml
           rm -rf /workspace/results/qwen3_vl_megatron_sft/
 
       - name: Clean up
@@ -287,7 +287,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family reward tests/e2e_tests/sft/resnet_reward_training.yaml
+          rlinf train tests/e2e_tests/sft/resnet_reward_training.yaml
 
       - name: Clean up
         if: always()
@@ -320,7 +320,7 @@ jobs:
         run: |
           unset PYTHONPATH UV_DEFAULT_INDEX
           export HF_HOME=/workspace/dataset/hf_cache HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-          rlinf train --family sft --subgroup vla tests/e2e_tests/sft/libero_sft_cosmos3.yaml
+          rlinf train tests/e2e_tests/sft/libero_sft_cosmos3.yaml
 
       - name: Cosmos3 LIBERO SGLang evaluation
         timeout-minutes: 30

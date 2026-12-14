@@ -22,6 +22,7 @@ cluster:
     rollout: 1
 
 runner:
+  type: embodied
   task_type: embodied_eval
   logger:
     log_path: "../results/libero_spatial_openwam_eval"

@@ -38,8 +38,8 @@ from omegaconf import OmegaConf
 
 from rlinf.cli import main
 from rlinf.cli.catalog import (
+    RUNNER_SPECS,
     RecipeCatalog,
-    RecipeFamily,
     RecipeMode,
 )
 from rlinf.cli.doctor import CheckStatus, EnvironmentDoctor
@@ -72,7 +72,7 @@ def test_find_repo_root_and_featured_recipes_exist():
         assert not spec.name.startswith("base_")
         assert spec.name != "tp_comm_overlap_cfg"
 
-    index = {(r.family, r.mode, r.name) for r in recipes}
+    index = {(r.runner, r.mode, r.name) for r in recipes}
     for key in RecipeCatalog.FEATURED_RECIPES:
         assert key in index, f"Featured recipe missing from catalog: {key}"
 
@@ -89,7 +89,7 @@ def test_list_default_featured_and_filters():
 
     out_all = io.StringIO()
     rc = main(
-        ["list", "--family", "sft", "--model", "openpi"],
+        ["list", "--runner", "sft", "--model", "openpi"],
         repo_root=REPO_ROOT,
         stream=out_all,
     )
@@ -106,276 +106,241 @@ def test_list_default_featured_and_filters():
 
 
 @pytest.mark.parametrize(
-    ("mode", "target", "expected_family", "expected_script_name"),
+    ("mode", "target", "expected_runner", "expected_script_name"),
     [
         (
             RecipeMode.TRAIN,
             "maniskill_ppo_mlp",
-            RecipeFamily.EMBODIED,
+            "embodied",
             "train_embodied_agent.py",
         ),
         (
             RecipeMode.TRAIN,
             "maniskill_sac_mlp_async",
-            RecipeFamily.EMBODIED,
+            "embodied/async",
             "train_async.py",
         ),
         (
             RecipeMode.TRAIN,
             "libero_sft_openpi",
-            RecipeFamily.SFT,
+            "sft/vla",
             "train_vla_sft.py",
         ),
         (
             RecipeMode.TRAIN,
             "qwen3_vl_sft_vlm",
-            RecipeFamily.SFT,
+            "sft/vlm",
             "train_vlm_sft.py",
         ),
         (
             RecipeMode.TRAIN,
             "d4rl_iql_mujoco",
-            RecipeFamily.OFFLINE_RL,
+            "offline_rl/embodied",
             "train_offline_rl.py",
         ),
         (
             RecipeMode.TRAIN,
             "cfg_rl_openpi",
-            RecipeFamily.OFFLINE_RL,
+            "offline_rl/cfg_rl",
             "train_cfg.py",
         ),
         (
             RecipeMode.TRAIN,
             "recap_value_model_sft",
-            RecipeFamily.OFFLINE_RL,
+            "offline_rl/recap",
             "train_value.py",
         ),
         (
             RecipeMode.TRAIN,
             "steam_value_model_sft",
-            RecipeFamily.OFFLINE_RL,
+            "offline_rl/steam",
             "train_steam.py",
         ),
         (
             RecipeMode.TRAIN,
             "sd3_nft_ocr",
-            RecipeFamily.DIFFUSION,
+            "diffusion",
             "train_embodied_agent.py",
         ),
         (
             RecipeMode.TRAIN,
             "qwen2.5-1.5b-grpo-megatron",
-            RecipeFamily.REASONING,
+            "reasoning",
             "main_grpo.py",
         ),
         (
             RecipeMode.TRAIN,
             "searchr1/train_qwen2.5",
-            RecipeFamily.AGENT,
+            "agent/searchr1",
             "train.py",
         ),
         (
             RecipeMode.EVAL,
             "libero_spatial_openpi_pi05_eval",
-            RecipeFamily.EMBODIED,
+            "embodied",
             "eval_embodied_agent.py",
         ),
         (
             RecipeMode.EVAL,
             "searchr1/eval_qwen2.5",
-            RecipeFamily.AGENT,
+            "agent/searchr1",
             "eval.py",
         ),
         (
             RecipeMode.EVAL,
             "realworld_teleop",
-            RecipeFamily.REWARD,
+            "reward",
             "eval_realworld_teleop.py",
         ),
         (
             RecipeMode.COLLECT,
             "realworld_collect_data",
-            RecipeFamily.EMBODIED,
+            "embodied",
             "collect_real_data.py",
         ),
         (
             RecipeMode.COLLECT,
             "realworld_collect_dataset",
-            RecipeFamily.REWARD,
+            "reward",
             "realworld_collect_process_dataset.py",
         ),
     ],
 )
-def test_resolve_recipe_across_families(
-    mode, target, expected_family, expected_script_name
+def test_resolve_recipe_across_runners(
+    mode, target, expected_runner, expected_script_name
 ):
     spec = CATALOG.resolve(target, mode)
-    assert spec.family == expected_family
+    assert spec.runner == expected_runner
     assert spec.mode == mode
     assert spec.entry_script.name == expected_script_name
 
 
 @pytest.mark.parametrize(
-    ("mode", "rel_yaml", "family", "subgroup", "use_async", "expected_script_name"),
+    ("mode", "rel_yaml", "expected_runner", "expected_script_name"),
     [
         (
             RecipeMode.TRAIN,
             "tests/e2e_tests/embodied/maniskill_sac_mlp.yaml",
-            None,
-            None,
-            False,
+            "embodied",
             "train_embodied_agent.py",
         ),
         (
             RecipeMode.TRAIN,
             "tests/e2e_tests/embodied/maniskill_sac_mlp_async.yaml",
-            None,
-            None,
-            True,
+            "embodied/async",
             "train_async.py",
         ),
         (
             RecipeMode.TRAIN,
             "tests/e2e_tests/embodied/d4rl_iql_mujoco.yaml",
-            RecipeFamily.OFFLINE_RL,
-            None,
-            False,
+            "offline_rl/embodied",
             "train_offline_rl.py",
+        ),
+        (
+            RecipeMode.COLLECT,
+            "tests/e2e_tests/embodied/realworld_collect_dataset_mock.yaml",
+            "reward",
+            "realworld_collect_process_dataset.py",
         ),
         (
             RecipeMode.EVAL,
             "tests/e2e_tests/evaluations/maniskill_sac_mlp_async_decoupled_eval.yaml",
-            None,
-            None,
-            False,
+            "embodied",
             "eval_embodied_agent.py",
         ),
         (
             RecipeMode.TRAIN,
             "tests/e2e_tests/sft/maniskill_sft_openpi.yaml",
-            RecipeFamily.SFT,
-            None,
-            False,
+            "sft/vla",
             "train_vla_sft.py",
         ),
         (
             RecipeMode.TRAIN,
             "tests/e2e_tests/sft/robo2vlm_sft_train.yaml",
-            RecipeFamily.SFT,
-            None,
-            False,
+            "sft/vlm",
             "train_vlm_sft.py",
         ),
         (
             RecipeMode.TRAIN,
             "tests/e2e_tests/sft/resnet_reward_training.yaml",
-            RecipeFamily.REWARD,
-            None,
-            False,
+            "reward",
             "train_reward_model.py",
         ),
         (
             RecipeMode.TRAIN,
             "tests/e2e_tests/offline_rl/recap_cfg_openpi_libero.yaml",
-            RecipeFamily.OFFLINE_RL,
-            None,
-            False,
+            "offline_rl/cfg_rl",
             "train_cfg.py",
         ),
         (
             RecipeMode.TRAIN,
             "tests/e2e_tests/offline_rl/recap_value_model_sft_libero.yaml",
-            RecipeFamily.OFFLINE_RL,
-            None,
-            False,
+            "offline_rl/recap",
             "train_value.py",
         ),
         (
             RecipeMode.TRAIN,
             "tests/e2e_tests/offline_rl/steam_value_model_sft_libero.yaml",
-            RecipeFamily.OFFLINE_RL,
-            None,
-            False,
+            "offline_rl/steam",
             "train_steam.py",
         ),
         (
             RecipeMode.TRAIN,
             "tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collocated-mg-sgl.yaml",
-            RecipeFamily.REASONING,
-            None,
-            False,
+            "reasoning",
             "main_grpo.py",
         ),
         (
             RecipeMode.TRAIN,
             "tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-megatron.yaml",
-            RecipeFamily.AGENT,
-            "searchr1",
-            False,
+            "agent/searchr1",
             "train.py",
         ),
         (
             RecipeMode.EVAL,
             "tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-eval.yaml",
-            RecipeFamily.AGENT,
-            "searchr1",
-            False,
+            "agent/searchr1",
             "eval.py",
         ),
         (
             RecipeMode.TRAIN,
             "tests/e2e_tests/agent/wideseek/qwen3-train.yaml",
-            RecipeFamily.AGENT,
-            "wideseek_r1",
-            False,
+            "agent/wideseek_r1",
             "train.py",
         ),
         (
             RecipeMode.EVAL,
             "tests/e2e_tests/agent/wideseek/qwen3-eval.yaml",
-            RecipeFamily.AGENT,
-            "wideseek_r1",
-            False,
+            "agent/wideseek_r1",
             "eval.py",
         ),
         (
             RecipeMode.TRAIN,
             "tests/e2e_tests/agent/rstar2/qwen2.5-1.5b-megatron.yaml",
-            RecipeFamily.AGENT,
-            "rstar2",
-            False,
+            "agent/rstar2",
             "main_rstar2.py",
         ),
         (
             RecipeMode.TRAIN,
             "tests/e2e_tests/agent/coding_online_rl/qwen2.5-1.5b-ppo.yaml",
-            RecipeFamily.AGENT,
-            "coding_online_rl",
-            False,
+            "agent/coding_online_rl",
             "main_coding_online_rl.py",
         ),
         (
             RecipeMode.TRAIN,
             "tests/e2e_tests/agentlightning/qwen2.5-1.5b-multiturn.yaml",
-            RecipeFamily.AGENT,
-            "calc_x",
-            False,
+            "agent/calc_x",
             "main.py",
         ),
     ],
 )
 def test_resolve_e2e_yaml_targets_preserve_log_path(
-    mode, rel_yaml, family, subgroup, use_async, expected_script_name
+    mode, rel_yaml, expected_runner, expected_script_name
 ):
     yaml_path = REPO_ROOT / rel_yaml
     assert yaml_path.is_file()
-    spec = CATALOG.resolve(
-        str(yaml_path),
-        mode,
-        family=family,
-        subgroup=subgroup,
-        use_async=use_async,
-    )
+    spec = CATALOG.resolve(str(yaml_path), mode)
+    assert spec.runner == expected_runner
     assert spec.entry_script.name == expected_script_name
     assert spec.inject_log_path is False
 
@@ -401,7 +366,8 @@ def test_resolve_async_override_and_eval_embodied_fallback():
 def test_resolve_external_yaml_adds_hydra_config_dir(tmp_path):
     custom_yaml = tmp_path / "my_custom_exp.yaml"
     custom_yaml.write_text(
-        "defaults:\n  - env/maniskill_pick_cube@env.train\nrunner:\n  max_epochs: 5\n",
+        "defaults:\n  - env/maniskill_pick_cube@env.train\n"
+        "runner:\n  type: embodied\n  max_epochs: 5\n",
         encoding="utf-8",
     )
 
@@ -632,8 +598,6 @@ def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
         (
             [
                 "train",
-                "--family",
-                "embodied",
                 "tests/e2e_tests/embodied/maniskill_sac_mlp.yaml",
                 "--dry-run",
                 "runner.max_epochs=1",
@@ -645,8 +609,6 @@ def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
         (
             [
                 "train",
-                "--family",
-                "embodied",
                 "tests/e2e_tests/embodied/maniskill_async_ppo_openpi_pi05_musa.yaml",
                 "--dry-run",
             ],
@@ -657,14 +619,22 @@ def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
         (
             [
                 "train",
-                "--family",
-                "embodied",
                 "tests/e2e_tests/embodied/realworld_dual_franka_mock_sac_cnn.yaml",
                 "--dry-run",
             ],
             {"RLINF_ROBOT_MOCKS": "1"},
             "tests/robot_mocks",
             "realworld_dual_franka_mock_sac_cnn",
+        ),
+        (
+            [
+                "collect",
+                "tests/e2e_tests/embodied/realworld_collect_dataset_mock.yaml",
+                "--dry-run",
+            ],
+            {"RLINF_ROBOT_MOCKS": "1"},
+            "realworld_collect_process_dataset.py",
+            "realworld_collect_dataset_mock",
         ),
         (
             [
@@ -679,10 +649,6 @@ def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
         (
             [
                 "train",
-                "--family",
-                "offline_rl",
-                "--subgroup",
-                "recap",
                 "tests/e2e_tests/offline_rl/recap_value_model_sft_libero.yaml",
                 "--dry-run",
             ],
@@ -693,10 +659,6 @@ def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
         (
             [
                 "train",
-                "--family",
-                "offline_rl",
-                "--subgroup",
-                "steam",
                 "tests/e2e_tests/offline_rl/steam_value_model_sft_libero.yaml",
                 "--dry-run",
             ],
@@ -707,8 +669,6 @@ def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
         (
             [
                 "train",
-                "--family",
-                "reasoning",
                 "tests/e2e_tests/dynamic_scheduler/qwen2.5-1.5b-grpo-dynamic-mg-sgl.yaml",
                 "--dry-run",
             ],
@@ -719,10 +679,6 @@ def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
         (
             [
                 "train",
-                "--family",
-                "agent",
-                "--subgroup",
-                "coding_online_rl",
                 "tests/e2e_tests/agent/coding_online_rl/qwen2.5-1.5b-ppo.yaml",
                 "--dry-run",
             ],
@@ -733,10 +689,6 @@ def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
         (
             [
                 "train",
-                "--family",
-                "agent",
-                "--subgroup",
-                "rstar2",
                 "tests/e2e_tests/agent/rstar2/qwen2.5-1.5b-megatron.yaml",
                 "--dry-run",
             ],
@@ -747,10 +699,6 @@ def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
         (
             [
                 "train",
-                "--family",
-                "agent",
-                "--subgroup",
-                "wideseek_r1",
                 "tests/e2e_tests/agent/wideseek/qwen3-train.yaml",
                 "--dry-run",
             ],
@@ -761,10 +709,6 @@ def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
         (
             [
                 "eval",
-                "--family",
-                "agent",
-                "--subgroup",
-                "wideseek_r1",
                 "tests/e2e_tests/agent/wideseek/qwen3-eval.yaml",
                 "--dry-run",
             ],
@@ -775,10 +719,6 @@ def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
         (
             [
                 "train",
-                "--family",
-                "agent",
-                "--subgroup",
-                "calc_x",
                 "tests/e2e_tests/agentlightning/qwen2.5-1.5b-multiturn.yaml",
                 "--dry-run",
             ],
@@ -789,9 +729,6 @@ def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
         (
             [
                 "train",
-                "--family",
-                "embodied",
-                "--async",
                 "tests/e2e_tests/embodied/maniskill_sac_mlp_async.yaml",
                 "--dry-run",
             ],
@@ -802,10 +739,6 @@ def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
         (
             [
                 "train",
-                "--family",
-                "offline_rl",
-                "--subgroup",
-                "embodied",
                 "tests/e2e_tests/embodied/d4rl_iql_mujoco.yaml",
                 "--dry-run",
             ],
@@ -826,10 +759,6 @@ def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
         (
             [
                 "train",
-                "--family",
-                "sft",
-                "--subgroup",
-                "vla",
                 "tests/e2e_tests/sft/maniskill_sft_openpi.yaml",
                 "--dry-run",
             ],
@@ -840,10 +769,6 @@ def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
         (
             [
                 "train",
-                "--family",
-                "sft",
-                "--subgroup",
-                "vlm",
                 "tests/e2e_tests/sft/robo2vlm_sft_train.yaml",
                 "--dry-run",
             ],
@@ -854,8 +779,6 @@ def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
         (
             [
                 "train",
-                "--family",
-                "reward",
                 "tests/e2e_tests/sft/resnet_reward_training.yaml",
                 "--dry-run",
             ],
@@ -866,10 +789,6 @@ def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
         (
             [
                 "train",
-                "--family",
-                "offline_rl",
-                "--subgroup",
-                "cfg_rl",
                 "tests/e2e_tests/offline_rl/recap_cfg_openpi_libero.yaml",
                 "--dry-run",
             ],
@@ -880,8 +799,6 @@ def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
         (
             [
                 "train",
-                "--family",
-                "reasoning",
                 "tests/e2e_tests/reasoning/qwen2.5-1.5b-ppo-collocated-mg-sgl.yaml",
                 "--dry-run",
             ],
@@ -892,10 +809,6 @@ def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
         (
             [
                 "train",
-                "--family",
-                "agent",
-                "--subgroup",
-                "searchr1",
                 "tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-megatron.yaml",
                 "--dry-run",
             ],
@@ -906,10 +819,6 @@ def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
         (
             [
                 "eval",
-                "--family",
-                "agent",
-                "--subgroup",
-                "searchr1",
                 "tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-eval.yaml",
                 "--dry-run",
             ],
@@ -962,7 +871,6 @@ def test_build_env_adds_robot_mocks_pythonpath_only_when_enabled():
     spec = CATALOG.resolve(
         "tests/e2e_tests/embodied/realworld_dual_franka_mock_sac_cnn.yaml",
         RecipeMode.TRAIN,
-        family=RecipeFamily.EMBODIED,
     )
     without_mocks = PLANNER.build_plan(spec, base_env={})
     without_parts = without_mocks.env["PYTHONPATH"].split(os.pathsep)
@@ -1055,7 +963,7 @@ def test_list_verbose_json_and_multi_token_search():
     out_j = io.StringIO()
     assert (
         main(
-            ["list", "--family", "sft", "--model", "openpi", "--json"],
+            ["list", "--runner", "sft", "--model", "openpi", "--json"],
             repo_root=REPO_ROOT,
             stream=out_j,
         )
@@ -1077,7 +985,9 @@ def test_show_summary_raw_json_and_env_var_status(monkeypatch):
         == 0
     )
     summary = out.getvalue()
-    assert "Recipe:    polaris_tapeintocontainer_ppo_openpi (embodied/train)" in summary
+    assert (
+        "Recipe:    polaris_tapeintocontainer_ppo_openpi (embodied · train)" in summary
+    )
     assert "POLARIS_DATA_PATH [UNSET]" in summary
     assert "Run:       rlinf train polaris_tapeintocontainer_ppo_openpi" in summary
 
@@ -1092,7 +1002,7 @@ def test_show_summary_raw_json_and_env_var_status(monkeypatch):
         == 0
     )
     info = json.loads(out_set.getvalue())
-    assert info["family"] == "embodied"
+    assert info["runner"] == "embodied"
     assert "POLARIS_DATA_PATH" in info["required_env_vars"]
 
     out_raw = io.StringIO()
@@ -1147,7 +1057,7 @@ def test_check_flag_validates_hydra_overrides_and_rejects_typos():
         err_stream=err_ok,
     )
     assert rc_ok == 0, err_ok.getvalue()
-    assert "Config OK: embodied/train (maniskill_ppo_mlp)" in out_ok.getvalue()
+    assert "Config OK: embodied (train) (maniskill_ppo_mlp)" in out_ok.getvalue()
 
     out_bad = io.StringIO()
     err_bad = io.StringIO()
@@ -1165,7 +1075,7 @@ def test_preflight_blocks_missing_searchpath_env_and_warns_on_body_env(tmp_path)
     bad_sp = tmp_path / "missing_sp.yaml"
     bad_sp.write_text(
         "hydra:\n  searchpath:\n    - file://${oc.env:RLINF_TEST_MISSING_SP}/config\n"
-        "runner:\n  task_type: embodied\n",
+        "runner:\n  type: embodied\n  task_type: embodied\n",
         encoding="utf-8",
     )
     err = io.StringIO()
@@ -1180,7 +1090,8 @@ def test_preflight_blocks_missing_searchpath_env_and_warns_on_body_env(tmp_path)
 
     body_env = tmp_path / "missing_body.yaml"
     body_env.write_text(
-        "runner:\n  task_type: embodied\nmodel_path: ${oc.env:RLINF_TEST_MISSING_BODY}\n",
+        "runner:\n  type: embodied\n  task_type: embodied\n"
+        "model_path: ${oc.env:RLINF_TEST_MISSING_BODY}\n",
         encoding="utf-8",
     )
     out_dry = io.StringIO()
@@ -1444,40 +1355,40 @@ def test_all_ci_workflow_install_commands_resolve_cleanly():
 
 
 def test_resolve_new_main_recipes_and_eval_aliases():
-    for mode, target, expected_family, expected_script in (
+    for mode, target, expected_runner, expected_script in (
         (
             RecipeMode.TRAIN,
             "supermimic_lafan1_gencoord",
-            RecipeFamily.EMBODIED,
+            "embodied",
             "train_embodied_agent.py",
         ),
         (
             RecipeMode.EVAL,
             "supermimic/supermimic_lafan1_eval",
-            RecipeFamily.EMBODIED,
+            "embodied",
             "eval_embodied_agent.py",
         ),
         (
             RecipeMode.TRAIN,
             "dexjoco_ppo_cnn",
-            RecipeFamily.EMBODIED,
+            "embodied",
             "train_embodied_agent.py",
         ),
         (
             RecipeMode.TRAIN,
             "searchr1/train_qwen2.5_async_session_server",
-            RecipeFamily.AGENT,
+            "agent/searchr1",
             "train.py",
         ),
         (
             RecipeMode.EVAL,
             "mani-ood/maniskill_ood_openvlaoft_eval",
-            RecipeFamily.EMBODIED,
+            "embodied",
             "eval_embodied_agent.py",
         ),
     ):
         spec = CATALOG.resolve(target, mode)
-        assert spec.family == expected_family
+        assert spec.runner == expected_runner
         assert spec.entry_script.name == expected_script
 
 
@@ -1727,7 +1638,7 @@ def test_lightweight_global_cli_package_end_to_end(tmp_path):
     )
 
     lst = subprocess.run(
-        [str(rlinf_bin), "list", "--family", "embodied"],
+        [str(rlinf_bin), "list", "--runner", "embodied"],
         cwd=REPO_ROOT,
         env=clean_env,
         capture_output=True,
@@ -2193,7 +2104,7 @@ def test_placement_fails_loudly_without_pyyaml_and_omits_delete_when_absent(
     # YAML without cluster.component_placement does not emit ~cluster.component_placement.
     no_place_yaml = tmp_path / "minimal_no_placement.yaml"
     no_place_yaml.write_text(
-        "cluster:\n  num_nodes: 1\nrunner:\n  task_type: embodied\n",
+        "cluster:\n  num_nodes: 1\nrunner:\n  type: embodied\n  task_type: embodied\n",
         encoding="utf-8",
     )
     ext_spec = CATALOG.resolve(str(no_place_yaml), RecipeMode.TRAIN)
@@ -2254,9 +2165,9 @@ def test_execute_launch_plan_sigint_drains_large_pipe_and_handles_non_utf8(tmp_p
     runner_script = tmp_path / "driver.py"
     runner_script.write_text(
         "import io, pathlib, sys\n"
-        "from rlinf.cli.catalog import RecipeFamily, RecipeMode, RecipeSpec\n"
+        "from rlinf.cli.catalog import RecipeMode, RecipeSpec\n"
         "from rlinf.cli.launcher import LaunchPlan, LaunchPlanner\n"
-        f"spec = RecipeSpec('t', RecipeFamily.EMBODIED, RecipeMode.TRAIN, pathlib.Path({str(child_script)!r}), pathlib.Path({str(tmp_path)!r}), pathlib.Path({str(child_script)!r}))\n"
+        f"spec = RecipeSpec('t', 'embodied', RecipeMode.TRAIN, pathlib.Path({str(child_script)!r}), pathlib.Path({str(tmp_path)!r}), pathlib.Path({str(child_script)!r}))\n"
         f"plan = LaunchPlan(spec, [sys.executable, {str(child_script)!r}], dict(), pathlib.Path({str(tmp_path / 'logs')!r}), pathlib.Path({str(tmp_path / 'logs/run.log')!r}))\n"
         "rc = LaunchPlanner.execute(plan, stream=io.StringIO(), err_stream=io.StringIO())\n"
         "sys.exit(rc)\n",
@@ -2548,21 +2459,19 @@ def test_rlinf_log_dir_fallback_search_tokens_typo_guard_and_subgroups(tmp_path)
         assert rc == 2
         assert "Unknown option" in err.getvalue()
 
-    # explicit --subgroup overrides filename substring routing for SFT and offline_rl.
+    # explicit --runner selects concrete runners for external YAMLs without runner.type.
     dummy_yaml = tmp_path / "generic_config.yaml"
     dummy_yaml.write_text("runner:\n  task_type: sft\n", encoding="utf-8")
     vlm_spec = CATALOG.resolve(
         str(dummy_yaml),
         RecipeMode.TRAIN,
-        family=RecipeFamily.SFT,
-        subgroup="vlm",
+        runner="sft/vlm",
     )
     assert vlm_spec.entry_script == REPO_ROOT / "examples/sft/train_vlm_sft.py"
     recap_spec = CATALOG.resolve(
         str(dummy_yaml),
         RecipeMode.TRAIN,
-        family=RecipeFamily.OFFLINE_RL,
-        subgroup="recap",
+        runner="offline_rl/recap",
     )
     assert (
         recap_spec.entry_script
@@ -2571,8 +2480,7 @@ def test_rlinf_log_dir_fallback_search_tokens_typo_guard_and_subgroups(tmp_path)
     steam_spec = CATALOG.resolve(
         str(dummy_yaml),
         RecipeMode.TRAIN,
-        family=RecipeFamily.OFFLINE_RL,
-        subgroup="steam",
+        runner="offline_rl/steam",
     )
     assert (
         steam_spec.entry_script
@@ -2581,8 +2489,7 @@ def test_rlinf_log_dir_fallback_search_tokens_typo_guard_and_subgroups(tmp_path)
     cfg_spec = CATALOG.resolve(
         str(dummy_yaml),
         RecipeMode.TRAIN,
-        family=RecipeFamily.OFFLINE_RL,
-        subgroup="cfg_rl",
+        runner="offline_rl/cfg_rl",
     )
     assert (
         cfg_spec.entry_script
@@ -2603,11 +2510,11 @@ def test_rlinf_log_dir_fallback_search_tokens_typo_guard_and_subgroups(tmp_path)
     )
     assert "_RLINF_CLI_DELEGATED" not in cfg_plan.env
 
-    # External REWARD YAMLs route eval and collect to reward scripts, not embodied defaults.
+    # External reward YAMLs route eval and collect to reward scripts, not embodied defaults.
     reward_eval_spec = CATALOG.resolve(
         str(dummy_yaml),
         RecipeMode.EVAL,
-        family=RecipeFamily.REWARD,
+        runner="reward",
     )
     assert (
         reward_eval_spec.entry_script
@@ -2618,7 +2525,7 @@ def test_rlinf_log_dir_fallback_search_tokens_typo_guard_and_subgroups(tmp_path)
     reward_collect_spec = CATALOG.resolve(
         str(dummy_yaml),
         RecipeMode.COLLECT,
-        family=RecipeFamily.REWARD,
+        runner="reward",
     )
     assert (
         reward_collect_spec.entry_script
@@ -2674,36 +2581,108 @@ def test_find_repo_root_honors_repo_path_env(tmp_path, monkeypatch):
     assert RecipeCatalog.find_repo_root() == checkout_a.resolve()
 
 
-def test_embodied_e2e_workflows_pin_embodied_family(tmp_path):
-    wf_text = (REPO_ROOT / ".github/workflows/embodied-e2e-tests.yml").read_text(
-        encoding="utf-8"
-    )
-    assert "pip install -U --pre rlinf-cli" in wf_text
-    assert "rlinf train --family embodied" in wf_text
-    assert "rlinf collect --family embodied" in wf_text
-    assert "rlinf train --family embodied --async" in wf_text
-    assert "tests/e2e_tests/embodied/run" not in wf_text
-    assert "python3 -m rlinf.cli" not in wf_text
+def test_all_ci_workflow_e2e_commands_resolve_via_runner_type():
+    workflows_dir = REPO_ROOT / ".github/workflows"
+    launch_re = re.compile(r"\brlinf\s+(train|eval|collect)\s+(.+)$")
+    checked = 0
+    for wf_path in sorted(workflows_dir.glob("*-tests.yml")):
+        if wf_path.name == "ci-tests.yml":
+            continue
+        text = wf_path.read_text(encoding="utf-8")
+        assert "--family" not in text and "--subgroup" not in text, wf_path.name
+        assert "python3 -m rlinf.cli" not in text, wf_path.name
+        joined = re.sub(r"\\\n\s*", " ", text)
+        for line in joined.splitlines():
+            match = launch_re.search(line)
+            if not match:
+                continue
+            mode = RecipeMode(match.group(1))
+            tokens = shlex.split(match.group(2).split("#", 1)[0].strip())
+            assert "--async" not in tokens, (wf_path.name, tokens)
+            target = None
+            i = 0
+            while i < len(tokens):
+                tok = tokens[i]
+                if tok in (
+                    "--venv",
+                    "--log-dir",
+                    "--benchmark",
+                    "--placement",
+                    "--runner",
+                ):
+                    i += 2
+                elif tok.startswith("-"):
+                    i += 1
+                elif target is None:
+                    target = tok
+                    i += 1
+                else:
+                    i += 1
+            assert target is not None and target.startswith("tests/e2e_tests/"), line
+            yaml_path = REPO_ROOT / target
+            assert yaml_path.is_file(), target
+            declared = RecipeCatalog.read_yaml_runner_type(yaml_path)
+            assert declared in RUNNER_SPECS, (target, declared)
+            spec = CATALOG.resolve(str(yaml_path), mode)
+            assert spec.runner == declared
+            assert spec.entry_script.is_file()
+            checked += 1
 
-    # Verify explicit --family embodied prevents filename-substring misrouting.
-    tricky_yaml = tmp_path / "embodied_sft_offline_smoke.yaml"
-    tricky_yaml.write_text("cluster:\n  num_nodes: 1\n", encoding="utf-8")
-    sync_spec = CATALOG.resolve(
-        str(tricky_yaml),
-        RecipeMode.TRAIN,
-        family=RecipeFamily.EMBODIED,
+    assert checked >= 150
+
+
+def test_external_yaml_runner_type_and_cli_override_ignore_path_heuristics(tmp_path):
+    # Misleading parent directory and filename tokens must never influence routing.
+    misleading_dir = tmp_path / "offline_rl" / "agent"
+    misleading_dir.mkdir(parents=True)
+    tricky_yaml = misleading_dir / "sft_vlm_async_eval_collect_smoke.yaml"
+    tricky_yaml.write_text(
+        "cluster:\n  num_nodes: 1\nrunner:\n  type: embodied\n",
+        encoding="utf-8",
     )
-    async_spec = CATALOG.resolve(
-        str(tricky_yaml),
-        RecipeMode.TRAIN,
-        family=RecipeFamily.EMBODIED,
-        use_async=True,
-    )
+
+    sync_spec = CATALOG.resolve(str(tricky_yaml), RecipeMode.TRAIN)
+    assert sync_spec.runner == "embodied"
     assert (
         sync_spec.entry_script
         == REPO_ROOT / "examples/embodiment/train_embodied_agent.py"
     )
-    assert async_spec.entry_script == REPO_ROOT / "examples/embodiment/train_async.py"
+
+    # Explicit --runner overrides YAML runner.type.
+    async_override = CATALOG.resolve(
+        str(tricky_yaml), RecipeMode.TRAIN, runner="embodied/async"
+    )
+    assert async_override.runner == "embodied/async"
+    assert (
+        async_override.entry_script == REPO_ROOT / "examples/embodiment/train_async.py"
+    )
+
+    # --async is rejected for non-embodied runners.
+    with pytest.raises(ValueError, match="'--async' is only supported"):
+        CATALOG.resolve(
+            str(tricky_yaml), RecipeMode.TRAIN, runner="sft/vla", use_async=True
+        )
+
+    # Ambiguous runner group requires a concrete variant for external YAMLs.
+    with pytest.raises(ValueError, match="requires a specific variant"):
+        CATALOG.resolve(str(tricky_yaml), RecipeMode.TRAIN, runner="agent")
+
+    # External YAML without runner.type fails clearly when --runner is omitted.
+    bare_yaml = misleading_dir / "no_runner_type.yaml"
+    bare_yaml.write_text("cluster:\n  num_nodes: 1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="runner\\.type"):
+        CATALOG.resolve(str(bare_yaml), RecipeMode.TRAIN)
+
+    # rlinf show includes --runner in Run: when YAML lacks a matching runner.type.
+    show_spec = CATALOG.resolve_any_mode(str(bare_yaml), runner="reasoning")
+    show_info = CATALOG.inspect(show_spec)
+    assert "--runner reasoning" in show_info["launch_command"]
+
+    # Stdlib text fallback handles 2-space & 4-space indents and ignores nested logger.type.
+    text_4space = (
+        "runner:\n    logger:\n        type: wandb\n    type: offline_rl/cfg_rl\n"
+    )
+    assert RecipeCatalog._read_runner_type_from_text(text_4space) == "offline_rl/cfg_rl"
 
 
 def test_wrong_mode_file_path_raises_with_subcommand_hint():
@@ -2789,12 +2768,14 @@ def test_external_show_and_mode_validation_handle_no_eval_and_train_only(tmp_pat
     ext_diff = tmp_path / "custom_diffusion.yaml"
     ext_diff.write_text("runner:\n  task_type: diffusion\n", encoding="utf-8")
     with pytest.raises(ValueError, match="does not support 'eval' mode"):
-        CATALOG.resolve(str(ext_diff), RecipeMode.EVAL, family=RecipeFamily.DIFFUSION)
+        CATALOG.resolve(str(ext_diff), RecipeMode.EVAL, runner="diffusion")
 
     ext_eval_only = tmp_path / "custom_robot_check.yaml"
     ext_eval_only.write_text(
         "defaults:\n"
         "  - env/maniskill_pick_cube@env.eval\n"
+        "runner:\n"
+        "  type: embodied\n"
         "rollout:\n"
         "  model:\n"
         "    model_type: openpi\n",

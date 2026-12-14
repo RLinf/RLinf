@@ -50,42 +50,42 @@ jobs:
       - name: Megatron SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          rlinf train --family reasoning tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collocated-mg-sgl.yaml
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collocated-mg-sgl.yaml
 
       - name: Megatron vLLM Collocated mode
         timeout-minutes: 20
         run: |
-          rlinf train --venv .venv-vllm --family reasoning tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collocated-mg-vllm.yaml
+          rlinf train --venv .venv-vllm tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collocated-mg-vllm.yaml
 
       - name: Megatron SGLang Pipeline mode
         timeout-minutes: 20
         run: |
-          rlinf train --family reasoning tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-pipeline-mg-sgl.yaml
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-pipeline-mg-sgl.yaml
 
       - name: Megatron vLLM Pipeline mode
         timeout-minutes: 20
         run: |
-          rlinf train --venv .venv-vllm --family reasoning tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-pipeline-mg-vllm.yaml
+          rlinf train --venv .venv-vllm tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-pipeline-mg-vllm.yaml
 
       - name: FSDP SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          rlinf train --family reasoning tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collocated-fsdp-sgl.yaml
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collocated-fsdp-sgl.yaml
 
       - name: FSDP vLLM Collocated mode
         timeout-minutes: 20
         run: |
-          rlinf train --venv .venv-vllm --family reasoning tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collocated-fsdp-vllm.yaml
+          rlinf train --venv .venv-vllm tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collocated-fsdp-vllm.yaml
 
       - name: FSDP SGLang Pipeline mode
         timeout-minutes: 20
         run: |
-          rlinf train --family reasoning tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-pipeline-fsdp-sgl.yaml
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-pipeline-fsdp-sgl.yaml
 
       - name: FSDP vLLM Pipeline mode
         timeout-minutes: 20
         run: |
-          rlinf train --venv .venv-vllm --family reasoning tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-pipeline-fsdp-vllm.yaml
+          rlinf train --venv .venv-vllm tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-pipeline-fsdp-vllm.yaml
 
       - name: Clean up
         if: always()
@@ -129,7 +129,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
-          rlinf train --family agent --subgroup calc_x tests/e2e_tests/agentlightning/qwen2.5-1.5b-multiturn.yaml
+          rlinf train tests/e2e_tests/agentlightning/qwen2.5-1.5b-multiturn.yaml
 
       - name: Clean up
         if: always()
@@ -159,17 +159,17 @@ jobs:
       - name: PPO Megatron SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          rlinf train --family reasoning tests/e2e_tests/reasoning/qwen2.5-1.5b-ppo-collocated-mg-sgl.yaml
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-ppo-collocated-mg-sgl.yaml
 
       - name: Importance Sampling Megatron SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          rlinf train --family reasoning tests/e2e_tests/reasoning/qwen2.5-1.5b-is-collocated-mg-sgl.yaml
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-is-collocated-mg-sgl.yaml
 
       - name: Reinforce++ Megatron SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          rlinf train --family reasoning tests/e2e_tests/reasoning/qwen2.5-1.5b-reinpp-collocated-mg-sgl.yaml
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-reinpp-collocated-mg-sgl.yaml
 
       - name: Clean up
         if: always()
@@ -257,7 +257,7 @@ jobs:
             tmux capture-pane -t worker -p || echo "Could not capture worker pane"
           fi
           tmux ls
-          rlinf train --family agent --subgroup rstar2 tests/e2e_tests/agent/rstar2/qwen2.5-1.5b-megatron.yaml
+          rlinf train tests/e2e_tests/agent/rstar2/qwen2.5-1.5b-megatron.yaml
 
       - name: Clean up
         if: always()
@@ -290,22 +290,22 @@ jobs:
       - name: Train with SGLang Megatron Collocated mode
         timeout-minutes: 20
         run: |
-          rlinf train --family agent --subgroup searchr1 tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-megatron.yaml
+          rlinf train tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-megatron.yaml
 
       - name: Train PPO with SGLang Megatron Collocated mode
         timeout-minutes: 20
         run: |
-          rlinf train --family agent --subgroup searchr1 tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-ppo-megatron.yaml
+          rlinf train tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-ppo-megatron.yaml
 
       - name: Train with SGLang MA-FSDP Collocated mode
         timeout-minutes: 20
         run: |
-          rlinf train --family agent --subgroup searchr1 tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-fsdp.yaml
+          rlinf train tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-fsdp.yaml
 
       - name: Evaluate with SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          rlinf eval --family agent --subgroup searchr1 tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-eval.yaml
+          rlinf eval tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-eval.yaml
 
       - name: Clean up
         if: always()
@@ -334,12 +334,12 @@ jobs:
       - name: Train with SGLang Megatron Collocated mode
         timeout-minutes: 20
         run: |
-          rlinf train --family agent --subgroup wideseek_r1 tests/e2e_tests/agent/wideseek/qwen3-train.yaml
+          rlinf train tests/e2e_tests/agent/wideseek/qwen3-train.yaml
 
       - name: Evaluate with SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          rlinf eval --family agent --subgroup wideseek_r1 tests/e2e_tests/agent/wideseek/qwen3-eval.yaml
+          rlinf eval tests/e2e_tests/agent/wideseek/qwen3-eval.yaml
 
       - name: Coding Online RL PPO SGLang Pipeline mode
         timeout-minutes: 20
@@ -349,7 +349,7 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           uv pip install --python .venv/bin/python httpx fuzzywuzzy
-          rlinf train --family agent --subgroup coding_online_rl tests/e2e_tests/agent/coding_online_rl/qwen2.5-1.5b-ppo.yaml
+          rlinf train tests/e2e_tests/agent/coding_online_rl/qwen2.5-1.5b-ppo.yaml
 
       - name: Clean up
         if: always()
@@ -381,32 +381,32 @@ jobs:
       - name: FSDP SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          rlinf train --family reasoning tests/e2e_tests/reasoning/qwen2.5-vl-3b-grpo-collocated-fsdp-sgl.yaml
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-vl-3b-grpo-collocated-fsdp-sgl.yaml
 
       - name: FSDP vLLM Collocated mode
         timeout-minutes: 20
         run: |
-          rlinf train --venv .venv-vllm --family reasoning tests/e2e_tests/reasoning/qwen2.5-vl-3b-grpo-collocated-fsdp-vllm.yaml
+          rlinf train --venv .venv-vllm tests/e2e_tests/reasoning/qwen2.5-vl-3b-grpo-collocated-fsdp-vllm.yaml
 
       - name: Rollout-logprobs Megatron SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          rlinf train --family reasoning tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collocated-mg-sgl-rollout-logprobs.yaml
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collocated-mg-sgl-rollout-logprobs.yaml
 
       - name: Rollout-logprobs FSDP vLLM Collocated mode
         timeout-minutes: 20
         run: |
-          rlinf train --venv .venv-vllm --family reasoning tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collocated-fsdp-vllm-rollout-logprobs.yaml
+          rlinf train --venv .venv-vllm tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collocated-fsdp-vllm-rollout-logprobs.yaml
 
       - name: Rollout-logprobs Megatron SGLang Pipeline mode
         timeout-minutes: 20
         run: |
-          rlinf train --family reasoning tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-pipeline-mg-sgl-rollout-logprobs.yaml
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-pipeline-mg-sgl-rollout-logprobs.yaml
 
       - name: Rollout-logprobs Megatron vLLM Pipeline mode
         timeout-minutes: 20
         run: |
-          rlinf train --venv .venv-vllm --family reasoning tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-pipeline-mg-vllm-rollout-logprobs.yaml
+          rlinf train --venv .venv-vllm tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-pipeline-mg-vllm-rollout-logprobs.yaml
 
       - name: Clean up
         if: always()
@@ -436,7 +436,7 @@ jobs:
         timeout-minutes: 20
         run: |
           export LD_LIBRARY_PATH=.venv/lib/python3.12/site-packages/nvidia/cuda_runtime/lib/:$LD_LIBRARY_PATH
-          rlinf train --family reasoning tests/e2e_tests/reasoning/qwen3-vl-2b-grpo-collocated-fsdp-sgl.yaml
+          rlinf train tests/e2e_tests/reasoning/qwen3-vl-2b-grpo-collocated-fsdp-sgl.yaml
 
       - name: Clean up
         if: always()
@@ -471,7 +471,7 @@ jobs:
           }
           cleanup
           trap cleanup EXIT
-          rlinf train --family reasoning tests/e2e_tests/reasoning/qwen3-moe-2.5b-collocated-mg-sgl-sequentialmlp.yaml
+          rlinf train tests/e2e_tests/reasoning/qwen3-moe-2.5b-collocated-mg-sgl-sequentialmlp.yaml
       
       - name: MoE TeGroupgemm MLP Collocated mode 
         timeout-minutes: 20
@@ -482,7 +482,7 @@ jobs:
           }
           cleanup
           trap cleanup EXIT
-          rlinf train --family reasoning tests/e2e_tests/reasoning/qwen3-moe-2.5b-collocated-mg-sgl-tegroupgemm.yaml
+          rlinf train tests/e2e_tests/reasoning/qwen3-moe-2.5b-collocated-mg-sgl-tegroupgemm.yaml
 
       - name: MoE model parallel ep test 
         timeout-minutes: 20
@@ -493,7 +493,7 @@ jobs:
           }
           cleanup
           trap cleanup EXIT
-          rlinf train --family reasoning tests/e2e_tests/reasoning/qwen3-moe-2.5b-collocated-mg-sgl-ep-test.yaml
+          rlinf train tests/e2e_tests/reasoning/qwen3-moe-2.5b-collocated-mg-sgl-ep-test.yaml
         
       - name: MoE model parallel tpe test 
         timeout-minutes: 20
@@ -504,7 +504,7 @@ jobs:
           }
           cleanup
           trap cleanup EXIT
-          rlinf train --family reasoning tests/e2e_tests/reasoning/qwen3-moe-2.5b-collocated-mg-sgl-tpe-test.yaml
+          rlinf train tests/e2e_tests/reasoning/qwen3-moe-2.5b-collocated-mg-sgl-tpe-test.yaml
       
       - name: MoE model parallel tp test 
         timeout-minutes: 20
@@ -515,7 +515,7 @@ jobs:
           }
           cleanup
           trap cleanup EXIT
-          rlinf train --family reasoning tests/e2e_tests/reasoning/qwen3-moe-2.5b-collocated-mg-sgl-tp-test.yaml
+          rlinf train tests/e2e_tests/reasoning/qwen3-moe-2.5b-collocated-mg-sgl-tp-test.yaml
 
       - name: qwen3 dense model parallel tp test 
         timeout-minutes: 20
@@ -526,7 +526,7 @@ jobs:
           }
           cleanup
           trap cleanup EXIT
-          rlinf train --family reasoning tests/e2e_tests/reasoning/qwen3-4b-collocated-mg-sgl-test.yaml
+          rlinf train tests/e2e_tests/reasoning/qwen3-4b-collocated-mg-sgl-test.yaml
 
       - name: Clean up
         if: always()
@@ -580,7 +580,7 @@ jobs:
           }
           cleanup
           trap cleanup EXIT
-          rlinf train --family reasoning tests/e2e_tests/reasoning/qwen3-moe-2.5b-collocated-mg-sgl-ep-fusco-test.yaml
+          rlinf train tests/e2e_tests/reasoning/qwen3-moe-2.5b-collocated-mg-sgl-ep-fusco-test.yaml
 
       - name: Clean up
         if: always()
@@ -663,21 +663,21 @@ jobs:
         timeout-minutes: 20
         run: |
           export CUDA_DEVICE_MAX_CONNECTIONS=1
-          rlinf train --family reasoning tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collacated-mbridge-sgl.yaml
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collacated-mbridge-sgl.yaml
           rm -rf /workspace/results/grpo-1.5b-megatron-mbridge/
 
       - name: Train Moonlight-16B with SGLang Megatron-Bridge Collocated mode
         timeout-minutes: 20
         run: |
           export CUDA_DEVICE_MAX_CONNECTIONS=1
-          rlinf train --family reasoning tests/e2e_tests/reasoning/moonlight-16b-grpo-mbridge-sgl.yaml
+          rlinf train tests/e2e_tests/reasoning/moonlight-16b-grpo-mbridge-sgl.yaml
           rm -rf /workspace/results/moonlight-16b-megatron-mbridge/
 
       - name: Train GLM-4.7-Flash with SGLang Megatron-Bridge Collocated mode
         timeout-minutes: 20
         run: |
           export CUDA_DEVICE_MAX_CONNECTIONS=1
-          rlinf train --family reasoning tests/e2e_tests/reasoning/glm47-flash-grpo-mbridge-sgl.yaml
+          rlinf train tests/e2e_tests/reasoning/glm47-flash-grpo-mbridge-sgl.yaml
           rm -rf /workspace/results/glm47-flash-megatron-mbridge/
 
       - name: Clean up

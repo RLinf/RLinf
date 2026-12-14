@@ -627,7 +627,7 @@ for the new config:
 
 .. code-block:: bash
 
-   RLINF_ROBOT_MOCKS=1 rlinf train --family embodied tests/e2e_tests/embodied/realworld_xsquare_turtle2_mock_sac_cnn.yaml
+   RLINF_ROBOT_MOCKS=1 rlinf train tests/e2e_tests/embodied/realworld_xsquare_turtle2_mock_sac_cnn.yaml
 
 Every shipped robot has one, so the composition, the wrapper stack, the
 observation space and the runner all run as they would on a bench:

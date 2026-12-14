@@ -31,25 +31,25 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/maniskill_sac_mlp.yaml
+          rlinf train tests/e2e_tests/embodied/maniskill_sac_mlp.yaml
 
       - name: ManiSkill Async SAC test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied --async tests/e2e_tests/embodied/maniskill_sac_mlp_async.yaml
+          rlinf train tests/e2e_tests/embodied/maniskill_sac_mlp_async.yaml
 
       - name: ManiSkill Async SAC test with env decoupled mode
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied --async tests/e2e_tests/embodied/maniskill_sac_mlp_async_decoupled.yaml
+          rlinf train tests/e2e_tests/embodied/maniskill_sac_mlp_async_decoupled.yaml
 
       - name: ManiSkill Async SAC test with env decoupled mode and real simulator delay
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied --async tests/e2e_tests/embodied/maniskill_sac_mlp_async_decoupled_with_delay.yaml
+          rlinf train tests/e2e_tests/embodied/maniskill_sac_mlp_async_decoupled_with_delay.yaml
 
       - name: ManiSkill Async SAC eval test with env decoupled mode
         timeout-minutes: 20
@@ -61,13 +61,13 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/maniskill_sac_flow_state.yaml
+          rlinf train tests/e2e_tests/embodied/maniskill_sac_flow_state.yaml
 
       - name: ManiSkill OpenVLA PPO test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/maniskill_ppo_openvla.yaml
+          rlinf train tests/e2e_tests/embodied/maniskill_ppo_openvla.yaml
 
       - name: Clean up
         if: always()
@@ -94,13 +94,13 @@ jobs:
         timeout-minutes: 15
         run: |
           unset PYTHONPATH
-          rlinf train --family offline_rl --subgroup embodied tests/e2e_tests/embodied/d4rl_iql_mujoco.yaml
+          rlinf train tests/e2e_tests/embodied/d4rl_iql_mujoco.yaml
 
       - name: D4RL Offline IQL test (FSDP wrap)
         timeout-minutes: 15
         run: |
           unset PYTHONPATH
-          rlinf train --family offline_rl --subgroup embodied tests/e2e_tests/embodied/d4rl_iql_mujoco.yaml actor.use_fsdp_wrap=true
+          rlinf train tests/e2e_tests/embodied/d4rl_iql_mujoco.yaml actor.use_fsdp_wrap=true
 
       - name: Clean up
         if: always()
@@ -128,34 +128,34 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/realworld_dummy_sac_cnn.yaml
+          rlinf train tests/e2e_tests/embodied/realworld_dummy_sac_cnn.yaml
 
       - name: Xsquare-turtle2 SAC dummy test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/realworld_xsquare_turtle2_dummy_sac_cnn.yaml
+          rlinf train tests/e2e_tests/embodied/realworld_xsquare_turtle2_dummy_sac_cnn.yaml
 
       - name: Dual Franka SAC mock-robot test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
           export RLINF_ROBOT_MOCKS=1
-          rlinf train --family embodied tests/e2e_tests/embodied/realworld_dual_franka_mock_sac_cnn.yaml
+          rlinf train tests/e2e_tests/embodied/realworld_dual_franka_mock_sac_cnn.yaml
 
       - name: GimArm SAC mock-robot test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
           export RLINF_ROBOT_MOCKS=1
-          rlinf train --family embodied tests/e2e_tests/embodied/gim_arm_mock_sac_cnn.yaml
+          rlinf train tests/e2e_tests/embodied/gim_arm_mock_sac_cnn.yaml
 
       - name: Xsquare-turtle2 SAC mock-robot test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
           export RLINF_ROBOT_MOCKS=1
-          rlinf train --family embodied tests/e2e_tests/embodied/realworld_xsquare_turtle2_mock_sac_cnn.yaml
+          rlinf train tests/e2e_tests/embodied/realworld_xsquare_turtle2_mock_sac_cnn.yaml
 
       - name: Clean up
         if: always()
@@ -182,14 +182,14 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/dosw1_dummy_sac_mlp_pick.yaml
+          rlinf train tests/e2e_tests/embodied/dosw1_dummy_sac_mlp_pick.yaml
 
       - name: DOSW1 Pick SAC mock-robot test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
           export RLINF_ROBOT_MOCKS=1
-          rlinf train --family embodied tests/e2e_tests/embodied/dosw1_mock_sac_mlp_pick.yaml
+          rlinf train tests/e2e_tests/embodied/dosw1_mock_sac_mlp_pick.yaml
 
       - name: Clean up
         if: always()
@@ -217,14 +217,14 @@ jobs:
         run: |
           unset PYTHONPATH
           export RLINF_ROBOT_MOCKS=1
-          rlinf train --family embodied tests/e2e_tests/embodied/realworld_mock_sac_cnn.yaml
+          rlinf train tests/e2e_tests/embodied/realworld_mock_sac_cnn.yaml
 
       - name: Real-world data collection mock-robot test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
           export RLINF_ROBOT_MOCKS=1
-          rlinf collect --family embodied tests/e2e_tests/embodied/realworld_collect_data_mock.yaml
+          rlinf collect tests/e2e_tests/embodied/realworld_collect_data_mock.yaml
 
       - name: Reward-dataset labelling mock-robot test
         timeout-minutes: 20
@@ -232,7 +232,7 @@ jobs:
           unset PYTHONPATH
           export RLINF_FAKE_KEYS=c,a,a
           export RLINF_ROBOT_MOCKS=1
-          rlinf collect --family embodied tests/e2e_tests/embodied/realworld_collect_dataset_mock.yaml
+          rlinf collect tests/e2e_tests/embodied/realworld_collect_dataset_mock.yaml
 
       - name: Clean up
         if: always()
@@ -260,7 +260,7 @@ jobs:
         run: |
           unset PYTHONPATH
           export RLINF_ROBOT_MOCKS=1
-          rlinf train --family embodied tests/e2e_tests/embodied/so101_mock_sac_mlp_reach.yaml
+          rlinf train tests/e2e_tests/embodied/so101_mock_sac_mlp_reach.yaml
 
       - name: Clean up
         if: always()
@@ -301,7 +301,7 @@ jobs:
           export RLINF_FAKE_KEY_DWELL=0.5
           rm -rf /workspace/results/realworld_ur5e_collect_data_mock
           export RLINF_ROBOT_MOCKS=1
-          rlinf collect --family embodied tests/e2e_tests/embodied/realworld_ur5e_collect_data_mock.yaml
+          rlinf collect tests/e2e_tests/embodied/realworld_ur5e_collect_data_mock.yaml
 
       - name: Clean up
         if: always()
@@ -334,7 +334,7 @@ jobs:
           # cleanup step after this one never runs if create() raises here.
           rm -rf /workspace/results/realworld_dual_yam_collect_data_mock
           export RLINF_ROBOT_MOCKS=1
-          rlinf collect --family embodied tests/e2e_tests/embodied/realworld_dual_yam_collect_data_mock.yaml
+          rlinf collect tests/e2e_tests/embodied/realworld_dual_yam_collect_data_mock.yaml
 
       - name: Dual-YAM OpenPI Pi05 mock-robot evaluation test
         timeout-minutes: 20
@@ -369,7 +369,7 @@ jobs:
         run: |
           unset PYTHONPATH
           export RLINF_ROBOT_MOCKS=1
-          rlinf train --family embodied tests/e2e_tests/embodied/piper_mock_sac_mlp_reach.yaml
+          rlinf train tests/e2e_tests/embodied/piper_mock_sac_mlp_reach.yaml
 
       - name: Clean up
         if: always()
@@ -397,13 +397,13 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/frankasim_ppo_mlp.yaml
+          rlinf train tests/e2e_tests/embodied/frankasim_ppo_mlp.yaml
 
       - name: CNN SAC test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied --async tests/e2e_tests/embodied/frankasim_sac_cnn_async.yaml
+          rlinf train tests/e2e_tests/embodied/frankasim_sac_cnn_async.yaml
 
       - name: Clean up
         if: always()
@@ -430,7 +430,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/genesis_cubepick_ppo_mlp.yaml
+          rlinf train tests/e2e_tests/embodied/genesis_cubepick_ppo_mlp.yaml
 
       - name: Clean up
         if: always()
@@ -492,13 +492,13 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/g1_mimic_supermimic.yaml
+          rlinf train tests/e2e_tests/embodied/g1_mimic_supermimic.yaml
 
       - name: SuperMimic resume test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/g1_mimic_supermimic.yaml \
+          rlinf train tests/e2e_tests/embodied/g1_mimic_supermimic.yaml \
             runner.max_epochs=7 \
             runner.resume_dir=/workspace/results/g1_mimic_supermimic/ci-test/checkpoints/global_step_5
 
@@ -534,7 +534,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/g1_mimic_supermimic_maxcoord.yaml
+          rlinf train tests/e2e_tests/embodied/g1_mimic_supermimic_maxcoord.yaml
 
       - name: SuperMimic evaluation test
         timeout-minutes: 20
@@ -567,7 +567,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/mujoco_warp_ppo_mlp.yaml
+          rlinf train tests/e2e_tests/embodied/mujoco_warp_ppo_mlp.yaml
 
       - name: Clean up
         if: always()
@@ -595,7 +595,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/dexjoco_ppo_cnn.yaml
+          rlinf train tests/e2e_tests/embodied/dexjoco_ppo_cnn.yaml
 
       - name: Clean up
         if: always()
@@ -623,7 +623,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/dexjoco_ppo_openpi_pi05.yaml
+          rlinf train tests/e2e_tests/embodied/dexjoco_ppo_openpi_pi05.yaml
 
       - name: Clean up
         if: always()
@@ -652,7 +652,7 @@ jobs:
         run: |
           unset PYTHONPATH
           cp -r /workspace/dataset/maniskill_assets/assets rlinf/envs/sim/maniskill/
-          rlinf train --family embodied tests/e2e_tests/embodied/maniskill_libero_grpo_openvlaoft.yaml
+          rlinf train tests/e2e_tests/embodied/maniskill_libero_grpo_openvlaoft.yaml
 
       - name: Clean up
         if: always()
@@ -684,7 +684,7 @@ jobs:
           export ROBOT_PLATFORM=LIBERO
           export MUJOCO_GL=osmesa
           export PYOPENGL_PLATFORM=osmesa
-          rlinf train --family embodied tests/e2e_tests/embodied/libero_10_ppo_openpi_pi05_musa.yaml
+          rlinf train tests/e2e_tests/embodied/libero_10_ppo_openpi_pi05_musa.yaml
           .venv/bin/ray stop
 
       - name: Clean up
@@ -717,7 +717,7 @@ jobs:
           unset PYTHONPATH
           export MUJOCO_GL=osmesa
           export PYOPENGL_PLATFORM=osmesa
-          rlinf train --family embodied tests/e2e_tests/embodied/libero_spatial_ppo_gr00t.yaml
+          rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_gr00t.yaml
           .venv/bin/ray stop
 
       - name: Clean up
@@ -748,7 +748,7 @@ jobs:
           export ROBOT_PLATFORM=LIBERO
           export MUJOCO_GL=osmesa
           export PYOPENGL_PLATFORM=osmesa
-          rlinf train --family embodied tests/e2e_tests/embodied/libero_10_ppo_openpi_pi05_musa.yaml
+          rlinf train tests/e2e_tests/embodied/libero_10_ppo_openpi_pi05_musa.yaml
           .venv/bin/ray stop
 
       - name: ManiSkill PPO OpenPI Pi05 test
@@ -759,7 +759,7 @@ jobs:
           cp -r /workspace/dataset/maniskill_assets/assets rlinf/envs/sim/maniskill/
           export MUJOCO_GL=osmesa
           export PYOPENGL_PLATFORM=osmesa
-          rlinf train --family embodied tests/e2e_tests/embodied/maniskill_async_ppo_openpi_pi05_musa.yaml
+          rlinf train tests/e2e_tests/embodied/maniskill_async_ppo_openpi_pi05_musa.yaml
           .venv/bin/ray stop
 
       - name: Clean up
@@ -790,7 +790,7 @@ jobs:
           unset PYTHONPATH
           export MUJOCO_GL=osmesa
           export PYOPENGL_PLATFORM=osmesa
-          rlinf train --family embodied tests/e2e_tests/embodied/libero_spatial_ppo_gr00t.yaml
+          rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_gr00t.yaml
           .venv/bin/ray stop
 
       - name: Clean up
@@ -819,13 +819,13 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/maniskill_ppo_mlp_vlm_trend_reward_sglang.yaml
+          rlinf train tests/e2e_tests/embodied/maniskill_ppo_mlp_vlm_trend_reward_sglang.yaml
 
       - name: ManiSkill ResNet Reward PPO test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/maniskill_ppo_mlp_resnet_reward.yaml
+          rlinf train tests/e2e_tests/embodied/maniskill_ppo_mlp_resnet_reward.yaml
 
       - name: Clean up
         if: always()
@@ -855,7 +855,7 @@ jobs:
           export ROBOT_PLATFORM=ALOHA
           export ROBOTWIN_PATH="/workspace/dataset/RoboTwin"
           export PYTHONPATH=${ROBOTWIN_PATH}:$PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/robotwin_grpo_openvlaoft.yaml
+          rlinf train tests/e2e_tests/embodied/robotwin_grpo_openvlaoft.yaml
 
       - name: RoboTwin-OpenVLA-OFT eval test
         timeout-minutes: 30
@@ -895,7 +895,7 @@ jobs:
           unset PYTHONPATH
           export OMNIGIBSON_DATA_PATH=/workspace/dataset/behavior-datasets
           export ISAAC_PATH=/workspace/dataset/isaac-sim
-          rlinf train --family embodied tests/e2e_tests/embodied/behavior_ppo_openpi.yaml
+          rlinf train tests/e2e_tests/embodied/behavior_ppo_openpi.yaml
 
       - name: BEHAVIOR OpenPI eval test
         timeout-minutes: 30
@@ -932,7 +932,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/libero_spatial_ppo_gr00t.yaml
+          rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_gr00t.yaml
 
       - name: Clean up
         if: always()
@@ -962,7 +962,7 @@ jobs:
           unset PYTHONPATH
           export MUJOCO_GL=osmesa
           export PYOPENGL_PLATFORM=osmesa
-          rlinf train --family embodied tests/e2e_tests/embodied/libero_spatial_ppo_gr00t.yaml
+          rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_gr00t.yaml
           .venv/bin/ray stop
 
       - name: Clean up
@@ -992,7 +992,7 @@ jobs:
           export ROBOT_PLATFORM=LIBERO
           export MUJOCO_GL=osmesa
           export PYOPENGL_PLATFORM=osmesa
-          rlinf train --family embodied tests/e2e_tests/embodied/libero_10_ppo_openpi_pi05_musa.yaml
+          rlinf train tests/e2e_tests/embodied/libero_10_ppo_openpi_pi05_musa.yaml
           .venv/bin/ray stop
 
       - name: Clean up
@@ -1023,7 +1023,7 @@ jobs:
         run: |
           unset PYTHONPATH
           source /workspace/dataset/isaac-sim-5.1/setup_conda_env.sh
-          rlinf train --family embodied tests/e2e_tests/embodied/isaaclab_ppo_gr00t.yaml
+          rlinf train tests/e2e_tests/embodied/isaaclab_ppo_gr00t.yaml
 
       - name: Clean up
         if: always()
@@ -1052,7 +1052,7 @@ jobs:
         run: |
           unset PYTHONPATH
           source /workspace/dataset/isaac-sim-5.1/setup_conda_env.sh
-          rlinf train --family embodied tests/e2e_tests/embodied/isaaclab_ppo_openpi_pi05.yaml
+          rlinf train tests/e2e_tests/embodied/isaaclab_ppo_openpi_pi05.yaml
 
       - name: Clean up
         if: always()
@@ -1081,52 +1081,52 @@ jobs:
         run: |
           unset PYTHONPATH
           cp -r /workspace/dataset/maniskill_assets/assets rlinf/envs/sim/maniskill/
-          rlinf train --family embodied tests/e2e_tests/embodied/maniskill_ppo_openpi05_pipeline.yaml
+          rlinf train tests/e2e_tests/embodied/maniskill_ppo_openpi05_pipeline.yaml
 
       - name: Libero-Spatial PPO OpenPI offload/reload test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/libero_spatial_ppo_openpi.yaml
+          rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_openpi.yaml
 
       - name: Libero-Object NFT OpenPI test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/libero_object_nft_openpi.yaml
+          rlinf train tests/e2e_tests/embodied/libero_object_nft_openpi.yaml
 
       - name: Libero-Spatial DAgger OpenPI test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/libero_spatial_dagger_openpi.yaml
+          rlinf train tests/e2e_tests/embodied/libero_spatial_dagger_openpi.yaml
 
       - name: ManiSkill Async PPO OpenPI test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
           cp -r /workspace/dataset/maniskill_assets/assets rlinf/envs/sim/maniskill/
-          rlinf train --family embodied --async tests/e2e_tests/embodied/maniskill_async_ppo_openpi.yaml
+          rlinf train tests/e2e_tests/embodied/maniskill_async_ppo_openpi.yaml
 
       - name: Libero-Spatial DSRL OpenPI test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/libero_spatial_dsrl_openpi.yaml
+          rlinf train tests/e2e_tests/embodied/libero_spatial_dsrl_openpi.yaml
 
       - name: ManiSkill PPO Co-Training OpenPI Pi05 test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
           cp -r /workspace/dataset/RLCo-maniskill-assets/custom_assets rlinf/envs/sim/maniskill/assets
-          rlinf train --family embodied tests/e2e_tests/embodied/maniskill_ppo_co_training_openpi_pi05.yaml
+          rlinf train tests/e2e_tests/embodied/maniskill_ppo_co_training_openpi_pi05.yaml
 
       - name: ManiSkill RLT Stage2 AC MLP test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
           cp -r /workspace/dataset/maniskill_assets/assets rlinf/envs/sim/maniskill/
-          rlinf train --family embodied tests/e2e_tests/embodied/maniskill_rlt_stage2_ac_mlp.yaml
+          rlinf train tests/e2e_tests/embodied/maniskill_rlt_stage2_ac_mlp.yaml
 
       - name: Clean up
         if: always()
@@ -1171,7 +1171,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/libero_spatial_ppo_openpi_pi05_phyai_ci.yaml
+          rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_openpi_pi05_phyai_ci.yaml
 
       - name: Libero-Spatial PhyAI HTTP evaluation test
         timeout-minutes: 10
@@ -1214,7 +1214,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/gsenv_ppo_openpi_pi05.yaml
+          rlinf train tests/e2e_tests/embodied/gsenv_ppo_openpi_pi05.yaml
 
       - name: Clean up
         if: always()
@@ -1241,7 +1241,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/metaworld_50_ppo_openpi.yaml
+          rlinf train tests/e2e_tests/embodied/metaworld_50_ppo_openpi.yaml
 
       - name: Clean up
         if: always()
@@ -1269,7 +1269,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/calvin_ppo_openpi.yaml
+          rlinf train tests/e2e_tests/embodied/calvin_ppo_openpi.yaml
 
       - name: Clean up
         if: always()
@@ -1297,7 +1297,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/robocasa_closedrawer_ppo_openpi.yaml
+          rlinf train tests/e2e_tests/embodied/robocasa_closedrawer_ppo_openpi.yaml
 
       - name: Clean up
         if: always()
@@ -1327,7 +1327,7 @@ jobs:
         run: |
           unset PYTHONPATH
           cp -r /workspace/dataset/roboverse_data .
-          rlinf train --family embodied tests/e2e_tests/embodied/roboverse_ppo_openpi_pi05.yaml
+          rlinf train tests/e2e_tests/embodied/roboverse_ppo_openpi_pi05.yaml
 
       - name: Clean up
         if: always()
@@ -1359,7 +1359,7 @@ jobs:
           export ROBOCASA_PATH=/workspace/dataset/robocasa365
           export ROBOCASA_ASSETS_PATH=/workspace/dataset/robocasa365_assets
           export ROBOCASA365_OPENPI_CKPT=/workspace/dataset/pi0-robocasa-pretrain-human300
-          rlinf train --family embodied tests/e2e_tests/embodied/robocasa365_ppo_openpi.yaml
+          rlinf train tests/e2e_tests/embodied/robocasa365_ppo_openpi.yaml
 
       - name: Clean up
         if: always()
@@ -1396,7 +1396,7 @@ jobs:
         run: |
           unset PYTHONPATH
           export ROBODOJO_ASSETS_ROOT=/workspace/dataset/robodojo
-          rlinf train --family embodied tests/e2e_tests/embodied/robodojo_ppo_openpi_pi05.yaml
+          rlinf train tests/e2e_tests/embodied/robodojo_ppo_openpi_pi05.yaml
 
       - name: Clean up
         if: always()
@@ -1425,7 +1425,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/libero_spatial_ppo_dexbotic_pi0.yaml
+          rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_dexbotic_pi0.yaml
 
       - name: Clean up
         if: always()
@@ -1454,7 +1454,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/libero_10_grpo_starvla.yaml
+          rlinf train tests/e2e_tests/embodied/libero_10_grpo_starvla.yaml
 
       - name: Clean up
         if: always()
@@ -1484,7 +1484,7 @@ jobs:
           unset PYTHONPATH
           export MUJOCO_GL=osmesa
           export PYOPENGL_PLATFORM=osmesa
-          rlinf train --family embodied tests/e2e_tests/embodied/libero_10_grpo_starvla.yaml
+          rlinf train tests/e2e_tests/embodied/libero_10_grpo_starvla.yaml
           .venv/bin/ray stop
 
       - name: Clean up
@@ -1513,7 +1513,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/opensora_libero_spatial_grpo_openvlaoft.yaml
+          rlinf train tests/e2e_tests/embodied/opensora_libero_spatial_grpo_openvlaoft.yaml
 
       - name: Clean up
         if: always()
@@ -1541,7 +1541,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/wan_libero_spatial_grpo_openvlaoft.yaml
+          rlinf train tests/e2e_tests/embodied/wan_libero_spatial_grpo_openvlaoft.yaml
 
       - name: Clean up
         if: always()
@@ -1574,7 +1574,7 @@ jobs:
           export ROBOTWIN_PATH="/workspace/dataset/RoboTwin"
           export PYTHONPATH=${ROBOTWIN_PATH}:$PYTHONPATH
           export LINGBOT_VLA_PATH="/workspace/dataset/lingbot-vla"
-          rlinf train --family embodied tests/e2e_tests/embodied/robotwin_grpo_lingbotvla.yaml
+          rlinf train tests/e2e_tests/embodied/robotwin_grpo_lingbotvla.yaml
 
       - name: Clean up
         if: always()
@@ -1604,7 +1604,7 @@ jobs:
         run: |
           unset PYTHONPATH
           export LIBERO_TYPE=pro
-          rlinf train --family embodied tests/e2e_tests/embodied/liberopro_10_grpo_openvlaoft.yaml
+          rlinf train tests/e2e_tests/embodied/liberopro_10_grpo_openvlaoft.yaml
 
       - name: Clean up
         if: always()
@@ -1634,7 +1634,7 @@ jobs:
         run: |
           unset PYTHONPATH
           export LIBERO_TYPE=plus
-          rlinf train --family embodied tests/e2e_tests/embodied/liberoplus_10_grpo_openvlaoft.yaml
+          rlinf train tests/e2e_tests/embodied/liberoplus_10_grpo_openvlaoft.yaml
 
       - name: Clean up
         if: always()
@@ -1665,7 +1665,7 @@ jobs:
           unset PYTHONPATH
           export ROBOT_PLATFORM=LIBERO
           export LIBERO_TYPE=standard
-          rlinf train --family embodied tests/e2e_tests/embodied/libero_spatial_grpo_evo1.yaml
+          rlinf train tests/e2e_tests/embodied/libero_spatial_grpo_evo1.yaml
 
       - name: Clean up
         if: always()
@@ -1697,7 +1697,7 @@ jobs:
           unset PYTHONPATH
           export LIBERO_TYPE=standard
           export VGGT_MODEL_PATH=/workspace/dataset/VGGT-1B
-          rlinf train --family embodied tests/e2e_tests/embodied/libero_10_ppo_abot_m0.yaml
+          rlinf train tests/e2e_tests/embodied/libero_10_ppo_abot_m0.yaml
 
       - name: Clean up
         if: always()
@@ -1730,7 +1730,7 @@ jobs:
           unset PYTHONPATH
           export LIBERO_TYPE=plus
           export VGGT_MODEL_PATH=/workspace/dataset/VGGT-1B
-          rlinf train --family embodied tests/e2e_tests/embodied/liberoplus_10_ppo_abot_m0.yaml
+          rlinf train tests/e2e_tests/embodied/liberoplus_10_ppo_abot_m0.yaml
 
       - name: Clean up
         if: always()
@@ -1761,7 +1761,7 @@ jobs:
           export EMBODICHAIN_DATA_ROOT=/workspace/dataset/embodichain_data
           .venv/bin/python -m embodichain.data download --name CartPole
           .venv/bin/python -m embodichain.data download --name SimResources
-          rlinf train --family embodied tests/e2e_tests/embodied/embodichain_ppo_cart_pole.yaml
+          rlinf train tests/e2e_tests/embodied/embodichain_ppo_cart_pole.yaml
 
       - name: Clean up
         if: always()
@@ -1790,7 +1790,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/libero_spatial_ppo_gr00t_n1d6.yaml
+          rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_gr00t_n1d6.yaml
 
       - name: Clean up
         if: always()
@@ -1819,7 +1819,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/libero_spatial_ppo_gr00t_n1d7.yaml
+          rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_gr00t_n1d7.yaml
 
       - name: Clean up
         if: always()
@@ -1849,7 +1849,7 @@ jobs:
           unset PYTHONPATH
           export POLARIS_DATA_PATH=/workspace/dataset/PolaRiS-Hub
           source /workspace/dataset/isaac-sim-5.1/setup_conda_env.sh
-          rlinf train --family embodied tests/e2e_tests/embodied/polaris_tapeintocontainer_ppo_openpi_pi05.yaml
+          rlinf train tests/e2e_tests/embodied/polaris_tapeintocontainer_ppo_openpi_pi05.yaml
 
       - name: Clean up
         if: always()
@@ -1897,7 +1897,7 @@ jobs:
         run: |
           set -o pipefail
           unset PYTHONPATH
-          rlinf train --family embodied tests/e2e_tests/embodied/robolab_ppo_openpi_pi05.yaml
+          rlinf train tests/e2e_tests/embodied/robolab_ppo_openpi_pi05.yaml
 
       - name: Clean up
         if: always()
@@ -1961,7 +1961,7 @@ jobs:
           export PI0FAST_MODEL_PATH=/workspace/dataset/pi0_fast/pi0fast-libero
           export PI0FAST_TEXT_TOKENIZER=/workspace/dataset/pi0_fast/paligemma-3b-pt-224
           export PI0FAST_ACTION_TOKENIZER=/workspace/dataset/pi0_fast/tokenizer-lib-mean
-          rlinf train --family embodied tests/e2e_tests/embodied/libero_10_grpo_pi0_fast.yaml
+          rlinf train tests/e2e_tests/embodied/libero_10_grpo_pi0_fast.yaml
 
       - name: Clean up
         if: always()
@@ -1995,7 +1995,7 @@ jobs:
           export ROBOTWIN_ASSETS_PATH="/workspace/dataset/RoboTwin"
           export PYTHONPATH=${ROBOTWIN_PATH}:$PYTHONPATH
           export LINGBOT_VLA_V2_PATH="/workspace/dataset/lingbot-vla-v2"
-          rlinf train --family embodied tests/e2e_tests/embodied/robotwin_ppo_lingbotvlav2.yaml
+          rlinf train tests/e2e_tests/embodied/robotwin_ppo_lingbotvlav2.yaml
 
       - name: Clean up
         if: always()
@@ -2026,7 +2026,7 @@ jobs:
         run: |
           unset PYTHONPATH
           export HF_HOME=/workspace/dataset/.cache/huggingface
-          rlinf train --family embodied tests/e2e_tests/embodied/simple_openoven_ppo_psi0.yaml
+          rlinf train tests/e2e_tests/embodied/simple_openoven_ppo_psi0.yaml
 
       - name: SIMPLE OpenOven Psi0 evaluation test
         timeout-minutes: 60

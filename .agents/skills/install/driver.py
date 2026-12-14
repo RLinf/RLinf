@@ -364,15 +364,17 @@ def cmd_test(args):
         if subdir == "evaluations":
             cli_cmd = f"rlinf eval {rel_cfg}"
         elif runner == "run_async":
-            cli_cmd = f"rlinf train --family embodied --async {rel_cfg}"
+            cli_cmd = f"rlinf train --runner embodied/async {rel_cfg}"
         elif runner == "run_offline":
-            cli_cmd = f"rlinf train --family offline_rl --subgroup embodied {rel_cfg}"
+            cli_cmd = f"rlinf train --runner offline_rl/embodied {rel_cfg}"
+        elif runner != "run":
+            cli_cmd = f"rlinf train --runner {runner} {rel_cfg}"
         else:
-            cli_cmd = f"rlinf train --family embodied {rel_cfg}"
+            cli_cmd = f"rlinf train {rel_cfg}"
         print(
             f"# '{args.config}' is not referenced by any CI job.\n"
             f"# Falling back to '{cli_cmd}' — pass "
-            f"--runner run|run_async|run_offline if that's wrong.",
+            f"--runner <runner> (or run|run_async|run_offline) if that's wrong.",
             file=sys.stderr,
         )
         test = {"run": f"unset PYTHONPATH\n{cli_cmd}"}

@@ -81,13 +81,13 @@ E2e tests launch their YAML configs directly through the `rlinf-cli` entry point
 ```bash
 pip install -U --pre rlinf-cli
 rlinf install embodied --model <model> --env <env>
-rlinf train --family embodied tests/e2e_tests/embodied/<name>.yaml
+rlinf train tests/e2e_tests/embodied/<name>.yaml
 ```
 
 The job in `.github/workflows/embodied-e2e-tests.yml`, `embodied-<model>-<env>-test`, follows its neighbors:
 
 - **Create embodied environment:** export `UV_PATH`, `UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`, and any path variables (`GR00T_PATH`, `BEHAVIOR_PATH`), then `pip install -U --pre rlinf-cli` and `rlinf install embodied --model <model> --env <env>`.
-- **Test:** `unset PYTHONPATH` (plus any test-specific env vars such as `MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa` or `RLINF_ROBOT_MOCKS=1`), then `rlinf train --family embodied tests/e2e_tests/embodied/<config>.yaml` (or `--async`, `rlinf eval`, `rlinf collect`) with a `timeout-minutes` that fits—no `run.sh` wrapper and no manual `source .venv/bin/activate`.
+- **Test:** `unset PYTHONPATH` (plus any test-specific env vars such as `MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa` or `RLINF_ROBOT_MOCKS=1`), then `rlinf train tests/e2e_tests/embodied/<config>.yaml` (or `rlinf eval`, `rlinf collect`; each e2e YAML sets `runner.type`) with a `timeout-minutes` that fits—no `run.sh` wrapper and no manual `source .venv/bin/activate`.
 - **Clean up:** `rm -rf .venv ../results` and any test-specific files.
 
 ## Driver notes

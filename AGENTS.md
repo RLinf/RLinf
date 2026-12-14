@@ -38,10 +38,10 @@ pytest tests/unit_tests/test_worker.py; ray stop
 pytest --doctest-modules rlinf/scheduler
 ```
 
-End-to-end tests need GPUs and model assets and run directly through `rlinf` without manual venv activation (pass `--async` for async configs, `--venv <dir>` for non-default venvs, `MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa` for OSMesa, and `RLINF_ROBOT_MOCKS=1` for mock robot configs):
+End-to-end tests need GPUs and model assets and run directly through `rlinf` without manual venv activation (each e2e YAML declares its own `runner.type`; pass `--venv <dir>` for non-default venvs, `MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa` for OSMesa, and `RLINF_ROBOT_MOCKS=1` for mock robot configs):
 
 ```bash
-rlinf train --family embodied tests/e2e_tests/embodied/<config>.yaml
+rlinf train tests/e2e_tests/embodied/<config>.yaml
 rlinf eval tests/e2e_tests/evaluations/<config>.yaml
 ```
 

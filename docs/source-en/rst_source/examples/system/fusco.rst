@@ -76,7 +76,7 @@ RLinf integrates FUSCO through patching, supporting MoE training with Megatron-L
       .. code-block:: bash
 
          FUSCO_SO_PATH=$PWD/lib/libfusco.so \
-         rlinf train --family reasoning \
+         rlinf train \
            tests/e2e_tests/reasoning/qwen3-moe-2.5b-collocated-mg-sgl-ep-fusco-test.yaml
 
 .. note::

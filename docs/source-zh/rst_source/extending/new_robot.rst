@@ -446,7 +446,7 @@ contract 已分别验证各项公开约定，下一步需要检查完整组合�
 
 .. code-block:: bash
 
-   RLINF_ROBOT_MOCKS=1 rlinf train --family embodied tests/e2e_tests/embodied/realworld_xsquare_turtle2_mock_sac_cnn.yaml
+   RLINF_ROBOT_MOCKS=1 rlinf train tests/e2e_tests/embodied/realworld_xsquare_turtle2_mock_sac_cnn.yaml
 
 每种内置机器人均提供对应配置：
 
