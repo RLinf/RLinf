@@ -13,13 +13,12 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          bash requirements/install.sh agentic
+          python3 -m rlinf.cli install agentic
 
       - name: auto-placement
         timeout-minutes: 20
@@ -29,8 +28,9 @@ jobs:
           bash tests/e2e_tests/auto_placement/run.sh
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   dynamic-scheduler-reason-qwen-grpo-test:
     runs-on: reason
@@ -43,36 +43,22 @@ jobs:
       - name: Create reason environment
         run: |
           cd rlinf
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
           # One venv per engine: sglang and vllm pin the same kernel libraries to
           # different versions, so a shared venv breaks whichever is installed first.
           # params_resharding_release only supports Python <= 3.11.
-          bash requirements/install.sh agentic --python 3.11.14 --engine sglang
-          bash requirements/install.sh agentic --python 3.11.14 --venv .venv-vllm --engine vllm
-
-      - name: Clone Megatron-011
-        uses: actions/checkout@v5
-        with:
-          repository: RLinf/Megatron-LM
-          ref: core_v0.11.0_rlinf
-          path: Megatron-LM-011
-
-      - name: Clone param resharding
-        uses: actions/checkout@v5
-        with:
-          repository: i-Taozi/params_resharding_release
-          path: params_resharding_release
+          python3 -m rlinf.cli install agentic --python 3.11.14 --engine sglang
+          python3 -m rlinf.cli install agentic --python 3.11.14 --venv .venv-vllm --engine vllm
 
       - name: Megatron SGLang
         timeout-minutes: 20
         run: |
           source rlinf/.venv/bin/activate
-          export PYTHONPATH=$(pwd)/Megatron-LM-011:$(pwd)/params_resharding_release
+          export PYTHONPATH=/workspace/dataset/Megatron-LM-011:/workspace/dataset/params_resharding_release
           cd rlinf
           export REPO_PATH=$(pwd)
           bash tests/e2e_tests/dynamic_scheduler/run.sh qwen2.5-1.5b-grpo-dynamic-mg-sgl
@@ -81,11 +67,38 @@ jobs:
         timeout-minutes: 20
         run: |
           source rlinf/.venv-vllm/bin/activate
-          export PYTHONPATH=$(pwd)/Megatron-LM-011:$(pwd)/params_resharding_release
+          export PYTHONPATH=/workspace/dataset/Megatron-LM-011:/workspace/dataset/params_resharding_release
           cd rlinf
           export REPO_PATH=$(pwd)
           bash tests/e2e_tests/dynamic_scheduler/run.sh qwen2.5-1.5b-grpo-dynamic-mg-vllm
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf rlinf/.venv rlinf/.venv-vllm
+          rm -rf rlinf/.venv rlinf/.venv-vllm results /workspace/results/grpo-1.5b-dynamic-mg-sgl
+
+  elastic-scaling-e2e-test:
+    runs-on: reason
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create environment and install dependencies
+        run: |
+          unset UV_DEFAULT_INDEX PYTHONPATH
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          python3 -m rlinf.cli install --no-flash-attn embodied --env dummy
+
+      - name: Elastic scaling and fault tolerance E2E
+        timeout-minutes: 20
+        run: |
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/elastic_scaling/run.sh
+
+      - name: Clean up
+        if: always()
+        run: |
+          rm -rf .venv ../results

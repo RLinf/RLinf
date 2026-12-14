@@ -63,10 +63,8 @@ class MlpBlock(nn.Module):
         dim: int,
         mlp_dim: int | None = None,
         dropout: float = 0.0,
-        pytorch_numerics: bool = False,
     ):
         super().__init__()
-        self.pytorch_numerics = pytorch_numerics
         mlp_dim = mlp_dim or 4 * dim
         self.fc1 = nn.Linear(dim, mlp_dim)
         self.fc2 = nn.Linear(mlp_dim, dim)
@@ -79,7 +77,7 @@ class MlpBlock(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.fc1(x)
-        x = F.gelu(x, approximate="tanh" if self.pytorch_numerics else "none")
+        x = F.gelu(x, approximate="tanh")
         x = self.dropout(x)
         x = self.fc2(x)
         return x
@@ -103,7 +101,7 @@ class Encoder1DBlock(nn.Module):
         self.attn = nn.MultiheadAttention(
             dim, num_heads, dropout=dropout, batch_first=True
         )
-        self.mlp = MlpBlock(dim, mlp_dim, dropout, pytorch_numerics=pytorch_numerics)
+        self.mlp = MlpBlock(dim, mlp_dim, dropout)
         self.dropout1 = nn.Dropout(dropout)
         self.dropout2 = nn.Dropout(dropout)
 

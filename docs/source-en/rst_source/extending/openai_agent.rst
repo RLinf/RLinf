@@ -17,7 +17,7 @@ At a Glance
    * - Extension point
      - Subclass ``MultiAgentLoopWorker`` and override ``run_session_trajectory(self, binding, input_ids, answer)``
    * - Endpoint
-     - ``/sessions/<session id>/v1/chat/completions`` (returned via ``self.session_server_client.session_base_url(...)``)
+     - ``/sessions/<session id>/v1/chat/completions`` (returned via ``self.session_proxy.session_base_url(...)``)
    * - Required config
      - ``session_server.enable: true``, ``agentloop.agentic_tokenizer``, and matching ``rollout.sglang.tool_call_parser``
    * - Prerequisites
@@ -55,7 +55,7 @@ Subclass ``MultiAgentLoopWorker`` and override ``run_session_trajectory`` to run
 
    class MyChatAgentLoopWorker(MultiAgentLoopWorker):
        async def run_session_trajectory(self, binding, input_ids, answer):
-           base_url = self.session_server_client.session_base_url(
+           base_url = self.session_proxy.session_base_url(
                binding.group_id, binding.session_id
            )
            prompt = self.tokenizer.decode(input_ids, skip_special_tokens=True)
@@ -118,7 +118,7 @@ Client contract:
 3. Launch and Verify
 --------------------
 
-Launch your chat agent loop class in your entry script the same way ``examples/agent/searchr1/train.py`` launches its agent loop worker, and keep ``reward.reward_type: searchr1`` in the config to satisfy startup validation (even when your worker scores trajectories itself).
+Launch your chat agent loop class in your entry script the same way ``examples/agent/searchr1/train.py`` launches its agent loop worker.
 
 Monitor training under ``rollout/session_server/`` (see :ref:`Metrics to Watch <session-server-metrics>`):
 

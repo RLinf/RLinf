@@ -21,7 +21,7 @@ At a Glance
    * - Required methods
      - ``build_dataloader``, ``get_train_model_output``, and ``get_eval_model_output``
    * - Launch command
-     - ``bash examples/sft/run_vla_sft.sh <config_name>`` (or ``bash examples/sft/run_vlm_sft.sh <config_name>`` for VLM SFT)
+     - ``rlinf train <config_name>`` (or ``rlinf train <config_name>`` for VLM SFT)
 
 1. Register the Model Builder
 -----------------------------
@@ -219,9 +219,9 @@ Launch training with the SFT runner script (export ``RLINF_EXT_MODULE`` first wh
 
 .. code-block:: bash
 
-   bash examples/sft/run_vla_sft.sh <config_name>
+   rlinf train <config_name>
 
-Use ``bash examples/sft/run_vlm_sft.sh <config_name>`` for VLM SFT configs. Once a short run completes cleanly, increase ``global_batch_size`` and set ``save_interval``.
+Use ``rlinf train <config_name>`` for VLM SFT configs. Once a short run completes cleanly, increase ``global_batch_size`` and set ``save_interval``.
 
 4. Verify Locally on CPU
 ------------------------

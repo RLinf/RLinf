@@ -2,8 +2,9 @@ model_type: "openpi"
 
 # Pi0 JAX-aligned PyTorch model-shape template for RoboTwin ALOHA SFT.
 # Filesystem paths are supplied by robotwin_adjust_bottle_sft_openpi.yaml.
-# OpenPI default: Gemma / SigLIP in bf16, action heads stay fp32.
-precision: null
+# FP32 master weights for optimizer updates; forward activations and FSDP MP
+# are configured via openpi.embed_dtype and hybrid_engines/openpi_fsdp.
+precision: fp32
 pi05: False
 
 is_lora: False
@@ -19,6 +20,7 @@ num_steps: 5
 add_value_head: False
 
 openpi:
+  embed_dtype: bf16
   task: sft
   config_name: "pi0_aloha_robotwin"
   num_images_in_input: 3

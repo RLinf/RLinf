@@ -114,12 +114,6 @@ class FlexiblePlacementStrategy(PlacementStrategy):
 
         self._placement_strategy = "FLEXIBLE"
 
-        self._logger.info("")
-        self._logger.info(
-            f"Using flexible placement with hardware ranks: {self._hardware_ranks_list}, "
-            f"node groups: {self._node_group_labels or [NodeGroupInfo.DEFAULT_GROUP_LABEL]}."
-        )
-
     def _resolve_node_groups(self, cluster: Cluster) -> list[NodeGroupInfo]:
         """Resolve user-specified node groups against the cluster."""
         if not self._node_group_labels:
@@ -173,12 +167,14 @@ class FlexiblePlacementStrategy(PlacementStrategy):
         self,
         cluster: Cluster,
         isolate_accelerator: bool = True,
+        worker_group_name: Optional[str] = None,
     ) -> list[Placement]:
         """Generate a list of placements based on the flexible strategy.
 
         Args:
             cluster (Cluster): The cluster object containing information about the nodes and accelerators.
             isolate_accelerator (bool): Whether accelerators not allocated to a worker will *not* be visible to the worker (by settings envs like CUDA_VISIBLE_DEVICES). Defaults to True.
+            worker_group_name (Optional[str]): Worker-group name used for placement logging.
 
         Returns:
             List[Placement]: A list of Placement objects representing the placements of processes on accelerators.
@@ -186,6 +182,13 @@ class FlexiblePlacementStrategy(PlacementStrategy):
         """
         node_groups = self._resolve_node_groups(cluster)
         resolver = MultiNodeGroupResolver(node_groups)
+        log_prefix = self._format_worker_group_prefix(worker_group_name)
+
+        self._logger.info("")
+        self._logger.info(
+            f"{log_prefix}Using flexible placement with hardware ranks: {self._hardware_ranks_list}, "
+            f"node groups: {self._node_group_labels or [NodeGroupInfo.DEFAULT_GROUP_LABEL]}."
+        )
         assert resolver.hardware_resource_count > 0, (
             "No available hardware resources found in the selected node groups."
         )
@@ -272,6 +275,8 @@ class FlexiblePlacementStrategy(PlacementStrategy):
                 placement.cluster_node_rank
             ]
 
-        self._logger.info(f"Generated {len(placements)} placements: {placements}.")
+        self._logger.info(
+            f"{log_prefix}Generated {len(placements)} placements: {placements}."
+        )
 
         return placements

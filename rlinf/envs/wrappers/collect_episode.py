@@ -1062,6 +1062,7 @@ class CollectEpisode(gym.Wrapper):
                 and count % self.finalize_interval == 0
             ):
                 writer.finalize()
+                self._lerobot_writer = None
 
     def _finalize_lerobot(self) -> None:
         """Drain pending futures then write the LeRobot dataset metadata."""

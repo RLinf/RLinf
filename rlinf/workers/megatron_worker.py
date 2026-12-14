@@ -14,7 +14,7 @@
 
 import time
 from functools import partial
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 import torch
 import torch.distributed
@@ -22,8 +22,10 @@ from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel as DDP
 from megatron.core.num_microbatches_calculator import get_num_microbatches
 from megatron.core.pipeline_parallel.schedules import get_forward_backward_func
+from megatron.core.transformer import TransformerConfig
 from megatron.training.global_vars import get_args
 from megatron.training.training import unwrap_model
+from megatron.training.utils import average_losses_across_data_parallel_group
 from omegaconf import DictConfig
 
 import rlinf.algorithms  # noqa: F401
@@ -40,6 +42,7 @@ from rlinf.data.schema.reasoning_results import (
 from rlinf.hybrid_engines.megatron.megatron_model_manager import (
     MegatronModelManager,
 )
+from rlinf.hybrid_engines.megatron.utils import collect_mtp_loss
 from rlinf.scheduler import Channel, Worker
 from rlinf.scheduler.dynamic_scheduler.utils import (
     get_scheduler_channel,
@@ -47,6 +50,7 @@ from rlinf.scheduler.dynamic_scheduler.utils import (
     get_scheduler_response_queue,
     get_valid_dp_sizes,
 )
+from rlinf.scheduler.worker.routing import get_group_world_size
 from rlinf.utils.data_iter_utils import (
     get_iterator_k_split,
     get_last_rank,
@@ -57,15 +61,19 @@ from rlinf.utils.data_iter_utils import (
 from rlinf.utils.distributed import (
     RolloutDataBalance,
     all_reduce_int,
-    balance_rollout_groups,
     broadcast_tensor_within_pp,
     compute_rollout_metrics,
     masked_normalization,
+    receive_balanced_groups,
 )
 from rlinf.utils.metric_utils import (
     CRITIC_EXPLAINED_VARIANCE_KEY,
     CRITIC_EXPLAINED_VARIANCE_STAT_KEYS,
+    TOKEN_METRIC_WEIGHT_KEY,
+    TOKEN_WEIGHTED_METRIC_KEYS,
+    attach_token_weighted_metrics,
     compute_critic_explained_variance_from_stats,
+    finalize_token_weighted_metrics,
 )
 from rlinf.utils.placement import ModelParallelComponentPlacement, PlacementMode
 from rlinf.utils.resharding.mcore_weight_reshard import MegatronCoreWeightReshard
@@ -76,13 +84,13 @@ from rlinf.utils.train_utils import (
     set_train,
 )
 from rlinf.utils.utils import (
+    MicrobatchLossContext,
+    build_worker_microbatch_loss_context,
     clear_memory,
     configure_batch_sizes,
     cpu_dict,
     cpu_weight_swap,
-    masked_mean,
-    seq_mean_token_mean,
-    seq_mean_token_sum,
+    get_loss_agg_func,
 )
 
 try:
@@ -134,16 +142,11 @@ class MegatronWorker(MegatronModelManager, Worker):
 
         self.kl_beta = self.cfg.algorithm.kl_beta
         self.kl_penalty_type = self.cfg.algorithm.kl_penalty_type
-        if self.cfg.algorithm.loss_agg_func == "token-mean":
-            self.loss_agg_func = masked_mean
-        elif self.cfg.algorithm.loss_agg_func == "seq-mean-token-sum":
-            self.loss_agg_func = seq_mean_token_sum
-        elif self.cfg.algorithm.loss_agg_func == "seq-mean-token-mean":
-            self.loss_agg_func = seq_mean_token_mean
-        else:
-            raise NotImplementedError(
-                f"algorithm.loss_agg_func={self.cfg.algorithm.loss_agg_func} is not supported!"
-            )
+        self.loss_agg_func = get_loss_agg_func(
+            self.cfg.algorithm.loss_agg_func,
+            algorithm_cfg=self.cfg.algorithm,
+            default_norm_constant=self.response_len,
+        )
 
         # Actor configurations
         self.enable_dynamic_batch_size = self.cfg.runner.enable_dynamic_batch_size
@@ -153,7 +156,7 @@ class MegatronWorker(MegatronModelManager, Worker):
         self.offload_grad = self.role_cfg.offload_grad
 
         self.ref_policy_state_dict = None
-        self.is_pipeline = placement.is_pipeline
+        self.is_pipeline = self._use_streaming_pipeline(placement)
         self.placement_mode = placement._placement_mode
         self.rollout_sync_mode = placement._rollout_sync_mode
         self.enable_dp_load_balance = self.role_cfg.get("enable_dp_load_balance", False)
@@ -191,6 +194,12 @@ class MegatronWorker(MegatronModelManager, Worker):
             self.init_profiler()
 
         self._init_auto_scheduler(role)
+
+    def _use_streaming_pipeline(
+        self, placement: ModelParallelComponentPlacement
+    ) -> bool:
+        """Whether this worker streams rollout chunks through the base pipeline path."""
+        return placement.is_pipeline
 
     def _init_auto_scheduler(self, role: str):
         self.use_auto_scheduler = self.placement_mode == PlacementMode.AUTO
@@ -236,6 +245,11 @@ class MegatronWorker(MegatronModelManager, Worker):
     def init_worker_customize(self):
         pass
 
+    @property
+    def reshard_model_config(self) -> TransformerConfig:
+        """Configuration of the model whose parameters are being resharded."""
+        return self.provider if self.mbridge else self.transformer_config
+
     def init_worker(self):
         self.setup_model_and_optimizer()
 
@@ -249,9 +263,11 @@ class MegatronWorker(MegatronModelManager, Worker):
         self.init_worker_customize()
 
         if self.component_placement.has_dedicated_inference_for_role(self.role):
+            model_config = self.reshard_model_config
             inference_reshard_config = ReshardConfig(
                 model_type=self.inference_cfg.model_type,
-                model_config=self.transformer_config,
+                model_config=model_config,
+                vision_config=getattr(model_config, "vision_config", None),
                 reshard_weights_format="mcore",
                 reshard_tp_size=self.inference_cfg.model.tensor_model_parallel_size,
                 reshard_pp_size=self.inference_cfg.model.pipeline_model_parallel_size,
@@ -436,6 +452,85 @@ class MegatronWorker(MegatronModelManager, Worker):
         else:
             return get_num_microbatches()
 
+    def _get_response_loss_mask(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+        """Return the response-token mask used to count valid minibatch tokens."""
+        return batch["response_mask"][:, -self.response_len :]
+
+    def _preserve_row_mean(self) -> bool:
+        """Whether ``token-mean`` batches normalize per sequence."""
+        return False
+
+    def _build_microbatch_loss_context(
+        self,
+        batch: Optional[dict[str, torch.Tensor] | DynamicActorBatch],
+        num_microbatches: int,
+        forward_only: bool,
+    ) -> Optional[MicrobatchLossContext]:
+        """Build the stateless loss normalization context for one minibatch."""
+        if forward_only:
+            return None
+        dp_size = parallel_state.get_data_parallel_world_size()
+        return build_worker_microbatch_loss_context(
+            algorithm_cfg=self.cfg.algorithm,
+            loss_agg_func=self.loss_agg_func,
+            batch=batch,
+            num_microbatches=num_microbatches,
+            enable_dynamic_batch_size=self.enable_dynamic_batch_size,
+            dp_size=dp_size,
+            dp_group=parallel_state.get_data_parallel_group() if dp_size > 1 else None,
+            pipeline_tokens_per_mbs=(
+                self.average_response_len * self.role_cfg.micro_batch_size
+                if batch is None
+                else None
+            ),
+            get_response_mask=self._get_response_loss_mask,
+            preserve_row_mean=self._preserve_row_mean(),
+            torch_platform=self.torch_platform,
+        )
+
+    def _apply_microbatch_loss_scale(
+        self,
+        loss: torch.Tensor,
+        metrics_data: dict[str, torch.Tensor],
+        mask: torch.Tensor,
+        loss_ctx: Optional[MicrobatchLossContext],
+    ) -> torch.Tensor:
+        """Apply microbatch loss scaling from ``loss_ctx`` when provided."""
+        if loss_ctx is not None:
+            return loss_ctx.scale_loss_and_metrics(loss, metrics_data, mask)
+        return loss
+
+    def _reduce_microbatch_metrics(
+        self,
+        metrics_data: dict[str, torch.Tensor],
+        mask: torch.Tensor,
+        loss_ctx: Optional[MicrobatchLossContext],
+    ) -> None:
+        """Reduce microbatch metrics across DP ranks, summing sufficient statistics."""
+        if loss_ctx is not None and loss_ctx.weight_token_metrics:
+            attach_token_weighted_metrics(metrics_data, mask)
+        has_token_weight = TOKEN_METRIC_WEIGHT_KEY in metrics_data
+        dp_group = parallel_state.get_data_parallel_group()
+        for k in sorted(metrics_data.keys()):
+            v = metrics_data[k]
+            if v is None:
+                continue
+            is_sum_stat = (
+                k in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS
+                or k == TOKEN_METRIC_WEIGHT_KEY
+                or (has_token_weight and k in TOKEN_WEIGHTED_METRIC_KEYS)
+            )
+            if is_sum_stat:
+                v = v.detach().clone()
+                torch.distributed.all_reduce(
+                    v,
+                    op=torch.distributed.ReduceOp.SUM,
+                    group=dp_group,
+                )
+                metrics_data[k] = v
+            else:
+                metrics_data[k] = average_losses_across_data_parallel_group([v])
+
     def run_forward_backward(self, batch: dict[str, torch.Tensor], forward_only=True):
         """Run the forward and backward pass on the model.
 
@@ -463,6 +558,9 @@ class MegatronWorker(MegatronModelManager, Worker):
         fwd_bwd_function = get_forward_backward_func()
         self.num_microbatches = num_microbatches
         self.return_loss = not forward_only
+        loss_ctx = self._build_microbatch_loss_context(
+            batch, num_microbatches, forward_only
+        )
 
         self.log_debug(f"{total_seqlen=}, {num_microbatches=}")
 
@@ -475,7 +573,7 @@ class MegatronWorker(MegatronModelManager, Worker):
             )
             forward_backward_record.start()
         forward_outputs = fwd_bwd_function(
-            forward_step_func=self.get_forward_step_func(),
+            forward_step_func=self.get_forward_step_func(loss_ctx),
             data_iterator=self.make_data_iterator_list(batch_iter),
             model=self.model,
             num_microbatches=num_microbatches,
@@ -515,6 +613,9 @@ class MegatronWorker(MegatronModelManager, Worker):
         fwd_bwd_function = get_forward_backward_func()
         self.num_microbatches = num_microbatches
         self.return_loss = not forward_only
+        loss_ctx = self._build_microbatch_loss_context(
+            None, num_microbatches, forward_only
+        )
 
         self.log_debug(f"{total_seqlen=}, {num_microbatches=}")
 
@@ -527,7 +628,7 @@ class MegatronWorker(MegatronModelManager, Worker):
             )
             forward_backward_record.start()
         forward_outputs = fwd_bwd_function(
-            forward_step_func=self.get_forward_step_func(),
+            forward_step_func=self.get_forward_step_func(loss_ctx),
             data_iterator=self.make_data_iterator_list(batch_iterator),
             model=self.model,
             num_microbatches=num_microbatches,
@@ -567,6 +668,8 @@ class MegatronWorker(MegatronModelManager, Worker):
                 has_explained_variance_stats = any(
                     key in keys for key in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS
                 )
+                token_weighted_metrics = {}
+                has_token_metric_weight = TOKEN_METRIC_WEIGHT_KEY in keys
                 for key in keys:
                     if key in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS:
                         explained_variance_stats[key] = torch.stack(
@@ -578,10 +681,22 @@ class MegatronWorker(MegatronModelManager, Worker):
                         and has_explained_variance_stats
                     ):
                         continue
+                    if has_token_metric_weight and (
+                        key == TOKEN_METRIC_WEIGHT_KEY
+                        or key in TOKEN_WEIGHTED_METRIC_KEYS
+                    ):
+                        token_weighted_metrics[key] = torch.stack(
+                            [loss_reduced[key] for loss_reduced in forward_outputs]
+                        ).sum()
+                        continue
                     metric_mean = torch.stack(
                         [loss_reduced[key] for loss_reduced in forward_outputs]
                     ).mean()
                     outputs[key] = metric_mean.cpu().item()
+                if token_weighted_metrics:
+                    outputs.update(
+                        finalize_token_weighted_metrics(token_weighted_metrics)
+                    )
                 if explained_variance_stats:
                     outputs[CRITIC_EXPLAINED_VARIANCE_KEY] = (
                         compute_critic_explained_variance_from_stats(
@@ -618,6 +733,13 @@ class MegatronWorker(MegatronModelManager, Worker):
         )
         success, grad_norm, num_zeros_in_grad, lr = self.optimizer_step(increment)
 
+        if self.trains_mtp:
+            train_metrics[f"{self.role}/mtp_loss"] = collect_mtp_loss(
+                self.num_microbatches,
+                self.provider.mtp_num_layers,
+                next(self.model[-1].parameters()).device,
+            ).item()
+
         # Training metrics
         train_metrics[f"{self.role}/grad_norm"] = (
             grad_norm if grad_norm is not None else float("nan")
@@ -633,22 +755,6 @@ class MegatronWorker(MegatronModelManager, Worker):
     def _training_setup(self):
         set_train(self)
         self.calc_num_microbatches()
-
-    def _setup_valid_token_scale(self, batch: Optional[dict[str, torch.Tensor]] = None):
-        if batch is None:
-            self.global_valid_token = (
-                self.average_response_len
-                * get_num_microbatches()
-                * self.role_cfg.micro_batch_size
-            )
-        else:
-            loss_mask = batch["response_mask"][:, -self.response_len :]
-            global_valid_token = loss_mask.to(dtype=torch.float32).sum().cuda()
-            torch.distributed.all_reduce(
-                global_valid_token, group=parallel_state.get_data_parallel_group()
-            )
-            self.global_valid_token = global_valid_token
-            return batch
 
     def _dp_load_balance(self, batch: dict[str, torch.Tensor]):
         if not self.do_down_sampling:
@@ -754,10 +860,6 @@ class MegatronWorker(MegatronModelManager, Worker):
                 group=parallel_state.get_data_parallel_group(),
             )
 
-        # Valid token scale
-        if self.cfg.algorithm.use_valid_token_scale:
-            self._setup_valid_token_scale(batch)
-
         if self.use_profiler:
             self.profiler.init_fwd_bwd_schedule(self.cfg.algorithm.n_minibatches)
 
@@ -843,10 +945,6 @@ class MegatronWorker(MegatronModelManager, Worker):
                 return batch
 
             train_batch_iterator.register_global_batch_handler(normalize_advantages)
-
-        # Valid token scale
-        if self.cfg.algorithm.use_valid_token_scale:
-            self._setup_valid_token_scale()
 
         # DP batch load balance
         assert not self.role_cfg.get("enable_dp_load_balance", False), (
@@ -1113,54 +1211,15 @@ class MegatronWorker(MegatronModelManager, Worker):
 
     # Inference
     def _setup_inference_weight_dst_ranks(self):
-        self._weight_dst_rank_in_inference = self.get_inference_weight_dst_ranks(
-            self.inference_cfg.model.tensor_model_parallel_size,
-            self.inference_cfg.model.pipeline_model_parallel_size,
+        inference_world_size = get_group_world_size(
+            self._worker_manager, self.inference_cfg.group_name
         )
-        # Map the actor's TP rank into the inference TP group, so that narrow()
-        # stays in bounds when actor_tp > inference_tp.
-        inference_tp_size = self.inference_cfg.model.tensor_model_parallel_size
-        self.inference_dst_tp_rank = (
-            parallel_state.get_tensor_model_parallel_rank() % inference_tp_size
+        self._weight_dst_rank_in_inference = list(
+            range(self._rank, inference_world_size, self._world_size)
         )
+        self._inference_weight_layouts = None
 
-    def get_inference_weight_dst_ranks(self, inference_tp, inference_pp):
-        """
-        Calculate the list of ranks corresponding to the first complete inference model parallel group after resharding.
-
-        Returns:
-            List of ranks for the first complete inference model parallel group after resharding
-        """
-
-        model_parallel_size = inference_tp * inference_pp
-        # After resharding, the number of GPUs in a complete model parallel group = new TP × new PP
-        # The first complete model parallel group consists of consecutive ranks starting from 0
-        return list(range(model_parallel_size))
-
-    def _get_inference_model_state_dict(self):
-        """Get the state dictionary of the model for inference."""
-        model = unwrap_model(self.model)
-        model_state_dict = {}
-        for key, val in model[0].state_dict().items():
-            if "_extra_state" in key:
-                continue
-            model_state_dict[key] = val
-        # Same parallel layout (actor tp/pp == inference tp/pp): each actor
-        # rank sends its local shard to the matching inference rank, and that
-        # shard is exactly what the receiver needs. Skip the redundant
-        # all_gather and narrow, which also avoids producing a non-contiguous
-        # row-parallel slice.
-        if (
-            self.role_cfg.model.tensor_model_parallel_size
-            == self.inference_cfg.model.tensor_model_parallel_size
-            and self.role_cfg.model.pipeline_model_parallel_size
-            == self.inference_cfg.model.pipeline_model_parallel_size
-        ):
-            return model_state_dict
-        return self.inference_weights_reshard.gather_and_reshard_model(
-            model_state_dict, self.inference_dst_tp_rank
-        )
-
+    @torch.no_grad()
     def sync_model_to_inference(self):
         if not self.is_running:
             return
@@ -1169,11 +1228,65 @@ class MegatronWorker(MegatronModelManager, Worker):
         with self.device_lock:
             self.onload_model_weights_and_grad(load_grad=False)
 
-        inference_state_dict = self._get_inference_model_state_dict()
+        if self._inference_weight_layouts is None:
+            self._inference_weight_layouts = {
+                rank: self.recv(self.inference_cfg.group_name, rank)
+                for rank in self._weight_dst_rank_in_inference
+            }
+            self._inference_local_layout = (
+                MegatronCoreWeightReshard.get_model_weight_layout(
+                    self.model, self.reshard_model_config
+                )
+            )
+            local_layout = self._inference_local_layout
+            local_keys = {key for chunk in local_layout["chunks"] for key in chunk}
+            local_sync = all(
+                all(
+                    layout[key] == local_layout[key]
+                    for key in ("tp_rank", "tp_size", "expert_tp")
+                )
+                and all(set(chunk) <= local_keys for chunk in layout["chunks"])
+                for layout in self._inference_weight_layouts.values()
+            )
+            device = (
+                "cpu"
+                if torch.distributed.get_backend() == "gloo"
+                else self.torch_platform.current_device()
+            )
+            local_sync = torch.tensor(int(local_sync), device=device)
+            torch.distributed.all_reduce(local_sync, op=torch.distributed.ReduceOp.MIN)
+            self._inference_local_sync = bool(local_sync.item())
 
+        resharder = self.inference_weights_reshard
+        if self._inference_local_sync:
+            local_state = {}
+            for model, names in zip(
+                unwrap_model(self.model),
+                self._inference_local_layout["chunks"],
+                strict=True,
+            ):
+                state = model.state_dict()
+                local_state.update(
+                    {key: (state[name], None) for key, name in names.items()}
+                )
+            for rank, layout in self._inference_weight_layouts.items():
+                self.send(1, self.inference_cfg.group_name, rank)
+                self.send(
+                    resharder.narrow_to_model(local_state, layout),
+                    self.inference_cfg.group_name,
+                    rank,
+                )
+            return
+
+        buckets = resharder.divide_model_to_bucket(self.model)
         for rank in self._weight_dst_rank_in_inference:
-            if self._rank == rank:
-                self.send(inference_state_dict, self.inference_cfg.group_name, rank)
+            self.send(len(buckets), self.inference_cfg.group_name, rank)
+        for bucket in buckets:
+            # Ranks without a destination still participate in model collectives.
+            full_state = resharder.gather_full_model(bucket)
+            for rank, layout in self._inference_weight_layouts.items():
+                state = resharder.narrow_to_model(full_state, layout)
+                self.send(state, self.inference_cfg.group_name, rank)
 
         self.log_debug(
             f"{self.__class__.__name__}: sync_model_to_inference resharding done."
@@ -1309,11 +1422,16 @@ class MegatronWorker(MegatronModelManager, Worker):
         with self.worker_timer():
             if batch["rewards"].numel() == 0:
                 batch["advantages"] = torch.zeros(
-                    0, dtype=torch.float32, device=batch["rewards"].device
+                    (0, self.response_len),
+                    dtype=torch.float32,
+                    device=batch["rewards"].device,
                 )
                 batch["returns"] = torch.zeros(
-                    0, dtype=torch.float32, device=batch["rewards"].device
+                    (0, self.response_len),
+                    dtype=torch.float32,
+                    device=batch["rewards"].device,
                 )
+                return batch
             prev_values = batch["values"].cuda() if "values" in batch else None
             # Prefer recomputed_logprobs, fallback to rollout_logprobs
             logprob = batch.get("recomputed_logprobs")
@@ -1348,6 +1466,7 @@ class MegatronWorker(MegatronModelManager, Worker):
                     # Normalization of advantages is done in run_training,
                     # so we set this argument to False here
                     normalize_advantages=False,
+                    algorithm_cfg=self.cfg.algorithm,
                 )
                 batch["advantages"] = advantages
                 if returns is not None:
@@ -1400,6 +1519,12 @@ class MegatronWorker(MegatronModelManager, Worker):
 class DynamicMegatronBatchMixin:
     """Shared real-length group transport and microbatch scheduling."""
 
+    def _get_response_loss_mask(
+        self, batch: DynamicActorBatch
+    ) -> Sequence[torch.Tensor]:
+        """Return the full ragged response-token mask for multi-agent minibatches."""
+        return batch["response_mask"]
+
     def _receive_rollout_result(
         self, channel: Channel
     ) -> RolloutResult | DynamicRolloutResult:
@@ -1425,17 +1550,23 @@ class DynamicMegatronBatchMixin:
         )
         results = None
         if channel.is_local or self.is_data_io_rank:
-            results = [self._receive_rollout_result(channel) for _ in range(count)]
-            if not channel.is_local:
-                for result in results:
-                    result.extra_fields_train["source_dp"] = [
-                        parallel_state.get_data_parallel_rank()
-                    ] * result.num_sequence
-            if not channel.is_local and self.enable_dp_load_balance:
-                with self.worker_timer("ragged_dp_balance"):
-                    results = balance_rollout_groups(
-                        results, parallel_state.get_data_parallel_group()
-                    )
+            results = receive_balanced_groups(
+                lambda: self._receive_rollout_result(channel),
+                count,
+                is_local=channel.is_local,
+                source_rank=(
+                    None
+                    if channel.is_local
+                    else parallel_state.get_data_parallel_rank()
+                ),
+                dp_group=(
+                    None
+                    if channel.is_local
+                    else parallel_state.get_data_parallel_group()
+                ),
+                balance=self.enable_dp_load_balance,
+                timer_ctx=self.worker_timer,
+            )
         if not channel.is_local:
             with self.worker_timer("ragged_model_broadcast"):
                 results = self.broadcast(
@@ -1535,6 +1666,9 @@ class DynamicMegatronBatchMixin:
         fwd_bwd_function = get_forward_backward_func()
         self.num_microbatches = num_microbatches
         self.return_loss = not forward_only
+        loss_ctx = self._build_microbatch_loss_context(
+            batch, num_microbatches, forward_only
+        )
 
         self.log_debug(f"{total_seqlen=}, {num_microbatches=}")
 
@@ -1547,7 +1681,7 @@ class DynamicMegatronBatchMixin:
             )
             forward_backward_record.start()
         forward_outputs = fwd_bwd_function(
-            forward_step_func=self.get_forward_step_func(),
+            forward_step_func=self.get_forward_step_func(loss_ctx),
             data_iterator=self.make_data_iterator_list(batch_iter),
             model=self.model,
             num_microbatches=num_microbatches,

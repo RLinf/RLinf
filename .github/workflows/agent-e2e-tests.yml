@@ -12,16 +12,15 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
           # One venv per engine: sglang and vllm pin the same kernel libraries to
           # different versions, so a shared venv breaks whichever is installed first.
-          bash requirements/install.sh agentic --engine sglang
-          bash requirements/install.sh agentic --venv .venv-vllm --engine vllm
+          python3 -m rlinf.cli install agentic --engine sglang
+          python3 -m rlinf.cli install agentic --venv .venv-vllm --engine vllm
 
       - name: Session server integration test
         # These files skip their cases that need fastapi or SGLang in the
@@ -97,8 +96,9 @@ jobs:
           bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-pipeline-fsdp-vllm
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv .venv-vllm
+          rm -rf .venv .venv-vllm ../results
           find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
                -prune -exec rm -rf {} + 2>/dev/null || true
 
@@ -111,18 +111,19 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          bash requirements/install.sh agentic
+          python3 -m rlinf.cli install agentic
           
       - name: Install dependencies
         run: |
           unset UV_DEFAULT_INDEX
-          export UV_LINK_MODE=copy
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           source .venv/bin/activate
           uv pip install -r requirements/agentic/agentlightning_constraints.txt
           # litellm 1.95 imports get_flat_dependant, which fastapi dropped in 0.140.7
@@ -138,8 +139,9 @@ jobs:
           bash tests/e2e_tests/agentlightning/run.sh
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
           find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
                -prune -exec rm -rf {} + 2>/dev/null || true
 
@@ -152,13 +154,12 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          bash requirements/install.sh agentic
+          python3 -m rlinf.cli install agentic
 
       - name: PPO Megatron SGLang Collocated mode
         timeout-minutes: 20
@@ -182,8 +183,9 @@ jobs:
           bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-reinpp-collocated-mg-sgl
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
           find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
                -prune -exec rm -rf {} + 2>/dev/null || true
 
@@ -195,13 +197,12 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          bash requirements/install.sh agentic
+          python3 -m rlinf.cli install agentic
 
       - name: Clone code-judge
         uses: actions/checkout@v5
@@ -212,8 +213,12 @@ jobs:
 
       - name: Install dependencies
         run: |
+          unset UV_DEFAULT_INDEX
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           source .venv/bin/activate
-          apt-get update -y && apt-get install redis -y
+          command -v redis-server >/dev/null || (apt-get update -y && apt-get install -y redis)
           uv pip install -r code-judge/requirements.txt
           uv pip install -e code-judge
           uv pip install math_verify
@@ -266,8 +271,9 @@ jobs:
           bash tests/e2e_tests/agent/rstar2/run.sh
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
           find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
                -prune -exec rm -rf {} + 2>/dev/null || true
           tmux kill-session -t server 2>/dev/null || true
@@ -283,15 +289,14 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          bash requirements/install.sh agentic
+          python3 -m rlinf.cli install agentic
 
-      - name: Test Megatron response entropy
+      - name: Test Megatron actor scoring
         timeout-minutes: 10
         env:
           CUDA_VISIBLE_DEVICES: ""
@@ -299,7 +304,8 @@ jobs:
           export PYTHONPATH="$(pwd):${PYTHONPATH:-}"
           source .venv/bin/activate
           python -c "import megatron.training; import torch.distributed as dist; assert dist.is_gloo_available()"
-          python -m pytest -q tests/unit_tests/test_ma_megatron_actor.py -k entropy
+          python -m pytest -q tests/unit_tests/test_ma_megatron_actor.py
+          python -m pytest -q tests/unit_tests/test_utils.py -k "valid_token_scaling or critic_packing"
 
       - name: Train with SGLang Megatron Collocated mode
         timeout-minutes: 20
@@ -307,13 +313,6 @@ jobs:
           export REPO_PATH=$(pwd)
           source .venv/bin/activate
           bash tests/e2e_tests/agent/searchr1/run-train.sh qwen2.5-1.5b-megatron
-
-      - name: Check multi-agent Megatron numerical equivalence
-        timeout-minutes: 5
-        run: |
-          export PYTHONPATH=$(pwd):$PYTHONPATH
-          source .venv/bin/activate
-          python -m pytest -q tests/unit_tests/test_utils.py -k "valid_token_scaling or critic_packing"
 
       - name: Train PPO with SGLang Megatron Collocated mode
         timeout-minutes: 20
@@ -337,8 +336,9 @@ jobs:
           bash tests/e2e_tests/agent/searchr1/run-eval.sh qwen2.5-1.5b-eval
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
           find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
                -prune -exec rm -rf {} + 2>/dev/null || true
 
@@ -350,13 +350,12 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          bash requirements/install.sh agentic
+          python3 -m rlinf.cli install agentic
 
       - name: Train with SGLang Megatron Collocated mode
         timeout-minutes: 20
@@ -375,14 +374,19 @@ jobs:
       - name: Coding Online RL PPO SGLang Pipeline mode
         timeout-minutes: 20
         run: |
+          unset UV_DEFAULT_INDEX
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export REPO_PATH=$(pwd)
           source .venv/bin/activate
-          uv pip install httpx asyncio fuzzywuzzy
+          uv pip install httpx fuzzywuzzy
           bash tests/e2e_tests/agent/coding_online_rl/run.sh
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
           find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
                -prune -exec rm -rf {} + 2>/dev/null || true
 
@@ -394,16 +398,15 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
           # One venv per engine: sglang and vllm pin the same kernel libraries to
           # different versions, so a shared venv breaks whichever is installed first.
-          bash requirements/install.sh agentic --engine sglang
-          bash requirements/install.sh agentic --venv .venv-vllm --engine vllm
+          python3 -m rlinf.cli install agentic --engine sglang
+          python3 -m rlinf.cli install agentic --venv .venv-vllm --engine vllm
 
       - name: FSDP SGLang Collocated mode
         timeout-minutes: 20
@@ -448,8 +451,9 @@ jobs:
           bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-pipeline-mg-vllm-rollout-logprobs
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv .venv-vllm
+          rm -rf .venv .venv-vllm ../results
           find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
                -prune -exec rm -rf {} + 2>/dev/null || true
 
@@ -461,13 +465,12 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          bash requirements/install.sh agentic --no-apex
+          python3 -m rlinf.cli install agentic --no-apex
 
       - name: FSDP SGLang Collocated mode
         timeout-minutes: 20
@@ -478,8 +481,9 @@ jobs:
           bash tests/e2e_tests/reasoning/run.sh qwen3-vl-2b-grpo-collocated-fsdp-sgl
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
           find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
                -prune -exec rm -rf {} + 2>/dev/null || true
 
@@ -491,13 +495,12 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          bash requirements/install.sh agentic
+          python3 -m rlinf.cli install agentic
 
       - name: MoE sequential MLP Collocated mode 
         timeout-minutes: 20
@@ -578,8 +581,9 @@ jobs:
           bash tests/e2e_tests/reasoning/run.sh qwen3-4b-collocated-mg-sgl-test
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
           find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
                -prune -exec rm -rf {} + 2>/dev/null || true
 
@@ -591,35 +595,36 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          bash requirements/install.sh agentic
+          python3 -m rlinf.cli install agentic
 
       - name: Clone FUSCO
         uses: actions/checkout@v5
         with:
           repository: infinigence/FUSCO
+          ref: dd3f46113c1cf40dbebd426f2f3557e31a16b7fe
           path: FUSCO
 
       - name: Install FUSCO
         run: |
+          unset UV_DEFAULT_INDEX
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           source .venv/bin/activate
           cd FUSCO
           uv pip install . --no-build-isolation
-          mkdir -p lib
-          apt-get update -y && apt-get install curl -y
-          curl -L -o lib/libfusco.so https://gh-proxy.com/https://github.com/infinigence/FUSCO/releases/download/v0.1/libfusco-torch2.11.so
           cd ..
 
       - name: MoE FUSCO ep test
         timeout-minutes: 20
         run: |
           export REPO_PATH=$(pwd)
-          export FUSCO_SO_PATH=$(pwd)/FUSCO/lib/libfusco.so
+          export FUSCO_SO_PATH=/workspace/dataset/FUSCO/libfusco-torch2.11.so
           source .venv/bin/activate
           cleanup() {
             ray stop --force || true
@@ -630,8 +635,9 @@ jobs:
           bash tests/e2e_tests/reasoning/run.sh qwen3-moe-2.5b-collocated-mg-sgl-ep-fusco-test
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
           rm -rf FUSCO
           find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
                -prune -exec rm -rf {} + 2>/dev/null || true
@@ -644,13 +650,47 @@ jobs:
 
       - name: Create reason environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          bash requirements/install.sh agentic
+          python3 -m rlinf.cli install agentic
+
+      - name: Test Megatron and SGLang weight sync on CPU
+        timeout-minutes: 20
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+        run: |
+          source .venv/bin/activate
+          export PYTHONPATH="$(pwd):$(pwd)/tests/unit_tests:${PYTHONPATH:-}"
+          python -c "import megatron.bridge, sglang; import torch.distributed as dist; assert dist.is_gloo_available()"
+          RLINF_CPU_TEST_XML_DIR="$(mktemp -d)"
+          export RLINF_CPU_TEST_XML_DIR
+          trap 'rm -rf "$RLINF_CPU_TEST_XML_DIR"' EXIT
+          for suite in test_ma_megatron_actor test_ckpt_convertor; do
+            python -m pytest "tests/unit_tests/${suite}.py" -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/${suite}.xml"
+          done
+          python -m pytest \
+            tests/unit_tests/test_utils.py::TestMegatronModelConfig \
+            tests/unit_tests/test_utils.py::test_valid_token_scaling_preserves_unsplit_gradient \
+            tests/unit_tests/test_utils.py::test_critic_packing_preserves_values_loss_and_optimizer_update \
+            tests/unit_tests/test_utils.py::test_critic_targets_are_fixed_real_length_rows \
+            -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_model_config.xml"
+          python -m pytest tests/unit_tests/test_weight_syncer.py::TestMegatronSGLangWeightSync -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_sglang_sync.xml"
+          python - <<'PYTHON'
+          import os
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          report_dir = Path(os.environ["RLINF_CPU_TEST_XML_DIR"])
+          for name in ("test_ma_megatron_actor", "test_ckpt_convertor", "test_model_config", "test_sglang_sync"):
+              root = ET.parse(report_dir / f"{name}.xml").getroot()
+              skipped = sum(int(suite.get("skipped", 0)) for suite in root.iter("testsuite"))
+              assert skipped == 0, f"{name}: expected no skipped tests, got {skipped}"
+          PYTHON
 
       - name: Train Qwen2.5-1.5B with SGLang Megatron-Bridge Collocated mode
         timeout-minutes: 20
@@ -680,7 +720,8 @@ jobs:
           rm -rf /workspace/results/glm47-flash-megatron-mbridge/
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
           find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
                -prune -exec rm -rf {} + 2>/dev/null || true

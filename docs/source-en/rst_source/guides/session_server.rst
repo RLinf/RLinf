@@ -1,12 +1,12 @@
 Session Server
 ==============
 
-The Session Server collects multi-turn agent trajectories directly on the rollout nodes and assembles them into training data. Instead of streaming full trajectories through the Buffer Worker on node 0, the Session Server keeps trajectory payloads on the rollout side, forwards generation requests through an SGLang router, and exposes an OpenAI-compatible ``/v1/chat/completions`` endpoint.
+The session server collects multi-turn agent trajectories directly on the rollout nodes and assembles them into training data. Instead of streaming full trajectories through the buffer worker on node 0, the session server keeps trajectory payloads on the rollout side, forwards generation requests through an SGLang router, and exposes an OpenAI-compatible ``/v1/chat/completions`` endpoint.
 
-If you are new to asynchronous agentic training, read :doc:`Asynchronous Agentic RL <async_agentic>` first.
+If you are new to the overall data plane or asynchronous agentic training, read :doc:`Session Server Architecture <../concepts/session_server_architecture>` and :doc:`Async Agentic RL <async_agentic>` first. For embodied SGLang evaluation and RL (which run over ``session_server.transport: channel``), see :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`.
 
-At a Glance
------------
+When to Use It
+--------------
 
 .. list-table::
    :header-rows: 1
@@ -15,23 +15,23 @@ At a Glance
    * - Item
      - Summary
    * - **When to enable**
-     - Trajectories share long prefixes, groups have large payloads (for example long contexts or R3), node 0 memory is tight, or your agents call the OpenAI chat completions API.
+     - Trajectories share long prefixes, groups have large payloads (for example long contexts or large group sizes), node 0 memory is tight, or your agents call the OpenAI chat completions API.
    * - **Keep default when**
-     - You use a synchronous/evaluation runner, need ``pause_mode: drain``, or run small jobs that do not need extra server processes.
+     - For agentic tasks: you use a synchronous or evaluation runner, need ``pause_mode: drain``, or run small jobs that do not need extra server processes. Embodied SGLang training and evaluation enable the session server automatically over ``transport: channel``.
    * - **What starts**
-     - ``session_server.num_servers`` HTTP servers on rollout nodes, ``payload_shards`` payload channels per server, and one shared SGLang router.
+     - For agentic tasks: HTTP session servers on rollout nodes, per-server payload channels, and one shared SGLang router. For embodied SGLang tasks: channel-based session servers (``transport: channel``, no HTTP server) with an optional SGLang router.
 
 Enable and Launch
 -----------------
 
-Add ``session_server.enable: true`` to an asynchronous agentic config:
+The setup below applies to **agentic** tasks (embodied SGLang runs enable the session server automatically over ``transport: channel``). Add ``session_server.enable: true`` to an asynchronous agentic config:
 
 .. code-block:: yaml
 
    session_server:
      enable: true
 
-Startup config validation requires:
+Startup config validation for agentic tasks requires:
 
 .. list-table::
    :header-rows: 1
@@ -40,11 +40,13 @@ Startup config validation requires:
    * - Setting / Package
      - Requirement
    * - ``runner.async_mode`` & Actor
-     - ``True`` with a Megatron actor
+     - ``True`` with a Megatron or FSDP actor
+   * - ``session_server.transport``
+     - ``http`` (required for agentic tasks; embodied tasks require ``channel``)
+   * - ``rollout.router.enable``
+     - ``True`` (default for agentic tasks)
    * - ``rollout.sglang.backend_type``
      - ``server``
-   * - ``reward.reward_type``
-     - ``searchr1`` (Search-R1 agent)
    * - ``rollout.pause_mode``
      - ``retract`` or ``in_place`` (not ``drain``)
    * - ``cluster.auto_scheduler``
@@ -61,15 +63,24 @@ Start a 2-node Ray cluster (:doc:`multi_node`) and the retrieval server (:doc:`S
 
 .. code-block:: bash
 
-   bash examples/agent/searchr1/run_train.sh train_qwen2.5_async_session_server \
-     'data.train_data_paths=["./data/searchr1_train.jsonl"]' \
-     rollout.model.model_path=./models/Qwen2.5-3B-Instruct \
+   rlinf train searchr1/train_qwen2.5_async_session_server \
+     'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
+     rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=0.0.0.0:8000
 
-How It Works & Routing
-----------------------
+For a single-node 8-GPU run without multi-node Ray setup, use ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml`` (FSDP2 actor on GPUs 0–3, 4 TP1 SGLang rollout instances on GPUs 4–7):
 
-The Session Server splits scheduling (**control plane**) from trajectory storage (**data plane**):
+.. code-block:: bash
+
+   rlinf train searchr1/train_qwen2.5_fsdp_async_session_server \
+     'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
+     rollout.model.model_path=./Qwen2.5-3B-Instruct \
+     tools.search.server_addr=localhost:8000
+
+How It Works
+------------
+
+The session server splits scheduling (**control plane**) from trajectory storage (**data plane**); see :doc:`Session Server Architecture <../concepts/session_server_architecture>` for the full diagram and lifecycle:
 
 .. list-table::
    :header-rows: 1
@@ -80,20 +91,20 @@ The Session Server splits scheduling (**control plane**) from trajectory storage
      - Owners
    * - **Control**
      - Group metadata (rewards, weight versions, token counts, payload refs)
-     - Buffer Worker (admission, dropping, hand-off) & Runner (training, weight sync)
+     - Buffer worker (admission, dropping, hand-off) & runner (training, weight sync)
    * - **Data**
      - Generate requests and recorded turn payloads
-     - Session Server, SGLang router, rollout engines, and payload channels (until the Actor fetches them)
+     - Session server, SGLang router, rollout engines, and payload channels (until the actor fetches them)
 
 Each group flows through four steps:
 
-1. **Open:** The agent loop opens one session per trajectory, pinning all sessions of a group to the same Session Server.
+1. **Open:** The agent loop opens one session per trajectory, pinning all sessions of a group to the same session server.
 
-2. **Generate:** The Session Server forwards each turn through the router, records tokens, logprobs, and weight version, replies to the agent first, and writes to the payload channel in the background.
+2. **Generate:** The session server forwards each turn through the router, records tokens, logprobs, and weight version, replies to the agent first, and writes to the payload channel in the background.
 
 3. **Close:** The agent loop closes each trajectory, reports rewards, and records kept token lengths (for example, Search-R1 cuts at ``</search>``).
 
-4. **Deliver:** Once the group completes, metadata goes to the Buffer Worker; at hand-off, the Actor fetches the payloads and assembles training sequences.
+4. **Deliver:** Once the group completes, metadata goes to the buffer worker; at hand-off, the actor fetches the payloads and assembles training sequences.
 
 Weight sync and control calls still go straight from each rollout worker to its engine.
 
@@ -102,18 +113,19 @@ Weight sync and control calls still go straight from each rollout worker to its 
    **Failure semantics:** Only connection failures to the router are retried (before reaching an engine). An isolated payload write failure or timeout voids and drops that single group; a generate timeout, engine abort, or crashed payload channel stops the run.
 
 Choose a Routing Policy
-~~~~~~~~~~~~~~~~~~~~~~~
+-----------------------
 
-Set ``rollout.router.policy`` to pick how the router assigns requests to rollout engines:
+Set ``rollout.router.policy`` to control how the router assigns requests to rollout servers. ``cache_aware`` routing does not always balance load well: when tasks share a long system or instruction prefix (such as Search-R1), prefix matching keeps sending new groups to whichever server cached that prefix first, creating a severe hotspot while other servers sit nearly idle.
 
-- ``manual`` (default): picks the least-loaded engine for a group's first request and pins later requests of that group to the same engine. **Use this when prompts share a long prefix**, such as Search-R1.
-- ``cache_aware``: picks the engine whose KV cache best matches the prefix. When all prompts share the same system/instruction prefix, ``cache_aware`` piles new groups onto one engine instead of balancing load:
+- ``manual`` (default): picks the least-loaded server for a group's first request and pins later turns of that group to the same server. **Keep this default whenever prompts share a common prefix.**
+- ``cache_aware``: picks the server whose KV cache best matches the prefix. Use it only when prompts have diverse prefixes across groups.
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/async/session_server_router_load.png
    :align: center
-   :width: 85%
+   :width: 90%
+   :alt: Paired boxplots of running requests per rollout instance comparing balanced manual routing against a severe instance 5 hotspot under cache_aware routing
 
-   Running requests per rollout instance (Qwen2.5-1.5B, 12 instances, 64 × 4 per step). Under ``cache_aware``, instance 5 peaks at 79 while others sit near 4.8; under ``manual``, every instance stays between 6 and 7.5.
+   Per-instance running requests at prefill (Qwen2.5-1.5B, 12 rollout instances, 64 × 4 per step; boxes show P25–P75, diamonds show means, whiskers show min–max). Under ``cache_aware``, shared-prefix matching piles load onto instance 5 (mean 27.5, P75 56, max 79) while the other 11 instances average 4.7–5.6; under ``manual``, load stays balanced across all 12 instances (mean 6.1–7.3, P75 9–12, max 22–29).
 
 With a single rollout instance, the router still works and logs a warning because it only adds a hop.
 
@@ -128,8 +140,8 @@ Multi-Node Deployment
 
    Export the same ``NCCL_IB_HCA`` value in both the shell running ``ray start`` and the shell launching ``train.py``. RLinf propagates the ``train.py`` process environment to workers.
 
-Monitor, Verify, and Reference
-------------------------------
+Monitoring and Reference
+------------------------
 
 .. _session-server-metrics:
 
@@ -174,11 +186,17 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
         - Default
         - Description
       * - ``enable``
-        - ``False``
-        - Enable the Session Server data plane.
+        - ``False`` (agentic) / ``True`` (embodied SGLang)
+        - Enable the session server data plane (auto-enabled when omitted and required to stay ``True`` for embodied SGLang runs).
+      * - ``transport``
+        - ``http`` (agentic) / ``channel`` (embodied)
+        - Caller transport: ``http`` (required for agentic tasks and ``/v1/chat/completions``); ``channel`` (required for embodied tasks).
       * - ``num_servers``
-        - ``1``
-        - Number of Session Server workers, placed round-robin over rollout nodes.
+        - ``1`` (agentic) / ``null`` (embodied)
+        - Number of session servers placed round-robin over rollout nodes; ``null`` launches one server per rollout node.
+      * - ``node_group``
+        - ``null``
+        - Optional Ray node group name restricting session server placement.
       * - ``payload_shards``
         - ``1``
         - Payload channel processes per server; raise if payload writes become CPU-bound.
@@ -188,6 +206,12 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - ``generate_timeout_s``
         - ``600``
         - Per-request timeout including weight-sync pauses; exceeding fails the run.
+      * - ``max_concurrent_requests``
+        - ``null``
+        - Per-server cap on concurrent encoding and backend HTTP calls for embodied SGLang tasks (``>= 1``; ``null`` auto-derives a limit from the rollout worker count and data-parallel size, at least 2). Unused by agentic tasks, which bound concurrency via ``rollout_buffer.max_inflight_groups``.
+      * - ``http_max_retries`` / ``http_retry_backoff_s``
+        - ``0`` (train) / ``5`` (eval); ``1.0`` s
+        - Retry limit and backoff for embodied backend HTTP calls; RL training keeps ``http_max_retries: 0``.
       * - ``per_task.<task>.generate_timeout_s``
         - ``generate_timeout_s``
         - Per-task override for the generate timeout.
@@ -199,10 +223,10 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
         - Backpressure budget for background writes; past it, replies wait for writes to finish.
       * - ``keep_alive_s``
         - ``5``
-        - Session Server idle HTTP keep-alive in whole seconds.
+        - Idle HTTP keep-alive for the session server in whole seconds.
       * - ``engine_keep_alive_s``
         - ``120``
-        - Rollout engine idle HTTP keep-alive in whole seconds (must exceed the router's 50 s pool timeout).
+        - Rollout server idle HTTP keep-alive in whole seconds (must exceed the router's 50 s pool timeout).
       * - ``verify_assembly``
         - ``False``
         - Field-by-field assembly check against the direct-channel path (token-ID agents only).
@@ -210,7 +234,7 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
         - ``{}``
         - Fixed chat template kwargs for ``/v1/chat/completions`` (for example ``clear_thinking``).
 
-   ``rollout.router`` (separate from ``router_server_args`` in :doc:`SGLang Server & Router <sglang_server>`):
+   ``rollout.router`` (separate from ``router_server_args`` in :doc:`SGLang Server & Routing <sglang_server>`):
 
    .. list-table::
       :header-rows: 1
@@ -219,14 +243,23 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - Key
         - Default
         - Description
+      * - ``enable``
+        - ``True`` (agentic) / ``False`` (embodied)
+        - Launch the shared SGLang router (must stay ``True`` for agentic session server runs; embodied tasks require a router build with embodied routes when enabled).
+      * - ``type``
+        - ``sglang``
+        - Router backend type (must be ``sglang``).
+      * - ``node_group``
+        - ``null``
+        - Optional Ray node group name restricting router placement.
       * - ``policy``
-        - ``manual``
-        - ``manual`` or ``cache_aware``.
+        - ``manual`` (agentic) / ``round_robin`` (embodied)
+        - ``manual`` or ``cache_aware`` for agentic; ``round_robin``, ``random``, ``manual``, or ``cache_aware`` for embodied.
       * - ``assignment_mode``
         - ``min_load``
         - How ``manual`` picks an engine for a new group.
       * - ``request_timeout_secs``
-        - ``1800``
+        - ``1800`` (agentic) / ``600`` (embodied)
         - Router request timeout (must be ``>=`` every generate timeout).
       * - ``max_idle_secs``
         - ``600``
@@ -247,7 +280,7 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - Area
         - Limitation
       * - Runner & backend
-        - Requires the async runner, Megatron actor, SGLang server backend, and Search-R1 agent. To wire another runner, see :doc:`/rst_source/extending/session_server_runner`.
+        - Agentic tasks require the async runner, Megatron or FSDP actor, and SGLang server backend (embodied SGLang tasks use ``transport: channel`` in synchronous RL and standalone evaluation). To wire another runner, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
       * - Chat streaming
         - No token-by-token streaming: ``stream: true`` returns the full turn in one chunk followed by ``[DONE]``.
       * - Chat parameters
@@ -257,10 +290,10 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - Extra fields & logging
         - Only ``extra_fields_train`` is accepted; ``agentloop.print_outputs`` prints only when ``verify_assembly`` is enabled.
       * - Fault tolerance
-        - If a Session Server exits, the run terminates without automatic restart.
+        - If a session server exits, the run terminates without automatic restart.
 
 Related Extensions
 ------------------
 
 - **Connect a black-box OpenAI API agent:** See :doc:`Black-Box Agent </rst_source/extending/openai_agent>` to point ``AsyncOpenAI`` at ``/sessions/<session id>/v1/chat/completions``.
-- **Wire Session Server into a custom runner:** See :doc:`Connect the Session Server to a Runner </rst_source/extending/session_server_runner>` when building a runner other than the built-in async runner.
+- **Reuse the data plane in another runner:** See :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>` when building a runner other than the built-in async runner.

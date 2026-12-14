@@ -720,14 +720,17 @@ class JointStream:
                 try:
                     self._send(setpoint)
                 except Exception as exc:
-                    self.hold()
-                    if self._stopping is not None and self._stopping():
-                        self._logger.info(f"{self._name} stopped: shutting down.")
-                    else:
-                        self._logger.error(
-                            f"{self._name} stopped streaming after a send failed: "
-                            f"{exc!r}"
-                        )
+                    # Log before holding so observers waiting on active see the stop record.
+                    try:
+                        if self._stopping is not None and self._stopping():
+                            self._logger.info(f"{self._name} stopped: shutting down.")
+                        else:
+                            self._logger.error(
+                                f"{self._name} stopped streaming after a send failed: "
+                                f"{exc!r}"
+                            )
+                    finally:
+                        self.hold()
             next_tick += period
             delay = next_tick - time.monotonic()
             if delay > 0.0:
