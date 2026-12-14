@@ -75,7 +75,8 @@ Co-Training
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载资产与数据**
 
@@ -98,7 +99,8 @@ Co-Training
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载资产、模型与数据**
 
@@ -136,7 +138,7 @@ Co-Training
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_co_training_openpi_pi05
+         rlinf train maniskill_ppo_co_training_openpi_pi05
 
 .. dropdown:: 进阶配置（可选）
 

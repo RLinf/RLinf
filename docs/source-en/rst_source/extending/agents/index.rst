@@ -3,13 +3,13 @@ Add an Agent
 
 RLinf supports two ways to bring an agent into RL training—pick the path based on whether you build the agent inside RLinf or connect an existing one over API. Both paths reuse RLinf's runner, rollout buffer, and session server without changing the distributed runtime (see :doc:`Session Server Architecture <../../concepts/session_server_architecture>`).
 
-.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/agent_extension_overview_en.svg
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/agent_extension_overview_v2_en.svg
    :align: center
    :width: 100%
    :class: no-dark-invert
-   :alt: Three-band RLinf architecture with the custom agent layer expanded into white-box and black-box paths while built-in buffer, session server, SGLang servers, and actor layers stay simplified
+   :alt: Three-plane RLinf architecture aligned with Session Server Architecture, highlighting the custom agent layer (white-box and black-box paths) in purple while built-in buffer, session server, SGLang router and servers, and actor components stay in neutral gray
 
-   Where custom white-box and black-box agent code plugs into RLinf's shared three-band runtime.
+   Where custom white-box and black-box agent code plugs into RLinf's shared three-plane runtime.
 
 Choose an Integration Path
 --------------------------

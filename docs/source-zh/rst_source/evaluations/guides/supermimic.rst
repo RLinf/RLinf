@@ -1,7 +1,7 @@
 SuperMimic 评测
 ===============
 
-使用 ``evaluations/run_eval.sh`` 在 MuJoCo Warp 中评测训练好的 SuperMimic checkpoint，支持\ **LAFAN1 动作跟踪**\ 和\ **站立推力恢复**\ 两项协议，并导出 JSON 与 CSV 汇总结果。
+使用 ``rlinf eval`` 在 MuJoCo Warp 中评测训练好的 SuperMimic checkpoint，支持\ **LAFAN1 动作跟踪**\ 和\ **站立推力恢复**\ 两项协议，并导出 JSON 与 CSV 汇总结果。
 
 相关文档：:doc:`SuperMimic 训练示例 <../../examples/embodied/supermimic>` · :doc:`G1 动作跟踪环境 <../../examples/embodied/g1_mimic>` · :doc:`动作数据准备 <../../examples/embodied/supermimic_motion>`。
 
@@ -54,7 +54,7 @@ SuperMimic 评测
          export MUJOCO_GL=disabled
          export SUPERMIMIC_MOTION_PATH=./data/lafan1_g1
 
-         bash evaluations/run_eval.sh supermimic_lafan1_eval \
+         rlinf eval supermimic_lafan1_eval \
              runner.ckpt_path=./logs/<timestamp>-supermimic_lafan1_gencoord/supermimic_lafan1_gencoord/checkpoints/global_step_6000/actor/model_state_dict/full_weights.pt \
              runner.eval_export.output_dir=./eval_results/supermimic_6000
 
@@ -74,7 +74,7 @@ SuperMimic 评测
          source .venv-supermimic/bin/activate
          export MUJOCO_GL=disabled
 
-         bash evaluations/run_eval.sh supermimic_push_recovery \
+         rlinf eval supermimic_push_recovery \
              runner.ckpt_path=./logs/<timestamp>-supermimic_lafan1_gencoord/supermimic_lafan1_gencoord/checkpoints/global_step_6000/actor/model_state_dict/full_weights.pt \
              runner.eval_export.output_dir=./eval_results/supermimic_push_6000
 
