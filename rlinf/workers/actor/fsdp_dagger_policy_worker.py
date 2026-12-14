@@ -396,6 +396,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         """
         if not ep_frames:
             return
+        should_archive = False
         # A checkpoint must not rotate the archive while a frame batch is appended.
         with self._pending_archive_lock:
             archive_path = self._current_archive_path()
@@ -405,9 +406,10 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             finalize_interval = OmegaConf.select(
                 self.cfg, "algorithm.dagger.online_lerobot.finalize_interval", default=8
             )
-            should_archive = finalize_interval > 0 and len(
-                self._pending_archive_episodes
-            ) >= int(finalize_interval)
+            if finalize_interval > 0 and len(self._pending_archive_episodes) >= int(
+                finalize_interval
+            ):
+                should_archive = True
         if should_archive:
             self._archive_pending_lerobot_episodes()
 
@@ -536,8 +538,16 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                 train_micro_batch_list = [
                     next(self._lerobot_iter) for _ in range(num_batches)
                 ]
+            stage = put_tensor_device
+            if not self.enable_drq:
+                stage = getattr(
+                    self.model, "stage_lerobot_sft_batch", put_tensor_device
+                )
             for idx, batch in enumerate(train_micro_batch_list):
-                train_micro_batch_list[idx] = self._stage_lerobot_batch(batch)
+                batch = stage(batch, device=self.device)
+                if self.enable_drq:
+                    drq.apply_drq(batch["curr_obs"], pad=4)
+                train_micro_batch_list[idx] = batch
 
         self.optimizer.zero_grad()
         gbs_actor_loss = []
@@ -557,47 +567,33 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                 self.grad_scaler.scale(actor_loss).backward()
             gbs_actor_loss.append(actor_loss.item() * num_batches)
 
-        optimizer_metrics = self._step_lerobot_optimizer()
+        metrics = {"dagger/actor_loss": np.mean(gbs_actor_loss)}
+        on_step = getattr(self.model, "on_dagger_optimizer_step", None)
+        if on_step is None:
+            actor_grad_norm = self.model.clip_grad_norm_(
+                max_norm=self.cfg.actor.optim.clip_grad
+            )
+            self.optimizer.step()
+            self.lr_scheduler.step()
+        else:
+            actor_grad_norm, _ = self.optimizer_step()
+            successful = bool(torch.isfinite(torch.as_tensor(actor_grad_norm)))
+            metrics["dagger/update_skipped"] = float(not successful)
+            if successful:
+                self.lr_scheduler.step()
+                on_step(self.lr_scheduler.last_epoch)
+            self.optimizer.zero_grad(set_to_none=True)
 
         with self._lerobot_loader_lock:
             self._data_epoch += 1
             if hasattr(self._lerobot_loader.sampler, "set_epoch"):
                 self._lerobot_loader.sampler.set_epoch(self._data_epoch)
             self._lerobot_iter = iter(self._lerobot_loader)
-        return {"dagger/actor_loss": np.mean(gbs_actor_loss), **optimizer_metrics}
 
-    def _stage_lerobot_batch(self, batch):
-        stage = getattr(self.model, "stage_lerobot_sft_batch", None)
-        if stage is not None and not self.enable_drq:
-            return stage(batch, self.device)
-        batch = put_tensor_device(batch, device=self.device)
-        if self.enable_drq:
-            drq.apply_drq(batch["curr_obs"], pad=4)
-        return batch
-
-    def _step_lerobot_optimizer(self) -> dict:
-        on_step = getattr(self.model, "on_dagger_optimizer_step", None)
-        if on_step is None:
-            grad_norm = self.model.clip_grad_norm_(
-                max_norm=self.cfg.actor.optim.clip_grad
-            )
-            self.optimizer.step()
-            self.lr_scheduler.step()
-            return {
-                "actor/lr": self.optimizer.param_groups[0]["lr"],
-                "actor/grad_norm": grad_norm,
-            }
-
-        grad_norm, _ = self.optimizer_step()
-        successful = bool(torch.isfinite(torch.as_tensor(grad_norm)))
-        if successful:
-            self.lr_scheduler.step()
-            on_step(self.lr_scheduler.last_epoch)
-        self.optimizer.zero_grad(set_to_none=True)
         return {
-            "dagger/update_skipped": float(not successful),
+            **metrics,
             "actor/lr": self.optimizer.param_groups[0]["lr"],
-            "actor/grad_norm": grad_norm,
+            "actor/grad_norm": actor_grad_norm,
         }
 
     def process_train_metrics(self, metrics):

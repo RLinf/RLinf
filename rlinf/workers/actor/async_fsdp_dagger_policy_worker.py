@@ -26,17 +26,20 @@ from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPoli
 
 class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
     should_stop = False
-    _lerobot_receiver = None
 
     async def recv_rollout_trajectories(self, input_channel):
         if self.enable_online_lerobot:
-            if self.should_stop or input_channel is None:
-                return
-            if self._lerobot_receiver is None:
-                self._lerobot_receiver = asyncio.get_running_loop().run_in_executor(
-                    None, self._recv_lerobot_thread_main, input_channel
-                )
-            await asyncio.shield(self._lerobot_receiver)
+            if (
+                getattr(self, "_recv_lerobot_thread", None) is None
+                or not self._recv_lerobot_thread.is_alive()
+            ):
+                if input_channel is not None:
+                    self._recv_lerobot_thread = threading.Thread(
+                        target=self._recv_lerobot_thread_main,
+                        args=(input_channel,),
+                        daemon=True,
+                    )
+                    self._recv_lerobot_thread.start()
             return
         if getattr(self, "_recv_queue", None) is None:
             self._recv_queue = queue.Queue()
@@ -145,7 +148,6 @@ class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
         torch.cuda.synchronize()
         torch.distributed.barrier()
         torch.cuda.empty_cache()
-        # One rollout version covers all update epochs in this training call.
         self.version += 1
         return self.process_train_metrics(metrics)
 
@@ -154,9 +156,8 @@ class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
         recv_thread = getattr(self, "_recv_rollout_thread", None)
         if recv_thread is not None and recv_thread.is_alive():
             await asyncio.to_thread(recv_thread.join, 5)
+        lerobot_thread = getattr(self, "_recv_lerobot_thread", None)
+        if lerobot_thread is not None and lerobot_thread.is_alive():
+            await asyncio.to_thread(lerobot_thread.join)
         if self.enable_online_lerobot:
-            try:
-                if self._lerobot_receiver is not None:
-                    await asyncio.shield(self._lerobot_receiver)
-            finally:
-                await asyncio.to_thread(self._archive_pending_lerobot_episodes)
+            await asyncio.to_thread(self._archive_pending_lerobot_episodes)
