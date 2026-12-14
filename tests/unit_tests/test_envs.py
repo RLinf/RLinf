@@ -1491,6 +1491,7 @@ def test_preinsert_prefix_config_composes_and_builds_expo(eef_stats, monkeypatch
         cfg = compose(
             config_name="maniskill_prefix_expo_openpi_pi05_eef_preinsert_async"
         )
+    assert not cfg.env.eval.use_fixed_reset_state_ids
     cfg.rollout.prefix_feature_model.openpi_data.norm_stats_path = eef_stats
     for env in (cfg.env.train, cfg.env.eval):
         assert env.normalized_actions_stats_path == eef_stats
@@ -1523,26 +1524,62 @@ def test_preinsert_prefix_config_composes_and_builds_expo(eef_stats, monkeypatch
     assert torch.isfinite(action).all()
 
 
-@pytest.mark.skipif(
-    os.environ.get("RLINF_TEST_MANISKILL_GPU") != "1",
-    reason="Requires ManiSkill GPU physics, renderer, and GPU IK assets.",
-)
-@pytest.mark.parametrize("seed", [420000, 420002])
-def test_preinsert_gpu_reset_normalized_execution_and_replay(eef_stats, seed):
-    from rlinf.envs.sim.maniskill.maniskill_rlt_env import ManiskillRLTEnv
-    from toolkits.lerobot.collect_maniskill_peg_preinsert import (
-        encode_action,
-        expert_action,
-    )
-
+@pytest.fixture
+def preinsert_gpu_cfg():
     cfg = OmegaConf.load(
         Path(__file__).resolve().parents[2]
         / "examples/embodiment/config/env/maniskill_peg_preinsert.yaml"
     )
     if os.environ.get("RLINF_TEST_RENDER_BACKEND"):
         cfg.init_params.render_backend = os.environ["RLINF_TEST_RENDER_BACKEND"]
-    cfg.normalized_actions_stats_path = eef_stats
     cfg.video_cfg.save_video = False
+    return cfg
+
+
+@pytest.mark.skipif(
+    os.environ.get("RLINF_TEST_MANISKILL_GPU") != "1",
+    reason="Requires ManiSkill GPU physics, renderer, and GPU IK assets.",
+)
+def test_preinsert_jitter_uses_each_environment_seed(preinsert_gpu_cfg):
+    from rlinf.envs.sim.maniskill.maniskill_rlt_env import ManiskillRLTEnv
+
+    env = ManiskillRLTEnv(preinsert_gpu_cfg, 2, 0, 1, None)
+    try:
+        task = env.env.unwrapped
+
+        def offsets():
+            return (
+                task.box_hole_pose.inv() * task.peg_head_pose
+            ).to_transformation_matrix()
+
+        env.reset(seed=[41, 42])
+        initial = offsets()
+        env.reset(seed=[43, 42])
+        reseeded = offsets()
+        torch.testing.assert_close(initial[1], reseeded[1], atol=2e-6, rtol=0)
+        assert not torch.allclose(initial[0], reseeded[0])
+        env.reset()
+        assert not torch.allclose(reseeded[1], offsets()[1])
+    finally:
+        env.env.close()
+
+
+@pytest.mark.skipif(
+    os.environ.get("RLINF_TEST_MANISKILL_GPU") != "1",
+    reason="Requires ManiSkill GPU physics, renderer, and GPU IK assets.",
+)
+@pytest.mark.parametrize("seed", [420000, 420002])
+def test_preinsert_gpu_reset_normalized_execution_and_replay(
+    eef_stats, seed, preinsert_gpu_cfg
+):
+    from rlinf.envs.sim.maniskill.maniskill_rlt_env import ManiskillRLTEnv
+    from toolkits.lerobot.collect_maniskill_peg_preinsert import (
+        encode_action,
+        expert_action,
+    )
+
+    cfg = preinsert_gpu_cfg
+    cfg.normalized_actions_stats_path = eef_stats
     env = ManiskillRLTEnv(cfg, 1, 0, 1, None)
     normalizer = EEFNormalizer(eef_stats).to(env.device)
     try:

@@ -10431,6 +10431,7 @@ def test_prefix_expo_config_builds_native_components(monkeypatch):
     assert cfg.rollout.prefix_feature_model.prefix.pool == "masked_mean"
     assert not cfg.rollout.prefix_feature_model.openpi.use_rlt
     assert cfg.rollout.policy_routing == "full_task"
+    assert not cfg.env.eval.use_fixed_reset_state_ids
     assert cfg.env.eval.video_cfg.save_video
 
 

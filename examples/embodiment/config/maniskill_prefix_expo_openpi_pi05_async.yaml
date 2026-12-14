@@ -119,7 +119,7 @@ env:
     group_size: 1
     auto_reset: false
     ignore_terminations: false
-    use_fixed_reset_state_ids: true
+    use_fixed_reset_state_ids: false
     wrap_obs_mode: rlt_openpi_joint
     reward_mode: only_success
     rlt_policy_switch:

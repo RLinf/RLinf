@@ -107,12 +107,11 @@ def initialize_peg_preinsert(
     half_sizes = task.peg_half_sizes[env_idx]
     head_position = torch.zeros((batch, 3), device=task.device)
     head_position[:, 0] = -half_sizes[:, 0] - config.gap_m
-    head_position[:, 1:] = (
-        torch.rand((batch, 2), device=task.device) * 2 - 1
-    ) * config.lateral_jitter_m
-    angles = (torch.rand((batch, 3), device=task.device) * 2 - 1) * math.radians(
-        config.rotation_jitter_deg
+    jitter = head_position.new_tensor(
+        task._batched_episode_rng[env_idx].uniform(-1, 1, size=5)
     )
+    head_position[:, 1:] = jitter[:, :2] * config.lateral_jitter_m
+    angles = jitter[:, 2:] * math.radians(config.rotation_jitter_deg)
     initial_qpos = task.agent.robot.qpos[env_idx].clone()
     limits = task.agent.robot.get_qlimits()[env_idx, :7]
     grasp_offset = torch.zeros_like(head_position)
@@ -137,7 +136,9 @@ def initialize_peg_preinsert(
             )
         # Keep tip offsets fixed; reject only unreachable cabinet placements.
         box = task.box.pose.raw_pose[env_idx].clone()
-        samples = torch.rand((int((~converged).sum()), 3), device=task.device)
+        samples = box.new_tensor(
+            task._batched_episode_rng[env_idx[~converged]].uniform(size=3)
+        )
         box[~converged, :2] = samples[:, :2] * box.new_tensor(
             [0.1, 0.2]
         ) + box.new_tensor([-0.05, 0.2])

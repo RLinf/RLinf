@@ -103,7 +103,7 @@ env:
     group_size: 1
     auto_reset: false
     ignore_terminations: false
-    use_fixed_reset_state_ids: true
+    use_fixed_reset_state_ids: false
     reward_mode: only_success
     rlt_policy_switch:
       enable: false
