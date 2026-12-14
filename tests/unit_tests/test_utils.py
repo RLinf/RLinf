@@ -5552,6 +5552,31 @@ def test_validate_score_centering_cfg(monkeypatch):
                 _make_cfg(**{"rollout.sampling_params": bad_rollout_sp})
             )
 
+    # When rollout.sampling_params is set, algorithm.sampling_params.temperature
+    # must also be present and match so MAFSDPActor.forward_batch scales logits
+    # with the same temperature instead of crashing at runtime.
+    for extra_overrides in (
+        {"algorithm.sampling_params.temperature": None},
+        {"algorithm.sampling_params": None},
+    ):
+        with pytest.raises(ValueError, match="temperature to match"):
+            validate_score_centering_cfg(
+                _make_cfg(
+                    **{"rollout.sampling_params": {"temperature": 0.7}},
+                    **extra_overrides,
+                )
+            )
+    cfg_missing_algo_sp = _make_cfg(**{"rollout.sampling_params": {"temperature": 0.7}})
+    del cfg_missing_algo_sp.algorithm["sampling_params"]
+    with pytest.raises(ValueError, match="temperature to match"):
+        validate_score_centering_cfg(cfg_missing_algo_sp)
+    cfg_missing_algo_temp = _make_cfg(
+        **{"rollout.sampling_params": {"temperature": 0.7}}
+    )
+    del cfg_missing_algo_temp.algorithm.sampling_params["temperature"]
+    with pytest.raises(ValueError, match="temperature to match"):
+        validate_score_centering_cfg(cfg_missing_algo_temp)
+
     # validate_cfg runs validate_score_centering_cfg fail-fast before Cluster/AutoConfig
     # so importance_sampling_fix mutual exclusion and non-reasoning task rejection are reachable.
     with monkeypatch.context() as mp:

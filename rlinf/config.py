@@ -4022,9 +4022,11 @@ def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
             "algorithm.score_centering=True requires stochastic full-support "
             f"sampling (temperature > 0), found temperature={raw_temp!r}."
         )
-    if rollout_sampling_cfg is not None and algo_sampling_cfg is not None:
-        algo_temp = algo_sampling_cfg.get("temperature", None)
-        if algo_temp is not None and (
+    if rollout_sampling_cfg is not None:
+        algo_temp = OmegaConf.select(
+            cfg, "algorithm.sampling_params.temperature", default=None
+        )
+        if (
             isinstance(algo_temp, bool)
             or not isinstance(algo_temp, (int, float))
             or not math.isfinite(float(algo_temp))
