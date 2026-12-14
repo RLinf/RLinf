@@ -105,7 +105,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env so101 && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env so101 && source .venv/bin/activate
 
       **2. Find the serial port and check permissions**
 
@@ -176,7 +177,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/collect_data.sh realworld_so101_collect_data_joint
+         rlinf collect realworld_so101_collect_data_joint
 
       Use ``a`` to start or discard a recording, ``b`` to advance a segment, ``c`` to save a successful episode, and ``q`` to stop cleanly. Set ``RLINF_KEYBOARD_DEVICE`` to a stable ``/dev/input/by-id/...`` path if multiple keyboards are attached. Episodes are written under the run's ``collected_data`` directory; to combine multiple runs or inspect recorded frames as MP4 previews, run ``toolkits/lerobot/merge_lerobot_datasets.py`` and ``toolkits/lerobot/visualize_lerobot_dataset.py`` before computing stats or starting SFT.
 
@@ -201,7 +202,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh realworld_sft_openpi_so101 \
+         rlinf train realworld_sft_openpi_so101 \
            data.train_data_paths=./so101_dataset \
            actor.model.model_path=./pi05_base_pytorch \
            actor.model.openpi_data.norm_stats_path=./assets/pi05_so101_joint/so101_dataset/norm_stats.json
@@ -212,7 +213,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh realworld_so101_eval_openpi \
+         rlinf eval realworld_so101_eval_openpi \
            rollout.model.model_path=./logs/checkpoints/global_step_10000 \
            rollout.model.openpi_data.norm_stats_path=./assets/pi05_so101_joint/so101_dataset/norm_stats.json
 
