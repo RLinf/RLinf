@@ -318,9 +318,6 @@ class MjlabEnv(gym.Env):
             truncations = torch.logical_or(
                 truncations, self._elapsed_steps >= self.max_episode_steps
             )
-        terminated_at_end = terminations.clone()
-        if self.ignore_terminations:
-            terminations = torch.zeros_like(terminations)
 
         dones = torch.logical_or(terminations, truncations)
         ep_returns = torch.zeros(self.num_envs, device=self.device)
@@ -340,8 +337,6 @@ class MjlabEnv(gym.Env):
                 "episode_len": ep_lengths,
             }
         }
-        if self.ignore_terminations:
-            infos["episode"]["terminated_at_end"] = terminated_at_end
 
         wrapped_obs = self._wrap_obs(obs_dict)
         if dones.any() and auto_reset and self.auto_reset:
@@ -372,26 +367,6 @@ class MjlabEnv(gym.Env):
             "_elapsed_steps": dones_cpu,
         }
         return obs, infos
-
-    @staticmethod
-    def _masked_update(dst: Any, src: Any, mask: torch.Tensor) -> Any:
-        if isinstance(src, dict):
-            merged = {} if dst is None else copy.deepcopy(dst)
-            for key, value in src.items():
-                merged[key] = MjlabEnv._masked_update(merged.get(key), value, mask)
-            return merged
-        if isinstance(src, torch.Tensor):
-            merged = src.clone() if dst is None else dst.clone()
-            if src.ndim > 0 and src.shape[0] == mask.shape[0]:
-                merged[mask] = src[mask]
-            return merged
-        if isinstance(src, np.ndarray):
-            merged = src.copy() if dst is None else dst.copy()
-            if src.ndim > 0 and src.shape[0] == mask.shape[0]:
-                np_mask = mask.detach().cpu().numpy()
-                merged[np_mask] = src[np_mask]
-            return merged
-        return copy.deepcopy(src)
 
     def chunk_step(
         self, chunk_actions: torch.Tensor | np.ndarray
@@ -427,121 +402,19 @@ class MjlabEnv(gym.Env):
             self.reset()
 
         chunk_steps = acts.shape[1]
-        if chunk_steps == 1:
-            obs, rewards, terminations, truncations, infos = self.step(
-                acts[:, 0], auto_reset=self.auto_reset
-            )
-            return (
-                [obs],
-                rewards.unsqueeze(1),
-                terminations.unsqueeze(1),
-                truncations.unsqueeze(1),
-                [infos],
-            )
-
-        if not self.auto_reset:
+        if chunk_steps != 1:
             raise ValueError(
-                "MjlabEnv requires auto_reset=True when chunk_steps > 1, "
-                f"got chunk_steps={chunk_steps} with auto_reset=False."
+                "MjlabEnv currently supports only single-step chunks "
+                f"(chunk_steps == 1), got chunk_steps={chunk_steps}."
             )
 
-        obs_list: list[dict[str, Any]] = []
-        infos_list: list[dict[str, Any]] = []
-        chunk_rewards: list[torch.Tensor] = []
-        raw_chunk_terminations: list[torch.Tensor] = []
-        raw_chunk_truncations: list[torch.Tensor] = []
-
-        finished = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-        final_obs: dict[str, Any] | None = None
-        final_info: dict[str, Any] | None = None
-        last_step_new_dones = torch.zeros(
-            self.num_envs, dtype=torch.bool, device=self.device
+        obs, rewards, terminations, truncations, infos = self.step(
+            acts[:, 0], auto_reset=self.auto_reset
         )
-
-        for i in range(chunk_steps):
-            previously_finished = finished
-            extracted_obs, step_reward, terminations, truncations, infos = self.step(
-                acts[:, i], auto_reset=False
-            )
-            step_dones = torch.logical_or(terminations, truncations)
-            if previously_finished.any():
-                step_reward = step_reward.masked_fill(previously_finished, 0.0)
-                terminations = terminations & ~previously_finished
-                truncations = truncations & ~previously_finished
-
-            new_dones = torch.logical_and(step_dones, ~previously_finished)
-            if new_dones.any():
-                final_obs = self._masked_update(final_obs, extracted_obs, new_dones)
-                final_info = self._masked_update(final_info, infos, new_dones)
-                finished = torch.logical_or(finished, new_dones)
-
-            # mjlab requires resetting done worlds before stepping again when
-            # env_cfg.auto_reset=False; defer final reset of all finished worlds
-            # until the end of the chunk so counters and obs_list[-1] start at 0.
-            if i + 1 < chunk_steps:
-                if step_dones.any():
-                    done_ids = step_dones.nonzero(as_tuple=False).squeeze(-1)
-                    extracted_obs, reset_infos = self.reset(env_idx=done_ids)
-                    if new_dones.any() and final_info is not None:
-                        self._attach_mjlab_logs(
-                            final_info["episode"],
-                            reset_infos.get("mjlab_extras", {}),
-                            new_dones,
-                        )
-            else:
-                last_step_new_dones = new_dones
-
-            obs_list.append(extracted_obs)
-            infos_list.append(infos)
-            chunk_rewards.append(step_reward)
-            raw_chunk_terminations.append(terminations)
-            raw_chunk_truncations.append(truncations)
-
-        chunk_rewards_tensor = torch.stack(chunk_rewards, dim=1)
-        raw_chunk_terminations_tensor = torch.stack(raw_chunk_terminations, dim=1)
-        raw_chunk_truncations_tensor = torch.stack(raw_chunk_truncations, dim=1)
-
-        past_terminations = raw_chunk_terminations_tensor.any(dim=1)
-        past_truncations = raw_chunk_truncations_tensor.any(dim=1)
-        past_dones = torch.logical_or(past_terminations, past_truncations)
-
-        if past_dones.any() and final_obs is not None and final_info is not None:
-            reset_obs = obs_list[-1]
-            if last_step_new_dones.any():
-                last_done_ids = last_step_new_dones.nonzero(as_tuple=False).squeeze(-1)
-                reset_obs, reset_infos = self.reset(env_idx=last_done_ids)
-                self._attach_mjlab_logs(
-                    final_info["episode"],
-                    reset_infos.get("mjlab_extras", {}),
-                    last_step_new_dones,
-                )
-            earlier_dones = past_dones & ~last_step_new_dones
-            if earlier_dones.any():
-                earlier_done_ids = earlier_dones.nonzero(as_tuple=False).squeeze(-1)
-                reset_obs, _ = self.reset(env_idx=earlier_done_ids)
-            obs_list[-1] = reset_obs
-            dones_cpu = past_dones.cpu()
-            infos_list[-1] = {
-                "final_observation": self._masked_update(
-                    obs_list[-1], final_obs, past_dones
-                ),
-                "final_info": self._masked_update(
-                    infos_list[-1], final_info, past_dones
-                ),
-                "_final_info": dones_cpu,
-                "_final_observation": dones_cpu,
-                "_elapsed_steps": dones_cpu,
-            }
-
-        chunk_terminations = torch.zeros_like(raw_chunk_terminations_tensor)
-        chunk_terminations[:, -1] = past_terminations
-        chunk_truncations = torch.zeros_like(raw_chunk_truncations_tensor)
-        chunk_truncations[:, -1] = past_truncations
-
         return (
-            obs_list,
-            chunk_rewards_tensor,
-            chunk_terminations,
-            chunk_truncations,
-            infos_list,
+            [obs],
+            rewards.unsqueeze(1),
+            terminations.unsqueeze(1),
+            truncations.unsqueeze(1),
+            [infos],
         )

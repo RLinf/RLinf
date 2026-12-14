@@ -182,136 +182,43 @@ The video below shows a standalone evaluation rollout of the step-5000 checkpoin
      </video>
    </div>
 
-Custom Hardware Sim2Real Adaptation (Feetech HD-1910 Example)
--------------------------------------------------------------
+Custom Hardware Sim2Real (HD-1910)
+----------------------------------
 
-If your Microduck build differs from the upstream Dynamixel XL330 + Raspberry Pi Zero hardware—for example using **Feetech HD-1910 serial-bus servos + Radxa Cubie A7Z + a rear NP-F550 2S Li-ion battery** (~987 g total)—deploying an XL330 policy directly typically causes COM mismatch, low-frequency limit-cycle oscillations, or asymmetric push recovery.
-
-RLinf includes a self-contained custom hardware task ``Mjlab-Velocity-Flat-MicroDuck-HD1910`` in ``rlinf/envs/sim/mjlab/tasks/microduck_hd1910.py`` together with ``examples/embodiment/config/mjlab_microduck_hd1910_ppo_mlp.yaml``. Launch training from the repository root:
+For heavier custom Microduck builds that replace the Dynamixel XL330 servos and Raspberry Pi Zero with **Feetech HD-1910 serial-bus servos, a Radxa Cubie A7Z, and a rear 2S Li-ion battery** (~987 g total), RLinf provides the ``Mjlab-Velocity-Flat-MicroDuck-HD1910`` task and the ``examples/embodiment/config/mjlab_microduck_hd1910_ppo_mlp.yaml`` recipe:
 
 .. code-block:: bash
 
    bash examples/embodiment/run_embodiment.sh mjlab_microduck_hd1910_ppo_mlp
 
-After training, verify closed-loop standing, push recovery, and walking in standalone MuJoCo with ``toolkits/mjlab/verify_hd1910_mujoco.py``, then export to ONNX via ``toolkits/mjlab/export_onnx.py --opset 17``.
+After training, check closed-loop upright preload, push recovery, and walking in standalone MuJoCo with ``toolkits/mjlab/verify_hd1910_mujoco.py``, render a preview clip with ``toolkits/mjlab/render_hd1910_video.py``, and export to ONNX with ``toolkits/mjlab/export_onnx.py`` (see ``toolkits/mjlab/README.md``).
 
-Sim2Real Parameter Reference and Tuning Guide
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+.. dropdown:: Sim2Real tuning guide for custom servos and payloads
 
-The tunable Sim2Real parameters in ``rlinf/envs/sim/mjlab/tasks/microduck_hd1910.py`` fall into five groups:
+   The HD-1910 recipe adapts five physical dimensions from the upstream XL330 setup. Adjust the corresponding task settings when porting to another servo or chassis weight:
 
-**1. Mass and COM Alignment (``get_hd1910_walk_spec``)**
+   .. list-table::
+      :header-rows: 1
+      :widths: 24 22 54
 
-.. list-table::
-   :header-rows: 1
-   :widths: 28 18 54
-
-   * - Parameter
-     - Value
-     - Physical Meaning and Tuning Rule
-   * - ``trunk_base.mass`` / ``ipos[0]``
-     - ``0.290 kg`` / ``+0.010 m``
-     - Trunk + rear battery mass and fore-aft COM offset. **Rule:** align the whole-body simulated COM X directly over the foot geometry center at the home pose (``+13.9 mm`` vs ``+14.5 mm``). If simulated COM sits >10 mm behind the foot center, the policy learns a permanent forward ankle preload at upright and struggles to recover from forward pushes on hardware.
-   * - ``jaw_soft`` mass scale / ``ipos[0]``
-     - ``×1.45`` / ``+0.033 m``
-     - Forward head payload (compute board, heatsink/fan, servo driver board). Scale proportionally if swapping compute modules or adding cameras.
-   * - ``_LEG_BODIES`` / ``_HEAD_BODIES``
-     - ``×1.20`` / ``×1.25``
-     - Mass/inertia ratios for HD-1910 servos, brackets, and printed shells relative to the XL330 XML.
-   * - ``randomize_mass_inertia`` / ``randomize_head_com``
-     - ``±20%`` / ``±25 mm (X)``
-     - Wide mass, inertia, and COM domain randomization (~``±14 mm`` whole-body COM coverage) to absorb assembly tolerances and cable pull.
-
-**2. Standing Zero Pose (``HOME_FRAME_HD1910``)**
-
-.. list-table::
-   :header-rows: 1
-   :widths: 28 18 54
-
-   * - Parameter
-     - Value
-     - Physical Meaning and Tuning Rule
-   * - ``left/right_hip_roll``
-     - ``-5°`` / ``+5°``
-     - Keeps both foot soles completely flat on the ground at rest.
-   * - ``left/right_knee``
-     - ``57.3°`` bend (``±0.0049 rad``)
-     - Standard ``<`` bird-leg stance. Avoid excessively deep static crouches (e.g., ``86°``) with narrow ``pose`` stds, which saturate the Gaussian pose reward and cause deep-squat gaits.
-   * - ``_TRIM6_RAD`` (hip/ankle shift)
-     - ``+6.0°``
-     - Shifts both hips ``6°`` more vertical while compensating both ankles ``6°`` equally so the feet stay flat and shift ``~11 mm`` forward (centering COM over the soles). **Must match deployment ``--com-trim`` exactly.**
-   * - ``reset_base.z`` / ``nominal_height``
-     - ``0.118–0.128 m`` / ``0.117 m``
-     - Trunk spawn and target height matching the calibrated zero pose.
-
-**3. Loaded Actuator Dynamics and Delay (``HD1910_ACTUATORS``)**
-
-.. list-table::
-   :header-rows: 1
-   :widths: 28 18 54
-
-   * - Parameter
-     - Value
-     - Physical Meaning and Tuning Rule
-   * - ``stiffness`` / ``damping``
-     - ``2.0`` / ``0.22``
-     - Simulated PD stiffness (N·m/rad) and damping (N·m·s/rad). Running a soft-PD policy on stiff factory servo gains (e.g., HD-1910 ``Kp=32`` at 8.0 V, equivalent to ~6.5 N·m/rad) excites a **7 Hz pitch resonance**; match hardware SRAM ``Kp/Kd`` to the simulated time constant (e.g., ``Kp=12..16, Kd=48..60``).
-   * - ``effort_limit`` / ``saturation_effort``
-     - ``0.60`` / ``0.72 N·m``
-     - Matches the hardware torque cap (``Torque_Limit=550``) used to prevent 5 V UBEC brownout resets.
-   * - ``velocity_limit``
-     - ``6.5 rad/s``
-     - Peak loaded servo angular velocity measured from 50 Hz flight traces (``6.2–6.9 rad/s``).
-   * - ``delay_min_lag`` / ``delay_max_lag``
-     - ``7–13`` substeps (``35–65 ms``)
-     - Pure command/bus delay at 5 ms physics dt; combined with first-order actuator lag, this matches the **60–80 ms loaded closed-loop lag** measured on real hips/knees and prevents 2.5 Hz limit-cycle oscillations.
-   * - ``randomize_pd_gains`` / ``effort_limits`` / ``joint_friction``
-     - ``0.65–1.50×`` / ``0.75–1.25×`` / ``0.5–1.5×``
-     - Covers 2S battery voltage sag (8.4 V → 6.8 V) and per-servo gearbox stiction variance.
-
-**4. Action Space and Smoothness Regularization**
-
-.. list-table::
-   :header-rows: 1
-   :widths: 28 18 54
-
-   * - Parameter
-     - Value
-     - Physical Meaning and Tuning Rule
-   * - ``joint_pos.scale`` / ``clip``
-     - ``0.50`` / ``(-1.5, 1.5)``
-     - Maps 1 action unit to ``0.50 rad`` with a hard ``±0.75 rad (±43°)`` delta cap, eliminating high-frequency chatter while preserving full stride range. Deployment must match ``--action-scale`` / ``--action-clip`` and feed **raw unscaled** ``last_action`` into ``obs[34:48]``.
-   * - ``torque_l2``
-     - ``-0.02``
-     - Penalizes squared motor torques to prevent opposing-joint jitter and reduce heat/current draw.
-   * - ``action_rate_weight`` curriculum
-     - ``-0.45 → -1.80``
-     - Progressively smooths consecutive policy outputs so deployment requires minimal extra EMA filtering (avoiding added phase lag).
-
-**5. Posture, Still Standing, and Push-Recovery Curriculum**
-
-.. list-table::
-   :header-rows: 1
-   :widths: 28 18 54
-
-   * - Parameter
-     - Value
-     - Physical Meaning and Tuning Rule
-   * - ``pose`` (``weight=2.0``) & ``leg_pose_l2`` (``-0.45``)
-     - ``std`` stand ``0.12–0.20`` / walk ``0.15–0.40``
-     - Combines a Gaussian posture reward with a non-saturating quadratic anchor so legs return cleanly to ``HOME_FRAME_HD1910`` without vanishing gradients.
-   * - ``head_pose_tracking``
-     - ``weight=2.5, std=0.25``
-     - Keeps the neck and head steady during walking and push recovery.
-   * - ``stand_still`` & ``standing_envs`` curriculum
-     - ``-1.20`` / ``25% → 40%``
-     - Penalizes leg velocity and planar/yaw drift at zero velocity command so the robot stands still instead of marching in place.
-   * - ``push_robot.velocity_range``
-     - ``x: ±0.42`` / ``y: ±0.30 m/s``
-     - Applies symmetric fore-aft and lateral velocity impulses every 3–6 s during training to cultivate active step recovery.
-   * - Actor sensor noise ``Unoise``
-     - ``gyro ±0.03`` / ``grav ±0.02`` / ``dq ±0.35``
-     - Matches measured LSM6DSV16X IMU noise and 50 Hz finite-difference joint velocity noise.
+      * - Dimension
+        - HD-1910 setting
+        - Tuning rule
+      * - Mass and COM alignment
+        - ~987 g total; simulated COM aligned within 1 mm of foot center; ±20% mass/inertia and ±25 mm trunk/head COM randomization
+        - Align the simulated whole-body COM directly over the foot geometry center at the standing pose. If simulated COM sits more than 10 mm behind the foot center, the policy learns a permanent forward ankle preload and struggles to recover from forward pushes on hardware.
+      * - Standing zero pose
+        - 57.3° bird-leg knee bend, ±5° hip roll for flat soles, +6° hip/ankle trim keeping feet horizontal (trunk height ~118 mm)
+        - Keep the real robot's static standing pose identical to the training home pose. Avoid overly deep static crouches with tight posture tolerances, which saturate posture rewards and induce deep-squat gaits.
+      * - Loaded actuator PD and delay
+        - Stiffness 2.0 N·m/rad, damping 0.22 N·m·s/rad, torque cap 0.60/0.72 N·m, peak speed 6.5 rad/s, 35–65 ms command delay, 0.65–1.50× PD randomization
+        - Fit stiffness, damping, and delay from loaded real-robot flight traces (60–80 ms closed-loop lag on HD-1910 hips and knees). Running a soft-PD policy on stiff factory servo gains excites a 7 Hz pitch resonance; under-modeling actuator delay causes 2.5 Hz limit-cycle oscillations when raising deployment gain.
+      * - Action scale and smoothness
+        - 0.50 rad per action unit, hard clip ±1.5 (±43° max delta), squared-torque penalty -0.02, action-rate penalty curriculum -0.45 to -1.80
+        - Smaller action scale plus torque and action-rate regularization produce smooth outputs natively so deployment requires minimal extra EMA filtering. Feed unscaled, unclipped previous actions back into the observation history.
+      * - Still standing and push recovery
+        - Standing-environment curriculum 25% to 40%, zero-command stand-still penalty -1.20, tighter head tracking, symmetric ±0.42 m/s fore-aft and ±0.30 m/s lateral pushes
+        - Increase the stand-still penalty if the robot marches in place at zero velocity command, and keep fore-aft push velocity ranges symmetric so the policy learns active catch steps in both directions.
 
 Acknowledgements
 ----------------

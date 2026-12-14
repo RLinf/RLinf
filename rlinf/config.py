@@ -2299,6 +2299,20 @@ def validate_embodied_cfg(cfg):
                 "actor.model.obs_normalization=True expects algorithm.loss_type in "
                 f"{obs_norm_loss_types}, got {loss_type!r}."
             )
+            fsdp_cfg = cfg.actor.get("fsdp_config", None)
+            mixed_prec = (
+                fsdp_cfg.get("mixed_precision", None) if fsdp_cfg is not None else None
+            )
+            buffer_dtype = (
+                mixed_prec.get("buffer_dtype", None) if mixed_prec is not None else None
+            )
+            if buffer_dtype is not None:
+                assert torch_dtype_from_precision(buffer_dtype) == torch.float32, (
+                    "actor.model.obs_normalization=True requires "
+                    "actor.fsdp_config.mixed_precision.buffer_dtype to resolve to "
+                    f"float32 (got {buffer_dtype!r}), otherwise FSDP1 casts running "
+                    "statistics buffers and stalls updates."
+                )
 
     # MolmoAct2 caches an action queue per batch index inside the LeRobot policy.
     # Pipeline stages hand the same indices to different environments on

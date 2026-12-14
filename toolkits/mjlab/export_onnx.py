@@ -105,6 +105,38 @@ def _load_state_dict(checkpoint_path: Path) -> dict[str, torch.Tensor]:
     }
 
 
+def load_mlp_actor_checkpoint(
+    ckpt_path: str | Path,
+    obs_dim: int = 61,
+    action_dim: int = 14,
+    hidden_sizes: tuple[int, ...] = (512, 256, 128),
+    activation: str = "elu",
+    obs_normalization: bool = True,
+    obs_norm_eps: float = 1e-2,
+) -> MLPPolicy:
+    """Load an RLinf ``MLPPolicy`` actor checkpoint and fail fast on missing keys."""
+    policy = MLPPolicy(
+        obs_dim=obs_dim,
+        action_dim=action_dim,
+        num_action_chunks=1,
+        add_value_head=False,
+        add_q_head=False,
+        hidden_sizes=hidden_sizes,
+        activation=activation,
+        obs_normalization=obs_normalization,
+        obs_norm_eps=obs_norm_eps,
+    )
+    state_dict = _load_state_dict(Path(ckpt_path))
+    actor_prefixes = ("actor_obs_normalizer.", "backbone.", "actor_mean.")
+    expected_keys = {k for k in policy.state_dict() if k.startswith(actor_prefixes)}
+    actor_state = {k: v for k, v in state_dict.items() if k in expected_keys}
+    missing_keys = sorted(expected_keys - actor_state.keys())
+    if missing_keys:
+        raise KeyError(f"Checkpoint is missing required actor keys: {missing_keys}.")
+    policy.load_state_dict(actor_state, strict=False)
+    return policy
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Export an RLinf MLPPolicy checkpoint to deployment ONNX."
@@ -126,25 +158,15 @@ def main() -> None:
     parser.add_argument("--opset", type=int, default=18)
     args = parser.parse_args()
 
-    policy = MLPPolicy(
+    policy = load_mlp_actor_checkpoint(
+        ckpt_path=args.ckpt,
         obs_dim=args.obs_dim,
         action_dim=args.action_dim,
-        num_action_chunks=1,
-        add_value_head=False,
-        add_q_head=False,
         hidden_sizes=tuple(args.hidden_sizes),
         activation=args.activation,
         obs_normalization=not args.no_obs_norm,
         obs_norm_eps=args.obs_norm_eps,
     )
-    state_dict = _load_state_dict(Path(args.ckpt))
-    actor_prefixes = ("actor_obs_normalizer.", "backbone.", "actor_mean.")
-    expected_keys = {k for k in policy.state_dict() if k.startswith(actor_prefixes)}
-    actor_state = {k: v for k, v in state_dict.items() if k in expected_keys}
-    missing_keys = sorted(expected_keys - actor_state.keys())
-    if missing_keys:
-        raise KeyError(f"Checkpoint is missing required actor keys: {missing_keys}.")
-    policy.load_state_dict(actor_state, strict=False)
 
     metadata = {"task_id": args.task_id, "checkpoint": str(args.ckpt)}
     out_path = export_mlp_to_onnx(

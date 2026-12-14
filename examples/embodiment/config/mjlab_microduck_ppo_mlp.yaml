@@ -145,7 +145,7 @@ actor:
     mixed_precision:
       param_dtype: ${actor.model.precision}
       reduce_dtype: ${actor.model.precision}
-      buffer_dtype: ${actor.model.precision}
+      buffer_dtype: "32"
 
 reward:
   use_reward_model: false

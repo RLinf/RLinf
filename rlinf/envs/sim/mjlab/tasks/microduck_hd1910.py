@@ -174,6 +174,9 @@ HD1910_ACTUATORS = DcMotorActuatorCfg(
     delay_update_period=32,
 )
 
+HD1910_ACTION_SCALE = 0.50
+HD1910_ACTION_CLIP = 1.50
+
 MICRODUCK_HD1910_WALK_ROBOT_CFG = EntityCfg(
     spec_fn=get_hd1910_walk_spec,
     init_state=HOME_FRAME_HD1910,
@@ -240,8 +243,8 @@ def make_microduck_hd1910_velocity_env_cfg(play: bool = False) -> ManagerBasedRl
     # Native smooth action scale (0.50 rad/unit) & hard clip (-1.5..1.5 -> +/-43 deg max delta)
     joint_pos_action = cfg.actions["joint_pos"]
     assert isinstance(joint_pos_action, JointPositionActionCfg)
-    joint_pos_action.scale = 0.50
-    joint_pos_action.clip = {".*": (-1.5, 1.5)}
+    joint_pos_action.scale = HD1910_ACTION_SCALE
+    joint_pos_action.clip = {".*": (-HD1910_ACTION_CLIP, HD1910_ACTION_CLIP)}
 
     # Remove XL330 BAM-specific events
     cfg.events.pop("expand_bam_friction_fields", None)
@@ -269,13 +272,17 @@ def make_microduck_hd1910_velocity_env_cfg(play: bool = False) -> ManagerBasedRl
         r".*knee.*": 0.35,
         r".*ankle.*": 0.30,
     }
-    cfg.rewards["pose"].params["std_running"] = cfg.rewards["pose"].params["std_walking"]
+    cfg.rewards["pose"].params["std_running"] = cfg.rewards["pose"].params[
+        "std_walking"
+    ]
 
     # Tighter head tracking so head stays naturally steady without deployment hacks
     cfg.rewards["head_pose_tracking"].weight = 2.5
     cfg.rewards["head_pose_tracking"].params["std"] = 0.25
 
-    leg_cfg = SceneEntityCfg("robot", joint_names=(r"^(?!passive_|.*neck.*|.*head.*).*",))
+    leg_cfg = SceneEntityCfg(
+        "robot", joint_names=(r"^(?!passive_|.*neck.*|.*head.*).*",)
+    )
     cfg.rewards["leg_pose_l2"] = RewardTermCfg(
         func=leg_pose_l2_penalty,
         weight=-0.45,
@@ -296,6 +303,15 @@ def make_microduck_hd1910_velocity_env_cfg(play: bool = False) -> ManagerBasedRl
         },
     )
 
+    # Clear upstream COM events/curricula and re-insert in explicit order so
+    # pseudo_inertia (which resets body_ipos before applying its own offset) runs
+    # BEFORE body_com_offset and is never overwritten on episode reset.
+    cfg.events.pop("randomize_com", None)
+    cfg.events.pop("randomize_head_com", None)
+    cfg.events.pop("randomize_mass_inertia", None)
+    cfg.curriculum.pop("com_range", None)
+    cfg.curriculum.pop("head_com_range", None)
+
     # Wide mass + inertia DR (+/-20% across trunk & head)
     _mi_lo, _mi_hi = 0.80, 1.20
     cfg.events["randomize_mass_inertia"] = EventTermCfg(
@@ -307,7 +323,7 @@ def make_microduck_hd1910_velocity_env_cfg(play: bool = False) -> ManagerBasedRl
         },
     )
     # Wide COM randomization across BOTH trunk_base and jaw_soft (+/-25 mm each -> ~+/-14 mm whole-body COM)
-    cfg.events["randomize_head_com"] = EventTermCfg(
+    cfg.events["randomize_com_offset"] = EventTermCfg(
         func=dr.body_com_offset,
         mode="startup",
         params={
@@ -398,9 +414,7 @@ def make_microduck_hd1910_velocity_env_cfg(play: bool = False) -> ManagerBasedRl
     cfg.observations["actor"].terms["joint_pos"].noise = Unoise(
         n_min=-0.003, n_max=0.003
     )
-    cfg.observations["actor"].terms["joint_vel"].noise = Unoise(
-        n_min=-0.35, n_max=0.35
-    )
+    cfg.observations["actor"].terms["joint_vel"].noise = Unoise(n_min=-0.35, n_max=0.35)
 
     return cfg
 

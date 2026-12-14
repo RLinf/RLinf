@@ -1008,40 +1008,10 @@ def test_mjlab_env_preserves_terminal_obs_and_logs_with_auto_reset(monkeypatch):
         torch.full((2,), 1.5),
     )
 
-    # Multi-step chunk with staggered completions across substeps: world 0 finishes
-    # on substep 0, world 1 on substep 1. Counters, obs_list[-1], and per-world
-    # mjlab episode logs must remain accurate for both worlds.
-    env.env.step_count = torch.tensor([1, 0], dtype=torch.long)
-    env.env.pending_reset = False
-    log_calls = [10.0, 20.0]
-    reset_id_batches: list[list[int]] = []
-    orig_reset = env.env.reset
-
-    def _staggered_reset(env_ids=None):
-        obs_out, extras = orig_reset(env_ids=env_ids)
-        if env_ids is not None:
-            reset_id_batches.append(env_ids.tolist())
-            if log_calls:
-                extras["log"] = {
-                    "Episode_Reward/track_vel": torch.tensor(log_calls.pop(0))
-                }
-        return obs_out, extras
-
-    env.env.reset = _staggered_reset
-    obs_list2, rew2, _, trunc2, infos_list2 = env.chunk_step(torch.zeros(2, 2, 14))
-    assert len(obs_list2) == 2
-    assert rew2.shape == (2, 2)
-    assert trunc2[:, -1].all()
-    assert reset_id_batches == [[0], [1], [0]]
-    assert env.elapsed_steps.tolist() == [0, 0]
-    assert torch.allclose(obs_list2[-1]["states"], torch.zeros(2, 61))
-    assert torch.allclose(
-        infos_list2[-1]["final_observation"]["states"], torch.full((2, 61), 2.0)
-    )
-    assert torch.allclose(
-        infos_list2[-1]["final_info"]["episode"]["Episode_Reward/track_vel"],
-        torch.tensor([10.0, 20.0]),
-    )
+    # Multi-step chunks are rejected until mjlab supports partial stepping without
+    # resetting earlier-done worlds twice and re-triggering curriculum updates.
+    with pytest.raises(ValueError, match="chunk_steps == 1"):
+        env.chunk_step(torch.zeros(2, 2, 14))
     env.close()
     assert env.env.closed
 
@@ -1049,12 +1019,9 @@ def test_mjlab_env_preserves_terminal_obs_and_logs_with_auto_reset(monkeypatch):
         cfg=OmegaConf.merge(cfg, {"ignore_terminations": True}), num_envs=2
     )
     assert list(ignore_term_env.env.cfg.terminations.keys()) == ["time_out"]
+    _, _, _, _, ignore_infos = ignore_term_env.chunk_step(torch.zeros(2, 1, 14))
+    assert "terminated_at_end" not in ignore_infos[0]["episode"]
     ignore_term_env.close()
-
-    no_reset_env = MjlabEnv(cfg=OmegaConf.merge(cfg, {"auto_reset": False}), num_envs=2)
-    with pytest.raises(ValueError, match="auto_reset=True"):
-        no_reset_env.chunk_step(torch.zeros(2, 2, 14))
-    no_reset_env.close()
 
     missing_critic_env = MjlabEnv(
         cfg=OmegaConf.merge(cfg, {"critic_obs_key": "missing_critic"}), num_envs=2
@@ -1560,8 +1527,12 @@ def test_robodojo_and_robolab_reject_enable_offload(monkeypatch, config_name, en
         validate_embodied_cfg(eval_offload_cfg)
 
 
+@pytest.mark.parametrize(
+    "config_name",
+    ["mjlab_microduck_ppo_mlp", "mjlab_microduck_hd1910_ppo_mlp"],
+)
 def test_mjlab_recipe_rejects_obs_normalization_outside_on_policy_losses(
-    monkeypatch,
+    monkeypatch, config_name
 ):
     from pathlib import Path
     from types import SimpleNamespace
@@ -1577,11 +1548,11 @@ def test_mjlab_recipe_rejects_obs_normalization_outside_on_policy_losses(
     monkeypatch.setattr(config_module, "Cluster", lambda: None)
     monkeypatch.setattr(
         config_module,
-        "HybridComponentPlacement",
+        "EmbodiedComponentPlacement",
         lambda _cfg, _cluster: SimpleNamespace(get_world_size=lambda _name: 1),
     )
     with initialize_config_dir(config_dir=str(config_dir), version_base=None):
-        cfg = compose(config_name="mjlab_microduck_ppo_mlp")
+        cfg = compose(config_name=config_name)
 
     assert cfg.actor.model.obs_normalization
     validate_embodied_cfg(cfg)
@@ -1590,3 +1561,8 @@ def test_mjlab_recipe_rejects_obs_normalization_outside_on_policy_losses(
     sac_cfg.algorithm.loss_type = "embodied_sac"
     with pytest.raises(AssertionError, match="obs_normalization=True expects"):
         validate_embodied_cfg(sac_cfg)
+
+    bf16_buf_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+    bf16_buf_cfg.actor.fsdp_config.mixed_precision.buffer_dtype = "bf16"
+    with pytest.raises(AssertionError, match="buffer_dtype to resolve to float32"):
+        validate_embodied_cfg(bf16_buf_cfg)

@@ -10043,6 +10043,11 @@ def test_empirical_normalization_matches_batch_moments_and_syncs_buffers():
         bf16_norm.update(torch.ones(4, 4, dtype=torch.bfloat16))
     assert bf16_norm._mean.mean().item() > 0.995
 
+    # If FSDP1 casts buffers directly (bypassing _apply), update() must fail fast.
+    bf16_norm._buffers["_mean"] = bf16_norm._mean.to(torch.bfloat16)
+    with pytest.raises(AssertionError, match="must stay float32"):
+        bf16_norm.update(torch.ones(4, 4))
+
 
 def test_mlp_policy_asymmetric_critic_elu_and_obs_normalization():
     cfg = OmegaConf.create(

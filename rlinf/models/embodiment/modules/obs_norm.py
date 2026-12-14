@@ -67,6 +67,13 @@ class EmpiricalNormalization(nn.Module):
         When distributed training is initialized, batch moments are all-reduced
         across data-parallel ranks so every worker keeps identical statistics.
         """
+        for name in ("_mean", "_var", "_std"):
+            buf = getattr(self, name)
+            assert buf.dtype == torch.float32, (
+                f"EmpiricalNormalization.{name} must stay float32, got {buf.dtype}. "
+                "Set actor.fsdp_config.mixed_precision.buffer_dtype='32' when "
+                "using actor.model.obs_normalization=True."
+            )
         flat = (
             x.detach()
             .reshape(-1, self.shape)
