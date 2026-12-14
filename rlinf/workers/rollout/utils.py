@@ -432,6 +432,10 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
             from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
 
             return SGLangWorker
+        if rollout_backend == "vllm_omni":
+            from rlinf.workers.rollout.vllm_omni import VllmOmniWorker
+
+            return VllmOmniWorker
         if rollout_backend == "apxinf":
             if not only_eval:
                 raise ValueError("Embodied backend 'apxinf' requires evaluation mode")
@@ -440,7 +444,7 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
             return ApxInfRolloutWorker
         raise ValueError(
             f"Unsupported embodied rollout backend {rollout_backend!r}; expected huggingface, "
-            "phyai, sglang, or apxinf (evaluation only)"
+            "phyai, vllm_omni, sglang, or apxinf (evaluation only)"
         )
 
     raise ValueError(
@@ -451,7 +455,8 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
 
 def launch_session_server(cfg: DictConfig, cluster, rollout_placement):
     """Launch the unified session server group and optional router when required."""
-    if cfg.rollout.get("rollout_backend") != "sglang":
+    rollout_backend = cfg.rollout.get("rollout_backend")
+    if rollout_backend not in ("sglang", "vllm_omni"):
         return None, None
     from omegaconf import OmegaConf
 

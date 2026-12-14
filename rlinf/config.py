@@ -1880,6 +1880,21 @@ def validate_embodied_cfg(cfg):
                 "Embodied SGLang requires session_server.enable=true, got "
                 f"{cfg.session_server.enable!r}."
             )
+    elif cfg.rollout.rollout_backend == "vllm_omni":
+        if bool(cfg.rollout.get("enable_offload", False)):
+            raise ValueError(
+                "Embodied vLLM-Omni does not support rollout.enable_offload=true."
+            )
+        with open_dict(cfg):
+            if cfg.get("session_server", None) is None:
+                cfg.session_server = {"enable": True}
+            elif cfg.session_server.get("enable", None) is None:
+                cfg.session_server.enable = True
+        if not bool(cfg.session_server.enable):
+            raise ValueError(
+                "Embodied vLLM-Omni requires session_server.enable=true, got "
+                f"{cfg.session_server.enable!r}."
+            )
     validate_session_server_cfg(cfg)
     only_eval = (
         cfg.runner.get("only_eval", False)
@@ -2110,7 +2125,35 @@ def validate_embodied_cfg(cfg):
         f"rollout.rollout_backend={rollout_backend!r}, got envs listed under "
         f"{listed}; only rollout_backend='huggingface' runs listed envs."
     )
-    if rollout_backend == "phyai":
+    if rollout_backend == "vllm_omni":
+        validate_openpi_vllm_omni_cfg(cfg, only_eval=only_eval)
+        if not only_eval:
+            if bool(cfg.runner.get("use_training_pipeline", False)):
+                raise ValueError(
+                    "rollout_backend='vllm_omni' does not support "
+                    "runner.use_training_pipeline=True."
+                )
+            loss_type = algorithm_cfg.get("loss_type")
+            if loss_type == "opd" or _get_policy_loss_spec(loss_type) is None:
+                raise ValueError(
+                    "rollout_backend='vllm_omni' requires a supported "
+                    "EmbodiedFSDPActor policy loss ('actor_critic', "
+                    "'decoupled_actor_critic', 'actor'), "
+                    f"got algorithm.loss_type={loss_type!r}."
+                )
+            adv_type = algorithm_cfg.get("adv_type")
+            if adv_type == "opd":
+                raise ValueError(
+                    "rollout_backend='vllm_omni' does not support "
+                    f"algorithm.adv_type={adv_type!r}."
+                )
+            syncer_type = OmegaConf.select(cfg, "weight_syncer.type", default=None)
+            if syncer_type != "bucket":
+                raise ValueError(
+                    "Expected weight_syncer.type='bucket' for "
+                    f"rollout_backend='vllm_omni', got {syncer_type!r}."
+                )
+    elif rollout_backend == "phyai":
         assert model_type == SupportedModel.OPENPI, (
             "Expected model_type='openpi' for rollout_backend='phyai', "
             f"got {model_cfg.model_type!r}."
@@ -3394,10 +3437,89 @@ def _coerce_cfg_float(
         raise ValueError(f"{path}.{key} must be a number, found {raw!r}.") from exc
 
 
+def validate_openpi_vllm_omni_cfg(cfg: Any, *, only_eval: bool = False) -> None:
+    """Validate OpenPI + vLLM-Omni configuration for training or evaluation."""
+    from rlinf.models.embodiment.openpi import _resolve_action_horizon_and_chunk
+
+    actor_model = OmegaConf.select(cfg, "actor.model", default=None)
+    model_cfg = cfg.rollout.model if (only_eval or actor_model is None) else actor_model
+    if str(model_cfg.model_type) != "openpi":
+        raise ValueError(
+            f"Expected model_type='openpi' for vllm_omni, got {model_cfg.model_type!r}."
+        )
+    if not bool(model_cfg.get("pi05", True)):
+        raise ValueError("Expected model.pi05=True for vllm_omni.")
+    openpi_cfg = model_cfg.get("openpi", {})
+    if not str(openpi_cfg.get("config_name", "") or "").strip():
+        raise ValueError("Expected a non-empty model.openpi.config_name for vllm_omni.")
+    num_images = int(openpi_cfg.get("num_images_in_input", 3))
+    if not 1 <= num_images <= 3:
+        raise ValueError(f"Expected num_images_in_input in [1, 3], got {num_images}.")
+    action_horizon, _ = _resolve_action_horizon_and_chunk(model_cfg, openpi_cfg)
+    action_chunk = int(model_cfg.num_action_chunks)
+    if not 1 <= action_chunk <= action_horizon:
+        raise ValueError(
+            f"num_action_chunks must be in [1, {action_horizon}], got {action_chunk}."
+        )
+    model_action_dim = int(openpi_cfg.get("model_action_dim", 32))
+    action_dim = int(model_cfg.action_dim)
+    if not 1 <= action_dim <= model_action_dim:
+        raise ValueError(
+            f"action_dim must be in [1, {model_action_dim}], got {action_dim}."
+        )
+    num_steps = int(model_cfg.num_steps)
+    if num_steps < 1:
+        raise ValueError(f"num_steps must be >= 1, got {num_steps}.")
+
+    omni_cfg = OmegaConf.select(cfg, "rollout.vllm_omni", default=None)
+    omni_section = omni_cfg if omni_cfg is not None else {}
+    image_dtype = str(omni_section.get("image_transport_dtype", "float16"))
+    if image_dtype not in {"float16", "float32"}:
+        raise ValueError(
+            "rollout.vllm_omni.image_transport_dtype must be 'float16' or 'float32', "
+            f"got {image_dtype!r}."
+        )
+    wte_backend = str(omni_section.get("weight_transfer_backend", "ipc"))
+    if wte_backend not in {"ipc", "nccl"}:
+        raise ValueError(
+            "rollout.vllm_omni.weight_transfer_backend must be 'ipc' or 'nccl', "
+            f"got {wte_backend!r}."
+        )
+    timeout = _coerce_cfg_float(
+        omni_section, "timeout", 120.0, path="rollout.vllm_omni"
+    )
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(
+            f"rollout.vllm_omni.timeout must be finite and > 0, got {timeout}."
+        )
+
+    if not only_eval:
+        if bool(openpi_cfg.get("joint_logprob", False)):
+            raise ValueError("vLLM-Omni training requires openpi.joint_logprob=False.")
+        noise_method = str(openpi_cfg.get("noise_method", "flow_sde"))
+        if noise_method not in {"flow_ode", "flow_sde"}:
+            raise ValueError(
+                "vLLM-Omni supports noise_method 'flow_ode' or 'flow_sde', "
+                f"got {noise_method!r}."
+            )
+        noise_level = _coerce_cfg_float(
+            openpi_cfg, "noise_level", 0.5, path="model.openpi"
+        )
+        if not math.isfinite(noise_level) or noise_level < 0:
+            raise ValueError(
+                f"Expected finite non-negative noise_level, got {noise_level}."
+            )
+        if bool(openpi_cfg.get("ignore_last", False)) and num_steps < 2:
+            raise ValueError(
+                "Expected at least two denoise steps with ignore_last=True, "
+                f"got num_steps={num_steps}."
+            )
+
+
 def _validate_embodied_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -> None:
     if bool(OmegaConf.select(cfg, "runner.enable_decoupled_mode", default=False)):
         raise ValueError(
-            "Embodied SGLang rollout requires runner.enable_decoupled_mode=False, "
+            "Embodied session-server rollout requires runner.enable_decoupled_mode=False, "
             "found True."
         )
     if cfg.session_server.transport != "channel":
@@ -3407,7 +3529,7 @@ def _validate_embodied_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -
         )
     if not only_eval and cfg.session_server.http_max_retries != 0:
         raise ValueError(
-            "Embodied SGLang training requires session_server.http_max_retries=0, "
+            "Embodied session-server training requires session_server.http_max_retries=0, "
             f"found {cfg.session_server.http_max_retries!r}."
         )
     with open_dict(cfg):
@@ -3441,6 +3563,13 @@ def _validate_embodied_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -
             router_cfg.log_level = router_cfg.get("log_level", None) or "warn"
 
     if cfg.rollout.router.enable:
+        if (
+            OmegaConf.select(cfg, "rollout.rollout_backend", default=None)
+            == "vllm_omni"
+        ):
+            raise ValueError(
+                "Embodied vLLM-Omni rollout does not support rollout.router.enable=true."
+            )
         if cfg.rollout.router.type != "sglang":
             raise ValueError(
                 f"rollout.router.type must be 'sglang' when "
@@ -3892,20 +4021,21 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         )
 
     rollout_backend = OmegaConf.select(cfg, "rollout.rollout_backend", default=None)
-    if rollout_backend is not None and rollout_backend != "sglang":
+    if rollout_backend is not None and rollout_backend not in ("sglang", "vllm_omni"):
         raise ValueError(
-            f"session_server.enable requires rollout.rollout_backend 'sglang', "
-            f"found {rollout_backend!r}."
+            f"session_server.enable requires rollout.rollout_backend 'sglang' or "
+            f"'vllm_omni', found {rollout_backend!r}."
         )
-    backend_type = OmegaConf.select(
-        cfg, "rollout.sglang.backend_type", default="engine"
-    )
-    if backend_type != "server":
-        raise ValueError(
-            f"session_server.enable requires rollout.sglang.backend_type "
-            f"'server', found {backend_type!r}: the session servers forward "
-            "generates to the engines' HTTP frontends."
+    if rollout_backend in (None, "sglang"):
+        backend_type = OmegaConf.select(
+            cfg, "rollout.sglang.backend_type", default="engine"
         )
+        if backend_type != "server":
+            raise ValueError(
+                f"session_server.enable requires rollout.sglang.backend_type "
+                f"'server', found {backend_type!r}: the session servers forward "
+                "generates to the engines' HTTP frontends."
+            )
 
     session_task_type = resolve_session_task_type(cfg)
     if session_task_type == "agentic":

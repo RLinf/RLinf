@@ -33,7 +33,7 @@ import torch
 from rlinf.config import SupportedModel
 from rlinf.utils.obs_compression import infer_obs_batch_size
 
-_SGLANG_ADAPTER_REGISTRY: dict[str, Callable[[], type]] = {}
+_EMBODIED_ADAPTER_REGISTRY: dict[tuple[str, str], Callable[[], type]] = {}
 
 
 @dataclass(frozen=True)
@@ -55,6 +55,7 @@ class RequestContext:
     reset: bool | list[bool] = False
     routing_key: Optional[int] = None
     caller_rank: Optional[int] = None
+    weight_version: Optional[int] = None
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -73,6 +74,7 @@ class SGLangEmbodiedAdapter:
     )
     supports_training = False
     supports_router = True
+    needs_final_forward_inputs = False
 
     @classmethod
     def endpoint_spec(cls, mode: Literal["train", "eval"]) -> EndpointSpec:
@@ -137,38 +139,40 @@ class SGLangEmbodiedAdapter:
             f"{type(self).__name__} must implement decode_response()"
         )
 
+    def build_terminal_forward_inputs(
+        self, next_obs: dict[str, Any]
+    ) -> Optional[dict[str, Any]]:
+        """Optionally build terminal bootstrap forward_inputs on CPU without HTTP."""
+        del next_obs
+        return None
+
+
+def _select_value_rows(value: Any, indices: list[int], batch_size: int) -> Any:
+    if (
+        isinstance(value, torch.Tensor)
+        and value.dim() > 0
+        and value.shape[0] == batch_size
+    ):
+        return value.index_select(
+            0, torch.as_tensor(indices, dtype=torch.long, device=value.device)
+        )
+    if (
+        isinstance(value, np.ndarray)
+        and value.ndim > 0
+        and value.shape[0] == batch_size
+    ):
+        return value[indices]
+    if isinstance(value, list) and len(value) == batch_size:
+        return [value[i] for i in indices]
+    if isinstance(value, dict):
+        return {k: _select_value_rows(v, indices, batch_size) for k, v in value.items()}
+    return value
+
 
 def select_env_rows(env_obs: dict[str, Any], indices: list[int]) -> dict[str, Any]:
-    """Select the envs at ``indices`` from an env observation batch.
-
-    Args:
-        env_obs: An env observation batch as passed to ``encode_request``.
-        indices: Env indices to keep.
-
-    Returns:
-        The observation with per-env tensors and lists indexed; other values kept.
-    """
+    """Select the envs at ``indices`` from an env observation batch."""
     batch_size = infer_obs_batch_size(env_obs)
-    selected: dict[str, Any] = {}
-    for key, value in env_obs.items():
-        if (
-            isinstance(value, torch.Tensor)
-            and value.dim() > 0
-            and value.shape[0] == batch_size
-        ):
-            index = torch.as_tensor(indices, dtype=torch.long, device=value.device)
-            selected[key] = value.index_select(0, index)
-        elif (
-            isinstance(value, np.ndarray)
-            and value.ndim > 0
-            and value.shape[0] == batch_size
-        ):
-            selected[key] = value[indices]
-        elif isinstance(value, list) and len(value) == batch_size:
-            selected[key] = [value[i] for i in indices]
-        else:
-            selected[key] = value
-    return selected
+    return {k: _select_value_rows(v, indices, batch_size) for k, v in env_obs.items()}
 
 
 def gather_env_rows(parts: list[Any], order: list[int]) -> Any:
@@ -190,26 +194,44 @@ def gather_env_rows(parts: list[Any], order: list[int]) -> Any:
     return first
 
 
+EmbodiedServingAdapter = SGLangEmbodiedAdapter
+
+
+def register_embodied_adapter(
+    backend: str,
+    model_type: str,
+    builder: Callable[[], type],
+    force: bool = False,
+) -> None:
+    """Register a lazy embodied serving adapter builder for ``(backend, model_type)``."""
+    if not backend or not model_type:
+        raise ValueError("backend and model_type must be non-empty strings.")
+    key = (str(backend).lower(), str(model_type).lower())
+    if not force and key in _EMBODIED_ADAPTER_REGISTRY:
+        raise ValueError(
+            f"Embodied adapter `{key[0]}/{key[1]}` is already registered. "
+            "Set force=True to override it."
+        )
+    _EMBODIED_ADAPTER_REGISTRY[key] = builder
+
+
+def get_embodied_adapter_cls(backend: str, model_type: str):
+    """Return the embodied serving adapter class for ``(backend, model_type)`` or ``None``."""
+    if not backend or not model_type:
+        return None
+    builder = _EMBODIED_ADAPTER_REGISTRY.get(
+        (str(backend).lower(), str(model_type).lower())
+    )
+    return builder() if builder is not None else None
+
+
 def register_sglang_adapter(
     model_type: str,
     builder: Callable[[], type],
     force: bool = False,
 ):
-    """Register a lazy sglang adapter builder for ``cfg.model_type``.
-
-    ``builder`` is a zero-arg callable returning the adapter class; keep the
-    heavy import inside it so it runs only on lookup. Lookup happens via
-    :func:`get_sglang_adapter_cls`.
-    """
-    if not model_type:
-        raise ValueError("model_type must be a non-empty string.")
-    key = model_type.lower()
-    if not force and key in _SGLANG_ADAPTER_REGISTRY:
-        raise ValueError(
-            f"SGLang adapter `{key}` is already registered. "
-            "Set force=True to override it."
-        )
-    _SGLANG_ADAPTER_REGISTRY[key] = builder
+    """Register a lazy sglang adapter builder for ``cfg.model_type``."""
+    register_embodied_adapter("sglang", model_type, builder, force=force)
 
 
 def _register_builtin_sglang_adapters():
@@ -239,11 +261,24 @@ def _register_builtin_sglang_adapters():
         force=True,
     )
 
+    def _build_openpi_vllm_omni_adapter():
+        from rlinf.models.embodiment.openpi.vllm_omni_adapter import (
+            OpenPIVllmOmniAdapter,
+        )
+
+        return OpenPIVllmOmniAdapter
+
+    register_embodied_adapter(
+        "vllm_omni",
+        SupportedModel.OPENPI.value,
+        _build_openpi_vllm_omni_adapter,
+        force=True,
+    )
+
 
 _register_builtin_sglang_adapters()
 
 
 def get_sglang_adapter_cls(model_type: str):
     """Return the sglang adapter class for ``model_type`` (or ``None``)."""
-    builder = _SGLANG_ADAPTER_REGISTRY.get(str(model_type).lower())
-    return builder() if builder is not None else None
+    return get_embodied_adapter_cls("sglang", model_type)

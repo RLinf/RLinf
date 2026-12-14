@@ -530,6 +530,9 @@ class EnvPart:
     bootstrap_values: torch.Tensor | None = None
     # Full terminal value output, usually float [B, 1], appended at epoch end.
     final_prev_values: torch.Tensor | None = None
+    # Actor forward inputs for the post-action epoch-end observation, used when
+    # an external rollout server lacks a critic and the actor scores bootstrap.
+    final_forward_inputs: dict[str, Any] | None = None
     # Pre-action boundary for chunk zero; tensors [B, C], otherwise ``None``.
     initial_transition: EnvTransition | None = None
 
@@ -543,6 +546,10 @@ class EnvPart:
             self.bootstrap_values = self.bootstrap_values.cpu().contiguous()
         if self.final_prev_values is not None:
             self.final_prev_values = self.final_prev_values.cpu().contiguous()
+        if self.final_forward_inputs is not None:
+            self.final_forward_inputs = put_tensor_device(
+                self.final_forward_inputs, "cpu", detach=True
+            )
 
     def complete(
         self,
@@ -550,6 +557,7 @@ class EnvPart:
         next_obs: dict[str, Any] | None,
         next_rlt_obs: dict[str, Any] | None,
         final_prev_values: torch.Tensor | None = None,
+        final_forward_inputs: dict[str, Any] | None = None,
     ) -> "EnvPart":
         """Return the Actor-ready part after resolving rollout-owned fields."""
         final_prev_values = (
@@ -566,6 +574,7 @@ class EnvPart:
                 final_prev_values[:, :1] if final_prev_values is not None else None
             ),
             final_prev_values=final_prev_values,
+            final_forward_inputs=final_forward_inputs,
         )
 
     def split(self, split_sizes: list[int] | None = None) -> list["EnvPart"]:
@@ -577,6 +586,7 @@ class EnvPart:
         next_rlt_observations = split_batch_value(self.next_rlt_obs, split_sizes)
         bootstrap_values = split_batch_value(self.bootstrap_values, split_sizes)
         final_prev_values = split_batch_value(self.final_prev_values, split_sizes)
+        final_forward_inputs = split_batch_value(self.final_forward_inputs, split_sizes)
         initial_transitions = (
             self.initial_transition.split(split_sizes)
             if self.initial_transition is not None
@@ -591,6 +601,7 @@ class EnvPart:
                 next_rlt_obs=next_rlt_observations[index],
                 bootstrap_values=bootstrap_values[index],
                 final_prev_values=final_prev_values[index],
+                final_forward_inputs=final_forward_inputs[index],
                 initial_transition=initial_transitions[index],
             )
             for index in range(len(split_sizes))
@@ -629,6 +640,9 @@ class EnvPart:
             ),
             final_prev_values=merge_batch_values(
                 [fragment.final_prev_values for fragment in fragments]
+            ),
+            final_forward_inputs=merge_batch_values(
+                [fragment.final_forward_inputs for fragment in fragments]
             ),
             initial_transition=(
                 EnvTransition.merge(initial_transitions) if all(has_initial) else None
@@ -701,6 +715,8 @@ class TrajectoryStep:
     initial_terminations: torch.Tensor | None = None
     # Terminal value appended after the last chunk, usually [B, 1] or [B, C].
     final_prev_values: torch.Tensor | None = None
+    # Actor forward inputs for the post-action epoch-end observation.
+    final_forward_inputs: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Normalize all retained training data to contiguous CPU storage."""
@@ -724,6 +740,7 @@ class TrajectoryStep:
                 setattr(self, field_name, value.cpu().contiguous())
         for field_name in (
             "forward_inputs",
+            "final_forward_inputs",
             "curr_obs",
             "next_obs",
             "trajectory_infos",
@@ -781,6 +798,13 @@ class TrajectoryStep:
                 env.final_prev_values
                 if include_final_value and collect_prev_infos
                 else None
+            ),
+            final_forward_inputs=(
+                dict(env.final_forward_inputs)
+                if include_final_value
+                and collect_prev_infos
+                and env.final_forward_inputs
+                else {}
             ),
         )
         if env.transition.executed_mask is not None:
@@ -923,6 +947,7 @@ class Trajectory:
     prev_values: torch.Tensor | None = None
     versions: torch.Tensor | None = None
     forward_inputs: dict[str, Any] = field(default_factory=dict)
+    final_forward_inputs: dict[str, Any] = field(default_factory=dict)
     curr_obs: dict[str, Any] = field(default_factory=dict)
     next_obs: dict[str, Any] = field(default_factory=dict)
     # Diagnostics retained for tracing, never passed to model forward.
@@ -986,7 +1011,13 @@ class Trajectory:
         if values:
             trajectory.prev_values = torch.stack(values, dim=0).cpu().contiguous()
 
-        for name in ("forward_inputs", "curr_obs", "next_obs", "trajectory_infos"):
+        for name in (
+            "forward_inputs",
+            "final_forward_inputs",
+            "curr_obs",
+            "next_obs",
+            "trajectory_infos",
+        ):
             values = [getattr(step, name) for step in steps if getattr(step, name)]
             if values:
                 setattr(
@@ -1061,6 +1092,7 @@ class Trajectory:
             "curr_obs",
             "next_obs",
             "forward_inputs",
+            "final_forward_inputs",
             "trajectory_infos",
         ):
             all_keys = {
