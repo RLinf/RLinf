@@ -2036,7 +2036,7 @@ def validate_embodied_cfg(cfg):
                         "stay in original precision, got "
                         f"{cast_forward_inputs!r}."
                     )
-                if str(fsdp_cfg.get("strategy", "fsdp")).strip().lower() == "fsdp":
+                if str(fsdp_cfg.get("strategy", "fsdp")).lower() == "fsdp":
                     cast_root_forward_inputs = mixed_precision.get(
                         "cast_root_forward_inputs", True
                     )
@@ -2044,7 +2044,7 @@ def validate_embodied_cfg(cfg):
                         raise ValueError(
                             "Expected actor.fsdp_config.mixed_precision."
                             "cast_root_forward_inputs=False for Dexbotic DM0 "
-                            f"under strategy='fsdp' when param_dtype="
+                            "under strategy='fsdp' when param_dtype="
                             f"{raw_param_dtype!r} so rollout chains stay in "
                             "original precision, got "
                             f"{cast_root_forward_inputs!r}."
