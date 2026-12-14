@@ -65,6 +65,7 @@ jobs:
               - '.github/workflows/docker-build.yml'
             shared_filter: &shared
               - *install
+              - 'rlinf/cli/**'
               - 'rlinf/data/**'
               - 'rlinf/algorithms/**'
               - 'rlinf/scheduler/**'
@@ -175,6 +176,7 @@ jobs:
               - 'tests/unit_tests/test_ckpt_convertor.py'
               - 'tests/unit_tests/test_session_server.py'
               - 'tests/unit_tests/test_agentic_tokenizer.py'
+              - 'tests/unit_tests/test_peer_whitelist.py'
               - 'tests/unit_tests/mock_sglang_server.py'
               - '.github/workflows/agent-e2e-tests.yml'
             sft_filter: &sft
@@ -185,14 +187,20 @@ jobs:
               - 'tests/e2e_tests/sft/**'
               - '.github/workflows/sft-e2e-tests.yml'
               - '.github/scripts/ascend_ci_workspace.sh'
+              - 'rlinf/models/embodiment/cosmos3/**'
+              - 'rlinf/models/embodiment/sglang_adapter.py'
               - 'rlinf/models/embodiment/dreamzero/**'
               - 'rlinf/models/embodiment/fastwam/**'
-              - 'tests/e2e_tests/evaluations/libero_spatial_fastwam_eval.yaml'
-              - 'evaluations/libero/*fastwam*'
-              - 'examples/embodiment/config/model/fastwam.yaml'
-              - 'rlinf/models/embodiment/cosmos3/**'
+              - 'rlinf/models/embodiment/openwam/**'
+              - 'requirements/embodied/models/openwam.txt'
+              - 'tests/e2e_tests/evaluations/libero_spatial_openwam_eval.yaml'
+              - 'evaluations/libero/*openwam*'
               - 'tests/e2e_tests/evaluations/libero_spatial_cosmos3_eval_sglang.yaml'
               - 'evaluations/libero/*cosmos3*'
+              - 'tests/e2e_tests/evaluations/libero_spatial_fastwam_eval.yaml'
+              - 'evaluations/libero/*fastwam*'
+              - 'examples/embodiment/config/model/cosmos3*.yaml'
+              - 'examples/embodiment/config/model/fastwam.yaml'
             offline_rl_filter: &offline_rl
               - *shared
               - 'rlinf/workers/sft/**'
@@ -213,17 +221,26 @@ jobs:
               - 'examples/agent/tools/search_local_server_qdrant/**'
               - *shared
               - 'rlinf/models/embodiment/qam_policy.py'
+              - 'cli/**'
               - 'rlinf/workers/actor/fsdp_prefix_off_policy_worker.py'
               - 'rlinf/workers/sft/fsdp_steam_sft_worker.py'
               - 'rlinf/models/embodiment/mlp_policy/**'
               - 'rlinf/models/embodiment/prefix_features.py'
               - 'toolkits/rlt/**'
+              - 'toolkits/cosmos3/convert_checkpoint.py'
+              - 'rlinf/models/embodiment/cosmos3/**'
+              - 'examples/embodiment/config/*cosmos3*.yaml'
+              - 'rlinf/models/embodiment/sglang_adapter.py'
+              - 'rlinf/models/embodiment/dreamzero/sglang_adapter.py'
               - 'rlinf/robotics/**'
               - 'rlinf/models/embodiment/openpi/**'
               # Unit tests import env modules directly (robot task envs, the
               # real-world compatibility suite, maniskill offload, delay
               # sampler), so env changes have to trigger this job.
               - 'rlinf/envs/**'
+              - 'rlinf/workers/actor/embodied_fsdp_actor_worker.py'
+              - 'rlinf/workers/actor/fsdp_nft_policy_worker.py'
+              - 'rlinf/workers/env/env_worker.py'
               # test_supermimic.py imports SuperMimic models, workers, runners,
               # toolkit prep, and configs directly.
               - 'rlinf/models/embodiment/base_policy.py'
@@ -245,7 +262,9 @@ jobs:
               - 'rlinf/agents/**'
               - 'rlinf/workers/actor/fsdp_actor_worker.py'
               - 'rlinf/workers/actor/ma_fsdp_actor_worker.py'
+              - 'rlinf/workers/actor/megatron_actor_worker.py'
               - 'rlinf/workers/actor/ma_megatron_actor_worker.py'
+              - 'rlinf/workers/critic/**'
               - 'rlinf/workers/megatron_worker.py'
               - 'rlinf/workers/agent/**'
               - 'rlinf/workers/rollout_buffer/**'
@@ -256,6 +275,10 @@ jobs:
               - 'examples/embodiment/config/libero_spatial_0_art_cluster_openpi.yaml'
               # test_data.py loads this script to test reward split preprocessing.
               - 'examples/reward/preprocess_reward_dataset.py'
+              # The OpenWAM adapter, SFT worker and toolkits have unit tests.
+              - 'rlinf/models/embodiment/openwam/**'
+              - 'rlinf/workers/sft/**'
+              - 'toolkits/openwam/**'
               - 'tests/unit_tests/**'
               - 'tests/conftest.py'
               - '.github/workflows/unit-tests.yml'
@@ -269,6 +292,7 @@ jobs:
               - *agent
               - 'tests/e2e_tests/auto_placement/**'
               - 'tests/e2e_tests/dynamic_scheduler/**'
+              - 'tests/e2e_tests/elastic_scaling/**'
               - '.github/workflows/scheduler-tests.yml'
             checked_files_filter:
               - *install

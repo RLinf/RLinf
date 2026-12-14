@@ -325,16 +325,16 @@ If these conditions are violated, training will fail with assertions.
 10. Launching Async PPO
 -----------------------
 
-Launch Async PPO with ``run_async.sh``:
+Launch Async PPO with ``rlinf train``:
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_async.sh maniskill_async_ppo_openvla
+   rlinf train maniskill_async_ppo_openvla
 
 Before running:
 
 - In multi-node mode, start Ray first and run the training script only on the head node.
-- ``run_async.sh`` sets ``MUJOCO_GL=egl`` and ``PYOPENGL_PLATFORM=egl``.
+- ``rlinf train`` sets ``MUJOCO_GL=egl`` and ``PYOPENGL_PLATFORM=egl``.
 - ``ROBOT_PLATFORM`` must match the actual robot platform, otherwise action dimensions and normalization may not align.
 
 Tested Async PPO configs under ``examples/embodiment/config/`` and their checkpoints:
