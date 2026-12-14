@@ -3285,7 +3285,7 @@ def test_lingbotvlav2_sft_dataloader_validation(tmp_path):
 def test_lingbotvlav2_sft_future_targets_require_future_images(align_params):
     from rlinf.data.datasets.lingbotvlav2 import build_lingbotvlav2_sft_dataset
 
-    cfg = OmegaConf.create({"actor": {"model": {"enable_alignment_heads": True}}})
+    cfg = OmegaConf.create({"actor": {"model": {}}})
     training_config = {
         "model": {},
         "train": {"align_params": align_params},

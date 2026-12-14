@@ -6547,14 +6547,27 @@ def test_lingbotvlav2_sft_forward_preserves_batch_inputs():
     assert "batch_mean_losses" not in detailed
 
 
-def test_lingbotvlav2_reads_incomplete_foundation_metadata_from_training_config(
-    tmp_path,
-):
+def test_lingbotvlav2_read_checkpoint_metadata(monkeypatch, tmp_path):
     from rlinf.models.embodiment.lingbotvlav2.utils import read_checkpoint_metadata
 
-    checkpoint_dir = tmp_path / "foundation"
-    checkpoint_dir.mkdir()
-    (checkpoint_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
+    complete_dir = tmp_path / "complete"
+    complete_dir.mkdir()
+    expected_complete = {
+        "max_action_dim": 55,
+        "chunk_size": 50,
+        "source": "checkpoint",
+    }
+    (complete_dir / "config.json").write_text(json.dumps(expected_complete))
+    invalid_yaml = tmp_path / "invalid.yaml"
+    invalid_yaml.write_text("invalid: [")
+    assert (
+        read_checkpoint_metadata(complete_dir, invalid_yaml, action_chunk_size=32)
+        == expected_complete
+    )
+
+    foundation_dir = tmp_path / "foundation"
+    foundation_dir.mkdir()
+    (foundation_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
     training_config_path = tmp_path / "lingbotvla_cli.yaml"
     training_config_path.write_text(
         "model:\n"
@@ -6565,12 +6578,9 @@ def test_lingbotvlav2_reads_incomplete_foundation_metadata_from_training_config(
         "  chunk_size: 50\n"
         "  router_z_loss_coeff: 1e-4\n"
     )
-
-    metadata = read_checkpoint_metadata(
-        checkpoint_dir, training_config_path, action_chunk_size=50
-    )
-
-    assert metadata == {
+    assert read_checkpoint_metadata(
+        foundation_dir, training_config_path, action_chunk_size=50
+    ) == {
         "max_action_dim": 55,
         "max_state_dim": 55,
         "chunk_size": 50,
@@ -6578,63 +6588,8 @@ def test_lingbotvlav2_reads_incomplete_foundation_metadata_from_training_config(
         "align_params": {},
     }
 
-
-def test_lingbotvlav2_prefers_complete_checkpoint_metadata(tmp_path):
-    from rlinf.models.embodiment.lingbotvlav2.utils import read_checkpoint_metadata
-
-    checkpoint_dir = tmp_path / "checkpoint"
-    checkpoint_dir.mkdir()
-    expected = {"max_action_dim": 55, "chunk_size": 50, "source": "checkpoint"}
-    (checkpoint_dir / "config.json").write_text(json.dumps(expected))
-    training_config_path = tmp_path / "lingbotvla_cli.yaml"
-    training_config_path.write_text("invalid: [")
-
-    assert (
-        read_checkpoint_metadata(
-            checkpoint_dir, training_config_path, action_chunk_size=32
-        )
-        == expected
-    )
-
-
-def test_lingbotvlav2_prefers_checkpoint_cli_config(monkeypatch, tmp_path):
-    pytest.importorskip("lingbotvla")
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
-    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "CPU test")
-    from rlinf.models.embodiment.lingbotvlav2.utils import read_checkpoint_metadata
-
-    checkpoint_dir = tmp_path / "run" / "checkpoints" / "global_step_0" / "hf_ckpt"
-    checkpoint_dir.mkdir(parents=True)
-    (checkpoint_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
-    cli_config_path = tmp_path / "run" / "lingbotvla_cli.yaml"
-    cli_config_path.write_text(
-        json.dumps(
-            {
-                "model": {"max_action_dim": 55, "max_state_dim": 55},
-                "train": {"chunk_size": 50},
-            }
-        )
-    )
-    fallback_config = tmp_path / "fallback.yaml"
-    fallback_config.write_text("invalid: [")
-
-    metadata = read_checkpoint_metadata(
-        checkpoint_dir, fallback_config, action_chunk_size=50
-    )
-
-    assert metadata == {"max_action_dim": 55, "max_state_dim": 55, "chunk_size": 50}
-
-
-def test_lingbotvlav2_uses_action_chunk_size_when_training_config_omits_it(
-    tmp_path,
-):
-    from rlinf.models.embodiment.lingbotvlav2.utils import read_checkpoint_metadata
-
-    checkpoint_dir = tmp_path / "run" / "checkpoints" / "global_step_0" / "hf_ckpt"
-    checkpoint_dir.mkdir(parents=True)
-    (checkpoint_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
-    training_config_path = tmp_path / "robotwin.yaml"
-    training_config_path.write_text(
+    no_chunk_cfg = tmp_path / "no_chunk.yaml"
+    no_chunk_cfg.write_text(
         json.dumps(
             {
                 "model": {"config_key": "LingbotVLAV2Config"},
@@ -6642,36 +6597,45 @@ def test_lingbotvlav2_uses_action_chunk_size_when_training_config_omits_it(
             }
         )
     )
-
     metadata = read_checkpoint_metadata(
-        checkpoint_dir, training_config_path, action_chunk_size=50
+        foundation_dir, no_chunk_cfg, action_chunk_size=50
     )
-
     assert metadata["max_action_dim"] == 55
     assert metadata["max_state_dim"] == 55
     assert metadata["chunk_size"] == 50
 
-
-def test_lingbotvlav2_requires_action_and_state_dimensions_in_metadata(tmp_path):
-    from rlinf.models.embodiment.lingbotvlav2.utils import read_checkpoint_metadata
-
-    checkpoint_dir = tmp_path / "run" / "checkpoints" / "global_step_0" / "hf_ckpt"
-    checkpoint_dir.mkdir(parents=True)
-    (checkpoint_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
-    training_config_path = tmp_path / "robotwin.yaml"
-    training_config_path.write_text(
-        json.dumps(
-            {
-                "model": {},
-                "train": {"max_action_dim": 55},
-            }
-        )
+    missing_state_cfg = tmp_path / "missing_state.yaml"
+    missing_state_cfg.write_text(
+        json.dumps({"model": {}, "train": {"max_action_dim": 55}})
     )
-
     with pytest.raises(ValueError, match="max_state_dim"):
         read_checkpoint_metadata(
-            checkpoint_dir, training_config_path, action_chunk_size=50
+            foundation_dir, missing_state_cfg, action_chunk_size=50
         )
+
+    if importlib.util.find_spec("lingbotvla") is not None:
+        monkeypatch.setattr(
+            torch.cuda, "get_device_capability", lambda device=None: (8, 0)
+        )
+        monkeypatch.setattr(
+            torch.cuda, "get_device_name", lambda device=None: "CPU test"
+        )
+        cli_ckpt_dir = tmp_path / "run" / "checkpoints" / "global_step_0" / "hf_ckpt"
+        cli_ckpt_dir.mkdir(parents=True)
+        (cli_ckpt_dir / "config.json").write_text(
+            json.dumps({"model_type": "qwen3_vl"})
+        )
+        (tmp_path / "run" / "lingbotvla_cli.yaml").write_text(
+            json.dumps(
+                {
+                    "model": {"max_action_dim": 55, "max_state_dim": 55},
+                    "train": {"chunk_size": 50},
+                }
+            )
+        )
+        assert read_checkpoint_metadata(
+            cli_ckpt_dir, invalid_yaml, action_chunk_size=50
+        ) == {"max_action_dim": 55, "max_state_dim": 55, "chunk_size": 50}
 
 
 def test_lingbotvlav2_sft_config_validation(monkeypatch):
@@ -6693,16 +6657,23 @@ def test_lingbotvlav2_sft_config_validation(monkeypatch):
         "noise_level",
         "forward_micro_batch_size",
         "add_value_head",
+        "enable_alignment_heads",
     ):
         assert unused_key not in cfg.actor.model
     for unused_path in ("robot_config_path", "stats_path"):
         assert unused_path not in cfg.actor.model.lingbotvlav2
-    assert cfg.actor.model.lingbotvlav2.config_path == "./.venv/lingbot-vla-v2"
+    assert cfg.data.train_data_paths == "/path/to/robotwin_train.txt"
+    assert cfg.actor.model.model_path == "/path/to/lingbot-vla-v2-6b"
+    assert cfg.actor.model.tokenizer_path == "/path/to/Qwen3-VL-4B-Instruct"
+    assert cfg.actor.model.precision == "fp32"
+    assert cfg.actor.model.action_dim == 14
+    assert cfg.actor.model.lingbotvlav2.config_path == "/path/to/lingbot-vla-v2"
+    assert cfg.actor.model.lingbotvlav2.training_config_path == "/path/to/robotwin.yaml"
     validate_sft_cfg(cfg)
     validate_fsdp_cfg(cfg.actor)
 
     assert cfg.actor.model.is_sft is True
-    assert cfg.actor.model.enable_alignment_heads is True
+    assert "enable_alignment_heads" not in cfg.actor.model
     assert cfg.actor.optim.optimizer == "muon"
     assert cfg.actor.optim.lr_scheduler == "cosine"
     assert cfg.actor.optim.muon_include_3d_params is True
@@ -6930,7 +6901,6 @@ def test_lingbotvlav2_smoke_config_composes(monkeypatch):
     assert dict(cfg.cluster.component_placement) == {"actor, env, rollout": "0-1"}
     assert cfg.actor.model.model_type == "lingbotvlav2"
     assert cfg.actor.model.lingbotvlav2.attention_implementation == "eager"
-    assert cfg.actor.model.enable_alignment_heads is True
     rollout_model_cfg = OmegaConf.merge(cfg.actor.model, cfg.rollout.model)
     assert rollout_model_cfg.lingbotvlav2.attention_implementation == "eager"
     assert cfg.actor.model.action_dim == 14
@@ -7334,10 +7304,10 @@ def test_lingbotvlav2_standalone_eval_uses_shared_attention(monkeypatch, tmp_pat
     OmegaConf.resolve(cfg)
 
     assert cfg.rollout.model.lingbotvlav2.attention_implementation == "eager"
-    assert cfg.rollout.model.enable_alignment_heads is True
+    assert "enable_alignment_heads" not in cfg.rollout.model
 
 
-def test_lingbotvlav2_sft_eval_config_matches_training_heads(monkeypatch, tmp_path):
+def test_lingbotvlav2_sft_eval_config_matches_training_heads(monkeypatch):
     from hydra import compose, initialize_config_dir
 
     import rlinf.config as config_module
@@ -7347,8 +7317,8 @@ def test_lingbotvlav2_sft_eval_config_matches_training_heads(monkeypatch, tmp_pa
     root = Path(__file__).resolve().parents[2]
     monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
     monkeypatch.setenv("REPO_PATH", str(root))
-    monkeypatch.setenv("ROBOTWIN_ASSETS_PATH", str(tmp_path / "assets"))
     for name in (
+        "ROBOTWIN_ASSETS_PATH",
         "LINGBOT_VLA_V2_PATH",
         "LINGBOT_VLA_V2_ROBOTWIN_ROOT",
         "QWEN3VL_PATH",
@@ -7388,21 +7358,25 @@ def test_lingbotvlav2_sft_eval_config_matches_training_heads(monkeypatch, tmp_pa
     OmegaConf.resolve(cfg)
     validate_embodied_cfg(cfg)
 
-    assert cfg.rollout.model.model_path == ""
-    assert cfg.rollout.model.tokenizer_path == ""
+    assert cfg.runner.ckpt_path == "/path/to/full_weights.pt"
+    assert cfg.env.eval.assets_path == "/path/to/robotwin_assets"
+    assert cfg.rollout.model.model_path == "/path/to/lingbot-vla-v2-6b"
+    assert cfg.rollout.model.tokenizer_path == "/path/to/Qwen3-VL-4B-Instruct"
     assert "config_path" not in cfg.rollout.model.lingbotvlav2
     assert "robot_config_root" not in cfg.rollout.model.lingbotvlav2
-    assert cfg.rollout.model.lingbotvlav2.training_config_path == ""
+    assert (
+        cfg.rollout.model.lingbotvlav2.training_config_path == "/path/to/robotwin.yaml"
+    )
     assert (
         cfg.rollout.model.lingbotvlav2.robot_config_path
-        == "./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml"
+        == "/path/to/lingbot-vla-v2/configs/robot_configs/robotwin.yaml"
     )
     assert (
         cfg.rollout.model.lingbotvlav2.stats_path
-        == "./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json"
+        == "/path/to/lingbot-vla-v2/assets/norm_stats/robotwin.json"
     )
     assert cfg.rollout.model.add_value_head is False
-    assert cfg.rollout.model.enable_alignment_heads is True
+    assert "enable_alignment_heads" not in cfg.rollout.model
     assert cfg.rollout.model.lingbotvlav2.attention_implementation == "eager"
 
 

@@ -160,7 +160,7 @@ LingbotVLA 1.0 and 2.0 both install a Python package named ``lingbotvla``, so ea
 
            .. code-block:: bash
 
-              export PPO_CHECKPOINT_DIR="$PWD/logs/robotwin_ppo_lingbotvlav2/checkpoints/global_step_100"
+              export PPO_CHECKPOINT_DIR="$PWD/logs/<timestamp>-robotwin_click_bell_ppo_lingbotvlav2/robotwin_ppo_lingbotvlav2/checkpoints/global_step_100"
               bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_eval \
                 runner.ckpt_path="${PPO_CHECKPOINT_DIR}/actor/model_state_dict/full_weights.pt"
 

@@ -39,10 +39,12 @@ actor:
   model:
     model_path: /path/to/lingbot-vla-v2-6b
     tokenizer_path: /path/to/Qwen3-VL-4B-Instruct
+    precision: fp32
+    action_dim: 14
     log_detailed_sft_metrics: false
     lingbotvlav2:
-      config_path: ./.venv/lingbot-vla-v2
-      training_config_path: /path/to/your/robotwin.yaml
+      config_path: /path/to/lingbot-vla-v2
+      training_config_path: /path/to/robotwin.yaml
   micro_batch_size: 32
   global_batch_size: 256
   seed: 42

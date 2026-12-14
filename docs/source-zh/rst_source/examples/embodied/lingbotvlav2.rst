@@ -144,15 +144,15 @@ LingbotVLA 1.0 与 2.0 安装的 Python 包都叫 ``lingbotvla``，需要各自�
       .. dropdown:: 进阶配置（可选）
 
          - **断点续训**：在训练配置中将 ``runner.resume_dir`` 设为已保存的 checkpoint 目录。
-         - **注意力后端**\ ：PPO rollout 和评测复用前缀 KV 缓存，key 序列比 query 序列长，因此使用 ``eager``\ 。\ :doc:`SFT 配方 <sft_lingbotvlav2>` 使用 ``flex_cached`` 计算整段序列。
+         - **注意力后端**：PPO rollout 和评测复用前缀 KV 缓存，key 序列比 query 序列长，因此使用 ``eager``。:doc:`SFT 示例 <sft_lingbotvlav2>` 使用 ``flex_cached`` 计算整段序列。
          - **Flow-SDE PPO 与价值头预热**：rollout 在每个动作块中随机选一个去噪步按 flow-SDE 采样，其余步沿 ODE 推进。PPO 对该步解码出的 14 个 latent 坐标以 ``logprob_type: token_level`` 和 ``clip_ratio_c: 3.0`` 计算更新，配合 chunk 级奖励与 ``actor.optim.critic_warmup_steps: 20``。
          - **混合精度**：actor 以 ``fp32`` 保存可训练的动作专家权重以避免小学习率更新被舍入，FSDP2 仍以 ``bf16`` 计算，rollout 保留 ``bf16`` 权重副本。
          - **log-prob 漂移保护**：每次更新前 actor 重新计算每个采样 SDE 步的概率。若样本在 rollout 与 actor 间的总 log-probability 差值超过 ``algorithm.max_recompute_logprob_gap: 1.0e-3``，训练停止；最大差值记录在 ``actor/rollout_train_joint_logprob_gap_max``。
-         - **评测 PPO checkpoint**\ ：沿用上面克隆的 RoboTwin 和两条路径导出命令。将 ``PPO_CHECKPOINT_DIR`` 替换为 ``logs/<timestamp>-robotwin_click_bell_ppo_lingbotvlav2/robotwin_ppo_lingbotvlav2/checkpoints/`` 下保存的 ``global_step_N`` 目录路径。placement 与种子设置见 :doc:`RoboTwin 评测指南 <../../evaluations/guides/robotwin>`。
+         - **评测 PPO checkpoint**：沿用上面克隆的 RoboTwin 和两条路径导出命令。将 ``PPO_CHECKPOINT_DIR`` 替换为 ``logs/<timestamp>-robotwin_click_bell_ppo_lingbotvlav2/robotwin_ppo_lingbotvlav2/checkpoints/`` 下保存的 ``global_step_N`` 目录路径。placement 与种子设置见 :doc:`RoboTwin 评测指南 <../../evaluations/guides/robotwin>`。
 
            .. code-block:: bash
 
-              export PPO_CHECKPOINT_DIR="$PWD/logs/robotwin_ppo_lingbotvlav2/checkpoints/global_step_100"
+              export PPO_CHECKPOINT_DIR="$PWD/logs/<timestamp>-robotwin_click_bell_ppo_lingbotvlav2/robotwin_ppo_lingbotvlav2/checkpoints/global_step_100"
               bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_eval \
                 runner.ckpt_path="${PPO_CHECKPOINT_DIR}/actor/model_state_dict/full_weights.pt"
 

@@ -31,22 +31,6 @@ LingbotVLA 2.0 监督微调
 
 **前置条件：** :doc:`安装说明 </rst_source/start/installation>` · LingbotVLA 2.0 环境（源码位于 ``./.venv/lingbot-vla-v2``）· Foundation Base、Qwen3-VL 与 MoGe-2 权重 · RoboTwin HDF5 演示数据 · 第 5 步评测所需的 RoboTwin 仓库与场景资产。
 
-任务
-~~~~~
-
-.. list-table::
-   :header-rows: 1
-   :widths: 24 26 28 22
-
-   * - 环境
-     - 任务 / 套件
-     - 配置 / 权重
-     - 训练目标
-   * - RoboTwin
-     - Click Bell
-     - ``robotwin_sft_lingbotvlav2``
-     - 从 Foundation Base 起步，使用深度和视频 teacher 微调。
-
 安装与运行
 ---------------
 
@@ -100,12 +84,8 @@ LingbotVLA 2.0 监督微调
       .. code-block:: yaml
 
          train:
-           enable_gradient_checkpointing: true
            align_params:
-             use_future_video: true
              depth:
-               model_type: MoRGBD
-               use_future_depth: true
                moge_path: /path/to/moge-2-vitb-normal/model.pt
                morgbd_path: /path/to/lingbot-vla-v2-6b/depth/model.pt
              video:
@@ -114,35 +94,59 @@ LingbotVLA 2.0 监督微调
 
       复制后的 ``./robotwin.yaml`` 控制注意力后端、gradient checkpointing 和机器人映射目录；清单中的每一项按机器人名称从该目录加载对应的配置和归一化统计文件。
 
+      在 ``examples/sft/config/robotwin_sft_lingbotvlav2.yaml`` 中填写数据与模型路径：
+
+      .. code-block:: yaml
+
+         data:
+           train_data_paths: ./robotwin_train.txt
+
+         actor:
+           model:
+             model_path: ./lingbot-vla-v2-6b
+             tokenizer_path: ./Qwen3-VL-4B-Instruct
+             lingbotvlav2:
+               config_path: ./.venv/lingbot-vla-v2
+               training_config_path: ./robotwin.yaml
+
       使用 Muon 启动单机 8 卡全参数 SFT（每卡 32 个样本，global batch 为 256，共 10,000 次更新）：
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh robotwin_sft_lingbotvlav2 \
-           actor.model.model_path=./lingbot-vla-v2-6b \
-           actor.model.tokenizer_path=./Qwen3-VL-4B-Instruct \
-           actor.model.lingbotvlav2.training_config_path=./robotwin.yaml \
-           data.train_data_paths=./robotwin_train.txt \
-           runner.logger.log_path=./logs/lingbotvlav2-sft
+         bash examples/sft/run_vla_sft.sh robotwin_sft_lingbotvlav2
 
-      checkpoint 保存在 ``./logs/lingbotvlav2-sft/robotwin_sft_lingbotvlav2/checkpoints/``。运行 ``tensorboard --logdir ./logs --port 6006`` 查看 ``train/loss`` 与 ``train/l1_loss``\ （完整指标见 :doc:`训练指标 <../../reference/metrics>`）。
+      checkpoint 保存在 ``logs/<timestamp>-robotwin_sft_lingbotvlav2/robotwin_sft_lingbotvlav2/checkpoints/``\ （完整指标与日志后端见 :doc:`训练指标 <../../reference/metrics>`）。
 
       **5. 评测**
 
-      评测默认使用 2 张 GPU（GPU 0 运行 rollout，GPU 1 运行 RoboTwin）和 2 个并行环境，输出成功率指标 ``eval/success_once``\ （视频保存在 ``../results/video/eval``）。
+      评测默认使用 2 张 GPU（GPU 0 运行 rollout，GPU 1 运行 RoboTwin）和 2 个并行环境，输出成功率指标 ``eval/success_once``\ （视频保存在 ``logs/<timestamp>-robotwin_click_bell_lingbotvlav2_sft_eval/video/eval/``）。
 
-      将 ``rollout.model.model_path`` 保持指向 Foundation Base（``./lingbot-vla-v2-6b``），``training_config_path`` 指向第 4 步的 ``./robotwin.yaml`` 副本以对齐模型结构，再通过 ``runner.ckpt_path`` 加载训练得到的权重：
+      在 ``evaluations/robotwin/robotwin_click_bell_lingbotvlav2_sft_eval.yaml`` 中填写权重、资产与模型路径，其中 ``model_path`` 保持指向 Foundation Base（``./lingbot-vla-v2-6b``），``training_config_path`` 指向第 4 步的 ``./robotwin.yaml`` 副本以对齐模型结构：
+
+      .. code-block:: yaml
+
+         runner:
+           ckpt_path: ./logs/<timestamp>-robotwin_sft_lingbotvlav2/robotwin_sft_lingbotvlav2/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt
+
+         env:
+           eval:
+             assets_path: ./RoboTwin
+
+         rollout:
+           model:
+             model_path: ./lingbot-vla-v2-6b
+             tokenizer_path: ./Qwen3-VL-4B-Instruct
+             lingbotvlav2:
+               training_config_path: ./robotwin.yaml
+               robot_config_path: ./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
+               stats_path: ./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
+
+      导出 ``ROBOTWIN_PATH`` 并启动评测：
 
       .. code-block:: bash
 
-         export ROBOTWIN_PATH="${ROBOTWIN_PATH:-$PWD/RoboTwin}"
-         export ROBOTWIN_ASSETS_PATH="$ROBOTWIN_PATH"
-         export SFT_CHECKPOINT_DIR="$PWD/logs/lingbotvlav2-sft/robotwin_sft_lingbotvlav2/checkpoints/global_step_10000"
-         bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_sft_eval \
-           runner.ckpt_path="${SFT_CHECKPOINT_DIR}/actor/model_state_dict/full_weights.pt" \
-           rollout.model.model_path=./lingbot-vla-v2-6b \
-           rollout.model.tokenizer_path=./Qwen3-VL-4B-Instruct \
-           rollout.model.lingbotvlav2.training_config_path=./robotwin.yaml
+         export ROBOTWIN_PATH=$PWD/RoboTwin
+         bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_sft_eval
 
       种子覆盖、placement 与视频录制设置见 :doc:`RoboTwin 评测指南 <../../evaluations/guides/robotwin>`。
 
@@ -154,16 +158,14 @@ LingbotVLA 2.0 监督微调
 
          .. warning::
 
-            如果在 ``./robotwin.yaml`` 中启用 ``data.image_augment``，请从训练开始就将 RLinf 的 ``data.num_workers=0``，以保证续训可复现。
+            如果在 ``./robotwin.yaml`` 中启用 ``data.image_augment``，请从训练开始就将 RLinf 的 ``data.num_workers`` 设为 ``0``，以保证续训可复现。
 
 可视化与结果
 ------------------
 
 运行 ``tensorboard --logdir ./logs --port 6006`` 查看 ``train/l1_loss``\ （动作损失）和 ``train/loss``\ （总损失）。
 
-上述默认流程使用 Click Bell。为与已有 Click Alarmclock 参考结果对比，``007dffe`` 版本沿用相同训练入口与配方，将数据清单换为 Alarmclock：8 张 GPU、每卡 32 个样本、global batch 256、seed 42、Muon，共 10,000 次更新。训练在第 100 次更新保存 checkpoint，再恢复至总计 10,000 次更新，scheduler 全程按 10,000 次更新配置。运行退出码为 0，10,000 次更新的动作损失与总损失均为有限值。
-
-下表统计第 9,001–10,000 次更新的均值。参考曲线来自此前运行，本次 RLinf 曲线收敛后的训练损失更低。与 RLinf 参考曲线逐次更新比较，动作损失 MAE 为 0.002289，总损失 MAE 为 0.002297。
+上述流程以 Click Bell 为例。为与上游 Click Alarmclock 参考结果对比，RLinf 使用相同训练入口与配置在 Alarmclock 清单上训练了 10,000 次更新（8 张 GPU、每卡 32 个样本、global batch 为 256、seed 42、Muon）。下表统计第 9,001–10,000 次更新的平均损失。
 
 .. list-table:: 最后 1,000 次更新的平均损失
    :header-rows: 1
@@ -172,12 +174,9 @@ LingbotVLA 2.0 监督微调
    * - 运行版本
      - 动作损失
      - 总损失
-   * - RLinf（``007dffe``\ ）
+   * - RLinf
      - 0.005918
      - 0.007775
-   * - RLinf 参考结果
-     - 0.006748
-     - 0.008609
    * - 上游参考结果
      - 0.006710
      - 0.008571
@@ -185,8 +184,8 @@ LingbotVLA 2.0 监督微调
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/6301b36457b63ca53effcd661a4cb386df9eacb7/pic/lingbotvlav2_sft_alarmclock_10000_007dffe.png
    :align: center
    :width: 100%
-   :alt: Click Alarmclock 10,000 次更新的动作损失与总损失，对比 007dffe 版本和已有 RLinf、上游参考结果。
+   :alt: Click Alarmclock 10,000 次更新的动作损失与总损失，对比 RLinf 与上游参考结果。
 
-   Click Alarmclock 动作损失（上）与总损失（下）。各条曲线为最近 100 次更新的滑动均值，浅蓝色曲线为本次 RLinf 逐次更新的原始损失。纵轴范围为 0–0.15，早期超过 0.15 的数值不在图内显示。
+   Click Alarmclock 动作损失（上）与总损失（下）。实线为最近 100 次更新的滑动均值，浅蓝色曲线为 RLinf 逐次更新的原始损失。纵轴范围为 0–0.15，早期超过 0.15 的数值不在图内显示。
 
 训练曲线用于观察优化过程，闭环任务成功率需按第 5 步使用对应任务评测。
