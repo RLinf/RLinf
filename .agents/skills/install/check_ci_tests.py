@@ -183,6 +183,12 @@ def parse_yaml_entries(
 # Workflow parser.
 # --------------------------------------------------------------------------- #
 
+_INSTALL_MARKERS: tuple[str, ...] = (
+    "requirements/install.sh",
+    "rlinf.cli install",
+    "rlinf install",
+)
+
 
 @dataclass
 class WorkflowStep:
@@ -210,7 +216,7 @@ class WorkflowStep:
         return bool(
             re.search(r"\brm\s+-rf\b|ascend_ci_workspace\.sh[\"']?\s+cleanup", text)
             and "tests/e2e_tests/" not in text
-            and "requirements/install.sh" not in text
+            and not any(marker in text for marker in _INSTALL_MARKERS)
         )
 
     def joined_run_lines(self) -> list[tuple[int, str]]:
@@ -664,6 +670,8 @@ def check_workflow(path: str, lines: list[str], repo_root: Path) -> list[route.F
     """Check one ``.github/workflows/*-tests.yml`` file against CI conventions."""
     findings: list[route.Finding] = []
     jobs = parse_workflow(lines)
+    self_hosted_venv_jobs = 0
+    matched_install_jobs = 0
 
     for job in jobs:
         # Job-level gating or error suppression.
@@ -694,9 +702,15 @@ def check_workflow(path: str, lines: list[str], repo_root: Path) -> list[route.F
             )
 
         has_install = any(
-            "requirements/install.sh" in step.run_text or "uv venv" in step.run_text
+            any(marker in step.run_text for marker in _INSTALL_MARKERS)
+            or "uv venv" in step.run_text
             for step in job.steps
         )
+        if _is_self_hosted(job.runs_on):
+            if any(".venv" in step.run_text for step in job.steps):
+                self_hosted_venv_jobs += 1
+            if has_install:
+                matched_install_jobs += 1
         always_cleanups = [
             step
             for step in job.steps
@@ -940,6 +954,19 @@ def check_workflow(path: str, lines: list[str], repo_root: Path) -> list[route.F
                                 f"removed by '{job.name}' Clean up step; write under ../results instead",
                             )
                         )
+
+    if self_hosted_venv_jobs > 0 and matched_install_jobs == 0:
+        findings.append(
+            route.Finding(
+                "major",
+                path,
+                1,
+                "install/ci-checker-coverage",
+                f"workflow has {self_hosted_venv_jobs} self-hosted job(s) referencing .venv "
+                "but none matched _INSTALL_MARKERS; update check_ci_tests.py so "
+                "install/ci-cleanup is not silently bypassed",
+            )
+        )
 
     return findings
 
