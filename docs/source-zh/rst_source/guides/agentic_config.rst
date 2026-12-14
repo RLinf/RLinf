@@ -560,11 +560,11 @@ actor
    * - ``actor.megatron.distributed_timeout_minutes``
      - 后端通信超时。
    * - ``actor.megatron.ckpt_format``
-     - checkpoint 格式（``torch``\ 、``torch_dist``\ 、``torch_dcp`` 或 ``fsdp_dtensor``\ ）。
+     - 默认使用 ``torch``\ 。开启 ``use_dist_ckpt`` 后，必须设为 ``torch_dist``\ 。
    * - ``actor.megatron.use_dist_ckpt``
      - 开启分布式（分片）checkpoint。
    * - ``actor.megatron.async_save``
-     - 布尔值，默认 ``false``\ 。开启后在后台异步写盘；需启用分布式 checkpoint，格式可选 ``torch_dist``\ 、``torch_dcp`` 或 ``fsdp_dtensor``\ 。
+     - 布尔值，默认 ``false``\ 。开启后在后台写入 checkpoint。需设置 ``use_dist_ckpt: true`` 和 ``ckpt_format: torch_dist``\ 。
    * - ``actor.megatron.async_strategy``
      - 异步队列实现，可选 ``mcore``\ （默认）或 ``nvrx``\ 。
    * - ``actor.megatron.ckpt_fully_parallel_save``

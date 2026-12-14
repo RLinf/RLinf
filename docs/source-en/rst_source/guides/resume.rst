@@ -46,7 +46,7 @@ Merge the block for your training backend into the actor config. If a separate w
              ckpt_format: torch_dist
              async_save: true
 
-      Megatron async saving requires ``use_dist_ckpt: true`` and a distributed checkpoint format (``torch_dist``, ``torch_dcp``, or ``fsdp_dtensor``).
+      Async saving in Megatron requires ``use_dist_ckpt: true`` and ``ckpt_format: torch_dist``.
 
       Use ``actor.megatron.async_strategy`` to switch between the ``mcore`` and ``nvrx`` async queues. Megatron-Bridge still exports Hugging Face weights synchronously on periodic saves (skipped on temporary saves), so set ``actor.megatron.save_hf_ckpt`` to ``false`` if you only need to resume training.
 

@@ -1129,16 +1129,15 @@ def validate_megatron_cfg(cfg: DictConfig) -> DictConfig:
         )
         cfg.megatron.ckpt_format = cfg.megatron.get("ckpt_format", "torch")
         if cfg.megatron.async_save:
-            assert cfg.megatron.use_dist_ckpt and cfg.megatron.ckpt_format in (
-                "torch_dist",
-                "torch_dcp",
-                "fsdp_dtensor",
-            ), (
-                "megatron.async_save requires megatron.use_dist_ckpt=True and "
-                "megatron.ckpt_format in ('torch_dist', 'torch_dcp', 'fsdp_dtensor'), "
-                f"got use_dist_ckpt={cfg.megatron.use_dist_ckpt!r}, "
-                f"ckpt_format={cfg.megatron.ckpt_format!r}."
+            assert cfg.megatron.use_dist_ckpt, (
+                "megatron.async_save requires megatron.use_dist_ckpt=True, "
+                f"got {cfg.megatron.use_dist_ckpt!r}."
             )
+        expected_format = "torch_dist" if cfg.megatron.use_dist_ckpt else "torch"
+        assert cfg.megatron.ckpt_format == expected_format, (
+            f"megatron.use_dist_ckpt={cfg.megatron.use_dist_ckpt!r} requires "
+            f"megatron.ckpt_format={expected_format!r}, got {cfg.megatron.ckpt_format!r}."
+        )
         cfg.megatron.save_hf_ckpt = cfg.megatron.get("save_hf_ckpt", True)
         cfg.megatron.ckpt_convert_format = cfg.megatron.get(
             "ckpt_convert_format", None

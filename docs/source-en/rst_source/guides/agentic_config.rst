@@ -569,11 +569,11 @@ actor
    * - ``actor.megatron.distributed_timeout_minutes``
      - Backend communication timeout.
    * - ``actor.megatron.ckpt_format``
-     - Checkpoint format (``torch``, ``torch_dist``, ``torch_dcp``, or ``fsdp_dtensor``).
+     - Use ``torch_dist`` when ``use_dist_ckpt`` is enabled. Otherwise, use ``torch`` (default).
    * - ``actor.megatron.use_dist_ckpt``
      - Use distributed (sharded) checkpointing.
    * - ``actor.megatron.async_save``
-     - Boolean, default ``false``. Write checkpoints in the background; requires distributed checkpoints with ``torch_dist``, ``torch_dcp``, or ``fsdp_dtensor``.
+     - Boolean, default ``false``. Write checkpoints in the background. This option requires ``use_dist_ckpt: true`` and ``ckpt_format: torch_dist``.
    * - ``actor.megatron.async_strategy``
      - Async queue implementation. Use ``mcore`` (default) or ``nvrx``.
    * - ``actor.megatron.ckpt_fully_parallel_save``

@@ -46,7 +46,7 @@
              ckpt_format: torch_dist
              async_save: true
 
-      Megatron 异步保存要求开启 ``use_dist_ckpt: true`` 并选用分布式格式（``torch_dist``\ 、``torch_dcp`` 或 ``fsdp_dtensor``\ ）。
+      在 Megatron 中启用异步保存时，需设置 ``use_dist_ckpt: true`` 和 ``ckpt_format: torch_dist``\ 。
 
       可用 ``actor.megatron.async_strategy`` 选择 ``mcore`` 或 ``nvrx`` 异步队列。使用 Megatron-Bridge 时，定期保存仍会同步导出 Hugging Face 权重（临时保存自动跳过）；只需续训时，可将 ``actor.megatron.save_hf_ckpt`` 设为 ``false``\ 。
 

@@ -14,7 +14,6 @@
 
 import copy
 import os
-import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -51,37 +50,6 @@ try:
 except ImportError:  # pragma: no cover - optional in newer/CPU builds
     Shard = None  # type: ignore[assignment]
     ShardedTensor = None  # type: ignore[assignment]
-
-
-def atomic_torch_save(
-    obj: Any,
-    path: str,
-    *,
-    use_npu_save: bool = False,
-    npu_save_fn: Optional[Callable[[Any, str], None]] = None,
-) -> None:
-    """Write ``obj`` to ``path`` via a temporary file and atomic ``os.replace``."""
-    parent_dir = os.path.dirname(path) or "."
-    os.makedirs(parent_dir, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(
-        prefix=f".{os.path.basename(path)}.",
-        suffix=".tmp",
-        dir=parent_dir,
-    )
-    os.close(fd)
-    try:
-        if use_npu_save and npu_save_fn is not None:
-            npu_save_fn(obj, tmp_path)
-        else:
-            torch.save(obj, tmp_path)
-        os.replace(tmp_path, path)
-    except BaseException:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-        raise
 
 
 class FSDPAsyncStagingPool:
@@ -459,6 +427,7 @@ class CheckpointWriter:
             raise ValueError(
                 f"Expected a unique checkpoint path under {self.root}, got {path!r}."
             )
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         self._paths.add(key)
         return key
 
@@ -486,7 +455,7 @@ class CheckpointWriter:
         namespace = self._reserve(path)
         if task is None:
             if local_shard:
-                atomic_torch_save(state.state_dict(), path)
+                torch.save(state.state_dict(), path)
             else:
                 dcp.save({key: state}, checkpoint_id=path)
             if self.distributed:
@@ -507,7 +476,7 @@ class CheckpointWriter:
         @torch.no_grad()
         def write() -> None:
             if local_shard:
-                atomic_torch_save(snapshot, path)
+                torch.save(snapshot, path)
             else:
                 writer = dcp.FileSystemWriter(
                     path, thread_count=task.thread_count, per_thread_copy_ahead=0
@@ -522,10 +491,10 @@ class CheckpointWriter:
         """Snapshot an auxiliary tensor dictionary under its own relative file name."""
         namespace = self._reserve(path)
         if self.task is None:
-            atomic_torch_save(state, path)
+            torch.save(state, path)
         else:
             snapshot = self.task.pool.stage_state_dict(state, namespace=namespace)
-            self.task.submit(lambda: atomic_torch_save(snapshot, path))
+            self.task.submit(lambda: torch.save(snapshot, path))
 
     def write_full(
         self, model: torch.nn.Module, path: str, npu_save: Callable[[Any, str], None]
@@ -542,17 +511,11 @@ class CheckpointWriter:
             self._reserve(path)
             # CPU tensors may still alias live buffers or weights about to leave an EMA swap.
             snapshot = copy.deepcopy(state) if self.task is not None else state
-            use_npu = Worker.torch_device_type == "npu"
-
-            def write() -> None:
-                atomic_torch_save(
-                    snapshot, path, use_npu_save=use_npu, npu_save_fn=npu_save
-                )
-
+            save = npu_save if Worker.torch_device_type == "npu" else torch.save
             if self.task is None:
-                write()
+                save(snapshot, path)
             else:
-                self.task.submit(write)
+                self.task.submit(lambda: save(snapshot, path))
         if self.task is None and self.distributed:
             torch.distributed.barrier()
 

@@ -482,15 +482,32 @@ def test_validate_megatron_cfg_async_save_and_dist_ckpt_defaults():
         )
 
     sync_cfg = validate_megatron_cfg(_base_cfg())
+    assert sync_cfg.megatron.use_dist_ckpt is False
+    assert sync_cfg.megatron.ckpt_format == "torch"
     assert sync_cfg.megatron.async_strategy == "mcore"
     assert sync_cfg.megatron.ckpt_fully_parallel_save_process_group == "dp"
     assert sync_cfg.megatron.dist_ckpt_strictness == "assume_ok_unexpected"
     assert sync_cfg.megatron.save_hf_ckpt is True
 
-    async_cfg = validate_megatron_cfg(
-        _base_cfg(use_dist_ckpt=True, ckpt_format="torch_dist", async_save=True)
-    )
-    assert async_cfg.megatron.save_hf_ckpt is True
+    for async_save in (False, True):
+        dist_cfg = validate_megatron_cfg(
+            _base_cfg(
+                use_dist_ckpt=True, ckpt_format="torch_dist", async_save=async_save
+            )
+        )
+        assert dist_cfg.megatron.save_hf_ckpt is True
+
+        for ckpt_format in ("torch", "torch_dcp", "fsdp_dtensor"):
+            with pytest.raises(
+                AssertionError, match="megatron.ckpt_format='torch_dist'"
+            ):
+                validate_megatron_cfg(
+                    _base_cfg(
+                        use_dist_ckpt=True,
+                        ckpt_format=ckpt_format,
+                        async_save=async_save,
+                    )
+                )
 
     no_hf_cfg = validate_megatron_cfg(
         _base_cfg(
@@ -504,6 +521,9 @@ def test_validate_megatron_cfg_async_save_and_dist_ckpt_defaults():
 
     with pytest.raises(AssertionError, match="megatron.async_save requires"):
         validate_megatron_cfg(_base_cfg(async_save=True))
+
+    with pytest.raises(AssertionError, match="megatron.ckpt_format='torch'"):
+        validate_megatron_cfg(_base_cfg(ckpt_format="torch_dist"))
 
     with pytest.raises(AssertionError, match="megatron.async_strategy"):
         validate_megatron_cfg(_base_cfg(async_strategy="invalid"))
@@ -1840,6 +1860,32 @@ def test_fsdp_async_save_uses_zero_copy_ahead_filesystem_writer(tmp_path, monkey
     assert recorded == [("dcp_checkpoint", 2, 0), ("ema_checkpoint", 2, 0)]
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_fsdp_checkpoint_file_permissions_match_torch_save(tmp_path, asynchronous):
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.hybrid_engines.fsdp.strategy.checkpoint import ModelCheckpoint
+
+    class Manager(FSDPModelManager):
+        def get_checkpoint_components(self):
+            return [ModelCheckpoint(".", self.model, self.optimizer, [], "local_shard")]
+
+        def get_checkpoint_state(self, step):
+            return {"extra/state.pt": {"step": step}}
+
+    reference = tmp_path / "reference.pt"
+    torch.save({}, reference)
+    manager = _cpu_checkpoint_manager(asynchronous=asynchronous, manager_type=Manager)
+    manager._cfg.fsdp_config.save_full_model_weights = True
+    manager.save_checkpoint(str(tmp_path))
+    manager.close_checkpoint()
+    for name in (
+        "local_shard_checkpoint/checkpoint_rank_0.pt",
+        "model_state_dict/full_weights.pt",
+        "extra/state.pt",
+    ):
+        assert (tmp_path / name).stat().st_mode == reference.stat().st_mode
+
+
 def test_fsdp_checkpoint_rollback_and_extra_state_dict(tmp_path):
     from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
 
@@ -1942,7 +1988,6 @@ from omegaconf import OmegaConf
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp import fully_shard
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
-from rlinf.hybrid_engines.fsdp.strategy.checkpoint import atomic_torch_save
 from rlinf.hybrid_engines.fsdp.utils import create_device_mesh, gradient_reduction_group
 
 rank = int(os.environ["RANK"])
@@ -1967,7 +2012,7 @@ for idx, strategy_name in enumerate(("fsdp", "fsdp2")):
         for p in target.parameters()
     ]
     out_file = os.path.join(save_dir, f"{strategy_name}_rank_{rank}.pt")
-    atomic_torch_save(sd, out_file)
+    torch.save(sd, out_file)
     with torch.no_grad():
         for p in target.parameters():
             (p.to_local() if hasattr(p, "to_local") else p).zero_()
@@ -2006,28 +2051,9 @@ dist.destroy_process_group()
         assert proc.returncode == 0, f"SAC rank {rank} failed:\n{out}\n{err}"
 
 
-def test_iql_save_checkpoint_writes_state_only_on_rank0_and_concurrent_atomic_save(
-    tmp_path: Path,
-):
-    from concurrent.futures import ThreadPoolExecutor
-
-    from rlinf.hybrid_engines.fsdp.strategy.checkpoint import atomic_torch_save
+def test_iql_save_checkpoint_writes_state_only_on_rank0(tmp_path: Path):
     from rlinf.workers.actor.fsdp_iql_policy_worker import EmbodiedIQLFSDPPolicy
 
-    # 1. Concurrent atomic_torch_save calls to the same path must never race on .tmp.
-    shared_path = tmp_path / "shared_state.pt"
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        futs = [
-            pool.submit(atomic_torch_save, {"writer": idx}, str(shared_path))
-            for idx in range(16)
-        ]
-        for fut in futs:
-            fut.result()
-    loaded = torch.load(shared_path, weights_only=True)
-    assert 0 <= loaded["writer"] < 16
-    assert [p.name for p in tmp_path.iterdir()] == ["shared_state.pt"]
-
-    # 2. EmbodiedIQLFSDPPolicy writes state.pt and target_critic.pt only on rank 0.
     for rank in (1, 0):
         worker = EmbodiedIQLFSDPPolicy.__new__(EmbodiedIQLFSDPPolicy)
         worker._cfg = OmegaConf.create(
@@ -2337,7 +2363,7 @@ def test_async_components_isolate_full_ema_extra_and_sibling_state(
         return original_save(*args, **kwargs)
 
     def delayed_torch_save(obj, path, *args, **kwargs):
-        if isinstance(path, str) and path.endswith(".tmp"):
+        if isinstance(path, str) and path.endswith(".pt"):
             assert gate.wait(timeout=20)
         return original_torch_save(obj, path, *args, **kwargs)
 
