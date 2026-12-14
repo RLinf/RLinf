@@ -2,9 +2,16 @@ name: SFT End-to-End Tests
 
 on:
   workflow_call:
+    inputs:
+      filters:
+        description: "JSON object of active target filter flags"
+        required: false
+        type: string
+        default: '{"all":"true"}'
 
 jobs:
   sft-openwam-libero-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vla_common == 'true' || fromJSON(inputs.filters).openwam == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -47,6 +54,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   sft-dreamzero-droid-wan22-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vla_common == 'true' || fromJSON(inputs.filters).dreamzero == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -78,6 +86,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   sft-dreamzero-droid-wan22-ascend-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vla_common == 'true' || fromJSON(inputs.filters).dreamzero == 'true' || fromJSON(inputs.filters).ascend == 'true' }}
     runs-on: ascend
     steps:
       - name: Checkout code
@@ -107,6 +116,7 @@ jobs:
           bash "$GITHUB_WORKSPACE/.github/scripts/ascend_ci_workspace.sh" cleanup
 
   sft-maniskill-openpi-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vla_common == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -145,6 +155,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   sft-fastwam-libero-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vla_common == 'true' || fromJSON(inputs.filters).fastwam == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -190,6 +201,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   sft-openpi-behavior-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vla_common == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -223,6 +235,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   sft-robo2vlm-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vlm == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -271,6 +284,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   sft-maniskill-reward-model-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).reward_model == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -301,6 +315,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   sft-cosmos3-libero-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vla_common == 'true' || fromJSON(inputs.filters).cosmos3 == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
