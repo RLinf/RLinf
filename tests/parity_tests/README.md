@@ -114,3 +114,87 @@ Skipped (crashed):  2
 ```
 
 A detailed running summary is also generated, showing each task's status. Comparison analysis runs automatically, producing a `success_once` curve plot under `logs/` along with similarity metrics against the baseline.
+
+## Pi0.5 parity with vLLM-Omni
+
+Run this check on one CUDA or ROCm GPU with separate RLinf OpenPI and vLLM-Omni
+Python environments (Python 3.10 or newer). The RLinf environment also needs
+PyArrow, Pillow and SentencePiece. Use a vLLM-Omni checkout matching its environment. The
+reference run used vLLM-Omni revision
+`119044e4754673a77f6ea440a6a66027e27298f3` with vLLM 0.34.0.
+
+Download the checkpoint, tokenizer, and two LIBERO episodes from the
+repository root:
+
+```bash
+hf download RLinf/RLinf-Pi05-LIBERO-SFT model.safetensors \
+  --revision 45ccfcc4e28634f1576ebf78cab0fbe2fd82432d --local-dir ./pi05-checkpoint
+hf download RLinf/openpi_tokenizer big_vision/paligemma_tokenizer.model \
+  --revision befaa248e4f82954b625a421658f933dfd1a97a0 --local-dir ./pi05-tokenizer
+hf download physical-intelligence/libero --repo-type dataset \
+  --revision a4336d589d589045d1c56423ffdf3b88a0e19b1f --local-dir ./pi05-libero \
+  meta/tasks.jsonl data/chunk-000/episode_000000.parquet data/chunk-000/episode_000100.parquet
+```
+
+Use the RLinf OpenPI environment to launch the check. Both output paths
+should have existing parent directories and be distinct from the inputs.
+
+```bash
+python tests/parity_tests/check_pi05_omni.py run \
+  --checkpoint-dir ./pi05-checkpoint \
+  --tokenizer ./pi05-tokenizer/big_vision/paligemma_tokenizer.model \
+  --libero-root ./pi05-libero \
+  --omni-python /path/to/omni-env/bin/python --omni-src /path/to/vllm-omni \
+  --rlinf-pytorch-numerics --atol 0.00001 --rlinf-batch-atol 0.00001 --omni-batch-atol 0.00001 --reorder-atol 0.000001 \
+  --output ./pi05-parity.json --reference-output ./pi05-reference.npz
+```
+
+The check uses frame 0 of episodes 0 and 100 from
+[Physical Intelligence's LIBERO dataset](https://huggingface.co/datasets/physical-intelligence/libero).
+Both samplers receive the same prepared camera and prompt tensors and per-sample
+noise. They run three eager FP32 denoising steps, with matmul precision set to
+`highest` after model construction, and return ten action steps with 32 model
+dimensions each. The report separates matched batch sizes (one and two),
+single-vs-batch drift for each backend, and output order after input reversal.
+
+The command reports mean and maximum absolute error. It exits with status 1
+when an error exceeds its tolerance. The examples enable native OpenPI PyTorch
+numerics. On this two-frame fixture, the maximum cross-backend error on an
+RTX 6000 Ada was `7.15e-7`. To measure the shipped RLinf configuration, omit
+`--rlinf-pytorch-numerics` and use `--atol 0.001` in `run`. Its maximum
+error on the same GPU was `4.20e-4`. The report and reference bundle record
+the effective RLinf setting. Use a distinct output path for each mode to retain
+both bundles. BF16 rollouts and actor log-probability
+recomputation require separate tolerances.
+
+The report is replaced for each run. A failed comparison leaves an existing
+reference bundle in place. Use the reference
+SHA-256 in a successful report to identify the new bundle. This check covers the model sampler. Serving, SDE traces,
+training, and real robot behavior require separate tests.
+
+To regenerate the reference without a vLLM-Omni checkout, use
+`reference` with the same checkpoint, tokenizer and LIBERO paths. It checks
+RLinf's batch-size drift and sample order before exporting and reports
+`status: exported` on success:
+
+```bash
+python tests/parity_tests/check_pi05_omni.py reference \
+  --checkpoint-dir ./pi05-checkpoint \
+  --tokenizer ./pi05-tokenizer/big_vision/paligemma_tokenizer.model \
+  --libero-root ./pi05-libero --rlinf-pytorch-numerics --rlinf-batch-atol 0.00001 --reorder-atol 0.000001 \
+  --output ./pi05-reference.json --reference-output ./pi05-reference.npz
+```
+
+Load the bundle with `numpy.load(path, allow_pickle=False)`. Its `input_*`
+arrays have batch rows in episode order. `input_images` is FP32
+`(batch, camera, C, H, W)` in `[-1, 1]`, in the camera order stored in the
+metadata. Omni consumes the images, camera masks, tokens, token mask and
+noise. The LIBERO profile uses plain task tokens without discretized state.
+`rlinf_singles` stacks the two
+B=1 results in the same order, `rlinf_batch` holds the B=2 result, and
+`rlinf_swapped` holds the B=2 result for reversed input rows. The scalar
+`metadata` field contains JSON with model, input, code and runtime
+provenance. The input hash covers each tensor's unprefixed name, dtype,
+shape, and C-order bytes. The report also records the bundle SHA-256 and
+whether the model source has local changes. For a shareable reference,
+use committed RLinf model code so the recorded Git revision identifies it.
