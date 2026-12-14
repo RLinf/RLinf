@@ -419,7 +419,7 @@ def test_daemon_shutdown_errors_and_client_drain(fake_mps, monkeypatch, caplog):
             proc.wait()
 
 
-@pytest.mark.parametrize("outcome", ["error", "sigterm"])
+@pytest.mark.parametrize("outcome", ["error", "sigterm", "sigint_sigterm"])
 def test_run_mps_dispatch_and_teardown(monkeypatch, outcome):
     events = []
 
@@ -443,6 +443,15 @@ def test_run_mps_dispatch_and_teardown(monkeypatch, outcome):
             events.append("run")
             if outcome == "error":
                 raise RuntimeError("boom")
+            if outcome == "sigint_sigterm":
+                sigs = {signal.SIGINT, signal.SIGTERM}
+                signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
+                try:
+                    os.kill(os.getpid(), signal.SIGINT)
+                    os.kill(os.getpid(), signal.SIGTERM)
+                finally:
+                    signal.pthread_sigmask(signal.SIG_UNBLOCK, sigs)
+                return
             os.kill(os.getpid(), signal.SIGTERM)
 
         return SimpleNamespace(init_workers=lambda: events.append("init"), run=run)
@@ -457,11 +466,11 @@ def test_run_mps_dispatch_and_teardown(monkeypatch, outcome):
     monkeypatch.setenv(SESSION_ENV, "{}")
     prev_sig = signal.getsignal(signal.SIGTERM)
     cfg = OmegaConf.create({"mps": {"enabled": False, "managed": True}})
-    ctx = (
-        pytest.raises(RuntimeError, match="boom")
-        if outcome == "error"
-        else pytest.raises(SystemExit)
-    )
+    ctx = {
+        "error": pytest.raises(RuntimeError, match="boom"),
+        "sigterm": pytest.raises(SystemExit),
+        "sigint_sigterm": pytest.raises(KeyboardInterrupt),
+    }[outcome]
     with ctx as exc:
         run_mps(
             cfg=cfg,
@@ -679,8 +688,13 @@ def test_launch_config_signal_cleanup(config, fake_mps, tmp_path, sig, pg):
     )
     OmegaConf.save(config, cfg_path)
     repo_root = str(Path(__file__).resolve().parents[2])
+    wait_loop = (
+        "hashlib.pbkdf2_hmac('sha256', b'k', b's', 1_000_000)"
+        if pg
+        else "time.sleep(0.05)"
+    )
     child.write_text(
-        f"import json, os, sys, time\n"
+        f"import hashlib, json, os, sys, time\n"
         f"from pathlib import Path\n"
         f"from types import SimpleNamespace\n"
         f"sys.path.insert(0, {repo_root!r})\n"
@@ -700,7 +714,7 @@ def test_launch_config_signal_cleanup(config, fake_mps, tmp_path, sig, pg):
         f"        tmp = Path({str(state_file)!r} + '.tmp')\n"
         f"        tmp.write_text(json.dumps({{'pid': os.getpid(), 'pipe': json.loads(os.environ['RLINF_MPS_SESSION'])['pipe_directory']}}))\n"
         f"        tmp.replace({str(state_file)!r})\n"
-        f"        while True: time.sleep(0.05)\n"
+        f"        while True: {wait_loop}\n"
         f"    return SimpleNamespace(init_workers=lambda: None, run=run)\n"
         f"run_mps(\n"
         f"    cfg=OmegaConf.create({{'mps': {{'enabled': False, 'managed': True}}}}),\n"
@@ -731,6 +745,8 @@ def test_launch_config_signal_cleanup(config, fake_mps, tmp_path, sig, pg):
             time.sleep(0.05)
         state = json.loads(state_file.read_text())
         pipes = Path(state["pipe"])
+        if pg:
+            time.sleep(0.02)
         (os.killpg if pg else os.kill)(launcher.pid, sig)
         rc = launcher.wait(timeout=15)
         assert rc == 143 if sig == signal.SIGTERM else rc != 0

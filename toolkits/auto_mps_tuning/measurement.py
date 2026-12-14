@@ -53,11 +53,15 @@ def run_mps(
     trial = bool((cfg.get("mps") or {}).get("trial", False))
     rollout = runner_kwargs["rollout"]
     env = runner_kwargs["env"]
+    teardown_started = False
     previous_sigterm = None
     if threading.current_thread() is threading.main_thread():
 
         def _raise_sigterm(_signum, _frame):
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            nonlocal teardown_started
+            if teardown_started:
+                return
+            teardown_started = True
             raise SystemExit(128 + signal.SIGTERM)
 
         previous_sigterm = signal.signal(signal.SIGTERM, _raise_sigterm)
@@ -79,8 +83,7 @@ def run_mps(
                 group.verify_mps_client().wait()
         runner.run()
     finally:
-        if previous_sigterm is not None:
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        teardown_started = True
         try:
             for group in aux_groups:
                 if group is not None:
