@@ -2358,30 +2358,44 @@ class TestWorkerGroupAutoRecovery:
         second_ref = object()
         worker.do_work.remote.side_effect = [first_ref, second_ref]
         group._workers = [group.WorkerRank(worker=worker, rank=0)]
+        gates = {
+            first_ref: threading.Event(),
+            second_ref: threading.Event(),
+        }
+
+        def fake_get(ref):
+            assert gates[ref].wait(timeout=5.0), "Expected test gate to be released"
+            return "ok"
 
         with (
             mock.patch.object(Worker, "logger", mock.Mock()),
             mock.patch(
                 "rlinf.scheduler.worker.worker_group.ray.wait",
-                side_effect=[([first_ref], []), ([second_ref], [])],
+                side_effect=lambda refs, **_kwargs: (refs[:1], refs[1:]),
             ),
             mock.patch(
                 "rlinf.scheduler.worker.worker_group.ray.get",
-                side_effect=lambda _ref: time.sleep(0.2) or "ok",
+                side_effect=fake_get,
             ),
         ):
             first_call = WorkerGroupFunc(group, "do_work")("payload-1")
             second_call = WorkerGroupFunc(group, "do_work")("payload-2")
 
-            assert first_call.call_id in group._inflight_results
-            assert second_call.call_id in group._inflight_results
+            try:
+                assert first_call.call_id in group._inflight_results
+                assert second_call.call_id in group._inflight_results
 
-            first_call.wait()
-            assert first_call.call_id not in group._inflight_results
-            assert second_call.call_id in group._inflight_results
+                gates[first_ref].set()
+                first_call.wait()
+                assert first_call.call_id not in group._inflight_results
+                assert second_call.call_id in group._inflight_results
 
-            second_call.wait()
-            assert second_call.call_id not in group._inflight_results
+                gates[second_ref].set()
+                second_call.wait()
+                assert second_call.call_id not in group._inflight_results
+            finally:
+                for gate in gates.values():
+                    gate.set()
 
     def test_inflight_results_share_recovery_for_failed_rank(self):
         group = self._make_group()
