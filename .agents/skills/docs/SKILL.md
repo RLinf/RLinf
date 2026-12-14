@@ -60,8 +60,9 @@ Page findings count only on the lines the change adds, because many existing pag
 | `docs/zh-style` | minor | 您, 「」, 值得注意的是, 进行, 当……时, 不是/并非……而是……, half-width punctuation in a Chinese sentence, or no space between Chinese and English or digits ([rules/chinese.md](rules/chinese.md)) |
 | `docs/zh-term` | minor | translated RL/system terms (`优势函数`, `策略损失`, `损失函数`, `规则奖励`, `奖励模型`, `新增环境`) in Chinese headings ([rules/glossary.md](rules/glossary.md)) |
 | `docs/zh-hard-wrap` | minor | Chinese prose wrapped inside a paragraph or list item, which renders as a space |
-| `docs/command-placeholder` | major | an `install.sh` or `hf download` command containing unrunnable `<...>` placeholders, or `/path/to/...` placeholders inside recipe/eval bash commands |
-| `docs/command-launcher` | major | bare `python examples/embodiment/train_embodied_agent.py` in a recipe instead of `bash examples/embodiment/run_embodiment.sh <config>` |
+| `docs/command-placeholder` | major | an `rlinf install` / `install.sh` or `hf download` command containing unrunnable `<...>` placeholders, or `/path/to/...` placeholders inside recipe/eval bash commands |
+| `docs/cli-prerequisite` | major | a native-install bash block (`git clone` or `--platform`) or standalone page that runs `rlinf install` without `pip install rlinf-cli` (or `_setup_common.rst`) |
+| `docs/command-launcher` | major | bare `python examples/embodiment/train_embodied_agent.py` in a recipe instead of `rlinf train <recipe>` |
 | `docs/command-path` | minor | hardcoded root-level `/data/...` path in a recipe/eval bash command (prefer repo-relative `./data/...`) |
 | `docs/command-legacy` | major | `huggingface-cli download`, `pip install huggingface-hub`, `git lfs`, `git clone https://huggingface.co/`, or `CUDA_VISIBLE_DEVICES` (on recipes, eval guides, and `guides/`) |
 | `docs/command-cd` | major | `cd` immediately before `hf download`, or `--local-dir .` / `--local-dir /path/to/...` |

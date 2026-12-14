@@ -32,7 +32,7 @@ Evaluate π₀.₅ on RoboLab's 120 DROID joint-position manipulation tasks with
 Setup and Run
 -------------
 
-Requires Linux, Python 3.11, ``uv``, and an NVIDIA GPU with a working Vulkan driver (verified on NVIDIA A800 80 GB with driver 570.172.08; see :doc:`the installation guide </rst_source/start/installation>`). In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
+Requires Linux, Python 3.11, ``uv``, and an NVIDIA GPU with a working Vulkan driver (verified on NVIDIA A800 80 GB with driver 570.172.08; see :doc:`the installation guide </rst_source/start/installation>`). In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
 
 .. tab-set::
 
@@ -43,7 +43,8 @@ Requires Linux, Python 3.11, ``uv``, and an NVIDIA GPU with a working Vulkan dri
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robolab && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env robolab && source .venv/bin/activate
 
       **2. Download Model**
 
@@ -55,7 +56,7 @@ Requires Linux, Python 3.11, ``uv``, and an NVIDIA GPU with a working Vulkan dri
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh robolab robolab_pi05_droid_jointpos \
+         rlinf eval robolab_pi05_droid_jointpos \
            rollout.model.model_path=./RLinf-Pi05-RoboLab-droid-jointpos
 
    .. tab-item:: Full 120-Task Sweep
@@ -67,7 +68,8 @@ Requires Linux, Python 3.11, ``uv``, and an NVIDIA GPU with a working Vulkan dri
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robolab && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env robolab && source .venv/bin/activate
 
       **2. Download Model**
 
@@ -81,7 +83,7 @@ Requires Linux, Python 3.11, ``uv``, and an NVIDIA GPU with a working Vulkan dri
 
          python -m toolkits.standalone_eval_scripts.robolab.export_tasks
          while IFS=$'\t' read -r task max_steps rest; do
-             bash evaluations/run_eval.sh robolab robolab_pi05_droid_jointpos \
+             rlinf eval robolab_pi05_droid_jointpos \
                  rollout.model.model_path=./RLinf-Pi05-RoboLab-droid-jointpos \
                  "env.eval.init_params.task=${task}" \
                  "env.eval.max_episode_steps=${max_steps}" \

@@ -1,0 +1,657 @@
+#!/usr/bin/env python3
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Build a compact pre-review contract graph and blast-radius brief for a PR.
+
+Computes four deterministic artifacts against ``--base`` in seconds before any
+LLM review pass starts:
+
+1. File partition by concern (shared infra, feature code, workflows/install,
+   tests, docs, skills).
+2. Untouched-consumer sweep: extracts replaced/removed symbols, scripts, env
+   vars, and workflow commands from the diff, greps the entire repository at
+   HEAD, and reports files **outside** the PR diff that still reference them.
+3. Recent ``main`` git history on touched core/shared files to flag prior fixes
+   and invariants at risk of regression.
+4. Summary metrics (file count, changed lines, whether large-PR / shared-layer
+   blind pass is mandatory).
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+SHARED_INFRA_PREFIXES = (
+    "rlinf/workers/",
+    "rlinf/runners/",
+    "rlinf/scheduler/",
+    "rlinf/hybrid_engines/",
+    "rlinf/envs/wrappers/",
+    "rlinf/config.py",
+    "rlinf/envs/__init__.py",
+    "rlinf/models/__init__.py",
+    "rlinf/__init__.py",
+    "requirements/install.sh",
+    ".github/workflows/",
+    "pyproject.toml",
+)
+
+REMOVED_DEF_RE = re.compile(
+    r"^-\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+SCRIPT_REF_RE = re.compile(
+    r"\b(?:requirements/install\.sh|evaluations/run_eval\.sh|"
+    r"examples/[A-Za-z0-9_/-]+/run_[A-Za-z0-9_]+\.sh|"
+    r"tests/e2e_tests/[A-Za-z0-9_/-]+\.sh)\b"
+)
+ENV_VAR_RE = re.compile(r"\b((?:RLINF|REPO)_[A-Z0-9_]{2,}|REPO_PATH)\b")
+IGNORE_SYMBOLS = frozenset(
+    {"main", "setup", "teardown", "test", "run", "init", "forward"}
+)
+FEATURE_SWITCH_RE = re.compile(
+    r"\b(?:model_type|env_type|family|profile|backend|subgroup|accelerator_type)\b|"
+    r"['\"][a-z0-9_-]+['\"]\s+in\s+[A-Za-z0-9_.]*(?:name|stem|target|path|cfg|config)"
+)
+UTILITY_PATH_RE = re.compile(r"(?:^|/)(?:utils?|helpers?|common)(?:/|_|\.py$)")
+
+
+def _elif_chain_len(node: ast.If) -> int:
+    depth = 1
+    cur = node
+    while len(cur.orelse) == 1 and isinstance(cur.orelse[0], ast.If):
+        depth += 1
+        cur = cur.orelse[0]
+    return depth
+
+
+def _is_mutable_literal(node: ast.AST | None) -> bool:
+    if isinstance(node, (ast.Dict, ast.List, ast.Set)):
+        return True
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        return node.func.id in {"dict", "list", "set", "defaultdict"}
+    return False
+
+
+def _scan_design_structure(
+    repo_root: Path, head: str, py_files: list[str]
+) -> list[dict[str, object]]:
+    """Compute objective OOP, global-state, and branching design signals via AST."""
+    signals: list[dict[str, object]] = []
+    for path in sorted(py_files):
+        if path.startswith(("tests/", ".agents/", "docs/")) or path.endswith(
+            "__init__.py"
+        ):
+            continue
+        source = _git(repo_root, "show", f"{head}:{path}", check=False)
+        if not source.strip():
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+
+        top_classes = 0
+        top_funcs = 0
+        total_globals = 0
+        mutable_globals = 0
+        for stmt in tree.body:
+            if isinstance(stmt, ast.ClassDef):
+                top_classes += 1
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                top_funcs += 1
+            elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                val = stmt.value
+                total_globals += 1
+                if _is_mutable_literal(val):
+                    mutable_globals += 1
+
+        nested_elifs: set[int] = set()
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.If)
+                and len(node.orelse) == 1
+                and isinstance(node.orelse[0], ast.If)
+            ):
+                nested_elifs.add(id(node.orelse[0]))
+
+        long_elifs = 0
+        max_elif = 0
+        feature_switches = 0
+        defensive_guards = 0
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.If):
+                if id(node) not in nested_elifs:
+                    depth = _elif_chain_len(node)
+                    if depth > max_elif:
+                        max_elif = depth
+                    if depth >= 3:
+                        long_elifs += 1
+                test_src = ast.get_source_segment(source, node.test) or ""
+                if FEATURE_SWITCH_RE.search(test_src):
+                    feature_switches += 1
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                if node.func.id == "hasattr" or (
+                    node.func.id == "getattr" and len(node.args) >= 3
+                ):
+                    defensive_guards += 1
+            elif isinstance(node, ast.ExceptHandler):
+                if node.type is None or (
+                    isinstance(node.type, ast.Name) and node.type.id == "Exception"
+                ):
+                    defensive_guards += 1
+
+        flags: list[str] = []
+        is_util = bool(UTILITY_PATH_RE.search(path))
+        if not is_util and top_funcs >= 5 and top_funcs > top_classes * 3:
+            flags.append("procedural-non-util")
+        if mutable_globals >= 2:
+            flags.append("mutable-globals")
+        if total_globals >= 6:
+            flags.append("global-sprawl")
+        if max_elif >= 4 or long_elifs >= 2:
+            flags.append("if-elif-dispatch")
+        if feature_switches >= 2:
+            flags.append("feature-switch")
+        if defensive_guards >= 3:
+            flags.append("defensive-guards")
+
+        if flags:
+            signals.append(
+                {
+                    "path": path,
+                    "lines": len(source.splitlines()),
+                    "classes": top_classes,
+                    "top_funcs": top_funcs,
+                    "globals": total_globals,
+                    "mutable_globals": mutable_globals,
+                    "long_elifs": long_elifs,
+                    "max_elif": max_elif,
+                    "feature_switches": feature_switches,
+                    "defensive_guards": defensive_guards,
+                    "flags": flags,
+                }
+            )
+    return signals
+
+
+def _scan_tooling_signals(
+    repo_root: Path, merge_base: str, head: str, changed_files: set[str]
+) -> dict[str, object]:
+    """Summarize shell, install, Docker, toolkit, and workflow taste signals."""
+    tooling_files = sorted(
+        f
+        for f in changed_files
+        if f.startswith(
+            (
+                "requirements/",
+                "docker/",
+                "toolkits/",
+                "ray_utils/",
+                ".github/",
+                "tests/e2e_tests/",
+            )
+        )
+        or f.endswith(".sh")
+    )
+    if not tooling_files:
+        return {}
+
+    flagged: list[dict[str, object]] = []
+    for path in tooling_files:
+        if path.endswith(".sh"):
+            diff = _git(
+                repo_root,
+                "diff",
+                "-U0",
+                f"{merge_base}..{head}",
+                "--",
+                path,
+                check=False,
+            )
+            added = [
+                ln[1:]
+                for ln in diff.splitlines()
+                if ln.startswith("+") and not ln.startswith("+++")
+            ]
+            env_model_branches = sum(
+                1
+                for ln in added
+                if re.search(r"\$(?:ENV_NAME|MODEL|TARGET)\b", ln)
+                and re.search(r"\b(?:if|elif|case)\b", ln)
+            )
+            if env_model_branches >= 2 or len(added) >= 40:
+                flagged.append(
+                    {
+                        "path": path,
+                        "added_lines": len(added),
+                        "component_branches": env_model_branches,
+                    }
+                )
+        elif path.startswith("requirements/") and path.endswith(".txt"):
+            src = _git(repo_root, "show", f"{head}:{path}", check=False)
+            chained = sum(1 for ln in src.splitlines() if ln.strip().startswith("-r "))
+            if chained > 0:
+                flagged.append({"path": path, "chained_r_includes": chained})
+
+    return {
+        "total_tooling_files": len(tooling_files),
+        "touches_install_sh": "requirements/install.sh" in changed_files,
+        "touches_workflows": any(
+            f.startswith(".github/workflows/") for f in tooling_files
+        ),
+        "flagged": flagged[:10],
+    }
+
+
+def _scan_docs_signals(
+    repo_root: Path, head: str, changed_files: set[str]
+) -> dict[str, object]:
+    """Summarize docs information-architecture and ergonomics signals."""
+    doc_files = sorted(
+        f
+        for f in changed_files
+        if f.startswith("docs/") or f in ("README.md", "README.zh-CN.md")
+    )
+    if not doc_files:
+        return {}
+
+    en_docs = [
+        f for f in doc_files if f.startswith("docs/source-en/") or f == "README.md"
+    ]
+    zh_docs = [
+        f
+        for f in doc_files
+        if f.startswith("docs/source-zh/") or f == "README.zh-CN.md"
+    ]
+    index_docs = [f for f in doc_files if f.endswith("index.rst") or "/_" in f]
+
+    dense_pages: list[dict[str, object]] = []
+    for path in doc_files:
+        if not path.endswith(".rst"):
+            continue
+        src = _git(repo_root, "show", f"{head}:{path}", check=False)
+        max_para_words = 0
+        cur_words = 0
+        for raw in src.splitlines():
+            stripped = raw.strip()
+            if (
+                not stripped
+                or stripped.startswith(("..", "*", "|", ":", "#"))
+                or raw.startswith("   ")
+            ):
+                max_para_words = max(max_para_words, cur_words)
+                cur_words = 0
+            else:
+                cur_words += len(stripped.split())
+        max_para_words = max(max_para_words, cur_words)
+        if max_para_words >= 90:
+            dense_pages.append({"path": path, "max_para_words": max_para_words})
+
+    dense_pages.sort(key=lambda x: -int(x["max_para_words"]))  # type: ignore[arg-type]
+    return {
+        "en_count": len(en_docs),
+        "zh_count": len(zh_docs),
+        "index_or_partial_touched": index_docs[:8],
+        "dense_pages": dense_pages[:8],
+    }
+
+
+def _git(repo_root: Path, *args: str, check: bool = True) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if check and proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def _repo_root() -> Path:
+    out = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    return Path(out)
+
+
+def _classify_file(path: str) -> str:
+    if path.startswith(".agents/") or path.startswith(".claude/"):
+        return "skills"
+    if path.startswith("docs/") or path in ("README.md", "README.zh-CN.md"):
+        return "docs"
+    if path.startswith("tests/"):
+        return "tests"
+    if path.startswith(SHARED_INFRA_PREFIXES):
+        return "shared_infra"
+    if path.startswith(("requirements/", "docker/", ".github/")):
+        return "workflows_install"
+    if path.startswith(("rlinf/", "cli/", "examples/", "evaluations/", "toolkits/")):
+        return "feature_code"
+    return "other"
+
+
+def _extract_contract_tokens(diff_text: str) -> list[tuple[str, str]]:
+    """Extract high-signal replaced/removed contract tokens from unified diff."""
+    removed_defs: set[str] = set()
+    added_defs: set[str] = set()
+    removed_scripts: set[str] = set()
+    touched_envs: set[str] = set()
+
+    for line in diff_text.splitlines():
+        if line.startswith(("---", "+++", "@@")):
+            continue
+        if line.startswith("-"):
+            m = REMOVED_DEF_RE.match(line)
+            if (
+                m
+                and not m.group(1).startswith("_")
+                and m.group(1) not in IGNORE_SYMBOLS
+            ):
+                removed_defs.add(m.group(1))
+            for sm in SCRIPT_REF_RE.findall(line):
+                removed_scripts.add(sm)
+            for em in ENV_VAR_RE.findall(line):
+                touched_envs.add(em)
+        elif line.startswith("+"):
+            m = re.match(
+                r"^\+\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b", line
+            )
+            if m:
+                added_defs.add(m.group(1))
+            for em in ENV_VAR_RE.findall(line):
+                touched_envs.add(em)
+
+    tokens: list[tuple[str, str]] = []
+    for s in sorted(removed_scripts)[:12]:
+        tokens.append(("script", s))
+    for sym in sorted(removed_defs - added_defs)[:12]:
+        tokens.append(("removed_symbol", sym))
+    for env_key in sorted(touched_envs)[:10]:
+        tokens.append(("env_var", env_key))
+    return tokens
+
+
+def _find_untouched_consumers(
+    repo_root: Path,
+    head: str,
+    changed_files: set[str],
+    tokens: list[tuple[str, str]],
+    max_per_token: int = 8,
+) -> list[dict[str, object]]:
+    """Return files outside ``changed_files`` that reference contract tokens."""
+    results: list[dict[str, object]] = []
+    prefix = f"{head}:"
+    for kind, token in tokens:
+        out = _git(repo_root, "grep", "-l", "-F", "-e", token, head, check=False)
+        if not out.strip():
+            continue
+        untouched = []
+        for raw in out.splitlines():
+            path = raw[len(prefix) :] if raw.startswith(prefix) else raw
+            if path and path not in changed_files:
+                untouched.append(path)
+        if not untouched:
+            continue
+        # Prioritize checkers, workflows, and code over large doc sweeps.
+        untouched.sort(
+            key=lambda p: (
+                0
+                if p.startswith((".agents/", ".github/"))
+                else 1
+                if p.startswith(("rlinf/", "tests/", "requirements/"))
+                else 2,
+                p,
+            )
+        )
+        results.append(
+            {
+                "kind": kind,
+                "token": token,
+                "total_untouched": len(untouched),
+                "sample": untouched[:max_per_token],
+            }
+        )
+    return results
+
+
+def _recent_history(
+    repo_root: Path, base: str, files: list[str], limit: int = 10
+) -> dict[str, list[str]]:
+    history: dict[str, list[str]] = {}
+    for path in files[:limit]:
+        out = _git(
+            repo_root, "log", "-n", "3", "--oneline", base, "--", path, check=False
+        ).strip()
+        if out:
+            history[path] = out.splitlines()
+    return history
+
+
+def build_brief(
+    repo_root: Path, base: str, head: str, *, since: str | None = None
+) -> dict[str, object]:
+    """Assemble the preflight contract-graph and blast-radius brief."""
+    merge_base = _git(repo_root, "merge-base", base, head).strip()
+    pr_files = {
+        line.strip()
+        for line in _git(
+            repo_root, "diff", "--name-only", f"{merge_base}..{head}"
+        ).splitlines()
+        if line.strip()
+    }
+    diff_start = (
+        _git(repo_root, "merge-base", since, head).strip() if since else merge_base
+    )
+    numstat = _git(repo_root, "diff", "--numstat", f"{diff_start}..{head}")
+
+    partitions: dict[str, list[str]] = {
+        "shared_infra": [],
+        "feature_code": [],
+        "workflows_install": [],
+        "tests": [],
+        "docs": [],
+        "skills": [],
+        "other": [],
+    }
+    changed_files: set[str] = set()
+    total_added = 0
+    total_deleted = 0
+
+    for line in numstat.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        ins, dels, path = parts[0], parts[1], parts[-1]
+        if since and path not in pr_files:
+            continue
+        changed_files.add(path)
+        if ins.isdigit():
+            total_added += int(ins)
+        if dels.isdigit():
+            total_deleted += int(dels)
+        partitions[_classify_file(path)].append(path)
+
+    # Extract diff only on non-doc text files for contract tokens + doc headings separately.
+    diff_cmd = ["diff", "-U0", f"{diff_start}..{head}", "--"]
+    if since:
+        non_doc = sorted(
+            f
+            for f in changed_files
+            if not f.startswith("docs/") and not f.endswith((".svg", ".png"))
+        )
+        diff_text = _git(repo_root, *diff_cmd, *non_doc) if non_doc else ""
+    else:
+        diff_text = _git(repo_root, *diff_cmd, ":!docs/", ":!*.svg", ":!*.png")
+    tokens = _extract_contract_tokens(diff_text)
+    untouched = _find_untouched_consumers(repo_root, head, changed_files, tokens)
+
+    core_for_history = (
+        partitions["shared_infra"]
+        + partitions["workflows_install"]
+        + partitions["feature_code"]
+    )
+    history = _recent_history(repo_root, merge_base, core_for_history, limit=12)
+    changed_py = [f for f in changed_files if f.endswith(".py")]
+    design_signals = _scan_design_structure(repo_root, head, changed_py)
+    tooling_signals = _scan_tooling_signals(repo_root, diff_start, head, changed_files)
+    docs_signals = _scan_docs_signals(repo_root, head, changed_files)
+
+    total_changed_lines = total_added + total_deleted
+    needs_blind_pass = bool(
+        partitions["shared_infra"]
+        or len(changed_files) > 15
+        or total_changed_lines > 1000
+    )
+
+    return {
+        "base": base,
+        "since": since,
+        "merge_base": merge_base[:12],
+        "head": _git(repo_root, "rev-parse", "--short=12", head).strip(),
+        "total_files": len(changed_files),
+        "total_added": total_added,
+        "total_deleted": total_deleted,
+        "needs_blind_pass": needs_blind_pass,
+        "partitions": {k: sorted(v) for k, v in partitions.items() if v},
+        "design_signals": design_signals,
+        "tooling_signals": tooling_signals,
+        "docs_signals": docs_signals,
+        "untouched_consumers": untouched,
+        "recent_main_history": history,
+    }
+
+
+def _render_text(brief: dict[str, object]) -> str:
+    since_note = f" (delta since {brief['since']})" if brief.get("since") else ""
+    lines = [
+        f"Preflight brief: head {brief['head']} vs {brief['base']} (merge-base {brief['merge_base']}){since_note}",
+        f"Scope: {brief['total_files']} files (+{brief['total_added']}/-{brief['total_deleted']} lines) · blind_pass_required={brief['needs_blind_pass']}",
+        "",
+        "Partitions:",
+    ]
+    partitions: dict[str, list[str]] = brief["partitions"]  # type: ignore[assignment]
+    for bucket, files in partitions.items():
+        preview = ", ".join(files[:6])
+        suffix = f" (+{len(files) - 6} more)" if len(files) > 6 else ""
+        lines.append(f"  - {bucket} ({len(files)}): {preview}{suffix}")
+
+    design_signals: list[dict[str, object]] = brief["design_signals"]  # type: ignore[assignment]
+    if design_signals:
+        lines.append("")
+        lines.append(
+            f"Design structure signals (AST audit of changed .py files, {len(design_signals)} flagged):"
+        )
+        for sig in design_signals:
+            flags = ", ".join(sig["flags"])  # type: ignore[arg-type]
+            lines.append(
+                f"  - {sig['path']} ({sig['lines']}L): "
+                f"classes={sig['classes']}, top_funcs={sig['top_funcs']}, "
+                f"globals={sig['globals']} (mutable={sig['mutable_globals']}), "
+                f"elif>=3={sig['long_elifs']} (max={sig['max_elif']}), "
+                f"feature_switches={sig['feature_switches']}, "
+                f"defensive_guards={sig['defensive_guards']} -> [{flags}]"
+            )
+
+    tooling_signals: dict[str, object] = brief["tooling_signals"]  # type: ignore[assignment]
+    if tooling_signals:
+        lines.append("")
+        lines.append(
+            f"Tooling & install signals: {tooling_signals['total_tooling_files']} files "
+            f"(install.sh={tooling_signals['touches_install_sh']}, workflows={tooling_signals['touches_workflows']})"
+        )
+        for item in tooling_signals["flagged"]:  # type: ignore[attr-defined]
+            lines.append(f"  - {item}")
+
+    docs_signals: dict[str, object] = brief["docs_signals"]  # type: ignore[assignment]
+    if docs_signals:
+        lines.append("")
+        lines.append(
+            f"Docs & IA signals: en={docs_signals['en_count']}, zh={docs_signals['zh_count']}, "
+            f"index/partials={len(docs_signals['index_or_partial_touched'])}"  # type: ignore[arg-type]
+        )
+        if docs_signals["index_or_partial_touched"]:
+            lines.append(
+                f"  - index/partials: {', '.join(docs_signals['index_or_partial_touched'])}"  # type: ignore[arg-type]
+            )
+        if docs_signals["dense_pages"]:
+            top_dense = ", ".join(
+                f"{d['path']} ({d['max_para_words']}w)"
+                for d in docs_signals["dense_pages"]  # type: ignore[attr-defined]
+            )
+            lines.append(f"  - dense paragraphs: {top_dense}")
+
+    untouched: list[dict[str, object]] = brief["untouched_consumers"]  # type: ignore[assignment]
+    lines.append("")
+    lines.append(
+        f"Untouched repo consumers of changed/replaced tokens ({len(untouched)}):"
+    )
+    if not untouched:
+        lines.append("  (none)")
+    for item in untouched:
+        sample = ", ".join(item["sample"])  # type: ignore[arg-type]
+        extra = item["total_untouched"] - len(item["sample"])  # type: ignore[operator]
+        tail = f" (+{extra} more)" if extra > 0 else ""
+        lines.append(f"  - [{item['kind']}] `{item['token']}` -> {sample}{tail}")
+
+    history: dict[str, list[str]] = brief["recent_main_history"]  # type: ignore[assignment]
+    if history:
+        lines.append("")
+        lines.append("Recent main history on touched core files:")
+        for path, commits in history.items():
+            lines.append(f"  - {path}:")
+            for commit in commits:
+                lines.append(f"      {commit}")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--base", default="upstream/main", help="Base ref to diff against."
+    )
+    parser.add_argument("--head", default="HEAD", help="Head ref to inspect.")
+    parser.add_argument(
+        "--since",
+        default=None,
+        help="Optional prior reviewed SHA to scope Round 2+ deltas without pulling in merged upstream commits.",
+    )
+    parser.add_argument(
+        "--json", action="store_true", help="Output JSON instead of text."
+    )
+    args = parser.parse_args(argv)
+
+    root = _repo_root()
+    brief = build_brief(root, args.base, args.head, since=args.since)
+    if args.json:
+        print(json.dumps(brief, indent=2))
+    else:
+        print(_render_text(brief))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

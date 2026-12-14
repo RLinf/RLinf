@@ -100,4 +100,5 @@ Next Steps
 
 - :doc:`../reference/api/worker`: full ``Worker`` and ``WorkerGroup`` API reference.
 - :doc:`placement`: placement strategies mapping worker groups to hardware.
+- :doc:`elastic_scaling`: slot-and-instance model for runtime scaling and fault tolerance.
 - :doc:`channel`: queue-based communication between worker groups.
