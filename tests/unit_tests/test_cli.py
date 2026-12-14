@@ -1446,9 +1446,11 @@ def test_venv_flag_and_auto_venv_resolution(tmp_path):
     assert "/opt/fake-megatron" in plan_with_act.env["PYTHONPATH"]
     assert plan_with_act.env["VIRTUAL_ENV"] == str(custom_venv.resolve())
 
-    # Active VIRTUAL_ENV overrides sys.executable when pointing to another venv.
+    # Active external VIRTUAL_ENV overrides sys.executable when the repo has no .venv.
+    fake_repo_no_venv = tmp_path / "repo_no_venv"
+    fake_repo_no_venv.mkdir()
     py_active, active_dir = VenvResolver.resolve_python(
-        REPO_ROOT, base_env={"VIRTUAL_ENV": str(custom_venv)}
+        fake_repo_no_venv, base_env={"VIRTUAL_ENV": str(custom_venv)}
     )
     assert Path(py_active).resolve() == fake_py.resolve()
     assert active_dir == custom_venv.resolve()
@@ -2783,7 +2785,7 @@ def test_direct_venv_interpreter_loads_activate_exports_without_virtual_env(tmp_
         f"py2, vd2 = VenvResolver.resolve_python(Path({str(fake_repo_with_venv)!r}), base_env={{}})\n"
         f"assert vd2 == Path({str(fake_repo_with_venv / '.venv')!r}).resolve(), (py2, vd2)\n"
         "spec = RecipeCatalog(repo).resolve('maniskill_ppo_mlp', RecipeMode.TRAIN)\n"
-        "plan = LaunchPlanner(repo).build_plan(spec, base_env={'PATH': '/usr/bin:/bin'})\n"
+        f"plan = LaunchPlanner(Path({str(fake_repo_no_venv)!r})).build_plan(spec, base_env={{'PATH': '/usr/bin:/bin'}})\n"
         "assert plan.env.get('RLINF_DIRECT_ACTIVATE_TEST') == 'loaded_from_prefix', plan.env\n"
     )
     proc = subprocess.run(
