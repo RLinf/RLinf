@@ -96,6 +96,19 @@ class FSDPSftWorker(FSDPModelManager, Worker):
             self.offload_param_and_grad()
             self.offload_optimizer()
 
+        if self.cfg.actor.model.get("cudnn_benchmark", False):
+            self._enable_cudnn_benchmark()
+
+    def _enable_cudnn_benchmark(self) -> None:
+        """Let cuDNN autotune conv algorithms for the model's fixed shapes.
+
+        Opt-in via ``actor.model.cudnn_benchmark``. The autotune cost is paid
+        once per conv shape during the first iterations, so runs whose conv
+        shapes vary per batch should keep the knob off.
+        """
+        torch.backends.cudnn.benchmark = True
+        self.log_info("cudnn_benchmark enabled (torch.backends.cudnn.benchmark=True)")
+
     def _infer_total_training_steps(self) -> None:
         """Derive the scheduler horizon from an explicit null config value."""
         optim_cfg = self.cfg.actor.optim
