@@ -655,6 +655,9 @@ class MAFSDPActor(FSDPActor):
             ("extra:milestone_grasped", "milestone_grasped"),
             ("extra:milestone_lifted", "milestone_lifted"),
             ("extra:stagnated", "stagnated_rate"),
+            ("extra:gen_tokens", "gen_tokens"),
+            ("extra:query_turns", "query_turns"),
+            ("extra:format_errors", "format_errors"),
         ):
             if extra_key in batch:
                 vals = batch[extra_key].to(

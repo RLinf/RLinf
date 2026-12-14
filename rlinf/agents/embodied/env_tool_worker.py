@@ -30,6 +30,7 @@ from typing import Any, Callable, Optional
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.agents.embodied.protocol import (
+    draw_coord_ruler,
     mirror_instruction,
     native_step_budget,
     reset_wait_steps,
@@ -37,6 +38,11 @@ from rlinf.agents.embodied.protocol import (
 from rlinf.agents.tool_call.schema import ToolChannelRequest, ToolChannelResponse
 from rlinf.scheduler import Channel
 from rlinf.workers.agent.tool_worker import ToolWorker
+
+_LIBERO_CAMERA_TO_MUJOCO = {
+    "agentview": "agentview",
+    "wrist": "robot0_eye_in_hand",
+}
 
 
 def encode_rgb_to_png_b64(image: Any) -> str:
@@ -67,6 +73,8 @@ class LiberoEpisodeBackend:
         enable_milestone_verifier: bool = False,
         stagnation_max_turns: Optional[int] = None,
         stagnation_dist_delta_m: float = 0.02,
+        enable_depth_tools: bool = False,
+        overlay_coord_ruler: bool = False,
     ) -> None:
         self._spec = dict(spec)
         self._camera_height = int(camera_height)
@@ -81,12 +89,23 @@ class LiberoEpisodeBackend:
             else None
         )
         self._stagnation_dist_delta_m = float(stagnation_dist_delta_m)
+        self._enable_depth_tools = bool(enable_depth_tools)
+        self._overlay_coord_ruler = bool(overlay_coord_ruler)
         self._env: Any = None
         self._milestone_verifier: Any = None
+        self._initial_native_budget = 0
         self._remaining_native_budget = 0
         self._done = False
         self._instruction = ""
+        self._last_gripper_cmd = "open"
         self._render_cache: dict[tuple[int, int, bool], Any] = {}
+        self._rgb_disp: dict[str, Any] = {}
+        self._depth_m_raw: dict[str, Any] = {}
+        self._cam_K: dict[str, Any] = {}
+        self._cam_T_world_from_cam: dict[str, Any] = {}
+        self._base_pos: Any = None
+        self._base_rot: Any = None
+        self._last_state: dict[str, dict[str, float]] = {}
 
     def _noop_render(
         self,
@@ -125,6 +144,63 @@ class LiberoEpisodeBackend:
         finally:
             sim.render = render
 
+    def _capture_obs(self) -> tuple[dict[str, dict[str, float]], list[str]]:
+        """Render cameras once, cache sensor calibration/depth for queries, return PNGs."""
+        import numpy as np
+
+        from rlinf.envs.sim.libero.utils import (
+            get_libero_image,
+            get_libero_wrist_image,
+        )
+        from rlinf.envs.sim.libero.vlm_controller import (
+            _base,
+            _robosuite_env,
+            _round_state,
+            measure_quantities,
+        )
+
+        scene = _robosuite_env(self._env)
+        raw_obs = scene._get_observations(force_update=True)
+        state = _round_state(measure_quantities(scene, raw_obs))
+        self._last_state = state
+        rgb_agent = get_libero_image(raw_obs).copy()
+        rgb_wrist = get_libero_wrist_image(raw_obs).copy()
+        self._rgb_disp = {"agentview": rgb_agent, "wrist": rgb_wrist}
+
+        if self._enable_depth_tools:
+            from robosuite.utils.camera_utils import (
+                get_camera_extrinsic_matrix,
+                get_camera_intrinsic_matrix,
+                get_real_depth_map,
+            )
+
+            self._base_pos, self._base_rot = _base(scene)
+            sim = scene.sim
+            for alias, mj_cam in _LIBERO_CAMERA_TO_MUJOCO.items():
+                raw_depth = raw_obs[f"{mj_cam}_depth"]
+                if raw_depth.ndim == 3:
+                    raw_depth = raw_depth[:, :, 0]
+                self._depth_m_raw[alias] = get_real_depth_map(sim, raw_depth).astype(
+                    np.float64
+                )
+                self._cam_K[alias] = get_camera_intrinsic_matrix(
+                    sim, mj_cam, self._camera_height, self._camera_width
+                ).astype(np.float64)
+                self._cam_T_world_from_cam[alias] = get_camera_extrinsic_matrix(
+                    sim, mj_cam
+                ).astype(np.float64)
+
+        img_agent = (
+            draw_coord_ruler(rgb_agent) if self._overlay_coord_ruler else rgb_agent
+        )
+        img_wrist = (
+            draw_coord_ruler(rgb_wrist) if self._overlay_coord_ruler else rgb_wrist
+        )
+        return state, [
+            encode_rgb_to_png_b64(img_agent),
+            encode_rgb_to_png_b64(img_wrist),
+        ]
+
     def open(self) -> dict[str, Any]:
         """Create, reset, and settle the LIBERO episode; return Turn 0 obs."""
         import numpy as np
@@ -133,12 +209,7 @@ class LiberoEpisodeBackend:
             _init_libero,
             _repoint_libero_config,
         )
-        from rlinf.envs.sim.libero.utils import (
-            get_benchmark_overridden,
-            get_libero_image,
-            get_libero_wrist_image,
-        )
-        from rlinf.envs.sim.libero.vlm_controller import _robosuite_env, observe_state
+        from rlinf.envs.sim.libero.utils import get_benchmark_overridden
 
         _init_libero()
         import libero.libero as l_base
@@ -158,6 +229,7 @@ class LiberoEpisodeBackend:
             bddl_file_name=bddl_path,
             camera_heights=self._camera_height,
             camera_widths=self._camera_width,
+            camera_depths=self._enable_depth_tools,
             hard_reset=False,
         )
         self._env.seed(self._seed)
@@ -172,28 +244,28 @@ class LiberoEpisodeBackend:
         with self._no_render():
             for _ in range(wait_steps):
                 self._env.step(zero_action)
-        raw_obs = _robosuite_env(self._env)._get_observations(force_update=True)
 
         source_suite = str(self._spec.get("source_suite", suite_name))
-        self._remaining_native_budget = native_step_budget(source_suite)
+        self._initial_native_budget = native_step_budget(source_suite)
+        self._remaining_native_budget = self._initial_native_budget
         self._instruction = str(
             self._spec.get("instruction") or mirror_instruction(str(task.language))
         )
         self._done = False
+        self._last_gripper_cmd = "open" if self._reset_gripper_open else "close"
         if self._enable_milestone_verifier or self._stagnation_max_turns is not None:
             from rlinf.envs.sim.libero.milestone_verifier import LiberoMilestoneVerifier
 
             self._milestone_verifier = LiberoMilestoneVerifier(self._env)
         else:
             self._milestone_verifier = None
+        state, image_data = self._capture_obs()
         return {
-            "state": observe_state(self._env),
-            "image_data": [
-                encode_rgb_to_png_b64(get_libero_image(raw_obs)),
-                encode_rgb_to_png_b64(get_libero_wrist_image(raw_obs)),
-            ],
+            "state": state,
+            "image_data": image_data,
             "instruction": self._instruction,
             "native_budget": self._remaining_native_budget,
+            "budget_left_pct": 100,
             "done": False,
             "reward": 0.0,
             "grasped": False,
@@ -201,17 +273,134 @@ class LiberoEpisodeBackend:
             "stagnated": False,
         }
 
-    def step(self, action: Optional[dict[str, dict[str, float]]]) -> dict[str, Any]:
-        """Execute one macro action via ``vlm_controller.execute_action``."""
-        from rlinf.envs.sim.libero.utils import (
-            get_libero_image,
-            get_libero_wrist_image,
+    def query(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Execute a zero-step read-only sensor query (pixel_to_3d / zoom_crop)."""
+        import numpy as np
+        from PIL import Image
+
+        if self._env is None or self._done:
+            return {"error": "episode_closed"}
+        tool = str(request.get("tool", "")).strip()
+        if tool == "pixel_to_3d":
+            if not self._enable_depth_tools or not self._depth_m_raw:
+                return {"error": "depth_tools_disabled"}
+            points_in = request.get("points") or []
+            results = []
+            h, w = self._camera_height, self._camera_width
+            eef = self._last_state["arm"]
+            for pt in points_in:
+                cam = str(pt["camera"]).lower()
+                if cam not in self._depth_m_raw:
+                    return {"error": f"unknown camera {cam!r}"}
+                u_f = float(pt["u"])
+                v_f = float(pt["v"])
+                if not (0.0 <= u_f <= 1000.0 and 0.0 <= v_f <= 1000.0):
+                    return {"error": f"(u, v)=({u_f}, {v_f}) out of [0, 1000]"}
+                c_disp = int(round(u_f / 1000.0 * (w - 1)))
+                r_disp = int(round(v_f / 1000.0 * (h - 1)))
+                # Displayed LIBERO frames are 180-deg rotated (img[::-1, ::-1]).
+                # Robosuite camera intrinsics/extrinsics match img[::-1, :] (OpenCV).
+                r_cv = r_disp
+                c_cv = (w - 1) - c_disp
+                r_raw = (h - 1) - r_disp
+                c_raw = (w - 1) - c_disp
+
+                depth_map = self._depth_m_raw[cam]
+                r0, r1 = max(0, r_raw - 1), min(h, r_raw + 2)
+                c0, c1 = max(0, c_raw - 1), min(w, c_raw + 2)
+                patch = depth_map[r0:r1, c0:c1]
+                valid = patch[np.isfinite(patch) & (patch > 0.01) & (patch < 5.0)]
+                if valid.size == 0:
+                    return {"error": f"no valid depth at ({u_f}, {v_f}) on {cam}"}
+                z_m = float(np.median(valid))
+                K = self._cam_K[cam]
+                p_cam = np.array(
+                    [
+                        (c_cv - K[0, 2]) * z_m / K[0, 0],
+                        (r_cv - K[1, 2]) * z_m / K[1, 1],
+                        z_m,
+                        1.0,
+                    ],
+                    dtype=np.float64,
+                )
+                p_world = (self._cam_T_world_from_cam[cam] @ p_cam)[:3]
+                p_base_cm = self._base_rot.T @ (p_world - self._base_pos) * 100.0
+                entry: dict[str, Any] = {
+                    "camera": cam,
+                    "u": round(u_f, 1),
+                    "v": round(v_f, 1),
+                    "depth_cm": round(z_m * 100.0, 1),
+                    "pos_cm": {
+                        "x": round(float(p_base_cm[0]), 1),
+                        "y": round(float(p_base_cm[1]), 1),
+                        "z": round(float(p_base_cm[2]), 1),
+                    },
+                    "delta_from_eef_cm": {
+                        "dx": round(float(p_base_cm[0] - eef["x"]), 1),
+                        "dy": round(float(p_base_cm[1] - eef["y"]), 1),
+                        "dz": round(float(p_base_cm[2] - eef["z"]), 1),
+                    },
+                }
+                if pt.get("label"):
+                    entry["label"] = str(pt["label"])
+                results.append(entry)
+            return {
+                "payload": {"tool_result": "pixel_to_3d", "points": results},
+                "image_data": None,
+            }
+
+        if tool == "zoom_crop":
+            cam = str(request.get("camera", "")).lower()
+            if cam not in self._rgb_disp:
+                return {"error": f"unknown camera {cam!r}"}
+            bbox = request.get("bbox")
+            if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+                return {"error": "bbox must be [u1, v1, u2, v2]"}
+            u1, v1, u2, v2 = [float(x) for x in bbox]
+            u1, u2 = sorted((max(0.0, min(1000.0, u1)), max(0.0, min(1000.0, u2))))
+            v1, v2 = sorted((max(0.0, min(1000.0, v1)), max(0.0, min(1000.0, v2))))
+            if u2 - u1 < 120.0:
+                mid = 0.5 * (u1 + u2)
+                u1 = max(0.0, min(880.0, mid - 60.0))
+                u2 = u1 + 120.0
+            if v2 - v1 < 120.0:
+                mid = 0.5 * (v1 + v2)
+                v1 = max(0.0, min(880.0, mid - 60.0))
+                v2 = v1 + 120.0
+            h, w = self._camera_height, self._camera_width
+            x1 = int(round(u1 / 1000.0 * (w - 1)))
+            x2 = max(x1 + 2, int(round(u2 / 1000.0 * (w - 1))))
+            y1 = int(round(v1 / 1000.0 * (h - 1)))
+            y2 = max(y1 + 2, int(round(v2 / 1000.0 * (h - 1))))
+            crop = self._rgb_disp[cam][y1:y2, x1:x2]
+            zoomed = np.asarray(
+                Image.fromarray(crop).resize((w, h), Image.Resampling.BILINEAR),
+                dtype=np.uint8,
+            )
+            zoomed = draw_coord_ruler(zoomed, u_min=u1, u_max=u2, v_min=v1, v_max=v2)
+            return {
+                "payload": {
+                    "tool_result": "zoom_crop",
+                    "camera": cam,
+                    "bbox": [round(u1, 1), round(v1, 1), round(u2, 1), round(v2, 1)],
+                    "note": "Ruler shows ORIGINAL image (u, v) coordinates.",
+                },
+                "image_data": [encode_rgb_to_png_b64(zoomed)],
+            }
+
+        return {"error": f"unsupported query tool {tool!r}"}
+
+    def step(self, action: Optional[dict[str, Any]]) -> dict[str, Any]:
+        """Execute one macro action (PEAR v1 or embodied v2) inside the simulator."""
+        from rlinf.envs.sim.libero.vlm_controller import (
+            execute_action,
+            execute_v2_command,
         )
-        from rlinf.envs.sim.libero.vlm_controller import _robosuite_env, execute_action
 
         if self._env is None or self._done:
             return {
                 "state": None,
+                "feedback": None,
                 "image_data": None,
                 "done": True,
                 "reward": 0.0,
@@ -221,12 +410,23 @@ class LiberoEpisodeBackend:
                 "remaining_native_budget": self._remaining_native_budget,
             }
 
+        is_v2_cmd = isinstance(action, dict) and "tool" in action
         with self._no_render():
-            result = execute_action(
-                self._env,
-                action,
-                native_budget=self._remaining_native_budget,
-            )
+            if is_v2_cmd:
+                result = execute_v2_command(
+                    self._env,
+                    action,
+                    native_budget=self._remaining_native_budget,
+                    last_gripper_cmd=self._last_gripper_cmd,
+                )
+                if "last_gripper_cmd" in result:
+                    self._last_gripper_cmd = str(result["last_gripper_cmd"])
+            else:
+                result = execute_action(
+                    self._env,
+                    action,
+                    native_budget=self._remaining_native_budget,
+                )
         self._remaining_native_budget = max(
             self._remaining_native_budget - int(result["native_steps"]), 0
         )
@@ -252,15 +452,24 @@ class LiberoEpisodeBackend:
                 outcome = "stagnated"
         done = bool(result["done"]) or self._remaining_native_budget <= 0 or stagnated
         self._done = done
+        feedback = result.get("feedback")
+        budget_left_pct = int(
+            round(
+                100.0
+                * self._remaining_native_budget
+                / max(self._initial_native_budget, 1)
+            )
+        )
+        if isinstance(feedback, dict):
+            feedback = dict(feedback)
+            feedback["budget_left_pct"] = budget_left_pct
+        state = result.get("state")
         image_data = None
         if not done:
-            raw_obs = _robosuite_env(self._env)._get_observations(force_update=True)
-            image_data = [
-                encode_rgb_to_png_b64(get_libero_image(raw_obs)),
-                encode_rgb_to_png_b64(get_libero_wrist_image(raw_obs)),
-            ]
+            state, image_data = self._capture_obs()
         return {
-            "state": result.get("state"),
+            "state": state,
+            "feedback": feedback,
             "image_data": image_data,
             "done": done,
             "reward": float(result["reward"]),
@@ -268,6 +477,7 @@ class LiberoEpisodeBackend:
             "outcome": outcome,
             "native_steps": int(result["native_steps"]),
             "remaining_native_budget": self._remaining_native_budget,
+            "budget_left_pct": budget_left_pct,
             "grasped": grasped,
             "lifted": lifted,
             "stagnated": stagnated,
@@ -280,6 +490,13 @@ class LiberoEpisodeBackend:
         self._milestone_verifier = None
         self._done = True
         self._render_cache.clear()
+        self._rgb_disp.clear()
+        self._depth_m_raw.clear()
+        self._cam_K.clear()
+        self._cam_T_world_from_cam.clear()
+        self._base_pos = None
+        self._base_rot = None
+        self._last_state.clear()
         if env is not None:
             try:
                 env.close()
@@ -340,6 +557,10 @@ def _libero_slot_worker_main(conn: Any, init_kwargs: dict[str, Any]) -> None:
                     if backend is None:
                         raise RuntimeError("LIBERO slot received step before open.")
                     conn.send(("ok", backend.step(payload)))
+                elif cmd == "query":
+                    if backend is None:
+                        raise RuntimeError("LIBERO slot received query before open.")
+                    conn.send(("ok", backend.query(payload)))
                 elif cmd == "close":
                     if backend is not None:
                         backend.close()
@@ -423,9 +644,13 @@ class _SubprocessLiberoBackend:
             self._slot = self._acquire_slot()
         return self._slot.call("open", self._spec)
 
-    def step(self, action: Optional[dict[str, dict[str, float]]]) -> dict[str, Any]:
+    def step(self, action: Optional[dict[str, Any]]) -> dict[str, Any]:
         assert self._slot is not None
         return self._slot.call("step", action)
+
+    def query(self, request: dict[str, Any]) -> dict[str, Any]:
+        assert self._slot is not None
+        return self._slot.call("query", request)
 
     def close(self) -> None:
         slot = self._slot
@@ -490,6 +715,19 @@ class EmbodiedEnvToolWorker(ToolWorker):
         self._stagnation_dist_delta_m = float(
             embodied_cfg.get("stagnation_dist_delta_m", 0.02)
         )
+        self._protocol_version = str(
+            embodied_cfg.get("protocol_version", "pear_v1")
+        ).lower()
+        self._enable_depth_tools = bool(
+            embodied_cfg.get(
+                "enable_depth_tools", self._protocol_version == "embodied_v2"
+            )
+        )
+        self._overlay_coord_ruler = bool(
+            embodied_cfg.get(
+                "overlay_coord_ruler", self._protocol_version == "embodied_v2"
+            )
+        )
         self._egl_device_ids: list[int] = (
             _parse_egl_device_ids(embodied_cfg.get("egl_device_ids", None))
             if os.environ.get("MUJOCO_GL", "egl").lower() == "egl"
@@ -535,6 +773,8 @@ class EmbodiedEnvToolWorker(ToolWorker):
                 "enable_milestone_verifier": self._enable_milestone_verifier,
                 "stagnation_max_turns": self._stagnation_max_turns,
                 "stagnation_dist_delta_m": self._stagnation_dist_delta_m,
+                "enable_depth_tools": self._enable_depth_tools,
+                "overlay_coord_ruler": self._overlay_coord_ruler,
                 "egl_device_id": egl_device_id,
             }
         )
@@ -697,10 +937,18 @@ class EmbodiedEnvToolWorker(ToolWorker):
                 result=f"unknown embodied_env session {request.session_id!r}",
             )
         tool_args = request.tool_args or {}
+        query_req = tool_args.get("query")
         action = tool_args.get("action")
         try:
             async with session.lock:
-                step_result = await self._run_in_executor(session.backend.step, action)
+                if query_req is not None:
+                    step_result = await self._run_in_executor(
+                        session.backend.query, query_req
+                    )
+                else:
+                    step_result = await self._run_in_executor(
+                        session.backend.step, action
+                    )
             return ToolChannelResponse(success=True, result=step_result)
         except Exception as exc:
             self.log_error(

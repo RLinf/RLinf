@@ -259,3 +259,294 @@ def parse_action(
     action = extract_json_block(text)
     check_action(action, schema)
     return action
+
+
+# ---------------------------------------------------------------------------
+# Embodied v2 protocol: unified JSON tool-dispatch + structured feedback
+# ---------------------------------------------------------------------------
+
+PROTOCOL_VERSIONS: tuple[str, ...] = ("pear_v1", "embodied_v2")
+V2_ACTION_TOOLS: tuple[str, ...] = ("move_to", "move_delta", "set_gripper")
+V2_QUERY_TOOLS: tuple[str, ...] = ("pixel_to_3d", "zoom_crop")
+V2_TURN_REMINDER = (
+    "The current camera frames follow. End your response with one fenced json block "
+    "containing the next tool call."
+)
+
+
+def draw_coord_ruler(
+    rgb: Any,
+    *,
+    u_min: float = 0.0,
+    u_max: float = 1000.0,
+    v_min: float = 0.0,
+    v_max: float = 1000.0,
+) -> Any:
+    """Overlay a lightweight 0..1000 border coordinate ruler on an RGB image."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    pil = (
+        rgb.convert("RGB")
+        if isinstance(rgb, Image.Image)
+        else Image.fromarray(rgb).convert("RGB")
+    )
+    w, h = pil.size
+    draw = ImageDraw.Draw(pil, "RGBA")
+    draw.rectangle([0, 0, w, 14], fill=(0, 0, 0, 150))
+    draw.rectangle([0, 14, 24, h], fill=(0, 0, 0, 150))
+
+    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+        x = int(round(frac * (w - 1)))
+        u_val = int(round(u_min + frac * (u_max - u_min)))
+        draw.line([(x, 0), (x, 18)], fill=(255, 255, 0, 230), width=1)
+        tx = min(max(x + 2, 2), w - 28)
+        draw.text((tx, 2), str(u_val), fill=(255, 255, 0, 255))
+
+        y = int(round(frac * (h - 1)))
+        v_val = int(round(v_min + frac * (v_max - v_min)))
+        draw.line([(0, y), (26, y)], fill=(255, 255, 0, 230), width=1)
+        ty = min(max(y + 2, 16), h - 12)
+        draw.text((2, ty), str(v_val), fill=(255, 255, 0, 255))
+
+    for frac in (0.25, 0.5, 0.75):
+        x = int(round(frac * (w - 1)))
+        y = int(round(frac * (h - 1)))
+        draw.line([(x, h - 8), (x, h - 1)], fill=(255, 255, 0, 200), width=1)
+        draw.line([(w - 8, y), (w - 1, y)], fill=(255, 255, 0, 200), width=1)
+
+    return np.asarray(pil, dtype=np.uint8)
+
+
+def system_prompt_v2(
+    instruction: str,
+    *,
+    enable_depth_tools: bool = True,
+    enable_zoom_crop: bool = False,
+    overlay_coord_ruler: bool = True,
+) -> str:
+    """Return the embodied v2 system prompt with explicit coordinates and tool schema."""
+    ruler_note = (
+        "Yellow coordinate rulers on the top/left edges mark normalized coordinates "
+        "u, v in [0, 1000] (top-left is (0, 0), u increases right, v increases down)."
+        if overlay_coord_ruler
+        else "Normalized image coordinates u, v are in [0, 1000] (top-left is (0, 0), "
+        "u increases right, v increases down)."
+    )
+    tool_lines: list[str] = []
+    if enable_depth_tools:
+        tool_lines.append(
+            '- `{"tool": "pixel_to_3d", "points": [{"label": "obj", "camera": "agentview", '
+            '"u": 500, "v": 600}, ...]}` (query 1-4 normalized 2D image points at once to '
+            "get exact 3D robot base-frame `pos_cm` & `delta_from_eef_cm`; consumes 0 robot steps)"
+        )
+    if enable_zoom_crop:
+        tool_lines.append(
+            '- `{"tool": "zoom_crop", "camera": "agentview", "bbox": [u1, v1, u2, v2]}` '
+            "(zoom into a region in 0..1000 for fine inspection; consumes 0 robot steps)"
+        )
+    tool_lines.extend(
+        [
+            '- `{"tool": "move_to", "x": 45.0, "y": -5.0, "z": 18.0}` '
+            "(absolute target in robot base cm; optional `yaw`/`roll`/`pitch` in rad; "
+            "omitted axes stay unchanged)",
+            '- `{"tool": "move_delta", "dx": 0.0, "dy": 0.0, "dz": -5.0}` '
+            "(relative move in cm/rad; optional `dyaw`/`droll`/`dpitch`; omitted axes default to 0)",
+            '- `{"tool": "set_gripper", "state": "open"}` or `{"tool": "set_gripper", "state": "close"}`',
+        ]
+    )
+    strategy_lines = []
+    if enable_depth_tools:
+        strategy_lines.append(
+            "- Use `pixel_to_3d` on `agentview` early to get exact 3D `(x, y, z)` cm coordinates "
+            "of target object(s) and destination instead of guessing distances."
+        )
+    strategy_lines.append(
+        "- Approach objects from above first (`z + 8` to `z + 12` cm), verify alignment with `wrist`, "
+        "descend to grasp height, `set_gripper` to `close`, check `gripper_status == 'holding_object'`, "
+        "lift up (`+10` cm), move above destination, lower, and `set_gripper` to `open`."
+    )
+    return (
+        "You are controlling a Franka robot arm in closed loop. Each turn you see the robot state, "
+        "execution feedback, and camera images, and reply with ONE tool call.\n\n"
+        "## COORDINATES & CAMERAS\n"
+        "- Robot state `arm` gives end-effector pose `(x, y, z)` in centimeters and `(roll, pitch, yaw)` "
+        "in radians in the robot base frame.\n"
+        "- `+z` points UP (away from table), `-z` points DOWN (toward table).\n"
+        "- `agentview`: fixed camera; robot base is at the top of the image, `+x` points toward the bottom, "
+        "`+y` toward the left.\n"
+        "- `wrist`: gripper camera; when pointing down at yaw 0, `+x` points toward the top, `+y` toward the right.\n"
+        f"- {ruler_note}\n"
+        "- `gripper.width` is the finger opening in cm (0 = fully closed, ~8 = fully open).\n"
+        "- After each motion, `feedback` reports `outcome` (`reached`/`stopped`/`timeout`), "
+        "`actual_delta_cm`, `gripper_status` (`open`/`closed_empty`/`holding_object`), and `budget_left_pct`.\n"
+        "- The episode ends automatically as soon as the task succeeds.\n\n"
+        "## TOOLS (choose exactly ONE per turn)\n"
+        + "\n".join(tool_lines)
+        + "\n\n## STRATEGY\n"
+        + "\n".join(strategy_lines)
+        + "\n\n## RESPONSE FORMAT\n"
+        "End your response with exactly one fenced json block containing the tool call and nothing after it:\n\n"
+        "```json\n<tool call>\n```\n\n"
+        f"## TASK\n\n{instruction}\n"
+    )
+
+
+def build_v2_user_content(
+    state: dict[str, dict[str, float]],
+    images: list[Any],
+    cameras: tuple[str, ...] | list[str] | None = None,
+    *,
+    feedback: dict[str, Any] | None = None,
+    budget_left_pct: int | None = None,
+) -> list[dict[str, Any]]:
+    """Build embodied v2 observation turn content: state + feedback JSON, then frames."""
+    camera_names = LIBERO_CAMERAS if cameras is None else tuple(cameras)
+    if len(images) != len(camera_names):
+        raise ValueError(
+            f"Expected {len(camera_names)} images for cameras {camera_names}, "
+            f"got {len(images)}"
+        )
+    header: dict[str, Any] = {"state": round_state(state)}
+    if feedback is not None:
+        header["feedback"] = feedback
+    elif budget_left_pct is not None:
+        header["budget_left_pct"] = int(budget_left_pct)
+    blocks: list[dict[str, Any]] = [
+        {"type": "text", "text": json.dumps(header) + "\n\n" + V2_TURN_REMINDER}
+    ]
+    for name, image in zip(camera_names, images):
+        blocks.append({"type": "text", "text": f"[{name}]"})
+        blocks.append({"type": "image", "image": image})
+    return blocks
+
+
+def build_v2_tool_reply_content(
+    payload: dict[str, Any],
+    images: list[Any] | None = None,
+    image_label: str = "zoom_crop",
+) -> list[dict[str, Any]]:
+    """Build an embodied v2 query-tool reply (text-only or single zoomed image)."""
+    blocks: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(payload)}]
+    if images:
+        for image in images:
+            blocks.append({"type": "text", "text": f"[{image_label}]"})
+            blocks.append({"type": "image", "image": image})
+    return blocks
+
+
+def _require_finite_number(value: Any, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise InvalidAction(f"{field} must be a finite number")
+    out = float(value)
+    if not math.isfinite(out):
+        raise InvalidAction(f"{field} must be a finite number")
+    return out
+
+
+def parse_v2_command(
+    text: str,
+    *,
+    enable_depth_tools: bool = True,
+    enable_zoom_crop: bool = False,
+    cameras: tuple[str, ...] = LIBERO_CAMERAS,
+) -> dict[str, Any]:
+    """Parse and strictly validate one embodied v2 JSON tool command."""
+    cmd = extract_json_block(text)
+    if "tool" not in cmd or not isinstance(cmd["tool"], str):
+        raise InvalidAction("the json block must contain a string 'tool' field")
+
+    tool = cmd["tool"].strip()
+    allowed = set(V2_ACTION_TOOLS)
+    if enable_depth_tools:
+        allowed.add("pixel_to_3d")
+    if enable_zoom_crop:
+        allowed.add("zoom_crop")
+    if tool not in allowed:
+        raise InvalidAction(
+            f"unsupported tool {tool!r}; allowed: {', '.join(sorted(allowed))}"
+        )
+
+    valid_cameras = {c.lower() for c in cameras}
+    if tool == "pixel_to_3d":
+        raw_points = cmd.get("points")
+        if raw_points is None and all(k in cmd for k in ("camera", "u", "v")):
+            raw_points = [
+                {
+                    "label": cmd.get("label", ""),
+                    "camera": cmd["camera"],
+                    "u": cmd["u"],
+                    "v": cmd["v"],
+                }
+            ]
+        if not isinstance(raw_points, list) or not (1 <= len(raw_points) <= 4):
+            raise InvalidAction(
+                "pixel_to_3d requires 'points' as a list of 1 to 4 items"
+            )
+        points: list[dict[str, Any]] = []
+        for idx, pt in enumerate(raw_points):
+            if not isinstance(pt, dict):
+                raise InvalidAction(f"points[{idx}] must be an object")
+            cam = str(pt.get("camera", "")).strip().lower()
+            if cam not in valid_cameras:
+                raise InvalidAction(
+                    f"points[{idx}].camera {cam!r} must be one of {sorted(valid_cameras)}"
+                )
+            u = _require_finite_number(pt.get("u"), f"points[{idx}].u")
+            v = _require_finite_number(pt.get("v"), f"points[{idx}].v")
+            if not (0.0 <= u <= 1000.0 and 0.0 <= v <= 1000.0):
+                raise InvalidAction(
+                    f"points[{idx}] (u={u}, v={v}) must be within [0, 1000]"
+                )
+            points.append(
+                {
+                    "label": str(pt.get("label", "")),
+                    "camera": cam,
+                    "u": u,
+                    "v": v,
+                }
+            )
+        return {"tool": "pixel_to_3d", "points": points}
+
+    if tool == "zoom_crop":
+        cam = str(cmd.get("camera", "")).strip().lower()
+        if cam not in valid_cameras:
+            raise InvalidAction(
+                f"zoom_crop.camera {cam!r} must be one of {sorted(valid_cameras)}"
+            )
+        bbox = cmd.get("bbox")
+        if not isinstance(bbox, list) or len(bbox) != 4:
+            raise InvalidAction(
+                "zoom_crop.bbox must be a list of 4 numbers [u1, v1, u2, v2]"
+            )
+        coords = [
+            _require_finite_number(val, f"zoom_crop.bbox[{i}]")
+            for i, val in enumerate(bbox)
+        ]
+        return {"tool": "zoom_crop", "camera": cam, "bbox": coords}
+
+    if tool == "move_to":
+        parsed: dict[str, Any] = {"tool": "move_to"}
+        has_axis = False
+        for axis in ("x", "y", "z", "roll", "pitch", "yaw"):
+            if cmd.get(axis) is not None:
+                parsed[axis] = _require_finite_number(cmd[axis], f"move_to.{axis}")
+                has_axis = True
+        if not has_axis:
+            raise InvalidAction(
+                "move_to requires at least one axis (x/y/z/roll/pitch/yaw)"
+            )
+        return parsed
+
+    if tool == "move_delta":
+        parsed = {"tool": "move_delta"}
+        for axis in ("dx", "dy", "dz", "droll", "dpitch", "dyaw"):
+            if cmd.get(axis) is not None:
+                parsed[axis] = _require_finite_number(cmd[axis], f"move_delta.{axis}")
+        return parsed
+
+    # set_gripper
+    state = str(cmd.get("state", "")).strip().lower()
+    if state not in ("open", "close"):
+        raise InvalidAction("set_gripper.state must be 'open' or 'close'")
+    return {"tool": "set_gripper", "state": state}

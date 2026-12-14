@@ -1,0 +1,564 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit tests for embodied v2 protocol, depth tools, length penalty, and grpo_std_floor."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+
+from rlinf.agents.embodied.protocol import (
+    InvalidAction,
+    build_v2_tool_reply_content,
+    build_v2_user_content,
+    draw_coord_ruler,
+    parse_v2_command,
+    system_prompt_v2,
+)
+from rlinf.agents.embodied.vlm_agent_loop import (
+    EmbodiedVLMAgentLoopWorker,
+    compute_length_penalized_success_reward,
+)
+from rlinf.agents.tool_call.schema import ToolChannelResponse
+from rlinf.algorithms.advantages import (
+    compute_grpo_dynamic_advantages,
+    compute_grpo_turn_advantages,
+)
+from rlinf.algorithms.utils import build_dynamic_advantage_kwargs
+from rlinf.envs.sim.libero.vlm_controller import infer_gripper_status
+from rlinf.workers.agent.agent_loop import SessionBinding
+
+
+def test_parse_v2_command_batch_and_single_pixel_to_3d():
+    text = (
+        "<think>locate bowl and plate</think>\n"
+        '```json\n{"tool": "pixel_to_3d", "points": ['
+        '{"label": "bowl", "camera": "agentview", "u": 420, "v": 610},'
+        '{"label": "plate", "camera": "agentview", "u": 700, "v": 520}'
+        "]}\n```"
+    )
+    cmd = parse_v2_command(text, enable_depth_tools=True, enable_zoom_crop=False)
+    assert cmd["tool"] == "pixel_to_3d"
+    assert len(cmd["points"]) == 2
+    assert cmd["points"][0] == {
+        "label": "bowl",
+        "camera": "agentview",
+        "u": 420.0,
+        "v": 610.0,
+    }
+
+    # Shorthand single-point fallback also accepted.
+    single_txt = (
+        '```json\n{"tool": "pixel_to_3d", "camera": "wrist", "u": 500, "v": 500}\n```'
+    )
+    cmd2 = parse_v2_command(single_txt, enable_depth_tools=True)
+    assert len(cmd2["points"]) == 1
+    assert cmd2["points"][0]["camera"] == "wrist"
+
+
+def test_parse_v2_command_rejects_disabled_zoom_and_invalid_ranges():
+    zoom_txt = '```json\n{"tool": "zoom_crop", "camera": "agentview", "bbox": [100, 100, 500, 500]}\n```'
+    with pytest.raises(InvalidAction, match="unsupported tool"):
+        parse_v2_command(zoom_txt, enable_depth_tools=True, enable_zoom_crop=False)
+
+    cmd_zoom = parse_v2_command(
+        zoom_txt, enable_depth_tools=True, enable_zoom_crop=True
+    )
+    assert cmd_zoom["tool"] == "zoom_crop"
+
+    bad_uv = '```json\n{"tool": "pixel_to_3d", "points": [{"camera": "agentview", "u": 1200, "v": 500}]}\n```'
+    with pytest.raises(InvalidAction, match="within \\[0, 1000\\]"):
+        parse_v2_command(bad_uv)
+
+    bad_move = '```json\n{"tool": "move_to"}\n```'
+    with pytest.raises(InvalidAction, match="at least one axis"):
+        parse_v2_command(bad_move)
+
+    bad_grip = '```json\n{"tool": "set_gripper", "state": "half"}\n```'
+    with pytest.raises(InvalidAction, match="open.*close"):
+        parse_v2_command(bad_grip)
+
+
+def test_draw_coord_ruler_and_v2_prompt_and_content():
+    img = np.zeros((512, 512, 3), dtype=np.uint8)
+    ruled = draw_coord_ruler(img)
+    assert ruled.shape == (512, 512, 3)
+    assert ruled.dtype == np.uint8
+    assert int(ruled.sum()) > 0
+
+    prompt = system_prompt_v2(
+        "put the bowl on the plate",
+        enable_depth_tools=True,
+        enable_zoom_crop=False,
+        overlay_coord_ruler=True,
+    )
+    assert "pixel_to_3d" in prompt
+    assert "zoom_crop" not in prompt
+    assert "+z" in prompt
+    assert "set_gripper" in prompt
+
+    state = {
+        "arm": {"x": 40.0, "y": 0.0, "z": 15.0, "roll": 3.14, "pitch": 0.0, "yaw": 0.0},
+        "gripper": {"width": 8.0},
+    }
+    fb = {
+        "outcome": "reached",
+        "actual_delta_cm": {"dx": 5.0, "dy": 0.0, "dz": 0.0},
+        "gripper_status": "open",
+        "budget_left_pct": 90,
+    }
+    blocks = build_v2_user_content(state, ["b64_a", "b64_w"], feedback=fb)
+    assert len(blocks) == 5
+    parsed_hdr = json.loads(blocks[0]["text"].split("\n\n")[0])
+    assert parsed_hdr["feedback"]["outcome"] == "reached"
+
+    reply_blocks = build_v2_tool_reply_content(
+        {"tool_result": "pixel_to_3d", "points": []}
+    )
+    assert len(reply_blocks) == 1
+    assert reply_blocks[0]["type"] == "text"
+
+
+def test_infer_gripper_status():
+    assert infer_gripper_status(7.9, "open") == "open"
+    assert infer_gripper_status(0.1, "close") == "closed_empty"
+    assert infer_gripper_status(3.8, "close") == "holding_object"
+    assert infer_gripper_status(7.8, "close") == "closed_empty"
+
+
+def test_length_penalized_success_reward():
+    assert compute_length_penalized_success_reward(50000, alpha=0.0) == 1.0
+    assert (
+        compute_length_penalized_success_reward(
+            10000, alpha=0.15, target_tokens=12000, cap_tokens=60000
+        )
+        == 1.0
+    )
+    mid = compute_length_penalized_success_reward(
+        36000, alpha=0.15, target_tokens=12000, cap_tokens=60000
+    )
+    assert math.isclose(mid, 0.925, abs_tol=1e-6)
+    capped = compute_length_penalized_success_reward(
+        90000, alpha=0.15, target_tokens=12000, cap_tokens=60000
+    )
+    assert math.isclose(capped, 0.85, abs_tol=1e-6)
+
+
+def test_grpo_std_floor_prevents_all_success_explosion():
+    # Group 0: 1/8 cold-start win; Group 1: 8/8 all-success with small length deltas
+    rewards = torch.tensor(
+        [0.92, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        + [1.0, 0.99, 0.97, 0.96, 0.95, 0.93, 0.90, 0.87],
+        dtype=torch.float32,
+    )
+    idx_to_traj = list(range(16))
+
+    adv_vanilla = compute_grpo_turn_advantages(
+        rewards,
+        group_size=8,
+        idx_to_traj=idx_to_traj,
+        advantage_mode="trajectory",
+        grpo_std_floor=0.0,
+    )
+    adv_floored = compute_grpo_turn_advantages(
+        rewards,
+        group_size=8,
+        idx_to_traj=idx_to_traj,
+        advantage_mode="trajectory",
+        grpo_std_floor=0.25,
+    )
+
+    # Cold-start group (std ~0.325 > 0.25) must be identical!
+    assert torch.allclose(adv_vanilla[:8], adv_floored[:8], atol=1e-5)
+    assert float(adv_floored[0]) > 2.4
+
+    # All-success group (std ~0.044) explodes under vanilla (~1.7) but stays gentle under floor (<=0.35)!
+    assert float(adv_vanilla[8:].abs().max()) > 1.5
+    assert float(adv_floored[8:].abs().max()) < 0.35
+    # Shorter win still has strictly higher advantage than longer win.
+    assert float(adv_floored[8]) > float(adv_floored[15])
+
+    # Dynamic wrapper & kwargs forwarding
+    loss_mask = [torch.tensor([False, True, True]) for _ in range(16)]
+    batch = {
+        "rewards": rewards,
+        "response_mask": loss_mask,
+        "idx_to_traj": idx_to_traj,
+    }
+    alg_cfg = {
+        "adv_type": "grpo_dynamic",
+        "group_size": 8,
+        "advantage_mode": "trajectory",
+        "grpo_std_floor": 0.25,
+    }
+    kw = build_dynamic_advantage_kwargs(batch, alg_cfg, task_type="reasoning")
+    assert kw["grpo_std_floor"] == 0.25
+    dyn_adv, _ = compute_grpo_dynamic_advantages(
+        rewards=kw["rewards"],
+        loss_mask=kw["loss_mask"],
+        group_size=kw["group_size"],
+        idx_to_traj=kw["idx_to_traj"],
+        advantage_mode=kw["advantage_mode"],
+        grpo_std_floor=kw["grpo_std_floor"],
+    )
+    assert math.isclose(float(dyn_adv[8][1]), float(adv_floored[8]), abs_tol=1e-5)
+
+
+def test_vlm_agent_loop_v2_mixed_query_error_and_action_turns():
+    """End-to-end async loop check: Turn 0 (2 imgs) -> pixel_to_3d (text-only) -> format retry -> move_to -> success."""
+
+    class _DummyTok:
+        eos_token = "<|im_end|>"
+        eos_token_id = 9999
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [1] * max(len(text) // 4, 1)
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+            return "".join(chr(x) for x in ids if x != self.eos_token_id)
+
+    class _DummyProcessor:
+        def __init__(self) -> None:
+            self.tokenizer = _DummyTok()
+
+        def apply_chat_template(
+            self, messages, tokenize=False, add_generation_prompt=True, **kwargs
+        ):
+            parts = []
+            for m in messages:
+                role = m["role"]
+                c = m["content"]
+                if isinstance(c, list):
+                    txt = "".join(
+                        "<|image_pad|>"
+                        if item.get("type") == "image"
+                        else str(item.get("text", ""))
+                        for item in c
+                    )
+                else:
+                    txt = str(c)
+                parts.append(f"<|im_start|>{role}\n{txt}<|im_end|>\n")
+            if add_generation_prompt:
+                parts.append("<|im_start|>assistant\n<think>\n")
+            return "".join(parts)
+
+    model_outputs = [
+        'think</think>\n```json\n{"tool": "pixel_to_3d", "points": [{"label": "bowl", "camera": "agentview", "u": 500, "v": 600}]}\n```',
+        'oops</think>\n```json\n{"tool": "move_to"}\n```',  # soft format error #1 -> retry!
+        'move</think>\n```json\n{"tool": "move_to", "x": 45.0, "y": -5.0, "z": 12.0}\n```',
+        'close</think>\n```json\n{"tool": "set_gripper", "state": "close"}\n```',
+    ]
+
+    recorded_gen_calls: list[dict[str, Any]] = []
+
+    class _FakeProxy:
+        async def generate_multimodal(
+            self,
+            group_id,
+            session_id,
+            *,
+            text,
+            image_data=None,
+            input_ids=None,
+            sampling_params=None,
+        ):
+            idx = len(recorded_gen_calls)
+            recorded_gen_calls.append(
+                {"text": text, "image_data": image_data, "input_ids": input_ids}
+            )
+            out_str = model_outputs[idx]
+            out_ids = [ord(c) for c in out_str] + [9999]
+            return {
+                "output_ids": out_ids,
+                "text": out_str,
+                "finish_reason": {"type": "stop"},
+            }
+
+    env_calls: list[tuple[str, Any]] = []
+    base_state = {
+        "arm": {"x": 30.0, "y": 0.0, "z": 25.0, "roll": 3.14, "pitch": 0.0, "yaw": 0.0},
+        "gripper": {"width": 8.0},
+    }
+
+    async def _fake_call_env(
+        env_session_id, request_type, tool_args=None, *, route_key=None
+    ):
+        env_calls.append((request_type, tool_args))
+        if request_type == "session_start":
+            return ToolChannelResponse(
+                success=True,
+                result={
+                    "worker_route_key": "w0",
+                    "instruction": "pick up the bowl",
+                    "state": base_state,
+                    "image_data": ["img0_a", "img0_w"],
+                    "budget_left_pct": 100,
+                    "done": False,
+                },
+            )
+        if request_type == "session_end":
+            return ToolChannelResponse(success=True, result={"closed": True})
+        if tool_args and "query" in tool_args:
+            return ToolChannelResponse(
+                success=True,
+                result={
+                    "payload": {
+                        "tool_result": "pixel_to_3d",
+                        "points": [
+                            {
+                                "label": "bowl",
+                                "pos_cm": {"x": 45.0, "y": -5.0, "z": 6.0},
+                            }
+                        ],
+                    },
+                    "image_data": None,
+                },
+            )
+        cmd = tool_args["action"]
+        if cmd["tool"] == "move_to":
+            return ToolChannelResponse(
+                success=True,
+                result={
+                    "state": base_state,
+                    "feedback": {
+                        "outcome": "reached",
+                        "actual_delta_cm": {"dx": 15.0, "dy": -5.0, "dz": -13.0},
+                        "gripper_status": "open",
+                        "budget_left_pct": 85,
+                    },
+                    "image_data": ["img1_a", "img1_w"],
+                    "done": False,
+                    "reward": 0.0,
+                    "success": False,
+                },
+            )
+        return ToolChannelResponse(
+            success=True,
+            result={
+                "state": base_state,
+                "feedback": {
+                    "outcome": "stopped",
+                    "actual_delta_cm": {"dx": 0.0, "dy": 0.0, "dz": 0.0},
+                    "gripper_status": "holding_object",
+                    "budget_left_pct": 80,
+                },
+                "image_data": None,
+                "done": True,
+                "reward": 1.0,
+                "success": True,
+            },
+        )
+
+    agent = EmbodiedVLMAgentLoopWorker.__new__(EmbodiedVLMAgentLoopWorker)
+    agent._processor = _DummyProcessor()
+    agent.tokenizer = agent._processor.tokenizer
+    agent.session_proxy = _FakeProxy()
+    agent._call_env_tool = _fake_call_env
+    agent._schema = {
+        "arm": ("x", "y", "z", "roll", "pitch", "yaw"),
+        "gripper": ("width",),
+    }
+    agent._cameras = ("agentview", "wrist")
+    agent._template_kwargs = {"enable_thinking": True, "reasoning_effort": "xhigh"}
+    agent._response_budget = 80000
+    agent._max_turns = 20
+    agent._max_turn_new_tokens = 8192
+    agent._tokens_per_image_estimate = 256
+    agent._enable_milestone_verifier = False
+    agent._protocol_version = "embodied_v2"
+    agent._enable_depth_tools = True
+    agent._enable_zoom_crop = False
+    agent._overlay_coord_ruler = True
+    agent._max_query_turns_per_action = 3
+    agent._max_query_turns_per_episode = 16
+    agent._max_format_errors_per_episode = 2
+    agent._length_penalty_alpha = 0.15
+    agent._length_target_tokens = 200
+    agent._length_cap_tokens = 1000
+
+    binding = SessionBinding(group_id=1, traj_index=0, session_id="s1")
+    _, close_fields, reward = asyncio.run(
+        agent.run_session_trajectory(
+            binding,
+            [],
+            json.dumps(
+                {"task_suite_name": "libero_spatial", "task_id": 0, "trial_id": 0}
+            ),
+        )
+    )
+
+    assert len(recorded_gen_calls) == 4
+    # Turn 0: 2 images; Turn 1 (pixel_to_3d reply): text-only (None); Turn 2 (format err): text-only (None); Turn 3 (after move_to): 2 images
+    assert recorded_gen_calls[0]["image_data"] == ["img0_a", "img0_w"]
+    assert recorded_gen_calls[1]["image_data"] is None
+    assert "pixel_to_3d" in recorded_gen_calls[1]["text"]
+    assert recorded_gen_calls[2]["image_data"] is None
+    assert "invalid_tool_call" in recorded_gen_calls[2]["text"]
+    assert recorded_gen_calls[3]["image_data"] == ["img1_a", "img1_w"]
+    assert "reached" in recorded_gen_calls[3]["text"]
+
+    # Reward has length penalty applied smoothly (strictly in [0.85, 1.0])
+    total_gen = sum(close_fields["kept_lens"].values())
+    expected_r = compute_length_penalized_success_reward(
+        total_gen, alpha=0.15, target_tokens=200, cap_tokens=1000
+    )
+    assert math.isclose(reward, expected_r, abs_tol=1e-6)
+    ef = close_fields["extra_fields_train"]
+    assert len(ef["episode_success"]) == 4 and ef["episode_success"][-1] == 1.0
+    assert ef["query_turns"][-1] == 1.0
+    assert ef["format_errors"][-1] == 1.0
+    assert ef["gen_tokens"][-1] == float(total_gen)
+
+
+def test_assemble_multimodal_trajectory_v2_mixed_image_and_text_only_turns():
+    """Verify real Qwen3.8 AutoProcessor + read-side assembly on 2-img -> text-only -> 2-img turns."""
+    from pathlib import Path
+
+    model_path = Path("/home/ubuntu/guozhen/models/Qwen3.8-27B")
+    if not model_path.exists():
+        pytest.skip("Qwen3.8-27B processor not present on this host")
+
+    from transformers import AutoProcessor
+
+    from rlinf.agents.embodied.env_tool_worker import encode_rgb_to_png_b64
+    from rlinf.data.multimodal_episode import render_incremental_user_delta
+    from rlinf.workers.rollout.session_server.multimodal_assembly import (
+        assemble_multimodal_trajectory,
+    )
+    from rlinf.workers.rollout.session_server.payload import PayloadPart
+
+    proc = AutoProcessor.from_pretrained(str(model_path), trust_remote_code=True)
+    tok = proc.tokenizer
+    tkwargs = {"enable_thinking": True, "reasoning_effort": "xhigh"}
+
+    img_a = encode_rgb_to_png_b64(np.full((64, 64, 3), 80, dtype=np.uint8))
+    img_b = encode_rgb_to_png_b64(np.full((64, 64, 3), 160, dtype=np.uint8))
+    state = {
+        "arm": {"x": 30.0, "y": 0.0, "z": 25.0, "roll": 3.14, "pitch": 0.0, "yaw": 0.0},
+        "gripper": {"width": 8.0},
+    }
+    fb = {
+        "outcome": "reached",
+        "actual_delta_cm": {"dx": 5.0, "dy": 0.0, "dz": 0.0},
+        "gripper_status": "open",
+        "budget_left_pct": 90,
+    }
+
+    u0 = {
+        "role": "user",
+        "content": build_v2_user_content(state, [img_a, img_b], budget_left_pct=100),
+    }
+    t0 = proc.apply_chat_template(
+        [{"role": "system", "content": system_prompt_v2("pick up the bowl")}, u0],
+        tokenize=False,
+        add_generation_prompt=True,
+        **tkwargs,
+    )
+    out0_txt = (
+        'thinking</think>\n```json\n{"tool": "pixel_to_3d", "points": [{"camera": "agentview", "u": 500, "v": 500}]}\n```'
+        + (tok.eos_token or "")
+    )
+    out0_ids = tok.encode(out0_txt, add_special_tokens=False)
+
+    u1 = {
+        "role": "user",
+        "content": build_v2_tool_reply_content(
+            {
+                "tool_result": "pixel_to_3d",
+                "points": [{"pos_cm": {"x": 40.0, "y": 0.0, "z": 5.0}}],
+            }
+        ),
+    }
+    _, d1 = render_incremental_user_delta(proc, u1, tkwargs)
+    out1_txt = (
+        'moving</think>\n```json\n{"tool": "move_to", "x": 40.0, "y": 0.0, "z": 15.0}\n```'
+        + (tok.eos_token or "")
+    )
+    out1_ids = tok.encode(out1_txt, add_special_tokens=False)
+
+    u2 = {
+        "role": "user",
+        "content": build_v2_user_content(state, [img_a, img_b], feedback=fb),
+    }
+    _, d2 = render_incremental_user_delta(proc, u2, tkwargs)
+    out2_txt = (
+        'closing</think>\n```json\n{"tool": "set_gripper", "state": "close"}\n```'
+        + (tok.eos_token or "")
+    )
+    out2_ids = tok.encode(out2_txt, add_special_tokens=False)
+
+    parts = [
+        PayloadPart(
+            group_id=0,
+            traj_index=0,
+            turn_index=0,
+            input_ids=[],
+            delta_text=t0,
+            image_data=[img_a, img_b],
+            output_ids=out0_ids,
+            output_text=out0_txt,
+            logprobs=[-0.1] * len(out0_ids),
+            finish_reason="stop",
+            version_start=0,
+            weight_version=0,
+        ),
+        PayloadPart(
+            group_id=0,
+            traj_index=0,
+            turn_index=1,
+            input_ids=[],
+            delta_text=d1,
+            image_data=None,
+            output_ids=out1_ids,
+            output_text=out1_txt,
+            logprobs=[-0.1] * len(out1_ids),
+            finish_reason="stop",
+            version_start=0,
+            weight_version=0,
+        ),
+        PayloadPart(
+            group_id=0,
+            traj_index=0,
+            turn_index=2,
+            input_ids=[],
+            delta_text=d2,
+            image_data=[img_a, img_b],
+            output_ids=out2_ids,
+            output_text=out2_txt,
+            logprobs=[-0.1] * len(out2_ids),
+            finish_reason="stop",
+            version_start=0,
+            weight_version=0,
+        ),
+    ]
+    seq = assemble_multimodal_trajectory(
+        group_id=0,
+        traj_index=0,
+        trained_turns=parts,
+        kept_lens={0: len(out0_ids), 1: len(out1_ids), 2: len(out2_ids)},
+        ended={0: False, 1: False, 2: True},
+        reward=0.95,
+        return_logprobs=True,
+        processor=proc,
+    )
+    assert sum(seq["response_mask"]) == len(out0_ids) + len(out1_ids) + len(out2_ids)
+    assert seq["multi_modal_inputs"]["image_grid_thw"].shape[0] == 4
+    assert len(seq["rollout_logprobs"]) == seq["response_length"]
