@@ -254,6 +254,12 @@ class SGLangWorker(Worker):
                 "repetition_penalty": cfg_sampling_params.repetition_penalty,
                 "max_new_tokens": cfg_sampling_params.max_new_tokens,
             }
+        presence_penalty = cfg_sampling_params.get("presence_penalty", None)
+        if presence_penalty is not None and float(presence_penalty) != 0.0:
+            sampling_params["presence_penalty"] = float(presence_penalty)
+        stop_token_ids = cfg_sampling_params.get("stop_token_ids", None)
+        if stop_token_ids is not None:
+            sampling_params["stop_token_ids"] = [int(tid) for tid in stop_token_ids]
         return sampling_params
 
     def _build_server_args(self) -> dict:

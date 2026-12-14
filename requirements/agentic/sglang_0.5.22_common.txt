@@ -12,6 +12,7 @@ distro
 easydict
 einops
 fastapi
+fla-core==0.6.0
 flash-attn-4>=4.0.0b18
 gguf
 interegular
@@ -40,6 +41,7 @@ pydantic
 python-multipart
 pyzmq>=25.1.2
 quack-kernels==0.6.5
+qwen-vl-utils==0.0.14
 regex
 requests
 scipy

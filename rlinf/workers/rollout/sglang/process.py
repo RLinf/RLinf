@@ -660,14 +660,25 @@ def _pin_bundled_cudart() -> Iterator[None]:
     try:
         import nvidia.cuda_runtime
 
-        _cudart_lib = os.path.join(os.path.dirname(nvidia.cuda_runtime.__file__), "lib")
-        existing_paths = [
-            path
-            for path in (previous or "").split(os.pathsep)
-            if path and path != _cudart_lib
+        # CUDA 13 NVIDIA wheels may expose a PEP 420 namespace package without __file__.
+        package_roots = list(getattr(nvidia.cuda_runtime, "__path__", ()) or ())
+        if not package_roots and getattr(nvidia.cuda_runtime, "__file__", None):
+            package_roots = [os.path.dirname(nvidia.cuda_runtime.__file__)]
+        bundled_paths = [
+            os.path.join(path, "lib")
+            for path in package_roots
+            if os.path.isdir(os.path.join(path, "lib"))
         ]
-        os.environ["LD_LIBRARY_PATH"] = os.pathsep.join([_cudart_lib, *existing_paths])
-        updated = True
+        if bundled_paths:
+            existing_paths = [
+                path
+                for path in (previous or "").split(os.pathsep)
+                if path and path not in bundled_paths
+            ]
+            os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(
+                [*bundled_paths, *existing_paths]
+            )
+            updated = True
     except ImportError:
         # torch built against system/conda CUDA (no bundled runtime).
         pass

@@ -6406,6 +6406,69 @@ class TestSGLang0522Compatibility:
         assert modern_io._USE_MSGSPEC is True
         _assert_roundtrip(modern_io)
 
+    def test_pin_bundled_cudart_supports_namespace_package(self, monkeypatch, tmp_path):
+        import os
+        import sys
+        import types
+
+        import rlinf.workers.rollout.sglang.process as proc_mod
+
+        pkg_root = tmp_path / "nvidia" / "cuda_runtime"
+        lib_dir = pkg_root / "lib"
+        lib_dir.mkdir(parents=True)
+
+        fake_nvidia = types.ModuleType("nvidia")
+        fake_nvidia.__path__ = [str(tmp_path / "nvidia")]
+        fake_cudart = types.ModuleType("nvidia.cuda_runtime")
+        fake_cudart.__file__ = None
+        fake_cudart.__path__ = [str(pkg_root)]
+        fake_nvidia.cuda_runtime = fake_cudart
+
+        monkeypatch.setitem(sys.modules, "nvidia", fake_nvidia)
+        monkeypatch.setitem(sys.modules, "nvidia.cuda_runtime", fake_cudart)
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/existing/lib")
+
+        with proc_mod._pin_bundled_cudart():
+            assert (
+                os.environ["LD_LIBRARY_PATH"] == f"{lib_dir}{os.pathsep}/existing/lib"
+            )
+        assert os.environ["LD_LIBRARY_PATH"] == "/existing/lib"
+
+    def test_sglang_sampling_params_passthrough_presence_penalty_and_stop_token_ids(
+        self,
+    ):
+        from omegaconf import OmegaConf
+
+        from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+        cfg = OmegaConf.create(
+            {
+                "do_sample": True,
+                "temperature": 1.0,
+                "top_k": 20,
+                "top_p": 0.95,
+                "repetition_penalty": 1.0,
+                "max_new_tokens": 1024,
+                "presence_penalty": 1.5,
+                "stop_token_ids": [151645, "151643"],
+            }
+        )
+        params = SGLangWorker.get_sampling_param_from_config(cfg)
+        assert params["presence_penalty"] == 1.5
+        assert params["stop_token_ids"] == [151645, 151643]
+
+        cfg_zero = OmegaConf.create(
+            {
+                "do_sample": False,
+                "max_new_tokens": 512,
+                "presence_penalty": 0.0,
+                "stop_token_ids": None,
+            }
+        )
+        params_zero = SGLangWorker.get_sampling_param_from_config(cfg_zero)
+        assert "presence_penalty" not in params_zero
+        assert "stop_token_ids" not in params_zero
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1671,8 +1671,10 @@ agentic_torch_for_engine() {
     esac
 }
 
-engine_needs_torch211() {
-    [ "$(agentic_torch_for_engine)" = "-" ]
+engine_uses_mcore018_stack() {
+    local torch_ver
+    torch_ver=$(agentic_torch_for_engine)
+    [ "$torch_ver" = "-" ] || [ "$torch_ver" = "2.14.1" ]
 }
 
 agentic_cuda_line() {
@@ -1799,9 +1801,6 @@ apply_agentic_torch_default() {
     torch_ver=$(agentic_torch_for_engine)
     if [ "$torch_ver" = "2.13.0" ]; then
         echo "[install.sh] $(effective_engine) $(effective_engine_version) runs on torch ${torch_ver}, which the agentic Megatron stack is not built for; it is installed by 'embodied --engine sglang'." >&2
-        exit 1
-    elif [ "$torch_ver" = "2.14.1" ]; then
-        echo "[install.sh] $(effective_engine) $(effective_engine_version) runs on torch ${torch_ver}, which the agentic Megatron stack is not built for; install it for Qwen3-VL with 'embodied --model qwen3_vl --env libero --sglang 0.5.22 --torch 2.14.1 --transformers 5.19.0'." >&2
         exit 1
     fi
     # --torch wins; on AMD, configure_amd derives torch from the ROCm version.
@@ -5010,6 +5009,28 @@ install_mbridge() {
     # Megatron's GDN layers use FLA's kernels and normalization modules.
     uv pip install "fla-core==0.6.0"
 
+    # transformers>=5.19 ships a built-in qwen3_asr config; megatron-bridge 0.5.0
+    # registers qwen3_asr without exist_ok=True and raises ValueError on import.
+    python - <<'EOF'
+import importlib.util
+from pathlib import Path
+
+spec = importlib.util.find_spec("megatron.bridge")
+if spec and spec.submodule_search_locations:
+    target = Path(spec.submodule_search_locations[0]) / "models/qwen3_asr/hf_qwen3_asr/__init__.py"
+    if target.is_file():
+        text = target.read_text()
+        updated = text
+        for line in (
+            'AutoConfig.register("qwen3_asr", Qwen3ASRConfig)',
+            "AutoModel.register(Qwen3ASRConfig, Qwen3ASRForConditionalGeneration)",
+            "AutoProcessor.register(Qwen3ASRConfig, Qwen3ASRProcessor)",
+        ):
+            updated = updated.replace(line, f"{line[:-1]}, exist_ok=True)")
+        if updated != text:
+            target.write_text(updated)
+EOF
+
     local mbridge_ver modelopt_ver
     mbridge_ver=$(uv pip show megatron-bridge 2>/dev/null | awk '/^Version:/{print $2}')
     modelopt_ver=$(uv pip show nvidia-modelopt 2>/dev/null | awk '/^Version:/{print $2}')
@@ -5086,12 +5107,12 @@ EOF
 }
 
 install_agentic() {
-    local engine engine_ver torch211_stack=0
+    local engine engine_ver mcore018_stack=0
     engine=$(effective_engine)
     engine_ver=$(effective_engine_version)
-    if engine_needs_torch211; then
-        torch211_stack=1
-        echo "[install.sh] ${engine} ${engine_ver} runs on torch 2.11: using TE 2.17, mcore 0.18, megatron-bridge."
+    if engine_uses_mcore018_stack; then
+        mcore018_stack=1
+        echo "[install.sh] ${engine} ${engine_ver} runs on torch ${TORCH_VERSION:-2.11}: using TE 2.17, mcore 0.18, megatron-bridge."
     fi
 
     local engine_req
@@ -5114,16 +5135,16 @@ install_agentic() {
     # otherwise clone into the venv.
     local megatron_branch="core_r0.13.0"
     # megatron-bridge 0.5.0 needs mcore 0.18+.
-    [ "$torch211_stack" -eq 1 ] && megatron_branch="core_r0.18.0"
+    [ "$mcore018_stack" -eq 1 ] && megatron_branch="core_r0.18.0"
     local megatron_dir
     megatron_dir=$(clone_or_reuse_repo MEGATRON_PATH "$VENV_DIR/Megatron-LM" https://github.com/NVIDIA/Megatron-LM.git -b "$megatron_branch")
 
     echo "export PYTHONPATH=$(realpath "$megatron_dir"):\$PYTHONPATH" >> "$VENV_DIR/bin/activate"
 
     # If TEST_BUILD is 1, skip the heavy transformer-engine build (megatron.txt
-    # pins TE 2.1.0; the torch 2.11 stack builds TE 2.17 instead).
+    # pins TE 2.1.0; the mcore 0.18 stack builds TE 2.17 instead).
     if [ "$TEST_BUILD" -ne 1 ]; then
-        if [ "$torch211_stack" -eq 1 ]; then
+        if [ "$mcore018_stack" -eq 1 ]; then
             if [ -f /etc/profile.d/cuda.sh ]; then
                 source /etc/profile.d/cuda.sh
             fi
@@ -5133,7 +5154,7 @@ install_agentic() {
         fi
     fi
 
-    if [ "$torch211_stack" -eq 1 ]; then
+    if [ "$mcore018_stack" -eq 1 ]; then
         # megatron-bridge requires Python 3.12; an explicit --python below that
         # still gets the rest of the stack, just without Megatron-Bridge models.
         if python -c 'import sys; sys.exit(sys.version_info < (3, 12))'; then
@@ -5285,10 +5306,10 @@ main() {
             fi
             ;;
         agentic)
-            # mcore 0.18 on the torch 2.11 stack needs Python 3.12. Older engine
+            # mcore 0.18 stacks (torch 2.11 / 2.14) need Python 3.12. Older engine
             # stacks keep 3.11 (no cp312 flash-attn/apex wheels); a venv over a
             # vendor image's site-packages keeps the image interpreter.
-            if [ "$USER_SET_PYTHON" -eq 0 ] && [ "$PLATFORM_SYSTEM_SITE_PACKAGES" -eq 0 ] && engine_needs_torch211; then
+            if [ "$USER_SET_PYTHON" -eq 0 ] && [ "$PLATFORM_SYSTEM_SITE_PACKAGES" -eq 0 ] && engine_uses_mcore018_stack; then
                 PYTHON_VERSION="3.12.12"
             fi
             create_and_sync_venv
