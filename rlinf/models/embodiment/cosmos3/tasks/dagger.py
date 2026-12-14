@@ -109,10 +109,10 @@ class Cosmos3DAgger(Cosmos3EnvIO, Cosmos3ActionModel):
         # Episode padding can contain repeated actions or NaNs; neither is a label.
         raw7 = raw7.masked_fill(pad.unsqueeze(-1), 0)
 
-        from cosmos_framework.data.generator.action.utils.action_processing import (
+        from cosmos_framework.data.generator.action.action_processing import (
             pad_action_to_max_dim,
         )
-        from cosmos_framework.data.generator.action.utils.pose_utils import (
+        from cosmos_framework.data.generator.action.pose_utils import (
             convert_rotation,
         )
 
@@ -148,22 +148,22 @@ class Cosmos3DAgger(Cosmos3EnvIO, Cosmos3ActionModel):
         action_padding: torch.Tensor,
     ) -> dict[str, Any]:
         """Build only the native training inputs, batching image transforms by mode."""
-        from cosmos_framework.data.generator.action.utils.action_spec import (
+        from cosmos_framework.data.generator.action.action_spec import (
             Gripper,
             Pos,
             Rot,
             build_action_spec,
         )
-        from cosmos_framework.data.generator.action.utils.domain_utils import (
+        from cosmos_framework.data.generator.action.domain_utils import (
             get_domain_id,
         )
-        from cosmos_framework.data.generator.action.utils.json_formatter import (
+        from cosmos_framework.data.generator.action.json_formatter import (
             ActionPromptJsonFormatter,
         )
-        from cosmos_framework.data.generator.action.utils.pose_utils import (
+        from cosmos_framework.data.generator.action.pose_utils import (
             compute_idle_frames,
         )
-        from cosmos_framework.data.generator.action.utils.transforms import (
+        from cosmos_framework.data.generator.action.transforms import (
             build_sequence_plan_from_mode,
             find_closest_target_size,
             reflection_pad_to_target,
@@ -200,7 +200,6 @@ class Cosmos3DAgger(Cosmos3EnvIO, Cosmos3ActionModel):
             if joint
             else [False] * batch_size
         )
-        modes = ["wam" if has_clip else "policy" for has_clip in valid]
         viewpoint = "concat_view" if len(cameras) == 2 else "third_person_view"
         formatter = ActionPromptJsonFormatter()
         fps_tensor = torch.tensor(fps, dtype=torch.long)
@@ -222,16 +221,16 @@ class Cosmos3DAgger(Cosmos3EnvIO, Cosmos3ActionModel):
         ]
         dropout_rate = float(cfg.get("sft_cfg_dropout_rate", 0.1))
         prepared = {}
-        for mode in ("wam", "policy"):
+        for use_clip in (True, False):
             indices = [
-                index for index, item_mode in enumerate(modes) if item_mode == mode
+                index for index, has_clip in enumerate(valid) if has_clip == use_clip
             ]
             if not indices:
                 continue
-            frame_count = horizon + 1 if mode == "wam" else 1
+            frame_count = horizon + 1 if use_clip else 1
             views = []
             for current, clip in cameras:
-                if mode == "wam":
+                if use_clip:
                     frames = torch.as_tensor(clip).to(device, non_blocking=True)
                     if len(indices) != batch_size:
                         frames = frames[indices]
@@ -278,12 +277,11 @@ class Cosmos3DAgger(Cosmos3EnvIO, Cosmos3ActionModel):
                     ),
                     "viewpoint": viewpoint,
                     "video": sample,
-                    "video_num_frames": horizon + 1,
                     "image_size": resized["image_size"],
                     "conditioning_fps": fps_tensor,
                     "idle_frames": idle_frames[index],
                     "idle_frames_total": horizon,
-                    "mode": mode,
+                    "mode": "policy",
                 }
                 if len(cameras) == 2:
                     caption_data["additional_view_description"] = (
@@ -293,7 +291,7 @@ class Cosmos3DAgger(Cosmos3EnvIO, Cosmos3ActionModel):
                 if dropout_rate > 0 and random.random() < dropout_rate:
                     caption = ""
                 plan = build_sequence_plan_from_mode(
-                    mode=mode, video_length=frame_count, action_length=horizon
+                    mode="policy", video_length=frame_count, action_length=horizon
                 )
                 prepared[index] = (sample, resized["image_size"], plan, caption)
 
@@ -315,7 +313,7 @@ class Cosmos3DAgger(Cosmos3EnvIO, Cosmos3ActionModel):
             ],
             "image_size": torch.stack(sizes),
             "sequence_plan": list(plans),
-            "mode": modes,
+            "mode": ["policy"] * batch_size,
             "raw_action_dim": [torch.tensor(10, dtype=torch.long)] * batch_size,
             "conditioning_fps": [fps_tensor] * batch_size,
             "domain_id": [domain_id] * batch_size,

@@ -273,10 +273,13 @@ Setup and Run
       student achieve a higher success rate after DAgger training if it provides
       more reliable action labels on the states the student visits.
 
-      The run used ``libero_10_dagger_cosmos3`` with these settings:
+      The November run used Cosmos Framework ``0460be81``, which calls joint
+      video and action prediction ``wam``. The version pinned by the installer
+      (``09f23119``) calls this mode ``policy``. The example keeps the original
+      UniPC sampling shift of ``5.0``.
 
       - **Models and checkpoints** · Cosmos3-Edge DCP base, LIBERO SFT student
-        from step 6,000, and expert from step 12,000. The run used WAM mode,
+        from step 6,000, and expert from step 12,000. The run used
         the joint objective, 10-action rollout chunks, 30 inference steps,
         and the action statistics specified above.
       - **Training** · One node with eight A800 80 GB GPUs, FSDP2 with BF16

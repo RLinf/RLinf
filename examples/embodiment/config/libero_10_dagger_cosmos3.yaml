@@ -99,8 +99,6 @@ rollout:
   collect_prev_infos: false
   model:
     model_path: /path/to/Cosmos3-Edge-DCP
-    action_model_mode: wam
-    sft_objective: joint
     precision: ${actor.model.precision}
     load_to_device: true
     ema_enabled: false
@@ -109,8 +107,6 @@ rollout:
     precision: ${actor.model.precision}
     load_to_device: true
     ema_enabled: false
-    action_model_mode: wam
-    sft_objective: joint
 
 actor:
   group_name: ActorGroup
@@ -120,11 +116,11 @@ actor:
     tokenizer_path: ${oc.env:COSMOS_TOKENIZER_PATH,null}
     wan_vae_path: /path/to/Wan2.2_VAE.pth
     action_stats_path: /path/to/libero_native_frame_wise_relative_rot6d.json
-    action_model_mode: wam
     sft_objective: joint
     num_action_chunks: 10
     resolution: null
     guidance: 1.0
+    shift: 5.0
     inference_seed: 123
     ema_enabled: true
     add_value_head: false

@@ -174,11 +174,6 @@ def configure_dagger_objective(model_config, cfg: DictConfig) -> None:
     rf_config = model_config.rectified_flow_training_config
     if objective == "joint":
         rf_config.normalize_loss_by_active = False
-        # Cosmos releases use different fields for the local loss reduction.
-        if hasattr(rf_config, "sample_level_loss_averaging"):
-            rf_config.sample_level_loss_averaging = False
-        if hasattr(rf_config, "loss_reduction_mode"):
-            rf_config.loss_reduction_mode = "local_item_mean"
         return
     rf_config.normalize_loss_by_active = True
     # The current image remains a clean condition. Preserve native dummy graph

@@ -41,32 +41,33 @@ class Cosmos3EnvIO:
 
     def _get_action_normalizer(self):
         """Resolve the shared, unclamped LIBERO rot6d training/inference stats."""
-        from cosmos_framework.data.generator.action.utils import action_processing
+        from cosmos_framework.data.generator.action import action_processing
 
         cfg = self.model_cfg
         if self._action_normalizer is None:
             default_stats = (
-                Path(action_processing.__file__).parents[1]
+                Path(action_processing.__file__).parent
                 / "normalizer_stats/libero_native_frame_wise_relative_rot6d.json"
             )
-            self._action_normalizer = action_processing.load_action_normalizer(
+            stats = action_processing.load_action_stats(
+                cfg.get("action_stats_path") or default_stats, stats_key="global_raw"
+            )
+            if any(stats[key].shape != (10,) for key in ("q01", "q99")):
+                raise ValueError("LIBERO rot6d requires 10-channel action statistics.")
+            self._action_normalizer = action_processing.resolve_action_normalization(
                 "quantile_rot",
-                stats_path=cfg.get("action_stats_path") or default_stats,
-                stats_key="global_raw",
+                {key: torch.from_numpy(value) for key, value in stats.items()},
                 apply_forward_clamp=False,
-                expected_dim=10,
             )
         return self._action_normalizer
 
     def _prepare_rollout_batch(self, env_obs: dict[str, Any]) -> dict[str, Any]:
-        from cosmos_framework.data.generator.action.utils.json_formatter import (
+        from cosmos_framework.data.generator.action.json_formatter import (
             ActionPromptJsonFormatter,
-        )
-        from cosmos_framework.data.generator.action.utils.transforms import (
-            build_sequence_plan_from_mode,
         )
         from cosmos_framework.inference.action import build_action_batch
         from cosmos_framework.inference.args import ModelMode
+        from cosmos_framework.inference.inference import _merge_data_batches
 
         main = env_obs.get("main_images")
         if main is None:
@@ -82,7 +83,6 @@ class Cosmos3EnvIO:
             tasks = [tasks] * batch_size
 
         cfg = self.model_cfg
-        action_model_mode = cfg.get("action_model_mode", "wam")
         horizon = self.action_horizon
         image_size = int(cfg.get("image_size", 256))
         fps = int(cfg.get("fps", 20))
@@ -102,7 +102,7 @@ class Cosmos3EnvIO:
                 prompt=task,
                 view_point=viewpoint,
                 domain_name="libero",
-                model_mode=ModelMode.WAM,
+                model_mode=ModelMode.POLICY,
                 action_chunk_size=horizon,
                 fps=fps,
                 resolution=cfg.get("resolution"),
@@ -117,36 +117,17 @@ class Cosmos3EnvIO:
                 "conditioning_fps": item["conditioning_fps"][0],
                 "action": item["action"][0][0],
                 "idle_frames": torch.tensor(0),
-                "mode": action_model_mode,
+                "mode": ModelMode.POLICY.value,
             }
             if len(cameras) == 2:
                 caption_data["additional_view_description"] = CONCAT_VIEW_DESCRIPTION
             caption = json.dumps(formatter(caption_data)["ai_caption"])
             item[self.omni.input_caption_key] = [caption]
             item["prompt"] = [caption]
-            if action_model_mode == "policy":
-                # Keep horizon metadata in the prompt, but only encode observed pixels.
-                item[self.omni.input_video_key] = [
-                    [item[self.omni.input_video_key][0][0][:, :1].contiguous()]
-                ]
-                item["sequence_plan"] = [
-                    build_sequence_plan_from_mode(
-                        mode="policy", video_length=1, action_length=horizon
-                    )
-                ]
-                item["mode"] = ["policy"]
-            item[self.omni.input_video_key][0][0] = item[self.omni.input_video_key][0][
-                0
-            ].to(self.device)
+            video = item[self.omni.input_video_key][0]
+            video[0] = video[0].to(self.device)
             items.append(item)
-        batch = {
-            key: [item[key][0] for item in items]
-            for key in items[0]
-            if key != "image_size"
-        }
-        batch["image_size"] = torch.cat([item["image_size"] for item in items])
-
-        return batch
+        return _merge_data_batches(items)
 
     @torch.no_grad()
     def predict_action_batch(
@@ -173,8 +154,8 @@ class Cosmos3EnvIO:
             metadata. model_action contains normalized, padded rot6d actions.
         """
         del kwargs
-        from cosmos_framework.data.generator.action.utils import action_processing
-        from cosmos_framework.data.generator.action.utils.pose_utils import (
+        from cosmos_framework.data.generator.action import action_processing
+        from cosmos_framework.data.generator.action.pose_utils import (
             convert_rotation,
         )
 
@@ -203,6 +184,7 @@ class Cosmos3EnvIO:
                 batch,
                 seed=seeds,
                 num_steps=steps,
+                shift=float(cfg.get("shift", 5.0)),
                 guidance=float(
                     guidance if guidance is not None else cfg.get("guidance", 1.0)
                 ),

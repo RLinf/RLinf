@@ -4535,6 +4535,71 @@ def test_phyai_gateway_auto_launch_config_validation(phyai_example_cfg):
     validate_embodied_cfg(phyai_example_cfg)
 
 
+def test_cosmos3_dagger_joint_policy_round_trip(monkeypatch):
+    """Exercise the installed Cosmos action APIs without loading model weights."""
+    pytest.importorskip("cosmos_framework")
+    # The delayed-env tests stub imageio, but Cosmos imports imageio.v3.
+    if isinstance(sys.modules.get("imageio"), MagicMock):
+        monkeypatch.delitem(sys.modules, "imageio")
+    from cosmos_framework.data.generator.action.action_processing import ActionProcessor
+
+    from rlinf.models.embodiment.cosmos3.tasks.dagger import Cosmos3DAgger
+
+    cfg = {
+        "num_frames": 17,
+        "num_action_chunks": 10,
+        "shift": 7.0,
+        "sft_cfg_dropout_rate": 0.0,
+    }
+    omni = torch.nn.Linear(1, 1)
+    omni.config = SimpleNamespace(max_action_dim=64)
+    omni.input_video_key = "video"
+    omni.input_caption_key = "ai_caption"
+    omni.tokenize_text = MagicMock(return_value=torch.tensor([[1, 2, -1]]))
+    model = Cosmos3DAgger(omni, model_cfg=cfg, ema_enabled=False)
+    video = torch.zeros(1, 17, 3, 256, 256, dtype=torch.uint8)
+    actions = torch.zeros(1, 16, 7)
+    actions[..., 0] = 0.2
+    actions[..., 4] = 0.1
+    actions[..., 6] = 1
+    batch = model.prepare_lerobot_sft_batch(
+        {
+            "task": ["open the drawer"],
+            "image": video[:, 0],
+            "vision_images": video,
+            "vision_valid": [True],
+            "actions": actions,
+            "actions_is_pad": torch.zeros(1, 16, dtype=torch.bool),
+        }
+    )
+    assert batch["mode"] == ["policy"]
+    assert batch["video"][0][0].shape[1] == 17
+    assert batch["sequence_plan"][0].condition_frame_indexes_vision == [0]
+    assert batch["sequence_plan"][0].condition_frame_indexes_action == []
+
+    def sample(inputs, **kwargs):
+        assert inputs["mode"] == batch["mode"]
+        assert inputs["video"][0][0].shape[1] == 17
+        assert inputs["sequence_plan"][0].condition_frame_indexes_vision == [0]
+        assert inputs["ai_caption"] == omni.tokenize_text.call_args.args[0]
+        assert kwargs["shift"] == cfg["shift"]
+        # Feed the supervised target through the sampler's native output conversion.
+        prediction = ActionProcessor.postprocess_action(
+            batch["action"][0][0], inputs["action_processing_record"][0]
+        )
+        return {"action": [prediction]}
+
+    omni.generate_samples_from_batch = sample
+    predicted, info = model.predict_action_batch(
+        {"main_images": video[:, 0], "task_descriptions": ["open the drawer"]}
+    )
+    torch.testing.assert_close(predicted, actions[:, :10])
+    assert info["forward_inputs"]["model_action"].shape == (
+        1,
+        16 * omni.config.max_action_dim,
+    )
+
+
 def test_cosmos3_weight_mapping_matches_wrapped_trainable_parameters():
     from rlinf.models.embodiment.cosmos3.weight_mapping import actor_to_sglang_key
 
