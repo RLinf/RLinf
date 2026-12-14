@@ -21,8 +21,12 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from fnmatch import fnmatchcase
+from typing import TYPE_CHECKING
 
 from rlinf.quantization.registry import get_quantization_model
+
+if TYPE_CHECKING:
+    from rlinf.quantization.algorithms.correction import CorrectionSpec
 
 
 @dataclass(frozen=True)
@@ -257,19 +261,51 @@ def resolve_quantization_profile(
     )
 
 
+def _parse_qat_recipe(qat: Mapping | None) -> QuantizationSpec:
+    if qat is None:
+        return parse_quantization_spec(None)
+    if not isinstance(qat, Mapping):
+        raise ValueError("qat must be a mapping")
+    return parse_quantization_spec(
+        {key: value for key, value in qat.items() if key != "correction"}
+    )
+
+
+def _validate_model_config(
+    model: Mapping, correction: CorrectionSpec | None, scope: str
+) -> Mapping[str, object]:
+    validator = get_quantization_model(model.get("model_type")).validate_config
+    if model.get("precision") not in (None, "null", "bf16", "bf16-mixed"):
+        raise ValueError(f"quantization requires BF16 master {scope}.precision")
+    _reject_enabled(model, "is_lora", scope)
+    _reject_enabled(model, "enable_torch_compile", scope)
+    _reject_enabled(model, "torch_compile", scope)
+    contract = validator(model, correction, scope)
+    if not isinstance(contract, Mapping):
+        raise TypeError("quantization model validator must return a contract mapping")
+    return contract
+
+
+def validate_quantized_inference_config(
+    model_cfg: Mapping, qat: Mapping | None
+) -> QuantizationSpec:
+    """Validate a model and its numerical recipe for native inference."""
+    spec = _parse_qat_recipe(qat)
+    if spec.enabled:
+        _recipe_id(spec)
+        _validate_model_config(model_cfg, None, "model")
+    return spec
+
+
 def validate_qat_config(cfg: Mapping) -> QuantizationSpec:
     """Validate the top-level QAT settings and their execution requirements."""
     qat = cfg.get("qat")
-    if qat is None:
-        qat = {}
-    if not isinstance(qat, Mapping):
-        raise ValueError("qat must be a mapping")
-    spec = parse_quantization_spec(
-        {key: value for key, value in qat.items() if key != "correction"}
-    )
+    spec = _parse_qat_recipe(qat)
     from rlinf.quantization.algorithms.correction import parse_correction_spec
 
-    correction = parse_correction_spec(qat.get("correction"))
+    correction = parse_correction_spec(
+        qat.get("correction") if qat is not None else None
+    )
     if not spec.enabled:
         return spec
     _recipe_id(spec)
@@ -342,28 +378,15 @@ def validate_qat_config(cfg: Mapping) -> QuantizationSpec:
         raise ValueError(
             "quantization requires actor and rollout to use the same model_type"
         )
-    validator = get_quantization_model(model_type).validate_config
-    contracts = []
-    for scope, model in (
-        ("actor.model", actor_model),
-        ("rollout.model", rollout_model),
-    ):
-        if model.get("precision") not in (None, "null", "bf16", "bf16-mixed"):
-            raise ValueError(f"quantization requires BF16 master {scope}.precision")
-        _reject_enabled(model, "is_lora", scope)
-        _reject_enabled(model, "enable_torch_compile", scope)
-        _reject_enabled(model, "torch_compile", scope)
-        contract = validator(model, correction, scope)
-        if not isinstance(contract, Mapping):
-            raise TypeError(
-                "quantization model validator must return a contract mapping"
-            )
-        contracts.append(contract)
-    if contracts[0] != contracts[1]:
+    actor_contract = _validate_model_config(actor_model, correction, "actor.model")
+    rollout_contract = _validate_model_config(
+        rollout_model, correction, "rollout.model"
+    )
+    if actor_contract != rollout_contract:
         different = sorted(
             key
-            for key in contracts[0].keys() | contracts[1].keys()
-            if contracts[0].get(key) != contracts[1].get(key)
+            for key in actor_contract.keys() | rollout_contract.keys()
+            if actor_contract.get(key) != rollout_contract.get(key)
         )
         raise ValueError(
             f"quantization actor/rollout sampling or preprocessing contract mismatch: {different}"

@@ -20,6 +20,8 @@
 
 在 CALVIN 上微调 OpenPI 策略，并评估长程子任务完成能力。
 
+使用 NVFP4 训练和评测 OpenPI π₀.₅，见 :doc:`CALVIN 量化训练教程 <../../guides/quantization>`。
+
 .. grid:: 2 4 4 4
    :gutter: 2
 
@@ -84,6 +86,8 @@
 
    RLinf 修正了 CALVIN 上游仓库中 scene A、B、C YAML 文件的部分设置。
    背景见上游 `CALVIN issue <https://github.com/mees/calvin/issues/41>`__。
+
+.. _calvin-installation:
 
 安装
 ----------------------------------------

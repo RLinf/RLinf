@@ -26,7 +26,9 @@ if TYPE_CHECKING:
     from rlinf.quantization.algorithms.correction import CorrectionSpec
     from rlinf.quantization.config import TargetManifestEntry
 
-ConfigValidator = Callable[[Mapping, "CorrectionSpec", str], Mapping[str, object]]
+ConfigValidator = Callable[
+    [Mapping, "CorrectionSpec | None", str], Mapping[str, object]
+]
 
 
 @dataclass(frozen=True)
@@ -60,7 +62,11 @@ def register_quantization_model(
     validate_config: ConfigValidator,
     build_adapter: Callable[[], QuantizationAdapter],
 ) -> None:
-    """Register both hooks; factories must defer model and backend imports."""
+    """Register a validator and lazy adapter factory.
+
+    Standalone inference passes correction=None. Training always passes a
+    CorrectionSpec, including when importance sampling is disabled.
+    """
     if (
         not isinstance(model_type, str)
         or not model_type
@@ -86,7 +92,7 @@ def get_quantization_model(model_type: str) -> QuantizationModel:
 
 
 def _validate_openpi(
-    model: Mapping, correction: CorrectionSpec, scope: str
+    model: Mapping, correction: CorrectionSpec | None, scope: str
 ) -> Mapping[str, object]:
     from rlinf.quantization.models.openpi.config import validate_pi05_model_config
 

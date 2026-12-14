@@ -115,7 +115,14 @@ The standard-library cache decorator makes register() run once per process, avoi
        register()
        main()
 
-Both hooks belong to one entry. Duplicate names and missing hooks are errors. The validator accepts a model mapping, CorrectionSpec, and actor/rollout scope. It checks supported settings and returns comparable effective sampling/preprocessing configuration. Actor and rollout contracts must match; validation does not construct execution adapters.
+The validator takes a model config, a correction spec, and a scope. During
+training, RLinf calls it for ``actor.model`` and ``rollout.model`` and compares
+the sampling and preprocessing settings it returns. Training passes a
+``CorrectionSpec`` even when correction is off.
+
+Standalone inference passes ``correction=None`` and uses the ``model`` scope.
+Check that the model supports quantized inference, skip the training checks,
+and return an empty dictionary.
 
 Implement Model Operations
 --------------------------

@@ -25,54 +25,18 @@ if TYPE_CHECKING:
 
 
 def validate_pi05_model_config(
-    model: Mapping, correction: CorrectionSpec, scope: str
+    model: Mapping, correction: CorrectionSpec | None, scope: str
 ) -> Mapping[str, object]:
-    """Validate pi0.5 RL events and return effective sampling and preprocessing settings."""
+    """Check pi0.5 execution settings and return a sampling contract for training."""
     if model.get("pi05", True) is not True:
         raise ValueError(f"quantization requires {scope}.pi05=True")
     openpi = model.get("openpi") or {}
-    if openpi.get("task") != "rl":
-        raise ValueError(f"quantization requires {scope}.openpi.task='rl'")
     # OpenPI defaults to internal compilation unless explicitly disabled.
     if openpi.get("torch_compile") is not False:
         raise ValueError(f"quantization requires {scope}.openpi.torch_compile=False")
-    for field in (
-        "is_nft",
-        "joint_logprob",
-        "rlt",
-        "use_rlt",
-        "short_memory",
-        "pytorch_numerics",
-    ):
+    for field in ("rlt", "use_rlt", "short_memory", "pytorch_numerics"):
         if openpi.get(field):
             raise ValueError(f"quantization does not support {scope}.openpi.{field}")
-    if openpi.get("noise_method", "flow_ode") not in {
-        "flow_ode",
-        "flow_sde",
-        "flow_cps",
-    }:
-        raise ValueError(
-            f"quantization does not support {scope}.openpi.noise_method with trainable sigma"
-        )
-    if correction.mode == "importance_sampling":
-        if openpi.get("noise_method") != "flow_sde":
-            raise ValueError(
-                f"importance_sampling requires {scope}.openpi.noise_method='flow_sde'"
-            )
-        level = openpi.get("noise_level", 0.0)
-        if (
-            isinstance(level, bool)
-            or not isinstance(level, (int, float))
-            or not math.isfinite(level)
-            or level <= 0
-        ):
-            raise ValueError(
-                f"importance_sampling requires positive finite {scope}.openpi.noise_level"
-            )
-        if openpi.get("safe_get_logprob"):
-            raise ValueError(
-                f"importance_sampling does not support {scope}.openpi.safe_get_logprob"
-            )
     config_name = openpi.get("config_name")
     if not isinstance(config_name, str) or not config_name:
         raise ValueError(f"quantization requires a nonempty {scope}.openpi.config_name")
@@ -102,18 +66,24 @@ def validate_pi05_model_config(
         raise ValueError(
             f"quantization requires {scope}.action_env_dim <= model_action_dim"
         )
-    if openpi.get("ignore_last", False) and steps < 2:
-        raise ValueError(
-            f"quantization requires {scope}.num_steps >= 2 with ignore_last"
-        )
     data = model.get("openpi_data") or {}
     if not isinstance(data, Mapping):
         raise ValueError(f"quantization requires {scope}.openpi_data to be a mapping")
-    norm_source = data.get("norm_stats_path") or model.get("model_path")
     max_token_len = openpi.get("max_token_len")
     if max_token_len is None or max_token_len == 48:
         max_token_len = 200
     max_token_len = _positive_int(max_token_len, f"{scope}.openpi.max_token_len")
+
+    if correction is None:
+        if openpi.get("task") not in ("rl", "eval"):
+            raise ValueError(
+                f"quantization requires {scope}.openpi.task='rl' or 'eval'"
+            )
+        return {}
+
+    _validate_rl_sampling(openpi, correction, scope, steps)
+
+    norm_source = data.get("norm_stats_path") or model.get("model_path")
     discrete_state_input = openpi.get("discrete_state_input")
     if discrete_state_input is None:
         discrete_state_input = True
@@ -136,6 +106,47 @@ def validate_pi05_model_config(
         "paligemma_variant": openpi.get("paligemma_variant"),
         "action_expert_variant": openpi.get("action_expert_variant"),
     }
+
+
+def _validate_rl_sampling(
+    openpi: Mapping, correction: CorrectionSpec, scope: str, steps: int
+) -> None:
+    if openpi.get("task") != "rl":
+        raise ValueError(f"quantization requires {scope}.openpi.task='rl'")
+    for field in ("is_nft", "joint_logprob"):
+        if openpi.get(field):
+            raise ValueError(f"quantization does not support {scope}.openpi.{field}")
+    if openpi.get("ignore_last", False) and steps < 2:
+        raise ValueError(
+            f"quantization requires {scope}.num_steps >= 2 with ignore_last"
+        )
+    if openpi.get("noise_method", "flow_ode") not in {
+        "flow_ode",
+        "flow_sde",
+        "flow_cps",
+    }:
+        raise ValueError(
+            f"quantization does not support {scope}.openpi.noise_method with trainable sigma"
+        )
+    if correction.mode == "importance_sampling":
+        if openpi.get("noise_method") != "flow_sde":
+            raise ValueError(
+                f"importance_sampling requires {scope}.openpi.noise_method='flow_sde'"
+            )
+        level = openpi.get("noise_level", 0.0)
+        if (
+            isinstance(level, bool)
+            or not isinstance(level, (int, float))
+            or not math.isfinite(level)
+            or level <= 0
+        ):
+            raise ValueError(
+                f"importance_sampling requires positive finite {scope}.openpi.noise_level"
+            )
+        if openpi.get("safe_get_logprob"):
+            raise ValueError(
+                f"importance_sampling does not support {scope}.openpi.safe_get_logprob"
+            )
 
 
 def _prefer_nested(model: Mapping, openpi: Mapping, key: str, fallback: str) -> object:

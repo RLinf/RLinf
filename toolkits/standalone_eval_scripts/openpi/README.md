@@ -120,3 +120,20 @@ python toolkits/standalone_eval_scripts/openpi/calvin_eval.py \
     --video_temp_subsample 10
 ```
 
+For RLinf π0.5 inference on CALVIN, set `--config_name pi05_calvin` and
+`--inference_precision bf16`, `int8`, or `nvfp4`. Omitting the precision
+selects the original OpenPI backend. If the checkpoint does not include
+normalization statistics, pass the original SFT model's `norm_stats.json`
+with `--norm_stats_path`.
+
+For INT8 or NVFP4, the evaluator quantizes floating-point weights at load time.
+Use a QAT checkpoint to evaluate QAT, or an SFT or BF16 RL checkpoint for PTQ.
+The checkpoint does not store the training selectors. By default, the evaluator
+uses the targets in the selected precision's YAML recipe. If you changed
+`qat.targets`, pass the same patterns to `--quantization_targets` in both QAT
+and PTQ runs. Separate patterns with spaces and quote them to prevent shell
+expansion, for example `--quantization_targets 'img.*' 'action_in_proj'`.
+This option requires `--inference_precision int8` or `--inference_precision nvfp4`.
+
+See the [QAT guide](../../../docs/source-en/rst_source/guides/quantization.rst)
+for complete training and evaluation commands.

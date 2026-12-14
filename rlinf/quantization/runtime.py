@@ -24,9 +24,11 @@ from torch import nn
 
 from rlinf.quantization.backends import QuantizationBackend, create_quantization_backend
 from rlinf.quantization.config import (
+    QuantizationSpec,
     ResolvedProfile,
     resolve_quantization_profile,
     validate_qat_config,
+    validate_quantized_inference_config,
 )
 from rlinf.quantization.layers.weights import QuantizedWeight
 from rlinf.quantization.registry import get_quantization_model
@@ -104,13 +106,39 @@ def configure_quantized_policy(
     spec = validate_qat_config(cfg)
     if not spec.enabled:
         return None
+    return _configure_quantized_policy(
+        model, cfg["actor"]["model"]["model_type"], spec, stage, device
+    )
+
+
+def configure_quantized_inference(
+    model: nn.Module,
+    model_cfg: Mapping[str, Any],
+    qat: Mapping[str, Any] | None,
+    device: torch.device | str | int,
+) -> QuantizedPolicyRuntime | None:
+    """Pack a loaded model for native inference using the rollout recipe."""
+    spec = validate_quantized_inference_config(model_cfg, qat)
+    if not spec.enabled:
+        return None
+    return _configure_quantized_policy(
+        model, model_cfg["model_type"], spec, "rollout", device
+    )
+
+
+def _configure_quantized_policy(
+    model: nn.Module,
+    model_type: str,
+    spec: QuantizationSpec,
+    stage: Literal["actor", "rollout"],
+    device: torch.device | str | int,
+) -> QuantizedPolicyRuntime:
     if stage not in ("actor", "rollout"):
         raise ValueError(
             f"quantization stage must be actor or rollout, found {stage!r}"
         )
     if getattr(model, "_quantization_runtime", None) is not None:
         raise ValueError("quantization policy is already configured")
-    model_type = cfg["actor"]["model"]["model_type"]
     backend = create_quantization_backend(
         spec.weight.format,
         block_size=spec.activation.block_size,
@@ -135,8 +163,9 @@ def configure_quantized_policy(
         raise RuntimeError(
             "quantization adapter selected layers differ from resolved manifest"
         )
+    current_parameters = dict(model.named_parameters())
     if tuple(model.state_dict()) != keys or any(
-        dict(model.named_parameters()).get(key) is not parameter
+        current_parameters.get(key) is not parameter
         for key, parameter in parameters.items()
     ):
         raise RuntimeError(

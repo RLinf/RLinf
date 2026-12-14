@@ -115,7 +115,9 @@ register() 使用标准库 cache 保证同一进程只注册一次，避免多�
        register()
        main()
 
-两类回调作为同一个条目注册，重复名称或缺少回调都会报错。配置验证器接收 model mapping、CorrectionSpec 和 actor/rollout scope，检查模型支持范围，并返回可比较的采样与预处理配置。actor 和 rollout 的有效配置必须相同；这一步不实例化执行适配器。
+配置验证器接收模型配置、概率修正配置和作用域。训练时，RLinf 分别传入 ``actor.model`` 和 ``rollout.model`` 两个作用域，并比较验证器返回的采样与预处理配置。即使关闭概率修正，训练也会传入 ``CorrectionSpec``\ 。
+
+独立推理使用 ``model`` 作用域，传入 ``correction=None``\ 。此时只需检查模型能否按指定格式推理，跳过训练专属检查并返回空字典。
 
 实现模型操作
 ------------

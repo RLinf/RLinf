@@ -30,7 +30,7 @@ training efficiency becomes the bottleneck.
      - Overlap multi-turn agent rollout with training; two admission limits bound how stale the training data gets.
 
    * - :doc:`Quantization-aware Training <../quantization>`
-     - Configure one INT8/NVFP4 recipe for the actor and native rollout.
+     - Fine-tune OpenPI π₀.₅ on CALVIN and compare QAT with post-training quantization under NVFP4 inference.
 
 .. toctree::
    :hidden:

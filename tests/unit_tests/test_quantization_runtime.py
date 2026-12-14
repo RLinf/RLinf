@@ -272,6 +272,8 @@ def test_qat_presets_select_format_without_changing_training_settings(monkeypatc
         ("actor.fsdp_config.mixed_precision.param_dtype", "fp16", "param_dtype"),
         ("rollout.enable_cuda_graph", True, "enable_cuda_graph"),
         ("algorithm.recompute_logprobs", True, "recompute_logprobs"),
+        ("actor.model.openpi.task", "eval", "openpi.task"),
+        ("rollout.model.openpi.joint_logprob", True, "joint_logprob"),
         ("actor.model.openpi.pytorch_numerics", True, "pytorch_numerics"),
         ("actor.model.openpi.short_memory", True, "short_memory"),
         ("rollout.model.openpi.pytorch_numerics", True, "pytorch_numerics"),
@@ -312,6 +314,31 @@ def test_runtime_enabled_rejects_cpu_before_model_mutation():
     with pytest.raises(ValueError, match="CUDA"):
         configure_quantized_policy(model, _training_config(), "actor", "cpu")
     assert type(model) is nn.Linear
+
+
+@pytest.mark.parametrize("task", ["eval", "rl"])
+def test_inference_runtime_only_requires_model_and_recipe(task):
+    from rlinf.quantization.runtime import configure_quantized_inference
+
+    cfg = _nvfp4_training_config()
+    cfg.qat.correction = {"mode": "importance_sampling"}
+    cfg.actor.model.openpi.task = task
+    cfg.actor.model.openpi.joint_logprob = True
+    cfg.actor.model.openpi.noise_level = 0.0
+    model = nn.Linear(3, 2)
+    with pytest.raises(ValueError, match="CUDA"):
+        configure_quantized_inference(model, cfg.actor.model, cfg.qat, "cpu")
+    assert not hasattr(model, "_quantization_runtime")
+
+
+def test_inference_config_keeps_openpi_execution_checks():
+    from rlinf.quantization.config import validate_quantized_inference_config
+
+    cfg = _training_config()
+    cfg.actor.model.openpi.task = "eval"
+    cfg.actor.model.openpi.torch_compile = True
+    with pytest.raises(ValueError, match="torch_compile=False"):
+        validate_quantized_inference_config(cfg.actor.model, cfg.qat)
 
 
 @pytest.mark.parametrize(
@@ -794,7 +821,10 @@ def test_runtime_cuda_actor_rollout_share_manifest_and_pack_initial_version(
     from test_quantization import _TinyPi05
 
     from rlinf.quantization.layers.weights import QuantizedWeight
-    from rlinf.quantization.runtime import configure_quantized_policy
+    from rlinf.quantization.runtime import (
+        configure_quantized_inference,
+        configure_quantized_policy,
+    )
 
     if quantization_format == "nvfp4":
         if torch.cuda.get_device_capability() not in {
@@ -816,15 +846,21 @@ def test_runtime_cuda_actor_rollout_share_manifest_and_pack_initial_version(
     keys = tuple(actor.state_dict())
     actor_runtime = configure_quantized_policy(actor, cfg, "actor", "cuda")
     rollout_runtime = configure_quantized_policy(rollout, cfg, "rollout", "cuda")
+    inference = _TinyPi05().to(device="cuda", dtype=torch.bfloat16)
+    inference.load_state_dict(rollout.state_dict())
+    inference_runtime = configure_quantized_inference(
+        inference, cfg.actor.model, cfg.qat, "cuda"
+    )
     assert actor_runtime.profile == rollout_runtime.profile
+    assert inference_runtime.profile == rollout_runtime.profile
     assert actor_runtime.profile_hash == rollout_runtime.profile_hash
     assert actor_runtime.profile.target_manifest
     assert actor_runtime.profile.spec.weight.format == quantization_format
     for model, parameters in zip((actor, rollout), masters):
         assert tuple(model.state_dict()) == keys
+        current_parameters = dict(model.named_parameters())
         assert all(
-            dict(model.named_parameters())[key] is value
-            for key, value in parameters.items()
+            current_parameters[key] is value for key, value in parameters.items()
         )
         assert model.action_out_proj.backend.quantization_format == quantization_format
     weights = [
@@ -833,16 +869,101 @@ def test_runtime_cuda_actor_rollout_share_manifest_and_pack_initial_version(
     assert all(weight.is_loaded for weight in weights)
     assert rollout_runtime.version == 0
     assert actor_runtime.version == rollout_runtime.version == 0
-    before = rollout.action_out_proj(
-        torch.ones((2, 4), device="cuda", dtype=torch.bfloat16)
+    inputs = torch.ones((2, 4), device="cuda", dtype=torch.bfloat16)
+    before = rollout.action_out_proj(inputs)
+    torch.testing.assert_close(
+        inference.action_out_proj(inputs), before, rtol=0, atol=0
     )
     with torch.no_grad():
         rollout.action_out_proj.weight.mul_(2)
     rollout_runtime.invalidate()
     rollout_runtime.load_weights(1)
-    after = rollout.action_out_proj(
-        torch.ones((2, 4), device="cuda", dtype=torch.bfloat16)
-    )
+    after = rollout.action_out_proj(inputs)
     assert not torch.equal(before, after)
     assert all(weight.is_loaded for weight in weights)
     assert rollout_runtime.version == 1
+
+
+@pytest.mark.parametrize(
+    "precision,checkpoint,targets",
+    [
+        ("bf16", "rl/model.safetensors", []),
+        ("int8", "sft", ["img.*"]),
+        ("nvfp4", "sft", []),
+        ("nvfp4", "global_step_200", ["action_in_proj", "action_out_proj"]),
+    ],
+)
+def test_calvin_eval_config(tmp_path, precision, checkpoint, targets):
+    from rlinf.quantization.config import validate_quantized_inference_config
+    from toolkits.standalone_eval_scripts.openpi.calvin_eval import (
+        _build_rlinf_config,
+        _parse_args,
+    )
+
+    norm = tmp_path / "sft/InternRobotics/InternData-Calvin_ABC/norm_stats.json"
+    norm.parent.mkdir(parents=True)
+    norm.touch()
+    weights = tmp_path / checkpoint
+    weight_file = weights
+    if checkpoint == "sft":
+        weight_file = weights / "model.safetensors"
+    elif checkpoint == "global_step_200":
+        weight_file = weights / "actor/model_state_dict/full_weights.pt"
+    weight_file.parent.mkdir(parents=True, exist_ok=True)
+    weight_file.touch()
+    argv = [
+        "--config_name=pi05_calvin",
+        f"--pretrained_path={weights}",
+        f"--inference_precision={precision}",
+    ]
+    if checkpoint != "sft":
+        argv.extend(["--norm_stats_path", str(norm)])
+    if targets:
+        argv.extend(["--quantization_targets", *targets])
+
+    model, recipe = _build_rlinf_config(_parse_args(argv))
+    assert model.model_path == str(weights)
+    assert model.openpi_data.norm_stats_path == str(norm)
+    if precision == "bf16":
+        assert recipe is None
+    else:
+        spec = validate_quantized_inference_config(model, recipe)
+        assert spec.weight.format == spec.activation.format == precision
+        assert spec.targets == tuple(targets or ["*"])
+
+
+def test_calvin_eval_rejects_ignored_options(capsys):
+    from toolkits.standalone_eval_scripts.openpi.calvin_eval import _parse_args
+
+    assert _parse_args([]).inference_precision is None
+    with pytest.raises(SystemExit):
+        _parse_args(["--norm_stats_path", "norm_stats.json"])
+    assert "--norm_stats_path requires --inference_precision" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        _parse_args(
+            ["--inference_precision", "bf16", "--quantization_targets", "img.*"]
+        )
+    assert "--quantization_targets requires" in capsys.readouterr().err
+
+
+def test_calvin_eval_checks_paths_before_opening_log(tmp_path):
+    from toolkits.standalone_eval_scripts.openpi.calvin_eval import _parse_args, main
+
+    log = tmp_path / "calvin_qat.log"
+    log.write_text("previous result")
+    norm = tmp_path / "norm_stats.json"
+    norm.touch()
+    (tmp_path / "global_step_200").mkdir()
+    args = _parse_args(
+        [
+            "--config_name=pi05_calvin",
+            f"--pretrained_path={tmp_path / 'global_step_200'}",
+            "--inference_precision=nvfp4",
+            f"--norm_stats_path={norm}",
+            f"--log_dir={tmp_path}",
+            "--exp_name=calvin_qat",
+        ]
+    )
+    with pytest.raises(FileNotFoundError, match="global_step_200"):
+        main(args)
+    assert log.read_text() == "previous result"

@@ -12,17 +12,99 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import argparse
 import collections
 import pathlib
 
-import imageio
 import numpy as np
-import tqdm
-from calvin_agent.evaluation.utils import get_env_state_for_initial_condition
-from calvin_env.envs.play_table_env import get_env
+from omegaconf import DictConfig, OmegaConf
 
-from rlinf.envs.sim.calvin import ENV_CFG_DIR, _get_calvin_tasks_and_reward
 from toolkits.standalone_eval_scripts.openpi import setup_logger, setup_policy
+
+
+def _build_rlinf_config(
+    args: argparse.Namespace,
+) -> tuple[DictConfig, DictConfig | None]:
+    """Resolve the floating-point checkpoint, normalization and optional recipe."""
+    from rlinf.models.embodiment.openpi.checkpoint import (
+        resolve_full_weights,
+        resolve_model_safetensors,
+    )
+
+    checkpoint = pathlib.Path(args.pretrained_path).expanduser()
+    if not (resolve_model_safetensors(checkpoint) or resolve_full_weights(checkpoint)):
+        raise FileNotFoundError(f"No OpenPI checkpoint weights found at {checkpoint}")
+    assets_dir = checkpoint.parent if checkpoint.is_file() else checkpoint
+    norm_stats = (
+        pathlib.Path(args.norm_stats_path).expanduser()
+        if args.norm_stats_path is not None
+        else assets_dir / "InternRobotics/InternData-Calvin_ABC/norm_stats.json"
+    )
+    if norm_stats.name != "norm_stats.json" or not norm_stats.is_file():
+        raise FileNotFoundError(
+            f"Expected a CALVIN norm_stats.json file, got {norm_stats}. "
+            "Pass --norm_stats_path."
+        )
+
+    config_dir = (
+        pathlib.Path(__file__).resolve().parents[3] / "examples/embodiment/config"
+    )
+    model_cfg = OmegaConf.load(config_dir / "model/pi0_5.yaml")
+    model_cfg.model_path = str(checkpoint)
+    model_cfg.num_action_chunks = args.action_chunk
+    model_cfg.num_steps = args.num_steps
+    model_cfg.openpi.config_name = args.config_name
+    model_cfg.openpi.torch_compile = False
+    model_cfg.openpi_data = {"norm_stats_path": str(norm_stats)}
+
+    if args.inference_precision == "bf16":
+        return model_cfg, None
+    recipe = OmegaConf.load(config_dir / "qat" / f"{args.inference_precision}.yaml")
+    if args.quantization_targets:
+        recipe.targets = args.quantization_targets
+    return model_cfg, recipe
+
+
+def _setup_rlinf_inference(model_cfg, recipe, logger):
+    import torch
+
+    from rlinf.models.embodiment.openpi import get_model
+    from rlinf.quantization.runtime import configure_quantized_inference
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = get_model(model_cfg).to(device).eval()
+    logger.info(
+        "RLinf inference: %s, normalization: %s",
+        recipe.weight.format if recipe is not None else "bf16",
+        model_cfg.openpi_data.norm_stats_path,
+    )
+    if recipe is not None:
+        runtime = configure_quantized_inference(model, model_cfg, recipe, device)
+        logger.info(
+            "Quantized %d projection targets matching %s",
+            len(runtime.profile.targets),
+            recipe.targets,
+        )
+
+    def infer(element):
+        env_obs = {
+            "main_images": torch.from_numpy(
+                np.ascontiguousarray(element["observation/image"], dtype=np.uint8)
+            ).unsqueeze(0),
+            "wrist_images": torch.from_numpy(
+                np.ascontiguousarray(element["observation/wrist_image"], dtype=np.uint8)
+            ).unsqueeze(0),
+            "states": torch.as_tensor(
+                element["observation/state"], dtype=torch.float32
+            ).unsqueeze(0),
+            "task_descriptions": [element["prompt"]],
+        }
+        actions, _ = model.predict_action_batch(
+            env_obs, mode="eval", compute_values=False
+        )
+        return {"actions": actions[0].cpu().numpy()}
+
+    return infer
 
 
 # print performance
@@ -44,8 +126,16 @@ def _calvin_print_performance(logger, episode_solved_subtasks, per_subtask_succe
     logger.info("#####################################################")
 
 
-# main function
 def main(args):
+    rlinf_config = _build_rlinf_config(args) if args.inference_precision else None
+
+    import imageio
+    import tqdm
+    from calvin_agent.evaluation.utils import get_env_state_for_initial_condition
+    from calvin_env.envs.play_table_env import get_env
+
+    from rlinf.envs.sim.calvin import ENV_CFG_DIR, _get_calvin_tasks_and_reward
+
     # Setup logging
     logger = setup_logger(args.exp_name, args.log_dir)
     # env setup
@@ -55,7 +145,11 @@ def main(args):
     )
     # policy setup
     logger.info("policy setup start")
-    policy = setup_policy(args)
+    if rlinf_config is None:
+        infer = setup_policy(args).infer
+    else:
+        model_cfg, recipe = rlinf_config
+        infer = _setup_rlinf_inference(model_cfg, recipe, logger)
     logger.info("policy setup done")
     # Start evaluation
     episode_solved_subtasks = []
@@ -94,7 +188,7 @@ def main(args):
                         "observation/state_gripper": state_gripper,
                         "prompt": str(task_instructions[subtask][0]),
                     }
-                    action_chunk_result = policy.infer(element)["actions"]
+                    action_chunk_result = infer(element)["actions"]
                     assert len(action_chunk_result) >= args.action_chunk, (
                         f"We want to replan every {args.action_chunk} steps, but policy only predicts {len(action_chunk_result)} steps."
                     )
@@ -156,9 +250,7 @@ def main(args):
         logger.info(f"results/avg_success__{key}: {np.mean(per_subtask_success[key])}")
 
 
-if __name__ == "__main__":
-    import argparse
-
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--log_dir",
@@ -182,7 +274,23 @@ if __name__ == "__main__":
         "--pretrained_path",
         type=str,
         default=None,
-        help="Path to the pretrained model weights file. If None, uses the default pretrained model",
+        help="Path to pretrained weights. The RLinf backend also accepts a checkpoint directory.",
+    )
+    parser.add_argument(
+        "--inference_precision",
+        choices=("bf16", "int8", "nvfp4"),
+        help="Use the RLinf Pi0.5 backend at this precision. Omit for the original OpenPI backend.",
+    )
+    parser.add_argument(
+        "--norm_stats_path",
+        help="Path to the CALVIN norm_stats.json for the RLinf backend.",
+    )
+    parser.add_argument(
+        "--quantization_targets",
+        nargs="+",
+        metavar="PATTERN",
+        help="Projection patterns matching training qat.targets. "
+        "Defaults to the INT8 or NVFP4 recipe. Quote globs such as 'img.*'.",
     )
     parser.add_argument(
         "--num_trials",
@@ -220,5 +328,21 @@ if __name__ == "__main__":
         default=10,
         help="Video temporal subsampling rate. Saves every Nth frame to the video to reduce file size",
     )
-    args = parser.parse_args()
-    main(args)
+    args = parser.parse_args(argv)
+    if args.norm_stats_path is not None and args.inference_precision is None:
+        parser.error("--norm_stats_path requires --inference_precision")
+    if args.quantization_targets and args.inference_precision not in ("int8", "nvfp4"):
+        parser.error(
+            "--quantization_targets requires --inference_precision int8 or nvfp4"
+        )
+    if args.inference_precision and (
+        args.config_name != "pi05_calvin" or not args.pretrained_path
+    ):
+        parser.error(
+            "--inference_precision requires --config_name pi05_calvin and --pretrained_path"
+        )
+    return args
+
+
+if __name__ == "__main__":
+    main(_parse_args())

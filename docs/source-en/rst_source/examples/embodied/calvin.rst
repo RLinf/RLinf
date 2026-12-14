@@ -21,6 +21,9 @@ Overview
 
 Fine-tune an OpenPI policy on CALVIN and evaluate long-horizon subtask completion.
 
+For quantization-aware training and standalone NVFP4 evaluation with OpenPI
+π₀.₅, follow the :doc:`CALVIN QAT guide <../../guides/quantization>`.
+
 .. grid:: 2 4 4 4
    :gutter: 2
 
@@ -86,6 +89,8 @@ Observation and Action
    RLinf patches the CALVIN scene A, B, and C YAML files to correct settings from
    the upstream repository. See the upstream
    `CALVIN issue <https://github.com/mees/calvin/issues/41>`__ for context.
+
+.. _calvin-installation:
 
 Installation
 ------------
