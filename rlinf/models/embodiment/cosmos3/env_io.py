@@ -33,11 +33,13 @@ from rlinf.models.embodiment.cosmos3.transforms import (
 class Cosmos3EnvIO:
     """Handle native rollout I/O and provide the policy's LIBERO action normalizer."""
 
+    _action_normalizer = None
+
     def _get_action_normalizer(self):
         """Resolve the shared, unclamped LIBERO rot6d training/inference stats."""
         from cosmos_framework.data.generator.action.utils import action_processing
 
-        cfg = self._rollout_config
+        cfg = self.model_cfg
         if self._action_normalizer is None:
             default_stats = (
                 Path(action_processing.__file__).parents[1]
@@ -77,7 +79,7 @@ class Cosmos3EnvIO:
         if isinstance(tasks, str):
             tasks = [tasks] * batch_size
 
-        cfg = self._rollout_config
+        cfg = self.model_cfg
         action_model_mode = cfg.get("action_model_mode", "wam")
         horizon = int(cfg.get("num_frames", 17)) - 1
         image_size = int(cfg.get("image_size", 256))
@@ -194,7 +196,7 @@ class Cosmos3EnvIO:
             convert_rotation,
         )
 
-        cfg = self._rollout_config
+        cfg = self.model_cfg
         normalizer = self._get_action_normalizer()
         batch, forward_inputs = self._prepare_rollout_batch(env_obs)
         batch_size = len(batch["action"])

@@ -13,68 +13,74 @@
 
       在单卡上基于 `ManiSkill3 <https://github.com/haosulab/ManiSkill>`__ 内置 ``PickCube-v1`` 任务运行 PPO 训练（约需 4 GB 显存，无需额外下载权重或资产）。
 
-      1. 克隆仓库并安装 ManiSkill3 虚拟环境：
+      1. 克隆仓库、安装 ``rlinf`` CLI 并创建 ManiSkill3 虚拟环境：
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env maniskill_libero
-         source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env maniskill_libero
 
-      2. 启动训练：
+      2. 启动训练（``rlinf`` 自动识别 ``.venv`` 并加载环境变量）：
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp
+         rlinf train maniskill_ppo_mlp
 
    .. tab-item:: Agent 与 LLM（GRPO）
       :sync: agentic
 
       在单卡上使用 SGLang + Megatron 对 ``DeepSeek-R1-Distill-Qwen-1.5B`` 运行数学推理 GRPO 训练（配置 ``examples/reasoning/config/math/qwen2.5-1.5b-single-gpu.yaml``）。
 
-      1. 克隆仓库并安装 Agent 与 LLM 虚拟环境：
+      1. 克隆仓库、安装 ``rlinf`` CLI 并创建 Agent 与 LLM 虚拟环境：
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic --engine sglang
-         source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install agentic --engine sglang
 
       2. 下载模型与数据集，然后启动训练：
 
       .. code-block:: bash
 
+         source .venv/bin/activate   # 激活 .venv，使 hf 命令可用
          hf download deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B --local-dir ./DeepSeek-R1-Distill-Qwen-1.5B
          hf download --repo-type dataset inclusionAI/AReaL-boba-Data --local-dir ./AReaL-boba-Data
-         bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-single-gpu \
+         rlinf train qwen2.5-1.5b-single-gpu \
            rollout.model.model_path=./DeepSeek-R1-Distill-Qwen-1.5B \
            actor.tokenizer.tokenizer_model=./DeepSeek-R1-Distill-Qwen-1.5B \
            data.train_data_paths='["./AReaL-boba-Data/AReaL-boba-106k.jsonl"]' \
            data.val_data_paths='["./AReaL-boba-Data/AReaL-boba-106k.jsonl"]'
 
-如需使用预构建 Docker 镜像、国内镜像加速（``--use-mirror`` 与 ``HF_ENDPOINT``）、其他模型/仿真器组合或查看多卡硬件要求，见 :doc:`安装与硬件参考 <installation>`。命令行中的配置名对应 ``examples/embodiment/config/`` 或 ``examples/reasoning/config/math/`` 下的同名 YAML 文件，完整配置目录见 :doc:`../reference/configuration`。
+如需使用预构建 Docker 镜像、国内镜像加速（``--use-mirror`` 与 ``HF_ENDPOINT``）、其他模型/仿真器组合或查看多卡硬件要求，见 :doc:`安装与硬件参考 <installation>`。运行 ``rlinf list`` 可浏览配方，``rlinf show <recipe>`` 可查看配置详情，完整命令与 YAML 说明见 :doc:`../reference/cli` 与 :doc:`../reference/configuration`。
 
 .. dropdown:: 常用操作与参数覆盖（可选）
 
    .. code-block:: bash
 
+      # 检查 Python、GPU、渲染库、Ray 与 Hugging Face 环境
+      rlinf doctor
+
+      # 在不启动 Ray 的情况下校验配方与 Hydra 覆盖参数
+      rlinf train maniskill_ppo_mlp --check
+
       # 从已保存的 checkpoint 目录断点续训
-      bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp \
+      rlinf train maniskill_ppo_mlp \
         runner.resume_dir=./logs/<run>/checkpoints/global_step_50
 
       # 限定到 0 号 GPU 运行
-      bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp \
-        cluster.component_placement.actor,rollout,env=0
+      rlinf train maniskill_ppo_mlp --placement 0
 
-      # 清理残留的本地 Ray 会话（共享机器上先用 ray status 确认无他人任务）
-      ray stop
+      # 清理残留的本地 Ray 会话（先激活 .venv；共享机器上先用 ray status 确认无他人任务）
+      source .venv/bin/activate && ray stop
 
 结果与常见问题
 --------------
 
 日志、TensorBoard 事件与 checkpoint 保存在配置指定的输出目录下（具身默认 ``logs/<时间戳>-<配置名>/``，推理默认 ``../results/grpo-1.5b/``）。
 
-启动 ``tensorboard --host 0.0.0.0 --logdir ./logs`` 查看曲线：具身任务重点关注 ``rollout/env_info/return`` 与 ``rollout/env_info/success_once``，Agent / LLM 任务重点关注 ``rollout/rewards`` 与响应长度。
+激活虚拟环境（``rlinf use .venv`` 或 ``source .venv/bin/activate``）后启动 ``tensorboard --host 0.0.0.0 --logdir ./logs`` 查看曲线：具身任务重点关注 ``rollout/env_info/return`` 与 ``rollout/env_info/success_once``，Agent / LLM 任务重点关注 ``rollout/rewards`` 与响应长度。
 
 具身训练每步会在终端输出指标表，完整运行数百轮后 ``success_once`` 会升至 ``0.90`` 以上：
 

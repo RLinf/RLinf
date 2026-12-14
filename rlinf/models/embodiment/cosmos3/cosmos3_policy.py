@@ -12,126 +12,58 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Cosmos3 action-policy wrapper for RLinf SFT and native rollout."""
+"""Environment input/output adapter for the Cosmos3 action model."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from functools import partial
-from typing import Any
-
 import torch
-import torch.nn as nn
 
-from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
-from rlinf.models.embodiment.cosmos3.env_io import Cosmos3EnvIO
-from rlinf.utils.logging import get_logger
+from rlinf.models.embodiment.cosmos3.action_codec import (
+    Cosmos3ActionCodec,
+    decode_prompts,
+    encode_prompts,
+)
 
-logger = get_logger()
+__all__ = ["Cosmos3Policy", "decode_prompts", "encode_prompts"]
 
 
-class Cosmos3Policy(Cosmos3EnvIO, nn.Module, BasePolicy):
-    """RLinf adapter around a cosmos ``OmniMoTModel``."""
+class Cosmos3Policy:
+    """Translate RLinf environment observations and native model actions."""
 
-    _no_split_modules: list[str] = [
-        "MoTDecoderLayer",
-        "PackedAttentionMoT",
-        "Cosmos3VFMNetwork",
-    ]
-    # cosmos DomainAwareLinear reads its embedding weights directly (grouped_mm).
-    _fsdp_wrap_embeddings: bool = False
+    def _codec(self) -> Cosmos3ActionCodec:
+        if not hasattr(self, "_action_codec"):
+            self._action_codec = Cosmos3ActionCodec(self.model_cfg)
+        return self._action_codec
 
-    def __init__(
-        self,
-        model: nn.Module,
-        *,
-        lr_multipliers: dict[str, float] | None = None,
-        ema_enabled: bool = True,
-        rollout_config: Mapping[str, Any] | None = None,
-    ):
-        super().__init__()
-        self.omni = model
-        self.lr_multipliers: dict[str, float] = dict(lr_multipliers or {})
-        self._ema_enabled = bool(ema_enabled and model.config.ema.enabled)
-        if not self._ema_enabled:
-            self.register_load_state_dict_pre_hook(self._exclude_ema_weights)
-        self._global_step: int = 0
-        self._rollout_config = dict(rollout_config or {})
-        self._action_normalizer = None
-        self._vae_patch_applied = False
+    def _observations(self, env_obs: dict) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._codec().encode_observations(env_obs)
 
-    @staticmethod
-    def _exclude_ema_weights(_module, state_dict, prefix, *_args) -> None:
-        """Allow a training checkpoint to initialize a policy built without EMA."""
-        ema_prefix = prefix + "omni.net_ema."
-        ema_keys = [key for key in state_dict if key.startswith(ema_prefix)]
-        for key in ema_keys:
-            del state_dict[key]
-        if ema_keys:
-            logger.info("Cosmos3: excluded %d EMA checkpoint keys", len(ema_keys))
+    def _env_actions(self, action_list: list[torch.Tensor]) -> torch.Tensor:
+        import numpy as np
 
-    @property
-    def device(self) -> torch.device:
-        return next(self.omni.parameters()).device
-
-    def set_global_step(self, step: int, *, update_ema: bool = True) -> None:
-        """Track optimizer steps; restoration and rollout versions can skip EMA."""
-        step = int(step)
-        if update_ema and self._ema_enabled and step == self._global_step + 1:
-            self._update_ema(self._global_step)
-        self._global_step = step
+        codec = self._codec()
+        chunks = [
+            codec.action_to_env(a.detach().float().cpu().numpy()) for a in action_list
+        ]
+        return torch.from_numpy(np.stack(chunks)).float().contiguous()
 
     @torch.no_grad()
-    def _update_ema(self, iteration: int) -> None:
-        model = self.omni
-        model.net_ema_worker.update_average(
-            model.net, model.net_ema, beta=model.ema_beta(iteration)
-        )
-
-    def forward(self, forward_type: ForwardType = ForwardType.DEFAULT, **kwargs):
-        if forward_type == ForwardType.SFT:
-            return self.sft_forward(**kwargs)
-        raise NotImplementedError(
-            f"Cosmos3Policy supports ForwardType.SFT only, got {forward_type}."
-        )
-
-    def sft_forward(self, data: Mapping[str, Any], **kwargs) -> dict[str, torch.Tensor]:
-        """Compute the native SFT loss for one batch."""
-        torch.compiler.cudagraph_mark_step_begin()
-
-        from cosmos_framework.utils.misc import to as _cosmos_to
-
-        # Native packing reads these fields as Python integers and token lists.
-        data = {
-            key: value
-            if key in {"text_token_ids", "image_size"}
-            else _cosmos_to(value, self.device)
-            for key, value in data.items()
-        }
-
-        if not self._vae_patch_applied:
-            self._vae_patch_applied = True
-            _orig_fn = type(self.omni)._encode_vision_item
-
-            def _patched(omni_self, state, *args, **kwargs):
-                if state.device != self.device:
-                    state = state.to(self.device)
-                return _orig_fn(omni_self, state, *args, **kwargs)
-
-            self.omni._encode_vision_item = partial(_patched, self.omni)
-        output_batch, loss = self.omni.training_step(data, self._global_step)
-
-        result: dict[str, Any] = {"loss": loss}
-        for key, value in output_batch.items():
-            if key != "loss" and torch.is_tensor(value) and value.numel() == 1:
-                result[key] = value.detach()
-        return result
-
-    def gradient_checkpointing_enable(self, **kwargs) -> None:
-        return None
-
-    def default_forward(self, **kwargs):
-        raise NotImplementedError(
-            "Cosmos3Policy.default_forward is not implemented; native rollout "
-            "uses predict_action_batch()."
-        )
+    def predict_action_batch(self, env_obs: dict, mode: str = "eval", **kwargs):
+        """Adapt observations, sample actions, and return environment chunks."""
+        del kwargs
+        images, prompts = self._observations(env_obs)
+        n = images.shape[0]
+        if mode == "eval":
+            action_list = self.generate_eval_actions(images, prompts)
+            actions = self._env_actions(action_list)
+            flat = actions.reshape(n, -1)
+            return actions, {
+                "prev_logprobs": torch.zeros_like(flat),
+                "prev_values": torch.zeros((n, 1), dtype=torch.float32),
+                "forward_inputs": {"action": flat},
+            }
+        elif mode == "train":
+            action_list, replay = self.sample_train_actions(images, prompts)
+            return self._env_actions(action_list), replay
+        else:
+            raise ValueError(f"Unsupported Cosmos3 rollout mode: {mode}")

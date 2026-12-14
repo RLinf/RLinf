@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Optional
+
 import torch
 from megatron.core import parallel_state
 from megatron.training.training import unwrap_model
@@ -35,7 +37,12 @@ from rlinf.utils.distributed import (
     normalize_from_stats,
 )
 from rlinf.utils.placement import ModelParallelComponentPlacement
-from rlinf.utils.utils import clear_memory, configure_batch_sizes, cpu_dict
+from rlinf.utils.utils import (
+    MicrobatchLossContext,
+    clear_memory,
+    configure_batch_sizes,
+    cpu_dict,
+)
 from rlinf.workers.critic.megatron_critic_worker import MegatronCritic
 from rlinf.workers.megatron_worker import DynamicMegatronBatchMixin
 
@@ -64,7 +71,7 @@ class MAMegatronCritic(DynamicMegatronBatchMixin, MegatronCritic):
         """MAMegatronCritic gathers the full step batch instead of streaming chunks."""
         return False
 
-    def get_forward_step_func(self):
+    def get_forward_step_func(self, loss_ctx: Optional[MicrobatchLossContext] = None):
         """Align full-sequence state values with generated action tokens."""
 
         def forward_output_and_loss_func(dataloader_iter, model):
@@ -112,21 +119,13 @@ class MAMegatronCritic(DynamicMegatronBatchMixin, MegatronCritic):
                 return output, id_func
 
             def loss_func(output):
-                return self._compute_value_loss(output, batch, batch["response_mask"])
+                return self._compute_value_loss(
+                    output, batch, batch["response_mask"], loss_ctx=loss_ctx
+                )
 
             return output, loss_func
 
         return forward_output_and_loss_func
-
-    def _setup_valid_token_scale(self, batch: DynamicActorBatch) -> None:
-        self.global_valid_token = torch.tensor(
-            sum(int(row.sum()) for row in batch["response_mask"]),
-            device=self.torch_device_type,
-            dtype=torch.float32,
-        )
-        torch.distributed.all_reduce(
-            self.global_valid_token, group=parallel_state.get_data_parallel_group()
-        )
 
     def _compute_rollout_metrics(self, batch: DynamicActorBatch):
         group = self.get_rollout_metrics_group(batch)
@@ -216,8 +215,6 @@ class MAMegatronCritic(DynamicMegatronBatchMixin, MegatronCritic):
         training_metrics_list = []
         with self.worker_timer("run_training"):
             for global_batch in global_batches:
-                if self.cfg.algorithm.use_valid_token_scale:
-                    self._setup_valid_token_scale(global_batch)
                 assert len(global_batch["input_ids"]) > 0, (
                     "Dynamic DP load balancing must produce nonempty critic minibatches."
                 )

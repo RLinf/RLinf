@@ -24,6 +24,7 @@ from .async_work import (
 )
 from .collective import Collective
 from .collective_group import CollectiveGroup, CollectiveGroupOptions
+from .multi_channel_pg import MCProcessGroupError
 
 __all__ = [
     "AsyncWork",
@@ -36,5 +37,6 @@ __all__ = [
     "CollectiveGroup",
     "Collective",
     "CollectiveGroupOptions",
+    "MCProcessGroupError",
     "PeerCommunicationError",
 ]

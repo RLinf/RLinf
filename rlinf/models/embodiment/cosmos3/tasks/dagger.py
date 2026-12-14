@@ -31,7 +31,8 @@ import torch
 from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
 from rlinf.data.datasets.dagger.in_memory_store import InMemoryArrowStore
 from rlinf.models.embodiment.base_policy import ForwardType
-from rlinf.models.embodiment.cosmos3.cosmos3_policy import Cosmos3Policy
+from rlinf.models.embodiment.cosmos3.cosmos3_action_model import Cosmos3ActionModel
+from rlinf.models.embodiment.cosmos3.env_io import Cosmos3EnvIO
 from rlinf.models.embodiment.cosmos3.transforms import (
     CONCAT_VIEW_DESCRIPTION,
     as_uint8_bhwc,
@@ -43,7 +44,7 @@ from rlinf.utils.nested_dict_process import put_tensor_device
 logger = get_logger()
 
 
-class Cosmos3DAgger(Cosmos3Policy):
+class Cosmos3DAgger(Cosmos3EnvIO, Cosmos3ActionModel):
     """Train the native Cosmos3 policy on expert-labeled LeRobot windows."""
 
     def forward(
@@ -53,7 +54,7 @@ class Cosmos3DAgger(Cosmos3Policy):
 
     def build_dagger_dataset(self, **kwargs: Any) -> Cosmos3RollingLeRobotDataset:
         """Sample full action and video windows for the joint objective."""
-        joint = self._rollout_config.get("sft_objective") == "joint"
+        joint = self.model_cfg.get("sft_objective") == "joint"
         window_size = kwargs.get("window_size")
         return Cosmos3RollingLeRobotDataset(
             **kwargs,
@@ -93,7 +94,10 @@ class Cosmos3DAgger(Cosmos3Policy):
 
     def on_dagger_optimizer_step(self, step: int, *, restored: bool = False) -> None:
         """Restore the optimizer clock or update EMA after a successful step."""
-        super().set_global_step(step, update_ema=not restored)
+        if restored:
+            self._global_step = int(step)
+        else:
+            super().set_global_step(step)
 
     def prepare_lerobot_sft_batch(self, batch: Mapping[str, Any]) -> dict[str, Any]:
         """Pack LeRobot expert actions and cameras for native Cosmos3 supervision."""
@@ -170,7 +174,7 @@ class Cosmos3DAgger(Cosmos3Policy):
             get_vision_data_resolution,
         )
 
-        cfg = self._rollout_config
+        cfg = self.model_cfg
         device = self.device
         horizon = int(cfg.get("num_frames", 17)) - 1
         image_size = int(cfg.get("image_size", 256))

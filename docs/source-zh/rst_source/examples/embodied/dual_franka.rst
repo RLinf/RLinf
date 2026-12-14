@@ -54,15 +54,17 @@
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          export LIBFRANKA_VERSION=0.19.0
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       **训练节点**\ （远端 GPU 服务器）：安装 OpenPI 依赖用于 SFT。
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **在** ``node 0`` **完成硬件自检**\ （启动 Ray 前）：为脚踏授予读写权限（将 ``event12`` 替换为实际设备编号），核对相机 USB-3 速率（``lsusb -t`` 应显示 ``5000M``，``480M`` 说明降级为 USB 2），并确认 GELLO 持续输出平滑关节值。
 
@@ -106,8 +108,8 @@
 
       .. code-block:: bash
 
-         bash examples/embodiment/collect_data.sh \
-             realworld_collect_data_gello_joint_dual_franka 2>&1 | tee logs/collect.log
+         rlinf collect realworld_collect_data_gello_joint_dual_franka \
+           2>&1 | tee logs/collect.log
 
       在 ``node 0`` 另开终端运行 ``python -m toolkits.realworld_check.collect_monitor logs/collect.log`` 监控进度。脚踏按键：``a`` 开始录制（录制中再按中止并丢弃当前缓存），``b`` 递增 ``segment_id`` 标记子任务边界，``c`` 标记成功并写入 LeRobot shard。需要续采时，设置 ``data_collection.resume: true`` 并保持相同的 ``data_collection.save_dir`` 即可追加新的 ``id_*`` shard。
 
@@ -145,7 +147,7 @@
          cp "./assets/pi05_dualfranka_tcp_rot6d/$SFT_REPO_ID/norm_stats.json" \
             "$PI05_BASE_CKPT/$SFT_REPO_ID/norm_stats.json"      # 若自定义了 assets 目录请按实际调整
 
-         bash examples/sft/run_vla_sft.sh realworld_sft_openpi_dual_franka_tcp_rot6d
+         rlinf train realworld_sft_openpi_dual_franka_tcp_rot6d
 
       Checkpoint 保存在 ``<log_path>/checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``。
 
@@ -175,7 +177,7 @@
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh realworld_eval_dual_franka
+         rlinf eval realworld_eval_dual_franka
 
       部署阶段脚踏按键：``a`` 从 idle 状态启动 policy，``b`` 标记失败并复位，``c`` 标记成功并复位。每次复位后 wrapper 会等待再次按下 ``a``，方便重新布置场景。
 
