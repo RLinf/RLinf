@@ -7285,8 +7285,7 @@ class TestMultimodalSessionServer:
                 sid, {"kept_lens": {0: 1, 1: 1}, "is_end": {0: False, 1: True}}
             )
             assert closed.status_code == 200
-            assert entry.media_store_bytes == 0
-            assert entry.retained_history_bytes == 0
+            assert entry.multimodal_storage_bytes() == (0, 0)
             assert entry.get_media(dig_a).status_code == 404
             assert entry.get_media(dig_c).status_code == 404
 
@@ -7372,9 +7371,10 @@ class TestMultimodalSessionServer:
                 await entry.generate(sid, {"input_ids": [7, 8], "image_data": [b64_a]})
             ).status_code == 400
 
-            # Multimodal PayloadPart omits unexpanded delta input_ids (read side uses delta_text).
+            # TITO PayloadPart preserves caller-supplied delta input_ids for read-side
+            # identity verification (and direct consumption on image-free turns).
             assert [p.delta_text for p in emitted_parts] == ["SYS+U0", "+U1", "+U2"]
-            assert [p.input_ids for p in emitted_parts] == [[], [], []]
+            assert [p.input_ids for p in emitted_parts] == [[1, 2, 3], [4, 5], []]
 
         asyncio.run(_run())
 
@@ -7517,7 +7517,7 @@ class TestMultimodalSessionServer:
                 sid, {"text": "U0", "image_data": [b64_a]}
             )
             assert over.status_code == 503
-            assert capped_entry.media_store_bytes == 0
+            assert capped_entry.multimodal_storage_bytes()[1] == 0
 
             # Lightweight validation rejects URLs / empty strings when use_media_urls=False.
             no_url_entry, _ = self._make_entry(
@@ -7608,7 +7608,7 @@ class TestMultimodalSessionServer:
             resp = await task
             assert resp.status_code == 410
             # Released once the inflight handler exits.
-            assert entry.media_store_bytes == 0
+            assert entry.multimodal_storage_bytes()[1] == 0
             assert entry.get_media(dig_a).status_code == 404
 
         asyncio.run(_run_void())
@@ -7936,6 +7936,296 @@ class TestMultimodalSessionServer:
         assert mixed_res.multi_modal_inputs[0] is None
         assert mixed_res.multi_modal_inputs[1]["pixel_values"].shape == (1, 3)
 
+    def test_assemble_multimodal_turn0_no_duplicate_bos(self):
+        """Turn 0 passes add_special_tokens=False so BOS-adding tokenizers do not
+        prepend a duplicate BOS token to already-rendered chat-template text."""
+        seen_add_special: list[bool] = []
+
+        class _BosPrependingProcessor:
+            def __call__(
+                self,
+                *,
+                text,
+                images=None,
+                return_tensors="pt",
+                padding=True,
+                add_special_tokens=True,
+            ):
+                del return_tensors, padding
+                seen_add_special.append(add_special_tokens)
+                toks = [ord(ch) for ch in text[0]]
+                if add_special_tokens:
+                    toks = [999, *toks]
+                out = {"input_ids": torch.tensor([toks], dtype=torch.long)}
+                if images:
+                    out["pixel_values"] = torch.ones(
+                        (len(images), 3), dtype=torch.float32
+                    )
+                    out["image_grid_thw"] = torch.tensor(
+                        [[1, 2, 2]] * len(images), dtype=torch.long
+                    )
+                return out
+
+        img0 = _mm_real_png_b64((10, 20, 30))
+        turn0 = PayloadPart(
+            group_id=10,
+            traj_index=0,
+            turn_index=0,
+            input_ids=[],
+            output_ids=[201],
+            logprobs=[-0.2],
+            version_start=1,
+            weight_version=1,
+            finish_reason={"type": "stop"},
+            delta_text="<bos>AB",
+            image_data=[img0],
+            output_text="a0",
+            prompt_tokens=7,
+        )
+        turn1 = PayloadPart(
+            group_id=10,
+            traj_index=0,
+            turn_index=1,
+            input_ids=[],
+            output_ids=[202],
+            logprobs=[-0.3],
+            version_start=1,
+            weight_version=1,
+            finish_reason={"type": "stop"},
+            delta_text="CD",
+            image_data=None,
+            output_text="a1",
+            prompt_tokens=10,
+        )
+        finalize = PayloadPart(
+            group_id=10,
+            traj_index=-1,
+            turn_index=-1,
+            input_ids=[],
+            output_ids=[],
+            logprobs=None,
+            version_start=1,
+            weight_version=1,
+            finish_reason={},
+            last=True,
+            rewards=[1.0],
+            verdicts={
+                0: {
+                    "kept_lens": {0: 1, 1: 1},
+                    "continues_prev": [False, True],
+                    "is_end": {0: False, 1: True},
+                    "not_training": {},
+                    "extra_fields_train": {},
+                }
+            },
+        )
+        result = assemble_group_payload(
+            GroupPayload(group_id=10, parts=[turn0, turn1, finalize]),
+            return_logprobs=True,
+            processor=_BosPrependingProcessor(),
+        )
+        assert seen_add_special == [False, False]
+        assert result.prompt_lengths == [7]
+        assert result.input_ids == [
+            [ord(c) for c in "<bos>AB"] + [201] + [ord(c) for c in "CD"] + [202]
+        ]
+
+    def test_assemble_multimodal_tito_preserves_and_verifies_input_ids(self):
+        """TITO trajectories consume recorded input_ids directly on image-free turns
+        and verify token-ID identity up to image placeholder expansion on image turns."""
+        img_tok = 999
+        img0 = _mm_real_png_b64((15, 25, 35))
+        proc_calls: list[str] = []
+
+        class _ExpandingProcessor:
+            image_token_id = img_tok
+
+            def __init__(self, *, drift_char: str | None = None):
+                self._drift_char = drift_char
+
+            def __call__(
+                self,
+                *,
+                text,
+                images=None,
+                return_tensors="pt",
+                padding=True,
+                add_special_tokens=True,
+            ):
+                del return_tensors, padding, add_special_tokens
+                proc_calls.append(text[0])
+                toks: list[int] = []
+                types: list[int] = []
+                for ch in text[0]:
+                    if ch == "@":
+                        toks.extend([img_tok, img_tok, img_tok])
+                        types.extend([1, 1, 1])
+                    elif self._drift_char is not None and ch == self._drift_char:
+                        toks.append(ord(ch) + 1)
+                        types.append(0)
+                    else:
+                        toks.append(ord(ch))
+                        types.append(0)
+                out: dict[str, Any] = {
+                    "input_ids": torch.tensor([toks], dtype=torch.long),
+                    "mm_token_type_ids": torch.tensor([types], dtype=torch.long),
+                }
+                if images:
+                    out["pixel_values"] = torch.ones(
+                        (len(images), 3), dtype=torch.float32
+                    )
+                    out["image_grid_thw"] = torch.tensor(
+                        [[1, 2, 2]] * len(images), dtype=torch.long
+                    )
+                return out
+
+        def _finalize(group_id, kept_lens):
+            n = len(kept_lens)
+            return PayloadPart(
+                group_id=group_id,
+                traj_index=-1,
+                turn_index=-1,
+                input_ids=[],
+                output_ids=[],
+                logprobs=None,
+                version_start=1,
+                weight_version=1,
+                finish_reason={},
+                last=True,
+                rewards=[1.0],
+                verdicts={
+                    0: {
+                        "kept_lens": kept_lens,
+                        "continues_prev": [i > 0 for i in range(n)],
+                        "is_end": {i: (i == n - 1) for i in range(n)},
+                        "not_training": {},
+                        "extra_fields_train": {},
+                    }
+                },
+            )
+
+        # 1. Mixed image + image-free TITO trajectory: image turn expands placeholder
+        # and verifies exact non-image IDs; image-free turn skips processor completely.
+        t0 = PayloadPart(
+            group_id=11,
+            traj_index=0,
+            turn_index=0,
+            input_ids=[ord("A"), img_tok, ord("B")],
+            output_ids=[301, 302],
+            logprobs=[-0.1, -0.2],
+            version_start=1,
+            weight_version=1,
+            finish_reason={"type": "stop"},
+            delta_text="A@B",
+            image_data=[img0],
+            output_text="o0",
+            prompt_tokens=5,
+        )
+        t1 = PayloadPart(
+            group_id=11,
+            traj_index=0,
+            turn_index=1,
+            input_ids=[501, 502],
+            output_ids=[303],
+            logprobs=[-0.3],
+            version_start=1,
+            weight_version=1,
+            finish_reason={"type": "stop"},
+            delta_text="tool_reply_not_retokenized",
+            image_data=None,
+            output_text="o1",
+            prompt_tokens=9,
+        )
+        res = assemble_group_payload(
+            GroupPayload(group_id=11, parts=[t0, t1, _finalize(11, {0: 2, 1: 1})]),
+            return_logprobs=True,
+            processor=_ExpandingProcessor(),
+        )
+        assert proc_calls == ["A@B"]
+        assert res.input_ids == [
+            [ord("A"), img_tok, img_tok, img_tok, ord("B"), 301, 302, 501, 502, 303]
+        ]
+        assert res.prompt_lengths == [5]
+        assert res.response_lengths == [5]
+        assert res.multi_modal_inputs[0]["mm_token_type_ids"].tolist() == [
+            0,
+            1,
+            1,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+
+        # 2. Image-free TITO trajectory needs no processor at all (factory not called).
+        factory_called = False
+
+        def _should_not_load():
+            nonlocal factory_called
+            factory_called = True
+            raise AssertionError("processor_factory should not be called")
+
+        text_only_t0 = PayloadPart(
+            group_id=12,
+            traj_index=0,
+            turn_index=0,
+            input_ids=[10, 20, 30],
+            output_ids=[40],
+            logprobs=[-0.5],
+            version_start=1,
+            weight_version=1,
+            finish_reason={"type": "stop"},
+            delta_text="ignored_in_tito_text_turn",
+            image_data=None,
+            output_text="o0",
+            prompt_tokens=3,
+        )
+        res_no_img = assemble_group_payload(
+            GroupPayload(group_id=12, parts=[text_only_t0, _finalize(12, {0: 1})]),
+            return_logprobs=True,
+            processor_factory=_should_not_load,
+        )
+        assert not factory_called
+        assert res_no_img.input_ids == [[10, 20, 30, 40]]
+        assert res_no_img.multi_modal_inputs is None
+
+        # 3. Equal-length text tokenization drift on an image turn fails fast even
+        # when total expanded length still matches prompt_tokens.
+        with pytest.raises(ValueError, match="Multimodal TITO input_ids mismatch"):
+            assemble_group_payload(
+                GroupPayload(group_id=11, parts=[t0, _finalize(11, {0: 2})]),
+                return_logprobs=True,
+                processor=_ExpandingProcessor(drift_char="B"),
+            )
+
+        # 4. Mixing text-only turn 0 (input_ids=[]) with TITO turn 1 fails fast.
+        bad_t0 = PayloadPart(
+            group_id=13,
+            traj_index=0,
+            turn_index=0,
+            input_ids=[],
+            output_ids=[301],
+            logprobs=[-0.1],
+            version_start=1,
+            weight_version=1,
+            finish_reason={"type": "stop"},
+            delta_text="AB",
+            image_data=None,
+            output_text="o0",
+            prompt_tokens=2,
+        )
+        with pytest.raises(ValueError, match="mixes TITO input_ids"):
+            assemble_group_payload(
+                GroupPayload(
+                    group_id=13, parts=[bad_t0, t1, _finalize(13, {0: 1, 1: 1})]
+                ),
+                return_logprobs=True,
+                processor=_ExpandingProcessor(),
+            )
+
     def test_media_store_bytes_does_not_block_async_payload_writes(self):
         """Persistent media_store_bytes (8 GiB budget) must not trigger synchronous
         backpressure against transient max_pending_payload_bytes (512 MiB default)."""
@@ -8000,7 +8290,7 @@ class TestMultimodalSessionServer:
                     decode_and_hash_images([_mm_b64(blob)]),
                     base_url="http://127.0.0.1:8030",
                 )
-            assert entry.media_store_bytes > writer._max_pending_bytes
+            assert entry.multimodal_storage_bytes()[1] > writer._max_pending_bytes
 
             sid = (
                 await entry.create_session(

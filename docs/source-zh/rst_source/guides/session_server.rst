@@ -164,7 +164,7 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
      - 因 payload 写入失败作废的组数（应始终为 0）。
    * - ``pending_payload_bytes``
      - 在途写入字节数。长期接近 ``max_pending_payload_bytes`` 时，调大该上限或增加 ``num_servers`` / ``payload_shards``。
-   * - ``rollout/session_server/retained_history_bytes``、``rollout/session_server/media_store_bytes``
+   * - ``retained_history_bytes``、``media_store_bytes``
      - 活跃多模态会话暂存的历史上下文与内容寻址 ``/media/<sha256>`` 图像缓存字节数（会话关闭或作废后应归零）。
    * - ``payload_queued_groups``、``payload_queued_bytes``
      - 队列中待拉取的数据。``payload_queued_groups`` 应与 ``rollout/buffer/size`` 基本一致，差值持续扩大说明存在未释放数据。

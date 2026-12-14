@@ -389,15 +389,9 @@ class AgenticEntry:
         self._media_store.clear()
         self._retained_history_bytes = 0
 
-    @property
-    def retained_history_bytes(self) -> int:
-        """Return retained stateless multimodal history bytes."""
-        return self._retained_history_bytes
-
-    @property
-    def media_store_bytes(self) -> int:
-        """Return bytes currently held in the content-addressed media store."""
-        return self._media_store.total_bytes
+    def multimodal_storage_bytes(self) -> tuple[int, int]:
+        """Return ``(retained_history_bytes, media_store_bytes)`` gauges."""
+        return self._retained_history_bytes, self._media_store.total_bytes
 
     def get_media(self, digest: str) -> AgenticHttpResponse:
         """Serve raw image bytes for a content-addressed ``/media/<digest>`` URL."""
@@ -927,7 +921,7 @@ class AgenticEntry:
                 group_id=session.group_id,
                 traj_index=session.traj_index,
                 turn_index=len(session.turns),
-                input_ids=[] if is_text_mode else list(input_ids),
+                input_ids=list(input_ids) if (not is_text_mode or use_tito_ids) else [],
                 output_ids=list(output_ids),
                 logprobs=logprobs,
                 version_start=version_start,

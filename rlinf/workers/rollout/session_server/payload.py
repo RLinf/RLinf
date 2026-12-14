@@ -76,7 +76,9 @@ class PayloadPart:
         group_id: Group this part belongs to.
         traj_index: Trajectory within the group.
         turn_index: Generate call within the trajectory, 0-based.
-        input_ids: Token ids sent to the engine, as the engine saw them.
+        input_ids: Token ids sent to the engine (full turn prompt in token-ID
+            mode, caller-supplied per-turn delta token ids in TITO multimodal
+            mode, or ``[]`` in text-only multimodal mode).
         output_ids: Token ids the engine produced.
         logprobs: Per-token logprobs of ``output_ids``, engine view, or None
             when the response carried none.

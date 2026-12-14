@@ -164,7 +164,7 @@ Reported every step under ``rollout/session_server/`` (counts/times are per-step
      - Groups voided by payload write failures (should stay 0).
    * - ``pending_payload_bytes``
      - In-flight payload bytes. If near ``max_pending_payload_bytes``, raise the budget or add ``num_servers`` / ``payload_shards``.
-   * - ``rollout/session_server/retained_history_bytes``, ``rollout/session_server/media_store_bytes``
+   * - ``retained_history_bytes``, ``media_store_bytes``
      - Stateless multimodal turn history and content-addressed ``/media/<sha256>`` image bytes retained for live sessions (both return to 0 once active groups close).
    * - ``payload_queued_groups``, ``payload_queued_bytes``
      - Queued payload data. ``payload_queued_groups`` should track ``rollout/buffer/size``; a growing gap indicates leaked payloads.

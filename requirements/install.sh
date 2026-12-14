@@ -5016,9 +5016,11 @@ install_mbridge() {
     # registers qwen3_asr without exist_ok=True and raises ValueError on import.
     # Write via temp file + os.replace so uv hardlinks/symlinks into the shared
     # cache are broken instead of mutated in place (or failing on a read-only cache).
+    # Drop this workaround once megatron-bridge fixes the registration upstream.
     python - <<'EOF'
 import importlib.util
 import os
+import sys
 import tempfile
 from pathlib import Path
 
@@ -5047,6 +5049,12 @@ if spec and spec.submodule_search_locations:
             except BaseException:
                 os.unlink(tmp_path)
                 raise
+        elif "exist_ok=True" not in updated:
+            print(
+                f"[install.sh] WARNING: expected qwen3_asr registration lines "
+                f"not found in {target}; exist_ok=True workaround not applied.",
+                file=sys.stderr,
+            )
 EOF
 
     local mbridge_ver modelopt_ver

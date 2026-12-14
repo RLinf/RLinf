@@ -256,12 +256,9 @@ class SessionServerWorker(Worker):
         )
         metrics["session_server/pending_payload_bytes"] = pending
         if self._agentic_entry is not None:
-            metrics["session_server/retained_history_bytes"] = (
-                self._agentic_entry.retained_history_bytes
-            )
-            metrics["session_server/media_store_bytes"] = (
-                self._agentic_entry.media_store_bytes
-            )
+            history_bytes, media_bytes = self._agentic_entry.multimodal_storage_bytes()
+            metrics["session_server/retained_history_bytes"] = history_bytes
+            metrics["session_server/media_store_bytes"] = media_bytes
         return metrics
 
     async def init_worker(self) -> None:

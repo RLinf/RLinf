@@ -192,7 +192,11 @@ def assemble_group_payload(
                     )
             if not trained_turns:
                 continue
-            if processor is None and processor_factory is not None:
+            is_tito_traj = bool(trained_turns[0].input_ids)
+            needs_processor = (not is_tito_traj) or any(
+                bool(part.image_data) for part in trained_turns
+            )
+            if needs_processor and processor is None and processor_factory is not None:
                 processor = processor_factory()
             seq = assemble_multimodal_trajectory(
                 payload.group_id,
