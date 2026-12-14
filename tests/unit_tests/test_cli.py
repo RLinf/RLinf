@@ -2076,9 +2076,9 @@ def test_placement_fails_loudly_without_pyyaml_and_omits_delete_when_absent(
     monkeypatch.setattr(
         importlib.util,
         "find_spec",
-        lambda name, *a, **kw: None
-        if name == "yaml"
-        else orig_find_spec(name, *a, **kw),
+        lambda name, *a, **kw: (
+            None if name == "yaml" else orig_find_spec(name, *a, **kw)
+        ),
     )
     with pytest.raises(ValueError, match="PyYAML is required"):
         PLANNER.build_plan(
@@ -2779,7 +2779,7 @@ def test_cli_install_dir_flag_and_env_subcommands(tmp_path, monkeypatch):
     env_src = tmp_path / "cli_box"
     env_src.mkdir()
     (env_src / "manifest.yaml").write_text(
-        "name: cli_unit_box\nmode: session\nruntime: venv\n",
+        "name: cli_unit_box\nmode: session\nsandbox: venv\n",
         encoding="utf-8",
     )
 
@@ -2813,7 +2813,7 @@ def test_cli_install_dir_flag_and_env_subcommands(tmp_path, monkeypatch):
         err_stream=io.StringIO(),
     )
     assert rc_doc == 0
-    assert "ready via runtime=venv" in out_doc.getvalue()
+    assert "ready via sandbox=venv" in out_doc.getvalue()
 
     # Unknown env produces a clean CLI error (exit 2), not a raw traceback.
     err_unknown = io.StringIO()

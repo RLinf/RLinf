@@ -1,4 +1,4 @@
-env_type: metaworld
+type: metaworld
 task_suite_name: metaworld_50
 
 total_num_envs: null

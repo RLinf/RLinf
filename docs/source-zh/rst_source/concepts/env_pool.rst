@@ -1,14 +1,14 @@
-环境运行时
-==========
+环境池与沙箱
+============
 
-RLinf 的环境运行时为具身仿真器和 Agent 沙箱提供统一的环境池接口、隔离安装目录和常驻 HTTP 预热服务。环境既可以嵌入训练 worker 运行，也可以分布到 Ray 集群，或者作为独立 Python 库直接调用。
+RLinf 的环境层为具身仿真器和 Agent 沙箱提供统一的环境池接口、隔离安装目录和常驻 HTTP 预热服务。环境既可以嵌入训练 worker 运行，也可以分布到 Ray 集群，或者作为独立 Python 库直接调用。
 
 统一承载向量仿真与异步会话
 --------------------------
 
 具身 RL 通常以同步节拍并行推进成百上千个物理仿真环境；Agent RL 则按需租用独立沙箱、执行命令或工具调用，并在多分支 rollout 时分叉工作区。两类负载如果各建一套栈，生命周期、扩缩容和安装逻辑就会重复维护。
 
-RLinf 用统一环境池（EnvPool）承载这两类负载。每个环境用清单（EnvManifest）声明交互模式（\ ``"vector"`` 或 ``"session"``\ ）、首选与回退隔离驱动及资源配额。内置具身仿真器默认使用向量模式，所有环境 worker 都通过同一环境池驱动环境。
+RLinf 用统一环境池（EnvPool）承载这两类负载。每个环境用清单（EnvManifest）声明交互模式（\ ``"vector"`` 或 ``"session"``\ ）、默认沙箱后端及资源配额。内置具身仿真器默认使用向量模式，所有环境 worker 都通过同一环境池驱动环境。
 
 本地使用同步视图（\ ``pool.sync()``\ ）运行具身仿真器时，环境池直接在调用线程完成初始化与步进，保留 GPU、EGL、MuJoCo 和 ROS 依赖的线程本地上下文，不引入额外事件循环切换。连接远端 ``endpoint`` 时走二进制 HTTP 传输，运行会话类环境时按并发租约分配沙箱。
 
@@ -24,7 +24,7 @@ RLinf 用统一环境池（EnvPool）承载这两类负载。每个环境用清�
 
 
    async def main() -> None:
-       async with EnvPool("python_sandbox", num_envs=4, runtime="venv") as pool:
+       async with EnvPool("python_sandbox", num_envs=4, sandbox="venv") as pool:
            async with await pool.acquire(task={"id": "demo"}) as session:
                await session.put_file("hello.txt", b"world")
                result = await session.step({"cmd": "cat hello.txt"})
@@ -37,18 +37,18 @@ RLinf 用统一环境池（EnvPool）承载这两类负载。每个环境用清�
 
    asyncio.run(main())
 
-调用方只面对环境池与会话句柄。把 ``runtime`` 从 ``"venv"`` 换成 ``"container"``\ ，或传入 ``endpoint="http://127.0.0.1:19190"`` 连接远端预热服务，业务循环一行代码都不用改。
+调用方只面对环境池与会话句柄。把 ``sandbox`` 从 ``"venv"`` 换成 ``"container"``\ ，或传入 ``endpoint="http://127.0.0.1:19190"`` 连接远端预热服务，业务循环一行代码都不用改。
 
-隔离驱动与容器内守护进程
+沙箱驱动与容器内守护进程
 ------------------------
 
-不同任务对安全边界和启动开销的要求不同。RLinf 把各类隔离后端统一抽象为可插拔的隔离驱动接口，只要求实现四个原语：``spawn``\ 、``exec``\ 、``fork`` 和 ``destroy``\ 。
+不同任务对安全边界和启动开销的要求不同。RLinf 把各类隔离后端统一抽象为可插拔的沙箱驱动接口（创建、执行、分叉、销毁四项原语）。沙箱类型由环境清单、YAML（\ ``sandbox.type``\ ）或命令行 ``--sandbox`` 显式指定；启动时会校验宿主机能力，不满足时直接报错，不会静默降级到更弱的隔离级别。
 
 .. list-table::
    :header-rows: 1
    :widths: 18 28 54
 
-   * - 驱动名称
+   * - 沙箱类型
      - 隔离边界
      - 典型场景
    * - ``venv``
@@ -76,6 +76,6 @@ RLinf 用统一环境池（EnvPool）承载这两类负载。每个环境用清�
 延伸阅读
 --------
 
-- 按步骤安装隔离环境并启动预热服务，见 :doc:`../guides/env_runtime`\ 。
+- 按步骤安装隔离环境并启动预热服务，见 :doc:`../guides/env_pool`\ 。
 - 了解预热服务如何在标准 HTTP 端口上实现零 pickle 高性能传输，见 :doc:`http_transport`\ 。
-- 注册外部自定义环境或开发新的隔离驱动，见 :doc:`../extending/env_runtime`\ 。
+- 注册外部自定义环境或开发新的沙箱驱动，见 :doc:`../extending/env_pool`\ 。

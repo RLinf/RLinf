@@ -56,13 +56,13 @@ class SupportedEnvType(Enum):
         """Accept the spellings this enum used to have.
 
         The real-world package was ``envs/realworld`` and is now ``envs/real``;
-        world-model backend names (and their retired ``env_type`` spellings)
+        world-model backend names (and their retired ``type`` spellings)
         resolve to ``world_model``. Configs that named the old values keep
         working and say so.
         """
         if value == "realworld":
             warnings.warn(
-                "env_type 'realworld' is retired. Use 'real'.",
+                "env type 'realworld' is retired. Use 'real'.",
                 DeprecationWarning,
                 stacklevel=2,
             )
@@ -72,7 +72,7 @@ class SupportedEnvType(Enum):
         backend = get_backend_name(value)
         if backend is not None:
             warnings.warn(
-                f"env_type {value!r} is retired. Use 'world_model' with backend: {backend}.",
+                f"env type {value!r} is retired. Use 'world_model' with backend: {backend}.",
                 DeprecationWarning,
                 stacklevel=2,
             )
@@ -229,21 +229,30 @@ def get_env_cls(env_type: str, env_cfg=None):
 
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
-    "EnvInstaller": (".runtime.installer", "EnvInstaller"),
-    "EnvManifest": (".runtime.manifest", "EnvManifest"),
-    "EnvPool": (".runtime.pool", "EnvPool"),
-    "EnvRegistry": (".runtime.registry", "EnvRegistry"),
-    "EnvServeConfig": (".runtime.serve", "EnvServeConfig"),
-    "EnvServer": (".runtime.serve", "EnvServer"),
-    "EnvSession": (".runtime.session", "EnvSession"),
-    "EnvState": (".runtime.session", "EnvState"),
-    "EvalResult": (".runtime.session", "EvalResult"),
-    "ResourceSpec": (".runtime.manifest", "ResourceSpec"),
-    "RuntimeRegistry": (".runtime.drivers", "RuntimeRegistry"),
-    "StepResult": (".runtime.session", "StepResult"),
-    "SyncEnvPool": (".runtime.pool", "SyncEnvPool"),
-    "ToolResult": (".runtime.session", "ToolResult"),
-    "ToolSchema": (".runtime.session", "ToolSchema"),
+    "ArtifactRef": (".sandbox", "ArtifactRef"),
+    "EnvInstaller": (".install", "EnvInstaller"),
+    "EnvManifest": (".install", "EnvManifest"),
+    "EnvPool": (".pool", "EnvPool"),
+    "EnvRegistry": (".registry", "EnvRegistry"),
+    "EnvServeConfig": (".pool", "EnvServeConfig"),
+    "EnvServer": (".pool", "EnvServer"),
+    "EnvSession": (".pool", "EnvSession"),
+    "EnvState": (".pool", "EnvState"),
+    "EvalResult": (".pool", "EvalResult"),
+    "ExecResult": (".sandbox", "ExecResult"),
+    "LeaseSpec": (".sandbox", "LeaseSpec"),
+    "LocalWorkspaceSandbox": (".sandbox", "LocalWorkspaceSandbox"),
+    "OpenEnvAdapter": (".pool", "OpenEnvAdapter"),
+    "ResourceSpec": (".install", "ResourceSpec"),
+    "Sandbox": (".sandbox", "Sandbox"),
+    "SandboxCapabilities": (".sandbox", "SandboxCapabilities"),
+    "SandboxDriver": (".sandbox", "SandboxDriver"),
+    "SandboxRegistry": (".sandbox", "SandboxRegistry"),
+    "StepResult": (".pool", "StepResult"),
+    "SyncEnvPool": (".pool", "SyncEnvPool"),
+    "SyncEnvSession": (".pool", "SyncEnvSession"),
+    "ToolResult": (".pool", "ToolResult"),
+    "ToolSchema": (".pool", "ToolSchema"),
 }
 
 

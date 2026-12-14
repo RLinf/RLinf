@@ -1,4 +1,4 @@
-env_type: robocasa
+type: robocasa
 
 # Robot configuration
 robot_name: PandaOmron

@@ -69,13 +69,13 @@ class RTCEnvWorker(EnvWorker):
         assert self.eval_num_envs_per_stage == 1, (
             "RTC real-world evaluation currently supports a single env per worker."
         )
-        # The RTC rollout picks its delay model from env.eval.env_type.
+        # The RTC rollout picks its delay model from env.eval.type.
         assert not EnvLayout.is_heterogeneous(self.cfg.env.eval), (
             "RTC evaluation needs a homogeneous env.eval, but env.eval.envs lists "
             f"{list(self.cfg.env.eval.envs)}."
         )
 
-        env_type = self.eval_assignment.cfg.env_type
+        env_type = self.eval_assignment.cfg.type
         chunk_pause_seconds = float(rtc_cfg.get("chunk_pause_seconds", 0.0))
         inject_delay_ms = float(rtc_cfg.get("inject_delay_ms", 0.0))
         fixed_delay_steps = int(rtc_cfg.get("fixed_delay_steps", 0))
@@ -216,7 +216,7 @@ class RTCEnvWorker(EnvWorker):
         """Prepare and optionally rewrite gripper actions from an RTC response."""
         chunk_actions = prepare_actions(
             raw_chunk_actions=rtc_response.actions,
-            env_type=self.eval_assignment.cfg.env_type,
+            env_type=self.eval_assignment.cfg.type,
             model_type=self.model_cfg.model_type,
             num_action_chunks=self.model_cfg.num_action_chunks,
             action_dim=self.model_cfg.action_dim,

@@ -1,4 +1,4 @@
-env_type: real
+type: real
 total_num_envs: 1
 
 auto_reset: False

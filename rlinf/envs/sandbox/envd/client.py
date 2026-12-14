@@ -21,7 +21,7 @@ import struct
 from pathlib import Path
 from typing import ClassVar
 
-from .base import ExecResult
+from ..base import ExecResult
 
 
 class EnvdClient:

@@ -1,4 +1,4 @@
-env_type: d4rl
+type: d4rl
 task_name: null
 
 total_num_envs: null

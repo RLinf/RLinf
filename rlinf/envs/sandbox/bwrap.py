@@ -21,21 +21,21 @@ import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
-from ..manifest import EnvManifest
+from ..install.manifest import EnvManifest
 from .base import (
     CoWWorkspaceMixin,
     ExecResult,
     LeaseSpec,
-    LocalWorkspaceInstance,
-    RuntimeCapabilities,
-    RuntimeDriver,
-    RuntimeInstance,
+    LocalWorkspaceSandbox,
+    Sandbox,
+    SandboxCapabilities,
+    SandboxDriver,
 )
-from .registry import RuntimeRegistry
+from .registry import SandboxRegistry
 
 
-class BwrapRuntimeInstance(LocalWorkspaceInstance):
-    """Namespace-isolated workspace instance enforced by ``bwrap``."""
+class BwrapSandbox(LocalWorkspaceSandbox):
+    """Namespace-isolated workspace sandbox enforced by ``bwrap``."""
 
     def __init__(
         self,
@@ -49,7 +49,7 @@ class BwrapRuntimeInstance(LocalWorkspaceInstance):
     ) -> None:
         super().__init__(
             instance_id=instance_id,
-            runtime_name="bwrap",
+            sandbox_name="bwrap",
             workdir=workdir,
             env_vars=env_vars,
             owns_workdir=owns_workdir,
@@ -74,7 +74,7 @@ class BwrapRuntimeInstance(LocalWorkspaceInstance):
             )
         else:
             cwd_in_sandbox = "/workspace"
-        argv = BwrapRuntime.build_command(
+        argv = BwrapSandboxDriver.build_command(
             bwrap_bin=self._bwrap_bin,
             workdir=self.workdir,
             command=command,
@@ -89,8 +89,8 @@ class BwrapRuntimeInstance(LocalWorkspaceInstance):
         )
 
 
-@RuntimeRegistry.register("bwrap")
-class BwrapRuntime(RuntimeDriver, CoWWorkspaceMixin):
+@SandboxRegistry.register("bwrap")
+class BwrapSandboxDriver(SandboxDriver, CoWWorkspaceMixin):
     """L1 Linux user/mount/network namespace sandbox using ``bubblewrap``."""
 
     name = "bwrap"
@@ -135,10 +135,10 @@ class BwrapRuntime(RuntimeDriver, CoWWorkspaceMixin):
         return argv
 
     @classmethod
-    def probe(cls) -> RuntimeCapabilities:
+    def probe(cls) -> SandboxCapabilities:
         bwrap_bin = shutil.which("bwrap")
         if bwrap_bin is None:
-            return RuntimeCapabilities(
+            return SandboxCapabilities(
                 isolation="os",
                 supports_fork=True,
                 available=False,
@@ -167,23 +167,23 @@ class BwrapRuntime(RuntimeDriver, CoWWorkspaceMixin):
         )
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).strip()
-            return RuntimeCapabilities(
+            return SandboxCapabilities(
                 isolation="os",
                 supports_fork=True,
                 available=False,
                 reason=f"bwrap namespace check failed: {err}",
             )
-        return RuntimeCapabilities(
+        return SandboxCapabilities(
             isolation="os",
             supports_fork=True,
             available=True,
         )
 
-    async def spawn(
+    async def create(
         self,
         manifest: EnvManifest,
         lease: LeaseSpec,
-    ) -> BwrapRuntimeInstance:
+    ) -> BwrapSandbox:
         bwrap_bin = shutil.which("bwrap")
         if bwrap_bin is None:
             raise RuntimeError("`bwrap` binary not found in PATH.")
@@ -199,7 +199,7 @@ class BwrapRuntime(RuntimeDriver, CoWWorkspaceMixin):
             manifest_env=manifest.env_vars,
             lease_env=lease.env_vars,
         )
-        return BwrapRuntimeInstance(
+        return BwrapSandbox(
             instance_id=lease.lease_id,
             workdir=workdir,
             bwrap_bin=bwrap_bin,
@@ -208,8 +208,8 @@ class BwrapRuntime(RuntimeDriver, CoWWorkspaceMixin):
             owns_workdir=lease.workdir is None,
         )
 
-    async def destroy(self, instance: RuntimeInstance) -> None:
-        if isinstance(instance, BwrapRuntimeInstance):
+    async def destroy(self, instance: Sandbox) -> None:
+        if isinstance(instance, BwrapSandbox):
             instance._alive = False
             if instance._owns_workdir:
                 self.remove_workspace(instance.workdir)

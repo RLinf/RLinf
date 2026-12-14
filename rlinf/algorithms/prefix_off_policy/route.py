@@ -220,7 +220,7 @@ def build_prefix_route(cfg: Any) -> PrefixRoute:
     warmup_updates = int(schedule_cfg.get("warmup_post_collect_updates", 0))
     if not use_maniskill_rlt_env(cfg):
         raise ValueError(
-            "Prefix rollout routing currently requires env_type=maniskill_rlt; "
+            "Prefix rollout routing currently requires type=maniskill_rlt; "
             "real-world tasks retain the existing rlt_ac or rlt_td3 route."
         )
     return SimulatorPrefixRoute(

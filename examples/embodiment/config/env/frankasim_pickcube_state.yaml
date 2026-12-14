@@ -1,4 +1,4 @@
-env_type: frankasim
+type: frankasim
 gym_id: PandaPickCube-v0
 
 

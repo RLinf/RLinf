@@ -98,7 +98,7 @@ class RecipeCatalog:
 
     _OC_ENV_RE = re.compile(r"\$\{oc\.env:([A-Za-z_][A-Za-z0-9_]*)(,[^}]*)?\}")
     _ENV_TYPE_REAL_RE = re.compile(
-        r"^\s*env_type\s*:\s*['\"]?real['\"]?\s*(?:#.*)?$",
+        r"^\s*type\s*:\s*['\"]?real['\"]?\s*(?:#.*)?$",
         re.MULTILINE,
     )
     _ENV_DEFAULT_RE = re.compile(r"\benv/([A-Za-z0-9_./-]+)")

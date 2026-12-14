@@ -1332,8 +1332,8 @@ def _validate_psi0_eval_cfg(cfg, model_cfg, only_eval: bool) -> None:
 
     eval_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("eval", None), "env.eval")
     assert eval_env_cfgs and all(
-        env_cfg.get("env_type") == "simple" for env_cfg in eval_env_cfgs.values()
-    ), "Psi0 Eval requires env_type='simple' on every eval env."
+        env_cfg.get("type") == "simple" for env_cfg in eval_env_cfgs.values()
+    ), "Psi0 Eval requires type='simple' on every eval env."
 
 
 def _validate_psi0_train_cfg(cfg, model_cfg, only_eval: bool) -> None:
@@ -1385,8 +1385,8 @@ def _validate_psi0_train_cfg(cfg, model_cfg, only_eval: bool) -> None:
     )
     train_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("train", None), "env.train")
     assert train_env_cfgs and all(
-        env_cfg.get("env_type") == "simple" for env_cfg in train_env_cfgs.values()
-    ), "Psi0 training requires env_type='simple' on every train env."
+        env_cfg.get("type") == "simple" for env_cfg in train_env_cfgs.values()
+    ), "Psi0 training requires type='simple' on every train env."
     assert cfg.algorithm.adv_type == "gae" and cfg.algorithm.loss_type == (
         "actor_critic"
     ), "Psi0 supports PPO with GAE and actor_critic loss only."
@@ -1472,9 +1472,9 @@ def validate_openwam_eval_cfg(cfg: DictConfig) -> None:
     for path, env_cfg in EnvLayout.env_cfgs(
         cfg.env.get("eval", None), "env.eval"
     ).items():
-        if env_cfg.env_type != "libero":
+        if env_cfg.type != "libero":
             raise ValueError(
-                f"OpenWAM evaluation supports LIBERO; got {path}.env_type={env_cfg.env_type!r}."
+                f"OpenWAM evaluation supports LIBERO; got {path}.type={env_cfg.type!r}."
             )
         max_steps = env_cfg.get("max_steps_per_rollout_epoch", None)
         if max_steps is not None and int(max_steps) % num_action_chunks != 0:
@@ -1517,7 +1517,7 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
     env_dir = cfg.env.train.get("dir", None) or cfg.env.get("dir", None) or ".rlinf"
     for path, train_env in train_env_cfgs.items():
         env_type = EnvRegistry.resolve_supported_env_type(
-            train_env.env_type, env_dir=train_env.get("dir", None) or env_dir
+            train_env.type, env_dir=train_env.get("dir", None) or env_dir
         )
         if env_type is None or env_type not in skip_intermediate_renders_default:
             continue
@@ -1529,7 +1529,7 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
         )
         assert not skip_intermediate_renders, (
             "algorithm.dagger.online_lerobot.enabled requires "
-            f"{path}.skip_intermediate_renders=False for env_type "
+            f"{path}.skip_intermediate_renders=False for env type "
             f"{env_type.value!r}. Skipped intermediate renders drop the "
             "observation for each action."
         )
@@ -1959,7 +1959,7 @@ def validate_embodied_cfg(cfg):
         for env_path, env_cfg in EnvLayout.env_cfgs(
             cfg.get("env", {}).get(split), f"env.{split}"
         ).items():
-            if env_cfg.get("env_type") != "world_model":
+            if env_cfg.get("type") != "world_model":
                 continue
             for env_key, model_key in (
                 ("chunk", "num_action_chunks"),
@@ -2638,7 +2638,7 @@ def validate_embodied_cfg(cfg):
                 train_mode_dir if env_path.startswith("env.train") else eval_mode_dir
             )
             env_type = EnvRegistry.resolve_supported_env_type(
-                env_cfg.env_type,
+                env_cfg.type,
                 env_dir=env_cfg.get("dir", None) or mode_dir or env_root_dir,
             )
             if env_type in terminal_offload_envs:
@@ -2648,7 +2648,7 @@ def validate_embodied_cfg(cfg):
                 )
         for env_cfg in eval_env_cfgs.values():
             eval_env_type = EnvRegistry.resolve_supported_env_type(
-                env_cfg.env_type,
+                env_cfg.type,
                 env_dir=env_cfg.get("dir", None) or eval_mode_dir or env_root_dir,
             )
             if eval_env_type == SupportedEnvType.MANISKILL:
@@ -2663,7 +2663,7 @@ def validate_embodied_cfg(cfg):
                 train_mode_dir if env_path.startswith("env.train") else eval_mode_dir
             )
             env_type = EnvRegistry.resolve_supported_env_type(
-                env_cfg.env_type,
+                env_cfg.type,
                 env_dir=env_cfg.get("dir", None) or mode_dir or env_root_dir,
             )
             if env_type == SupportedEnvType.MANISKILL:
@@ -2685,14 +2685,31 @@ def validate_embodied_cfg(cfg):
         validate_supermimic_cfg(cfg, only_eval=only_eval)
         if not only_eval:
             check_supermimic_placement(cfg, component_placement)
-    validate_env_runtime_cfg(cfg)
+    validate_env_sandbox_cfg(cfg)
     validate_online_lerobot_env_cfg(cfg)
     validate_weight_sync_overlap_cfg(cfg)
     return cfg
 
 
-def validate_env_runtime_cfg(cfg: DictConfig) -> None:
-    """Validate unified env runtime, endpoint, and compression settings."""
+def extract_env_sandbox_type(sandbox_cfg: Any, *, path: str = "env") -> str | None:
+    """Validate and return the sandbox type name from a YAML ``sandbox`` mapping."""
+    if sandbox_cfg is None:
+        return None
+    if not isinstance(sandbox_cfg, (dict, DictConfig)):
+        raise ValueError(
+            f"Expected {path}.sandbox to be a mapping with 'type' "
+            f"(e.g. {{type: 'venv'}}), got {sandbox_cfg!r}."
+        )
+    sb_type = sandbox_cfg.get("type", None)
+    if not isinstance(sb_type, str) or not sb_type.strip():
+        raise ValueError(
+            f"Expected non-empty string {path}.sandbox.type, got {sb_type!r}."
+        )
+    return sb_type.strip()
+
+
+def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
+    """Validate unified env sandbox, endpoint, and compression settings."""
     env_root = cfg.get("env", None)
     if env_root is None:
         return
@@ -2710,6 +2727,7 @@ def validate_env_runtime_cfg(cfg: DictConfig) -> None:
                             (f"env.{mode}.{EnvLayout.ENVS_KEY}.{env_name}", item)
                         )
     for path, block in blocks:
+        extract_env_sandbox_type(block.get("sandbox", None), path=path)
         comp = block.get("transport_compression", None)
         if comp is not None and str(comp) not in valid_compressions:
             raise ValueError(
@@ -2829,8 +2847,8 @@ def validate_openpi_art_cfg(cfg: DictConfig) -> None:
     train = cfg.env.train
     model = cfg.actor.model
     options = model.openpi
-    assert train.env_type == "libero", (
-        "OpenPi ART currently requires env.train.env_type='libero'."
+    assert train.type == "libero", (
+        "OpenPi ART currently requires env.train.type='libero'."
     )
     assert options.get("task", "rl") == "rl", "OpenPi ART requires openpi.task='rl'."
     assert options.get("rl_mode") == "art", "OpenPi ART requires openpi.rl_mode='art'."
@@ -2927,6 +2945,7 @@ def validate_offline_cfg(cfg: DictConfig) -> DictConfig:
         raise AssertionError("offline training requires algorithm.gamma")
     if actor_seed is None:
         raise AssertionError("offline training requires actor.seed")
+    validate_env_sandbox_cfg(cfg)
 
     actor_global_int = int(actor_global)
     actor_micro_int = int(actor_micro)

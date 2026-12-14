@@ -21,21 +21,21 @@ import shutil
 from collections.abc import Sequence
 from pathlib import Path
 
-from ..manifest import EnvManifest
+from ..install.manifest import EnvManifest
 from .base import (
     CoWWorkspaceMixin,
     ExecResult,
     LeaseSpec,
-    LocalWorkspaceInstance,
-    RuntimeCapabilities,
-    RuntimeDriver,
-    RuntimeInstance,
+    LocalWorkspaceSandbox,
+    Sandbox,
+    SandboxCapabilities,
+    SandboxDriver,
 )
-from .registry import RuntimeRegistry
+from .registry import SandboxRegistry
 
 
-class NonoRuntimeInstance(LocalWorkspaceInstance):
-    """OS-kernel-isolated workspace instance enforced by ``nono``."""
+class NonoSandbox(LocalWorkspaceSandbox):
+    """OS-kernel-isolated workspace sandbox enforced by ``nono``."""
 
     def __init__(
         self,
@@ -49,7 +49,7 @@ class NonoRuntimeInstance(LocalWorkspaceInstance):
     ) -> None:
         super().__init__(
             instance_id=instance_id,
-            runtime_name="nono",
+            sandbox_name="nono",
             workdir=workdir,
             env_vars=env_vars,
             owns_workdir=owns_workdir,
@@ -71,7 +71,7 @@ class NonoRuntimeInstance(LocalWorkspaceInstance):
             if cwd is not None
             else self.workdir
         )
-        argv = NonoRuntime.build_command(
+        argv = NonoSandboxDriver.build_command(
             nono_bin=self._nono_bin,
             workdir=self.workdir,
             command=command,
@@ -85,8 +85,8 @@ class NonoRuntimeInstance(LocalWorkspaceInstance):
         )
 
 
-@RuntimeRegistry.register("nono")
-class NonoRuntime(RuntimeDriver, CoWWorkspaceMixin):
+@SandboxRegistry.register("nono")
+class NonoSandboxDriver(SandboxDriver, CoWWorkspaceMixin):
     """L1 zero-daemon capability sandbox using ``nono`` (Landlock / Seatbelt)."""
 
     name = "nono"
@@ -132,7 +132,7 @@ class NonoRuntime(RuntimeDriver, CoWWorkspaceMixin):
         return argv
 
     @classmethod
-    def probe(cls) -> RuntimeCapabilities:
+    def probe(cls) -> SandboxCapabilities:
         nono_bin = shutil.which("nono")
         kernel_ok, kernel_reason = cls._kernel_supports_nono()
         reasons: list[str] = []
@@ -141,7 +141,7 @@ class NonoRuntime(RuntimeDriver, CoWWorkspaceMixin):
         if not kernel_ok and kernel_reason:
             reasons.append(kernel_reason)
         available = nono_bin is not None and kernel_ok
-        return RuntimeCapabilities(
+        return SandboxCapabilities(
             isolation="os",
             supports_snapshot=False,
             supports_fork=True,
@@ -152,11 +152,11 @@ class NonoRuntime(RuntimeDriver, CoWWorkspaceMixin):
             reason=None if available else "; ".join(reasons),
         )
 
-    async def spawn(
+    async def create(
         self,
         manifest: EnvManifest,
         lease: LeaseSpec,
-    ) -> NonoRuntimeInstance:
+    ) -> NonoSandbox:
         nono_bin = shutil.which("nono")
         if nono_bin is None:
             raise RuntimeError("`nono` binary not found in PATH.")
@@ -172,7 +172,7 @@ class NonoRuntime(RuntimeDriver, CoWWorkspaceMixin):
             manifest_env=manifest.env_vars,
             lease_env=lease.env_vars,
         )
-        return NonoRuntimeInstance(
+        return NonoSandbox(
             instance_id=lease.lease_id,
             workdir=workdir,
             nono_bin=nono_bin,
@@ -181,8 +181,8 @@ class NonoRuntime(RuntimeDriver, CoWWorkspaceMixin):
             owns_workdir=lease.workdir is None,
         )
 
-    async def destroy(self, instance: RuntimeInstance) -> None:
-        if isinstance(instance, NonoRuntimeInstance):
+    async def destroy(self, instance: Sandbox) -> None:
+        if isinstance(instance, NonoSandbox):
             instance._alive = False
             if instance._owns_workdir:
                 self.remove_workspace(instance.workdir)

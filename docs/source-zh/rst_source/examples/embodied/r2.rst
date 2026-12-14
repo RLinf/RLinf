@@ -52,7 +52,7 @@ Robbyant R2 配置与强化学习
      - 使用 PICO 手柄与 6 自由度逆运动学控制双 7 自由度机械臂、夹爪与全向底盘。
    * - 关节到达任务
      - ``R2ReachEnv-v1``
-     - 在 ``env_type: real`` 下控制单臂或双臂到达并保持 ``target_joint_qpos``。
+     - 在 ``type: real`` 下控制单臂或双臂到达并保持 ``target_joint_qpos``。
 
 观测与动作
 ~~~~~~~~~~
@@ -201,7 +201,7 @@ Robbyant R2 配置与强化学习
 
          env:
            train:
-             env_type: real
+             type: real
              total_num_envs: 1
              init_params:
                id: "R2ReachEnv-v1"
@@ -254,7 +254,7 @@ Robbyant R2 配置与强化学习
 
             env:
               train:
-                env_type: real
+                type: real
                 total_num_envs: 1
                 init_params:
                   id: "R2ReachEnv-v1"

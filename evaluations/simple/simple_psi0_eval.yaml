@@ -30,7 +30,7 @@ runner:
 env:
   group_name: "EnvGroup"
   eval:
-    env_type: "simple"
+    type: "simple"
     total_num_envs: 1
     auto_reset: false
     # One episode per eval rollout epoch; stop when the episode ends instead of

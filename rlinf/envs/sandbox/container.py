@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""L2 OCI container runtime driver (Docker / Podman) with optional ``rlinf-envd`` mount."""
+"""L2 OCI container sandbox driver (Docker / Podman) with optional ``rlinf-envd`` mount."""
 
 from __future__ import annotations
 
@@ -26,22 +26,22 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import ClassVar
 
-from ..manifest import EnvManifest
+from ..install.manifest import EnvManifest
 from .base import (
     ArtifactRef,
     CoWWorkspaceMixin,
     ExecResult,
     LeaseSpec,
-    RuntimeCapabilities,
-    RuntimeDriver,
-    RuntimeInstance,
+    Sandbox,
+    SandboxCapabilities,
+    SandboxDriver,
 )
-from .envd_client import EnvdClient
-from .registry import RuntimeRegistry
+from .envd import EnvdClient
+from .registry import SandboxRegistry
 
 
-class ContainerRuntimeInstance(RuntimeInstance):
-    """Running OCI container instance managed via ``rlinf-envd`` UDS or ``exec``."""
+class ContainerSandbox(Sandbox):
+    """Running OCI container sandbox managed via ``rlinf-envd`` UDS or ``exec``."""
 
     def __init__(
         self,
@@ -56,7 +56,7 @@ class ContainerRuntimeInstance(RuntimeInstance):
     ) -> None:
         super().__init__(
             instance_id=instance_id,
-            runtime_name="container",
+            sandbox_name="container",
             workdir=workdir,
         )
         self.container_id = container_id
@@ -69,7 +69,7 @@ class ContainerRuntimeInstance(RuntimeInstance):
     def _require_alive(self) -> None:
         if not self._alive:
             raise RuntimeError(
-                f"ContainerRuntimeInstance {self.instance_id!r} has been destroyed."
+                f"ContainerSandbox {self.instance_id!r} has been destroyed."
             )
 
     async def _kill_in_container_exec(self, exec_tag: str) -> None:
@@ -243,9 +243,9 @@ class ContainerRuntimeInstance(RuntimeInstance):
             )
 
 
-@RuntimeRegistry.register("container")
-class ContainerRuntime(RuntimeDriver, CoWWorkspaceMixin):
-    """L2 container runtime mounting ``rlinf-envd`` read-only outside ``/workspace``."""
+@SandboxRegistry.register("container")
+class ContainerSandboxDriver(SandboxDriver, CoWWorkspaceMixin):
+    """L2 container sandbox mounting ``rlinf-envd`` read-only outside ``/workspace``."""
 
     name = "container"
     DEFAULT_IMAGE: ClassVar[str] = "python:3.11-slim"
@@ -272,9 +272,9 @@ class ContainerRuntime(RuntimeDriver, CoWWorkspaceMixin):
         return None, "Neither `docker` nor `podman` found in PATH"
 
     @classmethod
-    def probe(cls) -> RuntimeCapabilities:
+    def probe(cls) -> SandboxCapabilities:
         cli, reason = cls._detect_cli()
-        return RuntimeCapabilities(
+        return SandboxCapabilities(
             isolation="container",
             supports_snapshot=False,
             supports_fork=True,
@@ -290,14 +290,14 @@ class ContainerRuntime(RuntimeDriver, CoWWorkspaceMixin):
         image = manifest.image or self.DEFAULT_IMAGE
         return ArtifactRef(image=image)
 
-    async def spawn(
+    async def create(
         self,
         manifest: EnvManifest,
         lease: LeaseSpec,
-    ) -> ContainerRuntimeInstance:
+    ) -> ContainerSandbox:
         cli, reason = self._detect_cli()
         if cli is None:
-            raise RuntimeError(f"Container runtime unavailable: {reason}")
+            raise RuntimeError(f"Container sandbox unavailable: {reason}")
 
         image = manifest.image or self.DEFAULT_IMAGE
         workdir = self.create_workspace(
@@ -403,7 +403,7 @@ class ContainerRuntime(RuntimeDriver, CoWWorkspaceMixin):
                     self.remove_workspace(workdir)
             raise
 
-        return ContainerRuntimeInstance(
+        return ContainerSandbox(
             instance_id=lease.lease_id,
             container_id=container_id,
             cli=cli,
@@ -413,8 +413,8 @@ class ContainerRuntime(RuntimeDriver, CoWWorkspaceMixin):
             sock_dir=sock_dir,
         )
 
-    async def destroy(self, instance: RuntimeInstance) -> None:
-        if isinstance(instance, ContainerRuntimeInstance):
+    async def destroy(self, instance: Sandbox) -> None:
+        if isinstance(instance, ContainerSandbox):
             instance._alive = False
             try:
                 await self._rm_container(instance._cli, instance.container_id)

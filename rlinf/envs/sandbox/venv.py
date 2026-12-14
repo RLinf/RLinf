@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""L0 isolated Python venv / host process runtime driver."""
+"""L0 isolated Python venv / host process sandbox driver."""
 
 from __future__ import annotations
 
@@ -21,22 +21,22 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from ..manifest import EnvManifest
+from ..install.manifest import EnvManifest
 from .base import (
     ArtifactRef,
     CoWWorkspaceMixin,
     ExecResult,
     LeaseSpec,
-    LocalWorkspaceInstance,
-    RuntimeCapabilities,
-    RuntimeDriver,
-    RuntimeInstance,
+    LocalWorkspaceSandbox,
+    Sandbox,
+    SandboxCapabilities,
+    SandboxDriver,
 )
-from .registry import RuntimeRegistry
+from .registry import SandboxRegistry
 
 
-class VenvRuntimeInstance(LocalWorkspaceInstance):
-    """Process-isolated workspace instance backed by a Python interpreter."""
+class VenvSandbox(LocalWorkspaceSandbox):
+    """Process-isolated workspace sandbox backed by a Python interpreter."""
 
     def __init__(
         self,
@@ -49,7 +49,7 @@ class VenvRuntimeInstance(LocalWorkspaceInstance):
     ) -> None:
         super().__init__(
             instance_id=instance_id,
-            runtime_name="venv",
+            sandbox_name="venv",
             workdir=workdir,
             env_vars=env_vars,
             owns_workdir=owns_workdir,
@@ -83,15 +83,15 @@ class VenvRuntimeInstance(LocalWorkspaceInstance):
         )
 
 
-@RuntimeRegistry.register("venv")
-class VenvRuntime(RuntimeDriver, CoWWorkspaceMixin):
-    """L0 isolated venv runtime for embodied simulators and trusted Python envs."""
+@SandboxRegistry.register("venv")
+class VenvSandboxDriver(SandboxDriver, CoWWorkspaceMixin):
+    """L0 isolated venv sandbox for embodied simulators and trusted Python envs."""
 
     name = "venv"
 
     @classmethod
-    def probe(cls) -> RuntimeCapabilities:
-        return RuntimeCapabilities(
+    def probe(cls) -> SandboxCapabilities:
+        return SandboxCapabilities(
             isolation="none",
             supports_snapshot=False,
             supports_fork=True,
@@ -110,11 +110,11 @@ class VenvRuntime(RuntimeDriver, CoWWorkspaceMixin):
             python_executable=py_exec,
         )
 
-    async def spawn(
+    async def create(
         self,
         manifest: EnvManifest,
         lease: LeaseSpec,
-    ) -> VenvRuntimeInstance:
+    ) -> VenvSandbox:
         workdir = self.create_workspace(
             lease_id=lease.lease_id,
             base_workdir=lease.base_workdir,
@@ -134,7 +134,7 @@ class VenvRuntime(RuntimeDriver, CoWWorkspaceMixin):
         merged_env.update(manifest.env_vars)
         merged_env.update(lease.env_vars)
 
-        return VenvRuntimeInstance(
+        return VenvSandbox(
             instance_id=lease.lease_id,
             workdir=workdir,
             env_vars=merged_env,
@@ -142,8 +142,8 @@ class VenvRuntime(RuntimeDriver, CoWWorkspaceMixin):
             owns_workdir=lease.workdir is None,
         )
 
-    async def destroy(self, instance: RuntimeInstance) -> None:
-        if isinstance(instance, VenvRuntimeInstance):
+    async def destroy(self, instance: Sandbox) -> None:
+        if isinstance(instance, VenvSandbox):
             instance._alive = False
             if instance._owns_workdir:
                 self.remove_workspace(instance.workdir)

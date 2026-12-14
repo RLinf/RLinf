@@ -66,11 +66,11 @@ class EnvCLI:
             "--dir",
             dest="env_dir",
             default=".rlinf",
-            help="Root directory for isolated envs and runtimes (default: .rlinf).",
+            help="Root directory for isolated envs and sandboxes (default: .rlinf).",
         )
         p_install.add_argument(
-            "--runtime",
-            help="Explicit runtime driver override (venv, nono, bwrap, container).",
+            "--sandbox",
+            help="Explicit sandbox driver override (venv, nono, bwrap, container).",
         )
         p_install.add_argument(
             "--use-mirror",
@@ -85,7 +85,7 @@ class EnvCLI:
         p_install.add_argument(
             "--no-verify",
             action="store_true",
-            help="Skip Stage 4 live smoke verification after install.",
+            help="Skip Stage 4 live verification after install.",
         )
         p_install.add_argument(
             "--venv",
@@ -96,7 +96,7 @@ class EnvCLI:
         # rlinf env doctor
         p_doctor = env_sub.add_parser(
             "doctor",
-            help="Probe host runtime capabilities and installed environments.",
+            help="Probe host sandbox capabilities and installed environments.",
         )
         p_doctor.add_argument(
             "name",
@@ -107,7 +107,7 @@ class EnvCLI:
             "--dir",
             dest="env_dir",
             default=".rlinf",
-            help="Root directory for isolated envs and runtimes (default: .rlinf).",
+            help="Root directory for isolated envs and sandboxes (default: .rlinf).",
         )
         p_doctor.add_argument(
             "--venv",
@@ -124,7 +124,7 @@ class EnvCLI:
             "--dir",
             dest="env_dir",
             default=".rlinf",
-            help="Root directory for isolated envs and runtimes (default: .rlinf).",
+            help="Root directory for isolated envs and sandboxes (default: .rlinf).",
         )
         p_list.add_argument(
             "--json",
@@ -173,7 +173,7 @@ class EnvCLI:
             "--dir",
             dest="env_dir",
             default=None,
-            help="Optional root directory for isolated envs and runtimes.",
+            help="Optional root directory for isolated envs and sandboxes.",
         )
         p_serve.add_argument(
             "--shard-index",
@@ -320,11 +320,11 @@ class EnvCLI:
             installer = EnvInstaller(env_dir=args.env_dir)
             plan = installer.resolve_plan(
                 args.target,
-                runtime=args.runtime,
+                sandbox=args.sandbox,
                 use_mirror=args.use_mirror,
             )
             stream.write(
-                f"Env install plan: {plan.manifest.name} (runtime={plan.runtime_name}, dir={plan.env_dir})\n"
+                f"Env install plan: {plan.manifest.name} (sandbox={plan.sandbox_name}, dir={plan.env_dir})\n"
             )
             for step in plan.steps:
                 stream.write(f"  - {step}\n")
@@ -341,7 +341,7 @@ class EnvCLI:
             if report is not None:
                 status = "PASS" if report.passed else "FAIL"
                 stream.write(
-                    f"Verify [{status}] ({report.runtime}, {report.duration_s:.2f}s): {report.detail}\n"
+                    f"Verify [{status}] ({report.sandbox}, {report.duration_s:.2f}s): {report.detail}\n"
                 )
                 if not report.passed:
                     stream.flush()

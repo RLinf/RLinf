@@ -1,4 +1,4 @@
-env_type: roboverse
+type: roboverse
 
 simulator_type: roboverse
 task_suite_name: roboverse_single

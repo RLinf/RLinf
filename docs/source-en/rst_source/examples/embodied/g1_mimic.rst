@@ -1,7 +1,7 @@
 G1 Motion Tracking Environment
 ==============================
 
-Train and evaluate whole-body motion-tracking policies for the 29-DoF Unitree G1 humanoid in MuJoCo Warp (via mjlab, ``env_type: g1_mimic``). The environment runs batched GPU physics for LAFAN1 or custom clip tracking and standing push recovery, and pairs with the :doc:`SuperMimic <supermimic>` recipe.
+Train and evaluate whole-body motion-tracking policies for the 29-DoF Unitree G1 humanoid in MuJoCo Warp (via mjlab, ``type: g1_mimic``). The environment runs batched GPU physics for LAFAN1 or custom clip tracking and standing push recovery, and pairs with the :doc:`SuperMimic <supermimic>` recipe.
 
 .. toctree::
    :hidden:

@@ -56,7 +56,7 @@ algorithm:
 env:
   group_name: EnvGroup
   train:
-    env_type: simple
+    type: simple
     total_num_envs: 4
     auto_reset: false
     ignore_terminations: false

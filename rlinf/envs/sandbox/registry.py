@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Registry and host-aware resolution for pluggable RuntimeDriver plugins."""
+"""Registry and host-capability validation for pluggable SandboxDriver plugins."""
 
 from __future__ import annotations
 
@@ -22,21 +22,21 @@ from typing import Callable, ClassVar, TypeVar
 
 from rlinf.utils.logging import get_logger
 
-from ..manifest import EnvManifest
-from .base import RuntimeCapabilities, RuntimeDriver
+from ..install.manifest import EnvManifest
+from .base import SandboxCapabilities, SandboxDriver
 
 logger = get_logger()
 
-_DriverT = TypeVar("_DriverT", bound=type[RuntimeDriver])
+_DriverT = TypeVar("_DriverT", bound=type[SandboxDriver])
 
 
-class RuntimeRegistry:
-    """Process-local registry and host-capability resolver for runtime drivers."""
+class SandboxRegistry:
+    """Process-local registry and host-capability validator for sandbox drivers."""
 
-    ENTRY_POINT_GROUP: ClassVar[str] = "rlinf.runtimes"
+    ENTRY_POINT_GROUP: ClassVar[str] = "rlinf.sandboxes"
 
     _LOCK: ClassVar[threading.RLock] = threading.RLock()
-    _DRIVERS: ClassVar[dict[str, type[RuntimeDriver]]] = {}
+    _DRIVERS: ClassVar[dict[str, type[SandboxDriver]]] = {}
     _BUILTINS_LOADED: ClassVar[bool] = False
     _ENTRY_POINTS_LOADED: ClassVar[bool] = False
 
@@ -47,15 +47,15 @@ class RuntimeRegistry:
         *,
         force: bool = False,
     ) -> Callable[[_DriverT], _DriverT]:
-        """Register a :class:`RuntimeDriver` subclass under ``name``."""
+        """Register a :class:`SandboxDriver` subclass under ``name``."""
 
         def _decorator(driver_cls: _DriverT) -> _DriverT:
-            if not issubclass(driver_cls, RuntimeDriver):
-                raise TypeError(f"Expected RuntimeDriver subclass, got {driver_cls!r}.")
+            if not issubclass(driver_cls, SandboxDriver):
+                raise TypeError(f"Expected SandboxDriver subclass, got {driver_cls!r}.")
             with cls._LOCK:
                 if name in cls._DRIVERS and not force:
                     raise ValueError(
-                        f"Runtime driver {name!r} is already registered; pass "
+                        f"Sandbox driver {name!r} is already registered; pass "
                         "force=True to override."
                     )
                 driver_cls.name = name
@@ -66,7 +66,7 @@ class RuntimeRegistry:
 
     @classmethod
     def unregister(cls, name: str) -> None:
-        """Remove a runtime driver registration if present."""
+        """Remove a sandbox driver registration if present."""
         with cls._LOCK:
             cls._DRIVERS.pop(name, None)
 
@@ -83,24 +83,24 @@ class RuntimeRegistry:
                     try:
                         loaded = ep.load()
                         if isinstance(loaded, type) and issubclass(
-                            loaded, RuntimeDriver
+                            loaded, SandboxDriver
                         ):
                             loaded.name = ep.name
                             cls._DRIVERS.setdefault(ep.name, loaded)
                     except Exception as exc:
                         logger.warning(
-                            "Failed loading rlinf.runtimes entry point %r: %s",
+                            "Failed loading rlinf.sandboxes entry point %r: %s",
                             ep.name,
                             exc,
                         )
                 cls._ENTRY_POINTS_LOADED = True
 
     @classmethod
-    def get(cls, name: str) -> type[RuntimeDriver]:
-        """Return the registered :class:`RuntimeDriver` class for ``name``.
+    def get(cls, name: str) -> type[SandboxDriver]:
+        """Return the registered :class:`SandboxDriver` class for ``name``.
 
         Raises:
-            KeyError: If no runtime driver is registered under ``name``.
+            KeyError: If no sandbox driver is registered under ``name``.
         """
         cls._ensure_loaded()
         with cls._LOCK:
@@ -108,20 +108,20 @@ class RuntimeRegistry:
             if driver is None:
                 known = sorted(cls._DRIVERS)
                 raise KeyError(
-                    f"Unknown runtime driver {name!r}; registered drivers: {known}."
+                    f"Unknown sandbox driver {name!r}; registered drivers: {known}."
                 )
             return driver
 
     @classmethod
-    def list_runtimes(cls) -> list[str]:
-        """Return sorted names of all registered runtime drivers."""
+    def list_sandboxes(cls) -> list[str]:
+        """Return sorted names of all registered sandbox drivers."""
         cls._ensure_loaded()
         with cls._LOCK:
             return sorted(cls._DRIVERS)
 
     @classmethod
-    def probe_all(cls) -> dict[str, RuntimeCapabilities]:
-        """Run :meth:`RuntimeDriver.probe` across every registered driver."""
+    def probe_all(cls) -> dict[str, SandboxCapabilities]:
+        """Run :meth:`SandboxDriver.probe` across every registered driver."""
         cls._ensure_loaded()
         with cls._LOCK:
             drivers = sorted(cls._DRIVERS.items())
@@ -133,40 +133,30 @@ class RuntimeRegistry:
         manifest: EnvManifest,
         *,
         override: str | None = None,
-    ) -> type[RuntimeDriver]:
-        """Select the first available runtime driver for ``manifest`` on this host.
+    ) -> type[SandboxDriver]:
+        """Validate that the explicitly chosen sandbox driver is available on this host.
 
         Args:
-            manifest: Target environment manifest declaring primary and fallback
-                runtimes.
-            override: Explicit runtime name requested by the caller. When set,
-                only this runtime is checked (no silent fallback).
+            manifest: Target environment manifest declaring its default sandbox type.
+            override: Explicit sandbox type overriding ``manifest.sandbox``.
 
         Returns:
-            Available :class:`RuntimeDriver` subclass.
+            Available :class:`SandboxDriver` subclass.
 
         Raises:
-            RuntimeError: If no candidate runtime is available on the host.
+            RuntimeError: If the named sandbox driver is unregistered or unavailable.
         """
-        candidates = (
-            (override,)
-            if override is not None
-            else (manifest.runtime, *manifest.fallback_runtimes)
-        )
-        failures: list[str] = []
-        for name in candidates:
-            try:
-                driver_cls = cls.get(name)
-            except KeyError as exc:
-                failures.append(f"{name}: {exc}")
-                continue
-            caps = driver_cls.probe()
-            if caps.available:
-                return driver_cls
-            failures.append(f"{name}: {caps.reason or 'unavailable'}")
-
-        details = "; ".join(failures)
-        raise RuntimeError(
-            f"No available runtime for environment {manifest.name!r} "
-            f"(tried {list(candidates)}): {details}"
-        )
+        target = override if override is not None else manifest.sandbox
+        try:
+            driver_cls = cls.get(target)
+        except KeyError as exc:
+            raise RuntimeError(
+                f"Sandbox {target!r} for environment {manifest.name!r} is unavailable: {exc}"
+            ) from exc
+        caps = driver_cls.probe()
+        if not caps.available:
+            reason = caps.reason or "unavailable"
+            raise RuntimeError(
+                f"Sandbox {target!r} for environment {manifest.name!r} is unavailable: {reason}"
+            )
+        return driver_cls

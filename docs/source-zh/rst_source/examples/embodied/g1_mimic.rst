@@ -1,7 +1,7 @@
 G1 动作跟踪环境
 ===============
 
-在 MuJoCo Warp（mjlab）中运行 GPU 并行仿真，为 29 自由度 Unitree G1 人形机器人训练和评测全身动作跟踪 policy（``env_type: g1_mimic``）。环境支持 LAFAN1 或自定义动作跟踪以及站立推力恢复任务，配套 :doc:`SuperMimic <supermimic>` 训练示例。
+在 MuJoCo Warp（mjlab）中运行 GPU 并行仿真，为 29 自由度 Unitree G1 人形机器人训练和评测全身动作跟踪 policy（``type: g1_mimic``）。环境支持 LAFAN1 或自定义动作跟踪以及站立推力恢复任务，配套 :doc:`SuperMimic <supermimic>` 训练示例。
 
 .. toctree::
    :hidden:

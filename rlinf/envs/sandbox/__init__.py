@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pluggable isolation RuntimeDriver SPI and built-in drivers."""
+"""Pluggable sandbox drivers and isolated instance contracts."""
 
 from .base import (
     ArtifactRef,
@@ -20,26 +20,38 @@ from .base import (
     ExecResult,
     IsolationLevel,
     LeaseSpec,
-    LocalWorkspaceInstance,
+    LocalWorkspaceSandbox,
     ProcessGroupMixin,
-    RuntimeCapabilities,
-    RuntimeDriver,
-    RuntimeInstance,
+    Sandbox,
+    SandboxCapabilities,
+    SandboxDriver,
 )
-from .envd_client import EnvdClient
-from .registry import RuntimeRegistry
+from .bwrap import BwrapSandbox, BwrapSandboxDriver
+from .container import ContainerSandbox, ContainerSandboxDriver
+from .envd import EnvdClient
+from .nono import NonoSandbox, NonoSandboxDriver
+from .registry import SandboxRegistry
+from .venv import VenvSandbox, VenvSandboxDriver
 
 __all__ = [
     "ArtifactRef",
+    "BwrapSandbox",
+    "BwrapSandboxDriver",
     "CoWWorkspaceMixin",
+    "ContainerSandbox",
+    "ContainerSandboxDriver",
     "EnvdClient",
     "ExecResult",
     "IsolationLevel",
     "LeaseSpec",
-    "LocalWorkspaceInstance",
+    "LocalWorkspaceSandbox",
+    "NonoSandbox",
+    "NonoSandboxDriver",
     "ProcessGroupMixin",
-    "RuntimeCapabilities",
-    "RuntimeDriver",
-    "RuntimeInstance",
-    "RuntimeRegistry",
+    "Sandbox",
+    "SandboxCapabilities",
+    "SandboxDriver",
+    "SandboxRegistry",
+    "VenvSandbox",
+    "VenvSandboxDriver",
 ]

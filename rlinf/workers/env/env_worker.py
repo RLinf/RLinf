@@ -277,43 +277,48 @@ class EnvWorker(Worker):
 
         self.update_env_cfg()
 
-        if self.enable_train:
-            self.env_list = self._setup_env_and_wrappers(
-                self.train_assignment,
-                mode_cfg=self.cfg.env.train,
-                num_envs_per_stage=self.train_num_envs_per_stage,
-                insert_delay=True,
-            )
-            if self.train_enable_offload:
-                assert all(
-                    callable(get_env_attr(env, "offload")) for env in self.env_list
-                ), "train envs must have an offload method to enable offload!"
+        try:
+            if self.enable_train:
+                self.env_list = self._setup_env_and_wrappers(
+                    self.train_assignment,
+                    mode_cfg=self.cfg.env.train,
+                    num_envs_per_stage=self.train_num_envs_per_stage,
+                    insert_delay=True,
+                )
+                if self.train_enable_offload:
+                    assert all(
+                        callable(get_env_attr(env, "offload")) for env in self.env_list
+                    ), "train envs must have an offload method to enable offload!"
 
-        if self.enable_eval:
-            self.eval_env_list = self._setup_env_and_wrappers(
-                self.eval_assignment,
-                mode_cfg=self.cfg.env.eval,
-                num_envs_per_stage=self.eval_num_envs_per_stage,
-                insert_delay=False,
-            )
-            if self.eval_enable_offload:
-                assert all(
-                    callable(get_env_attr(env, "offload")) for env in self.eval_env_list
-                ), "eval envs must have an offload method to enable offload!"
+            if self.enable_eval:
+                self.eval_env_list = self._setup_env_and_wrappers(
+                    self.eval_assignment,
+                    mode_cfg=self.cfg.env.eval,
+                    num_envs_per_stage=self.eval_num_envs_per_stage,
+                    insert_delay=False,
+                )
+                if self.eval_enable_offload:
+                    assert all(
+                        callable(get_env_attr(env, "offload"))
+                        for env in self.eval_env_list
+                    ), "eval envs must have an offload method to enable offload!"
 
-        if OmegaConf.select(self.cfg, "rollout.routing_gate.enable", default=False):
-            for env in (*self.env_list, *self.eval_env_list):
-                get_rollout_info_receiver(env)
+            if OmegaConf.select(self.cfg, "rollout.routing_gate.enable", default=False):
+                for env in (*self.env_list, *self.eval_env_list):
+                    get_rollout_info_receiver(env)
 
-        if self.enable_train:
-            if self.reward_mode == "history_buffer":
-                self.train_history_managers = [
-                    HistoryManager(self.cfg.reward, self.train_num_envs_per_stage)
-                    for _ in range(self.stage_num)
-                ]
-                self.history_lengths = [{} for _ in range(self.stage_num)]
+            if self.enable_train:
+                if self.reward_mode == "history_buffer":
+                    self.train_history_managers = [
+                        HistoryManager(self.cfg.reward, self.train_num_envs_per_stage)
+                        for _ in range(self.stage_num)
+                    ]
+                    self.history_lengths = [{} for _ in range(self.stage_num)]
 
-        self._init_env()
+            self._init_env()
+        except BaseException:
+            self._close_env_pools()
+            raise
 
     def update_env_cfg(self):
         for assignment in (self.train_assignment, self.eval_assignment):
@@ -357,7 +362,7 @@ class EnvWorker(Worker):
         from rlinf.envs import EnvRegistry
 
         resolved = EnvRegistry.resolve_supported_env_type(
-            env_cfg.env_type,
+            env_cfg.type,
             env_dir=env_cfg.get("dir", None)
             or self.cfg.env.get("dir", None)
             or ".rlinf",
@@ -469,10 +474,14 @@ class EnvWorker(Worker):
             or mode_cfg.get("endpoint")
             or self.cfg.env.get("endpoint")
         )
-        runtime_override = (
-            env_cfg.get("runtime")
-            or mode_cfg.get("runtime")
-            or self.cfg.env.get("runtime")
+        from rlinf.config import extract_env_sandbox_type
+
+        sandbox_override = (
+            extract_env_sandbox_type(
+                env_cfg.get("sandbox"), path=f"env.{assignment.name}"
+            )
+            or extract_env_sandbox_type(mode_cfg.get("sandbox"), path="env")
+            or extract_env_sandbox_type(self.cfg.env.get("sandbox"), path="env")
         )
         env_dir = (
             env_cfg.get("dir")
@@ -506,9 +515,9 @@ class EnvWorker(Worker):
                     self._resolve_worker_local_device() if stage_endpoint else None
                 )
                 env = EnvPool(
-                    env_cfg.env_type,
+                    env_cfg.type,
                     num_envs=num_envs_per_stage,
-                    runtime=runtime_override,
+                    sandbox=sandbox_override,
                     dir=env_dir,
                     endpoint=stage_endpoint,
                     env_cfg=None if stage_endpoint else env_cfg,
@@ -577,7 +586,7 @@ class EnvWorker(Worker):
             raw_chunk_actions=chunk_actions["raw_actions"]
             if isinstance(chunk_actions, dict)
             else chunk_actions,
-            env_type=self.train_assignment.cfg.env_type,
+            env_type=self.train_assignment.cfg.type,
             model_type=self.model_cfg.model_type,
             num_action_chunks=self.model_cfg.num_action_chunks,
             action_dim=self._env_action_dim(self.train_assignment.name),
@@ -684,7 +693,7 @@ class EnvWorker(Worker):
         """
         chunk_actions = prepare_actions(
             raw_chunk_actions=raw_actions,
-            env_type=self.eval_assignment.cfg.env_type,
+            env_type=self.eval_assignment.cfg.type,
             model_type=self.model_cfg.model_type,
             num_action_chunks=self.model_cfg.num_action_chunks,
             action_dim=self._env_action_dim(self.eval_assignment.name),
@@ -2076,11 +2085,14 @@ class EnvWorker(Worker):
             raise first_error
         self.log_info("Evaluation environments closed.")
 
+    def _close_env_pools(self) -> None:
+        """Close owned train and eval environment pools idempotently."""
+        for env in (*self.env_list, *self.eval_env_list):
+            self._close_env_safely(env)
+        self.env_list.clear()
+        self.eval_env_list.clear()
+
     def _shutdown(self, unregister: bool = True) -> None:
         """Close owned train and eval environment pools before tearing down the worker."""
-        for env in (*self.env_list, *self.eval_env_list):
-            try:
-                env.close()
-            except Exception as exc:
-                self.log_warning(f"Failed closing env pool on shutdown: {exc}")
+        self._close_env_pools()
         super()._shutdown(unregister=unregister)

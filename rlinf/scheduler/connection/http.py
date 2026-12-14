@@ -441,6 +441,7 @@ class HTTPServer:
             "host_id": self._host_id,
             "pid": os.getpid(),
             "protocols": ["connection", "ws-stream", "http-frame", "http-json"],
+            "json_tagged": True,
             "handshake_path": self.HANDSHAKE_PATH,
             "ws_stream_path": self.WS_STREAM_PATH,
         }
@@ -1492,6 +1493,34 @@ class HTTPClient:
         self._ws_stream = stream
         return stream
 
+    async def _probe_rlinf_transport_info(
+        self, session: aiohttp.ClientSession
+    ) -> dict[str, Any] | None:
+        """Fetch and validate RLinf transport discovery metadata, or return None for plain HTTP."""
+        async with session.get(
+            f"{self._base_url}{HTTPServer.TRANSPORT_INFO_PATH}"
+        ) as resp:
+            if resp.status != 200:
+                return None
+            try:
+                data = await resp.json(content_type=None)
+            except (ValueError, aiohttp.ContentTypeError):
+                return None
+        if not isinstance(data, dict):
+            return None
+        if not isinstance(data.get("version"), int):
+            return None
+        if data.get("handshake_path") != HTTPServer.HANDSHAKE_PATH:
+            return None
+        if data.get("ws_stream_path") != HTTPServer.WS_STREAM_PATH:
+            return None
+        protocols = data.get("protocols")
+        if not isinstance(protocols, list) or not all(
+            isinstance(p, str) for p in protocols
+        ):
+            return None
+        return data
+
     async def _ensure_transport(self) -> str:
         if self._closed:
             raise RuntimeError("HTTPClient has been closed.")
@@ -1521,14 +1550,16 @@ class HTTPClient:
                     if self._json_tagged is None:
                         session = await self._ensure_session()
                         try:
-                            async with session.get(
-                                f"{self._base_url}{HTTPServer.TRANSPORT_INFO_PATH}"
-                            ) as resp:
-                                self._json_tagged = resp.status == 200
+                            info = await self._probe_rlinf_transport_info(session)
                         except (aiohttp.ClientError, TimeoutError, OSError) as exc:
                             raise TransportError(
                                 f"Failed to reach {self._base_url} during transport probe: {exc}"
                             ) from exc
+                        self._json_tagged = bool(
+                            info is not None
+                            and info.get("json_tagged") is True
+                            and "http-json" in info["protocols"]
+                        )
             return self._negotiated_transport
 
         async with self._negotiate_lock:
@@ -1554,17 +1585,15 @@ class HTTPClient:
                     raise
             session = await self._ensure_session()
             try:
-                async with session.get(
-                    f"{self._base_url}{HTTPServer.TRANSPORT_INFO_PATH}"
-                ) as resp:
-                    if resp.status == 200:
-                        self._negotiated_transport = "http-frame"
-                        return "http-frame"
-                    # Server is reachable over HTTP but does not implement RLinf
-                    # transport negotiation (e.g. 404/405/501): latch plain JSON.
-                    self._json_tagged = False
-                    self._negotiated_transport = "http-json"
-                    return "http-json"
+                info = await self._probe_rlinf_transport_info(session)
+                if info is not None and "http-frame" in info["protocols"]:
+                    self._negotiated_transport = "http-frame"
+                    return "http-frame"
+                # Server is reachable over HTTP but does not advertise valid RLinf
+                # transport capability metadata: latch plain JSON.
+                self._json_tagged = False
+                self._negotiated_transport = "http-json"
+                return "http-json"
             except (aiohttp.ClientError, TimeoutError, OSError) as exc:
                 # Server is unreachable/transiently down: do NOT permanently latch
                 # http-json so the next request retries full negotiation.

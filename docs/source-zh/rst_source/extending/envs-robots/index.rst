@@ -24,11 +24,11 @@
 
       在 RLinf 已支持的真机硬件上定义新任务，无需改动驱动层。
 
-   .. grid-item-card:: 自定义环境与 Runtime
-      :link: ../env_runtime
+   .. grid-item-card:: 自定义环境与沙箱
+      :link: ../env_pool
       :link-type: doc
 
-      免 fork 注册外部自定义环境，或实现可插拔的隔离驱动。
+      免 fork 注册外部自定义环境，或实现可插拔的沙箱驱动。
 
 .. toctree::
    :hidden:
@@ -36,4 +36,4 @@
    仿真 Env <../new_env>
    真机硬件 <../new_robot>
    真机任务 <../new_task>
-   自定义环境与 Runtime <../env_runtime>
+   自定义环境与沙箱 <../env_pool>

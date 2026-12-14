@@ -37,7 +37,7 @@ from rlinf.workers.env.env_worker import EnvWorker
 
 def _env(env_type: str, total_num_envs: int, **fields) -> dict:
     return {
-        "env_type": env_type,
+        "type": env_type,
         "total_num_envs": total_num_envs,
         "rollout_epoch": 1,
         "max_steps_per_rollout_epoch": 80,
@@ -267,7 +267,7 @@ def test_heterogeneous_mode_carries_only_the_loop_fields_its_envs_agree_on(
         (
             {"envs": {"libero": {"total_num_envs": 8}}},
             1,
-            r"env.train.envs.libero must be an env config with env_type",
+            r"env.train.envs.libero must be an env config with type",
         ),
         (
             {"envs": {"libero": _env("libero", 0)}},
@@ -314,7 +314,7 @@ def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(monkeypatch):
 
     class Simulator:
         def __init__(self, cfg, num_envs, seed_offset, total_num_processes, **_):
-            created.append((cfg.env_type, num_envs, seed_offset, total_num_processes))
+            created.append((cfg.type, num_envs, seed_offset, total_num_processes))
 
     requested = []
 
@@ -783,8 +783,8 @@ def test_psi0_validation_checks_each_listed_env(only_eval):
             "env": {
                 mode: {
                     "envs": {
-                        "a": {"env_type": "simple", "total_num_envs": 1},
-                        "b": {"env_type": "simple", "total_num_envs": 1},
+                        "a": {"type": "simple", "total_num_envs": 1},
+                        "b": {"type": "simple", "total_num_envs": 1},
                     }
                 }
             },
@@ -795,8 +795,8 @@ def test_psi0_validation_checks_each_listed_env(only_eval):
 
     validator(cfg, cfg.actor.model, only_eval)
 
-    cfg.env[mode].envs.b.env_type = "libero"
-    with pytest.raises(AssertionError, match=r"env_type='simple'"):
+    cfg.env[mode].envs.b.type = "libero"
+    with pytest.raises(AssertionError, match=r"type='simple'"):
         validator(cfg, cfg.actor.model, only_eval)
 
 
@@ -870,7 +870,7 @@ def test_robodojo_and_robolab_training_recipes_compose(
         cfg = compose(config_name=recipe)
     OmegaConf.resolve(cfg)
 
-    assert cfg.env.train.env_type == env_type
+    assert cfg.env.train.type == env_type
     assert cfg.env.train.auto_reset
     assert not cfg.env.train.enable_offload
     assert cfg.actor.model.num_action_chunks == chunk_size

@@ -177,7 +177,7 @@ Setup and Run
 
       **2. Configure LeKiwiDriveEnv-v1**
 
-      Select ``LeKiwiDriveEnv-v1`` with ``env_type: real`` (same layout as ``examples/embodiment/config/env/so101_reach.yaml``), declare ``hardware.type: LeKiwi``, and map the camera identifier to ``front`` so frames appear under ``main_image_key``:
+      Select ``LeKiwiDriveEnv-v1`` with ``type: real`` (same layout as ``examples/embodiment/config/env/so101_reach.yaml``), declare ``hardware.type: LeKiwi``, and map the camera identifier to ``front`` so frames appear under ``main_image_key``:
 
       .. code-block:: yaml
 
@@ -194,7 +194,7 @@ Setup and Run
 
          env:
            eval:
-             env_type: real
+             type: real
              main_image_key: front
              init_params:
                id: "LeKiwiDriveEnv-v1"

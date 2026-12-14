@@ -12,10 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Protocol adapters for OpenEnv, EnvHub, and external MCP environments."""
+"""Guest daemon (``rlinf-envd``) sources and async UDS client."""
 
-from .openenv import OpenEnvAdapter
+from .client import EnvdClient
 
-__all__ = [
-    "OpenEnvAdapter",
-]
+__all__ = ["EnvdClient"]

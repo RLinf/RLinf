@@ -22,7 +22,7 @@ import contextlib
 import os
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
@@ -52,7 +52,7 @@ class EnvServeConfig:
 
     env_name: str
     num_envs: int = 1
-    runtime: str | None = None
+    sandbox: str | None = None
     dir: str = ".rlinf"
     scratch_dir: str | None = None
     host: str = "0.0.0.0"
@@ -67,11 +67,9 @@ class EnvServeConfig:
 
     _SERVE_ONLY_KEYS: ClassVar[frozenset[str]] = frozenset(
         {
-            "name",
-            "env_type",
-            "num_envs",
+            "type",
             "total_num_envs",
-            "runtime",
+            "sandbox",
             "endpoint",
             "warm_size",
             "dir",
@@ -239,7 +237,7 @@ class EnvServeConfig:
         training YAML can launch ``rlinf env serve`` directly without model
         checkpoints or training dependencies.
         """
-        from rlinf.config import resolve_embodied_env_defaults
+        from rlinf.config import extract_env_sandbox_type, resolve_embodied_env_defaults
 
         raw = cls._load_yaml_or_hydra(Path(config_path), overrides=overrides)
         env_block = raw.get("env")
@@ -249,11 +247,9 @@ class EnvServeConfig:
         mode_block = (
             env_block.get(mode) if isinstance(env_block.get(mode), dict) else env_block
         )
-        env_name = mode_block.get("name") or mode_block.get("env_type")
+        env_name = mode_block.get("type")
         if not env_name:
-            raise ValueError(
-                f"Expected 'env.{mode}.name' (or 'env_type') in {config_path}."
-            )
+            raise ValueError(f"Expected 'env.{mode}.type' in {config_path}.")
 
         cluster_raw = raw.get("cluster") if isinstance(raw.get("cluster"), dict) else {}
         cluster_slice: dict[str, Any] = {}
@@ -296,11 +292,8 @@ class EnvServeConfig:
                 f"got shard_index={shard_index}."
             )
 
-        explicit_local_num_envs = mode_block.get("num_envs")
         total_num_envs_val = mode_block.get("total_num_envs")
-        if explicit_local_num_envs is not None:
-            num_envs = int(explicit_local_num_envs)
-        elif total_num_envs_val is not None:
+        if total_num_envs_val is not None:
             total_num_envs = int(total_num_envs_val)
             if total_num_envs % total_shards != 0:
                 raise ValueError(
@@ -311,9 +304,13 @@ class EnvServeConfig:
         else:
             num_envs = 1
 
-        runtime = mode_block.get("runtime")
-        if runtime is None:
-            runtime = env_block.get("runtime")
+        sandbox_type = extract_env_sandbox_type(
+            mode_block.get("sandbox"), path=f"env.{mode}"
+        )
+        if sandbox_type is None:
+            sandbox_type = extract_env_sandbox_type(
+                env_block.get("sandbox"), path="env"
+            )
         env_dir = (
             str(dir_override)
             if dir_override is not None
@@ -374,7 +371,7 @@ class EnvServeConfig:
         return cls(
             env_name=str(env_name),
             num_envs=num_envs,
-            runtime=str(runtime) if runtime is not None else None,
+            sandbox=sandbox_type,
             dir=env_dir,
             scratch_dir=str(scratch_dir) if scratch_dir is not None else None,
             host=host,
@@ -474,7 +471,7 @@ class EnvServer:
         pool = EnvPool(
             cfg.env_name,
             num_envs=cfg.num_envs,
-            runtime=cfg.runtime,
+            sandbox=cfg.sandbox,
             dir=cfg.dir,
             cluster=cluster,
             placement=placement,
@@ -565,9 +562,17 @@ class EnvServer:
             self.pool._manifest is not None and self.pool._manifest.mode == "vector"
         )
 
-    async def _claim_batch_owner_locked(self, client_id: Any) -> str:
-        """Claim or verify exclusive batch ownership while holding ``_pool_lock``."""
-        cid = str(client_id) if client_id else "default"
+    @staticmethod
+    def _normalize_client_id(client_id: Any) -> str:
+        return str(client_id) if client_id else "default"
+
+    async def _claim_batch_owner_locked(self, client_id: Any) -> tuple[str, bool]:
+        """Claim or verify exclusive batch ownership while holding ``_pool_lock``.
+
+        Returns ``(client_id, newly_claimed)`` where ``newly_claimed`` is True
+        when no active owner held the batch prior to this call.
+        """
+        cid = self._normalize_client_id(client_id)
         if self._batch_owner is not None and self._batch_owner != cid:
             if self._is_client_expired(self._batch_owner):
                 self._batch_owner = None
@@ -594,9 +599,29 @@ class EnvServer:
                         f"Vector simulator {self.pool.name!r} is leased by client "
                         f"{owner!r}; release lease {lid!r} before batch operations.",
                     )
+        newly_claimed = self._batch_owner is None
         self._batch_owner = cid
         self._touch_client(cid)
-        return cid
+        return cid, newly_claimed
+
+    async def _run_batch_op_locked(
+        self,
+        client_id: Any,
+        op: Callable[[], Awaitable[Any]],
+    ) -> Any:
+        """Execute a batch mutation under exclusive ownership with rollback on initial failure."""
+        async with self._pool_lock:
+            _, newly_claimed = await self._claim_batch_owner_locked(client_id)
+            try:
+                return await op()
+            except BaseException as exc:
+                if newly_claimed:
+                    self._batch_owner = None
+                    with contextlib.suppress(Exception):
+                        await self.pool.release_batch_sessions()
+                if isinstance(exc, ValueError):
+                    raise RPCError(400, str(exc)) from exc
+                raise
 
     def _require_lease_for_client(
         self, lease_id: str, client_id: Any
@@ -606,11 +631,12 @@ class EnvServer:
         if sess is None:
             return None, 404, f"Unknown lease {lease_id!r}"
         owner = self._lease_owner.get(lease_id)
-        if client_id is not None and owner is not None and str(client_id) != owner:
+        cid = self._normalize_client_id(client_id)
+        if owner is not None and cid != owner:
             return (
                 None,
                 409,
-                f"Lease {lease_id!r} is owned by client {owner!r}, not {client_id!r}.",
+                f"Lease {lease_id!r} is owned by client {owner!r}, not {cid!r}.",
             )
         return sess, 200, ""
 
@@ -640,8 +666,6 @@ class EnvServer:
             }
 
         async def _acquire(request: web.Request) -> Any:
-            if self._stopping:
-                return web.Response(status=503, text="EnvServer is stopping.")
             body = await request.json()
             if self._stopping:
                 return web.Response(status=503, text="EnvServer is stopping.")
@@ -654,7 +678,7 @@ class EnvServer:
                         f"cannot acquire {requested_name!r}."
                     ),
                 )
-            client_id = str(body.get("client_id", "default"))
+            client_id = self._normalize_client_id(body.get("client_id"))
             self._touch_client(client_id)
             if self._is_vector_pool():
                 async with self._pool_lock:
@@ -707,7 +731,7 @@ class EnvServer:
             resp = web.json_response(
                 {
                     "lease_id": sess.session_id,
-                    "runtime": sess.runtime_name,
+                    "sandbox": sess.sandbox_name,
                     "worker_url": self._advertise_url,
                 }
             )
@@ -724,33 +748,31 @@ class EnvServer:
 
         async def _release(request: web.Request) -> Any:
             body = await request.json()
+            cid = self._normalize_client_id(body.get("client_id"))
             if body.get("batch"):
-                client_id = body.get("client_id")
                 released = 0
                 async with self._pool_lock:
                     if (
-                        client_id is not None
-                        and self._batch_owner is not None
-                        and self._batch_owner != str(client_id)
+                        self._batch_owner is not None
+                        and self._batch_owner != cid
                         and not self._is_client_expired(self._batch_owner)
                     ):
                         return web.Response(
                             status=409,
                             text=(
                                 f"Batch pool is owned by {self._batch_owner!r}, "
-                                f"cannot release as {client_id!r}."
+                                f"cannot release as {cid!r}."
                             ),
                         )
                     self._batch_owner = None
                     released = await self.pool.release_batch_sessions()
                 return {"released_batch": released}
             lease_id = str(body["lease_id"])
-            client_id = body.get("client_id")
             owner = self._lease_owner.get(lease_id)
-            if client_id is not None and owner is not None and str(client_id) != owner:
+            if owner is not None and cid != owner:
                 return web.Response(
                     status=409,
-                    text=f"Lease {lease_id!r} is owned by client {owner!r}, not {client_id!r}.",
+                    text=f"Lease {lease_id!r} is owned by client {owner!r}, not {cid!r}.",
                 )
             sess = self._leases.pop(lease_id, None)
             self._lease_owner.pop(lease_id, None)
@@ -773,13 +795,14 @@ class EnvServer:
         async def _phase(request: web.Request) -> Any:
             body = await request.json()
             client_id = body.get("client_id")
-            async with self._pool_lock:
-                try:
-                    await self._claim_batch_owner_locked(client_id)
-                except RPCError as exc:
-                    return web.Response(status=exc.status, text=exc.message)
-                await self.pool.on_phase_change(body["phase"])
-            return {"phase": body["phase"]}
+            phase = body.get("phase")
+            try:
+                await self._run_batch_op_locked(
+                    client_id, lambda: self.pool.on_phase_change(phase)
+                )
+            except RPCError as exc:
+                return web.Response(status=exc.status, text=exc.message)
+            return {"phase": phase}
 
         async def _exec(request: web.Request) -> Any:
             body = await request.json()
@@ -805,12 +828,10 @@ class EnvServer:
 
         async def _fork(request: web.Request) -> Any:
             body = await request.json()
-            client_id = str(body.get("client_id", "default"))
+            client_id = self._normalize_client_id(body.get("client_id"))
             self._touch_client(client_id)
             lease_id = str(body["lease_id"])
-            sess, status, err = self._require_lease_for_client(
-                lease_id, body.get("client_id")
-            )
+            sess, status, err = self._require_lease_for_client(lease_id, client_id)
             if sess is None:
                 return web.Response(status=status, text=err)
             children = await sess.fork(int(body["n"]))
@@ -831,7 +852,7 @@ class EnvServer:
                 out.append(
                     {
                         "lease_id": child.session_id,
-                        "runtime": child.runtime_name,
+                        "sandbox": child.sandbox_name,
                         "worker_url": self._advertise_url,
                     }
                 )
@@ -851,16 +872,14 @@ class EnvServer:
         async def _reset_frame(payload: dict[str, Any]) -> Any:
             client_id = payload.get("client_id")
             if payload.get("batch"):
-                async with self._pool_lock:
-                    await self._claim_batch_owner_locked(client_id)
-                    try:
-                        return await self.pool.reset(
-                            seed=payload.get("seed"),
-                            tasks=payload.get("tasks"),
-                            batch_size=payload.get("num_envs"),
-                        )
-                    except ValueError as exc:
-                        raise RPCError(400, str(exc)) from exc
+                return await self._run_batch_op_locked(
+                    client_id,
+                    lambda: self.pool.reset(
+                        seed=payload.get("seed"),
+                        tasks=payload.get("tasks"),
+                        batch_size=payload.get("num_envs"),
+                    ),
+                )
             self._touch_client(client_id)
             lease_id = str(payload["lease_id"])
             sess, status, err = self._require_lease_for_client(lease_id, client_id)
@@ -872,14 +891,10 @@ class EnvServer:
             client_id = payload.get("client_id")
             if payload.get("batch"):
                 actions = self._coerce_vector_actions(payload["actions"])
-                async with self._pool_lock:
-                    await self._claim_batch_owner_locked(client_id)
-                    try:
-                        return await self.pool.step(
-                            actions, batch_size=payload.get("num_envs")
-                        )
-                    except ValueError as exc:
-                        raise RPCError(400, str(exc)) from exc
+                return await self._run_batch_op_locked(
+                    client_id,
+                    lambda: self.pool.step(actions, batch_size=payload.get("num_envs")),
+                )
             self._touch_client(client_id)
             lease_id = str(payload["lease_id"])
             sess, status, err = self._require_lease_for_client(lease_id, client_id)
@@ -890,33 +905,31 @@ class EnvServer:
         async def _chunk_step_frame(payload: dict[str, Any]) -> Any:
             client_id = payload.get("client_id")
             actions = self._coerce_vector_actions(payload["actions"])
-            async with self._pool_lock:
-                await self._claim_batch_owner_locked(client_id)
-                try:
-                    return await self.pool.chunk_step(actions)
-                except ValueError as exc:
-                    raise RPCError(400, str(exc)) from exc
+            return await self._run_batch_op_locked(
+                client_id, lambda: self.pool.chunk_step(actions)
+            )
 
         async def _update_reset_state_ids(request: web.Request) -> Any:
             body = await request.json()
             client_id = body.get("client_id")
-            async with self._pool_lock:
-                try:
-                    await self._claim_batch_owner_locked(client_id)
-                except RPCError as exc:
-                    return web.Response(status=exc.status, text=exc.message)
-                await self.pool.update_reset_state_ids()
+            try:
+                await self._run_batch_op_locked(
+                    client_id, self.pool.update_reset_state_ids
+                )
+            except RPCError as exc:
+                return web.Response(status=exc.status, text=exc.message)
             return {"ok": True}
 
         async def _set_is_start(request: web.Request) -> Any:
             body = await request.json()
             client_id = body.get("client_id")
-            async with self._pool_lock:
-                try:
-                    await self._claim_batch_owner_locked(client_id)
-                except RPCError as exc:
-                    return web.Response(status=exc.status, text=exc.message)
-                await self.pool.set_is_start(bool(body.get("value", True)))
+            value = bool(body.get("value", True))
+            try:
+                await self._run_batch_op_locked(
+                    client_id, lambda: self.pool.set_is_start(value)
+                )
+            except RPCError as exc:
+                return web.Response(status=exc.status, text=exc.message)
             return {"ok": True}
 
         async def _put_file_frame(payload: dict[str, Any]) -> dict[str, Any]:

@@ -91,7 +91,7 @@ class SmoothInterveneController:
                 )
             from rlinf.envs import EnvRegistry
 
-            train_env_type = OmegaConf.select(cfg, "env.train.env_type")
+            train_env_type = OmegaConf.select(cfg, "env.train.type")
             train_env_dir = OmegaConf.select(
                 cfg, "env.train.dir", default=None
             ) or OmegaConf.select(cfg, "env.dir", default=None)
@@ -102,7 +102,7 @@ class SmoothInterveneController:
                 is not SupportedEnvType.REAL
             ):
                 raise ValueError(
-                    "smooth_intervene requires env.train.env_type to be 'realworld'"
+                    "smooth_intervene requires env.train.type to be 'real'"
                 )
             if train_num_envs_per_stage != 1:
                 raise ValueError(

@@ -24,8 +24,8 @@ import yaml
 
 from rlinf.scheduler import HTTPClient
 
-from ..manifest import EnvManifest
-from ..session import EnvSession, EnvState, StepResult, ToolResult, ToolSchema
+from ..install.manifest import EnvManifest
+from .session import EnvSession, EnvState, StepResult, ToolResult, ToolSchema
 
 
 class OpenEnvAdapter:
@@ -53,7 +53,7 @@ class OpenEnvAdapter:
             name_override: Optional environment name overriding the manifest name.
 
         Returns:
-            Normalized :class:`EnvManifest` targeting the ``container`` runtime.
+            Normalized :class:`EnvManifest` targeting the ``container`` sandbox.
         """
         resolved = Path(path).resolve()
         raw = yaml.safe_load(resolved.read_text(encoding="utf-8"))
@@ -67,8 +67,7 @@ class OpenEnvAdapter:
         return EnvManifest(
             name=name,
             mode="session",
-            runtime="container",
-            fallback_runtimes=("venv",),
+            sandbox="container",
             image=str(image) if image else None,
             env_vars=env_vars,
         )
@@ -156,7 +155,7 @@ class OpenEnvAdapter:
         return EnvSession(
             session_id=session_id,
             env_name=self._env_name,
-            runtime_name="openenv",
+            sandbox_name="openenv",
             reset_handler=_reset,
             step_handler=_step,
             state_handler=_state,
@@ -172,7 +171,7 @@ class OpenEnvAdapter:
         return EnvState(
             session_id=str(data.get("episode_id", "")),
             env_name=self._env_name,
-            runtime="openenv",
+            sandbox="openenv",
             step_count=int(data.get("step_count", 0)),
             extra=dict(data),
         )

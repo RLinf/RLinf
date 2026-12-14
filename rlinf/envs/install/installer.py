@@ -14,7 +14,7 @@
 
 """Four-stage environment installer (Probe -> Resolve -> Execute -> Verify).
 
-All installed environments, isolated venvs, runtimes, and metadata live under
+All installed environments, isolated venvs, sandboxes, and metadata live under
 one explicit ``--dir`` root (default ``./.rlinf``) with no hidden environment
 variables. Designed to plug directly into the unified ``rlinf`` CLI.
 """
@@ -39,10 +39,9 @@ from typing import Any, ClassVar
 
 from rlinf.utils.logging import get_logger
 
-from .drivers import LeaseSpec, RuntimeCapabilities, RuntimeRegistry
+from ..registry import EnvRegistry
+from ..sandbox import LeaseSpec, SandboxCapabilities, SandboxRegistry
 from .manifest import EnvManifest
-from .protocols.openenv import OpenEnvAdapter
-from .registry import EnvRegistry
 
 logger = get_logger()
 
@@ -56,7 +55,7 @@ class HostFacts:
     has_kvm: bool
     uv_bin: str | None
     cargo_bin: str | None
-    runtimes: dict[str, RuntimeCapabilities]
+    sandboxes: dict[str, SandboxCapabilities]
 
 
 @dataclass(frozen=True)
@@ -65,7 +64,7 @@ class EnvInstallPlan:
 
     manifest: EnvManifest
     env_dir: Path
-    runtime_name: str
+    sandbox_name: str
     slot_dir: Path
     envd_target: Path | None = None
     install_venv_deps: bool = False
@@ -78,7 +77,7 @@ class InstalledEnvRecord:
     """Registry record stored in ``<dir>/registry.json`` after Stage 3."""
 
     name: str
-    runtime: str
+    sandbox: str
     slot_dir: str
     manifest: dict[str, Any]
     installed_at: float
@@ -87,10 +86,10 @@ class InstalledEnvRecord:
 
 @dataclass(frozen=True)
 class VerifyReport:
-    """Smoke verification result produced in Stage 4 (Verify)."""
+    """Quick verification result produced in Stage 4 (Verify)."""
 
     name: str
-    runtime: str
+    sandbox: str
     passed: bool
     detail: str
     duration_s: float = 0.0
@@ -157,26 +156,30 @@ class EnvInstaller:
 
     @classmethod
     def probe_host(cls) -> HostFacts:
-        """Stage 1 (Probe): inspect OS, kernel, KVM, toolchain, and runtime drivers."""
+        """Stage 1 (Probe): inspect OS, kernel, KVM, toolchain, and sandbox drivers."""
         return HostFacts(
             os_name=platform.system(),
             kernel=platform.release(),
             has_kvm=Path("/dev/kvm").exists(),
             uv_bin=shutil.which("uv"),
             cargo_bin=shutil.which("cargo"),
-            runtimes=RuntimeRegistry.probe_all(),
+            sandboxes=SandboxRegistry.probe_all(),
         )
 
     def _load_target_manifest(self, target: str | Path) -> EnvManifest:
         candidate = Path(target).expanduser()
         if candidate.is_file():
             if candidate.name == "openenv.yaml":
+                from ..pool.openenv import OpenEnvAdapter
+
                 return OpenEnvAdapter.parse_yaml(candidate)
             return EnvManifest.from_yaml(candidate)
         if candidate.is_dir():
             if (candidate / "manifest.yaml").is_file():
                 return EnvManifest.from_yaml(candidate / "manifest.yaml")
             if (candidate / "openenv.yaml").is_file():
+                from ..pool.openenv import OpenEnvAdapter
+
                 return OpenEnvAdapter.parse_yaml(candidate / "openenv.yaml")
         return EnvRegistry.get(str(target), env_dir=self.env_dir)
 
@@ -184,12 +187,12 @@ class EnvInstaller:
         self,
         target: str | Path,
         *,
-        runtime: str | None = None,
+        sandbox: str | None = None,
         use_mirror: bool = False,
     ) -> EnvInstallPlan:
-        """Stage 2 (Resolve): resolve manifest, target runtime, and install steps."""
+        """Stage 2 (Resolve): resolve manifest, target sandbox, and install steps."""
         manifest = self._load_target_manifest(target)
-        driver_cls = RuntimeRegistry.resolve(manifest, override=runtime)
+        driver_cls = SandboxRegistry.resolve(manifest, override=sandbox)
         slot_dir = self.env_dir / "envs" / manifest.name
 
         steps: list[str] = [f"create slot {slot_dir}"]
@@ -199,7 +202,7 @@ class EnvInstaller:
 
         envd_target: Path | None = None
         if driver_cls.name in ("container", "bwrap", "nono"):
-            envd_target = self.env_dir / "runtimes" / "bin" / "rlinf-envd"
+            envd_target = self.env_dir / "sandboxes" / "bin" / "rlinf-envd"
             if not envd_target.is_file():
                 steps.append(f"provision rlinf-envd into {envd_target}")
 
@@ -207,7 +210,7 @@ class EnvInstaller:
         return EnvInstallPlan(
             manifest=manifest,
             env_dir=self.env_dir,
-            runtime_name=driver_cls.name,
+            sandbox_name=driver_cls.name,
             slot_dir=slot_dir,
             envd_target=envd_target,
             install_venv_deps=install_venv_deps,
@@ -258,7 +261,9 @@ class EnvInstaller:
         if target.is_file():
             return target
         cargo = shutil.which("cargo")
-        crate_toml = Path(__file__).resolve().parent / "drivers" / "envd" / "Cargo.toml"
+        crate_toml = (
+            Path(__file__).resolve().parent.parent / "sandbox" / "envd" / "Cargo.toml"
+        )
         if cargo is None or not crate_toml.is_file():
             return None
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -347,8 +352,8 @@ class EnvInstaller:
     def _provision_slot(
         self, plan: EnvInstallPlan, now: float
     ) -> tuple[InstalledEnvRecord, Any]:
-        """Build the slot and runtime artifacts at ``plan.slot_dir`` (caller holds lock)."""
-        driver = RuntimeRegistry.get(plan.runtime_name)()
+        """Build the slot and sandbox artifacts at ``plan.slot_dir`` (caller holds lock)."""
+        driver = SandboxRegistry.get(plan.sandbox_name)()
         if plan.install_venv_deps:
             uv_bin = shutil.which("uv")
             if uv_bin is None:
@@ -382,7 +387,7 @@ class EnvInstaller:
 
         record = InstalledEnvRecord(
             name=plan.manifest.name,
-            runtime=plan.runtime_name,
+            sandbox=plan.sandbox_name,
             slot_dir=str(plan.slot_dir),
             manifest=plan.manifest.to_dict(),
             installed_at=now,
@@ -398,7 +403,7 @@ class EnvInstaller:
 
         def _apply_record(reg: dict[str, Any]) -> None:
             reg["envs"][record.name] = {
-                "runtime": record.runtime,
+                "sandbox": record.sandbox,
                 "slot_dir": record.slot_dir,
                 "manifest": record.manifest,
                 "installed_at": record.installed_at,
@@ -430,7 +435,7 @@ class EnvInstaller:
             return (
                 InstalledEnvRecord(
                     name=plan.manifest.name,
-                    runtime=plan.runtime_name,
+                    sandbox=plan.sandbox_name,
                     slot_dir=str(plan.slot_dir),
                     manifest=plan.manifest.to_dict(),
                     installed_at=now,
@@ -463,7 +468,7 @@ class EnvInstaller:
                 if verify:
                     report = self.verify_sync(
                         record.name,
-                        runtime=record.runtime,
+                        sandbox=record.sandbox,
                         manifest=plan.manifest,
                         envd_binary=Path(record.envd_binary)
                         if record.envd_binary
@@ -495,11 +500,11 @@ class EnvInstaller:
         self,
         name: str,
         *,
-        runtime: str | None = None,
+        sandbox: str | None = None,
         manifest: EnvManifest | None = None,
         envd_binary: Path | None = None,
     ) -> VerifyReport:
-        """Stage 4 (Verify): run a live smoke check on an installed environment."""
+        """Stage 4 (Verify): run a live quick check on an installed environment."""
         start = time.monotonic()
         reg = self._store.read()
         entry = (reg.get("envs") or {}).get(name)
@@ -508,8 +513,8 @@ class EnvInstaller:
             if manifest is not None
             else EnvRegistry.get(name, env_dir=self.env_dir)
         )
-        chosen_runtime = runtime or (entry["runtime"] if entry else None)
-        driver_cls = RuntimeRegistry.resolve(resolved_manifest, override=chosen_runtime)
+        chosen_sandbox = sandbox or (entry["sandbox"] if entry else None)
+        driver_cls = SandboxRegistry.resolve(resolved_manifest, override=chosen_sandbox)
         driver = driver_cls()
 
         envd_path = (
@@ -530,15 +535,15 @@ class EnvInstaller:
             env_dir=self.env_dir,
             envd_binary=envd_path,
         )
-        inst = await driver.spawn(resolved_manifest, lease)
+        inst = await driver.create(resolved_manifest, lease)
         try:
             healthy = await inst.health()
             if not healthy:
                 return VerifyReport(
                     name=name,
-                    runtime=driver_cls.name,
+                    sandbox=driver_cls.name,
                     passed=False,
-                    detail="instance health() returned False",
+                    detail="sandbox health() returned False",
                     duration_s=time.monotonic() - start,
                 )
             if resolved_manifest.verify_import:
@@ -555,13 +560,13 @@ class EnvInstaller:
                 res = await inst.exec("echo rlinf-env-ok", timeout_s=10.0)
             passed = res.exit_code == 0 and not res.timed_out
             detail = (
-                "smoke check passed"
+                "quick check passed"
                 if passed
                 else f"exit={res.exit_code}, stderr={res.stderr.strip()}"
             )
             return VerifyReport(
                 name=name,
-                runtime=driver_cls.name,
+                sandbox=driver_cls.name,
                 passed=passed,
                 detail=detail,
                 duration_s=time.monotonic() - start,
@@ -573,7 +578,7 @@ class EnvInstaller:
         self,
         name: str,
         *,
-        runtime: str | None = None,
+        sandbox: str | None = None,
         manifest: EnvManifest | None = None,
         envd_binary: Path | None = None,
     ) -> VerifyReport:
@@ -581,7 +586,7 @@ class EnvInstaller:
         return asyncio.run(
             self.verify(
                 name,
-                runtime=runtime,
+                sandbox=sandbox,
                 manifest=manifest,
                 envd_binary=envd_binary,
             )
@@ -594,25 +599,25 @@ class EnvInstaller:
         lines = [
             f"Host: {facts.os_name} {facts.kernel} | KVM: {'yes' if facts.has_kvm else 'no'} | uv: {'yes' if facts.uv_bin else 'no'}",
             f"Env dir: {self.env_dir}",
-            "Runtimes:",
+            "Sandboxes:",
         ]
-        for rt_name, caps in facts.runtimes.items():
+        for sb_name, caps in facts.sandboxes.items():
             status = "ok" if caps.available else f"unavailable ({caps.reason})"
-            lines.append(f"  - {rt_name} [{caps.isolation}]: {status}")
+            lines.append(f"  - {sb_name} [{caps.isolation}]: {status}")
 
         installed = reg.get("envs") or {}
         lines.append(f"Installed envs ({len(installed)}):")
         for env_name, info in sorted(installed.items()):
             lines.append(
-                f"  - {env_name} (runtime={info['runtime']}, slot={info['slot_dir']})"
+                f"  - {env_name} (sandbox={info['sandbox']}, slot={info['slot_dir']})"
             )
 
         if name is not None:
             manifest = EnvRegistry.get(name, env_dir=self.env_dir)
             try:
-                chosen = RuntimeRegistry.resolve(manifest)
+                chosen = SandboxRegistry.resolve(manifest)
                 lines.append(
-                    f"Target {name!r}: ready via runtime={chosen.name} "
+                    f"Target {name!r}: ready via sandbox={chosen.name} "
                     f"(installed={'yes' if name in installed else 'no'})"
                 )
             except RuntimeError as exc:

@@ -177,7 +177,7 @@ LeKiwi 移动底盘
 
       **2. 配置 LeKiwiDriveEnv-v1 环境**
 
-      使用 ``env_type: real`` 选择 ``LeKiwiDriveEnv-v1``\ （结构同 ``examples/embodiment/config/env/so101_reach.yaml``），声明 ``hardware.type: LeKiwi``，并将摄像头标识符映射为 ``front`` 以匹配 ``main_image_key``：
+      使用 ``type: real`` 选择 ``LeKiwiDriveEnv-v1``\ （结构同 ``examples/embodiment/config/env/so101_reach.yaml``），声明 ``hardware.type: LeKiwi``，并将摄像头标识符映射为 ``front`` 以匹配 ``main_image_key``：
 
       .. code-block:: yaml
 
@@ -194,7 +194,7 @@ LeKiwi 移动底盘
 
          env:
            eval:
-             env_type: real
+             type: real
              main_image_key: front
              init_params:
                id: "LeKiwiDriveEnv-v1"

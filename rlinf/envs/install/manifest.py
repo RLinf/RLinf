@@ -93,15 +93,13 @@ class EnvManifest:
     """Declarative specification for an embodied simulator or agentic sandbox.
 
     One manifest describes both how to install/provision the environment and
-    how to spawn it under a pluggable :class:`RuntimeDriver`.
+    how to create it under a pluggable :class:`SandboxDriver`.
 
     Attributes:
         name: Unique environment name (e.g. ``"maniskill"``, ``"swe_bench"``).
         mode: Native interaction style (``"vector"`` or ``"session"``).
-        runtime: Preferred runtime driver name (e.g. ``"venv"``, ``"nono"``,
-            ``"bwrap"``, ``"container"``, ``"crosvm"``).
-        fallback_runtimes: Ordered fallback runtime names if the primary runtime
-            is unavailable on the host.
+        sandbox: Sandbox driver name (e.g. ``"venv"``, ``"nono"``, ``"bwrap"``,
+            ``"container"``).
         loader: Python class/factory or ``"module.path:Attr"`` import target.
         image: OCI container image or VM artifact reference.
         command: Optional default command executed inside a sandbox.
@@ -119,8 +117,7 @@ class EnvManifest:
 
     name: str
     mode: EnvMode = "session"
-    runtime: str = "venv"
-    fallback_runtimes: tuple[str, ...] = ()
+    sandbox: str = "venv"
     loader: str | Callable[..., Any] | None = None
     action_preparer: str | Callable[..., Any] | None = None
     image: str | None = None
@@ -148,8 +145,8 @@ class EnvManifest:
             raise ValueError(
                 f"Expected EnvManifest.mode in ('vector', 'session'), got {self.mode!r}."
             )
-        if not self.runtime or not self.runtime.strip():
-            raise ValueError("EnvManifest.runtime must be a non-empty string.")
+        if not self.sandbox or not self.sandbox.strip():
+            raise ValueError("EnvManifest.sandbox must be a non-empty string.")
         if not isinstance(self.network, bool):
             raise TypeError(
                 f"Expected EnvManifest.network to be bool, got {type(self.network).__name__} ({self.network!r})."
@@ -184,8 +181,7 @@ class EnvManifest:
         data: dict[str, Any] = {
             "name": self.name,
             "mode": self.mode,
-            "runtime": self.runtime,
-            "fallback_runtimes": list(self.fallback_runtimes),
+            "sandbox": self.sandbox,
             "image": self.image,
             "command": list(self.command),
             "deps": list(self.deps),
@@ -207,8 +203,7 @@ class EnvManifest:
         return cls(
             name=str(data["name"]),
             mode=data.get("mode", "session"),
-            runtime=str(data.get("runtime", "venv")),
-            fallback_runtimes=tuple(data.get("fallback_runtimes", ())),
+            sandbox=str(data.get("sandbox", "venv")),
             loader=data.get("loader"),
             action_preparer=data.get("action_preparer"),
             image=data.get("image"),

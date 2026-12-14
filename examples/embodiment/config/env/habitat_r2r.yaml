@@ -1,4 +1,4 @@
-env_type: habitat
+type: habitat
 task_suite_name: vln_r2r
 
 seed: 0

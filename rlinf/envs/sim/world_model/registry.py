@@ -15,7 +15,7 @@
 """Registration for world-model backends.
 
 Workers construct :class:`~rlinf.envs.sim.world_model.env.WorldModelEnv` when
-``env_type`` is ``world_model``. That class looks up the backend registered for
+``type`` is ``world_model``. That class looks up the backend registered for
 ``cfg.backend`` (for example ``wan``). Built-in backends are imported only
 when that name is looked up, so Wan and OpenSora keep separate optional
 dependencies.
@@ -43,7 +43,7 @@ _BUILTIN_MODULES: dict[str, str] = {
     "bwm": "rlinf.envs.sim.world_model.backend.bwm",
 }
 
-#: Retired ``env_type`` spellings mapped to the backend they now select.
+#: Retired ``type`` spellings mapped to the backend they now select.
 _BACKEND_ALIASES: dict[str, str] = {
     "wan_wm": "wan",
     "opensora_wm": "opensora",

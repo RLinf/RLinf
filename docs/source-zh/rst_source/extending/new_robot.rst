@@ -247,7 +247,7 @@ Franka builder 将末端执行器单独返回，是因为 Franka Hand 会打开�
 
 应按照 Gymnasium 的调用顺序理解这个 env。``observation_space`` 与 ``action_space`` 在 episode 开始前声明 policy 边界，``_observe()`` 再从完整机器人观测中选出对应的 ``base`` 分支。``reset()`` 先复位机器人，再返回首个观测；每次调用 ``step()`` 时，env 依次下发标准动作、读取新位姿，并从同一份状态计算奖励、终止条件和诊断信息；``close()`` 则断开 ``__init__`` 建立的连接。移动操作任务可以在两类 space 和动作字典中加入 ``arm`` 与 ``end_effector``，无需修改底盘 driver 或机器人组合。
 
-如需通过 RLinf 分布式 ``RealWorldEnv`` 启动该任务，应先注册 Gymnasium ID，并在 env YAML 中设置 ``env_type: real`` 和对应 ID。当前 rollout 接口使用面向 policy 的 ``state`` 与 ``frames`` 观测；已有 policy 采用该表示时，请在环境边界配置 ``LegacyObservationAdapter`` 和 ``VectorActionAdapter``。任务注册、YAML、wrapper 与兼容性检查请参阅 :doc:`新增真机任务 <new_task>`。
+如需通过 RLinf 分布式 ``RealWorldEnv`` 启动该任务，应先注册 Gymnasium ID，并在 env YAML 中设置 ``type: real`` 和对应 ID。当前 rollout 接口使用面向 policy 的 ``state`` 与 ``frames`` 观测；已有 policy 采用该表示时，请在环境边界配置 ``LegacyObservationAdapter`` 和 ``VectorActionAdapter``。任务注册、YAML、wrapper 与兼容性检查请参阅 :doc:`新增真机任务 <new_task>`。
 
 4. 将同一组合部署到硬件节点
 ----------------------------

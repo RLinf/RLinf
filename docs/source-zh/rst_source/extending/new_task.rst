@@ -14,7 +14,7 @@
    * - 注册接口
      - ``TASKS`` 映射与 ``register_tasks(...)``
    * - 配置入口
-     - ``env_type: real``、``init_params.id``
+     - ``type: real``、``init_params.id``
    * - 涉及文件
      - ``rlinf/envs/real/<robot>/<task>.py``、``rlinf/envs/real/<robot>/__init__.py``、``examples/embodiment/config/env/``
 
@@ -124,7 +124,7 @@ env class 可以执行任务后，还需要一个供配置和数据集长期引�
 
 .. code-block:: yaml
 
-   env_type: real
+   type: real
    init_params:
      id: "WipeEnv-v1"      # 上一步注册的 gym id
      num_envs: null
@@ -133,7 +133,7 @@ env class 可以执行任务后，还需要一个供配置和数据集长期引�
      target_ee_pose: [0.5, 0.0, 0.1, -3.14, 0.0, 0.0]
      random_xy_range: 0.03
 
-``env_type: real`` 选择 RLinf 的真机 env adapter，``init_params.id`` 选择上一步注册的 Gymnasium 任务，``teleop`` 指定评估或数据采集使用的操作者设备。``override_cfg`` 会传给 ``WipeConfig``，其中每个 key 都应对应任务配置字段；机器人地址和 placement 仍应写在集群硬件配置中。
+``type: real`` 选择 RLinf 的真机 env adapter，``init_params.id`` 选择上一步注册的 Gymnasium 任务，``teleop`` 指定评估或数据采集使用的操作者设备。``override_cfg`` 会传给 ``WipeConfig``，其中每个 key 都应对应任务配置字段；机器人地址和 placement 仍应写在集群硬件配置中。
 
 5. 验证注册结果
 ~~~~~~~~~~~~~~~

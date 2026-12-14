@@ -97,5 +97,5 @@ To send custom dataclasses with zero pickle over HTTP or worker connections, reg
 Where to Go Next
 ----------------
 
-- Use HTTP transport through pre-warmed environment serving in :doc:`../guides/env_runtime`.
+- Use HTTP transport through pre-warmed environment serving in :doc:`../guides/env_pool`.
 - See how worker queues and peer connections build on the scheduler in :doc:`channel` and :doc:`collective`.

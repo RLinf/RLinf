@@ -372,10 +372,8 @@ class EnvLayout:
                 f"{path}.envs must map env names to env configs, got {envs!r}."
             )
         for name, env_cfg in envs.items():
-            if not isinstance(env_cfg, DictConfig) or env_cfg.get("env_type") is None:
-                raise ValueError(
-                    f"{path}.envs.{name} must be an env config with env_type."
-                )
+            if not isinstance(env_cfg, DictConfig) or env_cfg.get("type") is None:
+                raise ValueError(f"{path}.envs.{name} must be an env config with type.")
             total_num_envs = env_cfg.get("total_num_envs")
             if not isinstance(total_num_envs, int) or total_num_envs <= 0:
                 raise ValueError(

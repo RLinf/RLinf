@@ -27,8 +27,8 @@
      - 对称连接、双面点对点/广播传输与异步工作句柄。
    * - :doc:`HTTP 高性能传输 <../http_transport>`
      - 零 pickle HTTP 传输层与自动 SHM、TCP、IPC、CCL 升级机制。
-   * - :doc:`环境运行时 <../env_runtime>`
-     - 统一环境池、隔离驱动与常驻预热服务架构。
+   * - :doc:`环境池与沙箱 <../env_pool>`
+     - 统一环境池、沙箱驱动与常驻预热服务架构。
 
 .. toctree::
    :hidden:
@@ -42,4 +42,4 @@
    Session Server 架构 <../session_server_architecture>
    连接与点对点通信 <../collective>
    HTTP 高性能传输 <../http_transport>
-   环境运行时 <../env_runtime>
+   环境池与沙箱 <../env_pool>

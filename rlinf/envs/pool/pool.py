@@ -38,19 +38,21 @@ from rlinf.scheduler import (
     BinaryFrameCodec,
     CompressionCodec,
     HTTPClient,
+    RPCError,
+    TransportError,
     TransportMode,
 )
 from rlinf.utils.logging import get_logger
 
-from .drivers import (
+from ..install.manifest import EnvManifest
+from ..registry import EnvRegistry
+from ..sandbox import (
     ExecResult,
     LeaseSpec,
-    RuntimeDriver,
-    RuntimeInstance,
-    RuntimeRegistry,
+    Sandbox,
+    SandboxDriver,
+    SandboxRegistry,
 )
-from .manifest import EnvManifest
-from .registry import EnvRegistry
 from .session import EnvSession, StepResult
 
 logger = get_logger()
@@ -330,7 +332,7 @@ class EnvPool:
         name: str,
         *,
         num_envs: int = 1,
-        runtime: str | None = None,
+        sandbox: str | None = None,
         dir: str | Path = ".rlinf",
         endpoint: str | None = None,
         cluster: Any | None = None,
@@ -356,7 +358,7 @@ class EnvPool:
 
         self.name = name
         self.num_envs = num_envs
-        self.runtime_override = runtime
+        self.sandbox_override = sandbox
         self.dir = Path(dir).expanduser().resolve()
         self.endpoint = endpoint.rstrip("/") if endpoint else None
         self._cluster = cluster
@@ -389,10 +391,10 @@ class EnvPool:
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._ray_backend: Any | None = None
         self._manifest: EnvManifest | None = None
-        self._driver: RuntimeDriver | None = None
+        self._driver: SandboxDriver | None = None
         self._vec_env: Any | None = None
         self._free_vector_lanes: deque[int] = deque(range(num_envs))
-        self._warm_standby: deque[RuntimeInstance] = deque()
+        self._warm_standby: deque[Sandbox] = deque()
         self._active_sessions: dict[str, EnvSession] = {}
         self._batch_sessions: list[EnvSession] = []
         self._remote_batch_active = False
@@ -402,6 +404,7 @@ class EnvPool:
         self._warming_count: int = 0
         self._generation: int = 0
         self._start_lock: asyncio.Lock | None = None
+        self._batch_lock: asyncio.Lock | None = None
         self._started = False
         self._closing = False
         self._paused = False
@@ -410,7 +413,7 @@ class EnvPool:
         if explicit is not None:
             p = Path(explicit)
             return p if p.is_file() else None
-        candidate = self.dir / "runtimes" / "bin" / "rlinf-envd"
+        candidate = self.dir / "sandboxes" / "bin" / "rlinf-envd"
         return candidate if candidate.is_file() else None
 
     @property
@@ -473,7 +476,7 @@ class EnvPool:
             cfg_obj = self._raw_env_cfg
         else:
             cfg_dict = dict(self.env_cfg)
-            cfg_dict.setdefault("env_type", self.name)
+            cfg_dict.setdefault("type", self.name)
             cfg_obj = OmegaConf.create(cfg_dict)
         seed_offset = (
             self._seed_offset
@@ -635,6 +638,26 @@ class EnvPool:
                                     f"{srv_n} for {self.name!r}, smaller than "
                                     f"requested num_envs={self.num_envs}."
                                 )
+                        if self._seed_offset is not None:
+                            srv_seed_offset = health.get("seed_offset")
+                            if srv_seed_offset is None or int(srv_seed_offset) != int(
+                                self._seed_offset
+                            ):
+                                raise ValueError(
+                                    f"Env endpoint {self.endpoint!r} reports "
+                                    f"seed_offset={srv_seed_offset!r} for {self.name!r}, "
+                                    f"expected {self._seed_offset}."
+                                )
+                        if self._total_num_processes is not None:
+                            srv_total_procs = health.get("total_num_processes")
+                            if srv_total_procs is None or int(srv_total_procs) != int(
+                                self._total_num_processes
+                            ):
+                                raise ValueError(
+                                    f"Env endpoint {self.endpoint!r} reports "
+                                    f"total_num_processes={srv_total_procs!r} for {self.name!r}, "
+                                    f"expected {self._total_num_processes}."
+                                )
                 except BaseException:
                     await client.close()
                     raise
@@ -653,7 +676,7 @@ class EnvPool:
                     num_envs=self.num_envs,
                     cluster=self._cluster,
                     placement=self._placement,
-                    runtime=self.runtime_override,
+                    sandbox=self.sandbox_override,
                     env_dir=self.dir,
                     scratch_dir=self.scratch_dir,
                     env_cfg=self.env_cfg,
@@ -675,11 +698,11 @@ class EnvPool:
                     self._started = True
                     return
 
-            effective_runtime = (
-                self.runtime_override
-                or EnvRegistry.get_installed_runtime(self.name, env_dir=self.dir)
+            effective_sandbox = (
+                self.sandbox_override
+                or EnvRegistry.get_installed_sandbox(self.name, env_dir=self.dir)
             )
-            driver_cls = RuntimeRegistry.resolve(manifest, override=effective_runtime)
+            driver_cls = SandboxRegistry.resolve(manifest, override=effective_sandbox)
             self._driver = driver_cls()
             if self.warm_size > 0:
                 try:
@@ -710,24 +733,24 @@ class EnvPool:
                 return len(self._warm_standby)
             self._warming_count += needed
 
-        async def _spawn_one() -> RuntimeInstance:
+        async def _create_one() -> Sandbox:
             lease = self._make_lease(lease_id=f"warm-{uuid.uuid4().hex[:10]}")
-            return await driver.spawn(manifest, lease)
+            return await driver.create(manifest, lease)
 
         try:
             results = await asyncio.gather(
-                *(_spawn_one() for _ in range(needed)), return_exceptions=True
+                *(_create_one() for _ in range(needed)), return_exceptions=True
             )
-            spawned: list[RuntimeInstance] = []
+            created: list[Sandbox] = []
             first_err: BaseException | None = None
             for item in results:
                 if isinstance(item, BaseException):
                     if first_err is None:
                         first_err = item
                 else:
-                    spawned.append(item)
+                    created.append(item)
             if first_err is not None:
-                for inst in spawned:
+                for inst in created:
                     try:
                         await driver.destroy(inst)
                     except Exception as exc:
@@ -735,7 +758,7 @@ class EnvPool:
                 raise first_err
             async with cond:
                 if self._closing or self._generation != gen:
-                    to_destroy = spawned
+                    to_destroy = created
                 else:
                     headroom = max(
                         0,
@@ -743,8 +766,8 @@ class EnvPool:
                         - (self.num_envs - self._available_permits)
                         - len(self._warm_standby),
                     )
-                    keep = spawned[:headroom]
-                    to_destroy = spawned[headroom:]
+                    keep = created[:headroom]
+                    to_destroy = created[headroom:]
                     self._warm_standby.extend(keep)
             for inst in to_destroy:
                 with contextlib.suppress(Exception):
@@ -862,7 +885,7 @@ class EnvPool:
         assert driver is not None
         assert manifest is not None
         gen = await self._reserve_permits(1, wait=True)
-        inst: RuntimeInstance | None = None
+        inst: Sandbox | None = None
         try:
             cond = self._ensure_permit_cond()
             async with cond:
@@ -878,7 +901,7 @@ class EnvPool:
                     task=task,
                     base_workdir=Path(base_workdir) if base_workdir else None,
                 )
-                inst = await driver.spawn(manifest, lease)
+                inst = await driver.create(manifest, lease)
             async with cond:
                 if self._closing or self._generation != gen:
                     raise RuntimeError(
@@ -900,11 +923,11 @@ class EnvPool:
 
     def _wrap_local_instance(
         self,
-        inst: RuntimeInstance,
+        inst: Sandbox,
         *,
         task: dict[str, Any] | None = None,
         generation: int | None = None,
-        driver: RuntimeDriver | None = None,
+        driver: SandboxDriver | None = None,
     ) -> EnvSession:
         active_driver = driver if driver is not None else self._driver
         assert active_driver is not None
@@ -957,7 +980,7 @@ class EnvPool:
                         task=sess.task,
                         base_workdir=inst.workdir,
                     )
-                    child_inst = await active_driver.spawn(self._manifest, lease)
+                    child_inst = await active_driver.create(self._manifest, lease)
                     async with cond:
                         if self._closing or self._generation != fork_gen:
                             closed_mid_fork = True
@@ -994,7 +1017,7 @@ class EnvPool:
         sess = EnvSession(
             session_id=inst.instance_id,
             env_name=self.name,
-            runtime_name=inst.runtime_name,
+            sandbox_name=inst.sandbox_name,
             instance=inst,
             on_close=_release,
             on_fork=_fork,
@@ -1007,14 +1030,14 @@ class EnvPool:
     def _to_scalar_bool(val: Any) -> bool:
         if isinstance(val, bool):
             return val
-        if hasattr(val, "numel") and callable(val.numel):
-            if int(val.numel()) != 1:
+        if isinstance(val, torch.Tensor):
+            if val.numel() != 1:
                 raise ValueError(
                     f"Expected scalar boolean for single-lane step, got tensor with {val.numel()} elements."
                 )
             return bool(val.item())
-        if hasattr(val, "size") and hasattr(val, "item"):
-            if int(val.size) != 1:
+        if isinstance(val, np.ndarray):
+            if val.size != 1:
                 raise ValueError(
                     f"Expected scalar boolean for single-lane step, got array with {val.size} elements."
                 )
@@ -1077,7 +1100,7 @@ class EnvPool:
         sess = EnvSession(
             session_id=sid,
             env_name=self.name,
-            runtime_name="venv",
+            sandbox_name="venv",
             reset_handler=_reset,
             step_handler=_step,
             on_close=_close,
@@ -1110,7 +1133,7 @@ class EnvPool:
             candidate = str(raw_worker_url).rstrip("/")
             if urlparse(candidate).hostname not in ("0.0.0.0", "::", "", None):
                 worker_url = candidate
-        runtime_name = str(lease_info.get("runtime", "remote"))
+        sandbox_name = str(lease_info.get("sandbox", "remote"))
         client = (
             self._http_client
             if worker_url == self.endpoint
@@ -1226,7 +1249,7 @@ class EnvPool:
         sess = EnvSession(
             session_id=lease_id,
             env_name=self.name,
-            runtime_name=runtime_name,
+            sandbox_name=sandbox_name,
             reset_handler=_reset,
             step_handler=_step,
             exec_handler=_exec,
@@ -1241,6 +1264,65 @@ class EnvPool:
         self._active_sessions[lease_id] = sess
         return sess
 
+    def _ensure_batch_lock(self) -> asyncio.Lock:
+        if self._batch_lock is None:
+            self._batch_lock = asyncio.Lock()
+        return self._batch_lock
+
+    async def _call_remote_batch(self, coro: Awaitable[Any]) -> Any:
+        was_active = self._remote_batch_active
+        self._remote_batch_active = True
+        try:
+            return await coro
+        except (RPCError, TransportError):
+            self._remote_batch_active = was_active
+            raise
+
+    async def _reset_batch_sessions_locked(
+        self,
+        *,
+        seed: int | None = None,
+        tasks: Sequence[dict[str, Any]] | None = None,
+        batch_size: int | None = None,
+    ) -> list[StepResult]:
+        target = self.num_envs if batch_size is None else int(batch_size)
+        if target <= 0 or target > self.num_envs:
+            raise ValueError(
+                f"Expected 1 <= batch_size <= {self.num_envs} for EnvPool "
+                f"{self.name!r}, got {target}."
+            )
+        newly_acquired: list[EnvSession] = []
+        try:
+            while len(self._batch_sessions) > target:
+                extra = self._batch_sessions.pop()
+                await extra.close()
+            while len(self._batch_sessions) < target:
+                idx = len(self._batch_sessions)
+                task = tasks[idx] if tasks is not None and idx < len(tasks) else None
+                sess = await self.acquire(task=task)
+                newly_acquired.append(sess)
+                self._batch_sessions.append(sess)
+            return list(
+                await asyncio.gather(
+                    *(
+                        sess.reset(
+                            task=tasks[i]
+                            if tasks is not None and i < len(tasks)
+                            else None,
+                            seed=None if seed is None else seed + i,
+                        )
+                        for i, sess in enumerate(self._batch_sessions)
+                    )
+                )
+            )
+        except BaseException:
+            for sess in newly_acquired:
+                if sess in self._batch_sessions:
+                    self._batch_sessions.remove(sess)
+                with contextlib.suppress(Exception):
+                    await sess.close()
+            raise
+
     async def reset(
         self,
         *,
@@ -1250,19 +1332,21 @@ class EnvPool:
     ) -> Any:
         """Reset all ``num_envs`` lanes/sessions in batch."""
         await self.start()
-        self._paused = False
+        if self._paused:
+            await self.resume()
         if self._http_client is not None:
             requested_batch = self.num_envs if batch_size is None else int(batch_size)
-            self._remote_batch_active = True
-            raw = await self._http_client.post_frame(
-                "/reset",
-                {
-                    "client_id": self._client_id,
-                    "batch": True,
-                    "num_envs": requested_batch,
-                    "seed": seed,
-                    "tasks": list(tasks) if tasks is not None else None,
-                },
+            raw = await self._call_remote_batch(
+                self._http_client.post_frame(
+                    "/reset",
+                    {
+                        "client_id": self._client_id,
+                        "batch": True,
+                        "num_envs": requested_batch,
+                        "seed": seed,
+                        "tasks": list(tasks) if tasks is not None else None,
+                    },
+                )
             )
             self._remote_batch_size = requested_batch
             return self._wire_to_batch_result(raw)
@@ -1280,28 +1364,10 @@ class EnvPool:
                 return self._vec_env.reset()
             return self._vec_env.reset(seed=seed)
 
-        target = self.num_envs if batch_size is None else int(batch_size)
-        if target <= 0 or target > self.num_envs:
-            raise ValueError(
-                f"Expected 1 <= batch_size <= {self.num_envs} for EnvPool "
-                f"{self.name!r}, got {target}."
+        async with self._ensure_batch_lock():
+            return await self._reset_batch_sessions_locked(
+                seed=seed, tasks=tasks, batch_size=batch_size
             )
-        while len(self._batch_sessions) > target:
-            extra = self._batch_sessions.pop()
-            await extra.close()
-        while len(self._batch_sessions) < target:
-            idx = len(self._batch_sessions)
-            task = tasks[idx] if tasks is not None and idx < len(tasks) else None
-            self._batch_sessions.append(await self.acquire(task=task))
-        return await asyncio.gather(
-            *(
-                sess.reset(
-                    task=tasks[i] if tasks is not None and i < len(tasks) else None,
-                    seed=None if seed is None else seed + i,
-                )
-                for i, sess in enumerate(self._batch_sessions)
-            )
-        )
 
     async def step(self, actions: Any, *, batch_size: int | None = None) -> Any:
         """Step all ``num_envs`` lanes/sessions in batch.
@@ -1310,7 +1376,8 @@ class EnvPool:
         batching on Ray clusters, and concurrent async dispatch for sandboxes.
         """
         await self.start()
-        self._paused = False
+        if self._paused:
+            await self.resume()
         if self._http_client is not None:
             effective_batch = (
                 int(batch_size)
@@ -1321,15 +1388,16 @@ class EnvPool:
                     else self.num_envs
                 )
             )
-            self._remote_batch_active = True
-            raw = await self._http_client.post_frame(
-                "/step",
-                {
-                    "client_id": self._client_id,
-                    "batch": True,
-                    "num_envs": effective_batch,
-                    "actions": actions,
-                },
+            raw = await self._call_remote_batch(
+                self._http_client.post_frame(
+                    "/step",
+                    {
+                        "client_id": self._client_id,
+                        "batch": True,
+                        "num_envs": effective_batch,
+                        "actions": actions,
+                    },
+                )
             )
             self._remote_batch_size = effective_batch
             return self._wire_to_batch_result(raw)
@@ -1343,22 +1411,28 @@ class EnvPool:
                 )
             return self._vec_env.step(actions)
 
-        target = self.num_envs if batch_size is None else int(batch_size)
-        if not self._batch_sessions:
-            await self.reset(batch_size=target)
-        elif batch_size is not None and len(self._batch_sessions) != target:
-            raise ValueError(
-                f"Expected batch_size={len(self._batch_sessions)} for active batch "
-                f"in EnvPool {self.name!r}, got {target}."
+        async with self._ensure_batch_lock():
+            target = self.num_envs if batch_size is None else int(batch_size)
+            if not self._batch_sessions:
+                if len(actions) != target:
+                    raise ValueError(
+                        f"Expected {target} actions for batch step, got {len(actions)}."
+                    )
+                await self._reset_batch_sessions_locked(batch_size=target)
+            else:
+                if batch_size is not None and len(self._batch_sessions) != target:
+                    raise ValueError(
+                        f"Expected batch_size={len(self._batch_sessions)} for active batch "
+                        f"in EnvPool {self.name!r}, got {target}."
+                    )
+                if len(actions) != len(self._batch_sessions):
+                    raise ValueError(
+                        f"Expected {len(self._batch_sessions)} actions for batch step, "
+                        f"got {len(actions)}."
+                    )
+            return await asyncio.gather(
+                *(sess.step(act) for sess, act in zip(self._batch_sessions, actions))
             )
-        if len(actions) != len(self._batch_sessions):
-            raise ValueError(
-                f"Expected {len(self._batch_sessions)} actions for batch step, "
-                f"got {len(actions)}."
-            )
-        return await asyncio.gather(
-            *(sess.step(act) for sess, act in zip(self._batch_sessions, actions))
-        )
 
     @classmethod
     def _snapshot_step_value(cls, value: Any) -> Any:
@@ -1392,7 +1466,7 @@ class EnvPool:
         if isinstance(raw_actions, torch.Tensor):
             num_chunks = int(raw_actions.shape[1])
             step_iter = [raw_actions[:, i] for i in range(num_chunks)]
-        elif hasattr(raw_actions, "shape") and len(raw_actions.shape) >= 2:
+        elif isinstance(raw_actions, np.ndarray) and raw_actions.ndim >= 2:
             num_chunks = int(raw_actions.shape[1])
             step_iter = [raw_actions[:, i] for i in range(num_chunks)]
         else:
@@ -1427,15 +1501,17 @@ class EnvPool:
     async def chunk_step(self, chunk_actions: Any) -> Any:
         """Execute a multi-step action chunk on a vectorized embodied environment."""
         await self.start()
-        self._paused = False
+        if self._paused:
+            await self.resume()
         if self._http_client is not None:
-            self._remote_batch_active = True
-            return await self._http_client.post_frame(
-                "/chunk_step",
-                {
-                    "client_id": self._client_id,
-                    "actions": chunk_actions,
-                },
+            return await self._call_remote_batch(
+                self._http_client.post_frame(
+                    "/chunk_step",
+                    {
+                        "client_id": self._client_id,
+                        "actions": chunk_actions,
+                    },
+                )
             )
         if self._ray_backend is not None:
             return await self._ray_backend.chunk_step(chunk_actions)
@@ -1449,9 +1525,10 @@ class EnvPool:
         """Advance reset-state sampling on embodied environments."""
         await self.start()
         if self._http_client is not None:
-            self._remote_batch_active = True
-            await self._http_client.post_json(
-                "/update_reset_state_ids", {"client_id": self._client_id}
+            await self._call_remote_batch(
+                self._http_client.post_json(
+                    "/update_reset_state_ids", {"client_id": self._client_id}
+                )
             )
             return
         if self._ray_backend is not None:
@@ -1466,10 +1543,11 @@ class EnvPool:
         """Set ``is_start`` flag on embodied environments for rollout boundaries."""
         await self.start()
         if self._http_client is not None:
-            self._remote_batch_active = True
-            await self._http_client.post_json(
-                "/set_is_start",
-                {"client_id": self._client_id, "value": bool(value)},
+            await self._call_remote_batch(
+                self._http_client.post_json(
+                    "/set_is_start",
+                    {"client_id": self._client_id, "value": bool(value)},
+                )
             )
             return
         if self._ray_backend is not None:
@@ -1483,8 +1561,10 @@ class EnvPool:
         if self._paused:
             return
         if self._http_client is not None:
-            await self._http_client.post_json(
-                "/phase", {"client_id": self._client_id, "phase": "actor_update"}
+            await self._call_remote_batch(
+                self._http_client.post_json(
+                    "/phase", {"client_id": self._client_id, "phase": "actor_update"}
+                )
             )
             self._paused = True
             return
@@ -1515,8 +1595,10 @@ class EnvPool:
         if not self._paused:
             return
         if self._http_client is not None:
-            await self._http_client.post_json(
-                "/phase", {"client_id": self._client_id, "phase": "rollout"}
+            await self._call_remote_batch(
+                self._http_client.post_json(
+                    "/phase", {"client_id": self._client_id, "phase": "rollout"}
+                )
             )
             self._paused = False
             return
@@ -1556,19 +1638,31 @@ class EnvPool:
     async def release_batch_sessions(self) -> int:
         """Close and release all batch sessions allocated by batch ``reset()``."""
         self._remote_batch_size = None
+        if self._http_client is not None:
+            if not self._remote_batch_active:
+                return 0
+            resp = await self._http_client.post_json(
+                "/release",
+                {"client_id": self._client_id, "batch": True},
+            )
+            self._remote_batch_active = False
+            if isinstance(resp, dict):
+                return int(resp.get("released_batch", 0))
+            return 0
         if self._ray_backend is not None:
             return await self._ray_backend.release_batch_sessions()
-        released = 0
-        for sess in list(self._batch_sessions):
-            try:
-                await sess.close()
-                released += 1
-            except Exception as exc:
-                logger.warning(
-                    "Closing batch session %r failed: %s", sess.session_id, exc
-                )
-        self._batch_sessions.clear()
-        return released
+        async with self._ensure_batch_lock():
+            released = 0
+            for sess in list(self._batch_sessions):
+                try:
+                    await sess.close()
+                    released += 1
+                except Exception as exc:
+                    logger.warning(
+                        "Closing batch session %r failed: %s", sess.session_id, exc
+                    )
+            self._batch_sessions.clear()
+            return released
 
     async def close(self) -> None:
         """Release all active sessions, destroy warm instances, and close clients."""
@@ -1590,18 +1684,14 @@ class EnvPool:
                     await self._heartbeat_task
                 self._heartbeat_task = None
 
-            if self._http_client is not None and self._remote_batch_active:
-                self._remote_batch_active = False
-                with contextlib.suppress(Exception):
-                    await self._http_client.post_json(
-                        "/release",
-                        {"client_id": self._client_id, "batch": True},
-                    )
-
             if self._ray_backend is not None:
                 await self._ray_backend.mark_closing()
 
-            await self.release_batch_sessions()
+            try:
+                await self.release_batch_sessions()
+            except Exception as exc:
+                self._remote_batch_active = False
+                logger.warning("Releasing batch sessions on close failed: %s", exc)
 
             for sess in list(self._active_sessions.values()):
                 try:
@@ -1642,6 +1732,7 @@ class EnvPool:
             self._free_vector_lanes = deque(range(self.num_envs))
             self._available_permits = self.num_envs
             self._permit_cond = None
+            self._batch_lock = None
             self._paused = False
             self._started = False
         finally:
@@ -1773,30 +1864,46 @@ class SyncEnvPool:
         *args: Any,
         seed: int | None = None,
         tasks: Sequence[dict[str, Any]] | None = None,
+        batch_size: int | None = None,
         **kwargs: Any,
     ) -> Any:
         if not self._pool._started:
             self.start()
         if self._direct_local and self._pool._vec_env is not None:
-            self._pool._paused = False
+            if batch_size is not None and int(batch_size) != self.num_envs:
+                raise ValueError(
+                    f"Expected batch_size={self.num_envs} for vector EnvPool "
+                    f"{self._pool.name!r}, got {batch_size}."
+                )
+            if self._pool._paused:
+                self.resume()
             if seed is not None:
                 kwargs["seed"] = seed
             return self._pool._vec_env.reset(*args, **kwargs)
-        return self._run(self._pool.reset(seed=seed, tasks=tasks))
+        return self._run(
+            self._pool.reset(seed=seed, tasks=tasks, batch_size=batch_size)
+        )
 
-    def step(self, actions: Any) -> Any:
+    def step(self, actions: Any, *, batch_size: int | None = None) -> Any:
         if not self._pool._started:
             self.start()
         if self._direct_local and self._pool._vec_env is not None:
-            self._pool._paused = False
+            if batch_size is not None and int(batch_size) != self.num_envs:
+                raise ValueError(
+                    f"Expected batch_size={self.num_envs} for vector EnvPool "
+                    f"{self._pool.name!r}, got {batch_size}."
+                )
+            if self._pool._paused:
+                self.resume()
             return self._pool._vec_env.step(actions)
-        return self._run(self._pool.step(actions))
+        return self._run(self._pool.step(actions, batch_size=batch_size))
 
     def chunk_step(self, chunk_actions: Any) -> Any:
         if not self._pool._started:
             self.start()
         if self._direct_local and self._pool._vec_env is not None:
-            self._pool._paused = False
+            if self._pool._paused:
+                self.resume()
             return self._pool._run_local_vec_chunk_step(chunk_actions)
         return self._run(self._pool.chunk_step(chunk_actions))
 
@@ -1855,6 +1962,12 @@ class SyncEnvPool:
         raise AttributeError(
             f"{type(self).__name__!r} object has no attribute {name!r}"
         )
+
+    def release_batch_sessions(self) -> int:
+        """Release active batch sessions (and remote batch ownership)."""
+        if self._direct_local or not self._pool._started:
+            return 0
+        return int(self._run(self._pool.release_batch_sessions()))
 
     def close(self) -> None:
         if self._direct_local:

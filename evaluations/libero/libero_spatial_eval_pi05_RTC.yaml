@@ -83,7 +83,7 @@ env:
   group_name: "EnvGroup"
 
   train:
-    env_type: libero
+    type: libero
     task_suite_name: libero_spatial
     total_num_envs: 1
     auto_reset: False
@@ -110,7 +110,7 @@ env:
     rollout_epoch: 1
 
   eval:
-    env_type: libero
+    type: libero
     task_suite_name: libero_spatial
     total_num_envs: 1
     auto_reset: False

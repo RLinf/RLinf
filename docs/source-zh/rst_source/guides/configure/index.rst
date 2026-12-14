@@ -37,7 +37,7 @@
       在单次运行中同时使用多个不同的仿真或真机 Env 配置。
 
    .. grid-item-card:: 预热与隔离环境
-      :link: ../env_runtime
+      :link: ../env_pool
       :link-type: doc
 
       将环境安装到独立隔离槽位，并让训练任务接入常驻预热环境服务。
@@ -50,4 +50,4 @@
    Checkpoint 转换 <../convertor>
    LoRA 微调 <../lora>
    多 Env 混合训练 <../hetero_envs>
-   预热与隔离环境 <../env_runtime>
+   预热与隔离环境 <../env_pool>

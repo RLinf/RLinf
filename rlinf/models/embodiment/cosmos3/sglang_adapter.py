@@ -93,7 +93,7 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
         self._action_dim = int(c.get("action_dim", 7))
 
         env_cfg = cfg.env.get("train", None) or cfg.env.get("eval", None) or {}
-        env_type = c.get("domain_name", None) or env_cfg.get("env_type", None)
+        env_type = c.get("domain_name", None) or env_cfg.get("type", None)
         self._domain_name = str(env_type) if env_type else None
         self._domain_id = c.get("domain_id", None)
         self._num_action_chunks = self._codec.num_action_chunks
@@ -292,7 +292,7 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
             parameters["domain_name"] = self._domain_name
         else:
             raise ValueError(
-                "Cosmos3 needs domain_id or env_type to select the action head"
+                "Cosmos3 needs domain_id or env type to select the action head"
             )
         payload = {
             "input": input_payload,

@@ -450,7 +450,7 @@ def _worker_for_env(env, cfg):
     worker = object.__new__(EnvWorker)
     worker._accelerator_type = EnvWorker.accelerator_type
     worker._timer_metrics = {}
-    cfg.env_type = "geniesim"
+    cfg.type = "geniesim"
     cfg.ignore_terminations = False
     worker.cfg = OmegaConf.create({"env": {"train": cfg, "eval": cfg}})
     worker.train_assignment = EnvAssignment(None, worker.cfg.env.train, 0, 1)

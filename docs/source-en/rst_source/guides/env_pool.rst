@@ -26,21 +26,21 @@ Each environment installs into an isolated slot under a root directory controlle
 
       rlinf env list --dir .rlinf
 
-2. Install an environment into its isolated slot:
+2. Install an environment into its isolated slot with an explicit sandbox backend:
 
    .. code-block:: bash
 
-      rlinf env install python_sandbox --dir .rlinf
+      rlinf env install python_sandbox --sandbox venv --dir .rlinf
 
-   Add ``--dry-run`` to preview the isolation driver and target path before modifying files.
+   Use ``--sandbox`` to pick a sandbox driver explicitly (venv, nono, bwrap, or container), and add ``--dry-run`` to preview the driver and target path before modifying files.
 
-3. Check host capabilities (container engine, sandboxing tools, and installed slots):
+3. Check host capabilities (container engine, sandbox backends, and installed slots):
 
    .. code-block:: bash
 
       rlinf env doctor --dir .rlinf
 
-   The output reports which isolation runtimes are ready on this host and lists any installed environment slots under ``.rlinf``.
+   The output reports which sandbox backends are ready on this host and lists any installed environment slots under ``.rlinf``.
 
 Pre-Warm and Serve an Environment Pool
 --------------------------------------
@@ -69,13 +69,15 @@ Start a standalone environment server directly from an existing training YAML. T
       rlinf train maniskill_ppo_mlp \
         +env.train.endpoint=http://127.0.0.1:19190
 
-   To set the endpoint in a YAML config instead:
+   To set the endpoint or sandbox backend in a YAML config instead:
 
    .. code-block:: yaml
 
       env:
         train:
           endpoint: "http://127.0.0.1:19190"
+          sandbox:
+            type: venv
 
    On the same host, transport upgrades automatically to shared memory or direct GPU channels. Across hosts, pass ``--host 0.0.0.0`` on the server and point ``env.train.endpoint`` at the server IP.
 
@@ -129,6 +131,6 @@ With multiple environment workers or pipeline stages (``world_size * pipeline_st
 Where to Go Next
 ----------------
 
-- Understand how the unified pool, isolation drivers, and pre-warmed server work in :doc:`../concepts/env_runtime`.
+- Understand how the unified pool, sandbox drivers, and pre-warmed server work in :doc:`../concepts/env_pool`.
 - See how HTTP transport negotiates shared memory, TCP, and GPU channels in :doc:`../concepts/http_transport`.
-- Register a custom out-of-tree environment or isolation driver in :doc:`../extending/env_runtime`.
+- Register a custom out-of-tree environment or sandbox driver in :doc:`../extending/env_pool`.

@@ -37,7 +37,7 @@ Start here once your first run works: monitor training curves, resume interrupte
       Train or evaluate one policy across multiple environment configurations in a single run.
 
    .. grid-item-card:: Serve and Isolate Envs
-      :link: ../env_runtime
+      :link: ../env_pool
       :link-type: doc
 
       Install environments into isolated slots and attach training to a pre-warmed HTTP environment server.
@@ -50,4 +50,4 @@ Start here once your first run works: monitor training curves, resume interrupte
    Checkpoint Conversion <../convertor>
    LoRA Fine-Tuning <../lora>
    Multi-Env Training <../hetero_envs>
-   Serve and Isolate Envs <../env_runtime>
+   Serve and Isolate Envs <../env_pool>

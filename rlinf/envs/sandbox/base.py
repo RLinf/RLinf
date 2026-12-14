@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pluggable RuntimeDriver SPI and reusable workspace/process mixins."""
+"""Pluggable SandboxDriver SPI and reusable workspace/process mixins."""
 
 from __future__ import annotations
 
@@ -28,14 +28,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
-from ..manifest import EnvManifest, ResourceSpec
+from ..install.manifest import EnvManifest, ResourceSpec
 
 IsolationLevel = Literal["none", "os", "container", "vm", "remote"]
 
 
 @dataclass(frozen=True)
-class RuntimeCapabilities:
-    """Host capability report produced by :meth:`RuntimeDriver.probe`."""
+class SandboxCapabilities:
+    """Host capability report produced by :meth:`SandboxDriver.probe`."""
 
     isolation: IsolationLevel
     supports_snapshot: bool = False
@@ -49,7 +49,7 @@ class RuntimeCapabilities:
 
 @dataclass(frozen=True)
 class ArtifactRef:
-    """Prepared runtime artifact returned by :meth:`RuntimeDriver.prepare`."""
+    """Prepared sandbox artifact returned by :meth:`SandboxDriver.prepare`."""
 
     path: Path | None = None
     image: str | None = None
@@ -59,7 +59,7 @@ class ArtifactRef:
 
 @dataclass
 class LeaseSpec:
-    """Per-instance launch specification passed to :meth:`RuntimeDriver.spawn`."""
+    """Per-instance launch specification passed to :meth:`SandboxDriver.create`."""
 
     lease_id: str
     task: dict[str, Any] = field(default_factory=dict)
@@ -78,7 +78,7 @@ class LeaseSpec:
 
 @dataclass(frozen=True)
 class ExecResult:
-    """Structured result of executing a command inside a runtime instance."""
+    """Structured result of executing a command inside a sandbox."""
 
     exit_code: int
     stdout: str
@@ -87,19 +87,19 @@ class ExecResult:
     duration_s: float = 0.0
 
 
-class RuntimeInstance(ABC):
-    """Live isolated execution handle owned by a :class:`RuntimeDriver`."""
+class Sandbox(ABC):
+    """Live isolated execution handle owned by a :class:`SandboxDriver`."""
 
     def __init__(
         self,
         *,
         instance_id: str,
-        runtime_name: str,
+        sandbox_name: str,
         workdir: Path,
         endpoint: str | None = None,
     ) -> None:
         self.instance_id = instance_id
-        self.runtime_name = runtime_name
+        self.sandbox_name = sandbox_name
         self.workdir = workdir
         self.endpoint = endpoint
 
@@ -112,7 +112,7 @@ class RuntimeInstance(ABC):
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
-        """Execute a shell string or argv sequence inside the instance."""
+        """Execute a shell string or argv sequence inside the sandbox."""
 
     @abstractmethod
     async def put_file(self, rel_path: str, content: bytes) -> None:
@@ -124,22 +124,22 @@ class RuntimeInstance(ABC):
 
     @abstractmethod
     async def health(self) -> bool:
-        """Return whether the instance is alive and accepting commands."""
+        """Return whether the sandbox is alive and accepting commands."""
 
     @abstractmethod
     async def reset(self) -> None:
         """Clear transient episode state so warm recycling never leaks data."""
 
     async def pause(self) -> None:
-        """Suspend CPU/GPU usage while preserving instance state (optional)."""
+        """Suspend CPU/GPU usage while preserving sandbox state (optional)."""
         raise NotImplementedError(
-            f"Runtime {self.runtime_name!r} does not support pause()."
+            f"Sandbox {self.sandbox_name!r} does not support pause()."
         )
 
     async def resume(self) -> None:
-        """Resume a previously paused instance (optional)."""
+        """Resume a previously paused sandbox (optional)."""
         raise NotImplementedError(
-            f"Runtime {self.runtime_name!r} does not support resume()."
+            f"Sandbox {self.sandbox_name!r} does not support resume()."
         )
 
 
@@ -311,21 +311,21 @@ class ProcessGroupMixin:
         )
 
 
-class LocalWorkspaceInstance(RuntimeInstance, ProcessGroupMixin):
-    """Shared base for local host-workspace runtimes (``venv``, ``nono``, ``bwrap``)."""
+class LocalWorkspaceSandbox(Sandbox, ProcessGroupMixin):
+    """Shared base for local host-workspace sandboxes (``venv``, ``nono``, ``bwrap``)."""
 
     def __init__(
         self,
         *,
         instance_id: str,
-        runtime_name: str,
+        sandbox_name: str,
         workdir: Path,
         env_vars: dict[str, str],
         owns_workdir: bool,
     ) -> None:
         super().__init__(
             instance_id=instance_id,
-            runtime_name=runtime_name,
+            sandbox_name=sandbox_name,
             workdir=workdir,
         )
         self._env_vars = env_vars
@@ -335,7 +335,7 @@ class LocalWorkspaceInstance(RuntimeInstance, ProcessGroupMixin):
     def _require_alive(self) -> None:
         if not self._alive:
             raise RuntimeError(
-                f"Runtime instance {self.instance_id!r} ({self.runtime_name}) is destroyed."
+                f"Sandbox {self.instance_id!r} ({self.sandbox_name}) is destroyed."
             )
 
     async def put_file(self, rel_path: str, content: bytes) -> None:
@@ -357,8 +357,8 @@ class LocalWorkspaceInstance(RuntimeInstance, ProcessGroupMixin):
         CoWWorkspaceMixin.clear_directory(self.workdir)
 
 
-class RuntimeDriver(ABC):
-    """Four-primitive SPI implemented by every pluggable isolation runtime."""
+class SandboxDriver(ABC):
+    """Four-primitive SPI implemented by every pluggable isolation sandbox."""
 
     name: ClassVar[str]
     SANDBOX_BASE_ENV_KEYS: ClassVar[tuple[str, ...]] = (
@@ -386,7 +386,7 @@ class RuntimeDriver(ABC):
 
     @classmethod
     @abstractmethod
-    def probe(cls) -> RuntimeCapabilities:
+    def probe(cls) -> SandboxCapabilities:
         """Inspect host OS/hardware capabilities and report availability."""
 
     def prepare(self, manifest: EnvManifest, env_dir: Path) -> ArtifactRef:
@@ -395,13 +395,13 @@ class RuntimeDriver(ABC):
         return ArtifactRef()
 
     @abstractmethod
-    async def spawn(
+    async def create(
         self,
         manifest: EnvManifest,
         lease: LeaseSpec,
-    ) -> RuntimeInstance:
-        """Start a new isolated instance for ``lease``."""
+    ) -> Sandbox:
+        """Start a new isolated sandbox for ``lease``."""
 
     @abstractmethod
-    async def destroy(self, instance: RuntimeInstance) -> None:
+    async def destroy(self, instance: Sandbox) -> None:
         """Idempotently terminate ``instance`` and reclaim its resources."""

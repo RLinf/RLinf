@@ -26,21 +26,21 @@
 
       rlinf env list --dir .rlinf
 
-2. 将目标环境安装到隔离槽位：
+2. 指定沙箱后端并将目标环境安装到隔离槽位：
 
    .. code-block:: bash
 
-      rlinf env install python_sandbox --dir .rlinf
+      rlinf env install python_sandbox --sandbox venv --dir .rlinf
 
-   加上 ``--dry-run`` 可先预览所选隔离驱动与目标路径，不改动磁盘文件。
+   通过 ``--sandbox`` 显式指定沙箱驱动（支持 venv、nono、bwrap 与 container），加上 ``--dry-run`` 可先预览所选沙箱驱动与目标路径，不改动磁盘文件。
 
-3. 检查宿主机能力（容器引擎、沙箱工具和已安装槽位）：
+3. 检查宿主机能力（容器引擎、沙箱后端和已安装槽位）：
 
    .. code-block:: bash
 
       rlinf env doctor --dir .rlinf
 
-   命令会输出本机可用的隔离运行时，以及 ``.rlinf`` 目录下已安装的环境槽位。
+   命令会输出本机可用的沙箱后端，以及 ``.rlinf`` 目录下已安装的环境槽位。
 
 启动预热环境服务
 ----------------
@@ -69,13 +69,15 @@
       rlinf train maniskill_ppo_mlp \
         +env.train.endpoint=http://127.0.0.1:19190
 
-   也可以直接把地址写进 YAML 配置：
+   也可以直接在 YAML 配置中写明服务地址或沙箱类型：
 
    .. code-block:: yaml
 
       env:
         train:
           endpoint: "http://127.0.0.1:19190"
+          sandbox:
+            type: venv
 
    服务端与训练端在同一台机器时，传输层自动升级为共享内存或 GPU 直连通道。跨节点部署时，服务端传入 ``--host 0.0.0.0``\ ，训练端将 ``env.train.endpoint`` 指向服务节点 IP。
 
@@ -129,6 +131,6 @@
 延伸阅读
 --------
 
-- 了解统一环境池、隔离驱动与预热服务的架构设计，见 :doc:`../concepts/env_runtime`\ 。
+- 了解统一环境池、沙箱驱动与预热服务的架构设计，见 :doc:`../concepts/env_pool`\ 。
 - 了解 HTTP 高性能传输如何自动协商共享内存、TCP 与 GPU 直连通道，见 :doc:`../concepts/http_transport`\ 。
-- 在仓库外注册自定义环境或新增隔离驱动，见 :doc:`../extending/env_runtime`\ 。
+- 在仓库外注册自定义环境或新增沙箱驱动，见 :doc:`../extending/env_pool`\ 。

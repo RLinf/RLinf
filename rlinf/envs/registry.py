@@ -18,25 +18,26 @@ External environments can register through any of three zero-fork mechanisms:
 
 1. Python packages exposing ``[project.entry-points."rlinf.envs"]`` (auto-loaded
    on first lookup with no environment variables required).
-2. ``RLINF_EXT_MODULE`` pointing to a local Python module with ``register()``.
+2. ``RLINF_EXT_MODULE`` pointing to a local Python module with ``register()``
+   (shared with ``rlinf.scheduler.cluster.load_user_extension_module`` so
+   ``register()`` executes once per process).
 3. Declarative ``manifest.yaml`` entries recorded in ``<dir>/registry.json``.
 """
 
 from __future__ import annotations
 
-import importlib
 import importlib.metadata
 import json
-import os
 import threading
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar
 
+from rlinf.scheduler.cluster.utils import load_user_extension_module
 from rlinf.utils.logging import get_logger
 
-from .manifest import EnvManifest, EnvMode, ResourceSpec
+from .install.manifest import EnvManifest, EnvMode, ResourceSpec
 
 logger = get_logger()
 
@@ -49,29 +50,25 @@ class EnvRegistry:
     _LOCK: ClassVar[threading.RLock] = threading.RLock()
     _MANIFESTS: ClassVar[dict[str, EnvManifest]] = {}
     _ENTRY_POINTS_LOADED: ClassVar[bool] = False
-    _LOADED_EXT_MODULES: ClassVar[set[str]] = set()
     _BUILTINS: ClassVar[dict[str, EnvManifest]] = {
         "python_sandbox": EnvManifest(
             name="python_sandbox",
             mode="session",
-            runtime="nono",
-            fallback_runtimes=("bwrap", "container", "venv"),
+            sandbox="nono",
             command=("python3",),
             network=False,
         ),
         "swe_bench": EnvManifest(
             name="swe_bench",
             mode="session",
-            runtime="container",
-            fallback_runtimes=("bwrap",),
+            sandbox="container",
             network=False,
             resources=ResourceSpec(cpu=2.0, memory_mb=4096, pids_limit=512),
         ),
         "osworld": EnvManifest(
             name="osworld",
             mode="session",
-            runtime="crosvm",
-            fallback_runtimes=("qemu", "container"),
+            sandbox="crosvm",
             network=False,
             resources=ResourceSpec(cpu=2.0, memory_mb=4096, kvm=True, disk_mb=8192),
         ),
@@ -83,8 +80,7 @@ class EnvRegistry:
         manifest_or_name: EnvManifest | str,
         *,
         mode: EnvMode = "session",
-        runtime: str = "venv",
-        fallback_runtimes: tuple[str, ...] = (),
+        sandbox: str = "venv",
         loader: str | Callable[..., Any] | None = None,
         action_preparer: str | Callable[..., Any] | None = None,
         image: str | None = None,
@@ -102,9 +98,9 @@ class EnvRegistry:
                 When given a name without ``loader``, ``image``, or ``command``,
                 returns a decorator binding the decorated callable as ``loader``.
             mode: Native interaction style (``"vector"`` or ``"session"``).
-            runtime: Preferred runtime driver name.
-            fallback_runtimes: Fallback runtime names.
+            sandbox: Default sandbox driver name.
             loader: Class, factory callable, or ``"module:attr"`` path.
+            action_preparer: Optional callable or ``"module:attr"`` formatting actions.
             image: Optional container or VM image URI.
             command: Optional default command inside a sandbox.
             deps: Python dependency specifiers for isolated venv installs.
@@ -126,8 +122,7 @@ class EnvRegistry:
             manifest = EnvManifest(
                 name=name,
                 mode=mode,
-                runtime=runtime,
-                fallback_runtimes=fallback_runtimes,
+                sandbox=sandbox,
                 loader=loader,
                 action_preparer=action_preparer,
                 image=image,
@@ -144,8 +139,7 @@ class EnvRegistry:
             manifest = EnvManifest(
                 name=name,
                 mode=mode,
-                runtime=runtime,
-                fallback_runtimes=fallback_runtimes,
+                sandbox=sandbox,
                 loader=target,
                 action_preparer=action_preparer,
                 image=image,
@@ -196,18 +190,9 @@ class EnvRegistry:
                         )
                 cls._ENTRY_POINTS_LOADED = True
 
-            ext_mod_spec = os.environ.get("RLINF_EXT_MODULE", "").strip()
-            if ext_mod_spec:
-                for mod_name in (
-                    m.strip() for m in ext_mod_spec.split(",") if m.strip()
-                ):
-                    if mod_name in cls._LOADED_EXT_MODULES:
-                        continue
-                    mod = importlib.import_module(mod_name)
-                    register_fn = getattr(mod, "register", None)
-                    if callable(register_fn):
-                        register_fn()
-                    cls._LOADED_EXT_MODULES.add(mod_name)
+        # Share the scheduler's per-process RLINF_EXT_MODULE loader so register()
+        # executes once per module across Worker init, validate_cfg, and EnvRegistry.
+        load_user_extension_module(logger=logger)
 
     @staticmethod
     def _read_dir_entry(name: str, env_dir: str | Path | None) -> dict[str, Any] | None:
@@ -221,15 +206,15 @@ class EnvRegistry:
         return env_entry if isinstance(env_entry, dict) else None
 
     @classmethod
-    def get_installed_runtime(
+    def get_installed_sandbox(
         cls, name: str, *, env_dir: str | Path | None = None
     ) -> str | None:
-        """Return the runtime driver recorded when ``name`` was installed in ``env_dir``."""
+        """Return the sandbox driver recorded when ``name`` was installed in ``env_dir``."""
         entry = cls._read_dir_entry(name, env_dir)
         if entry is None:
             return None
-        installed_rt = entry.get("runtime")
-        return str(installed_rt) if installed_rt else None
+        installed_sb = entry.get("sandbox")
+        return str(installed_sb) if installed_sb else None
 
     @classmethod
     def _load_dir_manifest(
@@ -239,9 +224,9 @@ class EnvRegistry:
         if not env_entry or "manifest" not in env_entry:
             return None
         manifest = EnvManifest.from_dict(env_entry["manifest"])
-        installed_rt = env_entry.get("runtime")
-        if installed_rt and str(installed_rt) != manifest.runtime:
-            manifest = replace(manifest, runtime=str(installed_rt))
+        installed_sb = env_entry.get("sandbox")
+        if installed_sb and str(installed_sb) != manifest.sandbox:
+            manifest = replace(manifest, sandbox=str(installed_sb))
         return manifest
 
     @classmethod
@@ -258,7 +243,7 @@ class EnvRegistry:
         :class:`EnvRegistry` (in-process, entry points, ``RLINF_EXT_MODULE``, or
         installed under ``env_dir``). Raises :class:`ValueError` if unknown.
         """
-        from .. import SupportedEnvType
+        from . import SupportedEnvType
 
         try:
             return SupportedEnvType(name)
@@ -274,7 +259,7 @@ class EnvRegistry:
 
     @staticmethod
     def _builtin_embodied_manifest(name: str) -> EnvManifest | None:
-        from .. import SupportedEnvType
+        from . import SupportedEnvType
 
         try:
             SupportedEnvType(name)
@@ -283,7 +268,7 @@ class EnvRegistry:
         return EnvManifest(
             name=name,
             mode="vector",
-            runtime="venv",
+            sandbox="venv",
         )
 
     @classmethod
@@ -336,7 +321,7 @@ class EnvRegistry:
             if registry_file.is_file():
                 data = json.loads(registry_file.read_text(encoding="utf-8"))
                 names.update((data.get("envs") or {}).keys())
-        from .. import SupportedEnvType
+        from . import SupportedEnvType
 
         names.update(member.value for member in SupportedEnvType)
         return sorted(names)

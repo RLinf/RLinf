@@ -28,8 +28,8 @@ workers exchange work.
      - Symmetric connections, dual-plane P2P/broadcast transfers, and async work handles.
    * - :doc:`HTTP Transport <../http_transport>`
      - Zero-pickle HTTP transport with automatic SHM, TCP, IPC, and CCL upgrades.
-   * - :doc:`Env Runtime <../env_runtime>`
-     - Unified environment pool, isolation drivers, and pre-warmed HTTP serving.
+   * - :doc:`Env Pool and Sandboxes <../env_pool>`
+     - Unified environment pool, sandbox drivers, and pre-warmed HTTP serving.
 
 .. toctree::
    :hidden:
@@ -43,4 +43,4 @@ workers exchange work.
    Session Server Architecture <../session_server_architecture>
    Connection and P2P Communication <../collective>
    HTTP Transport <../http_transport>
-   Env Runtime <../env_runtime>
+   Env Pool and Sandboxes <../env_pool>

@@ -1,7 +1,7 @@
-Custom Env and Runtime
+Custom Env and Sandbox
 ======================
 
-Register an out-of-tree environment or add a custom isolation driver without modifying RLinf's core files. Once registered, ``EnvPool``, ``EnvServer``, ``rlinf env``, and ``EnvWorker`` can run your environment or runtime by name.
+Register an out-of-tree environment or add a custom sandbox driver without modifying RLinf's core files. Once registered, ``EnvPool``, ``EnvServer``, ``rlinf env``, and ``EnvWorker`` can run your environment or sandbox by name.
 
 At a Glance
 -----------
@@ -15,12 +15,12 @@ At a Glance
      - Role
    * - Custom environment
      - ``@EnvRegistry.register`` or ``rlinf.envs`` entry point
-     - Declares mode, runtime, and loader for ``EnvPool`` and ``EnvWorker``
-   * - Isolation runtime driver
-     - ``@RuntimeRegistry.register`` + ``RuntimeDriver``
-     - Probes host support, spawns isolated instances, and cleans them up
-   * - Running instance
-     - ``RuntimeInstance`` / ``LocalWorkspaceInstance``
+     - Declares mode, sandbox, and loader for ``EnvPool`` and ``EnvWorker``
+   * - Sandbox driver
+     - ``@SandboxRegistry.register`` + ``SandboxDriver``
+     - Probes host support, creates isolated sandboxes, and cleans them up
+   * - Running sandbox
+     - ``Sandbox`` / ``LocalWorkspaceSandbox``
      - Executes commands, reads/writes files, checks health, and resets state
    * - Local CPU verification
      - Standalone Python snippet
@@ -43,7 +43,7 @@ Interfaces to Implement
      - Role
    * - ``EnvManifest`` / ``@EnvRegistry.register``
      - Yes
-     - Declares ``mode`` (``"vector"`` or ``"session"``), ``runtime``, ``loader``, and optional ``action_preparer``
+     - Declares ``mode`` (``"vector"`` or ``"session"``), ``sandbox``, ``loader``, and optional ``action_preparer``
    * - ``reset()`` and ``step(actions)``
      - Yes (vector mode)
      - Batched environment reset and step matching ``num_envs``
@@ -62,7 +62,7 @@ Save this module as ``my_env_plugin.py`` in your own repository:
    from rlinf.envs import EnvRegistry
 
 
-   @EnvRegistry.register("counter_vec", mode="vector", runtime="venv")
+   @EnvRegistry.register("counter_vec", mode="vector", sandbox="venv")
    class CounterVecEnv:
        """Minimal vectorized environment running on CPU."""
 
@@ -95,10 +95,10 @@ Call Flow
 2. ``EnvPool("counter_vec", num_envs=4).sync()`` resolves the loader and constructs CounterVecEnv directly on the calling thread.
 3. Training workers or standalone scripts drive ``reset()``, ``step()``, and ``close()`` through the shared pool handle.
 
-2. Add a Custom Runtime Driver
+2. Add a Custom Sandbox Driver
 ------------------------------
 
-Implement ``RuntimeDriver`` and ``RuntimeInstance`` (or subclass ``LocalWorkspaceInstance`` for host-directory sandboxes) to plug in a new isolation backend such as a custom OS sandbox or VM launcher.
+Implement ``SandboxDriver`` and ``Sandbox`` (or subclass ``LocalWorkspaceSandbox`` for host-directory sandboxes) to plug in a new isolation backend such as a custom OS sandbox or VM launcher.
 
 Interfaces to Implement
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -110,20 +110,20 @@ Interfaces to Implement
    * - Method
      - Required
      - Role
-   * - ``RuntimeDriver.probe()``
+   * - ``SandboxDriver.probe()``
      - Yes
-     - Reports ``RuntimeCapabilities`` and host availability
-   * - ``RuntimeDriver.spawn(manifest, lease)``
+     - Reports ``SandboxCapabilities`` and host availability
+   * - ``SandboxDriver.create(manifest, lease)``
      - Yes
-     - Allocates workspace and launches an isolated ``RuntimeInstance``
-   * - ``RuntimeDriver.destroy(instance)``
+     - Allocates workspace and launches an isolated ``Sandbox``
+   * - ``SandboxDriver.destroy(instance)``
      - Yes
-     - Terminates the instance and reclaims workspace idempotently
-   * - ``RuntimeInstance.exec(...)``
+     - Terminates the sandbox and reclaims workspace idempotently
+   * - ``Sandbox.exec(...)``
      - Yes
-     - Runs a command inside the isolated instance and returns ``ExecResult``
+     - Runs a command inside the isolated sandbox and returns ``ExecResult``
    * - ``put_file`` / ``get_file`` / ``health`` / ``reset``
-     - Yes (inherited in ``LocalWorkspaceInstance``)
+     - Yes (inherited in ``LocalWorkspaceSandbox``)
      - Transfers workspace files, checks liveness, and clears episode state
 
 Implementation Example
@@ -134,18 +134,18 @@ Implementation Example
    from collections.abc import Sequence
    import shutil
 
-   from rlinf.envs import EnvManifest, RuntimeRegistry
-   from rlinf.envs.runtime import (
+   from rlinf.envs import EnvManifest, SandboxRegistry
+   from rlinf.envs.sandbox import (
        CoWWorkspaceMixin,
        ExecResult,
        LeaseSpec,
-       LocalWorkspaceInstance,
-       RuntimeCapabilities,
-       RuntimeDriver,
+       LocalWorkspaceSandbox,
+       SandboxCapabilities,
+       SandboxDriver,
    )
 
 
-   class PrefixSandboxInstance(LocalWorkspaceInstance):
+   class PrefixSandbox(LocalWorkspaceSandbox):
        """Runs commands in an isolated scratch workspace."""
 
        async def exec(
@@ -169,19 +169,19 @@ Implementation Example
            )
 
 
-   @RuntimeRegistry.register("prefix_demo", force=True)
-   class PrefixSandboxDriver(RuntimeDriver):
-       """Example RuntimeDriver backed by CoW host workspaces."""
+   @SandboxRegistry.register("prefix_demo", force=True)
+   class PrefixSandboxDriver(SandboxDriver):
+       """Example SandboxDriver backed by CoW host workspaces."""
 
        @classmethod
-       def probe(cls) -> RuntimeCapabilities:
-           return RuntimeCapabilities(
+       def probe(cls) -> SandboxCapabilities:
+           return SandboxCapabilities(
                isolation="none", available=True, supports_fork=True
            )
 
-       async def spawn(
+       async def create(
            self, manifest: EnvManifest, lease: LeaseSpec
-       ) -> PrefixSandboxInstance:
+       ) -> PrefixSandbox:
            workdir = CoWWorkspaceMixin.create_workspace(
                lease_id=lease.lease_id,
                base_workdir=lease.base_workdir,
@@ -192,15 +192,15 @@ Implementation Example
                manifest_env=manifest.env_vars,
                lease_env=lease.env_vars,
            )
-           return PrefixSandboxInstance(
+           return PrefixSandbox(
                instance_id=lease.lease_id,
-               runtime_name=self.name,
+               sandbox_name=self.name,
                workdir=workdir,
                env_vars=env_vars,
                owns_workdir=True,
            )
 
-       async def destroy(self, instance: PrefixSandboxInstance) -> None:
+       async def destroy(self, instance: PrefixSandbox) -> None:
            instance._alive = False
            if instance._owns_workdir and instance.workdir.exists():
                shutil.rmtree(instance.workdir, ignore_errors=True)
@@ -208,9 +208,9 @@ Implementation Example
 Call Flow
 ~~~~~~~~~
 
-1. ``RuntimeRegistry.resolve(manifest, override="prefix_demo")`` calls ``probe()`` and selects PrefixSandboxDriver.
-2. When a caller enters ``await pool.acquire()``, ``EnvPool`` calls ``spawn()`` and binds the returned ``RuntimeInstance`` to an ``EnvSession``.
-3. Session methods delegate to the instance's ``exec()`` and file methods, and ``session.fork(n)`` calls ``spawn()`` with the parent ``base_workdir``.
+1. ``SandboxRegistry.resolve(manifest, override="prefix_demo")`` calls ``probe()`` and selects PrefixSandboxDriver.
+2. When a caller enters ``await pool.acquire()``, ``EnvPool`` calls ``create()`` and binds the returned ``Sandbox`` to an ``EnvSession``.
+3. Session methods delegate to the sandbox's ``exec()`` and file methods, and ``session.fork(n)`` calls ``create()`` with the parent ``base_workdir``.
 4. Leaving the context manager calls ``destroy()`` idempotently.
 
 3. Verify Locally on CPU
@@ -235,6 +235,6 @@ Run this standalone command to confirm registration, stepping, and teardown on C
 Where to Go Next
 ----------------
 
-- Serve and isolate environments from the CLI in :doc:`../guides/env_runtime`.
-- Review the unified pool and isolation model in :doc:`../concepts/env_runtime`.
+- Serve and isolate environments from the CLI in :doc:`../guides/env_pool`.
+- Review the unified pool and sandbox model in :doc:`../concepts/env_pool`.
 - Wrap a full in-tree physics simulator in :doc:`new_env`.

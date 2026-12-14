@@ -1825,9 +1825,16 @@ def test_async_embodied_runner_startup_sync_is_blocking() -> None:
     runner = object.__new__(AsyncEmbodiedRunner)
     runner.global_step = 0
     runner.max_steps = 0
+    runner.session_server = None
+    runner._session_stopped = False
+    runner._env_stopped = False
+    runner._log_stopped = True
+    runner.logger = MagicMock()
+    runner.metric_logger = MagicMock()
     runner.actor = _LifecycleWorker()
     runner.rollout = _LifecycleWorker()
     runner.env = _LifecycleWorker()
+    runner.env.shutdown = MagicMock()
     runner.reward = None
     runner.env_channel = None
     runner.rollout_channel = None
@@ -2037,7 +2044,7 @@ class TestOverlapEnvBootstrap(unittest.TestCase):
                     "train": {
                         "total_num_envs": 2,
                         "max_steps_per_rollout_epoch": 8,
-                        "env_type": "dummy",
+                        "type": "dummy",
                         "auto_reset": True,
                         "video_cfg": {"save_video": False},
                         "max_episode_steps": 10,
@@ -2045,7 +2052,7 @@ class TestOverlapEnvBootstrap(unittest.TestCase):
                     "eval": {
                         "total_num_envs": 2,
                         "max_steps_per_rollout_epoch": 8,
-                        "env_type": "dummy",
+                        "type": "dummy",
                         "video_cfg": {"save_video": False},
                         "max_episode_steps": 10,
                     },

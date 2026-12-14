@@ -1336,8 +1336,9 @@ class WorkerGroup(Generic[WorkerClsType]):
         with self._membership_lock:
             if self._http_server is not None:
                 self.stop_http_server()
-            for worker_info in self._workers:
-                self._shutdown_worker(worker_info)
+            if ray.is_initialized():
+                for worker_info in self._workers:
+                    self._shutdown_worker(worker_info)
             self._workers.clear()
         emit_scheduler_trace(
             "group_shutdown",

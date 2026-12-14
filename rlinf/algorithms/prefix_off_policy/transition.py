@@ -47,8 +47,7 @@ def use_simulator_transition_replay(cfg: Any) -> bool:
 def _is_maniskill_rlt(env_cfg: Any) -> bool:
     try:
         return (
-            SupportedEnvType(env_cfg.get("env_type", ""))
-            == SupportedEnvType.MANISKILL_RLT
+            SupportedEnvType(env_cfg.get("type", "")) == SupportedEnvType.MANISKILL_RLT
         )
     except ValueError:
         return False

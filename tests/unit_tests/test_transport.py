@@ -1253,6 +1253,59 @@ def test_http_json_restores_tensor_ndarray_and_tuple_types():
     asyncio.run(_run())
 
 
+def test_http_client_ignores_catch_all_200_external_servers():
+    """F7: Catch-all HTTP 200 external servers never receive tagged tensors or binary frames."""
+    from aiohttp import web
+
+    async def _exercise(catchall_mode: str) -> None:
+        received: list[tuple[str, bytes]] = []
+
+        async def _catchall_get(_request: web.Request) -> web.Response:
+            if catchall_mode == "text":
+                return web.Response(status=200, text="OK")
+            return web.json_response({"ok": True, "service": "external"})
+
+        async def _post_step(request: web.Request) -> web.Response:
+            body = await request.read()
+            received.append((request.content_type, body))
+            parsed = json.loads(body.decode("utf-8"))
+            return web.json_response({"echo": parsed})
+
+        app = web.Application()
+        app.router.add_get("/{tail:.*}", _catchall_get)
+        app.router.add_post("/step", _post_step)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        url = f"http://127.0.0.1:{port}"
+        try:
+            for mode in ("http-json", "auto"):
+                received.clear()
+                async with HTTPClient(url, transport=mode) as cli:
+                    resp = await cli.post_frame(
+                        "/step", {"vec": torch.tensor([1.5, 2.5], dtype=torch.float32)}
+                    )
+                    assert cli.negotiated_transport == "http-json"
+                    assert len(received) == 1
+                    ctype, raw = received[0]
+                    assert ctype == "application/json"
+                    assert not raw.startswith(b"RLF1")
+                    decoded = json.loads(raw.decode("utf-8"))
+                    assert decoded == {"vec": [1.5, 2.5]}
+                    assert "__rlinf_tensor__" not in raw.decode("utf-8")
+                    assert resp == {"echo": {"vec": [1.5, 2.5]}}
+        finally:
+            await runner.cleanup()
+
+    async def _run_all() -> None:
+        await _exercise("text")
+        await _exercise("json")
+
+    asyncio.run(_run_all())
+
+
 def test_nvml_ownership_preserved_across_http_handshake_spec():
     """F2: Building local peer specs must not call extra nvmlShutdown() on caller's NVML handle."""
     if not torch.cuda.is_available() or getattr(torch.version, "hip", None) is not None:

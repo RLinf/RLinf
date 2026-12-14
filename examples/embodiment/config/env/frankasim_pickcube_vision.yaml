@@ -1,4 +1,4 @@
-env_type: frankasim
+type: frankasim
 gym_id: PandaPickCubeVision-v0
 
 # observation mode

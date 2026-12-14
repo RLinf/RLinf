@@ -22,7 +22,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from .drivers.base import ExecResult, RuntimeInstance
+from ..sandbox.base import ExecResult, Sandbox
 
 
 @dataclass
@@ -42,7 +42,7 @@ class EnvState:
 
     session_id: str
     env_name: str
-    runtime: str
+    sandbox: str
     step_count: int = 0
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -87,8 +87,8 @@ class EnvSession:
         *,
         session_id: str,
         env_name: str,
-        runtime_name: str,
-        instance: RuntimeInstance | None = None,
+        sandbox_name: str,
+        instance: Sandbox | None = None,
         on_close: Callable[[EnvSession], Awaitable[None]] | None = None,
         on_fork: Callable[[EnvSession, int], Awaitable[list[EnvSession]]] | None = None,
         step_handler: Callable[[EnvSession, Any], Awaitable[StepResult]] | None = None,
@@ -116,7 +116,7 @@ class EnvSession:
     ) -> None:
         self.session_id = session_id
         self.env_name = env_name
-        self.runtime_name = runtime_name
+        self.sandbox_name = sandbox_name
         self.instance = instance
         self._on_close = on_close
         self._on_fork = on_fork
@@ -189,7 +189,7 @@ class EnvSession:
                 info={"duration_s": res.duration_s},
             )
         raise RuntimeError(
-            f"EnvSession {self.session_id!r} has neither a RuntimeInstance nor a step_handler."
+            f"EnvSession {self.session_id!r} has neither a Sandbox nor a step_handler."
         )
 
     async def state(self) -> EnvState:
@@ -199,7 +199,7 @@ class EnvSession:
         return EnvState(
             session_id=self.session_id,
             env_name=self.env_name,
-            runtime=self.runtime_name,
+            sandbox=self.sandbox_name,
             step_count=self._step_count,
             extra={"closed": self._closed},
         )
@@ -212,7 +212,7 @@ class EnvSession:
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
-        """Execute a command directly inside the underlying sandbox instance."""
+        """Execute a command directly inside the underlying sandbox."""
         self._require_open()
         if self._exec_handler is not None:
             return await self._exec_handler(self, command, timeout_s, cwd, env)
@@ -221,7 +221,7 @@ class EnvSession:
                 command, timeout_s=timeout_s, cwd=cwd, env=env
             )
         raise RuntimeError(
-            f"EnvSession {self.session_id!r} ({self.runtime_name}) does not expose shell exec."
+            f"EnvSession {self.session_id!r} ({self.sandbox_name}) does not expose shell exec."
         )
 
     async def put_file(self, rel_path: str, content: bytes) -> None:
@@ -305,7 +305,7 @@ class EnvSession:
             raise ValueError(f"Expected fork count n > 0, got {n}.")
         if self._on_fork is None:
             raise NotImplementedError(
-                f"EnvSession {self.session_id!r} ({self.runtime_name}) does not support fork()."
+                f"EnvSession {self.session_id!r} ({self.sandbox_name}) does not support fork()."
             )
         return await self._on_fork(self, n)
 

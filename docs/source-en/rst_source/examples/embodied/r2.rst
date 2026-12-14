@@ -52,7 +52,7 @@ Tasks
      - Drive both 7-DoF arms via 6-DoF IK, grippers, and omnidirectional base with PICO controllers.
    * - Joint reach task
      - ``R2ReachEnv-v1``
-     - Reach and hold ``target_joint_qpos`` on one or both arms under ``env_type: real``.
+     - Reach and hold ``target_joint_qpos`` on one or both arms under ``type: real``.
 
 Observation and Action
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -201,7 +201,7 @@ Setup and Run
 
          env:
            train:
-             env_type: real
+             type: real
              total_num_envs: 1
              init_params:
                id: "R2ReachEnv-v1"
@@ -254,7 +254,7 @@ Setup and Run
 
             env:
               train:
-                env_type: real
+                type: real
                 total_num_envs: 1
                 init_params:
                   id: "R2ReachEnv-v1"

@@ -34,21 +34,21 @@ from rlinf.envs import (
     EnvServeConfig,
     EnvServer,
     ResourceSpec,
-    RuntimeRegistry,
+    SandboxRegistry,
     StepResult,
     SyncEnvPool,
 )
-from rlinf.envs.runtime import (
+from rlinf.envs.pool import OpenEnvAdapter
+from rlinf.envs.sandbox import (
+    BwrapSandboxDriver,
     CoWWorkspaceMixin,
     EnvdClient,
     LeaseSpec,
-    OpenEnvAdapter,
-    RuntimeCapabilities,
-    RuntimeDriver,
-    RuntimeInstance,
+    NonoSandboxDriver,
+    Sandbox,
+    SandboxCapabilities,
+    SandboxDriver,
 )
-from rlinf.envs.runtime.drivers.bwrap import BwrapRuntime
-from rlinf.envs.runtime.drivers.nono import NonoRuntime
 from rlinf.scheduler import HTTPClient, HTTPServer
 
 
@@ -60,8 +60,7 @@ def test_env_manifest_yaml_and_external_registration_paths(tmp_path, monkeypatch
             {
                 "name": "yaml_custom_env",
                 "mode": "session",
-                "runtime": "container",
-                "fallback_runtimes": ["venv"],
+                "sandbox": "container",
                 "image": "python:3.11-slim",
                 "env_vars": {"FOO": "bar"},
                 "resources": {"cpu": 2.0, "memory_mb": 2048},
@@ -71,8 +70,7 @@ def test_env_manifest_yaml_and_external_registration_paths(tmp_path, monkeypatch
     )
     loaded = EnvManifest.from_yaml(yaml_path)
     assert loaded.name == "yaml_custom_env"
-    assert loaded.runtime == "container"
-    assert loaded.fallback_runtimes == ("venv",)
+    assert loaded.sandbox == "container"
     assert loaded.resources == ResourceSpec(cpu=2.0, memory_mb=2048)
 
     # 2. Declarative <dir>/registry.json registration (zero Python glue)
@@ -89,7 +87,7 @@ def test_env_manifest_yaml_and_external_registration_paths(tmp_path, monkeypatch
     # 3. Decorator registration + duplicate guard
     try:
 
-        @EnvRegistry.register("decorator_test_env", mode="vector", runtime="venv")
+        @EnvRegistry.register("decorator_test_env", mode="vector", sandbox="venv")
         class _DummySim:
             pass
 
@@ -106,7 +104,7 @@ def test_env_manifest_yaml_and_external_registration_paths(tmp_path, monkeypatch
     ext_mod_file.write_text(
         "from rlinf.envs import EnvManifest, EnvRegistry\n"
         "def register():\n"
-        "    EnvRegistry.register(EnvManifest(name='ext_module_env', mode='session', runtime='venv'), force=True)\n",
+        "    EnvRegistry.register(EnvManifest(name='ext_module_env', mode='session', sandbox='venv'), force=True)\n",
         encoding="utf-8",
     )
     monkeypatch.syspath_prepend(str(tmp_path))
@@ -114,55 +112,59 @@ def test_env_manifest_yaml_and_external_registration_paths(tmp_path, monkeypatch
     try:
         ext_m = EnvRegistry.get("ext_module_env")
         assert ext_m.name == "ext_module_env"
-        assert ext_m.runtime == "venv"
+        assert ext_m.sandbox == "venv"
     finally:
         EnvRegistry.unregister("ext_module_env")
 
     # 5. Built-in and legacy embodied fallback
     assert EnvRegistry.get("maniskill").mode == "vector"
-    assert EnvRegistry.get("python_sandbox").runtime == "nono"
+    assert EnvRegistry.get("python_sandbox").sandbox == "nono"
 
 
-def test_runtime_registry_probe_and_fallback_resolution():
-    runtimes = RuntimeRegistry.list_runtimes()
+def test_sandbox_registry_probe_and_fail_fast_resolution():
+    sandboxes = SandboxRegistry.list_sandboxes()
     for name in ("venv", "nono", "bwrap", "container"):
-        assert name in runtimes
+        assert name in sandboxes
 
-    caps = RuntimeRegistry.probe_all()
+    caps = SandboxRegistry.probe_all()
     assert caps["venv"].available is True
     assert caps["venv"].supports_vectorized is True
 
-    class _UnavailableDriver(RuntimeDriver):
+    class _UnavailableDriver(SandboxDriver):
         @classmethod
-        def probe(cls) -> RuntimeCapabilities:
-            return RuntimeCapabilities(
+        def probe(cls) -> SandboxCapabilities:
+            return SandboxCapabilities(
                 isolation="os", available=False, reason="simulated missing kernel feat"
             )
 
-        async def spawn(self, manifest, lease) -> RuntimeInstance:
+        async def create(self, manifest, lease) -> Sandbox:
             raise NotImplementedError
 
         async def destroy(self, instance) -> None:
             return None
 
-    RuntimeRegistry.register("test_missing_rt", force=True)(_UnavailableDriver)
+    SandboxRegistry.register("test_missing_sbx", force=True)(_UnavailableDriver)
     try:
         manifest = EnvManifest(
-            name="fallback_env",
-            runtime="test_missing_rt",
-            fallback_runtimes=("venv",),
+            name="fail_fast_env",
+            sandbox="test_missing_sbx",
         )
-        chosen = RuntimeRegistry.resolve(manifest)
+        # No silent fallback: unavailable manifest sandbox fails fast.
+        with pytest.raises(RuntimeError, match="simulated missing kernel feat"):
+            SandboxRegistry.resolve(manifest)
+
+        # Explicit available override succeeds.
+        chosen = SandboxRegistry.resolve(manifest, override="venv")
         assert chosen.name == "venv"
 
         with pytest.raises(RuntimeError, match="simulated missing kernel feat"):
-            RuntimeRegistry.resolve(manifest, override="test_missing_rt")
+            SandboxRegistry.resolve(manifest, override="test_missing_sbx")
     finally:
-        RuntimeRegistry.unregister("test_missing_rt")
+        SandboxRegistry.unregister("test_missing_sbx")
 
 
 def test_nono_and_bwrap_command_builders(tmp_path):
-    nono_denied = NonoRuntime.build_command(
+    nono_denied = NonoSandboxDriver.build_command(
         nono_bin="/usr/bin/nono",
         workdir=tmp_path,
         command="pytest -q",
@@ -171,7 +173,7 @@ def test_nono_and_bwrap_command_builders(tmp_path):
     assert "--net-deny" in nono_denied
     assert nono_denied[:4] == ["/usr/bin/nono", "run", "--allow", str(tmp_path)]
 
-    nono_net = NonoRuntime.build_command(
+    nono_net = NonoSandboxDriver.build_command(
         nono_bin="/usr/bin/nono",
         workdir=tmp_path,
         command=["python3", "-c", "print(1)"],
@@ -180,7 +182,7 @@ def test_nono_and_bwrap_command_builders(tmp_path):
     assert "--net-deny" not in nono_net
     assert nono_net[-3:] == ["python3", "-c", "print(1)"]
 
-    bwrap_denied = BwrapRuntime.build_command(
+    bwrap_denied = BwrapSandboxDriver.build_command(
         bwrap_bin="/usr/bin/bwrap",
         workdir=tmp_path,
         command="echo hi",
@@ -189,7 +191,7 @@ def test_nono_and_bwrap_command_builders(tmp_path):
     assert "--unshare-all" in bwrap_denied
     assert "--share-net" not in bwrap_denied
 
-    bwrap_net = BwrapRuntime.build_command(
+    bwrap_net = BwrapSandboxDriver.build_command(
         bwrap_bin="/usr/bin/bwrap",
         workdir=tmp_path,
         command="echo hi",
@@ -198,17 +200,17 @@ def test_nono_and_bwrap_command_builders(tmp_path):
     assert "--share-net" in bwrap_net
 
 
-def test_venv_runtime_exec_files_timeout_and_cow_fork(tmp_path):
+def test_venv_sandbox_exec_files_timeout_and_cow_fork(tmp_path):
     async def _run():
-        driver = RuntimeRegistry.get("venv")()
+        driver = SandboxRegistry.get("venv")()
         manifest = EnvManifest(
             name="unit_venv_env",
             mode="session",
-            runtime="venv",
+            sandbox="venv",
             env_vars={"RLINF_TEST_VAR": "hello_env"},
         )
         lease = LeaseSpec(lease_id="l1", scratch_root=tmp_path)
-        inst = await driver.spawn(manifest, lease)
+        inst = await driver.create(manifest, lease)
         try:
             assert await inst.health() is True
 
@@ -259,9 +261,7 @@ def test_rust_envd_daemon_over_uds(tmp_path):
         pytest.skip("cargo not available on this host")
 
     repo_root = Path(__file__).resolve().parents[2]
-    cargo_toml = (
-        repo_root / "rlinf" / "envs" / "runtime" / "drivers" / "envd" / "Cargo.toml"
-    )
+    cargo_toml = repo_root / "rlinf" / "envs" / "sandbox" / "envd" / "Cargo.toml"
     target_dir = tmp_path / "cargo-target"
     subprocess.run(
         [
@@ -434,7 +434,7 @@ class _FakeVectorSim:
 
 def test_unified_env_pool_vector_and_session_modes(tmp_path):
     EnvRegistry.register(
-        "unit_vec_sim", loader=_FakeVectorSim, mode="vector", runtime="venv", force=True
+        "unit_vec_sim", loader=_FakeVectorSim, mode="vector", sandbox="venv", force=True
     )
     try:
         # 1. Vector fast path via SyncEnvPool (.sync()) + pause/resume offload
@@ -462,7 +462,7 @@ def test_unified_env_pool_vector_and_session_modes(tmp_path):
         async with EnvPool(
             "python_sandbox",
             num_envs=4,
-            runtime="venv",
+            sandbox="venv",
             dir=tmp_path,
             scratch_dir=tmp_path / "scratch",
             warm_size=2,
@@ -529,7 +529,7 @@ def test_standalone_env_server_single_yaml_zero_pickle_and_reap(tmp_path):
         "unit_served_vec",
         loader=_FakeVectorSim,
         mode="vector",
-        runtime="venv",
+        sandbox="venv",
         force=True,
     )
 
@@ -549,8 +549,8 @@ def test_standalone_env_server_single_yaml_zero_pickle_and_reap(tmp_path):
                     "dir": str(tmp_path / "rlinf"),
                     "endpoint": "http://127.0.0.1:19876",
                     "train": {
-                        "name": "unit_served_vec",
-                        "num_envs": 4,
+                        "type": "unit_served_vec",
+                        "total_num_envs": 4,
                         "obs_dim": 5,
                     },
                 },
@@ -627,7 +627,7 @@ def test_standalone_env_server_single_yaml_zero_pickle_and_reap(tmp_path):
         sandbox_pool = EnvPool(
             "python_sandbox",
             num_envs=4,
-            runtime="venv",
+            sandbox="venv",
             dir=tmp_path / "rlinf",
             scratch_dir=tmp_path / "scratch",
             warm_size=2,
@@ -707,7 +707,9 @@ def test_standalone_env_server_single_yaml_zero_pickle_and_reap(tmp_path):
                         assert step_json["observation"]["stdout"] == "plain-http-json"
                         assert step_json["reward"] == 1.0
                     finally:
-                        await raw_http.post_json("/release", {"lease_id": lid})
+                        await raw_http.post_json(
+                            "/release", {"client_id": "ext-curl", "lease_id": lid}
+                        )
 
                 # Remote batched reset/step reconstructs StepResult objects consistently.
                 batch_reset = await remote_pool.reset()
@@ -741,7 +743,7 @@ def test_openenv_adapter_and_manifest_parsing(tmp_path):
     )
     manifest = OpenEnvAdapter.parse_yaml(openenv_yaml)
     assert manifest.name == "echo_openenv"
-    assert manifest.runtime == "container"
+    assert manifest.sandbox == "container"
     assert manifest.image == "ghcr.io/openenv/echo:latest"
     assert manifest.env_vars == {"MODE": "test"}
 
@@ -810,7 +812,7 @@ def test_openenv_adapter_and_manifest_parsing(tmp_path):
 
 def test_four_stage_installer_and_doctor(tmp_path):
     facts = EnvInstaller.probe_host()
-    assert facts.runtimes["venv"].available is True
+    assert facts.sandboxes["venv"].available is True
 
     env_src = tmp_path / "custom_box"
     env_src.mkdir()
@@ -819,7 +821,7 @@ def test_four_stage_installer_and_doctor(tmp_path):
             {
                 "name": "installed_custom_box",
                 "mode": "session",
-                "runtime": "venv",
+                "sandbox": "venv",
                 "env_vars": {"BOX_MODE": "unit"},
             }
         ),
@@ -829,7 +831,7 @@ def test_four_stage_installer_and_doctor(tmp_path):
     install_dir = tmp_path / "rlinf-root"
     installer = EnvInstaller(env_dir=install_dir)
     plan = installer.resolve_plan(env_src)
-    assert plan.runtime_name == "venv"
+    assert plan.sandbox_name == "venv"
     assert plan.slot_dir == install_dir / "envs" / "installed_custom_box"
 
     # Dry-run makes zero filesystem modifications.
@@ -843,11 +845,11 @@ def test_four_stage_installer_and_doctor(tmp_path):
 
     report = asyncio.run(installer.verify("installed_custom_box"))
     assert report.passed is True
-    assert report.runtime == "venv"
+    assert report.sandbox == "venv"
 
     doctor_text = installer.render_doctor("installed_custom_box")
     assert "installed_custom_box" in doctor_text
-    assert "ready via runtime=venv" in doctor_text
+    assert "ready via sandbox=venv" in doctor_text
 
 
 @pytest.mark.placement
@@ -861,7 +863,7 @@ def test_distributed_cluster_env_pool_worker_group(tmp_path):
         async with EnvPool(
             "python_sandbox",
             num_envs=5,
-            runtime="venv",
+            sandbox="venv",
             dir=tmp_path / "rlinf",
             scratch_dir=tmp_path / "scratch",
             cluster=cluster,
@@ -913,7 +915,7 @@ def test_security_guards_flat_yaml_and_sync_session(tmp_path, monkeypatch):
     # Minimal sandbox env excludes host credentials.
     monkeypatch.setenv("HF_TOKEN", "secret-token")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
-    sanitized = RuntimeDriver.build_minimal_sandbox_env(
+    sanitized = SandboxDriver.build_minimal_sandbox_env(
         home_dir="/workspace",
         manifest_env={"SAFE": "1"},
         lease_env={},
@@ -928,10 +930,10 @@ def test_security_guards_flat_yaml_and_sync_session(tmp_path, monkeypatch):
         yaml.safe_dump(
             {
                 "env": {
-                    "name": "python_sandbox",
+                    "type": "python_sandbox",
                     "dir": str(tmp_path / "rlinf"),
                     "scratch_dir": str(tmp_path / "scratch"),
-                    "num_envs": 2,
+                    "total_num_envs": 2,
                     "custom_opt": 7,
                 }
             }
@@ -963,7 +965,7 @@ def test_security_guards_flat_yaml_and_sync_session(tmp_path, monkeypatch):
         pool = EnvPool(
             "python_sandbox",
             num_envs=1,
-            runtime="venv",
+            sandbox="venv",
             dir=tmp_path,
             scratch_dir=tmp_path / "s",
         )
@@ -992,7 +994,7 @@ def test_env_server_resident_reattach_plain_http_json_and_transport_parity(tmp_p
         "unit_resident_vec",
         loader=_FakeVectorSim,
         mode="vector",
-        runtime="venv",
+        sandbox="venv",
         force=True,
     )
 
@@ -1072,7 +1074,7 @@ def test_env_server_concurrent_sessions_isolation(tmp_path):
         pool = EnvPool(
             "python_sandbox",
             num_envs=4,
-            runtime="venv",
+            sandbox="venv",
             dir=tmp_path / "rlinf",
             scratch_dir=tmp_path / "scratch",
             warm_size=2,
@@ -1132,9 +1134,7 @@ def test_container_driver_live_docker_envd_cow_fork_and_zero_leak(tmp_path):
     if cargo is None:
         pytest.skip("cargo not available to build rlinf-envd")
     repo_root = Path(__file__).resolve().parents[2]
-    cargo_toml = (
-        repo_root / "rlinf" / "envs" / "runtime" / "drivers" / "envd" / "Cargo.toml"
-    )
+    cargo_toml = repo_root / "rlinf" / "envs" / "sandbox" / "envd" / "Cargo.toml"
     target_dir = tmp_path / "cargo-target"
     subprocess.run(
         [
@@ -1156,7 +1156,7 @@ def test_container_driver_live_docker_envd_cow_fork_and_zero_leak(tmp_path):
         EnvRegistry.register(
             "unit_live_docker_shell",
             mode="session",
-            runtime="container",
+            sandbox="container",
             image=image,
             network=False,
             force=True,
@@ -1164,7 +1164,7 @@ def test_container_driver_live_docker_envd_cow_fork_and_zero_leak(tmp_path):
         pool = EnvPool(
             "unit_live_docker_shell",
             num_envs=3,
-            runtime="container",
+            sandbox="container",
             dir=tmp_path / "rlinf",
             scratch_dir=tmp_path / "scratch",
             envd_binary=envd_bin,
@@ -1269,14 +1269,14 @@ def test_sync_env_pool_local_vector_affinity_and_attr_passthrough():
     EnvRegistry.register(
         "unit_local_vec_no_offload",
         mode="vector",
-        runtime="venv",
+        sandbox="venv",
         loader=_LocalVectorSim,
         force=True,
     )
     EnvRegistry.register(
         "unit_local_vec_with_offload",
         mode="vector",
-        runtime="venv",
+        sandbox="venv",
         loader=_OffloadableVectorSim,
         force=True,
     )
@@ -1334,7 +1334,7 @@ def test_env_session_closed_isolation_and_vector_acquire_guard(tmp_path: Path):
         pool = EnvPool(
             "python_sandbox",
             num_envs=1,
-            runtime="venv",
+            sandbox="venv",
             dir=tmp_path / "envdir",
             scratch_dir=tmp_path / "scratch",
             warm_size=1,
@@ -1388,7 +1388,7 @@ def test_env_session_closed_isolation_and_vector_acquire_guard(tmp_path: Path):
     EnvRegistry.register(
         "unit_vec_multi_lane_guard",
         mode="vector",
-        runtime="venv",
+        sandbox="venv",
         loader=_DummyVec,
         force=True,
     )
@@ -1420,7 +1420,7 @@ def test_env_server_binary_file_io_and_rpc_error_across_all_transports(
         local_pool = EnvPool(
             "python_sandbox",
             num_envs=2,
-            runtime="venv",
+            sandbox="venv",
             dir=tmp_path / "envdir",
             scratch_dir=tmp_path / "scratch",
             warm_size=1,
@@ -1474,15 +1474,15 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
     import numpy as np
     from omegaconf import OmegaConf
 
-    from rlinf.config import resolve_embodied_env_defaults, validate_env_runtime_cfg
-    from rlinf.envs.runtime.ray_pool import DistributedEnvPoolBackend
+    from rlinf.config import resolve_embodied_env_defaults, validate_env_sandbox_cfg
+    from rlinf.envs.pool.ray_pool import DistributedEnvPoolBackend
 
     # 1. Batch session reaping on client expiry (C6).
     async def _check_batch_reap() -> None:
         pool = EnvPool(
             "python_sandbox",
             num_envs=2,
-            runtime="venv",
+            sandbox="venv",
             dir=tmp_path / "envdir",
             scratch_dir=tmp_path / "scratch",
             warm_size=0,
@@ -1558,11 +1558,11 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
 
     # 3. Config validation & embodied eval defaults (M2).
     with pytest.raises(ValueError, match="transport_compression"):
-        validate_env_runtime_cfg(
+        validate_env_sandbox_cfg(
             OmegaConf.create({"env": {"transport_compression": "bogus"}})
         )
     with pytest.raises(ValueError, match="HTTP/HTTPS"):
-        validate_env_runtime_cfg(
+        validate_env_sandbox_cfg(
             OmegaConf.create({"env": {"train": {"endpoint": "ftp://bad:1234"}}})
         )
     eval_cfg: dict[str, Any] = {
@@ -1611,9 +1611,9 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
     assert torch.allclose(merged_asym["scalar_metric"], torch.tensor([1.0, 2.0]))
 
     with pytest.raises(ValueError, match="non-empty list"):
-        validate_env_runtime_cfg(OmegaConf.create({"env": {"train": {"endpoint": []}}}))
+        validate_env_sandbox_cfg(OmegaConf.create({"env": {"train": {"endpoint": []}}}))
     with pytest.raises(ValueError, match="transport_compression"):
-        validate_env_runtime_cfg(
+        validate_env_sandbox_cfg(
             OmegaConf.create(
                 {
                     "env": {
@@ -1627,8 +1627,8 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
     list_ep_yaml.write_text(
         "env:\n"
         "  train:\n"
-        "    name: python_sandbox\n"
-        "    num_envs: 2\n"
+        "    type: python_sandbox\n"
+        "    total_num_envs: 2\n"
         "    transport_compression: lz4\n"
         "    endpoint:\n"
         "      - http://127.0.0.1:9101\n"
@@ -1637,15 +1637,26 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
     )
     serve_cfg = EnvServeConfig.from_yaml(list_ep_yaml, mode="train")
     assert serve_cfg.port == 9101
+    assert serve_cfg.num_envs == 1
+    assert serve_cfg.num_shards == 2
     assert "transport_compression" not in serve_cfg.env_cfg
 
     empty_ep_yaml = tmp_path / "empty_ep.yaml"
     empty_ep_yaml.write_text(
-        "env:\n  train:\n    name: python_sandbox\n    endpoint: []\n",
+        "env:\n  train:\n    type: python_sandbox\n    endpoint: []\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="non-empty"):
         EnvServeConfig.from_yaml(empty_ep_yaml, mode="train")
+
+    # Retired YAML aliases (name / env_type / num_envs) must not be silently accepted.
+    retired_alias_yaml = tmp_path / "retired_alias.yaml"
+    retired_alias_yaml.write_text(
+        "env:\n  train:\n    name: python_sandbox\n    num_envs: 2\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Expected 'env.train.type'"):
+        EnvServeConfig.from_yaml(retired_alias_yaml, mode="train")
 
     # SyncEnvPool.start() failure must clean up its background thread/loop without leaking.
     bad_sync_pool = EnvPool("nonexistent_env_for_sync_rollback", num_envs=1).sync()
@@ -1658,7 +1669,7 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
         pool_race = EnvPool(
             "python_sandbox",
             num_envs=1,
-            runtime="venv",
+            sandbox="venv",
             dir=tmp_path / "race_envdir",
             scratch_dir=tmp_path / "race_scratch",
             warm_size=0,
@@ -1680,7 +1691,7 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
         p = EnvPool(
             "python_sandbox",
             num_envs=1,
-            runtime="venv",
+            sandbox="venv",
             dir=tmp_path / "sync_sess_dir",
             scratch_dir=tmp_path / "sync_sess_scratch",
         )
@@ -1706,7 +1717,7 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
     # Round 4 regressions:
     # (a) Vector env without .close() (e.g. WorldModelEnv/G1MimicEnv) closes cleanly,
     # (b) reset()/step() clears _paused so repeated offload()/pause() cycles keep working,
-    # (c) Hydra YAML with unset actor ${oc.env:...} + env.runtime/warm_size inheritance + combined placement.
+    # (c) Hydra YAML with unset actor ${oc.env:...} + env.sandbox/warm_size inheritance + combined placement.
     offload_calls = 0
 
     class _NoCloseOffloadVecEnv:
@@ -1741,7 +1752,7 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
     EnvRegistry.register(
         "unit_no_close_vec",
         mode="vector",
-        runtime="venv",
+        sandbox="venv",
         loader=_NoCloseOffloadVecEnv,
         force=True,
     )
@@ -1776,15 +1787,17 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
         "  component_placement:\n"
         "    actor, env: all\n"
         "env:\n"
-        "  runtime: bwrap\n"
+        "  sandbox:\n"
+        "    type: bwrap\n"
         "  warm_size: 1\n"
         "  train:\n"
-        "    name: python_sandbox\n"
-        "    num_envs: 4\n",
+        "    type: python_sandbox\n"
+        "    total_num_envs: 4\n",
         encoding="utf-8",
     )
     parsed_hydra = EnvServeConfig.from_yaml(train_yaml, mode="train")
-    assert parsed_hydra.runtime == "bwrap"
+    assert parsed_hydra.sandbox == "bwrap"
+    assert parsed_hydra.num_envs == 4
     assert parsed_hydra.warm_size == 1
     assert parsed_hydra.cluster_slice.get("env_placement") == "all"
 
@@ -1803,7 +1816,7 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
         p_srv = EnvPool(
             "python_sandbox",
             num_envs=1,
-            runtime="venv",
+            sandbox="venv",
             dir=tmp_path / "stop_envdir",
             scratch_dir=tmp_path / "stop_scratch",
             warm_size=0,
@@ -1836,7 +1849,7 @@ def test_env_server_exclusive_batch_ownership_and_shard_validation(tmp_path):
     from rlinf.scheduler import RPCError, TransportError
 
     @EnvRegistry.register(
-        "unit_counter_owned", mode="vector", runtime="venv", force=True
+        "unit_counter_owned", mode="vector", sandbox="venv", force=True
     )
     class _CounterOwnedEnv:
         def __init__(self, num_envs: int = 1, **_kw):
@@ -1942,10 +1955,10 @@ def test_env_server_exclusive_batch_ownership_and_shard_validation(tmp_path):
     assert cfg_s1.total_num_processes == 2
 
 
-def test_relative_dir_isolated_wheel_vector_and_installed_runtime(
+def test_relative_dir_isolated_wheel_vector_and_installed_sandbox(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """F8, F9, F12: Relative dir normalization, isolated vector venv, and installed runtime default."""
+    """F8, F9, F12: Relative dir normalization, isolated vector venv, and installed sandbox default."""
     import zipfile
 
     # Build a minimal pure-Python wheel installed ONLY into the isolated slot venv.
@@ -1984,7 +1997,7 @@ def test_relative_dir_isolated_wheel_vector_and_installed_runtime(
     (session_manifest_dir / "manifest.yaml").write_text(
         f"name: iso_sess_demo\n"
         f"mode: session\n"
-        f"runtime: venv\n"
+        f"sandbox: venv\n"
         f"deps:\n"
         f"  - {whl_path}\n"
         f"verify_import: rlinf_iso_demo\n",
@@ -1997,7 +2010,7 @@ def test_relative_dir_isolated_wheel_vector_and_installed_runtime(
     (vec_manifest_dir / "manifest.yaml").write_text(
         f"name: iso_vec_demo\n"
         f"mode: vector\n"
-        f"runtime: venv\n"
+        f"sandbox: venv\n"
         f"loader: rlinf_iso_demo:IsoVecEnv\n"
         f"deps:\n"
         f"  - {whl_path}\n"
@@ -2007,16 +2020,16 @@ def test_relative_dir_isolated_wheel_vector_and_installed_runtime(
 
     monkeypatch.chdir(tmp_path)
     installer = EnvInstaller(env_dir="slots")
-    plan_s = installer.resolve_plan(str(session_manifest_dir), runtime="venv")
+    plan_s = installer.resolve_plan(str(session_manifest_dir), sandbox="venv")
     installer.execute(plan_s)
-    assert installer.verify_sync("iso_sess_demo", runtime="venv").passed
+    assert installer.verify_sync("iso_sess_demo", sandbox="venv").passed
 
-    plan_v = installer.resolve_plan(str(vec_manifest_dir), runtime="venv")
+    plan_v = installer.resolve_plan(str(vec_manifest_dir), sandbox="venv")
     installer.execute(plan_v)
-    assert installer.verify_sync("iso_vec_demo", runtime="venv").passed
+    assert installer.verify_sync("iso_vec_demo", sandbox="venv").passed
 
-    # F12: Install python_sandbox with explicit --runtime venv; pool without runtime= must honor venv.
-    plan_ps = installer.resolve_plan("python_sandbox", runtime="venv")
+    # F12: Install python_sandbox with explicit --sandbox venv; pool without sandbox= must honor venv.
+    plan_ps = installer.resolve_plan("python_sandbox", sandbox="venv")
     installer.execute(plan_ps)
 
     async def _verify_all() -> None:
@@ -2043,7 +2056,7 @@ def test_relative_dir_isolated_wheel_vector_and_installed_runtime(
             assert c_rew.shape == (2, 2)
             assert c_term.dtype == torch.bool and c_trunc.dtype == torch.bool
 
-        # F12: Opening python_sandbox from installed dir without runtime= honors venv.
+        # F12: Opening python_sandbox from installed dir without sandbox= honors venv.
         async with EnvPool("python_sandbox", num_envs=1, dir="slots") as p_ps:
             await p_ps.start()
             assert p_ps._driver is not None
@@ -2069,7 +2082,7 @@ def test_external_env_embodied_validation_action_prep_and_docs_examples(tmp_path
     @EnvRegistry.register(
         "unit_ext_embodied",
         mode="vector",
-        runtime="venv",
+        sandbox="venv",
         action_preparer=lambda raw_chunk_actions, **_kw: raw_chunk_actions * 2.0,
         force=True,
     )
@@ -2117,11 +2130,11 @@ def test_external_env_embodied_validation_action_prep_and_docs_examples(tmp_path
     finally:
         EnvRegistry.unregister("unit_ext_embodied")
 
-    # F11: Execute the exact Python examples from BOTH EN and ZH extending/env_runtime.rst.
+    # F11: Execute the exact Python examples from BOTH EN and ZH extending/env_pool.rst.
     repo_root = Path(__file__).resolve().parents[2]
     for rel_doc in (
-        "docs/source-en/rst_source/extending/env_runtime.rst",
-        "docs/source-zh/rst_source/extending/env_runtime.rst",
+        "docs/source-en/rst_source/extending/env_pool.rst",
+        "docs/source-zh/rst_source/extending/env_pool.rst",
     ):
         rst_text = (repo_root / rel_doc).read_text(encoding="utf-8")
         py_blocks = re.findall(
@@ -2152,16 +2165,16 @@ def test_external_env_embodied_validation_action_prep_and_docs_examples(tmp_path
                 assert next_obs["state"].shape == (4, 1)
                 assert float(reward[0]) == 1.0
 
-            driver_cls = RuntimeRegistry.get("prefix_demo")
+            driver_cls = SandboxRegistry.get("prefix_demo")
             caps = driver_cls.probe()
             assert caps.available is True
             assert caps.isolation == "none"
 
             async def _run_driver() -> None:
                 drv = driver_cls()
-                inst = await drv.spawn(
+                inst = await drv.create(
                     EnvManifest(
-                        name="doc_test_sandbox", mode="session", runtime="prefix_demo"
+                        name="doc_test_sandbox", mode="session", sandbox="prefix_demo"
                     ),
                     LeaseSpec(lease_id="doc-lease-1", scratch_root=tmp_path),
                 )
@@ -2174,13 +2187,13 @@ def test_external_env_embodied_validation_action_prep_and_docs_examples(tmp_path
             asyncio.run(_run_driver())
         finally:
             EnvRegistry.unregister("counter_vec")
-            RuntimeRegistry.unregister("prefix_demo")
+            SandboxRegistry.unregister("prefix_demo")
 
 
 def test_chunk_step_snapshots_inplace_mutated_buffers():
     """F1: Default sequential chunk_step clones in-place mutated step buffers."""
 
-    @EnvRegistry.register("unit_inplace_vec", mode="vector", runtime="venv", force=True)
+    @EnvRegistry.register("unit_inplace_vec", mode="vector", sandbox="venv", force=True)
     class _InPlaceVecEnv:
         def __init__(self, num_envs: int = 1, **_kw):
             self.num_envs = num_envs
@@ -2234,7 +2247,7 @@ def test_env_server_vector_lease_exclusivity_and_cancelled_acquire_no_leak(
     from rlinf.scheduler import RPCError, TransportError
 
     @EnvRegistry.register(
-        "unit_excl_counter_vec", mode="vector", runtime="venv", force=True
+        "unit_excl_counter_vec", mode="vector", sandbox="venv", force=True
     )
     class _ExclCounterVecEnv:
         def __init__(self, num_envs: int = 1, **_kw):
@@ -2329,7 +2342,7 @@ def test_env_server_vector_lease_exclusivity_and_cancelled_acquire_no_leak(
         pool = EnvPool(
             "python_sandbox",
             num_envs=1,
-            runtime="venv",
+            sandbox="venv",
             dir=tmp_path / "f3_env",
             scratch_dir=tmp_path / "f3_scratch",
             warm_size=0,
@@ -2403,11 +2416,11 @@ def test_directory_installed_env_prepare_actions_and_remote_session_batch_size(
         src_dir = tmp_path / f"src_{env_name}"
         src_dir.mkdir(parents=True, exist_ok=True)
         (src_dir / "manifest.yaml").write_text(
-            f"name: {env_name}\nmode: vector\nruntime: venv\nloader: dummy_mod:make_env\n",
+            f"name: {env_name}\nmode: vector\nsandbox: venv\nloader: dummy_mod:make_env\n",
             encoding="utf-8",
         )
         installer = EnvInstaller(env_dir=base_dir)
-        plan = installer.resolve_plan(str(src_dir), runtime="venv")
+        plan = installer.resolve_plan(str(src_dir), sandbox="venv")
         installer.execute(plan)
 
     # F6: Installed env in default .rlinf AND in a custom dir resolves in prepare_actions().
@@ -2451,7 +2464,7 @@ def test_directory_installed_env_prepare_actions_and_remote_session_batch_size(
         pool = EnvPool(
             "python_sandbox",
             num_envs=4,
-            runtime="venv",
+            sandbox="venv",
             dir=tmp_path / "f7_env",
             scratch_dir=tmp_path / "f7_scratch",
             warm_size=0,
@@ -2494,7 +2507,7 @@ def test_placement_parser_install_rollback_tilde_dir_endpoint_validation_and_gpu
     from omegaconf import OmegaConf
 
     from rlinf.cli.main import main as rlinf_cli_main
-    from rlinf.config import validate_env_runtime_cfg
+    from rlinf.config import validate_env_sandbox_cfg
     from rlinf.envs import EnvServeConfig
 
     # J-F4: Scheduler resource_ranks:process_ranks semantics & GenieSim shard counts.
@@ -2524,7 +2537,7 @@ def test_placement_parser_install_rollback_tilde_dir_endpoint_validation_and_gpu
 
     # F9: Top-level env.endpoint rejected when both train and eval are active without per-mode endpoints.
     with pytest.raises(ValueError, match="Top-level env.endpoint"):
-        validate_env_runtime_cfg(
+        validate_env_sandbox_cfg(
             OmegaConf.create(
                 {
                     "env": {
@@ -2537,7 +2550,7 @@ def test_placement_parser_install_rollback_tilde_dir_endpoint_validation_and_gpu
             )
         )
     # Allowed when eval is disabled (val_check_interval=0) or per-mode endpoints are provided.
-    validate_env_runtime_cfg(
+    validate_env_sandbox_cfg(
         OmegaConf.create(
             {
                 "env": {
@@ -2554,7 +2567,7 @@ def test_placement_parser_install_rollback_tilde_dir_endpoint_validation_and_gpu
     bad_src = tmp_path / "bad_verify_env"
     bad_src.mkdir()
     (bad_src / "manifest.yaml").write_text(
-        "name: unit_bad_verify_env\nmode: session\nruntime: venv\nverify_import: definitely_missing_pkg_xyz_999\n",
+        "name: unit_bad_verify_env\nmode: session\nsandbox: venv\nverify_import: definitely_missing_pkg_xyz_999\n",
         encoding="utf-8",
     )
     install_dir = tmp_path / "rollback_dir"
@@ -2566,7 +2579,7 @@ def test_placement_parser_install_rollback_tilde_dir_endpoint_validation_and_gpu
             "env",
             "install",
             str(bad_src),
-            "--runtime",
+            "--sandbox",
             "venv",
             "--dir",
             str(install_dir),
@@ -2587,11 +2600,11 @@ def test_placement_parser_install_rollback_tilde_dir_endpoint_validation_and_gpu
     good_src = tmp_path / "tilde_env_src"
     good_src.mkdir()
     (good_src / "manifest.yaml").write_text(
-        "name: unit_tilde_env\nmode: session\nruntime: venv\n",
+        "name: unit_tilde_env\nmode: session\nsandbox: venv\n",
         encoding="utf-8",
     )
     installer = EnvInstaller(env_dir="~/.rlinf_tilde_test")
-    plan = installer.resolve_plan("~/tilde_env_src/manifest.yaml", runtime="venv")
+    plan = installer.resolve_plan("~/tilde_env_src/manifest.yaml", sandbox="venv")
     installer.execute(plan)
     assert "unit_tilde_env" in EnvRegistry.list_envs(env_dir="~/.rlinf_tilde_test")
 
@@ -2599,7 +2612,7 @@ def test_placement_parser_install_rollback_tilde_dir_endpoint_validation_and_gpu
     if torch.cuda.is_available() and torch.cuda.device_count() >= 2:
 
         @EnvRegistry.register(
-            "unit_gpu_vec_f2", mode="vector", runtime="venv", force=True
+            "unit_gpu_vec_f2", mode="vector", sandbox="venv", force=True
         )
         class _GpuVecEnv:
             def __init__(self, num_envs: int = 1, **_kw):
@@ -2678,7 +2691,7 @@ def test_env_worker_endpoint_reinstall_concurrent_lock_sync_affinity_and_ray_par
     recorded_tids: list[int] = []
 
     @EnvRegistry.register(
-        "unit_thread_affinity_vec", mode="vector", runtime="venv", force=True
+        "unit_thread_affinity_vec", mode="vector", sandbox="venv", force=True
     )
     class _ThreadAffinityVec:
         def __init__(self, num_envs: int = 1, **_kw):
@@ -2726,7 +2739,7 @@ def test_env_worker_endpoint_reinstall_concurrent_lock_sync_affinity_and_ray_par
 
     # A-F1 & A-F4: EnvWorker._setup_env_and_wrappers with endpoint (and redirected worker_url local_device).
     @EnvRegistry.register(
-        "unit_ew_served_vec", mode="vector", runtime="venv", force=True
+        "unit_ew_served_vec", mode="vector", sandbox="venv", force=True
     )
     class _ServedVecEnv:
         def __init__(self, num_envs: int = 1, **_kw):
@@ -2778,7 +2791,7 @@ def test_env_worker_endpoint_reinstall_concurrent_lock_sync_affinity_and_ray_par
         # A-F1: EnvWorker._setup_env_and_wrappers must use self.torch_device_type (never self.device_type).
         mode_cfg = OmegaConf.create(
             {
-                "env_type": "unit_ew_served_vec",
+                "type": "unit_ew_served_vec",
                 "total_num_envs": 1,
                 "endpoint": ep,
                 "video_cfg": {"save_video": False},
@@ -2850,19 +2863,19 @@ def test_env_worker_endpoint_reinstall_concurrent_lock_sync_affinity_and_ray_par
     good_src = tmp_path / "reinstall_good"
     good_src.mkdir()
     (good_src / "manifest.yaml").write_text(
-        f"name: unit_reinstall_demo\nmode: session\nruntime: venv\ndeps:\n  - {whl_path}\nverify_import: rlinf_reinstall_demo\n",
+        f"name: unit_reinstall_demo\nmode: session\nsandbox: venv\ndeps:\n  - {whl_path}\nverify_import: rlinf_reinstall_demo\n",
         encoding="utf-8",
     )
     bad_src = tmp_path / "reinstall_bad"
     bad_src.mkdir()
     (bad_src / "manifest.yaml").write_text(
-        "name: unit_reinstall_demo\nmode: session\nruntime: venv\nverify_import: missing_mod_concurrent_999\n",
+        "name: unit_reinstall_demo\nmode: session\nsandbox: venv\nverify_import: missing_mod_concurrent_999\n",
         encoding="utf-8",
     )
 
     inst_dir = tmp_path / "reinstall_slots"
     installer = EnvInstaller(env_dir=inst_dir)
-    plan1 = installer.resolve_plan(str(good_src), runtime="venv")
+    plan1 = installer.resolve_plan(str(good_src), sandbox="venv")
     rec1, rep1 = installer.install(plan1, verify=True)
     assert rep1 is not None and rep1.passed
     # A-F2: Re-installing with deps into existing slot succeeds without uv venv exit code 2.
@@ -2880,7 +2893,7 @@ def test_env_worker_endpoint_reinstall_concurrent_lock_sync_affinity_and_ray_par
             "env",
             "install",
             str(bad_src),
-            "--runtime",
+            "--sandbox",
             "venv",
             "--dir",
             str(inst_dir),
@@ -2898,7 +2911,7 @@ def test_env_worker_endpoint_reinstall_concurrent_lock_sync_affinity_and_ray_par
             "env",
             "install",
             str(good_src),
-            "--runtime",
+            "--sandbox",
             "venv",
             "--dir",
             str(inst_dir),
@@ -2920,7 +2933,7 @@ def test_env_worker_endpoint_reinstall_concurrent_lock_sync_affinity_and_ray_par
     # J-F2, M2 & M3: Partial batch on Ray-backed server, remote reset(batch_size=k)->step(), and ndarray batch validation.
     import numpy as np
 
-    from rlinf.envs.runtime.ray_pool import DistributedEnvPoolBackend
+    from rlinf.envs.pool.ray_pool import DistributedEnvPoolBackend
     from rlinf.scheduler import Cluster, NodePlacementStrategy
 
     with pytest.raises(ValueError, match="leading batch dimension"):
@@ -2933,7 +2946,7 @@ def test_env_worker_endpoint_reinstall_concurrent_lock_sync_affinity_and_ray_par
         ray_pool = EnvPool(
             "python_sandbox",
             num_envs=4,
-            runtime="venv",
+            sandbox="venv",
             dir=tmp_path / "ray_j2_dir",
             scratch_dir=tmp_path / "ray_j2_scratch",
             cluster=cluster,
@@ -2981,3 +2994,862 @@ def test_env_worker_endpoint_reinstall_concurrent_lock_sync_affinity_and_ray_par
                 assert len(s2) == 2
 
     asyncio.run(_check_ray_partial_batch())
+
+
+def test_remote_batch_release_and_rejected_request_ownership_rollback(tmp_path: Path):
+    """F4, F5, F6: Remote batch release, failed initial request rollback, and shard validation."""
+    import urllib.request
+
+    async def _run() -> None:
+        # 1. F4: Open remote client release_batch_sessions() releases server ownership while staying open.
+        async with EnvServer(
+            EnvPool(
+                "python_sandbox",
+                num_envs=1,
+                sandbox="venv",
+                dir=tmp_path / "f4_dir",
+                scratch_dir=tmp_path / "f4_scratch",
+                warm_size=0,
+            ),
+            host="127.0.0.1",
+            port=0,
+        ) as srv1:
+            async with EnvPool(
+                "python_sandbox", num_envs=1, endpoint=srv1.url
+            ) as cli_a:
+                resets = await cli_a.reset(batch_size=1)
+                assert len(resets) == 1
+
+                # While cli_a owns the batch, cli_b must be rejected (HTTP 409 / ownership error).
+                async with EnvPool(
+                    "python_sandbox", num_envs=1, endpoint=srv1.url
+                ) as cli_b:
+                    with pytest.raises(RuntimeError, match="owned by client|HTTP 409"):
+                        await cli_b.reset(batch_size=1)
+
+                    # Releasing from cli_a while cli_a stays open frees server ownership immediately.
+                    released = await cli_a.release_batch_sessions()
+                    assert released == 1
+
+                    # Wait briefly so cli_a's background heartbeat (if any) cannot re-claim batch.
+                    await asyncio.sleep(0.15)
+                    health = await asyncio.to_thread(
+                        lambda: json.loads(
+                            urllib.request.urlopen(f"{srv1.url}/health", timeout=5)
+                            .read()
+                            .decode("utf-8")
+                        )
+                    )
+                    assert health["batch_owner"] is None
+                    assert health["active"] == 0
+
+                    # cli_b immediately claims and steps without HTTP 409.
+                    resets_b = await cli_b.reset(batch_size=1)
+                    assert len(resets_b) == 1
+                    assert await cli_b.release_batch_sessions() == 1
+
+            # SyncEnvPool.release_batch_sessions() works identically over HTTP.
+            sync_a = EnvPool("python_sandbox", num_envs=1, endpoint=srv1.url).sync()
+            sync_b = EnvPool("python_sandbox", num_envs=1, endpoint=srv1.url).sync()
+            try:
+                await asyncio.to_thread(sync_a.start)
+                await asyncio.to_thread(sync_b.start)
+                await asyncio.to_thread(sync_a.reset, batch_size=1)
+                assert await asyncio.to_thread(sync_a.release_batch_sessions) == 1
+                res_b = await asyncio.to_thread(sync_b.reset, batch_size=1)
+                assert len(res_b) == 1
+            finally:
+                await asyncio.to_thread(sync_a.close)
+                await asyncio.to_thread(sync_b.close)
+
+        # 2. F5: Rejected initial reset/step/phase requests roll back exclusive ownership.
+        async with EnvServer(
+            EnvPool(
+                "python_sandbox",
+                num_envs=2,
+                sandbox="venv",
+                dir=tmp_path / "f5_dir",
+                scratch_dir=tmp_path / "f5_scratch",
+                warm_size=0,
+            ),
+            host="127.0.0.1",
+            port=0,
+        ) as srv2:
+
+            def _fetch_health(url: str) -> dict:
+                with urllib.request.urlopen(f"{url}/health", timeout=5) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            async with EnvPool(
+                "python_sandbox", num_envs=2, endpoint=srv2.url
+            ) as cli_bad:
+                # Invalid batch_size=3 on 2-slot server -> rejected and ownership rolled back.
+                with pytest.raises(
+                    RuntimeError, match="batch_size <= 2|exceeds|capacity|HTTP 400"
+                ):
+                    await cli_bad.reset(batch_size=3)
+
+                health = await asyncio.to_thread(_fetch_health, srv2.url)
+                assert health["batch_owner"] is None
+                assert health["active"] == 0
+
+                async with EnvPool(
+                    "python_sandbox", num_envs=2, endpoint=srv2.url
+                ) as cli_good:
+                    res = await cli_good.reset(batch_size=2)
+                    assert len(res) == 2
+                    assert await cli_good.release_batch_sessions() == 2
+
+                # Invalid initial step (batch_size=3) also rolls back ownership.
+                with pytest.raises(
+                    RuntimeError, match="batch_size <= 2|exceeds|capacity|HTTP 400"
+                ):
+                    await cli_bad.step(
+                        [{"cmd": "echo 1"}, {"cmd": "echo 2"}, {"cmd": "echo 3"}],
+                        batch_size=3,
+                    )
+                health2 = await asyncio.to_thread(_fetch_health, srv2.url)
+                assert health2["batch_owner"] is None
+                assert health2["active"] == 0
+
+                # Invalid initial /phase action also rolls back ownership and returns HTTP 400.
+                with pytest.raises(RuntimeError, match="HTTP 400|Expected phase"):
+                    await cli_bad._http_client.post_json(
+                        "/phase",
+                        {"phase": "bogus_phase", "client_id": cli_bad._client_id},
+                    )
+                health3 = await asyncio.to_thread(_fetch_health, srv2.url)
+                assert health3["batch_owner"] is None
+
+                async with EnvPool(
+                    "python_sandbox", num_envs=2, endpoint=srv2.url
+                ) as cli_good2:
+                    assert len(await cli_good2.reset(batch_size=2)) == 2
+
+                # Anonymous (missing/None client_id) cannot bypass lease ownership.
+                owner_sess = await cli_bad.acquire()
+                try:
+                    for path, payload in (
+                        ("/exec", {"lease_id": owner_sess.session_id, "command": "id"}),
+                        ("/fork", {"lease_id": owner_sess.session_id, "n": 1}),
+                        ("/release", {"lease_id": owner_sess.session_id}),
+                    ):
+                        with pytest.raises(RuntimeError, match="409|owned"):
+                            await cli_bad._http_client.post_json(path, payload)
+                finally:
+                    await owner_sess.close()
+
+        # 2b. Concurrent local batch reset never deadlocks and bad-len step leaks zero sessions.
+        async with EnvPool(
+            "python_sandbox",
+            num_envs=2,
+            sandbox="venv",
+            dir=tmp_path / "f2d_dir",
+            scratch_dir=tmp_path / "f2d_scratch",
+            warm_size=0,
+        ) as local_p:
+            res_a, res_b = await asyncio.wait_for(
+                asyncio.gather(
+                    local_p.reset(batch_size=2), local_p.reset(batch_size=2)
+                ),
+                timeout=10.0,
+            )
+            assert len(res_a) == 2 and len(res_b) == 2
+            assert await local_p.release_batch_sessions() == 2
+            with pytest.raises(ValueError, match="Expected 2 actions"):
+                await local_p.step([{"cmd": "echo one"}])
+            assert local_p.active_count == 0
+
+        # 3. F6 + F4b/F4c: Shard validation, pause->reset onload(), and cancelled remote reset cleanup.
+        lifecycle_counts = {"offload": 0, "onload": 0, "delay_reset": False}
+
+        @EnvRegistry.register(
+            "unit_f6_shard_vec", mode="vector", sandbox="venv", force=True
+        )
+        class _ShardVecEnv:
+            def __init__(self, num_envs: int = 2, **_kw):
+                self.num_envs = num_envs
+
+            def offload(self):
+                lifecycle_counts["offload"] += 1
+
+            def onload(self):
+                lifecycle_counts["onload"] += 1
+
+            def reset(self):
+                if lifecycle_counts["delay_reset"]:
+                    time.sleep(0.2)
+                return {"obs": torch.zeros((self.num_envs, 2))}, {}
+
+            def step(self, actions):
+                del actions
+                done = torch.zeros(self.num_envs, dtype=torch.bool)
+                return (
+                    {"obs": torch.ones((self.num_envs, 2))},
+                    torch.zeros(self.num_envs),
+                    done,
+                    done,
+                    {},
+                )
+
+        try:
+            async with EnvServer(
+                EnvPool(
+                    "unit_f6_shard_vec",
+                    num_envs=2,
+                    seed_offset=0,
+                    total_num_processes=1,
+                ),
+                host="127.0.0.1",
+                port=0,
+            ) as srv_shard:
+                # Wrong seed_offset and total_num_processes must fail on start().
+                with pytest.raises(ValueError, match="seed_offset"):
+                    async with EnvPool(
+                        "unit_f6_shard_vec",
+                        num_envs=2,
+                        seed_offset=1,
+                        total_num_processes=2,
+                        endpoint=srv_shard.url,
+                    ):
+                        pass
+
+                with pytest.raises(ValueError, match="total_num_processes"):
+                    async with EnvPool(
+                        "unit_f6_shard_vec",
+                        num_envs=2,
+                        seed_offset=0,
+                        total_num_processes=2,
+                        endpoint=srv_shard.url,
+                    ):
+                        pass
+
+                with pytest.raises(ValueError, match="seed_offset"):
+                    async with EnvPool(
+                        "unit_f6_shard_vec",
+                        num_envs=2,
+                        seed_offset=1,
+                        total_num_processes=1,
+                        endpoint=srv_shard.url,
+                    ):
+                        pass
+
+                # Matching shard metadata and omitted metadata both connect cleanly.
+                async with EnvPool(
+                    "unit_f6_shard_vec",
+                    num_envs=2,
+                    seed_offset=0,
+                    total_num_processes=1,
+                    endpoint=srv_shard.url,
+                ) as matched:
+                    obs, _ = await matched.reset()
+                    assert obs["obs"].shape == (2, 2)
+
+                async with EnvPool(
+                    "unit_f6_shard_vec",
+                    num_envs=2,
+                    endpoint=srv_shard.url,
+                ) as unspecified:
+                    obs, _ = await unspecified.reset()
+                    assert obs["obs"].shape == (2, 2)
+                    # Pause then disconnect: next client's reset must call onload().
+                    await unspecified.pause()
+                    assert lifecycle_counts["offload"] == 1
+                    assert lifecycle_counts["onload"] == 0
+
+                async with EnvPool(
+                    "unit_f6_shard_vec",
+                    num_envs=2,
+                    endpoint=srv_shard.url,
+                ) as after_pause:
+                    obs, _ = await after_pause.reset()
+                    assert obs["obs"].shape == (2, 2)
+                    assert lifecycle_counts["onload"] == 1
+
+                # Cancelled in-flight initial remote reset still releases on close().
+                lifecycle_counts["delay_reset"] = True
+                try:
+                    async with EnvPool(
+                        "unit_f6_shard_vec",
+                        num_envs=2,
+                        endpoint=srv_shard.url,
+                    ) as cli_cancel:
+                        reset_task = asyncio.create_task(cli_cancel.reset())
+                        await asyncio.sleep(0.05)
+                        reset_task.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await reset_task
+                finally:
+                    lifecycle_counts["delay_reset"] = False
+
+                health_post_cancel = await asyncio.to_thread(
+                    _fetch_health, srv_shard.url
+                )
+                assert health_post_cancel["batch_owner"] is None
+                async with EnvPool(
+                    "unit_f6_shard_vec",
+                    num_envs=2,
+                    endpoint=srv_shard.url,
+                ) as cli_after_cancel:
+                    obs, _ = await cli_after_cancel.reset()
+                    assert obs["obs"].shape == (2, 2)
+        finally:
+            EnvRegistry.unregister("unit_f6_shard_vec")
+
+    asyncio.run(_run())
+
+
+@pytest.mark.placement
+def test_ray_env_pool_interleaved_batch_and_leases_never_deadlock(tmp_path: Path):
+    """F2: Unified shard accounting lets Ray batch ops and individual leases interleave cleanly."""
+    from rlinf.scheduler import Cluster, NodePlacementStrategy
+
+    async def _run() -> None:
+        cluster = Cluster(num_nodes=1)
+        async with EnvPool(
+            "python_sandbox",
+            num_envs=2,
+            sandbox="venv",
+            dir=tmp_path / "f2_dir",
+            scratch_dir=tmp_path / "f2_scratch",
+            cluster=cluster,
+            placement=NodePlacementStrategy([0, 0]),
+            warm_size=0,
+        ) as pool:
+            # 1. Batch reset(1) then individual acquire() on 2x1 shards completes promptly.
+            r1 = await asyncio.wait_for(pool.reset(batch_size=1), timeout=10.0)
+            assert len(r1) == 1
+            sess = await asyncio.wait_for(pool.acquire(), timeout=10.0)
+            try:
+                step_b = await asyncio.wait_for(
+                    pool.step([{"cmd": "echo batch_ok"}]), timeout=10.0
+                )
+                step_l = await asyncio.wait_for(
+                    sess.step({"cmd": "echo lease_ok"}), timeout=10.0
+                )
+                assert "batch_ok" in step_b[0].observation["stdout"]
+                assert "lease_ok" in step_l.observation["stdout"]
+
+                # Both shards full -> fork(1) must fail fast instead of deadlocking.
+                with pytest.raises(RuntimeError, match="capacity"):
+                    await asyncio.wait_for(sess.fork(1), timeout=5.0)
+
+                # Third acquire() blocks until batch is released, then wakes immediately.
+                waiter = asyncio.create_task(pool.acquire())
+                await asyncio.sleep(0.1)
+                assert not waiter.done()
+                released = await pool.release_batch_sessions()
+                assert released == 1
+                sess2 = await asyncio.wait_for(waiter, timeout=10.0)
+                await sess2.close()
+            finally:
+                await sess.close()
+
+            # 2. Reverse order: individual acquire() first, then batch reset(1).
+            sess_first = await asyncio.wait_for(pool.acquire(), timeout=10.0)
+            try:
+                r2 = await asyncio.wait_for(pool.reset(batch_size=1), timeout=10.0)
+                assert len(r2) == 1
+                step_r2 = await asyncio.wait_for(
+                    pool.step([{"cmd": "echo rev_batch"}]), timeout=10.0
+                )
+                assert "rev_batch" in step_r2[0].observation["stdout"]
+                assert await pool.release_batch_sessions() == 1
+            finally:
+                await sess_first.close()
+
+            # 3. Cancelled in-flight Ray acquire() reclaims worker lease without leaking permits.
+            cancelled_task = asyncio.create_task(pool.acquire())
+            await asyncio.sleep(0.005)
+            cancelled_task.cancel()
+            try:
+                early_sess = await cancelled_task
+                await early_sess.close()
+            except asyncio.CancelledError:
+                pass
+            s_a = await asyncio.wait_for(pool.acquire(), timeout=10.0)
+            s_b = await asyncio.wait_for(pool.acquire(), timeout=10.0)
+            await s_a.close()
+            await s_b.close()
+
+            # 4. Invalid action length on uninitialized batch fails fast without allocating sessions.
+            with pytest.raises(ValueError, match="Expected 2 actions"):
+                await pool.step([{"cmd": "echo wrong_len"}])
+            s_c = await asyncio.wait_for(pool.acquire(), timeout=10.0)
+            s_d = await asyncio.wait_for(pool.acquire(), timeout=10.0)
+            await s_c.close()
+            await s_d.close()
+
+    asyncio.run(_run())
+
+
+def test_extension_module_runs_once_across_scheduler_and_env_registry(
+    tmp_path: Path,
+):
+    """F3: Shared extension loader runs register() once without force=True across scheduler and EnvRegistry."""
+    plugin_dir = tmp_path / "ext_once_pkg"
+    plugin_dir.mkdir()
+    (plugin_dir / "ext_once_a.py").write_text(
+        "from rlinf.envs import EnvManifest, EnvRegistry\n"
+        "CALL_COUNT = 0\n"
+        "def register():\n"
+        "    global CALL_COUNT\n"
+        "    CALL_COUNT += 1\n"
+        "    EnvRegistry.register(\n"
+        "        EnvManifest(name='unit_ext_once_a', mode='session', sandbox='venv')\n"
+        "    )\n",
+        encoding="utf-8",
+    )
+    (plugin_dir / "ext_once_b.py").write_text(
+        "from rlinf.envs import EnvManifest, EnvRegistry\n"
+        "CALL_COUNT = 0\n"
+        "def register():\n"
+        "    global CALL_COUNT\n"
+        "    CALL_COUNT += 1\n"
+        "    EnvRegistry.register(\n"
+        "        EnvManifest(name='unit_ext_once_b', mode='session', sandbox='venv')\n"
+        "    )\n"
+        "    # Re-entrant EnvRegistry.get() during register() must not deadlock or re-run.\n"
+        "    assert EnvRegistry.get('unit_ext_once_a').name == 'unit_ext_once_a'\n",
+        encoding="utf-8",
+    )
+
+    # Run in a fresh subprocess so module-level load caches start completely clean,
+    # mimicking a real Ray worker calling load_user_extension_module() before EnvPool.
+    script = (
+        "import asyncio, os, sys\n"
+        "from rlinf.scheduler.cluster.utils import load_user_extension_module\n"
+        "from rlinf.envs import EnvPool, EnvRegistry\n"
+        "load_user_extension_module()\n"
+        "load_user_extension_module()\n"
+        "m_a = EnvRegistry.get('unit_ext_once_a')\n"
+        "m_b = EnvRegistry.get('unit_ext_once_b')\n"
+        "assert m_a.sandbox == 'venv' and m_b.sandbox == 'venv'\n"
+        "async def _check():\n"
+        "    async with EnvPool('python_sandbox', num_envs=1, sandbox='venv') as pool:\n"
+        "        assert pool.num_envs == 1\n"
+        "asyncio.run(_check())\n"
+        "import ext_once_a, ext_once_b\n"
+        "assert ext_once_a.CALL_COUNT == 1, f'ext_once_a ran {ext_once_a.CALL_COUNT} times'\n"
+        "assert ext_once_b.CALL_COUNT == 1, f'ext_once_b ran {ext_once_b.CALL_COUNT} times'\n"
+        "print('EXT_ONCE_OK')\n"
+    )
+    env = dict(os.environ)
+    env["RLINF_EXT_MODULE"] = "ext_once_a,ext_once_b"
+    env["PYTHONPATH"] = f"{plugin_dir}:{env.get('PYTHONPATH', '')}"
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "EXT_ONCE_OK" in proc.stdout
+
+
+class _F1NoopWorker(__import__("rlinf.scheduler", fromlist=["Worker"]).Worker):
+    """Minimal Ray Worker used by F1 runner teardown tests."""
+
+    def init_worker(self):
+        return None
+
+    def set_global_step(self, step):
+        del step
+        return None
+
+
+@pytest.mark.placement
+def test_embodied_runners_release_resident_server_on_normal_and_error_exit(
+    tmp_path: Path,
+):
+    """F1: EmbodiedRunner and EmbodiedEvalRunner shut down EnvWorker and free EnvServer immediately."""
+    import threading
+    import urllib.request
+
+    from omegaconf import OmegaConf
+
+    from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+    from rlinf.scheduler import Cluster, NodePlacementStrategy
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    @EnvRegistry.register(
+        "unit_f1_resident_vec", mode="vector", sandbox="venv", force=True
+    )
+    class _ResidentVecEnv:
+        def __init__(self, num_envs: int = 2, **_kw):
+            self.num_envs = num_envs
+
+        def reset(self):
+            return {
+                "main_images": torch.zeros((self.num_envs, 4, 4, 3), dtype=torch.uint8)
+            }, {}
+
+        def step(self, actions):
+            del actions
+            done = torch.zeros(self.num_envs, dtype=torch.bool)
+            return (
+                {
+                    "main_images": torch.zeros(
+                        (self.num_envs, 4, 4, 3), dtype=torch.uint8
+                    )
+                },
+                torch.zeros(self.num_envs),
+                done,
+                done,
+                {},
+            )
+
+    env_dir = tmp_path / "f1_env_dir"
+    env_dir.mkdir()
+    (env_dir / "registry.json").write_text(
+        json.dumps(
+            {
+                "envs": {
+                    "unit_f1_resident_vec": {
+                        "sandbox": "venv",
+                        "manifest": {
+                            "name": "unit_f1_resident_vec",
+                            "mode": "vector",
+                            "sandbox": "venv",
+                        },
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    srv_ready = threading.Event()
+    srv_stop = threading.Event()
+    srv_url_box: list[str] = []
+
+    def _run_server() -> None:
+        async def _serve() -> None:
+            srv = EnvServer(
+                EnvPool("unit_f1_resident_vec", num_envs=2),
+                host="127.0.0.1",
+                port=0,
+            )
+            async with srv:
+                srv_url_box.append(srv.url)
+                srv_ready.set()
+                while not srv_stop.is_set():
+                    await asyncio.sleep(0.05)
+
+        asyncio.run(_serve())
+
+    t_srv = threading.Thread(target=_run_server, daemon=True)
+    t_srv.start()
+
+    def _health(url: str) -> dict:
+        with urllib.request.urlopen(f"{url}/health", timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _assert_fresh_client_can_reset(url: str) -> None:
+        async def _probe() -> None:
+            async with EnvPool("unit_f1_resident_vec", num_envs=2, endpoint=url) as cli:
+                obs, _ = await cli.reset()
+                assert obs["main_images"].shape == (2, 4, 4, 3)
+
+        asyncio.run(_probe())
+
+    def _make_cfg(url: str, *, max_epochs: int, only_eval: bool = False):
+        return OmegaConf.create(
+            {
+                "cluster": {
+                    "num_nodes": 1,
+                    "component_placement": {
+                        "actor": "0",
+                        "rollout": "0",
+                        "env": "0",
+                    },
+                },
+                "runner": {
+                    "task_type": "embodied",
+                    "only_eval": only_eval,
+                    "max_epochs": max_epochs,
+                    "max_steps": max_epochs,
+                    "val_check_interval": -1,
+                    "save_interval": -1,
+                    "log_interval": 1,
+                    "resume_dir": None,
+                    "weight_sync_interval": 1,
+                    "logger": {
+                        "log_path": str(tmp_path / "logs"),
+                        "project_name": "unit",
+                        "experiment_name": "f1",
+                        "logger_backends": [],
+                    },
+                },
+                "algorithm": {
+                    "rollout_epoch": 1,
+                    "loss_type": "actor_critic",
+                },
+                "actor": {
+                    "model": {
+                        "model_type": "mlp_policy",
+                        "num_action_chunks": 1,
+                        "action_dim": 4,
+                    }
+                },
+                "rollout": {
+                    "pipeline_stage_num": 1,
+                    "enable_offload": False,
+                    "model": {
+                        "model_type": "mlp_policy",
+                        "num_action_chunks": 1,
+                        "action_dim": 4,
+                    },
+                },
+                "env": {
+                    "train": {
+                        "type": "unit_f1_resident_vec",
+                        "dir": str(env_dir),
+                        "endpoint": url,
+                        "total_num_envs": 2,
+                        "rollout_epoch": 1,
+                        "max_steps_per_rollout_epoch": 2,
+                        "max_episode_steps": 2,
+                        "auto_reset": True,
+                        "ignore_terminations": False,
+                        "video_cfg": {"save_video": False},
+                    },
+                    "eval": {
+                        "type": "unit_f1_resident_vec",
+                        "dir": str(env_dir),
+                        "endpoint": url,
+                        "total_num_envs": 2,
+                        "rollout_epoch": 1,
+                        "max_steps_per_rollout_epoch": 2,
+                        "max_episode_steps": 2,
+                        "auto_reset": True,
+                        "ignore_terminations": False,
+                        "video_cfg": {"save_video": False},
+                    },
+                },
+            }
+        )
+
+    try:
+        assert srv_ready.wait(timeout=10.0)
+        url = srv_url_box[0]
+        cluster = Cluster(num_nodes=1)
+        placement = NodePlacementStrategy([0])
+        actor_grp = _F1NoopWorker.create_group().launch(
+            cluster=cluster, placement_strategy=placement, name="f1_stub_actor"
+        )
+        rollout_grp = _F1NoopWorker.create_group().launch(
+            cluster=cluster, placement_strategy=placement, name="f1_stub_rollout"
+        )
+        try:
+            # (a) Normal EmbodiedRunner completion releases the resident server immediately.
+            cfg_ok = _make_cfg(url, max_epochs=0)
+            env_grp_1 = EnvWorker.create_group(cfg_ok).launch(
+                cluster=cluster, placement_strategy=placement, name="f1_env_normal"
+            )
+            runner_ok = EmbodiedRunner(
+                cfg=cfg_ok,
+                actor=actor_grp,
+                rollout=rollout_grp,
+                env=env_grp_1,
+            )
+            runner_ok.init_workers()
+            assert _health(url)["batch_owner"] is not None
+            runner_ok.run()
+            assert _health(url)["batch_owner"] is None
+            _assert_fresh_client_can_reset(url)
+
+            # (b) Exceptional EmbodiedRunner.run() exit still releases the resident server.
+            cfg_err = _make_cfg(url, max_epochs=1)
+            env_grp_2 = EnvWorker.create_group(cfg_err).launch(
+                cluster=cluster, placement_strategy=placement, name="f1_env_error"
+            )
+            runner_err = EmbodiedRunner(
+                cfg=cfg_err,
+                actor=actor_grp,
+                rollout=rollout_grp,
+                env=env_grp_2,
+            )
+            runner_err.init_workers()
+            assert _health(url)["batch_owner"] is not None
+
+            def _boom_sync():
+                raise RuntimeError("simulated train boom")
+
+            runner_err.update_rollout_weights = _boom_sync
+            with pytest.raises(RuntimeError, match="simulated train boom"):
+                runner_err.run()
+            assert _health(url)["batch_owner"] is None
+            _assert_fresh_client_can_reset(url)
+
+            # (c) Partial init_workers() failure after env_handle.wait() also releases EnvServer.
+            cfg_resume_fail = _make_cfg(url, max_epochs=0)
+            cfg_resume_fail.runner.resume_dir = str(tmp_path / "global_step_1")
+            env_grp_3 = EnvWorker.create_group(cfg_resume_fail).launch(
+                cluster=cluster, placement_strategy=placement, name="f1_env_init_fail"
+            )
+            runner_init_fail = EmbodiedRunner(
+                cfg=cfg_resume_fail,
+                actor=actor_grp,
+                rollout=rollout_grp,
+                env=env_grp_3,
+            )
+            with pytest.raises(AssertionError, match="does not exist"):
+                runner_init_fail.init_workers()
+            assert _health(url)["batch_owner"] is None
+            _assert_fresh_client_can_reset(url)
+
+            # (d) EmbodiedEvalRunner exceptional exit shuts down EnvWorker cleanly.
+            cfg_eval = _make_cfg(url, max_epochs=1, only_eval=True)
+            env_grp_4 = EnvWorker.create_group(cfg_eval).launch(
+                cluster=cluster, placement_strategy=placement, name="f1_env_eval"
+            )
+            eval_runner = EmbodiedEvalRunner(
+                cfg=cfg_eval,
+                rollout=rollout_grp,
+                env=env_grp_4,
+            )
+            eval_runner.init_workers()
+
+            def _boom_eval():
+                raise RuntimeError("eval boom")
+
+            eval_runner.evaluate = _boom_eval
+            with pytest.raises(RuntimeError, match="eval boom"):
+                eval_runner.run()
+            assert env_grp_4._is_shut_down is True
+            assert _health(url)["batch_owner"] is None
+            _assert_fresh_client_can_reset(url)
+
+            # (e) OfflineRunner releases resident server on normal and error exit.
+            from rlinf.runners.offline_runner import OfflineRunner
+
+            cfg_off = _make_cfg(url, max_epochs=0, only_eval=False)
+            cfg_off.runner.val_check_interval = 1
+            env_grp_5 = EnvWorker.create_group(cfg_off).launch(
+                cluster=cluster, placement_strategy=placement, name="f1_env_offline"
+            )
+            off_runner = OfflineRunner(
+                cfg=cfg_off,
+                actor=actor_grp,
+                env=env_grp_5,
+                rollout=rollout_grp,
+            )
+            off_runner.init_workers()
+            off_runner.run()
+            assert env_grp_5._is_shut_down is True
+            assert _health(url)["batch_owner"] is None
+            _assert_fresh_client_can_reset(url)
+        finally:
+            actor_grp.shutdown()
+            rollout_grp.shutdown()
+    finally:
+        srv_stop.set()
+        t_srv.join(timeout=5.0)
+        EnvRegistry.unregister("unit_f1_resident_vec")
+
+    # (f) WorkerGroup.shutdown() when ray is uninitialized must not boot a ghost Ray cluster.
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import ray\n"
+                "from rlinf.scheduler import Worker, WorkerGroup\n"
+                "assert not ray.is_initialized()\n"
+                "wg = WorkerGroup(Worker, (), {})\n"
+                "wg._workers = [WorkerGroup.WorkerRank(worker=object(), rank=0)]\n"
+                "wg.shutdown()\n"
+                "assert wg._is_shut_down and wg._workers == []\n"
+                "assert not ray.is_initialized()\n"
+                "print('NO_GHOST_RAY_OK')\n"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert probe.returncode == 0, f"stdout={probe.stdout}\nstderr={probe.stderr}"
+    assert "NO_GHOST_RAY_OK" in probe.stdout
+
+
+def test_wheel_packages_envd_rust_crate_sources(tmp_path: Path):
+    """F8: Built wheel ships rlinf-envd Cargo manifest, lockfile, and Rust sources."""
+    import zipfile
+
+    repo_root = Path(__file__).resolve().parents[2]
+    wheel_dir = tmp_path / "wheelhouse"
+    wheel_dir.mkdir()
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import setuptools.build_meta as bm, sys; "
+                "print(bm.build_wheel(sys.argv[1]))"
+            ),
+            str(wheel_dir),
+        ],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Wheel build failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+    wheels = list(wheel_dir.glob("rlinf-*.whl"))
+    assert len(wheels) == 1, f"Expected 1 wheel in {wheel_dir}, got {wheels}"
+
+    with zipfile.ZipFile(wheels[0], "r") as zf:
+        names = set(zf.namelist())
+        for required in (
+            "rlinf/envs/sandbox/envd/Cargo.toml",
+            "rlinf/envs/sandbox/envd/Cargo.lock",
+            "rlinf/envs/sandbox/envd/src/main.rs",
+        ):
+            assert required in names, (
+                f"Missing {required} in built wheel {wheels[0].name}"
+            )
+
+        extract_dir = tmp_path / "extracted_wheel"
+        zf.extractall(extract_dir)
+
+    # Verify EnvInstaller imported strictly from the extracted wheel locates Cargo.toml
+    # (and builds rlinf-envd when cargo is present on the host).
+    out_bin = tmp_path / "built-envd" / "rlinf-envd"
+    probe_script = (
+        "from pathlib import Path\n"
+        "import shutil, sys\n"
+        "import rlinf.envs.install.installer as inst_mod\n"
+        "from rlinf.envs.install.installer import EnvInstaller\n"
+        "extract_root = Path(sys.argv[1]).resolve()\n"
+        "assert extract_root in Path(inst_mod.__file__).resolve().parents, inst_mod.__file__\n"
+        "crate_toml = Path(inst_mod.__file__).resolve().parent.parent / 'sandbox' / 'envd' / 'Cargo.toml'\n"
+        "assert crate_toml.is_file(), f'Missing {crate_toml}'\n"
+        "target = Path(sys.argv[2])\n"
+        "if shutil.which('cargo'):\n"
+        "    built = EnvInstaller._maybe_build_local_envd(target)\n"
+        "    assert built is not None and built.is_file(), f'envd build failed from wheel: {built}'\n"
+        "print('WHEEL_ENVD_OK')\n"
+    )
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    clean_env["PYTHONPATH"] = str(extract_dir)
+    probe = subprocess.run(
+        [sys.executable, "-c", probe_script, str(extract_dir), str(out_bin)],
+        cwd=str(tmp_path),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert probe.returncode == 0, (
+        f"Wheel envd check failed:\nstdout={probe.stdout}\nstderr={probe.stderr}"
+    )
+    assert "WHEEL_ENVD_OK" in probe.stdout
