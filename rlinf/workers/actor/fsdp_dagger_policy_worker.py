@@ -64,6 +64,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         self._lerobot_resume_thread: threading.Thread | None = None
         self._lerobot_resume_error: Exception | None = None
         self._lerobot_archive_error: Exception | None = None
+        self._lerobot_recv_error: Exception | None = None
         self._last_lerobot_episode_time: float | None = None
 
     def _online_lerobot_cfg(self) -> DictConfig:
@@ -655,8 +656,12 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         }
 
     def _sync_lerobot_status(self, local_ready: int = 1) -> int:
-        local_error = self._lerobot_archive_error or self._lerobot_resume_error
-        # All ranks must leave the collective together on a disk or resume failure.
+        local_error = (
+            self._lerobot_archive_error
+            or self._lerobot_resume_error
+            or self._lerobot_recv_error
+        )
+        # All ranks must leave the collective together if any background task failed.
         status = torch.tensor(
             [-1 if local_error else local_ready], device=self.device, dtype=torch.int32
         )
@@ -664,7 +669,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         result = status.item()
         if result < 0:
             raise RuntimeError(
-                "LeRobot archive or resume failed on an actor rank. See the actor log."
+                "LeRobot receive, archive or resume failed on an actor rank. See the actor log."
             ) from local_error
         return result
 

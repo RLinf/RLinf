@@ -1819,14 +1819,26 @@ def test_envs_with_model_env_profiles_stay_in_separate_pools_even_with_same_shap
 
 
 def _check_dagger_lerobot_ranks(rank, root):
+    import asyncio
     import threading
     from types import SimpleNamespace
 
     from rlinf.data.datasets.dagger import RollingLeRobotDataset
     from rlinf.workers.actor import fsdp_dagger_policy_worker as dagger
+    from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (
+        AsyncEmbodiedDAGGERFSDPPolicy,
+    )
 
     Worker.torch_platform = torch.cpu
-    actor = object.__new__(dagger.EmbodiedDAGGERFSDPPolicy)
+    actor = _embodied_actor(
+        _embodied_env(1),
+        rank=rank,
+        world_size=2,
+        actor_cls=AsyncEmbodiedDAGGERFSDPPolicy,
+    )
+    actor._logger = logging.getLogger(__name__)
+    actor._stacklevel = 1
+    actor._lerobot_recv_error = actor._lerobot_loader = None
     actor.enable_online_lerobot = True
     actor.dataset = RollingLeRobotDataset(root_dir=root, in_memory_mode=True)
     actor._lerobot_resume_done = True
@@ -1862,6 +1874,20 @@ def _check_dagger_lerobot_ranks(rank, root):
             actor.save_checkpoint(str(root / "ckpt"), step=1)
         assert error.value.__cause__ is actor._lerobot_archive_error
         assert not (root / "ckpt").exists()
+        actor._lerobot_archive_error = None
+        if rank == 1:
+
+            def disconnect():
+                raise ConnectionError("channel disconnected")
+
+            asyncio.run(
+                actor.recv_rollout_trajectories(SimpleNamespace(get_nowait=disconnect))
+            )
+            actor._recv_lerobot_thread.join(timeout=5)
+        with pytest.raises(RuntimeError, match="LeRobot") as error:
+            actor._skip_lerobot_training()
+        if rank == 1:
+            assert isinstance(error.value.__cause__, ConnectionError)
     finally:
         dist.destroy_process_group()
 

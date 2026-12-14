@@ -428,8 +428,13 @@ class RollingLeRobotDataset(Dataset):
             return None
 
         frames_by_file: dict[Path, int] = {}
+        episode_ids = set()
         for episode in episodes:
             try:
+                episode_id = int(episode["episode_index"])
+                if episode_id in episode_ids:
+                    return None
+                episode_ids.add(episode_id)
                 parquet_path = _episode_parquet_path(path, info, episode)
                 if not parquet_path.is_file():
                     return None

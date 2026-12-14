@@ -380,7 +380,7 @@ class CollectEpisode(gym.Wrapper):
             else None
         )
         chunk_end = None
-        record_term, record_trunc = terminations, truncations
+        record_rewards, record_term, record_trunc = rewards, terminations, truncations
         if mask is not None and (
             mask.ndim != 2
             or mask.shape[0] != self.num_envs
@@ -400,6 +400,14 @@ class CollectEpisode(gym.Wrapper):
             record_trunc = ending & self._to_numpy(truncations).reshape(
                 self.num_envs, -1
             ).any(axis=1, keepdims=True)
+            # Some environments report a single reward at the chunk boundary.
+            # Keep per-step rewards where they are when the env supplies them.
+            if rewards.shape == mask.shape and not mask[:, -1].all():
+                values = self._to_numpy(rewards)
+                boundary_only = ~values[:, :-1].any(axis=1, keepdims=True)
+                record_rewards = np.where(
+                    (record_term | record_trunc) & boundary_only, values[:, -1:], values
+                )
             chunk_end = (observations[-1], end_info)
 
         def step_values(batch, index):
@@ -414,7 +422,7 @@ class CollectEpisode(gym.Wrapper):
             self._record_step(
                 step_values(chunk_actions, step_idx),
                 step_obs,
-                step_values(rewards, step_idx),
+                step_values(record_rewards, step_idx),
                 step_term,
                 step_trunc,
                 infos[step_idx],

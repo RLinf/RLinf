@@ -3267,7 +3267,7 @@ def test_collect_episode_exports_only_executed_steps(tmp_path, pre_record):
         reset=lambda **kwargs: (np.zeros((2, 1)), {}),
         chunk_step=lambda _: (
             obs,
-            np.ones_like(mask),
+            np.array([[0, 0, 0, 0, 1], [0, 1, 2, 3, 4]], dtype=np.float32),
             dones,
             np.zeros_like(mask),
             infos,
@@ -3294,6 +3294,7 @@ def test_collect_episode_exports_only_executed_steps(tmp_path, pre_record):
             )
             if not (env_idx == 0 and pre_record):
                 assert episode["terminated"][-1]
+                assert episode["rewards"][-1] == (1 if env_idx == 0 else 4)
                 assert (
                     episode["infos"][-1]["intervene_action"].item()
                     == expected_actions[-1]
@@ -3741,6 +3742,10 @@ def test_lerobot_v3_archive_metadata_can_resume(tmp_path):
     assert RollingLeRobotDataset.archived_shard_info(shard) is None
     pq.write_table(pa.table({**metadata, "length": [0, 2]}), meta_file)
     assert RollingLeRobotDataset.archived_shard_info(shard) is None
+    pq.write_table(
+        pa.table({**metadata, "length": [1, 1], "episode_index": [0, 0]}), meta_file
+    )
+    assert RollingLeRobotDataset.archived_shard_info(shard) is None
 
 
 def test_lerobot_resume_reserves_incomplete_shard_ids(tmp_path, caplog):
@@ -3793,6 +3798,7 @@ def test_lerobot_archive_error_stops_training(tmp_path):
     actor._timer_metrics = {}
     actor._lerobot_loader = None
     actor._lerobot_archive_error = actor._lerobot_resume_error = None
+    actor._lerobot_recv_error = None
     actor._last_lerobot_episode_time = actor._pending_archive_path = None
     actor._pending_archive_episodes = []
     actor._pending_archive_lock = threading.RLock()
