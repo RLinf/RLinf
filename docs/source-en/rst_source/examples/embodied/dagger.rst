@@ -272,14 +272,6 @@ Setup and Run
       rate was **83.00%**. An expert with a higher success rate could help the
       student achieve a higher success rate after DAgger training if it provides
       more reliable action labels on the states the student visits.
-      The figure shows the historical training run from
-      step 100 through step 1,800.
-
-      .. figure:: /_static/images/cosmos3_dagger_libero_10_success.png
-         :alt: Cosmos3-Edge student evaluation success rate on LIBERO-10 from step 100 to step 1,800
-         :width: 85%
-
-         TensorBoard ``eval/success_once`` for the LIBERO-10 DAgger run.
 
       The run used ``libero_10_dagger_cosmos3`` with these settings:
 

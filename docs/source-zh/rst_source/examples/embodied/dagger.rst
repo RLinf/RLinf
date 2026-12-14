@@ -258,13 +258,6 @@ DAgger 工作原理
       第 1,800 步达到 **80.86%**，最高记录为第 1,200 步的 **82.81%**。
       专家检查点的成功率为 **83.00%**。如果成功率更高的专家也能在学生访问到的
       状态上提供更可靠的动作标签，DAgger 训练后的学生策略有望取得更高的成功率。
-      下图展示该次历史训练从第 100 步到第 1,800 步的评估结果。
-
-      .. figure:: /_static/images/cosmos3_dagger_libero_10_success.png
-         :alt: Cosmos3-Edge 学生策略在 LIBERO-10 上第 100 步到第 1,800 步的评估成功率
-         :width: 85%
-
-         LIBERO-10 DAgger 实验的 TensorBoard 指标 ``eval/success_once``。
 
       该次运行使用 ``libero_10_dagger_cosmos3``，关键配置如下。
 
