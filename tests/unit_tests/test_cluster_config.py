@@ -12,13 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import logging
 import os
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -37,6 +40,7 @@ from rlinf.scheduler import (
 from rlinf.scheduler.cluster.cluster import ClusterEnvVar, PathEnvMergeMode
 from rlinf.scheduler.cluster.config import ClusterConfig
 from rlinf.scheduler.hardware.accelerators.amd_gpu import RocprofSysConfig
+from rlinf.scheduler.hardware.accelerators.kunlun_xpu import XprofilerConfig
 from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NsightConfig
 
 
@@ -772,6 +776,256 @@ def test_modify_profile_context_skips_disabled_config():
     )
 
     assert py_executable == sys.executable
+
+
+@pytest.fixture
+def xprofiler_runtime_dir():
+    with tempfile.TemporaryDirectory(prefix="xp.", dir="/tmp") as directory:
+        yield Path(directory)
+
+
+def test_xprofiler_cluster_config_parses():
+    cfg = ClusterConfig.from_dict_cfg(
+        DictConfig(
+            {
+                "num_nodes": 1,
+                "component_placement": {},
+                "profiling": {
+                    "backend": "xprofiler",
+                    "worker_groups": ["actor"],
+                    "steps": [3],
+                    "options": {"buffer-size": 256, "cpu": False},
+                    "flags": ["s"],
+                    "env": {"CUSTOM_VALUE": 42},
+                },
+            }
+        )
+    )
+
+    assert isinstance(cfg.profiling, XprofilerConfig)
+    assert cfg.profiling.enabled is True
+    assert cfg.profiling.worker_groups == ["actor"]
+    assert cfg.profiling.socket_dir == "/tmp"
+    assert cfg.profiling.library_path is None
+    assert cfg.profiling.options == {"buffer-size": "256", "cpu": "false"}
+    assert cfg.profiling.flags == ["s"]
+    assert cfg.profiling.env == {"CUSTOM_VALUE": "42"}
+    assert cfg.profiling.should_profile_step(3)
+    assert not cfg.profiling.should_profile_step(2)
+
+
+def test_xprofiler_cluster_config_rejects_custom_executable():
+    cfg = DictConfig(
+        {
+            "num_nodes": 1,
+            "component_placement": {},
+            "profiling": {
+                "backend": "xprofiler",
+                "executable": "/custom/xprofiler",
+            },
+        }
+    )
+
+    with pytest.raises(AssertionError, match="Unknown fields.*executable"):
+        ClusterConfig.from_dict_cfg(cfg)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error", "message"),
+    [
+        ({"socket_dir": "relative"}, ValueError, "socket_dir"),
+        ({"library_path": "relative/lib.so"}, ValueError, "library_path"),
+        ({"options": {"socket-path": "/custom"}}, ValueError, "configure socket_dir"),
+        ({"flags": ["socket-path"]}, ValueError, "configure socket_dir"),
+        ({"flags": ["xpu"]}, ValueError, "requiring values"),
+        ({"options": {"cpu": "maybe"}}, ValueError, "must be true or false"),
+        (
+            {"flags": ["cpu"], "options": {"cpu": False}},
+            AssertionError,
+            "same names",
+        ),
+    ],
+)
+def test_xprofiler_rejects_invalid_config(kwargs, error, message):
+    with pytest.raises(error, match=message):
+        XprofilerConfig(**kwargs)
+
+
+def test_xprofiler_rejects_managed_env():
+    with pytest.raises(ValueError, match="env must not override"):
+        XprofilerConfig(env={"XPU_TRACING_OUTPUT_NAME": "/custom/socket"})
+
+
+def test_xprofiler_socket_path_length_boundary():
+    socket_dir = "/tmp/" + "\u6d4b" * 20
+    socket_path = os.path.join(socket_dir, "xp.XXXXXX", "xprofiler.sock")
+    socket_dir += "a" * (107 - len(os.fsencode(socket_path)))
+
+    assert XprofilerConfig(socket_dir=socket_dir).socket_dir == socket_dir
+    with pytest.raises(ValueError, match="shorter than 108 bytes"):
+        XprofilerConfig(socket_dir=socket_dir + "a")
+
+
+def test_xprofiler_check_requires_executable_on_path(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))
+
+    assert not XprofilerConfig().check()
+
+
+def test_xprofiler_cli_defaults_and_output_names(tmp_path):
+    prefix = str(tmp_path / "rlinf_profile_actor_0")
+    tokens = XprofilerConfig().to_cli_tokens(prefix + "_%p")
+
+    for flag in ("report", "xputx", "cpu"):
+        assert tokens.count("--" + flag) == 1
+    assert "--xpu=all" in tokens
+    assert tokens[tokens.index("-r") + 1] == "500"
+    assert tokens[tokens.index("-e") + 1] == prefix + ".json"
+    assert "--report-csv-file=" + prefix + ".csv" in tokens
+    assert "--socket-path=/tmp" in tokens
+
+
+def test_xprofiler_cli_preserves_explicit_options():
+    cfg = XprofilerConfig(
+        flags="s",
+        options={
+            "xpu": "0",
+            "r": 700,
+            "e": "/custom/profile.json",
+            "report-csv-file": "/custom/profile.csv",
+            "report": True,
+            "xputx": "false",
+            "cpu": False,
+        },
+    )
+    tokens = cfg.to_cli_tokens("/tmp/default_%p")
+
+    assert cfg.flags == ["s"]
+    assert "-s" in tokens
+    assert tokens.count("--xpu=0") == 1
+    assert "--xpu=all" not in tokens
+    assert tokens.count("-r") == 1
+    assert tokens[tokens.index("-r") + 1] == "700"
+    assert tokens.count("-e") == 1
+    assert tokens[tokens.index("-e") + 1] == "/custom/profile.json"
+    assert tokens.count("--report-csv-file=/custom/profile.csv") == 1
+    assert tokens.count("--report") == 1
+    assert "--xputx" not in tokens
+    assert "--cpu" not in tokens
+    assert not any(
+        token.startswith(("--report=", "--xputx=", "--cpu=")) for token in tokens
+    )
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        XprofilerConfig(enabled=False, worker_groups=["actor"]),
+        XprofilerConfig(worker_groups=["rollout"]),
+    ],
+)
+def test_xprofiler_skips_disabled_or_non_matching_workers(config):
+    assert (
+        Cluster.modify_profile_context(sys.executable, "actor:0", config)
+        == sys.executable
+    )
+    assert Cluster.get_profiling_env_vars_for_worker("actor:0", config) == {}
+
+
+def test_xprofiler_get_profiling_env_vars(tmp_path):
+    cfg = XprofilerConfig(
+        worker_groups=["actor"],
+        output_dir=str(tmp_path),
+        library_path="/custom/libxpuToolsExt.so",
+        env={"CUSTOM_VALUE": "value"},
+    )
+    before = cfg.env.copy()
+
+    env_vars = Cluster.get_profiling_env_vars_for_worker("actor:0", cfg)
+
+    assert env_vars["CUSTOM_VALUE"] == "value"
+    assert env_vars["XPROFILER_PYBIND_DISABLE_DEVICES"] == "0"
+    assert env_vars["XPU_ENABLE_PROFILER_TRACING"] == "1"
+    assert env_vars["XPUTX_RUN_MODE"] == "client"
+    assert env_vars["NVTX_INJECTION64_PATH"] == cfg.library_path
+    assert "XPU_TRACING_OUTPUT_NAME" not in env_vars
+    assert "XPUTX_LISTEN_ADDR" not in env_vars
+    env_vars["CUSTOM_VALUE"] = "changed"
+    assert cfg.env == before
+
+    cfg_without_lib = XprofilerConfig(
+        worker_groups=["actor"],
+        output_dir=str(tmp_path),
+    )
+    env_vars_without_lib = Cluster.get_profiling_env_vars_for_worker(
+        "actor:0", cfg_without_lib
+    )
+    assert "NVTX_INJECTION64_PATH" not in env_vars_without_lib
+
+
+def test_xprofiler_wrapper_isolates_sockets_and_inherits_merged_env(
+    monkeypatch, tmp_path, xprofiler_runtime_dir
+):
+    bin_dir = xprofiler_runtime_dir / "bin"
+    bin_dir.mkdir()
+    executable = bin_dir / "xprofiler"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "print(json.dumps({'argv': sys.argv[1:], 'env': dict(os.environ)}))\n"
+    )
+    executable.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.defpath)
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/existing/lib")
+    socket_parent = xprofiler_runtime_dir / "s '\u6d4b $HOME"
+    cfg = XprofilerConfig(
+        worker_groups=["actor"],
+        output_dir=str(tmp_path / "profiles '\u6d4b"),
+        socket_dir=str(socket_parent),
+        library_path="/custom/libxpuToolsExt.so",
+        env={"LD_LIBRARY_PATH": "/custom/lib", "CUSTOM_VALUE": "a 'b $HOME"},
+    )
+    assert cfg.check()
+    command = Cluster.modify_profile_context(sys.executable, "actor:0", cfg)
+    profiling_env = Cluster.get_profiling_env_vars_for_worker("actor:0", cfg)
+    merged_env = Cluster.merge_worker_env_vars(
+        os.environ.copy(), profiling_env, PathEnvMergeMode.APPEND
+    )
+
+    def launch():
+        result = subprocess.run(
+            [*shlex.split(command), "-c", "forwarded argument"],
+            env=merged_env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        return json.loads(result.stdout)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(lambda _: launch(), range(2)))
+
+    socket_dirs = []
+    for result in results:
+        args, env = result["argv"], result["env"]
+        sockets = [arg for arg in args if arg.startswith("--socket-path=")]
+        assert len(sockets) == 1
+        socket_dir = Path(sockets[0].split("=", 1)[1])
+        socket_dirs.append(socket_dir)
+        assert socket_dir.parent == socket_parent
+        assert socket_dir.name.startswith("xp.")
+        assert stat.S_IMODE(socket_dir.stat().st_mode) == 0o700
+        assert env["XPU_TRACING_OUTPUT_NAME"] == str(socket_dir / "xprofiler.sock")
+        assert env["XPUTX_LISTEN_ADDR"] == "unix:" + str(socket_dir / "xputx.sock")
+        assert len(os.fsencode(env["XPU_TRACING_OUTPUT_NAME"])) < 108
+        assert env["LD_LIBRARY_PATH"] == "/custom/lib:/existing/lib"
+        assert env["CUSTOM_VALUE"] == "a 'b $HOME"
+        assert args[-3:] == [sys.executable, "-c", "forwarded argument"]
+        prefix = str(Path(cfg.output_dir) / "rlinf_profile_actor_0")
+        assert args[args.index("-e") + 1] == prefix + ".json"
+        assert "--report-csv-file=" + prefix + ".csv" in args
+    assert socket_dirs[0] != socket_dirs[1]
 
 
 def test_rocprof_sys_config_defaults():
