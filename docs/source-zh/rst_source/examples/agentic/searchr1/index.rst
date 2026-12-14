@@ -29,7 +29,7 @@ Search-R1 强化学习训练
 
       8×H100 · 8×A100 · 2×8 A100
 
-| **你将完成：** 启动本地 Wiki-2018 检索服务 → 安装并下载模型与数据 → 运行 ``run_train.sh`` → 观察 reward 与步耗时。
+| **你将完成：** 启动本地 Wiki-2018 检索服务 → 安装并下载模型与数据 → 运行 ``rlinf train`` → 观察 reward 与步耗时。
 | **前置条件：** :doc:`安装与硬件参考 </rst_source/start/installation>` · :doc:`多机训练指南 </rst_source/guides/multi_node>`\ （两节点运行） · :doc:`异步 agentic RL </rst_source/guides/async_agentic>`\ （异步调优）。
 
 .. _searchr1-setup:
@@ -40,7 +40,7 @@ Search-R1 强化学习训练
 安装与运行
 ----------
 
-中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。启动任意训练或评测前，先按标签页 1 部署本地检索服务。
+中国大陆用户在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。启动任意训练或评测前，先按标签页 1 部署本地检索服务。
 
 .. tab-set::
 
@@ -110,7 +110,8 @@ Search-R1 强化学习训练
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
 
       **2. 下载模型与数据**
 
@@ -127,7 +128,7 @@ Search-R1 强化学习训练
 
       .. code-block:: bash
 
-         bash examples/agent/searchr1/run_train.sh train_qwen2.5 \
+         rlinf train searchr1/train_qwen2.5 \
            rollout.model.model_path=./Qwen2.5-3B-Instruct \
            'data.train_data_paths=["./Search-R1-Data/train.jsonl"]'
 
@@ -139,9 +140,9 @@ Search-R1 强化学习训练
 
          .. code-block:: bash
 
-            bash examples/agent/searchr1/run_train.sh train_qwen2.5_ppo \
+            rlinf train searchr1/train_qwen2.5_ppo \
               rollout.model.model_path=./Qwen2.5-3B-Instruct 'data.train_data_paths=["./Search-R1-Data/train.jsonl"]'
-            bash examples/agent/searchr1/run_train.sh train_qwen2.5_fsdp \
+            rlinf train searchr1/train_qwen2.5_fsdp \
               rollout.model.model_path=./Qwen2.5-3B-Instruct 'data.train_data_paths=["./Search-R1-Data/train.jsonl"]'
 
          **导出 Hugging Face checkpoint 并评测**\ （评测配置为 ``examples/agent/searchr1/config/eval_qwen2.5.yaml``）：
@@ -161,7 +162,7 @@ Search-R1 强化学习训练
               convertor.ckpt_path=./logs/checkpoints/global_step_xxx/actor/model_state_dict/full_weights.pt \
               convertor.save_path=./hf_model
             # 评测导出的 HF 模型
-            bash examples/agent/searchr1/run_eval.sh eval_qwen2.5 \
+            rlinf eval searchr1/eval_qwen2.5 \
               rollout.model.model_path=./hf_model 'data.val_data_paths=["./Search-R1-Data/eval.jsonl"]'
 
    .. tab-item:: 3. GLM-4.7-Flash
@@ -174,7 +175,8 @@ Search-R1 强化学习训练
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
 
       **2. 下载模型与数据**
 
@@ -189,7 +191,7 @@ Search-R1 强化学习训练
 
       .. code-block:: bash
 
-         bash examples/agent/searchr1/run_train.sh train_glm4.7_flash \
+         rlinf train searchr1/train_glm4.7_flash \
            rollout.model.model_path=./GLM-4.7-Flash \
            'data.train_data_paths=["./Search-R1-Data/searchr1_train_glm.jsonl"]' \
            tools.search.server_addr=localhost:8000
@@ -200,7 +202,7 @@ Search-R1 强化学习训练
 
          .. code-block:: bash
 
-            bash examples/agent/searchr1/run_train.sh train_glm4.7_flash_2node_server \
+            rlinf train searchr1/train_glm4.7_flash_2node_server \
               rollout.model.model_path=./GLM-4.7-Flash \
               'data.train_data_paths=["./Search-R1-Data/searchr1_train_glm.jsonl"]' \
               tools.search.server_addr=localhost:8000
@@ -222,7 +224,7 @@ Search-R1 强化学习训练
 
       .. code-block:: bash
 
-         bash examples/agent/searchr1/run_train.sh train_glm4.7_flash_2node_async \
+         rlinf train searchr1/train_glm4.7_flash_2node_async \
            rollout.model.model_path=./GLM-4.7-Flash \
            'data.train_data_paths=["./Search-R1-Data/searchr1_train_glm.jsonl"]' \
            tools.search.server_addr=localhost:8000
