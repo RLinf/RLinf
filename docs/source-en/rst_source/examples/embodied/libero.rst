@@ -34,7 +34,7 @@ RL-finetune a VLA on the LIBERO suites; OpenVLA-OFT + GRPO reaches ~98–99% suc
    .. grid-item-card:: Models
       :text-align: center
 
-      OpenVLA-OFT · π₀ / π₀.₅ · GR00T · Dexbotic · ABot-M0 · StarVLA · MLP
+      OpenVLA-OFT · Cosmos3 · π₀ / π₀.₅ · GR00T · Dexbotic · ABot-M0 · StarVLA · MLP
 
    .. grid-item-card:: Algorithms
       :text-align: center
@@ -164,6 +164,46 @@ Setup and Run
 
          bash examples/embodiment/run_embodiment.sh libero_10_grpo_openvlaoft \
            actor.model.model_path=./RLinf-OpenVLAOFT-LIBERO-130-Base-Lora
+
+   .. tab-item:: Cosmos3 PPO
+      :sync: cosmos3-ppo
+
+      Fine-tune a LIBERO SFT policy with PPO on **LIBERO-Spatial**. Run the commands from the RLinf repository root on a machine with a CUDA-capable GPU.
+
+      **1. Install**
+
+      .. code-block:: bash
+
+         bash requirements/install.sh embodied --model cosmos3 --env libero
+         source .venv/bin/activate
+
+      **2. Prepare the checkpoints**
+
+      Follow :doc:`Cosmos3 SFT <sft_cosmos3>` to prepare the DCP base checkpoint, Wan2.2 VAE and LIBERO SFT weights. PPO loads the SFT weights directly.
+
+      In ``examples/embodiment/config/model/cosmos3_ppo.yaml``, set these paths to match the tokenizer, VAE and action normalization statistics used for SFT. This example uses Cosmos3-Nano and the statistics bundled with the default installation.
+
+      .. code-block:: yaml
+
+         tokenizer_path: ${oc.env:COSMOS_ASSETS}/Cosmos3-Nano
+         wan_vae_path: ${oc.env:COSMOS_ASSETS}/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
+         action_stats_path: ${oc.env:VIRTUAL_ENV}/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+      **3. Launch**
+
+      Set ``COSMOS_ASSETS`` to the directory containing the downloaded assets and ``SFT_STEP`` to the saved step directory. Use the same DCP base for the actor and rollout. Keep ``config.json`` in the DCP directory or its ``model/`` subdirectory.
+
+      .. code-block:: bash
+
+         export COSMOS_ASSETS="$PWD"
+         BASE="$COSMOS_ASSETS/Cosmos3-Nano-DCP"
+         SFT_STEP="$PWD/checkpoints/global_step_500"
+         bash examples/embodiment/run_embodiment.sh libero_spatial_ppo_cosmos3 \
+           actor.model.model_path="$BASE" \
+           rollout.model.model_path="$BASE" \
+           runner.ckpt_path="$SFT_STEP/actor/model_state_dict/full_weights.pt"
+
+      Track ``env/success_once`` in TensorBoard. The launcher writes the training log to ``logs/<timestamp>-libero_spatial_ppo_cosmos3/run_embodiment.log``.
 
    .. tab-item:: LIBERO-Pro
       :sync: libero-pro

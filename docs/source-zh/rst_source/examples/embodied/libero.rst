@@ -31,7 +31,7 @@ LIBERO 强化学习
    .. grid-item-card:: 模型
       :text-align: center
 
-      OpenVLA-OFT · π₀ / π₀.₅ · GR00T · Dexbotic · ABot-M0 · StarVLA · MLP
+      OpenVLA-OFT · Cosmos3 · π₀ / π₀.₅ · GR00T · Dexbotic · ABot-M0 · StarVLA · MLP
 
    .. grid-item-card:: 算法
       :text-align: center
@@ -159,6 +159,46 @@ LIBERO 强化学习
 
          bash examples/embodiment/run_embodiment.sh libero_10_grpo_openvlaoft \
            actor.model.model_path=./RLinf-OpenVLAOFT-LIBERO-130-Base-Lora
+
+   .. tab-item:: Cosmos3 PPO
+      :sync: cosmos3-ppo
+
+      用 LIBERO SFT 权重初始化 Cosmos3，在 **LIBERO-Spatial** 上用 PPO 微调。在支持 CUDA 的机器上，从 RLinf 仓库根目录运行以下命令。
+
+      **1. 安装环境**
+
+      .. code-block:: bash
+
+         bash requirements/install.sh embodied --model cosmos3 --env libero
+         source .venv/bin/activate
+
+      **2. 准备模型和权重**
+
+      按 :doc:`Cosmos3 SFT <sft_cosmos3>` 准备 DCP 格式的基座模型、Wan2.2 VAE 和 LIBERO SFT 权重。PPO 可直接加载 SFT 权重。
+
+      在 ``examples/embodiment/config/model/cosmos3_ppo.yaml`` 中填写分词器、VAE 和动作归一化统计文件的路径，三者都要与 SFT 保持一致。以下示例使用 Cosmos3-Nano 和默认安装时自带的统计文件。
+
+      .. code-block:: yaml
+
+         tokenizer_path: ${oc.env:COSMOS_ASSETS}/Cosmos3-Nano
+         wan_vae_path: ${oc.env:COSMOS_ASSETS}/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
+         action_stats_path: ${oc.env:VIRTUAL_ENV}/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+      **3. 启动训练**
+
+      将 ``COSMOS_ASSETS`` 设为下载资源的存放目录，``SFT_STEP`` 设为要加载的训练步目录。actor 和 rollout 使用同一个 DCP 基座模型。请将 ``config.json`` 保留在 DCP 目录或其 ``model/`` 子目录中。
+
+      .. code-block:: bash
+
+         export COSMOS_ASSETS="$PWD"
+         BASE="$COSMOS_ASSETS/Cosmos3-Nano-DCP"
+         SFT_STEP="$PWD/checkpoints/global_step_500"
+         bash examples/embodiment/run_embodiment.sh libero_spatial_ppo_cosmos3 \
+           actor.model.model_path="$BASE" \
+           rollout.model.model_path="$BASE" \
+           runner.ckpt_path="$SFT_STEP/actor/model_state_dict/full_weights.pt"
+
+      在 TensorBoard 中查看 ``env/success_once``。训练日志保存在 ``logs/<timestamp>-libero_spatial_ppo_cosmos3/run_embodiment.log``。
 
    .. tab-item:: LIBERO-Pro
       :sync: libero-pro

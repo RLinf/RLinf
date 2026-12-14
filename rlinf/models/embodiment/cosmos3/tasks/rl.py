@@ -127,23 +127,22 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
         del kwargs
         replay = self.preprocess_observation(env_obs)
         batch_size = replay["observation/image"].shape[0]
-        if mode != "train":
-            compute_values = False
         seeds = torch.randint(0, 2**31, (batch_size,)).tolist()
         context = self._context(replay, seeds)
         times = context.timesteps
         selected = random.randrange(self.num_steps) if mode == "train" else -1
         state = rl_sampler.enforce_condition(context, context.state)
-        values = []
+        prev_values = torch.zeros(batch_size, 1, device=self.device)
         old_logprob = None
         for index in range(self.num_steps):
             velocity, features = rl_sampler.predict_velocity(
                 self.omni, context, state, times[index]
             )
-            if compute_values:
-                values.append(self._value(features))
             next_state = state + (times[index + 1] - times[index]) * velocity
             if index == selected:
+                # The actor replays only this transition, including its critic input.
+                if compute_values:
+                    prev_values = self._value(features).unsqueeze(-1)
                 indices = torch.full(
                     (batch_size,), index, device=state.device, dtype=torch.long
                 )
@@ -161,9 +160,7 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
         replay["action"] = actions.reshape(batch_size, -1)
         return actions, {
             "prev_logprobs": old_logprob,
-            "prev_values": torch.stack(values, dim=1).mean(dim=1, keepdim=True)
-            if values
-            else torch.zeros(batch_size, 1, device=self.device),
+            "prev_values": prev_values,
             "forward_inputs": replay,
         }
 
