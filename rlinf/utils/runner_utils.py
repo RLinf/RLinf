@@ -18,7 +18,6 @@ import shutil
 import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from functools import wraps
 from typing import Any, Optional, Union
 
 from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
@@ -75,20 +74,6 @@ def checkpoint_resume_step(checkpoint_dir: str) -> int:
             f"Expected an actor checkpoint directory at {actor_path!r}."
         )
     return step
-
-
-def abort_checkpoints_on_error(run: Callable) -> Callable:
-    """Drain outstanding worker writes without publishing after a training error."""
-
-    @wraps(run)
-    def guarded(runner):
-        try:
-            return run(runner)
-        except BaseException:
-            runner._checkpoint_manager.abort()
-            raise
-
-    return guarded
 
 
 def is_temporary_checkpoint(checkpoint_dir: str) -> bool:
@@ -430,27 +415,37 @@ class CheckpointManager:
 
     def poll(self) -> bool:
         """Publish the pending checkpoint once every rank finishes writing."""
-        pending, self._pending = self._pending, None
+        pending = self._pending
         if pending is None:
             return True
-        for worker in pending._workers.values():
-            results = worker.poll_checkpoint().wait()
-            if not all(_checkpoint_statuses(results)):
-                self._pending = pending
-                return False
-        self._commit(pending)
+        try:
+            for worker in pending._workers.values():
+                results = worker.poll_checkpoint().wait()
+                if not all(_checkpoint_statuses(results)):
+                    return False
+            self._pending = None
+            self._commit(pending)
+        except BaseException:
+            self.abort()
+            raise
         return True
 
     def wait(self) -> None:
         """Wait for the pending save without releasing reusable worker queues."""
-        pending, self._pending = self._pending, None
-        if pending is not None:
+        pending = self._pending
+        if pending is None:
+            return
+        try:
             for worker in pending._workers.values():
                 worker.wait_checkpoint().wait()
+            self._pending = None
             self._commit(pending)
+        except BaseException:
+            self.abort()
+            raise
 
     def abort(self) -> None:
-        """Leave the incomplete marker in place and preserve the training exception."""
+        """Close worker queues without committing a pending save or masking errors."""
         if self._active is not None:
             self._active._closed = True
             self._async_workers.update(self._active._workers)
@@ -459,9 +454,7 @@ class CheckpointManager:
         try:
             self.close()
         except BaseException:
-            logger.exception(
-                "Failed to shut down checkpoint workers after a training error."
-            )
+            logger.exception("Failed to close checkpoint worker queues during abort.")
 
     def close(self) -> None:
         """Terminate every queue, publishing only if all ranks completed successfully."""

@@ -34,7 +34,6 @@ from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.metric_utils import compute_evaluate_metrics, print_metrics_table
 from rlinf.utils.runner_utils import (
     CheckpointManager,
-    abort_checkpoints_on_error,
     check_progress,
     checkpoint_resume_step,
 )
@@ -507,7 +506,6 @@ class EmbodiedRunner:
         self.env.stop_profile().wait()
         self.logger.info(f"Closed profiling window at step {step_idx}")
 
-    @abort_checkpoints_on_error
     def run(self):
         if self.cfg.runner.get("use_training_pipeline", False):
             return self.run_pipeline()

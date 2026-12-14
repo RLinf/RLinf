@@ -2391,12 +2391,45 @@ def test_duplicate_checkpoint_components_rejected_before_writing(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("failure", ["poll", "wait", "close", "training"])
-def test_failed_checkpoint_cannot_publish_on_close_or_resume(tmp_path, failure):
-    from rlinf.utils.runner_utils import (
-        abort_checkpoints_on_error,
-        checkpoint_resume_step,
+def test_sft_eval_failure_leaves_pending_save_incomplete(tmp_path: Path):
+    from rlinf.runners.sft_runner import SFTRunner
+    from rlinf.utils.runner_utils import checkpoint_resume_step
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {
+                "logger": {
+                    "log_path": str(tmp_path),
+                    "experiment_name": "sft",
+                    "logger_backends": [],
+                },
+                "val_check_interval": 1,
+                "save_interval": 1,
+            }
+        }
     )
+    actor = MagicMock()
+    actor.get_max_steps_per_epoch.return_value.wait.return_value = [1]
+    actor.run_training.return_value.wait.return_value = [{}]
+    actor.save_checkpoint.return_value.wait.return_value = [True]
+    actor.run_eval.return_value.wait.side_effect = RuntimeError("evaluation failed")
+    runner = SFTRunner(cfg, actor)
+
+    with pytest.raises(RuntimeError, match="evaluation failed"):
+        runner.run()
+    actor.close_checkpoint.assert_not_called()
+    path = tmp_path / "sft" / "checkpoints" / "global_step_1"
+    with pytest.raises(RuntimeError, match="incomplete"):
+        checkpoint_resume_step(str(path))
+
+    runner._checkpoint_manager.abort()
+    actor.close_checkpoint.assert_called_once_with()
+    assert (path / ".in_progress").is_file()
+
+
+@pytest.mark.parametrize("failure", ["poll", "wait", "close"])
+def test_failed_checkpoint_cannot_publish_on_close_or_resume(tmp_path, failure):
+    from rlinf.utils.runner_utils import checkpoint_resume_step
 
     manager = CheckpointManager(max_ckpt_to_keep=1)
     old = _make_step_dir(tmp_path, 1)
@@ -2413,28 +2446,26 @@ def test_failed_checkpoint_cannot_publish_on_close_or_resume(tmp_path, failure):
         worker.wait_checkpoint.return_value.wait.side_effect = OSError("disk full")
     elif failure == "close":
         worker.close_checkpoint.return_value.wait.side_effect = OSError("disk full")
+    if failure != "close":
+        worker.close_checkpoint.return_value.wait.side_effect = RuntimeError(
+            "queue shutdown failed"
+        )
     with manager.begin_save(str(path), step=2) as checkpoint:
         checkpoint.save_worker(worker, "actor")
         checkpoint.save_worker(peer, "critic")
         (path / "data").mkdir()
         (path / "data" / "data.pt").write_bytes(b"cursor")
 
-    class Runner:
-        _checkpoint_manager = manager
+    with pytest.raises(OSError, match="disk full"):
+        getattr(manager, failure)()
 
-        @abort_checkpoints_on_error
-        def run(self):
-            if failure == "training":
-                raise OSError("training failed")
-            getattr(manager, failure)()
-
-    with pytest.raises(OSError, match="disk full|training failed"):
-        Runner().run()
+    assert not manager.has_pending
+    worker.close_checkpoint.assert_called_once_with()
+    peer.close_checkpoint.assert_called_once_with()
     manager.close()
     assert (path / ".in_progress").is_file()
     assert (path / "data" / "data.pt").is_file()
     assert old.exists()
-    assert not manager.has_pending
     peer.close_checkpoint.assert_called_once_with()
     with pytest.raises(RuntimeError, match="incomplete"):
         checkpoint_resume_step(str(path))

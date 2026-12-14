@@ -29,7 +29,6 @@ from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.metric_utils import compute_evaluate_metrics, print_metrics_table
 from rlinf.utils.runner_utils import (
     CheckpointManager,
-    abort_checkpoints_on_error,
     check_progress,
     checkpoint_resume_step,
 )
@@ -254,7 +253,6 @@ class OfflineRunner:
                 ranked_metrics_list[rank] = compute_evaluate_metrics(metrics_list)
         return aggregated_metrics, ranked_metrics_list
 
-    @abort_checkpoints_on_error
     def run(self):
         start_step = self.global_step
         start_time = time.time()

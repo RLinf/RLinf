@@ -162,7 +162,7 @@ The runner decides when to save and which components to include. The manager tra
    * - Initialization
      - Give the manager the retention limit. Choose a directory all nodes can read and write.
    * - ``run()``
-     - Check the schedule after each update. Close the queues on normal exit and abort unpublished saves on error.
+     - Check the schedule after each update. Call ``close()`` before stopping workers on normal exit, including early stops.
    * - ``_maybe_save_checkpoint(save_model)``
      - Use the schedule and per-step setting to choose when to save.
    * - ``_save_checkpoint(is_temporary)``
@@ -183,7 +183,6 @@ This example uses an initialized SFT actor group that performs one update per tr
 
    from rlinf.utils.runner_utils import (
        CheckpointManager,
-       abort_checkpoints_on_error,
        check_progress,
        checkpoint_resume_step,
    )
@@ -218,7 +217,6 @@ This example uses an initialized SFT actor group that performs one update per tr
            self.global_step = checkpoint_resume_step(str(path))
            self.actor.load_checkpoint(str(Path(path) / "actor")).wait()
 
-       @abort_checkpoints_on_error
        def run(self):
            while self.global_step < self.max_steps:
                self.actor.run_training().wait()
@@ -303,7 +301,9 @@ The manager runs in the runner process and tracks at most one pending async chec
    * - ``abort() -> None``
      - On error, drain and release the queues. Leave the step unpublished with its marker in place.
 
-An exception inside the transaction aborts the save. If the training loop raises, ``@abort_checkpoints_on_error`` calls ``self._checkpoint_manager.abort()`` and propagates the exception. Call ``close()`` on every normal exit, including early stops.
+If the transaction body, ``poll()``, or ``wait()`` raises, the manager calls ``abort()`` and re-raises the original exception.
+
+If training fails outside these operations, the runner leaves any pending checkpoint marked incomplete. If you catch the error and plan to reuse the workers, call ``abort()`` before continuing.
 
 You can resume from a completed checkpoint marked ``.temporary``. Each new commit removes temporary directories with lower step numbers. Permanent saves also apply the retention limit to complete permanent checkpoints. SFT skips both cleanup operations with ``prune=False`` when saving the best model.
 

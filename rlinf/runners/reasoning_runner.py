@@ -32,7 +32,6 @@ from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.runner_utils import (
     CheckpointManager,
-    abort_checkpoints_on_error,
     check_progress,
     checkpoint_resume_step,
     is_incomplete_checkpoint,
@@ -467,7 +466,6 @@ class ReasoningRunner:
         if hasattr(self.rollout, "stop"):
             self.rollout.stop().wait()
 
-    @abort_checkpoints_on_error
     def run(self):
         epoch_iter = range(self.epoch, self.cfg.runner.max_epochs)
         if len(epoch_iter) <= 0:
@@ -637,18 +635,13 @@ class ReasoningRunner:
 
                     self._maybe_save_checkpoint(save_model)
 
-                    if is_train_end:
-                        logging.info(
-                            f"Step limit given by max_steps={self.max_steps} reached. Stopping run"
+                    if is_train_end or run_time_exceeded:
+                        reason = (
+                            f"Step limit given by max_steps={self.max_steps}"
+                            if is_train_end
+                            else f"Time limit given by run_timer={self.run_timer}"
                         )
-                        self._checkpoint_manager.close()
-                        self._stop_rollouts()
-                        return
-
-                    if run_time_exceeded:
-                        logging.info(
-                            f"Time limit given by run_timer={self.run_timer} reached. Stopping run"
-                        )
+                        logging.info(f"{reason} reached. Stopping run")
                         self._checkpoint_manager.close()
                         self._stop_rollouts()
                         return

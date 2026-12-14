@@ -162,7 +162,7 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
    * - 初始化
      - 创建管理器并指定保留数量。多机训练要用所有节点都能读写的目录。
    * - ``run()``
-     - 每次更新后检查保存条件。正常退出前关闭队列，出错时放弃尚未提交的保存。
+     - 每次更新后检查保存条件。正常结束或提前停止训练时，先调用 ``close()`` 再停止 worker。
    * - ``_maybe_save_checkpoint(save_model)``
      - 按保存计划和配置选择保存方式。
    * - ``_save_checkpoint(is_temporary)``
@@ -183,7 +183,6 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
 
    from rlinf.utils.runner_utils import (
        CheckpointManager,
-       abort_checkpoints_on_error,
        check_progress,
        checkpoint_resume_step,
    )
@@ -218,7 +217,6 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
            self.global_step = checkpoint_resume_step(str(path))
            self.actor.load_checkpoint(str(Path(path) / "actor")).wait()
 
-       @abort_checkpoints_on_error
        def run(self):
            while self.global_step < self.max_steps:
                self.actor.run_training().wait()
@@ -303,7 +301,9 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
    * - ``abort() -> None``
      - 出错时等待队列结束并释放资源，放弃本步发布，保留未完成标记。
 
-事务内抛出异常会自动中止保存。训练循环使用 ``@abort_checkpoints_on_error`` 时，装饰器在异常退出时调用 ``self._checkpoint_manager.abort()`` 并重新抛出异常。正常退出和提前结束训练的路径都要调用 ``close()``\ 。
+如果事务块中的代码抛出异常，管理器会调用 ``abort()`` 并重新抛出原异常。\ ``poll()`` 和 ``wait()`` 出错时也这样处理。
+
+训练在其他环节出错时，尚未提交的 checkpoint 会保留未完成标记。如果捕获异常后还要复用 worker，先调用 ``abort()`` 清理队列。
 
 带有 ``.temporary`` 标记的 checkpoint 写完后也能用于续训。新一步提交后，管理器删除步数更小的临时目录。定期保存还会按保留数量清理旧的完整 checkpoint。SFT 保存最佳模型时使用 ``prune=False``\ ，跳过这两项清理。
 

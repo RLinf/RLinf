@@ -27,7 +27,6 @@ from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.runner_utils import (
     CheckpointManager,
-    abort_checkpoints_on_error,
     check_progress,
     checkpoint_resume_step,
 )
@@ -205,7 +204,6 @@ class CodingOnlineRLRunner:
             self.inference.sync_model_from_actor().wait()
         self.online_router.sync_model_end()
 
-    @abort_checkpoints_on_error
     def run(self):
         global_pbar = tqdm(
             initial=0,
@@ -260,19 +258,14 @@ class CodingOnlineRLRunner:
 
                 self._maybe_save_checkpoint(save_model)
 
-                if is_train_end:
-                    logging.info(
-                        f"Step limit given by max_steps={self.max_steps} reached. Stopping run"
+                if is_train_end or run_time_exceeded:
+                    reason = (
+                        f"Step limit given by max_steps={self.max_steps}"
+                        if is_train_end
+                        else f"Time limit given by run_timer={self.run_timer}"
                     )
-                    self._checkpoint_manager.close()
-                    return
-
-                if run_time_exceeded:
-                    logging.info(
-                        f"Time limit given by run_timer={self.run_timer} reached. Stopping run"
-                    )
-                    self._checkpoint_manager.close()
-                    return
+                    logging.info(f"{reason} reached. Stopping run")
+                    break
 
                 # To ensure the router server is paused (old requests are finished and new requests are paused).
                 # So it's safe to do weight sync on sglang.

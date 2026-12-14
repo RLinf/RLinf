@@ -29,10 +29,7 @@ from rlinf.runners.reasoning_runner import ReasoningRunner
 from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.placement import ModelParallelComponentPlacement
-from rlinf.utils.runner_utils import (
-    abort_checkpoints_on_error,
-    check_progress,
-)
+from rlinf.utils.runner_utils import check_progress
 
 if typing.TYPE_CHECKING:
     from agentlightning.adapter.triplet import TraceToTripletBase
@@ -172,7 +169,6 @@ class AgentLightningRLinfRunner(ReasoningRunner):
     def _put_batch(self, batch: dict):
         self.dataloader_channel.put(batch, async_op=True)
 
-    @abort_checkpoints_on_error
     def run(self):
         global_pbar = tqdm(
             initial=self.global_steps,
@@ -247,17 +243,13 @@ class AgentLightningRLinfRunner(ReasoningRunner):
 
                     self._maybe_save_checkpoint(save_model)
 
-                    if is_train_end:
-                        logging.info(
-                            f"Step limit given by max_steps={self.max_steps} reached. Stopping run"
+                    if is_train_end or run_time_exceeded:
+                        reason = (
+                            f"Step limit given by max_steps={self.max_steps}"
+                            if is_train_end
+                            else f"Time limit given by run_timer={self.run_timer}"
                         )
-                        self._checkpoint_manager.close()
-                        return
-
-                    if run_time_exceeded:
-                        logging.info(
-                            f"Time limit given by run_timer={self.run_timer} reached. Stopping run"
-                        )
+                        logging.info(f"{reason} reached. Stopping run")
                         self._checkpoint_manager.close()
                         return
 

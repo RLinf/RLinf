@@ -25,7 +25,6 @@ from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.runner_utils import (
     CheckpointManager,
     EarlyStopController,
-    abort_checkpoints_on_error,
     check_progress,
     checkpoint_resume_step,
 )
@@ -80,7 +79,6 @@ class SFTRunner:
         actor_checkpoint_path = os.path.join(resume_dir, "actor")
         self.actor.load_checkpoint(actor_checkpoint_path).wait()
 
-    @abort_checkpoints_on_error
     def run(self) -> None:
         start_step = self.global_step
         global_pbar = tqdm(

@@ -36,7 +36,6 @@ from rlinf.runners.embodied_runner import EmbodiedRunner
 from rlinf.scheduler import Tracer
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.runner_utils import (
-    abort_checkpoints_on_error,
     check_progress,
     checkpoint_resume_step,
     is_incomplete_checkpoint,
@@ -311,7 +310,6 @@ class SuperMimicRunner(EmbodiedRunner):
         for handle in handles:
             handle.wait()
 
-    @abort_checkpoints_on_error
     def run(self) -> None:
         start_step = self.global_step
         start_time = time.time()
