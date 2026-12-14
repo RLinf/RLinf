@@ -17,6 +17,7 @@ import copy
 import dataclasses
 import sys
 import traceback
+from collections.abc import Iterable, Mapping
 from typing import Any, Literal, Optional
 
 from omegaconf import DictConfig, OmegaConf
@@ -254,12 +255,28 @@ class SGLangWorker(Worker):
                 "repetition_penalty": cfg_sampling_params.repetition_penalty,
                 "max_new_tokens": cfg_sampling_params.max_new_tokens,
             }
-        presence_penalty = cfg_sampling_params.get("presence_penalty", None)
-        if presence_penalty is not None and float(presence_penalty) != 0.0:
-            sampling_params["presence_penalty"] = float(presence_penalty)
+            presence_penalty = cfg_sampling_params.get("presence_penalty", None)
+            if presence_penalty is not None and float(presence_penalty) != 0.0:
+                sampling_params["presence_penalty"] = float(presence_penalty)
         stop_token_ids = cfg_sampling_params.get("stop_token_ids", None)
         if stop_token_ids is not None:
-            sampling_params["stop_token_ids"] = [int(tid) for tid in stop_token_ids]
+            if isinstance(stop_token_ids, (str, bytes, Mapping)) or not isinstance(
+                stop_token_ids, Iterable
+            ):
+                raise TypeError(
+                    "sampling_params.stop_token_ids must be a sequence of token IDs, "
+                    f"got {type(stop_token_ids).__name__}."
+                )
+            parsed_stop_token_ids: list[int] = []
+            for tid in stop_token_ids:
+                if isinstance(tid, bool) or tid is None:
+                    raise TypeError(
+                        "sampling_params.stop_token_ids entries must be integers, "
+                        f"got {tid!r}."
+                    )
+                parsed_stop_token_ids.append(int(tid))
+            if parsed_stop_token_ids:
+                sampling_params["stop_token_ids"] = parsed_stop_token_ids
         return sampling_params
 
     def _build_server_args(self) -> dict:

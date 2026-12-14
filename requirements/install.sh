@@ -208,8 +208,9 @@ Common options:
                            system (/opt/rocm/.info/version, hipconfig, rocminfo). Composes
                            UV_TORCH_BACKEND=rocm<version>. Ignored on other platforms.
     --python <version>     Python version for the venv (e.g. 3.11.14). Defaults to 3.11.14,
-                           3.12 for arx5, or 3.12.12 for agentic on the torch 2.11 stack.
-                           Must be >=3.10. Some envs (behavior, d4rl) require 3.10 and will override this.
+                           3.12 for arx5, or 3.12.12 for agentic on the mcore 0.18 stack
+                           (torch 2.11 / 2.14). Must be >=3.10. Some envs (behavior, d4rl)
+                           require 3.10 and will override this.
     --use-mirror           Use mirrors for faster downloads. GitHub downloads go through
                            the proxy in the GITHUB_PREFIX environment variable
                            (default https://gh-proxy.com/).
@@ -5008,18 +5009,24 @@ install_mbridge() {
     uv pip install "nvidia-modelopt==0.45.0"
     # Megatron's GDN layers use FLA's kernels and normalization modules.
     uv pip install "fla-core==0.6.0"
+    # megatron-bridge depends on qwen-vl-utils for Qwen-VL datasets (--no-deps drops it).
+    uv pip install "qwen-vl-utils==0.0.14"
 
     # transformers>=5.19 ships a built-in qwen3_asr config; megatron-bridge 0.5.0
     # registers qwen3_asr without exist_ok=True and raises ValueError on import.
+    # Write via temp file + os.replace so uv hardlinks/symlinks into the shared
+    # cache are broken instead of mutated in place (or failing on a read-only cache).
     python - <<'EOF'
 import importlib.util
+import os
+import tempfile
 from pathlib import Path
 
 spec = importlib.util.find_spec("megatron.bridge")
 if spec and spec.submodule_search_locations:
     target = Path(spec.submodule_search_locations[0]) / "models/qwen3_asr/hf_qwen3_asr/__init__.py"
     if target.is_file():
-        text = target.read_text()
+        text = target.read_text(encoding="utf-8")
         updated = text
         for line in (
             'AutoConfig.register("qwen3_asr", Qwen3ASRConfig)',
@@ -5028,7 +5035,18 @@ if spec and spec.submodule_search_locations:
         ):
             updated = updated.replace(line, f"{line[:-1]}, exist_ok=True)")
         if updated != text:
-            target.write_text(updated)
+            mode = (target.stat().st_mode & 0o777) | 0o200
+            fd, tmp_path = tempfile.mkstemp(
+                dir=target.parent, prefix=".hf_qwen3_asr_", suffix=".tmp"
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(updated)
+                os.chmod(tmp_path, mode)
+                os.replace(tmp_path, target)
+            except BaseException:
+                os.unlink(tmp_path)
+                raise
 EOF
 
     local mbridge_ver modelopt_ver
@@ -5207,6 +5225,11 @@ main() {
     apply_env_default_torch
     apply_agentic_torch_default
     configure_platform
+    if [ "$TARGET" = "agentic" ]; then
+        # Fail fast if the requested engine version has no build for the
+        # resolved CUDA line, before patching pyproject.toml or creating a venv.
+        agentic_requirements_file "$(effective_engine)" "$(effective_engine_version)" >/dev/null
+    fi
     apply_env_torch_source
     setup_mirror
     apply_torch_override

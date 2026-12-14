@@ -6413,25 +6413,74 @@ class TestSGLang0522Compatibility:
 
         import rlinf.workers.rollout.sglang.process as proc_mod
 
-        pkg_root = tmp_path / "nvidia" / "cuda_runtime"
-        lib_dir = pkg_root / "lib"
-        lib_dir.mkdir(parents=True)
+        cu12_root = tmp_path / "nvidia" / "cuda_runtime"
+        cu12_lib = cu12_root / "lib"
+        cu12_lib.mkdir(parents=True)
+
+        cu13_root = tmp_path / "nvidia" / "cu13"
+        cu13_lib = cu13_root / "lib"
+        cu13_lib.mkdir(parents=True)
 
         fake_nvidia = types.ModuleType("nvidia")
         fake_nvidia.__path__ = [str(tmp_path / "nvidia")]
         fake_cudart = types.ModuleType("nvidia.cuda_runtime")
         fake_cudart.__file__ = None
-        fake_cudart.__path__ = [str(pkg_root)]
+        fake_cudart.__path__ = [str(cu12_root)]
+        fake_cu13 = types.ModuleType("nvidia.cu13")
+        fake_cu13.__file__ = None
+        fake_cu13.__path__ = [str(cu13_root)]
         fake_nvidia.cuda_runtime = fake_cudart
+        fake_nvidia.cu13 = fake_cu13
 
         monkeypatch.setitem(sys.modules, "nvidia", fake_nvidia)
-        monkeypatch.setitem(sys.modules, "nvidia.cuda_runtime", fake_cudart)
         monkeypatch.setenv("LD_LIBRARY_PATH", "/existing/lib")
 
-        with proc_mod._pin_bundled_cudart():
-            assert (
-                os.environ["LD_LIBRARY_PATH"] == f"{lib_dir}{os.pathsep}/existing/lib"
+        # CUDA 12.9+ PEP 420 namespace package (nvidia.cuda_runtime without __file__).
+        with monkeypatch.context() as scoped:
+            scoped.setitem(
+                sys.modules,
+                "torch",
+                SimpleNamespace(version=SimpleNamespace(cuda="12.9")),
             )
+            scoped.setitem(sys.modules, "nvidia.cuda_runtime", fake_cudart)
+            scoped.setitem(sys.modules, "nvidia.cu13", None)
+            with proc_mod._pin_bundled_cudart():
+                assert (
+                    os.environ["LD_LIBRARY_PATH"]
+                    == f"{cu12_lib}{os.pathsep}/existing/lib"
+                )
+        assert os.environ["LD_LIBRARY_PATH"] == "/existing/lib"
+
+        # Clean CUDA 13 wheel layout (nvidia/cu13/lib only; nvidia.cuda_runtime absent).
+        with monkeypatch.context() as scoped:
+            scoped.setitem(
+                sys.modules,
+                "torch",
+                SimpleNamespace(version=SimpleNamespace(cuda="13.0")),
+            )
+            scoped.setitem(sys.modules, "nvidia.cu13", fake_cu13)
+            scoped.setitem(sys.modules, "nvidia.cuda_runtime", None)
+            with proc_mod._pin_bundled_cudart():
+                assert (
+                    os.environ["LD_LIBRARY_PATH"]
+                    == f"{cu13_lib}{os.pathsep}/existing/lib"
+                )
+        assert os.environ["LD_LIBRARY_PATH"] == "/existing/lib"
+
+        # CUDA 13 prefers nvidia.cu13 even when a stale CUDA 12 nvidia.cuda_runtime coexists.
+        with monkeypatch.context() as scoped:
+            scoped.setitem(
+                sys.modules,
+                "torch",
+                SimpleNamespace(version=SimpleNamespace(cuda="13.0")),
+            )
+            scoped.setitem(sys.modules, "nvidia.cu13", fake_cu13)
+            scoped.setitem(sys.modules, "nvidia.cuda_runtime", fake_cudart)
+            with proc_mod._pin_bundled_cudart():
+                assert (
+                    os.environ["LD_LIBRARY_PATH"]
+                    == f"{cu13_lib}{os.pathsep}/existing/lib"
+                )
         assert os.environ["LD_LIBRARY_PATH"] == "/existing/lib"
 
     def test_sglang_sampling_params_passthrough_presence_penalty_and_stop_token_ids(
@@ -6457,6 +6506,35 @@ class TestSGLang0522Compatibility:
         assert params["presence_penalty"] == 1.5
         assert params["stop_token_ids"] == [151645, 151643]
 
+        cfg_empty = OmegaConf.create(
+            {
+                "do_sample": True,
+                "temperature": 1.0,
+                "top_k": 20,
+                "top_p": 0.95,
+                "repetition_penalty": 1.0,
+                "max_new_tokens": 1024,
+                "presence_penalty": 0.0,
+                "stop_token_ids": [],
+            }
+        )
+        params_empty = SGLangWorker.get_sampling_param_from_config(cfg_empty)
+        assert "presence_penalty" not in params_empty
+        assert "stop_token_ids" not in params_empty
+
+        # Greedy decoding must not inherit presence_penalty, while still honoring stop_token_ids.
+        cfg_greedy = OmegaConf.create(
+            {
+                "do_sample": False,
+                "max_new_tokens": 512,
+                "presence_penalty": 1.5,
+                "stop_token_ids": [151645],
+            }
+        )
+        params_greedy = SGLangWorker.get_sampling_param_from_config(cfg_greedy)
+        assert "presence_penalty" not in params_greedy
+        assert params_greedy["stop_token_ids"] == [151645]
+
         cfg_zero = OmegaConf.create(
             {
                 "do_sample": False,
@@ -6468,6 +6546,17 @@ class TestSGLang0522Compatibility:
         params_zero = SGLangWorker.get_sampling_param_from_config(cfg_zero)
         assert "presence_penalty" not in params_zero
         assert "stop_token_ids" not in params_zero
+
+        for invalid_stop_ids in ("151645", 151645, {"id": 1}, [151645, None], [True]):
+            cfg_bad = OmegaConf.create(
+                {
+                    "do_sample": False,
+                    "max_new_tokens": 512,
+                    "stop_token_ids": invalid_stop_ids,
+                }
+            )
+            with pytest.raises(TypeError):
+                SGLangWorker.get_sampling_param_from_config(cfg_bad)
 
 
 if __name__ == "__main__":
