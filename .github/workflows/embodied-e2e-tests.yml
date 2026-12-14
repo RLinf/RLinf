@@ -11,7 +11,7 @@ on:
 
 jobs:
   embodied-mlp-sac-maniskill-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).realworld == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' }}
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).realworld == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' || fromJSON(inputs.filters).openvla == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -294,7 +294,7 @@ jobs:
           rm -rf .venv ../results
 
   embodied-realworld-ur5e-collect-data-mock-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).realworld == 'true' }}
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).realworld == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -335,7 +335,7 @@ jobs:
           rm -rf .venv /workspace/results/realworld_ur5e_collect_data_mock ../results
 
   embodied-realworld-dual-yam-collect-data-mock-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).realworld == 'true' }}
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).realworld == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -404,7 +404,7 @@ jobs:
           rm -rf .venv ../results
 
   embodied-mlp-frankasim-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).frankasim == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' }}
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).frankasim == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' || fromJSON(inputs.filters).realworld == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -1108,7 +1108,7 @@ jobs:
           rm -rf .venv ../results
           
   embodied-openpi-maniskill-libero-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openpi == 'true' || fromJSON(inputs.filters).realworld == 'true' || fromJSON(inputs.filters).rlt == 'true' }}
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openpi == 'true' || fromJSON(inputs.filters).realworld == 'true' || fromJSON(inputs.filters).rlt == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -1569,7 +1569,7 @@ jobs:
           bash "$GITHUB_WORKSPACE/.github/scripts/ascend_ci_workspace.sh" cleanup
 
   embodied-openvlaoft-opensora-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).world_model == 'true' || fromJSON(inputs.filters).openvla == 'true' }}
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).world_model == 'true' || fromJSON(inputs.filters).openvla == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -1598,7 +1598,7 @@ jobs:
           rm -rf .venv ../results
 
   embodied-openvlaoft-wan-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).world_model == 'true' || fromJSON(inputs.filters).openvla == 'true' }}
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).world_model == 'true' || fromJSON(inputs.filters).openvla == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code

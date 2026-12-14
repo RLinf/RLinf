@@ -19,6 +19,7 @@ import importlib.abc
 import logging
 import os
 import sys
+import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -125,7 +126,14 @@ _LLAMA_ROTARY_MODULE_NAME = "transformers.models.llama.modeling_llama"
 
 def _patch_llama_rotary_module(modeling_llama, torch_npu) -> bool:
     """Replace ``modeling_llama.apply_rotary_pos_emb`` with the fused NPU op."""
-    if getattr(modeling_llama.apply_rotary_pos_emb, "_rlinf_npu_fused", False):
+    original = getattr(modeling_llama, "apply_rotary_pos_emb", None)
+    if original is None:
+        logger.warning(
+            "Skipping NPU fused rotary patch: %s has no apply_rotary_pos_emb.",
+            getattr(modeling_llama, "__name__", _LLAMA_ROTARY_MODULE_NAME),
+        )
+        return False
+    if getattr(original, "_rlinf_npu_fused", False):
         return True
 
     def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
@@ -145,10 +153,12 @@ def _patch_llama_rotary_module(modeling_llama, torch_npu) -> bool:
 class _LlamaRotaryPatchLoader(importlib.abc.Loader):
     """Loader wrapper that applies the NPU fused rotary patch right after exec."""
 
-    def __init__(self, wrapped_loader, torch_npu, finder):
+    def __init__(self, wrapped_loader, torch_npu):
         self._wrapped_loader = wrapped_loader
         self._torch_npu = torch_npu
-        self._finder = finder
+
+    def __getattr__(self, name):
+        return getattr(self._wrapped_loader, name)
 
     def create_module(self, spec):
         create = getattr(self._wrapped_loader, "create_module", None)
@@ -157,12 +167,14 @@ class _LlamaRotaryPatchLoader(importlib.abc.Loader):
         return None
 
     def exec_module(self, module):
-        self._wrapped_loader.exec_module(module)
-        _patch_llama_rotary_module(module, self._torch_npu)
         try:
-            sys.meta_path.remove(self._finder)
-        except ValueError:
-            pass
+            self._wrapped_loader.exec_module(module)
+            _patch_llama_rotary_module(module, self._torch_npu)
+        finally:
+            module.__loader__ = self._wrapped_loader
+            spec = getattr(module, "__spec__", None)
+            if spec is not None:
+                spec.loader = self._wrapped_loader
 
 
 class _LlamaRotaryPatchFinder(importlib.abc.MetaPathFinder):
@@ -170,33 +182,41 @@ class _LlamaRotaryPatchFinder(importlib.abc.MetaPathFinder):
 
     Installing this hook during worker startup avoids cold-importing the entire
     ``transformers`` package on every Ray worker (e.g. scheduler, comm, or env
-    workers that never instantiate a Llama-family model).
+    workers that never instantiate a Llama-family model). Kept on ``sys.meta_path``
+    so ``importlib.reload`` re-applies the patch as well.
     """
 
     def __init__(self, torch_npu):
         self._torch_npu = torch_npu
-        self._in_progress = False
+        self._local = threading.local()
 
     def find_spec(self, fullname, path, target=None):
-        if fullname != _LLAMA_ROTARY_MODULE_NAME or self._in_progress:
+        if fullname != _LLAMA_ROTARY_MODULE_NAME or getattr(
+            self._local, "in_progress", False
+        ):
             return None
-        self._in_progress = True
+        self._local.in_progress = True
         try:
-            for finder in list(sys.meta_path):
-                if finder is self:
-                    continue
+            meta_path = list(sys.meta_path)
+            try:
+                start = meta_path.index(self) + 1
+            except ValueError:
+                start = 0
+            for finder in meta_path[start:]:
                 find_spec = getattr(finder, "find_spec", None)
                 if find_spec is None:
                     continue
                 spec = find_spec(fullname, path, target)
-                if spec is not None and spec.loader is not None:
-                    spec.loader = _LlamaRotaryPatchLoader(
-                        spec.loader, self._torch_npu, self
-                    )
+                if (
+                    spec is not None
+                    and spec.loader is not None
+                    and hasattr(spec.loader, "exec_module")
+                ):
+                    spec.loader = _LlamaRotaryPatchLoader(spec.loader, self._torch_npu)
                     return spec
             return None
         finally:
-            self._in_progress = False
+            self._local.in_progress = False
 
 
 def install_npu_fused_rotary() -> bool:

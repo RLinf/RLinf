@@ -515,24 +515,39 @@ class WorkerManager(Manager):
             revived: list[tuple[WorkerAddress, str | None]] = []
 
             if candidates or dead_candidates:
-                alive_names = (
-                    Worker.list_alive_worker_names()
-                    if self._can_batch_liveness_check()
-                    else None
-                )
+                can_batch = self._can_batch_liveness_check()
+                alive_names = Worker.list_alive_worker_names() if can_batch else None
                 if alive_names is not None:
                     for address, actor_name, unique_id in candidates:
-                        if actor_name not in alive_names:
-                            confirmed_dead.append((address, unique_id))
+                        if self._liveness_stop_event.is_set():
+                            break
+                        if actor_name in alive_names:
+                            continue
+                        # Confirm before declaring dead so transiently restarting
+                        # or truncated actors are never falsely unregistered.
+                        try:
+                            if self._is_worker_actor_alive(actor_name):
+                                continue
+                        except Exception:
+                            continue
+                        confirmed_dead.append((address, unique_id))
                     for address, actor_name, unique_id in dead_candidates:
                         if actor_name in alive_names:
                             revived.append((address, unique_id))
                 else:
+                    # If batching was enabled but returned None, the Ray State API /
+                    # dashboard is unavailable; query GCS directly to avoid N failed
+                    # dashboard HTTP requests per tick.
+                    alive_check = (
+                        Worker._check_worker_alive_via_gcs
+                        if can_batch
+                        else self._is_worker_actor_alive
+                    )
                     for address, actor_name, unique_id in candidates:
                         if self._liveness_stop_event.is_set():
                             break
                         try:
-                            if self._is_worker_actor_alive(actor_name):
+                            if alive_check(actor_name):
                                 continue
                         except Exception:
                             continue
@@ -542,7 +557,7 @@ class WorkerManager(Manager):
                         if self._liveness_stop_event.is_set():
                             break
                         try:
-                            if not self._is_worker_actor_alive(actor_name):
+                            if not alive_check(actor_name):
                                 continue
                         except Exception:
                             continue
