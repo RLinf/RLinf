@@ -40,12 +40,11 @@ from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Channel, Worker
 from rlinf.utils.metric_utils import aggregate_agent_metrics
 from rlinf.utils.placement import ModelParallelComponentPlacement
-from rlinf.workers.agent.session_server_client import (
-    SessionBinding,
-    SessionDiscardedError,
-    SessionServerClient,
-)
 from rlinf.workers.agent.tool_worker import ToolChannelInfo
+from rlinf.workers.rollout.session_server.proxy import (
+    SessionDiscardedError,
+    SessionProxy,
+)
 from rlinf.workers.rollout.utils import green
 
 
@@ -111,6 +110,39 @@ class GroupDiscarded(RuntimeError):
         self.reason = reason
 
 
+@dataclass
+class SessionBinding:
+    """One trajectory's session, bound to its asyncio task by a ContextVar.
+
+    The group runner creates one per trajectory after opening a session;
+    ``generate`` reads it back and appends one call record per turn. The
+    records hold what the close-time assertions and the assembly
+    verification need: the ids sent, the engine's output ids, and the
+    sampling params the caller asked for.
+    """
+
+    group_id: int
+    traj_index: int
+    session_id: str
+    # One record per generate call, in turn order.
+    turns: list[dict[str, Any]] = field(default_factory=list)
+
+    def record_turn(
+        self,
+        input_ids: list[int],
+        output_ids: list[int],
+        sampling_params: Optional[dict],
+    ) -> None:
+        """Append this generate call's call record."""
+        self.turns.append(
+            {
+                "input_ids": list(input_ids),
+                "output_ids": list(output_ids),
+                "sampling_params": sampling_params,
+            }
+        )
+
+
 class AgentLoopWorker(Worker):
     """
     Abstract agent loop worker.
@@ -151,9 +183,9 @@ class AgentLoopWorker(Worker):
         self._agent_metric_channel = None
         self._producer_error = None
         self._inflight_groups = set()
-        # Session server transport, set by init_worker when the runner passes
-        # the session server URLs instead of a generate channel pair.
-        self.session_server_client: Optional[SessionServerClient] = None
+        # Session server proxy, injected by init_worker when the runner starts
+        # a unified SessionServerGroup instead of a generate channel pair.
+        self.session_proxy: Optional[SessionProxy] = None
         # The session of the trajectory whose task is currently running;
         # set per trajectory by the session-path group runner, read by
         # generate.
@@ -175,9 +207,7 @@ class AgentLoopWorker(Worker):
         tool_name_map: dict[str, str],
         tool_worker_output_channel: Channel,
         solid_generate_input_channels: dict[str, Channel] = {},
-        session_server_urls: Optional[list[str]] = None,
-        session_server_generate_timeout_s: Optional[float] = None,
-        session_server_keepalive_timeout_s: Optional[float] = None,
+        session_proxy: Optional[SessionProxy] = None,
     ):
         self.generate_input_channel = generate_input_channel
         self.generate_output_channel = generate_output_channel
@@ -188,23 +218,13 @@ class AgentLoopWorker(Worker):
         self.tool_worker_output_channel = tool_worker_output_channel
         # for calling another llm without training.
         self.solid_generate_input_channels = solid_generate_input_channels
-        # With URLs, generate goes over HTTP to the session servers. The
-        # runner computes the timeout (it must outlast the session
-        # server's own forward and payload-put timeouts).
-        self.session_server_client = None
-        if session_server_urls:
-            assert session_server_generate_timeout_s is not None, (
-                "session_server_urls requires the runner-computed "
-                "session_server_generate_timeout_s."
-            )
-            assert session_server_keepalive_timeout_s is not None, (
-                "session_server_urls requires the runner-computed "
-                "session_server_keepalive_timeout_s."
-            )
-            self.session_server_client = SessionServerClient(
-                session_server_urls,
-                generate_timeout_s=session_server_generate_timeout_s,
-                keepalive_timeout_s=session_server_keepalive_timeout_s,
+        # With a SessionProxy, generate and group lifecycle calls go through
+        # the unified session server transport instead of the generate channel pair.
+        self.session_proxy = session_proxy
+        if self.session_proxy is not None:
+            self.session_proxy.bind_caller(
+                rank=self._rank,
+                node_rank=self._cluster_node_rank,
             )
             # The block is complete here (validate_session_server_cfg
             # filled it); runs without session servers never read this value.
@@ -225,7 +245,7 @@ class AgentLoopWorker(Worker):
             return await self._generate_on_solid_channel(
                 prompt_ids, sampling_params, rollout_name
             )
-        if self.session_server_client is not None:
+        if self.session_proxy is not None:
             binding = self._session_binding.get()
             assert binding is not None, (
                 "the session server transport is active but no session is "
@@ -286,7 +306,7 @@ class AgentLoopWorker(Worker):
         sampling_params: Optional[dict],
     ):
         try:
-            result = await self.session_server_client.generate(
+            result = await self.session_proxy.generate(
                 binding.group_id, binding.session_id, prompt_ids, sampling_params
             )
         except SessionDiscardedError as exc:
@@ -489,11 +509,22 @@ class AgentLoopWorker(Worker):
             # reference until they are awaited: a group ending with a
             # non-cancel exception after the reference is cleared would make
             # _on_group_done cancel None and lose the original error.
-            for task in self._inflight_groups:
-                task.cancel()
-            if self._inflight_groups:
-                await asyncio.gather(*self._inflight_groups, return_exceptions=True)
-            self._agentloop_task = None
+            try:
+                for task in self._inflight_groups:
+                    task.cancel()
+                if self._inflight_groups:
+                    await asyncio.gather(*self._inflight_groups, return_exceptions=True)
+                if self.session_proxy is not None:
+                    try:
+                        await self.session_proxy.aclose()
+                    except BaseException as exc:
+                        if self._producer_error is None:
+                            raise
+                        self.log_error(
+                            f"Failed closing session proxy after group error: {exc!r}"
+                        )
+            finally:
+                self._agentloop_task = None
 
     def _on_group_done(self, task: asyncio.Task):
         self._inflight_groups.discard(task)
@@ -755,7 +786,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             task_name: Agent task name of the group, carried on the result
                 like group_id.
         """
-        if self.session_server_client is not None:
+        if self.session_proxy is not None:
             return await self._run_session_server_group(
                 input_ids, answer, group_size, group_id, task_name
             )
@@ -833,7 +864,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             for task in rollout_tasks:
                 task.cancel()
             await asyncio.gather(*rollout_tasks, return_exceptions=True)
-            await self.session_server_client.abort(group_id, exc.reason)
+            await self.session_proxy.abort(group_id, exc.reason)
             return {}
         outputs = [output for _, output, _, _ in trajectories]
         agent_side = [output is not None for output in outputs]
@@ -890,7 +921,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             last_index = group_size - 1
             for index, (binding, _, close_fields, reward) in enumerate(trajectories):
                 verify = verify_result if index == last_index else None
-                await self.session_server_client.close(
+                await self.session_proxy.close(
                     group_id,
                     binding.session_id,
                     close_fields.get("kept_lens", {}),
@@ -898,9 +929,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                     verify,
                     is_end=close_fields.get("is_end", {}),
                 )
-                await self.session_server_client.reward(
-                    group_id, binding.session_id, reward
-                )
+                await self.session_proxy.reward(group_id, binding.session_id, reward)
         except SessionDiscardedError as exc:
             # The group was voided server-side (a payload write failed
             # after the last generate); its discard record is already with
@@ -922,7 +951,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         group_size: int,
     ) -> tuple[SessionBinding, MultiAgentLoopOutput]:
         """Run one trajectory with its session bound to this task."""
-        session_id = await self.session_server_client.create_session(
+        session_id = await self.session_proxy.create_session(
             group_id, traj_index, group_size, task_name
         )
         binding = SessionBinding(

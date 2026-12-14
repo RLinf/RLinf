@@ -17,7 +17,7 @@
    * - 扩展点
      - 继承 ``MultiAgentLoopWorker`` 并覆写 ``run_session_trajectory(self, binding, input_ids, answer)``
    * - 接口地址
-     - ``/sessions/<session id>/v1/chat/completions``\ （通过 ``self.session_server_client.session_base_url(...)`` 获取）
+     - ``/sessions/<session id>/v1/chat/completions``\ （通过 ``self.session_proxy.session_base_url(...)`` 获取）
    * - 必需配置
      - ``session_server.enable: true``、``agentloop.agentic_tokenizer`` 与配套的 ``rollout.sglang.tool_call_parser``
    * - 前置条件
@@ -55,7 +55,7 @@
 
    class MyChatAgentLoopWorker(MultiAgentLoopWorker):
        async def run_session_trajectory(self, binding, input_ids, answer):
-           base_url = self.session_server_client.session_base_url(
+           base_url = self.session_proxy.session_base_url(
                binding.group_id, binding.session_id
            )
            prompt = self.tokenizer.decode(input_ids, skip_special_tokens=True)
