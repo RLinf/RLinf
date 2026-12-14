@@ -90,6 +90,35 @@ def test_rocm10_install_adds_torch_pins_to_the_callers_uv_constraints(tmp_path):
     ]
 
 
+def test_rocm10_cleanup_leaves_only_the_callers_uv_constraints(tmp_path):
+    # main() calls restore_pyproject before its final `uv pip install`.
+    (tmp_path / "requirements").mkdir()
+    shutil.copy(_REPO_ROOT / "requirements" / "install.sh", tmp_path / "requirements")
+    shutil.copy(_REPO_ROOT / "pyproject.toml", tmp_path / "pyproject.toml")
+    caller_constraints = tmp_path / "caller-constraints.txt"
+    caller_constraints.write_text("numpy<2\n")
+
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            "source requirements/install.sh && ROCM_VERSION=10.0 "
+            "&& { configure_amd_therock_torch && apply_torch_override "
+            '&& restore_pyproject; } >&2 && printf %s "$UV_CONSTRAINT"',
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "UV_CONSTRAINT": str(caller_constraints)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == str(caller_constraints)
+    assert (tmp_path / "pyproject.toml").read_bytes() == (
+        _REPO_ROOT / "pyproject.toml"
+    ).read_bytes()
+
+
 def test_supermimic_rocm72_uses_its_radeon_wheels(tmp_path):
     result = _run_amd_installer(tmp_path, "7.2", "--env", "supermimic")
     assert result.returncode == 42, result.stderr

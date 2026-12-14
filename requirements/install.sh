@@ -47,6 +47,7 @@ PLATFORM_TORCH_PACKAGES=()
 # torch-backend for. Set per-platform by configure_<platform>.
 PLATFORM_TORCH_CONSTRAINT=0
 TORCH_CONSTRAINT_FILE=""
+CALLER_UV_CONSTRAINT=""
 # Lines appended to the venv's bin/activate by embodied installers (each is a
 # full shell statement, e.g. `export VK_DRIVER_FILES=...`). Populated per-
 # platform by configure_<platform>; other targets ignore the array.
@@ -1735,6 +1736,12 @@ restore_pyproject() {
     if [ -n "$TORCH_CONSTRAINT_FILE" ]; then
         rm -f "$TORCH_CONSTRAINT_FILE"
         TORCH_CONSTRAINT_FILE=""
+        # uv commands that run after this cleanup must not read the removed file.
+        if [ -n "$CALLER_UV_CONSTRAINT" ]; then
+            export UV_CONSTRAINT="$CALLER_UV_CONSTRAINT"
+        else
+            unset UV_CONSTRAINT
+        fi
     fi
 }
 
@@ -2119,7 +2126,8 @@ apply_torch_override() {
         TORCH_CONSTRAINT_FILE="$(mktemp -t rlinf-torch-constraint.XXXXXX)"
         printf '%s\n' "torch==${torch_pin}" "torchvision==${torchvision_pin}" "torchaudio==${torchaudio_pin}" > "$TORCH_CONSTRAINT_FILE"
         # UV_CONSTRAINT is a space-separated list; keep the caller's files.
-        export UV_CONSTRAINT="${UV_CONSTRAINT:+$UV_CONSTRAINT }$TORCH_CONSTRAINT_FILE"
+        CALLER_UV_CONSTRAINT="${UV_CONSTRAINT:-}"
+        export UV_CONSTRAINT="${CALLER_UV_CONSTRAINT:+$CALLER_UV_CONSTRAINT }$TORCH_CONSTRAINT_FILE"
     fi
 
     if [ -n "$PLATFORM_TORCH_INDEX" ]; then
