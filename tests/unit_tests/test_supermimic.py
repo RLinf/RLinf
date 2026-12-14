@@ -554,6 +554,7 @@ def test_embodied_runners_delegate_eval_finalization_to_env_hook():
 
     eval_runner = object.__new__(EmbodiedEvalRunner)
     eval_runner.cfg = cfg
+    eval_runner.session_server = None
     eval_runner.env = _FakeEnv(({"normalized_return": 0.85}, "/tmp/eval_out"))
     eval_runner.rollout = _FakeRollout()
     eval_runner.env_channel = eval_runner.rollout_channel = None
@@ -564,6 +565,8 @@ def test_embodied_runners_delegate_eval_finalization_to_env_hook():
 
     train_runner = object.__new__(EmbodiedRunner)
     train_runner.cfg = cfg
+    train_runner.session_server = None
+    train_runner._session_rollout_offload = False
     train_runner.global_step = 2000
     train_runner.env = _FakeEnv(({"normalized_return": 0.80}, None))
     train_runner.rollout = _FakeRollout()
@@ -574,6 +577,7 @@ def test_embodied_runners_delegate_eval_finalization_to_env_hook():
 
     fallback_runner = object.__new__(EmbodiedEvalRunner)
     fallback_runner.cfg = cfg
+    fallback_runner.session_server = None
     fallback_runner.env = _FakeEnv(None)
     fallback_runner.rollout = _FakeRollout()
     fallback_runner.env_channel = fallback_runner.rollout_channel = None

@@ -101,7 +101,8 @@ Franka 奖励模型
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       **2. 采集专家演示与奖励标注数据**
 
@@ -113,7 +114,7 @@ Franka 奖励模型
 
         .. code-block:: bash
 
-           bash examples/reward/realworld_collect_process_dataset.sh realworld_collect_dataset
+           rlinf collect realworld_collect_dataset
 
       - **方式二：固定位姿标注（目标驱动）**：数据采集时将 ``env.eval.override_cfg.success_hold_steps`` 设为 ``20``\ （缓慢移动获取多样失败帧，到达目标位姿后小幅微调获取多样成功帧），再将 ``.pkl`` 轨迹预处理为 ``train.pt`` 与 ``val.pt``：
 
@@ -126,7 +127,7 @@ Franka 奖励模型
 
       **3. 训练 ResNet 奖励模型**
 
-      按 :doc:`../../extending/reward_model` 使用 ``examples/reward/run_reward_training.sh`` 训练分类器（真机数据建议将 ``runner.early_stop.min_delta`` 调低至 ``1e-6``）。训练完成后也可按该文档先在 SpaceMouse 遥操作下做在线推理验证。
+      按 :doc:`../../extending/reward_model` 使用 ``rlinf train reward_training`` 训练分类器（真机数据建议将 ``runner.early_stop.min_delta`` 调低至 ``1e-6``）。训练完成后也可按该文档先在 SpaceMouse 遥操作下做在线推理验证。
 
       **4. 启动真机 RL**
 
@@ -144,7 +145,7 @@ Franka 奖励模型
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_realworld_async.sh realworld_charger_sac_cnn_async_standalone_reward
+         rlinf train realworld_charger_sac_cnn_async_standalone_reward
 
       .. dropdown:: 进阶配置（可选）
 
@@ -187,7 +188,8 @@ Franka 奖励模型
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       **2. 采集双视角轨迹**
 
@@ -212,7 +214,7 @@ Franka 奖励模型
 
       .. code-block:: bash
 
-         bash examples/embodiment/collect_data.sh realworld_collect_data
+         rlinf collect realworld_collect_data
 
       **3. 预处理并微调 Qwen3-VL-4B（LoRA）**
 
@@ -240,7 +242,7 @@ Franka 奖励模型
       .. code-block:: bash
 
          export VLM_TREND_REWARD_DATA_ROOT=/path/to/processed_vlm_trend_reward_data
-         bash examples/sft/run_vlm_sft.sh qwen3vl_sft_vlm_trend_reward
+         rlinf train qwen3vl_sft_vlm_trend_reward
 
       记录训练产出的 LoRA checkpoint 路径（例如 ``checkpoints/global_step_3000``）。
 
@@ -257,7 +259,7 @@ Franka 奖励模型
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_realworld_async.sh realworld_peginsertion_rlpd_cnn_async_vlm_reward
+         rlinf train realworld_peginsertion_rlpd_cnn_async_vlm_reward
 
       .. dropdown:: 进阶配置（可选）
 

@@ -22,9 +22,6 @@ Eval configs compose model presets from ``examples/embodiment/config/model/`` vi
    * - DreamZero
      - ``dreamzero``
      - ``libero_spatial_dreamzero_eval``, ``libero_spatial_dreamzero_eval_sglang``, ``realworld_pnp_eval_dreamzero``
-   * - Cosmos3
-     - ``cosmos3``
-     - ``libero_spatial_cosmos3_eval_sglang``
    * - Psi0
      - ``psi0``
      - ``simple_psi0_eval``
@@ -34,6 +31,9 @@ Eval configs compose model presets from ``examples/embodiment/config/model/`` vi
    * - FastWAM
      - ``fastwam``
      - ``libero_spatial_fastwam_eval``, ``libero_object_fastwam_eval``, ``libero_goal_fastwam_eval``, ``libero_10_fastwam_eval``
+   * - Cosmos3
+     - ``cosmos3``
+     - ``libero_spatial_cosmos3_edge_eval_sglang``, ``libero_spatial_cosmos3_nano_eval_sglang``, ``libero_spatial_cosmos3_nano_eval_hf``
    * - MolmoAct2
      - ``molmoact2``
      - ``libero_spatial_molmoact2_eval``, ``libero_object_molmoact2_eval``, ``libero_goal_molmoact2_eval``, ``libero_10_molmoact2_eval``
@@ -46,6 +46,9 @@ Eval configs compose model presets from ``examples/embodiment/config/model/`` vi
    * - π₀-FAST (LeRobot)
      - ``pi0_fast``
      - ``libero_10_pi0_fast_eval``
+   * - OpenWAM
+     - ``openwam``
+     - ``libero_spatial_openwam_eval``, ``libero_object_openwam_eval``, ``libero_goal_openwam_eval``, ``libero_10_openwam_eval``
 
 Rollout Backends
 ----------------
@@ -75,4 +78,4 @@ Set ``rollout.model.model_path`` in YAML or on the command line to either a loca
 Standalone Eval Scripts
 -----------------------
 
-Some models also ship protocol-specific standalone scripts under ``toolkits/standalone_eval_scripts/``. Those scripts do not use RLinf's parallel environment workers; prefer ``evaluations/run_eval.sh`` whenever available.
+Some models also ship protocol-specific standalone scripts under ``toolkits/standalone_eval_scripts/``. Those scripts do not use RLinf's parallel environment workers; prefer ``rlinf eval`` whenever available.

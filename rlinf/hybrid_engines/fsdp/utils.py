@@ -53,6 +53,7 @@ from rlinf.hybrid_engines.fsdp import (
     OffloadPolicy,
     ShardingStrategy,
     fully_shard,
+    to_local_if_dtensor,
 )
 from rlinf.hybrid_engines.fsdp.mixed_precision import (
     _fsdp2_supports_ignored_params,
@@ -602,15 +603,6 @@ def get_lr_scheduler(
         return LambdaLR(optimizer, lr_lambda, last_epoch=last_epoch)
     else:
         raise NotImplementedError(f"Scheduler type {lr_scheduler} is not supported")
-
-
-def to_local_if_dtensor(tensor: Union[torch.Tensor, DTensor]) -> torch.Tensor:
-    """Returns the local shard of the given tensor if it is a DTensor.
-
-    Taken and modified from: https://github.com/NVIDIA/Megatron-LM/blob/605f618f237cda8fa80132bc2ccff933512d5a0d/megatron/core/utils.py#L746
-    """
-    with torch.no_grad():
-        return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
 
 @torch.no_grad()
