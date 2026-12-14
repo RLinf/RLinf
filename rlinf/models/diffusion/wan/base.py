@@ -87,16 +87,17 @@ class Wan22Model(torch.nn.Module, BasePolicy):
     def to(self, device):
         module = super().to(device)
         device = torch.device(device)
-        if device.type == "cpu" and not getattr(self, "_nft_reference_only", False):
+        if device.type == "cpu" and not getattr(self, "_reference_only", False):
             self.pipeline.vae.to(device=device)
             self.pipeline.text_encoder.to(device=device)
             if getattr(self.pipeline, "image_encoder", None) is not None:
                 self.pipeline.image_encoder.to(device=device)
         return module
 
-    def prepare_nft_reference_model(self) -> None:
-        """Release pipeline modules that NFT reference forward does not use."""
-        self._nft_reference_only = True
+    def prepare_reference_model(self) -> None:
+        """Release inference-only pipeline modules and disable compilation."""
+        self._reference_only = True
+        self.config.compile_transformer_forward = False
         self.pipeline.vae = None
         self.pipeline.text_encoder = None
         if hasattr(self.pipeline, "image_encoder"):
@@ -105,23 +106,14 @@ class Wan22Model(torch.nn.Module, BasePolicy):
     def obs_processor(self, env_obs: Any) -> tuple[list[str], dict[str, Any]]:
         raise NotImplementedError
 
-    def nft_forward(
+    def velocity_forward(
         self,
         forward_inputs: dict[str, torch.Tensor],
-        nft_inputs: dict[str, torch.Tensor],
+        velocity_inputs: dict[str, torch.Tensor],
         **kwargs,
     ) -> dict[str, Any]:
-        """Predict velocities at NFT's explicit noisy states."""
-        return self._velocity_forward(forward_inputs, nft_inputs, **kwargs)
-
-    def art_forward(
-        self,
-        forward_inputs: dict[str, torch.Tensor],
-        art_inputs: dict[str, torch.Tensor],
-        **kwargs,
-    ) -> dict[str, Any]:
-        """Predict velocities at ART's cached reverse-rollout states."""
-        return self._velocity_forward(forward_inputs, art_inputs, **kwargs)
+        """Predict velocities at explicitly provided noisy states."""
+        return self._velocity_forward(forward_inputs, velocity_inputs, **kwargs)
 
     def _velocity_forward(
         self,
@@ -160,10 +152,8 @@ class Wan22Model(torch.nn.Module, BasePolicy):
     def forward(self, forward_type=ForwardType.DEFAULT, **kwargs):
         if forward_type == ForwardType.DEFAULT:
             return self.default_forward(**kwargs)
-        if forward_type == ForwardType.NFT:
-            return self.nft_forward(**kwargs)
-        if forward_type == ForwardType.ART:
-            return self.art_forward(**kwargs)
+        if forward_type == ForwardType.VELOCITY:
+            return self.velocity_forward(**kwargs)
         raise ValueError(f"Unknown forward_type: {forward_type}")
 
     def default_forward(self, forward_inputs: dict[str, torch.Tensor], **kwargs):

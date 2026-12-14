@@ -49,7 +49,7 @@ from rlinf.workers.actor.fsdp_art_policy_worker import (
     EmbodiedARTFSDPPolicy,
     _art_mask_count_metrics,
 )
-from rlinf.workers.rollout.hf.art_huggingface_worker import ARTMultiStepRolloutWorker
+from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
 
 def test_art_velocity_target_validation_and_prompt_windows(monkeypatch):
@@ -611,10 +611,10 @@ class _VelocityPolicy(torch.nn.Module):
         super().__init__()
         self.offset = torch.nn.Parameter(torch.zeros(4, 4, 3))
 
-    def forward(self, forward_type, forward_inputs, art_inputs, compute_values):
+    def forward(self, forward_type, forward_inputs, velocity_inputs, compute_values):
         ids = forward_inputs["observation/state"][:, 0].long()
-        assert forward_type == ForwardType.ART
-        return {"v_theta": art_inputs["x_t"] + self.offset[ids]}
+        assert forward_type == ForwardType.VELOCITY
+        return {"v_theta": velocity_inputs["x_t"] + self.offset[ids]}
 
 
 @pytest.fixture
@@ -950,10 +950,10 @@ def test_image_video_art_keep_full_latents_and_recompute_the_reference(
             super().__init__()
             self.offset = torch.nn.Parameter(torch.zeros(4, *latent_shape))
 
-        def forward(self, forward_type, forward_inputs, art_inputs, compute_values):
+        def forward(self, forward_type, forward_inputs, velocity_inputs, compute_values):
             ids = forward_inputs["observation/state"][:, 0].long()
-            assert forward_type == ForwardType.ART
-            return {"v_theta": art_inputs["x_t"] + self.offset[ids]}
+            assert forward_type == ForwardType.VELOCITY
+            return {"v_theta": velocity_inputs["x_t"] + self.offset[ids]}
 
     actor = _cpu_art_actor(cpu_art_backend)
     actor.cfg.actor.model.model_type = model_type
@@ -1112,15 +1112,13 @@ def test_diffusion_art_forward_preserves_nft_velocity(model_type, cfg_enabled):
         mask = torch.ones_like(condition)
         mask[:, :, 0] = 0
         inputs.update(latent_condition=condition, first_frame_mask=mask)
-    art = model(
-        forward_type=ForwardType.ART, forward_inputs=inputs, art_inputs=state_inputs
+    velocity = model(
+        forward_type=ForwardType.VELOCITY,
+        forward_inputs=inputs,
+        velocity_inputs=state_inputs,
     )["v_theta"]
-    nft = model(
-        forward_type=ForwardType.NFT, forward_inputs=inputs, nft_inputs=state_inputs
-    )["v_theta"]
-    assert art.shape == nft.shape == shape
-    torch.testing.assert_close(art, nft)
-    art.sum().backward()
+    assert velocity.shape == shape
+    velocity.sum().backward()
     assert model.transformer.scale.grad.abs() > 0
 
 
@@ -1146,56 +1144,63 @@ def test_openpi_art_and_nft_share_velocity_but_keep_distinct_horizons(
     }
     state_inputs = {"x_t": torch.randn(2, 4, 4), "timesteps": torch.full((2,), 0.5)}
     with torch.no_grad():
-        art = model(
-            forward_type=ForwardType.ART,
+        full_velocity = model(
+            forward_type=ForwardType.VELOCITY,
             forward_inputs=forward_inputs,
-            art_inputs=state_inputs,
+            velocity_inputs=state_inputs,
         )["v_theta"]
         model.rl_cfg = replace(model.rl_cfg, rl_mode="default", is_nft=True)
-        nft = model(
-            forward_type=ForwardType.NFT,
+        executed_velocity = model(
+            forward_type=ForwardType.VELOCITY,
             forward_inputs=forward_inputs,
-            nft_inputs=state_inputs,
+            velocity_inputs=state_inputs,
+            executed_only=True,
         )["v_theta"]
-    assert art.shape == (2, 4, 4)
-    assert nft.shape == (2, 2, 4)
-    torch.testing.assert_close(art[:, :2], nft)
+    assert full_velocity.shape == (2, 4, 4)
+    assert executed_velocity.shape == (2, 2, 4)
+    torch.testing.assert_close(full_velocity[:, :2], executed_velocity)
 
     model.rl_cfg = replace(model.rl_cfg, rl_mode="art", is_nft=False)
     assert model.train() is model
     assert model.training and model.llm.training
     assert model.img.training is not train_expert_only
     training_velocity = model(
-        forward_type=ForwardType.ART,
+        forward_type=ForwardType.VELOCITY,
         forward_inputs=forward_inputs,
-        art_inputs=state_inputs,
+        velocity_inputs=state_inputs,
     )["v_theta"]
     if train_expert_only:
-        torch.testing.assert_close(training_velocity, art, rtol=0, atol=0)
+        torch.testing.assert_close(training_velocity, full_velocity, rtol=0, atol=0)
     training_velocity.sum().backward()
     assert model.action_out_proj.weight.grad.abs().sum() > 0
 
 
 def test_art_rollout_shares_reference_and_keeps_eval_unchanged():
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL, Pi0RLConfig
     from rlinf.scheduler.hardware.accelerators.accelerator import AcceleratorType
 
-    worker = object.__new__(ARTMultiStepRolloutWorker)
-    worker.cfg = OmegaConf.create({"actor": {"seed": 3}})
-    worker.version = 2
+    policy = object.__new__(Pi0RL)
+    policy.action_horizon = 4
+    policy.model_action_dim = 3
+    policy.rl_cfg = Pi0RLConfig(rl_mode="art", seed=3)
+    policy._art_anchor_cache = None
+    policy.set_global_step(2)
+    reference = policy._default_art_anchor_noise()
+    assert reference.shape == (4, 3)
+    assert torch.equal(reference, policy._default_art_anchor_noise())
+    policy.set_global_step(3)
+    next_reference = policy._default_art_anchor_noise()
+    assert not torch.equal(reference, next_reference)
+
     calls = []
+    worker = object.__new__(MultiStepRolloutWorker)
+    worker.cfg = OmegaConf.create({"actor": {"seed": 3}})
+    worker.version = 3
     worker.hf_model = SimpleNamespace(
-        action_horizon=4,
-        model_action_dim=3,
         predict_action_batch=lambda **kwargs: (
             calls.append(kwargs) or (torch.zeros(1, 1), {"forward_inputs": {}})
-        ),
+        )
     )
-    reference = worker._art_anchor_noise()
-    assert reference.shape == (4, 3)
-    assert torch.equal(reference, worker._art_anchor_noise())
-    worker.version = 3
-    assert not torch.equal(reference, worker._art_anchor_noise())
-
     worker.model_cfg = OmegaConf.create({"model_type": "openpi"})
     worker.algorithm_cfg = OmegaConf.create({})
     worker.enable_dagger = False
@@ -1214,12 +1219,10 @@ def test_art_rollout_shares_reference_and_keeps_eval_unchanged():
         dagger_beta=0.5,
     )
     torch.testing.assert_close(result["forward_inputs"], policy_inputs)
-    assert torch.equal(calls[0]["art_anchor_noise"], worker._art_anchor_noise())
     assert calls[0]["unnorm_key"] == "libero_10"
     _, result = worker._predict_rollout_actions(
         PolicyInput(obs={}), mode="eval", policy_kwargs={"unnorm_key": "libero_10"}
     )
-    assert "art_anchor_noise" not in calls[1]
     assert calls[1]["unnorm_key"] == "libero_10"
     assert not result["forward_inputs"]
 

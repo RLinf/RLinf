@@ -188,6 +188,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         noise_logvar = OmegaConf.select(
             model_cfg, "noise_logvar_range", default=[0.08, 0.16]
         )
+        seed_raw = OmegaConf.select(model_cfg, "seed", default=None)
         rl_cfg = Pi0RLConfig(
             add_value_head=bool(OmegaConf.select(cfg, "add_value_head", default=False)),
             noise_method=str(
@@ -217,6 +218,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             ),
             is_nft=bool(OmegaConf.select(model_cfg, "is_nft", default=False)),
             rl_mode=str(OmegaConf.select(model_cfg, "rl_mode", default="default")),
+            seed=None if seed_raw is None else int(seed_raw),
             config_name=config_name,
         )
         model = Pi0RL(

@@ -29,8 +29,7 @@ class ForwardType(Enum):
     IQL_ACTOR = "iql_actor"
     IQL_CRITIC = "iql_critic"
     IQL_VALUE = "iql_value"
-    NFT = "nft"
-    ART = "art"
+    VELOCITY = "velocity"
     SUPERMIMIC_WORLD_MODEL = "supermimic_world_model"
     SUPERMIMIC_ACTOR = "supermimic_actor"
     SUPERMIMIC_CRITIC = "supermimic_critic"
@@ -56,8 +55,9 @@ class BasePolicy(ABC):
         - iql_forward
         - predict_value_batch
         - prepare_dagger_sft_batch
+        - velocity_forward
         - prepare_for_inference
-        - prepare_nft_reference_model
+        - prepare_reference_model
 
     Per-env I/O for heterogeneous runs:
         Models that configure per-env I/O under ``model.envs.<name>`` register a
@@ -70,10 +70,24 @@ class BasePolicy(ABC):
     def forward(self, forward_type=ForwardType.DEFAULT, **kwargs):
         if forward_type == ForwardType.DEFAULT:
             return self.default_forward(**kwargs)
+        elif forward_type == ForwardType.VELOCITY:
+            return self.velocity_forward(**kwargs)
         elif forward_type == ForwardType.REFL:
             return self.refl_forward(**kwargs)
         else:
             raise NotImplementedError
+
+    def velocity_forward(
+        self,
+        forward_inputs: dict[str, Any],
+        velocity_inputs: dict[str, Any],
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Predict diffusion/flow velocity ``v_theta`` at explicit ``velocity_inputs``."""
+        del forward_inputs, velocity_inputs, kwargs
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not support velocity forward."
+        )
 
     def refl_forward(
         self,
@@ -124,8 +138,8 @@ class BasePolicy(ABC):
         """Prepare the policy instance on ``device`` before rollout inference."""
         del device
 
-    def prepare_nft_reference_model(self) -> None:
-        """Release state unused by NFT forward on a cached reference model."""
+    def prepare_reference_model(self) -> None:
+        """Release inference-only state on a cached frozen reference model."""
 
     @abstractmethod
     def default_forward(self, **kwargs): ...

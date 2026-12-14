@@ -23,6 +23,7 @@ from rlinf.config import validate_cfg
 from rlinf.runners.embodied_runner import EmbodiedRunner
 from rlinf.scheduler import Cluster
 from rlinf.utils.placement import EmbodiedComponentPlacement
+from rlinf.workers.actor.utils import get_actor_worker
 from rlinf.workers.env.env_worker import EnvWorker
 from rlinf.workers.reward import EmbodiedAPIRewardWorker, EmbodiedRewardWorker
 from rlinf.workers.rollout.utils import (
@@ -49,101 +50,7 @@ def main(cfg) -> None:
 
     # Create actor worker group
     actor_placement = component_placement.get_strategy("actor")
-    use_training_pipeline = bool(cfg.runner.get("use_training_pipeline", False))
-
-    if cfg.algorithm.loss_type == "embodied_sac":
-        if use_training_pipeline:
-            raise ValueError(
-                "runner.use_training_pipeline=True is not supported for embodied_sac."
-            )
-        from rlinf.workers.actor.fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
-
-        actor_worker_cls = EmbodiedSACFSDPPolicy
-    elif cfg.algorithm.loss_type == "rlt_ac":
-        if use_training_pipeline:
-            raise ValueError(
-                "runner.use_training_pipeline=True is not supported for rlt_ac."
-            )
-        from rlinf.workers.actor.fsdp_rlt_ac_policy_worker import RLTACFSDPPolicy
-
-        actor_worker_cls = RLTACFSDPPolicy
-    elif cfg.algorithm.loss_type == "rlt_td3":
-        if use_training_pipeline:
-            raise ValueError(
-                "runner.use_training_pipeline=True is not supported for rlt_td3."
-            )
-        from rlinf.workers.actor.fsdp_rlt_td3_policy_worker import RLTTD3FSDPPolicy
-
-        actor_worker_cls = RLTTD3FSDPPolicy
-    elif cfg.algorithm.loss_type == "prefix_off_policy":
-        if use_training_pipeline:
-            raise ValueError(
-                "runner.use_training_pipeline=True is not supported for "
-                "prefix_off_policy."
-            )
-        from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
-            PrefixOffPolicyFSDPPolicy,
-        )
-
-        actor_worker_cls = PrefixOffPolicyFSDPPolicy
-    elif cfg.algorithm.loss_type == "embodied_dagger":
-        if use_training_pipeline:
-            raise ValueError(
-                "runner.use_training_pipeline=True is not supported for embodied_dagger."
-            )
-        from rlinf.workers.actor.fsdp_dagger_policy_worker import (
-            EmbodiedDAGGERFSDPPolicy,
-        )
-
-        actor_worker_cls = EmbodiedDAGGERFSDPPolicy
-    elif cfg.algorithm.loss_type == "embodied_nft":
-        if use_training_pipeline:
-            raise ValueError(
-                "runner.use_training_pipeline=True is not supported for embodied_nft."
-            )
-        from rlinf.workers.actor.fsdp_nft_policy_worker import EmbodiedNFTFSDPPolicy
-
-        actor_worker_cls = EmbodiedNFTFSDPPolicy
-    elif cfg.algorithm.loss_type == "supermimic":
-        if use_training_pipeline:
-            raise ValueError(
-                "runner.use_training_pipeline=True is not supported for supermimic."
-            )
-        from rlinf.workers.actor.fsdp_supermimic_policy_worker import (
-            EmbodiedSuperMimicFSDPPolicy,
-        )
-
-        actor_worker_cls = EmbodiedSuperMimicFSDPPolicy
-    elif cfg.algorithm.loss_type == "embodied_refl":
-        if use_training_pipeline:
-            raise ValueError(
-                "runner.use_training_pipeline=True is not supported for embodied_refl."
-            )
-        from rlinf.workers.actor.fsdp_refl_policy_worker import (
-            EmbodiedReFLFSDPPolicy,
-        )
-
-        actor_worker_cls = EmbodiedReFLFSDPPolicy
-    elif cfg.algorithm.loss_type == "embodied_art":
-        if use_training_pipeline:
-            raise ValueError(
-                "runner.use_training_pipeline=True is not supported for embodied_art."
-            )
-        from rlinf.workers.actor.fsdp_art_policy_worker import EmbodiedARTFSDPPolicy
-
-        actor_worker_cls = EmbodiedARTFSDPPolicy
-    else:
-        if use_training_pipeline:
-            from rlinf.workers.actor.fsdp_actor_worker_pipeline import (
-                PipelineEmbodiedFSDPActor,
-            )
-
-            actor_worker_cls = PipelineEmbodiedFSDPActor
-        else:
-            from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
-
-            actor_worker_cls = EmbodiedFSDPActor
-
+    actor_worker_cls = get_actor_worker(cfg)
     actor_group = actor_worker_cls.create_group(cfg).launch(
         cluster, name=cfg.actor.group_name, placement_strategy=actor_placement
     )

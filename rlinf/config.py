@@ -2342,11 +2342,12 @@ def validate_embodied_cfg(cfg):
         assert not algorithm_cfg.get("filter_rewards", False), (
             "DiffusionART requires algorithm.filter_rewards=False; got True."
         )
-        assert model_type in DIFFUSION_MODELS or model_type == SupportedModel.OPENPI, (
-            "algorithm.loss_type='embodied_art' requires SD3, Wan, or OpenPi."
-        )
-        action_art = model_type == SupportedModel.OPENPI
+        action_art = model_type not in DIFFUSION_MODELS
         if action_art:
+            assert model_type == SupportedModel.OPENPI, (
+                "algorithm.loss_type='embodied_art' requires SD3, Wan, or OpenPi, "
+                f"got model_type={model_type.value!r}."
+            )
             validate_openpi_art_cfg(cfg)
         assert cfg.actor.training_backend == "fsdp", (
             "algorithm.loss_type='embodied_art' currently requires actor.training_backend='fsdp'."
@@ -2743,10 +2744,15 @@ def validate_openpi_art_cfg(cfg: DictConfig) -> None:
     assert not cfg.actor.get("enable_sft_co_train", False), (
         "OpenPi ART currently requires actor.enable_sft_co_train=False."
     )
+    assert cfg.actor.get("seed", None) is not None, (
+        "OpenPi ART requires actor.seed to be set."
+    )
     # Training starts from aligned reset groups; only cluster needs state features.
     with open_dict(cfg):
         train.art_grouping = grouping
         train.art_grouped_reset = True
+        if options.get("seed", None) is None:
+            options.seed = int(cfg.actor.seed)
 
 
 def validate_offline_cfg(cfg: DictConfig) -> DictConfig:

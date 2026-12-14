@@ -4847,9 +4847,9 @@ def test_cosmos3_flow_sde_transition_and_action_model_cpu_paths(monkeypatch):
     assert replay["forward_inputs"]["nft_joint_x0"].shape == (2, 28)
 
     nft_out = policy(
-        forward_type=ForwardType.NFT,
+        forward_type=ForwardType.VELOCITY,
         forward_inputs=replay["forward_inputs"],
-        nft_inputs={
+        velocity_inputs={
             "x_t": torch.zeros(2, 2, 10),
             "timesteps": torch.tensor([0.5, 0.5]),
         },

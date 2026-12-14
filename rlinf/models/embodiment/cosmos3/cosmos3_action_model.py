@@ -163,28 +163,28 @@ class Cosmos3ActionModel(Cosmos3Policy, nn.Module, BasePolicy):
     def forward(
         self, forward_type: ForwardType = ForwardType.DEFAULT, **kwargs
     ) -> dict[str, torch.Tensor]:
-        """Use SFT by default, or dispatch to the NFT training forward."""
+        """Use SFT by default, or dispatch to velocity prediction."""
         if forward_type in (ForwardType.DEFAULT, ForwardType.SFT):
             return self.default_forward(**kwargs)
-        if forward_type == ForwardType.NFT:
-            return self.nft_forward(**kwargs)
+        if forward_type == ForwardType.VELOCITY:
+            return self.velocity_forward(**kwargs)
         raise NotImplementedError(
-            f"Cosmos3 supports DEFAULT (SFT), SFT or NFT, got {forward_type}"
+            f"Cosmos3 supports DEFAULT (SFT), SFT or VELOCITY, got {forward_type}"
         )
 
-    def nft_forward(
+    def velocity_forward(
         self,
         forward_inputs: dict[str, torch.Tensor],
-        nft_inputs: dict[str, torch.Tensor],
+        velocity_inputs: dict[str, torch.Tensor],
         **kwargs,
     ) -> dict[str, torch.Tensor]:
         """Predict raw action velocities on a resampled joint flow state.
 
         The visual endpoint and noise are shared by the frozen reference and
-        training forwards. Only unpadded action dimensions contribute to NFT.
+        training forwards. Only unpadded action dimensions contribute to loss.
         """
-        actions = nft_inputs["x_t"].float()
-        sigmas = nft_inputs["timesteps"].float().reshape(-1, 1)
+        actions = velocity_inputs["x_t"].float()
+        sigmas = velocity_inputs["timesteps"].float().reshape(-1, 1)
         n, horizon, raw_dim = actions.shape
         self._set_device(actions.device)
         self._ensure_vision_device_patch()

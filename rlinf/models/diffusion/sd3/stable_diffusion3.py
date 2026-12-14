@@ -103,23 +103,21 @@ class StableDiffusion3(torch.nn.Module, BasePolicy):
     def to(self, device):
         module = super().to(device)
         device = torch.device(device)
-        if device.type == "cpu" and not getattr(self, "_nft_reference_only", False):
+        if device.type == "cpu" and not getattr(self, "_reference_only", False):
             move_auxiliary_modules(self.pipeline, device=device)
         return module
 
-    def prepare_nft_reference_model(self) -> None:
-        """Release pipeline modules that NFT reference forward does not use."""
-        self._nft_reference_only = True
+    def prepare_reference_model(self) -> None:
+        """Release pipeline modules that reference velocity forward does not use."""
+        self._reference_only = True
         for name in ("vae", "text_encoder", "text_encoder_2", "text_encoder_3"):
             setattr(self.pipeline, name, None)
 
     def forward(self, forward_type=ForwardType.DEFAULT, **kwargs):
         if forward_type == ForwardType.DEFAULT:
             return self.default_forward(**kwargs)
-        if forward_type == ForwardType.NFT:
-            return self.nft_forward(**kwargs)
-        if forward_type == ForwardType.ART:
-            return self.art_forward(**kwargs)
+        if forward_type == ForwardType.VELOCITY:
+            return self.velocity_forward(**kwargs)
         if forward_type == ForwardType.REFL:
             return self.refl_forward(**kwargs)
         if forward_type == ForwardType.SFT:
@@ -184,35 +182,17 @@ class StableDiffusion3(torch.nn.Module, BasePolicy):
 
         return {"logprobs": torch.stack(logprobs, dim=1), "values": None}
 
-    def nft_forward(
+    def velocity_forward(
         self,
         forward_inputs: dict[str, torch.Tensor],
-        nft_inputs: dict[str, torch.Tensor],
-        **kwargs,
-    ) -> dict[str, Any]:
-        """Predict velocities at NFT's explicit noisy states."""
-        return self._velocity_forward(forward_inputs, nft_inputs, **kwargs)
-
-    def art_forward(
-        self,
-        forward_inputs: dict[str, torch.Tensor],
-        art_inputs: dict[str, torch.Tensor],
-        **kwargs,
-    ) -> dict[str, Any]:
-        """Predict velocities at ART's cached reverse-rollout states."""
-        return self._velocity_forward(forward_inputs, art_inputs, **kwargs)
-
-    def _velocity_forward(
-        self,
-        forward_inputs: dict[str, torch.Tensor],
-        state_inputs: dict[str, torch.Tensor],
+        velocity_inputs: dict[str, torch.Tensor],
         **kwargs,
     ) -> dict[str, Any]:
         """Predict velocity for explicitly provided noisy latents."""
         device = next(self.transformer.parameters()).device
         model_dtype = next(self.transformer.parameters()).dtype
-        x_t = state_inputs["x_t"].to(device)
-        timesteps = state_inputs["timesteps"].to(device)
+        x_t = velocity_inputs["x_t"].to(device)
+        timesteps = velocity_inputs["timesteps"].to(device)
 
         prompt_embeds = forward_inputs["prompt_embeds"].to(device)
         pooled_prompt_embeds = forward_inputs["pooled_prompt_embeds"].to(device)

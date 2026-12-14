@@ -727,6 +727,15 @@ class MultiStepRolloutWorker(Worker):
                     result["forward_inputs"]["model_action"] = expert_target
                 expert_label_flag = True
 
+        # Forward simulator-supplied training metadata (e.g. state-clustering
+        # features) into trajectory forward_inputs for the actor update.
+        if (
+            mode == "train"
+            and "policy_inputs" in env_obs
+            and "forward_inputs" in result
+        ):
+            result["forward_inputs"].update(env_obs["policy_inputs"])
+
         if isinstance(actions, np.ndarray):
             actions = torch.from_numpy(actions)
 
