@@ -2550,10 +2550,11 @@ class TestSchedulerRuntimeVerification:
                     else:
                         res = w.wait()
                         assert res[1] == idx
-                assert (
-                    AsyncChannelWork.last_future_per_key.get(f"{self.ch_name}:k0")
-                    is None
-                )
+                with AsyncChannelWork.lock:
+                    assert (
+                        AsyncChannelWork.last_future_per_key.get(f"{self.ch_name}:k0")
+                        is None
+                    )
                 self._sync()
 
             @rule()
@@ -2575,10 +2576,11 @@ class TestSchedulerRuntimeVerification:
                     else:
                         res = w.wait()
                         assert res[1] == idx
-                assert (
-                    AsyncChannelWork.last_future_per_key.get(f"{self.ch_name}:k0")
-                    is None
-                )
+                with AsyncChannelWork.lock:
+                    assert (
+                        AsyncChannelWork.last_future_per_key.get(f"{self.ch_name}:k0")
+                        is None
+                    )
                 if not self.closed:
                     self.ch.close()
                 self._sync()
@@ -6119,6 +6121,185 @@ class TestSchedulerRuntimeVerification:
             assert wg.get_rank_and_world_size().wait() == [(2, 1)]
         finally:
             wg.shutdown()
+
+    def test_live_f1_f2_f3_f4_recovery_scaling_multi_raise_prune_and_channel_settle(
+        self, cluster, tmp_path
+    ):
+        """Regression tests for post-registration scale_down, multi-death RAISE, PRUNE with dead sibling, and channel settle cleanup."""
+        import concurrent.futures
+        import uuid
+
+        from rlinf.scheduler import ErrorPolicy, WorkerGroupFuncExecutionError
+        from rlinf.scheduler.collective.async_work import AsyncChannelWork
+        from rlinf.scheduler.manager import WorkerManager
+
+        tag = uuid.uuid4().hex[:8]
+
+        # F1: scale_down after replacement registration but before replay must include replacement in world_size.
+        marker = str(tmp_path / f"f1_marker_{tag}")
+        wg1 = _DelayedRecoveryProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0, 0]),
+            name=f"f1_reg_sd_{tag}",
+            max_restarts=2,
+            max_func_retries=2,
+            failover=False,
+        )
+        entered_replay_pause = threading.Event()
+        release_replay_pause = threading.Event()
+        orig_clear_pending = wg1._clear_pending_recovery_ranks
+
+        def _paused_clear_pending(ranks):
+            orig_clear_pending(ranks)
+            if 0 in ranks:
+                entered_replay_pause.set()
+                release_replay_pause.wait(timeout=15.0)
+
+        wg1._clear_pending_recovery_ranks = _paused_clear_pending
+        try:
+            call = wg1.crash_if_first(marker)
+            assert entered_replay_pause.wait(timeout=15.0)
+            wg1.scale_down([1], force=False)
+            release_replay_pause.set()
+            call.wait()
+            assert sorted(wg1.get_rank_and_world_size().wait()) == [(0, 2), (2, 2)]
+        finally:
+            release_replay_pause.set()
+            wg1.shutdown()
+
+        # F2: multiple actor deaths in a single RAISE call must clear auto_recovery on every dead actor.
+        wg2_name = f"f2_multi_raise_{tag}"
+        wg2 = _DelayedRecoveryProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0, 0]),
+            name=wg2_name,
+            max_restarts=2,
+            max_func_retries=2,
+            failover=False,
+        )
+        try:
+            with pytest.raises(WorkerGroupFuncExecutionError):
+                wg2.execute_on(0, 1).on_error(ErrorPolicy.RAISE).crash_now().wait()
+
+            wm = WorkerManager.get_proxy()
+            deadline = time.monotonic() + 5.0
+            states = []
+            while time.monotonic() < deadline:
+                states = [
+                    (
+                        (info := wm.get_worker_info(WorkerAddress(wg2_name, r))).alive,
+                        info.auto_recovery,
+                    )
+                    for r in (0, 1)
+                ]
+                if states == [(False, False), (False, False)]:
+                    break
+                time.sleep(0.05)
+            assert states == [(False, False), (False, False)]
+
+            status, elapsed, exc_type, _ = (
+                wg2.execute_on(2)
+                .on_error(ErrorPolicy.RAISE)
+                .recv_obj_catch(wg2_name, 1)
+                .wait()[0]
+            )
+            assert status == "raised"
+            assert exc_type == "MCProcessGroupError"
+            assert elapsed < 5.0
+        finally:
+            wg2.shutdown()
+
+        # F3: PRUNE must still sync dead sibling left by earlier RAISE and refresh survivor world_size.
+        wg3 = _DelayedRecoveryProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0, 0]),
+            name=f"f3_prune_dead_sib_{tag}",
+            max_restarts=1,
+            max_func_retries=1,
+            failover=False,
+        )
+        try:
+            with pytest.raises(WorkerGroupFuncExecutionError):
+                wg3.execute_on(1).on_error(ErrorPolicy.RAISE).crash_now().wait()
+            assert wg3.execute_on(0).on_error(ErrorPolicy.PRUNE).crash_now().wait() == [
+                None
+            ]
+            assert wg3.execute_on(2).get_rank_and_world_size().wait() == [(2, 1)]
+        finally:
+            wg3.shutdown()
+
+        # F4: AsyncChannelWork removes per-key chain entry before completing its future.
+        w = AsyncChannelWork.__new__(AsyncChannelWork)
+        w._ordered = True
+        w._channel_key = f"f4_settle_{tag}:k0"
+        w._work_id = f"w-f4-{tag}"
+        w._future = concurrent.futures.Future()
+        with AsyncChannelWork.lock:
+            AsyncChannelWork.last_future_per_key[w._channel_key] = w._future
+        seen_on_done: list[Any] = []
+        w._future.add_done_callback(
+            lambda _f: seen_on_done.append(
+                AsyncChannelWork.last_future_per_key.get(w._channel_key)
+            )
+        )
+        try:
+            w._settle_result("ok")
+            assert seen_on_done == [None]
+        finally:
+            with AsyncChannelWork.lock:
+                AsyncChannelWork.last_future_per_key.pop(w._channel_key, None)
+
+        # F1 rollback race: failed Phase-2 recovery launch must keep launched_ranks in
+        # _launching_ranks until rollback removes them under _membership_lock so concurrent
+        # scale_down/scale_up is never falsely rejected as stale.
+        rb_marker = str(tmp_path / f"f1_rb_m_{tag}")
+        rb_fail_flag = str(tmp_path / f"f1_rb_fail_{tag}")
+        wg_rb = _DelayedRecoveryProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0, 0]),
+            name=f"f1_rb_lock_{tag}",
+            max_restarts=1,
+            max_func_retries=1,
+            failover=False,
+        )
+        orig_wait_up = wg_rb._wait_for_worker_up
+        lock_held = threading.Event()
+        launch_failed = threading.Event()
+
+        def _failing_wait_up(*args, **kwargs):
+            if kwargs.get("expected_ranks") == [0] and os.path.exists(rb_fail_flag):
+                Path(rb_fail_flag).unlink(missing_ok=True)
+                lock_held.wait(timeout=10.0)
+                launch_failed.set()
+                raise RuntimeError("simulated Phase-2 launch failure")
+            return orig_wait_up(*args, **kwargs)
+
+        wg_rb._wait_for_worker_up = _failing_wait_up
+        try:
+            Path(rb_fail_flag).write_text("fail", encoding="utf-8")
+            rb_call = wg_rb.crash_if_first(rb_marker)
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if 0 in wg_rb._snapshot_launching_ranks():
+                    break
+                time.sleep(0.05)
+            else:
+                pytest.fail("Rank 0 never entered _launching_ranks")
+
+            with wg_rb._membership_lock:
+                lock_held.set()
+                assert launch_failed.wait(timeout=10.0)
+                time.sleep(0.2)
+                # While rollback waits for _membership_lock, owner membership check must pass.
+                wg_rb._assert_membership_current(allow_dead_local=True)
+
+            with pytest.raises(WorkerGroupFuncExecutionError):
+                rb_call.wait()
+            assert 0 not in wg_rb._snapshot_launching_ranks()
+            assert sorted(wg_rb.get_rank_and_world_size().wait()) == [(1, 2), (2, 2)]
+        finally:
+            lock_held.set()
+            wg_rb.shutdown()
 
 
 if __name__ == "__main__":

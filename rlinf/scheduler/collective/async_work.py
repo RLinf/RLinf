@@ -699,6 +699,7 @@ class AsyncChannelWork(AsyncWork):
 
     def _settle_result(self, result: Any, *, status: str = "ok") -> None:
         with AsyncChannelWork.lock:
+            self._cleanup_key_entry()
             if not self._future.done():
                 emit_scheduler_trace(
                     "ch_work_settle",
@@ -708,10 +709,10 @@ class AsyncChannelWork(AsyncWork):
                     status=status,
                 )
                 self._future.set_result(result)
-            self._cleanup_key_entry()
 
     def _settle_exception(self, exc: Exception) -> None:
         with AsyncChannelWork.lock:
+            self._cleanup_key_entry()
             if not self._future.done():
                 emit_scheduler_trace(
                     "ch_work_settle",
@@ -721,7 +722,6 @@ class AsyncChannelWork(AsyncWork):
                     status="failed",
                 )
                 self._future.set_exception(exc)
-            self._cleanup_key_entry()
 
     def _execute(self):
         with AsyncChannelWork.lock:
