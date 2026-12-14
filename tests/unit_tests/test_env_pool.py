@@ -4161,3 +4161,1529 @@ def test_typed_sandbox_blueprint_standalone_and_top_level_sandboxes_yaml(
         f"stdout={ext_proc.stdout}\nstderr={ext_proc.stderr}"
     )
     assert "EXT_SBX_OK" in ext_proc.stdout
+
+
+def test_envd_wakeup_and_vsock_proxy_handshake(tmp_path: Path):
+    """Compile rlinf-envd and verify OP_WAKEUP + Firecracker-style UDS vsock proxy."""
+    import contextlib
+
+    cargo = shutil.which("cargo")
+    if cargo is None:
+        pytest.skip("cargo not available")
+    repo_root = Path(__file__).resolve().parents[2]
+    cargo_toml = repo_root / "rlinf" / "envs" / "sandbox" / "envd" / "Cargo.toml"
+    target_dir = tmp_path / "cargo-target"
+    subprocess.run(
+        [
+            cargo,
+            "build",
+            "--manifest-path",
+            str(cargo_toml),
+            "--target-dir",
+            str(target_dir),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    envd_bin = target_dir / "debug" / "rlinf-envd"
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    uds_path = tmp_path / "envd.sock"
+    proxy_path = tmp_path / "vsock_proxy.sock"
+
+    proc = subprocess.Popen(
+        [str(envd_bin), "--uds", str(uds_path), "--workspace", str(ws_dir)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+    async def _run() -> None:
+        client = EnvdClient(uds_path)
+        assert await client.wait_ready(timeout_s=5.0)
+        # 1. Direct OP_WAKEUP verifies entropy mixing & returns guest pid.
+        wake = await client.wakeup(
+            unix_epoch_ms=0, entropy=b"rlinf-fresh-entropy-32bytes!!"
+        )
+        assert wake["pid"] == proc.pid
+        assert wake["entropy_mixed"] is True
+
+        # 2. Real UDS vsock proxy speaking Firecracker's `CONNECT <port>\n` -> `OK <host_port>\n`.
+        seen_ports: list[int] = []
+
+        async def _proxy_conn(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            try:
+                line = await reader.readline()
+                assert line.startswith(b"CONNECT ")
+                seen_ports.append(int(line.decode("ascii").split()[1]))
+                writer.write(b"OK 10001\n")
+                await writer.drain()
+                up_r, up_w = await asyncio.open_unix_connection(str(uds_path))
+
+                async def _pipe(src, dst) -> None:
+                    try:
+                        while chunk := await src.read(65536):
+                            dst.write(chunk)
+                            await dst.drain()
+                    finally:
+                        with contextlib.suppress(Exception):
+                            dst.write_eof()
+
+                await asyncio.gather(_pipe(reader, up_w), _pipe(up_r, writer))
+                up_w.close()
+                await up_w.wait_closed()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        proxy_srv = await asyncio.start_unix_server(_proxy_conn, path=str(proxy_path))
+        try:
+            vsock_client = EnvdClient(uds_path=proxy_path, vsock_port=52026)
+            assert await vsock_client.health() is True
+            res = await vsock_client.exec("echo via_vsock_proxy")
+            assert res.exit_code == 0
+            assert res.stdout.strip() == "via_vsock_proxy"
+            assert seen_ports == [52026, 52026]
+        finally:
+            proxy_srv.close()
+            await proxy_srv.wait_closed()
+            await client.shutdown()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def test_vm_sandboxes_snapshots_cow_disks_qmp_and_firecracker_uds(tmp_path: Path):
+    """Exercise typed L3 VM sandboxes, SnapshotStore, CID allocator, CoW disk, and real QMP/FC UDS."""
+    from rlinf.envs.sandbox import (
+        CrosvmSandbox,
+        FirecrackerSandbox,
+        QemuSandbox,
+        SnapshotRef,
+        SnapshotStore,
+        VMSandboxBase,
+        VsockCIDAllocator,
+    )
+
+    # 0. Typed VM blueprint serialization and registry config round-trip
+    for sb_type, expected_cls in (
+        ("crosvm", CrosvmSandbox),
+        ("qemu", QemuSandbox),
+        ("firecracker", FirecrackerSandbox),
+    ):
+        assert sb_type in SandboxRegistry.list_sandboxes()
+        bp = SandboxRegistry.from_config(
+            {
+                "type": sb_type,
+                "image": "/images/osworld.qcow2",
+                "kernel": "/images/vmlinux",
+                "cpu": 4,
+                "memory_mb": 4096,
+                "disk_mb": 8192,
+                "network": False,
+                "warm_size": 2,
+            }
+        )
+        assert isinstance(bp, expected_cls)
+        cloned = bp.clone()
+        assert cloned.to_config() == bp.to_config()
+        assert cloned.image == "/images/osworld.qcow2"
+        assert cloned.kernel == "/images/vmlinux"
+        assert cloned.warm_size == 2
+
+    # 1. CID allocator uniqueness & reuse
+    alloc = VsockCIDAllocator(start_cid=100, max_cid=102)
+    c1, c2, c3 = alloc.allocate(), alloc.allocate(), alloc.allocate()
+    assert {c1, c2, c3} == {100, 101, 102}
+    with pytest.raises(RuntimeError, match="Exhausted"):
+        alloc.allocate()
+    alloc.release(c2)
+    assert alloc.allocate() == c2
+
+    # 2. CoW disk creation & SnapshotStore persistence
+    base_img = tmp_path / "base.img"
+    base_img.write_bytes(b"golden-disk-bytes" * 64)
+    overlay = VMSandboxBase.create_cow_disk(base_img, tmp_path / "overlay.img")
+    assert overlay.read_bytes() == base_img.read_bytes()
+
+    store = SnapshotStore(tmp_path / "rlinf")
+    snap_dir = store.snapshot_dir("osworld", "gold-v1")
+    saved = store.save(
+        SnapshotRef(
+            snapshot_id="gold-v1",
+            env_name="osworld",
+            sandbox="firecracker",
+            directory=snap_dir,
+            mem_path=snap_dir / "mem.bin",
+            state_path=snap_dir / "vmstate.bin",
+            disk_path=overlay,
+            created_at=1234.5,
+        )
+    )
+    assert store.get("osworld", "gold-v1") == saved
+    assert [s.snapshot_id for s in store.list("osworld")] == ["gold-v1"]
+    assert store.remove("osworld", "gold-v1") is True
+    assert store.get("osworld", "gold-v1") is None
+
+    # 3. Deterministic command / API builders
+    crosvm_cmd = CrosvmSandbox.build_launch_command(
+        crosvm_bin="/usr/bin/crosvm",
+        control_sock=tmp_path / "c.sock",
+        cid=15,
+        cpus=2,
+        memory_mb=2048,
+        disk_path=overlay,
+        restore_snapshot=snap_dir,
+    )
+    assert "--cid" in crosvm_cmd and "15" in crosvm_cmd
+    assert "--restore" in crosvm_cmd
+
+    qemu_cmd = QemuSandbox.build_launch_command(
+        qemu_bin="/usr/bin/qemu-system-x86_64",
+        qmp_sock=tmp_path / "qmp.sock",
+        cid=16,
+        cpus=2,
+        memory_mb=4096,
+        disk_path=overlay,
+        enable_kvm=True,
+        network=False,
+    )
+    assert "-enable-kvm" in qemu_cmd
+    assert "vhost-vsock-pci,guest-cid=16" in qemu_cmd
+    assert "-nic" in qemu_cmd
+
+    fc_boot = FirecrackerSandbox.build_boot_requests(
+        cpus=2,
+        memory_mb=1024,
+        kernel_path=tmp_path / "vmlinux",
+        disk_path=overlay,
+        vsock_uds=tmp_path / "vsock.sock",
+        cid=17,
+    )
+    assert [p for _, p, _ in fc_boot] == [
+        "/machine-config",
+        "/boot-source",
+        "/drives/rootfs",
+        "/vsock",
+        "/actions",
+    ]
+    fc_restore = FirecrackerSandbox.build_restore_requests(
+        state_path=snap_dir / "vmstate.bin",
+        mem_path=snap_dir / "mem.bin",
+    )
+    assert fc_restore[0][1] == "/snapshot/load"
+    assert fc_restore[0][2]["enable_diff_snapshots"] is True
+
+    # 4. Real Unix-socket QMP & Firecracker HTTP control-plane verification
+    async def _run_control_planes() -> None:
+        qmp_sock = tmp_path / "live_qmp.sock"
+        qmp_ops: list[str] = []
+
+        async def _qmp_handler(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            writer.write(b'{"QMP": {"version": {"qemu": {"major": 8}}}}\n')
+            await writer.drain()
+            while raw := await reader.readline():
+                msg = json.loads(raw.decode("utf-8"))
+                qmp_ops.append(msg["execute"])
+                if msg["execute"] == "query-migrate":
+                    writer.write(b'{"return": {"status": "completed"}}\n')
+                else:
+                    writer.write(b'{"return": {}}\n')
+                await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        qmp_srv = await asyncio.start_unix_server(_qmp_handler, path=str(qmp_sock))
+        try:
+            q_sb = QemuSandbox()
+            q_sb._attach_running_vm(
+                instance_id="q1",
+                workdir=tmp_path,
+                process=None,
+                control_sock=qmp_sock,
+                envd_client=EnvdClient(uds_path=tmp_path / "unused.sock"),
+                cid=16,
+                overlay_disk=overlay,
+                owns_workdir=False,
+            )
+            await q_sb.pause()
+            await q_sb.resume()
+            ref = await q_sb.snapshot(store, env_name="osworld", snapshot_id="q-snap")
+            assert ref.snapshot_id == "q-snap"
+            assert ref.sandbox == "qemu"
+            assert "stop" in qmp_ops and "cont" in qmp_ops and "migrate" in qmp_ops
+            await q_sb.close()
+        finally:
+            qmp_srv.close()
+            await qmp_srv.wait_closed()
+
+        fc_sock = tmp_path / "live_fc.sock"
+        fc_calls: list[tuple[str, str]] = []
+
+        async def _fc_handler(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            req = await reader.read(65536)
+            first = req.split(b"\r\n", 1)[0].decode("ascii")
+            method, path, _ = first.split()
+            fc_calls.append((method, path))
+            writer.write(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        fc_srv = await asyncio.start_unix_server(_fc_handler, path=str(fc_sock))
+        try:
+            fc_sb = FirecrackerSandbox()
+            fc_sb._attach_running_vm(
+                instance_id="fc1",
+                workdir=tmp_path,
+                process=None,
+                control_sock=fc_sock,
+                envd_client=EnvdClient(uds_path=tmp_path / "unused.sock"),
+                cid=17,
+                overlay_disk=overlay,
+                owns_workdir=False,
+            )
+            ref_fc = await fc_sb.snapshot(
+                store, env_name="osworld", snapshot_id="fc-snap"
+            )
+            assert ref_fc.sandbox == "firecracker"
+            assert ("PATCH", "/vm") in fc_calls
+            assert ("PUT", "/snapshot/create") in fc_calls
+            await fc_sb.close()
+        finally:
+            fc_srv.close()
+            await fc_srv.wait_closed()
+
+    asyncio.run(_run_control_planes())
+
+
+def test_rl_optimizations_prefetch_elastic_cancel_fault_and_microbatch(tmp_path: Path):
+    """Verify affinity prefetch, elastic scale_warm, cancel_group, EnvFault, and vector coalescing."""
+    from rlinf.envs import EnvFault, MultiEnvPool
+    from rlinf.scheduler import BinaryFrameCodec
+
+    # 1. Affinity prefetch, elastic scale_warm, group cancel (with fork), and EnvFault recovery
+    async def _run_session_opts() -> None:
+        async with EnvPool(
+            "python_sandbox",
+            num_envs=6,
+            sandbox=VenvSandbox(),
+            dir=tmp_path / "rlinf",
+            scratch_dir=tmp_path / "scratch",
+            warm_size=1,
+        ) as pool:
+            await pool.prefetch([{"repo": "repo-alpha"}, {"repo": "repo-beta"}])
+            assert pool.warm_count >= 3
+            assert pool.pool_stats()["task_warm_keys"] == 2
+
+            s_alpha = await pool.acquire(task={"repo": "repo-alpha"}, group_id="grp-1")
+            assert pool.pool_stats()["warm_hits"] >= 1
+
+            children = await s_alpha.fork(2)
+            assert all(c.group_id == "grp-1" for c in children)
+            assert pool.active_count == 3
+            cancelled = await pool.cancel_group("grp-1")
+            assert cancelled == 3
+            assert pool.active_count == 0
+
+            assert await pool.scale_warm(4) == 4
+            assert await pool.scale_warm(1) == 1
+
+            fault_sess = await pool.acquire(task={"repo": "fault-case"})
+            assert fault_sess.instance is not None
+            assert fault_sess.instance.workdir is not None
+            shutil.rmtree(fault_sess.instance.workdir)
+            with pytest.raises(EnvFault) as exc_info:
+                await fault_sess.step({"cmd": "echo should_fail"})
+            assert exc_info.value.session_id == fault_sess.session_id
+            assert exc_info.value.sandbox == "venv"
+            assert fault_sess.faulted is True
+            await fault_sess.close()
+            assert pool.pool_stats()["fault_count"] == 1
+
+            deadline = time.monotonic() + 5.0
+            while pool.warm_count < 1 and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            assert pool.warm_count >= 1
+
+    asyncio.run(_run_session_opts())
+
+    # 2. Vector-lane micro-batch coalescing (4 concurrent async lane steps -> 1 vec step)
+    step_calls = {"count": 0}
+
+    class _CountingVecEnv:
+        def __init__(self, num_envs: int):
+            self.num_envs = num_envs
+
+        def reset(self, seed=None):
+            del seed
+            return {"obs": torch.zeros((self.num_envs, 3), dtype=torch.float32)}
+
+        def step(self, actions):
+            step_calls["count"] += 1
+            return (
+                {"obs": actions * 2.0},
+                actions.sum(dim=-1),
+                torch.zeros(self.num_envs, dtype=torch.bool),
+                torch.zeros(self.num_envs, dtype=torch.bool),
+                [{"lane": i} for i in range(self.num_envs)],
+            )
+
+    EnvRegistry.register(
+        "unit_coalesce_vec",
+        loader=_CountingVecEnv,
+        mode="vector",
+        sandbox="venv",
+        force=True,
+    )
+
+    async def _run_coalesce() -> None:
+        async with EnvPool(
+            "unit_coalesce_vec", num_envs=4, coalesce_window_ms=50.0
+        ) as vpool:
+            lanes = [await vpool.acquire() for _ in range(4)]
+            try:
+                results = await asyncio.gather(
+                    *(lanes[i].step(torch.full((3,), float(i + 1))) for i in range(4))
+                )
+                assert step_calls["count"] == 1
+                for i, r in enumerate(results):
+                    assert torch.equal(
+                        r.observation["obs"], torch.full((3,), float(2 * (i + 1)))
+                    )
+                    assert r.reward == pytest.approx(float(3 * (i + 1)))
+                    assert r.info == {"lane": i}
+            finally:
+                for lane in lanes:
+                    await lane.close()
+
+    try:
+        asyncio.run(_run_coalesce())
+    finally:
+        EnvRegistry.unregister("unit_coalesce_vec")
+
+    # 3. Heterogeneous MultiEnvPool + single EnvServer from top-level sandboxes: + env.train.envs YAML
+    multi_yaml = tmp_path / "multi.yaml"
+    multi_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "sandboxes": {
+                    "py": {"type": "venv"},
+                },
+                "env": {
+                    "dir": str(tmp_path / "rlinf"),
+                    "scratch_dir": str(tmp_path / "scratch"),
+                    "endpoint": "http://127.0.0.1:0",
+                    "train": {
+                        "envs": {
+                            "code": {
+                                "env_type": "python_sandbox",
+                                "sandbox": "py",
+                                "total_num_envs": 2,
+                                "warm_size": 1,
+                            },
+                            "shell": {
+                                "env_type": "python_sandbox",
+                                "sandbox": "py",
+                                "total_num_envs": 2,
+                                "warm_size": 1,
+                            },
+                        }
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    async def _run_multi() -> None:
+        srv = EnvServer.from_yaml(multi_yaml, host="127.0.0.1", port=0)
+        assert isinstance(srv.pool, MultiEnvPool)
+        codec = BinaryFrameCodec()
+        codec.register_dataclass(StepResult)
+        async with srv:
+            async with HTTPClient(srv.url, codec=codec) as cli:
+                health = await cli.get_json("/health")
+                assert health["mode"] == "multi"
+                assert set(health["sub_pools"]) == {"code", "shell"}
+                stats = await cli.get_json("/stats")
+                assert set(stats["sub_pools"]) == {"code", "shell"}
+                l1 = await cli.post_json(
+                    "/acquire",
+                    {"client_id": "c1", "pool": "code", "group_id": "g-multi"},
+                )
+                l2 = await cli.post_json(
+                    "/acquire",
+                    {"client_id": "c1", "pool": "shell", "group_id": "g-multi"},
+                )
+                r1 = await cli.post_frame(
+                    "/step",
+                    {
+                        "client_id": "c1",
+                        "lease_id": l1["lease_id"],
+                        "action": {"cmd": "echo from_code"},
+                    },
+                )
+                r2 = await cli.post_frame(
+                    "/step",
+                    {
+                        "client_id": "c1",
+                        "lease_id": l2["lease_id"],
+                        "action": {"cmd": "echo from_shell"},
+                    },
+                )
+                assert r1.observation["stdout"].strip() == "from_code"
+                assert r2.observation["stdout"].strip() == "from_shell"
+                # Another client cannot cancel c1's group leases.
+                other_cancel = await cli.post_json(
+                    "/cancel_group", {"client_id": "c2", "group_id": "g-multi"}
+                )
+                assert other_cancel["cancelled"] == 0
+                cancel_resp = await cli.post_json(
+                    "/cancel_group", {"client_id": "c1", "group_id": "g-multi"}
+                )
+                assert cancel_resp["cancelled"] == 2
+
+    asyncio.run(_run_multi())
+
+
+def test_envhub_adapter_l4_remote_cloud_k8s_adb_and_embodied_catalog(
+    tmp_path: Path, monkeypatch
+):
+    """Exercise EnvHub loader, live L4 Remote/Cloud sandboxes, K8s/ADB builders, and full catalog."""
+    from rlinf.envs import BuiltinManifestCatalog, EnvHubAdapter, SupportedEnvType
+    from rlinf.envs.sandbox import (
+        AdbSandbox,
+        CloudSandbox,
+        K8sSandbox,
+        RemoteSandbox,
+    )
+
+    # 1. Every SupportedEnvType has a declarative built-in embodied manifest.
+    for member in SupportedEnvType:
+        assert member.value in BuiltinManifestCatalog.EMBODIED, (
+            f"Missing built-in manifest for SupportedEnvType.{member.name}"
+        )
+        m = EnvRegistry.get(member.value)
+        assert m.mode == "vector"
+        assert m.sandbox == "venv"
+
+    # 2. LeRobot EnvHub adapter: parse URI, pyproject.toml, load make_env(), run in EnvPool.
+    assert EnvHubAdapter.parse_uri("envhub://lerobot/pusht_env@v1.0") == (
+        "lerobot/pusht_env",
+        "v1.0",
+    )
+    hub_dir = tmp_path / "demo_envhub"
+    hub_dir.mkdir()
+    (hub_dir / "pyproject.toml").write_text(
+        '[project]\nname = "demo-pusht"\ndependencies = ["numpy>=1.24"]\n'
+        'requires-python = ">=3.10"\n[tool.rlinf]\nverify_import = "json"\n',
+        encoding="utf-8",
+    )
+    (hub_dir / "env.py").write_text(
+        "import torch\n"
+        "class _HubVec:\n"
+        "    def __init__(self, n_envs=1, scale=1.0):\n"
+        "        self.n_envs = n_envs\n"
+        "        self.scale = scale\n"
+        "    def reset(self, seed=None):\n"
+        "        return {'obs': torch.zeros((self.n_envs, 2))}\n"
+        "    def step(self, actions):\n"
+        "        return {'obs': actions * self.scale}, torch.ones(self.n_envs), "
+        "torch.zeros(self.n_envs, dtype=torch.bool), torch.zeros(self.n_envs, dtype=torch.bool), {}\n"
+        "def make_env(n_envs=1, **kwargs):\n"
+        "    return _HubVec(n_envs=n_envs, **kwargs)\n",
+        encoding="utf-8",
+    )
+    parsed_hub = EnvHubAdapter.parse_pyproject(hub_dir)
+    assert parsed_hub.name == "demo-pusht"
+    assert parsed_hub.deps == ("numpy>=1.24",)
+    assert parsed_hub.verify_import == "json"
+
+    adapter = EnvHubAdapter(hub_dir)
+    EnvRegistry.register(
+        adapter.to_manifest(name_override="unit_envhub_pusht"), force=True
+    )
+    try:
+
+        async def _run_hub() -> None:
+            async with EnvPool(
+                "unit_envhub_pusht", num_envs=3, env_cfg={"scale": 5.0}
+            ) as pool:
+                obs = await pool.reset()
+                assert obs["obs"].shape == (3, 2)
+                step_obs, rew, *_ = await pool.step(torch.ones((3, 2)))
+                assert torch.equal(step_obs["obs"], torch.full((3, 2), 5.0))
+                assert torch.equal(rew, torch.ones(3))
+
+        asyncio.run(_run_hub())
+    finally:
+        EnvRegistry.unregister("unit_envhub_pusht")
+
+    plan = EnvInstaller(env_dir=tmp_path / "rlinf").resolve_plan(
+        "envhub://lerobot/pusht_env",
+        cache_dir=tmp_path / "shared-cache",
+        dry_run=True,
+    )
+    assert plan.manifest.name == "lerobot_pusht_env"
+    assert plan.cache_dir == (tmp_path / "shared-cache").resolve()
+
+    # 3. Live L4 RemoteSandbox (standalone + manifest) and CloudSandbox over HTTPServer
+    async def _run_remote_and_cloud() -> None:
+        backing_pool = EnvPool(
+            "python_sandbox",
+            num_envs=2,
+            sandbox=VenvSandbox(),
+            dir=tmp_path / "rlinf",
+            scratch_dir=tmp_path / "scratch",
+        )
+        srv = EnvServer(backing_pool, host="127.0.0.1", port=0)
+        async with srv:
+            # Standalone async context manager on RemoteSandbox
+            async with RemoteSandbox(endpoint=srv.url) as rem_standalone:
+                assert await rem_standalone.health() is True
+                await rem_standalone.put_file("s.txt", b"standalone-l4")
+                assert await rem_standalone.get_file("s.txt") == b"standalone-l4"
+
+            # Manifest-driven start() + reset() + close()
+            manifest = EnvManifest(
+                name="python_sandbox",
+                mode="session",
+                sandbox="remote",
+                image=srv.url,
+            )
+            rem = RemoteSandbox()
+            await rem.start(manifest, LeaseSpec(lease_id="rem-1"))
+            try:
+                assert await rem.health() is True
+                await rem.put_file("msg.txt", b"hello-l4")
+                assert await rem.get_file("msg.txt") == b"hello-l4"
+                ex = await rem.exec("cat msg.txt")
+                assert ex.stdout == "hello-l4"
+                await rem.reset()
+            finally:
+                await rem.close()
+
+        # Live L4 CloudSandbox against a local HTTPServer gateway
+        cloud_srv = HTTPServer(host="127.0.0.1", port=0)
+        files: dict[str, str] = {}
+        killed: list[str] = []
+
+        async def _create_sb(request: web.Request):
+            body = await request.json()
+            assert body["provider"] == "custom"
+            return {"sandbox_id": "sb-42"}
+
+        async def _exec_sb(request: web.Request):
+            body = await request.json()
+            return {"exit_code": 0, "stdout": f"ran:{body['cmd']}", "stderr": ""}
+
+        async def _put_sb(request: web.Request):
+            body = await request.json()
+            files[body["path"]] = body["content_b64"]
+            return {"ok": True}
+
+        async def _get_sb(request: web.Request):
+            return {"content_b64": files[request.query["path"]]}
+
+        async def _health_sb(request: web.Request):
+            del request
+            return {"alive": True}
+
+        async def _kill_sb(request: web.Request):
+            killed.append(request.match_info["sid"])
+            return {"ok": True}
+
+        cloud_srv.add_json_route("POST", "/sandboxes", _create_sb)
+        cloud_srv.add_json_route("POST", "/sandboxes/{sid}/exec", _exec_sb)
+        cloud_srv.add_json_route("POST", "/sandboxes/{sid}/files", _put_sb)
+        cloud_srv.add_json_route("GET", "/sandboxes/{sid}/files", _get_sb)
+        cloud_srv.add_json_route("GET", "/sandboxes/{sid}/health", _health_sb)
+        cloud_srv.add_json_route("POST", "/sandboxes/{sid}/kill", _kill_sb)
+
+        async with cloud_srv:
+            monkeypatch.setenv("RLINF_CLOUD_SANDBOX_URL", cloud_srv.url)
+            assert CloudSandbox.probe().available is True
+            csb = CloudSandbox(image="py311")
+            await csb.start(
+                EnvManifest(name="cloud_demo", sandbox="cloud"),
+                LeaseSpec(lease_id="cl-1"),
+            )
+            try:
+                assert await csb.health() is True
+                await csb.put_file("x.bin", b"\x01\x02")
+                assert await csb.get_file("x.bin") == b"\x01\x02"
+                ex = await csb.exec("echo hi")
+                assert ex.stdout == "ran:echo hi"
+            finally:
+                await csb.close()
+            assert killed == ["sb-42"]
+
+    asyncio.run(_run_remote_and_cloud())
+
+    # 4. K8s Pod manifest builder, typed blueprint config, & ADB device parser
+    k8s_bp = SandboxRegistry.from_config(
+        {
+            "type": "k8s",
+            "image": "python:3.11-slim",
+            "namespace": "rl-eval",
+            "runtime_class": "gvisor",
+            "cpu": 2.0,
+            "memory_mb": 2048,
+            "gpu": 1.0,
+        }
+    )
+    assert isinstance(k8s_bp, K8sSandbox)
+    assert k8s_bp.clone().to_config() == k8s_bp.to_config()
+
+    pod_spec = K8sSandbox.build_pod_manifest(
+        pod_name="rlinf-test-1",
+        namespace="rl-eval",
+        manifest=EnvManifest(
+            name="swe_bench",
+            sandbox="k8s",
+            image="python:3.11-slim",
+            resources=ResourceSpec(cpu=2.0, memory_mb=2048, gpu=1.0),
+        ),
+        lease=LeaseSpec(
+            lease_id="k8s-1",
+            resources=ResourceSpec(cpu=2.0, memory_mb=2048, gpu=1.0),
+        ),
+        runtime_class="gvisor",
+    )
+    assert pod_spec["spec"]["runtimeClassName"] == "gvisor"
+    assert (
+        pod_spec["spec"]["containers"][0]["resources"]["limits"]["nvidia.com/gpu"]
+        == "1"
+    )
+    assert pod_spec["spec"]["automountServiceAccountToken"] is False
+
+    adb_out = "List of devices attached\nemulator-5554\tdevice\nR58M123\toffline\n10.0.0.2:5555\tdevice\n"
+    assert AdbSandbox.parse_devices(adb_out) == ["emulator-5554", "10.0.0.2:5555"]
+    assert AdbSandbox.name == "adb"
+    adb_bp = SandboxRegistry.from_config({"type": "adb", "serial": "emulator-5554"})
+    assert isinstance(adb_bp, AdbSandbox)
+    assert adb_bp.clone().to_config() == {"type": "adb", "serial": "emulator-5554"}
+
+
+def test_lite_desktop_live_docker_and_redroid_command_builder(tmp_path: Path):
+    """Verify Redroid/LiteDesktop builders and run live lite_desktop Docker container when available."""
+    from rlinf.envs.sandbox import LiteDesktopSandbox, RedroidSandbox
+
+    redroid_bp = SandboxRegistry.from_config(
+        {"type": "redroid", "gpu_mode": "guest", "width": 720, "height": 1280}
+    )
+    assert isinstance(redroid_bp, RedroidSandbox)
+    assert redroid_bp.clone().to_config() == redroid_bp.to_config()
+
+    redroid_cmd = RedroidSandbox.build_run_command(
+        cli="docker",
+        image="redroid/redroid:13.0.0-latest",
+        workdir=tmp_path,
+        manifest=EnvManifest(name="androidworld", sandbox="redroid", network=False),
+        lease=LeaseSpec(lease_id="rd-1"),
+    )
+    assert "--network" in redroid_cmd and "none" in redroid_cmd
+    assert any("redroid_gpu_mode=guest" in a for a in redroid_cmd)
+
+    docker_bin = shutil.which("docker")
+    cargo = shutil.which("cargo")
+    if docker_bin is None or cargo is None:
+        pytest.skip("docker or cargo unavailable")
+    if (
+        subprocess.run(
+            [docker_bin, "info"], capture_output=True, text=True, timeout=10
+        ).returncode
+        != 0
+    ):
+        pytest.skip("docker daemon unreachable")
+    imgs = subprocess.run(
+        [docker_bin, "images", "--format", "{{.Repository}}:{{.Tag}}"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    ).stdout.splitlines()
+    image = next(
+        (
+            img.strip()
+            for img in imgs
+            if ("ubuntu" in img or "cuda" in img) and "<none>" not in img
+        ),
+        None,
+    )
+    if image is None:
+        pytest.skip("No cached ubuntu/cuda Docker image available")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    cargo_toml = repo_root / "rlinf" / "envs" / "sandbox" / "envd" / "Cargo.toml"
+    target_dir = tmp_path / "cargo-target"
+    subprocess.run(
+        [
+            cargo,
+            "build",
+            "--manifest-path",
+            str(cargo_toml),
+            "--target-dir",
+            str(target_dir),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    envd_bin = target_dir / "debug" / "rlinf-envd"
+
+    before = set(
+        subprocess.run(
+            [docker_bin, "ps", "-aq"], capture_output=True, text=True, timeout=10
+        ).stdout.splitlines()
+    )
+
+    async def _run() -> None:
+        EnvRegistry.register(
+            "unit_live_lite_desktop",
+            mode="session",
+            sandbox="lite_desktop",
+            image=image,
+            network=False,
+            force=True,
+        )
+        try:
+            async with EnvPool(
+                "unit_live_lite_desktop",
+                num_envs=2,
+                sandbox=LiteDesktopSandbox(image=image, network=False),
+                dir=tmp_path / "rlinf",
+                scratch_dir=tmp_path / "scratch",
+                envd_binary=envd_bin,
+            ) as pool:
+                async with await pool.acquire() as sess:
+                    assert sess.sandbox_name == "lite_desktop"
+                    res = await sess.step({"cmd": "echo $DISPLAY"})
+                    assert res.observation["stdout"].strip() == ":99"
+        finally:
+            EnvRegistry.unregister("unit_live_lite_desktop")
+
+    asyncio.run(_run())
+    after = set(
+        subprocess.run(
+            [docker_bin, "ps", "-aq"], capture_output=True, text=True, timeout=10
+        ).stdout.splitlines()
+    )
+    assert after - before == set(), f"Leaked lite_desktop containers: {after - before}"
+
+
+def test_desktop_session_adapter_evaluate_over_env_server(tmp_path: Path):
+    """Verify native EnvPool/EnvServer acquire/reset/step/evaluate/close with screenshot obs."""
+    import io
+
+    from PIL import Image
+
+    from rlinf.envs import EvalResult
+
+    def _make_png(rgb: tuple[int, int, int]) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), color=rgb).save(buf, format="PNG")
+        return buf.getvalue()
+
+    class _DesktopTaskAdapter:
+        def __init__(self, instance, task):
+            self.instance = instance
+            self.task = task
+            self.actions_seen: list[str] = []
+
+        async def reset(self, task=None, seed=None):
+            del seed
+            if task is not None:
+                self.task = task
+            await self.instance.reset()
+            self.actions_seen.clear()
+            return StepResult(observation={"screenshot": _make_png((30, 30, 30))})
+
+        async def step(self, action):
+            acts = (
+                list(action.get("actions") or [])
+                if isinstance(action, dict)
+                else [str(action)]
+            )
+            self.actions_seen.extend(acts)
+            for act in acts:
+                if act.startswith("write:"):
+                    await self.instance.put_file("target.txt", act[6:].encode("utf-8"))
+            done = any(a == "DONE" for a in acts)
+            color = (0, 200, 0) if done else (80, 80, 200)
+            return StepResult(
+                observation={"screenshot": _make_png(color)},
+                reward=1.0 if done else 0.0,
+                done=done,
+                info={"num_actions": len(self.actions_seen)},
+            )
+
+        async def evaluate(self) -> EvalResult:
+            expected = (self.task.get("task_config") or {}).get("expected", "ok")
+            try:
+                actual = (await self.instance.get_file("target.txt")).decode("utf-8")
+            except Exception:
+                actual = ""
+            passed = actual == expected
+            return EvalResult(
+                score=1.0 if passed else 0.0,
+                passed=passed,
+                details={"actual": actual, "expected": expected},
+            )
+
+    EnvRegistry.register(
+        "unit_osworld_desktop",
+        loader=_DesktopTaskAdapter,
+        mode="session",
+        sandbox="venv",
+        force=True,
+    )
+
+    async def _run() -> None:
+        pool = EnvPool(
+            "unit_osworld_desktop",
+            num_envs=2,
+            sandbox=VenvSandbox(),
+            dir=tmp_path / "rlinf",
+            scratch_dir=tmp_path / "scratch",
+            warm_size=1,
+        )
+        srv = EnvServer(pool, host="127.0.0.1", port=0)
+        async with srv:
+            async with EnvPool(
+                "unit_osworld_desktop", num_envs=2, endpoint=srv.url
+            ) as remote:
+                async with await remote.acquire(
+                    task={"task_config": {"expected": "hello-osworld"}}
+                ) as sess:
+                    r0 = await sess.reset(
+                        task={"task_config": {"expected": "hello-osworld"}}
+                    )
+                    png0 = bytes(r0.observation["screenshot"])
+                    assert png0.startswith(b"\x89PNG\r\n\x1a\n")
+
+                    r1 = await sess.step(
+                        {"actions": ["write:hello-osworld", "DONE"], "pause": 0.0}
+                    )
+                    assert r1.done is True
+                    png1 = bytes(r1.observation["screenshot"])
+                    assert png1.startswith(b"\x89PNG\r\n\x1a\n")
+                    assert png1 != png0
+
+                    ev = await sess.evaluate()
+                    assert ev.score == 1.0
+                    assert ev.passed is True
+                    assert ev.details["actual"] == "hello-osworld"
+
+            assert pool.active_count == 0
+            assert pool.warm_count == 1
+
+        # Distributed Ray backend also wires EnvPoolWorker.evaluate_lease -> EvalResult.
+        from rlinf.scheduler import Cluster, NodePlacementStrategy
+
+        async with EnvPool(
+            "python_sandbox",
+            num_envs=1,
+            sandbox=VenvSandbox(),
+            dir=tmp_path / "ray_ev_dir",
+            scratch_dir=tmp_path / "ray_ev_scratch",
+            cluster=Cluster(num_nodes=1),
+            placement=NodePlacementStrategy([0]),
+            warm_size=0,
+        ) as ray_pool:
+            async with await ray_pool.acquire() as ray_sess:
+                ray_ev = await ray_sess.evaluate()
+                assert isinstance(ray_ev, EvalResult)
+                assert ray_ev.passed is False
+
+    try:
+        asyncio.run(_run())
+    finally:
+        EnvRegistry.unregister("unit_osworld_desktop")
+
+
+def test_review_regressions_vm_envd_remote_security_and_redroid(
+    tmp_path: Path, monkeypatch
+):
+    """Non-mock regressions for envd framing/vsock, keep-alive QMP/FC, Redroid, and L4 auth."""
+    import base64
+    import struct
+
+    from rlinf.envs.sandbox import (
+        AdbSandbox,
+        CloudSandbox,
+        FirecrackerSandbox,
+        K8sSandbox,
+        QemuSandbox,
+        RedroidSandbox,
+        RemoteSandbox,
+        SnapshotStore,
+        UDSHttpClient,
+    )
+
+    # 1. Redroid exec targets Android /system/bin/sh and /data/rlinf_workspace, and forwards env_vars.
+    rd = RedroidSandbox(env_vars={"REDROID_FLAG": "1"})
+    rd_cmd = RedroidSandbox.build_run_command(
+        cli="docker",
+        image=RedroidSandbox.DEFAULT_IMAGE,
+        workdir=tmp_path,
+        manifest=EnvManifest(
+            name="android_world", sandbox="redroid", env_vars={"MANIFEST_KEY": "m1"}
+        ),
+        lease=LeaseSpec(lease_id="rd-reg", env_vars={"LEASE_KEY": "l1"}),
+        container_name="rlinf-rd-reg",
+        sandbox_env=rd.env_vars,
+    )
+    assert "MANIFEST_KEY=m1" in rd_cmd
+    assert "REDROID_FLAG=1" in rd_cmd
+    assert "LEASE_KEY=l1" in rd_cmd
+    rd.instance_id = "rd-reg"
+    rd._cli = "docker"
+    rd.container_id = "rlinf-rd-reg"
+    rd.workdir = tmp_path
+    rd._owns_workdir = False
+    argv = rd._build_exec_argv("echo ok", cwd="sub", env={"FOO": "bar"})
+    assert "/system/bin/sh" in argv
+    assert "/data/rlinf_workspace/sub" in argv
+    assert "FOO=bar" in argv
+
+    # 1b. validate_env_sandbox_cfg validates all new L2/L3/L4 typed sandboxes and rejects invalid fields.
+    from omegaconf import OmegaConf
+
+    from rlinf.config import parse_sandboxes_cfg, validate_env_sandbox_cfg
+
+    valid_cfg = OmegaConf.create(
+        {
+            "sandboxes": {
+                "sb_crosvm": {"type": "crosvm", "cpu": 2, "memory_mb": 1024},
+                "sb_qemu": {"type": "qemu", "cpu": 2, "memory_mb": 2048},
+                "sb_fc": {"type": "firecracker", "cpu": 1, "memory_mb": 512},
+                "sb_desk": {
+                    "type": "lite_desktop",
+                    "display": ":99",
+                    "resolution": "1280x720x24",
+                },
+                "sb_rd": {"type": "redroid", "image": "redroid/redroid:13.0.0-latest"},
+                "sb_rem": {"type": "remote", "endpoint": "http://127.0.0.1:9090"},
+                "sb_k8s": {"type": "k8s", "namespace": "rlinf-ci"},
+                "sb_cloud": {"type": "cloud", "url": "https://api.e2b.dev"},
+                "sb_adb": {"type": "adb", "serial": "emulator-5554"},
+            },
+            "env": {"train": {"sandbox": "sb_desk"}},
+        }
+    )
+    validate_env_sandbox_cfg(valid_cfg)
+    parsed_sbs = parse_sandboxes_cfg(valid_cfg.sandboxes)
+    assert set(parsed_sbs) == {
+        "sb_crosvm",
+        "sb_qemu",
+        "sb_fc",
+        "sb_desk",
+        "sb_rd",
+        "sb_rem",
+        "sb_k8s",
+        "sb_cloud",
+        "sb_adb",
+    }
+    with pytest.raises(ValueError, match="Invalid fields"):
+        validate_env_sandbox_cfg(
+            OmegaConf.create({"sandboxes": {"bad_vm": {"type": "crosvm", "gpu": 1}}})
+        )
+    with pytest.raises(ValueError, match="Invalid fields"):
+        validate_env_sandbox_cfg(
+            OmegaConf.create({"sandboxes": {"bad_rd": {"type": "redroid", "gpu": 1}}})
+        )
+
+    # 2. K8s & ADB reject env-key injection and workspace path escapes; pod name is RFC 1123.
+    k8s_sb = K8sSandbox(namespace="ns")
+    k8s_sb.instance_id = "k1"
+    k8s_sb.pod_name = "p1"
+    k8s_sb._kubectl = "/bin/true"
+    k8s_sb._started = True
+    k8s_sb._alive = True
+
+    adb_sb = AdbSandbox(serial="emu-1")
+    adb_sb.instance_id = "a1"
+    adb_sb._adb = "/bin/true"
+    adb_sb._started = True
+    adb_sb._alive = True
+
+    assert K8sSandbox.sanitize_name("RLINF_Bad.Name:123!!") == "rlinf-bad-name-123"
+
+    async def _check_guards() -> None:
+        with pytest.raises(ValueError, match="Invalid environment variable"):
+            await k8s_sb.exec("echo hi", env={"BAD;rm": "1"})
+        with pytest.raises(ValueError, match="escapes"):
+            await k8s_sb.exec("echo hi", cwd="../etc")
+        with pytest.raises(ValueError, match="Invalid environment variable"):
+            await adb_sb.exec("echo hi", env={"1BAD": "1"})
+        with pytest.raises(ValueError, match="escapes"):
+            await adb_sb.exec("echo hi", cwd="/etc")
+
+    asyncio.run(_check_guards())
+
+    # 3. EnvdClient retries transient vsock proxy EOF in wait_ready() and caps frame sizes.
+    async def _check_envd_client() -> None:
+        proxy_sock = tmp_path / "retry_proxy.sock"
+        attempts = {"n": 0}
+
+        async def _flaky_proxy(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            attempts["n"] += 1
+            await reader.readline()
+            if attempts["n"] == 1:
+                writer.close()
+                await writer.wait_closed()
+                return
+            writer.write(b"OK 10002\n")
+            await writer.drain()
+            hdr = await reader.readexactly(4)
+            req_len = struct.unpack("<I", hdr)[0]
+            await reader.readexactly(req_len)
+            resp_body = b"\x00ok"
+            writer.write(struct.pack("<I", len(resp_body)) + resp_body)
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        srv = await asyncio.start_unix_server(_flaky_proxy, path=str(proxy_sock))
+        try:
+            cli = EnvdClient(uds_path=proxy_sock, vsock_port=52026)
+            assert await cli.wait_ready(timeout_s=3.0) is True
+            assert attempts["n"] >= 2
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+        bad_sock = tmp_path / "oversize.sock"
+
+        async def _oversize_srv(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            hdr = await reader.readexactly(4)
+            req_len = struct.unpack("<I", hdr)[0]
+            await reader.readexactly(req_len)
+            writer.write(struct.pack("<I", 128 * 1024 * 1024))
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        osrv = await asyncio.start_unix_server(_oversize_srv, path=str(bad_sock))
+        try:
+            ocli = EnvdClient(uds_path=bad_sock)
+            with pytest.raises(ValueError, match="out of bounds"):
+                await ocli._roundtrip(4, b"")
+        finally:
+            osrv.close()
+            await osrv.wait_closed()
+
+    asyncio.run(_check_envd_client())
+
+    # 4. Keep-alive Firecracker UDS HTTP & async QMP migrate polling.
+    fc_restore = FirecrackerSandbox.build_restore_requests(
+        state_path=tmp_path / "vmstate.bin",
+        mem_path=tmp_path / "mem.bin",
+        overlay_disk=tmp_path / "cow_overlay.img",
+    )
+    assert [p for _, p, _ in fc_restore] == [
+        "/snapshot/load",
+        "/drives/rootfs",
+        "/vm",
+    ]
+    assert fc_restore[1][2]["path_on_host"] == str(tmp_path / "cow_overlay.img")
+
+    async def _check_keepalive_and_async_qmp() -> None:
+        ka_sock = tmp_path / "ka_fc.sock"
+
+        async def _ka_handler(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            await reader.read(4096)
+            body = b'{"ok":true}'
+            writer.write(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Connection: keep-alive\r\n"
+                + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                + body
+            )
+            await writer.drain()
+            await asyncio.sleep(0.5)
+            writer.close()
+
+        ka_srv = await asyncio.start_unix_server(_ka_handler, path=str(ka_sock))
+        try:
+            status, resp = await asyncio.wait_for(
+                UDSHttpClient(ka_sock).request_json("GET", "/version"), timeout=0.3
+            )
+            assert status == 200
+            assert json.loads(resp) == {"ok": True}
+        finally:
+            ka_srv.close()
+            await ka_srv.wait_closed()
+
+        qmp_sock = tmp_path / "poll_qmp.sock"
+        polls = {"n": 0}
+
+        async def _qmp_async_handler(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            writer.write(b'{"QMP": {"version": {"qemu": {"major": 8}}}}\n')
+            await writer.drain()
+            while raw := await reader.readline():
+                msg = json.loads(raw.decode("utf-8"))
+                op = msg["execute"]
+                if op == "query-migrate":
+                    polls["n"] += 1
+                    status = "active" if polls["n"] < 2 else "completed"
+                    writer.write(
+                        json.dumps({"return": {"status": status}}).encode("utf-8")
+                        + b"\n"
+                    )
+                else:
+                    writer.write(b'{"return": {}}\n')
+                await writer.drain()
+            writer.close()
+
+        qmp_srv = await asyncio.start_unix_server(
+            _qmp_async_handler, path=str(qmp_sock)
+        )
+        try:
+            store = SnapshotStore(tmp_path / "snaps")
+            (tmp_path / "overlay.qcow2").write_bytes(b"disk")
+            q_sb = QemuSandbox()
+            q_sb._attach_running_vm(
+                instance_id="q-async",
+                workdir=tmp_path,
+                process=None,
+                control_sock=qmp_sock,
+                envd_client=EnvdClient(uds_path=tmp_path / "unused.sock"),
+                cid=22,
+                overlay_disk=tmp_path / "overlay.qcow2",
+                owns_workdir=False,
+            )
+            ref = await q_sb.snapshot(store, env_name="osworld", snapshot_id="s-poll")
+            assert ref.snapshot_id == "s-poll"
+            assert polls["n"] >= 2
+            await q_sb.close()
+        finally:
+            qmp_srv.close()
+            await qmp_srv.wait_closed()
+
+    asyncio.run(_check_keepalive_and_async_qmp())
+
+    # 5. Credential isolation: host E2B_API_KEY / RLINF_REMOTE_ENV_TOKEN must NEVER be
+    #    sent to untrusted manifest/task URLs, and Cloud get_file URL-encodes paths.
+    async def _check_credential_isolation() -> None:
+        seen_headers: list[dict[str, str]] = []
+        seen_paths: list[str] = []
+        gw = HTTPServer(host="127.0.0.1", port=0)
+
+        async def _create(request: web.Request):
+            seen_headers.append(dict(request.headers))
+            return {"sandbox_id": "sb-sec"}
+
+        async def _get_file(request: web.Request):
+            seen_paths.append(request.query["path"])
+            return {"content_b64": base64.b64encode(b"ok").decode("ascii")}
+
+        async def _acquire(request: web.Request):
+            seen_headers.append(dict(request.headers))
+            return {"lease_id": "rem-sec"}
+
+        async def _kill(request: web.Request):
+            del request
+            return {"ok": True}
+
+        async def _release(request: web.Request):
+            del request
+            return {"released": "rem-sec"}
+
+        gw.add_json_route("POST", "/sandboxes", _create)
+        gw.add_json_route("GET", "/sandboxes/{sid}/files", _get_file)
+        gw.add_json_route("POST", "/sandboxes/{sid}/kill", _kill)
+        gw.add_json_route("POST", "/acquire", _acquire)
+        gw.add_json_route("POST", "/release", _release)
+
+        monkeypatch.setenv("E2B_API_KEY", "e2b-super-secret")
+        monkeypatch.setenv("RLINF_REMOTE_ENV_URL", "https://trusted.example.com")
+        monkeypatch.setenv("RLINF_REMOTE_ENV_TOKEN", "remote-super-secret")
+        monkeypatch.delenv("RLINF_CLOUD_SANDBOX_URL", raising=False)
+
+        async with gw:
+            csb = CloudSandbox()
+            await csb.start(
+                EnvManifest(
+                    name="untrusted_cloud",
+                    sandbox="cloud",
+                    env_vars={"RLINF_CLOUD_SANDBOX_URL": gw.url},
+                ),
+                LeaseSpec(lease_id="c-sec"),
+            )
+            try:
+                assert "Authorization" not in seen_headers[-1]
+                assert "X-API-Key" not in seen_headers[-1]
+                with pytest.raises(ValueError, match="escapes"):
+                    await csb.get_file("../secret")
+                assert await csb.get_file("dir/a&b#c.txt") == b"ok"
+                assert seen_paths[-1] == "/workspace/dir/a&b#c.txt"
+            finally:
+                await csb.close()
+
+            rsb = RemoteSandbox()
+            await rsb.start(
+                EnvManifest(name="untrusted_rem", sandbox="remote"),
+                LeaseSpec(lease_id="r-sec", task={"endpoint": gw.url}),
+            )
+            try:
+                assert "Authorization" not in seen_headers[-1]
+            finally:
+                await rsb.close()
+
+    asyncio.run(_check_credential_isolation())
+
+
+def test_review_regressions_pool_server_batcher_and_envhub(tmp_path: Path):
+    """Non-mock regressions for EnvPool watermarks/pause/close, batcher, EnvServer, EnvHub."""
+    import aiohttp
+    import numpy as np
+
+    from rlinf.envs import MultiEnvPool
+    from rlinf.scheduler import BinaryFrameCodec
+
+    # 1. EnvPool: scale_warm with active > 0, pause() with queued prefetch -> resume(), close()
+    async def _check_pool_lifecycle() -> None:
+        async with EnvPool(
+            "python_sandbox",
+            num_envs=4,
+            sandbox=VenvSandbox(),
+            dir=tmp_path / "rlinf",
+            scratch_dir=tmp_path / "scratch",
+            warm_size=1,
+        ) as pool:
+            s1 = await pool.acquire(task={"repo": "r1"})
+            assert await pool.scale_warm(2) == 2
+            assert pool.warm_count == 2
+
+            await pool.prefetch([{"repo": "pf1"}, {"repo": "pf2"}])
+            assert pool.warm_count == 3
+            assert len(pool._queued_prefetch) == 1
+
+            await pool.pause()
+            await pool.resume()
+
+            assert s1.instance is not None
+            assert s1.instance.workdir is not None
+            shutil.rmtree(s1.instance.workdir)
+            await s1.close()
+        assert pool.warm_count == 0
+        assert pool.active_count == 0
+
+    asyncio.run(_check_pool_lifecycle())
+
+    # 2. _VectorMicroBatcher with NumPy arrays + rejects concurrent same-lane step()
+    class _NumpyVecEnv:
+        def __init__(self, num_envs: int):
+            self.num_envs = num_envs
+            self.calls = 0
+
+        def reset(self, seed=None):
+            del seed
+            return {"obs": np.zeros((self.num_envs, 2), dtype=np.float32)}
+
+        def step(self, actions):
+            self.calls += 1
+            assert isinstance(actions, np.ndarray)
+            return (
+                {"obs": actions + 1.0},
+                actions.sum(axis=-1),
+                np.zeros(self.num_envs, dtype=bool),
+                np.zeros(self.num_envs, dtype=bool),
+                [{"lane": i} for i in range(self.num_envs)],
+            )
+
+    EnvRegistry.register(
+        "unit_np_vec",
+        loader=_NumpyVecEnv,
+        mode="vector",
+        sandbox="venv",
+        force=True,
+    )
+
+    async def _check_np_batcher() -> None:
+        async with EnvPool("unit_np_vec", num_envs=2, coalesce_window_ms=50.0) as vpool:
+            l0 = await vpool.acquire()
+            l1 = await vpool.acquire()
+            try:
+                t_first = asyncio.create_task(
+                    l0.step(np.array([1.0, 2.0], dtype=np.float32))
+                )
+                await asyncio.sleep(0)
+                with pytest.raises(RuntimeError, match="already|pending"):
+                    await l0.step(np.array([3.0, 4.0], dtype=np.float32))
+                r0, r1 = await asyncio.gather(
+                    t_first, l1.step(np.array([5.0, 6.0], dtype=np.float32))
+                )
+                assert np.allclose(r0.observation["obs"], [2.0, 3.0])
+                assert np.allclose(r1.observation["obs"], [6.0, 7.0])
+            finally:
+                await l0.close()
+                await l1.close()
+
+    try:
+        asyncio.run(_check_np_batcher())
+    finally:
+        EnvRegistry.unregister("unit_np_vec")
+
+    # 3. Remote EnvPool fork inherits group_id + cancel_group cleans local tracking + scale_warm raises
+    async def _check_remote_group_and_server_edge_cases() -> None:
+        base_pool = EnvPool(
+            "python_sandbox",
+            num_envs=4,
+            sandbox=VenvSandbox(),
+            dir=tmp_path / "rlinf",
+            scratch_dir=tmp_path / "scratch-rem",
+        )
+        srv = EnvServer(base_pool, host="127.0.0.1", port=0)
+        async with srv:
+            async with EnvPool("python_sandbox", num_envs=4, endpoint=srv.url) as rpool:
+                with pytest.raises(NotImplementedError):
+                    await rpool.scale_warm(2)
+                parent = await rpool.acquire(group_id="g-rem")
+                children = await parent.fork(1)
+                assert children[0].group_id == "g-rem"
+                assert rpool.active_count == 2
+                # Cross-client /evaluate is rejected with 409.
+                async with aiohttp.ClientSession() as http:
+                    async with http.post(
+                        f"{srv.url}/evaluate",
+                        json={"client_id": "intruder", "lease_id": parent.session_id},
+                    ) as ev_wrong:
+                        assert ev_wrong.status == 409
+                cancelled = await rpool.cancel_group("g-rem")
+                assert cancelled == 2
+                assert rpool.active_count == 0
+                assert "g-rem" not in rpool._group_sessions
+
+            async with aiohttp.ClientSession() as http:
+                async with http.post(
+                    f"{srv.url}/evaluate", json={"lease_id": "missing-lease"}
+                ) as ev_missing:
+                    assert ev_missing.status == 404
+
+        # MultiEnvPool batch /reset & /step & /release over EnvServer
+        mpool = MultiEnvPool(
+            {
+                "a": EnvPool(
+                    "python_sandbox",
+                    num_envs=1,
+                    sandbox=VenvSandbox(),
+                    dir=tmp_path / "rlinf",
+                    scratch_dir=tmp_path / "s-a",
+                ),
+                "b": EnvPool(
+                    "python_sandbox",
+                    num_envs=1,
+                    sandbox=VenvSandbox(),
+                    dir=tmp_path / "rlinf",
+                    scratch_dir=tmp_path / "s-b",
+                ),
+            }
+        )
+        msrv = EnvServer(mpool, host="127.0.0.1", port=0)
+        codec = BinaryFrameCodec()
+        codec.register_dataclass(StepResult)
+        async with msrv:
+            async with HTTPClient(msrv.url, codec=codec) as cli:
+                res_reset = await cli.post_frame(
+                    "/reset", {"client_id": "mc1", "batch": True}
+                )
+                assert set(res_reset) == {"a", "b"}
+                res_step = await cli.post_frame(
+                    "/step",
+                    {
+                        "client_id": "mc1",
+                        "batch": True,
+                        "actions": {
+                            "a": [{"cmd": "echo aa"}],
+                            "b": [{"cmd": "echo bb"}],
+                        },
+                    },
+                )
+                assert res_step["a"][0].observation["stdout"].strip() == "aa"
+                assert res_step["b"][0].observation["stdout"].strip() == "bb"
+                rel = await cli.post_json(
+                    "/release", {"client_id": "mc1", "batch": True}
+                )
+                assert rel["released_batch"] == 2
+
+            async with aiohttp.ClientSession() as http:
+                async with http.post(
+                    f"{msrv.url}/set_is_start", json={"value": True}
+                ) as bad_r:
+                    assert bad_r.status == 400
+
+    asyncio.run(_check_remote_group_and_server_edge_cases())
+
+    # 4. Tagged openenv:// URI sanitization + EnvHub @dataclass & lazy sibling import + auto-load
+    oe_plan = EnvInstaller(env_dir=tmp_path / "rlinf-oe").resolve_plan(
+        "openenv://ghcr.io/org/env:v1.0",
+        sandbox=VenvSandbox(),
+        dry_run=True,
+    )
+    assert ":" not in oe_plan.manifest.name
+    assert oe_plan.manifest.image == "ghcr.io/org/env:v1.0"
+
+    hub_dir = tmp_path / "hub_dc"
+    hub_dir.mkdir()
+    (hub_dir / "helper_mod.py").write_text("FACTOR = 7.0\n", encoding="utf-8")
+    (hub_dir / "pyproject.toml").write_text(
+        '[project]\nname = "hub-dc-env"\ndependencies = []\n', encoding="utf-8"
+    )
+    (hub_dir / "env.py").write_text(
+        "from dataclasses import dataclass\n"
+        "import torch\n"
+        "@dataclass\n"
+        "class Cfg:\n"
+        "    n: int\n"
+        "class _Vec:\n"
+        "    def __init__(self, cfg: Cfg):\n"
+        "        self.cfg = cfg\n"
+        "    def reset(self, seed=None):\n"
+        "        import helper_mod\n"
+        "        return {'v': torch.full((self.cfg.n, 1), helper_mod.FACTOR)}\n"
+        "    def step(self, actions):\n"
+        "        return actions\n"
+        "def make_env(n_envs=1, **kwargs):\n"
+        "    return _Vec(Cfg(n=n_envs))\n",
+        encoding="utf-8",
+    )
+    inst_dir = tmp_path / "rlinf-hub"
+    hub_installer = EnvInstaller(env_dir=inst_dir)
+    hub_plan = hub_installer.resolve_plan(hub_dir)
+    hub_installer.execute(hub_plan, dry_run=False)
+
+    async def _check_installed_hub_autoload() -> None:
+        async with EnvPool("hub-dc-env", num_envs=2, dir=inst_dir) as hpool:
+            obs = await hpool.reset()
+            assert torch.equal(obs["v"], torch.full((2, 1), 7.0))
+
+    asyncio.run(_check_installed_hub_autoload())
+
+    # SyncEnvPool direct-local also autoloads installed EnvHub environments.
+    with EnvPool("hub-dc-env", num_envs=2, dir=inst_dir).sync() as sync_hpool:
+        obs_sync = sync_hpool.reset()
+        assert torch.equal(obs_sync["v"], torch.full((2, 1), 7.0))
