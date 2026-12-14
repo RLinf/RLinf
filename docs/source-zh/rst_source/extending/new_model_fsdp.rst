@@ -101,7 +101,7 @@
 三个公开方法在 rollout 与训练闭环中的调用顺序如下：
 
 - ``predict_action_batch(env_obs, mode="train"|"eval", calculate_values=True, **kwargs)``：rollout 与评估阶段调用。输入环境观测 ``env_obs``\ （对于视觉语言动作模型，如 ``rlinf/models/embodiment/openpi/tasks/rl.py``，通常还会包含 ``main_images``、``wrist_images``、``extra_view_images`` 和 ``task_descriptions``\ ），返回 ``(actions, result)``。``actions`` 直接送入环境执行，``result`` 包含旧对数概率 ``prev_logprobs``、旧价值估计 ``prev_values``，以及供训练复用的 ``forward_inputs``。
-- ``forward(forward_type=ForwardType.DEFAULT, **kwargs)``：训练 worker 调用的统一入口。``BasePolicy.forward`` 将 ``ForwardType.DEFAULT`` 分发到 ``default_forward``，将 ``ForwardType.REFL`` 分发到 ``refl_forward``。如果 policy 还需要支持 ``ForwardType.SFT`` 或 ``ForwardType.SAC``，可重写 ``forward``。
+- ``forward(forward_type=ForwardType.DEFAULT, **kwargs)``：训练 worker 调用的统一入口。``BasePolicy.forward`` 将 ``ForwardType.DEFAULT`` 分发到 ``default_forward``，``ForwardType.VELOCITY`` 分发到 ``velocity_forward``，``ForwardType.REFL`` 分发到 ``refl_forward``。如果 policy 还需要支持 ``ForwardType.SFT`` 或 ``ForwardType.SAC``，可重写 ``forward``。
 - ``default_forward(forward_inputs, **kwargs)``：PPO 或 GRPO 更新时在梯度模式下调用。它读取 ``forward_inputs`` 中缓存的张量（扩散或迭代采样模型常见 ``chains``、``denoise_inds``、``tokenized_prompt`` 与 ``model_action`` 等键），返回所选损失函数所需的 ``logprobs``、``values`` 和 ``entropy``。
 
 自定义模型可以自行约定 ``forward_inputs`` 中的键名，只要 ``predict_action_batch`` 缓存的内容足以让 ``default_forward`` 重建训练输入即可。模型专属的动作后处理放在 ``predict_action_batch`` 内完成，让 ``actions`` 直接满足环境格式，无需在 ``rlinf/envs/action_utils.py`` 的 ``prepare_actions`` 中增加新分支。

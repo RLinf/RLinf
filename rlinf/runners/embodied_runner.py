@@ -40,14 +40,7 @@ from rlinf.utils.timers import Timer
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from rlinf.workers.actor.async_fsdp_sac_policy_worker import (
-        AsyncEmbodiedSACFSDPPolicy,
-    )
     from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
-    from rlinf.workers.actor.fsdp_art_policy_worker import EmbodiedARTFSDPPolicy
-    from rlinf.workers.actor.fsdp_nft_policy_worker import EmbodiedNFTFSDPPolicy
-    from rlinf.workers.actor.fsdp_refl_policy_worker import EmbodiedReFLFSDPPolicy
-    from rlinf.workers.actor.fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
     from rlinf.workers.env.async_env_worker import AsyncEnvWorker
     from rlinf.workers.env.env_worker import EnvWorker
     from rlinf.workers.reward.reward_worker import EmbodiedRewardWorker
@@ -61,14 +54,7 @@ class EmbodiedRunner:
     def __init__(
         self,
         cfg: DictConfig,
-        actor: Union[
-            "EmbodiedFSDPActor",
-            "EmbodiedARTFSDPPolicy",
-            "EmbodiedNFTFSDPPolicy",
-            "EmbodiedReFLFSDPPolicy",
-            "EmbodiedSACFSDPPolicy",
-            "AsyncEmbodiedSACFSDPPolicy",
-        ],
+        actor: "EmbodiedFSDPActor",
         rollout: Union["MultiStepRolloutWorker", "AsyncMultiStepRolloutWorker"],
         env: Union["EnvWorker", "AsyncEnvWorker"],
         reward: Union["EmbodiedRewardWorker"] = None,

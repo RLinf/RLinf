@@ -72,6 +72,7 @@ jobs:
               - 'rlinf/utils/**'
               - 'rlinf/models/tokenization/**'
               - 'rlinf/workers/actor/__init__.py'
+              - 'rlinf/workers/actor/utils.py'
               - 'rlinf/workers/reward/*.py'
               - 'rlinf/workers/rollout/**'
               - 'rlinf/hybrid_engines/**'
@@ -96,8 +97,9 @@ jobs:
               - 'rlinf/workers/actor/async_fsdp_dagger_policy_worker.py'
               - 'rlinf/envs/**'
               - 'rlinf/workers/actor/async_fsdp_sac_policy_worker.py'
-              - 'rlinf/workers/actor/fsdp_dagger_policy_worker.py'
               - 'rlinf/workers/actor/fsdp_art_policy_worker.py'
+              - 'rlinf/workers/actor/fsdp_dagger_policy_worker.py'
+              - 'rlinf/workers/actor/fsdp_diffusion_policy_worker.py'
               - 'rlinf/workers/actor/fsdp_nft_policy_worker.py'
               - 'rlinf/workers/actor/fsdp_prefix_off_policy_worker.py'
               - 'rlinf/workers/actor/fsdp_refl_policy_worker.py'
@@ -236,6 +238,8 @@ jobs:
               # sampler), so env changes have to trigger this job.
               - 'rlinf/envs/**'
               - 'rlinf/workers/actor/embodied_fsdp_actor_worker.py'
+              - 'rlinf/workers/actor/fsdp_art_policy_worker.py'
+              - 'rlinf/workers/actor/fsdp_diffusion_policy_worker.py'
               - 'rlinf/workers/actor/fsdp_nft_policy_worker.py'
               - 'rlinf/workers/env/env_worker.py'
               # test_supermimic.py imports SuperMimic models, workers, runners,
@@ -253,7 +257,6 @@ jobs:
               - 'examples/embodiment/config/supermimic*.yaml'
               - 'evaluations/supermimic/*.yaml'
               - 'rlinf/workers/actor/fsdp_actor_worker_pipeline.py'
-              - 'rlinf/workers/actor/fsdp_art_policy_worker.py'
               # The agent loop, rollout buffer, agentic tokenizer, Megatron MA actor
               # and async agent runner have unit tests that import them.
               - 'rlinf/agents/**'
