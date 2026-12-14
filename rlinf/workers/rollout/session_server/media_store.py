@@ -51,7 +51,6 @@ __all__ = [
     "decode_and_hash_images",
     "decode_base64_image",
     "extract_content_hash_from_url",
-    "validate_base64_images",
 ]
 
 CONTENT_HASH_PREFIX = "sha256:"
@@ -137,12 +136,6 @@ def decode_and_hash_images(
     return prepared
 
 
-def validate_base64_images(images: Sequence[str]) -> None:
-    """Validate that every entry in ``images`` is a valid base64 image payload."""
-    for item in images:
-        decode_base64_image(item)
-
-
 def extract_content_hash_from_url(url: str) -> Optional[str]:
     """Extract ``sha256:<64-hex>`` from an RLinf ``/media/<digest>`` URL.
 
@@ -190,11 +183,6 @@ class SessionMediaStore:
         self._total_bytes: int = 0
 
     @property
-    def max_bytes(self) -> Optional[int]:
-        """Configured upper bound in bytes, or None when unbounded."""
-        return self._max_bytes
-
-    @property
     def total_bytes(self) -> int:
         """Total raw image bytes currently retained across all live owners."""
         return self._total_bytes
@@ -203,23 +191,6 @@ class SessionMediaStore:
     def num_items(self) -> int:
         """Number of unique content-addressed blobs currently retained."""
         return len(self._blobs)
-
-    def put_image(self, owner: str, image: str, *, base_url: str) -> str:
-        """Store one base64 image for ``owner`` and return its ``/media/<digest>`` URL."""
-        return self.put_images(owner, [image], base_url=base_url)[0]
-
-    def put_images(
-        self, owner: str, images: Sequence[str], *, base_url: str
-    ) -> list[str]:
-        """Atomically decode and store a batch of base64 images for ``owner``.
-
-        All entries are validated and decoded before mutating store state, so a
-        malformed entry or capacity overflow leaves reference counts and stored
-        blobs unchanged.
-        """
-        prepared = decode_and_hash_images(images)
-        urls, _ = self.commit_prepared(owner, prepared, base_url=base_url)
-        return urls
 
     def commit_prepared(
         self,
@@ -273,16 +244,9 @@ class SessionMediaStore:
             urls.append(f"{prefix}/media/{digest}")
         return urls, newly_added
 
-    def rollback_owner_digests(self, owner: str, digests: Iterable[str]) -> int:
-        """Release a subset of digests held by ``owner``; return bytes freed."""
-        owner_set = self._owner_digests.get(owner)
-        if not owner_set:
-            return 0
+    def _decrement_digests(self, digests: Iterable[str]) -> int:
         freed_bytes = 0
         for digest in digests:
-            if digest not in owner_set:
-                continue
-            owner_set.remove(digest)
             remaining = self._refcounts.get(digest, 0) - 1
             if remaining <= 0:
                 self._refcounts.pop(digest, None)
@@ -293,6 +257,19 @@ class SessionMediaStore:
                     freed_bytes += nbytes
             else:
                 self._refcounts[digest] = remaining
+        return freed_bytes
+
+    def rollback_owner_digests(self, owner: str, digests: Iterable[str]) -> int:
+        """Release a subset of digests held by ``owner``; return bytes freed."""
+        owner_set = self._owner_digests.get(owner)
+        if not owner_set:
+            return 0
+        removed: list[str] = []
+        for digest in digests:
+            if digest in owner_set:
+                owner_set.remove(digest)
+                removed.append(digest)
+        freed_bytes = self._decrement_digests(removed)
         if not owner_set:
             self._owner_digests.pop(owner, None)
         return freed_bytes
@@ -308,19 +285,7 @@ class SessionMediaStore:
         digests = self._owner_digests.pop(owner, None)
         if not digests:
             return 0
-        freed_bytes = 0
-        for digest in digests:
-            remaining = self._refcounts.get(digest, 0) - 1
-            if remaining <= 0:
-                self._refcounts.pop(digest, None)
-                blob = self._blobs.pop(digest, None)
-                if blob is not None:
-                    nbytes = len(blob[0])
-                    self._total_bytes = max(0, self._total_bytes - nbytes)
-                    freed_bytes += nbytes
-            else:
-                self._refcounts[digest] = remaining
-        return freed_bytes
+        return self._decrement_digests(digests)
 
     def clear(self) -> None:
         """Drop every retained blob and reference count."""

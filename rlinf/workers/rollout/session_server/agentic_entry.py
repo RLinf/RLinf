@@ -54,7 +54,6 @@ from rlinf.workers.rollout.session_server.media_store import (
     MediaStoreCapacityError,
     SessionMediaStore,
     decode_and_hash_images,
-    validate_base64_images,
 )
 from rlinf.workers.rollout.session_server.payload import (
     PayloadDiscard,
@@ -589,12 +588,6 @@ class AgenticEntry:
             if image_data is not None and not is_text_mode:
                 return self._error(400, "image_data requires a non-empty text field")
             requested_entry = "multimodal" if is_text_mode else "generate"
-            if session.entry is not None and session.entry != requested_entry:
-                return self._error(
-                    400,
-                    f"session is already using {session.entry!r} entry; "
-                    f"cannot mix with {requested_entry!r}",
-                )
             excluded = ("rlinf", "input_ids", "sampling_params", "text", "image_data")
             # Every other body field rides through to the engine unchanged:
             # the request is sglang's /generate shape apart from the rlinf
@@ -747,15 +740,20 @@ class AgenticEntry:
         added_digests: set[str] = set()
         prepared_media: list[tuple[str, bytes, str]] = []
         if is_text_mode and turn_images:
-            try:
-                if self._use_media_urls:
+            if self._use_media_urls:
+                try:
                     prepared_media = await asyncio.to_thread(
                         decode_and_hash_images, turn_images
                     )
-                else:
-                    await asyncio.to_thread(validate_base64_images, turn_images)
-            except ValueError as exc:
-                return None, (400, f"invalid image_data: {exc}")
+                except ValueError as exc:
+                    return None, (400, f"invalid image_data: {exc}")
+            else:
+                for item in turn_images:
+                    if not item or item.startswith(("http://", "https://")):
+                        return None, (
+                            400,
+                            "invalid image_data: expected non-empty base64 string",
+                        )
 
         group = self._groups.get(session.group_id)
         if group is None or group.discard_reason is not None:
@@ -805,7 +803,7 @@ class AgenticEntry:
         else:
             forwarded["input_ids"] = input_ids
         forwarded["sampling_params"] = self._merged_sampling_params(sampling_overrides)
-        if is_text_mode and not use_tito_ids:
+        if is_text_mode:
             forwarded["sampling_params"].setdefault("no_stop_trim", True)
             forwarded["sampling_params"].setdefault("skip_special_tokens", False)
             forwarded["sampling_params"].setdefault(
@@ -929,7 +927,7 @@ class AgenticEntry:
                 group_id=session.group_id,
                 traj_index=session.traj_index,
                 turn_index=len(session.turns),
-                input_ids=list(input_ids),
+                input_ids=[] if is_text_mode else list(input_ids),
                 output_ids=list(output_ids),
                 logprobs=logprobs,
                 version_start=version_start,
@@ -1242,17 +1240,7 @@ class AgenticEntry:
         group = self._groups.get(part.group_id)
         if group is None:
             return
-        retained_bytes = self.retained_history_bytes + self.media_store_bytes
-        if retained_bytes:
-            nbytes, task = await self._payload_writer.emit_part(
-                group.payload_shard,
-                part,
-                extra_pending_bytes=retained_bytes,
-            )
-        else:
-            nbytes, task = await self._payload_writer.emit_part(
-                group.payload_shard, part
-            )
+        nbytes, task = await self._payload_writer.emit_part(group.payload_shard, part)
         group.payload_bytes += nbytes
         if task is not None and not group.finalized:
             group.pending_settles.append(task)
@@ -1370,15 +1358,6 @@ class AgenticEntry:
                 )
             # Expected with the last close of the group; kept until finalize.
             group.verify_result = verify_result
-
-        if session.entry == "multimodal":
-            for turn_index in sorted(session.not_training_turns):
-                if turn_index < len(turns) - 1:
-                    return self._error(
-                        400,
-                        f"stateless multimodal session cannot drop non-final "
-                        f"turn {turn_index} via not_training",
-                    )
 
         try:
             kept = [kept_len(i, turns, kept_lens) for i in range(len(turns))]

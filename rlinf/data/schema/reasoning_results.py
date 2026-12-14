@@ -1008,12 +1008,7 @@ class DynamicRolloutResult:
 
     def to_actor_batch(self) -> DynamicActorBatch:
         """Build CPU rows with token fields indexed by absolute token position."""
-        lengths = [
-            len(ids) if self.response_mask is not None else p + r
-            for ids, p, r in zip(
-                self.input_ids, self.prompt_lengths, self.response_lengths
-            )
-        ]
+        lengths = [p + r for p, r in zip(self.prompt_lengths, self.response_lengths)]
         batch: DynamicActorBatch = {
             "idx_to_traj": list(self.idx_to_traj),
             "input_ids": [
@@ -1179,21 +1174,7 @@ class DynamicRolloutResult:
                             merged_mm.extend([None] * len(batch["input_ids"]))
                     merged_batch[key] = merged_mm
                 continue
-            if key == "response_mask" and any(key not in batch for batch in batches):
-                merged_masks: list[torch.Tensor] = []
-                for batch in batches:
-                    if key in batch:
-                        merged_masks.extend(batch[key])
-                    else:
-                        merged_masks.extend(
-                            torch.arange(len(ids)) >= int(p)
-                            for ids, p in zip(
-                                batch["input_ids"], batch["prompt_lengths"].tolist()
-                            )
-                        )
-                merged_batch[key] = merged_masks
-                continue
-            sample_val = batches[0][key]
+            sample_val = next(batch[key] for batch in batches if key in batch)
             if key == "idx_to_traj" and adjust_traj_indices:
                 # Special handling for idx_to_traj: adjust with trajectory offset
                 merged_batch[key] = []

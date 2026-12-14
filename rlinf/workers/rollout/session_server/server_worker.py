@@ -845,19 +845,7 @@ class SessionServerWorker(Worker):
                 ) from self._serve_error
             await asyncio.sleep(0.05)
 
-    def get_server_address(self) -> str:
-        """Return the ``host:port`` callers reach this server on."""
-        host = self._host
-        if host in ("0.0.0.0", "::"):
-            import ray.util
-
-            host = ray.util.get_node_ip_address()
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"
-        return f"{host}:{self._port}"
-
-    def _get_media_base_url(self) -> str:
-        """Return ``http://host:port`` for content-addressed ``/media/<digest>`` URLs."""
+    def _resolve_advertised_host(self, *, fallback_loopback: bool = False) -> str:
         host = self._host
         if host in ("0.0.0.0", "::"):
             try:
@@ -865,10 +853,20 @@ class SessionServerWorker(Worker):
 
                 host = ray.util.get_node_ip_address()
             except Exception:
-                host = "127.0.0.1"
+                if not fallback_loopback:
+                    raise
+                host = "::1" if host == "::" else "127.0.0.1"
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
-        return f"http://{host}:{self._port}"
+        return host
+
+    def get_server_address(self) -> str:
+        """Return the ``host:port`` callers reach this server on."""
+        return f"{self._resolve_advertised_host()}:{self._port}"
+
+    def _get_media_base_url(self) -> str:
+        """Return ``http://host:port`` for content-addressed ``/media/<digest>`` URLs."""
+        return f"http://{self._resolve_advertised_host(fallback_loopback=True)}:{self._port}"
 
     def _fail_serving(self, context: str, exc: BaseException) -> None:
         """Record a fatal serving error and stop the active serving loop.

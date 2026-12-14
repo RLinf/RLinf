@@ -306,6 +306,8 @@ class SGLangWorker(Worker):
             if name in (
                 "mm_enable_dp_encoder",
                 "disable_radix_cache",
+                "disable_fast_image_processor",
+                "max_mamba_cache_size",
                 "mm_preprocess_cache_size_mb",
                 "trust_mm_content_hashes",
             ) or name.startswith(("speculative_", "mamba_")):
@@ -318,14 +320,9 @@ class SGLangWorker(Worker):
             and session_cfg is not None
             and bool(session_cfg.get("enable", False))
             and bool(session_cfg.get("use_media_urls", True))
-            and (
-                cache_mb is None
-                or (
-                    isinstance(cache_mb, (int, float))
-                    and not isinstance(cache_mb, bool)
-                    and cache_mb > 0
-                )
-            )
+            and isinstance(cache_mb, (int, float))
+            and not isinstance(cache_mb, bool)
+            and cache_mb > 0
         ):
             # SessionServer serves content-addressed /media/<sha256> URLs and
             # TokenizerManager infers mm_content_hashes from the URL path, so

@@ -8528,6 +8528,50 @@ def test_incremental_episode_tokens_and_multimodal_inputs():
     assert mm_late["mm_token_type_ids"].tolist() == [0, 0, 0, 0, 0, 1, 1, 0, 0]
 
 
+def test_render_incremental_user_delta():
+    from rlinf.data.multimodal_episode import render_incremental_user_delta
+
+    class _ChatProcessor:
+        tokenizer = type("_Tok", (), {"eos_token": "<|im_end|>"})()
+
+        def apply_chat_template(
+            self, messages, *, tokenize=False, add_generation_prompt=True, **kwargs
+        ):
+            del tokenize, kwargs
+            parts = [
+                f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages
+            ]
+            if add_generation_prompt:
+                parts.append("<|im_start|>assistant\n")
+            return "".join(parts)
+
+    full, no_eos = render_incremental_user_delta(
+        _ChatProcessor(), {"role": "user", "content": "obs1"}, {}
+    )
+    assert (
+        full == "<|im_end|>\n<|im_start|>user\nobs1<|im_end|>\n<|im_start|>assistant\n"
+    )
+    assert no_eos == "\n<|im_start|>user\nobs1<|im_end|>\n<|im_start|>assistant\n"
+
+    # Fallback when template omits message content.
+    class _OpaqueProcessor:
+        tokenizer = type("_Tok", (), {"eos_token": "<eos>"})()
+
+        def apply_chat_template(
+            self, messages, *, tokenize=False, add_generation_prompt=True, **kwargs
+        ):
+            del tokenize, kwargs
+            return f"PREFIX[{len(messages)}]" + (
+                "<eos>GEN" if add_generation_prompt else ""
+            )
+
+    full2, no_eos2 = render_incremental_user_delta(
+        _OpaqueProcessor(), {"role": "user", "content": "x"}, {}
+    )
+    assert full2.endswith("<eos>GEN")
+    assert no_eos2 == full2
+
+
 def test_dynamic_rollout_result_multimodal_merge_split_and_batch(monkeypatch):
     from rlinf.data.schema.actor_batch import pad_actor_batch_rows
     from rlinf.data.schema.reasoning_results import DynamicRolloutResult
@@ -8537,7 +8581,7 @@ def test_dynamic_rollout_result_multimodal_merge_split_and_batch(monkeypatch):
         group_size=1,
         idx_to_traj=[0],
         prompt_lengths=[2],
-        response_lengths=[2],
+        response_lengths=[3],
         input_ids=[[1, 2, 3, 4, 5]],
         rollout_logprobs=[[-0.1, 0.0, -0.2]],
         response_mask=[[False, False, True, False, True]],

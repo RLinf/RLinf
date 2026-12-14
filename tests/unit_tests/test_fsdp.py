@@ -7623,6 +7623,7 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch):
     actor.cfg = OmegaConf.create(
         {
             "algorithm": {"recompute_logprobs": False},
+            "data": {"pixel_dtype": "bf16"},
             "actor": {
                 "model": {
                     "model_path": "/fake/vlm",
@@ -7652,46 +7653,50 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch):
         def get(self):
             return self._item
 
+    def _make_group(group_id: int, **turn_kwargs) -> GroupPayload:
+        return GroupPayload(
+            group_id=group_id,
+            parts=[
+                PayloadPart(
+                    group_id=group_id,
+                    traj_index=0,
+                    turn_index=0,
+                    version_start=1,
+                    weight_version=1,
+                    finish_reason={"type": "stop"},
+                    **turn_kwargs,
+                ),
+                PayloadPart(
+                    group_id=group_id,
+                    traj_index=-1,
+                    turn_index=-1,
+                    input_ids=[],
+                    output_ids=[],
+                    logprobs=None,
+                    version_start=1,
+                    weight_version=1,
+                    finish_reason={},
+                    last=True,
+                    rewards=[1.0],
+                    verdicts={
+                        0: {
+                            "kept_lens": {0: 1},
+                            "continues_prev": [False],
+                            "is_end": {0: True},
+                            "not_training": {},
+                            "extra_fields_train": {},
+                        }
+                    },
+                ),
+            ],
+        )
+
     # 1. Token-ID GroupDelivery does NOT trigger AutoProcessor loading.
-    text_payload = GroupPayload(
-        group_id=1,
-        parts=[
-            PayloadPart(
-                group_id=1,
-                traj_index=0,
-                turn_index=0,
-                input_ids=[1, 2],
-                output_ids=[3],
-                logprobs=[-0.1],
-                version_start=1,
-                weight_version=1,
-                finish_reason={"type": "stop"},
-            ),
-            PayloadPart(
-                group_id=1,
-                traj_index=-1,
-                turn_index=-1,
-                input_ids=[],
-                output_ids=[],
-                logprobs=None,
-                version_start=1,
-                weight_version=1,
-                finish_reason={},
-                last=True,
-                rewards=[1.0],
-                verdicts={
-                    0: {
-                        "kept_lens": {0: 1},
-                        "continues_prev": [False],
-                        "is_end": {0: True},
-                        "not_training": {},
-                        "extra_fields_train": {},
-                    }
-                },
-            ),
-        ],
-    )
-    actor._payload_channels = [_PayloadCh({1: text_payload})]
+    actor._payload_channels = [
+        _PayloadCh(
+            {1: _make_group(1, input_ids=[1, 2], output_ids=[3], logprobs=[-0.1])}
+        )
+    ]
     text_res = actor._receive_rollout_result(
         _InCh(
             GroupDelivery(
@@ -7704,51 +7709,19 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch):
     assert text_res.input_ids == [[1, 2, 3]]
     assert load_calls == []
 
-    # 2. Multimodal GroupDelivery lazily loads AutoProcessor once and assembles vision tensors.
+    # 2. Multimodal GroupDelivery lazily loads AutoProcessor once and applies cfg.data.pixel_dtype.
     buf = io.BytesIO()
     Image.new("RGB", (4, 4), color=(1, 2, 3)).save(buf, format="PNG")
     img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    mm_payload = GroupPayload(
-        group_id=2,
-        parts=[
-            PayloadPart(
-                group_id=2,
-                traj_index=0,
-                turn_index=0,
-                input_ids=[65, 66],
-                output_ids=[99],
-                logprobs=[-0.2],
-                version_start=1,
-                weight_version=1,
-                finish_reason={"type": "stop"},
-                delta_text="AB",
-                image_data=[img_b64],
-                output_text="ok",
-                prompt_tokens=2,
-            ),
-            PayloadPart(
-                group_id=2,
-                traj_index=-1,
-                turn_index=-1,
-                input_ids=[],
-                output_ids=[],
-                logprobs=None,
-                version_start=1,
-                weight_version=1,
-                finish_reason={},
-                last=True,
-                rewards=[1.0],
-                verdicts={
-                    0: {
-                        "kept_lens": {0: 1},
-                        "continues_prev": [False],
-                        "is_end": {0: True},
-                        "not_training": {},
-                        "extra_fields_train": {},
-                    }
-                },
-            ),
-        ],
+    mm_payload = _make_group(
+        2,
+        input_ids=[],
+        output_ids=[99],
+        logprobs=[-0.2],
+        delta_text="AB",
+        image_data=[img_b64],
+        output_text="ok",
+        prompt_tokens=2,
     )
     actor._payload_channels = [_PayloadCh({2: mm_payload})]
     mm_res = actor._receive_rollout_result(
@@ -7763,3 +7736,4 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch):
     assert load_calls == [("/fake/vlm", True)]
     assert mm_res.multi_modal_inputs is not None
     assert mm_res.multi_modal_inputs[0]["pixel_values"].shape == (1, 3)
+    assert mm_res.multi_modal_inputs[0]["pixel_values"].dtype == torch.bfloat16

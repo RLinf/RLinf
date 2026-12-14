@@ -440,6 +440,8 @@ def receive_rollout_result(
         int(OmegaConf.select(cfg, "session_server.topk_log_probs", default=0) or 0) > 0
         or OmegaConf.select(cfg, "algorithm.score_centering", default=False)
     )
+    if pixel_dtype is None:
+        pixel_dtype = OmegaConf.select(cfg, "data.pixel_dtype", default=None)
     assembled = assemble_group_payload(
         payload,
         return_logprobs,

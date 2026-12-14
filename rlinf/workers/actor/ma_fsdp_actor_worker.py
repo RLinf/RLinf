@@ -15,7 +15,7 @@
 from typing import Any, Optional
 
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 import rlinf.algorithms  # noqa: F401
 from rlinf.algorithms.loss_scales import restore_source_dp_normalization
@@ -139,15 +139,12 @@ class MAFSDPActor(FSDPActor):
         if self._mm_processor is None:
             from transformers import AutoProcessor
 
-            actor_cfg = self.cfg.get("actor") or {}
-            model_cfg = actor_cfg.get("model") or {}
-            tokenizer_cfg = actor_cfg.get("tokenizer") or {}
-            rollout_cfg = self.cfg.get("rollout") or {}
-            rollout_model_cfg = rollout_cfg.get("model") or {}
             model_path = (
-                model_cfg.get("model_path", None)
-                or tokenizer_cfg.get("tokenizer_model", None)
-                or rollout_model_cfg.get("model_path", None)
+                OmegaConf.select(self.cfg, "actor.model.model_path", default=None)
+                or OmegaConf.select(
+                    self.cfg, "actor.tokenizer.tokenizer_model", default=None
+                )
+                or OmegaConf.select(self.cfg, "rollout.model.model_path", default=None)
             )
             if not model_path:
                 raise ValueError(
@@ -155,7 +152,11 @@ class MAFSDPActor(FSDPActor):
                     "actor.model.model_path, actor.tokenizer.tokenizer_model, or "
                     "rollout.model.model_path is configured."
                 )
-            trust_remote_code = bool(model_cfg.get("trust_remote_code", True))
+            trust_remote_code = bool(
+                OmegaConf.select(
+                    self.cfg, "actor.model.trust_remote_code", default=True
+                )
+            )
             self._mm_processor = AutoProcessor.from_pretrained(
                 model_path,
                 trust_remote_code=trust_remote_code,

@@ -156,18 +156,15 @@ def assemble_multimodal_trajectory(
 
     seq_ids = list(episode.input_ids)
     prompt_len = episode.initial_prompt_length
-    span_len = len(seq_ids) - prompt_len
+    resp_len = len(seq_ids) - prompt_len
     resp_mask = [False] * prompt_len + [bool(m) for m in episode.response_mask]
-    # Count only generated assistant response tokens, excluding interleaved
-    # user/image observation tokens (whose mask is False).
-    resp_len = sum(1 for m in episode.response_mask if m)
 
     seq_logprobs: Optional[list[float]] = None
     if return_logprobs:
-        seq_logprobs = [0.0] * span_len
+        seq_logprobs = [0.0] * resp_len
         for pos, lp in zip(episode.response_positions, episode.response_logprobs):
             offset = pos - prompt_len
-            if 0 <= offset < span_len:
+            if 0 <= offset < resp_len:
                 seq_logprobs[offset] = float(lp)
 
     mm_inputs = episode.build_multi_modal_inputs(pixel_dtype=pixel_dtype)

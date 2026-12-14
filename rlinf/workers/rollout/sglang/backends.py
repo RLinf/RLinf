@@ -20,12 +20,11 @@ sglang HTTP server subprocess.
 """
 
 import asyncio
-import os
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Callable, Optional
 
 import aiohttp
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
 from rlinf.utils.http_client import InferenceHTTPClient
 from rlinf.workers.rollout.backend import RlinfContext, RolloutBackend
@@ -263,13 +262,21 @@ class SGLangServerBackend(RolloutBackend):
         # (ECONNRESET race); validate_session_server_cfg checks the
         # configured values. Without the session server, uvicorn's
         # default of 5 s stays.
-        extra_env = None
+        raw_env = OmegaConf.select(
+            self._rlinf_ctx.cfg, "rollout.sglang.env", default=None
+        )
+        extra_env: dict[str, str] = {}
+        if raw_env is not None:
+            env_map = (
+                OmegaConf.to_container(raw_env, resolve=True)
+                if isinstance(raw_env, DictConfig)
+                else dict(raw_env)
+            )
+            extra_env.update({str(k): str(v) for k, v in env_map.items()})
         if session_server_enabled:
-            extra_env = {
-                "SGLANG_TIMEOUT_KEEP_ALIVE": str(
-                    self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
-                )
-            }
+            extra_env["SGLANG_TIMEOUT_KEEP_ALIVE"] = str(
+                self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
+            )
             use_media_urls = bool(
                 OmegaConf.select(
                     self._rlinf_ctx.cfg,
@@ -280,16 +287,13 @@ class SGLangServerBackend(RolloutBackend):
             if self._server_type == "srt":
                 # Preserve caller-supplied token IDs (TITO multimodal mode)
                 # even when SGLang's uncached multimodal preprocessing fallback
-                # executes instead of the cached compose_image_artifacts path
-                # (applies to both media-URL and inline-base64 multimodal modes).
-                if "SGLANG_MM_AVOID_RETOKENIZE" not in os.environ:
-                    extra_env.setdefault("SGLANG_MM_AVOID_RETOKENIZE", "1")
+                # executes instead of the cached compose_image_artifacts path.
+                extra_env.setdefault("SGLANG_MM_AVOID_RETOKENIZE", "1")
                 if use_media_urls:
                     # SGLang's get_image_bytes() defaults REQUEST_TIMEOUT to 3 s,
-                    # which can time out on a rare /media/<sha256> fallback fetch
-                    # if the session server is briefly busy parsing a response.
-                    if "REQUEST_TIMEOUT" not in os.environ:
-                        extra_env.setdefault("REQUEST_TIMEOUT", "30")
+                    # which can time out on a rare /media/<sha256> fallback fetch.
+                    extra_env.setdefault("REQUEST_TIMEOUT", "30")
+        extra_env_arg = extra_env or None
         expose_to_router = (
             session_server_enabled and self._server_type == "srt"
         ) or self._expose_to_router
@@ -303,7 +307,7 @@ class SGLangServerBackend(RolloutBackend):
             bind_host="0.0.0.0" if expose_to_router else "127.0.0.1",
             advertise_host=None if expose_to_router else "127.0.0.1",
             apply_rlinf_patch=self._apply_rlinf_patch,
-            extra_env=extra_env,
+            extra_env=extra_env_arg,
             allowed_paths=self._allowed_paths,
             log_info=self._log_info,
             log_error=self._log_error,
