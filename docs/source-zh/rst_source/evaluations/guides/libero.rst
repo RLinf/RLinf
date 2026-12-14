@@ -324,27 +324,27 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --model gr00t_n1d7 --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model gr00t_n1d7 --env maniskill_libero && source .venv/bin/activate
 
-      **2. 下载模型与 backbone 配置**
+      **2. 下载模型与 backbone**
 
-      先在 Hugging Face 接受 `Cosmos-Reason2-2B <https://huggingface.co/nvidia/Cosmos-Reason2-2B>`_ 的访问条款并运行 ``hf auth login`` 登录，再下载 LIBERO Spatial 权重与 backbone 配置：
+      先在 Hugging Face 接受 `Cosmos-Reason2-2B <https://huggingface.co/nvidia/Cosmos-Reason2-2B>`_ 的访问条款并运行 ``hf auth login`` 登录，再下载 LIBERO Spatial 权重与 backbone：
 
       .. code-block:: bash
 
          hf auth login
          hf download nvidia/GR00T-N1.7-LIBERO --include 'libero_spatial/*' --local-dir ./GR00T-N1.7-LIBERO
-         hf download nvidia/Cosmos-Reason2-2B --include '*.json' '*.txt' --local-dir ./Cosmos-Reason2-2B
+         hf download nvidia/Cosmos-Reason2-2B --local-dir ./Cosmos-Reason2-2B
 
       **3. 启动评测（LIBERO-Spatial）**
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_gr00t_n1d7_eval \
+         rlinf eval libero/libero_spatial_gr00t_n1d7_eval \
            rollout.model.model_path=./GR00T-N1.7-LIBERO/libero_spatial \
            rollout.model.backbone_model_path=./Cosmos-Reason2-2B
 
-      如需评测微调后的 SFT checkpoint，将 ``rollout.model.model_path`` 指向对应的 ``global_step_<N>`` 目录（详见 :doc:`GR00T-N1.7 监督微调 <../../examples/embodied/sft_gr00t>`）。默认配置在 40 个并行环境中运行全部 500 条轨迹并输出 ``eval/success_once``。
+      如需评测微调后的 SFT checkpoint，将 ``rollout.model.model_path`` 指向对应的 ``global_step_<N>`` 目录（评测 RLinf FSDP SFT checkpoint 时，``Cosmos-Reason2-2B`` 只需下载 ``--include '*.json' '*.txt'``\ ；详见 :doc:`GR00T-N1.7 监督微调 <../../examples/embodied/sft_gr00t>`）。默认配置在 40 个并行环境中运行全部 500 条轨迹并输出 ``eval/success_once``。
 
 .. note::
 

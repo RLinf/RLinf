@@ -9595,7 +9595,7 @@ def test_gr00t_libero_shards(gr00t_libero_parquet, seed, sampling_rate):
         ),
     }
     options = {
-        "embodiment_tag": EmbodimentTag("libero_sim"),
+        "embodiment_tag": EmbodimentTag.NEW_EMBODIMENT,
         "modality_configs": modality_configs,
         "shard_size": 8,
         "episode_sampling_rate": sampling_rate,
@@ -9631,7 +9631,7 @@ def test_gr00t_libero_no_complete_chunks(gr00t_libero_parquet):
     horizon = max(reader.episode_lengths) + 1
     dataset = LiberoParquetDataset(
         reader,
-        EmbodimentTag("libero_sim"),
+        EmbodimentTag.NEW_EMBODIMENT,
         {
             "action": ModalityConfig(
                 delta_indices=list(range(horizon)), modality_keys=["x"]

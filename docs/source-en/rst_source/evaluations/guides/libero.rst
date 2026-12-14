@@ -324,27 +324,27 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --model gr00t_n1d7 --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model gr00t_n1d7 --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
 
-      Accept the access terms for `Cosmos-Reason2-2B <https://huggingface.co/nvidia/Cosmos-Reason2-2B>`_ and authenticate with ``hf auth login``, then download the LIBERO Spatial checkpoint and backbone configuration:
+      Accept the access terms for `Cosmos-Reason2-2B <https://huggingface.co/nvidia/Cosmos-Reason2-2B>`_ and authenticate with ``hf auth login``, then download the LIBERO Spatial checkpoint and backbone snapshot:
 
       .. code-block:: bash
 
          hf auth login
          hf download nvidia/GR00T-N1.7-LIBERO --include 'libero_spatial/*' --local-dir ./GR00T-N1.7-LIBERO
-         hf download nvidia/Cosmos-Reason2-2B --include '*.json' '*.txt' --local-dir ./Cosmos-Reason2-2B
+         hf download nvidia/Cosmos-Reason2-2B --local-dir ./Cosmos-Reason2-2B
 
       **3. Evaluate (LIBERO-Spatial)**
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_gr00t_n1d7_eval \
+         rlinf eval libero/libero_spatial_gr00t_n1d7_eval \
            rollout.model.model_path=./GR00T-N1.7-LIBERO/libero_spatial \
            rollout.model.backbone_model_path=./Cosmos-Reason2-2B
 
-      To evaluate a fine-tuned SFT checkpoint instead, pass its ``global_step_<N>`` directory as ``rollout.model.model_path`` (see :doc:`GR00T-N1.7 Supervised Fine-Tuning <../../examples/embodied/sft_gr00t>`). The default config runs all 500 trials across 40 parallel environments and reports ``eval/success_once``.
+      To evaluate a fine-tuned SFT checkpoint instead, pass its ``global_step_<N>`` directory as ``rollout.model.model_path`` (for RLinf FSDP SFT checkpoints, downloading ``--include '*.json' '*.txt'`` from ``Cosmos-Reason2-2B`` is sufficient; see :doc:`GR00T-N1.7 Supervised Fine-Tuning <../../examples/embodied/sft_gr00t>`). The default config runs all 500 trials across 40 parallel environments and reports ``eval/success_once``.
 
 .. note::
 

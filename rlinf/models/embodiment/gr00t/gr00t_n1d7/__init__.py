@@ -46,7 +46,7 @@ def _load_sft_state_dict(
     model: torch.nn.Module, full_weights_path: Path, rl_head_config: DictConfig
 ) -> None:
     """Load an SFT state dict, allowing only freshly added RL heads to be missing."""
-    state_dict = torch.load(full_weights_path, map_location="cpu")
+    state_dict = torch.load(full_weights_path, map_location="cpu", weights_only=True)
     incompatible = model.load_state_dict(state_dict, strict=False)
     allowed_missing = []
     if rl_head_config.get("add_value_head", False):
@@ -199,7 +199,6 @@ def get_model(cfg: DictConfig, torch_dtype=torch.bfloat16):
                     raise ValueError(
                         f"Incomplete GR00T SFT checkpoint restore: {loading_info}"
                     )
-                model.checkpoint_loading_info = loading_info
                 logger.info("GR00T SFT whole-checkpoint loading info: %s", loading_info)
             else:
                 model = loaded

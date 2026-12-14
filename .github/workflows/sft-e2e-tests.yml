@@ -350,14 +350,14 @@ jobs:
 
       - name: Create GR00T N1.7 environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export GR00T_PATH=/workspace/dataset/Isaac-GR00T-1.7/
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          bash requirements/install.sh embodied --model gr00t_n1d7 --env maniskill_libero
+          python3 -m rlinf.cli install embodied --model gr00t_n1d7 --env maniskill_libero
 
       - name: GR00T N1.7 SFT tests
         timeout-minutes: 25

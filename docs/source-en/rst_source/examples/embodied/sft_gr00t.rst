@@ -31,7 +31,7 @@ The policy predicts 16-step action chunks from main-camera and wrist-camera imag
 
       8 NVIDIA GPUs · FSDP
 
-| **You'll do:** install → download model and data → launch ``run_vla_sft.sh`` → inspect ``train/loss`` and evaluate.
+| **You'll do:** install → download model and data → launch ``rlinf train`` → inspect ``train/loss`` and evaluate.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · Hugging Face access to ``nvidia/Cosmos-Reason2-2B`` · 8 NVIDIA GPUs.
 
 Tasks
@@ -73,13 +73,11 @@ Setup and Run
 
       **1. Install**
 
-      Clone the repository, install the ``gr00t_n1d7`` environment, and activate it:
+      Install and activate the ``gr00t_n1d7`` environment from the repository root (see :doc:`gr00t` for fresh-machine and multi-platform setup):
 
       .. code-block:: bash
 
-         git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model gr00t_n1d7 --env maniskill_libero
-         source .venv/bin/activate
+         rlinf install embodied --model gr00t_n1d7 --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -100,12 +98,12 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh libero_sft_gr00t_n1d7 \
+         rlinf train libero_sft_gr00t_n1d7 \
            data.train_data_paths="$PWD/datasets/physical-intelligence-libero" \
            actor.model.model_path="$PWD/checkpoints/GR00T-N1.7-3B" \
            actor.model.backbone_model_path="$PWD/checkpoints/Cosmos-Reason2-2B"
 
-      The launcher writes logs and TensorBoard events to ``logs/<timestamp>-libero_sft_gr00t_n1d7/``, and saves checkpoints under ``logs/<timestamp>-libero_sft_gr00t_n1d7/libero_sft_gr00t_n1d7/checkpoints/global_step_<N>/``. To resume training, pass ``runner.resume_dir="$PWD/logs/<timestamp>-libero_sft_gr00t_n1d7/libero_sft_gr00t_n1d7/checkpoints/global_step_<N>"`` with the same dataset, GPU allocation, batch sizes, and worker count (see :doc:`../../guides/resume`; stream replay does not reproduce random image augmentations bit for bit).
+      ``rlinf train`` writes logs and TensorBoard events to ``logs/<timestamp>-libero_sft_gr00t_n1d7/``, and saves checkpoints under ``logs/<timestamp>-libero_sft_gr00t_n1d7/libero_sft_gr00t_n1d7/checkpoints/global_step_<N>/``. To resume training, pass ``runner.resume_dir="$PWD/logs/<timestamp>-libero_sft_gr00t_n1d7/libero_sft_gr00t_n1d7/checkpoints/global_step_<N>"`` with the same dataset, GPU allocation, batch sizes, and worker count (see :doc:`../../guides/resume`; stream replay does not reproduce random image augmentations bit for bit).
 
       .. dropdown:: Advanced configuration (optional)
 
@@ -134,7 +132,7 @@ Setup and Run
 
    .. code-block:: bash
 
-      bash evaluations/run_eval.sh libero libero_spatial_gr00t_n1d7_eval \
+      rlinf eval libero/libero_spatial_gr00t_n1d7_eval \
         rollout.model.model_path="$PWD/logs/<timestamp>-libero_sft_gr00t_n1d7/libero_sft_gr00t_n1d7/checkpoints/global_step_<N>" \
         rollout.model.backbone_model_path="$PWD/checkpoints/Cosmos-Reason2-2B"
 

@@ -6,7 +6,7 @@ GR00T-N1.7 监督微调
 概览
 ----
 
-模型接收主相机和腕部相机 RGB 图像、机器人状态以及任务指令，预测 16 步动作块。
+模型接收主相机和腕部相机 RGB 图像、机器人状态以及任务指令，预测 16 步 action chunk。
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -31,7 +31,7 @@ GR00T-N1.7 监督微调
 
       8 张 NVIDIA GPU · FSDP
 
-| **你将完成：** 安装环境 → 下载模型与数据 → 启动 ``run_vla_sft.sh`` → 观察 ``train/loss`` 并评测。
+| **你将完成：** 安装环境 → 下载模型与数据 → 启动 ``rlinf train`` → 观察 ``train/loss`` 并评测。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 已获取 ``nvidia/Cosmos-Reason2-2B`` 的 Hugging Face 访问权限 · 8 张 NVIDIA GPU。
 
 任务
@@ -73,13 +73,11 @@ GR00T-N1.7 监督微调
 
       **1. 安装**
 
-      克隆仓库并安装、激活 ``gr00t_n1d7`` 环境：
+      在仓库根目录安装并激活 ``gr00t_n1d7`` 环境（完整环境初始化与多平台说明见 :doc:`gr00t`\ ）：
 
       .. code-block:: bash
 
-         git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model gr00t_n1d7 --env maniskill_libero
-         source .venv/bin/activate
+         rlinf install embodied --model gr00t_n1d7 --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载模型与数据**
 
@@ -100,12 +98,12 @@ GR00T-N1.7 监督微调
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh libero_sft_gr00t_n1d7 \
+         rlinf train libero_sft_gr00t_n1d7 \
            data.train_data_paths="$PWD/datasets/physical-intelligence-libero" \
            actor.model.model_path="$PWD/checkpoints/GR00T-N1.7-3B" \
            actor.model.backbone_model_path="$PWD/checkpoints/Cosmos-Reason2-2B"
 
-      启动脚本将日志与 TensorBoard 事件写入 ``logs/<timestamp>-libero_sft_gr00t_n1d7/``，并将 checkpoint 保存在 ``logs/<timestamp>-libero_sft_gr00t_n1d7/libero_sft_gr00t_n1d7/checkpoints/global_step_<N>/``。需要断点续训时，传入 ``runner.resume_dir="$PWD/logs/<timestamp>-libero_sft_gr00t_n1d7/libero_sft_gr00t_n1d7/checkpoints/global_step_<N>"`` 并保持数据集、GPU 数量、batch size 与 dataloader worker 数不变（详见 :doc:`../../guides/resume`\ ；数据流重放不保证随机图像增强逐位一致）。
+      ``rlinf train`` 将日志与 TensorBoard 事件写入 ``logs/<timestamp>-libero_sft_gr00t_n1d7/``，并将 checkpoint 保存在 ``logs/<timestamp>-libero_sft_gr00t_n1d7/libero_sft_gr00t_n1d7/checkpoints/global_step_<N>/``。需要断点续训时，传入 ``runner.resume_dir="$PWD/logs/<timestamp>-libero_sft_gr00t_n1d7/libero_sft_gr00t_n1d7/checkpoints/global_step_<N>"`` 并保持数据集、GPU 数量、batch size 与 dataloader worker 数不变（详见 :doc:`../../guides/resume`\ ；数据流重放不保证随机图像增强逐位一致）。
 
       .. dropdown:: 高级配置（可选）
 
@@ -134,7 +132,7 @@ GR00T-N1.7 监督微调
 
    .. code-block:: bash
 
-      bash evaluations/run_eval.sh libero libero_spatial_gr00t_n1d7_eval \
+      rlinf eval libero/libero_spatial_gr00t_n1d7_eval \
         rollout.model.model_path="$PWD/logs/<timestamp>-libero_sft_gr00t_n1d7/libero_sft_gr00t_n1d7/checkpoints/global_step_<N>" \
         rollout.model.backbone_model_path="$PWD/checkpoints/Cosmos-Reason2-2B"
 
