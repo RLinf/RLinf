@@ -250,7 +250,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         RAY_ADDRESS=local bash examples/embodiment/run_async.sh libero_10_dagger_cosmos3 LIBERO
+         bash examples/embodiment/run_async.sh libero_10_dagger_cosmos3
 
       The launcher writes each run to ``logs/<timestamp>-libero_10_dagger_cosmos3/``.
       With the default ``runner.val_check_interval: 100``, the runner evaluates

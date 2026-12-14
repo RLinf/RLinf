@@ -239,7 +239,7 @@ DAgger 工作原理
 
       .. code-block:: bash
 
-         RAY_ADDRESS=local bash examples/embodiment/run_async.sh libero_10_dagger_cosmos3 LIBERO
+         bash examples/embodiment/run_async.sh libero_10_dagger_cosmos3
 
       每次运行的日志写入 ``logs/<timestamp>-libero_10_dagger_cosmos3/``。
       默认 ``runner.val_check_interval: 100``，每 100 个训练 step 在 LIBERO-10
