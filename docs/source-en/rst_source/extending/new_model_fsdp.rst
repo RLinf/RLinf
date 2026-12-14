@@ -394,7 +394,9 @@ Set ``wrap_mode`` to control wrapper boundaries:
 - ``subtree``: wrap each match's complete subtree with no inner wrappers.
 - ``combined``: wrap all matches under their existing common parent with no inner wrappers; all parameters and buffers under that parent must be covered.
 
-Wrappers without a binding inherit the global policy, and nested wrappers keep their own policies. Subtree and combined boundaries must not overlap other explicit wrappers; under FSDP2 (PyTorch >= 2.7), no explicit wrapper may overlap ``ignored_module_classes``. Both global and named policies default to ``cast_forward_inputs: true``; set it to ``false`` when the module casts inputs itself, such as OpenPI ``RMSNorm``.
+Wrappers without a binding inherit the global policy, and nested wrappers keep their own policies. Subtree and combined boundaries must not overlap other explicit wrappers. Both global and named policies default to ``cast_forward_inputs: true``; set it to ``false`` when the module casts inputs itself, such as OpenPI ``RMSNorm``.
+
+Under FSDP2 (PyTorch >= 2.7), an individual wrapper may enclose an ``ignored_module_classes`` submodule by forwarding ``ignored_params``. Targeting a module inside ``ignored_module_classes`` or enclosing one inside a subtree or combined wrapper is rejected.
 
 FSDP1 and FSDP2 differ in policy fields and parameter constraints:
 

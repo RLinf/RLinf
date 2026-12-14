@@ -842,9 +842,13 @@ def test_yaml_validation_supports_fsdp2_overrides_and_checks_schema():
     with pytest.raises(ValueError, match="missing dtype"):
         validate_fsdp_cfg(OmegaConf.create({"fsdp_config": missing_reduce}))
 
-    bad_strategy = _fsdp2_wrapper_config(strategy="megatron")
-    with pytest.raises(ValueError, match="strategy"):
-        validate_fsdp_cfg(OmegaConf.create({"fsdp_config": bad_strategy}))
+    for bad_strategy in ("megatron", " fsdp2 "):
+        with pytest.raises(ValueError, match="strategy"):
+            validate_fsdp_cfg(
+                OmegaConf.create(
+                    {"fsdp_config": _fsdp2_wrapper_config(strategy=bad_strategy)}
+                )
+            )
 
     # Global output_dtype conflicts with amp_autocast, while FSDP2 all-FP32
     # without buffer_dtype is allowed alongside amp_autocast.
@@ -1157,8 +1161,6 @@ def test_plan_fsdp2_wrap_modes_order_and_edge_cases():
 
 
 def test_plan_fsdp2_validation_errors(monkeypatch):
-    from rlinf.hybrid_engines.fsdp import mixed_precision as mp_module
-
     # Tied parameter crossing explicit wrapper boundary is rejected.
     tied = nn.Sequential(nn.Linear(2, 2), nn.Linear(2, 2))
     tied[1].weight = tied[0].weight
@@ -1188,7 +1190,7 @@ def test_plan_fsdp2_validation_errors(monkeypatch):
             return self.head(self.tower(x))
 
     model_with_ignored = nn.Sequential(nn.Linear(2, 2), Ignored(2, 2))
-    monkeypatch.setattr(mp_module, "_fsdp2_supports_ignored_params", lambda: True)
+    monkeypatch.setattr(torch, "__version__", "2.7.0")
     with pytest.raises(ValueError, match="ignored_module_classes"):
         plan_fsdp2(
             model_with_ignored,
@@ -1201,12 +1203,12 @@ def test_plan_fsdp2_validation_errors(monkeypatch):
                 targets=["tower.proj"], ignored_module_classes=["IgnoredTower"]
             ),
         )
-    monkeypatch.setattr(mp_module, "_fsdp2_supports_ignored_params", lambda: False)
-    plan_legacy_ignored = plan_fsdp2(
-        model_with_ignored,
-        _fsdp2_wrapper_config(ignored_module_classes=["Ignored"]),
-    )
-    assert plan_legacy_ignored.has_ignored_module_classes is True
+    monkeypatch.setattr(torch, "__version__", "2.6.0")
+    with pytest.warns(UserWarning, match="ignored_module_classes"):
+        plan_legacy_ignored = plan_fsdp2(
+            model_with_ignored,
+            _fsdp2_wrapper_config(ignored_module_classes=["Ignored"]),
+        )
     assert plan_legacy_ignored.ignored_params == frozenset()
 
     # Mixed requires_grad with uniform original dtype is allowed natively in FSDP2.
@@ -1245,11 +1247,11 @@ def test_plan_fsdp2_validation_errors(monkeypatch):
         wrappers={"grp": {"module_names": ["group"], "wrap_mode": "subtree"}},
         mixed_precision_rules={"grp": "fp32"},
     )
-    monkeypatch.setattr(mp_module, "_fsdp2_allows_mixed_frozen_dtype", lambda: False)
+    monkeypatch.setattr(torch, "__version__", "2.7.0")
     with pytest.raises(ValueError, match="uniform original parameter dtype"):
         plan_fsdp2(WrapperRoot(freeze_bf16=True), sub_cfg)
 
-    monkeypatch.setattr(mp_module, "_fsdp2_allows_mixed_frozen_dtype", lambda: True)
+    monkeypatch.setattr(torch, "__version__", "2.8.0")
     assert len(plan_fsdp2(WrapperRoot(freeze_bf16=True), sub_cfg).units) == 1
     with pytest.raises(ValueError, match="uniform original parameter dtype"):
         plan_fsdp2(WrapperRoot(freeze_bf16=False), sub_cfg)
@@ -1277,13 +1279,13 @@ def test_plan_fsdp2_validation_errors(monkeypatch):
         mixed_precision_rules={"head": "fp32"},
     )
 
-    monkeypatch.setattr(mp_module, "_fsdp2_allows_mixed_frozen_dtype", lambda: False)
+    monkeypatch.setattr(torch, "__version__", "2.7.0")
     with pytest.raises(ValueError, match="uniform original parameter dtype"):
         plan_fsdp2(all_frozen_group, sub_cfg)
     with pytest.raises(ValueError, match="uniform original parameter dtype"):
         plan_fsdp2(FrozenEncoderWithHead(), head_cfg)
 
-    monkeypatch.setattr(mp_module, "_fsdp2_allows_mixed_frozen_dtype", lambda: True)
+    monkeypatch.setattr(torch, "__version__", "2.8.0")
     assert len(plan_fsdp2(all_frozen_group, sub_cfg).units) == 1
     assert len(plan_fsdp2(FrozenEncoderWithHead(), head_cfg).units) == 1
 
@@ -1336,7 +1338,6 @@ def test_fsdp2_strategy_wrap_model_forwards_output_dtype_and_wrappers(monkeypatc
 def test_shard_fsdp2_ignored_module_classes_branches(monkeypatch):
     import warnings
 
-    from rlinf.hybrid_engines.fsdp import mixed_precision as mp_module
     from rlinf.hybrid_engines.fsdp import utils as fsdp_utils
 
     class InnerBlock(nn.Module):
@@ -1385,8 +1386,7 @@ def test_shard_fsdp2_ignored_module_classes_branches(monkeypatch):
 
     # PyTorch >= 2.7: skip ignored tower subtrees and pass ignored_params to both
     # enclosing parent units and root.
-    monkeypatch.setattr(mp_module, "_fsdp2_supports_ignored_params", lambda: True)
-    monkeypatch.setattr(fsdp_utils, "_fsdp2_supports_ignored_params", lambda: True)
+    monkeypatch.setattr(torch, "__version__", "2.7.0")
     model = RootModel()
     cfg = _fsdp2_wrapper_config(
         wrappers={"outer": {"module_names": ["outer"], "wrap_mode": "individual"}},
@@ -1413,8 +1413,7 @@ def test_shard_fsdp2_ignored_module_classes_branches(monkeypatch):
     # resolution (so absent optional class names do not fail), and never pass
     # ignored_params to fully_shard.
     calls.clear()
-    monkeypatch.setattr(mp_module, "_fsdp2_supports_ignored_params", lambda: False)
-    monkeypatch.setattr(fsdp_utils, "_fsdp2_supports_ignored_params", lambda: False)
+    monkeypatch.setattr(torch, "__version__", "2.6.0")
     with pytest.warns(UserWarning, match="ignored_module_classes"):
         shard_fsdp2(
             RootModel(),
@@ -5088,7 +5087,7 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
     from rlinf.hybrid_engines.fsdp.muon import Muon, build_muon
     from rlinf.hybrid_engines.fsdp.optim import warmup_optimizer_state
     from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
-    from rlinf.hybrid_engines.fsdp.utils import apply_fsdp2_to_model
+    from rlinf.hybrid_engines.fsdp.utils import shard_fsdp2
 
     assert Replicate is not None
     Worker.torch_platform = SimpleNamespace(
@@ -5119,7 +5118,7 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
             return base
 
         def build_model_and_opt():
-            model = apply_fsdp2_to_model(
+            model = shard_fsdp2(
                 make_base_model(),
                 {},
                 mesh,

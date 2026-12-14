@@ -14,20 +14,14 @@
 
 """FSDP1 and FSDP2 wrapper configuration and precision policy schema."""
 
-from collections.abc import Iterable
 from dataclasses import dataclass, fields
 from enum import Enum
 from typing import Any, Mapping
 
-import torch.nn as nn
 from omegaconf import DictConfig, ListConfig
 from torch.distributed.fsdp import MixedPrecision
 
-try:
-    from torch.distributed.fsdp import MixedPrecisionPolicy
-except ImportError:
-    from torch.distributed._composable.fsdp import MixedPrecisionPolicy
-
+from rlinf.hybrid_engines.fsdp import MixedPrecisionPolicy
 from rlinf.utils.precision import torch_dtype_from_precision
 
 _FSDP1_DTYPE_FIELDS = frozenset({"param_dtype", "reduce_dtype", "buffer_dtype"})
@@ -53,95 +47,6 @@ class _WrapperSpec:
     wrap_mode: _WrapMode
     policy_name: str | None
     mixed_precision: MixedPrecision | MixedPrecisionPolicy | None
-
-
-def _normalize_wrap_targets(value: Any) -> list[Any] | None:
-    if value is None:
-        return None
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, Iterable):
-        return list(value)
-    return [value]
-
-
-def _resolve_base_wrap_targets(
-    module: nn.Module,
-    wrap_policy_config: Mapping[str, Any],
-) -> tuple[bool, list[Any] | None, Any, list[Any] | None]:
-    """Extract custom or model-default FSDP wrap targets without mutating model attributes."""
-    use_custom_wrap_policy = any(
-        key in wrap_policy_config
-        for key in (
-            "transformer_layer_cls_to_wrap",
-            "module_classes_to_wrap",
-            "no_split_names",
-        )
-    )
-    if use_custom_wrap_policy:
-        return (
-            True,
-            _normalize_wrap_targets(
-                wrap_policy_config.get("transformer_layer_cls_to_wrap")
-            ),
-            wrap_policy_config.get("module_classes_to_wrap"),
-            _normalize_wrap_targets(wrap_policy_config.get("no_split_names")),
-        )
-
-    if hasattr(module, "language_model"):
-        lm_targets = _normalize_wrap_targets(
-            getattr(module.language_model, "_no_split_modules", None)
-        )
-        visual_targets = (
-            _normalize_wrap_targets(getattr(module.visual, "_no_split_modules", None))
-            if hasattr(module, "visual")
-            else None
-        )
-        if lm_targets is None and visual_targets is None:
-            transformer_layer_cls_to_wrap = None
-        else:
-            transformer_layer_cls_to_wrap = [
-                *(lm_targets or []),
-                *(visual_targets or []),
-            ]
-    else:
-        transformer_layer_cls_to_wrap = _normalize_wrap_targets(
-            getattr(module, "_no_split_modules", None)
-        )
-
-    no_split_names = _normalize_wrap_targets(getattr(module, "_no_split_names", None))
-    return False, transformer_layer_cls_to_wrap, None, no_split_names
-
-
-def _resolve_module_classes_to_wrap(
-    module: nn.Module, module_classes_to_wrap: Any
-) -> set[type[nn.Module]]:
-    """Resolve short or qualified module class names against the model tree."""
-    classes = {
-        cls
-        for child in module.modules()
-        for cls in type(child).__mro__
-        if issubclass(cls, nn.Module)
-    }
-    resolved: set[type[nn.Module]] = set()
-    for target in _normalize_wrap_targets(module_classes_to_wrap) or []:
-        if not isinstance(target, str):
-            raise TypeError("module_classes_to_wrap entries must be class name strings")
-        matches = {
-            cls
-            for cls in classes
-            if target in (cls.__name__, f"{cls.__module__}.{cls.__qualname__}")
-        }
-        if not matches:
-            raise ValueError(
-                f"Module class selector {target!r} matched no non-root modules"
-            )
-        if len(matches) > 1:
-            raise ValueError(
-                f"Ambiguous module class {target!r}; use a qualified class name"
-            )
-        resolved.update(matches)
-    return resolved
 
 
 def _require_mapping(value: Any, name: str) -> Mapping[str, Any]:
@@ -208,7 +113,7 @@ def _parse_wrapper_config(
     )
     if not wrappers and not policies and not rules:
         return ()
-    strategy = str(config.get("strategy", expected_strategy or "fsdp")).strip().lower()
+    strategy = str(config.get("strategy", expected_strategy or "fsdp")).lower()
     if strategy not in _STRATEGIES:
         raise ValueError(
             f"Named wrappers require strategy in {sorted(_STRATEGIES)}, got {strategy!r}"

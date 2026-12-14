@@ -760,7 +760,7 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
     def validate_amp_cfg(config: DictConfig) -> DictConfig:
         """Validate AMP configuration and ensure mutual exclusivity with FSDP mixed_precision."""
 
-        is_fsdp2 = str(config.get("strategy", "fsdp")).strip().lower() == "fsdp2"
+        is_fsdp2 = str(config.get("strategy", "fsdp")).lower() == "fsdp2"
         param_dtype = torch_dtype_from_precision(config.mixed_precision.param_dtype)
         reduce_dtype = torch_dtype_from_precision(config.mixed_precision.reduce_dtype)
         buffer_dtype = (
@@ -913,7 +913,7 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         mixed_precision_config.buffer_dtype = mixed_precision_config.get(
             "buffer_dtype", None
         )
-        strategy = str(cfg.fsdp_config.strategy).strip().lower()
+        strategy = str(cfg.fsdp_config.strategy).lower()
         if strategy == "fsdp2":
             build_global_fsdp2_mixed_precision(mixed_precision_config)
         elif strategy == "fsdp":

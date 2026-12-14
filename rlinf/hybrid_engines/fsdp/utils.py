@@ -28,7 +28,6 @@
 
 import functools
 import math
-import warnings
 from enum import Enum
 from typing import Any, ContextManager, Iterable, Mapping, Optional, Union
 
@@ -56,15 +55,12 @@ from rlinf.hybrid_engines.fsdp import (
     to_local_if_dtensor,
 )
 from rlinf.hybrid_engines.fsdp.mixed_precision import (
-    _fsdp2_supports_ignored_params,
+    _resolve_base_wrap_targets,
+    _resolve_module_classes_to_wrap,
     plan_fsdp2,
 )
 from rlinf.scheduler import Worker
 from rlinf.scheduler.cluster import Cluster, ClusterEnvVar
-from rlinf.utils.fsdp_config import (
-    _resolve_base_wrap_targets,
-    _resolve_module_classes_to_wrap,
-)
 from rlinf.utils.logging import get_logger
 
 
@@ -402,7 +398,6 @@ def shard_fsdp2(
     """
     config = config or {}
     plan = plan_fsdp2(module, config=config, mp_policy=mp_policy)
-    supports_ignored_params = _fsdp2_supports_ignored_params()
 
     for submodule, unit_mp_policy in plan.units:
         unit_kwargs = {
@@ -411,7 +406,7 @@ def shard_fsdp2(
             "offload_policy": offload_policy,
             "reshard_after_forward": reshard_after_forward,
         }
-        if supports_ignored_params and plan.ignored_params:
+        if plan.ignored_params:
             unit_ignored = plan.ignored_params.intersection(submodule.parameters())
             if unit_ignored:
                 unit_kwargs["ignored_params"] = set(unit_ignored)
@@ -423,16 +418,8 @@ def shard_fsdp2(
         "offload_policy": offload_policy,
         "reshard_after_forward": False,
     }
-    if supports_ignored_params:
+    if plan.ignored_params:
         root_kwargs["ignored_params"] = set(plan.ignored_params)
-    elif plan.has_ignored_module_classes:
-        warnings.warn(
-            "ignored_module_classes is configured but the current PyTorch version "
-            "does not support ignored_params in FSDP2 fully_shard; the setting will "
-            "be ignored. Upgrade to PyTorch >= 2.7 for this feature.",
-            UserWarning,
-            stacklevel=2,
-        )
 
     return fully_shard(module, **root_kwargs)
 

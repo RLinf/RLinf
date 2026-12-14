@@ -292,10 +292,10 @@ SD3 的输入为 ``forward_inputs={"prompts": prompts}``，其中 ``prompts`` �
 
 每个 worker 导入 ``RLINF_EXT_MODULE`` 并调用 ``register()``。更换打分器时，修改 builder 中的 scorer 构造逻辑。
 
-按 Wrapper 配置混合精度
------------------------
+按 Wrapper 配置 Mixed Precision
+-------------------------------
 
-FSDP1 与 FSDP2 都以 ``mixed_precision`` 作为全局默认混合精度配置。在 ``wrappers`` 中划定模块范围，在 ``mixed_precision_policies`` 中定义命名策略，再通过 ``mixed_precision_rules`` 绑定两者，即可覆盖对应模块的默认精度。
+FSDP1 与 FSDP2 都以 ``mixed_precision`` 作为全局默认 mixed precision policy。在 ``wrappers`` 中划定模块范围，在 ``mixed_precision_policies`` 中定义命名 policy，再通过 ``mixed_precision_rules`` 绑定两者，即可覆盖对应模块的默认精度。
 
 .. tab-set::
 
@@ -349,7 +349,7 @@ FSDP1 与 FSDP2 都以 ``mixed_precision`` 作为全局默认混合精度配置�
    .. tab-item:: FSDP2
       :sync: fsdp-mp-fsdp2
 
-      在 FSDP2 下，每条命名策略直接对应 PyTorch 的 ``MixedPrecisionPolicy`` 配置。
+      在 FSDP2 下，每条命名 policy 直接对应 PyTorch 的 ``MixedPrecisionPolicy`` 配置。
 
       .. code-block:: yaml
 
@@ -386,17 +386,19 @@ FSDP1 与 FSDP2 都以 ``mixed_precision`` 作为全局默认混合精度配置�
 
 - ``module_names``：匹配完整模块路径或 glob 通配符，例如 ``img.encoder.layers.*.mlp``。
 - ``module_classes``：支持短类名与完整限定名，解析规则与 ``wrap_policy.module_classes_to_wrap`` 一致。
-- ``wrap_names``：匹配模块上已标记的 ``_fsdp_wrap_name`` 属性（Pi05 会在初始化时为投影层打上这些标签）。
+- ``wrap_names``：匹配模块上已标记的 ``_fsdp_wrap_name`` 属性（Pi05 会在初始化时为 projection 模块打上这些标签）。
 
-用 ``wrap_mode`` 控制包装边界：
+用 ``wrap_mode`` 控制 wrapper 边界：
 
-- ``individual``\ （默认）：为每个命中模块单独创建 wrapper，并保留自动子包装。
+- ``individual``\ （默认）：为每个命中模块单独创建 wrapper，并保留自动子模块 wrap。
 - ``subtree``：将每个命中模块的整棵子树包成一个 wrapper，内部不再切分。
-- ``combined``：将所有命中模块合并到共同父模块下统一包装，内部不再切分；所选范围必须覆盖该父模块的全部参数与 buffer。
+- ``combined``：将所有命中模块合并到共同父模块下统一 wrap，内部不再切分；所选范围必须覆盖该父模块的全部参数与 buffer。
 
-未绑定规则的 wrapper 沿用全局策略，嵌套 wrapper 各自生效。subtree 和 combined 边界不能与其他显式 wrapper 重叠；在 FSDP2（PyTorch >= 2.7）下，任何显式 wrapper 都不能与 ``ignored_module_classes`` 重叠。全局与命名策略的 ``cast_forward_inputs`` 默认均为 ``true``；如果模块内部自行转换输入精度（如 OpenPI 的 ``RMSNorm``\ ），将其设为 ``false``。
+未绑定规则的 wrapper 沿用全局 policy，嵌套 wrapper 各自生效。subtree 和 combined 边界不能与其他显式 wrapper 重叠。全局与命名 policy 的 ``cast_forward_inputs`` 默认均为 ``true``；如果模块在 forward 中自行 cast 输入精度（如 OpenPI 的 ``RMSNorm``\ ），将其设为 ``false``。
 
-FSDP1 与 FSDP2 在策略字段和参数约束上的差异如下：
+在 FSDP2（PyTorch >= 2.7）下，individual wrapper 可以包含 ``ignored_module_classes`` 子模块并转发 ``ignored_params``。直接选中 ``ignored_module_classes`` 内的模块，或用 subtree、combined wrapper 包含它都会报错。
+
+FSDP1 与 FSDP2 在 policy 字段和参数约束上的差异如下：
 
 .. list-table::
    :header-rows: 1
@@ -405,7 +407,7 @@ FSDP1 与 FSDP2 在策略字段和参数约束上的差异如下：
    * - 对比项
      - FSDP1（\ ``strategy: fsdp``\ ）
      - FSDP2（\ ``strategy: fsdp2``\ ）
-   * - 命名策略 dtype 字段
+   * - 命名 policy dtype 字段
      - 必填 ``param_dtype``、``reduce_dtype`` 和 ``buffer_dtype``。
      - 必填 ``param_dtype`` 和 ``reduce_dtype``，可选 ``output_dtype``。
    * - 原始参数 dtype
@@ -414,20 +416,20 @@ FSDP1 与 FSDP2 在策略字段和参数约束上的差异如下：
    * - 混合 ``requires_grad``
      - 需开启 ``use_orig_params: true``。
      - 原生支持，无需额外配置。
-   * - 根模块输入转换
+   * - 根模块 forward 输入 cast
      - 将全局 ``cast_root_forward_inputs`` 设为 ``false``，可保留 FP32 原始输入（如 Pi05 的 action 与 timestep）。
      - 将全局 ``cast_forward_inputs`` 设为 ``false`` 即可；配置 ``cast_root_forward_inputs`` 会报错。
    * - Buffer 精度
-     - ``buffer_dtype`` 控制浮点 buffer 的计算精度。完整和分片 checkpoint 会还原原始 buffer dtype，``LOCAL_STATE_DICT`` 与 ``summon_full_params()`` 不会还原。
-     - ``MixedPrecisionPolicy`` 不支持 ``buffer_dtype``；命名策略中配置会报错，从共享全局模板继承时自动忽略。
+     - ``buffer_dtype`` 控制浮点 buffer 的计算精度。完整和 shard checkpoint 会还原原始 buffer dtype，``LOCAL_STATE_DICT`` 与 ``summon_full_params()`` 不会还原。
+     - ``MixedPrecisionPolicy`` 不支持 ``buffer_dtype``；命名 policy 中配置会报错，从共享全局模板继承时自动忽略。
    * - 低精度梯度保留
      - 支持 ``keep_low_precision_grads``\ （默认 ``false``\ ）。
-     - 不支持；全局和命名策略中配置均会报错。
+     - 不支持；全局和命名 policy 中配置均会报错。
 
 保留低精度梯度（FSDP1）
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-在 FSDP1 下，全局与命名策略的 ``keep_low_precision_grads`` 默认均为 ``false``，梯度会转回参数原始 dtype 再交给优化器。设为 ``true`` 后可以减少梯度存储占用：分片策略与 CPU 参数 offload 会按计算 dtype（\ ``param_dtype``，未设时为原始 dtype）保留梯度，未启用 CPU offload 的 ``no_shard`` 则保留实际归约 dtype。
+在 FSDP1 下，全局与命名 policy 的 ``keep_low_precision_grads`` 默认均为 ``false``，梯度会 cast 回参数原始 dtype 再交给 optimizer。设为 ``true`` 后可以减少梯度显存占用：shard 策略与 CPU 参数 offload 会按计算 dtype（\ ``param_dtype``，未设时为原始 dtype）保留梯度，未启用 CPU offload 的 ``no_shard`` 则保留实际 reduce dtype。
 
 在 ``no_shard`` 模式下设置 ``actor.optim.use_fp32_master_params: true`` 以启用 ``FP32MasterAdamW``，用低精度梯度更新整个 actor 的参数：
 
@@ -447,4 +449,4 @@ FSDP1 与 FSDP2 在策略字段和参数约束上的差异如下：
          buffer_dtype: fp32
          keep_low_precision_grads: true
 
-也可以只在 ``mixed_precision_policies`` 的特定条目里开启 ``keep_low_precision_grads``。``FP32MasterAdamW`` 会保留原有参数分组与优化器超参，更新时将梯度转为 FP32 并维护 FP32 优化器状态，同时为 BF16/FP16 原始参数保存一份 FP32 master 权重。使用原生 ``AdamW`` 时，保持 ``keep_low_precision_grads: false`` 即可。
+也可以只在 ``mixed_precision_policies`` 的特定条目里开启 ``keep_low_precision_grads``。``FP32MasterAdamW`` 会保留原有参数分组与 optimizer 超参，更新时将梯度 cast 为 FP32 并维护 FP32 optimizer state，同时为 BF16/FP16 原始参数保存一份 FP32 master weights。使用原生 ``AdamW`` 时，保持 ``keep_low_precision_grads: false`` 即可。
