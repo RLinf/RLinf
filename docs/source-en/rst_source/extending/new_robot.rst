@@ -328,7 +328,7 @@ expands both spaces and the action dictionary with ``arm`` and
 ``end_effector``; the base driver and robot composition remain unchanged.
 
 To launch the task through RLinf's distributed ``RealWorldEnv``, register the
-environment with Gymnasium and set ``type: real`` plus its Gym ID in the env
+environment with Gymnasium and set ``env_type: real`` plus its Gym ID in the env
 YAML. The current rollout interface expects policy-facing ``state`` and
 ``frames`` observations, so add ``LegacyObservationAdapter`` and
 ``VectorActionAdapter`` when the policy uses that representation. Follow

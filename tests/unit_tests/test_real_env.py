@@ -2859,7 +2859,7 @@ def _env_configs():
                 continue
             env_id = (doc.get("init_params") or {}).get("id")
             # Simulated environments have no real-world teleoperation contract.
-            if env_id and str(doc.get("type", "")) in ("real", "realworld"):
+            if env_id and str(doc.get("env_type", "")) in ("real", "realworld"):
                 env_files[path.stem] = (path, doc, str(env_id))
 
     for path, doc, env_id in env_files.values():
@@ -2932,7 +2932,7 @@ def test_no_worker_compares_the_env_type_to_a_bare_string():
     offenders = []
     for path in (_ROOT / "rlinf" / "workers").rglob("*.py"):
         for number, line in enumerate(path.read_text().splitlines(), 1):
-            if re.search(r'(?:env_type|env_cfg\.type)\s*[!=]=\s*["\']', line):
+            if re.search(r'env_type\s*[!=]=\s*["\']', line):
                 offenders.append(f"{path.relative_to(_ROOT)}:{number}")
 
     assert offenders == []

@@ -304,7 +304,7 @@ LIBERO 强化学习
 
       .. code-block:: yaml
 
-         type: libero
+         env_type: libero
          task_suite_name: libero_mem
          max_episode_steps: 700
          max_steps_per_rollout_epoch: 700

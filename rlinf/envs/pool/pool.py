@@ -499,7 +499,7 @@ class EnvPool:
             cfg_obj = self._raw_env_cfg
         else:
             cfg_dict = dict(self.env_cfg)
-            cfg_dict.setdefault("type", self.name)
+            cfg_dict.setdefault("env_type", self.name)
             cfg_obj = OmegaConf.create(cfg_dict)
         seed_offset = (
             self._seed_offset

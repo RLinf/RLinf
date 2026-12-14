@@ -1,4 +1,4 @@
-type: g1_mimic
+env_type: g1_mimic
 
 seed: 0
 total_num_envs: null

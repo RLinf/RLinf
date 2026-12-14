@@ -73,7 +73,7 @@ data:
 env:
   train:
     rollout_epoch: 1
-    type: maniskill
+    env_type: maniskill
     total_num_envs: 32
     wrap_obs_mode: simple
     use_full_state: True
@@ -113,7 +113,7 @@ env:
     use_3rd_view_as_extra: True
   eval:
     rollout_epoch: 1
-    type: maniskill
+    env_type: maniskill
     total_num_envs: 32
     wrap_obs_mode: simple
     use_full_state: True

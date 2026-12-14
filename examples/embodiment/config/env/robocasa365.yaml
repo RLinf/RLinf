@@ -1,4 +1,4 @@
-type: robocasa365
+env_type: robocasa365
 
 # RoboCasa365 benchmark selection
 task_source: dataset_registry

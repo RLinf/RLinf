@@ -1573,7 +1573,7 @@ def _embodied_actor(mode_cfg, *, mix_envs=True, rank=0, world_size=1, actor_cls=
 
 def _embodied_env(steps, **fields):
     return {
-        "type": "maniskill",
+        "env_type": "maniskill",
         "total_num_envs": 2,
         "rollout_epoch": 1,
         "max_steps_per_rollout_epoch": steps,
@@ -2791,8 +2791,8 @@ def _make_ema_model_manager(
 
     strategy = MagicMock()
     strategy.offload_param_and_grad.side_effect = lambda m, offload_grad=False: None
-    strategy.onload_param_and_grad.side_effect = lambda m, device, onload_grad=False: (
-        None
+    strategy.onload_param_and_grad.side_effect = (
+        lambda m, device, onload_grad=False: None
     )
     strategy.offload_optimizer.side_effect = lambda opt: None
     strategy.onload_optimizer.side_effect = lambda opt, device: None
@@ -7055,8 +7055,8 @@ def test_selective_gradient_checkpointing_ratios_and_safety():
             for layer in self.layers:
                 layer.gradient_checkpointing = True
                 layer._gradient_checkpointing_func = (
-                    lambda fn, *args, ur=use_reentrant: torch_ckpt.checkpoint(
-                        fn, *args, use_reentrant=ur
+                    lambda fn, *args, ur=use_reentrant: (
+                        torch_ckpt.checkpoint(fn, *args, use_reentrant=ur)
                     )
                 )
 

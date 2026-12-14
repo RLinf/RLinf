@@ -4557,7 +4557,7 @@ def _cosmos3_sglang_cfg(batching_max_size=None):
                 "model": {"num_action_chunks": 16},
                 "sglang": {"server": server},
             },
-            "env": {"eval": {"type": "libero"}},
+            "env": {"eval": {"env_type": "libero"}},
         }
     )
 
@@ -5439,7 +5439,7 @@ def test_openwam_eval_rejects_nonpositive_chunks(openwam_eval_recipe, overrides)
             605,
             "env.eval.envs.second.max_steps_per_rollout_epoch",
         ),
-        ("type", "robotwin", "env.eval.envs.second.type"),
+        ("env_type", "robotwin", "env.eval.envs.second.env_type"),
     ],
 )
 def test_openwam_eval_validates_each_environment(
@@ -9490,7 +9490,7 @@ def test_prefix_rollout_keeps_realworld_on_existing_rlt_route():
     from rlinf.algorithms.prefix_off_policy.route import build_prefix_route
 
     cfg = OmegaConf.create(
-        {"runner": {}, "algorithm": {}, "env": {"train": {"type": "real"}}}
+        {"runner": {}, "algorithm": {}, "env": {"train": {"env_type": "real"}}}
     )
     with pytest.raises(ValueError, match="real-world tasks retain the existing rlt_ac"):
         build_prefix_route(cfg)
@@ -9519,7 +9519,7 @@ def test_prefix_rollout_preserves_steam_sources_and_epoch_resets():
             {
                 "runner": {},
                 "algorithm": {},
-                "env": {"train": {"type": "maniskill_rlt"}},
+                "env": {"train": {"env_type": "maniskill_rlt"}},
             }
         ),
         policy,
@@ -9836,7 +9836,7 @@ def test_cosmos3_sglang_adapter_preserves_seed_zero_and_independent_nft_seed():
 
     cfg = OmegaConf.create(
         {
-            "env": {"eval": {"type": "libero"}},
+            "env": {"eval": {"env_type": "libero"}},
             "rollout": {
                 "sglang": {"seed": 0, "server": {"batching_max_size": 4}},
                 "model": {

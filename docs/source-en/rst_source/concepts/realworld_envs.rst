@@ -371,7 +371,7 @@ through robot I/O and the three wrapper families:
      - ``task_factory`` and ``register_tasks``.
    * - ``real/env.py``
      - ``RealWorldEnv``, the vectorized env the framework instantiates from
-       ``type: real``.
+       ``env_type: real``.
 
 Next
 ----

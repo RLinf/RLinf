@@ -8,7 +8,7 @@ One term per concept, in both languages. When a page needs a term that is missin
 | rollout | rollout | not 展开 |
 | worker, actor, critic | worker, actor, critic | |
 | Agent, LLM | Agent, LLM | keep English in headings, nav, and extending pages |
-| Env | Env | keep `Env` in headings, nav, and extending pages; write `env.train.type` and other identifiers as they are |
+| Env | Env | keep `Env` in headings, nav, and extending pages; write `env_type` and other identifiers as they are |
 | Advantage | Advantage | not 优势 / 优势函数 for RL advantage (product strength on landing pages may still use 优势) |
 | Loss, Policy Loss | Loss, Policy Loss | not 损失 / 策略损失 in headings and extending pages |
 | Reward, Reward Model | Reward, Reward Model | not 规则奖励 / 奖励模型 in headings and extending pages |

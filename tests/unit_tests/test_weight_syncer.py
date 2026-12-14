@@ -2044,7 +2044,7 @@ class TestOverlapEnvBootstrap(unittest.TestCase):
                     "train": {
                         "total_num_envs": 2,
                         "max_steps_per_rollout_epoch": 8,
-                        "type": "dummy",
+                        "env_type": "dummy",
                         "auto_reset": True,
                         "video_cfg": {"save_video": False},
                         "max_episode_steps": 10,
@@ -2052,7 +2052,7 @@ class TestOverlapEnvBootstrap(unittest.TestCase):
                     "eval": {
                         "total_num_envs": 2,
                         "max_steps_per_rollout_epoch": 8,
-                        "type": "dummy",
+                        "env_type": "dummy",
                         "video_cfg": {"save_video": False},
                         "max_episode_steps": 10,
                     },

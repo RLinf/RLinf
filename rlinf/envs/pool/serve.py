@@ -68,7 +68,7 @@ class EnvServeConfig:
 
     _SERVE_ONLY_KEYS: ClassVar[frozenset[str]] = frozenset(
         {
-            "type",
+            "env_type",
             "total_num_envs",
             "sandbox",
             "endpoint",
@@ -257,9 +257,9 @@ class EnvServeConfig:
         mode_block = (
             env_block.get(mode) if isinstance(env_block.get(mode), dict) else env_block
         )
-        env_name = mode_block.get("type")
+        env_name = mode_block.get("env_type")
         if not env_name:
-            raise ValueError(f"Expected 'env.{mode}.type' in {config_path}.")
+            raise ValueError(f"Expected 'env.{mode}.env_type' in {config_path}.")
 
         cluster_raw = raw.get("cluster") if isinstance(raw.get("cluster"), dict) else {}
         cluster_slice: dict[str, Any] = {}

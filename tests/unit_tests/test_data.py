@@ -265,7 +265,7 @@ def test_env_replay_buffer_samples_full_batch_when_one_window_is_small(monkeypat
 
 def test_rlt_transition_replay_files_each_step_under_its_env():
     def env(auto_reset: bool) -> dict:
-        return {"type": "maniskill", "total_num_envs": 1, "auto_reset": auto_reset}
+        return {"env_type": "maniskill", "total_num_envs": 1, "auto_reset": auto_reset}
 
     worker = PrefixReplayService(OmegaConf.create({}))
     worker.cfg = OmegaConf.create(
@@ -2672,7 +2672,7 @@ def test_rlt_and_prefix_outputs_preserve_transitions_and_interventions(
 def test_each_source_follows_the_spec_of_the_env_it_hosts():
     def env(**fields):
         return {
-            "type": "maniskill",
+            "env_type": "maniskill",
             "total_num_envs": 1,
             "rollout_epoch": 1,
             "auto_reset": False,
@@ -2724,7 +2724,7 @@ def test_each_source_follows_the_spec_of_the_env_it_hosts():
 def test_every_actor_gets_an_even_share_of_each_env():
     cfg = _config()
     env = {
-        "type": "maniskill",
+        "env_type": "maniskill",
         "rollout_epoch": 1,
         "auto_reset": False,
         "ignore_terminations": True,
@@ -3867,7 +3867,7 @@ def test_decoupled_step_caps_receive_so_odd_shares_never_overshoot(monkeypatch):
     rollout.train_layout = EnvLayout(
         OmegaConf.create(
             {
-                "type": "maniskill",
+                "env_type": "maniskill",
                 "total_num_envs": 8,
                 "rollout_epoch": 1,
                 "max_steps_per_rollout_epoch": 50,
@@ -3984,8 +3984,8 @@ def test_decoupled_two_rollout_ranks_isolate_steps_and_deliver_finals(monkeypatc
         OmegaConf.create(
             {
                 "envs": {
-                    "fast": {"type": "maniskill", "total_num_envs": 1},
-                    "slow": {"type": "maniskill", "total_num_envs": 1},
+                    "fast": {"env_type": "maniskill", "total_num_envs": 1},
+                    "slow": {"env_type": "maniskill", "total_num_envs": 1},
                 }
             }
         ),
@@ -4164,12 +4164,12 @@ def test_dagger_beta_depends_on_each_requests_own_epoch():
             {
                 "envs": {
                     "fast": {
-                        "type": "maniskill",
+                        "env_type": "maniskill",
                         "total_num_envs": 1,
                         "rollout_epoch": 2,
                     },
                     "slow": {
-                        "type": "maniskill",
+                        "env_type": "maniskill",
                         "total_num_envs": 1,
                         "rollout_epoch": 1,
                     },
@@ -4484,7 +4484,7 @@ def test_smooth_intervention_requires_online_lerobot_dagger():
             "env": {
                 "train": {
                     "smooth_intervene": True,
-                    "type": "realworld",
+                    "env_type": "realworld",
                     "use_pico": True,
                     "use_spacemouse": False,
                 }
@@ -4808,8 +4808,8 @@ def test_rollout_passes_env_name_for_model_envs_and_isolates_passes():
         OmegaConf.create(
             {
                 "envs": {
-                    "libero": {"type": "libero", "total_num_envs": 1},
-                    "robolab": {"type": "robolab", "total_num_envs": 1},
+                    "libero": {"env_type": "libero", "total_num_envs": 1},
+                    "robolab": {"env_type": "robolab", "total_num_envs": 1},
                 }
             }
         ),
@@ -4856,9 +4856,9 @@ def _policy_field_layout(path: str) -> EnvLayout:
         OmegaConf.create(
             {
                 "envs": {
-                    "libero": {"type": "libero", "total_num_envs": 1},
+                    "libero": {"env_type": "libero", "total_num_envs": 1},
                     "maniskill": {
-                        "type": "maniskill",
+                        "env_type": "maniskill",
                         "total_num_envs": 1,
                         "unnorm_key": "bridge_orig",
                     },
@@ -5123,7 +5123,7 @@ def test_env_interact_step_separates_valid_action_mask_from_executed_mask():
         worker = object.__new__(EnvWorker)
         train_cfg = OmegaConf.create(
             {
-                "type": "libero",
+                "env_type": "libero",
                 "auto_reset": False,
                 "ignore_terminations": False,
             }
@@ -5267,8 +5267,8 @@ def test_eval_runs_one_forward_pass_per_observation_format():
         OmegaConf.create(
             {
                 "envs": {
-                    "libero": {"type": "libero", "total_num_envs": 1},
-                    "maniskill": {"type": "maniskill", "total_num_envs": 1},
+                    "libero": {"env_type": "libero", "total_num_envs": 1},
+                    "maniskill": {"env_type": "maniskill", "total_num_envs": 1},
                 }
             }
         ),

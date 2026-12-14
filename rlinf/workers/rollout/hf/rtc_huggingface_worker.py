@@ -102,7 +102,8 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
 
         if rtc_request.request_type == "replan":
             if (
-                SupportedEnvType(self.cfg.env.eval.type) is not SupportedEnvType.REAL
+                SupportedEnvType(self.cfg.env.eval.env_type)
+                is not SupportedEnvType.REAL
                 and self.eval_chunk_pause_seconds > 0
             ):
                 delay_steps = max(
@@ -113,7 +114,7 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
                 if elapsed < target_time:
                     time.sleep(target_time - elapsed)
             elif (
-                SupportedEnvType(self.cfg.env.eval.type) is SupportedEnvType.REAL
+                SupportedEnvType(self.cfg.env.eval.env_type) is SupportedEnvType.REAL
                 and self.inject_delay_ms > 0
             ):
                 target_time = self.inject_delay_ms / 1000.0

@@ -226,7 +226,7 @@ env 侧仲裁能够保持清晰，前提是设备读取与动作映射分开。�
    * - ``real/registry.py``
      - ``task_factory`` 与 ``register_tasks``。
    * - ``real/env.py``
-     - ``RealWorldEnv``，框架根据 ``type: real`` 创建的向量化环境类。
+     - ``RealWorldEnv``，框架根据 ``env_type: real`` 创建的向量化环境类。
 
 后续阅读
 --------

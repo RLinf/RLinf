@@ -16,7 +16,7 @@ small env class, a registered Gymnasium ID, and a YAML config you can launch.
    * - Registration API
      - ``TASKS`` mapping + ``register_tasks(...)``
    * - Config selector
-     - ``type: real``, ``init_params.id``
+     - ``env_type: real``, ``init_params.id``
    * - Files touched
      - ``rlinf/envs/real/<robot>/<task>.py``, ``rlinf/envs/real/<robot>/__init__.py``, ``examples/embodiment/config/env/``
 
@@ -172,7 +172,7 @@ supplies the values that vary by experiment. Add a file under
 
 .. code-block:: yaml
 
-   type: real
+   env_type: real
    init_params:
      id: "WipeEnv-v1"      # the gym id you registered
      num_envs: null
@@ -181,7 +181,7 @@ supplies the values that vary by experiment. Add a file under
      target_ee_pose: [0.5, 0.0, 0.1, -3.14, 0.0, 0.0]
      random_xy_range: 0.03
 
-``type: real`` selects RLinf's physical-environment adapter, and
+``env_type: real`` selects RLinf's physical-environment adapter, and
 ``init_params.id`` selects the Gymnasium task registered in the previous step.
 ``teleop`` names the operator device for evaluation or data collection.
 ``override_cfg`` is passed to ``WipeConfig``, so every key there must be a task

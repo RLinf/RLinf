@@ -30,7 +30,7 @@ runner:
 env:
   group_name: EnvGroup
   eval:
-    type: simple
+    env_type: simple
     total_num_envs: 1
     auto_reset: false
     early_stop_on_done: true

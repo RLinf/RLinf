@@ -432,7 +432,7 @@ actor
 
 .. code:: yaml
 
-  type: libero
+  env_type: libero
   task_suite_name: libero_10
 
 .. list-table::
@@ -441,7 +441,7 @@ actor
 
    * - 参数
      - 说明
-   * - ``type``
+   * - ``env_type``
      - 模拟器类型（``libero`` 表示 LIBERO 基准）。
    * - ``task_suite_name``
      - 任务套件（``libero_10`` 表示 10 任务基准）。

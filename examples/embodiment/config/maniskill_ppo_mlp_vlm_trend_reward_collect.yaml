@@ -61,7 +61,7 @@ env:
   group_name: "EnvGroup"
   train:
     rollout_epoch: 1
-    type: maniskill
+    env_type: maniskill
     total_num_envs: 1024
     wrap_obs_mode: simple
     use_full_state: false
@@ -97,7 +97,7 @@ env:
       enabled: false
   eval:
     rollout_epoch: 1
-    type: maniskill
+    env_type: maniskill
     total_num_envs: 256
     wrap_obs_mode: simple
     use_full_state: true

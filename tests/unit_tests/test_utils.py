@@ -3591,7 +3591,7 @@ def test_config_policy_loss_spec_validation_with_ext_module(monkeypatch):
                 },
                 "env": {
                     "train": {
-                        "type": "libero",
+                        "env_type": "libero",
                         "total_num_envs": 1,
                         "group_size": 1,
                         "rollout_epoch": 1,
@@ -3601,7 +3601,7 @@ def test_config_policy_loss_spec_validation_with_ext_module(monkeypatch):
                         "ignore_terminations": False,
                     },
                     "eval": {
-                        "type": "libero",
+                        "env_type": "libero",
                         "total_num_envs": 1,
                         "max_episode_steps": 8,
                     },

@@ -1,4 +1,4 @@
-type: genesis
+env_type: genesis
 
 seed: 0
 total_num_envs: null

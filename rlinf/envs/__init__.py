@@ -56,13 +56,13 @@ class SupportedEnvType(Enum):
         """Accept the spellings this enum used to have.
 
         The real-world package was ``envs/realworld`` and is now ``envs/real``;
-        world-model backend names (and their retired ``type`` spellings)
+        world-model backend names (and their retired ``env_type`` spellings)
         resolve to ``world_model``. Configs that named the old values keep
         working and say so.
         """
         if value == "realworld":
             warnings.warn(
-                "env type 'realworld' is retired. Use 'real'.",
+                "env_type 'realworld' is retired. Use 'real'.",
                 DeprecationWarning,
                 stacklevel=2,
             )
@@ -72,7 +72,7 @@ class SupportedEnvType(Enum):
         backend = get_backend_name(value)
         if backend is not None:
             warnings.warn(
-                f"env type {value!r} is retired. Use 'world_model' with backend: {backend}.",
+                f"env_type {value!r} is retired. Use 'world_model' with backend: {backend}.",
                 DeprecationWarning,
                 stacklevel=2,
             )

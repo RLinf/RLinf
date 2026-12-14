@@ -451,7 +451,7 @@ using LIBERO-10 as an example.
 
 .. code:: yaml
 
-  type: libero
+  env_type: libero
   task_suite_name: libero_10
 
 .. list-table::
@@ -460,7 +460,7 @@ using LIBERO-10 as an example.
 
    * - Parameter
      - Description
-   * - ``type``
+   * - ``env_type``
      - Simulator type (``libero`` for the LIBERO benchmark).
    * - ``task_suite_name``
      - Task suite (``libero_10`` for the 10-task benchmark).

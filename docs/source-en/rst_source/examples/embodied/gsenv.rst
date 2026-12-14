@@ -79,7 +79,7 @@ Observation and Action
 
 .. note::
 
-   GSEnv is wired through ``type: maniskill`` in
+   GSEnv is wired through ``env_type: maniskill`` in
    ``examples/embodiment/config/env/gsenv_put_cube_on_plate.yaml``. The task id
    selects the ManiSkill-GS environment.
 

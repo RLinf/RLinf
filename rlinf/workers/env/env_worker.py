@@ -362,7 +362,7 @@ class EnvWorker(Worker):
         from rlinf.envs import EnvRegistry
 
         resolved = EnvRegistry.resolve_supported_env_type(
-            env_cfg.type,
+            env_cfg.env_type,
             env_dir=env_cfg.get("dir", None)
             or self.cfg.env.get("dir", None)
             or ".rlinf",
@@ -521,7 +521,7 @@ class EnvWorker(Worker):
                     self._resolve_worker_local_device() if stage_endpoint else None
                 )
                 env = EnvPool(
-                    env_cfg.type,
+                    env_cfg.env_type,
                     num_envs=num_envs_per_stage,
                     sandbox=sandbox_override,
                     dir=env_dir,
@@ -593,7 +593,7 @@ class EnvWorker(Worker):
             raw_chunk_actions=chunk_actions["raw_actions"]
             if isinstance(chunk_actions, dict)
             else chunk_actions,
-            env_type=self.train_assignment.cfg.type,
+            env_type=self.train_assignment.cfg.env_type,
             model_type=self.model_cfg.model_type,
             num_action_chunks=self.model_cfg.num_action_chunks,
             action_dim=self._env_action_dim(self.train_assignment.name),
@@ -700,7 +700,7 @@ class EnvWorker(Worker):
         """
         chunk_actions = prepare_actions(
             raw_chunk_actions=raw_actions,
-            env_type=self.eval_assignment.cfg.type,
+            env_type=self.eval_assignment.cfg.env_type,
             model_type=self.model_cfg.model_type,
             num_action_chunks=self.model_cfg.num_action_chunks,
             action_dim=self._env_action_dim(self.eval_assignment.name),

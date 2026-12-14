@@ -56,7 +56,7 @@ class WorldModelEnv:
         worker_info: Optional[WorkerInfo] = None,
     ):
         backend = cfg.get("backend", None) or get_backend_name(
-            getattr(cfg, "type", None)
+            getattr(cfg, "env_type", None)
         )
         if not backend:
             raise ValueError(

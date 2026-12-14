@@ -1,7 +1,7 @@
 仿真 Env
 ========
 
-将向量化仿真器封装为 ``gym.Env``、注册环境类型、完成动作格式映射，并在本地 CPU 上验证接口契约。注册完成后，任意具身强化学习配置都可以通过 ``env.train.type`` 或 ``env.eval.type`` 直接选用该环境。
+将向量化仿真器封装为 ``gym.Env``、注册环境类型、完成动作格式映射，并在本地 CPU 上验证接口契约。注册完成后，任意具身强化学习配置都可以通过 ``env.train.env_type`` 或 ``env.eval.env_type`` 直接选用该环境。
 
 接入速览
 --------
@@ -214,7 +214,7 @@
 
 .. code-block:: yaml
 
-   type: point_reach
+   env_type: point_reach
    total_num_envs: 8
    group_size: 4
    max_episode_steps: 50
@@ -240,7 +240,7 @@
 
    cfg = OmegaConf.create(
        {
-           "type": "point_reach",
+           "env_type": "point_reach",
            "total_num_envs": 8,
            "group_size": 4,
            "max_episode_steps": 50,

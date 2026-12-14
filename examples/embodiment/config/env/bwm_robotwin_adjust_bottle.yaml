@@ -1,4 +1,4 @@
-type: world_model
+env_type: world_model
 backend: bwm
 task_suite_name: robotwin_adjust_bottle
 wm_env_type: robotwin

@@ -1,4 +1,4 @@
-type: mujoco_warp
+env_type: mujoco_warp
 task_name: half_cheetah
 device: cuda
 

@@ -1,7 +1,7 @@
 Simulator Env
 =============
 
-Wrap a vectorized simulator as a ``gym.Env``, register its environment type, map policy actions to its action space, and verify the interface locally on CPU. Once registered, any embodied RL config can select the environment through ``env.train.type`` or ``env.eval.type``.
+Wrap a vectorized simulator as a ``gym.Env``, register its environment type, map policy actions to its action space, and verify the interface locally on CPU. Once registered, any embodied RL config can select the environment through ``env.train.env_type`` or ``env.eval.env_type``.
 
 At a Glance
 -----------
@@ -214,7 +214,7 @@ Create a Hydra preset at ``examples/embodiment/config/env/point_reach.yaml`` wit
 
 .. code-block:: yaml
 
-   type: point_reach
+   env_type: point_reach
    total_num_envs: 8
    group_size: 4
    max_episode_steps: 50
@@ -240,7 +240,7 @@ Before launching a full Ray training job, verify ``reset``, ``step``, tensor sha
 
    cfg = OmegaConf.create(
        {
-           "type": "point_reach",
+           "env_type": "point_reach",
            "total_num_envs": 8,
            "group_size": 4,
            "max_episode_steps": 50,

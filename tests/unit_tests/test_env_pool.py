@@ -579,7 +579,7 @@ def test_standalone_env_server_single_yaml_zero_pickle_and_reap(tmp_path):
                     "dir": str(tmp_path / "rlinf"),
                     "endpoint": "http://127.0.0.1:19876",
                     "train": {
-                        "type": "unit_served_vec",
+                        "env_type": "unit_served_vec",
                         "total_num_envs": 4,
                         "obs_dim": 5,
                     },
@@ -960,7 +960,7 @@ def test_security_guards_flat_yaml_and_sync_session(tmp_path, monkeypatch):
         yaml.safe_dump(
             {
                 "env": {
-                    "type": "python_sandbox",
+                    "env_type": "python_sandbox",
                     "dir": str(tmp_path / "rlinf"),
                     "scratch_dir": str(tmp_path / "scratch"),
                     "total_num_envs": 2,
@@ -1657,7 +1657,7 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
     list_ep_yaml.write_text(
         "env:\n"
         "  train:\n"
-        "    type: python_sandbox\n"
+        "    env_type: python_sandbox\n"
         "    total_num_envs: 2\n"
         "    transport_compression: lz4\n"
         "    endpoint:\n"
@@ -1673,19 +1673,19 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
 
     empty_ep_yaml = tmp_path / "empty_ep.yaml"
     empty_ep_yaml.write_text(
-        "env:\n  train:\n    type: python_sandbox\n    endpoint: []\n",
+        "env:\n  train:\n    env_type: python_sandbox\n    endpoint: []\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="non-empty"):
         EnvServeConfig.from_yaml(empty_ep_yaml, mode="train")
 
-    # Retired YAML aliases (name / env_type / num_envs) must not be silently accepted.
+    # Retired YAML aliases (name / num_envs) must not be silently accepted.
     retired_alias_yaml = tmp_path / "retired_alias.yaml"
     retired_alias_yaml.write_text(
         "env:\n  train:\n    name: python_sandbox\n    num_envs: 2\n",
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="Expected 'env.train.type'"):
+    with pytest.raises(ValueError, match="Expected 'env.train.env_type'"):
         EnvServeConfig.from_yaml(retired_alias_yaml, mode="train")
 
     # SyncEnvPool.start() failure must clean up its background thread/loop without leaking.
@@ -1823,7 +1823,7 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
         "env:\n"
         "  sandbox: iso_box\n"
         "  train:\n"
-        "    type: python_sandbox\n"
+        "    env_type: python_sandbox\n"
         "    total_num_envs: 4\n",
         encoding="utf-8",
     )
@@ -2832,7 +2832,7 @@ def test_env_worker_endpoint_reinstall_concurrent_lock_sync_affinity_and_ray_par
         # A-F1: EnvWorker._setup_env_and_wrappers must use self.torch_device_type (never self.device_type).
         mode_cfg = OmegaConf.create(
             {
-                "type": "unit_ew_served_vec",
+                "env_type": "unit_ew_served_vec",
                 "total_num_envs": 1,
                 "endpoint": ep,
                 "video_cfg": {"save_video": False},
@@ -3647,7 +3647,7 @@ def test_embodied_runners_release_resident_server_on_normal_and_error_exit(
                 },
                 "env": {
                     "train": {
-                        "type": "unit_f1_resident_vec",
+                        "env_type": "unit_f1_resident_vec",
                         "dir": str(env_dir),
                         "endpoint": url,
                         "total_num_envs": 2,
@@ -3659,7 +3659,7 @@ def test_embodied_runners_release_resident_server_on_normal_and_error_exit(
                         "video_cfg": {"save_video": False},
                     },
                     "eval": {
-                        "type": "unit_f1_resident_vec",
+                        "env_type": "unit_f1_resident_vec",
                         "dir": str(env_dir),
                         "endpoint": url,
                         "total_num_envs": 2,
@@ -3977,7 +3977,7 @@ def test_typed_sandbox_blueprint_standalone_and_top_level_sandboxes_yaml(
             },
             "env": {
                 "train": {
-                    "type": "python_sandbox",
+                    "env_type": "python_sandbox",
                     "total_num_envs": 4,
                     "sandbox": "dev",
                 }
@@ -4132,7 +4132,7 @@ def test_typed_sandbox_blueprint_standalone_and_top_level_sandboxes_yaml(
         "    warm_size: 1\n"
         "env:\n"
         "  train:\n"
-        "    type: python_sandbox\n"
+        "    env_type: python_sandbox\n"
         "    total_num_envs: 2\n"
         "    sandbox: custom\n",
         encoding="utf-8",

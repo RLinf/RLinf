@@ -77,7 +77,7 @@ GSEnv（也称 ManiSkill-GS）将 ManiSkill 物理仿真与 3D Gaussian Splattin
 
 .. note::
 
-   GSEnv 在 ``examples/embodiment/config/env/gsenv_put_cube_on_plate.yaml`` 中通过 ``type: maniskill`` 接入，由任务 ID 选择 ManiSkill-GS 环境。
+   GSEnv 在 ``examples/embodiment/config/env/gsenv_put_cube_on_plate.yaml`` 中通过 ``env_type: maniskill`` 接入，由任务 ID 选择 ManiSkill-GS 环境。
 
 安装与运行
 ----------
