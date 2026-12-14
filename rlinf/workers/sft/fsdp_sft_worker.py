@@ -96,6 +96,31 @@ class FSDPSftWorker(FSDPModelManager, Worker):
             self.offload_param_and_grad()
             self.offload_optimizer()
 
+        if self.cfg.actor.model.get("compile_vae", False):
+            self._compile_model_encode()
+
+    def _compile_model_encode(self) -> None:
+        """Compile the model's VAE encode path when the model supports it.
+
+        Opt-in via ``actor.model.compile_vae``. Skipped with a warning when
+        offload is enabled (incompatible) or when the model has no
+        ``compile_vae`` method, so other models and eval-only runs are
+        unaffected.
+        """
+        if self.cfg.actor.get("enable_offload", False):
+            self.log_warning(
+                "compile_vae is incompatible with enable_offload; skipping"
+            )
+            return
+        compile_fn = getattr(self.model, "compile_vae", None)
+        if compile_fn is None:
+            self.log_warning(
+                "actor.model.compile_vae is set but the model has no compile_vae(); skipping"
+            )
+            return
+        compile_fn()
+        self.log_info("compile_vae enabled")
+
     def _infer_total_training_steps(self) -> None:
         """Derive the scheduler horizon from an explicit null config value."""
         optim_cfg = self.cfg.actor.optim
