@@ -25,8 +25,8 @@ Which Guide Should I Read?
    * - New physics simulator
      - ``SupportedEnvType`` + ``get_env_cls()``
      - :doc:`Simulator Env <new_env>`
-   * - Out-of-tree environment or sandbox driver
-     - ``@EnvRegistry.register`` + ``SandboxDriver``
+   * - Out-of-tree environment or custom sandbox
+     - ``@EnvRegistry.register`` + ``Sandbox``
      - :doc:`Custom Env and Sandbox <env_pool>`
    * - New sensor, arm, or physical robot
      - Local part → robot tree → remote placement

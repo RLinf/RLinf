@@ -98,7 +98,7 @@ class EnvRegistry:
                 When given a name without ``loader``, ``image``, or ``command``,
                 returns a decorator binding the decorated callable as ``loader``.
             mode: Native interaction style (``"vector"`` or ``"session"``).
-            sandbox: Default sandbox driver name.
+            sandbox: Default sandbox type name.
             loader: Class, factory callable, or ``"module:attr"`` path.
             action_preparer: Optional callable or ``"module:attr"`` formatting actions.
             image: Optional container or VM image URI.
@@ -209,7 +209,7 @@ class EnvRegistry:
     def get_installed_sandbox(
         cls, name: str, *, env_dir: str | Path | None = None
     ) -> str | None:
-        """Return the sandbox driver recorded when ``name`` was installed in ``env_dir``."""
+        """Return the sandbox type recorded when ``name`` was installed in ``env_dir``."""
         entry = cls._read_dir_entry(name, env_dir)
         if entry is None:
             return None

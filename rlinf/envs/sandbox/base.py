@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pluggable SandboxDriver SPI and reusable workspace/process mixins."""
+"""Unified Sandbox base class and reusable workspace/process mixins."""
 
 from __future__ import annotations
 
@@ -22,20 +22,22 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, TypeVar
 
 from ..install.manifest import EnvManifest, ResourceSpec
 
 IsolationLevel = Literal["none", "os", "container", "vm", "remote"]
+_SandboxSelfT = TypeVar("_SandboxSelfT", bound="Sandbox")
 
 
 @dataclass(frozen=True)
 class SandboxCapabilities:
-    """Host capability report produced by :meth:`SandboxDriver.probe`."""
+    """Host capability report produced by :meth:`Sandbox.probe`."""
 
     isolation: IsolationLevel
     supports_snapshot: bool = False
@@ -49,7 +51,7 @@ class SandboxCapabilities:
 
 @dataclass(frozen=True)
 class ArtifactRef:
-    """Prepared sandbox artifact returned by :meth:`SandboxDriver.prepare`."""
+    """Prepared sandbox artifact returned by :meth:`Sandbox.prepare`."""
 
     path: Path | None = None
     image: str | None = None
@@ -59,7 +61,7 @@ class ArtifactRef:
 
 @dataclass
 class LeaseSpec:
-    """Per-instance launch specification passed to :meth:`SandboxDriver.create`."""
+    """Per-instance launch specification passed to :meth:`Sandbox.start`."""
 
     lease_id: str
     task: dict[str, Any] = field(default_factory=dict)
@@ -85,62 +87,6 @@ class ExecResult:
     stderr: str
     timed_out: bool = False
     duration_s: float = 0.0
-
-
-class Sandbox(ABC):
-    """Live isolated execution handle owned by a :class:`SandboxDriver`."""
-
-    def __init__(
-        self,
-        *,
-        instance_id: str,
-        sandbox_name: str,
-        workdir: Path,
-        endpoint: str | None = None,
-    ) -> None:
-        self.instance_id = instance_id
-        self.sandbox_name = sandbox_name
-        self.workdir = workdir
-        self.endpoint = endpoint
-
-    @abstractmethod
-    async def exec(
-        self,
-        command: str | Sequence[str],
-        *,
-        timeout_s: float = 30.0,
-        cwd: str | None = None,
-        env: dict[str, str] | None = None,
-    ) -> ExecResult:
-        """Execute a shell string or argv sequence inside the sandbox."""
-
-    @abstractmethod
-    async def put_file(self, rel_path: str, content: bytes) -> None:
-        """Write raw bytes to ``rel_path`` relative to the workspace root."""
-
-    @abstractmethod
-    async def get_file(self, rel_path: str) -> bytes:
-        """Read raw bytes from ``rel_path`` relative to the workspace root."""
-
-    @abstractmethod
-    async def health(self) -> bool:
-        """Return whether the sandbox is alive and accepting commands."""
-
-    @abstractmethod
-    async def reset(self) -> None:
-        """Clear transient episode state so warm recycling never leaks data."""
-
-    async def pause(self) -> None:
-        """Suspend CPU/GPU usage while preserving sandbox state (optional)."""
-        raise NotImplementedError(
-            f"Sandbox {self.sandbox_name!r} does not support pause()."
-        )
-
-    async def resume(self) -> None:
-        """Resume a previously paused sandbox (optional)."""
-        raise NotImplementedError(
-            f"Sandbox {self.sandbox_name!r} does not support resume()."
-        )
 
 
 class CoWWorkspaceMixin:
@@ -311,56 +257,16 @@ class ProcessGroupMixin:
         )
 
 
-class LocalWorkspaceSandbox(Sandbox, ProcessGroupMixin):
-    """Shared base for local host-workspace sandboxes (``venv``, ``nono``, ``bwrap``)."""
+class Sandbox(ABC):
+    """Unified typed sandbox contract serving as both blueprint and live instance.
 
-    def __init__(
-        self,
-        *,
-        instance_id: str,
-        sandbox_name: str,
-        workdir: Path,
-        env_vars: dict[str, str],
-        owns_workdir: bool,
-    ) -> None:
-        super().__init__(
-            instance_id=instance_id,
-            sandbox_name=sandbox_name,
-            workdir=workdir,
-        )
-        self._env_vars = env_vars
-        self._owns_workdir = owns_workdir
-        self._alive = True
+    Constructing a concrete subclass (e.g. :class:`VenvSandbox`, :class:`NonoSandbox`,
+    :class:`BwrapSandbox`, :class:`ContainerSandbox`) creates an unstarted blueprint
+    that can be passed directly to :class:`EnvPool` or started standalone via
+    ``async with sandbox:``.
+    """
 
-    def _require_alive(self) -> None:
-        if not self._alive:
-            raise RuntimeError(
-                f"Sandbox {self.instance_id!r} ({self.sandbox_name}) is destroyed."
-            )
-
-    async def put_file(self, rel_path: str, content: bytes) -> None:
-        self._require_alive()
-        target = CoWWorkspaceMixin.resolve_safe_path(self.workdir, rel_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(content)
-
-    async def get_file(self, rel_path: str) -> bytes:
-        self._require_alive()
-        target = CoWWorkspaceMixin.resolve_safe_path(self.workdir, rel_path)
-        return target.read_bytes()
-
-    async def health(self) -> bool:
-        return self._alive and self.workdir.is_dir()
-
-    async def reset(self) -> None:
-        self._require_alive()
-        CoWWorkspaceMixin.clear_directory(self.workdir)
-
-
-class SandboxDriver(ABC):
-    """Four-primitive SPI implemented by every pluggable isolation sandbox."""
-
-    name: ClassVar[str]
+    name: ClassVar[str] = ""
     SANDBOX_BASE_ENV_KEYS: ClassVar[tuple[str, ...]] = (
         "PATH",
         "LANG",
@@ -368,20 +274,194 @@ class SandboxDriver(ABC):
         "TERM",
     )
 
+    def __init__(
+        self,
+        *,
+        cpu: float | None = None,
+        memory_mb: int | None = None,
+        gpu: float | None = None,
+        disk_mb: int | None = None,
+        pids_limit: int | None = None,
+        network: bool | None = None,
+        env_vars: Mapping[str, str] | None = None,
+        warm_size: int | None = None,
+    ) -> None:
+        if cpu is not None:
+            if isinstance(cpu, bool) or not isinstance(cpu, (int, float)) or cpu <= 0:
+                raise ValueError(f"Expected cpu > 0, got {cpu!r}.")
+        if memory_mb is not None:
+            if (
+                isinstance(memory_mb, bool)
+                or not isinstance(memory_mb, int)
+                or memory_mb <= 0
+            ):
+                raise ValueError(f"Expected integer memory_mb > 0, got {memory_mb!r}.")
+        if gpu is not None:
+            if isinstance(gpu, bool) or not isinstance(gpu, (int, float)) or gpu < 0:
+                raise ValueError(f"Expected gpu >= 0, got {gpu!r}.")
+        if disk_mb is not None:
+            if isinstance(disk_mb, bool) or not isinstance(disk_mb, int) or disk_mb < 0:
+                raise ValueError(f"Expected integer disk_mb >= 0, got {disk_mb!r}.")
+        if pids_limit is not None:
+            if (
+                isinstance(pids_limit, bool)
+                or not isinstance(pids_limit, int)
+                or pids_limit <= 0
+            ):
+                raise ValueError(
+                    f"Expected integer pids_limit > 0, got {pids_limit!r}."
+                )
+        if network is not None and not isinstance(network, bool):
+            raise ValueError(f"Expected boolean network, got {network!r}.")
+        if env_vars is not None and not isinstance(env_vars, Mapping):
+            raise ValueError(f"Expected mapping for env_vars, got {env_vars!r}.")
+        if warm_size is not None:
+            if (
+                isinstance(warm_size, bool)
+                or not isinstance(warm_size, int)
+                or warm_size < 0
+            ):
+                raise ValueError(f"Expected integer warm_size >= 0, got {warm_size!r}.")
+
+        self.cpu: float | None = float(cpu) if cpu is not None else None
+        self.memory_mb: int | None = int(memory_mb) if memory_mb is not None else None
+        self.gpu: float | None = float(gpu) if gpu is not None else None
+        self.disk_mb: int | None = int(disk_mb) if disk_mb is not None else None
+        self.pids_limit: int | None = (
+            int(pids_limit) if pids_limit is not None else None
+        )
+        self.network: bool | None = network
+        self.env_vars: dict[str, str] = (
+            {str(k): str(v) for k, v in env_vars.items()} if env_vars else {}
+        )
+        self.warm_size: int | None = int(warm_size) if warm_size is not None else None
+
+        self.instance_id: str | None = None
+        self.workdir: Path | None = None
+        self.endpoint: str | None = None
+        self._started: bool = False
+        self._alive: bool = False
+
+    @property
+    def sandbox_name(self) -> str:
+        """Registered sandbox type name."""
+        return self.name or type(self).__name__
+
+    @property
+    def is_started(self) -> bool:
+        """Whether this instance has started."""
+        return self._started
+
+    def _require_alive(self) -> None:
+        if not self._alive:
+            raise RuntimeError(
+                f"Sandbox {self.instance_id!r} ({self.sandbox_name}) is not running."
+            )
+
+    def _require_unstarted(self) -> None:
+        if self._started:
+            raise RuntimeError(
+                f"Sandbox {self.instance_id!r} ({self.sandbox_name}) has already been started."
+            )
+
+    def _resolve_resources(self, base: ResourceSpec) -> ResourceSpec:
+        return ResourceSpec(
+            cpu=self.cpu if self.cpu is not None else base.cpu,
+            memory_mb=self.memory_mb if self.memory_mb is not None else base.memory_mb,
+            gpu=self.gpu if self.gpu is not None else base.gpu,
+            kvm=base.kvm,
+            disk_mb=self.disk_mb if self.disk_mb is not None else base.disk_mb,
+            pids_limit=(
+                self.pids_limit if self.pids_limit is not None else base.pids_limit
+            ),
+        )
+
+    def _resolve_network(self, manifest: EnvManifest | None, lease: LeaseSpec) -> bool:
+        if lease.network is not None:
+            return lease.network
+        if self.network is not None:
+            return self.network
+        if manifest is not None:
+            return manifest.network
+        return False
+
+    def _resolve_lease(
+        self, manifest: EnvManifest | None, lease: LeaseSpec | None
+    ) -> LeaseSpec:
+        base_res = (
+            lease.resources
+            if lease is not None
+            else (manifest.resources if manifest is not None else ResourceSpec())
+        )
+        merged_res = self._resolve_resources(base_res)
+        if lease is None:
+            return LeaseSpec(
+                lease_id=f"sb-{uuid.uuid4().hex[:10]}",
+                resources=merged_res,
+            )
+        return LeaseSpec(
+            lease_id=lease.lease_id,
+            task=dict(lease.task),
+            resources=merged_res,
+            workdir=lease.workdir,
+            base_workdir=lease.base_workdir,
+            scratch_root=lease.scratch_root,
+            env_vars=dict(lease.env_vars),
+            network=lease.network,
+            env_dir=lease.env_dir,
+            envd_binary=lease.envd_binary,
+        )
+
+    def to_config(self) -> dict[str, Any]:
+        """Serialize declared sandbox settings to a plain mapping."""
+        data: dict[str, Any] = {"type": self.sandbox_name}
+        if self.cpu is not None:
+            data["cpu"] = self.cpu
+        if self.memory_mb is not None:
+            data["memory_mb"] = self.memory_mb
+        if self.gpu is not None:
+            data["gpu"] = self.gpu
+        if self.disk_mb is not None:
+            data["disk_mb"] = self.disk_mb
+        if self.pids_limit is not None:
+            data["pids_limit"] = self.pids_limit
+        if self.network is not None:
+            data["network"] = self.network
+        if self.env_vars:
+            data["env_vars"] = dict(self.env_vars)
+        if self.warm_size is not None:
+            data["warm_size"] = self.warm_size
+        return data
+
+    @classmethod
+    def from_config(cls: type[_SandboxSelfT], data: Mapping[str, Any]) -> _SandboxSelfT:
+        """Instantiate this sandbox class from a YAML/dict configuration."""
+        kwargs = {k: v for k, v in data.items() if k != "type"}
+        return cls(**kwargs)
+
+    def clone(self: _SandboxSelfT) -> _SandboxSelfT:
+        """Return a fresh unstarted copy with the same configuration."""
+        return type(self).from_config(self.to_config())
+
     @classmethod
     def build_minimal_sandbox_env(
         cls,
         *,
         home_dir: str,
-        manifest_env: dict[str, str],
-        lease_env: dict[str, str],
+        manifest_env: Mapping[str, str] | None = None,
+        sandbox_env: Mapping[str, str] | None = None,
+        lease_env: Mapping[str, str] | None = None,
     ) -> dict[str, str]:
         """Construct a sanitized environment without leaking host credentials."""
         env = {k: os.environ[k] for k in cls.SANDBOX_BASE_ENV_KEYS if k in os.environ}
         env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
         env["HOME"] = home_dir
-        env.update(manifest_env)
-        env.update(lease_env)
+        if manifest_env:
+            env.update(manifest_env)
+        if sandbox_env:
+            env.update(sandbox_env)
+        if lease_env:
+            env.update(lease_env)
         return env
 
     @classmethod
@@ -390,18 +470,114 @@ class SandboxDriver(ABC):
         """Inspect host OS/hardware capabilities and report availability."""
 
     def prepare(self, manifest: EnvManifest, env_dir: Path) -> ArtifactRef:
-        """Optional hook to pull images, build venvs, or prepare snapshots."""
+        """Optional hook to pull images, build venvs, or prepare artifacts."""
         del manifest, env_dir
         return ArtifactRef()
 
     @abstractmethod
-    async def create(
-        self,
-        manifest: EnvManifest,
-        lease: LeaseSpec,
-    ) -> Sandbox:
-        """Start a new isolated sandbox for ``lease``."""
+    async def start(
+        self: _SandboxSelfT,
+        manifest: EnvManifest | None = None,
+        lease: LeaseSpec | None = None,
+    ) -> _SandboxSelfT:
+        """Start this isolated sandbox and return ``self``."""
 
     @abstractmethod
-    async def destroy(self, instance: Sandbox) -> None:
-        """Idempotently terminate ``instance`` and reclaim its resources."""
+    async def close(self) -> None:
+        """Idempotently terminate this sandbox and reclaim its resources."""
+
+    async def __aenter__(self: _SandboxSelfT) -> _SandboxSelfT:
+        return await self.start()
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        del exc_type, exc, tb
+        await self.close()
+
+    @abstractmethod
+    async def exec(
+        self,
+        command: str | Sequence[str],
+        *,
+        timeout_s: float = 30.0,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> ExecResult:
+        """Execute a shell string or argv sequence inside the sandbox."""
+
+    @abstractmethod
+    async def put_file(self, rel_path: str, content: bytes) -> None:
+        """Write raw bytes to ``rel_path`` relative to the workspace root."""
+
+    @abstractmethod
+    async def get_file(self, rel_path: str) -> bytes:
+        """Read raw bytes from ``rel_path`` relative to the workspace root."""
+
+    @abstractmethod
+    async def health(self) -> bool:
+        """Return whether the sandbox is alive and accepting commands."""
+
+    @abstractmethod
+    async def reset(self) -> None:
+        """Clear transient episode state so warm recycling never leaks data."""
+
+    async def pause(self) -> None:
+        """Suspend CPU/GPU usage while preserving sandbox state (optional)."""
+        raise NotImplementedError(
+            f"Sandbox {self.sandbox_name!r} does not support pause()."
+        )
+
+    async def resume(self) -> None:
+        """Resume a previously paused sandbox (optional)."""
+        raise NotImplementedError(
+            f"Sandbox {self.sandbox_name!r} does not support resume()."
+        )
+
+
+class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
+    """Shared base for local host-workspace sandboxes (``venv``, ``nono``, ``bwrap``)."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._runtime_env: dict[str, str] = {}
+        self._owns_workdir: bool = False
+
+    def _init_local_workspace(self, lease: LeaseSpec) -> Path:
+        workdir = self.create_workspace(
+            lease_id=lease.lease_id,
+            base_workdir=lease.base_workdir,
+            scratch_root=lease.scratch_root,
+            explicit_workdir=lease.workdir,
+        )
+        self.instance_id = lease.lease_id
+        self.workdir = workdir
+        self._owns_workdir = lease.workdir is None
+        self._started = True
+        self._alive = True
+        return workdir
+
+    async def put_file(self, rel_path: str, content: bytes) -> None:
+        self._require_alive()
+        assert self.workdir is not None
+        target = CoWWorkspaceMixin.resolve_safe_path(self.workdir, rel_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+
+    async def get_file(self, rel_path: str) -> bytes:
+        self._require_alive()
+        assert self.workdir is not None
+        target = CoWWorkspaceMixin.resolve_safe_path(self.workdir, rel_path)
+        return target.read_bytes()
+
+    async def health(self) -> bool:
+        return self._alive and self.workdir is not None and self.workdir.is_dir()
+
+    async def reset(self) -> None:
+        self._require_alive()
+        assert self.workdir is not None
+        CoWWorkspaceMixin.clear_directory(self.workdir)
+
+    async def close(self) -> None:
+        self._alive = False
+        if self._owns_workdir and self.workdir is not None:
+            self.remove_workspace(self.workdir)
+        self._owns_workdir = False

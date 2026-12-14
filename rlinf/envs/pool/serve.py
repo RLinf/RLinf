@@ -40,6 +40,7 @@ from rlinf.scheduler import (
 )
 from rlinf.utils.logging import get_logger
 
+from ..sandbox import Sandbox
 from .pool import EnvPool
 from .session import EnvSession, StepResult
 
@@ -52,7 +53,7 @@ class EnvServeConfig:
 
     env_name: str
     num_envs: int = 1
-    sandbox: str | None = None
+    sandbox: Sandbox | None = None
     dir: str = ".rlinf"
     scratch_dir: str | None = None
     host: str = "0.0.0.0"
@@ -130,6 +131,10 @@ class EnvServeConfig:
                 # cross-section references used BY env (e.g. ${algorithm.group_size})
                 # still resolve cleanly.
                 result: dict[str, Any] = {}
+                if "sandboxes" in cfg and cfg.sandboxes is not None:
+                    result["sandboxes"] = OmegaConf.to_container(
+                        cfg.sandboxes, resolve=True
+                    )
                 if "env" in cfg and cfg.env is not None:
                     result["env"] = OmegaConf.to_container(cfg.env, resolve=True)
                 if "cluster" in cfg and cfg.cluster is not None:
@@ -237,9 +242,14 @@ class EnvServeConfig:
         training YAML can launch ``rlinf env serve`` directly without model
         checkpoints or training dependencies.
         """
-        from rlinf.config import extract_env_sandbox_type, resolve_embodied_env_defaults
+        from rlinf.config import (
+            parse_sandboxes_cfg,
+            resolve_embodied_env_defaults,
+            resolve_env_sandbox,
+        )
 
         raw = cls._load_yaml_or_hydra(Path(config_path), overrides=overrides)
+        sandboxes = parse_sandboxes_cfg(raw.get("sandboxes"))
         env_block = raw.get("env")
         if not isinstance(env_block, dict):
             raise ValueError(f"Missing 'env' section in {config_path}.")
@@ -304,12 +314,12 @@ class EnvServeConfig:
         else:
             num_envs = 1
 
-        sandbox_type = extract_env_sandbox_type(
-            mode_block.get("sandbox"), path=f"env.{mode}"
+        sandbox_obj = resolve_env_sandbox(
+            mode_block.get("sandbox"), sandboxes, path=f"env.{mode}"
         )
-        if sandbox_type is None:
-            sandbox_type = extract_env_sandbox_type(
-                env_block.get("sandbox"), path="env"
+        if sandbox_obj is None:
+            sandbox_obj = resolve_env_sandbox(
+                env_block.get("sandbox"), sandboxes, path="env"
             )
         env_dir = (
             str(dir_override)
@@ -322,7 +332,11 @@ class EnvServeConfig:
         raw_warm_size = mode_block.get("warm_size")
         if raw_warm_size is None:
             raw_warm_size = env_block.get("warm_size")
+        if raw_warm_size is None and sandbox_obj is not None:
+            raw_warm_size = sandbox_obj.warm_size
         warm_size = num_envs if raw_warm_size is None else int(raw_warm_size)
+        if warm_size < 0:
+            raise ValueError(f"Expected warm_size >= 0, got {warm_size!r}.")
 
         host = "0.0.0.0"
         port = 9090
@@ -371,7 +385,7 @@ class EnvServeConfig:
         return cls(
             env_name=str(env_name),
             num_envs=num_envs,
-            sandbox=sandbox_type,
+            sandbox=sandbox_obj,
             dir=env_dir,
             scratch_dir=str(scratch_dir) if scratch_dir is not None else None,
             host=host,

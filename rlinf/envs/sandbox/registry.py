@@ -12,31 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Registry and host-capability validation for pluggable SandboxDriver plugins."""
+"""Registry and host-capability validation for pluggable Sandbox classes."""
 
 from __future__ import annotations
 
 import importlib.metadata
 import threading
-from typing import Callable, ClassVar, TypeVar
+from collections.abc import Mapping
+from typing import Any, Callable, ClassVar, TypeVar
 
+from rlinf.scheduler.cluster.utils import load_user_extension_module
 from rlinf.utils.logging import get_logger
 
 from ..install.manifest import EnvManifest
-from .base import SandboxCapabilities, SandboxDriver
+from .base import Sandbox, SandboxCapabilities
 
 logger = get_logger()
 
-_DriverT = TypeVar("_DriverT", bound=type[SandboxDriver])
+_SandboxT = TypeVar("_SandboxT", bound=type[Sandbox])
 
 
 class SandboxRegistry:
-    """Process-local registry and host-capability validator for sandbox drivers."""
+    """Process-local registry and host-capability validator for sandbox classes."""
 
     ENTRY_POINT_GROUP: ClassVar[str] = "rlinf.sandboxes"
 
     _LOCK: ClassVar[threading.RLock] = threading.RLock()
-    _DRIVERS: ClassVar[dict[str, type[SandboxDriver]]] = {}
+    _SANDBOXES: ClassVar[dict[str, type[Sandbox]]] = {}
     _BUILTINS_LOADED: ClassVar[bool] = False
     _ENTRY_POINTS_LOADED: ClassVar[bool] = False
 
@@ -46,29 +48,29 @@ class SandboxRegistry:
         name: str,
         *,
         force: bool = False,
-    ) -> Callable[[_DriverT], _DriverT]:
-        """Register a :class:`SandboxDriver` subclass under ``name``."""
+    ) -> Callable[[_SandboxT], _SandboxT]:
+        """Register a :class:`Sandbox` subclass under ``name``."""
 
-        def _decorator(driver_cls: _DriverT) -> _DriverT:
-            if not issubclass(driver_cls, SandboxDriver):
-                raise TypeError(f"Expected SandboxDriver subclass, got {driver_cls!r}.")
+        def _decorator(sandbox_cls: _SandboxT) -> _SandboxT:
+            if not issubclass(sandbox_cls, Sandbox):
+                raise TypeError(f"Expected Sandbox subclass, got {sandbox_cls!r}.")
             with cls._LOCK:
-                if name in cls._DRIVERS and not force:
+                if name in cls._SANDBOXES and not force:
                     raise ValueError(
-                        f"Sandbox driver {name!r} is already registered; pass "
+                        f"Sandbox {name!r} is already registered; pass "
                         "force=True to override."
                     )
-                driver_cls.name = name
-                cls._DRIVERS[name] = driver_cls
-            return driver_cls
+                sandbox_cls.name = name
+                cls._SANDBOXES[name] = sandbox_cls
+            return sandbox_cls
 
         return _decorator
 
     @classmethod
     def unregister(cls, name: str) -> None:
-        """Remove a sandbox driver registration if present."""
+        """Remove a sandbox registration if present."""
         with cls._LOCK:
-            cls._DRIVERS.pop(name, None)
+            cls._SANDBOXES.pop(name, None)
 
     @classmethod
     def _ensure_loaded(cls) -> None:
@@ -82,11 +84,9 @@ class SandboxRegistry:
                 for ep in importlib.metadata.entry_points(group=cls.ENTRY_POINT_GROUP):
                     try:
                         loaded = ep.load()
-                        if isinstance(loaded, type) and issubclass(
-                            loaded, SandboxDriver
-                        ):
+                        if isinstance(loaded, type) and issubclass(loaded, Sandbox):
                             loaded.name = ep.name
-                            cls._DRIVERS.setdefault(ep.name, loaded)
+                            cls._SANDBOXES.setdefault(ep.name, loaded)
                     except Exception as exc:
                         logger.warning(
                             "Failed loading rlinf.sandboxes entry point %r: %s",
@@ -95,68 +95,112 @@ class SandboxRegistry:
                         )
                 cls._ENTRY_POINTS_LOADED = True
 
+        # Share the scheduler's per-process RLINF_EXT_MODULE loader outside cls._LOCK
+        # so @SandboxRegistry.register calls inside the extension module cannot deadlock.
+        load_user_extension_module(logger=logger)
+
     @classmethod
-    def get(cls, name: str) -> type[SandboxDriver]:
-        """Return the registered :class:`SandboxDriver` class for ``name``.
+    def get(cls, name: str) -> type[Sandbox]:
+        """Return the registered :class:`Sandbox` class for ``name``.
 
         Raises:
-            KeyError: If no sandbox driver is registered under ``name``.
+            KeyError: If no sandbox class is registered under ``name``.
         """
         cls._ensure_loaded()
         with cls._LOCK:
-            driver = cls._DRIVERS.get(name)
-            if driver is None:
-                known = sorted(cls._DRIVERS)
+            sandbox_cls = cls._SANDBOXES.get(name)
+            if sandbox_cls is None:
+                known = sorted(cls._SANDBOXES)
                 raise KeyError(
-                    f"Unknown sandbox driver {name!r}; registered drivers: {known}."
+                    f"Unknown sandbox {name!r}; registered sandboxes: {known}."
                 )
-            return driver
+            return sandbox_cls
+
+    @classmethod
+    def from_config(
+        cls, data: Mapping[str, Any], *, path: str = "sandboxes"
+    ) -> Sandbox:
+        """Instantiate a typed :class:`Sandbox` blueprint from a YAML/dict mapping."""
+        if not isinstance(data, Mapping):
+            raise ValueError(f"Expected mapping with 'type' at {path}, got {data!r}.")
+        sb_type = data.get("type")
+        if not isinstance(sb_type, str) or not sb_type.strip():
+            raise ValueError(f"Expected non-empty string {path}.type, got {sb_type!r}.")
+        try:
+            sandbox_cls = cls.get(sb_type.strip())
+        except KeyError as exc:
+            raise ValueError(f"Invalid {path}.type: {exc}") from exc
+        try:
+            return sandbox_cls.from_config(data)
+        except TypeError as exc:
+            raise ValueError(
+                f"Invalid fields for {sandbox_cls.__name__} at {path}: {exc}"
+            ) from exc
 
     @classmethod
     def list_sandboxes(cls) -> list[str]:
-        """Return sorted names of all registered sandbox drivers."""
+        """Return sorted names of all registered sandbox classes."""
         cls._ensure_loaded()
         with cls._LOCK:
-            return sorted(cls._DRIVERS)
+            return sorted(cls._SANDBOXES)
 
     @classmethod
     def probe_all(cls) -> dict[str, SandboxCapabilities]:
-        """Run :meth:`SandboxDriver.probe` across every registered driver."""
+        """Run :meth:`Sandbox.probe` across every registered sandbox class."""
         cls._ensure_loaded()
         with cls._LOCK:
-            drivers = sorted(cls._DRIVERS.items())
-        return {name: drv.probe() for name, drv in drivers}
+            sandboxes = sorted(cls._SANDBOXES.items())
+        return {name: sb_cls.probe() for name, sb_cls in sandboxes}
 
     @classmethod
     def resolve(
         cls,
         manifest: EnvManifest,
         *,
-        override: str | None = None,
-    ) -> type[SandboxDriver]:
-        """Validate that the explicitly chosen sandbox driver is available on this host.
+        override: Sandbox | None = None,
+    ) -> Sandbox:
+        """Validate that the selected sandbox is available and return an unstarted blueprint.
 
         Args:
             manifest: Target environment manifest declaring its default sandbox type.
-            override: Explicit sandbox type overriding ``manifest.sandbox``.
+            override: Explicit unstarted :class:`Sandbox` instance overriding ``manifest.sandbox``.
 
         Returns:
-            Available :class:`SandboxDriver` subclass.
+            Fresh unstarted :class:`Sandbox` instance ready to clone per lease.
 
         Raises:
-            RuntimeError: If the named sandbox driver is unregistered or unavailable.
+            TypeError: If ``override`` is not a :class:`Sandbox` instance.
+            ValueError: If ``override`` has already been started.
+            RuntimeError: If the sandbox class is unregistered or unavailable on this host.
         """
-        target = override if override is not None else manifest.sandbox
-        try:
-            driver_cls = cls.get(target)
-        except KeyError as exc:
-            raise RuntimeError(
-                f"Sandbox {target!r} for environment {manifest.name!r} is unavailable: {exc}"
-            ) from exc
-        caps = driver_cls.probe()
+        if override is not None:
+            if not isinstance(override, Sandbox):
+                raise TypeError(
+                    f"Expected Sandbox instance for sandbox override, "
+                    f"got {type(override).__name__} ({override!r})."
+                )
+            if override.is_started:
+                raise ValueError(
+                    f"Expected an unstarted Sandbox blueprint, got started "
+                    f"{type(override).__name__} ({override.instance_id!r})."
+                )
+            blueprint = override.clone()
+            sandbox_cls = type(blueprint)
+        else:
+            try:
+                sandbox_cls = cls.get(manifest.sandbox)
+            except KeyError as exc:
+                raise RuntimeError(
+                    f"Sandbox {manifest.sandbox!r} for environment {manifest.name!r} "
+                    f"is unavailable: {exc}"
+                ) from exc
+            blueprint = sandbox_cls()
+
+        caps = sandbox_cls.probe()
         if not caps.available:
             reason = caps.reason or "unavailable"
             raise RuntimeError(
-                f"Sandbox {target!r} for environment {manifest.name!r} is unavailable: {reason}"
+                f"Sandbox {blueprint.sandbox_name!r} for environment {manifest.name!r} "
+                f"is unavailable: {reason}"
             )
-        return driver_cls
+        return blueprint

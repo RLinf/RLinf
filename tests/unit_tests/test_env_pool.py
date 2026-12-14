@@ -27,27 +27,29 @@ import yaml
 from aiohttp import web
 
 from rlinf.envs import (
+    BwrapSandbox,
+    ContainerSandbox,
     EnvInstaller,
     EnvManifest,
     EnvPool,
     EnvRegistry,
     EnvServeConfig,
     EnvServer,
+    NonoSandbox,
     ResourceSpec,
     SandboxRegistry,
     StepResult,
     SyncEnvPool,
+    VenvSandbox,
 )
 from rlinf.envs.pool import OpenEnvAdapter
 from rlinf.envs.sandbox import (
-    BwrapSandboxDriver,
     CoWWorkspaceMixin,
     EnvdClient,
     LeaseSpec,
-    NonoSandboxDriver,
+    LocalWorkspaceSandbox,
     Sandbox,
     SandboxCapabilities,
-    SandboxDriver,
 )
 from rlinf.scheduler import HTTPClient, HTTPServer
 
@@ -130,20 +132,20 @@ def test_sandbox_registry_probe_and_fail_fast_resolution():
     assert caps["venv"].available is True
     assert caps["venv"].supports_vectorized is True
 
-    class _UnavailableDriver(SandboxDriver):
+    class _UnavailableSandbox(LocalWorkspaceSandbox):
         @classmethod
         def probe(cls) -> SandboxCapabilities:
             return SandboxCapabilities(
                 isolation="os", available=False, reason="simulated missing kernel feat"
             )
 
-        async def create(self, manifest, lease) -> Sandbox:
+        async def start(self, manifest=None, lease=None) -> Sandbox:
             raise NotImplementedError
 
-        async def destroy(self, instance) -> None:
-            return None
+        async def exec(self, command, *, timeout_s=30.0, cwd=None, env=None):
+            raise NotImplementedError
 
-    SandboxRegistry.register("test_missing_sbx", force=True)(_UnavailableDriver)
+    SandboxRegistry.register("test_missing_sbx", force=True)(_UnavailableSandbox)
     try:
         manifest = EnvManifest(
             name="fail_fast_env",
@@ -153,18 +155,46 @@ def test_sandbox_registry_probe_and_fail_fast_resolution():
         with pytest.raises(RuntimeError, match="simulated missing kernel feat"):
             SandboxRegistry.resolve(manifest)
 
-        # Explicit available override succeeds.
-        chosen = SandboxRegistry.resolve(manifest, override="venv")
+        # Explicit available typed blueprint succeeds and returns a fresh clone.
+        chosen = SandboxRegistry.resolve(manifest, override=VenvSandbox())
+        assert isinstance(chosen, VenvSandbox)
         assert chosen.name == "venv"
 
         with pytest.raises(RuntimeError, match="simulated missing kernel feat"):
-            SandboxRegistry.resolve(manifest, override="test_missing_sbx")
+            SandboxRegistry.resolve(manifest, override=_UnavailableSandbox())
+
+        # Literal strings are rejected in Python APIs.
+        with pytest.raises(TypeError, match="Sandbox instance"):
+            SandboxRegistry.resolve(manifest, override="venv")  # type: ignore[arg-type]
+
+        # SandboxRegistry.from_config constructs typed blueprints and rejects unknown fields.
+        cfg_sb = SandboxRegistry.from_config(
+            {
+                "type": "container",
+                "image": "python:3.11-slim",
+                "cpu": 2.0,
+                "memory_mb": 2048,
+                "network": False,
+                "warm_size": 3,
+            }
+        )
+        assert isinstance(cfg_sb, ContainerSandbox)
+        assert cfg_sb.to_config() == {
+            "type": "container",
+            "image": "python:3.11-slim",
+            "cpu": 2.0,
+            "memory_mb": 2048,
+            "network": False,
+            "warm_size": 3,
+        }
+        with pytest.raises(ValueError, match="Invalid fields"):
+            SandboxRegistry.from_config({"type": "venv", "bogus_field": 1})
     finally:
         SandboxRegistry.unregister("test_missing_sbx")
 
 
 def test_nono_and_bwrap_command_builders(tmp_path):
-    nono_denied = NonoSandboxDriver.build_command(
+    nono_denied = NonoSandbox.build_command(
         nono_bin="/usr/bin/nono",
         workdir=tmp_path,
         command="pytest -q",
@@ -173,7 +203,7 @@ def test_nono_and_bwrap_command_builders(tmp_path):
     assert "--net-deny" in nono_denied
     assert nono_denied[:4] == ["/usr/bin/nono", "run", "--allow", str(tmp_path)]
 
-    nono_net = NonoSandboxDriver.build_command(
+    nono_net = NonoSandbox.build_command(
         nono_bin="/usr/bin/nono",
         workdir=tmp_path,
         command=["python3", "-c", "print(1)"],
@@ -182,7 +212,7 @@ def test_nono_and_bwrap_command_builders(tmp_path):
     assert "--net-deny" not in nono_net
     assert nono_net[-3:] == ["python3", "-c", "print(1)"]
 
-    bwrap_denied = BwrapSandboxDriver.build_command(
+    bwrap_denied = BwrapSandbox.build_command(
         bwrap_bin="/usr/bin/bwrap",
         workdir=tmp_path,
         command="echo hi",
@@ -191,7 +221,7 @@ def test_nono_and_bwrap_command_builders(tmp_path):
     assert "--unshare-all" in bwrap_denied
     assert "--share-net" not in bwrap_denied
 
-    bwrap_net = BwrapSandboxDriver.build_command(
+    bwrap_net = BwrapSandbox.build_command(
         bwrap_bin="/usr/bin/bwrap",
         workdir=tmp_path,
         command="echo hi",
@@ -202,7 +232,6 @@ def test_nono_and_bwrap_command_builders(tmp_path):
 
 def test_venv_sandbox_exec_files_timeout_and_cow_fork(tmp_path):
     async def _run():
-        driver = SandboxRegistry.get("venv")()
         manifest = EnvManifest(
             name="unit_venv_env",
             mode="session",
@@ -210,7 +239,8 @@ def test_venv_sandbox_exec_files_timeout_and_cow_fork(tmp_path):
             env_vars={"RLINF_TEST_VAR": "hello_env"},
         )
         lease = LeaseSpec(lease_id="l1", scratch_root=tmp_path)
-        inst = await driver.create(manifest, lease)
+        inst = VenvSandbox()
+        await inst.start(manifest, lease)
         try:
             assert await inst.health() is True
 
@@ -247,10 +277,10 @@ def test_venv_sandbox_exec_files_timeout_and_cow_fork(tmp_path):
             CoWWorkspaceMixin.remove_workspace(fork_dir)
             assert not fork_dir.exists()
         finally:
-            await driver.destroy(inst)
+            await inst.close()
             assert not inst.workdir.exists()
-            # Destroy must be idempotent
-            await driver.destroy(inst)
+            # Close must be idempotent
+            await inst.close()
 
     asyncio.run(_run())
 
@@ -462,7 +492,7 @@ def test_unified_env_pool_vector_and_session_modes(tmp_path):
         async with EnvPool(
             "python_sandbox",
             num_envs=4,
-            sandbox="venv",
+            sandbox=VenvSandbox(),
             dir=tmp_path,
             scratch_dir=tmp_path / "scratch",
             warm_size=2,
@@ -627,7 +657,7 @@ def test_standalone_env_server_single_yaml_zero_pickle_and_reap(tmp_path):
         sandbox_pool = EnvPool(
             "python_sandbox",
             num_envs=4,
-            sandbox="venv",
+            sandbox=VenvSandbox(),
             dir=tmp_path / "rlinf",
             scratch_dir=tmp_path / "scratch",
             warm_size=2,
@@ -863,7 +893,7 @@ def test_distributed_cluster_env_pool_worker_group(tmp_path):
         async with EnvPool(
             "python_sandbox",
             num_envs=5,
-            sandbox="venv",
+            sandbox=VenvSandbox(env_vars={"RAY_SB_VAR": "from_ray_bp"}),
             dir=tmp_path / "rlinf",
             scratch_dir=tmp_path / "scratch",
             cluster=cluster,
@@ -875,8 +905,8 @@ def test_distributed_cluster_env_pool_worker_group(tmp_path):
             async with await pool.acquire(task={"repo": "demo-a"}) as env:
                 await env.put_file("k.txt", b"cluster_val")
                 assert await env.get_file("k.txt") == b"cluster_val"
-                ex = await env.exec("cat k.txt")
-                assert ex.stdout.strip() == "cluster_val"
+                ex = await env.exec("cat k.txt && echo -n ':' && echo $RAY_SB_VAR")
+                assert ex.stdout.strip() == "cluster_val:from_ray_bp"
 
                 res = await env.step({"cmd": "echo distributed_ok"})
                 assert res.observation["stdout"].strip() == "distributed_ok"
@@ -915,7 +945,7 @@ def test_security_guards_flat_yaml_and_sync_session(tmp_path, monkeypatch):
     # Minimal sandbox env excludes host credentials.
     monkeypatch.setenv("HF_TOKEN", "secret-token")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
-    sanitized = SandboxDriver.build_minimal_sandbox_env(
+    sanitized = Sandbox.build_minimal_sandbox_env(
         home_dir="/workspace",
         manifest_env={"SAFE": "1"},
         lease_env={},
@@ -965,7 +995,7 @@ def test_security_guards_flat_yaml_and_sync_session(tmp_path, monkeypatch):
         pool = EnvPool(
             "python_sandbox",
             num_envs=1,
-            sandbox="venv",
+            sandbox=VenvSandbox(),
             dir=tmp_path,
             scratch_dir=tmp_path / "s",
         )
@@ -1074,7 +1104,7 @@ def test_env_server_concurrent_sessions_isolation(tmp_path):
         pool = EnvPool(
             "python_sandbox",
             num_envs=4,
-            sandbox="venv",
+            sandbox=VenvSandbox(),
             dir=tmp_path / "rlinf",
             scratch_dir=tmp_path / "scratch",
             warm_size=2,
@@ -1164,7 +1194,7 @@ def test_container_driver_live_docker_envd_cow_fork_and_zero_leak(tmp_path):
         pool = EnvPool(
             "unit_live_docker_shell",
             num_envs=3,
-            sandbox="container",
+            sandbox=ContainerSandbox(image=image, network=False),
             dir=tmp_path / "rlinf",
             scratch_dir=tmp_path / "scratch",
             envd_binary=envd_bin,
@@ -1334,7 +1364,7 @@ def test_env_session_closed_isolation_and_vector_acquire_guard(tmp_path: Path):
         pool = EnvPool(
             "python_sandbox",
             num_envs=1,
-            sandbox="venv",
+            sandbox=VenvSandbox(),
             dir=tmp_path / "envdir",
             scratch_dir=tmp_path / "scratch",
             warm_size=1,
@@ -1420,7 +1450,7 @@ def test_env_server_binary_file_io_and_rpc_error_across_all_transports(
         local_pool = EnvPool(
             "python_sandbox",
             num_envs=2,
-            sandbox="venv",
+            sandbox=VenvSandbox(),
             dir=tmp_path / "envdir",
             scratch_dir=tmp_path / "scratch",
             warm_size=1,
@@ -1482,7 +1512,7 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
         pool = EnvPool(
             "python_sandbox",
             num_envs=2,
-            sandbox="venv",
+            sandbox=VenvSandbox(),
             dir=tmp_path / "envdir",
             scratch_dir=tmp_path / "scratch",
             warm_size=0,
@@ -1669,7 +1699,7 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
         pool_race = EnvPool(
             "python_sandbox",
             num_envs=1,
-            sandbox="venv",
+            sandbox=VenvSandbox(),
             dir=tmp_path / "race_envdir",
             scratch_dir=tmp_path / "race_scratch",
             warm_size=0,
@@ -1691,7 +1721,7 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
         p = EnvPool(
             "python_sandbox",
             num_envs=1,
-            sandbox="venv",
+            sandbox=VenvSandbox(),
             dir=tmp_path / "sync_sess_dir",
             scratch_dir=tmp_path / "sync_sess_scratch",
         )
@@ -1786,17 +1816,20 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
         "  num_nodes: 1\n"
         "  component_placement:\n"
         "    actor, env: all\n"
-        "env:\n"
-        "  sandbox:\n"
+        "sandboxes:\n"
+        "  iso_box:\n"
         "    type: bwrap\n"
-        "  warm_size: 1\n"
+        "    warm_size: 1\n"
+        "env:\n"
+        "  sandbox: iso_box\n"
         "  train:\n"
         "    type: python_sandbox\n"
         "    total_num_envs: 4\n",
         encoding="utf-8",
     )
     parsed_hydra = EnvServeConfig.from_yaml(train_yaml, mode="train")
-    assert parsed_hydra.sandbox == "bwrap"
+    assert isinstance(parsed_hydra.sandbox, BwrapSandbox)
+    assert parsed_hydra.sandbox.name == "bwrap"
     assert parsed_hydra.num_envs == 4
     assert parsed_hydra.warm_size == 1
     assert parsed_hydra.cluster_slice.get("env_placement") == "all"
@@ -1816,7 +1849,7 @@ def test_env_server_batch_reaping_and_distributed_merge_and_config_validation(
         p_srv = EnvPool(
             "python_sandbox",
             num_envs=1,
-            sandbox="venv",
+            sandbox=VenvSandbox(),
             dir=tmp_path / "stop_envdir",
             scratch_dir=tmp_path / "stop_scratch",
             warm_size=0,
@@ -2020,16 +2053,16 @@ def test_relative_dir_isolated_wheel_vector_and_installed_sandbox(
 
     monkeypatch.chdir(tmp_path)
     installer = EnvInstaller(env_dir="slots")
-    plan_s = installer.resolve_plan(str(session_manifest_dir), sandbox="venv")
+    plan_s = installer.resolve_plan(str(session_manifest_dir), sandbox=VenvSandbox())
     installer.execute(plan_s)
-    assert installer.verify_sync("iso_sess_demo", sandbox="venv").passed
+    assert installer.verify_sync("iso_sess_demo", sandbox=VenvSandbox()).passed
 
-    plan_v = installer.resolve_plan(str(vec_manifest_dir), sandbox="venv")
+    plan_v = installer.resolve_plan(str(vec_manifest_dir), sandbox=VenvSandbox())
     installer.execute(plan_v)
-    assert installer.verify_sync("iso_vec_demo", sandbox="venv").passed
+    assert installer.verify_sync("iso_vec_demo", sandbox=VenvSandbox()).passed
 
     # F12: Install python_sandbox with explicit --sandbox venv; pool without sandbox= must honor venv.
-    plan_ps = installer.resolve_plan("python_sandbox", sandbox="venv")
+    plan_ps = installer.resolve_plan("python_sandbox", sandbox=VenvSandbox())
     installer.execute(plan_ps)
 
     async def _verify_all() -> None:
@@ -2059,8 +2092,8 @@ def test_relative_dir_isolated_wheel_vector_and_installed_sandbox(
         # F12: Opening python_sandbox from installed dir without sandbox= honors venv.
         async with EnvPool("python_sandbox", num_envs=1, dir="slots") as p_ps:
             await p_ps.start()
-            assert p_ps._driver is not None
-            assert p_ps._driver.name == "venv"
+            assert p_ps._sandbox_template is not None
+            assert p_ps._sandbox_template.name == "venv"
 
     asyncio.run(_verify_all())
 
@@ -2165,26 +2198,32 @@ def test_external_env_embodied_validation_action_prep_and_docs_examples(tmp_path
                 assert next_obs["state"].shape == (4, 1)
                 assert float(reward[0]) == 1.0
 
-            driver_cls = SandboxRegistry.get("prefix_demo")
-            caps = driver_cls.probe()
+            sandbox_cls = SandboxRegistry.get("prefix_demo")
+            caps = sandbox_cls.probe()
             assert caps.available is True
             assert caps.isolation == "none"
 
-            async def _run_driver() -> None:
-                drv = driver_cls()
-                inst = await drv.create(
+            async def _run_custom_sandbox() -> None:
+                # Works directly as a standalone async context manager.
+                async with sandbox_cls() as standalone_sb:
+                    res_s = await standalone_sb.exec("echo DOC_STANDALONE_OK")
+                    assert res_s.exit_code == 0 and "DOC_STANDALONE_OK" in res_s.stdout
+
+                # Also works via manifest + lease lifecycle (EnvPool path).
+                sb = sandbox_cls()
+                await sb.start(
                     EnvManifest(
                         name="doc_test_sandbox", mode="session", sandbox="prefix_demo"
                     ),
                     LeaseSpec(lease_id="doc-lease-1", scratch_root=tmp_path),
                 )
                 try:
-                    res = await inst.exec("echo DOC_DRV_OK")
-                    assert res.exit_code == 0 and "DOC_DRV_OK" in res.stdout
+                    res = await sb.exec("echo DOC_SB_OK")
+                    assert res.exit_code == 0 and "DOC_SB_OK" in res.stdout
                 finally:
-                    await drv.destroy(inst)
+                    await sb.close()
 
-            asyncio.run(_run_driver())
+            asyncio.run(_run_custom_sandbox())
         finally:
             EnvRegistry.unregister("counter_vec")
             SandboxRegistry.unregister("prefix_demo")
@@ -2342,7 +2381,7 @@ def test_env_server_vector_lease_exclusivity_and_cancelled_acquire_no_leak(
         pool = EnvPool(
             "python_sandbox",
             num_envs=1,
-            sandbox="venv",
+            sandbox=VenvSandbox(),
             dir=tmp_path / "f3_env",
             scratch_dir=tmp_path / "f3_scratch",
             warm_size=0,
@@ -2420,7 +2459,7 @@ def test_directory_installed_env_prepare_actions_and_remote_session_batch_size(
             encoding="utf-8",
         )
         installer = EnvInstaller(env_dir=base_dir)
-        plan = installer.resolve_plan(str(src_dir), sandbox="venv")
+        plan = installer.resolve_plan(str(src_dir), sandbox=VenvSandbox())
         installer.execute(plan)
 
     # F6: Installed env in default .rlinf AND in a custom dir resolves in prepare_actions().
@@ -2464,7 +2503,7 @@ def test_directory_installed_env_prepare_actions_and_remote_session_batch_size(
         pool = EnvPool(
             "python_sandbox",
             num_envs=4,
-            sandbox="venv",
+            sandbox=VenvSandbox(),
             dir=tmp_path / "f7_env",
             scratch_dir=tmp_path / "f7_scratch",
             warm_size=0,
@@ -2604,7 +2643,9 @@ def test_placement_parser_install_rollback_tilde_dir_endpoint_validation_and_gpu
         encoding="utf-8",
     )
     installer = EnvInstaller(env_dir="~/.rlinf_tilde_test")
-    plan = installer.resolve_plan("~/tilde_env_src/manifest.yaml", sandbox="venv")
+    plan = installer.resolve_plan(
+        "~/tilde_env_src/manifest.yaml", sandbox=VenvSandbox()
+    )
     installer.execute(plan)
     assert "unit_tilde_env" in EnvRegistry.list_envs(env_dir="~/.rlinf_tilde_test")
 
@@ -2875,7 +2916,7 @@ def test_env_worker_endpoint_reinstall_concurrent_lock_sync_affinity_and_ray_par
 
     inst_dir = tmp_path / "reinstall_slots"
     installer = EnvInstaller(env_dir=inst_dir)
-    plan1 = installer.resolve_plan(str(good_src), sandbox="venv")
+    plan1 = installer.resolve_plan(str(good_src), sandbox=VenvSandbox())
     rec1, rep1 = installer.install(plan1, verify=True)
     assert rep1 is not None and rep1.passed
     # A-F2: Re-installing with deps into existing slot succeeds without uv venv exit code 2.
@@ -2946,7 +2987,7 @@ def test_env_worker_endpoint_reinstall_concurrent_lock_sync_affinity_and_ray_par
         ray_pool = EnvPool(
             "python_sandbox",
             num_envs=4,
-            sandbox="venv",
+            sandbox=VenvSandbox(),
             dir=tmp_path / "ray_j2_dir",
             scratch_dir=tmp_path / "ray_j2_scratch",
             cluster=cluster,
@@ -3006,7 +3047,7 @@ def test_remote_batch_release_and_rejected_request_ownership_rollback(tmp_path: 
             EnvPool(
                 "python_sandbox",
                 num_envs=1,
-                sandbox="venv",
+                sandbox=VenvSandbox(),
                 dir=tmp_path / "f4_dir",
                 scratch_dir=tmp_path / "f4_scratch",
                 warm_size=0,
@@ -3067,7 +3108,7 @@ def test_remote_batch_release_and_rejected_request_ownership_rollback(tmp_path: 
             EnvPool(
                 "python_sandbox",
                 num_envs=2,
-                sandbox="venv",
+                sandbox=VenvSandbox(),
                 dir=tmp_path / "f5_dir",
                 scratch_dir=tmp_path / "f5_scratch",
                 warm_size=0,
@@ -3143,7 +3184,7 @@ def test_remote_batch_release_and_rejected_request_ownership_rollback(tmp_path: 
         async with EnvPool(
             "python_sandbox",
             num_envs=2,
-            sandbox="venv",
+            sandbox=VenvSandbox(),
             dir=tmp_path / "f2d_dir",
             scratch_dir=tmp_path / "f2d_scratch",
             warm_size=0,
@@ -3309,7 +3350,7 @@ def test_ray_env_pool_interleaved_batch_and_leases_never_deadlock(tmp_path: Path
         async with EnvPool(
             "python_sandbox",
             num_envs=2,
-            sandbox="venv",
+            sandbox=VenvSandbox(),
             dir=tmp_path / "f2_dir",
             scratch_dir=tmp_path / "f2_scratch",
             cluster=cluster,
@@ -3419,14 +3460,14 @@ def test_extension_module_runs_once_across_scheduler_and_env_registry(
     script = (
         "import asyncio, os, sys\n"
         "from rlinf.scheduler.cluster.utils import load_user_extension_module\n"
-        "from rlinf.envs import EnvPool, EnvRegistry\n"
+        "from rlinf.envs import EnvPool, EnvRegistry, VenvSandbox\n"
         "load_user_extension_module()\n"
         "load_user_extension_module()\n"
         "m_a = EnvRegistry.get('unit_ext_once_a')\n"
         "m_b = EnvRegistry.get('unit_ext_once_b')\n"
         "assert m_a.sandbox == 'venv' and m_b.sandbox == 'venv'\n"
         "async def _check():\n"
-        "    async with EnvPool('python_sandbox', num_envs=1, sandbox='venv') as pool:\n"
+        "    async with EnvPool('python_sandbox', num_envs=1, sandbox=VenvSandbox()) as pool:\n"
         "        assert pool.num_envs == 1\n"
         "asyncio.run(_check())\n"
         "import ext_once_a, ext_once_b\n"
@@ -3853,3 +3894,270 @@ def test_wheel_packages_envd_rust_crate_sources(tmp_path: Path):
         f"Wheel envd check failed:\nstdout={probe.stdout}\nstderr={probe.stderr}"
     )
     assert "WHEEL_ENVD_OK" in probe.stdout
+
+
+def test_typed_sandbox_blueprint_standalone_and_top_level_sandboxes_yaml(
+    tmp_path: Path,
+):
+    """Verify standalone Sandbox lifecycle, strict typed EnvPool API, and top-level sandboxes: YAML."""
+    from omegaconf import OmegaConf
+
+    from rlinf.config import validate_env_sandbox_cfg
+
+    async def _run_sandbox_contracts() -> None:
+        # 1. Standalone async context manager lifecycle.
+        sb = VenvSandbox(env_vars={"STANDALONE_KEY": "ok_val"})
+        assert sb.is_started is False
+        async with sb as running:
+            assert running is sb
+            assert sb.is_started is True
+            assert await sb.health() is True
+            await sb.put_file("note.txt", b"hello-standalone")
+            assert await sb.get_file("note.txt") == b"hello-standalone"
+            res = await sb.exec(
+                [sys.executable, "-c", "import os; print(os.environ['STANDALONE_KEY'])"]
+            )
+            assert res.exit_code == 0 and res.stdout.strip() == "ok_val"
+
+            # Passing an already-started Sandbox to EnvPool fails fast.
+            with pytest.raises(ValueError, match="unstarted Sandbox"):
+                EnvPool("python_sandbox", num_envs=1, sandbox=sb)
+
+            await sb.reset()
+            with pytest.raises(FileNotFoundError):
+                await sb.get_file("note.txt")
+
+        assert await sb.health() is False
+        assert sb.workdir is not None and not sb.workdir.exists()
+        # Re-starting a spent sandbox fails fast; close() stays idempotent.
+        with pytest.raises(RuntimeError, match="already been started"):
+            await sb.start()
+        await sb.close()
+
+        # 2. Literal strings are rejected by EnvPool(..., sandbox=...).
+        with pytest.raises(TypeError, match="Sandbox instance"):
+            EnvPool("python_sandbox", num_envs=1, sandbox="venv")  # type: ignore[arg-type]
+
+        # 3. Blueprint warm_size and env_vars propagate cleanly into EnvPool leases.
+        blueprint = VenvSandbox(env_vars={"POOL_SB_VAR": "from_blueprint"}, warm_size=1)
+        async with EnvPool(
+            "python_sandbox",
+            num_envs=2,
+            sandbox=blueprint,
+            dir=tmp_path / "bp_dir",
+            scratch_dir=tmp_path / "bp_scratch",
+        ) as pool:
+            assert pool.warm_count == 1
+            assert blueprint.is_started is False
+            async with await pool.acquire() as sess:
+                res = await sess.exec(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import os; print(os.environ['POOL_SB_VAR'])",
+                    ]
+                )
+                assert res.exit_code == 0 and res.stdout.strip() == "from_blueprint"
+
+    asyncio.run(_run_sandbox_contracts())
+
+    # 4. Top-level sandboxes: YAML validation and EnvServeConfig resolution.
+    valid_cfg = OmegaConf.create(
+        {
+            "sandboxes": {
+                "dev": {
+                    "type": "container",
+                    "image": "python:3.11-slim",
+                    "cpu": 2.0,
+                    "memory_mb": 2048,
+                    "network": False,
+                    "env_vars": {"APP_ENV": "rl"},
+                    "warm_size": 2,
+                }
+            },
+            "env": {
+                "train": {
+                    "type": "python_sandbox",
+                    "total_num_envs": 4,
+                    "sandbox": "dev",
+                }
+            },
+        }
+    )
+    validate_env_sandbox_cfg(valid_cfg)
+
+    cfg_yaml = tmp_path / "top_level_sandboxes.yaml"
+    cfg_yaml.write_text(OmegaConf.to_yaml(valid_cfg), encoding="utf-8")
+    serve_cfg = EnvServeConfig.from_yaml(cfg_yaml, mode="train")
+    assert isinstance(serve_cfg.sandbox, ContainerSandbox)
+    assert serve_cfg.sandbox.image == "python:3.11-slim"
+    assert serve_cfg.sandbox.cpu == 2.0
+    assert serve_cfg.sandbox.memory_mb == 2048
+    assert serve_cfg.sandbox.network is False
+    assert serve_cfg.sandbox.env_vars == {"APP_ENV": "rl"}
+    assert serve_cfg.warm_size == 2
+
+    # Unknown sandbox reference fails fast.
+    with pytest.raises(ValueError, match="unknown sandbox 'missing'"):
+        validate_env_sandbox_cfg(
+            OmegaConf.create(
+                {
+                    "sandboxes": {"sim": {"type": "venv"}},
+                    "env": {"train": {"sandbox": "missing"}},
+                }
+            )
+        )
+
+    # Inline mapping under env.train.sandbox is rejected (must reference top-level sandboxes:).
+    with pytest.raises(ValueError, match="top-level 'sandboxes:'"):
+        validate_env_sandbox_cfg(
+            OmegaConf.create({"env": {"train": {"sandbox": {"type": "venv"}}}})
+        )
+
+    # Unknown field inside top-level sandboxes entry fails fast.
+    with pytest.raises(ValueError, match="Invalid fields"):
+        validate_env_sandbox_cfg(
+            OmegaConf.create({"sandboxes": {"bad": {"type": "venv", "nope": 1}}})
+        )
+
+    # Unsupported resource limits on bwrap / nono fail fast instead of silently ignoring.
+    with pytest.raises(ValueError, match="Invalid fields"):
+        validate_env_sandbox_cfg(
+            OmegaConf.create({"sandboxes": {"bad_bw": {"type": "bwrap", "cpu": 2}}})
+        )
+    with pytest.raises(ValueError, match="Invalid fields"):
+        validate_env_sandbox_cfg(
+            OmegaConf.create(
+                {"sandboxes": {"bad_nono": {"type": "nono", "memory_mb": 512}}}
+            )
+        )
+
+    # Strict type validation: string "false" must NOT coerce to network=True; bool-as-int rejected.
+    with pytest.raises(ValueError, match="boolean network"):
+        ContainerSandbox(network="false")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="cpu"):
+        ContainerSandbox(cpu=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="mapping for env_vars"):
+        VenvSandbox(env_vars=["A=1"])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="non-empty string for python"):
+        VenvSandbox(python="  ")
+    with pytest.raises(ValueError, match="non-empty string for image"):
+        ContainerSandbox(image="")
+
+    # Instance prepare() honors blueprint image override.
+    prep_art = ContainerSandbox(image="custom/repo:v1").prepare(
+        EnvManifest(name="prep_demo", mode="session", sandbox="container"),
+        tmp_path,
+    )
+    assert prep_art.image == "custom/repo:v1"
+
+    # VenvSandbox with nonexistent python fails cleanly without leaking workspace or marking started.
+    bad_py_scratch = tmp_path / "bad_py_scratch"
+    bad_py_sb = VenvSandbox(python=str(tmp_path / "does_not_exist_py"))
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        asyncio.run(
+            bad_py_sb.start(
+                lease=LeaseSpec(lease_id="bad-py", scratch_root=bad_py_scratch)
+            )
+        )
+    assert bad_py_sb.is_started is False
+    assert not bad_py_scratch.exists()
+
+    # Local vector env rejects non-vectorized sandbox override instead of ignoring it;
+    # unregistered installed sandbox raises RuntimeError (not raw KeyError).
+    async def _check_vector_and_missing_installed() -> None:
+        if ContainerSandbox.probe().available:
+            with pytest.raises(ValueError, match="does not support local vectorized"):
+                async with EnvPool("maniskill", num_envs=1, sandbox=ContainerSandbox()):
+                    pass
+
+        bad_reg_dir = tmp_path / "bad_reg_dir"
+        bad_reg_dir.mkdir()
+        (bad_reg_dir / "registry.json").write_text(
+            json.dumps(
+                {
+                    "envs": {
+                        "python_sandbox": {
+                            "sandbox": "unregistered_sbx_xyz",
+                            "manifest": EnvRegistry.get("python_sandbox").to_dict(),
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(RuntimeError, match="unregistered_sbx_xyz"):
+            async with EnvPool("python_sandbox", num_envs=1, dir=bad_reg_dir):
+                pass
+
+        # ContainerSandbox.start() failure leaves is_started=False and leaks zero workspaces.
+        if ContainerSandbox.probe().available:
+            c_scratch = tmp_path / "c_rollback_scratch"
+            c_sb = ContainerSandbox(image="nonexistent.invalid/rlinf-missing:never")
+            with pytest.raises(RuntimeError, match="Failed to start container"):
+                await c_sb.start(
+                    lease=LeaseSpec(lease_id="c-fail", scratch_root=c_scratch)
+                )
+            assert c_sb.is_started is False
+            assert not (c_scratch / "ws-c-fail").exists()
+
+    asyncio.run(_check_vector_and_missing_installed())
+
+    # Out-of-tree RLINF_EXT_MODULE custom sandbox works in EnvServeConfig.from_yaml() and CLI install.
+    ext_sb_dir = tmp_path / "ext_sb_pkg"
+    ext_sb_dir.mkdir()
+    (ext_sb_dir / "ext_sb_mod.py").write_text(
+        "from rlinf.envs import SandboxRegistry\n"
+        "from rlinf.envs.sandbox import LocalWorkspaceSandbox, SandboxCapabilities\n"
+        "def register():\n"
+        "    @SandboxRegistry.register('ext_unit_sbx', force=True)\n"
+        "    class ExtUnitSandbox(LocalWorkspaceSandbox):\n"
+        "        @classmethod\n"
+        "        def probe(cls):\n"
+        "            return SandboxCapabilities(isolation='none', available=True, supports_fork=True)\n"
+        "        async def start(self, manifest=None, lease=None):\n"
+        "            self._require_unstarted()\n"
+        "            self._init_local_workspace(self._resolve_lease(manifest, lease))\n"
+        "            return self\n"
+        "        async def exec(self, command, *, timeout_s=30.0, cwd=None, env=None):\n"
+        "            argv = ['/bin/sh', '-c', command] if isinstance(command, str) else list(command)\n"
+        "            return await self.run_subprocess_exec(argv, cwd=self.workdir, env=dict(self._runtime_env), timeout_s=timeout_s)\n",
+        encoding="utf-8",
+    )
+    ext_yaml = tmp_path / "ext_sb_cfg.yaml"
+    ext_yaml.write_text(
+        "sandboxes:\n"
+        "  custom:\n"
+        "    type: ext_unit_sbx\n"
+        "    warm_size: 1\n"
+        "env:\n"
+        "  train:\n"
+        "    type: python_sandbox\n"
+        "    total_num_envs: 2\n"
+        "    sandbox: custom\n",
+        encoding="utf-8",
+    )
+    ext_script = (
+        "import sys\n"
+        "from rlinf.envs import EnvServeConfig, SandboxRegistry\n"
+        "cfg = EnvServeConfig.from_yaml(sys.argv[1], mode='train')\n"
+        "assert cfg.sandbox is not None and cfg.sandbox.name == 'ext_unit_sbx'\n"
+        "assert cfg.warm_size == 1\n"
+        "assert 'ext_unit_sbx' in SandboxRegistry.list_sandboxes()\n"
+        "print('EXT_SBX_OK')\n"
+    )
+    ext_env = dict(os.environ)
+    ext_env["RLINF_EXT_MODULE"] = "ext_sb_mod"
+    ext_env["PYTHONPATH"] = f"{ext_sb_dir}:{ext_env.get('PYTHONPATH', '')}"
+    ext_proc = subprocess.run(
+        [sys.executable, "-c", ext_script, str(ext_yaml)],
+        env=ext_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert ext_proc.returncode == 0, (
+        f"stdout={ext_proc.stdout}\nstderr={ext_proc.stderr}"
+    )
+    assert "EXT_SBX_OK" in ext_proc.stdout

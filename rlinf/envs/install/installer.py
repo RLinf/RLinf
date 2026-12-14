@@ -33,14 +33,14 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
 from rlinf.utils.logging import get_logger
 
 from ..registry import EnvRegistry
-from ..sandbox import LeaseSpec, SandboxCapabilities, SandboxRegistry
+from ..sandbox import LeaseSpec, Sandbox, SandboxCapabilities, SandboxRegistry
 from .manifest import EnvManifest
 
 logger = get_logger()
@@ -64,12 +64,17 @@ class EnvInstallPlan:
 
     manifest: EnvManifest
     env_dir: Path
-    sandbox_name: str
+    sandbox: Sandbox
     slot_dir: Path
     envd_target: Path | None = None
     install_venv_deps: bool = False
     use_mirror: bool = False
     steps: tuple[str, ...] = ()
+
+    @property
+    def sandbox_name(self) -> str:
+        """Registered name of the selected sandbox."""
+        return self.sandbox.name
 
 
 @dataclass(frozen=True)
@@ -156,7 +161,7 @@ class EnvInstaller:
 
     @classmethod
     def probe_host(cls) -> HostFacts:
-        """Stage 1 (Probe): inspect OS, kernel, KVM, toolchain, and sandbox drivers."""
+        """Stage 1 (Probe): inspect OS, kernel, KVM, toolchain, and sandboxes."""
         return HostFacts(
             os_name=platform.system(),
             kernel=platform.release(),
@@ -187,21 +192,21 @@ class EnvInstaller:
         self,
         target: str | Path,
         *,
-        sandbox: str | None = None,
+        sandbox: Sandbox | None = None,
         use_mirror: bool = False,
     ) -> EnvInstallPlan:
         """Stage 2 (Resolve): resolve manifest, target sandbox, and install steps."""
         manifest = self._load_target_manifest(target)
-        driver_cls = SandboxRegistry.resolve(manifest, override=sandbox)
+        resolved_sandbox = SandboxRegistry.resolve(manifest, override=sandbox)
         slot_dir = self.env_dir / "envs" / manifest.name
 
         steps: list[str] = [f"create slot {slot_dir}"]
-        install_venv_deps = driver_cls.name == "venv" and len(manifest.deps) > 0
+        install_venv_deps = resolved_sandbox.name == "venv" and len(manifest.deps) > 0
         if install_venv_deps:
             steps.append(f"uv venv + install {len(manifest.deps)} deps into {slot_dir}")
 
         envd_target: Path | None = None
-        if driver_cls.name in ("container", "bwrap", "nono"):
+        if resolved_sandbox.name in ("container", "bwrap", "nono"):
             envd_target = self.env_dir / "sandboxes" / "bin" / "rlinf-envd"
             if not envd_target.is_file():
                 steps.append(f"provision rlinf-envd into {envd_target}")
@@ -210,7 +215,7 @@ class EnvInstaller:
         return EnvInstallPlan(
             manifest=manifest,
             env_dir=self.env_dir,
-            sandbox_name=driver_cls.name,
+            sandbox=resolved_sandbox,
             slot_dir=slot_dir,
             envd_target=envd_target,
             install_venv_deps=install_venv_deps,
@@ -353,7 +358,6 @@ class EnvInstaller:
         self, plan: EnvInstallPlan, now: float
     ) -> tuple[InstalledEnvRecord, Any]:
         """Build the slot and sandbox artifacts at ``plan.slot_dir`` (caller holds lock)."""
-        driver = SandboxRegistry.get(plan.sandbox_name)()
         if plan.install_venv_deps:
             uv_bin = shutil.which("uv")
             if uv_bin is None:
@@ -379,7 +383,7 @@ class EnvInstaller:
         else:
             plan.slot_dir.mkdir(parents=True, exist_ok=True)
 
-        artifact = driver.prepare(plan.manifest, plan.env_dir)
+        artifact = plan.sandbox.prepare(plan.manifest, plan.env_dir)
 
         envd_bin: Path | None = None
         if plan.envd_target is not None:
@@ -468,7 +472,7 @@ class EnvInstaller:
                 if verify:
                     report = self.verify_sync(
                         record.name,
-                        sandbox=record.sandbox,
+                        sandbox=plan.sandbox,
                         manifest=plan.manifest,
                         envd_binary=Path(record.envd_binary)
                         if record.envd_binary
@@ -500,7 +504,7 @@ class EnvInstaller:
         self,
         name: str,
         *,
-        sandbox: str | None = None,
+        sandbox: Sandbox | None = None,
         manifest: EnvManifest | None = None,
         envd_binary: Path | None = None,
     ) -> VerifyReport:
@@ -513,9 +517,12 @@ class EnvInstaller:
             if manifest is not None
             else EnvRegistry.get(name, env_dir=self.env_dir)
         )
-        chosen_sandbox = sandbox or (entry["sandbox"] if entry else None)
-        driver_cls = SandboxRegistry.resolve(resolved_manifest, override=chosen_sandbox)
-        driver = driver_cls()
+        manifest_for_resolve = resolved_manifest
+        if sandbox is None and entry and entry.get("sandbox"):
+            manifest_for_resolve = replace(
+                resolved_manifest, sandbox=str(entry["sandbox"])
+            )
+        inst = SandboxRegistry.resolve(manifest_for_resolve, override=sandbox)
 
         envd_path = (
             envd_binary
@@ -535,13 +542,13 @@ class EnvInstaller:
             env_dir=self.env_dir,
             envd_binary=envd_path,
         )
-        inst = await driver.create(resolved_manifest, lease)
+        await inst.start(resolved_manifest, lease)
         try:
             healthy = await inst.health()
             if not healthy:
                 return VerifyReport(
                     name=name,
-                    sandbox=driver_cls.name,
+                    sandbox=inst.name,
                     passed=False,
                     detail="sandbox health() returned False",
                     duration_s=time.monotonic() - start,
@@ -566,19 +573,19 @@ class EnvInstaller:
             )
             return VerifyReport(
                 name=name,
-                sandbox=driver_cls.name,
+                sandbox=inst.name,
                 passed=passed,
                 detail=detail,
                 duration_s=time.monotonic() - start,
             )
         finally:
-            await driver.destroy(inst)
+            await inst.close()
 
     def verify_sync(
         self,
         name: str,
         *,
-        sandbox: str | None = None,
+        sandbox: Sandbox | None = None,
         manifest: EnvManifest | None = None,
         envd_binary: Path | None = None,
     ) -> VerifyReport:

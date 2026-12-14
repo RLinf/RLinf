@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pluggable sandbox drivers and isolated instance contracts."""
+"""Unified pluggable Sandbox classes and registry."""
 
 from .base import (
     ArtifactRef,
@@ -24,34 +24,28 @@ from .base import (
     ProcessGroupMixin,
     Sandbox,
     SandboxCapabilities,
-    SandboxDriver,
 )
-from .bwrap import BwrapSandbox, BwrapSandboxDriver
-from .container import ContainerSandbox, ContainerSandboxDriver
+from .bwrap import BwrapSandbox
+from .container import ContainerSandbox
 from .envd import EnvdClient
-from .nono import NonoSandbox, NonoSandboxDriver
+from .nono import NonoSandbox
 from .registry import SandboxRegistry
-from .venv import VenvSandbox, VenvSandboxDriver
+from .venv import VenvSandbox
 
 __all__ = [
     "ArtifactRef",
     "BwrapSandbox",
-    "BwrapSandboxDriver",
     "CoWWorkspaceMixin",
     "ContainerSandbox",
-    "ContainerSandboxDriver",
     "EnvdClient",
     "ExecResult",
     "IsolationLevel",
     "LeaseSpec",
     "LocalWorkspaceSandbox",
     "NonoSandbox",
-    "NonoSandboxDriver",
     "ProcessGroupMixin",
     "Sandbox",
     "SandboxCapabilities",
-    "SandboxDriver",
     "SandboxRegistry",
     "VenvSandbox",
-    "VenvSandboxDriver",
 ]

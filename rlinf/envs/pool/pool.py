@@ -27,6 +27,7 @@ import threading
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -50,7 +51,6 @@ from ..sandbox import (
     ExecResult,
     LeaseSpec,
     Sandbox,
-    SandboxDriver,
     SandboxRegistry,
 )
 from .session import EnvSession, StepResult
@@ -332,7 +332,7 @@ class EnvPool:
         name: str,
         *,
         num_envs: int = 1,
-        sandbox: str | None = None,
+        sandbox: Sandbox | None = None,
         dir: str | Path = ".rlinf",
         endpoint: str | None = None,
         cluster: Any | None = None,
@@ -342,7 +342,7 @@ class EnvPool:
         seed_offset: int | None = None,
         total_num_processes: int | None = None,
         worker_info: Any | None = None,
-        warm_size: int = 0,
+        warm_size: int | None = None,
         envd_binary: str | Path | None = None,
         compression: CompressionCodec = "none",
         transport: TransportMode = "auto",
@@ -351,14 +351,37 @@ class EnvPool:
     ) -> None:
         if num_envs <= 0:
             raise ValueError(f"Expected num_envs > 0, got {num_envs}.")
-        if warm_size < 0:
-            raise ValueError(f"Expected warm_size >= 0, got {warm_size}.")
+        if sandbox is not None:
+            if not isinstance(sandbox, Sandbox):
+                raise TypeError(
+                    f"Expected Sandbox instance for 'sandbox', got "
+                    f"{type(sandbox).__name__} ({sandbox!r}). Pass a Sandbox "
+                    "object such as VenvSandbox(), NonoSandbox(), "
+                    "BwrapSandbox(), or ContainerSandbox()."
+                )
+            if sandbox.is_started:
+                raise ValueError(
+                    f"Expected an unstarted Sandbox blueprint, got started "
+                    f"{type(sandbox).__name__}."
+                )
+            sandbox = sandbox.clone()
+        resolved_warm = (
+            int(warm_size)
+            if warm_size is not None
+            else (
+                sandbox.warm_size
+                if sandbox is not None and sandbox.warm_size is not None
+                else 0
+            )
+        )
+        if resolved_warm < 0:
+            raise ValueError(f"Expected warm_size >= 0, got {resolved_warm}.")
         if endpoint is not None and cluster is not None:
             raise ValueError("Cannot pass both 'endpoint' and 'cluster' to EnvPool.")
 
         self.name = name
         self.num_envs = num_envs
-        self.sandbox_override = sandbox
+        self.sandbox_override: Sandbox | None = sandbox
         self.dir = Path(dir).expanduser().resolve()
         self.endpoint = endpoint.rstrip("/") if endpoint else None
         self._cluster = cluster
@@ -371,7 +394,7 @@ class EnvPool:
         self._seed_offset = seed_offset
         self._total_num_processes = total_num_processes
         self._worker_info = worker_info
-        self.warm_size = min(warm_size, num_envs)
+        self.warm_size = min(resolved_warm, num_envs)
         self._envd_binary = self._resolve_envd_binary(envd_binary)
         self._codec = BinaryFrameCodec(compression=compression)
         self._codec.register_dataclass(StepResult)
@@ -391,7 +414,7 @@ class EnvPool:
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._ray_backend: Any | None = None
         self._manifest: EnvManifest | None = None
-        self._driver: SandboxDriver | None = None
+        self._sandbox_template: Sandbox | None = None
         self._vec_env: Any | None = None
         self._free_vector_lanes: deque[int] = deque(range(num_envs))
         self._warm_standby: deque[Sandbox] = deque()
@@ -497,8 +520,29 @@ class EnvPool:
             worker_info=self._worker_info,
         )
 
-    def _resolve_isolated_vector_python(self, manifest: EnvManifest) -> Path | None:
-        """Return the installed slot venv interpreter if distinct from this process."""
+    def _resolve_local_vector_sandbox(self, manifest: EnvManifest) -> Sandbox | None:
+        """Validate an explicit sandbox override for local vectorized execution."""
+        if self.sandbox_override is None:
+            return None
+        resolved_sb = SandboxRegistry.resolve(manifest, override=self.sandbox_override)
+        if not type(resolved_sb).probe().supports_vectorized:
+            raise ValueError(
+                f"Sandbox {resolved_sb.sandbox_name!r} does not support local "
+                f"vectorized environment {manifest.name!r}."
+            )
+        return resolved_sb
+
+    def _resolve_isolated_vector_python(
+        self, manifest: EnvManifest, sandbox: Sandbox | None = None
+    ) -> Path | None:
+        """Return the configured or installed venv interpreter if distinct from this process."""
+        from ..sandbox.venv import VenvSandbox
+
+        if isinstance(sandbox, VenvSandbox) and sandbox.python is not None:
+            resolved_py = VenvSandbox._resolve_python_executable(sandbox.python)
+            if os.path.abspath(resolved_py) == os.path.abspath(sys.executable):
+                return None
+            return Path(resolved_py)
         candidate = self.dir / "envs" / manifest.name / "bin" / "python"
         if not candidate.is_file():
             return None
@@ -507,10 +551,14 @@ class EnvPool:
         return candidate
 
     def _build_vector_env_from_manifest(self, manifest: EnvManifest) -> Any | None:
-        """Instantiate a local vector env, using the installed venv when isolated."""
+        """Instantiate a local vector env, honoring sandbox overrides and isolated venvs."""
+        resolved_sb = self._resolve_local_vector_sandbox(manifest)
+        merged_env_vars = dict(manifest.env_vars)
+        if resolved_sb is not None and resolved_sb.env_vars:
+            merged_env_vars.update(resolved_sb.env_vars)
         if manifest.loader is not None:
             isolated_py = (
-                self._resolve_isolated_vector_python(manifest)
+                self._resolve_isolated_vector_python(manifest, resolved_sb)
                 if isinstance(manifest.loader, str)
                 else None
             )
@@ -520,7 +568,7 @@ class EnvPool:
                     loader_spec=manifest.loader,
                     num_envs=self.num_envs,
                     env_cfg=self.env_cfg,
-                    env_vars=manifest.env_vars,
+                    env_vars=merged_env_vars,
                 )
             loader = manifest.resolve_loader()
             return loader(num_envs=self.num_envs, **self.env_cfg)
@@ -698,12 +746,16 @@ class EnvPool:
                     self._started = True
                     return
 
-            effective_sandbox = (
-                self.sandbox_override
-                or EnvRegistry.get_installed_sandbox(self.name, env_dir=self.dir)
+            manifest_for_resolve = manifest
+            if self.sandbox_override is None:
+                installed_sb = EnvRegistry.get_installed_sandbox(
+                    self.name, env_dir=self.dir
+                )
+                if installed_sb is not None:
+                    manifest_for_resolve = replace(manifest, sandbox=installed_sb)
+            self._sandbox_template = SandboxRegistry.resolve(
+                manifest_for_resolve, override=self.sandbox_override
             )
-            driver_cls = SandboxRegistry.resolve(manifest, override=effective_sandbox)
-            self._driver = driver_cls()
             if self.warm_size > 0:
                 try:
                     await self._warm_local(self.warm_size)
@@ -713,9 +765,9 @@ class EnvPool:
             self._started = True
 
     async def _warm_local(self, count: int | None = None) -> int:
-        driver = self._driver
+        template = self._sandbox_template
         manifest = self._manifest
-        if driver is None or manifest is None or self._closing:
+        if template is None or manifest is None or self._closing:
             return 0
         cond = self._ensure_permit_cond()
         target = self.num_envs if count is None else min(count, self.num_envs)
@@ -735,7 +787,8 @@ class EnvPool:
 
         async def _create_one() -> Sandbox:
             lease = self._make_lease(lease_id=f"warm-{uuid.uuid4().hex[:10]}")
-            return await driver.create(manifest, lease)
+            inst = template.clone()
+            return await inst.start(manifest, lease)
 
         try:
             results = await asyncio.gather(
@@ -752,7 +805,7 @@ class EnvPool:
             if first_err is not None:
                 for inst in created:
                     try:
-                        await driver.destroy(inst)
+                        await inst.close()
                     except Exception as exc:
                         logger.warning("Cleanup after warm() failure failed: %s", exc)
                 raise first_err
@@ -771,7 +824,7 @@ class EnvPool:
                     self._warm_standby.extend(keep)
             for inst in to_destroy:
                 with contextlib.suppress(Exception):
-                    await driver.destroy(inst)
+                    await inst.close()
             return len(self._warm_standby)
         finally:
             async with cond:
@@ -800,7 +853,7 @@ class EnvPool:
         if self._ray_backend is not None:
             await self._ray_backend.prefetch(tasks)
             return
-        if self._driver is not None:
+        if self._sandbox_template is not None:
             await self.warm(min(len(tasks), self.num_envs))
 
     def _make_lease(
@@ -880,9 +933,9 @@ class EnvPool:
                 )
             return self._acquire_vector_lane(task)
 
-        driver = self._driver
+        template = self._sandbox_template
         manifest = self._manifest
-        assert driver is not None
+        assert template is not None
         assert manifest is not None
         gen = await self._reserve_permits(1, wait=True)
         inst: Sandbox | None = None
@@ -901,14 +954,15 @@ class EnvPool:
                     task=task,
                     base_workdir=Path(base_workdir) if base_workdir else None,
                 )
-                inst = await driver.create(manifest, lease)
+                inst = template.clone()
+                await inst.start(manifest, lease)
             async with cond:
                 if self._closing or self._generation != gen:
                     raise RuntimeError(
                         f"EnvPool {self.name!r} was closed during acquire."
                     )
                 session = self._wrap_local_instance(
-                    inst, task=task, generation=gen, driver=driver
+                    inst, task=task, generation=gen, template=template
                 )
                 self._active_sessions[session.session_id] = session
                 return session
@@ -916,7 +970,7 @@ class EnvPool:
             try:
                 if inst is not None:
                     with contextlib.suppress(Exception):
-                        await asyncio.shield(driver.destroy(inst))
+                        await asyncio.shield(inst.close())
             finally:
                 await asyncio.shield(self._release_permits(1, generation=gen))
             raise
@@ -927,10 +981,10 @@ class EnvPool:
         *,
         task: dict[str, Any] | None = None,
         generation: int | None = None,
-        driver: SandboxDriver | None = None,
+        template: Sandbox | None = None,
     ) -> EnvSession:
-        active_driver = driver if driver is not None else self._driver
-        assert active_driver is not None
+        active_template = template if template is not None else self._sandbox_template
+        assert active_template is not None
         session_gen = self._generation if generation is None else generation
 
         async def _release(sess: EnvSession) -> None:
@@ -963,7 +1017,7 @@ class EnvPool:
                                 inst.instance_id,
                                 exc,
                             )
-                await active_driver.destroy(inst)
+                await inst.close()
             finally:
                 await self._release_permits(1, generation=session_gen)
 
@@ -980,24 +1034,30 @@ class EnvPool:
                         task=sess.task,
                         base_workdir=inst.workdir,
                     )
-                    child_inst = await active_driver.create(self._manifest, lease)
-                    async with cond:
-                        if self._closing or self._generation != fork_gen:
-                            closed_mid_fork = True
-                        else:
-                            closed_mid_fork = False
-                            child = self._wrap_local_instance(
-                                child_inst,
-                                task=sess.task,
-                                generation=fork_gen,
-                                driver=active_driver,
-                            )
-                            self._active_sessions[child.session_id] = child
-                            children.append(child)
-                            unassigned -= 1
+                    child_inst = active_template.clone()
+                    await child_inst.start(self._manifest, lease)
+                    attached = False
+                    try:
+                        async with cond:
+                            if self._closing or self._generation != fork_gen:
+                                closed_mid_fork = True
+                            else:
+                                closed_mid_fork = False
+                                child = self._wrap_local_instance(
+                                    child_inst,
+                                    task=sess.task,
+                                    generation=fork_gen,
+                                    template=active_template,
+                                )
+                                self._active_sessions[child.session_id] = child
+                                children.append(child)
+                                unassigned -= 1
+                                attached = True
+                    finally:
+                        if not attached:
+                            with contextlib.suppress(Exception):
+                                await asyncio.shield(child_inst.close())
                     if closed_mid_fork:
-                        with contextlib.suppress(Exception):
-                            await active_driver.destroy(child_inst)
                         raise RuntimeError(
                             f"EnvPool {self.name!r} was closed during fork."
                         )
@@ -1702,17 +1762,17 @@ class EnvPool:
                     )
             self._active_sessions.clear()
 
-            if self._driver is not None:
-                while self._warm_standby:
-                    inst = self._warm_standby.popleft()
-                    try:
-                        await self._driver.destroy(inst)
-                    except Exception as exc:
-                        logger.warning(
-                            "Destroying warm instance %r failed: %s",
-                            inst.instance_id,
-                            exc,
-                        )
+            while self._warm_standby:
+                inst = self._warm_standby.popleft()
+                try:
+                    await inst.close()
+                except Exception as exc:
+                    logger.warning(
+                        "Destroying warm instance %r failed: %s",
+                        inst.instance_id,
+                        exc,
+                    )
+            self._sandbox_template = None
 
             if self._vec_env is not None:
                 vec_env = self._vec_env

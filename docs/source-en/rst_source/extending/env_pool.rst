@@ -1,7 +1,7 @@
 Custom Env and Sandbox
 ======================
 
-Register an out-of-tree environment or add a custom sandbox driver without modifying RLinf's core files. Once registered, ``EnvPool``, ``EnvServer``, ``rlinf env``, and ``EnvWorker`` can run your environment or sandbox by name.
+Register an out-of-tree environment or add a custom sandbox without modifying RLinf's core files. Once registered, ``EnvPool``, ``EnvServer``, ``rlinf env``, and ``EnvWorker`` can run your environment or sandbox.
 
 At a Glance
 -----------
@@ -16,12 +16,9 @@ At a Glance
    * - Custom environment
      - ``@EnvRegistry.register`` or ``rlinf.envs`` entry point
      - Declares mode, sandbox, and loader for ``EnvPool`` and ``EnvWorker``
-   * - Sandbox driver
-     - ``@SandboxRegistry.register`` + ``SandboxDriver``
-     - Probes host support, creates isolated sandboxes, and cleans them up
-   * - Running sandbox
-     - ``Sandbox`` / ``LocalWorkspaceSandbox``
-     - Executes commands, reads/writes files, checks health, and resets state
+   * - Custom sandbox
+     - ``@SandboxRegistry.register`` + ``Sandbox`` / ``LocalWorkspaceSandbox``
+     - Probes host support, manages sandbox lifecycle, runs commands, and transfers files
    * - Local CPU verification
      - Standalone Python snippet
      - Verifies registration, stepping, and teardown without GPUs or Ray
@@ -95,10 +92,10 @@ Call Flow
 2. ``EnvPool("counter_vec", num_envs=4).sync()`` resolves the loader and constructs CounterVecEnv directly on the calling thread.
 3. Training workers or standalone scripts drive ``reset()``, ``step()``, and ``close()`` through the shared pool handle.
 
-2. Add a Custom Sandbox Driver
-------------------------------
+2. Add a Custom Sandbox
+-----------------------
 
-Implement ``SandboxDriver`` and ``Sandbox`` (or subclass ``LocalWorkspaceSandbox`` for host-directory sandboxes) to plug in a new isolation backend such as a custom OS sandbox or VM launcher.
+Subclass ``Sandbox`` (or ``LocalWorkspaceSandbox`` for host-directory sandboxes) to plug in a custom isolation backend such as an OS sandbox or VM launcher. Each subclass holds both its typed configuration blueprint and its live execution methods.
 
 Interfaces to Implement
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -110,14 +107,14 @@ Interfaces to Implement
    * - Method
      - Required
      - Role
-   * - ``SandboxDriver.probe()``
+   * - ``Sandbox.probe()``
      - Yes
      - Reports ``SandboxCapabilities`` and host availability
-   * - ``SandboxDriver.create(manifest, lease)``
+   * - ``Sandbox.start(manifest, lease)``
      - Yes
-     - Allocates workspace and launches an isolated ``Sandbox``
-   * - ``SandboxDriver.destroy(instance)``
-     - Yes
+     - Allocates workspace and starts this isolated sandbox instance
+   * - ``Sandbox.close()``
+     - Yes (inherited in ``LocalWorkspaceSandbox``)
      - Terminates the sandbox and reclaims workspace idempotently
    * - ``Sandbox.exec(...)``
      - Yes
@@ -125,6 +122,9 @@ Interfaces to Implement
    * - ``put_file`` / ``get_file`` / ``health`` / ``reset``
      - Yes (inherited in ``LocalWorkspaceSandbox``)
      - Transfers workspace files, checks liveness, and clears episode state
+   * - ``Sandbox.to_config()``
+     - Optional
+     - Serializes custom ``__init__`` fields so ``clone()`` and ``EnvPool`` preserve them
 
 Implementation Example
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -132,7 +132,6 @@ Implementation Example
 .. code-block:: python
 
    from collections.abc import Sequence
-   import shutil
 
    from rlinf.envs import EnvManifest, SandboxRegistry
    from rlinf.envs.sandbox import (
@@ -141,12 +140,34 @@ Implementation Example
        LeaseSpec,
        LocalWorkspaceSandbox,
        SandboxCapabilities,
-       SandboxDriver,
    )
 
 
+   @SandboxRegistry.register("prefix_demo", force=True)
    class PrefixSandbox(LocalWorkspaceSandbox):
-       """Runs commands in an isolated scratch workspace."""
+       """Example Sandbox backed by CoW host workspaces."""
+
+       @classmethod
+       def probe(cls) -> SandboxCapabilities:
+           return SandboxCapabilities(
+               isolation="none", available=True, supports_fork=True
+           )
+
+       async def start(
+           self,
+           manifest: EnvManifest | None = None,
+           lease: LeaseSpec | None = None,
+       ) -> "PrefixSandbox":
+           self._require_unstarted()
+           resolved = self._resolve_lease(manifest, lease)
+           workdir = self._init_local_workspace(resolved)
+           self._runtime_env = self.build_minimal_sandbox_env(
+               home_dir=str(workdir),
+               manifest_env=manifest.env_vars if manifest is not None else None,
+               sandbox_env=self.env_vars,
+               lease_env=resolved.env_vars,
+           )
+           return self
 
        async def exec(
            self,
@@ -157,61 +178,25 @@ Implementation Example
            env: dict[str, str] | None = None,
        ) -> ExecResult:
            self._require_alive()
+           assert self.workdir is not None
            run_cwd = (
                CoWWorkspaceMixin.resolve_safe_path(self.workdir, cwd)
                if cwd
                else self.workdir
            )
            argv = ["/bin/sh", "-c", command] if isinstance(command, str) else list(command)
-           merged_env = {**self._env_vars, **(env or {})}
+           merged_env = {**self._runtime_env, **(env or {})}
            return await self.run_subprocess_exec(
                argv, cwd=run_cwd, env=merged_env, timeout_s=timeout_s
            )
 
-
-   @SandboxRegistry.register("prefix_demo", force=True)
-   class PrefixSandboxDriver(SandboxDriver):
-       """Example SandboxDriver backed by CoW host workspaces."""
-
-       @classmethod
-       def probe(cls) -> SandboxCapabilities:
-           return SandboxCapabilities(
-               isolation="none", available=True, supports_fork=True
-           )
-
-       async def create(
-           self, manifest: EnvManifest, lease: LeaseSpec
-       ) -> PrefixSandbox:
-           workdir = CoWWorkspaceMixin.create_workspace(
-               lease_id=lease.lease_id,
-               base_workdir=lease.base_workdir,
-               scratch_root=lease.scratch_root,
-           )
-           env_vars = self.build_minimal_sandbox_env(
-               home_dir=str(workdir),
-               manifest_env=manifest.env_vars,
-               lease_env=lease.env_vars,
-           )
-           return PrefixSandbox(
-               instance_id=lease.lease_id,
-               sandbox_name=self.name,
-               workdir=workdir,
-               env_vars=env_vars,
-               owns_workdir=True,
-           )
-
-       async def destroy(self, instance: PrefixSandbox) -> None:
-           instance._alive = False
-           if instance._owns_workdir and instance.workdir.exists():
-               shutil.rmtree(instance.workdir, ignore_errors=True)
-
 Call Flow
 ~~~~~~~~~
 
-1. ``SandboxRegistry.resolve(manifest, override="prefix_demo")`` calls ``probe()`` and selects PrefixSandboxDriver.
-2. When a caller enters ``await pool.acquire()``, ``EnvPool`` calls ``create()`` and binds the returned ``Sandbox`` to an ``EnvSession``.
-3. Session methods delegate to the sandbox's ``exec()`` and file methods, and ``session.fork(n)`` calls ``create()`` with the parent ``base_workdir``.
-4. Leaving the context manager calls ``destroy()`` idempotently.
+1. ``SandboxRegistry.resolve(manifest, override=PrefixSandbox())`` calls ``probe()`` and clones the typed blueprint.
+2. When a caller enters ``await pool.acquire()`` (or standalone ``async with PrefixSandbox() as sb:``), RLinf calls ``start()`` to allocate the workspace and start the sandbox.
+3. Session methods delegate to ``exec()`` and file methods, and ``session.fork(n)`` clones the blueprint and calls ``start()`` with the parent ``base_workdir``.
+4. Leaving the context manager calls ``close()`` idempotently.
 
 3. Verify Locally on CPU
 ------------------------

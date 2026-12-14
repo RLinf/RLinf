@@ -29,7 +29,7 @@ workers exchange work.
    * - :doc:`HTTP Transport <../http_transport>`
      - Zero-pickle HTTP transport with automatic SHM, TCP, IPC, and CCL upgrades.
    * - :doc:`Env Pool and Sandboxes <../env_pool>`
-     - Unified environment pool, sandbox drivers, and pre-warmed HTTP serving.
+     - Unified environment pool, typed sandboxes, and pre-warmed HTTP serving.
 
 .. toctree::
    :hidden:

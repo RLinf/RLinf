@@ -20,11 +20,11 @@ The snippet below acquires an isolated sandbox session, writes a file, runs a co
 .. code-block:: python
 
    import asyncio
-   from rlinf.envs import EnvPool
+   from rlinf.envs import EnvPool, VenvSandbox
 
 
    async def main() -> None:
-       async with EnvPool("python_sandbox", num_envs=4, sandbox="venv") as pool:
+       async with EnvPool("python_sandbox", num_envs=4, sandbox=VenvSandbox()) as pool:
            async with await pool.acquire(task={"id": "demo"}) as session:
                await session.put_file("hello.txt", b"world")
                result = await session.step({"cmd": "cat hello.txt"})
@@ -37,12 +37,12 @@ The snippet below acquires an isolated sandbox session, writes a file, runs a co
 
    asyncio.run(main())
 
-The caller interacts only with the pool and its session handle. Switching ``sandbox`` from ``"venv"`` to ``"container"`` or passing ``endpoint="http://127.0.0.1:19190"`` changes isolation or placement without altering the loop.
+The caller interacts only with the pool and its session handle. Switching the ``sandbox`` argument from VenvSandbox to ContainerSandbox, or passing ``endpoint="http://127.0.0.1:19190"``, changes isolation or placement without altering the loop.
 
-Sandbox Drivers and the Guest Daemon
-------------------------------------
+Sandboxes and the Guest Daemon
+------------------------------
 
-Different workloads need different isolation boundaries. RLinf models every isolation backend behind one pluggable sandbox driver interface (create, exec, fork, and destroy). You choose the sandbox explicitly—either in the environment manifest, in YAML (``sandbox.type``), or via ``--sandbox``—and RLinf validates host support up front instead of silently falling back to weaker isolation.
+Different workloads need different isolation boundaries. RLinf models each isolation backend as a typed Sandbox class (VenvSandbox, NonoSandbox, BwrapSandbox, and ContainerSandbox) that holds both the configuration blueprint and the running instance lifecycle. You can start a sandbox directly in an async context manager, pass an unstarted blueprint to EnvPool, or declare named sandboxes under top-level ``sandboxes:`` in YAML and reference them from ``env.train.sandbox``. RLinf checks host support up front and fails fast if the requested isolation backend is unavailable.
 
 .. list-table::
    :header-rows: 1
@@ -64,7 +64,7 @@ Different workloads need different isolation boundaries. RLinf models every isol
      - Docker / Podman container (``--network none``)
      - Full filesystem, process, and network isolation for agentic tasks
 
-For containers, RLinf bind-mounts a small Rust daemon (``rlinf-envd``, compiled statically against musl when the Linux musl target is installed, or host-linked otherwise) read-only into unmodified user images. The daemon runs commands, transfers files, and resets workspaces over a Unix socket, with no Python runtime required inside the container. When a session calls ``fork(n)``, drivers copy-on-write clone the workspace (reflink where supported, falling back to a full copy) so sibling rollouts diverge without modifying the parent state.
+For containers, RLinf bind-mounts a small Rust daemon (``rlinf-envd``, compiled statically against musl when the Linux musl target is installed, or host-linked otherwise) read-only into unmodified user images. The daemon runs commands, transfers files, and resets workspaces over a Unix socket, with no Python runtime required inside the container. When a session calls ``fork(n)``, the sandbox clones the workspace copy-on-write (reflink where supported, falling back to a full copy) so sibling rollouts diverge without modifying the parent state.
 
 Pre-Warmed Serving and Cluster Distribution
 -------------------------------------------
@@ -78,4 +78,4 @@ Where to Go Next
 
 - Install isolated environments and launch a pre-warmed server in :doc:`../guides/env_pool`.
 - See how pre-warmed serving moves tensors over HTTP without ``pickle`` in :doc:`http_transport`.
-- Register a custom environment or write a sandbox driver in :doc:`../extending/env_pool`.
+- Register a custom environment or write a custom sandbox in :doc:`../extending/env_pool`.

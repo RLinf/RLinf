@@ -28,7 +28,7 @@
    * - :doc:`HTTP 高性能传输 <../http_transport>`
      - 零 pickle HTTP 传输层与自动 SHM、TCP、IPC、CCL 升级机制。
    * - :doc:`环境池与沙箱 <../env_pool>`
-     - 统一环境池、沙箱驱动与常驻预热服务架构。
+     - 统一环境池、强类型沙箱与常驻预热服务架构。
 
 .. toctree::
    :hidden:

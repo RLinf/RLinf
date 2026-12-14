@@ -32,7 +32,7 @@ Each environment installs into an isolated slot under a root directory controlle
 
       rlinf env install python_sandbox --sandbox venv --dir .rlinf
 
-   Use ``--sandbox`` to pick a sandbox driver explicitly (venv, nono, bwrap, or container), and add ``--dry-run`` to preview the driver and target path before modifying files.
+   Use ``--sandbox`` to pick a sandbox backend explicitly (venv, nono, bwrap, or container), and add ``--dry-run`` to preview the selected sandbox and target path before modifying files.
 
 3. Check host capabilities (container engine, sandbox backends, and installed slots):
 
@@ -69,15 +69,18 @@ Start a standalone environment server directly from an existing training YAML. T
       rlinf train maniskill_ppo_mlp \
         +env.train.endpoint=http://127.0.0.1:19190
 
-   To set the endpoint or sandbox backend in a YAML config instead:
+   To set the endpoint or select a typed sandbox in a YAML config, declare named sandboxes under top-level ``sandboxes:`` and reference one from ``env.train.sandbox``:
 
    .. code-block:: yaml
+
+      sandboxes:
+        sim:
+          type: venv
 
       env:
         train:
           endpoint: "http://127.0.0.1:19190"
-          sandbox:
-            type: venv
+          sandbox: sim
 
    On the same host, transport upgrades automatically to shared memory or direct GPU channels. Across hosts, pass ``--host 0.0.0.0`` on the server and point ``env.train.endpoint`` at the server IP.
 
@@ -131,6 +134,6 @@ With multiple environment workers or pipeline stages (``world_size * pipeline_st
 Where to Go Next
 ----------------
 
-- Understand how the unified pool, sandbox drivers, and pre-warmed server work in :doc:`../concepts/env_pool`.
+- Understand how the unified pool, typed sandboxes, and pre-warmed server work in :doc:`../concepts/env_pool`.
 - See how HTTP transport negotiates shared memory, TCP, and GPU channels in :doc:`../concepts/http_transport`.
-- Register a custom out-of-tree environment or sandbox driver in :doc:`../extending/env_pool`.
+- Register a custom out-of-tree environment or custom sandbox in :doc:`../extending/env_pool`.

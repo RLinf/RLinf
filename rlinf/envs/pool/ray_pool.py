@@ -30,7 +30,7 @@ import torch
 from rlinf.scheduler import Cluster, NodePlacementStrategy, PlacementStrategy, Worker
 from rlinf.utils.logging import get_logger
 
-from ..sandbox import ExecResult, SandboxRegistry
+from ..sandbox import ExecResult, Sandbox, SandboxRegistry
 from .session import EnvSession, StepResult
 
 logger = get_logger()
@@ -44,7 +44,7 @@ class EnvPoolWorker(Worker):
         *,
         env_name: str,
         shard_num_envs: int | Sequence[int],
-        sandbox: str | None = None,
+        sandbox: Sandbox | None = None,
         env_dir: str = ".rlinf",
         scratch_dir: str | None = None,
         env_cfg: dict[str, Any] | None = None,
@@ -443,7 +443,7 @@ class DistributedEnvPoolBackend:
         num_envs: int,
         cluster: Cluster,
         placement: PlacementStrategy | str | None = None,
-        sandbox: str | None = None,
+        sandbox: Sandbox | None = None,
         env_dir: Path = Path(".rlinf"),
         scratch_dir: Path | None = None,
         env_cfg: dict[str, Any] | None = None,

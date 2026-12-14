@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""L1 Linux namespace sandbox driver powered by ``bubblewrap`` (``bwrap``)."""
+"""L1 Linux namespace sandbox powered by ``bubblewrap`` (``bwrap``)."""
 
 from __future__ import annotations
 
 import shutil
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from ..install.manifest import EnvManifest
@@ -27,73 +27,31 @@ from .base import (
     ExecResult,
     LeaseSpec,
     LocalWorkspaceSandbox,
-    Sandbox,
     SandboxCapabilities,
-    SandboxDriver,
 )
 from .registry import SandboxRegistry
 
 
+@SandboxRegistry.register("bwrap")
 class BwrapSandbox(LocalWorkspaceSandbox):
-    """Namespace-isolated workspace sandbox enforced by ``bwrap``."""
+    """L1 Linux user/mount/network namespace sandbox using ``bubblewrap``."""
+
+    name = "bwrap"
 
     def __init__(
         self,
         *,
-        instance_id: str,
-        workdir: Path,
-        bwrap_bin: str,
-        network: bool,
-        env_vars: dict[str, str],
-        owns_workdir: bool,
+        network: bool | None = None,
+        env_vars: Mapping[str, str] | None = None,
+        warm_size: int | None = None,
     ) -> None:
         super().__init__(
-            instance_id=instance_id,
-            sandbox_name="bwrap",
-            workdir=workdir,
+            network=network,
             env_vars=env_vars,
-            owns_workdir=owns_workdir,
+            warm_size=warm_size,
         )
-        self._bwrap_bin = bwrap_bin
-        self._network = network
-
-    async def exec(
-        self,
-        command: str | Sequence[str],
-        *,
-        timeout_s: float = 30.0,
-        cwd: str | None = None,
-        env: dict[str, str] | None = None,
-    ) -> ExecResult:
-        self._require_alive()
-        if cwd is not None:
-            safe = CoWWorkspaceMixin.resolve_safe_path(self.workdir, cwd)
-            rel = safe.relative_to(self.workdir.resolve())
-            cwd_in_sandbox = (
-                f"/workspace/{rel.as_posix()}" if str(rel) != "." else "/workspace"
-            )
-        else:
-            cwd_in_sandbox = "/workspace"
-        argv = BwrapSandboxDriver.build_command(
-            bwrap_bin=self._bwrap_bin,
-            workdir=self.workdir,
-            command=command,
-            network=self._network,
-            cwd_in_sandbox=cwd_in_sandbox,
-        )
-        merged_env = dict(self._env_vars)
-        if env:
-            merged_env.update(env)
-        return await self.run_subprocess_exec(
-            argv, cwd=self.workdir, env=merged_env, timeout_s=timeout_s
-        )
-
-
-@SandboxRegistry.register("bwrap")
-class BwrapSandboxDriver(SandboxDriver, CoWWorkspaceMixin):
-    """L1 Linux user/mount/network namespace sandbox using ``bubblewrap``."""
-
-    name = "bwrap"
+        self._bwrap_bin: str = ""
+        self._effective_network: bool = False
 
     @staticmethod
     def build_command(
@@ -179,37 +137,55 @@ class BwrapSandboxDriver(SandboxDriver, CoWWorkspaceMixin):
             available=True,
         )
 
-    async def create(
+    async def start(
         self,
-        manifest: EnvManifest,
-        lease: LeaseSpec,
+        manifest: EnvManifest | None = None,
+        lease: LeaseSpec | None = None,
     ) -> BwrapSandbox:
+        self._require_unstarted()
         bwrap_bin = shutil.which("bwrap")
         if bwrap_bin is None:
             raise RuntimeError("`bwrap` binary not found in PATH.")
-        workdir = self.create_workspace(
-            lease_id=lease.lease_id,
-            base_workdir=lease.base_workdir,
-            scratch_root=lease.scratch_root,
-            explicit_workdir=lease.workdir,
-        )
-        network = manifest.network if lease.network is None else lease.network
-        merged_env = self.build_minimal_sandbox_env(
+        resolved = self._resolve_lease(manifest, lease)
+        self._init_local_workspace(resolved)
+        self._bwrap_bin = bwrap_bin
+        self._effective_network = self._resolve_network(manifest, resolved)
+        self._runtime_env = self.build_minimal_sandbox_env(
             home_dir="/workspace",
-            manifest_env=manifest.env_vars,
-            lease_env=lease.env_vars,
+            manifest_env=manifest.env_vars if manifest is not None else None,
+            sandbox_env=self.env_vars,
+            lease_env=resolved.env_vars,
         )
-        return BwrapSandbox(
-            instance_id=lease.lease_id,
-            workdir=workdir,
-            bwrap_bin=bwrap_bin,
-            network=network,
-            env_vars=merged_env,
-            owns_workdir=lease.workdir is None,
-        )
+        return self
 
-    async def destroy(self, instance: Sandbox) -> None:
-        if isinstance(instance, BwrapSandbox):
-            instance._alive = False
-            if instance._owns_workdir:
-                self.remove_workspace(instance.workdir)
+    async def exec(
+        self,
+        command: str | Sequence[str],
+        *,
+        timeout_s: float = 30.0,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> ExecResult:
+        self._require_alive()
+        assert self.workdir is not None
+        if cwd is not None:
+            safe = CoWWorkspaceMixin.resolve_safe_path(self.workdir, cwd)
+            rel = safe.relative_to(self.workdir.resolve())
+            cwd_in_sandbox = (
+                f"/workspace/{rel.as_posix()}" if str(rel) != "." else "/workspace"
+            )
+        else:
+            cwd_in_sandbox = "/workspace"
+        argv = self.build_command(
+            bwrap_bin=self._bwrap_bin,
+            workdir=self.workdir,
+            command=command,
+            network=self._effective_network,
+            cwd_in_sandbox=cwd_in_sandbox,
+        )
+        merged_env = dict(self._runtime_env)
+        if env:
+            merged_env.update(env)
+        return await self.run_subprocess_exec(
+            argv, cwd=self.workdir, env=merged_env, timeout_s=timeout_s
+        )

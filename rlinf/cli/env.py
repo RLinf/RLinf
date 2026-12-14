@@ -70,7 +70,7 @@ class EnvCLI:
         )
         p_install.add_argument(
             "--sandbox",
-            help="Explicit sandbox driver override (venv, nono, bwrap, container).",
+            help="Explicit sandbox type override (venv, nono, bwrap, container).",
         )
         p_install.add_argument(
             "--use-mirror",
@@ -315,12 +315,17 @@ class EnvCLI:
         err_stream: TextIO,
     ) -> int:
         if args.env_command == "install":
-            from rlinf.envs import EnvInstaller
+            from rlinf.envs import EnvInstaller, SandboxRegistry
 
+            sandbox_override = (
+                SandboxRegistry.get(args.sandbox)()
+                if args.sandbox is not None
+                else None
+            )
             installer = EnvInstaller(env_dir=args.env_dir)
             plan = installer.resolve_plan(
                 args.target,
-                sandbox=args.sandbox,
+                sandbox=sandbox_override,
                 use_mirror=args.use_mirror,
             )
             stream.write(

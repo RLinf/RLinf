@@ -230,6 +230,8 @@ def get_env_cls(env_type: str, env_cfg=None):
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ArtifactRef": (".sandbox", "ArtifactRef"),
+    "BwrapSandbox": (".sandbox", "BwrapSandbox"),
+    "ContainerSandbox": (".sandbox", "ContainerSandbox"),
     "EnvInstaller": (".install", "EnvInstaller"),
     "EnvManifest": (".install", "EnvManifest"),
     "EnvPool": (".pool", "EnvPool"),
@@ -238,21 +240,23 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "EnvServer": (".pool", "EnvServer"),
     "EnvSession": (".pool", "EnvSession"),
     "EnvState": (".pool", "EnvState"),
+    "EnvdClient": (".sandbox", "EnvdClient"),
     "EvalResult": (".pool", "EvalResult"),
     "ExecResult": (".sandbox", "ExecResult"),
     "LeaseSpec": (".sandbox", "LeaseSpec"),
     "LocalWorkspaceSandbox": (".sandbox", "LocalWorkspaceSandbox"),
+    "NonoSandbox": (".sandbox", "NonoSandbox"),
     "OpenEnvAdapter": (".pool", "OpenEnvAdapter"),
     "ResourceSpec": (".install", "ResourceSpec"),
     "Sandbox": (".sandbox", "Sandbox"),
     "SandboxCapabilities": (".sandbox", "SandboxCapabilities"),
-    "SandboxDriver": (".sandbox", "SandboxDriver"),
     "SandboxRegistry": (".sandbox", "SandboxRegistry"),
     "StepResult": (".pool", "StepResult"),
     "SyncEnvPool": (".pool", "SyncEnvPool"),
     "SyncEnvSession": (".pool", "SyncEnvSession"),
     "ToolResult": (".pool", "ToolResult"),
     "ToolSchema": (".pool", "ToolSchema"),
+    "VenvSandbox": (".sandbox", "VenvSandbox"),
 }
 
 

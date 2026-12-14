@@ -32,7 +32,7 @@
 
       rlinf env install python_sandbox --sandbox venv --dir .rlinf
 
-   通过 ``--sandbox`` 显式指定沙箱驱动（支持 venv、nono、bwrap 与 container），加上 ``--dry-run`` 可先预览所选沙箱驱动与目标路径，不改动磁盘文件。
+   通过 ``--sandbox`` 显式指定沙箱后端（支持 venv、nono、bwrap 与 container），加上 ``--dry-run`` 可先预览所选沙箱与目标路径，不改动磁盘文件。
 
 3. 检查宿主机能力（容器引擎、沙箱后端和已安装槽位）：
 
@@ -69,15 +69,18 @@
       rlinf train maniskill_ppo_mlp \
         +env.train.endpoint=http://127.0.0.1:19190
 
-   也可以直接在 YAML 配置中写明服务地址或沙箱类型：
+   也可以在 YAML 中写明服务地址，并在顶层 ``sandboxes:`` 声明具名沙箱，再由 ``env.train.sandbox`` 按名称引用：
 
    .. code-block:: yaml
+
+      sandboxes:
+        sim:
+          type: venv
 
       env:
         train:
           endpoint: "http://127.0.0.1:19190"
-          sandbox:
-            type: venv
+          sandbox: sim
 
    服务端与训练端在同一台机器时，传输层自动升级为共享内存或 GPU 直连通道。跨节点部署时，服务端传入 ``--host 0.0.0.0``\ ，训练端将 ``env.train.endpoint`` 指向服务节点 IP。
 
@@ -131,6 +134,6 @@
 延伸阅读
 --------
 
-- 了解统一环境池、沙箱驱动与预热服务的架构设计，见 :doc:`../concepts/env_pool`\ 。
+- 了解统一环境池、强类型沙箱与预热服务的架构设计，见 :doc:`../concepts/env_pool`\ 。
 - 了解 HTTP 高性能传输如何自动协商共享内存、TCP 与 GPU 直连通道，见 :doc:`../concepts/http_transport`\ 。
-- 在仓库外注册自定义环境或新增沙箱驱动，见 :doc:`../extending/env_pool`\ 。
+- 在仓库外注册自定义环境或开发自定义沙箱，见 :doc:`../extending/env_pool`\ 。

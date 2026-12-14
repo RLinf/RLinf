@@ -474,14 +474,15 @@ class EnvWorker(Worker):
             or mode_cfg.get("endpoint")
             or self.cfg.env.get("endpoint")
         )
-        from rlinf.config import extract_env_sandbox_type
+        from rlinf.config import parse_sandboxes_cfg, resolve_env_sandbox
 
+        sandboxes = parse_sandboxes_cfg(self.cfg.get("sandboxes", None))
         sandbox_override = (
-            extract_env_sandbox_type(
-                env_cfg.get("sandbox"), path=f"env.{assignment.name}"
+            resolve_env_sandbox(
+                env_cfg.get("sandbox"), sandboxes, path=f"env.{assignment.name}"
             )
-            or extract_env_sandbox_type(mode_cfg.get("sandbox"), path="env")
-            or extract_env_sandbox_type(self.cfg.env.get("sandbox"), path="env")
+            or resolve_env_sandbox(mode_cfg.get("sandbox"), sandboxes, path="env")
+            or resolve_env_sandbox(self.cfg.env.get("sandbox"), sandboxes, path="env")
         )
         env_dir = (
             env_cfg.get("dir")
@@ -489,6 +490,11 @@ class EnvWorker(Worker):
             or self.cfg.env.get("dir")
             or ".rlinf"
         )
+        warm_size = env_cfg.get("warm_size", None)
+        if warm_size is None:
+            warm_size = mode_cfg.get("warm_size", None)
+        if warm_size is None:
+            warm_size = self.cfg.env.get("warm_size", None)
         compression = str(
             env_cfg.get("transport_compression")
             or mode_cfg.get("transport_compression")
@@ -524,6 +530,7 @@ class EnvWorker(Worker):
                     seed_offset=stage_idx,
                     total_num_processes=expected_stages,
                     worker_info=self.worker_info,
+                    warm_size=warm_size,
                     compression=compression,
                     local_device=worker_device,
                 ).sync()

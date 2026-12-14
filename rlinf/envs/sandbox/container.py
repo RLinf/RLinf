@@ -12,19 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""L2 OCI container sandbox driver (Docker / Podman) with optional ``rlinf-envd`` mount."""
+"""L2 OCI container sandbox (Docker / Podman) with optional ``rlinf-envd`` mount."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import shlex
 import shutil
 import subprocess
 import tempfile
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from ..install.manifest import EnvManifest
 from .base import (
@@ -34,45 +35,253 @@ from .base import (
     LeaseSpec,
     Sandbox,
     SandboxCapabilities,
-    SandboxDriver,
 )
 from .envd import EnvdClient
 from .registry import SandboxRegistry
 
 
-class ContainerSandbox(Sandbox):
-    """Running OCI container sandbox managed via ``rlinf-envd`` UDS or ``exec``."""
+@SandboxRegistry.register("container")
+class ContainerSandbox(Sandbox, CoWWorkspaceMixin):
+    """L2 OCI container sandbox mounting ``rlinf-envd`` read-only outside ``/workspace``."""
+
+    name = "container"
+    DEFAULT_IMAGE: ClassVar[str] = "python:3.11-slim"
 
     def __init__(
         self,
         *,
-        instance_id: str,
-        container_id: str,
-        cli: str,
-        workdir: Path,
-        owns_workdir: bool,
-        envd_client: EnvdClient | None = None,
-        sock_dir: Path | None = None,
+        image: str | None = None,
+        cpu: float | None = None,
+        memory_mb: int | None = None,
+        pids_limit: int | None = None,
+        network: bool | None = None,
+        env_vars: Mapping[str, str] | None = None,
+        warm_size: int | None = None,
     ) -> None:
         super().__init__(
-            instance_id=instance_id,
-            sandbox_name="container",
-            workdir=workdir,
+            cpu=cpu,
+            memory_mb=memory_mb,
+            pids_limit=pids_limit,
+            network=network,
+            env_vars=env_vars,
+            warm_size=warm_size,
         )
+        if image is not None:
+            if not isinstance(image, str) or not image.strip():
+                raise ValueError(f"Expected non-empty string for image, got {image!r}.")
+            image = image.strip()
+        self.image: str | None = image
+        self.container_id: str | None = None
+        self._cli: str = ""
+        self._owns_workdir: bool = False
+        self._envd: EnvdClient | None = None
+        self._sock_dir: Path | None = None
+
+    def to_config(self) -> dict[str, Any]:
+        data = super().to_config()
+        if self.image is not None:
+            data["image"] = self.image
+        return data
+
+    @staticmethod
+    def _detect_cli() -> tuple[str | None, str | None]:
+        reasons: list[str] = []
+        for candidate in ("docker", "podman"):
+            cli = shutil.which(candidate)
+            if cli is None:
+                continue
+            proc = subprocess.run(
+                [cli, "info", "--format", "{{.ServerVersion}}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return cli, None
+            reason = (proc.stderr or proc.stdout).strip()
+            reasons.append(f"{candidate} daemon unreachable: {reason}")
+        if reasons:
+            return None, "; ".join(reasons)
+        return None, "Neither `docker` nor `podman` found in PATH"
+
+    @classmethod
+    def probe(cls) -> SandboxCapabilities:
+        cli, reason = cls._detect_cli()
+        return SandboxCapabilities(
+            isolation="container",
+            supports_snapshot=False,
+            supports_fork=True,
+            supports_pause=True,
+            supports_gpu=False,
+            supports_vectorized=False,
+            available=cli is not None,
+            reason=reason,
+        )
+
+    def prepare(self, manifest: EnvManifest, env_dir: Path) -> ArtifactRef:
+        del env_dir
+        image = self.image or manifest.image or self.DEFAULT_IMAGE
+        return ArtifactRef(image=image)
+
+    async def start(
+        self,
+        manifest: EnvManifest | None = None,
+        lease: LeaseSpec | None = None,
+    ) -> ContainerSandbox:
+        self._require_unstarted()
+        cli, reason = self._detect_cli()
+        if cli is None:
+            raise RuntimeError(f"Container sandbox unavailable: {reason}")
+
+        resolved = self._resolve_lease(manifest, lease)
+        image = (
+            self.image
+            or (manifest.image if manifest is not None else None)
+            or self.DEFAULT_IMAGE
+        )
+        workdir = self.create_workspace(
+            lease_id=resolved.lease_id,
+            base_workdir=resolved.base_workdir,
+            scratch_root=resolved.scratch_root,
+            explicit_workdir=resolved.workdir,
+        )
+        envd_client: EnvdClient | None = None
+        sock_dir: Path | None = None
+        uds_path: Path | None = None
+        container_id: str | None = None
+        container_name = f"rlinf-{uuid.uuid4().hex[:16]}"
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            network = self._resolve_network(manifest, resolved)
+            res = resolved.resources
+
+            argv = [
+                cli,
+                "run",
+                "-d",
+                "--name",
+                container_name,
+                "--cpus",
+                str(res.cpu),
+                "--memory",
+                f"{res.memory_mb}m",
+                "--pids-limit",
+                str(res.pids_limit),
+                "-v",
+                f"{workdir}:/workspace",
+                "-w",
+                "/workspace",
+            ]
+            if not network:
+                argv.extend(["--network", "none"])
+
+            merged_env: dict[str, str] = {}
+            if manifest is not None:
+                merged_env.update(manifest.env_vars)
+            merged_env.update(self.env_vars)
+            merged_env.update(resolved.env_vars)
+            for k, v in merged_env.items():
+                argv.extend(["-e", f"{k}={v}"])
+
+            if (
+                resolved.envd_binary is not None
+                and Path(resolved.envd_binary).is_file()
+            ):
+                # Mount the control socket in a separate short temp directory outside
+                # /workspace so untrusted workspace operations and CoW forks never
+                # touch or copy the daemon socket and sun_path stays under 108 bytes.
+                sock_dir = Path(tempfile.mkdtemp(prefix="rlinf-ed-"))
+                uds_path = sock_dir / "envd.sock"
+                argv.extend(
+                    [
+                        "-v",
+                        f"{Path(resolved.envd_binary).resolve()}:/rlinf-envd:ro",
+                        "-v",
+                        f"{sock_dir}:/run/rlinf-envd",
+                        "--entrypoint",
+                        "/rlinf-envd",
+                        image,
+                        "--uds",
+                        "/run/rlinf-envd/envd.sock",
+                        "--workspace",
+                        "/workspace",
+                    ]
+                )
+                envd_client = EnvdClient(uds_path)
+            else:
+                argv.extend([image, "/bin/sh", "-c", "sleep infinity"])
+
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_b, stderr_b = await proc.communicate()
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"Failed to start container ({image}): "
+                    f"{stderr_b.decode('utf-8', errors='replace').strip()}"
+                )
+            container_id = stdout_b.decode("utf-8").strip()
+
+            if envd_client is not None:
+                ready = await self._wait_container_envd_ready(
+                    cli, container_id, envd_client, uds_path, timeout_s=10.0
+                )
+                if not ready:
+                    logs = await self._container_logs(cli, container_id)
+                    detail = f" Container output: {logs}" if logs else ""
+                    raise RuntimeError(
+                        f"rlinf-envd inside container {container_id} did not become "
+                        f"ready at {uds_path}.{detail}"
+                    )
+        except BaseException:
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            try:
+                if proc is not None or container_id is not None:
+                    with contextlib.suppress(Exception):
+                        await self._rm_container(cli, container_id or container_name)
+            finally:
+                if sock_dir is not None:
+                    shutil.rmtree(sock_dir, ignore_errors=True)
+                if resolved.workdir is None:
+                    self.remove_workspace(workdir)
+            raise
+
+        self.instance_id = resolved.lease_id
+        self.workdir = workdir
         self.container_id = container_id
         self._cli = cli
-        self._owns_workdir = owns_workdir
+        self._owns_workdir = resolved.workdir is None
         self._envd = envd_client
         self._sock_dir = sock_dir
+        self._started = True
         self._alive = True
+        return self
 
-    def _require_alive(self) -> None:
-        if not self._alive:
-            raise RuntimeError(
-                f"ContainerSandbox {self.instance_id!r} has been destroyed."
-            )
+    async def close(self) -> None:
+        self._alive = False
+        container_id = self.container_id
+        self.container_id = None
+        self._envd = None
+        cli = self._cli
+        sock_dir = self._sock_dir
+        self._sock_dir = None
+        owns_workdir = self._owns_workdir
+        self._owns_workdir = False
+        try:
+            if container_id is not None and cli:
+                await self._rm_container(cli, container_id)
+        finally:
+            if sock_dir is not None:
+                shutil.rmtree(sock_dir, ignore_errors=True)
+            if owns_workdir and self.workdir is not None:
+                self.remove_workspace(self.workdir)
 
     async def _kill_in_container_exec(self, exec_tag: str) -> None:
+        assert self.container_id is not None
         kill_cmd = (
             f"for f in /proc/[0-9]*/environ; do "
             f"grep -q 'RLINF_EXEC_ID={exec_tag}' \"$f\" 2>/dev/null && "
@@ -99,6 +308,8 @@ class ContainerSandbox(Sandbox):
         env: dict[str, str] | None = None,
     ) -> ExecResult:
         self._require_alive()
+        assert self.workdir is not None
+        assert self.container_id is not None
         if cwd is not None:
             safe = CoWWorkspaceMixin.resolve_safe_path(self.workdir, cwd)
             rel = safe.relative_to(self.workdir.resolve())
@@ -170,6 +381,7 @@ class ContainerSandbox(Sandbox):
 
     async def put_file(self, rel_path: str, content: bytes) -> None:
         self._require_alive()
+        assert self.workdir is not None
         target = CoWWorkspaceMixin.resolve_safe_path(self.workdir, rel_path)
         if self._envd is not None:
             rel = target.relative_to(self.workdir.resolve()).as_posix()
@@ -180,6 +392,7 @@ class ContainerSandbox(Sandbox):
 
     async def get_file(self, rel_path: str) -> bytes:
         self._require_alive()
+        assert self.workdir is not None
         target = CoWWorkspaceMixin.resolve_safe_path(self.workdir, rel_path)
         if self._envd is not None:
             rel = target.relative_to(self.workdir.resolve()).as_posix()
@@ -187,7 +400,7 @@ class ContainerSandbox(Sandbox):
         return target.read_bytes()
 
     async def health(self) -> bool:
-        if not self._alive:
+        if not self._alive or self.container_id is None:
             return False
         if self._envd is not None:
             return await self._envd.health()
@@ -205,6 +418,7 @@ class ContainerSandbox(Sandbox):
 
     async def reset(self) -> None:
         self._require_alive()
+        assert self.workdir is not None
         if self._envd is not None:
             await self._envd.reset()
         else:
@@ -212,6 +426,7 @@ class ContainerSandbox(Sandbox):
 
     async def pause(self) -> None:
         self._require_alive()
+        assert self.container_id is not None
         proc = await asyncio.create_subprocess_exec(
             self._cli,
             "pause",
@@ -228,6 +443,7 @@ class ContainerSandbox(Sandbox):
 
     async def resume(self) -> None:
         self._require_alive()
+        assert self.container_id is not None
         proc = await asyncio.create_subprocess_exec(
             self._cli,
             "unpause",
@@ -241,188 +457,6 @@ class ContainerSandbox(Sandbox):
                 f"Failed unpausing container {self.container_id}: "
                 f"{stderr_b.decode('utf-8', errors='replace').strip()}"
             )
-
-
-@SandboxRegistry.register("container")
-class ContainerSandboxDriver(SandboxDriver, CoWWorkspaceMixin):
-    """L2 container sandbox mounting ``rlinf-envd`` read-only outside ``/workspace``."""
-
-    name = "container"
-    DEFAULT_IMAGE: ClassVar[str] = "python:3.11-slim"
-
-    @staticmethod
-    def _detect_cli() -> tuple[str | None, str | None]:
-        reasons: list[str] = []
-        for candidate in ("docker", "podman"):
-            cli = shutil.which(candidate)
-            if cli is None:
-                continue
-            proc = subprocess.run(
-                [cli, "info", "--format", "{{.ServerVersion}}"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if proc.returncode == 0:
-                return cli, None
-            reason = (proc.stderr or proc.stdout).strip()
-            reasons.append(f"{candidate} daemon unreachable: {reason}")
-        if reasons:
-            return None, "; ".join(reasons)
-        return None, "Neither `docker` nor `podman` found in PATH"
-
-    @classmethod
-    def probe(cls) -> SandboxCapabilities:
-        cli, reason = cls._detect_cli()
-        return SandboxCapabilities(
-            isolation="container",
-            supports_snapshot=False,
-            supports_fork=True,
-            supports_pause=True,
-            supports_gpu=False,
-            supports_vectorized=False,
-            available=cli is not None,
-            reason=reason,
-        )
-
-    def prepare(self, manifest: EnvManifest, env_dir: Path) -> ArtifactRef:
-        del env_dir
-        image = manifest.image or self.DEFAULT_IMAGE
-        return ArtifactRef(image=image)
-
-    async def create(
-        self,
-        manifest: EnvManifest,
-        lease: LeaseSpec,
-    ) -> ContainerSandbox:
-        cli, reason = self._detect_cli()
-        if cli is None:
-            raise RuntimeError(f"Container sandbox unavailable: {reason}")
-
-        image = manifest.image or self.DEFAULT_IMAGE
-        workdir = self.create_workspace(
-            lease_id=lease.lease_id,
-            base_workdir=lease.base_workdir,
-            scratch_root=lease.scratch_root,
-            explicit_workdir=lease.workdir,
-        )
-        network = manifest.network if lease.network is None else lease.network
-        res = lease.resources
-
-        container_name = f"rlinf-{uuid.uuid4().hex[:16]}"
-        argv = [
-            cli,
-            "run",
-            "-d",
-            "--name",
-            container_name,
-            "--cpus",
-            str(res.cpu),
-            "--memory",
-            f"{res.memory_mb}m",
-            "--pids-limit",
-            str(res.pids_limit),
-            "-v",
-            f"{workdir}:/workspace",
-            "-w",
-            "/workspace",
-        ]
-        if not network:
-            argv.extend(["--network", "none"])
-
-        merged_env = dict(manifest.env_vars)
-        merged_env.update(lease.env_vars)
-        for k, v in merged_env.items():
-            argv.extend(["-e", f"{k}={v}"])
-
-        envd_client: EnvdClient | None = None
-        sock_dir: Path | None = None
-        uds_path: Path | None = None
-        container_id: str | None = None
-        proc: asyncio.subprocess.Process | None = None
-        try:
-            if lease.envd_binary is not None and Path(lease.envd_binary).is_file():
-                # Mount the control socket in a separate short temp directory outside
-                # /workspace so untrusted workspace operations and CoW forks never
-                # touch or copy the daemon socket and sun_path stays under 108 bytes.
-                sock_dir = Path(tempfile.mkdtemp(prefix="rlinf-ed-"))
-                uds_path = sock_dir / "envd.sock"
-                argv.extend(
-                    [
-                        "-v",
-                        f"{Path(lease.envd_binary).resolve()}:/rlinf-envd:ro",
-                        "-v",
-                        f"{sock_dir}:/run/rlinf-envd",
-                        "--entrypoint",
-                        "/rlinf-envd",
-                        image,
-                        "--uds",
-                        "/run/rlinf-envd/envd.sock",
-                        "--workspace",
-                        "/workspace",
-                    ]
-                )
-                envd_client = EnvdClient(uds_path)
-            else:
-                argv.extend([image, "/bin/sh", "-c", "sleep infinity"])
-
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout_b, stderr_b = await proc.communicate()
-            if proc.returncode != 0:
-                raise RuntimeError(
-                    f"Failed to start container ({image}): "
-                    f"{stderr_b.decode('utf-8', errors='replace').strip()}"
-                )
-            container_id = stdout_b.decode("utf-8").strip()
-
-            if envd_client is not None:
-                ready = await self._wait_container_envd_ready(
-                    cli, container_id, envd_client, uds_path, timeout_s=10.0
-                )
-                if not ready:
-                    logs = await self._container_logs(cli, container_id)
-                    detail = f" Container output: {logs}" if logs else ""
-                    raise RuntimeError(
-                        f"rlinf-envd inside container {container_id} did not become "
-                        f"ready at {uds_path}.{detail}"
-                    )
-        except BaseException:
-            if proc is not None and proc.returncode is None:
-                proc.kill()
-                await proc.wait()
-            try:
-                await self._rm_container(cli, container_id or container_name)
-            finally:
-                if sock_dir is not None:
-                    shutil.rmtree(sock_dir, ignore_errors=True)
-                if lease.workdir is None:
-                    self.remove_workspace(workdir)
-            raise
-
-        return ContainerSandbox(
-            instance_id=lease.lease_id,
-            container_id=container_id,
-            cli=cli,
-            workdir=workdir,
-            owns_workdir=lease.workdir is None,
-            envd_client=envd_client,
-            sock_dir=sock_dir,
-        )
-
-    async def destroy(self, instance: Sandbox) -> None:
-        if isinstance(instance, ContainerSandbox):
-            instance._alive = False
-            try:
-                await self._rm_container(instance._cli, instance.container_id)
-            finally:
-                if instance._sock_dir is not None:
-                    shutil.rmtree(instance._sock_dir, ignore_errors=True)
-                if instance._owns_workdir:
-                    self.remove_workspace(instance.workdir)
 
     @staticmethod
     async def _container_logs(cli: str, container_id: str) -> str:

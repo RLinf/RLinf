@@ -93,12 +93,12 @@ class EnvManifest:
     """Declarative specification for an embodied simulator or agentic sandbox.
 
     One manifest describes both how to install/provision the environment and
-    how to create it under a pluggable :class:`SandboxDriver`.
+    how to create it under a pluggable :class:`Sandbox`.
 
     Attributes:
         name: Unique environment name (e.g. ``"maniskill"``, ``"swe_bench"``).
         mode: Native interaction style (``"vector"`` or ``"session"``).
-        sandbox: Sandbox driver name (e.g. ``"venv"``, ``"nono"``, ``"bwrap"``,
+        sandbox: Default sandbox type name (e.g. ``"venv"``, ``"nono"``, ``"bwrap"``,
             ``"container"``).
         loader: Python class/factory or ``"module.path:Attr"`` import target.
         image: OCI container image or VM artifact reference.

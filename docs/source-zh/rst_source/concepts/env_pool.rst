@@ -20,11 +20,11 @@ RLinf 用统一环境池（EnvPool）承载这两类负载。每个环境用清�
 .. code-block:: python
 
    import asyncio
-   from rlinf.envs import EnvPool
+   from rlinf.envs import EnvPool, VenvSandbox
 
 
    async def main() -> None:
-       async with EnvPool("python_sandbox", num_envs=4, sandbox="venv") as pool:
+       async with EnvPool("python_sandbox", num_envs=4, sandbox=VenvSandbox()) as pool:
            async with await pool.acquire(task={"id": "demo"}) as session:
                await session.put_file("hello.txt", b"world")
                result = await session.step({"cmd": "cat hello.txt"})
@@ -37,12 +37,12 @@ RLinf 用统一环境池（EnvPool）承载这两类负载。每个环境用清�
 
    asyncio.run(main())
 
-调用方只面对环境池与会话句柄。把 ``sandbox`` 从 ``"venv"`` 换成 ``"container"``\ ，或传入 ``endpoint="http://127.0.0.1:19190"`` 连接远端预热服务，业务循环一行代码都不用改。
+调用方只面对环境池与会话句柄。把 ``sandbox`` 参数从 VenvSandbox 换成 ContainerSandbox，或传入 ``endpoint="http://127.0.0.1:19190"`` 连接远端预热服务，业务循环一行代码都不用改。
 
-沙箱驱动与容器内守护进程
-------------------------
+沙箱与容器内守护进程
+--------------------
 
-不同任务对安全边界和启动开销的要求不同。RLinf 把各类隔离后端统一抽象为可插拔的沙箱驱动接口（创建、执行、分叉、销毁四项原语）。沙箱类型由环境清单、YAML（\ ``sandbox.type``\ ）或命令行 ``--sandbox`` 显式指定；启动时会校验宿主机能力，不满足时直接报错，不会静默降级到更弱的隔离级别。
+不同任务对安全边界和启动开销的要求不同。RLinf 把每种隔离后端建模为强类型的 Sandbox 类（VenvSandbox、NonoSandbox、BwrapSandbox、ContainerSandbox），同一对象既表示启动前的配置蓝图，也负责运行期的命令执行与文件读写。既可以用异步上下文管理器直接拉起单个沙箱，也可以把未启动的沙箱实例传给 EnvPool；在 YAML 里，顶层 ``sandboxes:`` 声明具名沙箱，``env.train.sandbox`` 按名称引用。启动时会校验宿主机能力，不满足时直接报错，不会静默降级到更弱的隔离级别。
 
 .. list-table::
    :header-rows: 1
@@ -64,7 +64,7 @@ RLinf 用统一环境池（EnvPool）承载这两类负载。每个环境用清�
      - Docker / Podman 容器（默认禁用网络）
      - Agent 任务所需的完整进程、文件系统与网络隔离
 
-容器场景下，RLinf 会把轻量级 Rust 守护进程 ``rlinf-envd``\ （宿主机安装了 Linux musl 目标时静态编译，否则按宿主环境链接）以只读方式挂载进任意现成镜像。守护进程经 Unix 套接字执行命令、传输文件和重置工作区，容器内无需预装 Python 环境。会话调用 ``fork(n)`` 时，驱动用写时复制克隆工作区（优先 reflink，不支持时退化为完整复制），保证各分支互不污染父状态。
+容器场景下，RLinf 会把轻量级 Rust 守护进程 ``rlinf-envd``\ （宿主机安装了 Linux musl 目标时静态编译，否则按宿主环境链接）以只读方式挂载进任意现成镜像。守护进程经 Unix 套接字执行命令、传输文件和重置工作区，容器内无需预装 Python 环境。会话调用 ``fork(n)`` 时，沙箱用写时复制克隆工作区（优先 reflink，不支持时退化为完整复制），保证各分支互不污染父状态。
 
 常驻预热服务与跨机分发
 ----------------------
@@ -78,4 +78,4 @@ RLinf 用统一环境池（EnvPool）承载这两类负载。每个环境用清�
 
 - 按步骤安装隔离环境并启动预热服务，见 :doc:`../guides/env_pool`\ 。
 - 了解预热服务如何在标准 HTTP 端口上实现零 pickle 高性能传输，见 :doc:`http_transport`\ 。
-- 注册外部自定义环境或开发新的沙箱驱动，见 :doc:`../extending/env_pool`\ 。
+- 注册外部自定义环境或开发自定义沙箱，见 :doc:`../extending/env_pool`\ 。

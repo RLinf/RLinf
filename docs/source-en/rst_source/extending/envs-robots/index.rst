@@ -28,7 +28,7 @@ Start at the smallest layer that fits: if RLinf already supports your physical r
       :link: ../env_pool
       :link-type: doc
 
-      Register an out-of-tree environment or implement a pluggable sandbox driver.
+      Register an out-of-tree environment or implement a custom sandbox.
 
 .. toctree::
    :hidden:

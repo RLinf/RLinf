@@ -28,7 +28,7 @@
       :link: ../env_pool
       :link-type: doc
 
-      免 fork 注册外部自定义环境，或实现可插拔的沙箱驱动。
+      免 fork 注册外部自定义环境，或实现自定义沙箱。
 
 .. toctree::
    :hidden:

@@ -17,7 +17,7 @@ import importlib.util
 import logging
 import math
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional
@@ -2691,25 +2691,66 @@ def validate_embodied_cfg(cfg):
     return cfg
 
 
-def extract_env_sandbox_type(sandbox_cfg: Any, *, path: str = "env") -> str | None:
-    """Validate and return the sandbox type name from a YAML ``sandbox`` mapping."""
-    if sandbox_cfg is None:
+def parse_sandboxes_cfg(sandboxes_cfg: Any) -> dict[str, Any]:
+    """Validate top-level ``sandboxes:`` mapping and build typed :class:`Sandbox` blueprints."""
+    if sandboxes_cfg is None:
+        return {}
+    if not isinstance(sandboxes_cfg, (dict, DictConfig)):
+        raise ValueError(
+            "Expected top-level 'sandboxes' to be a mapping of name -> sandbox config, "
+            f"got {sandboxes_cfg!r}."
+        )
+    from rlinf.envs.sandbox import SandboxRegistry
+
+    resolved: dict[str, Any] = {}
+    for name, entry in sandboxes_cfg.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                f"Expected non-empty sandbox name under 'sandboxes', got {name!r}."
+            )
+        clean_name = name.strip()
+        if clean_name in resolved:
+            raise ValueError(
+                f"Duplicate sandbox name {clean_name!r} under top-level 'sandboxes:'."
+            )
+        container = (
+            OmegaConf.to_container(entry, resolve=True)
+            if OmegaConf.is_config(entry)
+            else entry
+        )
+        resolved[clean_name] = SandboxRegistry.from_config(
+            container, path=f"sandboxes.{clean_name}"
+        )
+    return resolved
+
+
+def resolve_env_sandbox(
+    sandbox_ref: Any,
+    sandboxes: Mapping[str, Any],
+    *,
+    path: str = "env",
+) -> Any:
+    """Resolve an ``env.<split>.sandbox`` name against top-level ``sandboxes:``."""
+    if sandbox_ref is None:
         return None
-    if not isinstance(sandbox_cfg, (dict, DictConfig)):
+    if not isinstance(sandbox_ref, str) or not sandbox_ref.strip():
         raise ValueError(
-            f"Expected {path}.sandbox to be a mapping with 'type' "
-            f"(e.g. {{type: 'venv'}}), got {sandbox_cfg!r}."
+            f"Expected {path}.sandbox to be a sandbox name defined under top-level "
+            f"'sandboxes:', got {sandbox_ref!r}."
         )
-    sb_type = sandbox_cfg.get("type", None)
-    if not isinstance(sb_type, str) or not sb_type.strip():
+    ref = sandbox_ref.strip()
+    if ref not in sandboxes:
+        known = sorted(sandboxes)
         raise ValueError(
-            f"Expected non-empty string {path}.sandbox.type, got {sb_type!r}."
+            f"{path}.sandbox references unknown sandbox {ref!r}; declare it under "
+            f"top-level 'sandboxes:' (defined: {known})."
         )
-    return sb_type.strip()
+    return sandboxes[ref].clone()
 
 
 def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
-    """Validate unified env sandbox, endpoint, and compression settings."""
+    """Validate top-level ``sandboxes:`` plus env sandbox, endpoint, and compression settings."""
+    sandboxes = parse_sandboxes_cfg(cfg.get("sandboxes", None))
     env_root = cfg.get("env", None)
     if env_root is None:
         return
@@ -2727,7 +2768,7 @@ def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
                             (f"env.{mode}.{EnvLayout.ENVS_KEY}.{env_name}", item)
                         )
     for path, block in blocks:
-        extract_env_sandbox_type(block.get("sandbox", None), path=path)
+        resolve_env_sandbox(block.get("sandbox", None), sandboxes, path=path)
         comp = block.get("transport_compression", None)
         if comp is not None and str(comp) not in valid_compressions:
             raise ValueError(

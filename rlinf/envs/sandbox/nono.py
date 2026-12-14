@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""L1 capability-based OS sandbox driver powered by ``nono`` (Landlock/Seatbelt)."""
+"""L1 capability-based OS sandbox powered by ``nono`` (Landlock / Seatbelt)."""
 
 from __future__ import annotations
 
 import platform
 import shutil
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from ..install.manifest import EnvManifest
@@ -27,69 +27,31 @@ from .base import (
     ExecResult,
     LeaseSpec,
     LocalWorkspaceSandbox,
-    Sandbox,
     SandboxCapabilities,
-    SandboxDriver,
 )
 from .registry import SandboxRegistry
 
 
+@SandboxRegistry.register("nono")
 class NonoSandbox(LocalWorkspaceSandbox):
-    """OS-kernel-isolated workspace sandbox enforced by ``nono``."""
+    """L1 zero-daemon capability sandbox using ``nono`` (Landlock / Seatbelt)."""
+
+    name = "nono"
 
     def __init__(
         self,
         *,
-        instance_id: str,
-        workdir: Path,
-        nono_bin: str,
-        network: bool,
-        env_vars: dict[str, str],
-        owns_workdir: bool,
+        network: bool | None = None,
+        env_vars: Mapping[str, str] | None = None,
+        warm_size: int | None = None,
     ) -> None:
         super().__init__(
-            instance_id=instance_id,
-            sandbox_name="nono",
-            workdir=workdir,
+            network=network,
             env_vars=env_vars,
-            owns_workdir=owns_workdir,
+            warm_size=warm_size,
         )
-        self._nono_bin = nono_bin
-        self._network = network
-
-    async def exec(
-        self,
-        command: str | Sequence[str],
-        *,
-        timeout_s: float = 30.0,
-        cwd: str | None = None,
-        env: dict[str, str] | None = None,
-    ) -> ExecResult:
-        self._require_alive()
-        run_cwd = (
-            CoWWorkspaceMixin.resolve_safe_path(self.workdir, cwd)
-            if cwd is not None
-            else self.workdir
-        )
-        argv = NonoSandboxDriver.build_command(
-            nono_bin=self._nono_bin,
-            workdir=self.workdir,
-            command=command,
-            network=self._network,
-        )
-        merged_env = dict(self._env_vars)
-        if env:
-            merged_env.update(env)
-        return await self.run_subprocess_exec(
-            argv, cwd=run_cwd, env=merged_env, timeout_s=timeout_s
-        )
-
-
-@SandboxRegistry.register("nono")
-class NonoSandboxDriver(SandboxDriver, CoWWorkspaceMixin):
-    """L1 zero-daemon capability sandbox using ``nono`` (Landlock / Seatbelt)."""
-
-    name = "nono"
+        self._nono_bin: str = ""
+        self._effective_network: bool = False
 
     @staticmethod
     def _kernel_supports_nono() -> tuple[bool, str | None]:
@@ -152,37 +114,51 @@ class NonoSandboxDriver(SandboxDriver, CoWWorkspaceMixin):
             reason=None if available else "; ".join(reasons),
         )
 
-    async def create(
+    async def start(
         self,
-        manifest: EnvManifest,
-        lease: LeaseSpec,
+        manifest: EnvManifest | None = None,
+        lease: LeaseSpec | None = None,
     ) -> NonoSandbox:
+        self._require_unstarted()
         nono_bin = shutil.which("nono")
         if nono_bin is None:
             raise RuntimeError("`nono` binary not found in PATH.")
-        workdir = self.create_workspace(
-            lease_id=lease.lease_id,
-            base_workdir=lease.base_workdir,
-            scratch_root=lease.scratch_root,
-            explicit_workdir=lease.workdir,
-        )
-        network = manifest.network if lease.network is None else lease.network
-        merged_env = self.build_minimal_sandbox_env(
+        resolved = self._resolve_lease(manifest, lease)
+        workdir = self._init_local_workspace(resolved)
+        self._nono_bin = nono_bin
+        self._effective_network = self._resolve_network(manifest, resolved)
+        self._runtime_env = self.build_minimal_sandbox_env(
             home_dir=str(workdir),
-            manifest_env=manifest.env_vars,
-            lease_env=lease.env_vars,
+            manifest_env=manifest.env_vars if manifest is not None else None,
+            sandbox_env=self.env_vars,
+            lease_env=resolved.env_vars,
         )
-        return NonoSandbox(
-            instance_id=lease.lease_id,
-            workdir=workdir,
-            nono_bin=nono_bin,
-            network=network,
-            env_vars=merged_env,
-            owns_workdir=lease.workdir is None,
-        )
+        return self
 
-    async def destroy(self, instance: Sandbox) -> None:
-        if isinstance(instance, NonoSandbox):
-            instance._alive = False
-            if instance._owns_workdir:
-                self.remove_workspace(instance.workdir)
+    async def exec(
+        self,
+        command: str | Sequence[str],
+        *,
+        timeout_s: float = 30.0,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> ExecResult:
+        self._require_alive()
+        assert self.workdir is not None
+        run_cwd = (
+            CoWWorkspaceMixin.resolve_safe_path(self.workdir, cwd)
+            if cwd is not None
+            else self.workdir
+        )
+        argv = self.build_command(
+            nono_bin=self._nono_bin,
+            workdir=self.workdir,
+            command=command,
+            network=self._effective_network,
+        )
+        merged_env = dict(self._runtime_env)
+        if env:
+            merged_env.update(env)
+        return await self.run_subprocess_exec(
+            argv, cwd=run_cwd, env=merged_env, timeout_s=timeout_s
+        )

@@ -1,7 +1,7 @@
 自定义环境与沙箱
 ================
 
-无需修改 RLinf 核心源码，即可在外部仓库注册自定义环境或接入新的沙箱驱动。注册完成后，``EnvPool``\ 、``EnvServer``\ 、``rlinf env`` 和 ``EnvWorker`` 都可以按名称直接调用。
+无需修改 RLinf 核心源码，即可在外部仓库注册自定义环境或接入自定义沙箱。注册完成后，``EnvPool``\ 、``EnvServer``\ 、``rlinf env`` 和 ``EnvWorker`` 都可以直接使用。
 
 快速总览
 --------
@@ -16,12 +16,9 @@
    * - 自定义环境
      - ``@EnvRegistry.register`` 或 ``rlinf.envs`` entry point
      - 向 ``EnvPool`` 和 ``EnvWorker`` 声明模式、沙箱与加载器
-   * - 沙箱驱动
-     - ``@SandboxRegistry.register`` 与 ``SandboxDriver``
-     - 探测宿主机能力、创建隔离沙箱并回收资源
-   * - 运行沙箱
-     - ``Sandbox`` / ``LocalWorkspaceSandbox``
-     - 执行命令、读写文件、健康检查与状态重置
+   * - 自定义沙箱
+     - ``@SandboxRegistry.register`` 与 ``Sandbox`` / ``LocalWorkspaceSandbox``
+     - 探测宿主机能力、管理沙箱生命周期、执行命令与读写文件
    * - 本地 CPU 验证
      - 独立 Python 命令
      - 无需 GPU 和 Ray，直接验证注册、步进与回收
@@ -95,10 +92,10 @@ Ray worker 运行在独立进程中。启动前设置 ``RLINF_EXT_MODULE=my_env_
 2. ``EnvPool("counter_vec", num_envs=4).sync()`` 解析加载器，并在调用线程直接构造 CounterVecEnv。
 3. 训练 worker 或独立脚本通过同一环境池句柄调用 ``reset()``\ 、``step()`` 与 ``close()``\ 。
 
-2. 新增沙箱驱动
----------------
+2. 新增自定义沙箱
+-----------------
 
-继承 ``SandboxDriver`` 和 ``Sandbox``\ （宿主机目录沙箱可直接继承 ``LocalWorkspaceSandbox``\ ），即可接入新的隔离后端，例如自定义内核沙箱或虚拟机启动器。
+继承 ``Sandbox``\ （宿主机目录沙箱可直接继承 ``LocalWorkspaceSandbox``\ ），即可接入自定义隔离后端，例如内核沙箱或虚拟机启动器。同一个子类既保存强类型配置，也实现运行期的启停与执行接口。
 
 需要实现的接口
 ~~~~~~~~~~~~~~
@@ -110,21 +107,24 @@ Ray worker 运行在独立进程中。启动前设置 ``RLINF_EXT_MODULE=my_env_
    * - 方法
      - 是否必需
      - 作用
-   * - ``SandboxDriver.probe()``
+   * - ``Sandbox.probe()``
      - 必需
      - 探测宿主机支持情况并返回 ``SandboxCapabilities``
-   * - ``SandboxDriver.create(manifest, lease)``
+   * - ``Sandbox.start(manifest, lease)``
      - 必需
-     - 创建工作区并拉起一个隔离的 ``Sandbox``
-   * - ``SandboxDriver.destroy(instance)``
-     - 必需
-     - 幂等销毁沙箱并清理工作区资源
+     - 准备隔离工作区并启动当前沙箱实例
+   * - ``Sandbox.close()``
+     - 必需（\ ``LocalWorkspaceSandbox`` 已内置）
+     - 幂等停止沙箱并清理工作区资源
    * - ``Sandbox.exec(...)``
      - 必需
      - 在隔离沙箱中执行命令并返回 ``ExecResult``
    * - ``put_file`` / ``get_file`` / ``health`` / ``reset``
      - 必需（\ ``LocalWorkspaceSandbox`` 已内置）
      - 读写工作区文件、检查存活状态与清空回合临时文件
+   * - ``Sandbox.to_config()``
+     - 可选
+     - 序列化自定义 ``__init__`` 字段，确保 ``clone()`` 与 ``EnvPool`` 保留这些配置
 
 实现示例
 ~~~~~~~~
@@ -132,7 +132,6 @@ Ray worker 运行在独立进程中。启动前设置 ``RLINF_EXT_MODULE=my_env_
 .. code-block:: python
 
    from collections.abc import Sequence
-   import shutil
 
    from rlinf.envs import EnvManifest, SandboxRegistry
    from rlinf.envs.sandbox import (
@@ -141,12 +140,34 @@ Ray worker 运行在独立进程中。启动前设置 ``RLINF_EXT_MODULE=my_env_
        LeaseSpec,
        LocalWorkspaceSandbox,
        SandboxCapabilities,
-       SandboxDriver,
    )
 
 
+   @SandboxRegistry.register("prefix_demo", force=True)
    class PrefixSandbox(LocalWorkspaceSandbox):
-       """在独立临时工作区中执行命令的示例沙箱。"""
+       """使用写时复制工作区的示例 Sandbox。"""
+
+       @classmethod
+       def probe(cls) -> SandboxCapabilities:
+           return SandboxCapabilities(
+               isolation="none", available=True, supports_fork=True
+           )
+
+       async def start(
+           self,
+           manifest: EnvManifest | None = None,
+           lease: LeaseSpec | None = None,
+       ) -> "PrefixSandbox":
+           self._require_unstarted()
+           resolved = self._resolve_lease(manifest, lease)
+           workdir = self._init_local_workspace(resolved)
+           self._runtime_env = self.build_minimal_sandbox_env(
+               home_dir=str(workdir),
+               manifest_env=manifest.env_vars if manifest is not None else None,
+               sandbox_env=self.env_vars,
+               lease_env=resolved.env_vars,
+           )
+           return self
 
        async def exec(
            self,
@@ -157,61 +178,25 @@ Ray worker 运行在独立进程中。启动前设置 ``RLINF_EXT_MODULE=my_env_
            env: dict[str, str] | None = None,
        ) -> ExecResult:
            self._require_alive()
+           assert self.workdir is not None
            run_cwd = (
                CoWWorkspaceMixin.resolve_safe_path(self.workdir, cwd)
                if cwd
                else self.workdir
            )
            argv = ["/bin/sh", "-c", command] if isinstance(command, str) else list(command)
-           merged_env = {**self._env_vars, **(env or {})}
+           merged_env = {**self._runtime_env, **(env or {})}
            return await self.run_subprocess_exec(
                argv, cwd=run_cwd, env=merged_env, timeout_s=timeout_s
            )
 
-
-   @SandboxRegistry.register("prefix_demo", force=True)
-   class PrefixSandboxDriver(SandboxDriver):
-       """使用写时复制工作区的示例 SandboxDriver。"""
-
-       @classmethod
-       def probe(cls) -> SandboxCapabilities:
-           return SandboxCapabilities(
-               isolation="none", available=True, supports_fork=True
-           )
-
-       async def create(
-           self, manifest: EnvManifest, lease: LeaseSpec
-       ) -> PrefixSandbox:
-           workdir = CoWWorkspaceMixin.create_workspace(
-               lease_id=lease.lease_id,
-               base_workdir=lease.base_workdir,
-               scratch_root=lease.scratch_root,
-           )
-           env_vars = self.build_minimal_sandbox_env(
-               home_dir=str(workdir),
-               manifest_env=manifest.env_vars,
-               lease_env=lease.env_vars,
-           )
-           return PrefixSandbox(
-               instance_id=lease.lease_id,
-               sandbox_name=self.name,
-               workdir=workdir,
-               env_vars=env_vars,
-               owns_workdir=True,
-           )
-
-       async def destroy(self, instance: PrefixSandbox) -> None:
-           instance._alive = False
-           if instance._owns_workdir and instance.workdir.exists():
-               shutil.rmtree(instance.workdir, ignore_errors=True)
-
 调用流程
 ~~~~~~~~
 
-1. ``SandboxRegistry.resolve(manifest, override="prefix_demo")`` 调用 ``probe()`` 并选中 PrefixSandboxDriver。
-2. 调用方进入 ``await pool.acquire()`` 后，``EnvPool`` 调用 ``create()`` 并将返回的 ``Sandbox`` 绑定到 ``EnvSession``\ 。
-3. 会话方法分别调用沙箱的 ``exec()`` 与文件接口，``session.fork(n)`` 则携带父目录 ``base_workdir`` 调用 ``create()``\ 。
-4. 退出上下文时，环境池幂等调用 ``destroy()`` 回收工作区。
+1. ``SandboxRegistry.resolve(manifest, override=PrefixSandbox())`` 调用 ``probe()`` 并克隆强类型蓝图。
+2. 调用方进入 ``await pool.acquire()``\ （或独立执行 ``async with PrefixSandbox() as sb:``\ ）后，RLinf 调用 ``start()`` 分配工作区并启动沙箱。
+3. 会话方法分别委托给 ``exec()`` 与文件接口，``session.fork(n)`` 克隆蓝图后携带父目录 ``base_workdir`` 调用 ``start()``\ 。
+4. 退出上下文时，幂等调用 ``close()`` 回收工作区。
 
 3. 本地 CPU 验证
 ----------------
@@ -236,5 +221,5 @@ Ray worker 运行在独立进程中。启动前设置 ``RLINF_EXT_MODULE=my_env_
 --------
 
 - 使用 CLI 安装隔离环境和启动预热服务，见 :doc:`../guides/env_pool`\ 。
-- 了解环境池与沙箱驱动的设计，见 :doc:`../concepts/env_pool`\ 。
+- 了解环境池与强类型沙箱的设计，见 :doc:`../concepts/env_pool`\ 。
 - 接入仓内完整物理仿真器，见 :doc:`new_env`\ 。
