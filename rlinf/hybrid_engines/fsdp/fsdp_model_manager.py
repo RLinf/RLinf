@@ -40,6 +40,7 @@ from rlinf.config import (
     SupportedModel,
     torch_dtype_from_precision,
     validate_gradient_checkpointing_ratio,
+    validate_hybrid_shard_config,
 )
 from rlinf.hybrid_engines.fsdp import (
     FSDP,
@@ -122,19 +123,15 @@ class FSDPModelManager:
 
         raw_strategy = self._cfg.fsdp_config.get("strategy", "fsdp")
         raw_sharding = self._cfg.fsdp_config.get("sharding_strategy", "full_shard")
-        fsdp_strategy = str(raw_strategy).strip().lower()
-        sharding_strategy = str(raw_sharding).strip().lower().replace("-", "_")
+        fsdp_strategy = str(raw_strategy).lower()
+        sharding_strategy = str(raw_sharding).lower()
         hybrid_shard_size = self._cfg.fsdp_config.get("hybrid_shard_size")
-        if sharding_strategy == "hybrid_shard" and fsdp_strategy != "fsdp":
-            raise ValueError(
-                "hybrid_shard requires fsdp_config.strategy='fsdp'; "
-                f"got strategy={raw_strategy!r}."
-            )
-        if sharding_strategy != "hybrid_shard" and hybrid_shard_size is not None:
-            raise ValueError(
-                "hybrid_shard_size requires sharding_strategy='hybrid_shard'; "
-                f"got sharding_strategy={raw_sharding!r}."
-            )
+        validate_hybrid_shard_config(
+            strategy=raw_strategy,
+            sharding_strategy=raw_sharding,
+            hybrid_shard_size=hybrid_shard_size,
+            world_size=world_size,
+        )
         mesh_sharding = (
             sharding_strategy
             if fsdp_strategy == "fsdp2" or sharding_strategy == "hybrid_shard"

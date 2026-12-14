@@ -19,7 +19,6 @@ import logging
 import os
 import socket
 from contextlib import contextmanager, nullcontext
-from copy import deepcopy
 from datetime import timedelta
 
 import pytest
@@ -298,7 +297,7 @@ def _hybrid_shard_worker(rank, rendezvous):
         torch.manual_seed(7)
         module = nn.Sequential(nn.Linear(4, 4), nn.Tanh(), nn.Linear(4, 2))
         module[0].requires_grad_(False)
-        reference = deepcopy(module)
+        reference = copy.deepcopy(module)
         model = FSDP(
             module,
             sharding_strategy=ShardingStrategy.HYBRID_SHARD,
@@ -794,11 +793,12 @@ def test_non_hybrid_config_rejects_hybrid_shard_size():
         validate_fsdp_cfg(actor)
 
 
-def test_hybrid_config_requires_fsdp1():
+@pytest.mark.parametrize("strategy", ["fsdp2", " fsdp "])
+def test_hybrid_config_requires_fsdp1(strategy):
     actor = OmegaConf.create(
         {
             "fsdp_config": {
-                "strategy": "fsdp2",
+                "strategy": strategy,
                 "sharding_strategy": "hybrid_shard",
                 "hybrid_shard_size": 2,
                 "mixed_precision": {},
@@ -809,13 +809,12 @@ def test_hybrid_config_requires_fsdp1():
         validate_fsdp_cfg(actor)
 
 
-@pytest.mark.parametrize("sharding", ["HYBRID_SHARD", "hybrid-shard"])
-def test_hybrid_config_normalizes_sharding_strategy(sharding):
+def test_hybrid_config_normalizes_case_and_rejects_hyphen_alias():
     missing_size = OmegaConf.create(
         {
             "fsdp_config": {
                 "strategy": "FSDP",
-                "sharding_strategy": sharding,
+                "sharding_strategy": "HYBRID_SHARD",
                 "mixed_precision": {},
             }
         }
@@ -823,11 +822,24 @@ def test_hybrid_config_normalizes_sharding_strategy(sharding):
     with pytest.raises(ValueError, match="hybrid_shard_size"):
         validate_fsdp_cfg(missing_size)
 
+    hyphen_alias = OmegaConf.create(
+        {
+            "fsdp_config": {
+                "strategy": "fsdp",
+                "sharding_strategy": "hybrid-shard",
+                "hybrid_shard_size": 2,
+                "mixed_precision": {},
+            }
+        }
+    )
+    with pytest.raises(ValueError, match="hybrid_shard_size"):
+        validate_fsdp_cfg(hyphen_alias)
+
     valid = OmegaConf.create(
         {
             "fsdp_config": {
                 "strategy": "FSDP",
-                "sharding_strategy": sharding,
+                "sharding_strategy": "HYBRID_SHARD",
                 "hybrid_shard_size": 2,
                 "mixed_precision": {},
             }
@@ -964,6 +976,22 @@ def test_disaggregated_actor_and_inference_reject_non_1d_mesh_on_init(monkeypatc
         ),
         (
             {
+                "strategy": " fsdp ",
+                "sharding_strategy": "hybrid_shard",
+                "hybrid_shard_size": 2,
+            },
+            "strategy='fsdp'",
+        ),
+        (
+            {
+                "strategy": "fsdp",
+                "sharding_strategy": "hybrid-shard",
+                "hybrid_shard_size": 2,
+            },
+            "hybrid_shard_size",
+        ),
+        (
+            {
                 "strategy": "fsdp",
                 "sharding_strategy": "full_shard",
                 "hybrid_shard_size": 2,
@@ -1045,7 +1073,7 @@ def test_fsdp_model_manager_rejects_invalid_hybrid_config_before_distributed_ini
         (
             {
                 "strategy": "FSDP",
-                "sharding_strategy": "HYBRID-SHARD",
+                "sharding_strategy": "HYBRID_SHARD",
                 "hybrid_shard_size": 2,
             },
             "hybrid_shard",
@@ -1123,7 +1151,7 @@ def test_fsdp_model_manager_forwards_normalized_mesh_args(
         (
             {
                 "strategy": "FSDP",
-                "sharding_strategy": "FULL-SHARD",
+                "sharding_strategy": "FULL_SHARD",
                 "hybrid_shard_size": None,
                 "mixed_precision": {},
             },

@@ -752,6 +752,42 @@ def validate_gradient_checkpointing_ratio(raw_ratio: Any) -> float:
     return ratio
 
 
+def validate_hybrid_shard_config(
+    *,
+    sharding_strategy: str,
+    hybrid_shard_size: Any,
+    strategy: str | None = None,
+    world_size: int | None = None,
+) -> None:
+    """Validate ``hybrid_shard`` and ``hybrid_shard_size`` FSDP settings."""
+    if str(sharding_strategy).lower() == "hybrid_shard":
+        if strategy is not None and str(strategy).lower() != "fsdp":
+            raise ValueError(
+                "hybrid_shard requires fsdp_config.strategy='fsdp'; "
+                f"got strategy={strategy!r}."
+            )
+        if (
+            isinstance(hybrid_shard_size, bool)
+            or not isinstance(hybrid_shard_size, int)
+            or hybrid_shard_size < 2
+        ):
+            raise ValueError(
+                "hybrid_shard requires fsdp_config.hybrid_shard_size "
+                "to be an integer of at least 2; "
+                f"got hybrid_shard_size={hybrid_shard_size!r}."
+            )
+        if world_size is not None and world_size % hybrid_shard_size:
+            raise ValueError(
+                f"FSDP world size ({world_size}) must be divisible by "
+                f"hybrid_shard_size ({hybrid_shard_size})."
+            )
+    elif hybrid_shard_size is not None:
+        raise ValueError(
+            "hybrid_shard_size requires sharding_strategy='hybrid_shard'; "
+            f"got sharding_strategy={sharding_strategy!r}."
+        )
+
+
 def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
     def validate_amp_cfg(config: DictConfig) -> DictConfig:
         """Validate AMP configuration and ensure mutual exclusivity with FSDP mixed_precision."""
@@ -799,8 +835,8 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
     with open_dict(cfg):
         raw_strategy = cfg.fsdp_config.get("strategy", "fsdp")
         raw_sharding = cfg.fsdp_config.get("sharding_strategy", "full_shard")
-        strategy = str(raw_strategy).strip().lower()
-        sharding = str(raw_sharding).strip().lower().replace("-", "_")
+        strategy = str(raw_strategy).lower()
+        sharding = str(raw_sharding).lower()
 
         model_type = OmegaConf.select(cfg, "model.model_type", default=None)
         if model_type is not None and str(model_type) == SupportedModel.OPENPI.value:
@@ -814,24 +850,11 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
                 f"sharding_strategy={raw_sharding!r}."
             )
 
-        hybrid_shard_size = cfg.fsdp_config.get("hybrid_shard_size")
-        if sharding == "hybrid_shard":
-            if strategy != "fsdp":
-                raise ValueError(
-                    "hybrid_shard requires fsdp_config.strategy='fsdp'; "
-                    f"got strategy={raw_strategy!r}."
-                )
-            if type(hybrid_shard_size) is not int or hybrid_shard_size < 2:
-                raise ValueError(
-                    "hybrid_shard requires fsdp_config.hybrid_shard_size "
-                    "to be an integer of at least 2; "
-                    f"got hybrid_shard_size={hybrid_shard_size!r}."
-                )
-        elif hybrid_shard_size is not None:
-            raise ValueError(
-                "hybrid_shard_size requires sharding_strategy='hybrid_shard'; "
-                f"got sharding_strategy={raw_sharding!r}."
-            )
+        validate_hybrid_shard_config(
+            strategy=raw_strategy,
+            sharding_strategy=raw_sharding,
+            hybrid_shard_size=cfg.fsdp_config.get("hybrid_shard_size"),
+        )
 
         cfg.fsdp_config.strategy = strategy
         cfg.fsdp_config.sharding_strategy = sharding

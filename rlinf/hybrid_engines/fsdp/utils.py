@@ -43,7 +43,7 @@ from torch.distributed.fsdp.wrap import (
 from torch.optim import Optimizer
 from transformers.trainer_pt_utils import get_module_class_from_name
 
-from rlinf.config import SupportedModel
+from rlinf.config import SupportedModel, validate_hybrid_shard_config
 from rlinf.data.schema.actor_batch import TokenRows
 from rlinf.hybrid_engines.fsdp import (
     FSDP,
@@ -88,29 +88,13 @@ def create_device_mesh(
 
     Returns:
         DeviceMesh: A mesh named ``fsdp``, or ``(ddp, fsdp)`` for replicated meshes.
-
-    Raises:
-        ValueError: If ``sharding_strategy`` and ``hybrid_shard_size`` are
-            incompatible, ``hybrid_shard_size`` is not an integer >= 2, or
-            ``world_size`` is not divisible by ``hybrid_shard_size``.
     """
-    normalized_sharding = str(sharding_strategy).strip().lower().replace("-", "_")
-    if normalized_sharding == "hybrid_shard":
-        if type(hybrid_shard_size) is not int or hybrid_shard_size < 2:
-            raise ValueError(
-                "hybrid_shard requires hybrid_shard_size to be an integer of at least 2; "
-                f"got {hybrid_shard_size!r}."
-            )
-        if world_size % hybrid_shard_size:
-            raise ValueError(
-                f"FSDP world size ({world_size}) must be divisible by "
-                f"hybrid_shard_size ({hybrid_shard_size})."
-            )
-    elif hybrid_shard_size is not None:
-        raise ValueError(
-            "hybrid_shard_size requires sharding_strategy='hybrid_shard'; "
-            f"got sharding_strategy={sharding_strategy!r}."
-        )
+    normalized_sharding = str(sharding_strategy).lower()
+    validate_hybrid_shard_config(
+        sharding_strategy=sharding_strategy,
+        hybrid_shard_size=hybrid_shard_size,
+        world_size=world_size,
+    )
 
     if torch.distributed.is_initialized():
         get_logger().warning(
