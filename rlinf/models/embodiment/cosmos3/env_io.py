@@ -101,7 +101,7 @@ class Cosmos3EnvIO:
             images = torch.cat([images, wrist], dim=-1)
             viewpoint = "concat_view"
 
-        tasks = self._codec().extract_tasks(env_obs, batch_size=len(images))
+        tasks = self._codec().extract_tasks(env_obs)
         batch = self._build_batch(
             images.permute(0, 2, 3, 1),
             tasks,
