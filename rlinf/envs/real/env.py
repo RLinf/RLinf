@@ -28,7 +28,7 @@ from omegaconf import DictConfig, OmegaConf
 from torch import Tensor
 
 from rlinf.envs.real.venv import NoAutoResetSyncVectorEnv
-from rlinf.envs.utils import to_tensor
+from rlinf.envs.utils import to_tensor, valid_action_mask_from_counts
 from rlinf.robotics.discovery import RobotInfo
 from rlinf.scheduler import WorkerInfo
 
@@ -450,8 +450,7 @@ class RealWorldEnv(gym.Env):
         raw_chunk_intervene_actions = []
         raw_chunk_intervene_flag = []
         raw_chunk_rlt_switch_flags = []
-        terminal_obs = None
-        terminal_info = None
+        executed_steps = None
         self._notify_action_chunk_begin()
         for i in range(chunk_size):
             actions = chunk_actions[:, i]
@@ -470,13 +469,19 @@ class RealWorldEnv(gym.Env):
             raw_chunk_terminations.append(terminations)
             raw_chunk_truncations.append(truncations)
 
-            if self.auto_reset and (terminations | truncations).any():
-                # One robot per worker: complete the chunk shape without another device step.
-                terminal_obs = extracted_obs
-                terminal_info = copy.deepcopy(infos)
+            if (
+                self.auto_reset
+                and infos.get("end_action_chunk", False)
+                and (terminations | truncations).any()
+            ):
+                # Only explicit stop requests cut a chunk short. Other policies
+                # score the full chunk and expect every action to run.
+                executed_steps = i + 1
                 remaining = chunk_size - i - 1
                 obs_list.extend(copy.deepcopy(extracted_obs) for _ in range(remaining))
                 infos_list.extend({} for _ in range(remaining))
+                if remaining:
+                    infos_list[-1] = copy.deepcopy(infos)
                 for slots in (
                     chunk_rewards,
                     raw_chunk_terminations,
@@ -499,14 +504,8 @@ class RealWorldEnv(gym.Env):
             raw_chunk_truncations, dim=1
         )  # [num_envs, chunk_steps]
 
-        raw_dones = torch.logical_or(raw_chunk_terminations, raw_chunk_truncations)
-        valid_action_mask = (raw_dones.long().cumsum(dim=1) - raw_dones.long()) == 0
-        past_terminations = torch.logical_and(
-            raw_chunk_terminations, valid_action_mask
-        ).any(dim=1)
-        past_truncations = torch.logical_and(
-            raw_chunk_truncations, valid_action_mask
-        ).any(dim=1)
+        past_terminations = raw_chunk_terminations.any(dim=1)
+        past_truncations = raw_chunk_truncations.any(dim=1)
         past_dones = torch.logical_or(past_terminations, past_truncations)
 
         infos_last = infos_list[-1] if infos_list else {}
@@ -523,15 +522,13 @@ class RealWorldEnv(gym.Env):
             infos_list[-1] = infos_last
 
         if past_dones.any() and self.auto_reset:
-            # RealWorldEnv owns one environment per worker. Preserve its first
-            # terminal result while retaining chunk-shaped intervention data.
-            for key in ("intervene_action", "intervene_flag", "rlt_switch_flags"):
-                if key in infos_last:
-                    terminal_info[key] = infos_last[key]
             obs_list[-1], infos_list[-1] = self._handle_auto_reset(
-                past_dones.cpu().numpy(), terminal_obs, terminal_info
+                past_dones.cpu().numpy(), obs_list[-1], infos_list[-1]
             )
-            infos_list[-1]["valid_action_mask"] = valid_action_mask
+            if executed_steps is not None:
+                infos_list[-1]["valid_action_mask"] = valid_action_mask_from_counts(
+                    executed_steps, chunk_size
+                )
 
         if self.auto_reset or self.ignore_terminations:
             chunk_terminations = torch.zeros_like(raw_chunk_terminations)

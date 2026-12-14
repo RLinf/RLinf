@@ -771,6 +771,14 @@ def test_gim_arm_reopens_the_existing_camera_after_a_stall(monkeypatch):
     assert frames["wrist_1"].shape == (4, 4, 3)
 
 
+@pytest.mark.parametrize("attempts", [0, 1.5, True])
+def test_so101_camera_retry_budget_requires_positive_integer(attempts):
+    from rlinf.envs.real.so101 import SO101ReachEnv
+
+    with pytest.raises(ValueError, match="camera_reopen_attempts"):
+        SO101ReachEnv({"is_dummy": True, "camera_reopen_attempts": attempts})
+
+
 def test_so101_camera_failure_uses_camera_retry_policy():
     """Let BaseCamera own retries instead of keeping a second stale cache."""
     from rlinf.envs.real.so101.base import SO101Env
@@ -1935,8 +1943,9 @@ def test_realworld_env_exposes_optional_wrapper_smooth_control_state():
 
 
 @pytest.mark.parametrize("timeout", [False, True], ids=["terminated", "truncated"])
-def test_realworld_chunk_retains_the_actual_terminal_step(timeout):
-    """A mid-chunk termination preserves its metadata and excludes later slots."""
+@pytest.mark.parametrize("stop_chunk", [True, False])
+def test_realworld_chunk_retains_the_actual_terminal_step(timeout, stop_chunk):
+    """Only explicit stop requests shorten the chunk and preserve the terminal step."""
     from rlinf.data.schema.embodied_trajectory import LeRobotEpisodeAccumulator
     from rlinf.envs.real.env import RealWorldEnv
 
@@ -1954,17 +1963,22 @@ def test_realworld_chunk_retains_the_actual_terminal_step(timeout):
             torch.tensor([i == 1 and timeout]),
             {
                 "success": i == 1,
+                "end_action_chunk": stop_chunk and i == 1,
                 "intervene_action": torch.tensor([[2.0]]),
                 "intervene_flag": torch.tensor([True]),
             },
         )
-        for i in range(2)
+        for i in range(2 if stop_chunk else 4)
     )
     env.step = lambda *args, **kwargs: next(results)
     env.reset = lambda **kwargs: ({"states": torch.tensor([[99.0]])}, {})
     obs, _, term, trunc, infos = env.chunk_step(np.zeros((1, 4, 1)))
     assert term.tolist() == [[False, False, False, not timeout]]
     assert trunc.tolist() == [[False, False, False, timeout]]
+    if not stop_chunk:
+        assert infos[-1]["final_observation"]["states"].item() == 3
+        assert "valid_action_mask" not in infos[-1]
+        return
     assert bool(infos[-1]["final_info"]["success"])
     assert infos[-1]["final_observation"]["states"].item() == 1
     assert infos[-1]["valid_action_mask"].tolist() == [[True, True, False, False]]
@@ -2048,6 +2062,9 @@ def so101_hg_dagger(monkeypatch):
         def __init__(self):
             self.actions = []
 
+        def hold_for_takeover(self):
+            leader.events.append("hold_follower")
+
         def reset(self, seed=None, options=None):
             del seed, options
             return {}, {}
@@ -2079,13 +2096,14 @@ def test_so101_hg_dagger_switches_control_at_next_action_step(so101_hg_dagger):
     assert not wrapper.smooth_intervention_active()
 
     _, _, _, _, queued = wrapper.step(np.array([2.0]))
+    np.testing.assert_array_equal(inner.actions[-1], [-1.0])
     wrapper.listener.batches = [["Key.space"]]
     assert wrapper.smooth_intervention_active()
     assert leader.mode == "policy"
 
     _, _, _, _, manual = wrapper.step(np.array([3.0]))
     assert leader.mode == "manual"
-    assert leader.events[-3:] == ["align", "release", "manual"]
+    assert leader.events[-4:] == ["hold_follower", "align", "release", "manual"]
     assert manual["intervene_flag"].tolist() == [True]
     np.testing.assert_array_equal(inner.actions[-1], [7.0])
 
@@ -2210,6 +2228,11 @@ def test_so101_hg_dagger_starts_only_after_physical_reset(manual_so101_hg_dagger
     wrapper.listener.batches = [["a"]]
     *_, info = wrapper.step(np.array([3.0]))
     assert info["keyboard_event"] == "start"
+    wrapper.step(np.array([99.0]))
+    np.testing.assert_array_equal(inner.actions[-1], [-1.0])
+    wrapper.on_action_chunk_begin()
+    wrapper.step(np.array([4.0]))
+    np.testing.assert_array_equal(inner.actions[-1], [4.0])
 
 
 def test_so101_hg_dagger_two_presses_cancel_before_handover(manual_so101_hg_dagger):
@@ -2362,25 +2385,31 @@ def test_so101_hg_dagger_leader_uses_explicit_control_owner():
 
 def test_so101_hg_dagger_leader_aligns_to_follower_before_manual_handover():
     """Move the leader to the follower pose before manual control starts."""
+    from robot_mocks import mocked_sdks
+
     from rlinf.robotics.parts.teleop import SO101Leader
 
-    leader = SO101Leader(port="/dev/unused")
-    leader._move_to = Mock()
     joints = np.array([[0.1, -0.2, 0.3, -0.4, 0.5]])
     context = {
         "joint_positions": joints,
         "gripper_open": np.array([0.25]),
-        "reset_duration": 2.0,
-        "reset_joint_speed": 0.4,
+        "reset_duration": 0.02,
+        "reset_joint_speed": 10.0,
     }
 
-    leader.align_to_follower(context)
-
-    args, kwargs = leader._move_to.call_args
-    np.testing.assert_array_equal(args[0], joints[0])
-    np.testing.assert_array_equal(args[1], [0.25])
-    assert args[2] == 2.0
-    assert kwargs["max_joint_speed"] == 0.4
+    with mocked_sdks():
+        leader = SO101Leader(port="/dev/mock-leader")
+        leader.connect()
+        try:
+            leader.align_to_follower(context)
+            assert leader._device.torque_enabled
+            leader.release_for_manual(context)
+            assert not leader._device.torque_enabled
+            reading = leader.get_observation()
+            np.testing.assert_allclose(reading["joint_position"], joints[0])
+            np.testing.assert_allclose(reading["grip"], context["gripper_open"])
+        finally:
+            leader.disconnect()
 
 
 def _so101_random_reset_stack(monkeypatch):
@@ -3745,10 +3774,14 @@ def test_so101_env_clips_an_action_to_the_joint_limits():
         env = _so101_env(joint_limit_low=[-0.5] * 5, joint_limit_high=[0.5] * 5)
         try:
             env.reset()
-            observation, *_ = env.step(
+            observation, *_, info = env.step(
                 np.array([10.0, -10.0, 0, 0, 0, 2.0], dtype=np.float32)
             )
 
+            np.testing.assert_allclose(info["executed_action"], [0.5, -0.5, 0, 0, 0, 1])
+            env.robot.send_action({"arm": {"joint_position": np.zeros(5)}})
+            env.hold_for_takeover()
+            np.testing.assert_allclose(env.get_joint_positions(), np.zeros((1, 5)))
             state = observation["state"]
             assert state["arm_joint_position"][0] == pytest.approx(0.5)
             assert state["arm_joint_position"][1] == pytest.approx(-0.5)
@@ -4416,6 +4449,10 @@ def test_so101_leader_reports_radians_and_a_zero_to_one_grip():
             reading = leader.get_observation()
             assert reading["joint_position"][0] == pytest.approx(np.pi / 2)
             assert reading["grip"][0] == pytest.approx(0.4)
+            leader.set_dagger_control_mode("manual")
+            leader._device.positions["shoulder_pan.pos"] = np.nan
+            with pytest.raises(RuntimeError, match="invalid initial reading"):
+                leader.get_observation()
             # It never reaches lerobot's interactive calibration.
             assert leader._device.calibrate_calls == 0
         finally:

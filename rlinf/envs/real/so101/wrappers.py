@@ -329,7 +329,8 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
         return result
 
     def before_recording_start(self) -> None:
-        """Start policy control without handing ownership to the leader."""
+        """Wait for a fresh prediction instead of entering a chunk mid-motion."""
+        self._hold_action_chunk = True
 
     def before_recording_abort(self) -> None:
         """Hold the leader before reset; wait only if it owns control."""
@@ -360,7 +361,7 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
 
     def _record_hold(self, info: dict[str, Any], action: ActType) -> None:
         """A safety hold is executed by the follower without operator input."""
-        info["executed_action"] = action
+        info.setdefault("executed_action", action)
 
     def _poll_control_keys(self, *, accept_space: bool = True) -> None:
         """Preserve episode keys and toggle once per Space key-down event."""
@@ -391,12 +392,13 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
         self._pending_space = False
         if self._terminal_key_pending():
             return
-        context = self._teleop_context()
         if self._control_mode == "policy":
             align = self._teleop_attr("align_to_follower")
             release = self._teleop_attr("release_for_manual")
             if align is None or release is None:
                 raise RuntimeError("SO-101 leader cannot perform manual handover")
+            self.env.unwrapped.hold_for_takeover()
+            context = self._teleop_context()
             align(context)
             self._countdown_before_manual()
             self._poll_control_keys(accept_space=False)
@@ -411,7 +413,7 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
         hold = self._teleop_attr("hold_for_reset")
         if hold is None:
             raise RuntimeError("SO-101 leader cannot hold during policy handover")
-        hold(context)
+        hold(self._teleop_context())
         self._set_control_mode("policy")
         self._hold_action_chunk = True
 
@@ -427,7 +429,7 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
         action = self._hold_action(action)
         obs, reward, terminated, truncated, info = self.env.step(action)
         if "intervene_action" not in info:
-            info["executed_action"] = action
+            info.setdefault("executed_action", action)
         return obs, reward, terminated, truncated, info
 
     def on_action_chunk_begin(self) -> None:
@@ -454,11 +456,14 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
         obs, reward, terminated, truncated, info = super().step(action)
 
         if self._control_mode == "manual" and "intervene_action" in info:
+            if "executed_action" in info:
+                info["intervene_action"] = info["executed_action"]
             info["intervene_flag"] = np.ones(1, dtype=bool)
 
         if info["keyboard_event"] in {"abort", "end_success"}:
             # Close the online episode at the last action before the safety hold.
             info["pre_record"] = True
+            info["end_action_chunk"] = True
             self._pending_space = False
             self._hold_action_chunk = False
         return obs, reward, terminated, truncated, info

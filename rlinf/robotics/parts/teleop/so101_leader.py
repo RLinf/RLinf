@@ -378,6 +378,8 @@ class SO101Leader(TeleopDevice):
         if mode not in {"policy", "manual"}:
             raise ValueError(f"Unsupported SO-101 DAgger control mode {mode!r}")
         self._dagger_control_mode = mode
+        # A reading from before the handover cannot stand in for the new pose.
+        self._last_valid_observation = None
         self._manual_release_pending = False
         self._manual_release_reference = None
         self._last_action_grip = None

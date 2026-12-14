@@ -171,7 +171,10 @@ class SO101Env(gym.Env):
             raise ValueError("step_frequency must be finite and positive.")
         if not np.isfinite(config.camera_max_age) or config.camera_max_age < 0:
             raise ValueError("camera_max_age must be finite and nonnegative.")
-        if config.camera_reopen_attempts < 1:
+        if (
+            type(config.camera_reopen_attempts) is not int
+            or config.camera_reopen_attempts < 1
+        ):
             raise ValueError("camera_reopen_attempts must be a positive integer.")
         for name in ("reset_duration", "reset_joint_speed"):
             value = getattr(config, name)
@@ -321,6 +324,35 @@ class SO101Env(gym.Env):
             ActionPart("end_effector", 1, ActionKind.GRIPPER),
         )
 
+    def _send_target(self, joints: np.ndarray, opening: float) -> np.ndarray | None:
+        """Return the joint target sent by the driver, or None during recovery."""
+        sent = self.robot.send_action(
+            {
+                "arm": {
+                    "joint_position": np.clip(
+                        joints, self._joint_limit_low, self._joint_limit_high
+                    ),
+                    "end_effector": {"target": np.array([opening])},
+                }
+            }
+        )
+        return sent["arm"].get("joint_position")
+
+    def hold_for_takeover(self) -> None:
+        """Hold the measured follower pose while the leader moves into position."""
+        state = self._arm.get_state()
+        grip = state.gripper_position
+        pose = np.concatenate((state.arm_joint_position, grip)).astype(np.float32)
+        if not self.action_space.contains(pose):
+            raise RuntimeError(
+                f"Cannot align to an invalid SO-101 follower pose: {pose}"
+            )
+        sent = self._send_target(state.arm_joint_position, float(grip[0]))
+        if sent is None:
+            raise RuntimeError("SO-101 follower did not accept the takeover hold")
+        self._joints = sent
+        self._gripper_position = grip
+
     def step(self, action: np.ndarray) -> tuple[Any, float, bool, bool, dict[str, Any]]:
         """Execute one step.
 
@@ -336,6 +368,7 @@ class SO101Env(gym.Env):
         action = np.clip(action, self.action_space.low, self.action_space.high)
 
         gripper_moved = False
+        info = {}
         if not self.config.is_dummy:
             opening = float(np.clip(action[_DOF], 0.0, 1.0))
             gripper_moved = (
@@ -343,21 +376,14 @@ class SO101Env(gym.Env):
                 and abs(opening - self._last_gripper) > self.config.reward_threshold
             )
             self._last_gripper = opening
-            # One action for the whole arm: the gripper rides beneath it, so
-            # the robot dispatches both without reaching for the driver.
-            self.robot.send_action(
-                {
-                    "arm": {
-                        "joint_position": np.clip(
-                            action[:_DOF], self._joint_limit_low, self._joint_limit_high
-                        ),
-                        "end_effector": {"target": np.array([opening])},
-                    }
-                }
-            )
+            sent = self._send_target(action[:_DOF], opening)
 
         self._num_steps += 1
         observation = self._get_observation()
+        if not self.config.is_dummy:
+            if sent is None:
+                sent, opening = self._joints, self._gripper_position[0]
+            info["executed_action"] = np.append(sent, opening).astype(np.float32)
         reward = self._calc_step_reward(observation, gripper_moved)
 
         terminated = (
@@ -367,7 +393,7 @@ class SO101Env(gym.Env):
         truncated = self._num_steps >= self.config.max_num_steps
         step_time = time.monotonic() - start_time
         time.sleep(max(0.0, (1.0 / self.config.step_frequency) - step_time))
-        return observation, reward, terminated, truncated, {}
+        return observation, reward, terminated, truncated, info
 
     def get_joint_positions(self) -> np.ndarray:
         """Arm joints as ``(1, 5)``, the shape teleop bindings index by arm."""

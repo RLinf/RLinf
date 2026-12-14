@@ -589,7 +589,8 @@ def lerobot() -> dict[str, types.ModuleType]:
 
         def sync_write(self, register: str, values: dict[str, float]) -> None:
             assert register == "Goal_Position"
-            self.owner.positions.update(values)
+            for motor, value in values.items():
+                self.owner.positions[f"{motor}.pos"] = value
 
         def enable_torque(self) -> None:
             self.owner.torque_enabled = True
