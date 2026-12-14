@@ -402,6 +402,35 @@ def test_prefix_chunk_replay_keeps_only_live_transitions(
         demos.close()
 
 
+@pytest.mark.parametrize("early_done", [False, True])
+def test_prefix_chunk_replay_aligns_bootstrap_values(early_done):
+    cfg = OmegaConf.create(
+        {"algorithm": {"rlt_transition_replay": False}, "env": {"train": {}}}
+    )
+    actions = torch.arange(8).reshape(4, 2, 1).float()
+    # Each epoch has two policy steps and a final bootstrap value.
+    prev_values = torch.full((2, 3, 2, 1), -1.0)
+    prev_values[:, :2] = actions.reshape(2, 2, 2, 1)
+    dones = torch.zeros(2, 3, 2, 1, dtype=torch.bool)
+    dones[:, 1, 0] = early_done
+    trajectory = Trajectory(
+        actions=actions,
+        rewards=torch.ones_like(actions),
+        dones=dones.flatten(0, 1),
+        prev_values=prev_values.flatten(0, 1),
+    )
+    buffer = TrajectoryReplayBuffer(sample_window_size=2)
+    replay = PrefixReplayService(cfg)
+    replay.bind_buffers(buffer, None)
+    try:
+        result = replay.ingest([trajectory])
+        assert result.transitions == (6 if early_done else 8)
+        batch = buffer.sample(64)
+        torch.testing.assert_close(batch["prev_values"], batch["actions"])
+    finally:
+        buffer.close()
+
+
 @pytest.mark.parametrize("epochs", [0, 2])
 def test_prefix_chunk_replay_rejects_invalid_epoch_boundaries(epochs):
     cfg = OmegaConf.create(
