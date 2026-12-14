@@ -1139,14 +1139,14 @@ class WorkerGroup(Generic[WorkerClsType]):
                 )
                 return self
 
-            # Mark inflight calls cancelled again under _lifecycle_lock before
-            # teardown so late failures cannot replay onto future ranks.
-            for result in self._snapshot_inflight_results():
-                result._mark_ranks_terminal_forced(sorted_requested)
+            # Cancel inflight calls right after _membership_lock drops the
+            # removed ranks so no concurrent _dispatch can slip past and replay
+            # onto a later scale_up replacement.
             self._scale_down_impl(
                 ranks_to_remove,
                 force=force,
                 clear_auto_recovery=True,
+                on_removed=lambda _: self._cancel_inflight_calls(sorted_requested),
             )
             Worker.logger.info(
                 f"Scaled down worker group {self._worker_group_name}; removed ranks {ranks_to_remove}, remaining active ranks {self._active_ranks()}."
@@ -1167,11 +1167,23 @@ class WorkerGroup(Generic[WorkerClsType]):
         with self._membership_lock:
             self._failover = failover
 
+    def _cancel_inflight_calls(
+        self,
+        ranks: list[int],
+        *,
+        exclude: Optional["WorkerGroupFuncResult"] = None,
+    ) -> None:
+        """Mark ``ranks`` cancelled on all tracked inflight calls (except ``exclude``)."""
+        for result in self._snapshot_inflight_results():
+            if result is not exclude:
+                result._mark_ranks_terminal_forced(ranks)
+
     def _scale_down_impl(
         self,
         ranks: list[int],
         force: bool = False,
         clear_auto_recovery: bool = True,
+        on_removed: Optional[Callable[[list[int]], None]] = None,
     ) -> None:
         """Remove workers by rank without re-syncing liveness first.
 
@@ -1184,6 +1196,9 @@ class WorkerGroup(Generic[WorkerClsType]):
             clear_auto_recovery: When True (permanent removal), clear
                 ``WorkerInfo.auto_recovery`` in ``WorkerManager`` so peers fail
                 fast instead of waiting for recovery.
+            on_removed: Optional hook invoked immediately after ``ranks`` are
+                removed from ``self._workers`` under ``_membership_lock`` and
+                before tearing down actors.
         """
         with self._lifecycle_lock:
             sorted_ranks = sorted(ranks)
@@ -1198,6 +1213,8 @@ class WorkerGroup(Generic[WorkerClsType]):
                 with self._membership_lock:
                     to_shutdown = [w for w in self._workers if w.rank in rank_set]
                     self._workers = [w for w in self._workers if w.rank not in rank_set]
+                if on_removed is not None:
+                    on_removed(sorted_ranks)
                 for worker_info in to_shutdown:
                     self._shutdown_worker(
                         worker_info,
@@ -1230,6 +1247,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         force: bool = False,
         expected_workers: Optional[dict[int, Any]] = None,
         clear_auto_recovery: bool = True,
+        on_removed: Optional[Callable[[list[int]], None]] = None,
     ) -> list[int]:
         """Atomically scale down ranks that are still locally active.
 
@@ -1247,6 +1265,8 @@ class WorkerGroup(Generic[WorkerClsType]):
             clear_auto_recovery: When True (permanent removal), clear
                 ``WorkerInfo.auto_recovery`` in ``WorkerManager`` so peers fail
                 fast instead of waiting for recovery.
+            on_removed: Optional hook forwarded to ``_scale_down_impl`` after
+                removing ranks from ``self._workers`` and before actor teardown.
         """
         with self._lifecycle_lock:
             with self._membership_lock:
@@ -1261,11 +1281,13 @@ class WorkerGroup(Generic[WorkerClsType]):
                 )
             if not ranks_to_remove:
                 return []
-            self._scale_down_impl(
-                ranks_to_remove,
-                force=force,
-                clear_auto_recovery=clear_auto_recovery,
-            )
+            impl_kwargs: dict[str, Any] = {
+                "force": force,
+                "clear_auto_recovery": clear_auto_recovery,
+            }
+            if on_removed is not None:
+                impl_kwargs["on_removed"] = on_removed
+            self._scale_down_impl(ranks_to_remove, **impl_kwargs)
             return ranks_to_remove
 
     def _shutdown_worker(
@@ -1489,8 +1511,8 @@ class WorkerGroup(Generic[WorkerClsType]):
             result._mark_ranks_terminal_forced(list(result._target_ranks))
         with self._lifecycle_lock:
             with self._recovery_state_lock:
-                self._pending_recovery_ranks.clear()
                 pending_snapshot = sorted(self._pending_recovery_ranks)
+                self._pending_recovery_ranks.clear()
             http_running = self._http_server is not None
             if http_running:
                 self.stop_http_server()
@@ -1615,6 +1637,19 @@ class WorkerGroup(Generic[WorkerClsType]):
             Worker.logger.info(
                 f"Auto recovery for worker group {self._worker_group_name} attempting ranks {launched_ranks} on original placements."
             )
+
+            def _rollback_relaunch(ranks_to_rollback: list[int]) -> None:
+                emit_scheduler_trace(
+                    "scale_up_rollback",
+                    group_name=self._worker_group_name,
+                    ranks=list(ranks_to_rollback),
+                )
+                self._scale_down_if_active(
+                    ranks_to_rollback,
+                    force=True,
+                    clear_auto_recovery=False,
+                )
+
             try:
                 with self._membership_lock:
                     self._create_workers_from_placements(placements_to_recover)
@@ -1629,9 +1664,7 @@ class WorkerGroup(Generic[WorkerClsType]):
                 Worker.logger.warning(
                     f"Auto recovery for worker group {self._worker_group_name} failed to allocate ranks {launched_ranks}: {error}"
                 )
-                self._scale_down_if_active(
-                    launched_ranks, force=True, clear_auto_recovery=False
-                )
+                _rollback_relaunch(launched_ranks)
                 return sorted(already_active)
 
             succeeded_ranks: list[int] = []
@@ -1652,11 +1685,7 @@ class WorkerGroup(Generic[WorkerClsType]):
                     failed_launch_ranks.append(rank)
 
             if failed_launch_ranks:
-                self._scale_down_if_active(
-                    failed_launch_ranks,
-                    force=True,
-                    clear_auto_recovery=False,
-                )
+                _rollback_relaunch(failed_launch_ranks)
 
             if succeeded_ranks:
                 try:
@@ -1667,11 +1696,7 @@ class WorkerGroup(Generic[WorkerClsType]):
                     Worker.logger.warning(
                         f"Auto recovery for worker group {self._worker_group_name} failed to refresh state for recovered ranks {succeeded_ranks}: {error}"
                     )
-                    self._scale_down_if_active(
-                        succeeded_ranks,
-                        force=True,
-                        clear_auto_recovery=False,
-                    )
+                    _rollback_relaunch(succeeded_ranks)
                     succeeded_ranks = []
 
             recovered_ranks = sorted(already_active + succeeded_ranks)
@@ -2177,16 +2202,17 @@ class WorkerGroupFunc:
         on_error: Optional[ErrorPolicy],
     ):
         """Dispatch the function with explicit per-call ranks and error policy."""
-        if on_error is ErrorPolicy.PRUNE:
+        effective_on_error = on_error
+        if effective_on_error is ErrorPolicy.PRUNE:
             self._worker_group._require_owner("use ErrorPolicy.PRUNE")
         refs_by_rank: dict[int, ray.remote_function.RemoteFunction] = {}
         dispatched_workers: dict[int, Any] = {}
         with self._worker_group._membership_lock:
-            if on_error is None:
+            if effective_on_error is None:
                 effective_failover = self._worker_group._failover
                 effective_max_restarts = self._worker_group._max_restarts
                 effective_max_func_retries = self._worker_group._max_func_retries
-            elif on_error is ErrorPolicy.FAILOVER:
+            elif effective_on_error is ErrorPolicy.FAILOVER:
                 effective_failover = True
                 effective_max_restarts = self._worker_group._max_restarts
                 effective_max_func_retries = self._worker_group._max_func_retries
@@ -2196,6 +2222,11 @@ class WorkerGroupFunc:
                 effective_max_func_retries = 0
 
             if not self._worker_group._is_owner:
+                if effective_on_error is None and not effective_failover:
+                    # Non-owner handles are read-only RPC views: explicit
+                    # ErrorPolicy.PRUNE was rejected above, and implicit
+                    # failover=False normalizes to RAISE without mutating membership.
+                    effective_on_error = ErrorPolicy.RAISE
                 effective_max_restarts = 0
                 effective_max_func_retries = 0
 
@@ -2245,7 +2276,7 @@ class WorkerGroupFunc:
                 effective_max_func_retries,
                 effective_failover,
                 dispatched_workers=dispatched_workers,
-                on_error=on_error,
+                on_error=effective_on_error,
             )
 
 
@@ -2881,10 +2912,6 @@ class WorkerGroupFuncResult:
                             self._finalize_failure(sorted(terminal_ranks))
                             return
                         else:
-                            if not self._worker_group._is_owner:
-                                terminal_ranks.add(rank)
-                                self._finalize_failure(sorted(terminal_ranks))
-                                return
                             with self._worker_group._lifecycle_lock:
                                 with self._state_lock:
                                     already_cancelled = rank in self._cancelled_ranks
@@ -2904,16 +2931,17 @@ class WorkerGroupFuncResult:
                                     self._worker_group._pending_recovery_ranks.discard(
                                         rank
                                     )
-                                for (
-                                    other
-                                ) in self._worker_group._snapshot_inflight_results():
-                                    if other is not self:
-                                        other._mark_ranks_terminal_forced([rank])
-                                scale_down_kwargs = (
-                                    {"expected_workers": {rank: failed_worker}}
-                                    if failed_worker is not None
-                                    else {}
-                                )
+                                scale_down_kwargs: dict[str, Any] = {
+                                    "on_removed": lambda _: (
+                                        self._worker_group._cancel_inflight_calls(
+                                            [rank], exclude=self
+                                        )
+                                    )
+                                }
+                                if failed_worker is not None:
+                                    scale_down_kwargs["expected_workers"] = {
+                                        rank: failed_worker
+                                    }
                                 removed = self._worker_group._scale_down_if_active(
                                     [rank],
                                     force=True,
@@ -2923,6 +2951,9 @@ class WorkerGroupFuncResult:
                                 if removed:
                                     pruned_ranks.update(removed)
                                 elif rank not in self._worker_group._active_ranks():
+                                    self._worker_group._cancel_inflight_calls(
+                                        [rank], exclude=self
+                                    )
                                     self._worker_group._clear_dead_ranks_auto_recovery(
                                         [rank]
                                     )

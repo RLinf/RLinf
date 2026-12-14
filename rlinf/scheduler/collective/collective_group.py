@@ -2188,7 +2188,6 @@ class CollectiveGroup:
                         )
                 failed_works.clear()
 
-                sub_groups_to_reset: list["CollectiveGroup"] = []
                 with self._state_lock:
                     stale_mc = self._mc_group
                     self._mc_group = None
@@ -2199,10 +2198,6 @@ class CollectiveGroup:
                         pg_name=self._group_name,
                         worker_addr=self._cur_worker_address.get_name(),
                         peer_dead=peer_dead,
-                    )
-                    sub_groups_to_reset.extend(self._ipc_sub_groups.values())
-                    sub_groups_to_reset.extend(
-                        sg for sg, _ in self._diff_dev_broadcast_sub_groups.values()
                     )
                     self._ipc_sub_groups.clear()
                     self._diff_dev_broadcast_sub_groups.clear()
@@ -2267,25 +2262,6 @@ class CollectiveGroup:
                                 f"before async {direction} {comm_id} completed."
                             )
                         )
-
-                for sub_group in sub_groups_to_reset:
-                    if sub_group is not None and sub_group is not self:
-                        try:
-                            sub_group.reset_on_failure(
-                                drain_timeout=drain_timeout,
-                                peer_dead=peer_dead,
-                                recreate_queues=recreate_queues,
-                            )
-                        except (
-                            RuntimeError,
-                            OSError,
-                            ValueError,
-                            MCProcessGroupError,
-                        ) as exc:
-                            self._logger.debug(
-                                f"Ignoring sub-group reset error in "
-                                f"{self._group_name}: {exc}"
-                            )
 
                 if not recreate_queues:
                     emit_scheduler_trace(

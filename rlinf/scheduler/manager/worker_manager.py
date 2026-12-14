@@ -816,10 +816,12 @@ class WorkerManager(Manager):
         live_descendants: list[tuple[WorkerAddress, str | None]] = []
         lifecycle_lock = self._get_worker_lifecycle_lock(worker_address)
         with lifecycle_lock:
+            found_node = False
             with self._liveness_lock:
                 for root in self._root_workers:
                     node = WorkerNode.find_node(root, worker_address)
                     if node is not None and node._worker_info is not None:
+                        found_node = True
                         # Skip if a newer incarnation already occupies this address.
                         if (
                             unique_id is not None
@@ -864,6 +866,8 @@ class WorkerManager(Manager):
 
                         _collect_live_descendants(node)
                         break
+                if not found_node and unique_id is not None:
+                    return
                 self._known_dead_workers.add(worker_address)
                 should_notify = worker_address in self._concerned_worker_map
                 should_cleanup_commands = True

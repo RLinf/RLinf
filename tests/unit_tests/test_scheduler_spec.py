@@ -3437,22 +3437,21 @@ class TestSchedulerRuntimeVerification:
         cg._resetting_count = 0
         cg._pending_reset_enqueues = {}
         cg._ipc_sub_groups = {}
+        cg._diff_dev_broadcast_sub_groups = {}
         cg._reset_work_queues()
 
-        sub_reset_started = threading.Event()
+        mc_shutdown_started = threading.Event()
 
-        class _SlowSubGroup:
-            def reset_on_failure(
-                self,
-                drain_timeout: float = 5.0,
-                peer_dead: bool = True,
-                recreate_queues: bool = True,
-            ) -> None:
-                del drain_timeout, peer_dead, recreate_queues
-                sub_reset_started.set()
+        class _SlowMcGroup:
+            def abort(self, reason: str = "") -> None:
+                del reason
+
+            def shutdown(self, peer_dead: bool = True) -> None:
+                del peer_dead
+                mc_shutdown_started.set()
                 time.sleep(0.15)
 
-        cg._diff_dev_broadcast_sub_groups = {0: (_SlowSubGroup(), 0)}
+        cg._mc_group = _SlowMcGroup()
 
         # Simulate prior OOB abort on this group.
         emit_scheduler_trace(
@@ -3463,7 +3462,7 @@ class TestSchedulerRuntimeVerification:
         )
 
         def _concurrent_reinit() -> None:
-            sub_reset_started.wait(timeout=2.0)
+            mc_shutdown_started.wait(timeout=2.0)
             with cg._state_lock:
                 emit_scheduler_trace(
                     "pg_init_complete",
@@ -3480,7 +3479,7 @@ class TestSchedulerRuntimeVerification:
         finally:
             cg.reset_on_failure(peer_dead=True, recreate_queues=False)
 
-        assert sub_reset_started.is_set()
+        assert mc_shutdown_started.is_set()
         records = load_scheduler_trace(trace_path)
         events = [r["event"] for r in records[:3]]
         assert events == ["pg_oob_abort", "pg_reset_complete", "pg_init_complete"]
@@ -4832,9 +4831,7 @@ class TestSchedulerRuntimeVerification:
         actor_b = mock.Mock(name="actor_b")
         wg_c._workers = [WorkerGroup.WorkerRank(actor_a, 0)]
         wg_c.sync_worker_state = mock.Mock(return_value=[])
-        wg_c._scale_down_impl = lambda ranks, force=False, clear_auto_recovery=True: (
-            setattr(wg_c, "_workers", [w for w in wg_c._workers if w.rank not in ranks])
-        )
+        wg_c._shutdown_worker = mock.Mock()
         release_failure = threading.Event()
         ref_a = object()
 
@@ -7021,6 +7018,218 @@ class TestSchedulerRuntimeVerification:
         fw1._reset_for_retry()
         assert fw1.get_next_work() is fw2
         assert fw1.get_last_work() is fw2
+
+    def test_live_recovery_rollback_prekill_unregister_and_non_owner_policy(
+        self, cluster, monkeypatch, tmp_path
+    ):
+        """Live Ray & RV tests for AR-6 recovery rollback, T1/T2 pre-reg unregister, AR-5 non-owner policy, and AR-4 shutdown snapshot."""
+        import uuid
+
+        import ray
+
+        from rlinf.scheduler import ErrorPolicy, WorkerGroupFuncExecutionError
+        from rlinf.scheduler.worker.worker_group import WorkerGroup
+
+        tag = uuid.uuid4().hex[:8]
+        trace_path = str(tmp_path / f"f1_f4_trace_{tag}.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        # F1: failed replacement __init__ during auto-recovery emits scale_up_rollback before pruning (AR-6).
+        fail_file = tmp_path / f"fail_rank_{tag}.txt"
+        wg_ar6 = _DelayedRecoveryProbeWorker.create_group(
+            fail_rank_file=str(fail_file)
+        ).launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name=f"live_ar6_{tag}",
+            max_restarts=1,
+            max_func_retries=1,
+            failover=False,
+        )
+        try:
+            fail_file.write_text("1", encoding="utf-8")
+            with pytest.raises(WorkerGroupFuncExecutionError):
+                wg_ar6.fail_on_rank_one("ar6").wait()
+        finally:
+            wg_ar6.shutdown()
+
+        # F2: unregister_worker(addr, unique_id=uid) on an unregistered slot is a no-op so later register_worker keeps T1/T2 intact.
+        monkeypatch.setattr(WorkerManager, "manager", WorkerManager.manager)
+        wm = WorkerManager(start_liveness_thread=False)
+        addr_f2 = WorkerAddress(f"prekill_{tag}", 0)
+        assert (
+            wm.unregister_worker(
+                addr_f2, unique_id="u-prekill", clear_auto_recovery=True
+            )
+            is None
+        )
+        info_f2 = WorkerInfo(
+            address=addr_f2,
+            actor_name=f"prekill_{tag}:0",
+            rank=0,
+            group_world_size=1,
+            cluster_node_rank=0,
+            accelerator_type="NO_ACCEL",
+            accelerator_model="",
+            accelerator_rank=0,
+            node_ip="127.0.0.1",
+            node_port=0,
+            available_accelerators=[],
+            hardware_infos=[],
+            unique_id="u-prekill",
+            auto_recovery=True,
+        )
+        wm.register_worker(addr_f2, info_f2)
+        assert info_f2.alive is True and info_f2.generation == 1
+        wm.unregister_worker(addr_f2, unique_id="u-prekill", clear_auto_recovery=True)
+        assert info_f2.alive is False
+
+        # F3: unpickled non-owner failover=False handles reject explicit PRUNE and normalize implicit calls to RAISE (AR-5).
+        wg_prune = _DelayedRecoveryProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name=f"non_owner_prune_{tag}",
+            failover=False,
+        )
+        try:
+            non_owner_prune = ray.cloudpickle.loads(ray.cloudpickle.dumps(wg_prune))
+            with pytest.raises(RuntimeError, match="owner"):
+                non_owner_prune.on_error(ErrorPolicy.PRUNE).fail_on_rank_one("p")
+            with pytest.raises(WorkerGroupFuncExecutionError):
+                non_owner_prune.fail_on_rank_one("p").wait()
+            assert wg_prune._active_ranks() == [0, 1]
+        finally:
+            wg_prune.shutdown()
+
+        wg_ar = _DelayedRecoveryProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name=f"non_owner_ar_{tag}",
+            max_restarts=1,
+            max_func_retries=1,
+            failover=False,
+        )
+        try:
+            non_owner_ar = ray.cloudpickle.loads(ray.cloudpickle.dumps(wg_ar))
+            with pytest.raises(WorkerGroupFuncExecutionError):
+                non_owner_ar.fail_on_rank_one("r").wait()
+        finally:
+            wg_ar.shutdown()
+
+        # R2-F1: 3-rank tensor-list broadcast rebuilds cleanly after replacing a non-last rank (no cascading sub-group reset deadlock).
+        wg_bcast3 = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0, 0]),
+            name=f"bcast3_tl_{tag}",
+            failover=False,
+        )
+        try:
+            b1 = wg_bcast3.broadcast_catch(
+                f"bcast3_tl_{tag}", [0, 1, 2], [torch.tensor([1.0])]
+            ).wait()
+            assert [s for s, _, _ in b1] == ["returned", "returned", "returned"]
+            assert [float(out[0].item()) for _, _, out in b1] == [1.0, 1.0, 1.0]
+
+            rank1_pid = wg_bcast3.execute_on(1).get_pid().wait()[0]
+            os.kill(rank1_pid, signal.SIGKILL)
+            deadline = time.monotonic() + 10.0
+            pruned = []
+            while time.monotonic() < deadline:
+                pruned = wg_bcast3.sync_worker_state(force=True)
+                if pruned:
+                    break
+                time.sleep(0.1)
+            assert pruned == [1]
+            added = wg_bcast3.scale_up(NodePlacementStrategy([0]))
+            assert added == [1]
+
+            b2_res = wg_bcast3.broadcast_catch(
+                f"bcast3_tl_{tag}", [0, 1, 2], [torch.tensor([2.0])]
+            )
+            b2 = b2_res.wait()
+            assert [s for s, _, _ in b2] == ["returned", "returned", "returned"]
+            assert [float(out[0].item()) for _, _, out in b2] == [2.0, 2.0, 2.0]
+        finally:
+            wg_bcast3.shutdown()
+
+        # R2-F2: concurrent _dispatch between scale_down entry and _workers removal must still be cancelled before actor kill.
+        wg_sd_race = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name=f"sd_race_{tag}",
+            max_restarts=1,
+            max_func_retries=1,
+            failover=False,
+        )
+        try:
+            old_pids = wg_sd_race.get_pid().wait()
+            in_sync = threading.Event()
+            release_sync = threading.Event()
+            orig_sync = wg_sd_race.sync_worker_state
+
+            def _paused_sync(force: bool = False):
+                in_sync.set()
+                release_sync.wait(timeout=5.0)
+                return orig_sync(force=force)
+
+            wg_sd_race.sync_worker_state = _paused_sync
+            t_sd = threading.Thread(
+                target=lambda: wg_sd_race.scale_down([1], force=True), daemon=True
+            )
+            t_sd.start()
+            assert in_sync.wait(timeout=5.0)
+            # Dispatch while scale_down holds _lifecycle_lock before removing rank 1 from _workers.
+            stale_call = wg_sd_race.block_until_killed(duration_s=1.0)
+            release_sync.set()
+            t_sd.join(timeout=15.0)
+            assert not t_sd.is_alive()
+            wg_sd_race.sync_worker_state = orig_sync
+            assert wg_sd_race.scale_up(NodePlacementStrategy([0])) == [1]
+            new_pids = wg_sd_race.get_pid().wait()
+            assert new_pids[1] != old_pids[1]
+            # The pre-scale_down call must fail on rank 1 instead of replaying onto new rank 1.
+            with pytest.raises(WorkerGroupFuncExecutionError) as exc_info:
+                stale_call.wait()
+            assert 1 in exc_info.value.failed_ranks
+        finally:
+            wg_sd_race.shutdown()
+
+        # Verify all live trace invariants (AR-6, T1/T2, AR-5, AR-4, T4) hold cleanly.
+        validate_scheduler_trace(load_scheduler_trace(trace_path))
+
+        # F4: shutdown() snapshots _pending_recovery_ranks BEFORE clearing under _lifecycle_lock so AR-4 catches concurrent leaks.
+        leak_trace = str(tmp_path / f"f4_leak_{tag}.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, leak_trace)
+        wg_leak = WorkerGroup(Worker, (), {})
+        wg_leak._worker_group_name = f"leak_grp_{tag}"
+        wg_leak._cluster = None
+        wg_leak._workers = []
+        wg_leak._placements_by_rank = {}
+
+        lock_held = threading.Event()
+
+        def _simulate_concurrent_recovery_leak():
+            with wg_leak._lifecycle_lock:
+                lock_held.set()
+                deadline = time.monotonic() + 5.0
+                while not wg_leak._is_shut_down and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                with wg_leak._recovery_state_lock:
+                    wg_leak._pending_recovery_ranks.add(7)
+
+        t_leak = threading.Thread(
+            target=_simulate_concurrent_recovery_leak, daemon=True
+        )
+        t_leak.start()
+        assert lock_held.wait(timeout=5.0)
+        wg_leak.shutdown()
+        t_leak.join(timeout=5.0)
+        leak_records = load_scheduler_trace(leak_trace)
+        shutdown_recs = [r for r in leak_records if r["event"] == "group_shutdown"]
+        assert len(shutdown_recs) == 1
+        assert shutdown_recs[0]["pending_recovery_ranks"] == [7]
+        violations = validate_scheduler_trace(leak_records, raise_on_error=False)
+        assert any(v.invariant == "AR-4" for v in violations)
 
 
 if __name__ == "__main__":
