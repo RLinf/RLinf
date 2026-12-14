@@ -5420,7 +5420,7 @@ def test_validate_score_centering_cfg(monkeypatch):
                     "repetition_penalty": 1.0,
                 },
             },
-            "session_server": {"enable": False},
+            "session_server": {"enable": True, "topk_log_probs": 8},
         }
         cfg = OmegaConf.create(base)
         for key, value in overrides.items():
@@ -5439,21 +5439,52 @@ def test_validate_score_centering_cfg(monkeypatch):
     assert validate_score_centering_cfg(cfg_disabled) is not None
     cfg_mod._validate_loss_agg_cfg(cfg_disabled.algorithm, task_type="reasoning")
 
-    # Semantically valid score_centering configs pass all earlier checks and fail fast
-    # on the unwired rollout producer guard regardless of session_server.enable.
+    # Valid score_centering configs pass when session_server collects top-K logprobs.
     for valid_overrides in (
         {},
         {"algorithm.loss_type": "REINFORCE"},
-        {"session_server.enable": True},
+        {"session_server.topk_log_probs": "16"},
         {
             "algorithm.sampling_params.top_p": None,
             "algorithm.sampling_params.top_k": None,
             "algorithm.sampling_params.min_p": None,
             "algorithm.sampling_params.repetition_penalty": None,
         },
+        {
+            "algorithm.sampling_params.temperature": 0.7,
+            "rollout.sampling_params": {
+                "temperature": 0.7,
+                "do_sample": True,
+                "top_p": 1.0,
+                "top_k": -1,
+                "repetition_penalty": 1.0,
+            },
+        },
     ):
-        with pytest.raises(ValueError, match="no rollout worker"):
-            validate_score_centering_cfg(_make_cfg(**valid_overrides))
+        assert validate_score_centering_cfg(_make_cfg(**valid_overrides)) is not None
+
+    # Eval-only configs consistently skip score-centering training validation.
+    for eval_overrides in (
+        {"runner.task_type": "embodied_eval"},
+        {"runner.task_type": "reasoning_eval"},
+        {"runner.task_type": "embodied", "runner.only_eval": True},
+    ):
+        assert validate_score_centering_cfg(_make_cfg(**eval_overrides)) is not None
+
+    with pytest.raises(ValueError, match="session_server.enable=True"):
+        validate_score_centering_cfg(_make_cfg(**{"session_server.enable": False}))
+
+    for bad_topk, err_pat in (
+        (0, "topk_log_probs > 0"),
+        (-4, "topk_log_probs > 0"),
+        (None, "topk_log_probs > 0"),
+        (True, "must be an integer"),
+        (1.5, "must be an integer"),
+    ):
+        with pytest.raises(ValueError, match=err_pat):
+            validate_score_centering_cfg(
+                _make_cfg(**{"session_server.topk_log_probs": bad_topk})
+            )
 
     with pytest.raises(ValueError, match="algorithm.loss_type='reinforce'"):
         validate_score_centering_cfg(_make_cfg(**{"algorithm.loss_type": "actor"}))
@@ -5463,8 +5494,9 @@ def test_validate_score_centering_cfg(monkeypatch):
             _make_cfg(**{"algorithm.importance_sampling_fix": True})
         )
 
-    with pytest.raises(ValueError, match="embodied"):
-        validate_score_centering_cfg(_make_cfg(**{"runner.task_type": "embodied"}))
+    for bad_task in ("embodied", "sft", "offline", "coding_online_rl"):
+        with pytest.raises(ValueError, match=bad_task):
+            validate_score_centering_cfg(_make_cfg(**{"runner.task_type": bad_task}))
 
     with pytest.raises(ValueError, match="training_backend='fsdp'"):
         validate_score_centering_cfg(
@@ -5506,6 +5538,36 @@ def test_validate_score_centering_cfg(monkeypatch):
     ):
         with pytest.raises(ValueError, match="full-support"):
             validate_score_centering_cfg(_make_cfg(**{key: bad_val}))
+
+    # rollout.sampling_params takes precedence over algorithm.sampling_params.
+    for bad_rollout_sp, err_pat in (
+        ({"temperature": 0.0}, "temperature"),
+        ({"do_sample": False}, "do_sample=True"),
+        ({"top_p": 0.5}, "top_p=1.0"),
+        ({"top_k": 10}, "top_k=-1"),
+        ({"temperature": 0.7}, "temperature to match"),
+    ):
+        with pytest.raises(ValueError, match=err_pat):
+            validate_score_centering_cfg(
+                _make_cfg(**{"rollout.sampling_params": bad_rollout_sp})
+            )
+
+    # validate_cfg runs validate_score_centering_cfg fail-fast before Cluster/AutoConfig
+    # so importance_sampling_fix mutual exclusion and non-reasoning task rejection are reachable.
+    with monkeypatch.context() as mp:
+
+        def _forbid_cluster(*a, **kw):
+            raise AssertionError("Cluster must not run before score_centering check")
+
+        mp.setattr(cfg_mod, "Cluster", _forbid_cluster)
+        for early_overrides, err_pat in (
+            ({"algorithm.importance_sampling_fix": True}, "importance_sampling_fix"),
+            ({"runner.task_type": "sft"}, "runner.task_type='reasoning'"),
+        ):
+            early_cfg = _make_cfg(**early_overrides)
+            OmegaConf.update(early_cfg, "cluster", {}, merge=True)
+            with pytest.raises(ValueError, match=err_pat):
+                cfg_mod.validate_cfg(early_cfg)
 
     # validate_reasoning_cfg allows logprob-free REINFORCE only for MAFSDPActor
     # (fsdp + is_dynamic_rollout_batch=True), rejecting other actors.

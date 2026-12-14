@@ -7163,6 +7163,7 @@ def test_selective_gradient_checkpointing_ratios_and_safety():
 def test_ma_fsdp_actor_reinforce_score_centering_and_valid_token_scale(monkeypatch):
     import math
     from unittest.mock import MagicMock
+
     from rlinf.algorithms.registry import get_loss_agg_func
     from rlinf.data.schema.reasoning_results import DynamicRolloutResult
     from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager

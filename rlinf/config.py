@@ -3429,6 +3429,11 @@ def _validate_embodied_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -
             "Embodied SGLang training requires session_server.http_max_retries=0, "
             f"found {cfg.session_server.http_max_retries!r}."
         )
+    if cfg.session_server.topk_log_probs > 0:
+        raise ValueError(
+            "session_server.topk_log_probs is only supported for agentic "
+            f"session server tasks, found {cfg.session_server.topk_log_probs!r}."
+        )
     with open_dict(cfg):
         if cfg.rollout.get("router", None) is None:
             cfg.rollout.router = {}
@@ -3802,6 +3807,9 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             if task_settings.get("generate_timeout_s", None) is None:
                 task_settings.generate_timeout_s = session_cfg.generate_timeout_s
         session_cfg.verify_assembly = bool(session_cfg.get("verify_assembly", False))
+        session_cfg.topk_log_probs = _coerce_cfg_int(
+            session_cfg, "topk_log_probs", 0, path="session_server"
+        )
         # Checked before the conversion: dict() of anything else raises a
         # TypeError naming the call, not the config key.
         chat_template_kwargs = session_cfg.get("chat_template_kwargs", None)
@@ -3833,6 +3841,11 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         raise ValueError(
             "session_server.payload_shards must be >= 1, "
             f"found {cfg.session_server.payload_shards!r}."
+        )
+    if cfg.session_server.topk_log_probs < 0:
+        raise ValueError(
+            "session_server.topk_log_probs must be >= 0, "
+            f"found {cfg.session_server.topk_log_probs!r}."
         )
     if cfg.session_server.http_max_retries < 0:
         raise ValueError(
@@ -3944,6 +3957,19 @@ def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
     if not bool(OmegaConf.select(cfg, "algorithm.score_centering", default=False)):
         return cfg
 
+    task_type = OmegaConf.select(cfg, "runner.task_type", default=None)
+    if bool(OmegaConf.select(cfg, "runner.only_eval", default=False)) or task_type in (
+        "embodied_eval",
+        "reasoning_eval",
+    ):
+        return cfg
+
+    if task_type is not None and task_type != "reasoning":
+        raise ValueError(
+            "algorithm.score_centering=True is only supported for "
+            f"runner.task_type='reasoning', found {task_type!r}."
+        )
+
     backend = OmegaConf.select(cfg, "actor.training_backend", default=None)
     is_dynamic = OmegaConf.select(
         cfg, "agentloop.is_dynamic_rollout_batch", default=None
@@ -3960,12 +3986,6 @@ def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
             "algorithm.score_centering=True cannot be combined with "
             "algorithm.importance_sampling_fix=True."
         )
-    task_type = OmegaConf.select(cfg, "runner.task_type", default=None)
-    if task_type == "embodied":
-        raise ValueError(
-            "algorithm.score_centering=True is not supported for "
-            "runner.task_type='embodied'."
-        )
     if backend is not None and backend != "fsdp":
         raise ValueError(
             "algorithm.score_centering=True requires "
@@ -3980,8 +4000,16 @@ def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
             "agentloop.is_dynamic_rollout_batch=True (MAFSDPActor)."
         )
 
+    # Match SGLangWorker.get_default_sampling_params() precedence: rollout
+    # overrides algorithm when present.
+    rollout_sampling_cfg = OmegaConf.select(
+        cfg, "rollout.sampling_params", default=None
+    )
+    algo_sampling_cfg = OmegaConf.select(cfg, "algorithm.sampling_params", default=None)
     sampling_cfg = (
-        OmegaConf.select(cfg, "algorithm.sampling_params", default=None) or {}
+        rollout_sampling_cfg
+        if rollout_sampling_cfg is not None
+        else (algo_sampling_cfg if algo_sampling_cfg is not None else {})
     )
     raw_temp = sampling_cfg.get("temperature", 1.0)
     if (
@@ -3994,6 +4022,21 @@ def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
             "algorithm.score_centering=True requires stochastic full-support "
             f"sampling (temperature > 0), found temperature={raw_temp!r}."
         )
+    if rollout_sampling_cfg is not None and algo_sampling_cfg is not None:
+        algo_temp = algo_sampling_cfg.get("temperature", None)
+        if algo_temp is not None and (
+            isinstance(algo_temp, bool)
+            or not isinstance(algo_temp, (int, float))
+            or not math.isfinite(float(algo_temp))
+            or float(algo_temp) <= 0.0
+            or float(algo_temp) != float(raw_temp)
+        ):
+            raise ValueError(
+                "algorithm.score_centering=True requires "
+                "rollout.sampling_params.temperature to match "
+                "algorithm.sampling_params.temperature, found "
+                f"rollout={raw_temp!r}, algorithm={algo_temp!r}."
+            )
     do_sample = sampling_cfg.get("do_sample", True)
     if do_sample is False:
         raise ValueError(
@@ -4048,11 +4091,23 @@ def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
             "sampling (repetition_penalty=1.0 or null), "
             f"found repetition_penalty={raw_rep_pen!r}."
         )
-    raise ValueError(
-        "algorithm.score_centering=True is not yet wired end-to-end: no "
-        "rollout worker or session_server currently populates "
-        "rollout_topk_ids / rollout_topk_logprobs."
+    if not bool(OmegaConf.select(cfg, "session_server.enable", default=False)):
+        raise ValueError(
+            "algorithm.score_centering=True requires session_server.enable=True "
+            "with session_server.topk_log_probs > 0: no rollout worker without "
+            "session_server currently populates rollout_topk_ids / "
+            "rollout_topk_logprobs."
+        )
+    session_cfg = OmegaConf.select(cfg, "session_server", default=None)
+    topk_log_probs = _coerce_cfg_int(
+        session_cfg, "topk_log_probs", 0, path="session_server"
     )
+    if topk_log_probs <= 0:
+        raise ValueError(
+            "algorithm.score_centering=True requires "
+            f"session_server.topk_log_probs > 0, found {topk_log_probs!r}."
+        )
+    return cfg
 
 
 def validate_reasoning_eval_cfg(cfg: DictConfig) -> DictConfig:
@@ -4372,15 +4427,17 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
                 "trace/trace_events.jsonl",
             )
 
+    assert cfg.runner.task_type in SUPPORTED_TASK_TYPE, (
+        f"task_type must be one of {SUPPORTED_TASK_TYPE}"
+    )
+    cfg = validate_score_centering_cfg(cfg)
+
     # Init cluster
     Cluster(
         cluster_cfg=cfg.cluster,
         distributed_log_dir=cfg.runner.per_worker_log_path,
     )
 
-    assert cfg.runner.task_type in SUPPORTED_TASK_TYPE, (
-        f"task_type must be one of {SUPPORTED_TASK_TYPE}"
-    )
     _validate_lm_head_chunk_size(cfg)
     actor_hf_config = None
     if OmegaConf.select(
@@ -4491,7 +4548,6 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
     cfg = validate_async_agent_cfg(cfg)
     if cfg.runner.task_type != "embodied":
         cfg = validate_session_server_cfg(cfg)
-    cfg = validate_score_centering_cfg(cfg)
     return cfg
 
 

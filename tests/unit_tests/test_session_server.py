@@ -6556,3 +6556,354 @@ def test_embodied_entry_direct_sharding_uses_all_backends_on_uneven_batch():
     assert actions.squeeze(-1).tolist() == [0.0, 1.0, 2.0, 3.0, 4.0]
     assert [len(c.batches[0]) for c in clients] == [2, 1, 1, 1]
     assert recorded_counts == [4]
+
+
+def test_session_server_topk_logprobs_extraction_and_config():
+    from rlinf.workers.rollout.session_server.payload import (
+        PayloadPart,
+        _estimate_part_bytes,
+        extract_topk_logprobs,
+    )
+
+    # Tuple and dict SGLang formats both parse cleanly and slice to topk.
+    meta_tuple = {
+        "output_token_logprobs": [(-0.2, 7, "a"), (-0.5, 9, "b")],
+        "output_top_logprobs": [
+            [(-0.2, 7, "a"), (-1.4, 2, "c"), (-2.5, 3, "d")],
+            [(-0.5, 9, "b"), (-1.1, 4, "e"), (-2.9, 5, "f")],
+        ],
+    }
+    lps, tids, tlps = extract_topk_logprobs(meta_tuple, [7, 9], topk=2)
+    assert lps == pytest.approx([-0.2, -0.5])
+    assert tids == [[7, 2], [9, 4]]
+    assert tlps == [pytest.approx([-0.2, -1.4]), pytest.approx([-0.5, -1.1])]
+
+    meta_dict = {
+        "output_token_logprobs": [{"logprob": -0.3}],
+        "output_top_logprobs": [
+            [{"logprob": -0.3, "token_id": 11}, {"logprob": -1.7, "token_id": 12}]
+        ],
+    }
+    lps_d, tids_d, tlps_d = extract_topk_logprobs(meta_dict, [11], topk=2)
+    assert lps_d == pytest.approx([-0.3])
+    assert tids_d == [[11, 12]]
+    assert tlps_d == [pytest.approx([-0.3, -1.7])]
+
+    # topk <= 0 disables top-K extraction; empty output returns empty lists.
+    assert extract_topk_logprobs(meta_tuple, [7, 9], topk=0) == (
+        pytest.approx([-0.2, -0.5]),
+        None,
+        None,
+    )
+    assert extract_topk_logprobs({}, [], topk=2) == (None, [], [])
+
+    # Missing, short, or malformed entries raise ValueError.
+    with pytest.raises(ValueError, match="output_top_logprobs"):
+        extract_topk_logprobs({}, [7], topk=2)
+    with pytest.raises(ValueError, match="expected 2"):
+        extract_topk_logprobs({"output_top_logprobs": [[(-0.2, 7)]]}, [7], topk=2)
+    with pytest.raises(ValueError, match="Malformed"):
+        extract_topk_logprobs(
+            {"output_top_logprobs": [[(None, 7), (-1.0, 2)]]}, [7], topk=2
+        )
+
+    # Byte accounting includes topk_ids and topk_logprobs.
+    base_part = PayloadPart(
+        group_id=0,
+        traj_index=0,
+        turn_index=0,
+        input_ids=[1, 2],
+        output_ids=[7, 9],
+        logprobs=None,
+        version_start=0,
+        weight_version=0,
+        finish_reason={"type": "stop"},
+    )
+    topk_part = PayloadPart(
+        group_id=0,
+        traj_index=0,
+        turn_index=0,
+        input_ids=[1, 2],
+        output_ids=[7, 9],
+        logprobs=None,
+        version_start=0,
+        weight_version=0,
+        finish_reason={"type": "stop"},
+        topk_ids=tids,
+        topk_logprobs=tlps,
+    )
+    assert _estimate_part_bytes(topk_part) == _estimate_part_bytes(base_part) + 64
+
+    # validate_session_server_cfg defaults, coerces, and rejects invalid topk_log_probs.
+    embodied_cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "embodied"},
+            "rollout": {
+                "rollout_backend": "sglang",
+                "sglang": {"backend_type": "server", "serving_mode": "embodied"},
+                "router": {"enable": False},
+            },
+            "session_server": {"enable": True, "transport": "channel"},
+        }
+    )
+    validated = validate_session_server_cfg(OmegaConf.create(embodied_cfg))
+    assert validated.session_server.topk_log_probs == 0
+
+    neg_cfg = OmegaConf.create(embodied_cfg)
+    neg_cfg.session_server.topk_log_probs = -1
+    with pytest.raises(ValueError, match="topk_log_probs must be >= 0"):
+        validate_session_server_cfg(neg_cfg)
+
+    bool_cfg = OmegaConf.create(embodied_cfg)
+    bool_cfg.session_server.topk_log_probs = True
+    with pytest.raises(ValueError, match="must be an integer"):
+        validate_session_server_cfg(bool_cfg)
+
+    embodied_topk_cfg = OmegaConf.create(embodied_cfg)
+    embodied_topk_cfg.session_server.topk_log_probs = 4
+    with pytest.raises(ValueError, match="only supported for agentic"):
+        validate_session_server_cfg(embodied_topk_cfg)
+
+
+def test_agentic_entry_topk_logprobs_end_to_end_to_score_centering():
+    from rlinf.algorithms.losses import compute_reinforce_score_centering_loss
+    from rlinf.algorithms.score_centering import (
+        build_score_centering_kwargs,
+        gather_train_head_logprobs,
+    )
+    from rlinf.workers.rollout.session_server.assembly import receive_rollout_result
+    from rlinf.workers.rollout.session_server.payload import (
+        PayloadCollector,
+        PayloadPart,
+        PayloadWriter,
+        payload_locator_for,
+    )
+
+    class _FakeWork:
+        async def async_wait(self):
+            return None
+
+    class _MemPayloadChannel:
+        def __init__(self, name: str):
+            self.name = name
+            self._collector = PayloadCollector()
+            self._emitted: dict[Any, Any] = {}
+
+        def put(self, item, weight=0, key=DEFAULT_KEY, async_op=False):
+            del weight, async_op
+            for out_key, payload in self._collector.collect(item, key):
+                self._emitted[out_key] = payload
+            return _FakeWork()
+
+        def get(self, key=DEFAULT_KEY):
+            return self._emitted[key]
+
+        def remove_key(self, key=DEFAULT_KEY, async_op=False):
+            del async_op
+            self._emitted.pop(key, None)
+            return _FakeWork()
+
+    class _MemMetaChannel:
+        def __init__(self):
+            self.items: list[Any] = []
+
+        def put(self, item, async_op=False):
+            del async_op
+            self.items.append(item)
+            return _FakeWork()
+
+    class _FakeBackend:
+        def __init__(self):
+            self.requests: list[dict] = []
+
+        async def async_post(self, path, body, headers=None, timeout_s=None):
+            del path, headers, timeout_s
+            self.requests.append(dict(body))
+            return {
+                "text": "abc",
+                "output_ids": [5, 6, 7],
+                "meta_info": {
+                    "finish_reason": {"type": "stop"},
+                    "weight_version": 2,
+                    "output_token_logprobs": [(-0.2, 5), (-0.4, 6), (-0.3, 7)],
+                    "output_top_logprobs": [
+                        [(-0.2, 5), (-1.6, 1), (-2.4, 2)],
+                        [(-0.4, 6), (-1.2, 3), (-2.1, 4)],
+                        [(-0.3, 7), (-1.5, 2), (-2.5, 1)],
+                    ],
+                },
+            }
+
+    async def _run(return_logprobs: bool, kept_turn0: int):
+        cfg = OmegaConf.create(
+            {
+                "runner": {"seq_length": 64},
+                "algorithm": {
+                    "group_size": 1,
+                    "recompute_logprobs": False,
+                    "score_centering": True,
+                },
+                "rollout": {
+                    "return_logprobs": return_logprobs,
+                    "router": {"max_idle_secs": 60.0},
+                },
+                "session_server": {
+                    "enable": True,
+                    "topk_log_probs": 3,
+                    "per_task": {},
+                    "verify_assembly": False,
+                    "chat_template_kwargs": {},
+                },
+            }
+        )
+        backend = _FakeBackend()
+        payload_ch = _MemPayloadChannel("payload_0")
+        meta_ch = _MemMetaChannel()
+        metrics: dict[str, int | float] = {}
+        entry = AgenticEntry(
+            cfg,
+            rank=0,
+            select_backend_client=lambda _rk: backend,
+            get_min_loaded_version=lambda: 1,
+            record_forward=lambda _elapsed, _n: None,
+            fail_serving=lambda reason, exc: (_ for _ in ()).throw(
+                AssertionError(f"unexpected serving failure: {reason}: {exc}")
+            ),
+            metrics=metrics,
+            sampling_params={"temperature": 1.0, "top_p": 1.0, "top_k": -1},
+        )
+        writer = PayloadWriter(
+            payload_channels=[payload_ch],
+            max_pending_bytes=1024 * 1024,
+            put_timeout_s=30.0,
+            on_write_failure=entry.note_write_failure,
+            on_peer_failure=lambda exc: (_ for _ in ()).throw(exc),
+        )
+        entry.bind_runtime(agent_output_channel=meta_ch, payload_writer=writer)
+
+        created = await entry.create_session(
+            {"group_id": 7, "traj_index": 0, "group_size": 1, "task_name": "demo"}
+        )
+        assert created.status_code == 200
+        sid = created.content["session_id"]
+
+        gen = await entry.generate(sid, {"input_ids": [1, 2, 3]})
+        assert gen.status_code == 200
+        # SGLang always receives return_logprob=True + top_logprobs_num=3 for top-K.
+        assert backend.requests[0]["return_logprob"] is True
+        assert backend.requests[0]["top_logprobs_num"] == 3
+
+        closed = await entry.close_session(
+            sid, {"kept_lens": {"0": kept_turn0}, "is_end": {"0": True}}
+        )
+        assert closed.status_code == 200
+        rewarded = await entry.reward(sid, {"reward": 1.0})
+        assert rewarded.status_code == 200
+        assert rewarded.content["group_complete"] is True
+        assert len(meta_ch.items) == 1
+        meta = meta_ch.items[0]
+
+        class _SingleDeliveryChannel:
+            def get(self):
+                return GroupDelivery(
+                    group_id=meta.group_id,
+                    task_name=meta.task_name,
+                    payload_ref=meta.payload_ref,
+                )
+
+        assert meta.payload_ref.locator == payload_locator_for(payload_ch)
+        result = receive_rollout_result(_SingleDeliveryChannel(), [payload_ch], cfg)
+        return result
+
+    # 1. Logprob-free REINFORCE with truncation (kept=2 < 3 generated tokens)
+    #    leaves rollout_logprobs=None while populating sliced rollout_topk_* and
+    #    feeding cleanly into gather_train_head_logprobs -> score centering loss.
+    res_no_lp = asyncio.run(_run(return_logprobs=False, kept_turn0=2))
+    assert res_no_lp.rollout_logprobs is None
+    assert res_no_lp.response_lengths == [2]
+    assert res_no_lp.rollout_topk_ids == [[[5, 1, 2], [6, 3, 4]]]
+    assert res_no_lp.rollout_topk_logprobs == [
+        [pytest.approx([-0.2, -1.6, -2.4]), pytest.approx([-0.4, -1.2, -2.1])]
+    ]
+
+    actor_batch = res_no_lp.to_actor_batch()
+    vocab = 16
+    logits = torch.randn(1, 5, vocab, requires_grad=True)
+    train_heads = gather_train_head_logprobs(
+        logits,
+        actor_batch["response_mask"],
+        actor_batch["rollout_topk_ids"],
+        lengths=[5],
+        packed=False,
+    )
+    next_lps = (
+        torch.log_softmax(logits[0, :-1], dim=-1)
+        .gather(-1, actor_batch["input_ids"][0][1:].unsqueeze(-1))
+        .squeeze(-1)
+    )
+    token_lps = torch.cat([torch.zeros(1, dtype=torch.float32), next_lps]).unsqueeze(0)
+    loss_mask = actor_batch["response_mask"][0].unsqueeze(0)
+    sc_kwargs = build_score_centering_kwargs(
+        token_lps,
+        loss_mask,
+        train_heads,
+        actor_batch["rollout_topk_logprobs"],
+        device=logits.device,
+    )
+    loss, metrics = compute_reinforce_score_centering_loss(
+        logprobs=token_lps,
+        advantages=torch.ones_like(token_lps),
+        loss_mask=loss_mask,
+        **sc_kwargs,
+    )
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert logits.grad is not None and torch.isfinite(logits.grad).all()
+    assert torch.isfinite(metrics["actor/sc_correction"])
+
+    # 2. With return_logprobs=True and kept=0, both rollout_logprobs and topk
+    #    produce valid empty rows that materialize to (0, 0) without crashing.
+    res_zero = asyncio.run(_run(return_logprobs=True, kept_turn0=0))
+    assert res_zero.rollout_logprobs == [[]]
+    assert res_zero.rollout_topk_ids == [[]]
+    assert res_zero.rollout_topk_logprobs == [[]]
+
+    # 3. expect_topk=True rejects payloads missing top-K fields.
+    missing_payload = GroupPayload(
+        group_id=9,
+        parts=[
+            PayloadPart(
+                group_id=9,
+                traj_index=0,
+                turn_index=0,
+                input_ids=[1, 2],
+                output_ids=[3, 4],
+                logprobs=None,
+                version_start=0,
+                weight_version=0,
+                finish_reason={"type": "stop"},
+            ),
+            PayloadPart(
+                group_id=9,
+                traj_index=0,
+                turn_index=1,
+                input_ids=[],
+                output_ids=[],
+                logprobs=None,
+                version_start=0,
+                weight_version=0,
+                finish_reason={},
+                last=True,
+                rewards=[1.0],
+                verdicts={
+                    0: {
+                        "kept_lens": {0: 2},
+                        "continues_prev": {0: False},
+                        "is_end": {0: True},
+                    }
+                },
+            ),
+        ],
+    )
+    with pytest.raises(AssertionError, match="missing topk_ids"):
+        assemble_group_payload(missing_payload, return_logprobs=False, expect_topk=True)
