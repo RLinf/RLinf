@@ -183,11 +183,19 @@ class SO101StartEndWrapper(KeyboardStartEndWrapper):
     def _abort_allowed(self) -> bool:
         return time.monotonic() - self._recording_since >= self.ABORT_LOCKOUT_S
 
+    def _record_hold(self, info: dict[str, Any], action: ActType) -> None:
+        """Store the executed hold in the offline demonstration."""
+        info["intervene_action"] = action
+        info["intervene_flag"] = np.ones(1, dtype=bool)
+
+    def _begin_action_step(self) -> list[str]:
+        return list(self.presses())
+
     def step(
         self, action: ActType
     ) -> tuple[ObsType, SupportsFloat, bool, bool, dict[str, Any]]:
         """Handle SO-101 handover before the wrapped environment steps."""
-        pressed = list(self.presses())
+        pressed = self._begin_action_step()
         started = "a" in pressed and not self._recording
         aborted = "a" in pressed and self._recording and self._abort_allowed()
         if started:
@@ -217,16 +225,11 @@ class SO101StartEndWrapper(KeyboardStartEndWrapper):
         # reach task's joint-distance reward.
         reward = 0.0
         idle_hold_action = info.pop("so101_idle_hold_action", None)
-        if not success:
-            if self._recording and idle_hold_action is not None:
-                info["intervene_action"] = idle_hold_action
-                info["intervene_flag"] = np.ones(1, dtype=bool)
-            if hold:
-                # This wrapper bypasses TeleopIntervention for explicit holds.
-                # Keep the executed hold action visible to the collector
-                # instead of leaving the caller's usually-zero policy action.
-                info["intervene_action"] = action
-                info["intervene_flag"] = np.ones(1, dtype=bool)
+        if hold:
+            self._record_hold(info, action)
+        elif self._recording and idle_hold_action is not None:
+            info["intervene_action"] = idle_hold_action
+            info["intervene_flag"] = np.ones(1, dtype=bool)
         terminated = aborted
         truncated = False
         record_reset = False
@@ -273,9 +276,7 @@ class SO101StartEndWrapper(KeyboardStartEndWrapper):
             self._recording_since = -math.inf
             self._last_segment_ts = -math.inf
 
-        # The success transition only closes the episode after the safety hold;
-        # keep that hold out of the recorded action sequence.
-        info["pre_record"] = not self._recording
+        info["pre_record"] = not self._recording and event != "end_success"
         info["episode_discarded"] = bool(event == "abort")
         info["record_reset"] = record_reset
         info["keyboard_phase"] = (
@@ -345,8 +346,21 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
     def presses(self) -> Iterator[str]:
         """Queue Space for the next action step and pass episode keys through."""
         self._poll_control_keys()
+        yield from self._take_deferred_keys()
+
+    def _take_deferred_keys(self) -> list[str]:
         pending, self._deferred_keys = self._deferred_keys, []
-        yield from pending
+        return pending
+
+    def _begin_action_step(self) -> list[str]:
+        self._poll_control_keys()
+        self._apply_pending_space()
+        # Alignment may have queued an episode-ending key for this same step.
+        return self._take_deferred_keys()
+
+    def _record_hold(self, info: dict[str, Any], action: ActType) -> None:
+        """A safety hold is executed by the follower without operator input."""
+        info["executed_action"] = action
 
     def _poll_control_keys(self, *, accept_space: bool = True) -> None:
         """Preserve episode keys and toggle once per Space key-down event."""
@@ -407,7 +421,6 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
         """Report handback holds as executed actions until the next policy chunk."""
         if hold:
             return super()._step_with_hold(action, hold=True)
-        self._apply_pending_space()
         if not self._hold_action_chunk:
             return self.env.step(action)
 
@@ -444,6 +457,8 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
             info["intervene_flag"] = np.ones(1, dtype=bool)
 
         if info["keyboard_event"] in {"abort", "end_success"}:
+            # Close the online episode at the last action before the safety hold.
+            info["pre_record"] = True
             self._pending_space = False
             self._hold_action_chunk = False
         return obs, reward, terminated, truncated, info

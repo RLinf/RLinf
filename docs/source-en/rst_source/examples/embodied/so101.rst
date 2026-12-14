@@ -303,7 +303,7 @@ Setup and Run
 
          Key archive and recovery knobs:
 
-         * ``algorithm.dagger.online_lerobot.data_path`` defaults to ``${runner.logger.log_path}/online_lerobot``. A new directory starts empty; reusing one restores valid shards and stops startup on incomplete or incompatible shards.
+         * ``algorithm.dagger.online_lerobot.data_path`` defaults to ``${runner.logger.log_path}/online_lerobot``. A new directory starts empty. When you reuse a directory, the actor restores valid shards and logs the paths it skips. New archives use fresh IDs so interrupted writes stay on disk.
          * ``algorithm.dagger.online_lerobot.min_frames`` defaults to ``1`` so you can verify the first update with one eligible window; raise it to collect more corrections before updates start.
          * ``env.train.override_cfg.camera_reopen_attempts`` sets the per-step camera read and reopen budget before a step fails.
 

@@ -1744,6 +1744,9 @@ def test_so101_start_end_preserves_abort_lockout_and_episode_accounting(monkeypa
         def reset(self, seed=None, options=None):
             return {}, {}
 
+        def get_hold_action(self, action):
+            return np.full_like(action, -1.0)
+
         def step(self, action):
             self.actions.append(action)
             return {}, 0.25, False, False, {}
@@ -1779,7 +1782,9 @@ def test_so101_start_end_preserves_abort_lockout_and_episode_accounting(monkeypa
     assert info["success"] is True
     assert terminated
     assert reward == 1.0
-    assert info["pre_record"] is True
+    assert info["pre_record"] is False
+    np.testing.assert_array_equal(info["intervene_action"], [-1.0])
+    assert info["intervene_flag"].item()
 
 
 def test_so101_hold_bypasses_inner_teleop_intervention(monkeypatch):
@@ -2180,6 +2185,16 @@ def test_so101_hg_dagger_handback_at_chunk_boundary(
     np.testing.assert_array_equal(inner.actions[-1], [4.0])
 
 
+def test_so101_autonomous_episode_has_no_interventions(so101_hg_dagger):
+    wrapper, inner, _ = so101_hg_dagger
+    for keys in ([], ["a"], [], ["c"]):
+        wrapper.listener.batches = [keys]
+        _, _, done, _, info = wrapper.step(np.array([3.0]))
+        assert "intervene_action" not in info and "intervene_flag" not in info
+    assert done and info["success"]
+    assert info["executed_action"] == inner.actions[-1]
+
+
 def test_so101_hg_dagger_starts_only_after_physical_reset(manual_so101_hg_dagger):
     wrapper, inner, _ = manual_so101_hg_dagger
 
@@ -2236,10 +2251,12 @@ def test_so101_hg_dagger_cancels_takeover_after_inference_was_skipped(
     np.testing.assert_array_equal(inner.actions[-1], [3.0])
 
 
+@pytest.mark.parametrize("at_boundary", [False, True])
 @pytest.mark.parametrize("key", ["a", "c", None])
 def test_so101_hg_dagger_discards_only_space_pressed_during_alignment(
     policy_so101_hg_dagger,
     key,
+    at_boundary,
 ):
     wrapper, inner, leader = policy_so101_hg_dagger
     wrapper.ABORT_LOCKOUT_S = 0
@@ -2250,14 +2267,18 @@ def test_so101_hg_dagger_discards_only_space_pressed_during_alignment(
         )
     leader.align_to_follower = lambda context: wrapper.listener.batches.append(pressed)
     wrapper.listener.batches = [["Key.space"]]
-    assert wrapper.smooth_intervention_active()
-    wrapper.on_action_chunk_begin()
+    if at_boundary:
+        assert wrapper.smooth_intervention_active()
+        wrapper.on_action_chunk_begin()
+    calls_before = len(inner.actions)
     _, _, done, _, info = wrapper.step(np.array([99.0]))
     if key is None:
         assert not done and leader.mode == "manual"
         np.testing.assert_array_equal(inner.actions[-1], [7.0])
     else:
         assert done and leader.mode == "policy"
+        assert info["pre_record"] and "intervene_action" not in info
+        assert len(inner.actions) == calls_before + 1
         assert info["keyboard_event"] == {"a": "abort", "c": "end_success"}[key]
         np.testing.assert_array_equal(inner.actions[-1], [-1.0])
 

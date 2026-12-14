@@ -381,16 +381,25 @@ class CollectEpisode(gym.Wrapper):
         )
         chunk_end = None
         record_term, record_trunc = terminations, truncations
+        if mask is not None and (
+            mask.ndim != 2
+            or mask.shape[0] != self.num_envs
+            or mask.shape[1] < len(observations)
+        ):
+            raise ValueError(
+                f"Expected a [num_envs, chunk_size] valid_action_mask for "
+                f"{self.num_envs} envs and {len(observations)} observations, got {mask.shape}"
+            )
         if mask is not None and mask.shape[1] == len(observations):
             # Done and reset data arrive at the chunk boundary, even for a shorter episode.
-            last_step = np.maximum(mask.sum(axis=1) - 1, 0)
+            last_step = mask.sum(axis=1) - 1
             ending = np.arange(len(observations)) == last_step[:, None]
-            record_term = ending & self._to_numpy(terminations).any(
-                axis=1, keepdims=True
-            )
-            record_trunc = ending & self._to_numpy(truncations).any(
-                axis=1, keepdims=True
-            )
+            record_term = ending & self._to_numpy(terminations).reshape(
+                self.num_envs, -1
+            ).any(axis=1, keepdims=True)
+            record_trunc = ending & self._to_numpy(truncations).reshape(
+                self.num_envs, -1
+            ).any(axis=1, keepdims=True)
             chunk_end = (observations[-1], end_info)
 
         def step_values(batch, index):
@@ -399,8 +408,8 @@ class CollectEpisode(gym.Wrapper):
         for step_idx, step_obs in enumerate(observations):
             step_term = step_values(record_term, step_idx)
             step_trunc = step_values(record_trunc, step_idx)
-            valid = mask[:, step_idx] if chunk_end is not None else None
-            if valid is not None and not (valid | step_term | step_trunc).any():
+            valid = mask[:, step_idx] if mask is not None else None
+            if valid is not None and not valid.any():
                 continue
             self._record_step(
                 step_values(chunk_actions, step_idx),
@@ -413,7 +422,7 @@ class CollectEpisode(gym.Wrapper):
                 chunk_end=chunk_end,
                 step_index=step_idx if chunk_end is not None else -1,
             )
-            self._maybe_flush(step_term, step_trunc)
+            self._maybe_flush(step_term, step_trunc, valid=valid)
 
         return obs_list, rewards, terminations, truncations, infos_list
 
@@ -542,6 +551,8 @@ class CollectEpisode(gym.Wrapper):
             isinstance(reset_info, dict) and "final_observation" in reset_info
         )
         for env_idx in range(self.num_envs):
+            if valid is not None and not valid[env_idx]:
+                continue
             env_done = self._scalar_flag(terminated, env_idx) or self._scalar_flag(
                 truncated, env_idx
             )
@@ -573,9 +584,6 @@ class CollectEpisode(gym.Wrapper):
                 if chunk_end is not None and env_done:
                     # Without auto-reset the chunk-end info still carries the outcome.
                     self._update_success(env_idx, self._slice_data(reset_info, env_idx))
-
-            if valid is not None and not valid[env_idx]:
-                continue
 
             record_reset = self._bool_from_env_info(env_info, "record_reset")
             pre_record = self._bool_from_env_info(env_info, "pre_record")
@@ -636,9 +644,11 @@ class CollectEpisode(gym.Wrapper):
             self._buffers[env_idx]["terminated"].append(False)
             self._buffers[env_idx]["truncated"].append(False)
 
-    def _maybe_flush(self, terminated, truncated) -> None:
+    def _maybe_flush(self, terminated, truncated, *, valid=None) -> None:
         """Save finished episodes and reset their buffers."""
         for env_idx in range(self.num_envs):
+            if valid is not None and not valid[env_idx]:
+                continue
             if self.streaming:
                 if self._scalar_flag(terminated, env_idx) or self._scalar_flag(
                     truncated, env_idx

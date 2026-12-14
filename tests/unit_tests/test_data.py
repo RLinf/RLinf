@@ -3300,6 +3300,43 @@ def test_collect_episode_exports_only_executed_steps(tmp_path, pre_record):
                 )
 
 
+@pytest.mark.parametrize(
+    "per_step_obs", [True, False], ids=["all-observations", "last-observation"]
+)
+def test_collector_ignores_done_for_an_env_with_no_executed_actions(
+    tmp_path, per_step_obs
+):
+    actions = np.ones((2, 2, 1))
+    valid = np.array([[False, False], [True, True]])
+    end_info = {
+        "valid_action_mask": valid,
+        "final_observation": actions[:, -1],
+        "final_info": {},
+    }
+    observations = [actions[:, 0], actions[:, 1]] if per_step_obs else [actions[:, 1]]
+    infos = [{}, end_info] if per_step_obs else [end_info]
+    env = SimpleNamespace(
+        chunk_step=lambda _: (
+            observations,
+            actions[:, :, 0],
+            ~valid,
+            np.zeros_like(valid),
+            infos,
+        ),
+    )
+    collector = CollectEpisode(env, str(tmp_path), num_envs=2)
+    try:
+        collector.chunk_step(actions)
+        assert collector._episode_ids == [0, 0]
+        assert collector._pending_obs[0] is None
+        assert [len(buf["actions"]) for buf in collector._buffers] == [
+            0,
+            len(observations),
+        ]
+    finally:
+        collector.close()
+
+
 def test_offline_lerobot_export_reuses_canonical_frame_conversion():
     collector = object.__new__(CollectEpisode)
     collector.num_envs = 1
@@ -3704,6 +3741,27 @@ def test_lerobot_v3_archive_metadata_can_resume(tmp_path):
     assert RollingLeRobotDataset.archived_shard_info(shard) is None
     pq.write_table(pa.table({**metadata, "length": [0, 2]}), meta_file)
     assert RollingLeRobotDataset.archived_shard_info(shard) is None
+
+
+def test_lerobot_resume_reserves_incomplete_shard_ids(tmp_path, caplog):
+    import logging
+
+    from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
+    from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPolicy
+
+    actor = object.__new__(EmbodiedDAGGERFSDPPolicy)
+    actor.cfg = OmegaConf.create(
+        {"algorithm": {"dagger": {"online_lerobot": {"data_path": str(tmp_path)}}}}
+    )
+    actor._rank = actor._next_lerobot_archive_id = 0
+    actor._stacklevel = 1
+    actor._logger = logging.getLogger(__name__)
+    actor.dataset = RollingLeRobotDataset(root_dir=tmp_path, in_memory_mode=True)
+    partial = tmp_path / "rank_0" / "id_5"
+    partial.mkdir(parents=True)
+    assert actor._discover_lerobot_resume_shards() == []
+    assert actor._next_lerobot_archive_id == 6
+    assert partial.is_dir() and str(partial) in caplog.text
 
 
 def test_lerobot_archive_error_stops_training(tmp_path):
