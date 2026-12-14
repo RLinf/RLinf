@@ -174,6 +174,7 @@ jobs:
               - 'tests/unit_tests/test_ckpt_convertor.py'
               - 'tests/unit_tests/test_session_server.py'
               - 'tests/unit_tests/test_agentic_tokenizer.py'
+              - 'tests/unit_tests/test_peer_whitelist.py'
               - 'tests/unit_tests/mock_sglang_server.py'
               - '.github/workflows/agent-e2e-tests.yml'
             sft_filter: &sft
@@ -184,18 +185,20 @@ jobs:
               - 'tests/e2e_tests/sft/**'
               - '.github/workflows/sft-e2e-tests.yml'
               - '.github/scripts/ascend_ci_workspace.sh'
+              - 'rlinf/models/embodiment/cosmos3/**'
+              - 'rlinf/models/embodiment/sglang_adapter.py'
               - 'rlinf/models/embodiment/dreamzero/**'
               - 'rlinf/models/embodiment/fastwam/**'
               - 'rlinf/models/embodiment/openwam/**'
               - 'requirements/embodied/models/openwam.txt'
               - 'tests/e2e_tests/evaluations/libero_spatial_openwam_eval.yaml'
               - 'evaluations/libero/*openwam*'
-              - 'tests/e2e_tests/evaluations/libero_spatial_fastwam_eval.yaml'
-              - 'evaluations/libero/*fastwam*'
-              - 'examples/embodiment/config/model/fastwam.yaml'
-              - 'rlinf/models/embodiment/cosmos3/**'
               - 'tests/e2e_tests/evaluations/libero_spatial_cosmos3_eval_sglang.yaml'
               - 'evaluations/libero/*cosmos3*'
+              - 'tests/e2e_tests/evaluations/libero_spatial_fastwam_eval.yaml'
+              - 'evaluations/libero/*fastwam*'
+              - 'examples/embodiment/config/model/cosmos3*.yaml'
+              - 'examples/embodiment/config/model/fastwam.yaml'
             offline_rl_filter: &offline_rl
               - *shared
               - 'rlinf/workers/sft/**'
@@ -221,12 +224,20 @@ jobs:
               - 'rlinf/models/embodiment/mlp_policy/**'
               - 'rlinf/models/embodiment/prefix_features.py'
               - 'toolkits/rlt/**'
+              - 'toolkits/cosmos3/convert_checkpoint.py'
+              - 'rlinf/models/embodiment/cosmos3/**'
+              - 'examples/embodiment/config/*cosmos3*.yaml'
+              - 'rlinf/models/embodiment/sglang_adapter.py'
+              - 'rlinf/models/embodiment/dreamzero/sglang_adapter.py'
               - 'rlinf/robotics/**'
               - 'rlinf/models/embodiment/openpi/**'
               # Unit tests import env modules directly (robot task envs, the
               # real-world compatibility suite, maniskill offload, delay
               # sampler), so env changes have to trigger this job.
               - 'rlinf/envs/**'
+              - 'rlinf/workers/actor/embodied_fsdp_actor_worker.py'
+              - 'rlinf/workers/actor/fsdp_nft_policy_worker.py'
+              - 'rlinf/workers/env/env_worker.py'
               # test_supermimic.py imports SuperMimic models, workers, runners,
               # toolkit prep, and configs directly.
               - 'rlinf/models/embodiment/base_policy.py'
