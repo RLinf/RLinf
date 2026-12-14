@@ -6,7 +6,7 @@ reinforcement-learning pipeline. Both **SGLang and vLLM** are supported;
 
 .. note::
 
-   RLinf is compatible with **SGLang 0.4.4 -> 0.5.13** (and **SGLang 0.5.19** for embodied ``--model sglang``) and **vLLM 0.8.5 ->
+   RLinf is compatible with **SGLang 0.4.4 -> 0.5.13** (and **SGLang 0.5.19** for embodied ``--engine sglang``) and **vLLM 0.8.5 ->
    0.23.x**. No manual patching is required - the framework detects the
    installed version and loads the matching shim automatically.
 
