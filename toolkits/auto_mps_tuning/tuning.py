@@ -272,7 +272,6 @@ def search_pair(
     mps_baseline: dict,
     min_percentage: int,
     max_trials: int,
-    sm_by_percentage: dict[int, int] | None = None,
     levels: list[int],
 ) -> dict:
     """Search over distinct measured SM levels with coarse 3-level and fine 1-level steps.
@@ -280,7 +279,6 @@ def search_pair(
     Inputs have already passed configuration and measurement validation.
     The supplied 100/100 baseline counts toward max_trials.
     """
-    del sm_by_percentage
     target = min(("rollout", "env"), key=mps_baseline["service_s"].get)
     baseline = {**mps_baseline, "caps": FULL_CAPS.copy()}
     cache = {100: baseline}
@@ -622,7 +620,6 @@ def tune_before_training(cfg, log_dir: Path, training_script: Path) -> dict | No
         mps_baseline=baseline,
         min_percentage=settings["min_percentage"],
         max_trials=settings["max_trials"],
-        sm_by_percentage=resources["sm_by_percentage"],
         levels=resources["quota_levels"],
     )
     validation_settings = {

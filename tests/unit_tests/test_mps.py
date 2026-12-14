@@ -466,7 +466,12 @@ def test_run_mps_dispatch_and_teardown(monkeypatch, outcome):
         run_mps(
             cfg=cfg,
             cluster=SimpleNamespace(
-                stop_distributed_log_collector=lambda: events.append("log")
+                stop_distributed_log_collector=lambda: (
+                    events.append("log"),
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    if outcome == "error"
+                    else None,
+                )
             ),
             runner_cls=runner_cls,
             runner_kwargs={
@@ -659,24 +664,54 @@ else:
         )
 
 
-@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
-def test_launch_config_signal_cleanup(config, fake_mps, tmp_path, sig):
-    """SIGINT and SIGTERM let formal training run SIGTERM cleanup and quit MPS."""
+@pytest.mark.parametrize(
+    ("sig", "pg"),
+    [(signal.SIGINT, False), (signal.SIGINT, True), (signal.SIGTERM, False)],
+)
+def test_launch_config_signal_cleanup(config, fake_mps, tmp_path, sig, pg):
+    """SIGINT, process-group SIGINT, and SIGTERM complete run_mps teardown and quit MPS."""
     config.mps.env_percentage, config.mps.rollout_percentage = 100, 80
-    cfg_path, state_file, ok_file, child = (
+    cfg_path, state_file, events_file, child = (
         tmp_path / "c.yaml",
         tmp_path / "s.json",
-        tmp_path / "ok",
+        tmp_path / "events.txt",
         tmp_path / "child.py",
     )
     OmegaConf.save(config, cfg_path)
+    repo_root = str(Path(__file__).resolve().parents[2])
     child.write_text(
-        f"import json, os, signal, sys, time; from pathlib import Path\n"
-        f"signal.signal(signal.SIGTERM, lambda *_: (Path({str(ok_file)!r}).write_text('1'), sys.exit(0)))\n"
-        f"Path({str(state_file)!r}).write_text(json.dumps({{'pid': os.getpid(), 'pipe': json.loads(os.environ['RLINF_MPS_SESSION'])['pipe_directory']}}))\n"
-        f"while True: time.sleep(0.05)\n"
+        f"import json, os, sys, time\n"
+        f"from pathlib import Path\n"
+        f"from types import SimpleNamespace\n"
+        f"sys.path.insert(0, {repo_root!r})\n"
+        f"from omegaconf import OmegaConf\n"
+        f"from toolkits.auto_mps_tuning.measurement import run_mps\n"
+        f"events = Path({str(events_file)!r})\n"
+        f"def log(tag, delay=0.0):\n"
+        f"    if delay: time.sleep(delay)\n"
+        f"    with events.open('a') as f: print(tag, file=f)\n"
+        f"sys.modules['ray'] = SimpleNamespace(is_initialized=lambda: True, shutdown=lambda: log('ray'))\n"
+        f"grp = SimpleNamespace(\n"
+        f"    verify_mps_client=lambda: SimpleNamespace(wait=lambda: None),\n"
+        f"    stop=lambda: SimpleNamespace(wait=lambda: log('aux', 0.15)),\n"
+        f")\n"
+        f"def runner_cls(**_kw):\n"
+        f"    def run():\n"
+        f"        tmp = Path({str(state_file)!r} + '.tmp')\n"
+        f"        tmp.write_text(json.dumps({{'pid': os.getpid(), 'pipe': json.loads(os.environ['RLINF_MPS_SESSION'])['pipe_directory']}}))\n"
+        f"        tmp.replace({str(state_file)!r})\n"
+        f"        while True: time.sleep(0.05)\n"
+        f"    return SimpleNamespace(init_workers=lambda: None, run=run)\n"
+        f"run_mps(\n"
+        f"    cfg=OmegaConf.create({{'mps': {{'enabled': False, 'managed': True}}}}),\n"
+        f"    cluster=SimpleNamespace(stop_distributed_log_collector=lambda: log('log', 0.15)),\n"
+        f"    runner_cls=runner_cls,\n"
+        f"    runner_kwargs={{'rollout': grp, 'env': grp}},\n"
+        f"    aux_groups=(grp,),\n"
+        f")\n"
     )
     code = (
+        f"import sys; sys.path.insert(0, {repo_root!r}); "
         f"from pathlib import Path; from omegaconf import OmegaConf; "
         f"from toolkits.auto_mps_tuning.tuning import launch_config; "
         f"raise SystemExit(launch_config(OmegaConf.load({str(cfg_path)!r}), Path({str(child)!r})))"
@@ -686,19 +721,21 @@ def test_launch_config_signal_cleanup(config, fake_mps, tmp_path, sig):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        start_new_session=True,
     )
     try:
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 30
         while not state_file.exists():
             assert launcher.poll() is None, launcher.stderr.read()
             assert time.monotonic() < deadline
             time.sleep(0.05)
         state = json.loads(state_file.read_text())
         pipes = Path(state["pipe"])
-        os.kill(launcher.pid, sig)
+        (os.killpg if pg else os.kill)(launcher.pid, sig)
         rc = launcher.wait(timeout=15)
         assert rc == 143 if sig == signal.SIGTERM else rc != 0
-        assert ok_file.exists() and not pipes.parent.exists()
+        assert events_file.read_text().splitlines() == ["aux", "log", "ray"]
+        assert not pipes.parent.exists()
         with pytest.raises(ProcessLookupError):
             os.kill(state["pid"], 0)
         recs = [
@@ -708,5 +745,8 @@ def test_launch_config_signal_cleanup(config, fake_mps, tmp_path, sig):
         assert any(c == ["quit"] and p == str(pipes) for p, *c in recs)
     finally:
         if launcher.poll() is None:
-            launcher.kill()
+            try:
+                os.killpg(launcher.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             launcher.wait()

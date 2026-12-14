@@ -79,24 +79,28 @@ def run_mps(
                 group.verify_mps_client().wait()
         runner.run()
     finally:
-        for group in aux_groups:
-            if group is not None:
-                try:
-                    group.stop().wait()
-                except Exception as error:
-                    get_logger().warning(
-                        f"Failed to stop auxiliary worker group during MPS teardown: {error}"
-                    )
-        try:
-            cluster.stop_distributed_log_collector()
-        except Exception as error:
-            get_logger().warning(
-                f"Failed to stop distributed log collector during MPS teardown: {error}"
-            )
-        if ray.is_initialized():
-            ray.shutdown()
         if previous_sigterm is not None:
-            signal.signal(signal.SIGTERM, previous_sigterm)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            for group in aux_groups:
+                if group is not None:
+                    try:
+                        group.stop().wait()
+                    except Exception as error:
+                        get_logger().warning(
+                            f"Failed to stop auxiliary worker group during MPS teardown: {error}"
+                        )
+            try:
+                cluster.stop_distributed_log_collector()
+            except Exception as error:
+                get_logger().warning(
+                    f"Failed to stop distributed log collector during MPS teardown: {error}"
+                )
+            if ray.is_initialized():
+                ray.shutdown()
+        finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 class CalibrationRunner(EmbodiedRunner):
