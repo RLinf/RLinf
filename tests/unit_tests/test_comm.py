@@ -56,7 +56,10 @@ from rlinf.scheduler.collective.collective_group import (
     CollectiveGroup,
     TensorData,
 )
-from rlinf.scheduler.collective.multi_channel_pg import MultiChannelProcessGroup
+from rlinf.scheduler.collective.multi_channel_pg import (
+    MCProcessGroupError,
+    MultiChannelProcessGroup,
+)
 from rlinf.scheduler.collective.tensor_buffer_pool import TensorBufferPool
 from rlinf.scheduler.collective.tensor_compression import (
     LZ4CodecProvider,
@@ -1028,7 +1031,7 @@ class CommCollectiveWorker(Worker):
 @pytest.fixture(scope="module")
 def cluster():
     """Provides a ClusterResource instance for the tests."""
-    return Cluster(
+    cluster_instance = Cluster(
         cluster_cfg=OmegaConf.create(
             {
                 "num_nodes": 1,
@@ -1044,6 +1047,7 @@ def cluster():
             }
         )
     )
+    yield cluster_instance
 
 
 def _close_worker_groups(*groups) -> None:
@@ -1058,7 +1062,7 @@ def _close_worker_groups(*groups) -> None:
         if hasattr(Worker.torch_platform, "ipc_collect"):
             Worker.torch_platform.ipc_collect()
     for group in groups:
-        group._close()
+        group.shutdown()
 
 
 @pytest.fixture(scope="class")
@@ -2151,14 +2155,15 @@ class TestMultiChannelProcessGroupFailures:
         error = RuntimeError("connection closed by peer")
         multi_channel_group._recv_gloo_process_groups = [_BroadcastFailureGroup(error)]
 
-        with pytest.raises(RuntimeError) as exc_info:
+        # This fork wraps collective-op failures for its retry machinery.
+        with pytest.raises(MCProcessGroupError) as exc_info:
             multi_channel_group.recv(
                 torch.empty(1),
                 device=CollectiveGroup.CPU,
                 channel_id=0,
             )
 
-        assert exc_info.value is error
+        assert exc_info.value.__cause__ is error
         self._assert_failure_log(caplog, str(error))
 
     def test_recv_propagates_synchronous_wait_failure(
@@ -2169,14 +2174,15 @@ class TestMultiChannelProcessGroupFailures:
         error = RuntimeError("timed out waiting for recv")
         multi_channel_group._recv_gloo_process_groups = [_WaitFailureGroup(error)]
 
-        with pytest.raises(RuntimeError) as exc_info:
+        # This fork wraps collective-op failures for its retry machinery.
+        with pytest.raises(MCProcessGroupError) as exc_info:
             multi_channel_group.recv(
                 torch.empty(1),
                 device=CollectiveGroup.CPU,
                 channel_id=0,
             )
 
-        assert exc_info.value is error
+        assert exc_info.value.__cause__ is error
         self._assert_failure_log(caplog, str(error))
 
 
@@ -4168,8 +4174,8 @@ def test_close_worker_groups_collects_ipc_before_closing_groups(monkeypatch):
         ipc_collect=lambda: events.append("ipc_collect"),
     )
     monkeypatch.setattr(Worker, "torch_platform", fake_platform)
-    group_a = SimpleNamespace(_close=lambda: events.append("close_a"))
-    group_b = SimpleNamespace(_close=lambda: events.append("close_b"))
+    group_a = SimpleNamespace(shutdown=lambda: events.append("close_a"))
+    group_b = SimpleNamespace(shutdown=lambda: events.append("close_b"))
 
     _close_worker_groups(group_a, group_b)
 

@@ -307,16 +307,16 @@ Async PPO 里的关键量之一是 ``proximal_logprobs``。它有两种来源：
 10. 启动方式与模型链接
 ----------------------
 
-使用 ``run_async.sh`` 启动 Async PPO：
+使用 ``rlinf train`` 启动 Async PPO：
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_async.sh maniskill_async_ppo_openvla
+   rlinf train maniskill_async_ppo_openvla
 
 运行前确认：
 
 - 多机训练时，Ray 必须提前启动，且只在 head 节点运行训练入口。
-- ``run_async.sh`` 会设置 ``MUJOCO_GL=egl`` 和 ``PYOPENGL_PLATFORM=egl``。
+- ``rlinf train`` 会默认设置 ``MUJOCO_GL=egl`` 和 ``PYOPENGL_PLATFORM=egl``。
 - ``ROBOT_PLATFORM`` 必须与机器人平台一致，否则动作维度和归一化逻辑可能不匹配。
 
 ``examples/embodiment/config/`` 目录下已验证的 Async PPO 配置及对应 checkpoint：

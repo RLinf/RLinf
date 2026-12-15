@@ -18,6 +18,7 @@ cluster:
 
 
 runner:
+  type: agent/coding_online_rl
   task_type: coding_online_rl
   logger:
     log_path: ${runner.output_dir}/${runner.experiment_name}

@@ -6,7 +6,7 @@ RLinf 配方采用可组合的 Hydra YAML 预设。本页是一页式配置地�
 配置文件位置
 ------------
 
-所有可运行的配置文件按工作负载存放在 ``examples/`` 与 ``evaluations/`` 下：
+所有可运行的配置文件按工作负载存放在 ``examples/`` 与 ``evaluations/`` 下。可用 ``rlinf list`` 查找配方，并用 ``rlinf`` 启动（完整参数见 :doc:`cli`）：
 
 .. list-table::
    :header-rows: 1
@@ -17,28 +17,28 @@ RLinf 配方采用可组合的 Hydra YAML 预设。本页是一页式配置地�
      - 启动入口
    * - 具身 RL（仿真与真机）
      - ``examples/embodiment/config/``
-     - ``bash examples/embodiment/run_embodiment.sh <config>``\ （异步用 ``run_async.sh``）
+     - ``rlinf train <config>``\ （名称不含 ``async`` 的异步任务加 ``--async``）
    * - SFT（VLA 与 VLM）
      - ``examples/sft/config/``
-     - ``bash examples/sft/run_vla_sft.sh <config>``\ （或 ``run_vlm_sft.sh``）
+     - ``rlinf train <config>``
    * - 离线 RL
      - ``examples/offline_rl/config/``
-     - ``examples/offline_rl/`` 下的对应启动脚本
+     - ``rlinf train <config>``
    * - 奖励模型与数据采集
      - ``examples/reward/config/``
-     - ``examples/reward/`` 下的对应脚本
+     - ``rlinf train <config>`` / ``rlinf collect <config>`` / ``rlinf eval <config>``
    * - 数学与 VQA 推理
      - ``examples/reasoning/config/``
-     - ``examples/reasoning/run_main_grpo_math.sh``\ （或 ``run_main_grpo_vqa.sh``）
+     - ``rlinf train <config>``
    * - 智能体工作流
      - ``examples/agent/<task>/config/``
-     - ``examples/agent/<task>/`` 下的启动脚本（``searchr1``、``rstar2``、``wideseek_r1``、``coding_online_rl``）
+     - ``rlinf train <task>/<config>``\ （``searchr1``、``rstar2``、``wideseek_r1``、``coding_online_rl``、``calc_x``）
    * - 扩散与视频生成
      - ``examples/diffusion/config/``
-     - ``examples/diffusion/`` 下的对应脚本
+     - ``rlinf train <config>``
    * - 独立评测
      - ``evaluations/<benchmark>/``
-     - ``bash evaluations/run_eval.sh <benchmark> <config>``
+     - ``rlinf eval <config>``\ （或 ``rlinf eval <benchmark>/<config>``）
 
 .. dropdown:: 可复用的 Hydra 预设子目录（位于 ``examples/embodiment/config/`` 下）
 
@@ -94,7 +94,7 @@ RLinf 配方采用可组合的 Hydra YAML 预设。本页是一页式配置地�
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh maniskill_ppo_openvla_quickstart \
+   rlinf train maniskill_ppo_openvla_quickstart \
      actor.model.model_path=/path/to/local-checkpoint \
      env.train.total_num_envs=8 \
      actor.micro_batch_size=4 \
