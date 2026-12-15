@@ -236,8 +236,6 @@ IsaacLab 强化学习
 
 测试运行三轮，使用 48 个训练环境和 12 个评估环境，回合长度限制为 16 步。短测试用于检查训练流程；学习效果实验应使用前面的训练配置。
 
-通过 ``env/success_once`` 和 ``eval/success_once`` 查看回合内是否达到目标朝向。成功统计依据任务的实际目标判定，稠密奖励为正不代表成功。日志中的回合回报保留原始尺度，训练奖励通过 ``env.train.reward_coef`` 缩放。
-
 若远端 USD 资产检查超时，可以使用本地资产镜像。镜像根目录下须有 ``Isaac/`` 子目录，包含 Allegro Hand、DexCube、Grid 资产及其依赖。在训练命令后添加以下参数：
 
 .. code:: bash
@@ -245,7 +243,7 @@ IsaacLab 强化学习
    env.train.init_params.asset_root=<asset_root> \
    env.eval.init_params.asset_root=<asset_root>
 
-示例将 ``ppo_compat`` 设为 true，使用参考 PPO 的共享 ELU actor-critic、观测与价值归一化，以及按 KL 调节学习率，并对齐至 IsaacLab 下的 24,576 环境全量 Allegro Hand 配方。当前尚未在 IsaacLab 上跑满 200 亿环境步，完整收敛结果仍待实测验证。
+示例将 ``ppo_compat`` 设为 true，使用参考 PPO 的共享 ELU actor-critic、观测与价值归一化，以及按 KL 调节学习率，并对齐至 IsaacLab 下的 24,576 环境全量 Allegro Hand 配方。
 
 .. note::
 

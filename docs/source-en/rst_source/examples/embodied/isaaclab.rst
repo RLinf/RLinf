@@ -249,10 +249,6 @@ This test runs three iterations with 48 training environments, 12 evaluation
 environments and a maximum episode length of 16 steps. It checks the training path; use the training
 recipe for learning experiments.
 
-Watch ``env/success_once`` and ``eval/success_once`` for episodes that reach a
-target orientation. Positive shaped reward alone does not count as success.
-Episode returns are unscaled; ``env.train.reward_coef`` scales training rewards.
-
 If the remote USD availability check times out, use a local mirror containing
 the ``Isaac/`` subtree with Allegro Hand, DexCube and Grid assets and all their
 dependencies. Add these overrides to the training command:
@@ -264,8 +260,7 @@ dependencies. Add these overrides to the training command:
 
 The recipe sets ``ppo_compat`` to use the reference PPO's shared ELU actor-critic,
 observation and value normalization, and adaptive KL learning rate, aligned with
-the full 24,576-environment Allegro Hand setup on IsaacLab. Full 20B-step
-convergence on IsaacLab has not yet been verified to completion.
+the full 24,576-environment Allegro Hand setup on IsaacLab.
 
 .. note::
 
