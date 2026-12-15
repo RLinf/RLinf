@@ -4649,7 +4649,8 @@ def _inference_sync_rank(process_rank, cases, queues, barrier, directory):
             worker.transformer_config = config
             worker._worker_manager = SimpleNamespace(
                 get_worker_info=lambda address: SimpleNamespace(
-                    group_world_size=target_world if sending else source_world
+                    group_world_size=target_world if sending else source_world,
+                    alive=True,
                 )
             )
             worker.model = _inference_sync_model(config, model_type, 0)
