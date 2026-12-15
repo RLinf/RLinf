@@ -94,27 +94,6 @@ def mark_temporary_checkpoint(checkpoint_dir: str, is_temporary: bool) -> None:
         os.remove(marker_path)
 
 
-def cleanup_temporary_checkpoints(
-    checkpoints_dir: str,
-    before_step: int,
-) -> list[str]:
-    """Delete temporary ``global_step_<N>`` directories strictly older than ``before_step``.
-
-    Called only after a newer temporary or permanent checkpoint at ``before_step``
-    has completed, leaving permanent checkpoints untouched.
-
-    Args:
-        checkpoints_dir: Path to the ``checkpoints`` directory.
-        before_step: Step number of the newly completed checkpoint.
-
-    Returns:
-        List of deleted temporary checkpoint directory paths.
-    """
-    return _remove_checkpoints(
-        _expired_temporary_checkpoints(checkpoints_dir, before_step)
-    )
-
-
 def _expired_temporary_checkpoints(checkpoints_dir: str, before_step: int) -> list[str]:
     if not os.path.isdir(checkpoints_dir):
         return []

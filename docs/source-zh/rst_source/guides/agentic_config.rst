@@ -566,7 +566,7 @@ actor
    * - ``actor.megatron.async_save``
      - 布尔值，默认 ``false``\ 。开启后在后台写入 checkpoint。需设置 ``use_dist_ckpt: true`` 和 ``ckpt_format: torch_dist``\ 。
    * - ``actor.megatron.async_strategy``
-     - 异步队列实现，可选 ``mcore``\ （默认）或 ``nvrx``\ 。
+     - 异步队列只支持 ``mcore``\ ，可省略此项。
    * - ``actor.megatron.ckpt_fully_parallel_save``
      - 布尔值，默认 ``false``\ 。按数据并行 rank 分片并行写入分布式 checkpoint。
    * - ``actor.megatron.ckpt_fully_parallel_save_process_group``

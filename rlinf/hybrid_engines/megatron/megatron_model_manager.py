@@ -19,7 +19,7 @@ import inspect
 import itertools
 import os
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Optional
 
@@ -327,7 +327,7 @@ class MegatronModelManager:
         if torch.distributed.get_rank() == 0:
             self._logger.info(f"{self.transformer_config}")
 
-        self.checkpoint_context = self._get_checkpoint_context()
+        self.checkpoint_context = {}
 
         if self._cfg.megatron.use_hf_ckpt:
             if self.mbridge:
@@ -692,39 +692,6 @@ class MegatronModelManager:
             batch_generator = iter(data_iterator)
         return batch_generator
 
-    def _get_checkpoint_context(self):
-        if self._cfg.megatron.non_persistent_ckpt_type == "local":
-            try:
-                from nvidia_resiliency_ext.checkpointing.local.ckpt_managers.local_manager import (  # type: ignore
-                    LocalCheckpointManager,
-                )
-                from nvidia_resiliency_ext.checkpointing.local.replication.strategies import (  # type: ignore
-                    CliqueReplicationStrategy,
-                )
-            except ModuleNotFoundError:
-                raise RuntimeError(
-                    "The 'nvidia_resiliency_ext' module is required for local "
-                    "checkpointing but was not found. Please ensure it is installed."
-                )
-
-            if self._cfg.megatron.replication:
-                repl_strategy = CliqueReplicationStrategy.from_replication_params(
-                    self._cfg.megatron.replication_jump,
-                    self._cfg.megatron.replication_factor,
-                )
-            else:
-                repl_strategy = None
-
-            checkpointing_context = {
-                "local_checkpoint_manager": LocalCheckpointManager(
-                    self._cfg.megatron.non_persistent_local_ckpt_dir,
-                    repl_strategy=repl_strategy,
-                )
-            }
-        else:
-            checkpointing_context = {}
-        return checkpointing_context
-
     def _should_use_cpu_offload_buffer(self) -> tuple[bool, bool]:
         """Return ``(use_weight_buf, use_optim_buf)`` for dist_ckpt CPU staging."""
         return False, False
@@ -760,14 +727,14 @@ class MegatronModelManager:
 
     @contextmanager
     def _preserve_residency_on_gpu(
-        self, *, weights: bool = True, optimizer: bool = True
+        self, *, gradients: bool = True, optimizer: bool = True
     ):
         """Temporarily onload requested tensors and restore prior residency on exit."""
         was_weight_offloaded = self.is_weight_offloaded
-        was_grad_offloaded = self.is_grad_offloaded
+        was_grad_offloaded = gradients and self.is_grad_offloaded
         was_optimizer_offloaded = self.is_optimizer_offloaded
 
-        if weights and (was_weight_offloaded or was_grad_offloaded):
+        if was_weight_offloaded or was_grad_offloaded:
             self.onload_model_weights_and_grad(load_grad=was_grad_offloaded)
         if optimizer and was_optimizer_offloaded:
             self.onload_megatron_optimizer()
@@ -775,7 +742,7 @@ class MegatronModelManager:
         try:
             yield
         finally:
-            if weights and (was_weight_offloaded or was_grad_offloaded):
+            if was_weight_offloaded or was_grad_offloaded:
                 self.offload_model_weights_and_grad(
                     offload_grad=was_grad_offloaded,
                     offload_weight=was_weight_offloaded,
@@ -795,8 +762,22 @@ class MegatronModelManager:
 
         self.wait_checkpoint()
 
-        if self.mbridge and self._cfg.megatron.save_hf_ckpt and not is_temporary:
-            with self._preserve_residency_on_gpu(weights=True, optimizer=False):
+        args = get_args()
+        export_hf = (
+            self.mbridge and self._cfg.megatron.save_hf_ckpt and not is_temporary
+        )
+        use_cpu_staging = args.use_dist_ckpt and not (
+            self.is_weight_offloaded
+            and _CpuOffloadStaging.has_fp32_model_params(self.optimizer)
+        )
+        with ExitStack() as stack:
+            # Moving live parameters across devices detaches Megatron DDP's
+            # AccumulateGrad hooks. Restore the original weight storage instead.
+            if export_hf or use_cpu_staging:
+                stack.enter_context(
+                    self._preserve_residency_on_gpu(gradients=False, optimizer=False)
+                )
+            if export_hf:
                 hf_save_path = os.path.join(save_path, "hf_checkpoint")
                 self.bridge.save_hf_pretrained(
                     self.model,
@@ -806,14 +787,8 @@ class MegatronModelManager:
                     strict=True,
                 )
 
-        args = get_args()
-        args.save = save_path
-        if args.use_dist_ckpt:
-            if self.is_weight_offloaded and _CpuOffloadStaging.has_fp32_model_params(
-                self.optimizer
-            ):
-                save_ctx = self._preserve_residency_on_gpu()
-            else:
+            args.save = save_path
+            if use_cpu_staging:
                 use_weight_buf, use_optim_buf = self._should_use_cpu_offload_buffer()
                 if use_weight_buf:
                     self._cpu_staging.sync_weights(
@@ -828,21 +803,15 @@ class MegatronModelManager:
                         is_optimizer_offloaded=self.is_optimizer_offloaded,
                         before_overwrite=self._wait_for_in_flight_async_save,
                     )
-                save_ctx = self._cpu_staging.expose_for_checkpoint(
-                    self.model,
-                    self.optimizer,
-                    self.optimizer_states_to_cycle,
-                    expose_weights=(
-                        self.is_weight_offloaded or self._cpu_staging.weight_synced
-                    ),
-                    expose_optimizer=(
-                        self.is_optimizer_offloaded
-                        or self._cpu_staging.optimizer_synced
-                    ),
-                )
-        else:
-            save_ctx = self._preserve_residency_on_gpu()
-        with save_ctx:
+                if self.is_optimizer_offloaded or self._cpu_staging.optimizer_synced:
+                    stack.enter_context(
+                        self._cpu_staging.expose_optimizer_for_checkpoint(
+                            self.optimizer, self.optimizer_states_to_cycle
+                        )
+                    )
+            else:
+                stack.enter_context(self._preserve_residency_on_gpu())
+
             save_checkpoint(
                 iteration=step,
                 model=self.model,
@@ -1555,60 +1524,28 @@ class _CpuOffloadStaging:
         self.optimizer_synced = True
 
     @contextmanager
-    def expose_for_checkpoint(
-        self,
-        model,
-        optimizer,
-        states_to_cycle_fn: Callable,
-        *,
-        expose_weights: bool,
-        expose_optimizer: bool,
-    ):
-        """Expose synced RLinf CPU buffers so dist_ckpt avoids redundant D2H copies."""
-        saved_param_data = []
+    def expose_optimizer_for_checkpoint(
+        self, optimizer, states_to_cycle_fn: Callable
+    ) -> Iterator[None]:
+        """Let Megatron save optimizer shards from the synced CPU buffers."""
         saved_shard_fp32_data = []
         saved_opt_states = []
         try:
-            if expose_weights:
-                for model_chunk in model:
-                    if isinstance(model_chunk, DDP):
-                        for buffer in self.iter_ddp_buffers(model_chunk):
-                            if not hasattr(buffer.param_data, "cpu_data"):
-                                continue
-                            cpu_flat = buffer.param_data.cpu_data.view(-1)
-                            for param, (
-                                start_idx,
-                                end_idx,
-                                _,
-                            ) in buffer.param_index_map.items():
-                                saved_param_data.append((param, param.data))
-                                param.data = cpu_flat[start_idx:end_idx].view(
-                                    param.shape
-                                )
-                    else:
-                        for _, param in model_chunk.named_parameters():
-                            if hasattr(param, "cpu_data"):
-                                saved_param_data.append((param, param.data))
-                                param.data = param.cpu_data
-
-            if expose_optimizer:
-                for param in self.iter_shard_fp32_params(optimizer):
-                    if param.device.type != "cpu" and hasattr(param, "cpu_data"):
-                        saved_shard_fp32_data.append((param, param.data))
-                        param.data = param.cpu_data
-                for opt in self.iter_optimizers(optimizer):
-                    for state in states_to_cycle_fn(opt.optimizer):
-                        for key in ("exp_avg", "exp_avg_sq", "master_param"):
-                            tensor = state.get(key)
-                            if torch.is_tensor(tensor) and hasattr(tensor, "cpu_data"):
-                                saved_opt_states.append((state, key, tensor))
-                                state[key] = tensor.cpu_data
+            for param in self.iter_shard_fp32_params(optimizer):
+                if param.device.type != "cpu" and hasattr(param, "cpu_data"):
+                    saved_shard_fp32_data.append((param, param.data))
+                    param.data = param.cpu_data
+            for opt in self.iter_optimizers(optimizer):
+                for state in states_to_cycle_fn(opt.optimizer):
+                    for key in ("exp_avg", "exp_avg_sq", "master_param"):
+                        tensor = state.get(key)
+                        if torch.is_tensor(tensor) and hasattr(tensor, "cpu_data"):
+                            saved_opt_states.append((state, key, tensor))
+                            state[key] = tensor.cpu_data
 
             yield
         finally:
             for state, key, orig_tensor in reversed(saved_opt_states):
                 state[key] = orig_tensor
             for param, orig_data in reversed(saved_shard_fp32_data):
-                param.data = orig_data
-            for param, orig_data in reversed(saved_param_data):
                 param.data = orig_data

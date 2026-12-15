@@ -575,7 +575,7 @@ actor
    * - ``actor.megatron.async_save``
      - Boolean, default ``false``. Write checkpoints in the background. This option requires ``use_dist_ckpt: true`` and ``ckpt_format: torch_dist``.
    * - ``actor.megatron.async_strategy``
-     - Async queue implementation. Use ``mcore`` (default) or ``nvrx``.
+     - RLinf supports only the ``mcore`` async queue. You can omit this setting.
    * - ``actor.megatron.ckpt_fully_parallel_save``
      - Boolean, default ``false``. Shard distributed checkpoint writes across data-parallel ranks.
    * - ``actor.megatron.ckpt_fully_parallel_save_process_group``

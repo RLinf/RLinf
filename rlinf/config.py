@@ -1100,8 +1100,8 @@ def validate_megatron_cfg(cfg: DictConfig) -> DictConfig:
         cfg.megatron.moe_use_upcycling = cfg.megatron.get("moe_use_upcycling", False)
         cfg.megatron.async_save = cfg.megatron.get("async_save", False)
         cfg.megatron.async_strategy = cfg.megatron.get("async_strategy", "mcore")
-        assert cfg.megatron.async_strategy in ("mcore", "nvrx"), (
-            f"Expected megatron.async_strategy to be 'mcore' or 'nvrx', "
+        assert cfg.megatron.async_strategy == "mcore", (
+            "RLinf only supports megatron.async_strategy='mcore', "
             f"got {cfg.megatron.async_strategy!r}."
         )
         cfg.megatron.use_dist_ckpt = cfg.megatron.get("use_dist_ckpt", False)
@@ -1155,15 +1155,13 @@ def validate_megatron_cfg(cfg: DictConfig) -> DictConfig:
         cfg.megatron.non_persistent_ckpt_type = cfg.megatron.get(
             "non_persistent_ckpt_type", None
         )
-        cfg.megatron.non_persistent_local_ckpt_dir = cfg.megatron.get(
-            "non_persistent_local_ckpt_dir", None
+        assert cfg.megatron.non_persistent_ckpt_type in (None, "global"), (
+            "Expected megatron.non_persistent_ckpt_type to be null or 'global', "
+            f"got {cfg.megatron.non_persistent_ckpt_type!r}."
         )
         cfg.megatron.non_persistent_global_ckpt_dir = cfg.megatron.get(
             "non_persistent_global_ckpt_dir", None
         )
-        cfg.megatron.non_persistent_local_ckpt_algo = cfg.megatron.get(
-            "non_persistent_local_ckpt_algo", "fully_parallel"
-        )  # choices=['fully_parallel', 'atomic']
         cfg.megatron.ckpt_convert_update_legacy_dist_opt_format = cfg.megatron.get(
             "ckpt_convert_update_legacy_dist_opt_format", False
         )

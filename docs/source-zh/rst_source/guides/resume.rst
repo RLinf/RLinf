@@ -48,7 +48,7 @@
 
       在 Megatron 中启用异步保存时，需设置 ``use_dist_ckpt: true`` 和 ``ckpt_format: torch_dist``\ 。
 
-      可用 ``actor.megatron.async_strategy`` 选择 ``mcore`` 或 ``nvrx`` 异步队列。使用 Megatron-Bridge 时，定期保存仍会同步导出 Hugging Face 权重（临时保存自动跳过）；只需续训时，可将 ``actor.megatron.save_hf_ckpt`` 设为 ``false``\ 。
+      使用 Megatron-Bridge 时，定期保存仍会同步导出 Hugging Face 权重（临时保存自动跳过）；只需续训时，可将 ``actor.megatron.save_hf_ckpt`` 设为 ``false``\ 。
 
 后台写盘可与后续训练步重叠，发起下一次保存时会先等待上一次写盘结束；正常结束或提前停止训练时，RLinf 会提交所有未完成的保存后再关闭 worker。若训练频繁卡在等待写盘上，建议关闭 ``runner.enable_per_step_save``\ ，FSDP 也可调大 ``actor.fsdp_config.async_save_thread_count``\ 。保存频率和后端参数分别见 :doc:`basic_config` 和 :doc:`agentic_config`\ 。
 

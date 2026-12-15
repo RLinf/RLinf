@@ -500,6 +500,7 @@ def test_validate_megatron_cfg_async_save_and_dist_ckpt_defaults():
     assert sync_cfg.megatron.use_dist_ckpt is False
     assert sync_cfg.megatron.ckpt_format == "torch"
     assert sync_cfg.megatron.async_strategy == "mcore"
+    assert sync_cfg.megatron.non_persistent_ckpt_type is None
     assert sync_cfg.megatron.ckpt_fully_parallel_save_process_group == "dp"
     assert sync_cfg.megatron.dist_ckpt_strictness == "assume_ok_unexpected"
     assert sync_cfg.megatron.save_hf_ckpt is True
@@ -511,6 +512,17 @@ def test_validate_megatron_cfg_async_save_and_dist_ckpt_defaults():
             )
         )
         assert dist_cfg.megatron.save_hf_ckpt is True
+        assert dist_cfg.megatron.async_strategy == "mcore"
+
+        with pytest.raises(AssertionError, match="async_strategy.*mcore.*nvrx"):
+            validate_megatron_cfg(
+                _base_cfg(
+                    use_dist_ckpt=True,
+                    ckpt_format="torch_dist",
+                    async_save=async_save,
+                    async_strategy="nvrx",
+                )
+            )
 
         for ckpt_format in ("torch", "torch_dcp", "fsdp_dtensor"):
             with pytest.raises(
@@ -542,6 +554,12 @@ def test_validate_megatron_cfg_async_save_and_dist_ckpt_defaults():
 
     with pytest.raises(AssertionError, match="megatron.async_strategy"):
         validate_megatron_cfg(_base_cfg(async_strategy="invalid"))
+
+    with pytest.raises(AssertionError, match="non_persistent_ckpt_type.*local"):
+        validate_megatron_cfg(_base_cfg(non_persistent_ckpt_type="local"))
+
+    global_cfg = validate_megatron_cfg(_base_cfg(non_persistent_ckpt_type="global"))
+    assert global_cfg.megatron.non_persistent_ckpt_type == "global"
 
 
 def test_megatron_preprocess_common_state_dict_converts_dictconfig():
@@ -982,6 +1000,75 @@ def test_megatron_collocated_save_preserves_gpu_residency_and_skips_duplicate_d2
     assert finalize_calls[-1] == (True, True)
     assert buffer_alloc_or_reuse_calls == 2
     assert torch.equal(module.weight.cpu_data, torch.full((2, 4), 3.0))
+
+
+@pytest.mark.parametrize("async_save", [False, True])
+@pytest.mark.parametrize("offloaded", [False, True])
+def test_megatron_save_preserves_ddp_backward_hooks(
+    tmp_path, monkeypatch, async_save, offloaded
+):
+    from rlinf.scheduler import Worker
+
+    if Worker.torch_device_type != "cuda" or not Worker.torch_platform.is_available():
+        pytest.skip("Requires CUDA for Megatron DDP")
+    pytest.importorskip("megatron.training")
+    from megatron.core import parallel_state
+    from megatron.core.distributed import (
+        DistributedDataParallel,
+        DistributedDataParallelConfig,
+    )
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    from rlinf.hybrid_engines.megatron import megatron_model_manager as backend
+
+    dist.init_process_group(
+        "nccl", init_method=(tmp_path / "group").as_uri(), rank=0, world_size=1
+    )
+    try:
+        parallel_state.initialize_model_parallel()
+        module = nn.Linear(4, 2, bias=False, device="cuda", dtype=torch.bfloat16)
+        model = DistributedDataParallel(
+            TransformerConfig(num_layers=1, hidden_size=4, num_attention_heads=1),
+            DistributedDataParallelConfig(
+                use_distributed_optimizer=True, overlap_grad_reduce=True
+            ),
+            module,
+        )
+        mgr = backend.MegatronModelManager.__new__(backend.MegatronModelManager)
+        mgr.is_running = True
+        mgr._checkpoint_task = backend.MegatronCheckpointTask()
+        mgr._cpu_staging = backend._CpuOffloadStaging()
+        mgr.is_weight_offloaded = mgr.is_grad_offloaded = False
+        mgr.is_optimizer_offloaded = mgr.mbridge = False
+        mgr.model = [model]
+        mgr.optimizer = mgr.lr_scheduler = None
+        mgr.checkpoint_context = {}
+        mgr._should_use_cpu_offload_buffer = lambda: (True, False)
+        args = SimpleNamespace(use_dist_ckpt=True, async_save=async_save)
+        monkeypatch.setattr(backend, "get_args", lambda: args)
+        expected = module.weight.detach().cpu()
+
+        def check_weights(model, **kwargs):
+            weight = model[0].module.weight
+            assert weight.untyped_storage().nbytes() > 0
+            torch.testing.assert_close(weight.detach().cpu(), expected)
+
+        monkeypatch.setattr(backend, "save_checkpoint", check_weights)
+        if offloaded:
+            mgr.offload_model_weights_and_grad()
+        assert mgr.save_checkpoint(str(tmp_path), step=1) is async_save
+        assert mgr.is_weight_offloaded is offloaded
+        assert mgr.is_grad_offloaded is offloaded
+        mgr.onload_model_weights_and_grad()
+        model.zero_grad_buffer()
+        model(torch.ones_like(module.weight)).sum().backward()
+        model.finish_grad_sync()
+        torch.testing.assert_close(
+            module.weight.main_grad, torch.full_like(module.weight.main_grad, 2)
+        )
+    finally:
+        parallel_state.destroy_model_parallel()
+        dist.destroy_process_group()
 
 
 def test_megatron_blocking_wait_requires_an_empty_queue(monkeypatch):

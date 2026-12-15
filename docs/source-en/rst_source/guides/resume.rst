@@ -48,7 +48,7 @@ Merge the block for your training backend into the actor config. If a separate w
 
       Async saving in Megatron requires ``use_dist_ckpt: true`` and ``ckpt_format: torch_dist``.
 
-      Use ``actor.megatron.async_strategy`` to switch between the ``mcore`` and ``nvrx`` async queues. Megatron-Bridge still exports Hugging Face weights synchronously on periodic saves (skipped on temporary saves), so set ``actor.megatron.save_hf_ckpt`` to ``false`` if you only need to resume training.
+      Megatron-Bridge still exports Hugging Face weights synchronously on periodic saves (skipped on temporary saves), so set ``actor.megatron.save_hf_ckpt`` to ``false`` if you only need to resume training.
 
 Background writes overlap the next training steps, and each new save waits for the previous one to finish; on normal exit or early stop, RLinf commits any pending save before stopping workers. If training stalls waiting on disk I/O at every step, disable ``runner.enable_per_step_save`` or raise ``actor.fsdp_config.async_save_thread_count`` for FSDP. See :doc:`basic_config` and :doc:`agentic_config` for all scheduling and backend options.
 
