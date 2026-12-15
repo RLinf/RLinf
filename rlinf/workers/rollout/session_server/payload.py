@@ -51,6 +51,7 @@ __all__ = [
     "PayloadCollector",
     "PayloadWriter",
     "estimate_payload_bytes",
+    "extract_topk_logprobs",
     "routing_key_for",
     "payload_key_for",
     "create_payload_channels",
@@ -96,6 +97,11 @@ class PayloadPart:
         verify: Assembly-verification record, on the finalize part only and
             only in verify mode: the reference result fields the agent
             reported at close, both sides' per-turn sampling params.
+        topk_ids: Optional per-token top-K candidate token ids from the
+            sampler (``[num_output_tokens][K]``), collected when
+            ``session_server.topk_log_probs > 0``.
+        topk_logprobs: Optional per-token top-K logprobs from the sampler
+            (``[num_output_tokens][K]``), collected alongside ``topk_ids``.
     """
 
     group_id: int
@@ -112,6 +118,8 @@ class PayloadPart:
     rewards: Optional[list] = None
     verdicts: Optional[dict] = None
     verify: Optional[dict] = None
+    topk_ids: Optional[list[list[int]]] = None
+    topk_logprobs: Optional[list[list[float]]] = None
 
 
 @dataclass
@@ -415,11 +423,94 @@ class PayloadWriter:
         return success
 
 
+def extract_topk_logprobs(
+    meta_info: dict[str, Any],
+    output_ids: list[int],
+    topk: int,
+) -> tuple[
+    Optional[list[float]], Optional[list[list[int]]], Optional[list[list[float]]]
+]:
+    """Extract per-token logprobs and top-K heads from SGLang ``meta_info``.
+
+    Supports SGLang ``output_top_logprobs`` where each token entry is a list of
+    ``(logprob, token_id[, text])`` tuples or dicts with
+    ``logprob``/``token_id`` keys.
+    """
+    raw_token_lps = meta_info.get("output_token_logprobs")
+    token_logprobs: Optional[list[float]] = None
+    if isinstance(raw_token_lps, list) and len(raw_token_lps) == len(output_ids):
+        token_logprobs = []
+        for entry in raw_token_lps:
+            try:
+                if isinstance(entry, (list, tuple)) and entry:
+                    token_logprobs.append(float(entry[0]))
+                elif isinstance(entry, dict) and "logprob" in entry:
+                    token_logprobs.append(float(entry["logprob"]))
+                else:
+                    token_logprobs.append(float(entry))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Malformed output_token_logprobs entry: {entry!r}."
+                ) from exc
+
+    if topk <= 0:
+        return token_logprobs, None, None
+
+    if not output_ids:
+        return token_logprobs, [], []
+
+    raw_topk = meta_info.get("output_top_logprobs")
+    if not isinstance(raw_topk, list) or len(raw_topk) != len(output_ids):
+        got_len = len(raw_topk) if isinstance(raw_topk, list) else None
+        raise ValueError(
+            f"Expected {len(output_ids)} output_top_logprobs entries for "
+            f"topk={topk}, got {type(raw_topk).__name__} (len={got_len})."
+        )
+
+    topk_ids: list[list[int]] = []
+    topk_lps: list[list[float]] = []
+    for step_idx, step_entries in enumerate(raw_topk):
+        step_ids: list[int] = []
+        step_lps: list[float] = []
+        if isinstance(step_entries, list):
+            for entry in step_entries[:topk]:
+                try:
+                    if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                        lp, tid = float(entry[0]), int(entry[1])
+                    elif (
+                        isinstance(entry, dict)
+                        and "logprob" in entry
+                        and "token_id" in entry
+                    ):
+                        lp = float(entry["logprob"])
+                        tid = int(entry["token_id"])
+                    else:
+                        continue
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"Malformed output_top_logprobs entry at token {step_idx}: {entry!r}."
+                    ) from exc
+                step_ids.append(tid)
+                step_lps.append(lp)
+        if len(step_ids) < topk:
+            raise ValueError(
+                f"Token {step_idx} returned {len(step_ids)} output_top_logprobs "
+                f"entries, expected {topk}."
+            )
+        topk_ids.append(step_ids)
+        topk_lps.append(step_lps)
+    return token_logprobs, topk_ids, topk_lps
+
+
 def _estimate_part_bytes(part: PayloadPart) -> int:
     """Rough byte cost of a part's serialized token and logprob lists."""
     nbytes = (len(part.input_ids) + len(part.output_ids)) * _BYTES_PER_LIST_ELEMENT
     if part.logprobs is not None:
         nbytes += len(part.logprobs) * _BYTES_PER_LIST_ELEMENT
+    if part.topk_ids is not None:
+        nbytes += sum(len(row) for row in part.topk_ids) * _BYTES_PER_LIST_ELEMENT
+    if part.topk_logprobs is not None:
+        nbytes += sum(len(row) for row in part.topk_logprobs) * _BYTES_PER_LIST_ELEMENT
     return nbytes + _PART_OVERHEAD_BYTES
 
 
