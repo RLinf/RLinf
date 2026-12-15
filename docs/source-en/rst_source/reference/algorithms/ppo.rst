@@ -211,7 +211,7 @@ Launch PPO with the Search-R1 training script:
 
 .. code-block:: bash
 
-   bash examples/agent/searchr1/run_train.sh train_qwen2.5_ppo
+   rlinf train searchr1/train_qwen2.5_ppo
 
 4. Notes
 ---------

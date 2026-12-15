@@ -158,7 +158,8 @@ OpenVLA-OFT GRPO（ManiSkill 与 LIBERO）
 
    .. code-block:: bash
 
-      bash requirements/install.sh embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+      pip install rlinf-cli
+      rlinf install embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
 2. 下载权重（中国大陆用户可先设置 ``HF_ENDPOINT=https://hf-mirror.com``）：
 
@@ -177,7 +178,7 @@ OpenVLA-OFT GRPO（ManiSkill 与 LIBERO）
 
    .. code-block:: bash
 
-      bash examples/embodiment/run_embodiment.sh maniskill_libero_grpo_openvlaoft
+      rlinf train maniskill_libero_grpo_openvlaoft
 
 5. 在终端指标表或 TensorBoard（目录位于 ``logs/<timestamp>-maniskill_libero_grpo_openvlaoft/`` ）中确认同时出现 ``env/libero_10/success_once`` （初始约 0.2）、 ``env/maniskill/success_once`` （初始约 0.09）和汇总的 ``env/success_once`` 。eval 和 rollout 指标采用同样的 ``<group>/<name>/<metric>`` 命名，视频保存在 ``<video_base_dir>/seed_<n>/<name>/`` 。如需查看各环境耗时，可设置 ``runner.per_worker_log: True`` 并查看 ``time/env/interact`` 。
 
@@ -195,9 +196,9 @@ OpenPI 三仿真器 PPO
 
    .. code-block:: bash
 
-      bash requirements/install.sh embodied --model openpi --env libero --venv .venv-libero
-      bash requirements/install.sh embodied --model openpi --env robodojo --venv .venv-robodojo
-      bash requirements/install.sh embodied --model openpi --env robolab --venv .venv-robolab
+      rlinf install embodied --model openpi --env libero --venv .venv-libero
+      rlinf install embodied --model openpi --env robodojo --venv .venv-robodojo
+      rlinf install embodied --model openpi --env robolab --venv .venv-robolab
 
 2. 在 ``examples/embodiment/config/libero_robodojo_robolab_ppo_openpi_pi05.yaml`` 中填写本地路径（或启动时通过 Hydra CLI 覆盖）：
 
@@ -211,7 +212,7 @@ OpenPI 三仿真器 PPO
 
       source .venv-libero/bin/activate
       export ROBODOJO_ASSETS_ROOT=$PWD/data/robodojo
-      bash examples/embodiment/run_embodiment.sh libero_robodojo_robolab_ppo_openpi_pi05
+      rlinf train libero_robodojo_robolab_ppo_openpi_pi05
 
 4. 在终端指标表或 TensorBoard（目录位于 ``logs/<timestamp>-libero_robodojo_robolab_ppo_openpi_pi05/``）中查看 ``env/libero/success_once``、``env/robodojo/success_once`` 和 ``env/robolab/success_once``。
 
