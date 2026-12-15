@@ -100,4 +100,5 @@ WorkerGroup
 
 - :doc:`../reference/api/worker`：``Worker`` 与 ``WorkerGroup`` 完整 API 文档。
 - :doc:`placement`：将 worker 组映射到硬件的 placement 策略。
+- :doc:`elastic_scaling`：支撑运行期扩缩容与故障容错的槽位和实例模型。
 - :doc:`channel`：基于队列的跨组数据通信。

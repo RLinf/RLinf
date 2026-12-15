@@ -27,10 +27,10 @@ MultiStepRolloutWorker
    :members:
    :member-order: bysource
 
-SGLangEmbodiedWorker
---------------------
+SessionServerWorker
+-------------------
 
-.. autoclass:: rlinf.workers.rollout.sglang.sglang_embodied_worker.SGLangEmbodiedWorker
+.. autoclass:: rlinf.workers.rollout.session_server.server_worker.SessionServerWorker
    :show-inheritance:
    :members:
    :member-order: bysource
