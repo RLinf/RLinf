@@ -1,7 +1,7 @@
 Cosmos3 监督微调
 ================
 
-在 LIBERO 演示数据上用 FSDP2 对 NVIDIA Cosmos3-Edge 或 Cosmos3-Nano（OmniMoT 视频世界模型）做 SFT，并将训练后的权重导出为 ``model_diffusers`` 目录，供 :doc:`Cosmos3 SGLang 评测 </rst_source/evaluations/guides/cosmos3_sglang>` 或 :ref:`Cosmos3-Edge Diffusion-NFT 训练 <diffusion-nft-cosmos3>` 使用。
+在 LIBERO 演示数据上用 FSDP2 对 NVIDIA Cosmos3-Edge 或 Cosmos3-Nano（OmniMoT 视频世界模型）做 SFT，并将训练后的权重导出为 ``model_diffusers`` 目录，供 :doc:`Cosmos3 SGLang 评测 </rst_source/evaluations/guides/cosmos3_sglang>`、:ref:`Cosmos3-Edge Diffusion-NFT 训练 <diffusion-nft-cosmos3>` 或 :ref:`Cosmos3-Edge DiffusionART 训练 <diffusion-art-cosmos3>` 使用。
 
 概览
 ----
@@ -228,7 +228,7 @@ Cosmos3 监督微调
 导出 Checkpoint
 ~~~~~~~~~~~~~~~
 
-SFT 将 FSDP2 权重保存在 ``logs/<timestamp>-<config>/<experiment_name>/checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``。运行 :doc:`Cosmos3 SGLang 评测 </rst_source/evaluations/guides/cosmos3_sglang>` 或 :ref:`Cosmos3-Edge Diffusion-NFT 训练 <diffusion-nft-cosmos3>` 前，先将权重导出为 ``model_diffusers`` 目录：
+SFT 将 FSDP2 权重保存在 ``logs/<timestamp>-<config>/<experiment_name>/checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``。运行 :doc:`Cosmos3 SGLang 评测 </rst_source/evaluations/guides/cosmos3_sglang>`、:ref:`Cosmos3-Edge Diffusion-NFT 训练 <diffusion-nft-cosmos3>` 或 :ref:`Cosmos3-Edge DiffusionART 训练 <diffusion-art-cosmos3>` 前，先将权重导出为 ``model_diffusers`` 目录：
 
 .. code-block:: bash
 
@@ -311,6 +311,7 @@ Cosmos3-Nano 在 LIBERO 上完整的 5,000 步 SFT 损失曲线：
 --------
 
 - :ref:`Cosmos3-Edge Diffusion-NFT 训练 <diffusion-nft-cosmos3>`：使用 SGLang rollout 后端，在导出的 Cosmos3-Edge ``model_diffusers`` 目录上做 Diffusion-NFT 强化学习训练。
+- :ref:`Cosmos3-Edge DiffusionART 训练 <diffusion-art-cosmos3>`：使用 SGLang rollout 后端，在导出的 Cosmos3-Edge ``model_diffusers`` 目录上做 DiffusionART 强化学习训练。
 - :doc:`Cosmos3 SGLang 评测 </rst_source/evaluations/guides/cosmos3_sglang>`：在 LIBERO-Spatial 上评测导出的 Cosmos3-Edge 与 Cosmos3-Nano ``model_diffusers`` 目录。
 - :doc:`训练指标 </rst_source/reference/metrics>`：查看训练与评测指标定义。
 - :doc:`断点续训 </rst_source/guides/resume>`：配置保存间隔并通过 ``runner.resume_dir`` 恢复训练。

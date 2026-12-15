@@ -90,6 +90,21 @@ def prepare_art_training_inputs(
     )
 
 
+def art_timestep_pool_and_count(
+    num_steps: int,
+    config: DictConfig | dict,
+) -> tuple[int, int]:
+    """Return ``(timestep_pool, train_timestep_count)`` for ART timestep selection."""
+    if num_steps <= 0:
+        raise ValueError(f"ART requires positive num_steps, got {num_steps}")
+    timestep_pool = int(num_steps)
+    if config.get("art_exclude_final_step", False) and timestep_pool > 1:
+        timestep_pool -= 1
+    fraction = float(config.get("art_timestep_fraction", 1.0))
+    train_timestep_count = max(1, int(timestep_pool * fraction))
+    return timestep_pool, train_timestep_count
+
+
 @torch.no_grad()
 def select_art_training_timesteps(
     forward_inputs: dict[str, torch.Tensor],
@@ -101,6 +116,8 @@ def select_art_training_timesteps(
 
     Samples each row independently with a CPU generator. The final denoising
     step is excluded before sampling when ``art_exclude_final_step`` is enabled.
+    When rollout already preselected timesteps, validates the schedule and
+    consumes ``art_endpoint`` without subsampling again.
     """
     states = forward_inputs["art_states"]
     sigmas = forward_inputs["art_sigmas"]
@@ -108,11 +125,13 @@ def select_art_training_timesteps(
     validate_art_rollout(
         states, sigmas, sigmas_next, forward_inputs["art_guidance_magnitude"]
     )
-    row_count, timestep_pool = states.shape[:2]
-    if config.get("art_exclude_final_step", False) and timestep_pool > 1:
-        timestep_pool -= 1
-    fraction = float(config.get("art_timestep_fraction", 1.0))
-    train_timestep_count = max(1, int(timestep_pool * fraction))
+    if forward_inputs.pop("art_timesteps_selected", None) is not None:
+        del forward_inputs["art_endpoint"]
+        return
+    row_count, recorded_timesteps = states.shape[:2]
+    timestep_pool, train_timestep_count = art_timestep_pool_and_count(
+        recorded_timesteps, config
+    )
     selected = torch.stack(
         [
             torch.randperm(timestep_pool, generator=generator)[:train_timestep_count]

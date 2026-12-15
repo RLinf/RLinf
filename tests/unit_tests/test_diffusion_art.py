@@ -1342,3 +1342,153 @@ def test_art_state_cluster_constraints():
         assert len(trajectories[members].unique()) == members.sum() == 4
         assert buckets[members].unique().numel() == 1
         assert (features[members] - features[seed]).norm(dim=1).max() <= 0.1
+
+
+def test_select_art_training_timesteps_preserves_preselected_rollout_subset():
+    states = torch.arange(2 * 2 * 4, dtype=torch.bfloat16).reshape(2, 2, 4)
+    sigmas = torch.tensor([[0.9, 0.4], [0.8, 0.2]])
+    sigmas_next = torch.tensor([[0.7, 0.2], [0.6, 0.0]])
+    inputs = {
+        "art_states": states.clone(),
+        "art_sigmas": sigmas.clone(),
+        "art_sigmas_next": sigmas_next.clone(),
+        "art_guidance_magnitude": torch.ones(2),
+        "art_endpoint": torch.zeros(2, 2, 10),
+        "art_timesteps_selected": torch.ones(2, dtype=torch.bool),
+    }
+    select_art_training_timesteps(
+        inputs,
+        config=OmegaConf.create(
+            {"art_timestep_fraction": 0.25, "art_exclude_final_step": True}
+        ),
+        generator=torch.Generator().manual_seed(0),
+    )
+    assert "art_endpoint" not in inputs
+    assert "art_timesteps_selected" not in inputs
+    torch.testing.assert_close(inputs["art_states"], states)
+    torch.testing.assert_close(inputs["art_sigmas"], sigmas)
+    torch.testing.assert_close(inputs["art_sigmas_next"], sigmas_next)
+
+
+def test_cosmos3_art_actor_trains_with_joint_bf16_states_and_no_anchor(
+    cpu_art_backend,
+):
+    class _Cosmos3JointVelocityPolicy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.offset = torch.nn.Parameter(torch.zeros(2, 10))
+
+        def forward(self, forward_type, forward_inputs, art_inputs, compute_values):
+            assert forward_type == ForwardType.ART
+            assert "images" in forward_inputs and "prompts" in forward_inputs
+            x_t = art_inputs["x_t"]
+            assert x_t.shape[-1] == 28
+            action_tail = x_t[:, -20:].float().reshape(-1, 2, 10)
+            return {"v_theta": action_tail + self.offset}
+
+    actor = _cpu_art_actor(cpu_art_backend)
+    actor.cfg.actor.model = OmegaConf.create(
+        {
+            "model_type": "cosmos3",
+            "num_inference_steps": 4,
+            "num_action_chunks": 2,
+            "action_dim": 7,
+        }
+    )
+    actor.cfg.algorithm.art_timestep_fraction = 0.5
+    actor.model = _Cosmos3JointVelocityPolicy()
+    actor.optimizer = torch.optim.AdamW(
+        actor.model.parameters(), lr=0.01, weight_decay=0
+    )
+    actor.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(
+        actor.optimizer, lambda step: 1
+    )
+
+    states = torch.arange(4 * 2 * 28, dtype=torch.bfloat16).reshape(1, 4, 2, 28) / 100.0
+    actor.rollout_batch = {
+        "forward_inputs": {
+            "images": torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8),
+            "prompts": torch.zeros(1, 4, 16, dtype=torch.uint8),
+            "art_endpoint": torch.arange(4 * 2 * 10, dtype=torch.float32).reshape(
+                1, 4, 2, 10
+            ),
+            "art_states": states,
+            "art_sigmas": torch.tensor([1.0, 0.5]).expand(1, 4, 2).clone(),
+            "art_sigmas_next": torch.tensor([0.75, 0.25]).expand(1, 4, 2).clone(),
+            "art_timesteps_selected": torch.ones(1, 4, dtype=torch.bool),
+        },
+        "rewards": torch.tensor([[[1.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 1.0]]]),
+        "dones": torch.zeros(2, 4, 2, dtype=torch.bool),
+    }
+
+    observed_old_velocities = []
+
+    def record_old_velocity(optimizer, args, kwargs):
+        del optimizer, args, kwargs
+        observed_old_velocities.append(
+            actor.rollout_batch["forward_inputs"]["art_old_velocity"].clone()
+        )
+
+    actor.optimizer.register_step_post_hook(record_old_velocity)
+    metrics = inspect.unwrap(EmbodiedARTFSDPPolicy.run_training)(actor)
+    assert actor.rollout_batch is None
+    assert len(observed_old_velocities) == 2
+    assert observed_old_velocities[0].shape == (4, 2, 2, 10)
+    assert observed_old_velocities[0].dtype == torch.float32
+    torch.testing.assert_close(observed_old_velocities[0], observed_old_velocities[1])
+    assert actor.optimizer.state[actor.model.offset]["step"].item() == 2
+    assert torch.count_nonzero(actor.model.offset) > 0
+    assert all(torch.isfinite(torch.tensor(v)) for v in metrics.values())
+
+
+def test_cosmos3_art_sglang_recipe_composes_and_validates(monkeypatch):
+    node = NodeInfo(
+        node_labels=[],
+        node_rank=0,
+        ray_id="test-node",
+        node_ip="127.0.0.1",
+        num_cpus=32,
+        python_interpreter_path="/usr/bin/python3",
+        default_env_vars={},
+        env_vars={},
+        hardware_resources=[
+            HardwareResource(
+                type=Accelerator.HW_TYPE,
+                infos=[
+                    HardwareInfo(type=Accelerator.HW_TYPE, model="NV_GPU:Mock")
+                    for _ in range(4)
+                ],
+            )
+        ],
+    )
+    group = NodeGroupInfo(
+        label=NodeGroupInfo.DEFAULT_GROUP_LABEL,
+        nodes=[node],
+        hardware_type=Accelerator.HW_TYPE,
+    )
+    cluster = SimpleNamespace(get_node_group=lambda: group)
+    monkeypatch.setattr("rlinf.config.Cluster", lambda **kwargs: cluster)
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    monkeypatch.setenv("EMBODIED_PATH", str(config_dir.parent))
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        cfg = compose(config_name="libero_spatial_art_cosmos3_edge_sglang")
+    cfg = validate_cfg(cfg)
+    assert cfg.algorithm.loss_type == "embodied_art"
+    assert cfg.rollout.rollout_backend == "sglang"
+    assert cfg.actor.global_batch_size == 512
+    assert cfg.env.train.art_grouped_reset is True
+    assert cfg.env.train.art_grouping == "index"
+
+    for override, match in (
+        ("env.train.rollout_epoch=2", "rollout_epoch must be 1"),
+        ("actor.model.noise_level=0.0", "noise_level"),
+        ("algorithm.art_grouping=cluster", "art_grouping='index'"),
+    ):
+        with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+            bad_cfg = compose(
+                config_name="libero_spatial_art_cosmos3_edge_sglang",
+                overrides=[override],
+            )
+        with pytest.raises(AssertionError, match=match):
+            validate_cfg(bad_cfg)

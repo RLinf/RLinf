@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Cosmos3 action model: SFT and NFT forwards with native HF action sampling."""
+"""Cosmos3 action model: SFT, NFT, and ART forwards with native HF action sampling."""
 
 from __future__ import annotations
 
@@ -163,14 +163,45 @@ class Cosmos3ActionModel(Cosmos3Policy, nn.Module, BasePolicy):
     def forward(
         self, forward_type: ForwardType = ForwardType.DEFAULT, **kwargs
     ) -> dict[str, torch.Tensor]:
-        """Use SFT by default, or dispatch to the NFT training forward."""
+        """Use SFT by default, or dispatch to the NFT or ART training forward."""
         if forward_type in (ForwardType.DEFAULT, ForwardType.SFT):
             return self.default_forward(**kwargs)
-        if forward_type == ForwardType.NFT:
+        elif forward_type == ForwardType.NFT:
             return self.nft_forward(**kwargs)
-        raise NotImplementedError(
-            f"Cosmos3 supports DEFAULT (SFT), SFT or NFT, got {forward_type}"
+        elif forward_type == ForwardType.ART:
+            return self.art_forward(**kwargs)
+        else:
+            raise NotImplementedError(
+                f"Cosmos3 supports DEFAULT (SFT), SFT, NFT, or ART, got {forward_type}"
+            )
+
+    def _prepare_action_velocity_context(
+        self,
+        forward_inputs: dict[str, torch.Tensor],
+        *,
+        batch_size: int,
+        device: torch.device,
+        label: str,
+    ):
+        self._set_device(device)
+        self._ensure_vision_device_patch()
+        batch = self._build_batch(
+            forward_inputs["images"], forward_inputs["prompts"], device=device
         )
+        with torch.no_grad():
+            plans, clean, cond, _, _, reference, mask, has_actions = (
+                self.omni._prepare_inference_data(batch, seed=[0] * batch_size)
+            )
+        if not has_actions:
+            raise ValueError(f"Cosmos3 {label} requires an action target")
+        horizon = int(self._option("num_action_chunks", 16))
+        raw_dim = int(self._option("raw_action_dim", 10))
+        model_dim = self._validate_action_layout(
+            clean, horizon=horizon, raw_dim=raw_dim
+        )
+        ref = torch.stack(reference).float()
+        cond_mask = torch.stack(mask).float()
+        return plans, clean, cond, ref, cond_mask, horizon, raw_dim, model_dim
 
     def nft_forward(
         self,
@@ -183,33 +214,23 @@ class Cosmos3ActionModel(Cosmos3Policy, nn.Module, BasePolicy):
         The visual endpoint and noise are shared by the frozen reference and
         training forwards. Only unpadded action dimensions contribute to NFT.
         """
+        del kwargs
         actions = nft_inputs["x_t"].float()
         sigmas = nft_inputs["timesteps"].float().reshape(-1, 1)
         n, horizon, raw_dim = actions.shape
-        self._set_device(actions.device)
-        self._ensure_vision_device_patch()
-        batch = self._build_batch(
-            forward_inputs["images"], forward_inputs["prompts"], device=actions.device
-        )
-        with torch.no_grad():
-            plans, clean, cond, _, _, reference, mask, has_actions = (
-                self.omni._prepare_inference_data(batch, seed=[0] * n)
-            )
-        if not has_actions:
-            raise ValueError("Cosmos3 NFT requires an action target")
         expected_horizon = int(self._option("num_action_chunks", 16))
         expected_raw_dim = int(self._option("raw_action_dim", 10))
         if horizon != expected_horizon or raw_dim != expected_raw_dim:
             raise ValueError(
                 f"Invalid Cosmos3 NFT action shape: {tuple(actions.shape)}"
             )
-        model_dim = self._validate_action_layout(
-            clean, horizon=horizon, raw_dim=raw_dim
+        plans, clean, cond, ref, cond_mask, horizon, raw_dim, model_dim = (
+            self._prepare_action_velocity_context(
+                forward_inputs, batch_size=n, device=actions.device, label="NFT"
+            )
         )
         endpoint = forward_inputs["nft_joint_x0"].float()
         noise = forward_inputs["nft_joint_noise"].float()
-        ref = torch.stack(reference).float()
-        cond_mask = torch.stack(mask).float()
         if endpoint.shape != ref.shape or noise.shape != ref.shape:
             raise ValueError(
                 f"Cosmos3 NFT joint state must match native shape {tuple(ref.shape)}, "
@@ -225,6 +246,47 @@ class Cosmos3ActionModel(Cosmos3Policy, nn.Module, BasePolicy):
             1 - action_mask
         ) * padded_actions.flatten(1)
         x = torch.cat((x[:, :-action_width], action_state), dim=1)
+        velocity = torch.stack(
+            self.omni._get_velocity(
+                noise_x=list(x.unbind(0)),
+                timestep=self._velocity_timesteps(sigmas),
+                text_tokens=cond,
+                sequence_plans=plans,
+                gen_data_clean=clean,
+                has_noisy_actions=True,
+            )
+        ).float()
+        return {
+            "v_theta": velocity[:, -action_width:].reshape(n, horizon, model_dim)[
+                :, :, :raw_dim
+            ]
+        }
+
+    def art_forward(
+        self,
+        forward_inputs: dict[str, torch.Tensor],
+        art_inputs: dict[str, torch.Tensor],
+        **kwargs,
+    ) -> dict[str, torch.Tensor]:
+        """Predict raw action velocities on a recorded joint rollout state."""
+        del kwargs
+        x_t = art_inputs["x_t"].float()
+        sigmas = art_inputs["timesteps"].float().reshape(-1, 1)
+        n = x_t.shape[0]
+        plans, clean, cond, ref, cond_mask, horizon, raw_dim, model_dim = (
+            self._prepare_action_velocity_context(
+                forward_inputs, batch_size=n, device=x_t.device, label="ART"
+            )
+        )
+        if x_t.shape != ref.shape:
+            raise ValueError(
+                f"Cosmos3 ART joint state must match native shape {tuple(ref.shape)}, "
+                f"got {tuple(x_t.shape)}"
+            )
+        action_width = horizon * model_dim
+        cond_mask[:, -action_width:].view(n, horizon, model_dim)[..., raw_dim:].fill_(1)
+        ref[:, -action_width:].view(n, horizon, model_dim)[..., raw_dim:].zero_()
+        x = cond_mask * ref + (1 - cond_mask) * x_t
         velocity = torch.stack(
             self.omni._get_velocity(
                 noise_x=list(x.unbind(0)),

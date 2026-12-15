@@ -59,7 +59,7 @@ class EmbodiedARTFSDPPolicy(EmbodiedFSDPActor):
         generator = torch.Generator().manual_seed(
             self.cfg.actor.seed + self.version + self._rank
         )
-        action_trajectories = self.cfg.actor.model.model_type == "openpi"
+        action_trajectories = self.cfg.actor.model.model_type in {"openpi", "cosmos3"}
         if action_trajectories:
             preparation_metrics, has_guidance, windows = (
                 self._prepare_art_trajectory_training_inputs(generator)
@@ -297,9 +297,13 @@ class EmbodiedARTFSDPPolicy(EmbodiedFSDPActor):
         if batch.get("loss_mask") is not None:
             action_mask = action_mask & batch["loss_mask"]
         decisions, episodes = endpoints.shape[:2]
-        anchors = forward_inputs.pop("art_anchor")
+        anchors = forward_inputs.pop("art_anchor", None)
         preparation_metrics = {}
         if self.cfg.algorithm.get("art_grouping", "index") == "cluster":
+            if anchors is None:
+                raise ValueError(
+                    "ART cluster grouping requires forward_inputs['art_anchor']."
+                )
             returns_to_go = (
                 torch.where(action_mask, batch["rewards"], 0.0)
                 .sum(-1)
@@ -311,8 +315,11 @@ class EmbodiedARTFSDPPolicy(EmbodiedFSDPActor):
                 endpoints, anchors, returns_to_go, action_mask, forward_inputs
             )
         else:
+            displacements = (
+                endpoints if anchors is None else endpoints - anchors.to(endpoints)
+            )
             guidance = art_trajectory_guidance(
-                endpoints - anchors.to(endpoints),
+                displacements,
                 episode_returns,
                 action_mask,
                 group_size,
@@ -452,8 +459,15 @@ class EmbodiedARTFSDPPolicy(EmbodiedFSDPActor):
     @torch.no_grad()
     def _precompute_old_velocities(self) -> None:
         forward_inputs = self.rollout_batch["forward_inputs"]
-        old_velocities = torch.empty_like(forward_inputs["art_states"])
+        states = forward_inputs["art_states"]
+        old_velocities = None
         for rows, timestep_index, velocity in self._replay_velocities(forward_inputs):
+            if old_velocities is None:
+                old_velocities = torch.empty(
+                    (*states.shape[:2], *velocity.shape[1:]),
+                    dtype=velocity.dtype,
+                    device=states.device,
+                )
             old_velocities[rows, timestep_index] = velocity.to(old_velocities.device)
         forward_inputs["art_old_velocity"] = old_velocities
         self.torch_platform.empty_cache()
@@ -566,6 +580,8 @@ class EmbodiedARTFSDPPolicy(EmbodiedFSDPActor):
             "tokenized_prompt",
             "tokenized_prompt_mask",
             "obs_state",
+            "images",
+            "prompts",
         }
         inputs = {
             key: value

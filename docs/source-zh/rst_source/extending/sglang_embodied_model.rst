@@ -378,13 +378,14 @@ RLinf 在 ``rlinf/models/embodiment/sglang_adapter.py`` 中按需注册了两套
 
 两套参考配置均遵循步骤五中的并行约束（RLinf 自动推导每个 server 的 GPU 数）：
 
-- **Cosmos3**：``examples/embodiment/config/model/cosmos3*.yaml``、``evaluations/libero/libero_spatial_cosmos3_{edge,nano}_eval_sglang.yaml`` 与 ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml``。
+- **Cosmos3**：``examples/embodiment/config/model/cosmos3*.yaml``、``evaluations/libero/libero_spatial_cosmos3_{edge,nano}_eval_sglang.yaml``、``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml`` 与 ``examples/embodiment/config/libero_spatial_art_cosmos3_edge_sglang.yaml``。
 - **DreamZero**：``examples/embodiment/config/model/dreamzero_5b.yaml`` 与 ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``。
 
 完整安装步骤、启动命令与实测结果见：
 
 - Cosmos3 评测：:doc:`../evaluations/guides/cosmos3_sglang`
 - Cosmos3 Diffusion-NFT 训练：:ref:`LIBERO-Spatial（Cosmos3-Edge） <diffusion-nft-cosmos3>`
+- Cosmos3 DiffusionART 训练：:ref:`LIBERO-Spatial（Cosmos3-Edge） <diffusion-art-cosmos3>`
 - DreamZero 评测：:doc:`../evaluations/guides/dreamzero_sglang`
 
 常见问题

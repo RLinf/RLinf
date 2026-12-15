@@ -9,12 +9,12 @@ DiffusionART
 
 使用 DiffusionART 微调 SD3 或 Wan2.2，通过 OCR 奖励改善图像和视频中的文字渲染。完成 :doc:`共用准备步骤 <video_models>` 后，选择对应配置启动训练。
 
-OpenPI π₀ 机器人 policy 的训练见 :ref:`LIBERO Object 与 Spatial <diffusion-art-libero>`。
+LIBERO 机器人 policy 的训练见 :ref:`LIBERO Object 与 Spatial（OpenPI π₀） <diffusion-art-libero>` 和 :ref:`LIBERO-Spatial（Cosmos3-Edge） <diffusion-art-cosmos3>`。
 
 概览
 ----
 
-图像和视频配置使用 LoRA、FSDP2 和确定性 ODE 采样，通过 OCR 相似度衡量文字准确性。LIBERO 使用 FSDP 训练 OpenPI π₀，奖励来自稀疏的任务成功信号。
+图像和视频配置使用 LoRA、FSDP2 和确定性 ODE 采样，通过 OCR 相似度衡量文字准确性。LIBERO 支持用 FSDP 训练 OpenPI π₀，或用 FSDP2 搭配 SGLang rollout 训练 Cosmos3-Edge，奖励来自稀疏的任务成功信号。
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -27,7 +27,7 @@ OpenPI π₀ 机器人 policy 的训练见 :ref:`LIBERO Object 与 Spatial <diff
    .. grid-item-card:: 模型
       :text-align: center
 
-      SD3 / Wan2.2 / OpenPI π₀
+      SD3 / Wan2.2 / OpenPI π₀ / Cosmos3-Edge
 
    .. grid-item-card:: 环境 / 数据
       :text-align: center
@@ -490,3 +490,71 @@ Spatial 5 的初始 SFT 成功率为 2.0%，在稀疏二值奖励下成功轨迹
 默认配置在训练中评估，checkpoint 保存处于关闭状态。如需 :doc:`独立评估 LIBERO <../evaluations/guides/libero>`，训练时设置 ``runner.save_interval=10``，再用 π₀ 配置 ``libero_goal_openpi_eval`` 调整任务集和评估步数。评估指南中的 Spatial/Object OpenPI 配置使用 π₀.₅。
 
 独立评估时，``rollout.model.model_path`` 保持指向下载的 SFT 模型，以读取归一化统计；``runner.ckpt_path`` 指向已保存的 ``actor/model_state_dict/full_weights.pt``。
+
+.. _diffusion-art-cosmos3:
+
+LIBERO-Spatial（Cosmos3-Edge）
+------------------------------
+
+用 ``libero_spatial_art_cosmos3_edge_sglang`` 在 LIBERO-Spatial 上以 DiffusionART 训练 Cosmos3-Edge SFT policy。默认在 4 张 NVIDIA A800 / A100 80 GB GPU 上运行，采用自然锚点分组（``algorithm.art_grouping: index``）和 SGLang rollout 后端。
+
+安装与运行
+~~~~~~~~~~
+
+开始前先准备好 SFT 导出的 Cosmos3-Edge ``model_diffusers`` 目录（见 :doc:`Cosmos3 监督微调 <embodied/sft_cosmos3>` 中的 :ref:`导出 Checkpoint <cosmos3-checkpoint-conversion>`）与 ``Wan2.2_VAE.pth``。如果已在 :ref:`Cosmos3-Edge Diffusion-NFT <cosmos3-sglang-install>` 中建好 ``.venv-sglang``，直接激活即可，不必重复安装。
+
+.. tab-set::
+
+   .. tab-item:: SGLang Rollout
+
+      **1. 安装环境**
+
+      在 ``.venv-sglang`` 中安装 LIBERO、含 Cosmos3 动作采样扩展的 SGLang 0.5.19 与 ``cosmos-framework``：
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         unset PYTHONPATH
+         rlinf install embodied --model cosmos3 --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
+
+      **2. 启动训练**
+
+      传入本地模型、VAE 与动作统计路径，启动训练：
+
+      .. code-block:: bash
+
+         rlinf train libero_spatial_art_cosmos3_edge_sglang --venv .venv-sglang \
+           actor.model.model_path=./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers \
+           actor.model.wan_vae_path=./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth \
+           actor.model.action_stats_path=./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+      启动时，RLinf 会在每张 rollout GPU 上自动启动一个 SGLang server，训练结束后自动关闭。日志与 checkpoint 保存在 ``logs/<timestamp>-libero_spatial_art_cosmos3_edge_sglang/``。
+
+.. dropdown:: 关键配置与权重导出
+
+   ``examples/embodiment/config/libero_spatial_art_cosmos3_edge_sglang.yaml`` 中的主要配置项如下：
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 38 62
+
+      * - 配置项
+        - 说明
+      * - ``algorithm.art_timestep_fraction``
+        - 默认 ``0.25``，SGLang 服务端每步决策从 30 个去噪步中预选 7 步。
+      * - ``actor.global_batch_size``
+        - 设为 ``512``，将 64 个环境 × 16 个决策步拆为两次互不重叠的 ART 更新。
+      * - ``rollout.enable_offload`` / ``actor.enable_offload``
+        - 同卡显存紧张时开启，在 rollout 与 actor 阶段之间自动卸载权重。
+
+   训练结束后，将保存的 actor 权重导出为 ``model_diffusers`` 目录，用于 :doc:`Cosmos3 SGLang 评测 <../evaluations/guides/cosmos3_sglang>`：
+
+   .. code-block:: bash
+
+      python -m toolkits.cosmos3.convert_checkpoint \
+        --src ./logs/<timestamp>-libero_spatial_art_cosmos3_edge_sglang/libero_spatial_art_cosmos3_edge_sglang/checkpoints/global_step_50/actor/model_state_dict/full_weights.pt \
+        --base-model-path ./assets/Cosmos3-Edge \
+        --out ./assets/cosmos3-edge-art-step50
+
+运行 ``tensorboard --logdir ./logs`` 查看 ``env/success_once`` 与 ``env/return``\ （指标定义见 :doc:`../reference/metrics`）。按上文导出权重后，参考 :doc:`Cosmos3 SGLang 评测 <../evaluations/guides/cosmos3_sglang>` 运行 500 条独立轨迹评估。

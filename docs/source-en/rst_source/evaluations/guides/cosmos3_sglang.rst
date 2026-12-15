@@ -27,7 +27,7 @@ Evaluate exported Cosmos3-Edge or Cosmos3-Nano ``model_diffusers`` directories o
    .. grid-item-card:: Related Training
       :text-align: center
 
-      :doc:`Cosmos3 SFT <../../examples/embodied/sft_cosmos3>` · :ref:`Diffusion-NFT <diffusion-nft-cosmos3>`
+      :doc:`Cosmos3 SFT <../../examples/embodied/sft_cosmos3>` · :ref:`Diffusion-NFT <diffusion-nft-cosmos3>` · :ref:`DiffusionART <diffusion-art-cosmos3>`
 
 Setup and Run
 -------------
@@ -227,6 +227,7 @@ Related Docs
 
 - :doc:`Cosmos3 SFT </rst_source/examples/embodied/sft_cosmos3>` — train Cosmos3-Edge or Cosmos3-Nano SFT checkpoints and export a ``model_diffusers`` directory.
 - :ref:`Cosmos3-Edge Diffusion-NFT <diffusion-nft-cosmos3>` — train Cosmos3-Edge with Diffusion-NFT and the SGLang rollout backend.
+- :ref:`Cosmos3-Edge DiffusionART <diffusion-art-cosmos3>` — train Cosmos3-Edge with DiffusionART and the SGLang rollout backend.
 - :doc:`LIBERO Evaluation </rst_source/evaluations/guides/libero>` — LIBERO suite coverage rules, LIBERO-PRO, and LIBERO-PLUS.
 - :doc:`Evaluation Configuration </rst_source/evaluations/reference/configuration>` — reference for ``env.eval`` fields.
 - :doc:`Evaluation Results </rst_source/evaluations/reference/results>` — evaluation metrics and video output layout.
