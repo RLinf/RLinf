@@ -112,6 +112,17 @@ Weight sync and control calls still go straight from each rollout worker to its 
 
    **Failure semantics:** Only connection failures to the router are retried (before reaching an engine). An isolated payload write failure or timeout voids and drops that single group; a generate timeout, engine abort, or crashed payload channel stops the run.
 
+Use Images in Multi-Turn Training
+---------------------------------
+
+For multi-turn image training with an FSDP actor, pass the new text and its token IDs to ``generate_multimodal`` on every turn, including the first. This preserves the exact token IDs the model generated in earlier turns.
+
+Send the first image in ``image_data``. The session server keeps the image and the reply, so you only need to send the new ``text`` and ``input_ids`` to ask about the same image again.
+
+With Qwen-VL, use one ``<|image_pad|>`` placeholder per new image. Send the images in the order their placeholders appear in the text.
+
+If SGLang changes text tokens while expanding image placeholders, RLinf rejects the request. Check that the multimodal processor preserves the supplied ``input_ids``.
+
 Choose a Routing Policy
 -----------------------
 
