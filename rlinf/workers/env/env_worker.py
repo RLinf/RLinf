@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import asyncio
-import contextlib
 import copy
 import inspect
 import time
@@ -37,7 +36,7 @@ from rlinf.data.schema.embodied_types import (
     TrajectoryKey,
     TrajectorySource,
 )
-from rlinf.envs import EnvPool, SupportedEnvType
+from rlinf.envs import SupportedEnvType, get_env_cls
 from rlinf.envs.action_utils import prepare_actions
 from rlinf.envs.layout import EnvAssignment, EnvLayout, resolve_env_worker_interpreter
 from rlinf.envs.policy_obs import PolicyObsSpec
@@ -277,48 +276,41 @@ class EnvWorker(Worker):
 
         self.update_env_cfg()
 
-        try:
-            if self.enable_train:
-                self.env_list = self._setup_env_and_wrappers(
-                    self.train_assignment,
-                    mode_cfg=self.cfg.env.train,
-                    num_envs_per_stage=self.train_num_envs_per_stage,
-                    insert_delay=True,
-                )
-                if self.train_enable_offload:
-                    assert all(
-                        callable(get_env_attr(env, "offload")) for env in self.env_list
-                    ), "train envs must have an offload method to enable offload!"
+        if self.enable_train:
+            self.env_list = self._setup_env_and_wrappers(
+                self.train_assignment,
+                num_envs_per_stage=self.train_num_envs_per_stage,
+                insert_delay=True,
+            )
+            if self.train_enable_offload:
+                assert all(
+                    callable(get_env_attr(env, "offload")) for env in self.env_list
+                ), "train envs must have an offload method to enable offload!"
 
-            if self.enable_eval:
-                self.eval_env_list = self._setup_env_and_wrappers(
-                    self.eval_assignment,
-                    mode_cfg=self.cfg.env.eval,
-                    num_envs_per_stage=self.eval_num_envs_per_stage,
-                    insert_delay=False,
-                )
-                if self.eval_enable_offload:
-                    assert all(
-                        callable(get_env_attr(env, "offload"))
-                        for env in self.eval_env_list
-                    ), "eval envs must have an offload method to enable offload!"
+        if self.enable_eval:
+            self.eval_env_list = self._setup_env_and_wrappers(
+                self.eval_assignment,
+                num_envs_per_stage=self.eval_num_envs_per_stage,
+                insert_delay=False,
+            )
+            if self.eval_enable_offload:
+                assert all(
+                    callable(get_env_attr(env, "offload")) for env in self.eval_env_list
+                ), "eval envs must have an offload method to enable offload!"
 
-            if OmegaConf.select(self.cfg, "rollout.routing_gate.enable", default=False):
-                for env in (*self.env_list, *self.eval_env_list):
-                    get_rollout_info_receiver(env)
+        if OmegaConf.select(self.cfg, "rollout.routing_gate.enable", default=False):
+            for env in (*self.env_list, *self.eval_env_list):
+                get_rollout_info_receiver(env)
 
-            if self.enable_train:
-                if self.reward_mode == "history_buffer":
-                    self.train_history_managers = [
-                        HistoryManager(self.cfg.reward, self.train_num_envs_per_stage)
-                        for _ in range(self.stage_num)
-                    ]
-                    self.history_lengths = [{} for _ in range(self.stage_num)]
+        if self.enable_train:
+            if self.reward_mode == "history_buffer":
+                self.train_history_managers = [
+                    HistoryManager(self.cfg.reward, self.train_num_envs_per_stage)
+                    for _ in range(self.stage_num)
+                ]
+                self.history_lengths = [{} for _ in range(self.stage_num)]
 
-            self._init_env()
-        except BaseException:
-            self._close_env_pools()
-            raise
+        self._init_env()
 
     def update_env_cfg(self):
         for assignment in (self.train_assignment, self.eval_assignment):
@@ -359,15 +351,7 @@ class EnvWorker(Worker):
     def _inject_realworld_reward_cfg(self, env_cfg: DictConfig):
         if not (self.use_reward_model and self.use_realworld_reward):
             return
-        from rlinf.envs import EnvRegistry
-
-        resolved = EnvRegistry.resolve_supported_env_type(
-            env_cfg.env_type,
-            env_dir=env_cfg.get("dir", None)
-            or self.cfg.env.get("dir", None)
-            or ".rlinf",
-        )
-        if resolved is not SupportedEnvType.REAL:
+        if SupportedEnvType(env_cfg.env_type) is not SupportedEnvType.REAL:
             return
 
         reward_placements = self._component_placement.get_strategy(
@@ -395,146 +379,55 @@ class EnvWorker(Worker):
         override_cfg["reward_image_key"] = env_cfg.main_image_key
         setattr(env_cfg, "override_cfg", OmegaConf.create(override_cfg))
 
-    def _resolve_stage_endpoint(
-        self, endpoint_cfg: Any, stage_idx: int, expected_stages: int
-    ) -> str | None:
-        if not endpoint_cfg:
-            return None
-        if isinstance(endpoint_cfg, str):
-            if expected_stages > 1:
-                raise ValueError(
-                    "Single string env.endpoint requires env world_size * "
-                    f"pipeline_stage_num == 1, got {expected_stages}; "
-                    "pass a list of per-stage endpoints instead."
-                )
-            return endpoint_cfg
-        return str(endpoint_cfg[stage_idx])
-
-    def _wrap_stage_env(
-        self,
-        stage_box: list[Any],
-        assignment: EnvAssignment,
-        num_envs_per_stage: int,
-        insert_delay: bool,
-    ) -> Any:
-        env_cfg = assignment.cfg
-        if insert_delay and self.cfg.env.get("delay_sampler", None):
-            stage_box[0] = InsertDelay(stage_box[0], self.cfg.env.delay_sampler)
-        if env_cfg.video_cfg.save_video:
-            stage_box[0] = RecordVideo(
-                stage_box[0], env_cfg.video_cfg, video_sub_dir=assignment.name
-            )
-        if env_cfg.get("data_collection", None) and env_cfg.data_collection.get(
-            "enabled", False
-        ):
-            from rlinf.envs.wrappers import CollectEpisode
-
-            dc = env_cfg.data_collection
-            stage_box[0] = CollectEpisode(
-                stage_box[0],
-                save_dir=dc.save_dir,
-                rank=self._rank,
-                num_envs=num_envs_per_stage,
-                export_format=dc.get("export_format", "pickle_episode"),
-                robot_type=dc.get("robot_type", "panda"),
-                fps=dc.get("fps", 10),
-                only_success=dc.get("only_success", False),
-                finalize_interval=dc.get("finalize_interval", 100),
-                resume=bool(dc.get("resume", False)),
-                streaming=dc.get("streaming", False),
-            )
-        return stage_box[0]
-
-    def _close_env_safely(self, env: Any) -> None:
-        try:
-            env.close()
-        except Exception as exc:
-            self.log_warning(f"Failed closing env pool during cleanup: {exc}")
-
     def _setup_env_and_wrappers(
         self,
         assignment: EnvAssignment,
-        *,
-        mode_cfg: DictConfig,
         num_envs_per_stage: int,
         insert_delay: bool,
     ):
         env_cfg = assignment.cfg
-        endpoint_cfg = (
-            env_cfg.get("endpoint")
-            or mode_cfg.get("endpoint")
-            or self.cfg.env.get("endpoint")
-        )
-        from rlinf.config import parse_sandboxes_cfg, resolve_env_sandbox
+        env_cls = get_env_cls(env_cfg.env_type, env_cfg)
+        env_list = []
 
-        sandboxes = parse_sandboxes_cfg(self.cfg.get("sandboxes", None))
-        sandbox_override = (
-            resolve_env_sandbox(
-                env_cfg.get("sandbox"), sandboxes, path=f"env.{assignment.name}"
+        for stage_id in range(self.stage_num):
+            # Seeds and reset-state shards are split among the workers hosting
+            # this env, so it behaves as it would running alone on them.
+            env = env_cls(
+                cfg=env_cfg,
+                num_envs=num_envs_per_stage,
+                seed_offset=assignment.rank * self.stage_num + stage_id,
+                total_num_processes=assignment.world_size * self.stage_num,
+                worker_info=self.worker_info,
             )
-            or resolve_env_sandbox(mode_cfg.get("sandbox"), sandboxes, path="env")
-            or resolve_env_sandbox(self.cfg.env.get("sandbox"), sandboxes, path="env")
-        )
-        env_dir = (
-            env_cfg.get("dir")
-            or mode_cfg.get("dir")
-            or self.cfg.env.get("dir")
-            or ".rlinf"
-        )
-        warm_size = env_cfg.get("warm_size", None)
-        if warm_size is None:
-            warm_size = mode_cfg.get("warm_size", None)
-        if warm_size is None:
-            warm_size = self.cfg.env.get("warm_size", None)
-        compression = str(
-            env_cfg.get("transport_compression")
-            or mode_cfg.get("transport_compression")
-            or self.cfg.env.get("transport_compression")
-            or "none"
-        )
-        expected_stages = assignment.world_size * self.stage_num
-        if endpoint_cfg and not isinstance(endpoint_cfg, str):
-            if len(endpoint_cfg) < expected_stages:
-                raise ValueError(
-                    f"Expected at least {expected_stages} env endpoints for "
-                    f"world_size={assignment.world_size} * stage_num={self.stage_num}, "
-                    f"got {len(endpoint_cfg)}."
-                )
+            if insert_delay and self.cfg.env.get("delay_sampler", None):
+                env = InsertDelay(env, self.cfg.env.delay_sampler)
+            if env_cfg.video_cfg.save_video:
+                env = RecordVideo(env, env_cfg.video_cfg, video_sub_dir=assignment.name)
+            if env_cfg.get("data_collection", None) and getattr(
+                env_cfg.data_collection, "enabled", False
+            ):
+                from rlinf.envs.wrappers import CollectEpisode
 
-        env_list: list[Any] = []
-        with contextlib.ExitStack() as cleanup_stack:
-            for stage_id in range(self.stage_num):
-                stage_idx = assignment.rank * self.stage_num + stage_id
-                stage_endpoint = self._resolve_stage_endpoint(
-                    endpoint_cfg, stage_idx, expected_stages
-                )
-                worker_device = (
-                    str(self._resolve_http_local_device()) if stage_endpoint else None
-                )
-                env = EnvPool(
-                    env_cfg.env_type,
+                env = CollectEpisode(
+                    env,
+                    save_dir=env_cfg.data_collection.save_dir,
+                    rank=self._rank,
                     num_envs=num_envs_per_stage,
-                    sandbox=sandbox_override,
-                    dir=env_dir,
-                    endpoint=stage_endpoint,
-                    env_cfg=None if stage_endpoint else env_cfg,
-                    seed_offset=stage_idx,
-                    total_num_processes=expected_stages,
-                    worker_info=self.worker_info,
-                    warm_size=warm_size,
-                    compression=compression,
-                    local_device=worker_device,
-                ).sync()
-                stage_box = [env]
-                cleanup_stack.callback(
-                    lambda box=stage_box: self._close_env_safely(box[0])
+                    export_format=getattr(
+                        env_cfg.data_collection, "export_format", "pickle_episode"
+                    ),
+                    robot_type=getattr(env_cfg.data_collection, "robot_type", "panda"),
+                    fps=getattr(env_cfg.data_collection, "fps", 10),
+                    only_success=getattr(
+                        env_cfg.data_collection, "only_success", False
+                    ),
+                    finalize_interval=getattr(
+                        env_cfg.data_collection, "finalize_interval", 100
+                    ),
+                    resume=bool(getattr(env_cfg.data_collection, "resume", False)),
+                    streaming=getattr(env_cfg.data_collection, "streaming", False),
                 )
-                env.start()
-                wrapped = self._wrap_stage_env(
-                    stage_box, assignment, num_envs_per_stage, insert_delay
-                )
-                env_list.append(wrapped)
-            cleanup_stack.pop_all()
+            env_list.append(env)
         return env_list
 
     def _init_env(self):
@@ -591,12 +484,6 @@ class EnvWorker(Worker):
             policy=self.model_cfg.get("policy_setup", None),
             wm_env_type=self.train_assignment.cfg.get("wm_env_type", None),
             env_cfg=self.train_assignment.cfg,
-            env_dir=(
-                self.train_assignment.cfg.get("dir")
-                or self.cfg.env.train.get("dir")
-                or self.cfg.env.get("dir")
-                or ".rlinf"
-            ),
         )
         if isinstance(chunk_actions, dict):
             chunk_actions["actions"] = exec_actions
@@ -698,12 +585,6 @@ class EnvWorker(Worker):
             policy=self.model_cfg.get("policy_setup", None),
             wm_env_type=self.eval_assignment.cfg.get("wm_env_type", None),
             env_cfg=self.eval_assignment.cfg,
-            env_dir=(
-                self.eval_assignment.cfg.get("dir")
-                or self.cfg.env.eval.get("dir")
-                or self.cfg.env.get("dir")
-                or ".rlinf"
-            ),
         )
         env_info = {}
 
@@ -2082,15 +1963,3 @@ class EnvWorker(Worker):
         if first_error is not None:
             raise first_error
         self.log_info("Evaluation environments closed.")
-
-    def _close_env_pools(self) -> None:
-        """Close owned train and eval environment pools idempotently."""
-        for env in (*self.env_list, *self.eval_env_list):
-            self._close_env_safely(env)
-        self.env_list.clear()
-        self.eval_env_list.clear()
-
-    def _shutdown(self, unregister: bool = True) -> None:
-        """Close owned train and eval environment pools before tearing down the worker."""
-        self._close_env_pools()
-        super()._shutdown(unregister=unregister)

@@ -145,7 +145,6 @@ exclude = ["tests*", "docs*", "examples*", "docker*", "toolkits*"]
 
 [tool.setuptools.package-data]
 rlinf = ["**/*.yaml", "**/*.yml"]
-"rlinf.envs.sandbox.envd" = ["Cargo.toml", "Cargo.lock", "src/*.rs"]
 
 [tool.ruff]
 line-length = 88

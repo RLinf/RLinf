@@ -4065,12 +4065,6 @@ def test_decoupled_nonzero_resume_syncs_step_through_async_runners(monkeypatch):
         runner = object.__new__(runner_cls)
         runner.global_step = 7
         runner.max_steps = 10
-        runner.session_server = None
-        runner._session_stopped = False
-        runner._env_stopped = False
-        runner._log_stopped = True
-        runner.logger = SimpleNamespace(warning=Mock())
-        runner.metric_logger = SimpleNamespace(finish=Mock())
         runner.actor = SimpleNamespace(
             set_global_step=Mock(return_value=SimpleNamespace(wait=Mock()))
         )
@@ -4078,8 +4072,7 @@ def test_decoupled_nonzero_resume_syncs_step_through_async_runners(monkeypatch):
             set_global_step=Mock(return_value=SimpleNamespace(wait=Mock()))
         )
         runner.env = SimpleNamespace(
-            set_global_step=Mock(return_value=SimpleNamespace(wait=Mock())),
-            shutdown=Mock(),
+            set_global_step=Mock(return_value=SimpleNamespace(wait=Mock()))
         )
         runner.update_rollout_weights = Mock(side_effect=_StopRun)
         with pytest.raises(_StopRun):
@@ -5121,17 +5114,15 @@ def test_env_interact_step_separates_valid_action_mask_from_executed_mask():
         model_envs: dict | None = None,
     ):
         worker = object.__new__(EnvWorker)
-        train_cfg = OmegaConf.create(
-            {
-                "env_type": "libero",
-                "auto_reset": False,
-                "ignore_terminations": False,
-            }
-        )
-        worker.cfg = OmegaConf.create({"env": {"train": train_cfg}})
         worker.train_assignment = SimpleNamespace(
             name=env_name,
-            cfg=train_cfg,
+            cfg=OmegaConf.create(
+                {
+                    "env_type": "libero",
+                    "auto_reset": False,
+                    "ignore_terminations": False,
+                }
+            ),
         )
         model_cfg = {
             "model_type": model_type,
@@ -6412,9 +6403,7 @@ def test_env_receives_actions_and_feedback_in_both_modes(
     env._rank, env._world_size = 0, 1
     env._worker_address = SimpleNamespace(root_group_name="EnvGroup")
     env._worker_manager = SimpleNamespace(
-        get_worker_info=lambda _address: SimpleNamespace(
-            group_world_size=rollout_ranks, alive=True
-        )
+        get_worker_info=lambda _address: SimpleNamespace(group_world_size=rollout_ranks)
     )
     env.batch_router = {}
     batch_size = env.eval_batch_size if mode == "eval" else env.train_batch_size

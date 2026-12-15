@@ -24,16 +24,9 @@ Start at the smallest layer that fits: if RLinf already supports your physical r
 
       Define a new manipulation task on physical hardware RLinf already supports.
 
-   .. grid-item-card:: Custom Env and Sandbox
-      :link: ../env_pool
-      :link-type: doc
-
-      Register an out-of-tree environment or implement a custom sandbox.
-
 .. toctree::
    :hidden:
 
    Simulator Env <../new_env>
    Real-World Hardware <../new_robot>
    Real-World Task <../new_task>
-   Custom Env and Sandbox <../env_pool>

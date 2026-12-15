@@ -97,5 +97,5 @@ RLinf 的 HTTP 传输层通过标准 ``http://host:port`` 入口传输嵌套字�
 延伸阅读
 --------
 
-- 在预热环境服务中使用 HTTP 高性能传输，见 :doc:`../guides/env_pool`\ 。
 - 了解调度层的异步队列与连接通信模型，见 :doc:`channel` 与 :doc:`collective`\ 。
+- 查看 Worker 上的 HTTP 服务端/客户端接口，见 :doc:`../reference/api/worker`\ 。

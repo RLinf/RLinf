@@ -6975,12 +6975,8 @@ def test_embodied_eval_runner_logs_metrics_before_close_eval_envs(tmp_path):
     runner.session_server = None
     runner.session_router = None
     runner._session_stopped = False
-    runner._env_stopped = False
     runner._session_serve_handles = []
-    runner.logger = SimpleNamespace(
-        info=lambda msg: events.append(("log", msg)),
-        warning=lambda msg: events.append(("warn", msg)),
-    )
+    runner.logger = SimpleNamespace(info=lambda msg: events.append(("log", msg)))
     runner.metric_logger = SimpleNamespace(
         log_path=str(tmp_path),
         log=lambda step, data: events.append(("metric_log", data)),
@@ -6993,20 +6989,13 @@ def test_embodied_eval_runner_logs_metrics_before_close_eval_envs(tmp_path):
             events.append(("close_eval_envs", None))
             or ImmediateHandle(error=RuntimeError("park timeout"))
         ),
-        shutdown=lambda: events.append(("env_shutdown", None)),
     )
 
     with pytest.raises(RuntimeError, match="park timeout"):
         runner.run()
 
     names = [name for name, _ in events]
-    assert names == [
-        "log",
-        "metric_log",
-        "close_eval_envs",
-        "env_shutdown",
-        "metric_finish",
-    ]
+    assert names == ["log", "metric_log", "close_eval_envs", "metric_finish"]
 
 
 def test_env_worker_close_eval_envs_closes_all_stages_and_keeps_active_future():
@@ -7483,10 +7472,8 @@ def test_ur_gripper_reset_failure_only_holds_outstanding_target(monkeypatch, mov
                 env.reset()
             if moving:
                 assert _wait_until(
-                    lambda: (
-                        control.commands
-                        and np.allclose(control.commands[-1][1][0], receive.pose)
-                    )
+                    lambda: control.commands
+                    and np.allclose(control.commands[-1][1][0], receive.pose)
                 )
             else:
                 assert control.commands == []
@@ -7587,10 +7574,8 @@ def test_ur_reset_waits_for_the_configured_tcp_pose(
                 expected = receive_cls.instances[-1].pose
                 commands = control_cls.instances[-1].commands
                 assert _wait_until(
-                    lambda: (
-                        commands
-                        and np.allclose(commands[-1][1][0], expected, atol=1e-7)
-                    ),
+                    lambda: commands
+                    and np.allclose(commands[-1][1][0], expected, atol=1e-7),
                     timeout=1.0,
                 )
             control = control_cls.instances[-1]

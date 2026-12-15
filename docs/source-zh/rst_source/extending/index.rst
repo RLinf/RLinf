@@ -25,9 +25,6 @@
    * - 接入新的物理仿真 Env
      - ``SupportedEnvType`` 与 ``get_env_cls()``
      - :doc:`仿真 Env <new_env>`
-   * - 免 fork 注册外部环境或自定义沙箱
-     - ``@EnvRegistry.register`` 与 ``Sandbox``
-     - :doc:`自定义环境与沙箱 <env_pool>`
    * - 接入新的传感器、机械臂或真机硬件
      - 单部件本地验证 → 组合整机 → 远程 Placement
      - :doc:`真机硬件 <new_robot>`
