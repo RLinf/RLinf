@@ -1,10 +1,10 @@
-EXPO
-====
+EXPO-FT
+========
 
 1. 简介
 -------
 
-EXPO 在冻结的 policy 给出的候选动作块和 actor 修正后的动作块中选择一组执行。两个 ManiSkill 配置都生成 8 组候选，每组各修正一次。随机抽取的两个目标 critic 对这 16 组动作分别打分，取两者较低的分数。训练和评测都执行得分最高的一组。
+EXPO-FT 是面向视觉语言动作（VLA）policy 的离策略强化学习算法。冻结的 VLA policy提出候选动作块，actor 在给定范围内修正候选动作。两个 ManiSkill 配置都生成 8 组候选，每组各修正一次。随机抽取的两个目标 critic 对这 16 组动作分别打分，取两者较低的分数。训练和评测都执行得分最高的一组。
 
 2. 目标函数
 -----------
@@ -28,7 +28,7 @@ actor 以回放中实际执行的动作 :math:`a` 为起点，采样修正动作
 3. 关键配置
 -----------
 
-启动命令见 :doc:`FlexRLT <../../examples/embodied/flexrlt>`。关节控制使用 ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_async.yaml``。末端预插入使用 ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_eef_preinsert_async.yaml``。
+启动命令见 :doc:`FlexRLT <../../examples/embodied/flexrlt>`。关节控制使用 ``examples/embodiment/config/maniskill_prefix_expo_ft_openpi_pi05_async.yaml``。末端预插入使用 ``examples/embodiment/config/maniskill_prefix_expo_ft_openpi_pi05_eef_preinsert_async.yaml``。
 
 .. list-table::
    :header-rows: 1
@@ -47,7 +47,7 @@ actor 以回放中实际执行的动作 :math:`a` 为起点，采样修正动作
      - 每个动作坐标的最大修正量。末端预插入使用归一化坐标。
    * - ``actor.model.critic_head.num_q_heads``
      - ``10``
-     - critic 的总数。EXPO 从中抽取两个，给候选动作打分。
+     - critic 的总数。EXPO-FT 从中抽取两个，给候选动作打分。
    * - ``algorithm.entropy_tuning.target_entropy``
      - ``null``
      - 设为 ``null`` 时，根据各坐标的修正上限计算目标熵。
@@ -55,7 +55,7 @@ actor 以回放中实际执行的动作 :math:`a` 为起点，采样修正动作
 .. code-block:: yaml
 
    algorithm:
-     name: expo
+     name: expo_ft
      num_candidates: 8
      num_edits: 8
      gamma: 0.99

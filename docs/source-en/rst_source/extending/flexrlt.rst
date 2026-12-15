@@ -88,9 +88,9 @@ Pick the tab for the component you want to replace (save out-of-tree examples in
            - Critic
          * - AC: ``fixed_std_mlp`` or TD3: ``deterministic_mlp``
            - ``multi_q_mlp`` or ``cross_q_mlp``
-         * - EXPO: ``residual_mlp``
+         * - EXPO-FT: ``residual_mlp``
            - ``multi_q_mlp``
-         * - EXPO with EEF rotations: ``eef_rot6d_residual_mlp``
+         * - EXPO-FT with EEF rotations: ``eef_rot6d_residual_mlp``
            - ``eef_rot6d_multi_q_mlp``
 
       .. code-block:: python
@@ -210,10 +210,10 @@ Export ``RLINF_EXT_MODULE`` so every Ray worker loads your registrations, then l
    export RLINF_EXT_MODULE=flexrlt_ext
    rlinf train my_flexrlt_custom
 
-EXPO Extension Hooks
---------------------
+EXPO-FT Extension Hooks
+-----------------------
 
-The built-in ``OpenPiPrefixMixin`` supplies candidate actions. ``PrefixEXPOAlgorithm`` selects an action and declares what it needs for training and rollout.
+The built-in ``OpenPiPrefixMixin`` supplies candidate actions. ``PrefixEXPOFTAlgorithm`` selects an action and declares what it needs for training and rollout.
 
 .. list-table::
    :header-rows: 1
@@ -277,10 +277,10 @@ Reference Details
       * - ``predict_action_batch(..., return_obs=True)``
         - Rollout: return ``[B, num_action_chunks, action_dim]`` actions and place ``action``, ``z_rl``, ``proprio``, ``ref_chunk`` in ``forward_inputs``.
 
-.. dropdown:: Prefix pooling modes & built-in AC / TD3 / EXPO rules
+.. dropdown:: Prefix pooling modes & built-in AC / TD3 / EXPO-FT rules
 
    - **Prefix pooling** (set alongside ``openpi``): ``prefix.image_only: true`` (default) selects image tokens; ``prefix.pool`` accepts ``masked_mean`` (default without RLT), ``mean``, ``last``, or ``rlt_token`` (Stage 1 token transformer).
    - **Built-in ``ac``**: stochastic actor (``fixed_std_mlp``), online next-action bootstrap, ``algorithm.actor_agg_q: q1``.
    - **Built-in ``td3``**: deterministic actor with action noise (``deterministic_mlp``), target policy smoothing (``target_policy_noise`` default ``0.1``, ``target_noise_clip`` default ``0.5``), coupled actor + target updates every ``critic_actor_ratio`` (default ``2``) critic steps.
    - Both rules use minimum-of-first-two-Q critic targets (``algorithm.agg_q: min``) and ``algorithm.entropy_tuning.alpha_type: fixed_alpha``.
-   - **Built-in EXPO** uses a bounded stochastic actor, a learned temperature and target critics for selection. See :doc:`../reference/algorithms/expo`.
+   - **Built-in EXPO-FT** uses a bounded stochastic actor, a learned temperature and target critics for selection. See :doc:`../reference/algorithms/expo_ft`.

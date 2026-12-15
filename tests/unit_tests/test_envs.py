@@ -1477,7 +1477,7 @@ def test_rot6d_degenerate_frames_have_finite_right_handed_rotations():
     assert vectors.grad.isfinite().all()
 
 
-def test_preinsert_prefix_config_composes_and_builds_expo(eef_stats, monkeypatch):
+def test_preinsert_prefix_config_composes_and_builds_expo_ft(eef_stats, monkeypatch):
     from hydra import compose, initialize_config_dir
 
     from rlinf.algorithms.prefix_off_policy import build_prefix_off_policy_algorithm
@@ -1489,7 +1489,7 @@ def test_preinsert_prefix_config_composes_and_builds_expo(eef_stats, monkeypatch
         config_dir=str(root / "examples/embodiment/config"), version_base="1.1"
     ):
         cfg = compose(
-            config_name="maniskill_prefix_expo_openpi_pi05_eef_preinsert_async"
+            config_name="maniskill_prefix_expo_ft_openpi_pi05_eef_preinsert_async"
         )
     assert not cfg.env.eval.use_fixed_reset_state_ids
     cfg.rollout.prefix_feature_model.openpi_data.norm_stats_path = eef_stats

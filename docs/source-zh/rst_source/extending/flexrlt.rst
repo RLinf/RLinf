@@ -88,9 +88,9 @@ Rollout 期间，冻结 VLA 把原始观测编码为 ``{z_rl, proprio, ref_chunk
            - Critic
          * - AC 使用 ``fixed_std_mlp``，TD3 使用 ``deterministic_mlp``
            - ``multi_q_mlp`` 或 ``cross_q_mlp``
-         * - EXPO 使用 ``residual_mlp``
+         * - EXPO-FT 使用 ``residual_mlp``
            - ``multi_q_mlp``
-         * - 末端控制的 EXPO 使用 ``eef_rot6d_residual_mlp``
+         * - 末端控制的 EXPO-FT 使用 ``eef_rot6d_residual_mlp``
            - ``eef_rot6d_multi_q_mlp``
 
       .. code-block:: python
@@ -210,10 +210,10 @@ Rollout 期间，冻结 VLA 把原始观测编码为 ``{z_rl, proprio, ref_chunk
    export RLINF_EXT_MODULE=flexrlt_ext
    rlinf train my_flexrlt_custom
 
-扩展 EXPO
----------
+扩展 EXPO-FT
+------------
 
-在内置实现中，``OpenPiPrefixMixin`` 提供候选动作，``PrefixEXPOAlgorithm`` 选择动作并声明训练和 rollout 所需的功能。
+在内置实现中，``OpenPiPrefixMixin`` 提供候选动作，``PrefixEXPOFTAlgorithm`` 选择动作并声明训练和 rollout 所需的功能。
 
 .. list-table::
    :header-rows: 1
@@ -277,10 +277,10 @@ Rollout 期间，冻结 VLA 把原始观测编码为 ``{z_rl, proprio, ref_chunk
       * - ``predict_action_batch(..., return_obs=True)``
         - Rollout：返回 ``[B, num_action_chunks, action_dim]`` 动作，并在 ``forward_inputs`` 中写入 ``action``、``z_rl``、``proprio``、``ref_chunk``。
 
-.. dropdown:: Prefix 池化方式与内置 AC / TD3 / EXPO 规则
+.. dropdown:: Prefix 池化方式与内置 AC / TD3 / EXPO-FT 规则
 
    - **Prefix 池化**\ （与 ``openpi`` 同级配置）：``prefix.image_only: true``\ （默认）仅选图像 token；``prefix.pool`` 支持 ``masked_mean``\ （无 RLT 默认）、``mean``、``last`` 与 ``rlt_token``\ （Stage 1 token transformer）。
    - **内置 ``ac``**：随机 Actor（``fixed_std_mlp``）、在线下一步动作 bootstrap、``algorithm.actor_agg_q: q1``。
    - **内置 ``td3``**：确定性带噪 Actor（``deterministic_mlp``）、目标策略平滑（``target_policy_noise`` 默认 ``0.1``，``target_noise_clip`` 默认 ``0.5``），每 ``critic_actor_ratio``\ （默认 ``2``）次 Critic 更新同步更新一次 Actor 与目标网络。
    - 两者均取前两个 Q 头的最小值作为 Critic 目标（``algorithm.agg_q: min``），并使用 ``algorithm.entropy_tuning.alpha_type: fixed_alpha``。
-   - **EXPO** 的 actor 在给定范围内修正动作，目标 critic 给候选动作打分。详见 :doc:`../reference/algorithms/expo`。
+   - **EXPO-FT** 的 actor 在给定范围内随机采样修正量，目标 critic 给候选动作打分。训练时会学习熵温度。详见 :doc:`../reference/algorithms/expo_ft`。

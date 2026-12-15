@@ -224,7 +224,7 @@ jobs:
               - 'rlinf/models/embodiment/mlp_policy/**'
               - 'rlinf/models/embodiment/prefix_features.py'
               - 'rlinf/models/embodiment/maniskill_eef.py'
-              - 'examples/embodiment/config/maniskill_prefix_expo*.yaml'
+              - 'examples/embodiment/config/maniskill_prefix_expo_ft*.yaml'
               - 'examples/sft/config/maniskill_peg_preinsert_eef_sft_openpi_pi05.yaml'
               - 'toolkits/rlt/**'
               - 'toolkits/lerobot/collect_maniskill_peg_preinsert.py'

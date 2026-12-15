@@ -1,10 +1,10 @@
-EXPO
-====
+EXPO-FT
+========
 
 1. Introduction
 ---------------
 
-EXPO selects an action chunk from the proposals of a frozen policy and bounded edits of those proposals. In the two ManiSkill presets, the policy proposes eight chunks and the actor edits each one. Two randomly chosen target critics score all 16 chunks. EXPO executes the chunk with the highest minimum score. Training and evaluation use the same selection rule.
+EXPO-FT is an off-policy RL algorithm for vision-language-action (VLA) policies. It selects an action chunk from the proposals of a frozen VLA policy and bounded edits of those proposals. In the two ManiSkill presets, the policy proposes eight chunks and the actor edits each one. Two randomly chosen target critics score all 16 chunks. EXPO-FT executes the chunk with the highest minimum score. Training and evaluation use the same selection rule.
 
 2. Objective Function
 ---------------------
@@ -28,7 +28,7 @@ Here :math:`Q_{\rm mean}` is the mean over the online critics. The edit density 
 3. Key Configuration
 --------------------
 
-See :doc:`FlexRLT <../../examples/embodied/flexrlt>` for the launch commands. The joint-action preset is ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_async.yaml``. The EEF preinsert preset is ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_eef_preinsert_async.yaml``.
+See :doc:`FlexRLT <../../examples/embodied/flexrlt>` for the launch commands. The joint-action preset is ``examples/embodiment/config/maniskill_prefix_expo_ft_openpi_pi05_async.yaml``. The EEF preinsert preset is ``examples/embodiment/config/maniskill_prefix_expo_ft_openpi_pi05_eef_preinsert_async.yaml``.
 
 .. list-table::
    :header-rows: 1
@@ -47,7 +47,7 @@ See :doc:`FlexRLT <../../examples/embodied/flexrlt>` for the launch commands. Th
      - Maximum edit per action coordinate. The EEF preset uses normalized coordinates.
    * - ``actor.model.critic_head.num_q_heads``
      - ``10``
-     - Number of critics in the ensemble. EXPO draws two to score the candidates.
+     - Number of critics in the ensemble. EXPO-FT draws two to score the candidates.
    * - ``algorithm.entropy_tuning.target_entropy``
      - ``null``
      - With ``null``, compute the target entropy from the edit bounds.
@@ -55,7 +55,7 @@ See :doc:`FlexRLT <../../examples/embodied/flexrlt>` for the launch commands. Th
 .. code-block:: yaml
 
    algorithm:
-     name: expo
+     name: expo_ft
      num_candidates: 8
      num_edits: 8
      gamma: 0.99

@@ -5595,7 +5595,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-def test_prefix_expo_patch_sync_publishes_online_editor_and_target_critics():
+def test_prefix_expo_ft_patch_sync_publishes_online_editor_and_target_critics():
     from rlinf.algorithms.prefix_off_policy.base import rollout_actor_target_critic
     from rlinf.models.embodiment.mlp_policy.prefix_mlp_policy import PrefixPolicy
 

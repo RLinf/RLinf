@@ -2787,7 +2787,7 @@ def test_history_reward_assignment_matches_main_across_chunks():
         ("rlt_td3", "td3"),
         ("prefix_off_policy", "ac"),
         ("prefix_off_policy", "td3"),
-        ("prefix_off_policy", "expo"),
+        ("prefix_off_policy", "expo_ft"),
     ],
 )
 def test_rlt_and_prefix_outputs_preserve_transitions_and_interventions(
@@ -2833,7 +2833,7 @@ def test_rlt_and_prefix_outputs_preserve_transitions_and_interventions(
         initial_transition=EnvTransition(),
     )
 
-    if algorithm_name == "expo":
+    if algorithm_name == "expo_ft":
         current_candidates = torch.arange(6, dtype=torch.float32).reshape(1, 3, 1, 2)
         next_candidates = current_candidates + 20
         policy.output.forward_inputs["candidates"] = current_candidates
@@ -2842,7 +2842,7 @@ def test_rlt_and_prefix_outputs_preserve_transitions_and_interventions(
     [(_, trajectory)] = _collect(collector, env, policy)
 
     keys = {"z_rl", "proprio", "ref_chunk"}
-    if algorithm_name == "expo":
+    if algorithm_name == "expo_ft":
         keys.add("candidates")
         torch.testing.assert_close(
             trajectory.curr_obs["candidates"][0], current_candidates

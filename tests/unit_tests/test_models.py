@@ -10167,12 +10167,12 @@ def test_arx5_sft_eval_configs_agree(monkeypatch):
     assert evaluation.cluster.component_placement.rollout == 0
 
 
-def _make_prefix_expo_case(num_candidates=3, num_edits=2):
+def _make_prefix_expo_ft_case(num_candidates=3, num_edits=2):
     from rlinf.models.embodiment.modules.entropy_tunning import EntropyTemperature
 
     _, context, batch = _make_prefix_training_case("ac", "multi_q_mlp")
     cfg = context.cfg
-    cfg.algorithm.name = "expo"
+    cfg.algorithm.name = "expo_ft"
     cfg.algorithm.rlt_transition_replay = False
     cfg.algorithm.reference_dropout_prob = 0.0
     cfg.algorithm.pop("actor_weight_schedule")
@@ -10204,7 +10204,7 @@ def _make_prefix_expo_case(num_candidates=3, num_edits=2):
     return build_prefix_off_policy_algorithm(cfg), context, batch
 
 
-def test_prefix_expo_actor_density_includes_tanh_and_edit_scale():
+def test_prefix_expo_ft_actor_density_includes_tanh_and_edit_scale():
     from torch.distributions import (
         AffineTransform,
         Normal,
@@ -10212,7 +10212,7 @@ def test_prefix_expo_actor_density_includes_tanh_and_edit_scale():
         TransformedDistribution,
     )
 
-    _, context, batch = _make_prefix_expo_case()
+    _, context, batch = _make_prefix_expo_ft_case()
     reference = batch["curr_obs"]["ref_chunk"][:, :2].flatten(1)
     action, actual_logp, _ = context.model(
         forward_type=ForwardType.SAC, obs=batch["curr_obs"]
@@ -10233,8 +10233,10 @@ def test_prefix_expo_actor_density_includes_tanh_and_edit_scale():
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_prefix_expo_chunk_target_uses_independent_pair_and_bootstraps_timeout(dtype):
-    algorithm, context, batch = _make_prefix_expo_case(num_edits=0)
+def test_prefix_expo_ft_chunk_target_uses_independent_pair_and_bootstraps_timeout(
+    dtype,
+):
+    algorithm, context, batch = _make_prefix_expo_ft_case(num_edits=0)
     context.model.to(dtype)
     context.target_model.to(dtype)
     batch["actions"] = batch["actions"].to(dtype)
@@ -10272,8 +10274,8 @@ def test_prefix_expo_chunk_target_uses_independent_pair_and_bootstraps_timeout(d
     )
 
 
-def test_prefix_expo_actor_and_alpha_condition_on_executed_action():
-    algorithm, context, batch = _make_prefix_expo_case()
+def test_prefix_expo_ft_actor_and_alpha_condition_on_executed_action():
+    algorithm, context, batch = _make_prefix_expo_ft_case()
     references = []
     handle = context.model.actor_head.register_forward_pre_hook(
         lambda module, args: references.append(args[1].detach().clone())
@@ -10296,10 +10298,10 @@ def test_prefix_expo_actor_and_alpha_condition_on_executed_action():
     assert algorithm.target_entropy == pytest.approx(4 * (math.log(0.02) - 0.5))
 
 
-def test_prefix_expo_weights_entropy_by_environment():
+def test_prefix_expo_ft_weights_entropy_by_environment():
     from rlinf.models.embodiment.modules.entropy_tunning import EntropyTemperature
 
-    algorithm, context, batch = _make_prefix_expo_case()
+    algorithm, context, batch = _make_prefix_expo_ft_case()
     batch["env_index"] = torch.tensor([1, 0, 1])
     context.entropy_temp = EntropyTemperature(1.0, "exp", num_temperatures=2)
     with torch.no_grad():
@@ -10324,10 +10326,10 @@ def test_prefix_expo_weights_entropy_by_environment():
     torch.testing.assert_close(context.entropy_temp.base_alpha.grad, expected)
 
 
-def test_prefix_expo_rollout_selection_matches_training_target_selection():
+def test_prefix_expo_ft_rollout_selection_matches_training_target_selection():
     from rlinf.algorithms.prefix_off_policy.base import rollout_actor_target_critic
 
-    algorithm, context, batch = _make_prefix_expo_case()
+    algorithm, context, batch = _make_prefix_expo_ft_case()
     with torch.no_grad():
         for parameter in context.target_model.q_head.parameters():
             parameter.add_(0.1)
@@ -10353,7 +10355,9 @@ def test_prefix_expo_rollout_selection_matches_training_target_selection():
             rollout, batch["next_obs"], mode="eval"
         )
     torch.testing.assert_close(action.flatten(1), expected)
-    torch.testing.assert_close(result["forward_inputs"]["expo_selected_index"], indices)
+    torch.testing.assert_close(
+        result["forward_inputs"]["expo_ft_selected_index"], indices
+    )
 
 
 @pytest.mark.parametrize(
@@ -10370,14 +10374,14 @@ def test_prefix_expo_rollout_selection_matches_training_target_selection():
         ("actor.model.actor_head.edit_scale", 0.0, "strictly positive"),
     ],
 )
-def test_prefix_expo_rejects_incompatible_settings(path, value, match):
-    _, context, _ = _make_prefix_expo_case()
+def test_prefix_expo_ft_rejects_incompatible_settings(path, value, match):
+    _, context, _ = _make_prefix_expo_ft_case()
     OmegaConf.update(context.cfg, path, value)
     with pytest.raises(ValueError, match=match):
         build_prefix_off_policy_algorithm(context.cfg)
 
 
-def test_prefix_expo_fsdp_cpu_losses_and_rollout_export(tmp_path):
+def test_prefix_expo_ft_fsdp_cpu_losses_and_rollout_export(tmp_path):
     import torch.distributed as dist
     from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
@@ -10386,10 +10390,10 @@ def test_prefix_expo_fsdp_cpu_losses_and_rollout_export(tmp_path):
     if not dist.is_available() or not dist.is_gloo_available() or dist.is_initialized():
         pytest.skip("Requires an isolated CPU Gloo process group")
     dist.init_process_group(
-        "gloo", init_method=(tmp_path / "expo-store").as_uri(), rank=0, world_size=1
+        "gloo", init_method=(tmp_path / "expo_ft-store").as_uri(), rank=0, world_size=1
     )
     try:
-        algorithm, context, batch = _make_prefix_expo_case()
+        algorithm, context, batch = _make_prefix_expo_ft_case()
         context.model = FSDP(
             context.model, device_id=torch.device("cpu"), use_orig_params=True
         )
@@ -10412,7 +10416,7 @@ def test_prefix_expo_fsdp_cpu_losses_and_rollout_export(tmp_path):
         dist.destroy_process_group()
 
 
-def test_prefix_expo_config_builds_native_components(monkeypatch):
+def test_prefix_expo_ft_config_builds_native_components(monkeypatch):
     from rlinf.models.embodiment.mlp_policy.prefix_mlp_policy import (
         get_model as get_prefix_model,
     )
@@ -10420,7 +10424,7 @@ def test_prefix_expo_config_builds_native_components(monkeypatch):
     cfg = _compose_prefix_config(
         monkeypatch,
         "examples/embodiment/config",
-        "maniskill_prefix_expo_openpi_pi05_async",
+        "maniskill_prefix_expo_ft_openpi_pi05_async",
     )
     validate_embodied_cfg(cfg)
     algorithm = build_prefix_off_policy_algorithm(cfg)
@@ -10435,14 +10439,14 @@ def test_prefix_expo_config_builds_native_components(monkeypatch):
     assert cfg.env.eval.video_cfg.save_video
 
 
-def test_prefix_expo_feature_runtime_preserves_candidate_horizon():
+def test_prefix_expo_ft_feature_runtime_preserves_candidate_horizon():
     from rlinf.algorithms.prefix_off_policy.rollout import PrefixRolloutRuntime
     from rlinf.algorithms.prefix_off_policy.transition import (
         extract_prefix_obs_from_forward_inputs,
     )
     from rlinf.data.schema.embodied_types import PolicyInput
 
-    _, context, _ = _make_prefix_expo_case()
+    _, context, _ = _make_prefix_expo_ft_case()
     context.cfg.env = {"train": {"env_type": "maniskill_rlt"}}
     context.cfg.rollout = {"policy_routing": "full_task"}
 
@@ -10479,13 +10483,13 @@ def test_prefix_expo_feature_runtime_preserves_candidate_horizon():
     "version,mode,active",
     [(19, "train", False), (20, "train", True), (0, "eval", True)],
 )
-def test_prefix_expo_full_task_route_respects_warmup(version, mode, active):
+def test_prefix_expo_ft_full_task_route_respects_warmup(version, mode, active):
     from rlinf.algorithms.prefix_off_policy.route import (
         PrefixRouteContext,
         build_prefix_route,
     )
 
-    _, context, _ = _make_prefix_expo_case()
+    _, context, _ = _make_prefix_expo_ft_case()
     context.cfg.algorithm.rlt_schedule = {
         "enable": True,
         "warmup_post_collect_updates": 20,
@@ -10526,10 +10530,10 @@ def test_prefix_full_task_route_rejects_competing_routes(rollout_config):
         build_prefix_route(cfg)
 
 
-def test_prefix_expo_eval_runtime_without_training_config():
+def test_prefix_expo_ft_eval_runtime_without_training_config():
     from rlinf.algorithms.prefix_off_policy.rollout import PrefixRolloutRuntime
 
-    _, context, batch = _make_prefix_expo_case()
+    _, context, batch = _make_prefix_expo_ft_case()
     cfg = context.cfg
     cfg.runner = {"only_eval": True}
     cfg.rollout = {"model": cfg.actor.model, "policy_routing": "full_task"}
@@ -10554,15 +10558,15 @@ def test_prefix_eval_runtime_without_algorithm():
 
 
 @pytest.mark.parametrize("key", ["alpha_type", "initial_alpha"])
-def test_prefix_expo_requires_explicit_training_temperature(key):
-    _, context, _ = _make_prefix_expo_case()
+def test_prefix_expo_ft_requires_explicit_training_temperature(key):
+    _, context, _ = _make_prefix_expo_ft_case()
     del context.cfg.algorithm.entropy_tuning[key]
     with pytest.raises(ValueError, match=key):
         build_prefix_off_policy_algorithm(context.cfg)
 
 
-def test_prefix_expo_exported_checkpoint_uses_target_critic(tmp_path):
-    from toolkits.rlt.export_expo_checkpoint import export_expo_checkpoint
+def test_prefix_expo_ft_exported_checkpoint_uses_target_critic(tmp_path):
+    from toolkits.rlt.export_expo_ft_checkpoint import export_expo_ft_checkpoint
 
     online = {"actor_head.bias": torch.ones(2), "q_head.bias": torch.zeros(2)}
     target = {"actor_head.bias": torch.zeros(2), "q_head.bias": torch.ones(2)}
@@ -10570,7 +10574,7 @@ def test_prefix_expo_exported_checkpoint_uses_target_critic(tmp_path):
     (tmp_path / "sac_components/target_model").mkdir(parents=True)
     torch.save(online, tmp_path / "model_state_dict/full_weights.pt")
     torch.save(target, tmp_path / "sac_components/target_model/checkpoint_rank_0.pt")
-    weights = torch.load(export_expo_checkpoint(tmp_path), weights_only=True)
+    weights = torch.load(export_expo_ft_checkpoint(tmp_path), weights_only=True)
     torch.testing.assert_close(weights["actor_head.bias"], online["actor_head.bias"])
     torch.testing.assert_close(weights["q_head.bias"], target["q_head.bias"])
 

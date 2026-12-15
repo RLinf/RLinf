@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""EXPO: select frozen proposals and bounded edits with target ensemble critics."""
+"""EXPO-FT: select frozen proposals and bounded edits with target ensemble critics."""
 
 import math
 from typing import Any
@@ -36,9 +36,9 @@ from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.models.embodiment.mlp_policy.residual import expand_edit_scales
 
 
-@register_prefix_off_policy_algorithm("expo")
-class PrefixEXPOAlgorithm(PrefixOffPolicyAlgorithm):
-    """Chunk-level EXPO objectives on the shared Prefix replay and learner runtime."""
+@register_prefix_off_policy_algorithm("expo_ft")
+class PrefixEXPOFTAlgorithm(PrefixOffPolicyAlgorithm):
+    """Chunk-level EXPO-FT objectives on the shared Prefix replay and learner runtime."""
 
     requirements = PrefixAlgorithmRequirements(
         actor_distribution="stochastic",
@@ -51,33 +51,33 @@ class PrefixEXPOAlgorithm(PrefixOffPolicyAlgorithm):
         self.num_candidates = cfg.algorithm.get("num_candidates", 8)
         self.num_edits = cfg.algorithm.get("num_edits", 8)
         if type(self.num_candidates) is not int or self.num_candidates < 1:
-            raise ValueError("EXPO num_candidates must be a positive integer.")
+            raise ValueError("EXPO-FT num_candidates must be a positive integer.")
         if (
             type(self.num_edits) is not int
             or not 0 <= self.num_edits <= self.num_candidates
         ):
-            raise ValueError("EXPO requires 0 <= num_edits <= num_candidates.")
+            raise ValueError("EXPO-FT requires 0 <= num_edits <= num_candidates.")
         if not self.actor_capabilities.bounded_residual:
-            raise ValueError("EXPO requires a bounded residual actor head.")
+            raise ValueError("EXPO-FT requires a bounded residual actor head.")
         if self.critic_capabilities.supports_cross_q:
-            raise ValueError("EXPO requires independent target critics, not CrossQ.")
+            raise ValueError("EXPO-FT requires independent target critics, not CrossQ.")
         if cfg.get("runner", {}).get("only_eval", False):
             return
         if use_simulator_transition_replay(cfg):
             raise ValueError(
-                "EXPO requires algorithm.rlt_transition_replay=false for action chunks."
+                "EXPO-FT requires algorithm.rlt_transition_replay=false for action chunks."
             )
         if cfg.algorithm.get("backup_entropy", False):
-            raise ValueError("EXPO requires backup_entropy=false.")
+            raise ValueError("EXPO-FT requires backup_entropy=false.")
         if cfg.algorithm.get("bootstrap_type", "standard") != "standard":
-            raise ValueError("EXPO requires bootstrap_type=standard.")
+            raise ValueError("EXPO-FT requires bootstrap_type=standard.")
         self._configured_actor_agg_q(default="mean", allowed=("mean",))
         if cfg.algorithm.get("reference_dropout_prob", 0):
-            raise ValueError("EXPO requires reference_dropout_prob=0.")
+            raise ValueError("EXPO-FT requires reference_dropout_prob=0.")
         entropy = cfg.algorithm.get("entropy_tuning") or {}
         if entropy.get("alpha_type") is None or entropy.get("initial_alpha") is None:
             raise ValueError(
-                "EXPO training requires entropy_tuning.alpha_type and initial_alpha."
+                "EXPO-FT training requires entropy_tuning.alpha_type and initial_alpha."
             )
         alpha_type = entropy["alpha_type"]
         initial = float(entropy["initial_alpha"])
@@ -88,7 +88,7 @@ class PrefixEXPOAlgorithm(PrefixOffPolicyAlgorithm):
             or (alpha_type != "fixed_alpha" and initial == 0)
         ):
             raise ValueError(
-                "EXPO requires finite positive trainable alpha or nonnegative fixed alpha."
+                "EXPO-FT requires finite positive trainable alpha or nonnegative fixed alpha."
             )
         if (
             cfg.algorithm.get("bc_weight", 0.0)
@@ -96,7 +96,7 @@ class PrefixEXPOAlgorithm(PrefixOffPolicyAlgorithm):
             or cfg.algorithm.get("actor_weight_schedule", {}).get("enable", False)
         ):
             raise ValueError(
-                "EXPO uses its entropy/Q objective without BC or actor weight schedules."
+                "EXPO-FT uses its entropy/Q objective without BC or actor weight schedules."
             )
         self.target_entropy = self.resolve_target_entropy()
 
@@ -289,6 +289,6 @@ class PrefixEXPOAlgorithm(PrefixOffPolicyAlgorithm):
                 **obs,
                 "action": action,
                 "model_action": action,
-                "expo_selected_index": indices,
+                "expo_ft_selected_index": indices,
             },
         }

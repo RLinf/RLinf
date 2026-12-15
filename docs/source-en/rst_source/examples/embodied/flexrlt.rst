@@ -1,7 +1,7 @@
 FlexRLT
 ========
 
-Train a policy on frozen π₀.₅ features in ManiSkill. STEAM decides when the learned policy takes over. EXPO selects among proposed actions and their edits.
+Train a policy on frozen π₀.₅ features in ManiSkill. STEAM decides when the learned policy takes over. EXPO-FT selects among proposed actions and their edits.
 
 Overview
 --------
@@ -12,7 +12,7 @@ Overview
    .. grid-item-card:: Algorithm
       :text-align: center
 
-      TD3 · AC · EXPO
+      TD3 · AC · EXPO-FT
 
    .. grid-item-card:: Models
       :text-align: center
@@ -27,10 +27,10 @@ Overview
    .. grid-item-card:: Training
       :text-align: center
 
-      STEAM (4 GPUs) · EXPO (2 GPUs)
+      STEAM (4 GPUs) · EXPO-FT (2 GPUs)
 
 | **STEAM workflow:** install OpenPI + ManiSkill → download checkpoints & backbones → launch ``maniskill_prefix_stage2_td3_mlp_steam`` → watch ``env/success_once``.
-| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · 4 NVIDIA GPUs for STEAM (80 GB recommended), 2 for EXPO. Install ``gsutil`` to download the EEF base weights.
+| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · 4 NVIDIA GPUs for STEAM (80 GB recommended), 2 for EXPO-FT. Install ``gsutil`` to download the EEF base weights.
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/flexrlt_flow.png
    :alt: FlexRLT rollout, optional STEAM routing, replay, and actor-critic updates
@@ -75,7 +75,7 @@ Setup and Run
       pip install rlinf-cli
       rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
-For the EXPO update rule, see :doc:`the algorithm reference <../../reference/algorithms/expo>`.
+For the EXPO-FT update rule, see :doc:`the algorithm reference <../../reference/algorithms/expo_ft>`.
 
 .. tab-set::
 
@@ -131,7 +131,7 @@ For the EXPO update rule, see :doc:`the algorithm reference <../../reference/alg
 
          Pass the new ``steam_phase_head.pt`` to ``phase_head_path`` and keep gate thresholds ``null`` to load the calibrated recommendations.
 
-   .. tab-item:: EXPO (EEF preinsert)
+   .. tab-item:: EXPO-FT (EEF preinsert)
       :name: maniskill-eef-preinsert
 
       The gripper starts with the peg tip 50 mm from the hole, with 1 mm clearance per side. Collect demonstrations and compute the 10-dimensional normalization statistics. The collector keeps successful replays with a maximum state error of 0.002.
@@ -165,11 +165,11 @@ For the EXPO update rule, see :doc:`the algorithm reference <../../reference/alg
            actor.model.openpi_data.norm_stats_path="$DATASET/norm_stats.json" \
            runner.logger.log_path="$PWD/logs/preinsert-sft"
 
-      Set the paths for EXPO after SFT finishes.
+      Set the paths for EXPO-FT after SFT finishes.
 
       .. code-block:: bash
 
-         CONFIG=maniskill_prefix_expo_openpi_pi05_eef_preinsert_async
+         CONFIG=maniskill_prefix_expo_ft_openpi_pi05_eef_preinsert_async
          FEATURE="$PWD/logs/preinsert-sft/$SFT/checkpoints/global_step_2000/actor"
          STATS="$DATASET/norm_stats.json"
 
@@ -182,27 +182,27 @@ For the EXPO update rule, see :doc:`the algorithm reference <../../reference/alg
            rollout.prefix_feature_model.model_path="$FEATURE" \
            rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS"
 
-      Start EXPO training. TensorBoard records critic updates under ``train/prefix/update_step`` and evaluation success under ``eval/success_once``.
+      Start EXPO-FT training. TensorBoard records critic updates under ``train/prefix/update_step`` and evaluation success under ``eval/success_once``.
 
       .. code-block:: bash
 
          rlinf train "$CONFIG" \
            rollout.prefix_feature_model.model_path="$FEATURE" \
            rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
-           runner.logger.log_path="$PWD/logs/expo"
+           runner.logger.log_path="$PWD/logs/expo_ft"
 
       To evaluate a saved checkpoint, export its online actor and target critic. This example uses the first save at runner epoch 50.
 
       .. code-block:: bash
 
-         ACTOR="$PWD/logs/expo/$CONFIG/checkpoints/global_step_50/actor"
-         python -m toolkits.rlt.export_expo_checkpoint "$ACTOR"
+         ACTOR="$PWD/logs/expo_ft/$CONFIG/checkpoints/global_step_50/actor"
+         python -m toolkits.rlt.export_expo_ft_checkpoint "$ACTOR"
          rlinf eval "maniskill/$CONFIG" \
            rollout.prefix_feature_model.model_path="$FEATURE" \
            rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
-           runner.ckpt_path="$ACTOR/expo_eval.pt"
+           runner.ckpt_path="$ACTOR/expo_ft_eval.pt"
 
-   .. tab-item:: EXPO (joint pick and insert)
+   .. tab-item:: EXPO-FT (joint pick and insert)
 
       The robot starts with an empty gripper and must pick up the peg before inserting it. Download the joint-action SFT checkpoint and its normalization statistics.
 
@@ -210,29 +210,29 @@ For the EXPO update rule, see :doc:`the algorithm reference <../../reference/alg
 
          hf download ChikaYokoyama/maniskill_rlt_1000_new --local-dir ./data/joint \
            --exclude '*/dcp_checkpoint/*'
-         CONFIG=maniskill_prefix_expo_openpi_pi05_async
+         CONFIG=maniskill_prefix_expo_ft_openpi_pi05_async
          FEATURE="$PWD/data/joint/global_step_1000/actor"
          STATS="$FEATURE/maniskill_peginsertionside_joint/norm_stats.json"
 
-      Start EXPO training. TensorBoard records critic updates under ``train/prefix/update_step`` and evaluation success under ``eval/success_once``.
+      Start EXPO-FT training. TensorBoard records critic updates under ``train/prefix/update_step`` and evaluation success under ``eval/success_once``.
 
       .. code-block:: bash
 
          rlinf train "$CONFIG" \
            rollout.prefix_feature_model.model_path="$FEATURE" \
            rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
-           runner.logger.log_path="$PWD/logs/expo"
+           runner.logger.log_path="$PWD/logs/expo_ft"
 
       To evaluate a saved checkpoint, export its online actor and target critic. This example uses the first save at runner epoch 50.
 
       .. code-block:: bash
 
-         ACTOR="$PWD/logs/expo/$CONFIG/checkpoints/global_step_50/actor"
-         python -m toolkits.rlt.export_expo_checkpoint "$ACTOR"
+         ACTOR="$PWD/logs/expo_ft/$CONFIG/checkpoints/global_step_50/actor"
+         python -m toolkits.rlt.export_expo_ft_checkpoint "$ACTOR"
          rlinf eval "maniskill/$CONFIG" \
            rollout.prefix_feature_model.model_path="$FEATURE" \
            rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
-           runner.ckpt_path="$ACTOR/expo_eval.pt"
+           runner.ckpt_path="$ACTOR/expo_ft_eval.pt"
 
 Visualization and Results
 -------------------------
@@ -279,14 +279,14 @@ The curves below compare RL Token (TD3, 8 GPUs) with FlexRLT (4 GPUs, frozen π�
 EXPO-FT: ManiSkill EEF Pre-Insertion (1 mm)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-For EXPO fine-tuning (EXPO-FT), we trained the actor and critic on two RTX 6000D GPUs with ``maniskill_prefix_expo_openpi_pi05_eef_preinsert_async``. The SFT policy stayed frozen.
+For this EXPO-FT run, we trained the actor and critic on two RTX 6000D GPUs with ``maniskill_prefix_expo_ft_openpi_pi05_eef_preinsert_async``. The SFT policy stayed frozen.
 
-.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/expo_preinsert_eval_first_100k_five_seeds.png
-   :alt: Evaluation success rates for the frozen SFT policy and EXPO checkpoints every 20,000 critic updates
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/expo_ft_preinsert_eval_first_100k_five_seeds.png
+   :alt: Evaluation success rates for the frozen SFT policy and EXPO-FT checkpoints every 20,000 critic updates
    :width: 100%
 
-   Every checkpoint was evaluated on the same five environment seeds, with 10 episodes per seed. The frozen SFT policy succeeded in 20/50 episodes (40%). EXPO reached 60% at 40,000 critic updates, fell to 44% at 80,000, and rose to 78% (39/50) at 100,000, a gain of 38 percentage points over SFT.
+   Every checkpoint was evaluated on the same five environment seeds, with 10 episodes per seed. The frozen SFT policy succeeded in 20/50 episodes (40%). EXPO-FT reached 60% at 40,000 critic updates, fell to 44% at 80,000, and rose to 78% (39/50) at 100,000, a gain of 38 percentage points over SFT.
 
 For the figure, we set ``env.eval.rollout_epoch=1`` and ``env.eval.use_fixed_reset_state_ids=true``. We ran each checkpoint once for each value of ``env.eval.seed``: 2026, 3026, 4026, 5026 and 6026.
 
-EXPO samples actions during evaluation. Two runs of the 800,000-update checkpoint with the same five environment seeds yielded 72% (36/50) and 78% (39/50).
+The environment seeds fix the initial states. EXPO-FT samples candidate actions and edits, then randomly selects two target critics to rank them. With no rollout seed set, two evaluations of the same 800,000-update checkpoint succeeded in 36/50 (72%) and 39/50 (78%) episodes.

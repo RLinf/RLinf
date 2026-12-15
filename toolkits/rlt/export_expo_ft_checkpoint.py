@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Export the online actor and target critic used for EXPO evaluation."""
+"""Export the online actor and target critic used for EXPO-FT evaluation."""
 
 import argparse
 import tempfile
@@ -23,8 +23,8 @@ import torch
 from rlinf.algorithms.prefix_off_policy.base import rollout_actor_target_critic
 
 
-def export_expo_checkpoint(actor_dir: Path) -> Path:
-    """Write the rollout weights from a saved EXPO actor directory."""
+def export_expo_ft_checkpoint(actor_dir: Path) -> Path:
+    """Write the rollout weights from a saved EXPO-FT actor directory."""
     online = torch.load(
         actor_dir / "model_state_dict/full_weights.pt",
         map_location="cpu",
@@ -36,7 +36,7 @@ def export_expo_checkpoint(actor_dir: Path) -> Path:
         weights_only=True,
     )
     weights = rollout_actor_target_critic(online, target)
-    output = actor_dir / "expo_eval.pt"
+    output = actor_dir / "expo_ft_eval.pt"
     with tempfile.TemporaryDirectory(dir=actor_dir) as temp:
         staged = Path(temp) / output.name
         torch.save(weights, staged)
@@ -49,4 +49,4 @@ if __name__ == "__main__":
     parser.add_argument(
         "actor_dir", type=Path, help="Path to checkpoints/global_step_N/actor"
     )
-    print(export_expo_checkpoint(parser.parse_args().actor_dir))
+    print(export_expo_ft_checkpoint(parser.parse_args().actor_dir))
