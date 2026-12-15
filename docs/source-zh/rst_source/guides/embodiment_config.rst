@@ -547,7 +547,7 @@ RLinf 可在训练前为 env 和 rollout worker 自动选择配额：先通过�
    mps:
      enabled: true
 
-运行 ``bash examples/embodiment/run_embodiment.sh <config-name>`` 即可先校准再训练。``mps.enabled`` 为 false 或省略时，使用普通训练。在硬件与工作负载不变时，可在 ``mps`` 下指定固定配额复用已有结果。两侧百分比各自独立限制对应 worker 组的计算单元上限（取值 1–100，无需相加等于 100）：
+运行 ``rlinf train <config-name>`` 即可先校准再训练。``mps.enabled`` 为 false 或省略时，使用普通训练。在硬件与工作负载不变时，可在 ``mps`` 下指定固定配额复用已有结果。两侧百分比各自独立限制对应 worker 组的计算单元上限（取值 1–100，无需相加等于 100）：
 
 .. code-block:: yaml
 
@@ -606,7 +606,7 @@ MPS 管理要求单节点、Volta 或更新架构的 NVIDIA GPU、``PATH`` 中�
 
    * - 路径（相对于 ``runner.logger.log_path``）
      - 说明
-   * - ``run_embodiment.log``
+   * - ``run_embodied.log``
      - 主日志，记录各轮试验结果、回退决定、最终配额、耗时和提升。
    * - ``training.yaml``
      - 启动正式训练时使用的最终解析配置。

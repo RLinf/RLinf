@@ -579,10 +579,9 @@ tuning:
    mps:
      enabled: true
 
-Run ``bash examples/embodiment/run_embodiment.sh <config-name>`` to calibrate
-and train. Setting ``mps.enabled`` to false, or omitting it, uses normal
-training. To reuse quotas on the same hardware and workload, specify them under
-``mps``. Each percentage is an independent 1-100 cap for that worker group (the
+Run ``rlinf train <config-name>`` to calibrate and train. Setting
+``mps.enabled`` to false, or omitting it, uses normal training. To reuse quotas
+on the same hardware and workload, specify them under ``mps``. Each percentage is an independent 1-100 cap for that worker group (the
 two values do not need to sum to 100):
 
 .. code-block:: yaml
@@ -655,7 +654,7 @@ Calibration and training write outputs under ``runner.logger.log_path``:
 
    * - Path (relative to ``runner.logger.log_path``)
      - Description
-   * - ``run_embodiment.log``
+   * - ``run_embodied.log``
      - Main log recording trial results, fallback decisions, selected quotas, timings, and gain.
    * - ``training.yaml``
      - Final resolved configuration used to launch training.
