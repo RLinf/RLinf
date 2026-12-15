@@ -38,7 +38,7 @@ from typing import TYPE_CHECKING, Any, Optional
 import torch
 import torch.distributed as dist
 
-from ..hardware import AcceleratorType
+from ..hardware import AcceleratorType, AcceleratorUtil
 from ..trace import emit_scheduler_trace
 from ..transport import (
     AccelPlane,
@@ -2170,12 +2170,16 @@ class Connection:
             and my_peer.host_id == other_peer.host_id
         ):
             return False
-        if not self._allow_pickle and my_peer.accelerator_type not in (
-            AcceleratorType.NV_GPU,
-            AcceleratorType.AMD_GPU,
-        ):
-            return False
         return True
+
+    def _supports_native_tensor_ipc(self) -> bool:
+        """Return whether peers support native zero-copy device IPC handles."""
+        spec = self._get_ready_spec()
+        if not spec.peers:
+            return False
+        return AcceleratorUtil.supports_tensor_ipc(
+            spec.peers[self._rank].accelerator_type
+        )
 
     # ------------------------------------------------------------------
     # Optional CPU tensor compression (cluster Worker config)
@@ -3014,9 +3018,57 @@ class Connection:
         if targets:
             self._sync_accel_devices(targets)
 
+    def _send_accel_list_via_cpu_shm(
+        self, tensors: list[torch.Tensor], comm_id: int
+    ) -> None:
+        """Stage same-device accelerator tensors through CPU SHM for non-IPC runtimes."""
+        specs = [
+            (list(t.shape), BinaryFrameCodec.dtype_to_wire_name(t.dtype))
+            for t in tensors
+        ]
+        self._send_meta_bytes(specs, comm_id)
+        last_idx = len(tensors) - 1
+        for idx, t in enumerate(tensors):
+            cpu_t = t.detach().resolve_conj().resolve_neg().cpu().contiguous()
+            self._send_raw(
+                cpu_t,
+                self.CPU,
+                comm_id,
+                sync_ack=self._require_delivery_ack and idx == last_idx,
+            )
+
+    def _recv_accel_list_via_cpu_shm(
+        self,
+        target_device: torch.device,
+        comm_id: int,
+        *,
+        out_tensors: Optional[list[torch.Tensor]] = None,
+    ) -> list[torch.Tensor]:
+        """Receive same-device accelerator tensors staged through CPU SHM."""
+        raw_specs = self._recv_meta_bytes(comm_id)
+        results: list[torch.Tensor] = []
+        for idx, (shape, dtype_name) in enumerate(raw_specs):
+            dtype = BinaryFrameCodec.wire_name_to_dtype(str(dtype_name))
+            cpu_buf = torch.empty(
+                tuple(int(d) for d in shape), dtype=dtype, device="cpu"
+            )
+            self._recv_raw(cpu_buf, self.CPU, comm_id)
+            if out_tensors is not None:
+                dst = out_tensors[idx]
+                dst.copy_(cpu_buf)
+                results.append(dst)
+            else:
+                results.append(cpu_buf.to(target_device))
+        if results:
+            self._sync_accel_devices(results)
+        return results
+
     def _send_accel_list_via_ipc(
         self, tensors: list[torch.Tensor], comm_id: int
     ) -> None:
+        if not self._supports_native_tensor_ipc():
+            self._send_accel_list_via_cpu_shm(tensors, comm_id)
+            return
         for dev in {t.device for t in tensors if t.device.type != "cpu"}:
             AccelPlane.sync_current_stream(dev)
         handles = [
@@ -3037,6 +3089,10 @@ class Connection:
         *,
         out_tensors: Optional[list[torch.Tensor]] = None,
     ) -> list[torch.Tensor]:
+        if not self._supports_native_tensor_ipc():
+            return self._recv_accel_list_via_cpu_shm(
+                target_device, comm_id, out_tensors=out_tensors
+            )
         handles = self._recv_meta_bytes(comm_id)
         try:
             if out_tensors is not None:
@@ -3629,7 +3685,38 @@ class Connection:
         comm_id: int,
         src_rank: int,
     ) -> list[torch.Tensor]:
-        """Exchange 2-rank same-GPU IPC handles strictly over the collective channel."""
+        """Exchange 2-rank same-device accel tensors strictly over the collective channel."""
+        if not self._supports_native_tensor_ipc():
+            if self._rank == src_rank:
+                specs = [
+                    (list(t.shape), BinaryFrameCodec.dtype_to_wire_name(t.dtype))
+                    for t in accel_tensors
+                ]
+                self._broadcast_meta_object(specs, comm_id, src_rank)
+                last_idx = len(accel_tensors) - 1
+                for idx, t in enumerate(accel_tensors):
+                    cpu_t = t.detach().resolve_conj().resolve_neg().cpu().contiguous()
+                    self._broadcast_raw(
+                        cpu_t,
+                        self.CPU,
+                        comm_id,
+                        src_rank,
+                        sync_ack=self._require_delivery_ack and idx == last_idx,
+                    )
+                return accel_tensors
+            raw_specs = self._broadcast_meta_object(None, comm_id, src_rank)
+            results: list[torch.Tensor] = []
+            for shape, dtype_name in raw_specs:
+                dtype = BinaryFrameCodec.wire_name_to_dtype(str(dtype_name))
+                cpu_buf = torch.empty(
+                    tuple(int(d) for d in shape), dtype=dtype, device="cpu"
+                )
+                self._broadcast_raw(cpu_buf, self.CPU, comm_id, src_rank)
+                results.append(cpu_buf.to(recv_accel_dev))
+            if results:
+                self._sync_accel_devices(results)
+            return results
+
         dst_rank = 1 - src_rank
         if self._rank == src_rank:
             for t in accel_tensors:

@@ -608,14 +608,24 @@ def test_http_server_recovers_after_abrupt_client_crash(tmp_path):
     try:
         assert srv_proc.stdout is not None
         url = json.loads(srv_proc.stdout.readline())["url"]
-        res = subprocess.run(
-            [sys.executable, str(crash_client), url],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-        )
-        assert res.returncode == 0, res.stderr
+        cli_stdout = tmp_path / "crash_cli.out"
+        cli_stderr = tmp_path / "crash_cli.err"
+        with (
+            cli_stdout.open("w", encoding="utf-8") as out_f,
+            cli_stderr.open("w", encoding="utf-8") as err_f,
+        ):
+            cli_proc = subprocess.Popen(
+                [sys.executable, str(crash_client), url],
+                stdout=out_f,
+                stderr=err_f,
+            )
+            try:
+                rc = cli_proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                cli_proc.kill()
+                cli_proc.wait(timeout=5)
+                raise
+        assert rc == 0, cli_stderr.read_text(encoding="utf-8")
 
         # Subsequent healthy client connects cleanly to the same resident server.
         with SyncHTTPClient(url, transport="auto") as healthy:
@@ -1271,7 +1281,8 @@ def test_http_json_restores_tensor_ndarray_and_tuple_types():
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=5) as resp:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(req, timeout=5) as resp:
                     return json.loads(resp.read().decode("utf-8"))
 
             plain = await asyncio.to_thread(_plain_req)
@@ -1805,16 +1816,18 @@ def test_bidirectional_uncertain_peer_p2p_channel_isolation():
             "from datetime import timedelta",
             "import torch.distributed as dist",
             "from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec",
-            "from rlinf.scheduler.hardware import AcceleratorType",
+            "from rlinf.scheduler.transport import AccelPlane",
             "from rlinf.scheduler.transport.cpu_plane import SocketStreamIO",
             "rank = int(sys.argv[1])",
             "master_port = int(sys.argv[2])",
             "mode = sys.argv[3]",
             "torch.cuda.set_device(0)",
             "host_id = SocketStreamIO.get_host_id()",
+            "accel_type = AccelPlane.detect_host_ccl()[0]",
+            "other_pid = os.getpid() + 1",
             "peers = (",
-            "    PeerSpec(rank=0, name='peer0', ip='127.0.0.1', host_id=host_id, pid=1001 if rank == 1 else os.getpid(), accelerator_type=AcceleratorType.NV_GPU, device_uuid=None),",
-            "    PeerSpec(rank=1, name='peer1', ip='127.0.0.1', host_id=host_id, pid=1002 if rank == 0 else os.getpid(), accelerator_type=AcceleratorType.NV_GPU, device_uuid=None),",
+            "    PeerSpec(rank=0, name='peer0', ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 1 else os.getpid(), accelerator_type=accel_type, device_uuid=None),",
+            "    PeerSpec(rank=1, name='peer1', ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 0 else os.getpid(), accelerator_type=accel_type, device_uuid=None),",
             ")",
             "spec = ConnectionSpec(name=f'uncertain_bidir_{mode}_{master_port}', peers=peers, master_addr='127.0.0.1', master_port=master_port)",
             "store = dist.TCPStore('127.0.0.1', master_port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20))",
@@ -1877,8 +1890,11 @@ def test_bidirectional_uncertain_peer_p2p_channel_isolation():
         try:
             out0, err0 = p0.communicate(timeout=45)
             out1, err1 = p1.communicate(timeout=45)
-            assert p0.returncode == 0, f"rank0 ({mode}): {out0}\n{err0}"
-            assert p1.returncode == 0, f"rank1 ({mode}): {out1}\n{err1}"
+            assert p0.returncode == 0 and p1.returncode == 0, (
+                f"mode={mode} rc=({p0.returncode}, {p1.returncode})\n"
+                f"--- rank0 ---\n{out0}\n{err0}\n"
+                f"--- rank1 ---\n{out1}\n{err1}"
+            )
             assert f"BIDIR_OK_{mode}_0" in out0
             assert f"BIDIR_OK_{mode}_1" in out1
         finally:
@@ -1895,6 +1911,7 @@ def test_2rank_concurrent_send_recv_and_broadcast_and_http_delete_fd_reuse():
             "import torch.distributed as dist",
             "from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec, WorkerAddress",
             "from rlinf.scheduler.hardware import AcceleratorType",
+            "from rlinf.scheduler.transport import AccelPlane",
             "from rlinf.scheduler.transport.cpu_plane import SocketStreamIO",
             "rank = int(sys.argv[1])",
             "master_port = int(sys.argv[2])",
@@ -1903,13 +1920,14 @@ def test_2rank_concurrent_send_recv_and_broadcast_and_http_delete_fd_reuse():
             "if use_gpu:",
             "    torch.cuda.set_device(0)",
             "host_id = SocketStreamIO.get_host_id()",
-            "accel_type = AcceleratorType.NV_GPU if use_gpu else AcceleratorType.NO_ACCEL",
+            "accel_type = AccelPlane.detect_host_ccl()[0] if use_gpu else AcceleratorType.NO_ACCEL",
+            "other_pid = os.getpid() + 1",
             "dev_ids = (0,) if mode == 'gpu_same' else ((0, 1) if mode == 'gpu_uncertain' else ())",
             "addr0 = WorkerAddress('BcastP2P', 0)",
             "addr1 = WorkerAddress('BcastP2P', 1)",
             "peers = (",
-            "    PeerSpec(rank=0, name=addr0.get_name(), ip='127.0.0.1', host_id=host_id, pid=1001 if rank == 1 else os.getpid(), accelerator_type=accel_type, node_rank=0, global_accelerator_ids=dev_ids, address=addr0),",
-            "    PeerSpec(rank=1, name=addr1.get_name(), ip='127.0.0.1', host_id=host_id, pid=1002 if rank == 0 else os.getpid(), accelerator_type=accel_type, node_rank=0, global_accelerator_ids=dev_ids, address=addr1),",
+            "    PeerSpec(rank=0, name=addr0.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 1 else os.getpid(), accelerator_type=accel_type, node_rank=0, global_accelerator_ids=dev_ids, address=addr0),",
+            "    PeerSpec(rank=1, name=addr1.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 0 else os.getpid(), accelerator_type=accel_type, node_rank=0, global_accelerator_ids=dev_ids, address=addr1),",
             ")",
             "spec = ConnectionSpec(name=f'p2p_bcast_{mode}_{master_port}', peers=peers, master_addr='127.0.0.1', master_port=master_port)",
             "store = dist.TCPStore('127.0.0.1', master_port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20))",
@@ -2134,9 +2152,10 @@ def test_cpu_only_payloads_keep_cuda_uninitialized_and_start_rollback_detaches_r
             "host_id = SocketStreamIO.get_host_id()",
             "addr0 = WorkerAddress('CpuNoCuda', 0)",
             "addr1 = WorkerAddress('CpuNoCuda', 1)",
+            "other_pid = os.getpid() + 1",
             "peers = (",
-            "    PeerSpec(rank=0, name=addr0.get_name(), ip='127.0.0.1', host_id=host_id, pid=1001 if rank == 1 else os.getpid(), accelerator_type=AcceleratorType.NO_ACCEL, node_rank=0, global_accelerator_ids=(), address=addr0),",
-            "    PeerSpec(rank=1, name=addr1.get_name(), ip='127.0.0.1', host_id=host_id, pid=1002 if rank == 0 else os.getpid(), accelerator_type=AcceleratorType.NO_ACCEL, node_rank=0, global_accelerator_ids=(), address=addr1),",
+            "    PeerSpec(rank=0, name=addr0.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 1 else os.getpid(), accelerator_type=AcceleratorType.NO_ACCEL, node_rank=0, global_accelerator_ids=(), address=addr0),",
+            "    PeerSpec(rank=1, name=addr1.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 0 else os.getpid(), accelerator_type=AcceleratorType.NO_ACCEL, node_rank=0, global_accelerator_ids=(), address=addr1),",
             ")",
             "spec = ConnectionSpec(name=f'cpu_no_cuda_{port}', peers=peers, master_addr='127.0.0.1', master_port=port)",
             "store = dist.TCPStore('127.0.0.1', port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20))",
@@ -2361,17 +2380,19 @@ def test_same_gpu_cuda_ipc_preserves_conj_and_neg_views():
             "from datetime import timedelta",
             "import torch.distributed as dist",
             "from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec, WorkerAddress",
-            "from rlinf.scheduler.hardware import AcceleratorType",
+            "from rlinf.scheduler.transport import AccelPlane",
             "from rlinf.scheduler.transport.cpu_plane import SocketStreamIO",
             "rank = int(sys.argv[1])",
             "port = int(sys.argv[2])",
             "torch.cuda.set_device(0)",
             "host_id = SocketStreamIO.get_host_id()",
+            "accel_type = AccelPlane.detect_host_ccl()[0]",
+            "other_pid = os.getpid() + 1",
             "addr0 = WorkerAddress('IpcConjNeg', 0)",
             "addr1 = WorkerAddress('IpcConjNeg', 1)",
             "peers = (",
-            "    PeerSpec(rank=0, name=addr0.get_name(), ip='127.0.0.1', host_id=host_id, pid=1001 if rank == 1 else os.getpid(), accelerator_type=AcceleratorType.NV_GPU, node_rank=0, global_accelerator_ids=(0,), address=addr0),",
-            "    PeerSpec(rank=1, name=addr1.get_name(), ip='127.0.0.1', host_id=host_id, pid=1002 if rank == 0 else os.getpid(), accelerator_type=AcceleratorType.NV_GPU, node_rank=0, global_accelerator_ids=(0,), address=addr1),",
+            "    PeerSpec(rank=0, name=addr0.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 1 else os.getpid(), accelerator_type=accel_type, node_rank=0, global_accelerator_ids=(0,), address=addr0),",
+            "    PeerSpec(rank=1, name=addr1.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 0 else os.getpid(), accelerator_type=accel_type, node_rank=0, global_accelerator_ids=(0,), address=addr1),",
             ")",
             "spec = ConnectionSpec(name=f'ipc_conj_neg_{port}', peers=peers, master_addr='127.0.0.1', master_port=port)",
             "store = dist.TCPStore('127.0.0.1', port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20))",
@@ -3781,3 +3802,91 @@ def test_binary_frame_codec_msgspec_struct_roundtrip():
     assert (
         codec.reassemble_payload(skel, cpu_t, accel_t, allow_pickle_leaf=False) == msg
     )
+
+
+def test_same_device_cpu_shm_fallback_for_non_ipc_accelerators():
+    """Non-IPC accelerators (e.g. Ascend NPU) stage same-device transfers over CPU SHM."""
+    from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
+
+    assert AcceleratorUtil.supports_tensor_ipc(AcceleratorType.NV_GPU) is True
+    assert AcceleratorUtil.supports_tensor_ipc(AcceleratorType.AMD_GPU) is True
+    assert AcceleratorUtil.supports_tensor_ipc(AcceleratorType.NPU) is False
+    assert AcceleratorUtil.supports_tensor_ipc(AcceleratorType.INTEL_GPU) is False
+    assert AcceleratorUtil.supports_tensor_ipc(AcceleratorType.NO_ACCEL) is False
+
+    if not torch.cuda.is_available():
+        return
+
+    worker_code = "\n".join(
+        [
+            "import os, sys, torch",
+            "from datetime import timedelta",
+            "import torch.distributed as dist",
+            "from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec, WorkerAddress",
+            "from rlinf.scheduler.hardware import AcceleratorType",
+            "from rlinf.scheduler.transport.cpu_plane import SocketStreamIO",
+            "rank = int(sys.argv[1])",
+            "port = int(sys.argv[2])",
+            "torch.cuda.set_device(0)",
+            "host_id = SocketStreamIO.get_host_id()",
+            "other_pid = os.getpid() + 1",
+            "addr0 = WorkerAddress('NonIpcSameDev', 0)",
+            "addr1 = WorkerAddress('NonIpcSameDev', 1)",
+            "peers = (",
+            "    PeerSpec(rank=0, name=addr0.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 1 else os.getpid(), accelerator_type=AcceleratorType.NPU, device_uuid='shared-dev', address=addr0),",
+            "    PeerSpec(rank=1, name=addr1.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 0 else os.getpid(), accelerator_type=AcceleratorType.NPU, device_uuid='shared-dev', address=addr1),",
+            ")",
+            "spec = ConnectionSpec(name=f'non_ipc_same_{port}', peers=peers, master_addr='127.0.0.1', master_port=port)",
+            "store = dist.TCPStore('127.0.0.1', port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20))",
+            "conn = Connection(spec, rank=rank, store=store, start_work_queues=True, local_device=torch.device('cuda:0'), allow_pickle=False)",
+            "try:",
+            "    assert conn._check_same_device_with_peer() == 1",
+            "    assert conn._supports_native_tensor_ipc() is False",
+            "    base = torch.arange(16384, dtype=torch.float32, device='cuda:0')",
+            "    empty = torch.empty((0, 4), dtype=torch.float32, device='cuda:0')",
+            "    if rank == 0:",
+            "        conn.send({'w': base, 'empty': empty})",
+            "        conn.send_tensor(base * 2.0)",
+            "        conn.broadcast({'b': base * 3.0, 'empty': empty}, src_addr=addr0)",
+            "    else:",
+            "        rx = conn.recv()",
+            "        assert rx['w'].device == torch.device('cuda:0') and torch.equal(rx['w'], base)",
+            "        assert rx['empty'].device == torch.device('cuda:0') and rx['empty'].shape == (0, 4)",
+            "        dst = torch.empty_like(base)",
+            "        conn.recv_tensor(dst)",
+            "        assert torch.equal(dst, base * 2.0)",
+            "        bc = conn.broadcast(None, src_addr=addr0)",
+            "        assert bc['b'].device == torch.device('cuda:0') and torch.equal(bc['b'], base * 3.0)",
+            "        assert bc['empty'].device == torch.device('cuda:0') and bc['empty'].shape == (0, 4)",
+            "    print(f'NON_IPC_SHM_OK_{rank}')",
+            "finally:",
+            "    conn.close()",
+        ]
+    )
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+    p0 = subprocess.Popen(
+        [sys.executable, "-c", worker_code, "0", str(port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    p1 = subprocess.Popen(
+        [sys.executable, "-c", worker_code, "1", str(port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        out0, err0 = p0.communicate(timeout=45)
+        out1, err1 = p1.communicate(timeout=45)
+        assert p0.returncode == 0 and p1.returncode == 0, (
+            f"rc=({p0.returncode}, {p1.returncode})\n"
+            f"--- rank0 ---\n{out0}\n{err0}\n"
+            f"--- rank1 ---\n{out1}\n{err1}"
+        )
+        assert "NON_IPC_SHM_OK_0" in out0
+        assert "NON_IPC_SHM_OK_1" in out1
+    finally:
+        _cleanup_procs([p0, p1])

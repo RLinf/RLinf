@@ -247,6 +247,11 @@ class METAXGPUManager(AcceleratorManager):
         return torch.cuda
 
     @staticmethod
+    def supports_tensor_ipc() -> bool:
+        """Return whether CUDA-compatible cross-process tensor IPC handles are supported."""
+        return True
+
+    @staticmethod
     def get_device_type() -> str:
         """Get the device type.
 

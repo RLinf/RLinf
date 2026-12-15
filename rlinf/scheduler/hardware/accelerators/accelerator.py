@@ -234,6 +234,16 @@ class AcceleratorManager:
         return {}
 
     @staticmethod
+    def supports_tensor_ipc() -> bool:
+        """Return whether cross-process same-device CUDA-style tensor IPC is supported.
+
+        Returns:
+            bool: ``True`` if native tensor IPC handles are supported; ``False``
+            to stage same-device transfers over shared host memory.
+        """
+        return False
+
+    @staticmethod
     def get_ccl_socket_ifname_env_var() -> str:
         """Get the network socket interface name environment variable.
 
@@ -505,6 +515,21 @@ class AcceleratorUtil:
             manager = AcceleratorManager.manager_register[accelerator_type]
             return manager.get_ccl_env_vars()
         return {}
+
+    @staticmethod
+    def supports_tensor_ipc(accelerator_type: AcceleratorType) -> bool:
+        """Return whether ``accelerator_type`` supports native tensor IPC handles.
+
+        Args:
+            accelerator_type (AcceleratorType): The type of the accelerator.
+
+        Returns:
+            bool: ``True`` if native same-device tensor IPC handles are supported.
+        """
+        if accelerator_type in AcceleratorManager.manager_register:
+            manager = AcceleratorManager.manager_register[accelerator_type]
+            return manager.supports_tensor_ipc()
+        return False
 
     @staticmethod
     def get_ccl_socket_ifname_env_var(accelerator_type: AcceleratorType):
