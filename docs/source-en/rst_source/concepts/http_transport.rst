@@ -1,51 +1,49 @@
 HTTP Transport
 ==============
 
-Distributed RL and embodied AI runs often connect components across process, container, or machine boundaries—an environment simulator in its own Python environment, a reward or policy service on another node, or an external evaluation tool. Plain HTTP makes these services easy to wire up, inspect, and route through standard infrastructure, yet sending megabytes of images or tensors as JSON or base64-encoded pickle burns hundreds of milliseconds on every step.
+Training and inference jobs often need to talk across processes, containers, or machines—for example, a simulator in its own virtual environment, a policy or reward service on another node, or an external evaluation script. Standard HTTP is easy to wire up, inspect with ``curl``, and route through normal proxies, yet sending megabytes of images or tensors as JSON or base64-encoded pickle adds hundreds of milliseconds to every step.
 
-RLinf resolves this tradeoff by separating the **HTTP control plane** from an **automatically optimized data plane**. Every service exposes ordinary HTTP routes behind a single ``http://host:port`` URL. External tools such as ``curl`` or third-party clients talk standard JSON to those routes, while RLinf clients use that same URL to perform a one-time topology handshake and upgrade data transfers to the fastest path the two peers share—shared memory, TCP streams, CUDA IPC, or CCL—with no changes to application code.
+RLinf keeps standard HTTP on the outside and speeds up transfers underneath. A service defines ordinary HTTP routes behind one ``http://host:port`` URL. External tools send regular JSON to those routes, while an RLinf client probes the server once on its first request and switches to the fastest transport the two sides share—shared memory, direct TCP, CUDA IPC, or CCL—without changing application code.
 
-HTTP Control Plane and Auto-Upgraded Data Plane
------------------------------------------------
+Why Use It
+----------
 
-Separating control from data keeps the developer interface uniform while matching hardware speed underneath:
+- **One standard HTTP URL**: define familiar ``GET``, ``POST``, ``DELETE``, and WebSocket routes behind one address. Health checks, load balancers, ``curl``, and third-party clients talk plain JSON to the exact same routes.
+- **Automatic speed for tensors**: pass Python dicts, NumPy arrays, or PyTorch tensors directly without managing sockets, shared memory, or NCCL groups by hand. Move the service to another GPU, container, or machine and only the URL changes.
+- **Zero-pickle tensors, no type registration**: tensors, NumPy arrays, and standard Python containers travel as raw bytes over shared memory, GPU links, or binary frames without pickle. Custom dataclasses, ``msgspec.Struct`` values, and arbitrary Python objects also work automatically without registering types, while any tensors inside the same payload still take the fast path.
 
-- **One universal entry point**: services register standard ``GET``, ``POST``, ``DELETE``, and WebSocket routes behind one HTTP URL. Health checks, service discovery, and external non-RLinf callers hit the exact same endpoints using plain JSON.
-- **Topology-aware speed without manual plumbing**: application code passes regular Python dictionaries, NumPy arrays, or PyTorch tensors. Moving a service from the same GPU to another GPU, another process, a container, or a remote host changes only the URL; the client detects the topology and picks the fastest transport automatically.
-- **Isolated environments without pickle**: simulator virtual environments, lightweight services without PyTorch or Ray, and GPU training workers all exchange structured data over the same routes without pickle compatibility hazards or cross-environment dependency conflicts.
-
-The table below shows how the client maps deployment topology to the active data path when ``transport="auto"`` (the default):
+With the default ``transport="auto"``, the client picks the transport that fits where the two processes run:
 
 .. list-table::
    :header-rows: 1
    :widths: 28 24 48
 
-   * - Peer Topology
-     - Active Data Path
-     - How Payloads Move
+   * - Setup
+     - Transport Used
+     - How Data Moves
    * - Same host, same GPU
      - ``connection`` (CUDA IPC)
-     - GPU tensors pass by zero-copy CUDA IPC handle; CPU fields stay on Unix sockets and shared memory.
+     - GPU tensors share device memory directly via CUDA IPC; CPU fields travel over Unix sockets and shared memory.
    * - Different GPUs or nodes
      - ``connection`` (CCL)
-     - GPU tensors stream over a standalone 2-rank CCL group (NCCL, RCCL, MCCL, KCCL, or BCCL).
+     - GPU tensors transfer directly over NCCL, RCCL, HCCL, MCCL, KCCL, or BCCL.
    * - Same host, CPU tensors
      - ``connection`` (UDS + SHM)
-     - Small payloads travel inline over Unix domain sockets; large tensors offload to POSIX shared memory.
+     - Small messages go over Unix sockets; large tensors go through shared memory to avoid extra copies.
    * - Cross host, CPU tensors
-     - ``connection`` (TCP stream)
-     - Persistent ``TCP_NODELAY`` gather-write streams transfer raw tensor buffers directly.
-   * - Torch-less peer or L7 proxy
+     - ``connection`` (direct TCP)
+     - Persistent TCP connections send raw tensor bytes directly without HTTP text encoding.
+   * - No PyTorch or HTTP proxy
      - ``ws-stream`` or ``http-frame``
-     - Traffic stays on the HTTP port using zero-pickle binary frames with optional LZ4 or Zstd compression.
+     - Traffic stays on the HTTP port using binary frames with optional LZ4 or Zstd compression.
    * - External HTTP server or ``curl``
      - ``http-json``
-     - Standard ``application/json`` with no RLinf-specific client required.
+     - Plain ``application/json`` with no RLinf client required.
 
 Server and Client Usage
 -----------------------
 
-The example below registers one route on ``HTTPServer`` and calls it from ``HTTPClient``. Application code passes a dictionary containing a PyTorch tensor and leaves transport selection to the client:
+The example below adds one route to ``HTTPServer`` and calls it with ``HTTPClient``. Application code passes a dict containing a PyTorch tensor and lets the client pick the fastest transport:
 
 .. code-block:: python
 
@@ -71,25 +69,23 @@ The example below registers one route on ``HTTPServer`` and calls it from ``HTTP
 
    asyncio.run(main())
 
-``get``, ``post``, ``delete``, and ``websocket`` accept both decorator syntax and direct calls, with either sync or async handlers. Synchronous callers can use ``client.sync()`` with the same request methods.
+``get``, ``post``, ``delete``, and ``websocket`` work as decorators or regular methods, with sync or async handlers. Synchronous code can call ``client.sync()`` to use the same request methods.
 
-External tools can send standard JSON directly to ``/echo`` and receive JSON back without changing the server. Inside a Ray cluster, a worker can create and publish an endpoint with ``self.create_http_server(name, register=True)`` so peer workers connect by logical name via ``self.connect_http_server(name)``, with automatic cleanup on worker exit.
+External tools can send standard JSON directly to ``/echo`` and get JSON back. Inside a Ray cluster, a worker can publish a service with ``self.create_http_server(name, register=True)`` so other workers connect by name with ``self.connect_http_server(name)``, and the server cleans up automatically when the worker exits.
 
-To exchange custom dataclasses without ``pickle``, register the type on both sides with ``server.register_type(MyClass)`` and ``client.register_type(MyClass)``.
+How Transport Selection Works
+-----------------------------
 
-Automatic Negotiation and Dual-Plane Routing
---------------------------------------------
+On its first request in ``transport="auto"`` mode, the client sends a small discovery request to check whether both sides share a host, have GPUs, and can connect directly.
 
-When a client sends its first request in ``transport="auto"`` mode, it performs one HTTP handshake to exchange host identity, IPC namespace, and accelerator metadata with the server. That single exchange decides how all subsequent calls move data.
+When both sides have PyTorch and can connect directly, the client opens a dedicated peer-to-peer connection built on the same transport layer RLinf workers use. If a single request mixes CPU data and GPU tensors, CPU tensors and NumPy arrays go over shared memory or TCP while GPU tensors go over CUDA IPC on the same GPU (falling back to shared memory on hardware without IPC) or CCL across GPUs and machines. CPU-only requests never initialize CUDA.
 
-When both peers run PyTorch and can connect directly, they establish a dedicated 2-rank connection backed by the same dual-plane transport used between RLinf cluster workers. Each nested dictionary, list, or dataclass splits in a single pass: CPU tensors and NumPy arrays flow over the CPU plane (Unix sockets plus POSIX shared memory on the same host, or persistent TCP streams across hosts), while GPU tensors route by physical GPU UUID over CUDA IPC on the same GPU or a standalone CCL group across GPUs and nodes. Workloads that carry only CPU data never initialize CUDA or the accelerator plane.
-
-If either side runs in a lightweight environment without PyTorch, or if an L7 proxy exposes only the HTTP port, negotiation transparently falls back to a persistent binary WebSocket (``ws-stream``) or binary HTTP frames (``http-frame``), and finally to plain JSON against non-RLinf servers. If a client crashes abruptly, the resident server closes that client's sockets, shared memory, and CCL communicator locally so other clients stay unaffected.
+If either side runs without PyTorch, or traffic goes through a proxy that exposes only the HTTP port, the client stays on the HTTP port and uses binary WebSockets (``ws-stream``) or binary HTTP frames (``http-frame``, with optional LZ4 or Zstd compression). Against a non-RLinf server, it falls back to standard JSON. If a client crashes, the server cleans up that client's sockets, shared memory, and CCL group without affecting other clients.
 
 Performance
 -----------
 
-Because the data plane bypasses JSON serialization, base64 encoding, and pickle, the same HTTP route runs tens to hundreds of times faster than conventional HTTP RPCs. On two NVIDIA A100-SXM4-80GB nodes exchanging 16 MB payloads (8 tensors per round trip), ``transport="auto"`` cuts latency by 24x to 211x compared to pickle-over-HTTP and 300x to 3000x compared to HTTP JSON. The shared CPU plane also outperforms PyTorch Gloo (1.39x faster at 16 MB intra-node and 1.56x faster at 1 KB cross-node).
+Skipping JSON, base64, and pickle for tensors cuts request latency by one to two orders of magnitude on the same HTTP route. On two NVIDIA A100-SXM4-80GB nodes sending 16 MB payloads (8 tensors per round trip), ``transport="auto"`` is 24x to 211x faster than pickle over HTTP and 300x to 3000x faster than HTTP JSON. The shared CPU transport is also faster than PyTorch Gloo (1.39x at 16 MB on one node and 1.56x at 1 KB across nodes).
 
 .. list-table::
    :header-rows: 1
@@ -129,5 +125,5 @@ Because the data plane bypasses JSON serialization, base64 encoding, and pickle,
 Where to Go Next
 ----------------
 
-- See how worker queues and peer connections build on the shared scheduler data plane in :doc:`channel` and :doc:`collective`.
-- See worker HTTP lifecycle methods in :doc:`../reference/api/worker`.
+- See how worker queues and peer connections work in :doc:`channel` and :doc:`collective`.
+- See worker HTTP helper methods in :doc:`../reference/api/worker`.

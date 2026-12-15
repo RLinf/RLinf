@@ -432,7 +432,6 @@ class Connection:
         sub_connection_factory: Optional[Callable[..., Connection]] = None,
         start_work_queues: bool = True,
         abort_event: Optional[threading.Event] = None,
-        allow_pickle: bool = True,
     ) -> None:
         """Initialize a :class:`Connection`.
 
@@ -463,7 +462,6 @@ class Connection:
         )
         self._small_accel_inline_bytes = small_accel_inline_bytes
         self._require_contiguous = require_contiguous
-        self._allow_pickle = bool(allow_pickle)
         self._default_options = options or (spec.options if spec is not None else None)
         self._timeout = timeout or timedelta(seconds=60)
         self._logger = logger or logging.getLogger(self._name or __name__)
@@ -497,11 +495,9 @@ class Connection:
         self._require_delivery_ack = rendezvous is not None
 
         self._wire_codec = codec or BinaryFrameCodec(compression="none")
-        self._wire_codec.register_dataclass(TensorCompressionWireMetadata)
         self._strict_meta_codec = BinaryFrameCodec(
             compression="none", strict_types=True
         )
-        self._strict_meta_codec.register_dataclass(TensorCompressionWireMetadata)
 
         self._transport: Optional[Transport] = None
         self._net_emu_manager: Any = None
@@ -2062,8 +2058,6 @@ class Connection:
         transport.send_reply_bytes(encoded, channel_id=channel_id)
 
     def _encode_meta(self, obj: Any) -> bytes | bytearray:
-        if not self._allow_pickle:
-            return self._strict_meta_codec.encode(obj)
         try:
             return self._strict_meta_codec.encode(obj)
         except (TypeError, ValueError, OverflowError):
@@ -2083,18 +2077,10 @@ class Connection:
             magic = bytes(mv[:4])
             if magic == b"RLF1":
                 return self._strict_meta_codec.decode(mv)
-            if not self._allow_pickle:
-                raise ValueError(
-                    "Connection refuses non-RLF1 metadata frame; pickle fallback is disabled."
-                )
             if magic == b"PKL1":
                 import pickle
 
                 return pickle.loads(mv[4:])
-        if not self._allow_pickle:
-            raise ValueError(
-                "Connection refuses non-RLF1 metadata frame; pickle fallback is disabled."
-            )
         import pickle
 
         return pickle.loads(bytes(mv))
@@ -2385,7 +2371,6 @@ class Connection:
             presplit = self._wire_codec.split_payload(
                 object,
                 small_accel_inline_bytes=self._small_accel_inline_bytes,
-                allow_pickle_leaf=self._allow_pickle,
                 require_contiguous=self._require_contiguous,
             )
             has_accel_payload = bool(presplit[2])
@@ -2461,7 +2446,6 @@ class Connection:
         skeleton, cpu_tensors, accel_tensors = self._wire_codec.split_payload(
             obj,
             small_accel_inline_bytes=self._small_accel_inline_bytes,
-            allow_pickle_leaf=self._allow_pickle,
             require_contiguous=self._require_contiguous,
         )
         if cpu_tensors or accel_tensors or len(skeleton) > max_bytes:
@@ -2712,7 +2696,6 @@ class Connection:
             skeleton, cpu_tensors, accel_tensors = self._wire_codec.split_payload(
                 object,
                 small_accel_inline_bytes=self._small_accel_inline_bytes,
-                allow_pickle_leaf=self._allow_pickle,
                 require_contiguous=self._require_contiguous,
             )
         if (
@@ -2783,12 +2766,7 @@ class Connection:
         transport = self._get_ready_transport()
         raw_meta = transport.recv_bytes(channel_id=comm_id % Connection.POOL_SIZE)
         if len(raw_meta) >= 4 and raw_meta[:4] == self._wire_codec._SPLIT_MAGIC:
-            return self._wire_codec.reassemble_payload(
-                raw_meta,
-                [],
-                [],
-                allow_pickle_leaf=self._allow_pickle,
-            )
+            return self._wire_codec.reassemble_payload(raw_meta, [], [])
         header = self._decode_meta(raw_meta)
         tag = header["t"]
         has_pb = "pb" in header
@@ -2865,7 +2843,6 @@ class Connection:
                 cpu_tensors,
                 accel_tensors,
                 target_accel_device=target_dev,
-                allow_pickle_leaf=self._allow_pickle,
             )
             return (obj, pb) if has_pb else obj
 
@@ -3071,10 +3048,7 @@ class Connection:
             return
         for dev in {t.device for t in tensors if t.device.type != "cpu"}:
             AccelPlane.sync_current_stream(dev)
-        handles = [
-            AccelPlane.pack_ipc_tensor(t, allow_pickle=self._allow_pickle)
-            for t in tensors
-        ]
+        handles = [AccelPlane.pack_ipc_tensor(t) for t in tensors]
         self._send_meta_bytes(handles, comm_id)
         # Rendezvous ack ensures receiver finished copying from IPC handles
         # before sender releases source storage.
@@ -3097,17 +3071,12 @@ class Connection:
         try:
             if out_tensors is not None:
                 results = [
-                    AccelPlane.unpack_ipc_tensor(
-                        h, dst.device, out=dst, allow_pickle=self._allow_pickle
-                    )
+                    AccelPlane.unpack_ipc_tensor(h, dst.device, out=dst)
                     for h, dst in zip(handles, out_tensors)
                 ]
             else:
                 results = [
-                    AccelPlane.unpack_ipc_tensor(
-                        h, target_device, allow_pickle=self._allow_pickle
-                    )
-                    for h in handles
+                    AccelPlane.unpack_ipc_tensor(h, target_device) for h in handles
                 ]
         except RuntimeError as exc:
             try:
@@ -3364,7 +3333,6 @@ class Connection:
             else:
                 skel, cpu_t, accel_t = self._wire_codec.split_payload(
                     object,
-                    allow_pickle_leaf=self._allow_pickle,
                     require_contiguous=self._require_contiguous,
                 )
                 if self._require_contiguous:
@@ -3413,9 +3381,7 @@ class Connection:
         ]
         cpu_mask = list(meta["cpu_mask"])
         if not tensor_specs:
-            return self._wire_codec.reassemble_payload(
-                meta["skel"], [], [], allow_pickle_leaf=self._allow_pickle
-            )
+            return self._wire_codec.reassemble_payload(meta["skel"], [], [])
 
         all_tensors = self._broadcast_tensor_list(
             tensors_to_bcast,
@@ -3436,7 +3402,6 @@ class Connection:
             target_accel_device=self._resolve_recv_accel_device
             if self._has_local_accelerator()
             else None,
-            allow_pickle_leaf=self._allow_pickle,
         )
 
     def _broadcast_tensor_list(
@@ -3721,10 +3686,7 @@ class Connection:
         if self._rank == src_rank:
             for t in accel_tensors:
                 AccelPlane.sync_current_stream(t.device)
-            handles = [
-                AccelPlane.pack_ipc_tensor(t, allow_pickle=self._allow_pickle)
-                for t in accel_tensors
-            ]
+            handles = [AccelPlane.pack_ipc_tensor(t) for t in accel_tensors]
             self._broadcast_meta_object(handles, comm_id, src_rank)
             ack = torch.empty(1, dtype=torch.uint8, device="cpu")
             self._broadcast_raw(ack, self.CPU, comm_id, dst_rank)
@@ -3733,12 +3695,7 @@ class Connection:
 
         handles = self._broadcast_meta_object(None, comm_id, src_rank)
         try:
-            results = [
-                AccelPlane.unpack_ipc_tensor(
-                    h, recv_accel_dev, allow_pickle=self._allow_pickle
-                )
-                for h in handles
-            ]
+            results = [AccelPlane.unpack_ipc_tensor(h, recv_accel_dev) for h in handles]
         except RuntimeError as exc:
             try:
                 self._get_ready_transport().abort(

@@ -31,7 +31,8 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 import torch.distributed as dist
-from torch.multiprocessing.reductions import rebuild_cuda_tensor, reduce_tensor
+from torch.multiprocessing import reductions as _mp_reductions
+from torch.multiprocessing.reductions import rebuild_cuda_tensor
 from torch.torch_version import TorchVersion
 
 from ..hardware import AcceleratorType, AcceleratorUtil
@@ -42,7 +43,7 @@ if TYPE_CHECKING:
 
 
 class AccelPlane:
-    """Lazy multi-channel accelerator CCL plane and zero-pickle IPC utilities."""
+    """Lazy multi-channel accelerator CCL plane and same-device IPC utilities."""
 
     # Before torch 2.7, several c10d constructors are pybind factories bound with
     # call_guard<gil_scoped_release>, racing pybind registration without the GIL.
@@ -325,8 +326,8 @@ class AccelPlane:
         return pinned
 
     @staticmethod
-    def pack_ipc_tensor(tensor: torch.Tensor, *, allow_pickle: bool = True) -> Any:
-        """Export an accelerator tensor IPC handle (zero-pickle dict on CUDA/ROCm)."""
+    def pack_ipc_tensor(tensor: torch.Tensor) -> Any:
+        """Export an accelerator tensor IPC handle (structured dict on CUDA/ROCm)."""
         if tensor.device.type == "cpu":
             raise TypeError(
                 "AccelPlane.pack_ipc_tensor requires an accelerator tensor, got CPU."
@@ -338,13 +339,8 @@ class AccelPlane:
                 "dtype": BinaryFrameCodec.dtype_to_wire_name(t.dtype),
                 "size": list(t.shape),
             }
-        rebuild_fn, args = reduce_tensor(t)
+        rebuild_fn, args = _mp_reductions.reduce_tensor(t)
         if rebuild_fn is not rebuild_cuda_tensor:
-            if not allow_pickle:
-                raise TypeError(
-                    "Zero-pickle IPC requires structured CUDA/ROCm handles, "
-                    f"got {rebuild_fn!r}."
-                )
             return (rebuild_fn, args)
         (
             _tensor_cls,
@@ -386,7 +382,6 @@ class AccelPlane:
         target_device: torch.device | str | int,
         *,
         out: torch.Tensor | None = None,
-        allow_pickle: bool = True,
     ) -> torch.Tensor:
         """Reconstruct and clone an accelerator tensor from :meth:`pack_ipc_tensor`."""
         if isinstance(target_device, int):
@@ -445,11 +440,6 @@ class AccelPlane:
             finally:
                 del remote_tensor
 
-        if not allow_pickle:
-            raise ValueError(
-                "Zero-pickle IPC requires structured dict handles; "
-                f"got {type(handle).__name__}."
-            )
         remote_tensor_func, remote_tensor_args = handle
         remote_tensor = remote_tensor_func(*remote_tensor_args)
         try:

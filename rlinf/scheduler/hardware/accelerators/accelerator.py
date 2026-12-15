@@ -235,7 +235,7 @@ class AcceleratorManager:
 
     @staticmethod
     def supports_tensor_ipc() -> bool:
-        """Return whether cross-process same-device CUDA-style tensor IPC is supported.
+        """Return whether cross-process same-device tensor IPC handles are supported.
 
         Returns:
             bool: ``True`` if native tensor IPC handles are supported; ``False``

@@ -39,48 +39,18 @@ _PROXY_ENV_VARS = (
 )
 _NO_PROXIES = {"http": None, "https": None, "all": None}
 _CONTROL_CODEC = BinaryFrameCodec()
-_SPLIT_ENVELOPE_KEY = "__rlinf_split_frame__"
 
 
-def encode_control_frame(obj: Any, *, allow_python_objects: bool = False) -> bytes:
+def encode_control_frame(obj: Any) -> bytes:
     """Encode an ``/rlinf/*`` control payload into a binary ``RLF1`` frame."""
-    try:
-        return bytes(_CONTROL_CODEC.encode(obj))
-    except TypeError:
-        if not allow_python_objects:
-            raise
-    skeleton, cpu_tensors, accel_tensors = _CONTROL_CODEC.split_payload(
-        obj, allow_pickle_leaf=True
-    )
-    return bytes(
-        _CONTROL_CODEC.encode(
-            {
-                _SPLIT_ENVELOPE_KEY: True,
-                "skel": skeleton,
-                "cpu": cpu_tensors,
-                "accel": accel_tensors,
-            }
-        )
-    )
+    return bytes(_CONTROL_CODEC.encode(obj))
 
 
-def decode_control_frame(raw: bytes, *, allow_python_objects: bool = False) -> Any:
-    """Decode a binary ``RLF1`` control response."""
+def decode_control_frame(raw: bytes) -> Any:
+    """Decode a binary ``RLF1`` control payload."""
     if not raw:
         return None
-    decoded = _CONTROL_CODEC.decode(raw)
-    if isinstance(decoded, dict) and decoded.get(_SPLIT_ENVELOPE_KEY) is True:
-        if not allow_python_objects:
-            raise ValueError(
-                "Split Python-object control frames are not permitted on this route."
-            )
-        return _CONTROL_CODEC.reassemble_payload(
-            decoded["skel"],
-            decoded["cpu"],
-            decoded["accel"],
-            allow_pickle_leaf=True,
-        )
-    return decoded
+    return _CONTROL_CODEC.decode(raw)
 
 
 @contextmanager
@@ -259,7 +229,6 @@ class InferenceHTTPClient:
         path: str,
         obj: Any,
         *,
-        allow_python_objects: bool = False,
         decode_frame: bool = False,
         timeout_s: Optional[float] = None,
     ) -> Any:
@@ -269,7 +238,7 @@ class InferenceHTTPClient:
         headers = {"Content-Type": BinaryFrameCodec.CONTENT_TYPE}
         if decode_frame:
             headers["Accept"] = BinaryFrameCodec.CONTENT_TYPE
-        body = encode_control_frame(obj, allow_python_objects=allow_python_objects)
+        body = encode_control_frame(obj)
         timeout = aiohttp.ClientTimeout(
             total=timeout_s,
             sock_connect=self.connect_timeout,
@@ -286,9 +255,7 @@ class InferenceHTTPClient:
                     body=text,
                 )
             if decode_frame:
-                return decode_control_frame(
-                    await resp.read(), allow_python_objects=allow_python_objects
-                )
+                return decode_control_frame(await resp.read())
             return await resp.json()
 
     async def async_run_task_method(self, obj: Any) -> Any:
@@ -296,7 +263,6 @@ class InferenceHTTPClient:
         return await self._async_post_frame(
             "/rlinf/run_task_method",
             obj,
-            allow_python_objects=True,
             decode_frame=True,
         )
 
@@ -305,7 +271,6 @@ class InferenceHTTPClient:
         return await self._async_post_frame(
             "/rlinf/sync_hf_weight",
             obj,
-            allow_python_objects=False,
             decode_frame=False,
         )
 
@@ -314,7 +279,6 @@ class InferenceHTTPClient:
         await self._async_post_frame(
             "/rlinf/abort_generation",
             obj,
-            allow_python_objects=False,
             decode_frame=False,
         )
 

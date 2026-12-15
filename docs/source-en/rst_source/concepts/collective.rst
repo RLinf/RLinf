@@ -24,7 +24,7 @@ A ``Connection`` manages point-to-point and broadcast communication between part
 It determines the local rank from the negotiated specification and **lazily initializes** its underlying transport planes on first use:
 
 - **CPU plane**: handles metadata headers, control frames, and CPU tensors over POSIX shared memory and Unix domain sockets when peers share a host, or persistent TCP streams across nodes.
-- **Accelerator plane**: lazily created only when an accelerator tensor is transferred. Peers on the same device exchange handles via zero-pickle CUDA IPC; peers across devices or nodes use multi-channel stateless CCL collectives (NCCL / RCCL / MCCL / KCCL / BCCL).
+- **Accelerator plane**: lazily created only when an accelerator tensor is transferred. Peers on the same device exchange handles via native device IPC (or shared host memory when IPC is unavailable); peers across devices or nodes use multi-channel stateless CCL collectives (NCCL / RCCL / MCCL / KCCL / BCCL).
 
 Each direction maintains a work queue backed by a dedicated accelerator stream when an accelerator is present, preserving operation ordering and preventing message interleaving.
 

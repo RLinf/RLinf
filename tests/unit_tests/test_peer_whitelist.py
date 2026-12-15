@@ -272,7 +272,7 @@ def test_add_rlinf_routes_enforces_peer_whitelist(allowed_paths):
     asyncio.run(run())
 
 
-def test_control_frame_codec_roundtrip_and_strict_rejection():
+def test_control_frame_codec_roundtrip():
     from rlinf.hybrid_engines.sglang.common.io_struct import (
         AbortGenerationInput,
         SyncHFWeightInput,
@@ -282,30 +282,20 @@ def test_control_frame_codec_roundtrip_and_strict_rejection():
     from rlinf.utils.http_client import decode_control_frame, encode_control_frame
 
     sync_in = SyncHFWeightInput(pause_mode="retract")
-    raw_sync = encode_control_frame(sync_in, allow_python_objects=False)
+    raw_sync = encode_control_frame(sync_in)
     assert raw_sync.startswith(b"RLF1")
-    assert decode_control_frame(raw_sync, allow_python_objects=False) == sync_in
+    assert decode_control_frame(raw_sync) == sync_in
 
     abort_in = AbortGenerationInput()
-    assert (
-        decode_control_frame(
-            encode_control_frame(abort_in, allow_python_objects=False),
-            allow_python_objects=False,
-        )
-        == abort_in
-    )
+    assert decode_control_frame(encode_control_frame(abort_in)) == abort_in
 
-    # Custom Python objects (e.g. WorkerAddress in init_rlinf_worker) are rejected
-    # on strict routes and round-tripped cleanly on allow_python_objects routes.
+    # Custom Python objects (e.g. WorkerAddress in init_rlinf_worker) round-trip
+    # automatically inside control frames without type registration.
     addr = WorkerAddress("rollout", 0)
     task_in = TaskMethodInput(method_name="init_rlinf_worker", args=[addr, "sync"])
-    with pytest.raises(TypeError):
-        encode_control_frame(task_in, allow_python_objects=False)
-
-    raw_task = encode_control_frame(task_in, allow_python_objects=True)
-    with pytest.raises(ValueError, match="not permitted"):
-        decode_control_frame(raw_task, allow_python_objects=False)
-    restored = decode_control_frame(raw_task, allow_python_objects=True)
+    raw_task = encode_control_frame(task_in)
+    assert raw_task.startswith(b"RLF1")
+    restored = decode_control_frame(raw_task)
     assert restored.method_name == "init_rlinf_worker"
     assert restored.args == [addr, "sync"]
 
@@ -326,13 +316,9 @@ def test_http_client_preserves_headers_and_raises_status_error():
             if request.path == "/fail":
                 return web.Response(status=409, text="conflict")
             if request.path == "/rlinf/run_task_method":
-                payload = decode_control_frame(
-                    await request.read(), allow_python_objects=True
-                )
+                payload = decode_control_frame(await request.read())
                 return web.Response(
-                    body=encode_control_frame(
-                        {"echo": payload}, allow_python_objects=True
-                    ),
+                    body=encode_control_frame({"echo": payload}),
                     content_type=BinaryFrameCodec.CONTENT_TYPE,
                 )
             return web.json_response(

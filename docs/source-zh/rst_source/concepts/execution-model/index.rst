@@ -26,7 +26,7 @@
    * - :doc:`连接与点对点通信 <../collective>`
      - 对称连接、双面点对点/广播传输与异步工作句柄。
    * - :doc:`HTTP 高性能传输 <../http_transport>`
-     - 零 pickle HTTP 传输层与自动 SHM、TCP、IPC、CCL 升级机制。
+     - 对外暴露普通 HTTP 接口，RLinf 客户端自动切换到共享内存、TCP、IPC 或 CCL 传输。
 
 .. toctree::
    :hidden:

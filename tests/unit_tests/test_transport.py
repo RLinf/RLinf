@@ -164,10 +164,16 @@ def test_binary_frame_codec_compression_shrinks_and_restores(compression):
     assert torch.equal(decoded["bf16"], bf16)
 
 
-def test_binary_frame_codec_rejects_pickle_and_corrupt_frames():
+def test_binary_frame_codec_custom_leaf_fallback_and_corrupt_frames():
     codec = BinaryFrameCodec()
-    with pytest.raises(TypeError, match="pickle fallback is disabled"):
-        codec.encode({"bad": _CustomLeaf("x", 1)})
+    t = torch.arange(8, dtype=torch.float32)
+    decoded = codec.decode(codec.encode({"leaf": _CustomLeaf("x", 1), "t": t}))
+    assert decoded["leaf"] == _CustomLeaf("x", 1)
+    assert torch.equal(decoded["t"], t)
+
+    strict_codec = BinaryFrameCodec(strict_types=True)
+    with pytest.raises(TypeError):
+        strict_codec.encode({"bad": _CustomLeaf("x", 1)})
 
     with pytest.raises(ValueError, match="too short"):
         codec.decode(b"RLF")
@@ -180,7 +186,7 @@ def test_binary_frame_codec_rejects_pickle_and_corrupt_frames():
         codec.decode(valid[:-4])
 
 
-def test_codec_dataclass_and_torch_metadata_zero_pickle():
+def test_codec_dataclass_and_torch_metadata_roundtrip():
     @dataclass(frozen=True)
     class _ObsSample:
         step: int
@@ -189,11 +195,10 @@ def test_codec_dataclass_and_torch_metadata_zero_pickle():
         obs: torch.Tensor
 
     @dataclass
-    class _Unregistered:
+    class _ExtraSample:
         value: int
 
     codec = BinaryFrameCodec(compression="lz4", min_compress_bytes=64)
-    codec.register_dataclass(_ObsSample)
 
     sample = _ObsSample(
         step=7,
@@ -201,7 +206,7 @@ def test_codec_dataclass_and_torch_metadata_zero_pickle():
         dtype=torch.bfloat16,
         obs=torch.zeros((64, 64), dtype=torch.float32),
     )
-    frame = codec.encode({"batch": [sample]})
+    frame = codec.encode({"batch": [sample], "extra": _ExtraSample(value=1)})
     decoded = codec.decode(frame)
     out = decoded["batch"][0]
     assert isinstance(out, _ObsSample)
@@ -209,9 +214,7 @@ def test_codec_dataclass_and_torch_metadata_zero_pickle():
     assert out.shape == torch.Size([4, 8])
     assert out.dtype is torch.bfloat16
     assert torch.equal(out.obs, sample.obs)
-
-    with pytest.raises(TypeError, match="unregistered dataclass"):
-        codec.encode(_Unregistered(value=1))
+    assert decoded["extra"] == _ExtraSample(value=1)
 
 
 def test_split_and_reassemble_mixed_nested_payload():
@@ -237,7 +240,7 @@ def test_split_and_reassemble_mixed_nested_payload():
         "tags": {"a", "b"},
     }
 
-    skel, cpu_list, accel_list = codec.split_payload(nested, allow_pickle_leaf=True)
+    skel, cpu_list, accel_list = codec.split_payload(nested)
     assert skel.startswith(b"RLS1")
     if has_cuda:
         assert len(accel_list) == 1 and accel_list[0].is_cuda
@@ -325,13 +328,17 @@ def test_staging_ring_buffer_wraparound_out_of_order_and_saturation():
     s3.release()
 
 
-def test_registered_init_false_dataclass_and_zero_ray_aiohttp_layering():
-    """Registered init=False dataclasses round-trip and transport/connection stay Ray/aiohttp-free."""
+def test_init_false_dataclass_and_zero_ray_aiohttp_layering():
+    """Unregistered init=False dataclasses round-trip and transport/connection stay Ray/aiohttp-free."""
     codec = BinaryFrameCodec()
-    codec.register_dataclass(_RegisteredInitFalse)
     sample = _RegisteredInitFalse(a=7, tensor=torch.arange(4, dtype=torch.float32))
     sample.b = 99
-    skel, cpu_t, accel_t = codec.split_payload(sample, allow_pickle_leaf=False)
+    decoded_frame = codec.decode(codec.encode(sample))
+    assert isinstance(decoded_frame, _RegisteredInitFalse)
+    assert decoded_frame.a == 7 and decoded_frame.b == 99
+    assert torch.equal(decoded_frame.tensor, sample.tensor)
+
+    skel, cpu_t, accel_t = codec.split_payload(sample)
     restored = codec.reassemble_payload(skel, cpu_t, accel_t)
     assert isinstance(restored, _RegisteredInitFalse)
     assert restored.a == 7
@@ -1222,9 +1229,7 @@ def test_numpy_zero_dim_and_non_torch_dtypes_roundtrip():
         assert np.array_equal(got, expected)
 
     # 2. Split/merge payload (used by Connection P2P CPU/GPU plane)
-    skeleton, cpu_tensors, accel_tensors = codec.split_payload(
-        payload, allow_pickle_leaf=False
-    )
+    skeleton, cpu_tensors, accel_tensors = codec.split_payload(payload)
     assert len(accel_tensors) == 0
     assert all(t.dtype == torch.uint8 for t in cpu_tensors)
     restored = codec.reassemble_payload(skeleton, cpu_tensors, accel_tensors)
@@ -2511,62 +2516,73 @@ class _Wave7UnregisteredPayload:
     def __init__(self, value: int) -> None:
         self.value = value
 
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, _Wave7UnregisteredPayload) and self.value == other.value
+        )
 
-def test_wave7_http_zero_pickle_compression_ndarray_native_and_ipv6_url(monkeypatch):
-    """Wave-7 C1, M3, M4, m7: HTTP Connection zero-pickle, standalone compression, native ndarray, IPv6 URL."""
+
+def test_wave7_http_custom_objects_compression_ndarray_native_and_ipv6_url(monkeypatch):
+    """Wave-7: HTTP custom-object/dataclass round-trip, standalone compression, native ndarray, IPv6 URL."""
     import dataclasses
-    import pickle
 
     from rlinf.scheduler import Connection
     from rlinf.scheduler.transport.accel_plane import AccelPlane
 
-    # C1 (part 1): HTTPServer/HTTPClient transport='connection' enforces zero-pickle.
-    async def _check_zero_pickle_http_conn() -> None:
-        server_saw: list[Any] = []
+    @dataclasses.dataclass
+    class _UnregDC:
+        x: int
+        t: torch.Tensor
+
+    # Custom Python objects and unregistered dataclasses round-trip automatically across HTTP transports
+    # while sibling tensors stay on the fast data plane.
+    async def _check_http_custom_payloads() -> None:
         srv = HTTPServer(host="127.0.0.1", port=0)
 
         async def _echo(payload: Any) -> Any:
-            server_saw.append(payload)
             return payload
 
         srv.post("/echo", _echo)
         async with srv:
-            cli = HTTPClient(srv.url, transport="connection")
-            try:
-                assert await cli.post("/echo", {"ok": 1}) == {"ok": 1}
-                with pytest.raises(TypeError, match="cannot split unsupported type"):
-                    await cli.post("/echo", {"bad": _Wave7UnregisteredPayload(7)})
-                assert len(server_saw) == 1
-            finally:
-                await cli.close()
+            for mode in ("connection", "ws-stream", "http-frame"):
+                cli = HTTPClient(srv.url, transport=mode)
+                try:
+                    t = torch.arange(8, dtype=torch.float32)
+                    rep = await cli.post(
+                        "/echo",
+                        {
+                            "obj": _Wave7UnregisteredPayload(7),
+                            "dc": _UnregDC(3, t),
+                            "obj_arr": np.array([{"a": 1}, "b"], dtype=object),
+                        },
+                    )
+                    assert rep["obj"] == _Wave7UnregisteredPayload(7)
+                    assert isinstance(rep["dc"], _UnregDC) and rep["dc"].x == 3
+                    assert torch.equal(rep["dc"].t, t)
+                    assert rep["obj_arr"].dtype == object
+                    assert rep["obj_arr"].tolist() == [{"a": 1}, "b"]
+                finally:
+                    await cli.close()
 
-    asyncio.run(_check_zero_pickle_http_conn())
+    asyncio.run(_check_http_custom_payloads())
 
-    # C1 (part 2): Direct codec/Connection/AccelPlane zero-pickle decode guards.
+    # Direct codec/Connection/AccelPlane fallback round-trips.
     codec = BinaryFrameCodec()
     skel_pkl, cpu_ts, accel_ts = codec.split_payload(
-        {"x": _Wave7UnregisteredPayload(9)}, allow_pickle_leaf=True
+        {"x": _Wave7UnregisteredPayload(9)}
     )
-    with pytest.raises(ValueError, match="pickle fallback is disabled"):
-        codec.reassemble_payload(skel_pkl, cpu_ts, accel_ts, allow_pickle_leaf=False)
+    assert codec.reassemble_payload(skel_pkl, cpu_ts, accel_ts) == {
+        "x": _Wave7UnregisteredPayload(9)
+    }
 
-    @dataclasses.dataclass
-    class _UnregDC:
-        x: int
-
-    skel_dc, cpu_ts2, accel_ts2 = codec.split_payload(
-        _UnregDC(3), allow_pickle_leaf=True
+    conn = Connection(None, start_work_queues=False)
+    raw_meta = conn._encode_meta(_Wave7UnregisteredPayload(1))
+    assert raw_meta.startswith(b"PKL1")
+    assert conn._decode_meta(raw_meta) == _Wave7UnregisteredPayload(1)
+    assert torch.equal(
+        AccelPlane.unpack_ipc_tensor((lambda: torch.ones(4), ()), "cpu"),
+        torch.ones(4),
     )
-    with pytest.raises(ValueError, match="pickle fallback is disabled"):
-        codec.reassemble_payload(skel_dc, cpu_ts2, accel_ts2, allow_pickle_leaf=False)
-
-    zero_pkl_conn = Connection(None, allow_pickle=False, start_work_queues=False)
-    with pytest.raises(ValueError, match="pickle fallback is disabled"):
-        zero_pkl_conn._decode_meta(b"PKL1" + pickle.dumps({"evil": 1}))
-    with pytest.raises(TypeError, match="pickle fallback is disabled"):
-        zero_pkl_conn._encode_meta(_Wave7UnregisteredPayload(1))
-    with pytest.raises(ValueError, match="Zero-pickle IPC requires structured dict"):
-        AccelPlane.unpack_ipc_tensor((lambda: None, ()), "cpu", allow_pickle=False)
 
     # M3: Standalone Connection honors BinaryFrameCodec(compression='lz4'|'zstd').
     big_t = torch.zeros((1024, 1024), dtype=torch.float32)
@@ -2574,9 +2590,7 @@ def test_wave7_http_zero_pickle_compression_ndarray_native_and_ipv6_url(monkeypa
         comp_codec = BinaryFrameCodec(compression=comp_name)
         if comp_codec._get_native_codec(comp_name) is None:
             continue
-        probe_conn = Connection(
-            None, codec=comp_codec, allow_pickle=False, start_work_queues=False
-        )
+        probe_conn = Connection(None, codec=comp_codec, start_work_queues=False)
         wire_ts, meta, leases = probe_conn._compress_cpu_tensors([big_t])
         assert leases == []
         assert meta is not None and meta.codec == comp_name
@@ -2786,13 +2800,12 @@ def test_wave8_loopback_binding_auth_handshake_and_split_payload_types(monkeypat
 
     asyncio.run(_run())
 
-    # M6 direct codec zero-pickle parity check.
+    # M6 direct codec parity check.
     codec = BinaryFrameCodec()
     skel, cpu_ts, accel_ts = codec.split_payload(
         {"dt": torch.float32, "sz": torch.Size([5, 6])},
-        allow_pickle_leaf=False,
     )
-    rebuilt = codec.reassemble_payload(skel, cpu_ts, accel_ts, allow_pickle_leaf=False)
+    rebuilt = codec.reassemble_payload(skel, cpu_ts, accel_ts)
     assert rebuilt["dt"] == torch.float32
     assert rebuilt["sz"] == torch.Size([5, 6])
     assert isinstance(rebuilt["sz"], torch.Size)
@@ -3357,7 +3370,6 @@ def test_http_zero_torch_and_zero_ray_standalone_and_mixed_peers(tmp_path):
                 "    except ImportError:",
                 "        pass",
                 "    server = HTTPServer()",
-                "    server.register_type(StepOut)",
                 "    @server.get('/health')",
                 "    def health():",
                 "        return {'ok': True}",
@@ -3383,7 +3395,6 @@ def test_http_zero_torch_and_zero_ray_standalone_and_mixed_peers(tmp_path):
                 "    async with server:",
                 "        assert 'connection' not in server.transport_capabilities()['protocols']",
                 "        async with HTTPClient(server.url) as client:",
-                "            client.register_type(StepOut)",
                 "            assert await client.get('/health') == {'ok': True}",
                 "            assert client.transport == 'ws-stream'",
                 "            assert await client.get('/items', params={'q': 'hi'}) == {'q': 'hi'}",
@@ -3404,7 +3415,6 @@ def test_http_zero_torch_and_zero_ray_standalone_and_mixed_peers(tmp_path):
                 "                assert np.array_equal(ws_rep['arr'], arr + 10)",
                 "        for mode in ('http-frame', 'http-json'):",
                 "            async with HTTPClient(server.url, transport=mode) as cli_m:",
-                "                cli_m.register_type(StepOut)",
                 "                assert await cli_m.get('/items', params={'q': mode}) == {'q': mode}",
                 "                rep = await cli_m.post('/default_arg', {'v': 5})",
                 "                assert rep == {'v': 15} and cli_m.transport == mode",
@@ -3681,13 +3691,11 @@ def test_binary_frame_codec_fast_path_bigint_and_marker_roundtrip():
     assert codec.decode(codec.encode(payload)) == payload
 
     split_payload = {**payload, big: "big_key", "__rlf__": "user_key"}
-    skel, cpu_t, accel_t = codec.split_payload(split_payload, allow_pickle_leaf=False)
-    assert (
-        codec.reassemble_payload(skel, cpu_t, accel_t, allow_pickle_leaf=False)
-        == split_payload
-    )
-    with pytest.raises(TypeError, match="64-bit"):
-        codec.encode({big: "rejected_in_frame"})
+    assert codec.decode(codec.encode(split_payload)) == split_payload
+    skel, cpu_t, accel_t = codec.split_payload(split_payload)
+    assert codec.reassemble_payload(skel, cpu_t, accel_t) == split_payload
+    with pytest.raises(TypeError, match="non-scalar"):
+        BinaryFrameCodec(strict_types=True).encode({big: "rejected_in_strict"})
 
 
 def test_http_inline_fast_path_and_mixed_tensor_roundtrip():
@@ -3784,13 +3792,12 @@ def test_connect_store_invokes_on_wait_slice_abort():
 
 
 def test_binary_frame_codec_msgspec_struct_roundtrip():
-    """Wire dataclass registration also supports msgspec.Struct types (e.g., SGLang >= 0.5.19)."""
+    """Unregistered msgspec.Struct types (e.g., SGLang >= 0.5.19) round-trip cleanly."""
     msgspec = pytest.importorskip("msgspec")
 
     class _BaseMsg(msgspec.Struct, kw_only=True):
         pass
 
-    @BinaryFrameCodec.register_wire_dataclass(force=True)
     class _SyncMsg(_BaseMsg, kw_only=True):
         pause_mode: str | None = None
         items: list[str] = msgspec.field(default_factory=list)
@@ -3798,24 +3805,42 @@ def test_binary_frame_codec_msgspec_struct_roundtrip():
     codec = BinaryFrameCodec()
     msg = _SyncMsg(pause_mode="retract", items=["a", "b"])
     assert codec.decode(codec.encode(msg)) == msg
-    skel, cpu_t, accel_t = codec.split_payload(msg, allow_pickle_leaf=False)
-    assert (
-        codec.reassemble_payload(skel, cpu_t, accel_t, allow_pickle_leaf=False) == msg
-    )
+    skel, cpu_t, accel_t = codec.split_payload(msg)
+    assert codec.reassemble_payload(skel, cpu_t, accel_t) == msg
 
 
-def test_same_device_cpu_shm_fallback_for_non_ipc_accelerators():
-    """Non-IPC accelerators (e.g. Ascend NPU) stage same-device transfers over CPU SHM."""
+def test_same_device_cpu_shm_fallback_for_non_ipc_accelerators(monkeypatch):
+    """Non-IPC accelerators stage same-device transfers over CPU SHM; pack_ipc_tensor uses dynamic reduce_tensor."""
+    import torch.multiprocessing.reductions as mp_reductions
+
     from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
+    from rlinf.scheduler.transport import AccelPlane
 
     assert AcceleratorUtil.supports_tensor_ipc(AcceleratorType.NV_GPU) is True
     assert AcceleratorUtil.supports_tensor_ipc(AcceleratorType.AMD_GPU) is True
-    assert AcceleratorUtil.supports_tensor_ipc(AcceleratorType.NPU) is False
+    assert isinstance(AcceleratorUtil.supports_tensor_ipc(AcceleratorType.NPU), bool)
     assert AcceleratorUtil.supports_tensor_ipc(AcceleratorType.INTEL_GPU) is False
     assert AcceleratorUtil.supports_tensor_ipc(AcceleratorType.NO_ACCEL) is False
 
     if not torch.cuda.is_available():
         return
+
+    # Verify pack_ipc_tensor resolves torch.multiprocessing.reductions.reduce_tensor
+    # dynamically so lazily-imported backends (e.g. torch_npu) that monkey-patch it work.
+    sentinel_called: list[bool] = []
+
+    def _fake_rebuild(*_args):
+        return None
+
+    def _patched_reduce(_tensor):
+        sentinel_called.append(True)
+        return (_fake_rebuild, ("fake-handle",))
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(mp_reductions, "reduce_tensor", _patched_reduce)
+        packed = AccelPlane.pack_ipc_tensor(torch.ones(4, device="cuda:0"))
+        assert sentinel_called == [True]
+        assert packed == (_fake_rebuild, ("fake-handle",))
 
     worker_code = "\n".join(
         [
@@ -3833,12 +3858,12 @@ def test_same_device_cpu_shm_fallback_for_non_ipc_accelerators():
             "addr0 = WorkerAddress('NonIpcSameDev', 0)",
             "addr1 = WorkerAddress('NonIpcSameDev', 1)",
             "peers = (",
-            "    PeerSpec(rank=0, name=addr0.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 1 else os.getpid(), accelerator_type=AcceleratorType.NPU, device_uuid='shared-dev', address=addr0),",
-            "    PeerSpec(rank=1, name=addr1.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 0 else os.getpid(), accelerator_type=AcceleratorType.NPU, device_uuid='shared-dev', address=addr1),",
+            "    PeerSpec(rank=0, name=addr0.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 1 else os.getpid(), accelerator_type=AcceleratorType.INTEL_GPU, device_uuid='shared-dev', address=addr0),",
+            "    PeerSpec(rank=1, name=addr1.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 0 else os.getpid(), accelerator_type=AcceleratorType.INTEL_GPU, device_uuid='shared-dev', address=addr1),",
             ")",
             "spec = ConnectionSpec(name=f'non_ipc_same_{port}', peers=peers, master_addr='127.0.0.1', master_port=port)",
             "store = dist.TCPStore('127.0.0.1', port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20))",
-            "conn = Connection(spec, rank=rank, store=store, start_work_queues=True, local_device=torch.device('cuda:0'), allow_pickle=False)",
+            "conn = Connection(spec, rank=rank, store=store, start_work_queues=True, local_device=torch.device('cuda:0'))",
             "try:",
             "    assert conn._check_same_device_with_peer() == 1",
             "    assert conn._supports_native_tensor_ipc() is False",

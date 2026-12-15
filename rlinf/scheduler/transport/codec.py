@@ -113,11 +113,12 @@ class EncodedFrame:
 
 
 class BinaryFrameCodec:
-    """Encode and decode nested Python payloads without ``pickle``.
+    """Encode and decode nested Python payloads with zero-copy tensor slabs.
 
     Nested ``torch.Tensor`` and ``numpy.ndarray`` leaves are replaced with
     lightweight descriptors in a MessagePack header, and their raw bytes are
-    appended directly after the header.
+    appended directly after the header. Custom Python leaves fall back
+    automatically to leaf-level pickle without serializing sibling tensors.
     """
 
     CONTENT_TYPE: ClassVar[str] = "application/x-rlinf-frame"
@@ -158,8 +159,49 @@ class BinaryFrameCodec:
         else {}
     )
     _NAME_TO_DTYPE: ClassVar[dict[str, Any]] = {v: k for k, v in _DTYPE_TO_NAME.items()}
-    _GLOBAL_DATACLASSES: ClassVar[dict[str, type[Any]]] = {}
-    _GLOBAL_DATACLASS_NAMES: ClassVar[dict[type[Any], str]] = {}
+    _CACHE_MISSING: ClassVar[object] = object()
+    _MAX_TYPE_CACHE_SIZE: ClassVar[int] = 1024
+    _TYPE_FIELDS_CACHE: ClassVar[dict[type[Any], tuple[str, ...] | None]] = {}
+    _TYPE_WIRE_CACHE: ClassVar[dict[type[Any], bytes]] = {}
+    _WIRE_TYPE_CACHE: ClassVar[dict[bytes, type[Any]]] = {}
+
+    @staticmethod
+    def _pickle_leaf(val: Any) -> bytes:
+        """Serialize a leaf object or class reference via pickle (with cloudpickle fallback)."""
+        import pickle
+
+        try:
+            return pickle.dumps(val, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception:
+            import cloudpickle
+
+            return cloudpickle.dumps(val)
+
+    @classmethod
+    def _encode_type_ref(cls, target_cls: type[Any]) -> bytes:
+        """Serialize a dataclass/Struct class reference with a bounded lookup cache."""
+        cached = cls._TYPE_WIRE_CACHE.get(target_cls)
+        if cached is not None:
+            return cached
+        raw = cls._pickle_leaf(target_cls)
+        if len(cls._TYPE_WIRE_CACHE) >= cls._MAX_TYPE_CACHE_SIZE:
+            cls._TYPE_WIRE_CACHE.clear()
+        cls._TYPE_WIRE_CACHE[target_cls] = raw
+        return raw
+
+    @classmethod
+    def _decode_type_ref(cls, raw: bytes) -> type[Any]:
+        """Resolve a serialized class reference with a bounded lookup cache."""
+        cached = cls._WIRE_TYPE_CACHE.get(raw)
+        if cached is not None:
+            return cached
+        import pickle
+
+        target_cls = pickle.loads(raw)
+        if len(cls._WIRE_TYPE_CACHE) >= cls._MAX_TYPE_CACHE_SIZE:
+            cls._WIRE_TYPE_CACHE.clear()
+        cls._WIRE_TYPE_CACHE[raw] = target_cls
+        return target_cls
 
     @staticmethod
     def _require_torch(operation: str) -> Any:
@@ -181,58 +223,24 @@ class BinaryFrameCodec:
             )
         return _np
 
-    @staticmethod
-    def _wire_struct_fields(target: Any) -> tuple[str, ...] | None:
-        """Return field names for a dataclass or ``msgspec.Struct`` class/instance."""
-        if dataclasses.is_dataclass(target):
-            return tuple(f.name for f in dataclasses.fields(target))
-        struct_fields = getattr(target, "__struct_fields__", None)
-        if struct_fields is not None:
-            return tuple(struct_fields)
-        return None
-
     @classmethod
-    def register_wire_dataclass(
-        cls,
-        target_cls: type[Any] | None = None,
-        *,
-        name: str | None = None,
-        force: bool = False,
-    ) -> Any:
-        """Register a dataclass or ``msgspec.Struct`` type globally for zero-pickle wire encoding.
-
-        Args:
-            target_cls: Dataclass or ``msgspec.Struct`` type to register (omit
-                when used as a parameterized decorator).
-            name: Optional stable wire type identifier. Defaults to
-                ``f"{target_cls.__module__}.{target_cls.__qualname__}"``.
-            force: Replace an existing registration with the same wire name.
-
-        Returns:
-            The registered type, or a class decorator if ``target_cls``
-            is ``None``.
-        """
-
-        def _register(target: type[Any]) -> type[Any]:
-            if not (
-                isinstance(target, type) and cls._wire_struct_fields(target) is not None
-            ):
-                raise TypeError(
-                    f"Expected a dataclass or msgspec.Struct type for wire registration, got {target!r}."
-                )
-            wire_name = name or f"{target.__module__}.{target.__qualname__}"
-            existing = cls._GLOBAL_DATACLASSES.get(wire_name)
-            if existing is not None and existing is not target and not force:
-                raise ValueError(
-                    f"Wire dataclass {wire_name!r} is already registered to {existing!r}."
-                )
-            cls._GLOBAL_DATACLASSES[wire_name] = target
-            cls._GLOBAL_DATACLASS_NAMES[target] = wire_name
-            return target
-
-        if target_cls is not None:
-            return _register(target_cls)
-        return _register
+    def _wire_struct_fields(cls, target: Any) -> tuple[str, ...] | None:
+        """Return cached field names for a dataclass or ``msgspec.Struct``."""
+        target_cls = target if isinstance(target, type) else type(target)
+        cached = cls._TYPE_FIELDS_CACHE.get(target_cls, cls._CACHE_MISSING)
+        if cached is not cls._CACHE_MISSING:
+            return cached  # type: ignore[return-value]
+        if dataclasses.is_dataclass(target_cls):
+            fields: tuple[str, ...] | None = tuple(
+                f.name for f in dataclasses.fields(target_cls)
+            )
+        else:
+            struct_fields = getattr(target_cls, "__struct_fields__", None)
+            fields = tuple(struct_fields) if struct_fields is not None else None
+        if len(cls._TYPE_FIELDS_CACHE) >= cls._MAX_TYPE_CACHE_SIZE:
+            cls._TYPE_FIELDS_CACHE.clear()
+        cls._TYPE_FIELDS_CACHE[target_cls] = fields
+        return fields
 
     @classmethod
     def _encode_numpy_dtype(cls, dtype: np.dtype) -> Any:
@@ -449,32 +457,6 @@ class BinaryFrameCodec:
         self._native_codecs: dict[str, Any | None] = {}
         self._init_lock = threading.Lock()
         self._zstd_lock = threading.Lock()
-        self._dataclass_registry: dict[str, type[Any]] = {}
-        self._dataclass_names: dict[type[Any], str] = {}
-
-    def register_dataclass(
-        self, cls: type[Any], *, name: str | None = None
-    ) -> type[Any]:
-        """Register a dataclass type on this codec instance without global state.
-
-        Args:
-            cls: Dataclass type to allow on this codec.
-            name: Optional stable wire name. Defaults to ``module.qualname``.
-
-        Returns:
-            The registered dataclass type.
-
-        Raises:
-            TypeError: If ``cls`` is not a dataclass type.
-        """
-        if not (isinstance(cls, type) and self._wire_struct_fields(cls) is not None):
-            raise TypeError(
-                f"Expected a dataclass or msgspec.Struct type, got {cls!r}."
-            )
-        wire_name = name or f"{cls.__module__}.{cls.__qualname__}"
-        self._dataclass_registry[wire_name] = cls
-        self._dataclass_names[cls] = wire_name
-        return cls
 
     def _get_native_codec(self, codec_name: str) -> Any | None:
         if codec_name not in self._native_codecs:
@@ -484,12 +466,6 @@ class BinaryFrameCodec:
                         codec_name
                     )
         return self._native_codecs[codec_name]
-
-    def _resolve_dataclass_name(self, cls: type[Any]) -> str | None:
-        return self._dataclass_names.get(cls) or self._GLOBAL_DATACLASS_NAMES.get(cls)
-
-    def _resolve_dataclass_type(self, name: str) -> type[Any] | None:
-        return self._dataclass_registry.get(name) or self._GLOBAL_DATACLASSES.get(name)
 
     def _stage_device_tensors(
         self,
@@ -536,14 +512,21 @@ class BinaryFrameCodec:
             elif isinstance(obj, dict):
                 for v in obj.values():
                     _collect(v)
-            elif isinstance(obj, (list, tuple)):
+            elif isinstance(obj, (list, tuple, set)):
                 for v in obj:
                     _collect(v)
             elif not isinstance(obj, type):
                 field_names = self._wire_struct_fields(obj)
                 if field_names is not None:
+                    seen_fields: set[str] = set()
                     for field_name in field_names:
-                        _collect(getattr(obj, field_name))
+                        if hasattr(obj, field_name):
+                            seen_fields.add(field_name)
+                            _collect(getattr(obj, field_name))
+                    if dataclasses.is_dataclass(obj) and hasattr(obj, "__dict__"):
+                        for k, v in obj.__dict__.items():
+                            if k not in seen_fields:
+                                _collect(v)
 
         _collect(payload)
         if not device_tensors:
@@ -604,12 +587,15 @@ class BinaryFrameCodec:
     ) -> tuple[list[bytes | memoryview], int, list[Any]]:
         """Encode ``payload`` into gather-write chunks without concatenating tensors.
 
-        Unsupported object types fail with ``TypeError``; pickle fallback is
-        intentionally disabled.
+        Tensors and NumPy arrays are placed directly into raw payload chunks,
+        primitives and dataclasses/structs encode in MessagePack, and unknown
+        custom Python leaves fall back to leaf-level pickle (unless
+        ``strict_types=True``).
 
         Args:
-            payload: Nested Python object containing primitives, dicts, lists,
-                tuples, ``torch.Tensor``, and ``numpy.ndarray``.
+            payload: Nested Python object containing primitives, containers,
+                dataclasses, ``torch.Tensor``, ``numpy.ndarray``, or picklable
+                leaves.
 
         Returns:
             Tuple of ``(chunks, total_bytes, owners)`` where ``owners`` must
@@ -649,32 +635,56 @@ class BinaryFrameCodec:
 
         strict = self.strict_types
 
-        def _validate_dict_key(key: Any) -> Any:
+        def _is_scalar_key(key: Any) -> bool:
             if key is None:
-                return key
+                return True
+            ktype = type(key)
             if strict:
-                ktype = type(key)
                 if ktype in (str, bytes, bool):
-                    return key
+                    return True
                 if ktype is int:
-                    if -(1 << 63) <= key < (1 << 64):
-                        return key
-                    raise TypeError(
-                        "Integer dict key exceeds MessagePack 64-bit range."
-                    )
-                raise TypeError(
-                    f"BinaryFrameCodec(strict_types=True) rejects dict key of type {ktype.__name__}."
-                )
+                    return -(1 << 63) <= key < (1 << 64)
+                return False
             if isinstance(key, (str, bytes, bool)):
-                return key
+                return True
             if isinstance(key, int):
-                if -(1 << 63) <= key < (1 << 64):
-                    return key
-                raise TypeError("Integer dict key exceeds MessagePack 64-bit range.")
-            raise TypeError(
-                f"BinaryFrameCodec only supports scalar dict keys (str, int, bytes, bool, None); "
-                f"got {type(key).__name__}."
-            )
+                return -(1 << 63) <= key < (1 << 64)
+            return False
+
+        def _encode_dict(obj: dict[Any, Any]) -> Any:
+            if not obj:
+                return obj
+            if (
+                not check_bigint
+                and type(obj) is dict
+                and set(map(_type, obj.keys())) <= fast_scalar_keys
+            ):
+                if marker_key not in obj:
+                    if set(map(_type, obj.values())) <= fast_scalars:
+                        return obj
+                    return {k: _transform(v) for k, v in obj.items()}
+                return {
+                    marker_key: "dict",
+                    "v": {k: _transform(v) for k, v in obj.items()},
+                }
+            if all(_is_scalar_key(k) for k in obj.keys()):
+                out: dict[Any, Any] = {}
+                escaped = False
+                for k, v in obj.items():
+                    if k == marker_key:
+                        escaped = True
+                    out[k] = _transform(v)
+                if escaped:
+                    return {marker_key: "dict", "v": out}
+                return out
+            if strict:
+                raise TypeError(
+                    "BinaryFrameCodec(strict_types=True) rejects non-scalar dict keys."
+                )
+            return {
+                marker_key: "kv_dict",
+                "items": [[_transform(k), _transform(v)] for k, v in obj.items()],
+            }
 
         marker_key = self._MARKER_KEY
         fast_scalars = self._FAST_SCALARS
@@ -711,17 +721,7 @@ class BinaryFrameCodec:
                         return obj
                 return [_transform(v) for v in obj]
             if obj_type is dict:
-                if marker_key in obj:
-                    raise ValueError(
-                        f"Reserved wire marker key {marker_key!r} cannot appear in user dicts."
-                    )
-                if not obj:
-                    return obj
-                if not check_bigint and set(map(_type, obj.keys())) <= fast_scalar_keys:
-                    if set(map(_type, obj.values())) <= fast_scalars:
-                        return obj
-                    return {k: _transform(v) for k, v in obj.items()}
-                return {_validate_dict_key(k): _transform(v) for k, v in obj.items()}
+                return _encode_dict(obj)
             if _np is not None and not strict and isinstance(obj, _np.generic):
                 return obj.item()
             if _torch is not None and (
@@ -754,10 +754,11 @@ class BinaryFrameCodec:
                 obj_type is _np.ndarray or (not strict and isinstance(obj, _np.ndarray))
             ):
                 if obj.dtype.hasobject:
-                    raise TypeError(
-                        "BinaryFrameCodec refuses object-dtype NumPy arrays; "
-                        "pickle fallback is disabled."
-                    )
+                    if strict:
+                        raise TypeError(
+                            "BinaryFrameCodec(strict_types=True) rejects object-dtype NumPy arrays."
+                        )
+                    return {marker_key: "pkl", "v": self._pickle_leaf(obj)}
                 orig_shape = list(obj.shape)
                 arr = _np.ascontiguousarray(obj)
                 mv = (
@@ -776,9 +777,10 @@ class BinaryFrameCodec:
                     "raw_nbytes": raw_nbytes,
                     "codec": codec_name,
                 }
+            if not strict and obj_type is bytearray:
+                return {marker_key: "bytearray", "v": bytes(obj)}
             if not strict and isinstance(obj, (bytearray, memoryview)):
-                raw = bytes(obj)
-                return raw
+                return bytes(obj)
             if obj_type is OrderedDict:
                 node: dict[str, Any] = {
                     marker_key: "odict",
@@ -788,11 +790,7 @@ class BinaryFrameCodec:
                     node["attrs"] = _transform(obj.__dict__)
                 return node
             if not strict and isinstance(obj, dict):
-                if marker_key in obj:
-                    raise ValueError(
-                        f"Reserved wire marker key {marker_key!r} cannot appear in user dicts."
-                    )
-                return {_validate_dict_key(k): _transform(v) for k, v in obj.items()}
+                return _encode_dict(obj)
             if not strict and isinstance(obj, list):
                 return [_transform(v) for v in obj]
             if _torch is not None and (
@@ -806,27 +804,28 @@ class BinaryFrameCodec:
                 return {marker_key: "size", "v": list(obj)}
             if obj_type is tuple or (not strict and isinstance(obj, tuple)):
                 return {marker_key: "tuple", "v": [_transform(v) for v in obj]}
+            if not strict and obj_type is set:
+                return {marker_key: "set", "v": [_transform(v) for v in obj]}
             if not isinstance(obj, type):
                 field_names = self._wire_struct_fields(obj)
                 if field_names is not None:
-                    dc_type = type(obj)
-                    wire_name = self._resolve_dataclass_name(dc_type)
-                    if wire_name is None:
-                        raise TypeError(
-                            f"BinaryFrameCodec cannot encode unregistered dataclass "
-                            f"{dc_type.__name__}; register it with BinaryFrameCodec.register_wire_dataclass()."
-                        )
+                    state: dict[str, Any] = {}
+                    for field_name in field_names:
+                        if hasattr(obj, field_name):
+                            state[field_name] = _transform(getattr(obj, field_name))
+                    if dataclasses.is_dataclass(obj) and hasattr(obj, "__dict__"):
+                        for k, v in obj.__dict__.items():
+                            if k not in state:
+                                state[k] = _transform(v)
                     return {
                         marker_key: "dataclass",
-                        "type": wire_name,
-                        "fields": {
-                            field_name: _transform(getattr(obj, field_name))
-                            for field_name in field_names
-                        },
+                        "cls": self._encode_type_ref(obj_type),
+                        "fields": state,
                     }
+            if not strict:
+                return {marker_key: "pkl", "v": self._pickle_leaf(obj)}
             raise TypeError(
-                f"BinaryFrameCodec cannot encode object of type {type(obj).__name__}; "
-                "pickle fallback is disabled."
+                f"BinaryFrameCodec(strict_types=True) cannot encode object of type {type(obj).__name__}."
             )
 
         try:
@@ -1182,6 +1181,14 @@ class BinaryFrameCodec:
                     return _reconstruct_ndarray(obj)
                 if kind == "tuple":
                     return tuple(_reconstruct(v) for v in obj["v"])
+                if kind == "set":
+                    return {_reconstruct(v) for v in obj["v"]}
+                if kind == "bytearray":
+                    return bytearray(obj["v"])
+                if kind == "dict":
+                    return {k: _reconstruct(v) for k, v in obj["v"].items()}
+                if kind == "kv_dict":
+                    return {_reconstruct(k): _reconstruct(v) for k, v in obj["items"]}
                 if kind == "size":
                     torch_mod = self._require_torch("decode torch.Size")
                     return torch_mod.Size(int(d) for d in obj["v"])
@@ -1197,33 +1204,18 @@ class BinaryFrameCodec:
                         od.__dict__.update(_reconstruct(obj["attrs"]))
                     return od
                 if kind == "dataclass":
-                    wire_name = str(obj["type"])
-                    dc_cls = self._resolve_dataclass_type(wire_name)
-                    if dc_cls is None:
-                        raise ValueError(
-                            f"Refusing unregistered wire dataclass {wire_name!r}; "
-                            "register it with BinaryFrameCodec.register_wire_dataclass()."
-                        )
+                    dc_cls = self._decode_type_ref(obj["cls"])
                     fields_map = obj["fields"]
-                    field_names = self._wire_struct_fields(dc_cls) or ()
-                    for field_name in field_names:
-                        if field_name not in fields_map:
-                            raise ValueError(
-                                f"Missing field {field_name!r} for dataclass {wire_name!r}."
-                            )
                     if dataclasses.is_dataclass(dc_cls):
                         inst = object.__new__(dc_cls)
-                        for field_name in field_names:
-                            object.__setattr__(
-                                inst, field_name, _reconstruct(fields_map[field_name])
-                            )
+                        for k, v in fields_map.items():
+                            object.__setattr__(inst, k, _reconstruct(v))
                         return inst
-                    return dc_cls(
-                        **{
-                            field_name: _reconstruct(fields_map[field_name])
-                            for field_name in field_names
-                        }
-                    )
+                    return dc_cls(**{k: _reconstruct(v) for k, v in fields_map.items()})
+                if kind == "pkl":
+                    import pickle
+
+                    return pickle.loads(obj["v"])
                 if kind is not None:
                     raise ValueError(f"Unknown binary frame marker type {kind!r}.")
                 return {k: _reconstruct(v) for k, v in obj.items()}
@@ -1344,7 +1336,6 @@ class BinaryFrameCodec:
         payload: Any,
         *,
         small_accel_inline_bytes: int = 0,
-        allow_pickle_leaf: bool = True,
         require_contiguous: bool = False,
     ) -> tuple[bytes, list[torch.Tensor], list[torch.Tensor]]:
         """Recursively split an arbitrary nested payload for dual-plane transport.
@@ -1352,23 +1343,13 @@ class BinaryFrameCodec:
         Extracts CPU tensors/NumPy arrays into ``cpu_tensors`` and accelerator
         tensors into ``accel_tensors``, leaving a compact MessagePack skeleton
         (``RLS1``) with slot descriptors. Unknown custom Python objects fall
-        back to leaf-only serialization when ``allow_pickle_leaf`` is ``True``
-        so sibling tensors still transfer zero-copy.
+        back automatically to leaf-only pickle so sibling tensors still
+        transfer zero-copy.
         """
-        import pickle
-
         torch_mod = self._require_torch("split dual-plane tensor payloads")
         cpu_tensors: list[torch.Tensor] = []
         accel_tensors: list[torch.Tensor] = []
         marker_key = self._MARKER_KEY
-
-        def _pickle_leaf(val: Any) -> bytes:
-            try:
-                return pickle.dumps(val, protocol=pickle.HIGHEST_PROTOCOL)
-            except Exception:
-                import cloudpickle
-
-                return cloudpickle.dumps(val)
 
         def _is_scalar_key(key: Any) -> bool:
             if key is None:
@@ -1481,12 +1462,7 @@ class BinaryFrameCodec:
                 }
             if _np is not None and isinstance(obj, _np.ndarray):
                 if obj.dtype.hasobject:
-                    if not allow_pickle_leaf:
-                        raise TypeError(
-                            "BinaryFrameCodec refuses object-dtype NumPy arrays; "
-                            "pickle fallback is disabled."
-                        )
-                    return {marker_key: "pkl", "v": _pickle_leaf(obj)}
+                    return {marker_key: "pkl", "v": self._pickle_leaf(obj)}
                 orig_shape = list(obj.shape)
                 arr = _np.ascontiguousarray(obj)
                 if arr.nbytes == 0:
@@ -1523,35 +1499,20 @@ class BinaryFrameCodec:
             if not isinstance(obj, type):
                 field_names = self._wire_struct_fields(obj)
                 if field_names is not None:
-                    wire_name = self._resolve_dataclass_name(obj_type)
-                    if wire_name is not None:
-                        return {
-                            marker_key: "dc",
-                            "n": wire_name,
-                            "f": {
-                                field_name: _split(getattr(obj, field_name))
-                                for field_name in field_names
-                            },
-                        }
-                    if allow_pickle_leaf and dataclasses.is_dataclass(obj):
-                        state = {
-                            field_name: _split(getattr(obj, field_name))
-                            for field_name in field_names
-                        }
-                        if hasattr(obj, "__dict__"):
-                            for k, v in obj.__dict__.items():
-                                if k not in state:
-                                    state[k] = _split(v)
-                        return {
-                            marker_key: "dc_dyn",
-                            "cls": _pickle_leaf(obj_type),
-                            "f": state,
-                        }
-            if allow_pickle_leaf:
-                return {marker_key: "pkl", "v": _pickle_leaf(obj)}
-            raise TypeError(
-                f"BinaryFrameCodec cannot split unsupported type {obj_type.__name__}."
-            )
+                    state: dict[str, Any] = {}
+                    for field_name in field_names:
+                        if hasattr(obj, field_name):
+                            state[field_name] = _split(getattr(obj, field_name))
+                    if dataclasses.is_dataclass(obj) and hasattr(obj, "__dict__"):
+                        for k, v in obj.__dict__.items():
+                            if k not in state:
+                                state[k] = _split(v)
+                    return {
+                        marker_key: "dc",
+                        "cls": self._encode_type_ref(obj_type),
+                        "f": state,
+                    }
+            return {marker_key: "pkl", "v": self._pickle_leaf(obj)}
 
         tree = _split(payload)
         try:
@@ -1575,7 +1536,6 @@ class BinaryFrameCodec:
         | str
         | Callable[[], torch.device]
         | None = None,
-        allow_pickle_leaf: bool = True,
     ) -> Any:
         """Reconstruct a payload split by :meth:`split_payload`."""
         import pickle
@@ -1662,34 +1622,14 @@ class BinaryFrameCodec:
                         od.__dict__.update(_restore(obj["attrs"]))
                     return od
                 if tag == "dc":
-                    dc_cls = self._resolve_dataclass_type(str(obj["n"]))
-                    if dc_cls is None:
-                        raise ValueError(
-                            f"Unregistered wire dataclass {obj['n']!r} in split payload."
-                        )
+                    dc_cls = self._decode_type_ref(obj["cls"])
                     if dataclasses.is_dataclass(dc_cls):
                         instance = object.__new__(dc_cls)
                         for k, v in obj["f"].items():
                             object.__setattr__(instance, k, _restore(v))
                         return instance
                     return dc_cls(**{k: _restore(v) for k, v in obj["f"].items()})
-                if tag == "dc_dyn":
-                    if not allow_pickle_leaf:
-                        raise ValueError(
-                            "BinaryFrameCodec refuses pickled dataclass ('dc_dyn'); "
-                            "pickle fallback is disabled."
-                        )
-                    dc_cls = pickle.loads(obj["cls"])
-                    instance = object.__new__(dc_cls)
-                    for k, v in obj["f"].items():
-                        object.__setattr__(instance, k, _restore(v))
-                    return instance
                 if tag == "pkl":
-                    if not allow_pickle_leaf:
-                        raise ValueError(
-                            "BinaryFrameCodec refuses pickled leaf ('pkl'); "
-                            "pickle fallback is disabled."
-                        )
                     return pickle.loads(obj["v"])
                 raise ValueError(f"Unknown split payload tag {tag!r}.")
             if isinstance(obj, list):

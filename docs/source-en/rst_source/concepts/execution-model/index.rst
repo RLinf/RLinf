@@ -27,7 +27,7 @@ workers exchange work.
    * - :doc:`Connection and P2P Communication <../collective>`
      - Symmetric connections, dual-plane P2P/broadcast transfers, and async work handles.
    * - :doc:`HTTP Transport <../http_transport>`
-     - Zero-pickle HTTP transport with automatic SHM, TCP, IPC, and CCL upgrades.
+     - Standard HTTP endpoints that automatically switch to shared memory, TCP, IPC, or CCL for RLinf clients.
 
 .. toctree::
    :hidden:

@@ -24,7 +24,6 @@ from collections.abc import Collection
 
 from fastapi import Request, Response
 
-from rlinf.hybrid_engines.sglang.common import io_struct as _io_struct  # noqa: F401
 from rlinf.hybrid_engines.sglang.common.peer_whitelist import PeerWhitelistMiddleware
 from rlinf.scheduler.transport.codec import BinaryFrameCodec
 from rlinf.utils.http_client import decode_control_frame, encode_control_frame
@@ -42,24 +41,24 @@ def _manager(request: Request):
 
 async def rlinf_run_task_method(request: Request) -> Response:
     """Run a scheduler method through the runtime's control manager."""
-    obj = decode_control_frame(await request.body(), allow_python_objects=True)
+    obj = decode_control_frame(await request.body())
     result = await _manager(request).run_task_method(obj, request)
     return Response(
-        content=encode_control_frame(result, allow_python_objects=True),
+        content=encode_control_frame(result),
         media_type=BinaryFrameCodec.CONTENT_TYPE,
     )
 
 
 async def rlinf_sync_hf_weight(request: Request) -> dict:
     """Trigger an actor-to-scheduler weight sync over RLinf communication."""
-    obj = decode_control_frame(await request.body(), allow_python_objects=False)
+    obj = decode_control_frame(await request.body())
     result = await _manager(request).sync_hf_weight(obj, request)
     return {"status": "ok", **(result if isinstance(result, dict) else {})}
 
 
 async def rlinf_abort_generation(request: Request) -> dict:
     """Abort all in-flight generations."""
-    obj = decode_control_frame(await request.body(), allow_python_objects=False)
+    obj = decode_control_frame(await request.body())
     await _manager(request).abort_generation(obj, request)
     return {"status": "ok"}
 

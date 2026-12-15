@@ -82,7 +82,7 @@ class RPCError(RuntimeError):
 
 
 class WebSocketStream:
-    """Bidirectional zero-pickle binary frame stream over an aiohttp WebSocket."""
+    """Bidirectional binary frame stream over an aiohttp WebSocket."""
 
     def __init__(
         self,
@@ -621,18 +621,6 @@ class HTTPServer:
             display_host = f"[{display_host}]"
         return f"http://{display_host}:{self.port}"
 
-    def register_type(self, cls: type[Any], *, name: str | None = None) -> type[Any]:
-        """Register a custom dataclass type for zero-pickle wire serialization.
-
-        Args:
-            cls: Dataclass type to register on this server.
-            name: Optional stable wire identifier (defaults to ``module.qualname``).
-
-        Returns:
-            The registered dataclass type.
-        """
-        return self._codec.register_dataclass(cls, name=name)
-
     def _resolve_local_device(self) -> Any:
         if not self._has_torch():
             return None
@@ -1103,7 +1091,6 @@ class HTTPServer:
                 codec=self._codec,
                 start_work_queues=False,
                 abort_event=cancelled,
-                allow_pickle=False,
             )
             # Record in conn_box BEFORE returning so even if the awaiting task
             # is cancelled before asyncio resumes, finally: closes created.
@@ -1889,10 +1876,6 @@ class SyncHTTPClient:
         """Return the underlying 2-rank :class:`Connection`, if active."""
         return self._client.connection
 
-    def register_type(self, cls: type[Any], *, name: str | None = None) -> type[Any]:
-        """Register a custom dataclass type on the underlying client codec."""
-        return self._client.register_type(cls, name=name)
-
     def get(
         self,
         path: str,
@@ -2061,18 +2044,6 @@ class HTTPClient:
     def connection(self) -> Connection | None:
         """Return the underlying 2-rank :class:`Connection`, if active."""
         return self._conn
-
-    def register_type(self, cls: type[Any], *, name: str | None = None) -> type[Any]:
-        """Register a custom dataclass type for zero-pickle wire serialization.
-
-        Args:
-            cls: Dataclass type to register on this client.
-            name: Optional stable wire identifier (defaults to ``module.qualname``).
-
-        Returns:
-            The registered dataclass type.
-        """
-        return self._codec.register_dataclass(cls, name=name)
 
     def sync(self) -> SyncHTTPClient:
         """Return a synchronous :class:`SyncHTTPClient` sharing this client."""
@@ -2263,7 +2234,6 @@ class HTTPClient:
                 codec=self._codec,
                 start_work_queues=False,
                 abort_event=combined_abort,
-                allow_pickle=False,
             )
             conn_box[0] = created
             if combined_abort.is_set():
