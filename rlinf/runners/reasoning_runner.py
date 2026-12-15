@@ -298,17 +298,19 @@ class ReasoningRunner:
 
     def init_workers(self):
         if self.cfg.runner.resume_dir == "auto":
+            output_dir = self.cfg.runner.get("output_dir", None)
+            experiment_name = self.cfg.runner.get("experiment_name", None)
             checkpoints_dir = os.path.join(
-                self.cfg.runner.output_dir,
-                self.cfg.runner.experiment_name,
-                "checkpoints",
+                self.cfg.runner.logger.log_path, "checkpoints"
             )
-            if not os.path.exists(checkpoints_dir):
-                legacy_dir = os.path.join(
-                    self.cfg.runner.logger.log_path, "checkpoints"
+            if output_dir and experiment_name:
+                output_checkpoints_dir = os.path.join(
+                    output_dir, experiment_name, "checkpoints"
                 )
-                if os.path.exists(legacy_dir):
-                    checkpoints_dir = legacy_dir
+                if os.path.exists(output_checkpoints_dir) or not os.path.exists(
+                    checkpoints_dir
+                ):
+                    checkpoints_dir = output_checkpoints_dir
 
             checkpoint_steps = []
             if not os.path.exists(checkpoints_dir):
