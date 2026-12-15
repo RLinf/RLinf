@@ -154,7 +154,7 @@ LingbotVLA 1.0 与 2.0 安装的 Python 包都叫 ``lingbotvla``，需要各自�
            .. code-block:: bash
 
               export PPO_CHECKPOINT_DIR="$PWD/logs/<timestamp>-robotwin_click_bell_ppo_lingbotvlav2/robotwin_ppo_lingbotvlav2/checkpoints/global_step_100"
-              bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_eval \
+              rlinf eval robotwin_click_bell_lingbotvlav2_eval \
                 runner.ckpt_path="${PPO_CHECKPOINT_DIR}/actor/model_state_dict/full_weights.pt"
 
 可视化与结果

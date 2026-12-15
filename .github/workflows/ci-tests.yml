@@ -442,6 +442,7 @@ jobs:
             embodied_lingbot: &embodied_lingbot
               - 'rlinf/models/embodiment/lingbotvla/**'
               - 'rlinf/models/embodiment/lingbotvlav2/**'
+              - 'rlinf/data/datasets/lingbotvlav2.py'
               - 'requirements/embodied/models/lingbotvla*.txt'
               - 'examples/embodiment/config/model/*lingbot*'
             embodied_evo1: &embodied_evo1

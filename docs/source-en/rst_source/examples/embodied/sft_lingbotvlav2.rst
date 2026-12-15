@@ -113,7 +113,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh robotwin_sft_lingbotvlav2
+         rlinf train robotwin_sft_lingbotvlav2
 
       Checkpoints are written under ``logs/<timestamp>-robotwin_sft_lingbotvlav2/robotwin_sft_lingbotvlav2/checkpoints/`` (see :doc:`Training metrics <../../reference/metrics>` for all logged metrics and logger backends).
 
@@ -146,7 +146,7 @@ Setup and Run
       .. code-block:: bash
 
          export ROBOTWIN_PATH=$PWD/RoboTwin
-         bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_sft_eval
+         rlinf eval robotwin_click_bell_lingbotvlav2_sft_eval
 
       See the :doc:`RoboTwin evaluation guide <../../evaluations/guides/robotwin>` for seed coverage, placement, and video options.
 

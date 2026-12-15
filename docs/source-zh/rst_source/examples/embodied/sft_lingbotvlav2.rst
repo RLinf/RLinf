@@ -113,7 +113,7 @@ LingbotVLA 2.0 监督微调
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh robotwin_sft_lingbotvlav2
+         rlinf train robotwin_sft_lingbotvlav2
 
       checkpoint 保存在 ``logs/<timestamp>-robotwin_sft_lingbotvlav2/robotwin_sft_lingbotvlav2/checkpoints/``\ （完整指标与日志后端见 :doc:`训练指标 <../../reference/metrics>`）。
 
@@ -146,7 +146,7 @@ LingbotVLA 2.0 监督微调
       .. code-block:: bash
 
          export ROBOTWIN_PATH=$PWD/RoboTwin
-         bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_sft_eval
+         rlinf eval robotwin_click_bell_lingbotvlav2_sft_eval
 
       种子覆盖、placement 与视频录制设置见 :doc:`RoboTwin 评测指南 <../../evaluations/guides/robotwin>`。
 

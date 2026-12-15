@@ -19,6 +19,7 @@ sample, where it draws from the flow-SDE transition. PPO scores only that step,
 as RLinf's LingBot-VLA and OpenPI policies do.
 """
 
+import gc
 import json
 from copy import deepcopy
 from pathlib import Path
@@ -103,34 +104,12 @@ def load_training_config(training_config_path: str | Path) -> dict[str, Any]:
     return training_config
 
 
-def load_vla_checkpoint(
-    model: nn.Module,
-    checkpoint_dir: Path,
-    strict: bool = True,
-    allowed_extra_keys_fn: Callable[[], set[str]] | None = None,
+def _validate_checkpoint_keys(
+    missing: set[str],
+    unexpected: set[str],
+    strict: bool,
+    allowed_extra_keys_fn: Callable[[], set[str]] | None,
 ) -> None:
-    """Load safetensors weights, optionally allowing extra keys from a provider."""
-    from safetensors.torch import load_model
-    from transformers.modeling_utils import load_sharded_checkpoint
-
-    index_path = checkpoint_dir / "model.safetensors.index.json"
-    if index_path.is_file():
-        result = load_sharded_checkpoint(
-            model, str(checkpoint_dir), strict=strict, prefer_safe=True
-        )
-        missing = set(result.missing_keys)
-        unexpected = set(result.unexpected_keys)
-    elif (checkpoint_dir / "model.safetensors").is_file():
-        raw_missing, raw_unexpected = load_model(
-            model,
-            str(checkpoint_dir / "model.safetensors"),
-            strict=strict,
-        )
-        missing = set(raw_missing)
-        unexpected = set(raw_unexpected)
-    else:
-        raise FileNotFoundError(f"No safetensors checkpoint in {checkpoint_dir}")
-
     if missing:
         raise RuntimeError(
             f"Checkpoint is missing required LingBot-VLA V2 keys: {sorted(missing)}"
@@ -149,6 +128,51 @@ def load_vla_checkpoint(
             "Unexpected checkpoint keys outside the disabled alignment heads: "
             f"extra={sorted(extra)} allowed={sorted(allowed)}"
         )
+
+
+def load_vla_checkpoint(
+    model: nn.Module,
+    checkpoint_dir: Path,
+    strict: bool = True,
+    allowed_extra_keys_fn: Callable[[], set[str]] | None = None,
+) -> None:
+    """Load safetensors weights, optionally allowing extra keys from a provider."""
+    from safetensors.torch import load_file, load_model
+
+    index_path = checkpoint_dir / "model.safetensors.index.json"
+    if index_path.is_file():
+        weight_map = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+        model_keys = set(model.state_dict().keys())
+        indexed_keys = set(weight_map.keys())
+        _validate_checkpoint_keys(
+            model_keys - indexed_keys,
+            indexed_keys - model_keys,
+            strict=strict,
+            allowed_extra_keys_fn=allowed_extra_keys_fn,
+        )
+        for shard_file in sorted(set(weight_map.values())):
+            state_dict = load_file(str(checkpoint_dir / shard_file), device="cpu")
+            model.load_state_dict(state_dict, strict=False)
+            del state_dict
+            gc.collect()
+        return
+
+    single_path = checkpoint_dir / "model.safetensors"
+    if single_path.is_file():
+        raw_missing, raw_unexpected = load_model(
+            model,
+            str(single_path),
+            strict=strict,
+        )
+        _validate_checkpoint_keys(
+            set(raw_missing),
+            set(raw_unexpected),
+            strict=strict,
+            allowed_extra_keys_fn=allowed_extra_keys_fn,
+        )
+        return
+
+    raise FileNotFoundError(f"No safetensors checkpoint in {checkpoint_dir}")
 
 
 def build_moe_lr_multipliers(train_cfg: dict[str, Any]) -> dict[str, float]:
