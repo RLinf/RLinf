@@ -177,6 +177,8 @@ class SessionProxy:
         session_id: str,
         input_ids: list[int],
         sampling_params: Optional[dict] = None,
+        *,
+        image_data: Optional[list[str]] = None,
     ) -> dict:
         """Run one agentic generate turn; returns the server's response dict."""
         raise NotImplementedError
@@ -492,11 +494,15 @@ class HttpSessionProxy(SessionProxy):
         session_id: str,
         input_ids: list[int],
         sampling_params: Optional[dict] = None,
+        *,
+        image_data: Optional[list[str]] = None,
     ) -> dict:
         endpoint = self.select_endpoint(group_id)
         body: dict[str, Any] = {"input_ids": input_ids}
+        if image_data is not None:
+            body["image_data"] = list(image_data)
         if sampling_params is not None:
-            body["sampling_params"] = sampling_params
+            body["sampling_params"] = dict(sampling_params)
         resp = await self._checked_post(
             group_id,
             f"/sessions/{session_id}/generate",

@@ -110,10 +110,12 @@ class PeekQueue(asyncio.Queue):
                 raise
 
 
-def _clear_queue(queue: PeekQueue) -> None:
+def _clear_queue(queue: PeekQueue) -> list[Any]:
     """Remove all items from a queue, waking any putters blocked on a full queue."""
+    dropped: list[Any] = []
     while not queue.empty():
-        queue.get_nowait()
+        dropped.append(queue.get_nowait().item)
+    return dropped
 
 
 class LocalChannel:
@@ -981,8 +983,13 @@ class ChannelWorker(Worker):
                 weighted_item = WeightedItem(weight=0, item=_QueueEmptySentinel())
         else:
             weighted_item: WeightedItem = await self._take(key, consumer, False)
+        delivered = (
+            weighted_item.item
+            if isinstance(weighted_item.item, _QueueEmptySentinel)
+            else self._collector.on_get(weighted_item.item, key)
+        )
         send_work = self.send(
-            weighted_item.item,
+            delivered,
             dst_addr.root_group_name,
             dst_addr.rank_path,
             async_op=True,
@@ -1004,7 +1011,7 @@ class ChannelWorker(Worker):
             weighted_item: WeightedItem = self._queue_map[key].get_nowait()
         else:
             weighted_item: WeightedItem = await self._queue_map[key].get()
-        return weighted_item.item
+        return self._collector.on_get(weighted_item.item, key)
 
     async def get_batch(
         self,
@@ -1032,7 +1039,7 @@ class ChannelWorker(Worker):
                 break
             current_weight += next_item.weight
             item = await queue.get()
-            batch.append(item.item)
+            batch.append(self._collector.on_get(item.item, key))
             if current_weight >= target_weight:
                 break
 
@@ -1065,7 +1072,7 @@ class ChannelWorker(Worker):
                 break
             current_weight += next_item.weight
             item = await self._queue_map[key].get()
-            batch.append(item.item)
+            batch.append(self._collector.on_get(item.item, key))
             if current_weight >= target_weight:
                 break
         return batch
@@ -1093,17 +1100,23 @@ class ChannelWorker(Worker):
 
         """
         if key is None:
-            for queue in self._queue_map.values():
-                _clear_queue(queue)
-            for queues in self._consumer_queues.values():
-                for queue in queues.values():
-                    _clear_queue(queue)
+            keys = set(self._queue_map) | set(self._consumer_queues)
+            for cleared_key in keys:
+                dropped_items: list[Any] = []
+                if cleared_key in self._queue_map:
+                    dropped_items.extend(_clear_queue(self._queue_map[cleared_key]))
+                if cleared_key in self._consumer_queues:
+                    for queue in self._consumer_queues[cleared_key].values():
+                        dropped_items.extend(_clear_queue(queue))
+                self._collector.on_remove_key(cleared_key, dropped_items)
         else:
+            dropped_items = []
             if key in self._queue_map:
-                _clear_queue(self._queue_map[key])
+                dropped_items.extend(_clear_queue(self._queue_map[key]))
             if key in self._consumer_queues:
                 for queue in self._consumer_queues[key].values():
-                    _clear_queue(queue)
+                    dropped_items.extend(_clear_queue(queue))
+            self._collector.on_remove_key(key, dropped_items)
 
     def remove_key(self, key: Any = DEFAULT_KEY) -> int:
         """Drop every queued item for ``key`` and delete the key's queues.
@@ -1126,10 +1139,18 @@ class ChannelWorker(Worker):
             raise ValueError(
                 f"Expected a key other than the default queue, got {key!r}"
             )
-        dropped = self.qsize(key)
-        self._queue_map.pop(key, None)
-        self._consumer_queues.pop(key, None)
-        return dropped
+        dropped_items: list[Any] = []
+        shared_queue = self._queue_map.pop(key, None)
+        if shared_queue is not None:
+            dropped_items.extend(weighted.item for weighted in shared_queue.peek_all())
+        consumer_queues = self._consumer_queues.pop(key, None)
+        if consumer_queues is not None:
+            for consumer_queue in consumer_queues.values():
+                dropped_items.extend(
+                    weighted.item for weighted in consumer_queue.peek_all()
+                )
+        self._collector.on_remove_key(key, dropped_items)
+        return len(dropped_items)
 
     def _resolve_replica_rank_for_node(self, src_node_rank: int) -> int:
         """Resolve the channel replica rank hosted on ``src_node_rank``."""

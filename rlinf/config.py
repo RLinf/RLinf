@@ -4168,6 +4168,66 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             512 * 1024 * 1024,
             path="session_server",
         )
+        raw_offload = session_cfg.get("payload_offload", None)
+        if raw_offload is not None and not isinstance(raw_offload, (dict, DictConfig)):
+            raise ValueError(
+                "session_server.payload_offload must be a mapping or None, "
+                f"found {raw_offload!r}."
+            )
+        offload_mapping = dict(raw_offload or {})
+        unknown_offload_keys = set(offload_mapping) - {
+            "dir",
+            "threshold_bytes",
+            "shared_fs",
+        }
+        if unknown_offload_keys:
+            raise ValueError(
+                "session_server.payload_offload contains unknown key(s): "
+                f"{sorted(unknown_offload_keys)}."
+            )
+        offload_dir = offload_mapping.get("dir", None)
+        if offload_dir is not None and (
+            not isinstance(offload_dir, str) or not offload_dir
+        ):
+            raise ValueError(
+                "session_server.payload_offload.dir must be a non-empty path string "
+                f"or None, found {offload_dir!r}."
+            )
+        threshold_bytes = offload_mapping.get("threshold_bytes", 8 * 1024 * 1024 * 1024)
+        if (
+            isinstance(threshold_bytes, bool)
+            or not isinstance(threshold_bytes, int)
+            or threshold_bytes < 0
+        ):
+            raise ValueError(
+                "session_server.payload_offload.threshold_bytes must be a "
+                f"non-negative int, found {threshold_bytes!r}."
+            )
+        offload_shared_fs = offload_mapping.get("shared_fs", True)
+        if type(offload_shared_fs) is not bool:
+            raise ValueError(
+                "session_server.payload_offload.shared_fs must be a bool, "
+                f"found {offload_shared_fs!r}."
+            )
+        session_cfg.payload_offload = {
+            "dir": offload_dir,
+            "threshold_bytes": threshold_bytes,
+            "shared_fs": offload_shared_fs,
+        }
+        merge_turns = session_cfg.get("merge_continuous_turns", "auto")
+        if merge_turns != "auto" and type(merge_turns) is not bool:
+            raise ValueError(
+                "session_server.merge_continuous_turns must be 'auto' or a bool, "
+                f"found {merge_turns!r}."
+            )
+        session_cfg.merge_continuous_turns = merge_turns
+        suppress_visual = session_cfg.get("suppress_visual_special_tokens", None)
+        if suppress_visual is not None and type(suppress_visual) is not bool:
+            raise ValueError(
+                "session_server.suppress_visual_special_tokens must be None or a "
+                f"bool, found {suppress_visual!r}."
+            )
+        session_cfg.suppress_visual_special_tokens = suppress_visual
         session_cfg.generate_timeout_s = _coerce_cfg_float(
             session_cfg, "generate_timeout_s", 600.0, path="session_server"
         )
