@@ -47,6 +47,8 @@ from rlinf.utils.distributed import balance_rollout_groups
 from rlinf.utils.metric_utils import (
     VersionedTrajectoryRecord,
     aggregate_agent_metrics,
+    compute_critic_explained_variance_from_stats,
+    compute_critic_explained_variance_stats,
     compute_evaluate_metrics,
     compute_rollout_metrics,
     compute_staleness_metrics,
@@ -382,6 +384,31 @@ def test_graph_manager_restores_generators_after_failed_capture():
 
     actual = torch.randn(4, device=device)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("value", [0.7, 1 / 3, 0.9])
+def test_critic_explained_variance_is_nan_for_constant_returns(value):
+    # e.g. every trajectory succeeds with the same reward: the returns have no
+    # variance, so the explained variance is undefined rather than a large number.
+    returns = torch.full((4096,), value)
+    values = returns + 0.01 * torch.linspace(-1.0, 1.0, 4096)
+    stats = compute_critic_explained_variance_stats(returns, values)
+
+    assert math.isnan(compute_critic_explained_variance_from_stats(stats).item())
+
+
+def test_critic_explained_variance_matches_direct_computation():
+    generator = torch.Generator().manual_seed(0)
+    returns = 3.0 + 0.5 * torch.randn(4096, generator=generator)
+    values = returns + 0.1 * torch.randn(4096, generator=generator)
+    stats = compute_critic_explained_variance_stats(returns, values)
+
+    expected = 1.0 - (returns - values).var(unbiased=False) / returns.var(
+        unbiased=False
+    )
+    assert compute_critic_explained_variance_from_stats(stats).item() == (
+        pytest.approx(expected.item(), abs=1e-4)
+    )
 
 
 def test_compute_evaluate_metrics_reports_interact_delay_wait_time_stats():
