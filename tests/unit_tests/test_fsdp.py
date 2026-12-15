@@ -7737,3 +7737,233 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch):
     assert mm_res.multi_modal_inputs is not None
     assert mm_res.multi_modal_inputs[0]["pixel_values"].shape == (1, 3)
     assert mm_res.multi_modal_inputs[0]["pixel_values"].dtype == torch.bfloat16
+
+
+def _build_tiny_qwen3_vl():
+    try:
+        from transformers import Qwen3VLConfig, Qwen3VLForConditionalGeneration
+    except ImportError:
+        pytest.skip("transformers without Qwen3VL support")
+
+    cfg = Qwen3VLConfig(
+        text_config={
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "vocab_size": 200,
+            "rope_parameters": {"rope_theta": 10000.0, "mrope_section": [2, 3, 3]},
+        },
+        vision_config={
+            "depth": 1,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_heads": 4,
+            "out_hidden_size": 64,
+            "patch_size": 4,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2,
+            "deepstack_visual_indexes": [0],
+        },
+        image_token_id=150,
+        video_token_id=151,
+        vision_start_token_id=152,
+        vision_end_token_id=153,
+    )
+    torch.manual_seed(0)
+    return Qwen3VLForConditionalGeneration(cfg)
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_ma_fsdp_forward_batch_qwen_vl_mrope_position_ids(dynamic):
+    """MAFSDPActor.forward_batch preserves true 3D M-RoPE on Qwen-VL models
+    instead of bypassing compute_3d_position_ids with 2D sequential positions."""
+    pytest.importorskip("transformers")
+    model = _build_tiny_qwen3_vl().eval()
+    actor = _multi_turn_actor(dynamic)
+    actor.model = model
+    actor.cfg.algorithm.sampling_params.temperature = 1.0
+
+    img_ids = torch.tensor([1, 152, 150, 150, 150, 150, 153, 2, 3], dtype=torch.long)
+    txt_ids = torch.tensor([1, 5, 6, 7], dtype=torch.long)
+    mm_types = torch.tensor([0, 0, 1, 1, 1, 1, 0, 0, 0], dtype=torch.long)
+    torch.manual_seed(42)
+    pix = torch.randn(16, 96)
+    grid = torch.tensor([[1, 4, 4]], dtype=torch.long)
+
+    with torch.no_grad():
+        ref_img_logits = model(
+            input_ids=img_ids.unsqueeze(0),
+            attention_mask=torch.ones((1, img_ids.numel()), dtype=torch.bool),
+            position_ids=None,
+            pixel_values=pix,
+            image_grid_thw=grid,
+            mm_token_type_ids=mm_types.unsqueeze(0),
+            use_cache=False,
+        ).logits
+        ref_img_lps = torch.cat(
+            (
+                torch.zeros(1),
+                actor.compute_logprobs(
+                    ref_img_logits[:, :-1, :], img_ids.unsqueeze(0)[:, 1:]
+                )[0],
+            )
+        )
+        # Confirm naive 2D position_ids actually diverges on this model.
+        naive_2d_logits = model(
+            input_ids=img_ids.unsqueeze(0),
+            attention_mask=torch.ones((1, img_ids.numel()), dtype=torch.bool),
+            position_ids=torch.arange(img_ids.numel()).unsqueeze(0),
+            pixel_values=pix,
+            image_grid_thw=grid,
+            mm_token_type_ids=mm_types.unsqueeze(0),
+            use_cache=False,
+        ).logits
+        assert (ref_img_logits - naive_2d_logits).abs().max().item() > 1e-2
+
+        batch = {
+            "input_ids": [img_ids, txt_ids],
+            "position_ids": [
+                torch.arange(img_ids.numel(), dtype=torch.long),
+                torch.arange(txt_ids.numel(), dtype=torch.long),
+            ],
+            "multi_modal_inputs": [
+                {
+                    "pixel_values": pix,
+                    "image_grid_thw": grid,
+                    "mm_token_type_ids": mm_types,
+                },
+                None,
+            ],
+        }
+        actual = actor.forward_batch(batch)
+        torch.testing.assert_close(actual[0], ref_img_lps, atol=1e-5, rtol=1e-5)
+        if not dynamic:
+            ref_txt_logits = model(
+                input_ids=txt_ids.unsqueeze(0),
+                attention_mask=torch.ones((1, txt_ids.numel()), dtype=torch.bool),
+                position_ids=None,
+                use_cache=False,
+            ).logits
+            ref_txt_lps = torch.cat(
+                (
+                    torch.zeros(1),
+                    actor.compute_logprobs(
+                        ref_txt_logits[:, :-1, :], txt_ids.unsqueeze(0)[:, 1:]
+                    )[0],
+                )
+            )
+            torch.testing.assert_close(actual[1], ref_txt_lps, atol=1e-5, rtol=1e-5)
+
+
+def _ma_fsdp2_multimodal_visual_sync_worker(rank, dynamic, rendezvous):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from torch.distributed.fsdp import fully_shard
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        # Compute single-rank unsharded reference grads (divided by world_size=2
+        # because FSDP2 averages grads across ranks and rank 1's loss is 0).
+        ref_model = _build_tiny_qwen3_vl()
+        ref_actor = _multi_turn_actor(dynamic)
+        ref_actor.model = ref_model
+        ref_actor.cfg.algorithm.sampling_params.temperature = 1.0
+        img_ids = torch.tensor(
+            [1, 152, 150, 150, 150, 150, 153, 2, 3], dtype=torch.long
+        )
+        mm_types = torch.tensor([0, 0, 1, 1, 1, 1, 0, 0, 0], dtype=torch.long)
+        torch.manual_seed(7)
+        pix = torch.randn(16, 96)
+        grid = torch.tensor([[1, 4, 4]], dtype=torch.long)
+        img_batch = {
+            "input_ids": [img_ids],
+            "position_ids": [torch.arange(img_ids.numel(), dtype=torch.long)],
+            "multi_modal_inputs": [
+                {
+                    "pixel_values": pix,
+                    "image_grid_thw": grid,
+                    "mm_token_type_ids": mm_types,
+                }
+            ],
+        }
+        ref_actor._needs_dummy_visual_row = lambda *args, **kwargs: False
+        ref_lps = ref_actor.forward_batch(img_batch)
+        ref_lps[0][7:].sum().backward()
+        ref_grads = {
+            name: (p.grad.detach().clone() / 2.0 if p.grad is not None else None)
+            for name, p in ref_model.named_parameters()
+        }
+
+        model = _build_tiny_qwen3_vl()
+        for blk in model.model.visual.blocks:
+            fully_shard(blk)
+        for layer in model.model.language_model.layers:
+            fully_shard(layer)
+        fully_shard(model)
+
+        actor = _multi_turn_actor(dynamic)
+        actor.model = model
+        actor.cfg.algorithm.sampling_params.temperature = 1.0
+
+        if rank == 0:
+            batch = img_batch
+        else:
+            # DP-padded dummy 1-token row with None multi_modal_inputs.
+            batch = {
+                "input_ids": [torch.tensor([0], dtype=torch.long)],
+                "position_ids": [torch.tensor([0], dtype=torch.long)],
+                "multi_modal_inputs": [None],
+            }
+
+        # 1. Inference (no_grad) forward across ranks must not deadlock.
+        with torch.no_grad():
+            inf_lps = actor.forward_batch(batch)
+        assert len(inf_lps) == 1 and len(inf_lps[0]) == len(batch["input_ids"][0])
+
+        # 2. Training forward + backward must synchronize sharded visual tower
+        #    with zero gradient distortion from the dummy visual row.
+        lps = actor.forward_batch(batch)
+        loss = lps[0][7:].sum() if rank == 0 else lps[0].sum() * 0.0
+        loss.backward()
+        checked_visual = 0
+        for name, p in model.named_parameters():
+            expected = ref_grads[name]
+            if expected is None:
+                continue
+            assert p.grad is not None, f"missing grad for {name}"
+            actual = p.grad.full_tensor() if hasattr(p.grad, "full_tensor") else p.grad
+            torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+            if ".visual." in name:
+                checked_visual += 1
+        assert checked_visual > 0
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_ma_fsdp2_multimodal_visual_sync_no_deadlock(tmp_path, dynamic):
+    """Multi-rank FSDP2 VLM forward+backward succeeds when rank 0 runs an image
+    micro-batch and rank 1 runs a DP-padded all-None micro-batch."""
+    pytest.importorskip("transformers")
+    pytest.importorskip("torch.distributed.fsdp")
+    try:
+        from torch.distributed.fsdp import fully_shard
+        from transformers import Qwen3VLConfig
+    except ImportError:
+        pytest.skip("requires FSDP2 fully_shard and Qwen3VLConfig")
+    del fully_shard, Qwen3VLConfig
+    torch.multiprocessing.spawn(
+        _ma_fsdp2_multimodal_visual_sync_worker,
+        args=(dynamic, str(tmp_path / "rendezvous")),
+        nprocs=2,
+        join=True,
+    )

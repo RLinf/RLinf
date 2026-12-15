@@ -63,10 +63,10 @@ SGLang 0.5.22 仅提供 CUDA 13 wheel（需驱动 580 及以上），同时支�
 .. code-block:: bash
 
    # agentic 目标（Python 3.12、torch 2.14.1 cu13、Megatron-Core 0.18、TE 2.17）
-   bash requirements/install.sh agentic --sglang 0.5.22
+   rlinf install agentic --sglang 0.5.22
 
    # Qwen3-VL 具身目标
-   bash requirements/install.sh embodied --model qwen3_vl --env libero \
+   rlinf install embodied --model qwen3_vl --env libero \
        --sglang 0.5.22 --torch 2.14.1 --transformers 5.19.0
 
 .. note::

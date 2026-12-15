@@ -5833,7 +5833,6 @@ class TestSGLang0522Compatibility:
         from rlinf.hybrid_engines.sglang.common.sgl_scheduler import (
             Scheduler,
             _resolve_static_state_helpers,
-            _Scheduler,
         )
 
         # 1. _tp_world across 0.5.19 (ps), legacy attrs, and 0.5.22 (get_parallel).
@@ -5947,7 +5946,29 @@ class TestSGLang0522Compatibility:
         assert len(aborted) == 1 and aborted[0].abort_all is True
         assert res.waiting_reqs == ["w1"] and res.running_reqs == ["r1"]
         s2.patch_return_output_ids = False
-        for cls in _Scheduler.__mro__:
+        # Simulate Patcher.apply(), which rewrites module-level _Scheduler to
+        # Scheduler itself: stream_output_generation must still delegate via
+        # super() without hitting RecursionError on SGLang 0.5.0-0.5.12.
+        import rlinf.hybrid_engines.sglang.common.sgl_scheduler as sgl_sched_mod
+
+        base_cls = Scheduler.__bases__[0]
+        stream_calls: list[tuple] = []
+        with monkeypatch.context() as scoped:
+            scoped.setattr(sgl_sched_mod, "_Scheduler", Scheduler)
+            scoped.setattr(
+                base_cls,
+                "stream_output_generation",
+                lambda self, reqs, return_logprob, skip_req=None, **kw: (
+                    stream_calls.append((reqs, return_logprob, skip_req, kw))
+                    or "parent-streamed"
+                ),
+                raising=False,
+            )
+            assert s2.stream_output_generation(["r1"], True, skip_req="s", x=1) == (
+                "parent-streamed"
+            )
+            assert stream_calls == [(["r1"], True, "s", {"x": 1})]
+        for cls in base_cls.__mro__:
             if "stream_output_generation" in cls.__dict__:
                 monkeypatch.delattr(cls, "stream_output_generation")
         assert s2.stream_output_generation([], False) is None

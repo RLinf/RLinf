@@ -299,7 +299,7 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - Chat parameters
         - Does not support ``tool_choice: required``, named functions, or ``response_format``; ignores ``seed``.
       * - Assembly check
-        - ``session_server.verify_assembly`` supports token-ID agent loops only and rejects chat completions requests.
+        - ``session_server.verify_assembly`` supports token-ID agent loops only and rejects chat completions and multimodal requests.
       * - Extra fields & logging
         - Only ``extra_fields_train`` is accepted; ``agentloop.print_outputs`` prints only when ``verify_assembly`` is enabled.
       * - Fault tolerance

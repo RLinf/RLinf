@@ -7085,6 +7085,7 @@ class TestMultimodalSessionServer:
         group_size: int = 1,
         use_media_urls: bool = True,
         detokenize: bool = True,
+        verify_assembly: bool = False,
         max_media_store_bytes: Optional[int] = 8 * 1024**3,
     ):
         cfg = OmegaConf.create(
@@ -7098,7 +7099,7 @@ class TestMultimodalSessionServer:
                 },
                 "session_server": {
                     "per_task": {},
-                    "verify_assembly": False,
+                    "verify_assembly": verify_assembly,
                     "use_media_urls": use_media_urls,
                     "max_media_store_bytes": max_media_store_bytes,
                     "chat_template_kwargs": {},
@@ -8466,3 +8467,36 @@ class TestMultimodalSessionServer:
                 expect_topk=True,
                 processor=_FakeProc(),
             )
+
+    def test_multimodal_rejects_verify_assembly(self):
+        """session_server.verify_assembly=True fails fast on multimodal turns."""
+
+        class _NeverCalledRouter:
+            def __init__(self):
+                self.calls = 0
+
+            async def async_post(self, path, payload, **kwargs):
+                del path, payload, kwargs
+                self.calls += 1
+                raise AssertionError("router should not be called")
+
+        router = _NeverCalledRouter()
+        entry, _ = self._make_entry(
+            router_client=router,
+            verify_assembly=True,
+        )
+
+        async def _run():
+            created = await entry.create_session(
+                {"group_id": 1, "traj_index": 0, "group_size": 1, "task_name": "mm"}
+            )
+            sid = created.content["session_id"]
+            resp = await entry.generate(
+                sid,
+                {"text": "turn 0", "input_ids": [1, 2]},
+            )
+            assert resp.status_code == 400
+            assert "verify_assembly" in resp.content["error"]
+            assert router.calls == 0
+
+        asyncio.run(_run())

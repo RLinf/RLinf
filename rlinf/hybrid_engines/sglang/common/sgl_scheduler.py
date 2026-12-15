@@ -694,11 +694,13 @@ class Scheduler(_Scheduler):
         # so forward whatever arrives instead of naming them.
         if not self.patch_return_output_ids:
             # 0.5.19 moved this onto SchedulerOutputStreamer and no longer
-            # has Scheduler.stream_output_generation.
-            parent = getattr(_Scheduler, "stream_output_generation", None)
+            # has Scheduler.stream_output_generation. Use super() rather than
+            # the module-level _Scheduler binding, which RLinf's Patcher
+            # rewrites to Scheduler itself.
+            parent = getattr(super(), "stream_output_generation", None)
             if parent is None:
                 return None
-            return parent(self, reqs, return_logprob, skip_req, **kwargs)
+            return parent(reqs, return_logprob, skip_req, **kwargs)
 
         from sglang.srt.managers.scheduler_output_processor_mixin import (
             DEFAULT_FORCE_STREAM_INTERVAL,

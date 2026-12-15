@@ -299,7 +299,7 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
       * - Chat 参数
         - 不支持 ``tool_choice: required``、指定函数与 ``response_format``，且忽略 ``seed``。
       * - 装配校验
-        - ``session_server.verify_assembly`` 仅支持 token-ID Agent，开启后拒绝 chat completions 请求。
+        - ``session_server.verify_assembly`` 仅支持 token-ID Agent，开启后拒绝 chat completions 与多模态请求。
       * - 额外字段与日志
         - 仅允许 ``extra_fields_train``；``agentloop.print_outputs`` 仅在开启 ``verify_assembly`` 时生效。
       * - 容错

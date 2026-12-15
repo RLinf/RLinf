@@ -655,6 +655,12 @@ class AgenticEntry:
             if not isinstance(input_ids, list) or not input_ids:
                 return None, (400, "input_ids must be a non-empty list")
         else:
+            if self._verify_assembly:
+                return None, (
+                    400,
+                    "verify_assembly is enabled: the multimodal entry cannot "
+                    "provide a token-ID reference result",
+                )
             if raw_input_ids is None:
                 input_ids = []
             elif not isinstance(raw_input_ids, list) or any(
