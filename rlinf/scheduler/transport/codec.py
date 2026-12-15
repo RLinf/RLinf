@@ -181,6 +181,16 @@ class BinaryFrameCodec:
             )
         return _np
 
+    @staticmethod
+    def _wire_struct_fields(target: Any) -> tuple[str, ...] | None:
+        """Return field names for a dataclass or ``msgspec.Struct`` class/instance."""
+        if dataclasses.is_dataclass(target):
+            return tuple(f.name for f in dataclasses.fields(target))
+        struct_fields = getattr(target, "__struct_fields__", None)
+        if struct_fields is not None:
+            return tuple(struct_fields)
+        return None
+
     @classmethod
     def register_wire_dataclass(
         cls,
@@ -189,24 +199,26 @@ class BinaryFrameCodec:
         name: str | None = None,
         force: bool = False,
     ) -> Any:
-        """Register a dataclass type globally for zero-pickle wire encoding.
+        """Register a dataclass or ``msgspec.Struct`` type globally for zero-pickle wire encoding.
 
         Args:
-            target_cls: Dataclass type to register (omit when used as a
-                parameterized decorator).
+            target_cls: Dataclass or ``msgspec.Struct`` type to register (omit
+                when used as a parameterized decorator).
             name: Optional stable wire type identifier. Defaults to
                 ``f"{target_cls.__module__}.{target_cls.__qualname__}"``.
             force: Replace an existing registration with the same wire name.
 
         Returns:
-            The registered dataclass type, or a class decorator if ``target_cls``
+            The registered type, or a class decorator if ``target_cls``
             is ``None``.
         """
 
         def _register(target: type[Any]) -> type[Any]:
-            if not (dataclasses.is_dataclass(target) and isinstance(target, type)):
+            if not (
+                isinstance(target, type) and cls._wire_struct_fields(target) is not None
+            ):
                 raise TypeError(
-                    f"Expected a dataclass type for wire registration, got {target!r}."
+                    f"Expected a dataclass or msgspec.Struct type for wire registration, got {target!r}."
                 )
             wire_name = name or f"{target.__module__}.{target.__qualname__}"
             existing = cls._GLOBAL_DATACLASSES.get(wire_name)
@@ -455,8 +467,10 @@ class BinaryFrameCodec:
         Raises:
             TypeError: If ``cls`` is not a dataclass type.
         """
-        if not (dataclasses.is_dataclass(cls) and isinstance(cls, type)):
-            raise TypeError(f"Expected a dataclass type, got {cls!r}.")
+        if not (isinstance(cls, type) and self._wire_struct_fields(cls) is not None):
+            raise TypeError(
+                f"Expected a dataclass or msgspec.Struct type, got {cls!r}."
+            )
         wire_name = name or f"{cls.__module__}.{cls.__qualname__}"
         self._dataclass_registry[wire_name] = cls
         self._dataclass_names[cls] = wire_name
@@ -525,9 +539,11 @@ class BinaryFrameCodec:
             elif isinstance(obj, (list, tuple)):
                 for v in obj:
                     _collect(v)
-            elif dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-                for field in dataclasses.fields(obj):
-                    _collect(getattr(obj, field.name))
+            elif not isinstance(obj, type):
+                field_names = self._wire_struct_fields(obj)
+                if field_names is not None:
+                    for field_name in field_names:
+                        _collect(getattr(obj, field_name))
 
         _collect(payload)
         if not device_tensors:
@@ -790,22 +806,24 @@ class BinaryFrameCodec:
                 return {marker_key: "size", "v": list(obj)}
             if obj_type is tuple or (not strict and isinstance(obj, tuple)):
                 return {marker_key: "tuple", "v": [_transform(v) for v in obj]}
-            if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-                dc_type = type(obj)
-                wire_name = self._resolve_dataclass_name(dc_type)
-                if wire_name is None:
-                    raise TypeError(
-                        f"BinaryFrameCodec cannot encode unregistered dataclass "
-                        f"{dc_type.__name__}; register it with BinaryFrameCodec.register_wire_dataclass()."
-                    )
-                return {
-                    marker_key: "dataclass",
-                    "type": wire_name,
-                    "fields": {
-                        field.name: _transform(getattr(obj, field.name))
-                        for field in dataclasses.fields(obj)
-                    },
-                }
+            if not isinstance(obj, type):
+                field_names = self._wire_struct_fields(obj)
+                if field_names is not None:
+                    dc_type = type(obj)
+                    wire_name = self._resolve_dataclass_name(dc_type)
+                    if wire_name is None:
+                        raise TypeError(
+                            f"BinaryFrameCodec cannot encode unregistered dataclass "
+                            f"{dc_type.__name__}; register it with BinaryFrameCodec.register_wire_dataclass()."
+                        )
+                    return {
+                        marker_key: "dataclass",
+                        "type": wire_name,
+                        "fields": {
+                            field_name: _transform(getattr(obj, field_name))
+                            for field_name in field_names
+                        },
+                    }
             raise TypeError(
                 f"BinaryFrameCodec cannot encode object of type {type(obj).__name__}; "
                 "pickle fallback is disabled."
@@ -1186,17 +1204,26 @@ class BinaryFrameCodec:
                             f"Refusing unregistered wire dataclass {wire_name!r}; "
                             "register it with BinaryFrameCodec.register_wire_dataclass()."
                         )
-                    inst = object.__new__(dc_cls)
                     fields_map = obj["fields"]
-                    for field in dataclasses.fields(dc_cls):
-                        if field.name not in fields_map:
+                    field_names = self._wire_struct_fields(dc_cls) or ()
+                    for field_name in field_names:
+                        if field_name not in fields_map:
                             raise ValueError(
-                                f"Missing field {field.name!r} for dataclass {wire_name!r}."
+                                f"Missing field {field_name!r} for dataclass {wire_name!r}."
                             )
-                        object.__setattr__(
-                            inst, field.name, _reconstruct(fields_map[field.name])
-                        )
-                    return inst
+                    if dataclasses.is_dataclass(dc_cls):
+                        inst = object.__new__(dc_cls)
+                        for field_name in field_names:
+                            object.__setattr__(
+                                inst, field_name, _reconstruct(fields_map[field_name])
+                            )
+                        return inst
+                    return dc_cls(
+                        **{
+                            field_name: _reconstruct(fields_map[field_name])
+                            for field_name in field_names
+                        }
+                    )
                 if kind is not None:
                     raise ValueError(f"Unknown binary frame marker type {kind!r}.")
                 return {k: _reconstruct(v) for k, v in obj.items()}
@@ -1493,31 +1520,33 @@ class BinaryFrameCodec:
                 return {marker_key: "tuple", "v": [_split(item) for item in obj]}
             if obj_type is set:
                 return {marker_key: "set", "v": [_split(item) for item in obj]}
-            if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-                wire_name = self._resolve_dataclass_name(obj_type)
-                if wire_name is not None:
-                    return {
-                        marker_key: "dc",
-                        "n": wire_name,
-                        "f": {
-                            f.name: _split(getattr(obj, f.name))
-                            for f in dataclasses.fields(obj)
-                        },
-                    }
-                if allow_pickle_leaf:
-                    state = {
-                        f.name: _split(getattr(obj, f.name))
-                        for f in dataclasses.fields(obj)
-                    }
-                    if hasattr(obj, "__dict__"):
-                        for k, v in obj.__dict__.items():
-                            if k not in state:
-                                state[k] = _split(v)
-                    return {
-                        marker_key: "dc_dyn",
-                        "cls": _pickle_leaf(obj_type),
-                        "f": state,
-                    }
+            if not isinstance(obj, type):
+                field_names = self._wire_struct_fields(obj)
+                if field_names is not None:
+                    wire_name = self._resolve_dataclass_name(obj_type)
+                    if wire_name is not None:
+                        return {
+                            marker_key: "dc",
+                            "n": wire_name,
+                            "f": {
+                                field_name: _split(getattr(obj, field_name))
+                                for field_name in field_names
+                            },
+                        }
+                    if allow_pickle_leaf and dataclasses.is_dataclass(obj):
+                        state = {
+                            field_name: _split(getattr(obj, field_name))
+                            for field_name in field_names
+                        }
+                        if hasattr(obj, "__dict__"):
+                            for k, v in obj.__dict__.items():
+                                if k not in state:
+                                    state[k] = _split(v)
+                        return {
+                            marker_key: "dc_dyn",
+                            "cls": _pickle_leaf(obj_type),
+                            "f": state,
+                        }
             if allow_pickle_leaf:
                 return {marker_key: "pkl", "v": _pickle_leaf(obj)}
             raise TypeError(
@@ -1638,10 +1667,12 @@ class BinaryFrameCodec:
                         raise ValueError(
                             f"Unregistered wire dataclass {obj['n']!r} in split payload."
                         )
-                    instance = object.__new__(dc_cls)
-                    for k, v in obj["f"].items():
-                        object.__setattr__(instance, k, _restore(v))
-                    return instance
+                    if dataclasses.is_dataclass(dc_cls):
+                        instance = object.__new__(dc_cls)
+                        for k, v in obj["f"].items():
+                            object.__setattr__(instance, k, _restore(v))
+                        return instance
+                    return dc_cls(**{k: _restore(v) for k, v in obj["f"].items()})
                 if tag == "dc_dyn":
                     if not allow_pickle_leaf:
                         raise ValueError(

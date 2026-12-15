@@ -87,6 +87,10 @@ def build_http_server(
             )
         return _to_http_response(await entry.abort(group_id, body or {}))
 
+    @server.get("/media/{digest}")
+    async def handle_get_media(params: dict[str, str]):
+        return _to_http_response(entry.get_media(params["digest"]))
+
     @server.get("/health")
     async def handle_health():
         return {"status": "healthy", "server_index": server_index}

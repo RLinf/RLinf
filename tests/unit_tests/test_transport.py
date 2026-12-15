@@ -3760,3 +3760,24 @@ def test_connect_store_invokes_on_wait_slice_abort():
     elapsed = time.monotonic() - t0
     assert calls == 1
     assert elapsed < 5.0
+
+
+def test_binary_frame_codec_msgspec_struct_roundtrip():
+    """Wire dataclass registration also supports msgspec.Struct types (e.g., SGLang >= 0.5.19)."""
+    msgspec = pytest.importorskip("msgspec")
+
+    class _BaseMsg(msgspec.Struct, kw_only=True):
+        pass
+
+    @BinaryFrameCodec.register_wire_dataclass(force=True)
+    class _SyncMsg(_BaseMsg, kw_only=True):
+        pause_mode: str | None = None
+        items: list[str] = msgspec.field(default_factory=list)
+
+    codec = BinaryFrameCodec()
+    msg = _SyncMsg(pause_mode="retract", items=["a", "b"])
+    assert codec.decode(codec.encode(msg)) == msg
+    skel, cpu_t, accel_t = codec.split_payload(msg, allow_pickle_leaf=False)
+    assert (
+        codec.reassemble_payload(skel, cpu_t, accel_t, allow_pickle_leaf=False) == msg
+    )

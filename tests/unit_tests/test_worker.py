@@ -2616,6 +2616,43 @@ def test_clear_stub_import_preserves_real_flash_attn_module():
     assert sys.modules["flash_attn"] is real_flash_attn
 
 
+def test_patcher_apply_skips_non_module_sys_modules_entries(monkeypatch):
+    from typing import Optional
+
+    target_mod = types.ModuleType("_rlinf_test_patch_target")
+    replacement_mod = types.ModuleType("_rlinf_test_patch_replacement")
+    consumer_mod = types.ModuleType("_rlinf_test_patch_consumer")
+
+    def original_fn():
+        return "original"
+
+    def patched_fn():
+        return "patched"
+
+    target_mod.fn = original_fn
+    replacement_mod.fn = patched_fn
+    consumer_mod.fn = original_fn
+
+    monkeypatch.setitem(sys.modules, target_mod.__name__, target_mod)
+    monkeypatch.setitem(sys.modules, replacement_mod.__name__, replacement_mod)
+    monkeypatch.setitem(sys.modules, consumer_mod.__name__, consumer_mod)
+    monkeypatch.setitem(sys.modules, "_rlinf_test_bool_entry", False)
+    monkeypatch.setitem(sys.modules, "_rlinf_test_none_entry", None)
+    monkeypatch.setitem(sys.modules, "_rlinf_test_special_form_entry", Optional)
+
+    Patcher.add_patch(
+        f"{target_mod.__name__}.fn",
+        f"{replacement_mod.__name__}.fn",
+    )
+    Patcher.apply()
+
+    assert target_mod.fn is patched_fn
+    assert consumer_mod.fn is patched_fn
+    assert sys.modules["_rlinf_test_bool_entry"] is False
+    assert sys.modules["_rlinf_test_none_entry"] is None
+    assert sys.modules["_rlinf_test_special_form_entry"] is Optional
+
+
 def test_shutdown_workers_parallel_uses_batched_liveness_check():
     """_shutdown_workers shuts down multiple ranks concurrently with batched checks."""
     worker_group = object.__new__(WorkerGroup)

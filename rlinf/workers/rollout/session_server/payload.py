@@ -80,7 +80,9 @@ class PayloadPart:
         group_id: Group this part belongs to.
         traj_index: Trajectory within the group.
         turn_index: Generate call within the trajectory, 0-based.
-        input_ids: Token ids sent to the engine, as the engine saw them.
+        input_ids: Token ids sent to the engine (full turn prompt in token-ID
+            mode, caller-supplied per-turn delta token ids in TITO multimodal
+            mode, or ``[]`` in text-only multimodal mode).
         output_ids: Token ids the engine produced.
         logprobs: Per-token logprobs of ``output_ids``, engine view, or None
             when the response carried none.
@@ -106,6 +108,15 @@ class PayloadPart:
             ``session_server.topk_log_probs > 0``.
         topk_logprobs: Optional per-token top-K logprobs from the sampler
             (``[num_output_tokens][K]``), collected alongside ``topk_ids``.
+        delta_text: Incremental prompt text for this turn when using
+            multimodal or text streaming sessions, else None.
+        image_data: Base64-encoded images introduced on this turn only,
+            else None.
+        output_text: Decoded text returned by the engine for this turn,
+            stored when ``delta_text`` is set.
+        prompt_tokens: Engine-reported prompt token count for this turn, when
+            available. Used on the read side to verify multimodal
+            re-tokenization alignment.
     """
 
     group_id: int
@@ -124,6 +135,10 @@ class PayloadPart:
     verify: Optional[dict] = None
     topk_ids: Optional[list[list[int]]] = None
     topk_logprobs: Optional[list[list[float]]] = None
+    delta_text: Optional[str] = None
+    image_data: Optional[list[str]] = None
+    output_text: Optional[str] = None
+    prompt_tokens: Optional[int] = None
 
 
 @dataclass
@@ -507,7 +522,7 @@ def extract_topk_logprobs(
 
 
 def _estimate_part_bytes(part: PayloadPart) -> int:
-    """Rough byte cost of a part's serialized token and logprob lists."""
+    """Rough byte cost of a part's serialized token, image, and logprob payloads."""
     nbytes = (len(part.input_ids) + len(part.output_ids)) * _BYTES_PER_LIST_ELEMENT
     if part.logprobs is not None:
         nbytes += len(part.logprobs) * _BYTES_PER_LIST_ELEMENT
@@ -515,6 +530,12 @@ def _estimate_part_bytes(part: PayloadPart) -> int:
         nbytes += sum(len(row) for row in part.topk_ids) * _BYTES_PER_LIST_ELEMENT
     if part.topk_logprobs is not None:
         nbytes += sum(len(row) for row in part.topk_logprobs) * _BYTES_PER_LIST_ELEMENT
+    if part.delta_text is not None:
+        nbytes += len(part.delta_text)
+    if part.output_text is not None:
+        nbytes += len(part.output_text)
+    if part.image_data is not None:
+        nbytes += sum(len(img) for img in part.image_data)
     return nbytes + _PART_OVERHEAD_BYTES
 
 
