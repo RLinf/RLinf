@@ -9,6 +9,8 @@ Coding agents repeat a small set of mistakes in RLinf, and reviewers send them b
 | A branch in shared code that names one model, env, or accelerator (`if model_type == ...`) | Put the behavior in the component, behind the hook or registry its kind already has | patterns.md § Generalize; don't special-case |
 | A copy of an existing function or class with a few lines changed | Add a parameter or a hook to the original | § Generalize; don't special-case |
 | A new registry, factory, flag, or config key for a single use | Use a direct constructor or the existing extension point | § Small abstractions with one owner |
+| Public constructors exposing internal buffer sizes, byte thresholds, or tuning knobs | Keep internal tuning constants private with sensible defaults; expose only caller-facing options | AGENTS.md § Design and review principles, § Small abstractions with one owner |
+| Fragmented per-format methods (e.g. `add_frame_route`/`add_json_route`, `post_frame`/`post_json`) | Expose one intuitive method name that handles payload types and sync/async handlers automatically | AGENTS.md § Design and review principles, § Small abstractions with one owner |
 | Wrappers, managers, and layers that only forward calls | Call the owner directly | § Keep the common path direct |
 | A fix at the call site that surfaced the bug | Fix the layer that owns the invariant, so every caller benefits | § Fix at the owning layer |
 | Code that writes a user-settable config field, or derives config outside `rlinf/config.py` | Treat user fields as read-only; derive values in `rlinf/config.py` | § Configuration |
@@ -37,6 +39,7 @@ Coding agents repeat a small set of mistakes in RLinf, and reviewers send them b
 | Hardcoded machine paths, GPU indices, hostnames, or credentials | Take them from config or the environment | patterns.md § Code |
 | An exception or assert message that only restates the condition | Say what was expected and what was found | AGENTS.md § Logging and errors |
 | Comments that narrate the code, repeat the signature, or tell the history of a fix | State the contract, the invariant, or the non-obvious reason, in one sentence | AGENTS.md § Comments and docstrings |
+| Module docstrings focused on what a file does not import or internal mechanics | Describe the module's responsibility directly in 1–3 sentences | AGENTS.md § Comments and docstrings |
 | A public function without type hints or a Google-style docstring | Add them | AGENTS.md § Ruff scopes |
 | A new file without `# Copyright <year> The RLinf Authors.`, or a new directory under `rlinf/` without `__init__.py` | Add them; the code check reports both | AGENTS.md § Package layout |
 

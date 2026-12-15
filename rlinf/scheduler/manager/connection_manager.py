@@ -149,11 +149,16 @@ class ConnectionManager(Manager):
         """Return the number of joined workers for reconnect barrier ``(name, epoch)``."""
         return len(self._barrier_members.get((name, epoch), set()))
 
-    def unregister_connection(self, name: str) -> None:
-        """Remove a registered connection, advance its epoch, and clear its barriers."""
+    def unregister_connection(
+        self, name: str, expected_epoch: Optional[int] = None
+    ) -> None:
+        """Remove a registered connection, optionally guarded by ``expected_epoch``."""
+        cur_epoch = self._epochs.get(name, 0)
+        if expected_epoch is not None and cur_epoch != expected_epoch:
+            return
         self._name_spec_map.pop(name, None)
         self._master_port_epochs.pop(name, None)
-        new_epoch = self._epochs.get(name, 0) + 1
+        new_epoch = cur_epoch + 1
         self._epochs[name] = new_epoch
         for key in list(self._barrier_members.keys()):
             if key[0] == name:

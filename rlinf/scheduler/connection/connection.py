@@ -530,9 +530,8 @@ class Connection:
         self._reset_work_queues()
 
         if self._spec is not None and store is not None:
-            self._bind_spec_and_transport(self._spec)
-            assert self._transport is not None
-            self._transport.init(
+            transport = self._bind_spec_and_transport(self._spec)
+            transport.init(
                 store=store,
                 timeout=self._timeout,
                 handshake_timeout=handshake_timeout,
@@ -692,7 +691,7 @@ class Connection:
             "recv": None,
         }
 
-    def _bind_spec_and_transport(self, spec: ConnectionSpec) -> None:
+    def _bind_spec_and_transport(self, spec: ConnectionSpec) -> Transport:
         self._spec = spec
         if self._cur_worker_address is not None:
             self._rank = spec.rank_of(self._cur_worker_address.get_name())
@@ -709,6 +708,7 @@ class Connection:
                 codec=self._wire_codec,
                 logger=self._logger,
             )
+        return self._transport
 
     def _emit_trace(self, event: str, **fields: Any) -> None:
         """Emit a scheduler verification trace event for cluster-bound connections."""
@@ -1357,13 +1357,41 @@ class Connection:
             "on_retry": _self_dispatch_on_retry,
         }
 
-    def abort_local(self, reason: str, *, expected_epoch: Optional[int] = None) -> bool:
-        """Abort a locally stalled init, active transport, or work-queue wait out-of-band.
+    def _snapshot_child_sub_groups_locked(self) -> list[Connection]:
+        """Return deduplicated child broadcast sub-connections while holding ``_lock``."""
+        seen: set[int] = {id(self)}
+        result: list[Connection] = []
+        for sub in (
+            *self._ipc_sub_connections.values(),
+            *(sg for sg, _ in self._diff_dev_broadcast_sub_connections.values()),
+        ):
+            if sub is not None and id(sub) not in seen:
+                seen.add(id(sub))
+                result.append(sub)
+        return result
+
+    def get_child_sub_groups(self) -> list[Connection]:
+        """Return currently cached child broadcast sub-connections."""
+        with self._lock:
+            return self._snapshot_child_sub_groups_locked()
+
+    def abort_local(
+        self,
+        reason: str,
+        *,
+        expected_epoch: Optional[int] = None,
+        _visited: Optional[set[int]] = None,
+    ) -> bool:
+        """Abort a locally stalled init, active transport, work-queue wait, and cached child sub-connections.
 
         When ``expected_epoch`` is provided, only aborts if the connection's
         current ``_initialized_epoch`` still matches it. Returns whether an
         abort was applied.
         """
+        visited = _visited if _visited is not None else set()
+        if id(self) in visited:
+            return False
+        visited.add(id(self))
         with self._lock:
             with self._state_trace_lock:
                 if (
@@ -1374,6 +1402,7 @@ class Connection:
                 self._reset_gen += 1
                 self._aborted_event.set()
                 transport = self._transport
+                child_subs = self._snapshot_child_sub_groups_locked()
                 if self._cur_worker_address is not None:
                     self._emit_trace(
                         "pg_oob_abort",
@@ -1395,6 +1424,8 @@ class Connection:
                 transport.abort(reason=reason)
             except Exception:
                 pass
+        for sub in child_subs:
+            sub.abort_local(reason=reason, _visited=visited)
         return True
 
     def abort_for_dead_peer(
@@ -1413,7 +1444,8 @@ class Connection:
 
         Returns:
             All :class:`Connection` instances aborted (``self`` plus any unique
-            sub-connections) so callers can recover surviving sub-connections.
+            child broadcast sub-connections) so callers can recover surviving
+            sub-connections.
         """
         visited = _visited if _visited is not None else set()
         if id(self) in visited:
@@ -1424,9 +1456,7 @@ class Connection:
             with self._state_trace_lock:
                 spec = self._spec
                 dead_transport = self._transport
-                sub_conns = list(self._ipc_sub_connections.values()) + [
-                    sub for sub, _ in self._diff_dev_broadcast_sub_connections.values()
-                ]
+                sub_conns = self._snapshot_child_sub_groups_locked()
                 with self._queue_lock:
                     queues = (
                         *self._send_work_queues,
@@ -1482,26 +1512,29 @@ class Connection:
         # Phase B (reset_on_failure) owns shutting down and recreating queues.
         for wq in queues:
             wq.mark_retrying()
+        reason = (
+            f"peer {dead_worker_address.get_name()} died"
+            if dead_worker_address is not None
+            else "peer dead"
+        )
         if dead_transport is not None:
-            reason = (
-                f"peer {dead_worker_address.get_name()} died"
-                if dead_worker_address is not None
-                else "peer dead"
-            )
             try:
                 dead_transport.abort(reason=reason)
             except Exception:
                 pass
         aborted: list[Connection] = [self]
-        for sub in sub_conns:
-            if sub is not None and sub is not self:
-                aborted.extend(
-                    sub.abort_for_dead_peer(
-                        dead_worker_address=dead_worker_address,
-                        dead_unique_id=dead_unique_id,
-                        _visited=visited,
-                    )
-                )
+        pending_subs = list(sub_conns)
+        while pending_subs:
+            sub = pending_subs.pop(0)
+            if id(sub) in visited:
+                continue
+            nested_subs = sub.get_child_sub_groups()
+            if sub.abort_local(
+                reason=f"parent group {self._name} {reason}",
+                _visited=visited,
+            ):
+                aborted.append(sub)
+                pending_subs.extend(nested_subs)
         return aborted
 
     def reset_on_failure(
@@ -3696,7 +3729,10 @@ class Connection:
             if self._closed or self._shut_down:
                 raise TransportError(f"Connection {self._name!r} has been shut down.")
         spec = self._get_ready_spec()
-        assert self._sub_connection_factory is not None
+        if self._sub_connection_factory is None:
+            raise TransportError(
+                f"Connection {self._name!r} expected a sub_connection_factory to open sub-connection, got None."
+            )
         src_addr = spec.peers[src_rank].address
         dst_addr = spec.peers[dst_rank].address
         sub_addrs = sorted([src_addr, dst_addr])
@@ -3723,7 +3759,10 @@ class Connection:
             if self._closed or self._shut_down:
                 raise TransportError(f"Connection {self._name!r} has been shut down.")
         spec = self._get_ready_spec()
-        assert self._sub_connection_factory is not None
+        if self._sub_connection_factory is None:
+            raise TransportError(
+                f"Connection {self._name!r} expected a sub_connection_factory to open diff-device broadcast sub-connection, got None."
+            )
         src_addr = spec.peers[src_rank].address
         diff_addrs = [spec.peers[r].address for r in diff_dev_repr_ranks]
         sub_addrs = sorted([src_addr, *diff_addrs])
@@ -3810,7 +3849,10 @@ class Connection:
 
         last_idx = len(broadcast_tensors) - 1
         if self._rank == src_rank:
-            assert hop_conn is not None
+            if hop_conn is None:
+                raise TransportError(
+                    f"Connection {self._name!r} expected ring hop sub-connection for src_rank={src_rank}, got None."
+                )
             accel_sent: list[torch.Tensor] = []
             for idx, tensor in enumerate(broadcast_tensors):
                 dev_kind = _dev(idx)
@@ -3825,7 +3867,10 @@ class Connection:
             if accel_sent:
                 hop_conn._sync_accel_devices(accel_sent)
         elif self._rank == first_receiver:
-            assert hop_conn is not None
+            if hop_conn is None:
+                raise TransportError(
+                    f"Connection {self._name!r} expected ring hop sub-connection for first_receiver={first_receiver}, got None."
+                )
             prev_works: list[AsyncWork] = []
             for idx, tensor in enumerate(broadcast_tensors):
                 dev_kind = _dev(idx)

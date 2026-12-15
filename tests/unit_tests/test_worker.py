@@ -1001,6 +1001,7 @@ class TestCollectiveRaceGuards:
         conn = mock.Mock()
         conn._worker_addresses = [dead_worker_address]
         conn._spec = None  # No spec so guard is bypassed
+        conn.get_child_sub_groups.return_value = []
         worker._rendezvous = mock.Mock()
         worker._rendezvous._name_conn_map = {"cg-peer": conn}
         worker._rendezvous.snapshot_local_connections.return_value = [("cg-peer", conn)]

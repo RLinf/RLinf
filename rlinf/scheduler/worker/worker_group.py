@@ -1110,8 +1110,8 @@ class WorkerGroup(Generic[WorkerClsType]):
 
         with self._lifecycle_lock:
             with self._recovery_state_lock:
-                self._pending_recovery_ranks.difference_update(requested_ranks)
                 still_cancelled = requested_ranks & self._cancelled_recovery_ranks
+                self._pending_recovery_ranks.difference_update(still_cancelled)
             Worker.logger.info(
                 f"Scaling down worker group {self._worker_group_name}; requested ranks: {sorted_requested}, current active ranks: {self._active_ranks()}."
             )
@@ -3202,11 +3202,10 @@ class WorkerGroupFuncResult:
                 return
             if pruned_ranks:
                 # Refresh surviving ranks' world_size once all failed ranks from
-                # this call have been pruned; force=True above avoided trying to
-                # update sibling ranks that failed simultaneously.
+                # this call have been pruned without touching unrelated dead
+                # ranks owned by concurrent RAISE or auto-recovery calls.
                 try:
                     with self._worker_group._lifecycle_lock:
-                        self._worker_group.sync_worker_state(force=True)
                         self._worker_group._refresh_live_workers_state()
                 except (ray.exceptions.RayError, RuntimeError, ValueError) as sync_err:
                     Worker.logger.warning(

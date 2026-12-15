@@ -52,6 +52,7 @@ Flag model-specific preprocessing in a generic worker, env-specific logic in a r
 Expect:
 
 - One responsibility and one stable name per class or function, and one name per concept across code, config, and docs.
+- Minimal, intuitive public APIs: expose only caller-facing choices, keep internal buffer sizes, byte thresholds, and implementation tuning knobs private with sensible defaults, and unify one operation across payload types and sync/async handlers rather than splitting per-format methods.
 - Object-oriented code: a function that acts on a class's state is a method of that class, and one that does not use `self` is a `@staticmethod`. Module-level functions belong in utility modules.
 - Callers that drive a component through its declared interface. If the interface cannot express what a caller needs, the interface is extended.
 - Explicit ownership and lifecycle: one owner per resource, a defined create, start, and stop order, idempotent cleanup, and rollback on partial failure.
@@ -62,6 +63,7 @@ Flag:
 - Module-level mutable state, sprawling module-level globals/tables, or procedural bags of standalone functions outside utility modules (`utils/`) where a cohesive class with methods/`@staticmethod` belongs.
 - Wrapper functions or classes that only forward one call.
 - Parallel vocabularies and unused compatibility shims: two names, classes, config keys, or re-export alias files for one internal concept whose only callers are tests or comments.
+- Public constructors cluttered with internal tuning knobs (`*_bytes`, `*_threshold*`, `max_pending_*`) that require knowing internal mechanics to set, or fragmented per-format method sets (`add_frame_route`/`add_json_route`, `post_frame`/`post_json`) where one intuitive method can handle types automatically.
 - Dynamic machinery where a direct constructor or method works: string dispatch through `getattr`, `setattr` patching, `importlib` tricks, monkey-patches.
 - Mutable process-wide singletons or global monkey-patches on third-party classes where an instance-owned object works.
 - Reaching into private attributes (`obj._driver`, `obj._conn`) or extracting an owner's handle to bypass its interface.
@@ -98,14 +100,14 @@ Expect static YAML copied from the closest current sibling on `main`, overriding
 
 ### Optional dependencies and registration
 
-Simulators, robot SDKs, and model-specific packages are imported inside the function or branch that uses them. Registries fill at module import in each process; out-of-tree code registers through `RLINF_EXT_MODULE`.
+Simulators, robot SDKs, and model-specific packages are imported inside the function or branch that uses them. Lightweight standalone entry points stay importable and usable without heavy optional runtimes (`torch`, `ray`, simulators) unless the called feature needs them. Registries fill at module import in each process; out-of-tree code registers through `RLINF_EXT_MODULE`.
 
 ## Code
 
 - Logging uses `self.log_info`, `self.log_warning`, and `self.log_error` in a `Worker`, and `rlinf.utils.logging.get_logger()` elsewhere. Product code has no `print`.
 - Accelerator code uses `self.torch_platform` (or `Worker.torch_platform`), not `torch.cuda`.
 - Public APIs have type hints, accepted input types, return types, and short Google-style docstrings.
-- Comments are sparse and direct. They state contracts, invariants, ownership, and non-obvious reasons. They do not narrate the code, repeat the signature, hedge with defensive disclaimers, or tell the history of a fix.
+- Comments are sparse and direct. Module docstrings state the module's responsibility, not negative dependency lists or internal mechanics. Comments state contracts, invariants, ownership, and non-obvious reasons; they do not narrate the code, repeat the signature, hedge with defensive disclaimers, or tell the history of a fix.
 - Assertion and exception messages say what was expected and what was found.
 - New files carry `# Copyright <current year> The RLinf Authors.`; moved or renamed files keep their year, and vendored files keep their upstream header.
 - Every added or refactored product file, class, function, method, field, compat alias, and config key has a non-test caller or consumer (unless it is a documented public API or registry entry). No commented-out code, debug output, or copied legacy helpers stay behind.

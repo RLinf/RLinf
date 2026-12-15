@@ -1174,10 +1174,14 @@ class AccelPlane:
                     backend_class = creator_fn(dist_backend_opts, pg_options)
 
             if backend_str == Backend.GLOO:
-                assert isinstance(backend_class, ProcessGroupGloo)
+                assert isinstance(backend_class, ProcessGroupGloo), (
+                    f"Expected ProcessGroupGloo for GLOO backend, got {type(backend_class).__name__}."
+                )
                 backend_class._set_sequence_number_for_group()
             elif backend_str == Backend.NCCL:
-                assert isinstance(backend_class, ProcessGroupNCCL)
+                assert isinstance(backend_class, ProcessGroupNCCL), (
+                    f"Expected ProcessGroupNCCL for NCCL backend, got {type(backend_class).__name__}."
+                )
                 backend_class._set_sequence_number_for_group()
 
             if issubclass(type(backend_class), ProcessGroup):
@@ -1212,8 +1216,12 @@ class AccelPlane:
 
             pg._register_backend(torch.device(device), backend_type, backend_class)
 
-        assert group_name is not None
-        assert group_desc is not None
+        assert group_name is not None, (
+            "Expected non-None group_name when registering stateless process group."
+        )
+        assert group_desc is not None, (
+            "Expected non-None group_desc when registering stateless process group."
+        )
         pg._set_group_name(group_name)
         pg._set_group_desc(group_desc)
 

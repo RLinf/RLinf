@@ -301,15 +301,37 @@ class ElasticProbeWorker(Worker):
         time.sleep(duration_s)
         return (self._rank, os.getpid())
 
-    def broadcast_catch(self, group_name: str, ranks: list[int], payload):
+    def broadcast_catch(
+        self,
+        group_name: str,
+        ranks: list[int],
+        payload,
+        use_accel: bool = False,
+        src_delay_s: float = 0.0,
+    ):
         t0 = time.monotonic()
         try:
+            if self._rank == 0 and src_delay_s > 0:
+                time.sleep(src_delay_s)
+            send_obj = None
+            if self._rank == 0:
+                if use_accel:
+                    send_obj = [
+                        t.to(
+                            f"{self.torch_device_type}:{self.torch_platform.current_device()}"
+                        )
+                        for t in payload
+                    ]
+                else:
+                    send_obj = payload
             out = self.broadcast(
-                object=payload if self._rank == 0 else None,
+                object=send_obj,
                 groups=[(group_name, ranks)],
                 src=(group_name, 0),
                 async_op=False,
             )
+            if use_accel and isinstance(out, list):
+                out = [t.cpu() for t in out]
             return ("returned", time.monotonic() - t0, out)
         except Exception as exc:
             return ("raised", time.monotonic() - t0, type(exc).__name__, str(exc))
@@ -8532,10 +8554,16 @@ class TestSchedulerRuntimeVerification:
         )
         parent_cg._diff_dev_broadcast_sub_connections = {2: (healthy_sub, 0)}
 
-        assert parent_cg.abort_for_dead_peer(w1_addr, None) == [parent_cg]
-        parent_cg._transport.abort.assert_called_once()
+        # 7. abort_for_dead_peer(dead_addr, None) rejects unrelated top-level connections,
+        #    while cascading abort_local to cached child sub-connections when the parent matches.
+        assert healthy_sub.abort_for_dead_peer(w1_addr, None) == []
         assert not healthy_sub._aborted_event.is_set()
         healthy_sub._transport.abort.assert_not_called()
+
+        assert parent_cg.abort_for_dead_peer(w1_addr, None) == [parent_cg, healthy_sub]
+        parent_cg._transport.abort.assert_called_once()
+        assert healthy_sub._aborted_event.is_set()
+        healthy_sub._transport.abort.assert_called_once()
 
         # 8. Concurrent scale_down([1]) vs scale_up(1) with rank 1 in _pending_recovery_ranks
         #    must preserve linearizability and never kill a freshly scaled-up rank 1.
@@ -8632,6 +8660,199 @@ class TestSchedulerRuntimeVerification:
             send_work.wait()
         assert ch_group._direction_failures["send"] is None
         ch_group.abort_local.assert_called_once()
+
+        # 10. Parent death aborts and CAS-unregisters cached child broadcast sub-connections
+        #     even when the dead peer is not directly a member of the child sub-connection.
+        w0 = WorkerAddress("hb_grp", 0)
+        w1 = WorkerAddress("hb_grp", 1)
+        w2 = WorkerAddress("hb_grp", 2)
+
+        def _make_stub_conn(name: str, members: list[WorkerAddress], epoch: int):
+            g = Connection(
+                spec=None,
+                name=name,
+                worker_addresses=list(members),
+                cur_worker_address=w1,
+                logger=mock.Mock(),
+                start_work_queues=False,
+            )
+            g._spec = SimpleNamespace(
+                name=name,
+                peers=[
+                    SimpleNamespace(address=a, unique_id=f"u-{a.rank}") for a in members
+                ],
+            )
+            g._transport = mock.Mock()
+            g._initialized_epoch = epoch
+            return g
+
+        parent_hb = _make_stub_conn("cg-hb_parent", [w0, w1, w2], epoch=0)
+        child_hb = _make_stub_conn("cg-hb_child_12", [w1, w2], epoch=2)
+        parent_hb._ipc_sub_connections[(1, 2)] = child_hb
+        assert parent_hb.abort_for_dead_peer(w0, "u-0") == [parent_hb, child_hb]
+        parent_hb._transport.abort.assert_called_once()
+        child_hb._transport.abort.assert_called_once()
+        assert child_hb._aborted_event.is_set()
+
+        fake_worker = Worker.__new__(Worker)
+        fake_worker._comm_lock = threading.Lock()
+        fake_worker._death_handler_lock = threading.Lock()
+        fake_worker._pending_death_peers = {}
+        fake_worker._handled_dead_unique_ids = {}
+        fake_worker._logger = mock.Mock()
+        fake_worker._stacklevel = 2
+        reset_calls: list[tuple[str, bool]] = []
+        fake_worker._rendezvous = SimpleNamespace(
+            snapshot_local_connections=lambda: [
+                (parent_hb.name, parent_hb),
+                (child_hb.name, child_hb),
+            ],
+            reset_local_connection=lambda name, peer_dead=False: reset_calls.append(
+                (name, peer_dead)
+            ),
+        )
+        fake_conn_mgr = mock.Mock()
+        with mock.patch(
+            "rlinf.scheduler.manager.ConnectionManager.get_proxy",
+            return_value=fake_conn_mgr,
+        ):
+            fake_worker.on_concerned_worker_death(w0, dead_unique_id="u-0")
+        fake_conn_mgr.unregister_connection_if_stale.assert_called_once_with(
+            "cg-hb_parent", w0, "u-0"
+        )
+        fake_conn_mgr.unregister_connection.assert_called_once_with(
+            "cg-hb_child_12", expected_epoch=2
+        )
+        assert reset_calls == [("cg-hb_parent", True), ("cg-hb_child_12", True)]
+
+        # 11. Stale scale_down must not clear _pending_recovery_ranks for a rank
+        #     already reclaimed by a concurrent scale_up.
+        wg_stale = WorkerGroup(Worker, (), {})
+        wg_stale._worker_group_name = "wg_stale_pending"
+        wg_stale._is_owner = True
+        wg_stale._workers = [
+            WorkerGroup.WorkerRank(worker=mock.Mock(), rank=0, unique_id="u0")
+        ]
+        wg_stale._placements_by_rank = {0: SimpleNamespace(rank=0, cluster_node_rank=0)}
+        wg_stale._pending_recovery_ranks = {1}
+        wg_stale._cancelled_recovery_ranks = set()
+        wg_stale.sync_worker_state = lambda force=False: []
+        wg_stale._clear_dead_ranks_auto_recovery = lambda ranks: None
+        with wg_stale._lifecycle_lock:
+            t_stale_sd = threading.Thread(
+                target=lambda: wg_stale.scale_down([1], force=True), daemon=True
+            )
+            t_stale_sd.start()
+            deadline = time.monotonic() + 5.0
+            while (
+                1 not in wg_stale._cancelled_recovery_ranks
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.005)
+            with wg_stale._recovery_state_lock:
+                wg_stale._cancelled_recovery_ranks.discard(1)
+                wg_stale._pending_recovery_ranks.add(1)
+        t_stale_sd.join(timeout=5.0)
+        assert not t_stale_sd.is_alive()
+        assert 1 in wg_stale._pending_recovery_ranks
+
+        # 12. ClusterRendezvous.connect_store TCPStore connect & store.wait abort promptly on
+        #     abort_event instead of hanging for the full rendezvous timeout, while failing fast
+        #     on DistNetworkError.
+        from datetime import timedelta as _timedelta
+
+        import torch.distributed as _dist
+
+        from rlinf.scheduler import ClusterRendezvous, ConnectionSpec, PeerSpec
+
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+        sock.close()
+
+        slice_spec = ConnectionSpec(
+            name="cg_tcp_slice",
+            peers=(
+                PeerSpec(rank=0, name="hb_grp:0", ip="127.0.0.1", address=w0),
+                PeerSpec(rank=1, name="hb_grp:1", ip="127.0.0.1", address=w1),
+            ),
+            master_addr="127.0.0.1",
+            master_port=closed_port,
+        )
+        abort_ev1 = threading.Event()
+        t_abort1 = threading.Timer(0.15, abort_ev1.set)
+        t_abort1.start()
+        t0_tcp = time.monotonic()
+        try:
+            with pytest.raises(TransportError):
+                ClusterRendezvous.connect_store(
+                    spec=slice_spec,
+                    store=None,
+                    master_port=closed_port,
+                    connect_timeout=_timedelta(seconds=30.0),
+                    abort_event=abort_ev1,
+                )
+        finally:
+            t_abort1.cancel()
+        assert time.monotonic() - t0_tcp < 4.0
+
+        # Same check for store.wait(["__rlinf_init_ready__"]) when rank 0 waits on dead rank 1.
+        master_store = _dist.TCPStore(
+            host_name="127.0.0.1",
+            port=0,
+            world_size=2,
+            is_master=True,
+            timeout=_timedelta(seconds=30.0),
+            wait_for_workers=False,
+        )
+        abort_ev2 = threading.Event()
+        t_abort2 = threading.Timer(0.15, abort_ev2.set)
+        t_abort2.start()
+        t0_wait = time.monotonic()
+        try:
+            with pytest.raises(TransportError):
+                ClusterRendezvous.connect_store(
+                    spec=slice_spec,
+                    store=master_store,
+                    master_port=int(master_store.port),
+                    connect_timeout=_timedelta(seconds=30.0),
+                    abort_event=abort_ev2,
+                )
+        finally:
+            t_abort2.cancel()
+            del master_store
+        assert time.monotonic() - t0_wait < 4.0
+
+        # Broken TCPStore socket during store.wait (DistNetworkError) must fail immediately
+        # without spinning in the slice loop.
+        wait_calls = 0
+
+        class _BrokenWaitStore:
+            def add(self, _k, _v):
+                return 1
+
+            def set(self, _k, _v):
+                return None
+
+            def set_timeout(self, _t):
+                return None
+
+            def wait(self, _keys, _timeout):
+                nonlocal wait_calls
+                wait_calls += 1
+                raise _dist.DistNetworkError("Connection was likely closed")
+
+        with pytest.raises(
+            _dist.DistNetworkError, match="Connection was likely closed"
+        ):
+            ClusterRendezvous.connect_store(
+                spec=slice_spec,
+                store=_BrokenWaitStore(),  # type: ignore[arg-type]
+                master_port=closed_port,
+                connect_timeout=_timedelta(seconds=30.0),
+                abort_event=threading.Event(),
+            )
+        assert wait_calls == 1
 
     def test_live_recovery_rollback_prekill_unregister_and_non_owner_policy(
         self, cluster, monkeypatch, tmp_path
@@ -8766,6 +8987,62 @@ class TestSchedulerRuntimeVerification:
         finally:
             wg_bcast3.shutdown()
 
+        # Post-prune refresh must NOT prune unrelated dead ranks from concurrent RAISE
+        # calls or clear auto_recovery on unrelated dead ranks owned by auto-recovery.
+        wg_iso = _DelayedRecoveryProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0, 0]),
+            name=f"prune_iso_{tag}",
+            max_restarts=2,
+            max_func_retries=2,
+            failover=False,
+        )
+        try:
+            iso_pids = wg_iso.get_pid().wait()
+            os.kill(iso_pids[1], signal.SIGKILL)
+            with pytest.raises(WorkerGroupFuncExecutionError):
+                wg_iso.execute_on(1, on_error=ErrorPolicy.RAISE).get_pid().wait()
+            assert wg_iso._active_ranks() == [0, 1, 2]
+
+            # Pruning rank 0 must not prune rank 1.
+            os.kill(iso_pids[0], signal.SIGKILL)
+            wg_iso.execute_on(0, on_error=ErrorPolicy.PRUNE).get_pid().wait()
+            assert wg_iso._active_ranks() == [1, 2]
+        finally:
+            wg_iso.shutdown()
+
+        # When rank 1 is dead with auto_recovery=True (not yet recovered),
+        # pruning rank 0 via ErrorPolicy.PRUNE must neither prune rank 1 nor clear its auto_recovery.
+        wg_iso_ar = _DelayedRecoveryProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0, 0]),
+            name=f"prune_iso_ar_{tag}",
+            max_restarts=2,
+            max_func_retries=2,
+            failover=False,
+        )
+        try:
+            ar_pids = wg_iso_ar.get_pid().wait()
+            wm_proxy = WorkerManager.get_proxy()
+            r1_addr = WorkerAddress(f"prune_iso_ar_{tag}", 1)
+            os.kill(ar_pids[1], signal.SIGKILL)
+            deadline = time.monotonic() + 10.0
+            r1_info = None
+            while time.monotonic() < deadline:
+                r1_info = wm_proxy.get_worker_info(r1_addr)
+                if r1_info is not None and not r1_info.alive:
+                    break
+                time.sleep(0.05)
+            assert r1_info is not None and not r1_info.alive and r1_info.auto_recovery
+
+            os.kill(ar_pids[0], signal.SIGKILL)
+            wg_iso_ar.execute_on(0, on_error=ErrorPolicy.PRUNE).get_pid().wait()
+            assert wg_iso_ar._active_ranks() == [1, 2]
+            r1_after = wm_proxy.get_worker_info(r1_addr)
+            assert r1_after is not None and r1_after.auto_recovery is True
+        finally:
+            wg_iso_ar.shutdown()
+
         # Concurrent _dispatch between scale_down entry and _workers removal must still be cancelled before actor kill.
         wg_sd_race = ElasticProbeWorker.create_group().launch(
             cluster=cluster,
@@ -8844,6 +9121,86 @@ class TestSchedulerRuntimeVerification:
         assert shutdown_recs[0]["pending_recovery_ranks"] == [7]
         violations = validate_scheduler_trace(leak_records, raise_on_error=False)
         assert any(v.invariant == "AR-4" for v in violations)
+
+    def test_live_gpu_hybrid_broadcast_dead_peer_abort_and_rebuild(
+        self, cluster, monkeypatch, tmp_path
+    ):
+        """Hybrid GPU (or 3-rank CPU fan-out) broadcast fails fast on surviving child sub-groups and rebuilds cleanly."""
+        import uuid
+
+        from rlinf.scheduler import ErrorPolicy, WorkerGroupFuncExecutionError
+
+        tag = uuid.uuid4().hex[:8]
+        trace_path = str(tmp_path / f"hb_bcast_trace_{tag}.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        has_2_accel = (
+            Worker.torch_platform is not None
+            and Worker.torch_platform.is_available()
+            and cluster.num_accelerators >= 2
+        )
+        hb_strategy = (
+            FlexiblePlacementStrategy([[0], [1], [1]])
+            if has_2_accel
+            else NodePlacementStrategy([0, 0, 0])
+        )
+        hb_replace_strategy = (
+            FlexiblePlacementStrategy([[0]])
+            if has_2_accel
+            else NodePlacementStrategy([0])
+        )
+        wg_hb = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=hb_strategy,
+            name=f"hb_bcast_{tag}",
+            failover=False,
+        )
+        try:
+            warm = wg_hb.broadcast_catch(
+                f"hb_bcast_{tag}",
+                [0, 1, 2],
+                [torch.tensor([3.0])],
+                use_accel=has_2_accel,
+            ).wait()
+            assert [r[0] for r in warm] == ["returned", "returned", "returned"]
+            assert [float(r[2][0].item()) for r in warm] == [3.0, 3.0, 3.0]
+
+            rank0_pid = wg_hb.execute_on(0).get_pid().wait()[0]
+            bcast_handle = wg_hb.on_error(ErrorPolicy.RAISE).broadcast_catch(
+                f"hb_bcast_{tag}",
+                [0, 1, 2],
+                [torch.tensor([4.0])],
+                use_accel=has_2_accel,
+                src_delay_s=2.0,
+            )
+            time.sleep(0.35)
+            os.kill(rank0_pid, signal.SIGKILL)
+            t_kill = time.monotonic()
+            with pytest.raises(WorkerGroupFuncExecutionError):
+                bcast_handle.wait()
+            assert time.monotonic() - t_kill < 6.0
+
+            deadline = time.monotonic() + 10.0
+            pruned_hb: list[int] = []
+            while time.monotonic() < deadline:
+                pruned_hb = wg_hb.sync_worker_state(force=True)
+                if pruned_hb:
+                    break
+                time.sleep(0.1)
+            assert pruned_hb == [0]
+            assert wg_hb.scale_up(hb_replace_strategy) == [0]
+
+            rebuilt = wg_hb.broadcast_catch(
+                f"hb_bcast_{tag}",
+                [0, 1, 2],
+                [torch.tensor([5.0])],
+                use_accel=has_2_accel,
+            ).wait()
+            assert [r[0] for r in rebuilt] == ["returned", "returned", "returned"]
+            assert [float(r[2][0].item()) for r in rebuilt] == [5.0, 5.0, 5.0]
+        finally:
+            wg_hb.shutdown()
+        validate_scheduler_trace(load_scheduler_trace(trace_path))
 
 
 if __name__ == "__main__":

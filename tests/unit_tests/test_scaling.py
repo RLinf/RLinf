@@ -2963,6 +2963,7 @@ class TestConnectionRaceGuardsDuringScaling:
         conn = mock.Mock()
         conn._worker_addresses = [dead_addr]
         conn._spec = None
+        conn.get_child_sub_groups.return_value = []
         worker._rendezvous = mock.Mock()
         worker._rendezvous._name_conn_map = {"cg-peer": conn}
         worker._rendezvous.snapshot_local_connections.return_value = [("cg-peer", conn)]
@@ -5441,6 +5442,7 @@ class TestDynamicNodeJoinDiscovery:
         dead_addr = WorkerAddress("peer", 1)
         fake_conn = mock.MagicMock()
         fake_conn._worker_addresses = [WorkerAddress("self", 0), dead_addr]
+        fake_conn.get_child_sub_groups.return_value = []
         fake_conn._spec = mock.MagicMock(
             peers=[mock.MagicMock(address=dead_addr, unique_id="dead-uid")]
         )
@@ -5880,14 +5882,24 @@ class TestDynamicNodeJoinDiscovery:
         finally:
             conn_ab.close(peer_dead=True)
 
-        # 2. N=3 broadcast [A, B, C]: when B dies, healthy surviving sub-connection
-        #    conn(A, C) does not contain B and must remain untouched and usable.
+        # 2. N=3 broadcast [A, B, C]: when B dies, the parent's cached broadcast
+        #    child sub-connection (bcast-sub-*) cascades abort + CAS-unregister +
+        #    local reset so surviving peers cannot hang or desync on rebuild, while
+        #    an independent healthy connection conn(A, C) stays untouched and usable.
         spec_abc = ConnectionSpec(
             "cg-w:0-w:1-w:2",
             (
                 PeerSpec(0, a.get_name(), "127.0.0.1", unique_id="ua", address=a),
                 PeerSpec(1, b.get_name(), "127.0.0.1", unique_id="ub", address=b),
                 PeerSpec(2, c.get_name(), "127.0.0.1", unique_id="uc", address=c),
+            ),
+            "127.0.0.1",
+        )
+        spec_bcast_ac = ConnectionSpec(
+            "bcast-sub-cg-w:0-w:1-w:2-0-2",
+            (
+                PeerSpec(0, a.get_name(), "127.0.0.1", unique_id="ua", address=a),
+                PeerSpec(1, c.get_name(), "127.0.0.1", unique_id="uc", address=c),
             ),
             "127.0.0.1",
         )
@@ -5907,6 +5919,14 @@ class TestDynamicNodeJoinDiscovery:
             cur_worker_address=a,
             start_work_queues=True,
         )
+        bcast_sub_ac = Connection(
+            spec=spec_bcast_ac,
+            rank=0,
+            name="bcast-sub-cg-w:0-w:1-w:2-0-2",
+            worker_addresses=[a, c],
+            cur_worker_address=a,
+            start_work_queues=False,
+        )
         conn_ac = Connection(
             spec=spec_ac,
             rank=0,
@@ -5915,15 +5935,22 @@ class TestDynamicNodeJoinDiscovery:
             cur_worker_address=a,
             start_work_queues=True,
         )
-        conn_abc._ipc_sub_connections[(0, 2)] = conn_ac
+        conn_abc._ipc_sub_connections[(0, 2)] = bcast_sub_ac
 
         cm = ConnectionManager()
         cm.register_connection(spec_abc)
+        registered_bcast = cm.register_connection(spec_bcast_ac)
+        assert registered_bcast is not None
+        bcast_sub_ac._initialized_epoch = registered_bcast.epoch
         cm.register_connection(spec_ac)
 
         rdv = object.__new__(ClusterRendezvous)
         rdv._map_lock = threading.RLock()
-        rdv._name_conn_map = {conn_abc.name: conn_abc, conn_ac.name: conn_ac}
+        rdv._name_conn_map = {
+            conn_abc.name: conn_abc,
+            bcast_sub_ac.name: bcast_sub_ac,
+            conn_ac.name: conn_ac,
+        }
 
         worker = Worker.__new__(Worker)
         worker._comm_lock = _TrackedRLock()
@@ -5940,8 +5967,11 @@ class TestDynamicNodeJoinDiscovery:
             ):
                 worker.on_concerned_worker_death(b, dead_unique_id="ub")
 
-            # Dead-peer connection unregistered; healthy surviving sub-connection stays untouched at epoch 1!
+            # Dead-peer parent and its cached broadcast sub-connection are
+            # unregistered and reset; independent healthy connection stays intact.
             assert cm.get_connection(conn_abc.name) is None
+            assert cm.get_connection(bcast_sub_ac.name) is None
+            assert bcast_sub_ac._initialized_epoch is None
             stored_ac = cm.get_connection(conn_ac.name)
             assert stored_ac is not None and stored_ac.epoch == 1
             assert not conn_ac._aborted_event.is_set()
@@ -5950,6 +5980,7 @@ class TestDynamicNodeJoinDiscovery:
             assert probe.wait() == "still-alive"
         finally:
             conn_abc.close(peer_dead=True)
+            bcast_sub_ac.close(peer_dead=True)
             conn_ac.close(peer_dead=True)
 
     def test_enqueue_on_shutting_down_queue_raises_transport_error(self):

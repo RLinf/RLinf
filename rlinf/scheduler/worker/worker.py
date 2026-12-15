@@ -2217,7 +2217,7 @@ class Worker(metaclass=WorkerMeta):
             filters.append(("RAY_NAMESPACE", "=", Cluster.NAMESPACE))
         try:
             with without_http_proxies():
-                actors = ray.util.state.list_actors(filters=filters)
+                actors = ray.util.state.list_actors(filters=filters, limit=10000)
 
             return len(actors) > 0
         except Exception:
@@ -3125,7 +3125,12 @@ class Worker(metaclass=WorkerMeta):
                                     aborted_name, dead_worker_address, dead_unique_id
                                 )
                             else:
-                                conn_manager.advance_connection_epoch(aborted_name)
+                                with conn._lock:
+                                    sub_epoch = conn._initialized_epoch
+                                if sub_epoch is not None:
+                                    conn_manager.unregister_connection(
+                                        aborted_name, expected_epoch=sub_epoch
+                                    )
                         for aborted_name in unique_aborted:
                             self._rendezvous.reset_local_connection(
                                 aborted_name, peer_dead=True
@@ -3156,14 +3161,38 @@ class Worker(metaclass=WorkerMeta):
                 related_conn_names.append(conn_name)
 
         related_set = set(related_conn_names)
-        surviving_aborted_names = list(
-            dict.fromkeys(
-                name
-                for name in aborted_conn_names
-                if name not in related_set and name in local_conns
-            )
-        )
-        if not related_conn_names and not surviving_aborted_names:
+        # Collect active child broadcast sub-connections of matched parents
+        # BEFORE resetting parents (parent reset clears its sub-connection caches).
+        child_sub_conn_epochs: dict[str, Optional[int]] = {}
+        pending_parents = [
+            local_conns[name] for name in related_conn_names if name in local_conns
+        ]
+        while pending_parents:
+            parent_conn = pending_parents.pop()
+            for sub_conn in parent_conn.get_child_sub_groups():
+                sub_name = sub_conn.name
+                if (
+                    sub_name in related_set
+                    or sub_name in child_sub_conn_epochs
+                    or sub_name not in local_conns
+                ):
+                    continue
+                with sub_conn._lock:
+                    sub_epoch = sub_conn._initialized_epoch
+                child_sub_conn_epochs[sub_name] = sub_epoch
+                pending_parents.append(sub_conn)
+        for name in aborted_conn_names:
+            if (
+                name not in related_set
+                and name not in child_sub_conn_epochs
+                and name in local_conns
+            ):
+                sub_conn = local_conns[name]
+                with sub_conn._lock:
+                    sub_epoch = sub_conn._initialized_epoch
+                child_sub_conn_epochs[name] = sub_epoch
+
+        if not related_conn_names and not child_sub_conn_epochs:
             return {
                 "dead_worker_address": dead_worker_address.get_name(),
                 "removed_groups": [],
@@ -3173,10 +3202,9 @@ class Worker(metaclass=WorkerMeta):
             f"Worker {dead_worker_address.get_name()} died, resetting related connections: {related_conn_names}"
         )
 
-        # Unregister stale connections and advance surviving sub-connection
-        # epochs BEFORE resetting local state so requeued work (including work
-        # replayed by recursive sub-connection resets) never races ahead on the
-        # old epoch.
+        # Unregister stale connections and CAS-unregister surviving child
+        # sub-connections BEFORE resetting local state so surviving peers close
+        # sockets together and non-masters wait for re-registration on the next epoch.
         from ..manager import ConnectionManager
 
         conn_manager = ConnectionManager.get_proxy()
@@ -3187,12 +3215,13 @@ class Worker(metaclass=WorkerMeta):
                 )
             else:
                 conn_manager.unregister_connection(conn_name)
-        for sub_name in surviving_aborted_names:
-            conn_manager.advance_connection_epoch(sub_name)
+        for sub_name, sub_epoch in child_sub_conn_epochs.items():
+            if sub_epoch is not None:
+                conn_manager.unregister_connection(sub_name, expected_epoch=sub_epoch)
 
         for conn_name in related_conn_names:
             self._rendezvous.reset_local_connection(conn_name, peer_dead=True)
-        for sub_name in surviving_aborted_names:
+        for sub_name in child_sub_conn_epochs:
             self._rendezvous.reset_local_connection(sub_name, peer_dead=True)
 
         # Recorded after reset completes so a mid-reset exception still allows a retry.

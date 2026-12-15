@@ -470,7 +470,11 @@ class ClusterRendezvous:
                     on_stale_reset,
                     abort_event=abort_event,
                 )
-            assert master_port is not None
+            if master_port is None:
+                raise TransportError(
+                    f"Expected resolved master port for connection {spec.name} at epoch "
+                    f"{barrier_epoch}, got None."
+                )
             self._logger.debug(
                 f"Initializing transport for connection {spec.name}, "
                 f"master address {spec.master_addr}, master port {master_port}, "
@@ -484,8 +488,11 @@ class ClusterRendezvous:
                 )
             raise
 
-    @staticmethod
+    RENDEZVOUS_STORE_SLICE_TIMEOUT_S: float = 0.5
+
+    @classmethod
     def connect_store(
+        cls,
         spec: ConnectionSpec,
         store: Optional[dist.Store],
         master_port: int,
@@ -498,31 +505,68 @@ class ClusterRendezvous:
             raise TransportError(
                 f"Connection {spec.name} aborted before TCPStore connect."
             )
+        timeout_s = max(connect_timeout.total_seconds(), 0.1)
         if store is None:
-            store = dist.TCPStore(
-                host_name=spec.master_addr,
-                port=master_port,
-                world_size=spec.world_size,
-                is_master=False,
-                timeout=connect_timeout,
-                wait_for_workers=False,
-            )
+            connect_deadline = time.monotonic() + timeout_s
+            while True:
+                if abort_event is not None and abort_event.is_set():
+                    raise TransportError(
+                        f"Connection {spec.name} aborted before TCPStore connect."
+                    )
+                remaining = connect_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TransportError(
+                        f"Timed out connecting TCPStore for connection "
+                        f"{spec.name} ({spec.master_addr}:{master_port})."
+                    )
+                slice_timeout = timedelta(
+                    seconds=min(cls.RENDEZVOUS_STORE_SLICE_TIMEOUT_S, remaining)
+                )
+                try:
+                    store = dist.TCPStore(
+                        host_name=spec.master_addr,
+                        port=master_port,
+                        world_size=spec.world_size,
+                        is_master=False,
+                        timeout=slice_timeout,
+                        wait_for_workers=False,
+                    )
+                    break
+                except Exception:
+                    if abort_event is not None and abort_event.is_set():
+                        raise TransportError(
+                            f"Connection {spec.name} aborted during TCPStore connect."
+                        )
+                    if time.monotonic() >= connect_deadline:
+                        raise
+            store.set_timeout(connect_timeout)
+
         if store.add("__rlinf_init_workers__", 1) == spec.world_size:
             store.set("__rlinf_init_ready__", "1")
-        deadline = time.monotonic() + max(connect_timeout.total_seconds(), 0.1)
+        wait_deadline = time.monotonic() + timeout_s
         while True:
             if abort_event is not None and abort_event.is_set():
                 raise TransportError(
                     f"Connection {spec.name} aborted while waiting for TCPStore barrier."
                 )
-            if store.check(["__rlinf_init_ready__"]):
-                return store
-            remaining = deadline - time.monotonic()
+            remaining = wait_deadline - time.monotonic()
             if remaining <= 0:
                 raise TransportError(
                     f"Connection {spec.name} timed out waiting for TCPStore init barrier."
                 )
-            time.sleep(min(0.02, remaining))
+            slice_timeout = timedelta(
+                seconds=min(cls.RENDEZVOUS_STORE_SLICE_TIMEOUT_S, remaining)
+            )
+            try:
+                store.wait(["__rlinf_init_ready__"], slice_timeout)
+                return store
+            except dist.DistStoreError:
+                if abort_event is not None and abort_event.is_set():
+                    raise TransportError(
+                        f"Connection {spec.name} aborted while waiting for TCPStore barrier."
+                    )
+                if time.monotonic() >= wait_deadline:
+                    raise
 
     def reset_master_port(
         self,

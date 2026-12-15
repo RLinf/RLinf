@@ -70,96 +70,6 @@ TransportMode = Literal["auto", "connection", "ws-stream", "http-frame", "http-j
 _AdaptedRouteHandler = Callable[[Any, dict[str, str]], Awaitable[Any]]
 
 
-def _has_torch() -> bool:
-    """Return ``True`` when PyTorch is importable in this process."""
-    return _torch is not None
-
-
-def _import_connection_runtime() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
-    """Lazily import PyTorch-backed connection primitives for 2-rank upgrade."""
-    if _torch is None:
-        raise ImportError(
-            "PyTorch is required for transport='connection'; install 'torch' or "
-            "use transport='auto', 'ws-stream', 'http-frame', or 'http-json'."
-        )
-    import torch.distributed as dist
-
-    from ..hardware import AcceleratorType
-    from ..transport.accel_plane import AccelPlane
-    from ..transport.cpu_plane import SocketStreamIO
-    from .connection import Connection
-    from .spec import ConnectionSpec, PeerSpec
-
-    return (
-        dist,
-        AcceleratorType,
-        AccelPlane,
-        SocketStreamIO,
-        Connection,
-        ConnectionSpec,
-        PeerSpec,
-    )
-
-
-def _adapt_route_handler(
-    method: str,
-    handler: Callable[..., Any],
-) -> _AdaptedRouteHandler:
-    """Wrap a sync or async route handler into ``async (payload, params) -> Any``."""
-    if not callable(handler):
-        raise TypeError(f"Expected a callable route handler, got {handler!r}.")
-    sig = inspect.signature(handler)
-    pos_params = [
-        p
-        for p in sig.parameters.values()
-        if p.kind
-        in (
-            inspect.Parameter.POSITIONAL_ONLY,
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        )
-    ]
-    has_varargs = any(
-        p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()
-    )
-    required_pos = sum(1 for p in pos_params if p.default is inspect.Parameter.empty)
-
-    if method == "POST":
-        if not pos_params and not has_varargs:
-            call_mode = "none"
-        elif required_pos >= 2 or (
-            len(pos_params) >= 2 and pos_params[1].name == "params"
-        ):
-            call_mode = "payload_and_params"
-        else:
-            call_mode = "payload"
-    else:
-        if not pos_params and not has_varargs:
-            call_mode = "none"
-        elif (
-            required_pos >= 1
-            or (len(pos_params) >= 1 and pos_params[0].name == "params")
-            or has_varargs
-        ):
-            call_mode = "params"
-        else:
-            call_mode = "none"
-
-    async def _invoke(payload: Any, params: dict[str, str]) -> Any:
-        if call_mode == "none":
-            result = handler()
-        elif call_mode == "payload":
-            result = handler(payload)
-        elif call_mode == "payload_and_params":
-            result = handler(payload, params)
-        else:
-            result = handler(params)
-        if inspect.isawaitable(result):
-            return await result
-        return result
-
-    return _invoke
-
-
 class RPCError(RuntimeError):
     """Transport-agnostic application RPC error with an HTTP-style status code."""
 
@@ -263,6 +173,98 @@ class HTTPServer:
 
     _server_counter: ClassVar[itertools.count] = itertools.count(1)
     _tcpstore_supports_use_libuv: ClassVar[bool] = True
+
+    @staticmethod
+    def _has_torch() -> bool:
+        """Return ``True`` when PyTorch is importable in this process."""
+        return _torch is not None
+
+    @staticmethod
+    def _import_connection_runtime() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
+        """Lazily import PyTorch-backed connection primitives for 2-rank upgrade."""
+        if _torch is None:
+            raise ImportError(
+                "PyTorch is required for transport='connection'; install 'torch' or "
+                "use transport='auto', 'ws-stream', 'http-frame', or 'http-json'."
+            )
+        import torch.distributed as dist
+
+        from ..hardware import AcceleratorType
+        from ..transport.accel_plane import AccelPlane
+        from ..transport.cpu_plane import SocketStreamIO
+        from .connection import Connection
+        from .spec import ConnectionSpec, PeerSpec
+
+        return (
+            dist,
+            AcceleratorType,
+            AccelPlane,
+            SocketStreamIO,
+            Connection,
+            ConnectionSpec,
+            PeerSpec,
+        )
+
+    @staticmethod
+    def _adapt_route_handler(
+        method: str,
+        handler: Callable[..., Any],
+    ) -> _AdaptedRouteHandler:
+        """Wrap a sync or async route handler into ``async (payload, params) -> Any``."""
+        if not callable(handler):
+            raise TypeError(f"Expected a callable route handler, got {handler!r}.")
+        sig = inspect.signature(handler)
+        pos_params = [
+            p
+            for p in sig.parameters.values()
+            if p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+        ]
+        has_varargs = any(
+            p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()
+        )
+        required_pos = sum(
+            1 for p in pos_params if p.default is inspect.Parameter.empty
+        )
+
+        if method == "POST":
+            if not pos_params and not has_varargs:
+                call_mode = "none"
+            elif required_pos >= 2 or (
+                len(pos_params) >= 2 and pos_params[1].name == "params"
+            ):
+                call_mode = "payload_and_params"
+            else:
+                call_mode = "payload"
+        else:
+            if not pos_params and not has_varargs:
+                call_mode = "none"
+            elif (
+                required_pos >= 1
+                or (len(pos_params) >= 1 and pos_params[0].name == "params")
+                or has_varargs
+            ):
+                call_mode = "params"
+            else:
+                call_mode = "none"
+
+        async def _invoke(payload: Any, params: dict[str, str]) -> Any:
+            if call_mode == "none":
+                result = handler()
+            elif call_mode == "payload":
+                result = handler(payload)
+            elif call_mode == "payload_and_params":
+                result = handler(payload, params)
+            else:
+                result = handler(params)
+            if inspect.isawaitable(result):
+                return await result
+            return result
+
+        return _invoke
 
     @classmethod
     def _create_tcp_store(
@@ -394,8 +396,10 @@ class HTTPServer:
                         desc["shape"], dtype.itemsize, len(raw)
                     )
                     if not raw:
-                        assert _torch is not None
-                        return _torch.empty(shape, dtype=dtype)
+                        torch_mod = BinaryFrameCodec._require_torch(
+                            "decode torch.Tensor payload"
+                        )
+                        return torch_mod.empty(shape, dtype=dtype)
                     buf = bytearray(raw)
                     return BinaryFrameCodec.tensor_from_buffer(
                         buf, dtype=dtype, shape=shape, offset=0, nbytes=len(buf)
@@ -411,10 +415,12 @@ class HTTPServer:
                     shape = BinaryFrameCodec._validate_shape_and_nbytes(
                         desc["shape"], dtype.itemsize, len(raw)
                     )
-                    assert _np is not None
+                    np_mod = BinaryFrameCodec._require_numpy(
+                        "decode numpy.ndarray payload"
+                    )
                     if not raw:
-                        return _np.empty(shape, dtype=dtype)
-                    return _np.frombuffer(bytearray(raw), dtype=dtype).reshape(shape)
+                        return np_mod.empty(shape, dtype=dtype)
+                    return np_mod.frombuffer(bytearray(raw), dtype=dtype).reshape(shape)
                 if cls.TUPLE_TAG in obj and isinstance(obj[cls.TUPLE_TAG], list):
                     return tuple(
                         cls._from_json_compatible(v) for v in obj[cls.TUPLE_TAG]
@@ -444,7 +450,8 @@ class HTTPServer:
                 2-rank accelerator transfers. Requires PyTorch when specified.
             timeout_s: Timeout in seconds for upgraded 2-rank connection I/O.
         """
-        if device is not None and not _has_torch():
+        torch_mod = _torch
+        if device is not None and torch_mod is None:
             raise ImportError(
                 "Setting 'device' on HTTPServer requires PyTorch ('torch')."
             )
@@ -457,10 +464,9 @@ class HTTPServer:
         self._direct_threshold_bytes = self._DEFAULT_DIRECT_THRESHOLD_BYTES
         self._explicit_device: Any = None
         self._local_device: Any = None
-        if _has_torch():
-            assert _torch is not None
+        if torch_mod is not None:
             self._explicit_device = (
-                _torch.device(device) if device is not None else None
+                torch_mod.device(device) if device is not None else None
             )
             if self._explicit_device is not None:
                 self._local_device = self._explicit_device
@@ -510,7 +516,7 @@ class HTTPServer:
 
     def _get_host_id(self) -> str:
         if self._host_id is None:
-            if _has_torch():
+            if self._has_torch():
                 from ..transport.cpu_plane import SocketStreamIO
 
                 self._host_id = SocketStreamIO.get_host_id()
@@ -624,7 +630,7 @@ class HTTPServer:
         return self._codec.register_dataclass(cls, name=name)
 
     def _resolve_local_device(self) -> Any:
-        if not _has_torch():
+        if not self._has_torch():
             return None
         if self._explicit_device is not None:
             return self._explicit_device
@@ -649,7 +655,7 @@ class HTTPServer:
             _Connection,
             _ConnectionSpec,
             PeerSpec,
-        ) = _import_connection_runtime()
+        ) = self._import_connection_runtime()
         accel_type, _ = AccelPlane.detect_host_ccl()
         if accel_type != AcceleratorType.NO_ACCEL:
             AccelPlane.apply_default_ccl_env()
@@ -681,7 +687,7 @@ class HTTPServer:
         parsed = urlsplit(f"//{request.host}")
         if parsed.hostname:
             return parsed.hostname
-        if _has_torch():
+        if self._has_torch():
             from ..transport.cpu_plane import SocketStreamIO
 
             return SocketStreamIO.resolve_local_ip("127.0.0.1")
@@ -691,7 +697,7 @@ class HTTPServer:
         """Return server transport capability metadata for discovery and diagnostics."""
         protocols = (
             ["connection", "ws-stream", "http-frame", "http-json"]
-            if _has_torch()
+            if self._has_torch()
             else ["ws-stream", "http-frame", "http-json"]
         )
         return {
@@ -722,7 +728,7 @@ class HTTPServer:
             return web.json_response(self.transport_capabilities())
 
         async def _handshake(request: web.Request) -> web.Response:
-            if not _has_torch():
+            if not self._has_torch():
                 return web.json_response(
                     {
                         "error": (
@@ -773,7 +779,7 @@ class HTTPServer:
                 _Connection,
                 ConnectionSpec,
                 PeerSpec,
-            ) = _import_connection_runtime()
+            ) = self._import_connection_runtime()
             client_peer = PeerSpec.from_wire_dict({**raw_client_peer, "rank": 1})
             if client_peer.ip in ("127.0.0.1", "::1", "0.0.0.0", "") and (
                 request.remote and request.remote not in ("127.0.0.1", "::1")
@@ -992,7 +998,7 @@ class HTTPServer:
             ConnectionCls,
             _ConnectionSpec,
             _PeerSpec,
-        ) = _import_connection_runtime()
+        ) = self._import_connection_runtime()
         conn_box: list[Any | None] = [None]
         peer_dead = False
         opened_traced = False
@@ -1183,7 +1189,7 @@ class HTTPServer:
     ) -> Callable[..., Any]:
         """Register a unified route served over Connection, WS, RLF1 HTTP, and JSON."""
         verb = method.upper()
-        adapted = _adapt_route_handler(verb, handler)
+        adapted = self._adapt_route_handler(verb, handler)
         self._routes[(verb, path)] = adapted
 
         async def _http_handler(request: web.Request) -> web.StreamResponse:
@@ -1839,12 +1845,13 @@ class HTTPClient:
                 f"Unsupported transport mode {transport!r}; expected one of "
                 "'auto', 'connection', 'ws-stream', 'http-frame', 'http-json'."
             )
-        if transport == "connection" and not _has_torch():
+        torch_mod = _torch
+        if transport == "connection" and torch_mod is None:
             raise ImportError(
                 "transport='connection' requires PyTorch ('torch'); use "
                 "transport='auto', 'ws-stream', 'http-frame', or 'http-json'."
             )
-        if device is not None and not _has_torch():
+        if device is not None and torch_mod is None:
             raise ImportError(
                 "Setting 'device' on HTTPClient requires PyTorch ('torch')."
             )
@@ -1861,10 +1868,9 @@ class HTTPClient:
         self._direct_threshold_bytes = self._DEFAULT_DIRECT_THRESHOLD_BYTES
         self._explicit_device: Any = None
         self._local_device: Any = None
-        if _has_torch():
-            assert _torch is not None
+        if torch_mod is not None:
             self._explicit_device = (
-                _torch.device(device) if device is not None else None
+                torch_mod.device(device) if device is not None else None
             )
             if self._explicit_device is not None:
                 self._local_device = self._explicit_device
@@ -1925,7 +1931,9 @@ class HTTPClient:
         """Return a synchronous :class:`SyncHTTPClient` sharing this client."""
         return SyncHTTPClient._from_async(self)
 
-    def _ensure_locks(self) -> None:
+    def _ensure_locks(
+        self,
+    ) -> tuple[asyncio.Lock, asyncio.Lock, asyncio.Lock]:
         with contextlib.suppress(RuntimeError):
             self._loop = asyncio.get_running_loop()
         if self._conn_lock is None:
@@ -1934,6 +1942,7 @@ class HTTPClient:
             self._ws_lock = asyncio.Lock()
         if self._negotiate_lock is None:
             self._negotiate_lock = asyncio.Lock()
+        return self._negotiate_lock, self._conn_lock, self._ws_lock
 
     async def _ensure_session(self) -> aiohttp.ClientSession:
         if self._closed:
@@ -1978,7 +1987,7 @@ class HTTPClient:
         return SocketStreamIO.resolve_local_ip("::1" if host == "::1" else "127.0.0.1")
 
     def _resolve_local_device(self) -> Any:
-        if not _has_torch():
+        if not HTTPServer._has_torch():
             return None
         if self._explicit_device is not None:
             return self._explicit_device
@@ -2003,7 +2012,7 @@ class HTTPClient:
             _Connection,
             _ConnectionSpec,
             PeerSpec,
-        ) = _import_connection_runtime()
+        ) = HTTPServer._import_connection_runtime()
         accel_type, _ = AccelPlane.detect_host_ccl()
         if accel_type != AcceleratorType.NO_ACCEL:
             AccelPlane.apply_default_ccl_env()
@@ -2041,7 +2050,7 @@ class HTTPClient:
             ConnectionCls,
             ConnectionSpec,
             _PeerSpec,
-        ) = _import_connection_runtime()
+        ) = HTTPServer._import_connection_runtime()
         session = await self._ensure_session()
         effective_device = self._resolve_local_device()
         client_peer = await asyncio.to_thread(
@@ -2206,19 +2215,16 @@ class HTTPClient:
     async def _ensure_transport(self) -> str:
         if self._closed:
             raise RuntimeError("HTTPClient has been closed.")
-        self._ensure_locks()
-        assert self._negotiate_lock is not None
-        assert self._conn_lock is not None
-        assert self._ws_lock is not None
+        negotiate_lock, conn_lock, ws_lock = self._ensure_locks()
         if self._negotiated_transport is not None:
             if self._negotiated_transport == "connection" and self._conn is None:
-                async with self._conn_lock:
+                async with conn_lock:
                     if self._closed:
                         raise RuntimeError("HTTPClient has been closed.")
                     if self._conn is None:
                         await self._open_connection()
             elif self._negotiated_transport == "ws-stream" and self._ws_stream is None:
-                async with self._ws_lock:
+                async with ws_lock:
                     if self._closed:
                         raise RuntimeError("HTTPClient has been closed.")
                     if self._ws_stream is None:
@@ -2226,7 +2232,7 @@ class HTTPClient:
             elif (
                 self._negotiated_transport == "http-json" and self._json_tagged is None
             ):
-                async with self._negotiate_lock:
+                async with negotiate_lock:
                     if self._closed:
                         raise RuntimeError("HTTPClient has been closed.")
                     if self._json_tagged is None:
@@ -2244,14 +2250,14 @@ class HTTPClient:
                         )
             return self._negotiated_transport
 
-        async with self._negotiate_lock:
+        async with negotiate_lock:
             if self._closed:
                 raise RuntimeError("HTTPClient has been closed.")
             if self._negotiated_transport is not None:
                 return self._negotiated_transport
-            if _has_torch():
+            if HTTPServer._has_torch():
                 try:
-                    async with self._conn_lock:
+                    async with conn_lock:
                         await self._open_connection()
                     self._negotiated_transport = "connection"
                     return "connection"
@@ -2259,7 +2265,7 @@ class HTTPClient:
                     if self._closed:
                         raise
             try:
-                async with self._ws_lock:
+                async with ws_lock:
                     await self._open_ws_stream()
                 self._negotiated_transport = "ws-stream"
                 return "ws-stream"
@@ -2346,6 +2352,7 @@ class HTTPClient:
         mode = await self._ensure_transport()
 
         if mode in ("connection", "ws-stream"):
+            _, conn_lock, ws_lock = self._ensure_locks()
             envelope: dict[str, Any] = {"method": verb, "path": path}
             if verb == "POST":
                 envelope["payload"] = data
@@ -2353,14 +2360,12 @@ class HTTPClient:
                 envelope["params"] = str_params
 
             if mode == "connection":
-                assert self._conn_lock is not None
-                async with self._conn_lock:
+                async with conn_lock:
                     if self._closed:
                         raise RuntimeError("HTTPClient has been closed.")
-                    if self._conn is None:
-                        await self._open_connection()
-                    assert self._conn is not None
                     conn = self._conn
+                    if conn is None:
+                        conn = await self._open_connection()
                     try:
                         rpc_coro = asyncio.to_thread(self._conn_rpc, conn, envelope)
                         reply = (
@@ -2373,14 +2378,12 @@ class HTTPClient:
                         raise
                 return self._unwrap_envelope_reply(path, reply)
 
-            assert self._ws_lock is not None
-            async with self._ws_lock:
+            async with ws_lock:
                 if self._closed:
                     raise RuntimeError("HTTPClient has been closed.")
-                if self._ws_stream is None:
-                    await self._open_ws_stream()
-                assert self._ws_stream is not None
                 ws_stream = self._ws_stream
+                if ws_stream is None:
+                    ws_stream = await self._open_ws_stream()
                 try:
                     if timeout_s is not None:
                         deadline = time.monotonic() + timeout_s
@@ -2421,7 +2424,7 @@ class HTTPClient:
                     if resp.headers.get(HTTPServer.RPC_ERROR_HEADER) == "1":
                         try:
                             err_msg = str(json.loads(text).get("error", text))
-                        except Exception:
+                        except (json.JSONDecodeError, AttributeError, TypeError):
                             err_msg = text
                         raise RPCError(resp.status, err_msg)
                     raise TransportError(
@@ -2464,7 +2467,7 @@ class HTTPClient:
                 if resp.headers.get(HTTPServer.RPC_ERROR_HEADER) == "1":
                     try:
                         err_msg = str(json.loads(text).get("error", text))
-                    except Exception:
+                    except (json.JSONDecodeError, AttributeError, TypeError):
                         err_msg = text
                     raise RPCError(resp.status, err_msg)
                 raise TransportError(
@@ -2599,20 +2602,17 @@ class HTTPClient:
         pending_conn: Any = None
         pending_session: aiohttp.ClientSession | None = None
         try:
-            self._ensure_locks()
-            assert self._negotiate_lock is not None
-            assert self._conn_lock is not None
-            assert self._ws_lock is not None
+            negotiate_lock, conn_lock, ws_lock = self._ensure_locks()
             inflight_conn = self._conn
-            if inflight_conn is not None and self._conn_lock.locked():
+            if inflight_conn is not None and conn_lock.locked():
                 with contextlib.suppress(Exception):
                     inflight_conn.abort_local("HTTPClient closing")
             inflight_ws = self._ws_stream
-            if inflight_ws is not None and self._ws_lock.locked():
+            if inflight_ws is not None and ws_lock.locked():
                 with contextlib.suppress(Exception):
                     await inflight_ws.close()
-            async with self._negotiate_lock:
-                async with self._conn_lock:
+            async with negotiate_lock:
+                async with conn_lock:
                     conn = self._conn
                     conn_id = self._conn_id
                     self._conn = None
@@ -2646,7 +2646,7 @@ class HTTPClient:
                                 ) as _resp:
                                     await _resp.release()
 
-                async with self._ws_lock:
+                async with ws_lock:
                     if self._ws_stream is not None:
                         ws = self._ws_stream
                         self._ws_stream = None
@@ -2719,7 +2719,7 @@ class HTTPClient:
         return self._sync_loop
 
     def _run_sync(self, coro: Awaitable[Any]) -> Any:
-        if _has_torch() and self._explicit_device is None:
+        if HTTPServer._has_torch() and self._explicit_device is None:
             from ..transport.accel_plane import AccelPlane
 
             cur = AccelPlane.current_device(init_if_needed=False)
