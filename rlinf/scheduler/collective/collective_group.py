@@ -2757,7 +2757,7 @@ class CollectiveGroup:
                     try:
                         store.wait(["__rlinf_init_ready__"], slice_timeout)
                         break
-                    except Exception:
+                    except dist.DistStoreError:
                         self._raise_if_rendezvous_should_abort(
                             barrier_epoch,
                             group_info=init_group_info,

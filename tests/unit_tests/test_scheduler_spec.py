@@ -7382,7 +7382,61 @@ class TestSchedulerRuntimeVerification:
         finally:
             t_abort2.cancel()
         assert time.monotonic() - t0_wait < 4.0
-        assert _dist is not None
+
+        # Broken TCPStore socket during store.wait (DistNetworkError) must fail immediately
+        # without spinning in the slice loop.
+        wait_calls = 0
+
+        class _BrokenWaitStore:
+            def add(self, _k, _v):
+                return 1
+
+            def set(self, _k, _v):
+                return None
+
+            def set_timeout(self, _t):
+                return None
+
+            def wait(self, _keys, _timeout):
+                nonlocal wait_calls
+                wait_calls += 1
+                raise _dist.DistNetworkError("Connection was likely closed")
+
+        cg_broken = CollectiveGroup.__new__(CollectiveGroup)
+        cg_broken._group_name = "cg_store_broken"
+        cg_broken._cur_worker_address = w1
+        cg_broken._worker_addresses = [w0, w1]
+        cg_broken._rank = 1
+        cg_broken._logger = mock.Mock()
+        cg_broken._init_lock = threading.Lock()
+        cg_broken._state_lock = threading.Lock()
+        cg_broken._aborted_event = threading.Event()
+        cg_broken._resetting_count = 0
+        cg_broken._shut_down = False
+        cg_broken._initialized_epoch = None
+        cg_broken._mc_group = SimpleNamespace(
+            is_initialized=False,
+            is_aborted=False,
+            shutdown=lambda peer_dead=False: None,
+        )
+        cg_broken._group_info = SimpleNamespace(
+            group_name="cg_store_broken",
+            master_addr="127.0.0.1",
+            world_size=2,
+            workers=[
+                SimpleNamespace(address=w0, unique_id="u0"),
+                SimpleNamespace(address=w1, unique_id="u1"),
+            ],
+        )
+        cg_broken._init_group = lambda fail_fast_on_dead=True: None
+        cg_broken._collective = cg_tcp._collective
+        cg_broken._coll_manager = cg_tcp._coll_manager
+        with mock.patch.object(_dist, "TCPStore", return_value=_BrokenWaitStore()):
+            with pytest.raises(
+                MCProcessGroupError, match="Connection was likely closed"
+            ):
+                cg_broken._init_process_group()
+        assert wait_calls == 1
 
     def test_live_recovery_rollback_prekill_unregister_and_non_owner_policy(
         self, cluster, monkeypatch, tmp_path
@@ -7516,77 +7570,6 @@ class TestSchedulerRuntimeVerification:
             assert [float(out[0].item()) for _, _, out in b2] == [2.0, 2.0, 2.0]
         finally:
             wg_bcast3.shutdown()
-
-        # Hybrid GPU broadcast (rank 0 on GPU 0; ranks 1 & 2 on GPU 1, or CPU fan-out fallback):
-        # killing rank 0 mid-broadcast must fail fast on BOTH rank 1 AND rank 2 (no hang on [1, 2]
-        # child sub-group GLOO recv), and rebuild cleanly once rank 0 is replaced.
-        has_2_accel = (
-            Worker.torch_platform is not None
-            and Worker.torch_platform.is_available()
-            and cluster.num_accelerators >= 2
-        )
-        hb_strategy = (
-            FlexiblePlacementStrategy([[0], [1], [1]])
-            if has_2_accel
-            else NodePlacementStrategy([0, 0, 0])
-        )
-        hb_replace_strategy = (
-            FlexiblePlacementStrategy([[0]])
-            if has_2_accel
-            else NodePlacementStrategy([0])
-        )
-        wg_hb = ElasticProbeWorker.create_group().launch(
-            cluster=cluster,
-            placement_strategy=hb_strategy,
-            name=f"hb_bcast_{tag}",
-            failover=False,
-        )
-        try:
-            warm = wg_hb.broadcast_catch(
-                f"hb_bcast_{tag}",
-                [0, 1, 2],
-                [torch.tensor([3.0])],
-                use_accel=has_2_accel,
-            ).wait()
-            assert [r[0] for r in warm] == ["returned", "returned", "returned"]
-            assert [float(r[2][0].item()) for r in warm] == [3.0, 3.0, 3.0]
-
-            rank0_pid = wg_hb.execute_on(0).get_pid().wait()[0]
-            bcast_handle = wg_hb.on_error(ErrorPolicy.RAISE).broadcast_catch(
-                f"hb_bcast_{tag}",
-                [0, 1, 2],
-                [torch.tensor([4.0])],
-                use_accel=has_2_accel,
-                src_delay_s=2.0,
-            )
-            time.sleep(0.35)
-            os.kill(rank0_pid, signal.SIGKILL)
-            t_kill = time.monotonic()
-            with pytest.raises(WorkerGroupFuncExecutionError):
-                bcast_handle.wait()
-            # Both surviving ranks (especially rank 2 on child sub-group [1, 2]) must unblock quickly.
-            assert time.monotonic() - t_kill < 6.0
-
-            deadline = time.monotonic() + 10.0
-            pruned_hb: list[int] = []
-            while time.monotonic() < deadline:
-                pruned_hb = wg_hb.sync_worker_state(force=True)
-                if pruned_hb:
-                    break
-                time.sleep(0.1)
-            assert pruned_hb == [0]
-            assert wg_hb.scale_up(hb_replace_strategy) == [0]
-
-            rebuilt = wg_hb.broadcast_catch(
-                f"hb_bcast_{tag}",
-                [0, 1, 2],
-                [torch.tensor([5.0])],
-                use_accel=has_2_accel,
-            ).wait()
-            assert [r[0] for r in rebuilt] == ["returned", "returned", "returned"]
-            assert [float(r[2][0].item()) for r in rebuilt] == [5.0, 5.0, 5.0]
-        finally:
-            wg_hb.shutdown()
 
         # Post-prune refresh must NOT prune unrelated dead ranks from concurrent RAISE
         # calls or clear auto_recovery on unrelated dead ranks owned by auto-recovery.
@@ -7722,6 +7705,86 @@ class TestSchedulerRuntimeVerification:
         assert shutdown_recs[0]["pending_recovery_ranks"] == [7]
         violations = validate_scheduler_trace(leak_records, raise_on_error=False)
         assert any(v.invariant == "AR-4" for v in violations)
+
+    def test_live_gpu_hybrid_broadcast_dead_peer_abort_and_rebuild(
+        self, cluster, monkeypatch, tmp_path
+    ):
+        """Hybrid GPU (or 3-rank CPU fan-out) broadcast fails fast on surviving child sub-groups and rebuilds cleanly."""
+        import uuid
+
+        from rlinf.scheduler import ErrorPolicy, WorkerGroupFuncExecutionError
+
+        tag = uuid.uuid4().hex[:8]
+        trace_path = str(tmp_path / f"hb_bcast_trace_{tag}.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        has_2_accel = (
+            Worker.torch_platform is not None
+            and Worker.torch_platform.is_available()
+            and cluster.num_accelerators >= 2
+        )
+        hb_strategy = (
+            FlexiblePlacementStrategy([[0], [1], [1]])
+            if has_2_accel
+            else NodePlacementStrategy([0, 0, 0])
+        )
+        hb_replace_strategy = (
+            FlexiblePlacementStrategy([[0]])
+            if has_2_accel
+            else NodePlacementStrategy([0])
+        )
+        wg_hb = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=hb_strategy,
+            name=f"hb_bcast_{tag}",
+            failover=False,
+        )
+        try:
+            warm = wg_hb.broadcast_catch(
+                f"hb_bcast_{tag}",
+                [0, 1, 2],
+                [torch.tensor([3.0])],
+                use_accel=has_2_accel,
+            ).wait()
+            assert [r[0] for r in warm] == ["returned", "returned", "returned"]
+            assert [float(r[2][0].item()) for r in warm] == [3.0, 3.0, 3.0]
+
+            rank0_pid = wg_hb.execute_on(0).get_pid().wait()[0]
+            bcast_handle = wg_hb.on_error(ErrorPolicy.RAISE).broadcast_catch(
+                f"hb_bcast_{tag}",
+                [0, 1, 2],
+                [torch.tensor([4.0])],
+                use_accel=has_2_accel,
+                src_delay_s=2.0,
+            )
+            time.sleep(0.35)
+            os.kill(rank0_pid, signal.SIGKILL)
+            t_kill = time.monotonic()
+            with pytest.raises(WorkerGroupFuncExecutionError):
+                bcast_handle.wait()
+            assert time.monotonic() - t_kill < 6.0
+
+            deadline = time.monotonic() + 10.0
+            pruned_hb: list[int] = []
+            while time.monotonic() < deadline:
+                pruned_hb = wg_hb.sync_worker_state(force=True)
+                if pruned_hb:
+                    break
+                time.sleep(0.1)
+            assert pruned_hb == [0]
+            assert wg_hb.scale_up(hb_replace_strategy) == [0]
+
+            rebuilt = wg_hb.broadcast_catch(
+                f"hb_bcast_{tag}",
+                [0, 1, 2],
+                [torch.tensor([5.0])],
+                use_accel=has_2_accel,
+            ).wait()
+            assert [r[0] for r in rebuilt] == ["returned", "returned", "returned"]
+            assert [float(r[2][0].item()) for r in rebuilt] == [5.0, 5.0, 5.0]
+        finally:
+            wg_hb.shutdown()
+        validate_scheduler_trace(load_scheduler_trace(trace_path))
 
 
 if __name__ == "__main__":
