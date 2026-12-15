@@ -1,10 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
-import importlib.util
-import json
-import logging
 
 # Copyright 2025 The RLinf Authors.
 #
@@ -19,12 +15,19 @@ import logging
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import collections
+import importlib
+import importlib.util
+import json
+import logging
 import os
 import pickle
 import sys
 import tempfile
+import threading
 import time
 import types
+import urllib.request
 import uuid
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -33,8 +36,10 @@ from unittest.mock import patch
 
 import pytest
 import ray
+import torch
 from omegaconf import OmegaConf
 
+import rlinf.scheduler.hardware.accelerators.iluvatar_gpu as iluvatar_module
 import rlinf.scheduler.hardware.accelerators.intel_gpu as intel_module
 import rlinf.scheduler.hardware.accelerators.nvidia_gpu as nv_module
 from rlinf.scheduler import (
@@ -47,11 +52,17 @@ from rlinf.scheduler import (
     WorkerAddress,
 )
 from rlinf.scheduler.cluster.utils import DistributedRayLogCollector
+from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
 from rlinf.scheduler.hardware import AcceleratorUtil
+from rlinf.scheduler.hardware.accelerators.iluvatar_gpu import IluvatarGPUManager
 from rlinf.scheduler.hardware.accelerators.intel_gpu import IntelGPUManager
 from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NvidiaGPUManager
 from rlinf.scheduler.manager.coll_manager import CollectiveManager
+from rlinf.scheduler.manager.command_manager import CommandManager
 from rlinf.scheduler.manager.manager import Manager
+from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
+from rlinf.scheduler.worker.worker import WorkerCMD, WorkerCMDResponse, WorkerCMDType
+from rlinf.scheduler.worker.worker_group import WorkerGroup
 
 MAX_NON_NV_ACCELERATORS = 2
 
@@ -77,7 +88,8 @@ def available_accelerators(total: int) -> int:
 def cluster():
     """Provides a ClusterResource instance for the tests."""
     # Use a small, fixed number of GPUs for consistent testing
-    return Cluster(num_nodes=1)
+    cluster_instance = Cluster(num_nodes=1)
+    yield cluster_instance
 
 
 # A basic Worker class for testing purposes
@@ -121,12 +133,76 @@ class DistributedTestWorker(Worker):
         return value + self._rank
 
 
+class HttpTestWorker(Worker):
+    """Worker exposing a small HTTP-callable surface for testing."""
+
+    def __init__(self):
+        super().__init__()
+
+    def http_echo(self, value):
+        return {"rank": self._rank, "value": value}
+
+    async def async_http_echo(self, value):
+        return {"rank": self._rank, "value": value}
+
+    def call_peer_echo(self, value, dst_rank):
+        return self.call_worker_func("http_echo", value, ranks=dst_rank)
+
+    def call_peer_async_echo(self, value, dst_rank):
+        return self.call_worker_func("async_http_echo", value, ranks=dst_rank)
+
+    def hidden_echo(self, value):
+        return {"rank": self._rank, "value": value}
+
+
+class CrossGroupCallerWorker(Worker):
+    """Worker used to call registered methods on another worker group."""
+
+    def __init__(self):
+        super().__init__()
+
+    def call_group_echo(self, value, dst_group_name, dst_rank):
+        return self.call_worker_func(
+            "http_echo",
+            value,
+            group_name=dst_group_name,
+            ranks=dst_rank,
+        )
+
+
+class MessageSenderWorker(Worker):
+    """Worker that sends messages to a specific worker in another group."""
+
+    def send_message(self, dst_group_name, dst_rank, message):
+        self.send(
+            {"from_rank": self._rank, "message": message}, dst_group_name, dst_rank
+        )
+        return {
+            "sender_rank": self._rank,
+            "sender_world_size": self._world_size,
+            "sent_to": f"{dst_group_name}:{dst_rank}",
+            "message": message,
+        }
+
+
+class MessageReceiverWorker(Worker):
+    """Worker that receives messages from a specific worker in another group."""
+
+    def recv_message(self, src_group_name, src_rank):
+        payload = self.recv(src_group_name, src_rank)
+        return {
+            "receiver_rank": self._rank,
+            "receiver_world_size": self._world_size,
+            "received": payload,
+        }
+
+
 class TestClusterResource:
     """Tests for the ClusterResource class."""
 
     def test_cluster_initialization(self, cluster: Cluster):
         """Verify that the cluster is initialized with correct properties."""
-        assert cluster._num_nodes == 1
+        assert cluster.num_alive_nodes == 1
         if accelerator_is_available():
             assert cluster.num_accelerators >= 1
 
@@ -186,6 +262,10 @@ class TestManagerNamespace:
 
 class TestWorkerGroup:
     """Tests for the WorkerGroup class and its interactions."""
+
+    @staticmethod
+    def _active_ranks(worker_group):
+        return sorted(worker_info.rank for worker_info in worker_group.worker_info_list)
 
     def test_worker_group_creation(self, cluster: Cluster):
         """Verify that a WorkerGroup can be created successfully."""
@@ -276,6 +356,281 @@ class TestWorkerGroup:
         assert len(results2) == num_workers
         assert sorted(results2) == [200 + i for i in range(num_workers)]
 
+    def test_worker_group_scale_up_and_down(self, cluster: Cluster):
+        """Verify worker group can scale up and down dynamically."""
+        worker_group = DistributedTestWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name="scale_group_1",
+        )
+        infos = worker_group.get_env_info().wait()
+        assert sorted(info["rank"] for info in infos) == [0]
+        assert all(info["world_size"] == 1 for info in infos)
+
+        worker_group.scale_up(NodePlacementStrategy([0, 0]))
+        infos = worker_group.get_env_info().wait()
+        assert sorted(info["rank"] for info in infos) == [0, 1, 2]
+        assert all(info["world_size"] == 3 for info in infos)
+
+        worker_group.scale_down([1])
+        infos = worker_group.get_env_info().wait()
+        assert sorted(info["rank"] for info in infos) == [0, 2]
+        assert all(info["world_size"] == 2 for info in infos)
+
+        subset_infos = worker_group.execute_on(0, 2).get_env_info().wait()
+        assert sorted(info["rank"] for info in subset_infos) == [0, 2]
+
+    def test_worker_group_pickle_excludes_runtime_locks(self):
+        worker_group = DistributedTestWorker.create_group()
+        worker_group._inflight_results["call"] = mock.Mock()
+        worker_group._recovering_ranks.add(1)
+        worker_group._pending_recovery_ranks.add(2)
+
+        restored = pickle.loads(pickle.dumps(worker_group))
+
+        assert restored.worker_cls_name == worker_group.worker_cls_name
+        assert restored.worker_group_name == worker_group.worker_group_name
+        assert restored._inflight_results == {}
+        assert restored._recovering_ranks == set()
+        assert restored._pending_recovery_ranks == set()
+
+    def test_shutdown_worker_waits_for_actor_death(self):
+        worker_group = object.__new__(WorkerGroup)
+        worker_group._worker_group_name = "shutdown_wait_group"
+        worker = mock.Mock()
+        worker._shutdown.remote.return_value = "shutdown-ok"
+        worker_info = types.SimpleNamespace(rank=1, worker=worker)
+
+        mock_wm = mock.Mock()
+        mock_wm.get_worker_info.return_value = types.SimpleNamespace(
+            unique_id="test_uid"
+        )
+
+        with (
+            mock.patch("ray.get", return_value=None),
+            mock.patch("ray.kill") as kill_mock,
+            mock.patch.object(
+                Worker, "check_worker_alive", side_effect=[True, True, False]
+            ) as alive_mock,
+            mock.patch.object(WorkerGroup, "_unregister_worker") as unregister_mock,
+            mock.patch("time.sleep", return_value=None),
+            mock.patch(
+                "rlinf.scheduler.manager.WorkerManager.get_proxy",
+                return_value=mock_wm,
+            ),
+        ):
+            worker_group._shutdown_worker(worker_info)
+
+        kill_mock.assert_called_once_with(worker)
+        alive_mock.assert_called_with("shutdown_wait_group:1")
+        unregister_mock.assert_called_once_with(1, unique_id="test_uid")
+
+    def test_shutdown_worker_kills_actor_when_shutdown_rpc_times_out(self):
+        worker_group = object.__new__(WorkerGroup)
+        worker_group._worker_group_name = "shutdown_timeout_group"
+        worker = mock.Mock()
+        worker._shutdown.remote.return_value = "shutdown-hanging"
+        worker_info = types.SimpleNamespace(rank=0, worker=worker)
+
+        mock_wm = mock.Mock()
+        mock_wm.get_worker_info.return_value = types.SimpleNamespace(
+            unique_id="timeout_uid"
+        )
+
+        with (
+            mock.patch(
+                "ray.get", side_effect=ray.exceptions.GetTimeoutError("timed out")
+            ) as get_mock,
+            mock.patch("ray.kill") as kill_mock,
+            mock.patch.object(Worker, "check_worker_alive", return_value=False),
+            mock.patch.object(WorkerGroup, "_unregister_worker") as unregister_mock,
+            mock.patch(
+                "rlinf.scheduler.manager.WorkerManager.get_proxy",
+                return_value=mock_wm,
+            ),
+        ):
+            worker_group._shutdown_worker(worker_info)
+
+        get_mock.assert_called_once_with(
+            "shutdown-hanging", timeout=WorkerGroup.SHUTDOWN_RPC_TIMEOUT_S
+        )
+        kill_mock.assert_called_once_with(worker)
+        unregister_mock.assert_called_once_with(0, unique_id="timeout_uid")
+
+    def test_worker_group_communication_after_scale_transitions(self, cluster: Cluster):
+        """Verify point-to-point communication survives scale transitions."""
+        sender_group = MessageSenderWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name="scale_comm_sender_group",
+        )
+        receiver_group = MessageReceiverWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name="scale_comm_receiver_group",
+        )
+
+        def exchange(dst_rank, message):
+            recv_work = receiver_group.execute_on(dst_rank).recv_message(
+                "scale_comm_sender_group", 0
+            )
+            send_result = (
+                sender_group.execute_on(0)
+                .send_message("scale_comm_receiver_group", dst_rank, message)
+                .wait()[0]
+            )
+            recv_result = recv_work.wait()[0]
+            return send_result, recv_result
+
+        send_result, recv_result = exchange(
+            dst_rank=1,
+            message="hello before scale_down",
+        )
+        assert self._active_ranks(receiver_group) == [0, 1]
+        assert send_result["sent_to"] == "scale_comm_receiver_group:1"
+        assert recv_result["receiver_rank"] == 1
+        assert recv_result["receiver_world_size"] == 2
+        assert recv_result["received"]["message"] == "hello before scale_down"
+
+        receiver_group.scale_down([1])
+        assert self._active_ranks(receiver_group) == [0]
+
+        send_result, recv_result = exchange(
+            dst_rank=0,
+            message="hello after scale_down",
+        )
+        assert send_result["sent_to"] == "scale_comm_receiver_group:0"
+        assert recv_result["receiver_rank"] == 0
+        assert recv_result["receiver_world_size"] == 1
+        assert recv_result["received"]["message"] == "hello after scale_down"
+
+        receiver_group.scale_up(NodePlacementStrategy([0]))
+        assert self._active_ranks(receiver_group) == [0, 1]
+
+        send_result, recv_result = exchange(
+            dst_rank=1,
+            message="hello after scale_up",
+        )
+        assert send_result["sent_to"] == "scale_comm_receiver_group:1"
+        assert recv_result["receiver_rank"] == 1
+        assert recv_result["receiver_world_size"] == 2
+        assert recv_result["received"]["message"] == "hello after scale_up"
+
+    def test_worker_group_http_server(self, cluster: Cluster):
+        """Verify WorkerGroup can expose registered worker methods over HTTP."""
+        pytest.importorskip("flask")
+
+        if torch.cuda.is_available() and cluster.num_accelerators >= 2:
+            placement = PackedPlacementStrategy(0, 1)
+        else:
+            placement = NodePlacementStrategy([0, 0])
+
+        worker_group = HttpTestWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=placement,
+            name="http_test_group",
+        )
+
+        server_info = worker_group.start_http_server()
+        url = server_info.url
+        assert server_info.host == cluster.get_node_ip(0)
+        assert server_info.url == (
+            f"http://{cluster.get_node_ip(0)}:{server_info.port}{server_info.path}"
+        )
+
+        try:
+            os.environ.pop("HTTP_PROXY", None)
+            os.environ.pop("http_proxy", None)
+            os.environ.pop("HTTPS_PROXY", None)
+            os.environ.pop("https_proxy", None)
+            request = urllib.request.Request(
+                url,
+                data=b'{"function":"http_echo","ranks":[0],"args":["hello"]}',
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=10) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+
+            assert payload["results"][0]["rank"] == 0
+            assert payload["results"][0]["result"]["value"] == "hello"
+
+            public_request = urllib.request.Request(
+                url,
+                data=b'{"function":"hidden_echo","args":["blocked"]}',
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(public_request, timeout=10) as response:
+                public_payload = json.loads(response.read().decode("utf-8"))
+            assert public_payload["results"][0]["rank"] == 0
+            assert public_payload["results"][0]["result"]["value"] == "blocked"
+        finally:
+            worker_group.stop_http_server()
+
+    def test_worker_call_worker_func(self, cluster: Cluster):
+        """Verify a worker can call another worker's registered method."""
+        if torch.cuda.is_available() and cluster.num_accelerators >= 2:
+            placement = PackedPlacementStrategy(0, 1)
+        else:
+            placement = NodePlacementStrategy([0, 0])
+
+        worker_group = HttpTestWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=placement,
+            name="http_channel_test_group",
+        )
+
+        responses = (
+            worker_group.execute_on(0).call_peer_echo("hello", dst_rank=1).wait()[0]
+        )
+        assert len(responses) == 1
+        assert responses[0].function_name == "http_echo"
+        assert responses[0].success is True
+        assert responses[0].rank == 1
+        assert responses[0].result["value"] == "hello"
+
+        async_responses = (
+            worker_group.execute_on(0)
+            .call_peer_async_echo("hello-async", dst_rank=1)
+            .wait()[0]
+        )
+        assert len(async_responses) == 1
+        assert async_responses[0].function_name == "async_http_echo"
+        assert async_responses[0].success is True
+        assert async_responses[0].rank == 1
+        assert async_responses[0].result["value"] == "hello-async"
+
+    def test_worker_call_worker_func_cross_group(self, cluster: Cluster):
+        """Verify a worker can call a registered method in another worker group."""
+        if torch.cuda.is_available() and cluster.num_accelerators >= 2:
+            placement = PackedPlacementStrategy(0, 1)
+        else:
+            placement = NodePlacementStrategy([0, 0])
+
+        target_group_name = "http_target_group"
+        caller_group = CrossGroupCallerWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name="http_caller_group",
+        )
+        _target_group = HttpTestWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=placement,
+            name=target_group_name,
+        )
+
+        responses = (
+            caller_group.execute_on(0)
+            .call_group_echo("hello-cross-group", target_group_name, 1)
+            .wait()[0]
+        )
+        assert len(responses) == 1
+        assert responses[0].function_name == "http_echo"
+        assert responses[0].success is True
+        assert responses[0].rank == 1
+        assert responses[0].result["value"] == "hello-cross-group"
+
 
 class TestLoadUserExtensions:
     """Tests for the Worker._load_user_extensions method."""
@@ -331,6 +686,530 @@ class TestLoadUserExtensions:
         del mock_module
         gc.collect()
         assert module_ref() is None
+
+
+class TestWorkerShutdown:
+    """Tests for the Worker._shutdown method."""
+
+    def test_shutdown_unregisters_worker_via_manager(self):
+        """Verify shutdown delegates full cleanup to WorkerManager.unregister_worker."""
+        worker = object.__new__(Worker)
+        worker._worker_address = WorkerAddress("shutdown_group", 3)
+        worker._worker_name = worker._worker_address.get_name()
+        worker._unique_id = "test_uid_shutdown"
+        worker._worker_manager = mock.Mock()
+        worker._collective = None
+        worker._stop_cmd_dispatcher = mock.Mock()
+        worker.log_warning = mock.Mock()
+
+        worker._shutdown()
+
+        worker._worker_manager.unregister_worker.assert_called_once_with(
+            worker._worker_address, unique_id="test_uid_shutdown"
+        )
+        worker._worker_manager.unregister_concerned_worker.assert_not_called()
+        worker._stop_cmd_dispatcher.assert_called_once()
+        worker.log_warning.assert_not_called()
+
+
+class TestCommandManager:
+    """Tests for command manager command transport."""
+
+    def test_manager_runtime_env_sets_cluster_namespace(self):
+        previous_namespace = Cluster.NAMESPACE
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False):
+                Cluster.NAMESPACE = "rlinf-test-namespace"
+                runtime_env = CommandManager.get_runtime_env_vars()
+
+                assert runtime_env["CLUSTER_NAMESPACE"] == "rlinf-test-namespace"
+
+                os.environ["CLUSTER_NAMESPACE"] = "rlinf-env-namespace"
+                CommandManager.sync_cluster_namespace()
+                assert Cluster.NAMESPACE == "rlinf-env-namespace"
+        finally:
+            Cluster.NAMESPACE = previous_namespace
+
+    def test_self_call_via_command_dispatch_is_rejected(self):
+        """Verify command dispatch does not allow targeting the current worker."""
+        previous_current_worker = Worker.current_worker
+
+        try:
+            worker = object.__new__(Worker)
+            worker._worker_address = WorkerAddress("self_group", 0)
+            Worker.current_worker = worker
+
+            with mock.patch.object(
+                Worker, "get_cmd_manager", side_effect=AssertionError("unexpected")
+            ):
+                with pytest.raises(ValueError, match="does not support targeting"):
+                    Worker.dispatch_worker_cmd(
+                        function_name="http_echo",
+                        worker_addresses=[worker._worker_address],
+                        args=("hello",),
+                        request_id="self-request",
+                    )
+        finally:
+            Worker.current_worker = previous_current_worker
+
+    def test_worker_unregister_clears_command_queue_state(self):
+        """Verify worker unregister clears queued commands and pending responses."""
+        previous_worker_proxy = WorkerManager.proxy
+        previous_worker_pid = WorkerManager.PID
+        previous_command_proxy = CommandManager.proxy
+        previous_command_pid = CommandManager.PID
+        previous_command_manager_name = CommandManager.MANAGER_NAME
+        command_manager_actor = None
+
+        try:
+            command_manager_name = (
+                f"{previous_command_manager_name}-test-{uuid.uuid4().hex}"
+            )
+            CommandManager.MANAGER_NAME = command_manager_name
+            CommandManager.proxy = None
+            CommandManager.PID = None
+
+            if not ray.is_initialized():
+                try:
+                    ray.init(
+                        address="auto",
+                        logging_level=Cluster.LOGGING_LEVEL,
+                        namespace=Cluster.NAMESPACE,
+                    )
+                except ConnectionError:
+                    ray.init(
+                        logging_level=Cluster.LOGGING_LEVEL,
+                        namespace=Cluster.NAMESPACE,
+                    )
+
+            command_manager_actor = (
+                ray.remote(CommandManager)
+                .options(
+                    name=command_manager_name,
+                    runtime_env={
+                        "env_vars": CommandManager.get_runtime_env_vars(),
+                    },
+                )
+                .remote()
+            )
+            command_manager = CommandManager.get_proxy()
+            with mock.patch.object(
+                WorkerManager, "_run_liveness_check_loop", autospec=True
+            ):
+                worker_manager = WorkerManager()
+            worker_manager._liveness_thread.join(timeout=1)
+
+            worker_address = WorkerAddress("cmd_group", 1)
+            requester_address = WorkerAddress("cmd_caller", 0)
+            worker_info = WorkerInfo(
+                address=worker_address,
+                actor_name="actor-1",
+                rank=1,
+                group_world_size=2,
+                cluster_node_rank=0,
+                accelerator_type=AcceleratorType.NO_ACCEL,
+                accelerator_model="cpu",
+                accelerator_rank=-1,
+                node_ip="127.0.0.1",
+                node_port=10001,
+                available_accelerators=[],
+                hardware_infos=[],
+            )
+            requester_info = WorkerInfo(
+                address=requester_address,
+                actor_name="actor-0",
+                rank=0,
+                group_world_size=1,
+                cluster_node_rank=0,
+                accelerator_type=AcceleratorType.NO_ACCEL,
+                accelerator_model="cpu",
+                accelerator_rank=-1,
+                node_ip="127.0.0.1",
+                node_port=10000,
+                available_accelerators=[],
+                hardware_infos=[],
+            )
+            worker_manager.register_worker(worker_address, worker_info)
+            worker_manager.register_worker(requester_address, requester_info)
+
+            command = WorkerCMD(id="cleanup-request", function_name="ping")
+            command_manager.put_command(
+                worker_address,
+                command,
+                requester_address=requester_address,
+            )
+            command_manager.put_response(
+                command.id,
+                WorkerCMDResponse(
+                    id=command.id,
+                    worker_address=worker_address.get_name(),
+                    rank=1,
+                    function_name="ping",
+                    success=True,
+                    result="pong",
+                ),
+            )
+
+            worker_manager.unregister_worker(worker_address)
+            worker_manager.unregister_worker(requester_address)
+
+            with pytest.raises(asyncio.QueueEmpty):
+                command_manager.get_command(worker_address, nowait=True)
+            with pytest.raises(asyncio.QueueEmpty):
+                command_manager.get_response(command.id, nowait=True)
+        finally:
+            WorkerManager.proxy = previous_worker_proxy
+            WorkerManager.PID = previous_worker_pid
+            CommandManager.proxy = previous_command_proxy
+            CommandManager.PID = previous_command_pid
+            CommandManager.MANAGER_NAME = previous_command_manager_name
+            if command_manager_actor is not None:
+                ray.kill(command_manager_actor, no_restart=True)
+
+
+class TestCallWorkerFunc:
+    """Tests for cross-worker function dispatch helpers."""
+
+    def test_call_worker_func_waits_for_target_group_workers(self):
+        worker = object.__new__(Worker)
+        worker._group_name = "caller_group"
+        worker._worker_manager = mock.Mock()
+        worker._worker_manager.get_group_ranks.side_effect = [[], [], [1]]
+
+        with mock.patch.object(
+            Worker,
+            "dispatch_worker_cmd",
+            return_value=["ok"],
+        ) as dispatch_worker_cmd:
+            result = worker.call_worker_func(
+                "http_echo",
+                "payload",
+                group_name="target_group",
+            )
+
+        assert result == ["ok"]
+        assert worker._worker_manager.get_group_ranks.call_count >= 3
+        dispatch_worker_cmd.assert_called_once()
+
+
+class TestWorkerCommandDispatcher:
+    """Tests for the worker command dispatcher loop."""
+
+    def test_no_return_command_does_not_store_response(self):
+        worker = object.__new__(Worker)
+        worker._cmd_dispatcher_stop_event = threading.Event()
+        worker._worker_address = WorkerAddress("cmd_worker", 0)
+        worker._rank = 0
+        worker._self_cmd_queue = collections.deque(
+            [
+                WorkerCMD(
+                    id="fire-and-forget",
+                    function_name="ping",
+                    no_return=True,
+                ),
+                WorkerCMD(
+                    id="shutdown",
+                    type=WorkerCMDType.SHUTDOWN,
+                ),
+            ]
+        )
+        worker._cmd_manager = mock.Mock()
+        worker.log_error = mock.Mock()
+        worker.get_public_worker_methods = lambda: {"ping": "ping"}
+        worker.ping = mock.Mock(return_value="pong")
+
+        worker._run_cmd_dispatcher()
+
+        worker.ping.assert_called_once()
+        worker._cmd_manager.put_response.assert_not_called()
+
+
+class TestCollectiveRaceGuards:
+    """Tests for serialization around collective reset and rebuild paths."""
+
+    def test_on_concerned_worker_death_waits_for_comm_lock(self):
+        worker = object.__new__(Worker)
+        worker._comm_lock = threading.RLock()
+        worker._handled_dead_unique_ids = {}
+        worker.log_debug = mock.Mock()
+        worker.log_info = mock.Mock()
+        worker._worker_manager = mock.Mock()
+        worker._worker_manager.get_worker_info.return_value = types.SimpleNamespace(
+            alive=False
+        )
+        dead_worker_address = WorkerAddress("peer_group", 1)
+        group = mock.Mock()
+        group._worker_addresses = [dead_worker_address]
+        group._group_info = None  # No group_info so guard is bypassed
+        worker._collective = mock.Mock()
+        worker._collective._name_group_map = {"cg-peer": group}
+
+        mock_coll_manager = mock.Mock()
+
+        finished = threading.Event()
+
+        def notify_worker_death():
+            try:
+                worker.on_concerned_worker_death(dead_worker_address)
+            finally:
+                finished.set()
+
+        with mock.patch(
+            "rlinf.scheduler.manager.CollectiveManager.get_proxy",
+            return_value=mock_coll_manager,
+        ):
+            worker._comm_lock.acquire()
+            try:
+                thread = threading.Thread(target=notify_worker_death, daemon=True)
+                thread.start()
+                time.sleep(0.05)
+                # Death handler must wait for _comm_lock
+                assert not finished.is_set()
+            finally:
+                worker._comm_lock.release()
+
+            thread.join(timeout=1)
+        assert finished.is_set()
+        worker._collective.reset_local_group.assert_called_once_with(
+            "cg-peer", peer_dead=True
+        )
+        # No unique_id provided, so unconditional unregister is called.
+        mock_coll_manager.unregister_collective_group.assert_called_once_with("cg-peer")
+
+    def test_worker_manager_repeated_unregister_same_actor_is_noop(self):
+        with mock.patch.object(
+            WorkerManager, "_run_liveness_check_loop", autospec=True
+        ):
+            worker_manager = WorkerManager()
+        worker_manager._liveness_thread.join(timeout=1)
+
+        worker_address = WorkerAddress("peer_group", 1)
+        watcher_address = WorkerAddress("watcher_group", 0)
+        worker_info = WorkerInfo(
+            address=worker_address,
+            actor_name="peer_group:1",
+            rank=1,
+            group_world_size=2,
+            cluster_node_rank=0,
+            accelerator_type=AcceleratorType.NO_ACCEL,
+            accelerator_model="cpu",
+            accelerator_rank=-1,
+            node_ip="127.0.0.1",
+            node_port=10001,
+            available_accelerators=[],
+            hardware_infos=[],
+            unique_id="peer_uid_1",
+        )
+        watcher_info = WorkerInfo(
+            address=watcher_address,
+            actor_name="watcher_group:0",
+            rank=0,
+            group_world_size=1,
+            cluster_node_rank=0,
+            accelerator_type=AcceleratorType.NO_ACCEL,
+            accelerator_model="cpu",
+            accelerator_rank=-1,
+            node_ip="127.0.0.1",
+            node_port=10003,
+            available_accelerators=[],
+            hardware_infos=[],
+            unique_id="watcher_uid_1",
+        )
+        worker_manager.register_worker(worker_address, worker_info)
+        worker_manager.register_worker(watcher_address, watcher_info)
+        worker_manager.register_concerned_workers(watcher_address, [worker_address])
+
+        with (
+            mock.patch.object(
+                Worker, "dispatch_worker_cmd", return_value=[]
+            ) as dispatch_mock,
+            mock.patch.object(
+                WorkerManager, "_is_worker_actor_alive", return_value=True
+            ),
+            mock.patch(
+                "rlinf.scheduler.manager.command_manager.CommandManager.get_proxy",
+                return_value=mock.Mock(),
+            ),
+        ):
+            worker_manager.unregister_worker(
+                worker_address, unique_id=worker_info.unique_id
+            )
+            worker_manager.unregister_worker(
+                worker_address, unique_id=worker_info.unique_id
+            )
+
+        dispatch_mock.assert_called_once()
+        stored_info = worker_manager.get_worker_info(worker_address)
+        assert stored_info is not None
+        assert stored_info.alive is False
+
+    def test_on_concerned_worker_death_ignores_stale_group_incarnation(self):
+        worker = object.__new__(Worker)
+        worker._comm_lock = threading.RLock()
+        worker._handled_dead_unique_ids = {}
+        worker.log_debug = mock.Mock()
+        worker.log_info = mock.Mock()
+        dead_worker_address = WorkerAddress("peer_group", 1)
+        replacement_worker_info = types.SimpleNamespace(
+            address=dead_worker_address,
+            unique_id="new_unique_id",
+        )
+        group = mock.Mock()
+        group._worker_addresses = [dead_worker_address]
+        group._group_info = types.SimpleNamespace(workers=[replacement_worker_info])
+        worker._collective = mock.Mock()
+        worker._collective._name_group_map = {"cg-peer": group}
+
+        result = worker.on_concerned_worker_death(
+            dead_worker_address, dead_unique_id="old_unique_id"
+        )
+
+        assert result == {
+            "dead_worker_address": dead_worker_address.get_name(),
+            "removed_groups": [],
+        }
+        worker._collective.reset_local_group.assert_not_called()
+
+    def test_unregister_worker_cascades_to_non_actor_children(self):
+        """Unregistering a parent worker cascades death to non-Ray-actor child workers."""
+        from rlinf.scheduler.hardware import AcceleratorType
+        from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
+
+        wm = object.__new__(WorkerManager)
+        wm._root_workers = []
+        wm._concerned_worker_map = {}
+        wm._pending_death_notifications = {}
+        wm._worker_lifecycle_locks = {}
+        wm._known_dead_workers = set()
+        wm._liveness_lock = threading.RLock()
+
+        def _make_info(addr: WorkerAddress, actor_name: str, uid: str) -> WorkerInfo:
+            return WorkerInfo(
+                address=addr,
+                actor_name=actor_name,
+                rank=addr.rank,
+                group_world_size=1,
+                cluster_node_rank=0,
+                accelerator_type=AcceleratorType.NO_ACCEL,
+                accelerator_model="",
+                accelerator_rank=-1,
+                node_ip="127.0.0.1",
+                node_port=10000,
+                available_accelerators=[],
+                hardware_infos=[],
+                unique_id=uid,
+                alive=True,
+            )
+
+        parent_addr = WorkerAddress("RolloutGroup", 2)
+        child_addr = WorkerAddress("RolloutGroup", [2, 0])
+        watcher_addr = WorkerAddress("ActorGroup", 0)
+
+        wm.register_worker(
+            parent_addr, _make_info(parent_addr, "RolloutGroup:2", "p-uid")
+        )
+        wm.register_worker(child_addr, _make_info(child_addr, "", "c-uid"))
+        wm.register_worker(
+            watcher_addr, _make_info(watcher_addr, "ActorGroup:0", "a-uid")
+        )
+        wm.register_concerned_workers(watcher_addr, [child_addr])
+
+        dispatched: list[dict] = []
+
+        def fake_dispatch(function_name, worker_addresses, kwargs, no_return=False):
+            dispatched.append(
+                {
+                    "function_name": function_name,
+                    "worker_addresses": worker_addresses,
+                    "kwargs": kwargs,
+                }
+            )
+
+        with (
+            mock.patch.object(wm, "_is_worker_actor_alive", return_value=True),
+            mock.patch.object(Worker, "dispatch_worker_cmd", side_effect=fake_dispatch),
+            mock.patch(
+                "rlinf.scheduler.manager.command_manager.CommandManager.get_proxy",
+                return_value=mock.MagicMock(),
+            ),
+        ):
+            wm.unregister_worker(parent_addr, unique_id="p-uid")
+
+        assert not wm.get_worker_info(parent_addr).alive
+        assert not wm.get_worker_info(child_addr).alive
+        assert len(dispatched) == 1
+        assert dispatched[0]["function_name"] == "on_concerned_worker_death"
+        assert dispatched[0]["worker_addresses"] == [watcher_addr]
+        assert dispatched[0]["kwargs"] == {
+            "dead_worker_address": child_addr,
+            "dead_unique_id": "c-uid",
+        }
+
+    def test_worker_address_normalizes_sequence_ranks(self):
+        """Tuple and list rank paths compare equal and share map lookups."""
+        tuple_addr = WorkerAddress("RolloutGroup", (1, 0))
+        list_addr = WorkerAddress("RolloutGroup", [1, 0])
+
+        assert tuple_addr == list_addr
+        assert hash(tuple_addr) == hash(list_addr)
+        assert tuple_addr.rank_path == [1, 0]
+        assert tuple_addr.get_child_address(2) == WorkerAddress(
+            "RolloutGroup", [1, 0, 2]
+        )
+        assert {tuple_addr: "hit"}[list_addr] == "hit"
+
+        empty_a = WorkerAddress("GroupA")
+        empty_b = WorkerAddress("GroupB")
+        assert empty_a.rank_path is not empty_b.rank_path
+
+    def test_run_collective_op_with_retry_waits_for_comm_lock(self):
+        worker = object.__new__(Worker)
+        worker._comm_lock = threading.RLock()
+        worker._collective = mock.Mock()
+        worker._collective._get_group_name.return_value = "cg-peer"
+        worker.log_warning = mock.Mock()
+
+        worker_addresses = [
+            WorkerAddress("self_group", 0),
+            WorkerAddress("peer_group", 1),
+        ]
+        finished = threading.Event()
+
+        call_count = 0
+
+        def flaky_operation():
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise MCProcessGroupError("boom")
+            return "ok"
+
+        result_holder = {}
+
+        def run_retry():
+            try:
+                result_holder["result"] = worker._run_collective_op_with_retry(
+                    worker_addresses, flaky_operation
+                )
+            finally:
+                finished.set()
+
+        worker._comm_lock.acquire()
+        try:
+            thread = threading.Thread(target=run_retry, daemon=True)
+            thread.start()
+            time.sleep(0.05)
+            assert not finished.is_set()
+        finally:
+            worker._comm_lock.release()
+
+        thread.join(timeout=1)
+        try:
+            assert finished.is_set()
+            assert result_holder["result"] == "ok"
+            worker.log_warning.assert_called()
+        finally:
+            pass
 
 
 if __name__ == "__main__":
@@ -579,7 +1458,7 @@ def test_cluster_launch_collects_real_worker_logs(tmp_path: Path):
         collector.stop()
     finally:
         if worker_group is not None:
-            worker_group._close()
+            worker_group.shutdown()
         _reset_cluster_singleton()
 
 
@@ -1052,6 +1931,413 @@ class TestIntelGPUManager:
         assert IntelGPUManager.get_worker_local_env_var([]) == expected
 
 
+class TestIluvatarGPUManager:
+    """CPU unit tests for CoreX detection and the float64 policy."""
+
+    @pytest.fixture(autouse=True)
+    def _hide_corex(self, monkeypatch):
+        real_isdir = os.path.isdir
+        monkeypatch.setattr(
+            os.path,
+            "isdir",
+            lambda path: False if path == "/usr/local/corex" else real_isdir(path),
+        )
+        monkeypatch.delenv("COREX_PATH", raising=False)
+        monkeypatch.delenv("IXSMI_PATH", raising=False)
+        monkeypatch.delenv("ACCELERATOR_MODEL", raising=False)
+        self._real_ixsmi_path = IluvatarGPUManager._ixsmi_path.__func__
+        monkeypatch.setattr(
+            IluvatarGPUManager,
+            "_ixsmi_path",
+            classmethod(lambda cls: None),
+        )
+        IluvatarGPUManager._gpu_list_output = IluvatarGPUManager._GPU_LIST_UNSET
+        import torch
+
+        for owner, name in (
+            (torch.Tensor, "to"),
+            (torch.Tensor, "double"),
+            (torch.Tensor, "cuda"),
+            (torch.Tensor, "sum"),
+            (torch.Tensor, "mean"),
+            (torch.Tensor, "var"),
+            (torch, "sum"),
+            (torch, "mean"),
+            (torch, "var"),
+            (torch, "tensor"),
+            (torch, "as_tensor"),
+            (torch, "linspace"),
+            (torch, "zeros"),
+            (torch, "ones"),
+            (torch, "empty"),
+            (torch, "full"),
+        ):
+            monkeypatch.setattr(owner, name, getattr(owner, name))
+        yield
+        IluvatarGPUManager._float64_patch_installed = False
+        IluvatarGPUManager._gpu_list_output = IluvatarGPUManager._GPU_LIST_UNSET
+
+    def test_detection_ignores_nvidia_host(self, monkeypatch):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+
+        assert IluvatarGPUManager._is_iluvatar_node() is False
+        assert IluvatarGPUManager.get_num_devices() == 0
+
+    def test_detection_accepts_corex_install_or_ixsmi(self, monkeypatch):
+        monkeypatch.setenv("COREX_PATH", "/opt/corex")
+        assert IluvatarGPUManager._is_iluvatar_node() is True
+
+        monkeypatch.delenv("COREX_PATH")
+        monkeypatch.setattr(
+            IluvatarGPUManager, "_ixsmi_path", classmethod(lambda cls: "/usr/bin/ixsmi")
+        )
+        assert IluvatarGPUManager._is_iluvatar_node() is True
+
+    def test_ixsmi_path_honors_corex_path(self, monkeypatch, tmp_path):
+        binary = tmp_path / "corex" / "bin" / "ixsmi"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\nexit 0\n")
+        binary.chmod(0o755)
+        monkeypatch.setenv("COREX_PATH", str(tmp_path / "corex"))
+        monkeypatch.setattr(iluvatar_module.shutil, "which", lambda _name: None)
+        monkeypatch.setattr(
+            IluvatarGPUManager, "_ixsmi_path", classmethod(self._real_ixsmi_path)
+        )
+
+        assert IluvatarGPUManager._ixsmi_path() == str(binary)
+
+    def test_ixsmi_listing(self, monkeypatch):
+        calls = {"n": 0}
+
+        def listing(cls, args):
+            del args
+            calls["n"] += 1
+            return "GPU 0: BI-V150 (UUID: a)\nGPU 1: BI-V150 (UUID: b)\n"
+
+        monkeypatch.setenv("COREX_PATH", "/opt/corex")
+        monkeypatch.setattr(IluvatarGPUManager, "_run_ixsmi", classmethod(listing))
+        assert IluvatarGPUManager.get_num_devices() == 2
+        assert IluvatarGPUManager.get_accelerator_model() == "BI-V150"
+        assert calls["n"] == 1
+
+    def test_accelerator_env_var(self, monkeypatch):
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        assert IluvatarGPUManager.get_accelerator_env_var(["0", "1"]) == {
+            "CUDA_VISIBLE_DEVICES": "0,1",
+            "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
+        }
+        assert IluvatarGPUManager.get_visible_devices() == []
+
+    def test_accelerator_util_dispatches_iluvatar_env(self):
+        env_vars = AcceleratorUtil.get_accelerator_env_var(
+            AcceleratorType.ILUVATAR_GPU, ["0"]
+        )
+
+        assert env_vars["CUDA_VISIBLE_DEVICES"] == "0"
+
+    def test_float64_downcast_follows_model_name(self):
+        for model in ("BI-V150", "BI-V150S", "MR-V100", "MR-V50"):
+            IluvatarGPUManager._gpu_list_output = f"GPU 0: {model} (UUID: a)\n"
+            assert IluvatarGPUManager.casts_float64_to_float32() is True
+        for model in ("BI-V200", "TG-V300"):
+            IluvatarGPUManager._gpu_list_output = f"GPU 0: {model} (UUID: a)\n"
+            assert IluvatarGPUManager.casts_float64_to_float32() is False
+        IluvatarGPUManager._gpu_list_output = None
+        assert IluvatarGPUManager.casts_float64_to_float32() is False
+
+    def test_model_name_without_uuid_suffix(self):
+        IluvatarGPUManager._gpu_list_output = "GPU 0: BI-V150\n"
+        assert IluvatarGPUManager.get_accelerator_model() == "BI-V150"
+        assert IluvatarGPUManager.casts_float64_to_float32() is True
+
+    def test_failed_ixsmi_listing_is_cached(self, monkeypatch):
+        calls = {"n": 0}
+
+        def fail(cls, args):
+            del cls, args
+            calls["n"] += 1
+            return None
+
+        monkeypatch.setenv("COREX_PATH", "/opt/corex")
+        monkeypatch.setattr(IluvatarGPUManager, "_run_ixsmi", classmethod(fail))
+        assert IluvatarGPUManager.get_accelerator_model() == "UNKNOWN"
+        assert IluvatarGPUManager.get_num_devices() == 0
+        assert IluvatarGPUManager.get_accelerator_model() == "UNKNOWN"
+        assert calls["n"] == 1
+
+    def test_worker_env_model_skips_ixsmi(self, monkeypatch):
+        def fail(cls, args):
+            del cls, args
+            raise AssertionError("ixsmi should not run when ACCELERATOR_MODEL is set")
+
+        monkeypatch.setattr(IluvatarGPUManager, "_run_ixsmi", classmethod(fail))
+        monkeypatch.setenv("ACCELERATOR_MODEL", "ILUVATAR_GPU:BI-V150")
+        assert IluvatarGPUManager.get_accelerator_model() == "BI-V150"
+        assert IluvatarGPUManager.casts_float64_to_float32() is True
+
+        monkeypatch.setenv("ACCELERATOR_MODEL", "ILUVATAR_GPU:MR-V100:extra")
+        assert IluvatarGPUManager.get_accelerator_model() == "MR-V100extra"
+        monkeypatch.setenv("ACCELERATOR_MODEL", "NV_GPU:A100")
+        IluvatarGPUManager._gpu_list_output = "GPU 0: BI-V150 (UUID: a)\n"
+        assert IluvatarGPUManager.get_accelerator_model() == "BI-V150"
+
+    def test_setup_worker_torch_downcasts_float64_onto_accelerator(self):
+        import torch
+
+        IluvatarGPUManager._gpu_list_output = "GPU 0: BI-V150 (UUID: a)\n"
+        IluvatarGPUManager.setup_worker_torch()
+        tensor = torch.zeros(2, dtype=torch.float64)
+        assert tensor.double().dtype == torch.float64
+        assert tensor.to(dtype=torch.float64).dtype == torch.float64
+        assert tensor.to("cpu").dtype == torch.float64
+        assert tensor.sum().dtype == torch.float64
+        assert tensor.mean().dtype == torch.float64
+        assert tensor.var().dtype == torch.float64
+        assert torch.sum(tensor).dtype == torch.float64
+        assert torch.tensor([1.0, 3.0], dtype=torch.float64).dtype == torch.float64
+        assert torch.linspace(0, 1, 4, dtype=torch.float64).dtype == torch.float64
+
+        meta = torch.zeros(2, dtype=torch.float64, device="meta")
+        assert meta.to(dtype=torch.float64).dtype == torch.float64
+        assert meta.sum().dtype == torch.float64
+
+        cuda_copy = iluvatar_module._rewrite_float64_to(tensor, ("cuda:0",), {})
+        assert cuda_copy[1]["device"] == "cuda:0"
+        assert cuda_copy[1]["dtype"] == torch.float32
+        cuda_fp32_copy = iluvatar_module._rewrite_float64_to(
+            tensor, ("cuda:0",), {"dtype": torch.float32}
+        )
+        assert cuda_fp32_copy[1]["device"] == "cuda:0"
+        assert cuda_fp32_copy[1]["dtype"] == torch.float32
+        assert (
+            iluvatar_module._rewrite_float64_to(
+                tensor, ("cuda:0",), {"dtype": torch.int64}
+            )
+            is None
+        )
+        assert iluvatar_module._rewrite_float64_to(tensor, ("cpu",), {}) is None
+        assert iluvatar_module._rewrite_float64_to(meta, (torch.float64,), {}) is None
+        indexed = iluvatar_module._rewrite_float64_to(
+            tensor, (0, torch.float64), {"non_blocking": True}
+        )
+        assert indexed[1]["device"] == 0
+        assert indexed[1]["dtype"] == torch.float32
+        assert indexed[1]["non_blocking"] is True
+        module_move = iluvatar_module._rewrite_float64_to(
+            tensor, (torch.device("cuda"), None, False), {}
+        )
+        assert module_move[1]["device"] == torch.device("cuda")
+        assert module_move[1]["dtype"] == torch.float32
+        assert module_move[1]["non_blocking"] is False
+        assert "copy" not in module_move[1]
+        factory = iluvatar_module._rewrite_factory_kwargs(
+            {"dtype": torch.float64, "device": "cuda:0"}
+        )
+        assert factory["dtype"] == torch.float32
+        assert (
+            iluvatar_module._rewrite_factory_kwargs(
+                {"dtype": torch.float64, "device": "cpu"}
+            )
+            is None
+        )
+        assert (
+            iluvatar_module._rewrite_factory_kwargs(
+                {"dtype": torch.float64, "device": "meta"}
+            )
+            is None
+        )
+        assert (
+            iluvatar_module._rewrite_factory_kwargs(
+                {"dtype": torch.float64, "device": False}
+            )
+            is None
+        )
+        indexed_alloc = iluvatar_module._rewrite_factory_kwargs(
+            {"dtype": torch.float64, "device": 0}
+        )
+        assert indexed_alloc["dtype"] == torch.float32
+        assert iluvatar_module._rewrite_float64_to(tensor, (False,), {}) is None
+        assert (
+            iluvatar_module._rewrite_float64_to(
+                tensor, (torch.device("cuda"), False), {}
+            )
+            is None
+        )
+        # torch_musa patches Tensor.to with isinstance(args[0], int), which
+        # treats bool as a device index and rejects tensor.to(False).
+        if not hasattr(torch, "musa"):
+            assert tensor.to(False).dtype == torch.bool
+
+        import numpy as np
+
+        numpy_cuda = iluvatar_module._rewrite_tensor_factory(
+            (np.array([1.0]),), {"device": "cuda"}
+        )
+        assert numpy_cuda["dtype"] == torch.float32
+        assert (
+            iluvatar_module._rewrite_tensor_factory(
+                (np.array([1.0]),), {"device": "cpu"}
+            )
+            is None
+        )
+        assert (
+            iluvatar_module._rewrite_tensor_factory(([1.0],), {"device": "cuda"})
+            is None
+        )
+        keyword_data = iluvatar_module._rewrite_tensor_factory(
+            (), {"data": np.array([1.0]), "device": "cuda"}
+        )
+        assert keyword_data["dtype"] == torch.float32
+        with mock.patch.object(torch, "get_default_dtype", return_value=torch.float64):
+            assert (
+                iluvatar_module._rewrite_tensor_factory(([1, 2],), {"device": "cuda"})
+                is None
+            )
+            assert (
+                iluvatar_module._rewrite_tensor_factory(
+                    ([True, False],), {"device": "cuda"}
+                )
+                is None
+            )
+            assert (
+                iluvatar_module._rewrite_full_factory(((2,), 1), {"device": "cuda"})
+                is None
+            )
+            float_fill = iluvatar_module._rewrite_full_factory(
+                ((2,), 1.0), {"device": "cuda"}
+            )
+            assert float_fill["dtype"] == torch.float32
+            python_float = iluvatar_module._rewrite_tensor_factory(
+                ([1.0],), {"device": "cuda"}
+            )
+            assert python_float["dtype"] == torch.float32
+        cpu_fp64 = torch.zeros(2, dtype=torch.float64)
+        copied = iluvatar_module._rewrite_tensor_factory(
+            (cpu_fp64,), {"device": "cuda:1"}
+        )
+        assert copied["dtype"] == torch.float32
+        buffer = torch.empty(4, dtype=torch.float64)
+        assert (
+            iluvatar_module._rewrite_factory_kwargs(
+                {
+                    "dtype": torch.float64,
+                    "device": "cuda",
+                    "out": buffer,
+                }
+            )
+            is None
+        )
+        float32_out = mock.Mock(dtype=torch.float32, device=torch.device("cuda:0"))
+        matched_out = iluvatar_module._rewrite_factory_kwargs(
+            {"dtype": torch.float64, "device": "cuda", "out": float32_out}
+        )
+        assert matched_out["dtype"] == torch.float32
+        assert matched_out["out"] is float32_out
+        cpu_cast = iluvatar_module._cast_float64_before_copy(cpu_fp64, torch.Tensor.to)
+        assert cpu_cast.dtype == torch.float32
+        assert cpu_cast.device.type == "cpu"
+        assert (
+            iluvatar_module._cast_float64_before_copy(cpu_cast, torch.Tensor.to)
+            is cpu_cast
+        )
+
+        with mock.patch.object(
+            torch, "get_default_device", return_value=torch.device("cuda")
+        ):
+            implicit = iluvatar_module._rewrite_factory_kwargs({"dtype": torch.float64})
+        assert implicit["dtype"] == torch.float32
+        with mock.patch.object(
+            torch, "get_default_device", return_value=torch.device("cpu")
+        ):
+            assert (
+                iluvatar_module._rewrite_factory_kwargs({"dtype": torch.float64})
+                is None
+            )
+
+        if torch.cuda.is_available():
+            moved = tensor.to("cuda:0")
+            assert moved.dtype == torch.float32
+            assert moved.device.type == "cuda"
+            assert moved.double().dtype == torch.float32
+            assert moved.sum().dtype == torch.float32
+            assert tensor.cuda().dtype == torch.float32
+            allocated = torch.tensor([1.0], dtype=torch.float64, device="cuda")
+            assert allocated.dtype == torch.float32
+            grid = torch.linspace(0, 1, 4, dtype=torch.float64, device="cuda")
+            assert grid.dtype == torch.float32
+
+        wrapped = torch.Tensor.to
+        IluvatarGPUManager.setup_worker_torch()
+        assert torch.Tensor.to is wrapped
+
+    def test_reduction_dtype_follows_the_patch(self, monkeypatch):
+        import numpy as np
+        import torch
+
+        IluvatarGPUManager._gpu_list_output = "GPU 0: BI-V150 (UUID: a)\n"
+        IluvatarGPUManager.setup_worker_torch()
+        assert torch.tensor(np.array([1.0])).dtype == torch.float64
+        assert torch.zeros(2, dtype=torch.float64).dtype == torch.float64
+        buffer = torch.empty(4, dtype=torch.float64)
+        grid = torch.linspace(0, 1, 4, dtype=torch.float64, out=buffer)
+        assert grid.dtype == torch.float64
+        fp32 = torch.zeros(4, dtype=torch.float32)
+        fp64 = torch.zeros(4, dtype=torch.float64)
+        # Force the device check so the dtype rewrite runs without a GPU.
+        monkeypatch.setattr(
+            iluvatar_module, "_is_accelerator_device", lambda _device: True
+        )
+        assert fp32.sum(dtype=torch.float64).dtype == torch.float32
+        assert torch.sum(fp32, dtype=torch.float64).dtype == torch.float32
+        assert fp32.mean(dtype=torch.float64).dtype == torch.float32
+        assert fp64.sum().dtype == torch.float32
+        assert torch.var(fp64).dtype == torch.float32
+        assert torch.sum(input=fp32, dtype=torch.float64).dtype == torch.float32
+        assert torch.mean(input=fp32, dtype=torch.float64).dtype == torch.float32
+        assert torch.var(input=fp64).dtype == torch.float32
+
+    def test_factory_device_context_survives_the_patch(self):
+        import torch
+        from torch.utils._device import _device_constructors
+
+        _device_constructors.cache_clear()
+        IluvatarGPUManager._gpu_list_output = "GPU 0: BI-V150 (UUID: a)\n"
+        IluvatarGPUManager.setup_worker_torch()
+        cpu_fp64 = torch.zeros(2, dtype=torch.float64)
+        other = torch.ones(2, dtype=torch.float32)
+        assert cpu_fp64.to(tensor=other).dtype == torch.float32
+        assert torch.sum(input=cpu_fp64).dtype == torch.float64
+
+        with torch.device("meta"):
+            assert torch.linspace(0, 1, 4).device.type == "meta"
+            assert torch.tensor([1.0, 2.0]).device.type == "meta"
+            assert torch.zeros(2).device.type == "meta"
+            assert torch.ones(2).device.type == "meta"
+            assert torch.empty(2).device.type == "meta"
+            assert torch.full((2,), 1).device.type == "meta"
+            assert torch.as_tensor([1.0, 2.0]).device.type == "meta"
+            grid = torch.linspace(0, 1, 4, dtype=torch.float64)
+            assert grid.dtype == torch.float64
+            assert grid.device.type == "meta"
+
+        torch.set_default_device("meta")
+        try:
+            assert torch.linspace(0, 1, 4).device.type == "meta"
+            assert torch.tensor([1, 2]).device.type == "meta"
+        finally:
+            torch.set_default_device("cpu")
+
+    def test_setup_worker_torch_skips_other_models(self):
+        import torch
+
+        for model in ("BI-V200", "TG-V300"):
+            IluvatarGPUManager._gpu_list_output = f"GPU 0: {model} (UUID: a)\n"
+            real_to = torch.Tensor.to
+            IluvatarGPUManager.setup_worker_torch()
+            assert torch.Tensor.to is real_to
+            assert IluvatarGPUManager._float64_patch_installed is False
+
+
 _PATCHER_UNDER_TEST = "_rlinf_utils_patcher_under_test"
 _TEST_MODULE_NAMES = (
     "flash_attn",
@@ -1170,3 +2456,275 @@ def test_clear_stub_import_preserves_real_flash_attn_module():
     Patcher.clear_stub_import("flash_attn")
 
     assert sys.modules["flash_attn"] is real_flash_attn
+
+
+def test_shutdown_workers_parallel_uses_batched_liveness_check():
+    """_shutdown_workers shuts down multiple ranks concurrently with batched checks."""
+    worker_group = object.__new__(WorkerGroup)
+    worker_group._worker_group_name = "parallel_shutdown_group"
+
+    w0 = mock.Mock()
+    w0._shutdown.remote.return_value = "ref-0"
+    w1 = mock.Mock()
+    w1._shutdown.remote.return_value = "ref-1"
+    workers = [
+        types.SimpleNamespace(rank=0, worker=w0),
+        types.SimpleNamespace(rank=1, worker=w1),
+    ]
+
+    mock_wm = mock.Mock()
+    mock_wm.get_worker_info.side_effect = [
+        types.SimpleNamespace(unique_id="uid-0"),
+        types.SimpleNamespace(unique_id="uid-1"),
+    ]
+
+    with (
+        mock.patch("ray.wait", return_value=(["ref-0", "ref-1"], [])) as wait_mock,
+        mock.patch("ray.get", return_value=None),
+        mock.patch(
+            "ray.kill", side_effect=[RuntimeError("already dead"), None]
+        ) as kill_mock,
+        mock.patch("ray.is_initialized", return_value=True),
+        mock.patch(
+            "ray.get_actor", side_effect=ValueError("released")
+        ) as get_actor_mock,
+        mock.patch("ray.util.state.list_actors", return_value=[]),
+        mock.patch.object(
+            Worker,
+            "list_alive_worker_names",
+            side_effect=[
+                {"parallel_shutdown_group:0", "parallel_shutdown_group:1"},
+                {"parallel_shutdown_group:1"},
+                set(),
+            ],
+        ) as list_alive_mock,
+        mock.patch.object(WorkerGroup, "_unregister_worker") as unregister_mock,
+        mock.patch("time.sleep", return_value=None),
+        mock.patch(
+            "rlinf.scheduler.manager.WorkerManager.get_proxy",
+            return_value=mock_wm,
+        ),
+    ):
+        worker_group._shutdown_workers(workers)
+
+    wait_mock.assert_called_once()
+    assert kill_mock.call_args_list == [mock.call(w0), mock.call(w1)]
+    assert list_alive_mock.call_count == 3
+    assert get_actor_mock.call_args_list == [
+        mock.call("parallel_shutdown_group:0", namespace=Cluster.NAMESPACE),
+        mock.call("parallel_shutdown_group:1", namespace=Cluster.NAMESPACE),
+    ]
+    assert unregister_mock.call_args_list == [
+        mock.call(0, unique_id="uid-0"),
+        mock.call(1, unique_id="uid-1"),
+    ]
+
+
+def test_worker_list_alive_worker_names_filters_namespace_and_state():
+    """list_alive_worker_names filters by ALIVE state and Cluster.NAMESPACE."""
+    records = [
+        types.SimpleNamespace(name="group:0"),
+        {"name": "group:1"},
+        {"name": ""},
+    ]
+    with mock.patch("ray.util.state.list_actors", return_value=records) as list_mock:
+        assert Worker.list_alive_worker_names(limit=10) == {"group:0", "group:1"}
+    expected_filters = [("STATE", "=", "ALIVE")]
+    if Cluster.NAMESPACE:
+        expected_filters.append(("RAY_NAMESPACE", "=", Cluster.NAMESPACE))
+    list_mock.assert_called_once_with(filters=expected_filters, limit=10)
+
+    with mock.patch(
+        "ray.util.state.list_actors", side_effect=RuntimeError("state api down")
+    ):
+        assert Worker.list_alive_worker_names() is None
+
+
+def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
+    """WorkerManager batches ALIVE checks, confirms missing actors, and handles dashboard-down."""
+    from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
+
+    wm = object.__new__(WorkerManager)
+    wm._root_workers = []
+    wm._concerned_worker_map = {}
+    wm._pending_death_notifications = {}
+    wm._worker_lifecycle_locks = {}
+    wm._known_dead_workers = set()
+    wm._liveness_lock = threading.RLock()
+    wm._liveness_stop_event = threading.Event()
+
+    def _make_info(addr: WorkerAddress, actor_name: str, uid: str) -> WorkerInfo:
+        return WorkerInfo(
+            address=addr,
+            actor_name=actor_name,
+            rank=addr.rank,
+            group_world_size=3,
+            cluster_node_rank=0,
+            accelerator_type=AcceleratorType.NO_ACCEL,
+            accelerator_model="",
+            accelerator_rank=-1,
+            node_ip="127.0.0.1",
+            node_port=10000,
+            available_accelerators=[],
+            hardware_infos=[],
+            unique_id=uid,
+            alive=True,
+        )
+
+    alive_addr = WorkerAddress("BatchGroup", 0)
+    dead_addr = WorkerAddress("BatchGroup", 1)
+    restarting_addr = WorkerAddress("BatchGroup", 2)
+    revived_addr = WorkerAddress("BatchGroup", 3)
+
+    wm.register_worker(alive_addr, _make_info(alive_addr, "BatchGroup:0", "u0"))
+    wm.register_worker(dead_addr, _make_info(dead_addr, "BatchGroup:1", "u1"))
+    wm.register_worker(
+        restarting_addr, _make_info(restarting_addr, "BatchGroup:2", "u2")
+    )
+    revived_info = _make_info(revived_addr, "BatchGroup:3", "u3")
+    wm.register_worker(revived_addr, revived_info)
+    revived_info.alive = False
+    wm._known_dead_workers.add(revived_addr)
+
+    unregistered: list[tuple[WorkerAddress, str | None]] = []
+    revived_calls: list[tuple[WorkerAddress, str | None]] = []
+
+    def _stop_after_one_tick(_timeout: float) -> bool:
+        wm._liveness_stop_event.set()
+        return True
+
+    def _confirm_list_actors(filters=None, **_kwargs):
+        # BatchGroup:2 is transiently RESTARTING (still non-DEAD); BatchGroup:1 is DEAD.
+        names = [v for k, _, v in (filters or []) if k == "NAME"]
+        if names == ["BatchGroup:2"]:
+            return [{"name": "BatchGroup:2"}]
+        return []
+
+    with (
+        mock.patch.object(
+            Worker,
+            "list_alive_worker_names",
+            return_value={"BatchGroup:0", "BatchGroup:3"},
+        ) as batch_mock,
+        mock.patch(
+            "ray.util.state.list_actors", side_effect=_confirm_list_actors
+        ) as confirm_mock,
+        mock.patch.object(
+            wm,
+            "unregister_worker",
+            side_effect=lambda addr, unique_id=None: unregistered.append(
+                (addr, unique_id)
+            ),
+        ),
+        mock.patch.object(
+            wm,
+            "_revive_worker",
+            side_effect=lambda addr, unique_id=None: revived_calls.append(
+                (addr, unique_id)
+            ),
+        ),
+        mock.patch.object(
+            wm._liveness_stop_event, "wait", side_effect=_stop_after_one_tick
+        ),
+    ):
+        wm._run_liveness_check_loop()
+
+    batch_mock.assert_called_once()
+    # Alive BatchGroup:0 was NOT individually queried; only missing candidates were confirmed.
+    assert confirm_mock.call_count == 2
+    assert unregistered == [(dead_addr, "u1")]
+    assert revived_calls == [(revived_addr, "u3")]
+
+    # When dashboard/State API is unavailable (list_alive_worker_names -> None),
+    # WorkerManager must fall back directly to GCS lookup without retrying list_actors.
+    wm._liveness_stop_event.clear()
+    unregistered.clear()
+    with (
+        mock.patch.object(Worker, "list_alive_worker_names", return_value=None),
+        mock.patch.object(
+            Worker,
+            "_check_worker_alive_via_gcs",
+            side_effect=lambda name: name != "BatchGroup:1",
+        ) as gcs_mock,
+        mock.patch.object(
+            wm,
+            "unregister_worker",
+            side_effect=lambda addr, unique_id=None: unregistered.append(
+                (addr, unique_id)
+            ),
+        ),
+        mock.patch.object(wm, "_revive_worker"),
+        mock.patch.object(
+            wm._liveness_stop_event, "wait", side_effect=_stop_after_one_tick
+        ),
+    ):
+        wm._run_liveness_check_loop()
+
+    assert gcs_mock.call_count == 4
+    assert unregistered == [(dead_addr, "u1")]
+
+
+def test_ascend_lazy_rotary_patch_defers_transformers_import(monkeypatch, tmp_path):
+    """install_npu_fused_rotary_lazy patches modeling_llama on import and reload."""
+    from rlinf.scheduler.hardware.accelerators import ascend_npu
+
+    pkg_root = tmp_path / "transformers" / "models" / "llama"
+    pkg_root.mkdir(parents=True)
+    for rel in (
+        tmp_path / "transformers" / "__init__.py",
+        tmp_path / "transformers" / "models" / "__init__.py",
+        pkg_root / "__init__.py",
+    ):
+        rel.write_text("")
+    (pkg_root / "modeling_llama.py").write_text(
+        "def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):\n"
+        "    return ('orig', q, k)\n"
+    )
+
+    fake_torch_npu = types.ModuleType("torch_npu")
+    fake_torch_npu.npu_rotary_mul = lambda x, cos, sin: ("fused", x, cos, sin)
+    fake_npu = types.SimpleNamespace(is_available=lambda: True)
+
+    saved_modules = {
+        name: sys.modules.pop(name)
+        for name in list(sys.modules)
+        if name == "transformers" or name.startswith("transformers.")
+    }
+    saved_meta_path = list(sys.meta_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+
+    try:
+        assert ascend_npu.install_npu_fused_rotary_lazy() is True
+        assert "transformers" not in sys.modules
+        assert ascend_npu._LLAMA_ROTARY_MODULE_NAME not in sys.modules
+        assert any(
+            isinstance(finder, ascend_npu._LlamaRotaryPatchFinder)
+            for finder in sys.meta_path
+        )
+
+        # Calling find_spec before importing must not disarm the hook.
+        assert (
+            importlib.util.find_spec(ascend_npu._LLAMA_ROTARY_MODULE_NAME) is not None
+        )
+        assert any(
+            isinstance(finder, ascend_npu._LlamaRotaryPatchFinder)
+            for finder in sys.meta_path
+        )
+
+        mod = importlib.import_module(ascend_npu._LLAMA_ROTARY_MODULE_NAME)
+        assert getattr(mod.apply_rotary_pos_emb, "_rlinf_npu_fused", False) is True
+        # Original loader must be restored on the module and spec.
+        assert not isinstance(mod.__loader__, ascend_npu._LlamaRotaryPatchLoader)
+        assert not isinstance(mod.__spec__.loader, ascend_npu._LlamaRotaryPatchLoader)
+
+        # importlib.reload must re-apply the fused rotary patch as well.
+        reloaded = importlib.reload(mod)
+        assert getattr(reloaded.apply_rotary_pos_emb, "_rlinf_npu_fused", False) is True
+    finally:
+        sys.meta_path[:] = saved_meta_path
+        for name in list(sys.modules):
+            if name == "transformers" or name.startswith("transformers."):
+                sys.modules.pop(name, None)
+        sys.modules.update(saved_modules)

@@ -29,13 +29,13 @@ Overview
 
       8×H100 (Megatron)
 
-| **What you'll do:** install deps and Code Judge → download model and start judge service → launch ``run_rstar2.sh``.
+| **What you'll do:** install deps and Code Judge → download model and start judge service → launch ``rlinf train``.
 | **Prerequisites:** :doc:`Installation & Hardware </rst_source/start/installation>` · Redis and ``tmux`` for the local Code Judge service.
 
 Setup and Run
 -------------
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__.
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__.
 
 .. tab-set::
 
@@ -48,7 +48,8 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
          uv pip install math-verify sympy pylatexenc
          sudo apt-get update -y && sudo apt-get install redis -y
          git clone https://github.com/0xWJ/code-judge examples/agent/rstar2/code-judge
@@ -82,7 +83,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash examples/agent/rstar2/run_rstar2.sh rstar2-qwen2.5-7b-megatron \
+         rlinf train rstar2/rstar2-qwen2.5-7b-megatron \
            rollout.model.model_path=./Qwen2.5-7B-Instruct \
            data.train_data_paths='["./dapo/train.jsonl"]'
 

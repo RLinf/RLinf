@@ -58,30 +58,18 @@ rollout:
   rollout_backend: "sglang"
   enable_offload: False
   pipeline_stage_num: 1
-  return_logprobs: false
-  sampling_params:
-    do_sample: false
-    max_new_tokens: 1
 
   sglang:
     serving_mode: "embodied"
-    http_timeout_s: 600
-    http_max_retries: 5
-    http_retry_backoff_s: 1.0
+    backend_type: server
     seed: 1140
     tensor_parallel_size: 1
-    pipeline_parallel_size: 1
     launch_server: true
-    launch_router: false
-    server_type: embodied
-    group_name: SGLangServerGroup
-    router_group_name: SGLangRouterGroup
     server:
       model_path: ${rollout.model.model_path}
       backend: sglang
       pipeline_class_name: DreamZeroPipeline
       tp_size: ${..tensor_parallel_size}
-      num_gpus: 1  # launcher/placement key: should be TP size * PP size * CFG degree * SP degree
       attention_backend: FA  # FA or TORCH_SDPA
       dit_cpu_offload: false
       cfg_parallel_degree: 1
@@ -120,3 +108,10 @@ rollout:
     num_action_per_block: 16
     target_video_height: 160
     target_video_width: 320
+
+session_server:
+  enable: true
+  transport: channel
+  generate_timeout_s: 600
+  http_max_retries: 5
+  http_retry_backoff_s: 1.0
