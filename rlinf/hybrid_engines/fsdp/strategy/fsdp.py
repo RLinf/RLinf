@@ -339,9 +339,16 @@ class FSDPStrategy(FSDPStrategyBase):
         if not optimizer.state:
             return
         for param_group in optimizer.param_groups:
+            # Non-fused, non-capturable optimizers keep ``step`` on CPU so that
+            # ``step.item()`` does not synchronize the GPU stream.
+            keep_step_on_cpu = not (
+                param_group.get("fused") or param_group.get("capturable")
+            )
             for param in param_group["params"]:
                 state = optimizer.state[param]
                 for key, value in state.items():
+                    if key == "step" and keep_step_on_cpu:
+                        continue
                     if isinstance(value, torch.Tensor):
                         state[key] = value.to(device, non_blocking=True)
         clear_memory()
