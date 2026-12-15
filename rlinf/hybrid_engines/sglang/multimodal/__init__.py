@@ -13,21 +13,3 @@
 # limitations under the License.
 
 """SGLang multimodal processor integration."""
-
-from rlinf.utils.multimodal_image import (
-    EXTERNAL_MM_PROCESSOR_PACKAGE,
-    IMAGE_SPANS_PARAM,
-    MIN_MULTIMODAL_SGLANG_VERSION,
-    SUPPORTED_ALIGNED_VLM_ARCHITECTURES,
-    ensure_multimodal_processor_env,
-    validate_image_spans,
-)
-
-__all__ = [
-    "EXTERNAL_MM_PROCESSOR_PACKAGE",
-    "IMAGE_SPANS_PARAM",
-    "MIN_MULTIMODAL_SGLANG_VERSION",
-    "SUPPORTED_ALIGNED_VLM_ARCHITECTURES",
-    "ensure_multimodal_processor_env",
-    "validate_image_spans",
-]

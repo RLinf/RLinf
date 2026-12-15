@@ -694,6 +694,17 @@ class AgenticEntry:
                 "cannot mix token-id (TITO) and text-only multimodal turns "
                 "within the same session",
             )
+        if (
+            is_text_mode
+            and not use_tito_ids
+            and session.turns
+            and (session.all_image_data or image_data)
+        ):
+            return None, (
+                400,
+                "Multi-turn image training requires input_ids from the first turn. "
+                "Start a new session and pass the new text and its token IDs on every turn.",
+            )
         if prev_kept_len is not None and (
             not isinstance(prev_kept_len, int) or prev_kept_len < 0
         ):

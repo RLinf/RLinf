@@ -1,7 +1,7 @@
 Session Server
 ==============
 
-Session Server 直接在 rollout 节点上收集多轮 Agent 轨迹并装配为训练数据。开启后，轨迹 payload 留在 rollout 侧，不再经由 node 0 上的 Buffer Worker 中转；请求通过 SGLang Router 转发，并同时提供 OpenAI 兼容的 ``/v1/chat/completions`` 接口。
+Session Server 在 rollout 节点保存多轮 Agent 轨迹。节点 0 上的 Buffer Worker 只接收组元数据，Actor 取回各轮输入、回复和 logprob 后组装训练序列。Session Server 通过 SGLang Router 转发生成请求，也提供兼容 OpenAI 的 ``/v1/chat/completions`` 接口。
 
 如尚未了解整体数据面与异步训练流程，请先阅读 :doc:`Session Server 架构 <../concepts/session_server_architecture>` 与 :doc:`异步 Agent RL <async_agentic>`。具身 SGLang 评测与 RL 训练（使用 ``session_server.transport: channel``）见 :doc:`具身 Rollout 模型（SGLang） <../extending/sglang_embodied_model>`。
 
@@ -112,18 +112,43 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
 
    **故障语义：** 仅连不上 Router 时才会重试（请求尚未到达引擎）。单次 payload 写入失败或超时只会作废并丢弃当前组；generate 超时、引擎中止或 payload channel 崩溃会直接终止训练。
 
-在多轮训练中传入图片
---------------------
+在自定义 Agent 中逐轮传图
+-------------------------
 
-使用 FSDP Actor 做多轮图文训练时，从第一轮起，每次调用 ``generate_multimodal`` 都要传入本轮新增的文本和对应的 token ID。这样，训练时就能沿用模型在前几轮生成的 token ID。
+使用 FSDP Actor 和 HTTP Session Server 训练多轮图文 Agent 时，在 ``run_session_trajectory`` 中调用 ``self.session_proxy.generate_multimodal``。保持 ``session_server.verify_assembly=false``，开启该选项会拒绝多模态请求。
 
-第一轮用 ``image_data`` 传入图片。session server 会保留图片和回复。追问同一张图的细节时，只需传入本轮的 ``text`` 和 ``input_ids``。
+从第一轮起，每轮都要传新增的 ``text`` 和对应的 ``input_ids``，即使第一轮没有图片。Session Server 会保留之前的图片和模型回复。追问同一张图时，无需重传图片。
 
-使用 Qwen-VL 时，在文本中为每张新图保留一个 ``<|image_pad|>`` 占位符，按占位符出现的顺序传入图片。
+示例中的两段文本都已按对话模板生成。``first_text`` 包含首轮问题和图片标记，``followup_text`` 只包含追问。对于 Qwen3-VL 和 Qwen3.5，每张新图对应一组 ``<|vision_start|><|image_pad|><|vision_end|>``。将图片编码为 Base64 字符串，按标记出现的顺序放入 ``image_data``。
 
-对于 Qwen3-VL 和 Qwen3.5，若图片需要缩放，GPU 和 CPU 的缩放结果可能不同。将 ``rollout.sglang.align_multimodal_inputs`` 设为 ``True``，让 SGLang 和训练端使用同一模型的图像处理器在 CPU 上缩放图片。此选项默认关闭，要求 SGLang 0.5.12.post1 或更高版本。
+.. code-block:: python
 
-如果 SGLang 在展开图片占位符时改写了文本 token，RLinf 会拒绝这次请求。请检查多模态处理器是否保留了传入的 ``input_ids``。
+   async def ask(text, images=None):
+       return await self.session_proxy.generate_multimodal(
+           binding.group_id,
+           binding.session_id,
+           text=text,
+           input_ids=self.tokenizer.encode(text, add_special_tokens=False),
+           image_data=images,
+       )
+
+   first = await ask(first_text, [image_b64])
+   followup = await ask(followup_text)
+
+如果需要让 Qwen3-VL 或 Qwen3.5 在推理时和训练时都用 CPU 缩放图片，可在 SGLang 0.5.12.post1 及以上版本使用以下配置。图片对齐默认关闭。
+
+.. code-block:: yaml
+
+   rollout:
+     sglang:
+       align_multimodal_inputs: true
+       disable_fast_image_processor: false
+
+.. dropdown:: 图片或 token ID 不一致时怎么排查
+
+   先核对本轮新增图片和完整图片标记的数量，再检查是否重复传入了历史回复。每个标记里只放一个 ``<|image_pad|>``，由处理器根据图片尺寸展开。若展开时改变了其他 token，RLinf 会拒绝请求。
+
+   ``disable_fast_image_processor: true`` 会让 SGLang 选择 PIL 后端，缩放结果可能与训练端不同。开启图片对齐时请保持该项为 ``false``。
 
 选择路由策略
 ------------
@@ -187,7 +212,7 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
 装配正确性校验
 ~~~~~~~~~~~~~~
 
-首次接入新的 token-ID Agent 时，建议先开启 ``session_server.verify_assembly=true`` 短跑几步：Actor 会在训练前将 session server 装配结果与直连 channel 路径逐字段比对（token、长度、logprob、reward、额外字段与采样参数），不一致即报错并指出字段名。该开关影响吞吐，正式训练请关闭。
+仅使用 ``generate`` 传入纯文本 token ID 的 Agent 可以开启 ``session_server.verify_assembly=true``。Actor 会在训练前将组装结果与直连 channel 的结果逐字段比对，发现差异时报告字段名。校验会降低吞吐，建议只在接入时短跑几步。
 
 .. dropdown:: 完整配置参考（session_server 与 rollout.router）
 

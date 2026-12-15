@@ -517,12 +517,11 @@ class HttpSessionProxy(SessionProxy):
     ) -> dict:
         """Run one multimodal / text generate call on a session.
 
-        Sends only the incremental turn ``text``, optional pre-tokenized delta
-        ``input_ids``, and new ``image_data``. When ``input_ids`` is supplied,
-        the session server runs in multimodal Token-In-Token-Out (TITO) mode
-        and forwards exact accumulated ``input_ids + image_data`` through the
-        router (never re-tokenizing earlier assistant turns); otherwise it
-        falls back to stateless accumulated text forwarding.
+        Send only the new text and images for this turn.
+        For multi-turn image sessions, supply the new text's token IDs in ``input_ids``
+        from the first turn. The server retains earlier images and sampled token IDs.
+        Single-turn image requests and text-only sessions may omit ``input_ids``
+        when ``rollout.detokenize=True``.
         """
         endpoint = self.select_endpoint(group_id)
         body: dict[str, Any] = {"text": text}

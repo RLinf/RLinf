@@ -348,6 +348,35 @@ def _validate_megatron_mtp_cfg(cfg: DictConfig) -> None:
     ), f"mtp_loss_scaling_factor must be a finite number, got {scale!r}."
 
 
+def align_multimodal_inputs_enabled(cfg: DictConfig | dict | None) -> bool:
+    """Check the SGLang options that determine image preprocessing."""
+    if cfg is None:
+        return False
+    enabled = cfg.get("align_multimodal_inputs", False)
+    if not isinstance(enabled, bool):
+        raise ValueError(
+            f"rollout.sglang.align_multimodal_inputs must be a boolean, got {enabled!r}."
+        )
+    if not enabled:
+        return False
+    if cfg.get("disable_fast_image_processor", False):
+        raise ValueError(
+            "rollout.sglang.align_multimodal_inputs=True requires "
+            "disable_fast_image_processor=False. Selecting PIL at startup "
+            "can change resized pixels relative to the training processor."
+        )
+    from rlinf.utils.multimodal_image import EXTERNAL_MM_PROCESSOR_PACKAGE
+
+    key = "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"
+    env = cfg.get("env") or {}
+    if key in env and env[key] != EXTERNAL_MM_PROCESSOR_PACKAGE:
+        raise ValueError(
+            f"rollout.sglang.env.{key} is set to {env[key]!r}. "
+            f"Image alignment requires {EXTERNAL_MM_PROCESSOR_PACKAGE!r}."
+        )
+    return True
+
+
 def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
     """Normalize rollout options using the actor's already validated model options."""
     SupportedModel(cfg.model.model_type)  # To validate model_type is supported
@@ -396,6 +425,7 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                     "rollout.sglang.env is only supported with "
                     f"rollout.sglang.backend_type='server', found {backend_type!r}."
                 )
+        align_multimodal_inputs_enabled(cfg)
         return cfg
 
     def validate_vllm_cfg(cfg):

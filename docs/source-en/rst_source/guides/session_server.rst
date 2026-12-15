@@ -1,7 +1,7 @@
 Session Server
 ==============
 
-The session server collects multi-turn agent trajectories directly on the rollout nodes and assembles them into training data. Instead of streaming full trajectories through the buffer worker on node 0, the session server keeps trajectory payloads on the rollout side, forwards generation requests through an SGLang router, and exposes an OpenAI-compatible ``/v1/chat/completions`` endpoint.
+The session server keeps multi-turn trajectories on the rollout nodes. The buffer worker on node 0 receives group metadata, and the actor fetches each turn’s inputs, responses, and logprobs to build training sequences. The session server forwards requests through the SGLang router and exposes an OpenAI-compatible ``/v1/chat/completions`` endpoint.
 
 If you are new to the overall data plane or asynchronous agentic training, read :doc:`Session Server Architecture <../concepts/session_server_architecture>` and :doc:`Async Agentic RL <async_agentic>` first. For embodied SGLang evaluation and RL (which run over ``session_server.transport: channel``), see :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`.
 
@@ -112,18 +112,43 @@ Weight sync and control calls still go straight from each rollout worker to its 
 
    **Failure semantics:** Only connection failures to the router are retried (before reaching an engine). An isolated payload write failure or timeout voids and drops that single group; a generate timeout, engine abort, or crashed payload channel stops the run.
 
-Use Images in Multi-Turn Training
----------------------------------
+Send Images from a Custom Agent
+-------------------------------
 
-For multi-turn image training with an FSDP actor, pass the new text and its token IDs to ``generate_multimodal`` on every turn, including the first. This preserves the exact token IDs the model generated in earlier turns.
+For multi-turn image training with an FSDP actor and an HTTP session server, call ``self.session_proxy.generate_multimodal`` in ``run_session_trajectory``. Keep ``session_server.verify_assembly=false``. Enabling it blocks multimodal requests.
 
-Send the first image in ``image_data``. The session server keeps the image and the reply, so you only need to send the new ``text`` and ``input_ids`` to ask about the same image again.
+Send each turn’s new ``text`` and matching ``input_ids`` from the first turn, even if the first image arrives later. The session server keeps earlier images and model replies, so a follow-up question about the same image needs only the new text and its IDs.
 
-With Qwen-VL, use one ``<|image_pad|>`` placeholder per new image. Send the images in the order their placeholders appear in the text.
+Render each turn with the chat template. In this example, ``first_text`` includes the question and image marker, and ``followup_text`` contains only the follow-up question. For Qwen3-VL and Qwen3.5, include one ``<|vision_start|><|image_pad|><|vision_end|>`` marker per new image. Pass the Base64-encoded images in ``image_data`` in the order their markers appear.
 
-For Qwen3-VL and Qwen3.5, resizing an image on the GPU can produce different pixels from resizing it on the CPU. Set ``rollout.sglang.align_multimodal_inputs`` to ``True`` to make SGLang resize images on the CPU with the same image processor as the training worker. This option is off by default and requires SGLang 0.5.12.post1 or later.
+.. code-block:: python
 
-If SGLang changes text tokens while expanding image placeholders, RLinf rejects the request. Check that the multimodal processor preserves the supplied ``input_ids``.
+   async def ask(text, images=None):
+       return await self.session_proxy.generate_multimodal(
+           binding.group_id,
+           binding.session_id,
+           text=text,
+           input_ids=self.tokenizer.encode(text, add_special_tokens=False),
+           image_data=images,
+       )
+
+   first = await ask(first_text, [image_b64])
+   followup = await ask(followup_text)
+
+To resize Qwen3-VL or Qwen3.5 images on the CPU during both rollout and training, use the following settings with SGLang 0.5.12.post1 or later. Image alignment is off by default.
+
+.. code-block:: yaml
+
+   rollout:
+     sglang:
+       align_multimodal_inputs: true
+       disable_fast_image_processor: false
+
+.. dropdown:: Troubleshoot mismatched images or token IDs
+
+   Check that each new image has one complete marker and that the turn omits previous replies. Use one ``<|image_pad|>`` per marker. The processor expands it based on the image size. RLinf rejects the request if expansion changes other tokens.
+
+   Setting ``disable_fast_image_processor: true`` selects the PIL backend in SGLang, which can resize images differently from the training worker. Keep it ``false`` when image alignment is enabled.
 
 Choose a Routing Policy
 -----------------------
@@ -187,7 +212,7 @@ Reported every step under ``rollout/session_server/`` (counts/times are per-step
 Verify Assembly
 ~~~~~~~~~~~~~~~
 
-When onboarding a new token-ID agent, run a short check with ``session_server.verify_assembly=true``. The Actor compares every assembled group field by field (tokens, lengths, logprobs, rewards, extra fields, and sampling params) against the direct-channel path and fails on any mismatch. Turn it off for production runs because it reduces throughput.
+Use ``session_server.verify_assembly=true`` only for text agents that send token IDs through ``generate``. Before training, the actor compares the assembled fields against the direct channel path and reports any mismatch by field name. Run this check for a few steps during setup because it reduces throughput.
 
 .. dropdown:: Configuration reference (session_server & rollout.router)
 

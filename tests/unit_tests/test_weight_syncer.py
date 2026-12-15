@@ -6211,6 +6211,37 @@ class TestSGLang0522Compatibility:
                 )
             )
 
+    def test_sglang_image_alignment_config(self):
+        from rlinf.config import validate_rollout_cfg
+        from rlinf.utils.multimodal_image import EXTERNAL_MM_PROCESSOR_PACKAGE
+
+        def validate(**options):
+            cfg = OmegaConf.create(
+                {
+                    "model": {"model_type": "qwen3_5", "model_path": "/m"},
+                    "return_logprobs": True,
+                    "sglang": {"backend_type": "server", **options},
+                }
+            )
+            return validate_rollout_cfg(cfg, OmegaConf.create({})).sglang
+
+        key = "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"
+        custom = {key: "site.custom_processor"}
+        assert validate(disable_fast_image_processor=True, env=custom).env == custom
+        assert validate(align_multimodal_inputs=True).align_multimodal_inputs
+        validate(
+            align_multimodal_inputs=True,
+            disable_fast_image_processor=False,
+            env={key: EXTERNAL_MM_PROCESSOR_PACKAGE},
+        )
+        for invalid in ("false", 1):
+            with pytest.raises(ValueError, match="align_multimodal_inputs.*boolean"):
+                validate(align_multimodal_inputs=invalid)
+        with pytest.raises(ValueError, match="disable_fast_image_processor"):
+            validate(align_multimodal_inputs=True, disable_fast_image_processor=True)
+        with pytest.raises(ValueError, match=key):
+            validate(align_multimodal_inputs=True, env=custom)
+
     def test_sglang_backends_env_and_lazy_io_struct(self, monkeypatch):
         import importlib
         import sys
@@ -6312,6 +6343,20 @@ class TestSGLang0522Compatibility:
             "SGLANG_MM_AVOID_RETOKENIZE": "1",
         }
 
+        with pytest.raises(ValueError, match="SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"):
+            _init_with(
+                {
+                    "rollout": {
+                        "sglang": {
+                            "align_multimodal_inputs": True,
+                            "env": {
+                                "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE": "custom.processor"
+                            },
+                        }
+                    }
+                }
+            )
+        assert not captured_env
         aligned_env = _init_with(
             {"rollout": {"sglang": {"align_multimodal_inputs": True}}}
         )
