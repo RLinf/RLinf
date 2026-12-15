@@ -17,6 +17,10 @@
 import io
 from typing import Any, Optional
 
+from rlinf.data.multimodal_episode import (
+    IncrementalEpisodeTokens,
+    matches_image_token_expansion,
+)
 from rlinf.workers.rollout.session_server.media_store import decode_base64_image
 from rlinf.workers.rollout.session_server.payload import PayloadPart
 
@@ -53,32 +57,6 @@ def _resolve_image_token_id(
         if len(vision_ids) == 1:
             return next(iter(vision_ids))
     return None
-
-
-def _matches_single_placeholder_expansion(
-    recorded: list[int], proc_ids: list[int], image_token_id: int
-) -> bool:
-    """Return True iff ``proc_ids`` expands ``image_token_id`` runs of ``recorded``."""
-    i = 0
-    j = 0
-    n_rec = len(recorded)
-    n_proc = len(proc_ids)
-    while i < n_rec and j < n_proc:
-        if recorded[i] == image_token_id:
-            rec_start = i
-            while i < n_rec and recorded[i] == image_token_id:
-                i += 1
-            proc_start = j
-            while j < n_proc and proc_ids[j] == image_token_id:
-                j += 1
-            if (j - proc_start) < (i - rec_start):
-                return False
-        else:
-            if recorded[i] != proc_ids[j]:
-                return False
-            i += 1
-            j += 1
-    return i == n_rec and j == n_proc
 
 
 def _matches_mm_type_segments(
@@ -135,12 +113,50 @@ def _matches_mm_type_segments(
     return 1 <= tail_gap <= span_lens[-1]
 
 
+def _expand_image_placeholders(
+    recorded: list[int],
+    image_token_id: int,
+    image_count: int,
+    image_grid_thw: Any,
+    merge_size: int,
+    location: str,
+) -> tuple[list[int], list[int]]:
+    """Expand one marker per image using the processor's per-image patch grid."""
+    grids = image_grid_thw.reshape(-1, 3).tolist()
+    markers = [i for i, token in enumerate(recorded) if token == image_token_id]
+    if len(markers) != image_count or len(grids) != image_count:
+        raise ValueError(
+            f"{location}: expected one placeholder and grid per image, "
+            f"got {len(markers)} placeholders, {len(grids)} grids and {image_count} images."
+        )
+    ids = []
+    types = []
+    cursor = 0
+    for pos, (t, h, w) in zip(markers, grids, strict=True):
+        width, remainder = divmod(t * h * w, merge_size**2)
+        if remainder or width <= 0:
+            raise ValueError(
+                f"{location}: image_grid_thw {[t, h, w]} is incompatible "
+                f"with merge_size={merge_size}."
+            )
+        ids.extend(recorded[cursor:pos])
+        types.extend([0] * (pos - cursor))
+        ids.extend([image_token_id] * width)
+        types.extend([1] * width)
+        cursor = pos + 1
+    ids.extend(recorded[cursor:])
+    types.extend([0] * (len(recorded) - cursor))
+    return ids, types
+
+
 def _verify_tito_input_ids(
     recorded: list[int],
     proc_ids: list[int],
     *,
     processor: Any,
     mm_token_type_ids: Any,
+    image_grid_thw: Any,
+    image_count: int,
     group_id: int,
     traj_index: int,
     turn_index: int,
@@ -152,16 +168,32 @@ def _verify_tito_input_ids(
     more vision tokens in ``proc_ids`` while every non-image token stays
     bit-for-bit identical). Raises :class:`ValueError` on any text drift.
     """
-    if proc_ids == recorded:
-        return
     mm_types = (
         _extract_1d_ints(mm_token_type_ids) if mm_token_type_ids is not None else None
     )
     image_token_id = _resolve_image_token_id(processor, proc_ids, mm_types)
-    if image_token_id is not None:
-        matched = _matches_single_placeholder_expansion(
-            recorded, proc_ids, image_token_id
+    merge_size = getattr(
+        getattr(processor, "image_processor", None), "merge_size", None
+    )
+    if image_token_id is not None and image_grid_thw is not None and merge_size:
+        location = f"group {group_id} trajectory {traj_index} turn {turn_index}"
+        expected_ids, expected_types = _expand_image_placeholders(
+            recorded, image_token_id, image_count, image_grid_thw, merge_size, location
         )
+        if len(expected_ids) != len(proc_ids):
+            raise ValueError(
+                f"{location}: image_grid_thw implies {len(expected_ids)} tokens, "
+                f"but the processor returned {len(proc_ids)}."
+            )
+        if mm_types is not None and mm_types != expected_types:
+            raise ValueError(
+                f"{location}: mm_token_type_ids disagree with image_grid_thw."
+            )
+        matched = proc_ids == expected_ids
+    elif proc_ids == recorded:
+        return
+    elif image_token_id is not None:
+        matched = matches_image_token_expansion(recorded, proc_ids, image_token_id)
     elif mm_types is not None and len(mm_types) == len(proc_ids) and any(mm_types):
         matched = _matches_mm_type_segments(recorded, proc_ids, mm_types)
     else:
@@ -206,16 +238,19 @@ def assemble_multimodal_trajectory(
             f"Multimodal trajectory {traj_index} of group {group_id} mixes "
             "TITO input_ids with text-only multimodal turns."
         )
-    needs_processor = (not is_tito) or any(
-        bool(part.image_data) for part in trained_turns
-    )
+    has_images = any(part.image_data for part in trained_turns)
+    if not is_tito and has_images and len(trained_turns) > 1:
+        raise ValueError(
+            f"Group {group_id} trajectory {traj_index}: multi-turn image training "
+            "requires input_ids from the first turn. Re-tokenizing the decoded "
+            "history can change previously sampled token IDs."
+        )
+    needs_processor = (not is_tito) or has_images
     if needs_processor:
         assert processor is not None, (
             f"group {group_id} trajectory {traj_index} carries multimodal delta_text "
             "parts, which require a HuggingFace processor for read-side assembly"
         )
-    from rlinf.data.multimodal_episode import IncrementalEpisodeTokens
-
     # Replay assembly defaults to an unbounded budget so turns that were
     # already generated and kept are never silently dropped on the read side.
     budget = int(response_budget) if response_budget is not None else 10**9
@@ -274,6 +309,8 @@ def assemble_multimodal_trajectory(
                     _extract_1d_ints(turn_inputs["input_ids"]),
                     processor=processor,
                     mm_token_type_ids=turn_inputs.get("mm_token_type_ids"),
+                    image_grid_thw=turn_inputs.get("image_grid_thw"),
+                    image_count=len(turn_images),
                     group_id=group_id,
                     traj_index=traj_index,
                     turn_index=part.turn_index,

@@ -877,13 +877,13 @@ class AgenticEntry:
             logprobs = None
             topk_ids = None
             topk_logprobs = None
-            if need_topk:
+            if need_topk or self._return_logprob:
                 try:
                     token_lps, topk_ids, topk_logprobs = extract_topk_logprobs(
                         meta_info, output_ids, topk_num
                     )
                 except ValueError as exc:
-                    return None, (500, f"invalid engine top-K logprobs: {exc}")
+                    return None, (500, f"invalid engine logprobs: {exc}")
                 if self._return_logprob:
                     if len(output_ids) == 0 and token_lps is None:
                         logprobs = []
@@ -896,19 +896,6 @@ class AgenticEntry:
                         )
                     else:
                         logprobs = token_lps
-            elif self._return_logprob:
-                token_logprobs = meta_info.get("output_token_logprobs")
-                if len(output_ids) == 0 and token_logprobs is None:
-                    logprobs = []
-                elif token_logprobs is None or len(token_logprobs) != len(output_ids):
-                    return None, (
-                        500,
-                        "engine omitted or mismatched output_token_logprobs "
-                        f"(got {None if token_logprobs is None else len(token_logprobs)}, "
-                        f"expected {len(output_ids)})",
-                    )
-                else:
-                    logprobs = [float(item[0]) for item in token_logprobs]
 
             output_text = result.get("text")
             if is_text_mode and not use_tito_ids and output_text is None:

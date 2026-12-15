@@ -17,6 +17,7 @@ from typing import Optional
 
 import fastapi
 from packaging.version import parse
+from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.tokenizer_manager import TokenizerManager as _TokenizerManager
 
 # sglang renamed/moved the internal `_Communicator` across versions:
@@ -32,6 +33,7 @@ except ImportError:
         from sglang.srt.managers.communicator import FanOutCommunicator as _Communicator
 from sglang.srt.server_args import PortArgs, ServerArgs
 
+from rlinf.data.multimodal_episode import matches_image_token_expansion
 from rlinf.workers.rollout.session_server.media_store import (
     extract_content_hash_from_url,
 )
@@ -114,6 +116,32 @@ class TokenizerManager(_TokenizerManager):
     ):
         self.auto_create_handle_loop()
         await self.abort_generation_communicator(obj)
+
+    def _validate_one_request(self, obj, input_ids):
+        # A processor can fall back to decoding and re-tokenizing the prompt.
+        # Even equal-length output may then contain different response tokens.
+        if (
+            isinstance(obj, GenerateReqInput)
+            and obj.input_ids is not None
+            and obj.image_data
+            and not obj.video_data
+            and not obj.audio_data
+        ):
+            mm_tokens = getattr(self.mm_processor, "mm_tokens", None)
+            image_id = getattr(mm_tokens, "image_token_id", None)
+            if (
+                image_id is not None
+                and image_id in obj.input_ids
+                and not matches_image_token_expansion(
+                    obj.input_ids, input_ids, image_id
+                )
+            ):
+                raise ValueError(
+                    "Image preprocessing changed the supplied prompt token IDs "
+                    "outside image placeholders. Use a processor that preserves "
+                    "input_ids for image requests."
+                )
+        return super()._validate_one_request(obj, input_ids)
 
     @classmethod
     def _normalize_mm_content_hashes(cls, obj) -> None:

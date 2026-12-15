@@ -455,18 +455,27 @@ def extract_topk_logprobs(
     token_logprobs: Optional[list[float]] = None
     if isinstance(raw_token_lps, list) and len(raw_token_lps) == len(output_ids):
         token_logprobs = []
-        for entry in raw_token_lps:
+        for pos, entry in enumerate(raw_token_lps):
+            token_id = None
             try:
                 if isinstance(entry, (list, tuple)) and entry:
                     token_logprobs.append(float(entry[0]))
+                    if len(entry) >= 2:
+                        token_id = entry[1]
                 elif isinstance(entry, dict) and "logprob" in entry:
                     token_logprobs.append(float(entry["logprob"]))
+                    token_id = entry.get("token_id")
                 else:
                     token_logprobs.append(float(entry))
             except (TypeError, ValueError) as exc:
                 raise ValueError(
                     f"Malformed output_token_logprobs entry: {entry!r}."
                 ) from exc
+            if token_id is not None and token_id != output_ids[pos]:
+                raise ValueError(
+                    f"output_token_logprobs[{pos}] belongs to token {token_id}, "
+                    f"expected output_ids[{pos}]={output_ids[pos]}."
+                )
 
     if topk <= 0:
         return token_logprobs, None, None

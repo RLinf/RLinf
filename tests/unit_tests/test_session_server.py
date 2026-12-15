@@ -52,6 +52,7 @@ import sys
 import threading
 import time
 from collections import defaultdict
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Optional
 
@@ -6605,6 +6606,8 @@ def test_session_server_topk_logprobs_extraction_and_config():
         None,
     )
     assert extract_topk_logprobs({}, [], topk=2) == (None, [], [])
+    with pytest.raises(ValueError, match="output_token_logprobs"):
+        extract_topk_logprobs(meta_tuple, [9, 7], topk=2)
 
     # Missing, short, or malformed entries raise ValueError.
     with pytest.raises(ValueError, match="output_top_logprobs"):
@@ -7618,7 +7621,9 @@ class TestMultimodalSessionServer:
 
         asyncio.run(_run_void())
 
-        class _MissingLogprobsRouter:
+        class _InvalidLogprobsRouter:
+            scores = [(-0.1, 11)]
+
             async def async_post(self, path, body, headers=None, timeout_s=None):
                 del path, body, headers, timeout_s
                 return {
@@ -7627,12 +7632,13 @@ class TestMultimodalSessionServer:
                     "meta_info": {
                         "finish_reason": {"type": "stop"},
                         "weight_version": 2,
-                        "output_token_logprobs": [(-0.1, 11)],
+                        "output_token_logprobs": self.scores,
                     },
                 }
 
-        entry2, _ = self._make_entry(
-            router_client=_MissingLogprobsRouter(), group_size=1, use_media_urls=False
+        router = _InvalidLogprobsRouter()
+        entry2, parts = self._make_entry(
+            router_client=router, group_size=1, use_media_urls=False
         )
 
         async def _run_bad_lp():
@@ -7644,6 +7650,14 @@ class TestMultimodalSessionServer:
             resp = await entry2.generate(sid, {"text": "U0"})
             assert resp.status_code == 500
             assert "output_token_logprobs" in resp.content["error"]
+            router.scores = [(0.0, 12), (-0.3, 11)]
+            resp = await entry2.generate(sid, {"text": "U0"})
+            assert resp.status_code == 500
+            assert "output_token_logprobs" in resp.content["error"]
+            assert not parts
+            router.scores = [(0.0, 11), (-0.3, 12)]
+            assert (await entry2.generate(sid, {"text": "U0"})).status_code == 200
+            assert parts[0].logprobs == [0.0, -0.3]
 
         asyncio.run(_run_bad_lp())
 
@@ -7795,6 +7809,7 @@ class TestMultimodalSessionServer:
             3,
             0,
             0,
+            input_ids=[65, 66],
             output_ids=[201, 202],
             logprobs=[-0.5, -0.25],
             delta_text="AB",
@@ -7806,6 +7821,7 @@ class TestMultimodalSessionServer:
             3,
             0,
             1,
+            input_ids=[67, 68],
             output_ids=[203],
             logprobs=[-0.75],
             weight_version=2,
@@ -7844,6 +7860,34 @@ class TestMultimodalSessionServer:
         )
         assert mm["image_grid_thw"].shape == (2, 3)
         assert mm["mm_token_type_ids"].tolist() == [1, 0, 0, 0, 1, 0, 0]
+
+        # Text replay can change the previous response IDs at equal prompt length.
+        for first, second in [(img0, None), (None, img1), (img0, img1)]:
+            with pytest.raises(ValueError, match="input_ids from the first turn"):
+                assemble_group_payload(
+                    GroupPayload(
+                        group_id=3,
+                        parts=[
+                            _part(
+                                3,
+                                0,
+                                0,
+                                delta_text="AB",
+                                image_data=[first] if first else None,
+                            ),
+                            _part(
+                                3,
+                                0,
+                                1,
+                                delta_text="CD",
+                                image_data=[second] if second else None,
+                            ),
+                            _finalize(3, [1.0], {0: _verdict({0: 1, 1: 1})}),
+                        ],
+                    ),
+                    return_logprobs=True,
+                    processor=_FakeProcessor(),
+                )
 
         # Image-free delta_text trajectory omits multi_modal_inputs (None, not [None]).
         res_text = assemble_group_payload(
@@ -7976,7 +8020,7 @@ class TestMultimodalSessionServer:
             group_id=10,
             traj_index=0,
             turn_index=0,
-            input_ids=[],
+            input_ids=[ord(c) for c in "<bos>AB"],
             output_ids=[201],
             logprobs=[-0.2],
             version_start=1,
@@ -7991,7 +8035,7 @@ class TestMultimodalSessionServer:
             group_id=10,
             traj_index=0,
             turn_index=1,
-            input_ids=[],
+            input_ids=[ord(c) for c in "CD"],
             output_ids=[202],
             logprobs=[-0.3],
             version_start=1,
@@ -8029,7 +8073,7 @@ class TestMultimodalSessionServer:
             return_logprobs=True,
             processor=_BosPrependingProcessor(),
         )
-        assert seen_add_special == [False, False]
+        assert seen_add_special == [False]  # The text-only delta reuses its IDs.
         assert result.prompt_lengths == [7]
         assert result.input_ids == [
             [ord(c) for c in "<bos>AB"] + [201] + [ord(c) for c in "CD"] + [202]
@@ -8044,6 +8088,7 @@ class TestMultimodalSessionServer:
 
         class _ExpandingProcessor:
             image_token_id = img_tok
+            image_processor = SimpleNamespace(merge_size=2)
 
             def __init__(self, *, drift_char: str | None = None):
                 self._drift_char = drift_char
@@ -8080,7 +8125,7 @@ class TestMultimodalSessionServer:
                         (len(images), 3), dtype=torch.float32
                     )
                     out["image_grid_thw"] = torch.tensor(
-                        [[1, 2, 2]] * len(images), dtype=torch.long
+                        [[1, 2, 6]] * len(images), dtype=torch.long
                     )
                 return out
 
@@ -8152,6 +8197,8 @@ class TestMultimodalSessionServer:
         ]
         assert res.prompt_lengths == [5]
         assert res.response_lengths == [5]
+        assert res.response_mask == [[False] * 5 + [True, True, False, False, True]]
+        assert res.rollout_logprobs == [[-0.1, -0.2, 0.0, 0.0, -0.3]]
         assert res.multi_modal_inputs[0]["mm_token_type_ids"].tolist() == [
             0,
             1,
@@ -8196,6 +8243,46 @@ class TestMultimodalSessionServer:
         assert not factory_called
         assert res_no_img.input_ids == [[10, 20, 30, 40]]
         assert res_no_img.multi_modal_inputs is None
+
+        for width in (2, 3):
+            with pytest.raises(ValueError, match="placeholder"):
+                assemble_group_payload(
+                    GroupPayload(
+                        group_id=11,
+                        parts=[
+                            replace(
+                                t0, input_ids=[ord("A"), *([img_tok] * width), ord("B")]
+                            ),
+                            _finalize(11, {0: 2}),
+                        ],
+                    ),
+                    return_logprobs=True,
+                    processor=_ExpandingProcessor(),
+                )
+
+        bad_grid = _ExpandingProcessor()
+        bad_grid.image_processor = SimpleNamespace(merge_size=1)
+        with pytest.raises(ValueError, match="image_grid_thw"):
+            assemble_group_payload(
+                GroupPayload(group_id=11, parts=[t0, _finalize(11, {0: 2})]),
+                return_logprobs=True,
+                processor=bad_grid,
+            )
+
+        class _ShiftedImageTypes(_ExpandingProcessor):
+            def __call__(self, **kwargs):
+                result = super().__call__(**kwargs)
+                result["mm_token_type_ids"] = result["mm_token_type_ids"].roll(
+                    1, dims=1
+                )
+                return result
+
+        with pytest.raises(ValueError, match="mm_token_type_ids"):
+            assemble_group_payload(
+                GroupPayload(group_id=11, parts=[t0, _finalize(11, {0: 2})]),
+                return_logprobs=True,
+                processor=_ShiftedImageTypes(),
+            )
 
         # 3. Equal-length text tokenization drift on an image turn fails fast even
         # when total expanded length still matches prompt_tokens.
@@ -8329,6 +8416,26 @@ class TestMultimodalSessionServer:
         monkeypatch.setattr(ray.util, "get_node_ip_address", _boom)
         assert worker._get_media_base_url() == "http://[::1]:8030"
 
+    def test_sglang_preserves_text_tokens_around_images(self):
+        pytest.importorskip("sglang.srt.managers.tokenizer_manager")
+        from sglang.srt.managers.io_struct import GenerateReqInput
+
+        from rlinf.data.multimodal_episode import matches_image_token_expansion
+        from rlinf.hybrid_engines.sglang.common.tokenizer_manager import (
+            TokenizerManager,
+        )
+
+        # Qwen can encode "morning" as two different pairs of token IDs.
+        prompt = [10, 99, 11, 76, 76833, 12]
+        assert matches_image_token_expansion(prompt, [10, 99, 99, *prompt[2:]], 99)
+        manager = object.__new__(TokenizerManager)
+        manager.mm_processor = SimpleNamespace(
+            mm_tokens=SimpleNamespace(image_token_id=99)
+        )
+        req = GenerateReqInput(input_ids=prompt, image_data=[_mm_b64(_MM_PNG_A)])
+        with pytest.raises(ValueError, match="supplied prompt token IDs"):
+            manager._validate_one_request(req, [10, 99, 99, 11, 54903, 1187, 12])
+
     def test_sglang_content_hash_hook(self):
         pytest.importorskip("sglang.srt.managers.tokenizer_manager")
         from rlinf.hybrid_engines.sglang.common.tokenizer_manager import (
@@ -8372,7 +8479,7 @@ class TestMultimodalSessionServer:
                 group_id=9,
                 traj_index=0,
                 turn_index=0,
-                input_ids=[],
+                input_ids=[ord(c) % 16 for c in "AB"],
                 output_ids=[4, 5],
                 logprobs=[-0.2, -0.3],
                 topk_ids=[[4, 1], [5, 2]],
@@ -8389,7 +8496,7 @@ class TestMultimodalSessionServer:
                 group_id=9,
                 traj_index=0,
                 turn_index=1,
-                input_ids=[],
+                input_ids=[ord(c) % 16 for c in "CD"],
                 output_ids=[6, 7],
                 logprobs=[-0.4, -0.5],
                 topk_ids=[[6, 3], [7, 0]],
