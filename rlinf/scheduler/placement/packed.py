@@ -210,6 +210,11 @@ class PackedPlacementStrategy(PlacementStrategy):
         local_world_size = 1
 
         while True:
+            current_node_info = cluster.get_node_info(cluster_node_rank)
+            if not current_node_info.alive:
+                raise RuntimeError(
+                    f"Cannot place worker rank {rank} on dead node {cluster_node_rank}."
+                )
             current_node_group = resolver.get_node_group(start_hw_rank)
             current_hw_type = resolver.get_hardware_type_for_rank(start_hw_rank)
             assert current_hw_type is not None, (
@@ -219,9 +224,9 @@ class PackedPlacementStrategy(PlacementStrategy):
             local_hw_rank = resolver.get_local_hardware_rank(start_hw_rank)
             assert local_hw_rank + (
                 self._num_hardware_per_process - 1
-            ) * self._stride <= cluster.get_node_info(
-                cluster_node_rank
-            ).get_hw_resource_count(current_hw_type), (
+            ) * self._stride < current_node_info.get_hw_resource_count(
+                current_hw_type
+            ), (
                 f"Trouble finding placement for Rank {rank} which starts at hardware {local_hw_rank} in node {cluster_node_rank} and node group {current_node_group.label}, with {self._num_hardware_per_process} hardware and stride {self._stride}. But only {cluster.get_node_info(cluster_node_rank).get_hw_resource_count(current_hw_type)} hardware available in the node. As a result, this process will spread across multiple nodes, which is impossible."
             )
 
