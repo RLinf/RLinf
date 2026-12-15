@@ -39,20 +39,29 @@ import base64
 import binascii
 import hashlib
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Optional
 from urllib.parse import urlparse
 
 __all__ = [
     "CONTENT_HASH_PREFIX",
+    "DEFAULT_MAX_MEDIA_STORE_BYTES",
+    "MediaStoreCapacityError",
     "SessionMediaStore",
+    "decode_and_hash_images",
     "decode_base64_image",
     "extract_content_hash_from_url",
 ]
 
 CONTENT_HASH_PREFIX = "sha256:"
+DEFAULT_MAX_MEDIA_STORE_BYTES = 8 * 1024**3
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _MEDIA_PATH_RE = re.compile(r"^/media/([0-9a-fA-F]{64})(?:\.[A-Za-z0-9]+)?$")
+_ASCII_WHITESPACE_TABLE = str.maketrans("", "", " \t\r\n\f\v")
+
+
+class MediaStoreCapacityError(RuntimeError):
+    """Raised when storing new images would exceed ``max_media_store_bytes``."""
 
 
 def _sniff_media_type(raw: bytes) -> str:
@@ -78,11 +87,15 @@ def decode_base64_image(encoded: str) -> tuple[bytes, str]:
         Tuple of ``(raw_bytes, media_type)``.
 
     Raises:
-        ValueError: If ``encoded`` is empty, uses a non-base64 data URI, or
-            contains invalid base64 data.
+        ValueError: If ``encoded`` is empty, an HTTP(S) URL, uses a non-base64
+            data URI, or contains invalid base64 data.
     """
     if not isinstance(encoded, str) or not encoded:
         raise ValueError("image payload must be a non-empty string")
+    if encoded.startswith(("http://", "https://")):
+        raise ValueError(
+            "image_data must be base64-encoded; http/https URLs are not supported"
+        )
     declared_mime: Optional[str] = None
     payload = encoded
     if encoded.startswith("data:"):
@@ -95,14 +108,32 @@ def decode_base64_image(encoded: str) -> tuple[bytes, str]:
             raise ValueError("data URI image_data must be base64-encoded")
         if parts and parts[0].lower() != "base64":
             declared_mime = parts[0]
+    cleaned = payload.translate(_ASCII_WHITESPACE_TABLE)
     try:
-        raw = base64.b64decode(payload, validate=True)
+        raw = base64.b64decode(cleaned, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise ValueError(f"invalid base64 image payload: {exc}") from exc
     if not raw:
         raise ValueError("decoded image payload is empty")
     media_type = declared_mime or _sniff_media_type(raw)
     return raw, media_type
+
+
+def decode_and_hash_images(
+    images: Sequence[str],
+) -> list[tuple[str, bytes, str]]:
+    """Decode and SHA-256 hash a batch of base64 image strings.
+
+    Pure CPU helper intended to run inside ``asyncio.to_thread`` so the session
+    server event loop stays responsive to concurrent ``GET /media/<sha256>``
+    callbacks.
+    """
+    prepared: list[tuple[str, bytes, str]] = []
+    for item in images:
+        raw, media_type = decode_base64_image(item)
+        digest = hashlib.sha256(raw).hexdigest()
+        prepared.append((digest, raw, media_type))
+    return prepared
 
 
 def extract_content_hash_from_url(url: str) -> Optional[str]:
@@ -131,10 +162,21 @@ class SessionMediaStore:
     trajectories or turns reference it (for example, all trajectories in a GRPO
     group share the initial reset frame). Callers track ownership per
     trajectory via ``owner`` keys and release them deterministically on session
-    close, group finalization, or void/discard cleanup.
+    close, group finalization, turn rollback, or void/discard cleanup.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self, *, max_bytes: Optional[int] = DEFAULT_MAX_MEDIA_STORE_BYTES
+    ) -> None:
+        if max_bytes is not None and (
+            isinstance(max_bytes, bool)
+            or not isinstance(max_bytes, int)
+            or max_bytes <= 0
+        ):
+            raise ValueError(
+                f"max_bytes must be a positive int or None, got {max_bytes!r}."
+            )
+        self._max_bytes: Optional[int] = max_bytes
         self._blobs: dict[str, tuple[bytes, str]] = {}
         self._refcounts: dict[str, int] = {}
         self._owner_digests: dict[str, set[str]] = {}
@@ -150,60 +192,59 @@ class SessionMediaStore:
         """Number of unique content-addressed blobs currently retained."""
         return len(self._blobs)
 
-    def put_image(self, owner: str, image: str, *, base_url: str) -> str:
-        """Store one image for ``owner`` and return its ``/media/<digest>`` URL.
+    def commit_prepared(
+        self,
+        owner: str,
+        prepared: Sequence[tuple[str, bytes, str]],
+        *,
+        base_url: str,
+    ) -> tuple[list[str], set[str]]:
+        """Commit pre-decoded ``(digest, raw_bytes, media_type)`` entries atomically.
 
-        Existing ``http://`` or ``https://`` URLs pass through unchanged.
+        Returns:
+            Tuple of ``(media_urls, newly_added_owner_digests)`` where
+            ``newly_added_owner_digests`` lists digests that ``owner`` did not
+            previously hold, suitable for passing to
+            :meth:`rollback_owner_digests` if the turn fails before commit.
+
+        Raises:
+            MediaStoreCapacityError: If storing the new unique blobs would
+                exceed ``max_bytes``. Store state is left unchanged.
         """
-        return self.put_images(owner, [image], base_url=base_url)[0]
+        if self._max_bytes is not None:
+            new_blob_bytes = 0
+            seen_new: set[str] = set()
+            for digest, raw, _ in prepared:
+                if digest not in self._blobs and digest not in seen_new:
+                    seen_new.add(digest)
+                    new_blob_bytes += len(raw)
+            if self._total_bytes + new_blob_bytes > self._max_bytes:
+                raise MediaStoreCapacityError(
+                    f"session media store capacity exceeded: "
+                    f"{self._total_bytes + new_blob_bytes} bytes > "
+                    f"max_media_store_bytes={self._max_bytes}"
+                )
 
-    def put_images(
-        self, owner: str, images: Sequence[str], *, base_url: str
-    ) -> list[str]:
-        """Atomically decode and store a batch of images for ``owner``.
-
-        All entries are validated and decoded before mutating store state, so a
-        malformed entry leaves reference counts and stored blobs unchanged.
-        """
-        prepared: list[tuple[Optional[str], Optional[bytes], Optional[str], str]] = []
         prefix = base_url.rstrip("/")
-        for item in images:
-            if isinstance(item, str) and item.startswith(("http://", "https://")):
-                prepared.append((None, None, None, item))
-                continue
-            raw, media_type = decode_base64_image(item)
-            digest = hashlib.sha256(raw).hexdigest()
-            prepared.append((digest, raw, media_type, f"{prefix}/media/{digest}"))
-
         urls: list[str] = []
+        newly_added: set[str] = set()
         owner_set: Optional[set[str]] = None
-        for digest, raw, media_type, url in prepared:
-            if digest is not None:
-                if owner_set is None:
-                    owner_set = self._owner_digests.setdefault(owner, set())
-                if digest not in owner_set:
-                    owner_set.add(digest)
-                    if digest not in self._blobs:
-                        assert raw is not None and media_type is not None
-                        self._blobs[digest] = (raw, media_type)
-                        self._refcounts[digest] = 1
-                        self._total_bytes += len(raw)
-                    else:
-                        self._refcounts[digest] += 1
-            urls.append(url)
-        return urls
+        for digest, raw, media_type in prepared:
+            if owner_set is None:
+                owner_set = self._owner_digests.setdefault(owner, set())
+            if digest not in owner_set:
+                owner_set.add(digest)
+                newly_added.add(digest)
+                if digest not in self._blobs:
+                    self._blobs[digest] = (raw, media_type)
+                    self._refcounts[digest] = 1
+                    self._total_bytes += len(raw)
+                else:
+                    self._refcounts[digest] += 1
+            urls.append(f"{prefix}/media/{digest}")
+        return urls, newly_added
 
-    def get(self, digest: str) -> Optional[tuple[bytes, str]]:
-        """Look up ``(raw_bytes, media_type)`` by 64-char hex SHA-256 digest."""
-        if not isinstance(digest, str) or not _HEX64_RE.match(digest):
-            return None
-        return self._blobs.get(digest.lower())
-
-    def release_owner(self, owner: str) -> int:
-        """Release all media references held by ``owner``; return bytes freed."""
-        digests = self._owner_digests.pop(owner, None)
-        if not digests:
-            return 0
+    def _decrement_digests(self, digests: Iterable[str]) -> int:
         freed_bytes = 0
         for digest in digests:
             remaining = self._refcounts.get(digest, 0) - 1
@@ -217,6 +258,34 @@ class SessionMediaStore:
             else:
                 self._refcounts[digest] = remaining
         return freed_bytes
+
+    def rollback_owner_digests(self, owner: str, digests: Iterable[str]) -> int:
+        """Release a subset of digests held by ``owner``; return bytes freed."""
+        owner_set = self._owner_digests.get(owner)
+        if not owner_set:
+            return 0
+        removed: list[str] = []
+        for digest in digests:
+            if digest in owner_set:
+                owner_set.remove(digest)
+                removed.append(digest)
+        freed_bytes = self._decrement_digests(removed)
+        if not owner_set:
+            self._owner_digests.pop(owner, None)
+        return freed_bytes
+
+    def get(self, digest: str) -> Optional[tuple[bytes, str]]:
+        """Look up ``(raw_bytes, media_type)`` by 64-char hex SHA-256 digest."""
+        if not isinstance(digest, str) or not _HEX64_RE.match(digest):
+            return None
+        return self._blobs.get(digest.lower())
+
+    def release_owner(self, owner: str) -> int:
+        """Release all media references held by ``owner``; return bytes freed."""
+        digests = self._owner_digests.pop(owner, None)
+        if not digests:
+            return 0
+        return self._decrement_digests(digests)
 
     def clear(self) -> None:
         """Drop every retained blob and reference count."""

@@ -299,18 +299,20 @@ class AsyncAgentRunner(AgentRunner):
         try:
             if ready_scale_outs:
                 merged_additions = scaler.merge_actor_additions(ready_scale_outs)
-                with without_failover(self.actor):
-                    self.actor.add_rollout_weight_dst_ranks(merged_additions).wait()
+                with without_failover(self.actor) as actor_wg:
+                    actor_wg.add_rollout_weight_dst_ranks(merged_additions).wait()
                 actor_targets_added = True
 
             with self.timer("sync/transfer"):
                 if ready_scale_outs:
-                    with without_failover(self.actor):
-                        actor_sync_handle = self.actor.sync_model_to_rollout()
-                    with without_failover(self.rollout):
-                        rollout_sync_handle = self._rollout_target(
-                            sync_target_ids
-                        ).sync_model_from_actor(version=version)
+                    with without_failover(self.actor) as actor_wg:
+                        actor_sync_handle = actor_wg.sync_model_to_rollout()
+                    with without_failover(
+                        self._rollout_target(sync_target_ids)
+                    ) as rollout_target:
+                        rollout_sync_handle = rollout_target.sync_model_from_actor(
+                            version=version
+                        )
                 else:
                     actor_sync_handle = self.actor.sync_model_to_rollout()
                     rollout_sync_handle = self._rollout_target(

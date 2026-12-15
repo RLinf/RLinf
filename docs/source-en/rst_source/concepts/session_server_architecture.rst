@@ -3,7 +3,7 @@ Session Server Architecture
 
 The session server is RLinf's unified rollout data plane across both multi-turn agentic workflows and embodied SGLang workflows. For multi-turn agents, it fronts SGLang rollout servers over HTTP (``/generate`` and OpenAI-compatible ``/v1/chat/completions``), pins sibling trajectories to the same rollout server for KV prefix reuse, and stores heavy trajectory payloads locally on rollout nodes instead of routing them through the head node.
 
-Conceptually, the session server data plane is independent of execution scheduling and placement: a synchronous or collocated runner can share the same session server group and payload channels. Agentic training uses HTTP transport (``session_server.transport: http``) in the disaggregated asynchronous runner (``runner.async_mode: true``) with a Megatron or FSDP actor for multi-turn text, tool-calling, and multimodal embodied VLM agents, which is the end-to-end flow shown below. Embodied SGLang evaluation and RL training reuse the same worker group over RLinf channels (``session_server.transport: channel``; see :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`). To wire another runner into this data plane, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
+Conceptually, the session server data plane is independent of execution scheduling and placement: a synchronous or collocated runner can share the same session server group and payload channels. Agentic training uses HTTP transport (``session_server.transport: http``) in the disaggregated asynchronous runner (``runner.async_mode: true``) with a Megatron or FSDP actor, which is the end-to-end flow shown below. Embodied SGLang evaluation and RL training reuse the same worker group over RLinf channels (``session_server.transport: channel``; see :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`). To wire another runner into this data plane, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
 
 End-to-End Architecture
 -----------------------
@@ -65,7 +65,7 @@ The runner, rollout buffer, session server, payload channels, rollout servers, a
      - Required
      - Provides task prompts or initial states, enables ``runner.async_mode: true`` and ``session_server.enable: true``, sets ``agentloop.task_name``, and assigns disjoint GPU placements for actor and rollout.
 
-The built-in configuration supports Megatron and FSDP actors with multi-turn text, tool-calling, and multimodal embodied VLM agents (including content-addressed ``/media/<sha256>`` URL caching through ``SGLangRouterWorker`` and optional rollout-side payload disk spilling); see :doc:`Add an Agent <../extending/agents/index>` for the white-box and black-box code interfaces. When a workflow needs a different execution schedule, keep the same data plane and wire it into another runner as described next.
+The built-in configuration supports a Megatron or FSDP actor for multi-turn text and tool-calling agents. Multimodal agent training uses an FSDP actor with TITO ``input_ids + image_data`` forwarding and content-addressed ``/media/<sha256>`` URL caching through the shared SGLang router, while Megatron actors fail fast on multimodal payloads. See :doc:`Add an Agent <../extending/agents/index>` for the white-box and black-box code interfaces. When a workflow needs a different execution schedule, keep the same data plane and wire it into another runner as described next.
 
 .. _session-server-custom-runner:
 
@@ -102,7 +102,6 @@ Where to Go Next
 ----------------
 
 - **Configure and tune runs:** See :doc:`Agentic Workflows <../guides/agent-workflows/index>` for :doc:`Async Agentic RL <../guides/async_agentic>` and :doc:`Session Server <../guides/session_server>`.
-- **Scale rollout capacity live:** See :ref:`Dynamic Rollout Scaling <dynamic-rollout-scaling>` to add or remove rollout instances without restarting training.
 - **Implement a new agent task:** Follow :doc:`Add an Agent <../extending/agents/index>` to build a white-box agent loop or connect a black-box OpenAI API agent.
 - **Integrate an embodied SGLang policy:** Follow :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>` to plug a custom embodied model adapter into the same session server data plane.
 - **Browse end-to-end recipes:** Start from :doc:`Agentic RL <../examples/agentic/agents/index>` for runnable multi-turn agent configurations.

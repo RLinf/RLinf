@@ -420,9 +420,9 @@ def test_vlm_agent_loop_mixed_query_error_and_action_turns():
     )
     assert math.isclose(reward, expected_r, abs_tol=1e-6)
     ef = close_fields["extra_fields_train"]
-    assert len(ef["episode_success"]) == 4 and ef["episode_success"][-1] == 1.0
-    assert ef["query_turns"][-1] == 1.0
-    assert ef["format_errors"][-1] == 1.0
+    assert ef["episode_success"] == [1.0]
+    assert ef["query_turns"] == [1.0]
+    assert ef["format_errors"] == [1.0]
     assert ef["gen_tokens"][-1] == float(total_gen)
 
 
@@ -560,3 +560,188 @@ def test_assemble_multimodal_trajectory_mixed_image_and_text_only_turns():
     assert sum(seq["response_mask"]) == len(out0_ids) + len(out1_ids) + len(out2_ids)
     assert seq["multi_modal_inputs"]["image_grid_thw"].shape[0] == 4
     assert len(seq["rollout_logprobs"]) == seq["response_length"]
+
+
+def test_vlm_agent_loop_converts_transient_5xx_to_group_discarded():
+    import asyncio
+    import base64
+
+    from rlinf.agents.embodied.protocol import (
+        LIBERO_CAMERAS,
+        chat_template_kwargs,
+    )
+    from rlinf.agents.embodied.vlm_agent_loop import EmbodiedVLMAgentLoopWorker
+    from rlinf.agents.tool_call.schema import ToolChannelResponse
+    from rlinf.utils.http_client import HTTPStatusError
+    from rlinf.workers.agent.agent_loop import GroupDiscarded, SessionBinding
+
+    png_a = base64.b64encode(b"\x89PNG\r\n\x1a\nframe-A").decode("ascii")
+    png_b = base64.b64encode(b"\x89PNG\r\n\x1a\nframe-B").decode("ascii")
+
+    class _DummyTokenizer:
+        eos_token_id = 2
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            prefix = [99] if add_special_tokens else []
+            return prefix + [ord(ch) for ch in text[:4]]
+
+    recorded_calls: list[dict] = []
+
+    class _DummyProcessor:
+        tokenizer = _DummyTokenizer()
+
+        def apply_chat_template(self, messages, **_kwargs):
+            return f"PROMPT({len(messages)})"
+
+    def _make_agent(status_code: int):
+        agent = EmbodiedVLMAgentLoopWorker.__new__(EmbodiedVLMAgentLoopWorker)
+        agent._cameras = LIBERO_CAMERAS
+        agent._reasoning_effort = "medium"
+        agent._template_kwargs = chat_template_kwargs("medium")
+        agent._response_budget = 1024
+        agent._max_turns = 4
+        agent._max_turn_new_tokens = 128
+        agent._tokens_per_image_estimate = 16
+        agent._enable_milestone_verifier = False
+        agent._processor = _DummyProcessor()
+        agent.tokenizer = _DummyTokenizer()
+        agent.log_warning = lambda _msg: None
+
+        async def _fake_call_env_tool(_sid, tool_name, *_args, **_kwargs):
+            del _sid, _args, _kwargs
+            if tool_name == "session_start":
+                return ToolChannelResponse(
+                    success=True,
+                    result={
+                        "instruction": "pick bowl",
+                        "state": {},
+                        "image_data": [png_a, png_b],
+                    },
+                )
+            return ToolChannelResponse(success=True, result={})
+
+        class _FailingClient:
+            async def generate_multimodal(self, *args, **kwargs):
+                del args
+                recorded_calls.append(dict(kwargs))
+                raise HTTPStatusError(
+                    f"POST /sessions/s0/generate failed with HTTP {status_code}",
+                    status_code,
+                    f"upstream {status_code}",
+                )
+
+        agent._call_env_tool = _fake_call_env_tool
+        agent.session_proxy = _FailingClient()
+        return agent
+
+    binding = SessionBinding(group_id=12, traj_index=0, session_id="s0")
+
+    for code in (500, 503):
+        with pytest.raises(GroupDiscarded, match=f"generate_http_{code}"):
+            asyncio.run(_make_agent(code).run_session_trajectory(binding, [], {}))
+
+    assert recorded_calls
+    assert recorded_calls[0]["input_ids"] == [
+        99,
+        ord("P"),
+        ord("R"),
+        ord("O"),
+        ord("M"),
+    ]
+
+    with pytest.raises(HTTPStatusError) as exc_info:
+        asyncio.run(_make_agent(400).run_session_trajectory(binding, [], {}))
+    assert exc_info.value.status == 400
+
+
+def test_vlm_agent_loop_cancel_during_session_start_closes_env_and_removes_key():
+    import asyncio
+
+    from rlinf.agents.embodied.env_tool_worker import EmbodiedEnvToolWorker
+    from rlinf.agents.embodied.vlm_agent_loop import EmbodiedVLMAgentLoopWorker
+    from rlinf.agents.tool_call.schema import ToolChannelResponse
+    from rlinf.workers.agent.agent_loop import SessionBinding
+
+    async def _run():
+        start_entered = asyncio.Event()
+        release_start = asyncio.Event()
+        tool_requests: list[tuple[str, str | None]] = []
+        removed_keys: list[str] = []
+
+        class _Done:
+            def __init__(self, value=None):
+                self._value = value
+
+            async def async_wait(self):
+                return self._value
+
+        class _FakeInputChannel:
+            def put(self, req, **kwargs):
+                tool_requests.append((req.request_type, kwargs.get("key")))
+                return _Done()
+
+        class _FakeOutputChannel:
+            def __init__(self):
+                self._calls = 0
+
+            def get(self, key, **_kwargs):
+                del key
+                self._calls += 1
+                call_idx = self._calls
+
+                class _Waiter:
+                    async def async_wait(self):
+                        if call_idx == 1:
+                            start_entered.set()
+                            await release_start.wait()
+                            return ToolChannelResponse(
+                                success=True,
+                                result={
+                                    "worker_route_key": "worker-0",
+                                    "instruction": "pick up bowl",
+                                    "state": {},
+                                    "image_data": [],
+                                    "done": False,
+                                },
+                            )
+                        return ToolChannelResponse(
+                            success=True, result={"closed": True}
+                        )
+
+                return _Waiter()
+
+            def remove_key(self, key, **_kwargs):
+                removed_keys.append(key)
+                return _Done()
+
+        agent = EmbodiedVLMAgentLoopWorker.__new__(EmbodiedVLMAgentLoopWorker)
+        agent.session_proxy = object()
+        agent.tokenizer = type("Tok", (), {"eos_token_id": 2})()
+        agent.tool_name_map = {EmbodiedEnvToolWorker.TOOL_NAME: "embodied_env"}
+        agent.tool_channel_info_map = {
+            "embodied_env": type("Info", (), {"input_channel": _FakeInputChannel()})()
+        }
+        agent.tool_worker_output_channel = _FakeOutputChannel()
+        agent.log_warning = lambda *_a, **_kw: None
+
+        binding = SessionBinding(
+            group_id=1,
+            traj_index=0,
+            session_id="sess-cancel-1",
+        )
+        task = asyncio.create_task(agent.run_session_trajectory(binding, [], {}))
+        await start_entered.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        release_start.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert tool_requests == [
+            ("session_start", None),
+            ("session_end", "worker-0"),
+        ]
+        assert len(removed_keys) == 1
+        assert removed_keys[0].startswith("sess-cancel-1-")
+
+    asyncio.run(_run())

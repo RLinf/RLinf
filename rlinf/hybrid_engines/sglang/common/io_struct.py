@@ -22,9 +22,7 @@ back to ``@dataclass`` definitions with pass-through unpacking when they are
 absent.
 """
 
-from __future__ import annotations
-
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 try:
@@ -56,17 +54,14 @@ def _seal(value: Any) -> Any:
 
 
 if _USE_MSGSPEC:
+    import msgspec
 
     class AbortGenerationInput(_BaseReq, kw_only=True):
         pass
 
     class AbortGenerationOutput(_BaseReq, kw_only=True):
-        waiting_reqs: Optional[_PickleWrapper] = None
-        running_reqs: Optional[_PickleWrapper] = None
-
-        def __post_init__(self):
-            self.waiting_reqs = _seal(self.waiting_reqs)
-            self.running_reqs = _seal(self.running_reqs)
+        waiting_reqs: list[str] = msgspec.field(default_factory=list)
+        running_reqs: list[str] = msgspec.field(default_factory=list)
 
     class TaskMethodInput(_BaseReq, kw_only=True):
         method_name: str
@@ -111,16 +106,16 @@ if _USE_MSGSPEC:
     )
 else:
 
-    @dataclass
+    @dataclass(kw_only=True)
     class AbortGenerationInput:
         pass
 
-    @dataclass
+    @dataclass(kw_only=True)
     class AbortGenerationOutput:
-        waiting_reqs: Any = None
-        running_reqs: Any = None
+        waiting_reqs: list[str] = field(default_factory=list)
+        running_reqs: list[str] = field(default_factory=list)
 
-    @dataclass
+    @dataclass(kw_only=True)
     class TaskMethodInput:
         method_name: str
         args: Any = None
@@ -129,7 +124,7 @@ else:
         def unpacked_args(self) -> tuple[list, dict]:
             return list(self.args or []), dict(self.kwargs or {})
 
-    @dataclass
+    @dataclass(kw_only=True)
     class TaskMethodOutput:
         method_name: str
         result: Any = None
@@ -137,13 +132,13 @@ else:
         def unpacked_result(self) -> Any:
             return self.result
 
-    @dataclass
+    @dataclass(kw_only=True)
     class SyncHFWeightInput:
         # The rollout's current pause mode during async training, None when not
         # paused (i.e. the existing synchronous training path). Same values as the
         # `rollout.pause_mode` config: "in_place" / "retract" / "drain".
         pause_mode: Optional[str] = None
 
-    @dataclass
+    @dataclass(kw_only=True)
     class SyncHFWeightOutput:
         pass

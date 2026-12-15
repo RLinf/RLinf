@@ -1065,24 +1065,33 @@ class TestRolloutScalerAndAsyncAgentRunner:
         self,
     ):
         from rlinf.elastic.rollout_scaler import without_failover
+        from rlinf.scheduler.worker.worker_group import ErrorPolicy
 
-        class _RealLikeGroup:
+        class _ProxyLikeGroup:
+            def __init__(self):
+                self.policies: list[ErrorPolicy] = []
+
+            def on_error(self, policy: ErrorPolicy):
+                self.policies.append(policy)
+                return ("scoped", policy)
+
+        proxy_grp = _ProxyLikeGroup()
+        with without_failover(proxy_grp) as target:
+            assert target == ("scoped", ErrorPolicy.RAISE)
+        assert proxy_grp.policies == [ErrorPolicy.RAISE]
+
+        class _StubGroup:
             def __init__(self):
                 self._failover = True
-                self._default_fail_fast = True
 
             def set_failover_mode(self, failover: bool):
                 self._failover = failover
 
-            def set_fail_fast_mode(self, fail_fast: bool):
-                self._default_fail_fast = fail_fast
-
-        grp = _RealLikeGroup()
-        with without_failover(grp):
+        grp = _StubGroup()
+        with without_failover(grp) as target:
+            assert target is grp
             assert grp._failover is False
-            assert grp._default_fail_fast is False
         assert grp._failover is True
-        assert grp._default_fail_fast is True
 
         # _wait_actor must fail loudly if a watched resident worker exits cleanly.
         runner, _ = _build_runner_with_scaler()

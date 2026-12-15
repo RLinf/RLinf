@@ -358,7 +358,7 @@ def _check_fp32_master_fsdp2_checkpoint(
     )
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.fsdp import fully_shard
-    from torch.distributed.tensor import DTensor, Shard
+    from torch.distributed.tensor import DTensor, Replicate, Shard
 
     from rlinf.hybrid_engines.fsdp.optim import build_adamw, warmup_optimizer_state
 
@@ -392,16 +392,32 @@ def _check_fp32_master_fsdp2_checkpoint(
             warmup_optimizer_state(optimizer)
             return model, optimizer
 
-        def step(model, optimizer):
-            optimizer.zero_grad()
-            inputs = torch.full((2, 4), float(rank + 1), dtype=torch.bfloat16)
-            model(inputs).float().square().mean().backward()
-            assert isinstance(model.weight.grad, DTensor)
-            optimizer.step()
+        def step(target_model, target_optimizer, step_idx):
+            # Populate sharded DTensor gradients directly instead of running CPU
+            # FSDP2 forward/backward hooks: PyTorch 2.6 CPU Stream lacks
+            # record_event (Ascend CI) and torch_musa FSDP2 hooks assume MUSA streams.
+            target_optimizer.zero_grad()
+            gen = torch.Generator().manual_seed(42 + step_idx)
+            full_grad = torch.randn(
+                target_model.weight.shape,
+                dtype=target_model.weight.dtype,
+                generator=gen,
+            )
+            target_model.weight.grad = DTensor.from_local(
+                full_grad,
+                device_mesh=target_model.weight.device_mesh,
+                placements=(Replicate(),) * target_model.weight.device_mesh.ndim,
+                run_check=False,
+            ).redistribute(
+                device_mesh=target_model.weight.device_mesh,
+                placements=target_model.weight.placements,
+            )
+            assert isinstance(target_model.weight.grad, DTensor)
+            target_optimizer.step()
 
         model, optimizer = build()
-        for _ in range(3):
-            step(model, optimizer)
+        for idx in range(3):
+            step(model, optimizer, idx)
         options = StateDictOptions(full_state_dict=False, cpu_offload=True)
         model_state, optimizer_state = get_state_dict(model, optimizer, options=options)
         dcp.save(
@@ -424,8 +440,8 @@ def _check_fp32_master_fsdp2_checkpoint(
             optim_state_dict=resumed_opt_state,
             options=options,
         )
-        step(model, optimizer)
-        step(resumed_model, resumed_optimizer)
+        step(model, optimizer, 3)
+        step(resumed_model, resumed_optimizer, 3)
         torch.testing.assert_close(
             model.weight.full_tensor(),
             resumed_model.weight.full_tensor(),
@@ -1522,6 +1538,13 @@ def test_openwam_sft_resume_forwards_the_epoch_via_shared_vla_worker(
     assert {sample["epoch"] for sample in remaining} == {2}
 
 
+def _setup_worker_torch():
+    """Run the local accelerator's Worker torch setup for actors built via ``object.__new__``."""
+    from rlinf.scheduler.hardware import AcceleratorUtil
+
+    AcceleratorUtil.setup_worker_torch(AcceleratorUtil.get_accelerator_type())
+
+
 def _embodied_actor(mode_cfg, *, mix_envs=True, rank=0, world_size=1, actor_cls=None):
     """An embodied FSDP actor holding only the state its batch planning reads."""
     from rlinf.data.schema.embodied_trajectory import RolloutGeometry
@@ -1597,6 +1620,7 @@ def test_async_ppo_normalizes_advantages_over_the_configured_scope(scope):
     actor.env_batches["a"]["advantages"] = torch.arange(4.0).reshape(2, 2, 1)
     actor.env_batches["b"]["advantages"] = 10 * torch.arange(1.0, 5.0).reshape(2, 2, 1)
     actor.rollout_batches = actor._merge_env_batches()
+    _setup_worker_torch()
 
     actor._normalize_advantages_across_ranks()
 
@@ -1639,6 +1663,7 @@ def test_async_ppo_returns_zero_advantages_for_fully_masked_env_group():
         [[[10.0], [20.0]], [[30.0], [40.0]]]
     )
     actor.rollout_batches = actor._merge_env_batches()
+    _setup_worker_torch()
 
     actor._normalize_advantages_across_ranks()
 
@@ -5426,6 +5451,67 @@ def test_activation_offload_post_copy_record_error_syncs_and_releases(monkeypatc
     pool.clear()
 
 
+def test_fsdp2_strategy_wrap_model_delegates_to_model_apply_fsdp2_hook(monkeypatch):
+    from rlinf.hybrid_engines.fsdp import FSDPModule
+    from rlinf.hybrid_engines.fsdp.strategy import fsdp2 as fsdp2_mod
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+
+    cfg = OmegaConf.create(
+        {
+            "fsdp_config": {
+                "strategy": "fsdp2",
+                "cpu_offload": False,
+                "reshard_after_forward": True,
+                "mixed_precision": {
+                    "param_dtype": None,
+                    "reduce_dtype": None,
+                },
+            }
+        }
+    )
+    strategy = FSDP2Strategy(cfg=cfg, world_size=1)
+    sentinel_mesh = object()
+
+    class FakeFSDPModel(torch.nn.Module, FSDPModule):
+        def __new__(cls, *args, **kwargs):
+            return torch.nn.Module.__new__(cls)
+
+        def __init__(self, return_mode: str):
+            super().__init__()
+            self.return_mode = return_mode
+            self.seen_args = None
+
+        def apply_fsdp2(self, device_mesh, fsdp_config):
+            self.seen_args = (device_mesh, fsdp_config)
+            if self.return_mode == "fsdp":
+                return self
+            if self.return_mode == "plain":
+                return torch.nn.Linear(2, 2)
+            return None
+
+    fallback_calls = []
+
+    def fake_apply_fsdp2(module, **kwargs):
+        fallback_calls.append(module)
+        return module
+
+    monkeypatch.setattr(fsdp2_mod, "apply_fsdp2_to_model", fake_apply_fsdp2)
+
+    custom = FakeFSDPModel(return_mode="fsdp")
+    assert strategy.wrap_model(custom, sentinel_mesh) is custom
+    assert custom.seen_args == (sentinel_mesh, cfg.fsdp_config)
+    assert fallback_calls == []
+
+    passthrough = FakeFSDPModel(return_mode="none")
+    assert strategy.wrap_model(passthrough, sentinel_mesh) is passthrough
+    assert passthrough.seen_args == (sentinel_mesh, cfg.fsdp_config)
+    assert fallback_calls == [passthrough]
+
+    invalid = FakeFSDPModel(return_mode="plain")
+    with pytest.raises(TypeError, match="FSDPModule or None"):
+        strategy.wrap_model(invalid, sentinel_mesh)
+
+
 def _has_test_accelerator() -> bool:
     from rlinf.scheduler import Worker
 
@@ -7351,6 +7437,193 @@ def test_fsdp_actor_all_masked_microbatch_and_minibatch(tmp_path, monkeypatch):
             assert torch.isfinite(g).all() and g.abs().max().item() == 0.0
 
 
+def test_validate_fsdp_cfg_gradient_checkpointing_ratio(caplog):
+    import logging
+
+    from rlinf.config import validate_fsdp_cfg
+
+    def _make_cfg(**extra_fsdp):
+        return OmegaConf.create(
+            {
+                "fsdp_config": {
+                    "strategy": "fsdp2",
+                    "sharding_strategy": "full_shard",
+                    "gradient_checkpointing": True,
+                    "mixed_precision": {},
+                    "amp_autocast": {"enabled": False, "precision": "bf16"},
+                    "grad_scaler": {"enabled": False},
+                    **extra_fsdp,
+                }
+            }
+        )
+
+    assert validate_fsdp_cfg(
+        _make_cfg()
+    ).fsdp_config.gradient_checkpointing_ratio == pytest.approx(1.0)
+    assert validate_fsdp_cfg(
+        _make_cfg(gradient_checkpointing_ratio=None)
+    ).fsdp_config.gradient_checkpointing_ratio == pytest.approx(1.0)
+    assert validate_fsdp_cfg(
+        _make_cfg(gradient_checkpointing_ratio=1)
+    ).fsdp_config.gradient_checkpointing_ratio == pytest.approx(1.0)
+    assert validate_fsdp_cfg(
+        _make_cfg(gradient_checkpointing_ratio=0.5)
+    ).fsdp_config.gradient_checkpointing_ratio == pytest.approx(0.5)
+
+    with caplog.at_level(logging.WARNING):
+        cfg_disabled = validate_fsdp_cfg(
+            _make_cfg(gradient_checkpointing=False, gradient_checkpointing_ratio=0.5)
+        )
+    assert cfg_disabled.fsdp_config.gradient_checkpointing_ratio == pytest.approx(0.5)
+    assert any("has no effect" in rec.message for rec in caplog.records)
+
+    for bad_ratio in (0.0, -0.25, 1.25, float("nan"), float("inf"), True, False, "0.5"):
+        with pytest.raises(ValueError, match="gradient_checkpointing_ratio"):
+            validate_fsdp_cfg(_make_cfg(gradient_checkpointing_ratio=bad_ratio))
+
+
+def test_selective_gradient_checkpointing_ratios_and_safety():
+    from unittest.mock import MagicMock
+
+    import torch.utils.checkpoint as torch_ckpt
+
+    modeling_layers = pytest.importorskip("transformers.modeling_layers")
+    GradientCheckpointingLayer = modeling_layers.GradientCheckpointingLayer
+
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    class _RealCkptLayer(GradientCheckpointingLayer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(4, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.proj(x)
+
+    class _CompositeModel(nn.Module):
+        def __init__(self, num_enabled: int, num_skipped: int = 0) -> None:
+            super().__init__()
+            self.gradient_checkpointing = False
+            self.layers = nn.ModuleList([_RealCkptLayer() for _ in range(num_enabled)])
+            self.skipped_layers = nn.ModuleList(
+                [_RealCkptLayer() for _ in range(num_skipped)]
+            )
+            self.enable_calls: list[dict] = []
+
+        def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
+            self.enable_calls.append({"kwargs": gradient_checkpointing_kwargs})
+            self.gradient_checkpointing = True
+            use_reentrant = (gradient_checkpointing_kwargs or {}).get(
+                "use_reentrant", True
+            )
+            for layer in self.layers:
+                layer.gradient_checkpointing = True
+                layer._gradient_checkpointing_func = (
+                    lambda fn, *args, ur=use_reentrant: (
+                        torch_ckpt.checkpoint(fn, *args, use_reentrant=ur)
+                    )
+                )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            for layer in self.layers:
+                x = layer(x)
+            for layer in self.skipped_layers:
+                x = layer(x)
+            return x
+
+    # 1. Uniform interleaving across 64 layers (0.75, 0.5) and full (1.0).
+    model_75 = _CompositeModel(64)
+    model_75.gradient_checkpointing_enable()
+    num_ckpt, total = FSDPModelManager._apply_selective_gradient_checkpointing(
+        model_75, 0.75
+    )
+    assert (num_ckpt, total) == (48, 64)
+    assert model_75.gradient_checkpointing is True
+    flags_75 = [layer.gradient_checkpointing for layer in model_75.layers]
+    assert flags_75[0] is True
+    for start in range(0, 64, 4):
+        assert sum(flags_75[start : start + 4]) == 3
+
+    model_50 = _CompositeModel(64)
+    model_50.gradient_checkpointing_enable()
+    num_ckpt, total = FSDPModelManager._apply_selective_gradient_checkpointing(
+        model_50, 0.5
+    )
+    assert (num_ckpt, total) == (32, 64)
+    flags_50 = [layer.gradient_checkpointing for layer in model_50.layers]
+    for start in range(0, 64, 2):
+        assert sum(flags_50[start : start + 2]) == 1
+
+    model_100 = _CompositeModel(16)
+    model_100.gradient_checkpointing_enable()
+    assert FSDPModelManager._apply_selective_gradient_checkpointing(model_100, 1.0) == (
+        16,
+        16,
+    )
+    assert all(layer.gradient_checkpointing for layer in model_100.layers)
+
+    # 2. Small ratios (< 1/N) and 1-layer models always keep at least 1 layer checkpointed.
+    model_small = _CompositeModel(16)
+    model_small.gradient_checkpointing_enable()
+    assert FSDPModelManager._apply_selective_gradient_checkpointing(
+        model_small, 0.01
+    ) == (1, 16)
+    assert model_small.layers[0].gradient_checkpointing is True
+
+    model_one = _CompositeModel(1)
+    model_one.gradient_checkpointing_enable()
+    assert FSDPModelManager._apply_selective_gradient_checkpointing(model_one, 0.5) == (
+        1,
+        1,
+    )
+    assert model_one.layers[0].gradient_checkpointing is True
+
+    # 3. Skipped submodules (gradient_checkpointing=False, no _gradient_checkpointing_func)
+    # are never flipped to True and forward/backward runs cleanly via _configure_gradient_checkpointing.
+    mgr = object.__new__(FSDPModelManager)
+    mgr._logger = MagicMock()
+    mgr._cfg = OmegaConf.create(
+        {
+            "fsdp_config": {
+                "gradient_checkpointing": True,
+                "gradient_checkpointing_use_reentrant": False,
+                "gradient_checkpointing_ratio": 0.5,
+            }
+        }
+    )
+    composite = _CompositeModel(num_enabled=8, num_skipped=2)
+    mgr._configure_gradient_checkpointing(composite)
+    assert composite.enable_calls == [{"kwargs": {"use_reentrant": False}}]
+    assert sum(layer.gradient_checkpointing for layer in composite.layers) == 4
+    assert all(
+        layer.gradient_checkpointing is False for layer in composite.skipped_layers
+    )
+    x = torch.randn(2, 4, requires_grad=True)
+    composite(x).sum().backward()
+    assert x.grad is not None
+
+    # 4. Whole-backbone / multi-tower models without GradientCheckpointingLayer keep
+    # full gradient checkpointing intact (never silently disabled) and log a warning.
+    class _WholeBackboneModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.llm = nn.Linear(4, 4)
+            self.img = nn.Linear(4, 4)
+            self.llm.gradient_checkpointing = False
+            self.img.gradient_checkpointing = False
+
+        def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
+            self.llm.gradient_checkpointing = True
+            self.img.gradient_checkpointing = True
+
+    whole = _WholeBackboneModel()
+    mgr._logger.reset_mock()
+    mgr._configure_gradient_checkpointing(whole)
+    assert whole.llm.gradient_checkpointing is True
+    assert whole.img.gradient_checkpointing is True
+    assert mgr._logger.warning.called
+
+
 def test_ma_fsdp_actor_reinforce_score_centering_and_valid_token_scale(monkeypatch):
     import math
     from unittest.mock import MagicMock
@@ -7689,191 +7962,810 @@ def test_ma_fsdp_actor_reinforce_score_centering_and_valid_token_scale(monkeypat
             actor_bad_agg._build_microbatch_loss_context(full_batch, 1)
 
 
-def test_validate_fsdp_cfg_gradient_checkpointing_ratio(caplog):
-    import logging
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_ma_fsdp_forward_batch_multimodal_none_rows_and_mm_token_type_ids(dynamic):
+    """MAFSDPActor.forward_batch handles None multi_modal_inputs rows (mixed or
+    DP-padded) and aligns/pads mm_token_type_ids with input_ids in both modes."""
+    actor = _multi_turn_actor(dynamic)
+    captured_kwargs: list[dict] = []
+    orig_model = actor.model
 
-    from rlinf.config import validate_fsdp_cfg
-
-    def _make_cfg(**extra_fsdp):
-        return OmegaConf.create(
-            {
-                "fsdp_config": {
-                    "strategy": "fsdp2",
-                    "sharding_strategy": "full_shard",
-                    "gradient_checkpointing": True,
-                    "mixed_precision": {},
-                    "amp_autocast": {"enabled": False, "precision": "bf16"},
-                    "grad_scaler": {"enabled": False},
-                    **extra_fsdp,
+    class _CapturingModel(nn.Module):
+        def forward(self, input_ids, position_ids, attention_mask=None, **kwargs):
+            captured_kwargs.append(
+                {
+                    "input_ids_shape": tuple(input_ids.shape),
+                    "kwargs": dict(kwargs),
                 }
-            }
-        )
-
-    assert validate_fsdp_cfg(
-        _make_cfg()
-    ).fsdp_config.gradient_checkpointing_ratio == pytest.approx(1.0)
-    assert validate_fsdp_cfg(
-        _make_cfg(gradient_checkpointing_ratio=None)
-    ).fsdp_config.gradient_checkpointing_ratio == pytest.approx(1.0)
-    assert validate_fsdp_cfg(
-        _make_cfg(gradient_checkpointing_ratio=1)
-    ).fsdp_config.gradient_checkpointing_ratio == pytest.approx(1.0)
-    assert validate_fsdp_cfg(
-        _make_cfg(gradient_checkpointing_ratio=0.5)
-    ).fsdp_config.gradient_checkpointing_ratio == pytest.approx(0.5)
-
-    with caplog.at_level(logging.WARNING):
-        cfg_disabled = validate_fsdp_cfg(
-            _make_cfg(gradient_checkpointing=False, gradient_checkpointing_ratio=0.5)
-        )
-    assert cfg_disabled.fsdp_config.gradient_checkpointing_ratio == pytest.approx(0.5)
-    assert any("has no effect" in rec.message for rec in caplog.records)
-
-    for bad_ratio in (0.0, -0.25, 1.25, float("nan"), float("inf"), True, False, "0.5"):
-        with pytest.raises(ValueError, match="gradient_checkpointing_ratio"):
-            validate_fsdp_cfg(_make_cfg(gradient_checkpointing_ratio=bad_ratio))
-
-
-def test_selective_gradient_checkpointing_ratios_and_safety():
-    from unittest.mock import MagicMock
-
-    import torch.utils.checkpoint as torch_ckpt
-
-    modeling_layers = pytest.importorskip("transformers.modeling_layers")
-    GradientCheckpointingLayer = modeling_layers.GradientCheckpointingLayer
-
-    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
-
-    class _RealCkptLayer(GradientCheckpointingLayer):
-        def __init__(self) -> None:
-            super().__init__()
-            self.proj = nn.Linear(4, 4)
-
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return self.proj(x)
-
-    class _CompositeModel(nn.Module):
-        def __init__(self, num_enabled: int, num_skipped: int = 0) -> None:
-            super().__init__()
-            self.gradient_checkpointing = False
-            self.layers = nn.ModuleList([_RealCkptLayer() for _ in range(num_enabled)])
-            self.skipped_layers = nn.ModuleList(
-                [_RealCkptLayer() for _ in range(num_skipped)]
             )
-            self.enable_calls: list[dict] = []
-
-        def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
-            self.enable_calls.append({"kwargs": gradient_checkpointing_kwargs})
-            self.gradient_checkpointing = True
-            use_reentrant = (gradient_checkpointing_kwargs or {}).get(
-                "use_reentrant", True
+            return orig_model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
             )
-            for layer in self.layers:
-                layer.gradient_checkpointing = True
-                layer._gradient_checkpointing_func = (
-                    lambda fn, *args, ur=use_reentrant: (
-                        torch_ckpt.checkpoint(fn, *args, use_reentrant=ur)
-                    )
-                )
 
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            for layer in self.layers:
-                x = layer(x)
-            for layer in self.skipped_layers:
-                x = layer(x)
-            return x
+    actor.model = _CapturingModel()
 
-    # 1. Uniform interleaving across 64 layers (0.75, 0.5) and full (1.0).
-    model_75 = _CompositeModel(64)
-    model_75.gradient_checkpointing_enable()
-    num_ckpt, total = FSDPModelManager._apply_selective_gradient_checkpointing(
-        model_75, 0.75
+    # Row 0 is None (text-only / DP-padded), Row 1 has vision tensors + mm_token_type_ids,
+    # Row 2 is None (DP-padded dummy of length 1).
+    batch = {
+        "input_ids": [
+            torch.tensor([1, 2, 3], dtype=torch.long),
+            torch.tensor([4, 5, 6, 7, 8], dtype=torch.long),
+            torch.tensor([0], dtype=torch.long),
+        ],
+        "position_ids": [
+            torch.arange(3, dtype=torch.long),
+            torch.arange(5, dtype=torch.long),
+            torch.arange(1, dtype=torch.long),
+        ],
+        "multi_modal_inputs": [
+            None,
+            {
+                "pixel_values": torch.ones((2, 4), dtype=torch.float32),
+                "image_grid_thw": torch.tensor([[1, 2, 2]], dtype=torch.long),
+                "mm_token_type_ids": torch.tensor([1, 1, 0, 0, 0], dtype=torch.long),
+            },
+            None,
+        ],
+    }
+    logprobs = actor.forward_batch(batch)
+    assert [len(row) for row in logprobs] == [3, 5, 1]
+    seen = captured_kwargs[-1]
+    mm_kw = seen["kwargs"]
+    assert mm_kw["pixel_values"].shape == (2, 4)
+    assert mm_kw["image_grid_thw"].shape == (1, 3)
+    assert tuple(mm_kw["mm_token_type_ids"].shape) == seen["input_ids_shape"]
+    if dynamic:
+        assert mm_kw["mm_token_type_ids"].tolist() == [[0, 0, 0, 1, 1, 0, 0, 0, 0]]
+    else:
+        assert mm_kw["mm_token_type_ids"].tolist() == [
+            [0, 0, 0, 0, 0],
+            [1, 1, 0, 0, 0],
+            [0, 0, 0, 0, 0],
+        ]
+
+    # All-None multi_modal_inputs passes no multimodal kwargs to the model.
+    all_none_batch = {
+        "input_ids": [torch.tensor([1, 2], dtype=torch.long)],
+        "position_ids": [torch.arange(2, dtype=torch.long)],
+        "multi_modal_inputs": [None],
+    }
+    actor.forward_batch(all_none_batch)
+    assert captured_kwargs[-1]["kwargs"] == {"use_cache": False}
+
+
+def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch):
+    """MAFSDPActor._receive_rollout_result skips AutoProcessor on text payloads
+    and lazily loads it once when a multimodal GroupDelivery arrives."""
+    import base64
+    import io
+
+    from PIL import Image
+
+    from rlinf.data.schema.reasoning_results import GroupDelivery, PayloadRef
+    from rlinf.workers.rollout.session_server.payload import GroupPayload, PayloadPart
+
+    load_calls: list[tuple[str, bool]] = []
+
+    class _FakeProcessor:
+        def __call__(
+            self, *, text, images=None, return_tensors="pt", padding=True, **kw
+        ):
+            del return_tensors, padding, kw
+            toks = [ord(ch) for ch in text[0]]
+            out = {"input_ids": torch.tensor([toks], dtype=torch.long)}
+            if images:
+                out["pixel_values"] = torch.ones((len(images), 3), dtype=torch.float32)
+                out["image_grid_thw"] = torch.tensor([[1, 2, 2]] * len(images))
+            return out
+
+    fake_proc = _FakeProcessor()
+    import transformers
+
+    monkeypatch.setattr(
+        transformers.AutoProcessor,
+        "from_pretrained",
+        classmethod(
+            lambda cls, path, trust_remote_code=True: (
+                load_calls.append((path, trust_remote_code)) or fake_proc
+            )
+        ),
     )
-    assert (num_ckpt, total) == (48, 64)
-    assert model_75.gradient_checkpointing is True
-    flags_75 = [layer.gradient_checkpointing for layer in model_75.layers]
-    assert flags_75[0] is True
-    for start in range(0, 64, 4):
-        assert sum(flags_75[start : start + 4]) == 3
 
-    model_50 = _CompositeModel(64)
-    model_50.gradient_checkpointing_enable()
-    num_ckpt, total = FSDPModelManager._apply_selective_gradient_checkpointing(
-        model_50, 0.5
-    )
-    assert (num_ckpt, total) == (32, 64)
-    flags_50 = [layer.gradient_checkpointing for layer in model_50.layers]
-    for start in range(0, 64, 2):
-        assert sum(flags_50[start : start + 2]) == 1
-
-    model_100 = _CompositeModel(16)
-    model_100.gradient_checkpointing_enable()
-    assert FSDPModelManager._apply_selective_gradient_checkpointing(model_100, 1.0) == (
-        16,
-        16,
-    )
-    assert all(layer.gradient_checkpointing for layer in model_100.layers)
-
-    # 2. Small ratios (< 1/N) and 1-layer models always keep at least 1 layer checkpointed.
-    model_small = _CompositeModel(16)
-    model_small.gradient_checkpointing_enable()
-    assert FSDPModelManager._apply_selective_gradient_checkpointing(
-        model_small, 0.01
-    ) == (1, 16)
-    assert model_small.layers[0].gradient_checkpointing is True
-
-    model_one = _CompositeModel(1)
-    model_one.gradient_checkpointing_enable()
-    assert FSDPModelManager._apply_selective_gradient_checkpointing(model_one, 0.5) == (
-        1,
-        1,
-    )
-    assert model_one.layers[0].gradient_checkpointing is True
-
-    # 3. Skipped submodules (gradient_checkpointing=False, no _gradient_checkpointing_func)
-    # are never flipped to True and forward/backward runs cleanly via _configure_gradient_checkpointing.
-    mgr = object.__new__(FSDPModelManager)
-    mgr._logger = MagicMock()
-    mgr._cfg = OmegaConf.create(
+    actor = _multi_turn_actor(False)
+    actor._mm_processor = None
+    actor.cfg = OmegaConf.create(
         {
-            "fsdp_config": {
-                "gradient_checkpointing": True,
-                "gradient_checkpointing_use_reentrant": False,
-                "gradient_checkpointing_ratio": 0.5,
-            }
+            "algorithm": {"recompute_logprobs": False},
+            "data": {"pixel_dtype": "bf16"},
+            "actor": {
+                "model": {
+                    "model_path": "/fake/vlm",
+                    "trust_remote_code": True,
+                }
+            },
         }
     )
-    composite = _CompositeModel(num_enabled=8, num_skipped=2)
-    mgr._configure_gradient_checkpointing(composite)
-    assert composite.enable_calls == [{"kwargs": {"use_reentrant": False}}]
-    assert sum(layer.gradient_checkpointing for layer in composite.layers) == 4
-    assert all(
-        layer.gradient_checkpointing is False for layer in composite.skipped_layers
+
+    class _PayloadCh:
+        name = "Payload"
+
+        def __init__(self, items):
+            self._items = dict(items)
+
+        def get(self, key):
+            return self._items[key]
+
+        def remove_key(self, key, async_op=False):
+            del async_op
+            self._items.pop(key, None)
+
+    class _InCh:
+        def __init__(self, item):
+            self._item = item
+
+        def get(self):
+            return self._item
+
+    def _make_group(group_id: int, **turn_kwargs) -> GroupPayload:
+        return GroupPayload(
+            group_id=group_id,
+            parts=[
+                PayloadPart(
+                    group_id=group_id,
+                    traj_index=0,
+                    turn_index=0,
+                    version_start=1,
+                    weight_version=1,
+                    finish_reason={"type": "stop"},
+                    **turn_kwargs,
+                ),
+                PayloadPart(
+                    group_id=group_id,
+                    traj_index=-1,
+                    turn_index=-1,
+                    input_ids=[],
+                    output_ids=[],
+                    logprobs=None,
+                    version_start=1,
+                    weight_version=1,
+                    finish_reason={},
+                    last=True,
+                    rewards=[1.0],
+                    verdicts={
+                        0: {
+                            "kept_lens": {0: 1},
+                            "continues_prev": [False],
+                            "is_end": {0: True},
+                            "not_training": {},
+                            "extra_fields_train": {},
+                        }
+                    },
+                ),
+            ],
+        )
+
+    # 1. Token-ID GroupDelivery does NOT trigger AutoProcessor loading.
+    actor._payload_channels = [
+        _PayloadCh(
+            {1: _make_group(1, input_ids=[1, 2], output_ids=[3], logprobs=[-0.1])}
+        )
+    ]
+    text_res = actor._receive_rollout_result(
+        _InCh(
+            GroupDelivery(
+                group_id=1,
+                task_name="text",
+                payload_ref=PayloadRef(locator="channel://Payload", key=1),
+            )
+        )
     )
-    x = torch.randn(2, 4, requires_grad=True)
-    composite(x).sum().backward()
-    assert x.grad is not None
+    assert text_res.input_ids == [[1, 2, 3]]
+    assert load_calls == []
 
-    # 4. Whole-backbone / multi-tower models without GradientCheckpointingLayer keep
-    # full gradient checkpointing intact (never silently disabled) and log a warning.
-    class _WholeBackboneModel(nn.Module):
-        def __init__(self) -> None:
+    # 2. Multimodal GroupDelivery lazily loads AutoProcessor once and applies cfg.data.pixel_dtype.
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), color=(1, 2, 3)).save(buf, format="PNG")
+    img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    mm_payload = _make_group(
+        2,
+        input_ids=[],
+        output_ids=[99],
+        logprobs=[-0.2],
+        delta_text="AB",
+        image_data=[img_b64],
+        output_text="ok",
+        prompt_tokens=2,
+    )
+    actor._payload_channels = [_PayloadCh({2: mm_payload})]
+    mm_res = actor._receive_rollout_result(
+        _InCh(
+            GroupDelivery(
+                group_id=2,
+                task_name="vlm",
+                payload_ref=PayloadRef(locator="channel://Payload", key=2),
+            )
+        )
+    )
+    assert load_calls == [("/fake/vlm", True)]
+    assert mm_res.multi_modal_inputs is not None
+    assert mm_res.multi_modal_inputs[0]["pixel_values"].shape == (1, 3)
+    assert mm_res.multi_modal_inputs[0]["pixel_values"].dtype == torch.bfloat16
+
+
+def _build_tiny_qwen3_vl():
+    try:
+        import transformers
+        from transformers import Qwen3VLConfig, Qwen3VLForConditionalGeneration
+    except ImportError:
+        pytest.skip("transformers without Qwen3VL support")
+
+    text_cfg = {
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "vocab_size": 200,
+    }
+    if int(transformers.__version__.split(".")[0]) >= 5:
+        text_cfg["rope_parameters"] = {
+            "rope_theta": 10000.0,
+            "mrope_section": [2, 3, 3],
+        }
+    else:
+        text_cfg["rope_theta"] = 10000.0
+        text_cfg["rope_scaling"] = {
+            "rope_type": "default",
+            "mrope_section": [2, 3, 3],
+        }
+
+    cfg = Qwen3VLConfig(
+        text_config=text_cfg,
+        vision_config={
+            "depth": 1,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_heads": 4,
+            "out_hidden_size": 64,
+            "patch_size": 4,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2,
+            "deepstack_visual_indexes": [0],
+        },
+        image_token_id=150,
+        video_token_id=151,
+        vision_start_token_id=152,
+        vision_end_token_id=153,
+    )
+    torch.manual_seed(0)
+    return Qwen3VLForConditionalGeneration(cfg)
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_ma_fsdp_forward_batch_qwen_vl_mrope_position_ids(dynamic):
+    """MAFSDPActor.forward_batch preserves true 3D M-RoPE on Qwen-VL models
+    instead of bypassing compute_3d_position_ids with 2D sequential positions."""
+    pytest.importorskip("transformers")
+    model = _build_tiny_qwen3_vl().eval()
+    actor = _multi_turn_actor(dynamic)
+    actor.model = model
+    actor.cfg.algorithm.sampling_params.temperature = 1.0
+    use_mm_types = actor._accepts_mm_token_type_ids()
+
+    img_ids = torch.tensor([1, 152, 150, 150, 150, 150, 153, 2, 3], dtype=torch.long)
+    txt_ids = torch.tensor([1, 5, 6, 7], dtype=torch.long)
+    mm_types = torch.tensor([0, 0, 1, 1, 1, 1, 0, 0, 0], dtype=torch.long)
+    torch.manual_seed(42)
+    pix = torch.randn(16, 96)
+    grid = torch.tensor([[1, 4, 4]], dtype=torch.long)
+    mm_type_kw = {"mm_token_type_ids": mm_types.unsqueeze(0)} if use_mm_types else {}
+
+    with torch.no_grad():
+        ref_img_logits = model(
+            input_ids=img_ids.unsqueeze(0),
+            attention_mask=torch.ones((1, img_ids.numel()), dtype=torch.bool),
+            position_ids=None,
+            pixel_values=pix,
+            image_grid_thw=grid,
+            use_cache=False,
+            **mm_type_kw,
+        ).logits
+        ref_img_lps = torch.cat(
+            (
+                torch.zeros(1),
+                actor.compute_logprobs(
+                    ref_img_logits[:, :-1, :], img_ids.unsqueeze(0)[:, 1:]
+                )[0],
+            )
+        )
+        # Confirm naive 2D position_ids actually diverges on this model.
+        naive_2d_logits = model(
+            input_ids=img_ids.unsqueeze(0),
+            attention_mask=torch.ones((1, img_ids.numel()), dtype=torch.bool),
+            position_ids=torch.arange(img_ids.numel()).unsqueeze(0),
+            pixel_values=pix,
+            image_grid_thw=grid,
+            use_cache=False,
+            **mm_type_kw,
+        ).logits
+        assert (ref_img_logits - naive_2d_logits).abs().max().item() > 1e-2
+
+        img_mm = {"pixel_values": pix, "image_grid_thw": grid}
+        if use_mm_types:
+            img_mm["mm_token_type_ids"] = mm_types
+        batch = {
+            "input_ids": [img_ids, txt_ids],
+            "position_ids": [
+                torch.arange(img_ids.numel(), dtype=torch.long),
+                torch.arange(txt_ids.numel(), dtype=torch.long),
+            ],
+            "multi_modal_inputs": [img_mm, None],
+        }
+        actual = actor.forward_batch(batch)
+        torch.testing.assert_close(actual[0], ref_img_lps, atol=1e-5, rtol=1e-5)
+        if not dynamic:
+            ref_txt_logits = model(
+                input_ids=txt_ids.unsqueeze(0),
+                attention_mask=torch.ones((1, txt_ids.numel()), dtype=torch.bool),
+                position_ids=None,
+                use_cache=False,
+            ).logits
+            ref_txt_lps = torch.cat(
+                (
+                    torch.zeros(1),
+                    actor.compute_logprobs(
+                        ref_txt_logits[:, :-1, :], txt_ids.unsqueeze(0)[:, 1:]
+                    )[0],
+                )
+            )
+            torch.testing.assert_close(actual[1], ref_txt_lps, atol=1e-5, rtol=1e-5)
+
+
+def _require_cpu_fsdp2_qwen3_vl():
+    import importlib.util
+
+    from packaging.version import Version
+
+    pytest.importorskip("transformers")
+    pytest.importorskip("torch.distributed.fsdp")
+    if Version(torch.__version__.split("+")[0]) < Version("2.9.0"):
+        pytest.skip(
+            "CPU FSDP2 Gloo forward/backward tests require PyTorch >= 2.9 "
+            "(2.6 lacks CPU Stream.record_event; <=2.8 Gloo ReduceOp.AVG sums)"
+        )
+    if importlib.util.find_spec("torch_musa") is not None:
+        pytest.skip("torch_musa FSDP2 forward/backward hooks assume MUSA streams")
+    try:
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.fsdp import fully_shard
+        from transformers import Qwen3VLConfig
+    except ImportError:
+        pytest.skip("requires FSDP2 fully_shard, init_device_mesh, and Qwen3VLConfig")
+    del fully_shard, init_device_mesh, Qwen3VLConfig
+
+
+def _ma_fsdp2_multimodal_visual_sync_worker(rank, dynamic, rendezvous):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        # Compute single-rank unsharded reference grads (divided by world_size=2
+        # because FSDP2 averages grads across ranks and rank 1's loss is 0).
+        ref_model = _build_tiny_qwen3_vl()
+        ref_actor = _multi_turn_actor(dynamic)
+        ref_actor.model = ref_model
+        ref_actor.cfg.algorithm.sampling_params.temperature = 1.0
+        img_ids = torch.tensor(
+            [1, 152, 150, 150, 150, 150, 153, 2, 3], dtype=torch.long
+        )
+        mm_types = torch.tensor([0, 0, 1, 1, 1, 1, 0, 0, 0], dtype=torch.long)
+        torch.manual_seed(7)
+        pix = torch.randn(16, 96)
+        grid = torch.tensor([[1, 4, 4]], dtype=torch.long)
+        img_mm = {"pixel_values": pix, "image_grid_thw": grid}
+        if ref_actor._accepts_mm_token_type_ids():
+            img_mm["mm_token_type_ids"] = mm_types
+        img_batch = {
+            "input_ids": [img_ids],
+            "position_ids": [torch.arange(img_ids.numel(), dtype=torch.long)],
+            "multi_modal_inputs": [img_mm],
+        }
+        ref_actor._dummy_visual_modalities = lambda *args, **kwargs: ()
+        ref_lps = ref_actor.forward_batch(img_batch)
+        ref_lps[0][7:].sum().backward()
+        ref_grads = {
+            name: (p.grad.detach().clone() / 2.0 if p.grad is not None else None)
+            for name, p in ref_model.named_parameters()
+        }
+
+        mesh = init_device_mesh("cpu", (2,))
+        model = _build_tiny_qwen3_vl()
+        for blk in model.model.visual.blocks:
+            fully_shard(blk, mesh=mesh)
+        for layer in model.model.language_model.layers:
+            fully_shard(layer, mesh=mesh)
+        fully_shard(model, mesh=mesh)
+
+        actor = _multi_turn_actor(dynamic)
+        actor.model = model
+        actor.cfg.algorithm.sampling_params.temperature = 1.0
+
+        if rank == 0:
+            batch = img_batch
+        else:
+            # DP-padded dummy 1-token row with None multi_modal_inputs.
+            batch = {
+                "input_ids": [torch.tensor([0], dtype=torch.long)],
+                "position_ids": [torch.tensor([0], dtype=torch.long)],
+                "multi_modal_inputs": [None],
+            }
+
+        # 1. Inference (no_grad) forward across ranks must not deadlock.
+        with torch.no_grad():
+            inf_lps = actor.forward_batch(batch)
+        assert len(inf_lps) == 1 and len(inf_lps[0]) == len(batch["input_ids"][0])
+
+        # 2. Training forward + backward must synchronize sharded visual tower
+        #    with zero gradient distortion from the dummy visual row.
+        lps = actor.forward_batch(batch)
+        loss = lps[0][7:].sum() if rank == 0 else lps[0].sum() * 0.0
+        loss.backward()
+        checked_visual = 0
+        for name, p in model.named_parameters():
+            expected = ref_grads[name]
+            if expected is None:
+                continue
+            assert p.grad is not None, f"missing grad for {name}"
+            actual = p.grad.full_tensor() if hasattr(p.grad, "full_tensor") else p.grad
+            torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+            if ".visual." in name:
+                checked_visual += 1
+        assert checked_visual > 0
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_ma_fsdp2_multimodal_visual_sync_no_deadlock(tmp_path, dynamic):
+    """Multi-rank FSDP2 VLM forward+backward succeeds when rank 0 runs an image
+    micro-batch and rank 1 runs a DP-padded all-None micro-batch."""
+    _require_cpu_fsdp2_qwen3_vl()
+    torch.multiprocessing.spawn(
+        _ma_fsdp2_multimodal_visual_sync_worker,
+        args=(dynamic, str(tmp_path / "rendezvous")),
+        nprocs=2,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_ma_fsdp_multimodal_transformers_4x_without_mm_token_type_ids(dynamic):
+    """Transformers 4.x Qwen-VL models (without mm_token_type_ids) keep 3D M-RoPE
+    and build compatible dummy visual rows without passing unsupported kwargs."""
+    from types import SimpleNamespace
+
+    rope_calls: list[dict] = []
+    forward_calls: list[dict] = []
+
+    class _LegacyInner(torch.nn.Module):
+        def __init__(self):
             super().__init__()
-            self.llm = nn.Linear(4, 4)
-            self.img = nn.Linear(4, 4)
-            self.llm.gradient_checkpointing = False
-            self.img.gradient_checkpointing = False
+            self.visual = torch.nn.Linear(1, 1)
 
-        def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
-            self.llm.gradient_checkpointing = True
-            self.img.gradient_checkpointing = True
+        def get_rope_index(
+            self,
+            input_ids,
+            image_grid_thw=None,
+            video_grid_thw=None,
+            attention_mask=None,
+        ):
+            rope_calls.append(
+                {
+                    "input_ids": input_ids.clone(),
+                    "image_grid_thw": image_grid_thw,
+                    "video_grid_thw": video_grid_thw,
+                    "attention_mask": attention_mask,
+                }
+            )
+            seq_len = input_ids.shape[1]
+            # Distinct non-trivial 3D M-RoPE indices to distinguish from 1D positions.
+            base = torch.arange(seq_len, dtype=torch.long).view(1, 1, seq_len)
+            rope = torch.cat([base, base + 10, base + 20], dim=0)
+            return rope, torch.zeros((1, 1), dtype=torch.long)
 
-    whole = _WholeBackboneModel()
-    mgr._logger.reset_mock()
-    mgr._configure_gradient_checkpointing(whole)
-    assert whole.llm.gradient_checkpointing is True
-    assert whole.img.gradient_checkpointing is True
-    assert mgr._logger.warning.called
+    class _LegacyQwenVL(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = _LegacyInner()
+            self.proj = torch.nn.Linear(1, 200)
+            self.config = SimpleNamespace(
+                image_token_id=150,
+                video_token_id=151,
+                vision_start_token_id=152,
+                vision_end_token_id=153,
+                vision_config=SimpleNamespace(
+                    spatial_merge_size=2,
+                    patch_size=4,
+                    temporal_patch_size=2,
+                    in_channels=3,
+                ),
+            )
+
+        def forward(
+            self,
+            input_ids=None,
+            attention_mask=None,
+            position_ids=None,
+            use_cache=False,
+            pixel_values=None,
+            image_grid_thw=None,
+        ):
+            forward_calls.append(
+                {
+                    "input_ids": input_ids.clone(),
+                    "attention_mask": attention_mask,
+                    "position_ids": position_ids,
+                    "pixel_values": pixel_values,
+                    "image_grid_thw": image_grid_thw,
+                }
+            )
+            bsz, seq_len = input_ids.shape
+            logits = self.proj(torch.ones((bsz, seq_len, 1)))
+            return SimpleNamespace(logits=logits)
+
+    actor = _multi_turn_actor(dynamic)
+    actor.model = _LegacyQwenVL()
+    actor.cfg.algorithm.sampling_params.temperature = 1.0
+
+    # 1. Real 4.x batch without mm_token_type_ids still resolves 3D M-RoPE.
+    img_ids = torch.tensor([1, 152, 150, 153, 2], dtype=torch.long)
+    txt_ids = torch.tensor([1, 5, 6], dtype=torch.long)
+    batch = {
+        "input_ids": [img_ids, txt_ids],
+        "position_ids": [
+            torch.arange(img_ids.numel(), dtype=torch.long),
+            torch.arange(txt_ids.numel(), dtype=torch.long),
+        ],
+        "multi_modal_inputs": [
+            {
+                "pixel_values": torch.zeros((4, 96)),
+                "image_grid_thw": torch.tensor([[1, 2, 2]], dtype=torch.long),
+            },
+            None,
+        ],
+    }
+    with torch.no_grad():
+        out = actor.forward_batch(batch)
+    assert [len(row) for row in out] == [len(img_ids), len(txt_ids)]
+    if dynamic:
+        pos = forward_calls[-1]["position_ids"]
+        assert pos is not None and pos.shape == (4, 1, len(img_ids) + len(txt_ids))
+        assert len(rope_calls) == 1
+        assert torch.equal(pos[1:, 0, : len(img_ids)][1], torch.arange(5) + 10)
+    else:
+        assert forward_calls[-1]["position_ids"] is None
+
+    # 2. Dummy visual row omits mm_token_type_ids and includes vision_start_token_id.
+    actor._dummy_visual_modalities = lambda *args, **kwargs: ("image",)
+    dummy_ids, dummy_pos, dummy_mm = actor._build_dummy_visual_row(("image",))
+    assert "mm_token_type_ids" not in dummy_mm
+    assert dummy_ids.tolist() == [152, 150]
+    assert dummy_pos.tolist() == [0, 1]
+
+    text_only_batch = {
+        "input_ids": [torch.tensor([1, 5, 6], dtype=torch.long)],
+        "position_ids": [torch.arange(3, dtype=torch.long)],
+        "multi_modal_inputs": [None],
+    }
+    lps = actor.forward_batch(text_only_batch)
+    assert len(lps) == 1 and len(lps[0]) == 3
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_ma_fsdp_multimodal_mixed_missing_mm_token_type_ids_raises(dynamic):
+    """On models whose get_rope_index requires mm_token_type_ids, a mixed batch
+    with a visual row lacking mm_token_type_ids fails with a clear ValueError."""
+
+    class _InnerWithMmTypes(torch.nn.Module):
+        def get_rope_index(
+            self,
+            input_ids,
+            mm_token_type_ids,
+            image_grid_thw=None,
+            video_grid_thw=None,
+            attention_mask=None,
+        ):
+            del mm_token_type_ids, image_grid_thw, video_grid_thw, attention_mask
+            seq_len = input_ids.shape[1]
+            pos = torch.arange(seq_len, dtype=torch.long).view(1, 1, seq_len)
+            return pos.expand(3, 1, seq_len), torch.zeros((1, 1), dtype=torch.long)
+
+    class _ModelRequiringMmTypes(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = _InnerWithMmTypes()
+
+        def forward(self, *args, **kwargs):
+            raise AssertionError("forward should not be reached on invalid mixed batch")
+
+    actor = _multi_turn_actor(dynamic)
+    actor.model = _ModelRequiringMmTypes()
+    actor.cfg.algorithm.sampling_params.temperature = 1.0
+
+    img_ids = torch.tensor([1, 152, 150, 150, 150, 150, 153, 2, 3], dtype=torch.long)
+    mm_types = torch.tensor([0, 0, 1, 1, 1, 1, 0, 0, 0], dtype=torch.long)
+    pix = torch.randn(16, 96)
+    grid = torch.tensor([[1, 4, 4]], dtype=torch.long)
+
+    mixed_batch = {
+        "input_ids": [img_ids, img_ids],
+        "position_ids": [
+            torch.arange(img_ids.numel(), dtype=torch.long),
+            torch.arange(img_ids.numel(), dtype=torch.long),
+        ],
+        "multi_modal_inputs": [
+            {"pixel_values": pix, "image_grid_thw": grid},
+            {
+                "pixel_values": pix,
+                "image_grid_thw": grid,
+                "mm_token_type_ids": mm_types,
+            },
+        ],
+    }
+    with pytest.raises(ValueError, match="mm_token_type_ids"):
+        actor.forward_batch(mixed_batch)
+
+
+def test_ma_fsdp_padded_dummy_visual_ignores_masked_padding_logits():
+    """In padded mode, dummy_zero sums only the valid dummy tokens so non-finite
+    logits on right-padded dummy positions cannot poison real logprobs with NaN."""
+    from types import SimpleNamespace
+
+    class _InfPadModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.visual = torch.nn.Linear(1, 1)
+            self.head = torch.nn.Linear(1, 8)
+            self.config = SimpleNamespace(
+                image_token_id=150,
+                video_token_id=151,
+                vision_start_token_id=152,
+                vision_config=SimpleNamespace(
+                    spatial_merge_size=2,
+                    patch_size=4,
+                    temporal_patch_size=2,
+                    in_channels=3,
+                ),
+            )
+
+        def forward(self, input_ids=None, attention_mask=None, position_ids=None, **kw):
+            del attention_mask, position_ids, kw
+            bsz, seq_len = input_ids.shape
+            base = self.head(torch.ones((bsz, seq_len, 1)))
+            # Poison right-padded positions of the appended dummy row (index >= 2)
+            # with +inf; valid dummy tokens are at positions 0..1.
+            pad_mask = torch.zeros_like(base, dtype=torch.bool)
+            pad_mask[1, 2:, :] = True
+            logits = torch.where(pad_mask, torch.full_like(base, float("inf")), base)
+            return SimpleNamespace(logits=logits)
+
+    actor = _multi_turn_actor(dynamic=False)
+    actor.model = _InfPadModel()
+    actor.cfg.algorithm.sampling_params.temperature = 1.0
+    actor._dummy_visual_modalities = lambda *args, **kwargs: ("image",)
+
+    batch = {
+        "input_ids": [torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.long)],
+        "position_ids": [torch.arange(6, dtype=torch.long)],
+        "multi_modal_inputs": [None],
+    }
+    lps = actor.forward_batch(batch)
+    assert len(lps) == 1 and len(lps[0]) == 6
+    assert torch.isfinite(lps[0]).all()
+    lps[0].sum().backward()
+    assert actor.model.head.weight.grad is not None
+    assert torch.isfinite(actor.model.head.weight.grad).all()
+
+
+def _ma_fsdp2_mixed_image_video_sync_worker(rank, rendezvous):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        mesh = init_device_mesh("cpu", (2,))
+        model = _build_tiny_qwen3_vl()
+        for blk in model.model.visual.blocks:
+            fully_shard(blk, mesh=mesh)
+        for layer in model.model.language_model.layers:
+            fully_shard(layer, mesh=mesh)
+        fully_shard(model, mesh=mesh)
+
+        actor = _multi_turn_actor(dynamic=True)
+        actor.model = model
+        actor.cfg.algorithm.sampling_params.temperature = 1.0
+
+        use_mm_types = actor._accepts_mm_token_type_ids()
+        torch.manual_seed(11)
+        pix_img = torch.randn(16, 96)
+        pix_vid = torch.randn(16, 96)
+        grid = torch.tensor([[1, 4, 4]], dtype=torch.long)
+        if rank == 0:
+            # Rank 0 runs BOTH image and video (2 visual tower calls).
+            ids = torch.tensor(
+                [1, 152, 150, 150, 150, 150, 153, 152, 151, 151, 151, 151, 153, 2],
+                dtype=torch.long,
+            )
+            mm_types = torch.tensor(
+                [0, 0, 1, 1, 1, 1, 0, 0, 2, 2, 2, 2, 0, 0], dtype=torch.long
+            )
+            mm_entry = {
+                "pixel_values": pix_img,
+                "image_grid_thw": grid,
+                "pixel_values_videos": pix_vid,
+                "video_grid_thw": grid,
+            }
+            if use_mm_types:
+                mm_entry["mm_token_type_ids"] = mm_types
+            batch = {
+                "input_ids": [ids],
+                "position_ids": [torch.arange(ids.numel(), dtype=torch.long)],
+                "multi_modal_inputs": [mm_entry],
+            }
+        else:
+            # Rank 1 runs image-only (1 visual tower call -> needs dummy video).
+            ids = torch.tensor([1, 152, 150, 150, 150, 150, 153, 2], dtype=torch.long)
+            mm_types = torch.tensor([0, 0, 1, 1, 1, 1, 0, 0], dtype=torch.long)
+            mm_entry = {
+                "pixel_values": pix_img,
+                "image_grid_thw": grid,
+            }
+            if use_mm_types:
+                mm_entry["mm_token_type_ids"] = mm_types
+            batch = {
+                "input_ids": [ids],
+                "position_ids": [torch.arange(ids.numel(), dtype=torch.long)],
+                "multi_modal_inputs": [mm_entry],
+            }
+
+        lps = actor.forward_batch(batch)
+        assert len(lps) == 1 and len(lps[0]) == len(batch["input_ids"][0])
+        (lps[0][-1] if rank == 0 else lps[0].sum() * 0.0).backward()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ma_fsdp2_multimodal_mixed_image_video_sync_no_deadlock(tmp_path):
+    """FSDP2 visual sync matches collective counts when rank 0 has both image
+    and video (2 visual calls) while rank 1 has image-only (1 visual call)."""
+    _require_cpu_fsdp2_qwen3_vl()
+    torch.multiprocessing.spawn(
+        _ma_fsdp2_mixed_image_video_sync_worker,
+        args=(str(tmp_path / "rendezvous"),),
+        nprocs=2,
+        join=True,
+    )
 
 
 def test_fp32_head_zero_response_row_backward_and_non_float_sync_preserved():

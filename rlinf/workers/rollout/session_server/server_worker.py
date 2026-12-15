@@ -244,9 +244,8 @@ class SessionServerWorker(Worker):
 
     async def get_metrics(self) -> dict[str, int | float]:
         """Drain per-step counters and attach instantaneous gauges."""
-        agentic_entry = getattr(self, "_agentic_entry", None)
-        if agentic_entry is not None:
-            agentic_entry.expire_discard_records()
+        if self._agentic_entry is not None:
+            self._agentic_entry.expire_discard_records()
         metrics = dict(self._metrics)
         for key, value in self._metrics.items():
             self._metrics[key] = 0.0 if isinstance(value, float) else 0
@@ -256,13 +255,10 @@ class SessionServerWorker(Worker):
             else 0
         )
         metrics["session_server/pending_payload_bytes"] = pending
-        if agentic_entry is not None:
-            metrics["session_server/retained_history_bytes"] = (
-                agentic_entry.retained_history_bytes
-            )
-            metrics["session_server/media_store_bytes"] = (
-                agentic_entry.media_store_bytes
-            )
+        if self._agentic_entry is not None:
+            history_bytes, media_bytes = self._agentic_entry.multimodal_storage_bytes()
+            metrics["session_server/retained_history_bytes"] = history_bytes
+            metrics["session_server/media_store_bytes"] = media_bytes
         return metrics
 
     async def init_worker(self) -> None:
@@ -826,9 +822,8 @@ class SessionServerWorker(Worker):
             if first_error is None:
                 first_error = exc
 
-        agentic_entry = getattr(self, "_agentic_entry", None)
-        if agentic_entry is not None:
-            agentic_entry.clear_media_and_history()
+        if self._agentic_entry is not None:
+            self._agentic_entry.clear_media_and_history()
 
         if first_error is not None:
             raise first_error
@@ -847,28 +842,28 @@ class SessionServerWorker(Worker):
                 ) from self._serve_error
             await asyncio.sleep(0.05)
 
-    def get_server_address(self) -> str:
-        """Return the ``host:port`` callers reach this server on."""
+    def _resolve_advertised_host(self, *, fallback_loopback: bool = False) -> str:
         host = self._host
-        if host == "0.0.0.0":
-            import ray.util
-
-            host = ray.util.get_node_ip_address()
-        return f"{host}:{self._port}"
-
-    def _get_media_base_url(self) -> str:
-        """Return ``http://host:port`` for content-addressed ``/media/<digest>`` URLs."""
-        host = self._host
-        if host == "0.0.0.0":
+        if host in ("0.0.0.0", "::"):
             try:
                 import ray.util
 
                 host = ray.util.get_node_ip_address()
             except Exception:
-                host = "127.0.0.1"
+                if not fallback_loopback:
+                    raise
+                host = "::1" if host == "::" else "127.0.0.1"
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
-        return f"http://{host}:{self._port}"
+        return host
+
+    def get_server_address(self) -> str:
+        """Return the ``host:port`` callers reach this server on."""
+        return f"{self._resolve_advertised_host()}:{self._port}"
+
+    def _get_media_base_url(self) -> str:
+        """Return ``http://host:port`` for content-addressed ``/media/<digest>`` URLs."""
+        return f"http://{self._resolve_advertised_host(fallback_loopback=True)}:{self._port}"
 
     def _fail_serving(self, context: str, exc: BaseException) -> None:
         """Record a fatal serving error and stop the active serving loop.

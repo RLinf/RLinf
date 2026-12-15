@@ -274,6 +274,12 @@ def forward_chunked_fp32_head(
     amp_context: Any,
     activation_offload_context_fn: Callable[[], Any],
     collect_heads: bool = False,
+    dummy_visual_row_fn: Optional[
+        Callable[
+            [Optional[dict[str, Any]]],
+            Optional[tuple[torch.Tensor, dict[str, torch.Tensor]]],
+        ]
+    ] = None,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor], Optional[list[torch.Tensor]]]:
     """Run unpadded backbone forward + chunked FP32 LM head on response tokens.
 
@@ -296,10 +302,47 @@ def forward_chunked_fp32_head(
     for idx, (row, mask_row) in enumerate(
         zip(m_batch["input_ids"], m_batch["response_mask"])
     ):
-        sample_ids = row.to(device).unsqueeze(0)
+        row_mm = mm_list[idx] if mm_list is not None else None
+        dummy_visual = (
+            dummy_visual_row_fn(row_mm) if dummy_visual_row_fn is not None else None
+        )
         sample_mask = mask_row.to(device=device, dtype=torch.bool)
-        sample_attn = torch.ones_like(sample_ids, dtype=torch.long)
         resp_pos = sample_mask.nonzero(as_tuple=False).flatten()
+        effective_mm = row_mm
+        appended_dummy_len = 0
+        if dummy_visual is not None:
+            dummy_ids, dummy_mm = dummy_visual
+            if resp_pos.numel() == 0:
+                sample_ids = dummy_ids.to(device).unsqueeze(0)
+                effective_mm = dummy_mm
+            else:
+                sample_ids = torch.cat(
+                    [row.to(device), dummy_ids.to(device)], dim=0
+                ).unsqueeze(0)
+                appended_dummy_len = int(dummy_ids.shape[0])
+                merged_mm: dict[str, Any] = dict(row_mm) if row_mm is not None else {}
+                for key, val in dummy_mm.items():
+                    if key == "mm_token_type_ids":
+                        base_types = (
+                            merged_mm[key].to(device=device, dtype=torch.long).flatten()
+                            if key in merged_mm
+                            else torch.zeros(
+                                row.shape[0], dtype=torch.long, device=device
+                            )
+                        )
+                        merged_mm[key] = torch.cat(
+                            [
+                                base_types,
+                                val.to(device=device, dtype=torch.long).flatten(),
+                            ],
+                            dim=0,
+                        )
+                    else:
+                        merged_mm[key] = val
+                effective_mm = merged_mm
+        else:
+            sample_ids = row.to(device).unsqueeze(0)
+        sample_attn = torch.ones_like(sample_ids, dtype=torch.long)
         model_inputs: dict[str, Any] = {
             "input_ids": sample_ids,
             "attention_mask": sample_attn,
@@ -307,8 +350,8 @@ def forward_chunked_fp32_head(
             "return_dict": False,
             "logits_to_keep": slice(0, 0),
         }
-        if mm_list is not None and mm_list[idx] is not None:
-            for key, val in mm_list[idx].items():
+        if effective_mm is not None:
+            for key, val in effective_mm.items():
                 tensor = val.to(device)
                 if key == "mm_token_type_ids" and tensor.ndim == 1:
                     tensor = tensor.unsqueeze(0)
@@ -347,9 +390,16 @@ def forward_chunked_fp32_head(
                         hidden.new_zeros((1, 0, k), dtype=torch.float32),
                     )
                 return (sel_lp, sel_ent)
+            dummy_anchor = (
+                hidden[:, -appended_dummy_len:, :].float().sum() * 0.0
+                if appended_dummy_len > 0
+                and torch.is_grad_enabled()
+                and hidden.requires_grad
+                else None
+            )
             if train_head_rows is not None:
                 head_ids = topk_ids_list[idx].to(device=device, dtype=torch.long)
-                return response_logprobs_and_heads_from_hidden(
+                sel_lp, sel_ent, sel_head = response_logprobs_and_heads_from_hidden(
                     hidden,
                     lm_weight,
                     sample_ids,
@@ -357,13 +407,19 @@ def forward_chunked_fp32_head(
                     head_ids.unsqueeze(0),
                     temperature=temperature,
                 )
-            return response_logprobs_from_hidden(
+                if dummy_anchor is not None:
+                    sel_lp = sel_lp + dummy_anchor
+                return sel_lp, sel_ent, sel_head
+            sel_lp, sel_ent = response_logprobs_from_hidden(
                 hidden,
                 lm_weight,
                 sample_ids,
                 resp_pos.unsqueeze(0),
                 temperature=temperature,
             )
+            if dummy_anchor is not None:
+                sel_lp = sel_lp + dummy_anchor
+            return sel_lp, sel_ent
 
         # Call the root module so FSDP2 unshards root-level parameters (final
         # norm and lm_head) and attaches pre-/post-backward hooks to the

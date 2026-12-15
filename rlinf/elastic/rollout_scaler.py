@@ -56,6 +56,7 @@ from typing import Any, Literal, Optional, Sequence
 from rlinf.scheduler import Cluster, FlexiblePlacementStrategy
 from rlinf.scheduler.cluster.node import NodeGroupInfo
 from rlinf.scheduler.placement.placement import MultiNodeGroupResolver
+from rlinf.scheduler.worker.worker_group import ErrorPolicy
 from rlinf.workers.rollout.utils import (
     DisaggRankMapper,
     assign_rollout_targets_to_actors,
@@ -172,24 +173,22 @@ def _get_active_ranks(worker_group: Any) -> list[int]:
 
 @contextmanager
 def without_failover(worker_group: Any):
-    """Temporarily disable driver failover and rank pruning for recoverable RPCs.
+    """Yield a view of ``worker_group`` that raises RPC errors without failover or pruning.
 
-    On real :class:`WorkerGroup` instances, disables ``fail_fast`` so remote
-    exceptions surface directly from ``.wait()`` without sending ``SIGUSR1``
-    or silently pruning live actors/routers/buffers. Also toggles
-    ``set_failover_mode`` for compatibility with lightweight group stubs.
+    On real :class:`WorkerGroup` instances, uses ``on_error(ErrorPolicy.RAISE)``
+    so remote exceptions surface directly from ``.wait()`` without sending
+    ``SIGUSR1``, mutating shared group state, or pruning live actors/routers.
+    Falls back to ``set_failover_mode`` for lightweight test stubs.
     """
+    if hasattr(worker_group, "on_error"):
+        yield worker_group.on_error(ErrorPolicy.RAISE)
+        return
     prev_failover = getattr(worker_group, "_failover", True)
-    prev_fail_fast = getattr(worker_group, "_default_fail_fast", True)
-    if hasattr(worker_group, "set_fail_fast_mode"):
-        worker_group.set_fail_fast_mode(False)
     if hasattr(worker_group, "set_failover_mode"):
         worker_group.set_failover_mode(False)
     try:
         yield worker_group
     finally:
-        if hasattr(worker_group, "set_fail_fast_mode"):
-            worker_group.set_fail_fast_mode(prev_fail_fast)
         if hasattr(worker_group, "set_failover_mode"):
             worker_group.set_failover_mode(prev_failover)
 
@@ -681,8 +680,8 @@ class RolloutScaler:
                     rollout_tp_size=rollout_tp_size,
                 )
             )
-            with without_failover(self._runner.rollout):
-                init_handle = self._runner.rollout.execute_on(*new_ranks).init_worker(
+            with without_failover(self._runner.rollout) as rollout_wg:
+                init_handle = rollout_wg.execute_on(*new_ranks).init_worker(
                     actor_weight_rank_by_instance=actor_weight_rank_by_instance
                 )
         except BaseException:
@@ -807,9 +806,9 @@ class RolloutScaler:
                     raise RuntimeError(
                         f"New rollout rank(s) {missing_ranks} failed during warmup."
                     )
-                with without_failover(self._runner.rollout):
+                with without_failover(self._runner.rollout) as rollout_wg:
                     urls = (
-                        self._runner.rollout.execute_on(*pending.entry_ranks)
+                        rollout_wg.execute_on(*pending.entry_ranks)
                         .get_server_url()
                         .wait()
                     )
@@ -861,10 +860,10 @@ class RolloutScaler:
         if not live_ranks:
             return
         stop_handles = []
-        with without_failover(self._runner.rollout):
+        with without_failover(self._runner.rollout) as rollout_wg:
             for rank in live_ranks:
                 try:
-                    stop_handles.append(self._runner.rollout.execute_on(rank).stop())
+                    stop_handles.append(rollout_wg.execute_on(rank).stop())
                 except Exception:
                     pass
         for handle in stop_handles:
@@ -922,8 +921,8 @@ class RolloutScaler:
             for item in promoted:
                 for inst_id in item.instance_ids:
                     url = item.url_by_instance[inst_id]
-                    with without_failover(self._runner._session_router):
-                        self._runner._session_router.register_server(url).wait()
+                    with without_failover(self._runner._session_router) as router_wg:
+                        router_wg.register_server(url).wait()
                     registered_urls.append(url)
                 if item.request.max_inflight_groups is not None:
                     new_max_inflight = item.request.max_inflight_groups
@@ -931,8 +930,8 @@ class RolloutScaler:
                     new_max_buffered = item.request.max_buffered_groups
 
             if new_max_inflight is not None or new_max_buffered is not None:
-                with without_failover(self._runner.rollout_buffer):
-                    self._runner.rollout_buffer.update_capacity(
+                with without_failover(self._runner.rollout_buffer) as buffer_wg:
+                    buffer_wg.update_capacity(
                         max_inflight_groups=new_max_inflight,
                         max_buffered_groups=new_max_buffered,
                     ).wait()
@@ -969,8 +968,8 @@ class RolloutScaler:
         except BaseException as exc:
             for url in registered_urls:
                 try:
-                    with without_failover(self._runner._session_router):
-                        self._runner._session_router.unregister_server(url).wait()
+                    with without_failover(self._runner._session_router) as router_wg:
+                        router_wg.unregister_server(url).wait()
                 except Exception:
                     pass
             self.rollback_promoted_scale_outs(promoted, exc)
@@ -1010,10 +1009,8 @@ class RolloutScaler:
             and hasattr(self._runner.actor, "remove_rollout_weight_dst_ranks")
         ):
             try:
-                with without_failover(self._runner.actor):
-                    self._runner.actor.remove_rollout_weight_dst_ranks(
-                        all_targets
-                    ).wait()
+                with without_failover(self._runner.actor) as actor_wg:
+                    actor_wg.remove_rollout_weight_dst_ranks(all_targets).wait()
             except Exception as exc:
                 logger.warning(f"Failed detaching actor targets during rollback: {exc}")
         for item in promoted:
@@ -1069,8 +1066,8 @@ class RolloutScaler:
             try:
                 # 1. Stop routing new traffic to the instances being removed.
                 for url in urls:
-                    with without_failover(self._runner._session_router):
-                        self._runner._session_router.unregister_server(url).wait()
+                    with without_failover(self._runner._session_router) as router_wg:
+                        router_wg.unregister_server(url).wait()
 
                 # 2. Best-effort drain in-flight requests, then abort any stragglers.
                 self._drain_or_abort_instances(entry_ranks, req.drain_timeout_s)
@@ -1082,8 +1079,8 @@ class RolloutScaler:
                     for tp_rank in range(rollout_tp_size)
                 ]
                 if hasattr(self._runner.actor, "remove_rollout_weight_dst_ranks"):
-                    with without_failover(self._runner.actor):
-                        self._runner.actor.remove_rollout_weight_dst_ranks(
+                    with without_failover(self._runner.actor) as actor_wg:
+                        actor_wg.remove_rollout_weight_dst_ranks(
                             targets_to_remove
                         ).wait()
                 remove_set = set(targets_to_remove)
@@ -1107,8 +1104,8 @@ class RolloutScaler:
                     req.max_inflight_groups is not None
                     or req.max_buffered_groups is not None
                 ):
-                    with without_failover(self._runner.rollout_buffer):
-                        self._runner.rollout_buffer.update_capacity(
+                    with without_failover(self._runner.rollout_buffer) as buffer_wg:
+                        buffer_wg.update_capacity(
                             max_inflight_groups=req.max_inflight_groups,
                             max_buffered_groups=req.max_buffered_groups,
                         ).wait()
@@ -1145,11 +1142,9 @@ class RolloutScaler:
         deadline = time.monotonic() + max(0.0, float(drain_timeout_s))
         while time.monotonic() < deadline:
             try:
-                with without_failover(self._runner.rollout):
+                with without_failover(self._runner.rollout) as rollout_wg:
                     states = (
-                        self._runner.rollout.execute_on(*entry_ranks)
-                        .check_running_state()
-                        .wait()
+                        rollout_wg.execute_on(*entry_ranks).check_running_state().wait()
                     )
             except Exception:
                 break
@@ -1165,8 +1160,8 @@ class RolloutScaler:
                 return
             time.sleep(0.5)
         try:
-            with without_failover(self._runner.rollout):
-                self._runner.rollout.execute_on(*entry_ranks).abort_generation().wait()
+            with without_failover(self._runner.rollout) as rollout_wg:
+                rollout_wg.execute_on(*entry_ranks).abort_generation().wait()
         except Exception as exc:
             logger.warning(
                 f"Best-effort abort_generation on scaled-in ranks {entry_ranks} failed: {exc}"

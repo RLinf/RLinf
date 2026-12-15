@@ -58,6 +58,25 @@ from .weight_target import receive_hf_weights
 logger.setLevel(logging.WARNING)
 
 
+def _resolve_static_state_helpers():
+    """Resolve SGLang's static-state export/import helpers across versions.
+
+    SGLang >= 0.5.19 moved them from ``scheduler_update_weights_mixin`` into
+    ``scheduler_components.weight_updater``.
+    """
+    try:
+        from sglang.srt.managers.scheduler_components.weight_updater import (
+            _export_static_state,
+            _import_static_state,
+        )
+    except ImportError:
+        from sglang.srt.managers.scheduler_update_weights_mixin import (
+            _export_static_state,
+            _import_static_state,
+        )
+    return _export_static_state, _import_static_state
+
+
 def patch_glm4_moe_lite_shared_expert_tp1():
     """Backport the sglang fix for GLM-4.7-Flash's MoE block.
 
@@ -222,18 +241,19 @@ class Scheduler(_Scheduler):
         directly on the scheduler.
         """
         ps = getattr(self, "ps", None)
-        if ps is not None and hasattr(ps, "tp_size"):
+        if ps is not None and hasattr(ps, "tp_size") and hasattr(ps, "tp_rank"):
             return ps.tp_size, ps.tp_rank
-        if hasattr(self, "tp_rank"):
+        if hasattr(self, "tp_size") and hasattr(self, "tp_rank"):
             return self.tp_size, self.tp_rank
-        try:
-            from sglang.srt.runtime_context import get_parallel
+        from sglang.srt.runtime_context import get_parallel
 
-            parallel = get_parallel()
-            tp_size = getattr(self, "tp_size", None) or int(self.server_args.tp_size)
-            return tp_size, parallel.tp_rank
-        except ImportError:
-            return self.tp_size, self.tp_rank
+        parallel = get_parallel()
+        tp_size = (
+            getattr(parallel, "tp_size", None)
+            or getattr(self, "tp_size", None)
+            or int(self.server_args.tp_size)
+        )
+        return tp_size, parallel.tp_rank
 
     def cuda_info(self, text: str = ""):
         free_gpu_memory, total_gpu_memory = Worker.torch_platform.mem_get_info()
@@ -271,11 +291,8 @@ class Scheduler(_Scheduler):
             f"offload_state={self.offloaded_tags}"
         )
         if self._sync_draft_model is not None and "weights" in requested_tags:
-            from sglang.srt.managers.scheduler_update_weights_mixin import (
-                _export_static_state,
-            )
-
-            self._draft_static_state = _export_static_state(self._sync_draft_model)
+            export_static_state, _ = _resolve_static_state_helpers()
+            self._draft_static_state = export_static_state(self._sync_draft_model)
         for tag in requested_tags:
             self.offloaded_tags[tag] = True
         self.is_weight_offloaded = self.offloaded_tags.get("weights", False)
@@ -297,11 +314,8 @@ class Scheduler(_Scheduler):
         self.is_weight_offloaded = self.offloaded_tags.get("weights", False)
         result = self._invoke_memory_occupation("resume_memory_occupation", recv_req)
         if self._sync_draft_model is not None and "weights" in requested_tags:
-            from sglang.srt.managers.scheduler_update_weights_mixin import (
-                _import_static_state,
-            )
-
-            _import_static_state(self._sync_draft_model, self._draft_static_state)
+            _, import_static_state = _resolve_static_state_helpers()
+            import_static_state(self._sync_draft_model, self._draft_static_state)
             self._draft_static_state = None
         if self.weight_reload == "cpu":
             model = self.tp_worker.worker.model_runner.model
@@ -574,7 +588,8 @@ class Scheduler(_Scheduler):
             for req in waiting_reqs + running_reqs:
                 req.to_finish = FINISH_ABORT("Aborted by RLinf")
         return AbortGenerationOutput(
-            waiting_reqs=waiting_reqs, running_reqs=running_reqs
+            waiting_reqs=[req.rid for req in waiting_reqs],
+            running_reqs=[req.rid for req in running_reqs],
         )
 
     def init_rlinf_worker(
@@ -715,11 +730,13 @@ class Scheduler(_Scheduler):
         # so forward whatever arrives instead of naming them.
         if not self.patch_return_output_ids:
             # 0.5.19 moved this onto SchedulerOutputStreamer and no longer
-            # has Scheduler.stream_output_generation.
-            parent = getattr(_Scheduler, "stream_output_generation", None)
+            # has Scheduler.stream_output_generation. Use super() rather than
+            # the module-level _Scheduler binding, which RLinf's Patcher
+            # rewrites to Scheduler itself.
+            parent = getattr(super(), "stream_output_generation", None)
             if parent is None:
                 return None
-            return parent(self, reqs, return_logprob, skip_req, **kwargs)
+            return parent(reqs, return_logprob, skip_req, **kwargs)
 
         from sglang.srt.managers.scheduler_output_processor_mixin import (
             DEFAULT_FORCE_STREAM_INTERVAL,

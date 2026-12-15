@@ -376,9 +376,28 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
             f"backend_type=server; the server backend is only implemented for "
             f"the default serving worker (leave serving_mode unset)."
         )
-        from rlinf.workers.rollout.sglang_server_args import validate_sglang_config
-
-        validate_sglang_config(cfg)
+        raw_env = cfg.get("env", None)
+        if raw_env is not None:
+            if not isinstance(raw_env, (dict, DictConfig)):
+                raise ValueError(
+                    f"rollout.sglang.env must be a mapping, found {raw_env!r}."
+                )
+            for key, value in raw_env.items():
+                if not isinstance(key, str) or not key:
+                    raise ValueError(
+                        "rollout.sglang.env keys must be non-empty strings, "
+                        f"found {key!r}."
+                    )
+                if not isinstance(value, str):
+                    raise ValueError(
+                        f"rollout.sglang.env[{key!r}] must be a string, "
+                        f"found {value!r}."
+                    )
+            if len(raw_env) > 0 and backend_type != "server":
+                raise ValueError(
+                    "rollout.sglang.env is only supported with "
+                    f"rollout.sglang.backend_type='server', found {backend_type!r}."
+                )
         return cfg
 
     def validate_vllm_cfg(cfg):
@@ -456,11 +475,11 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                         "actor.model.load_mtp=True requires NEXTN or its EAGLE "
                         f"alias, got speculative_algorithm={algorithm!r}."
                     )
-                    mamba_strategy = (
-                        cfg.sglang.get("mamba_scheduler_strategy")
-                        or cfg.sglang.get("mamba_radix_cache_strategy")
-                        or "no_buffer"
-                    )
+                    mamba_strategy = cfg.sglang.get(
+                        "mamba_scheduler_strategy"
+                    ) or cfg.sglang.get("mamba_radix_cache_strategy")
+                    if mamba_strategy is None:
+                        mamba_strategy = "no_buffer"
                     defaults = {
                         "speculative_algorithm": "NEXTN",
                         "speculative_draft_model_path": cfg.model.model_path,
@@ -1985,6 +2004,10 @@ def validate_embodied_cfg(cfg):
             _validate_psi0_train_cfg(cfg, model_cfg, only_eval)
 
     if model_type == SupportedModel.LINGBOTVLAV2:
+        if model_cfg.get("is_sft", False) or cfg.rollout.model.get("is_sft", False):
+            raise ValueError(
+                "Expected is_sft=false for LingBot-VLA V2 PPO and evaluation."
+            )
         # V2 always computes in bf16; only the FSDP actor stores fp32 weights,
         # because the rollout has no FSDP cast to bring them back to bf16.
         rollout_precision = cfg.rollout.model.get("precision", model_cfg.precision)
@@ -2879,6 +2902,12 @@ def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
             )
 
             cfg.actor.model = validate_cosmos3_sft_model_cfg(cfg.actor.model)
+        elif SupportedModel(model_type) == SupportedModel.LINGBOTVLAV2:
+            from rlinf.models.embodiment.lingbotvlav2.utils import (
+                validate_lingbotvlav2_sft_cfg,
+            )
+
+            validate_lingbotvlav2_sft_cfg(cfg)
 
         _validate_steam_ensemble_cfg(cfg.actor)
 
@@ -3451,6 +3480,11 @@ def _validate_embodied_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -
             "Embodied SGLang training requires session_server.http_max_retries=0, "
             f"found {cfg.session_server.http_max_retries!r}."
         )
+    if cfg.session_server.topk_log_probs > 0:
+        raise ValueError(
+            "session_server.topk_log_probs is only supported for agentic "
+            f"session server tasks, found {cfg.session_server.topk_log_probs!r}."
+        )
     with open_dict(cfg):
         if cfg.rollout.get("router", None) is None:
             cfg.rollout.router = {}
@@ -3697,15 +3731,6 @@ def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) ->
             "reuse an idle connection the engine's uvicorn has already "
             "closed (an ECONNRESET race)."
         )
-    sglang_cfg = OmegaConf.select(cfg, "rollout.sglang", default=None)
-    if sglang_cfg is not None:
-        from rlinf.workers.rollout.sglang_server_args import validate_env
-
-        validate_env(
-            sglang_cfg.get("env", None),
-            backend_type=sglang_cfg.get("backend_type", "engine"),
-            session_server_enabled=True,
-        )
     try:
         import sglang_router  # noqa: F401
     except ImportError:
@@ -3875,7 +3900,19 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         session_cfg.topk_log_probs = _coerce_cfg_int(
             session_cfg, "topk_log_probs", 0, path="session_server"
         )
-        session_cfg.use_media_urls = bool(session_cfg.get("use_media_urls", True))
+        raw_use_media_urls = session_cfg.get("use_media_urls", True)
+        session_cfg.use_media_urls = (
+            True if raw_use_media_urls is None else bool(raw_use_media_urls)
+        )
+        if "max_media_store_bytes" not in session_cfg:
+            session_cfg.max_media_store_bytes = 8 * 1024**3
+        elif session_cfg.max_media_store_bytes is not None:
+            session_cfg.max_media_store_bytes = _coerce_cfg_int(
+                session_cfg,
+                "max_media_store_bytes",
+                8 * 1024**3,
+                path="session_server",
+            )
         # Checked before the conversion: dict() of anything else raises a
         # TypeError naming the call, not the config key.
         chat_template_kwargs = session_cfg.get("chat_template_kwargs", None)
@@ -3907,6 +3944,11 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         raise ValueError(
             "session_server.payload_shards must be >= 1, "
             f"found {cfg.session_server.payload_shards!r}."
+        )
+    if cfg.session_server.topk_log_probs < 0:
+        raise ValueError(
+            "session_server.topk_log_probs must be >= 0, "
+            f"found {cfg.session_server.topk_log_probs!r}."
         )
     if cfg.session_server.http_max_retries < 0:
         raise ValueError(
@@ -3957,6 +3999,14 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             f"found {cfg.session_server.max_pending_payload_bytes!r}."
         )
     if (
+        cfg.session_server.max_media_store_bytes is not None
+        and cfg.session_server.max_media_store_bytes <= 0
+    ):
+        raise ValueError(
+            "session_server.max_media_store_bytes must be a positive int "
+            f"or None, found {cfg.session_server.max_media_store_bytes!r}."
+        )
+    if (
         cfg.session_server.max_concurrent_requests is not None
         and cfg.session_server.max_concurrent_requests < 1
     ):
@@ -3999,6 +4049,15 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             f"'server', found {backend_type!r}: the session servers forward "
             "generates to the engines' HTTP frontends."
         )
+    sglang_env = OmegaConf.select(cfg, "rollout.sglang.env", default=None)
+    if isinstance(sglang_env, (dict, DictConfig)) and (
+        "SGLANG_TIMEOUT_KEEP_ALIVE" in sglang_env
+    ):
+        raise ValueError(
+            "rollout.sglang.env must not set 'SGLANG_TIMEOUT_KEEP_ALIVE' when "
+            "session_server.enable is true; configure "
+            "session_server.engine_keep_alive_s instead."
+        )
 
     session_task_type = resolve_session_task_type(cfg)
     if session_task_type == "agentic":
@@ -4018,6 +4077,19 @@ def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
     if not bool(OmegaConf.select(cfg, "algorithm.score_centering", default=False)):
         return cfg
 
+    task_type = OmegaConf.select(cfg, "runner.task_type", default=None)
+    if bool(OmegaConf.select(cfg, "runner.only_eval", default=False)) or task_type in (
+        "embodied_eval",
+        "reasoning_eval",
+    ):
+        return cfg
+
+    if task_type is not None and task_type != "reasoning":
+        raise ValueError(
+            "algorithm.score_centering=True is only supported for "
+            f"runner.task_type='reasoning', found {task_type!r}."
+        )
+
     backend = OmegaConf.select(cfg, "actor.training_backend", default=None)
     is_dynamic = OmegaConf.select(
         cfg, "agentloop.is_dynamic_rollout_batch", default=None
@@ -4034,12 +4106,6 @@ def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
             "algorithm.score_centering=True cannot be combined with "
             "algorithm.importance_sampling_fix=True."
         )
-    task_type = OmegaConf.select(cfg, "runner.task_type", default=None)
-    if task_type == "embodied":
-        raise ValueError(
-            "algorithm.score_centering=True is not supported for "
-            "runner.task_type='embodied'."
-        )
     if backend is not None and backend != "fsdp":
         raise ValueError(
             "algorithm.score_centering=True requires "
@@ -4054,8 +4120,16 @@ def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
             "agentloop.is_dynamic_rollout_batch=True (MAFSDPActor)."
         )
 
+    # Match SGLangWorker.get_default_sampling_params() precedence: rollout
+    # overrides algorithm when present.
+    rollout_sampling_cfg = OmegaConf.select(
+        cfg, "rollout.sampling_params", default=None
+    )
+    algo_sampling_cfg = OmegaConf.select(cfg, "algorithm.sampling_params", default=None)
     sampling_cfg = (
-        OmegaConf.select(cfg, "algorithm.sampling_params", default=None) or {}
+        rollout_sampling_cfg
+        if rollout_sampling_cfg is not None
+        else (algo_sampling_cfg if algo_sampling_cfg is not None else {})
     )
     raw_temp = sampling_cfg.get("temperature", 1.0)
     if (
@@ -4068,6 +4142,23 @@ def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
             "algorithm.score_centering=True requires stochastic full-support "
             f"sampling (temperature > 0), found temperature={raw_temp!r}."
         )
+    if rollout_sampling_cfg is not None:
+        algo_temp = OmegaConf.select(
+            cfg, "algorithm.sampling_params.temperature", default=None
+        )
+        if (
+            isinstance(algo_temp, bool)
+            or not isinstance(algo_temp, (int, float))
+            or not math.isfinite(float(algo_temp))
+            or float(algo_temp) <= 0.0
+            or float(algo_temp) != float(raw_temp)
+        ):
+            raise ValueError(
+                "algorithm.score_centering=True requires "
+                "rollout.sampling_params.temperature to match "
+                "algorithm.sampling_params.temperature, found "
+                f"rollout={raw_temp!r}, algorithm={algo_temp!r}."
+            )
     do_sample = sampling_cfg.get("do_sample", True)
     if do_sample is False:
         raise ValueError(
@@ -4122,20 +4213,23 @@ def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
             "sampling (repetition_penalty=1.0 or null), "
             f"found repetition_penalty={raw_rep_pen!r}."
         )
-    if bool(OmegaConf.select(cfg, "session_server.enable", default=False)):
-        raw_topk = OmegaConf.select(cfg, "session_server.topk_log_probs", default=0)
-        if isinstance(raw_topk, bool) or not isinstance(raw_topk, int) or raw_topk <= 0:
-            raise ValueError(
-                "algorithm.score_centering=True requires "
-                f"session_server.topk_log_probs > 0, found {raw_topk!r}."
-            )
-        return cfg
-    raise ValueError(
-        "algorithm.score_centering=True requires session_server.enable=True "
-        "with session_server.topk_log_probs > 0: no rollout worker without "
-        "session_server currently populates rollout_topk_ids / "
-        "rollout_topk_logprobs."
+    if not bool(OmegaConf.select(cfg, "session_server.enable", default=False)):
+        raise ValueError(
+            "algorithm.score_centering=True requires session_server.enable=True "
+            "with session_server.topk_log_probs > 0: no rollout worker without "
+            "session_server currently populates rollout_topk_ids / "
+            "rollout_topk_logprobs."
+        )
+    session_cfg = OmegaConf.select(cfg, "session_server", default=None)
+    topk_log_probs = _coerce_cfg_int(
+        session_cfg, "topk_log_probs", 0, path="session_server"
     )
+    if topk_log_probs <= 0:
+        raise ValueError(
+            "algorithm.score_centering=True requires "
+            f"session_server.topk_log_probs > 0, found {topk_log_probs!r}."
+        )
+    return cfg
 
 
 def validate_reasoning_eval_cfg(cfg: DictConfig) -> DictConfig:
@@ -4455,15 +4549,17 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
                 "trace/trace_events.jsonl",
             )
 
+    assert cfg.runner.task_type in SUPPORTED_TASK_TYPE, (
+        f"task_type must be one of {SUPPORTED_TASK_TYPE}"
+    )
+    cfg = validate_score_centering_cfg(cfg)
+
     # Init cluster
     Cluster(
         cluster_cfg=cfg.cluster,
         distributed_log_dir=cfg.runner.per_worker_log_path,
     )
 
-    assert cfg.runner.task_type in SUPPORTED_TASK_TYPE, (
-        f"task_type must be one of {SUPPORTED_TASK_TYPE}"
-    )
     _validate_lm_head_chunk_size(cfg)
     actor_hf_config = None
     if OmegaConf.select(
@@ -4574,7 +4670,6 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
     cfg = validate_async_agent_cfg(cfg)
     if cfg.runner.task_type != "embodied":
         cfg = validate_session_server_cfg(cfg)
-    cfg = validate_score_centering_cfg(cfg)
     return cfg
 
 

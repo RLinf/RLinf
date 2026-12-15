@@ -619,10 +619,10 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         gen_tokens = sum(int(v) for v in kept_lens.values())
         close_fields: dict[str, Any] = {"kept_lens": kept_lens, "is_end": is_end}
         extra_fields_train: dict[str, list[float]] = {
-            "episode_success": [1.0 if episode_success else 0.0] * num_turns,
-            "gen_tokens": [float(gen_tokens)] * num_turns,
-            "query_turns": [float(query_turns)] * num_turns,
-            "format_errors": [float(format_errors)] * num_turns,
+            "episode_success": [1.0 if episode_success else 0.0],
+            "gen_tokens": [float(gen_tokens)],
+            "query_turns": [float(query_turns)],
+            "format_errors": [float(format_errors)],
         }
         if self._enable_milestone_verifier:
             if invalid_action and not episode_success:
@@ -645,13 +645,13 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                         target_tokens=self._length_target_tokens,
                         cap_tokens=self._length_cap_tokens,
                     )
-            # SessionServer validates one value per trained turn at /close and
-            # assembly takes values[-1] when merging a multimodal trajectory.
+            # SessionServer expects one value per folded multimodal trajectory
+            # at /close.
             extra_fields_train.update(
                 {
-                    "milestone_grasped": [1.0 if episode_grasped else 0.0] * num_turns,
-                    "milestone_lifted": [1.0 if episode_lifted else 0.0] * num_turns,
-                    "stagnated": [1.0 if stagnated else 0.0] * num_turns,
+                    "milestone_grasped": [1.0 if episode_grasped else 0.0],
+                    "milestone_lifted": [1.0 if episode_lifted else 0.0],
+                    "stagnated": [1.0 if stagnated else 0.0],
                 }
             )
         elif episode_success:

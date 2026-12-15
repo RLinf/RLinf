@@ -58,14 +58,13 @@ class TokenizerManager(_TokenizerManager):
             port_args=port_args,
         )
 
-        # SGLang 0.5.19+ keeps a zmq socket on send_to_scheduler. FanOutCommunicator
-        # calls its first argument, so the send function is _dispatch_to_scheduler.
-        # Older releases exposed the send callable itself as send_to_scheduler.
-        dispatch = getattr(self, "_dispatch_to_scheduler", self.send_to_scheduler)
-        fan_out = server_args.dp_size
-        self.run_task_method_communicator = _Communicator(dispatch, fan_out=fan_out)
-        self.sync_hf_weight_communicator = _Communicator(dispatch, fan_out=fan_out)
-        self.abort_generation_communicator = _Communicator(dispatch, fan_out=fan_out)
+        # New FanOutCommunicator uses the manager's dispatch callback.
+        send = getattr(self, "_dispatch_to_scheduler", self.send_to_scheduler)
+        self.run_task_method_communicator = _Communicator(
+            send, fan_out=server_args.dp_size
+        )
+        self.sync_hf_weight_communicator = _Communicator(send, server_args.dp_size)
+        self.abort_generation_communicator = _Communicator(send, server_args.dp_size)
 
         _extra_mapping = [
             (TaskMethodOutput, self.run_task_method_communicator.handle_recv),

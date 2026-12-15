@@ -367,9 +367,6 @@ class InferenceHTTPClient:
                         f" (after {retries + 1} attempt(s); prior error: {last_error})"
                     )
                 raise RuntimeError(f"POST {url} failed: {detail}")
-            if not resp.content:
-                # Some SGLang control endpoints return an empty 200 body.
-                return {}
             if msgpack:
                 if "msgpack" not in resp.headers.get("content-type", "").lower():
                     raise RuntimeError(
@@ -378,11 +375,14 @@ class InferenceHTTPClient:
                     )
                 return unpack_msgpack(resp.content)
             if response_msgpack:
-                import msgspec
-
                 if "msgpack" not in resp.headers.get("content-type", "").lower():
                     raise RuntimeError("Expected a msgpack rollout response")
+                import msgspec
+
                 return msgspec.msgpack.decode(resp.content)
+            if not resp.content.strip():
+                # Some SGLang control endpoints return an empty 200 body.
+                return {}
             return resp.json()
 
     @staticmethod
@@ -499,14 +499,18 @@ class InferenceHTTPClient:
                                 )
                             return unpack_msgpack(await resp.read())
                         if response_msgpack:
-                            import msgspec
-
                             content_type = resp.headers.get("content-type", "").lower()
                             if "msgpack" not in content_type:
                                 raise RuntimeError(
                                     "Expected a msgpack rollout response"
                                 )
+                            import msgspec
+
                             return msgspec.msgpack.decode(await resp.read())
+                        raw = await resp.read()
+                        if not raw.strip():
+                            # Some SGLang control endpoints return an empty 200 body.
+                            return {}
                         return await resp.json()
             except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError):
                 if is_last:

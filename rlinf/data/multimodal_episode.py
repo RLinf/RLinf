@@ -23,7 +23,7 @@ the episode response budget counts every token after the initial prompt
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Optional
 
 import torch
 
@@ -54,36 +54,27 @@ def render_incremental_user_delta(
     tokenizer = getattr(processor, "tokenizer", processor)
     eos_token = getattr(tokenizer, "eos_token", None) or ""
 
-    # Slice right after the assistant sentinel so the inter-turn closing token
-    # and trailing newline (e.g. "<|im_end|>\n<|im_start|>user\n...") stay
-    # intact; stripping only eos_token preserves the newline when SGLang
-    # already emitted eos_token at the end of the previous turn.
     pos = extended_text.find(marker)
     if pos >= 0:
         full_delta = extended_text[pos + len(marker) :]
-        no_eos_delta = (
-            full_delta[len(eos_token) :]
-            if eos_token and full_delta.startswith(eos_token)
-            else full_delta
+    else:
+        prefix_text = processor.apply_chat_template(
+            dummy_prefix,
+            tokenize=False,
+            add_generation_prompt=False,
+            **template_kwargs,
         )
-        return full_delta, no_eos_delta
-
-    # Fallback for synthetic templates that omit message contents.
-    prefix_text = processor.apply_chat_template(
-        dummy_prefix,
-        tokenize=False,
-        add_generation_prompt=False,
-        **template_kwargs,
-    )
-    delta = (
-        extended_text[len(prefix_text) :]
-        if extended_text.startswith(prefix_text)
-        else extended_text
-    )
+        full_delta = (
+            extended_text[len(prefix_text) :]
+            if extended_text.startswith(prefix_text)
+            else extended_text
+        )
     no_eos_delta = (
-        delta[len(eos_token) :] if eos_token and delta.startswith(eos_token) else delta
+        full_delta[len(eos_token) :]
+        if eos_token and full_delta.startswith(eos_token)
+        else full_delta
     )
-    return delta, no_eos_delta
+    return full_delta, no_eos_delta
 
 
 def _extract_1d_tokens(tensor: Any) -> list[int]:
@@ -92,16 +83,35 @@ def _extract_1d_tokens(tensor: Any) -> list[int]:
     return [int(x) for x in tensor]
 
 
-def _squeeze_leading_batch(tensor: torch.Tensor) -> torch.Tensor:
+def _squeeze_leading_batch(
+    tensor: torch.Tensor, *, expected_batched_ndim: Optional[int] = None
+) -> torch.Tensor:
+    """Detach to CPU and drop a leading size-1 batch dim only when expected.
+
+    Only tensors whose canonical unbatched rank is known (such as 2D
+    ``image_grid_thw`` wrapped as ``(1, N, 3)``) pass ``expected_batched_ndim``
+    so genuine single-tile 3D vision tensors ``(1, D1, D2)`` are preserved.
+    """
     tensor = tensor.detach().cpu()
-    if tensor.ndim == 3 and tensor.shape[0] == 1:
+    if (
+        expected_batched_ndim is not None
+        and tensor.ndim == expected_batched_ndim
+        and tensor.shape[0] == 1
+    ):
         return tensor[0]
     return tensor
 
 
+def _concat_chunks(chunks: list[torch.Tensor]) -> torch.Tensor:
+    """Concatenate per-turn vision chunks along dim 0 without aliasing a sole chunk."""
+    if len(chunks) > 1:
+        return torch.cat(chunks, dim=0)
+    return chunks[0].clone()
+
+
 @dataclass
 class IncrementalEpisodeTokens:
-    """Exact incremental token, mask, multimodal, and top-K state for one episode.
+    """Exact incremental token, mask, and multimodal state for one episode.
 
     - ``response_length`` counts every token after the initial prompt
       (generated assistant tokens with mask 1 + injected user/image tokens with
@@ -119,8 +129,6 @@ class IncrementalEpisodeTokens:
     response_mask: list[int] = field(default_factory=list)
     response_positions: list[int] = field(default_factory=list)
     response_logprobs: list[float] = field(default_factory=list)
-    response_topk_ids: list[list[int]] = field(default_factory=list)
-    response_topk_logprobs: list[list[float]] = field(default_factory=list)
     pixel_chunks: list[torch.Tensor] = field(default_factory=list)
     grid_chunks: list[torch.Tensor] = field(default_factory=list)
     mm_token_type_ids: list[int] = field(default_factory=list)
@@ -155,8 +163,6 @@ class IncrementalEpisodeTokens:
         self.response_mask = []
         self.response_positions = []
         self.response_logprobs = []
-        self.response_topk_ids = []
-        self.response_topk_logprobs = []
         self.pixel_chunks = []
         pixel_values = inputs.get("pixel_values")
         if pixel_values is not None:
@@ -164,7 +170,9 @@ class IncrementalEpisodeTokens:
         self.grid_chunks = []
         image_grid_thw = inputs.get("image_grid_thw")
         if image_grid_thw is not None:
-            self.grid_chunks.append(_squeeze_leading_batch(image_grid_thw))
+            self.grid_chunks.append(
+                _squeeze_leading_batch(image_grid_thw, expected_batched_ndim=3)
+            )
         token_types = inputs.get("mm_token_type_ids")
         if torch.is_tensor(token_types):
             self.has_mm_token_types = True
@@ -192,6 +200,7 @@ class IncrementalEpisodeTokens:
         if self.response_length + len(delta_ids) >= self.response_budget:
             self.budget_exhausted = True
             return False
+        prior_len = len(self.input_ids)
         self.input_ids.extend(delta_ids)
         self.response_mask.extend([0] * len(delta_ids))
         pixel_values = delta_inputs.get("pixel_values")
@@ -199,9 +208,14 @@ class IncrementalEpisodeTokens:
             self.pixel_chunks.append(_squeeze_leading_batch(pixel_values))
         image_grid_thw = delta_inputs.get("image_grid_thw")
         if image_grid_thw is not None:
-            self.grid_chunks.append(_squeeze_leading_batch(image_grid_thw))
+            self.grid_chunks.append(
+                _squeeze_leading_batch(image_grid_thw, expected_batched_ndim=3)
+            )
+        delta_types = delta_inputs.get("mm_token_type_ids")
+        if not self.has_mm_token_types and torch.is_tensor(delta_types):
+            self.has_mm_token_types = True
+            self.mm_token_type_ids = [0] * prior_len
         if self.has_mm_token_types:
-            delta_types = delta_inputs.get("mm_token_type_ids")
             if torch.is_tensor(delta_types):
                 types_list = _extract_1d_tokens(delta_types)
                 if len(types_list) < len(delta_ids):
@@ -218,32 +232,22 @@ class IncrementalEpisodeTokens:
         response_ids: list[int],
         response_text: str,
         token_logprobs: list[float] | None = None,
-        topk_ids: list[list[int]] | None = None,
-        topk_logprobs: list[list[float]] | None = None,
     ) -> None:
         """Append one generated assistant turn (mask=1) with exact positions."""
-        start = len(self.input_ids)
         count = len(response_ids)
+        if token_logprobs is not None and len(token_logprobs) != count:
+            raise ValueError(
+                "token_logprobs length must match response_ids length, got "
+                f"{len(token_logprobs)} vs {count}."
+            )
+        start = len(self.input_ids)
         self.input_ids.extend(int(t) for t in response_ids)
         self.response_mask.extend([1] * count)
         self.response_positions.extend(range(start, start + count))
         if token_logprobs is not None:
-            if len(token_logprobs) != count:
-                raise ValueError(
-                    "token_logprobs length must match response_ids length, got "
-                    f"{len(token_logprobs)} vs {count}."
-                )
             self.response_logprobs.extend(float(lp) for lp in token_logprobs)
         else:
             self.response_logprobs.extend([0.0] * count)
-        if topk_ids is not None and topk_logprobs is not None:
-            if len(topk_ids) != count or len(topk_logprobs) != count:
-                raise ValueError(
-                    "Top-K head length must match response_ids length, got "
-                    f"{len(topk_ids)}/{len(topk_logprobs)} vs {count}."
-                )
-            self.response_topk_ids.extend(topk_ids)
-            self.response_topk_logprobs.extend(topk_logprobs)
         if self.has_mm_token_types:
             self.mm_token_type_ids.extend([0] * count)
         self.rendered_text += response_text
@@ -251,51 +255,30 @@ class IncrementalEpisodeTokens:
         if self.response_length >= self.response_budget:
             self.budget_exhausted = True
 
-    def build_sample(self) -> dict[str, torch.Tensor]:
-        """Materialize the packed training sample for the actor forward pass."""
-        sequence = torch.tensor(self.input_ids, dtype=torch.long)
-        if self.response_positions:
-            response_index = torch.tensor(self.response_positions, dtype=torch.long)
-            response_logprobs = torch.tensor(
-                self.response_logprobs, dtype=torch.float32
-            )
-        else:
-            pos = max(int(sequence.shape[0]) - 1, 1)
-            response_index = torch.tensor([pos], dtype=torch.long)
-            response_logprobs = torch.zeros(1, dtype=torch.float32)
+    def build_multi_modal_inputs(
+        self, *, pixel_dtype: Optional[str] = None
+    ) -> Optional[dict[str, torch.Tensor]]:
+        """Concatenate accumulated vision tensors into one actor multimodal dict.
 
-        sample: dict[str, torch.Tensor] = {
-            "input_ids": sequence,
-            "attention_mask": torch.ones_like(sequence, dtype=torch.long),
-            "response_logprobs": response_logprobs,
-            "response_index": response_index,
-        }
+        Returns ``None`` when the episode has no vision tensors or token types.
+        """
+        mm_inputs: dict[str, torch.Tensor] = {}
         if self.pixel_chunks:
-            sample["pixel_values"] = (
-                torch.cat(self.pixel_chunks, dim=0)
-                if len(self.pixel_chunks) > 1
-                else self.pixel_chunks[0].clone()
-            )
+            pixels = _concat_chunks(self.pixel_chunks)
+            if pixel_dtype is not None:
+                from rlinf.config import torch_dtype_from_precision
+
+                target_dtype = torch_dtype_from_precision(pixel_dtype)
+                if target_dtype is not None:
+                    pixels = pixels.to(dtype=target_dtype)
+            mm_inputs["pixel_values"] = pixels
         if self.grid_chunks:
-            sample["image_grid_thw"] = (
-                torch.cat(self.grid_chunks, dim=0)
-                if len(self.grid_chunks) > 1
-                else self.grid_chunks[0].clone()
-            )
+            mm_inputs["image_grid_thw"] = _concat_chunks(self.grid_chunks)
         if self.has_mm_token_types:
             types = list(self.mm_token_type_ids)
             if len(types) < len(self.input_ids):
                 types.extend([0] * (len(self.input_ids) - len(types)))
-            sample["mm_token_type_ids"] = torch.tensor(
+            mm_inputs["mm_token_type_ids"] = torch.tensor(
                 types[: len(self.input_ids)], dtype=torch.long
             )
-        if self.response_topk_ids and len(self.response_topk_ids) == len(
-            self.response_positions
-        ):
-            sample["rollout_topk_ids"] = torch.tensor(
-                self.response_topk_ids, dtype=torch.long
-            )
-            sample["sampler_head_log_probs"] = torch.tensor(
-                self.response_topk_logprobs, dtype=torch.float32
-            )
-        return sample
+        return mm_inputs or None

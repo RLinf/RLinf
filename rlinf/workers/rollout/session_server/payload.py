@@ -58,8 +58,8 @@ __all__ = [
     "SpilledGroupPayload",
     "PayloadCollector",
     "PayloadWriter",
-    "extract_topk_logprobs",
     "estimate_payload_bytes",
+    "extract_topk_logprobs",
     "routing_key_for",
     "payload_key_for",
     "create_payload_channels",
@@ -87,7 +87,9 @@ class PayloadPart:
         group_id: Group this part belongs to.
         traj_index: Trajectory within the group.
         turn_index: Generate call within the trajectory, 0-based.
-        input_ids: Token ids sent to the engine, as the engine saw them.
+        input_ids: Token ids sent to the engine (full turn prompt in token-ID
+            mode, caller-supplied per-turn delta token ids in TITO multimodal
+            mode, or ``[]`` in text-only multimodal mode).
         output_ids: Token ids the engine produced.
         logprobs: Per-token logprobs of ``output_ids``, engine view, or None
             when the response carried none.
@@ -108,19 +110,20 @@ class PayloadPart:
         verify: Assembly-verification record, on the finalize part only and
             only in verify mode: the reference result fields the agent
             reported at close, both sides' per-turn sampling params.
+        topk_ids: Optional per-token top-K candidate token ids from the
+            sampler (``[num_output_tokens][K]``), collected when
+            ``session_server.topk_log_probs > 0``.
+        topk_logprobs: Optional per-token top-K logprobs from the sampler
+            (``[num_output_tokens][K]``), collected alongside ``topk_ids``.
         delta_text: Incremental prompt text for this turn when using
             multimodal or text streaming sessions, else None.
         image_data: Base64-encoded images introduced on this turn only,
             else None.
         output_text: Decoded text returned by the engine for this turn,
             stored when ``delta_text`` is set.
-        topk_ids: Optional per-token top-K candidate token ids from the
-            sampler (shape ``[len(output_ids), K]``).
-        topk_logprobs: Optional per-token top-K logprobs from the sampler
-            (shape ``[len(output_ids), K]``).
         prompt_tokens: Engine-reported prompt token count for this turn, when
-            available. Used on the read side to verify multimodal re-tokenization
-            alignment.
+            available. Used on the read side to verify multimodal
+            re-tokenization alignment.
     """
 
     group_id: int
@@ -137,11 +140,11 @@ class PayloadPart:
     rewards: Optional[list] = None
     verdicts: Optional[dict] = None
     verify: Optional[dict] = None
+    topk_ids: Optional[list[list[int]]] = None
+    topk_logprobs: Optional[list[list[float]]] = None
     delta_text: Optional[str] = None
     image_data: Optional[list[str]] = None
     output_text: Optional[str] = None
-    topk_ids: Optional[list[list[int]]] = None
-    topk_logprobs: Optional[list[list[float]]] = None
     prompt_tokens: Optional[int] = None
 
 
@@ -402,9 +405,8 @@ class PayloadWriter:
                 ``size_fn(item)``.
             await_completion: When True, wait inline for the put to settle.
             weight: Optional queue weight passed to ``Channel.put``.
-            extra_pending_bytes: Additional bytes retained by the caller (e.g.
-                multimodal history / media cache) counted against the pending
-                byte backpressure limit.
+            extra_pending_bytes: Additional bytes retained by the caller counted
+                against the pending-byte backpressure limit.
 
         Returns:
             ``(nbytes, settlement_task)``. ``settlement_task`` is ``None`` when
@@ -561,8 +563,8 @@ def extract_topk_logprobs(
 ]:
     """Extract per-token logprobs and top-K heads from SGLang ``meta_info``.
 
-    Supports SGLang 0.5.x ``output_top_logprobs`` where each token entry is a
-    list of ``(logprob, token_id[, text])`` tuples or dicts with
+    Supports SGLang ``output_top_logprobs`` where each token entry is a list of
+    ``(logprob, token_id[, text])`` tuples or dicts with
     ``logprob``/``token_id`` keys.
     """
     raw_token_lps = meta_info.get("output_token_logprobs")
@@ -570,12 +572,17 @@ def extract_topk_logprobs(
     if isinstance(raw_token_lps, list) and len(raw_token_lps) == len(output_ids):
         token_logprobs = []
         for entry in raw_token_lps:
-            if isinstance(entry, (list, tuple)) and entry:
-                token_logprobs.append(float(entry[0]))
-            elif isinstance(entry, dict) and "logprob" in entry:
-                token_logprobs.append(float(entry["logprob"]))
-            else:
-                token_logprobs.append(float(entry))
+            try:
+                if isinstance(entry, (list, tuple)) and entry:
+                    token_logprobs.append(float(entry[0]))
+                elif isinstance(entry, dict) and "logprob" in entry:
+                    token_logprobs.append(float(entry["logprob"]))
+                else:
+                    token_logprobs.append(float(entry))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Malformed output_token_logprobs entry: {entry!r}."
+                ) from exc
 
     if topk <= 0:
         return token_logprobs, None, None
@@ -598,13 +605,22 @@ def extract_topk_logprobs(
         step_lps: list[float] = []
         if isinstance(step_entries, list):
             for entry in step_entries[:topk]:
-                if isinstance(entry, (list, tuple)) and len(entry) >= 2:
-                    lp, tid = float(entry[0]), int(entry[1])
-                elif isinstance(entry, dict):
-                    lp = float(entry["logprob"])
-                    tid = int(entry["token_id"])
-                else:
-                    continue
+                try:
+                    if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                        lp, tid = float(entry[0]), int(entry[1])
+                    elif (
+                        isinstance(entry, dict)
+                        and "logprob" in entry
+                        and "token_id" in entry
+                    ):
+                        lp = float(entry["logprob"])
+                        tid = int(entry["token_id"])
+                    else:
+                        continue
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"Malformed output_top_logprobs entry at token {step_idx}: {entry!r}."
+                    ) from exc
                 step_ids.append(tid)
                 step_lps.append(lp)
         if len(step_ids) < topk:
@@ -622,16 +638,16 @@ def _estimate_part_bytes(part: PayloadPart) -> int:
     nbytes = (len(part.input_ids) + len(part.output_ids)) * _BYTES_PER_LIST_ELEMENT
     if part.logprobs is not None:
         nbytes += len(part.logprobs) * _BYTES_PER_LIST_ELEMENT
+    if part.topk_ids is not None:
+        nbytes += sum(len(row) for row in part.topk_ids) * _BYTES_PER_LIST_ELEMENT
+    if part.topk_logprobs is not None:
+        nbytes += sum(len(row) for row in part.topk_logprobs) * _BYTES_PER_LIST_ELEMENT
     if part.delta_text is not None:
         nbytes += len(part.delta_text)
     if part.output_text is not None:
         nbytes += len(part.output_text)
     if part.image_data is not None:
         nbytes += sum(len(img) for img in part.image_data)
-    if part.topk_ids is not None:
-        nbytes += sum(len(row) for row in part.topk_ids) * _BYTES_PER_LIST_ELEMENT
-    if part.topk_logprobs is not None:
-        nbytes += sum(len(row) for row in part.topk_logprobs) * _BYTES_PER_LIST_ELEMENT
     return nbytes + _PART_OVERHEAD_BYTES
 
 
@@ -806,15 +822,6 @@ def fetch_group_payload(payload_ref: Any, payload_channels: Any) -> GroupPayload
     :class:`SpilledGroupPayload` handle) is fetched from the rollout-side
     channel and its key is removed immediately; if a spilled handle is
     returned, the actor reads the file directly and unlinks it.
-
-    Args:
-        payload_ref: ``PayloadRef`` naming either a ``channel://`` or
-            ``file://`` payload location.
-        payload_channels: Payload channels passed to the actor, required for
-            ``channel://`` locators.
-
-    Returns:
-        The group's :class:`GroupPayload`.
     """
     file_path = file_payload_path_for(payload_ref.locator)
     if file_path is not None:
@@ -823,9 +830,9 @@ def fetch_group_payload(payload_ref: Any, payload_channels: Any) -> GroupPayload
         return payload
 
     assert payload_channels is not None, (
-        "a group arrived as a GroupDelivery with a channel locator but this "
-        "actor has no payload channels: run_training must receive them when "
-        "the session server is enabled."
+        "a group arrived as a GroupDelivery but no payload channels were "
+        "passed to run_training: run_training must receive them when the "
+        "session server is enabled."
     )
     channel = payload_channel_for(payload_ref.locator, payload_channels)
     item = channel.get(key=payload_ref.key)

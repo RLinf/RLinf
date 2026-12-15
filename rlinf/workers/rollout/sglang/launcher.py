@@ -535,13 +535,13 @@ def _get_active_ranks(worker_group) -> list[int]:
     return sorted(int(w.rank) for w in worker_group.worker_info_list)
 
 
-def _set_failover(worker_group, failover: bool) -> bool:
-    prev = getattr(worker_group, "_failover", True)
-    if hasattr(worker_group, "set_fail_fast_mode"):
-        worker_group.set_fail_fast_mode(failover)
-    if hasattr(worker_group, "set_failover_mode"):
-        worker_group.set_failover_mode(failover)
-    return prev
+def _without_failover(worker_group):
+    """Return a scoped view of ``worker_group`` using ``ErrorPolicy.RAISE`` when supported."""
+    from contextlib import nullcontext
+
+    from rlinf.elastic.rollout_scaler import without_failover
+
+    return without_failover(worker_group) if worker_group is not None else nullcontext()
 
 
 def scale_out_sglang_servers(
@@ -577,48 +577,36 @@ def scale_out_sglang_servers(
     new_ranks = sorted(set(_get_active_ranks(server_group)) - before_ranks)
     registered_urls: list[str] = []
     try:
-        prev_server_failover = _set_failover(server_group, False)
-        try:
-            server_group.execute_on(*new_ranks).init_server().wait()
+        with _without_failover(server_group) as srv:
+            srv.execute_on(*new_ranks).init_server().wait()
             missing = [
                 r for r in new_ranks if r not in set(_get_active_ranks(server_group))
             ]
             if missing:
                 raise RuntimeError(f"New SGLang server rank(s) {missing} failed init.")
-            new_urls = list(server_group.execute_on(*new_ranks).get_server_url().wait())
-        finally:
-            _set_failover(server_group, prev_server_failover)
+            new_urls = list(srv.execute_on(*new_ranks).get_server_url().wait())
         if router_group is not None:
-            prev_router_failover = _set_failover(router_group, False)
-            try:
+            with _without_failover(router_group) as rtr:
                 for url in new_urls:
-                    router_group.register_server(url).wait()
+                    rtr.register_server(url).wait()
                     registered_urls.append(url)
-            finally:
-                _set_failover(router_group, prev_router_failover)
     except BaseException:
         if router_group is not None:
-            prev_router_failover = _set_failover(router_group, False)
-            try:
+            with _without_failover(router_group) as rtr:
                 for url in registered_urls:
                     try:
-                        router_group.unregister_server(url).wait()
+                        rtr.unregister_server(url).wait()
                     except Exception:
                         pass
-            finally:
-                _set_failover(router_group, prev_router_failover)
         active = set(_get_active_ranks(server_group))
         live_new_ranks = [rank for rank in new_ranks if rank in active]
         stop_handles = []
-        prev_server_failover = _set_failover(server_group, False)
-        try:
+        with _without_failover(server_group) as srv:
             for rank in live_new_ranks:
                 try:
-                    stop_handles.append(server_group.execute_on(rank).stop())
+                    stop_handles.append(srv.execute_on(rank).stop())
                 except Exception:
                     pass
-        finally:
-            _set_failover(server_group, prev_server_failover)
         for handle in stop_handles:
             try:
                 handle.wait()
@@ -656,44 +644,35 @@ def scale_in_sglang_servers(
         return [], []
     before_ranks = set(_get_active_ranks(server_group))
     removed_urls: list[str] = []
-    prev_server_failover = _set_failover(server_group, False)
-    try:
+    with _without_failover(server_group) as srv:
         for rank in ordered_ranks:
             if rank not in set(_get_active_ranks(server_group)):
                 continue
             try:
-                urls = server_group.execute_on(rank).get_server_url().wait()
+                urls = srv.execute_on(rank).get_server_url().wait()
                 for u in urls:
                     if u is not None:
                         removed_urls.append(str(u))
             except Exception:
                 continue
-    finally:
-        _set_failover(server_group, prev_server_failover)
 
     if router_group is not None:
-        prev_router_failover = _set_failover(router_group, False)
-        try:
+        with _without_failover(router_group) as rtr:
             for url in removed_urls:
                 try:
-                    router_group.unregister_server(url).wait()
+                    rtr.unregister_server(url).wait()
                 except Exception:
                     pass
-        finally:
-            _set_failover(router_group, prev_router_failover)
 
     stop_handles = []
-    prev_server_failover = _set_failover(server_group, False)
-    try:
+    with _without_failover(server_group) as srv:
         for rank in ordered_ranks:
             if rank not in set(_get_active_ranks(server_group)):
                 continue
             try:
-                stop_handles.append(server_group.execute_on(rank).stop())
+                stop_handles.append(srv.execute_on(rank).stop())
             except Exception:
                 pass
-    finally:
-        _set_failover(server_group, prev_server_failover)
     try:
         for handle in stop_handles:
             try:
