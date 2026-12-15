@@ -26,6 +26,11 @@ import traceback
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
+from packaging.version import Version
+
+from rlinf.utils.multimodal_image import MIN_MULTIMODAL_SGLANG_VERSION
+from rlinf.workers.rollout.sglang import package_version as sglang_version
+
 DEFAULT_NO_TEST_MODULES = [
     "rlinf/envs",
     "rlinf/models",
@@ -40,6 +45,12 @@ DEFAULT_NO_TEST_MODULES = [
     "rlinf/workers/sft/fsdp_value_sft_worker.py",
     "rlinf/utils/ckpt_convertor/convert_openpi_jax_to_python.py",
 ]
+
+# The external Qwen processor subclasses an API missing from legacy SGLang.
+if sglang_version is None or sglang_version < Version(MIN_MULTIMODAL_SGLANG_VERSION):
+    DEFAULT_NO_TEST_MODULES.append(
+        "rlinf/hybrid_engines/sglang/multimodal/processors/qwen_vl.py"
+    )
 
 
 def _normalize_no_test_modules(raw_paths: list[str]) -> list[str]:
