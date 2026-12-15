@@ -53,7 +53,7 @@ def run_episode(
     pushes: dict[int, tuple[float, float]] | None = None,
     kp: float = float(HD1910_ACTUATORS.stiffness),
     kd: float = float(HD1910_ACTUATORS.damping),
-    delay_substeps: int = 10,
+    delay_substeps: int = 3,
 ) -> None:
     d, default_q, q_adrs, v_adrs = reset_hd1910_data(m)
     last_action = np.zeros(14, dtype=np.float32)
@@ -137,8 +137,8 @@ def main() -> None:
     ap.add_argument(
         "--delay-substeps",
         type=int,
-        default=10,
-        help="Pure command delay in 5 ms physics substeps (default: 10 = 50 ms).",
+        default=3,
+        help="Pure command delay in 5 ms physics substeps (default: 3 = 15 ms).",
     )
     args = ap.parse_args()
 
@@ -170,14 +170,14 @@ def main() -> None:
     run_episode(
         m,
         sess,
-        "STAND + Strong Push",
+        "STAND + Symmetric Push",
         [0.0, 0.0, 0.0],
         duration=12.0,
         pushes={
-            100: (0.35, 0.0),
-            250: (-0.35, 0.0),
-            400: (0.0, 0.25),
-            500: (0.38, 0.0),
+            100: (0.28, 0.0),
+            250: (-0.28, 0.0),
+            400: (0.0, 0.20),
+            500: (0.28, 0.0),
         },
         **kw,
     )

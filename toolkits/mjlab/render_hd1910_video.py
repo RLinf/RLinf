@@ -47,7 +47,7 @@ def render_clip(
     azimuth: float = 130.0,
     kp: float = float(HD1910_ACTUATORS.stiffness),
     kd: float = float(HD1910_ACTUATORS.damping),
-    delay_substeps: int = 10,
+    delay_substeps: int = 3,
 ) -> list[np.ndarray]:
     d, default_q, q_adrs, v_adrs = reset_hd1910_data(m)
 
@@ -115,8 +115,8 @@ def main() -> None:
     ap.add_argument(
         "--delay-substeps",
         type=int,
-        default=10,
-        help="Pure command delay in 5 ms physics substeps (default: 10 = 50 ms).",
+        default=3,
+        help="Pure command delay in 5 ms physics substeps (default: 3 = 15 ms).",
     )
     args = ap.parse_args()
 
@@ -135,7 +135,7 @@ def main() -> None:
             sess,
             [0.0, 0.0, 0.0],
             duration=8.0,
-            pushes={100: (0.30, 0.0), 220: (-0.30, 0.0), 320: (0.0, 0.22)},
+            pushes={100: (0.25, 0.0), 220: (-0.25, 0.0), 320: (0.0, 0.20)},
             azimuth=125.0,
             **kw,
         )

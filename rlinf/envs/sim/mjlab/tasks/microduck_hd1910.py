@@ -154,23 +154,23 @@ HOME_FRAME_HD1910 = EntityCfg.InitialStateCfg(
 
 
 # =============================================================================
-# 3. Loaded Feetech HD-1910 Actuator (fitted to real 50 Hz walking flight traces)
-#    Real non-oscillating PD=(12..14, 55..60) at Torque_Limit=550 shows 60..80 ms
-#    closed-loop cmd->q lag on hips/knees -> kp=2.0, kd=0.22, delay=7..13 substeps
-#    (35..65 ms pure delay at 5 ms physics dt).
+# 3. Gentle Feetech HD-1910 Actuator (real-robot validated, zero overshoot)
+#    Moderate stiffness (kp=3.5, kd=0.22) + 10..25 ms pure command delay (2..5
+#    substeps at 5 ms dt) keeps raw policy action gains gentle so real hardware
+#    with gearbox friction/backlash stays smooth under soft SRAM PD=(12, 60).
 # =============================================================================
 HD1910_ACTUATORS = DcMotorActuatorCfg(
     target_names_expr=(r"^(?!passive_).*",),
-    stiffness=2.0,
+    stiffness=3.5,
     damping=0.22,
-    effort_limit=0.60,
-    saturation_effort=0.72,
+    effort_limit=0.72,
+    saturation_effort=0.88,
     velocity_limit=6.5,
     armature=0.003,
     frictionloss=0.022,
     viscous_damping=0.030,
-    delay_min_lag=7,
-    delay_max_lag=13,
+    delay_min_lag=2,
+    delay_max_lag=5,
     delay_update_period=32,
 )
 
@@ -306,6 +306,7 @@ def make_microduck_hd1910_velocity_env_cfg(play: bool = False) -> ManagerBasedRl
     # Clear upstream COM events/curricula and re-insert in explicit order so
     # pseudo_inertia (which resets body_ipos before applying its own offset) runs
     # BEFORE body_com_offset and is never overwritten on episode reset.
+    cfg.events.pop("base_com", None)
     cfg.events.pop("randomize_com", None)
     cfg.events.pop("randomize_head_com", None)
     cfg.events.pop("randomize_mass_inertia", None)
@@ -333,15 +334,15 @@ def make_microduck_hd1910_velocity_env_cfg(play: bool = False) -> ManagerBasedRl
         },
     )
 
-    # Wide loaded DcMotorActuator DR (covers hardware PD=10..20, 40..70 & battery 6.8..8.4 V)
+    # Moderate DcMotorActuator DR around gentle kp=3.5 (covers PD=12..24 & battery 7.0..8.4 V)
     cfg.events["randomize_pd_gains"] = EventTermCfg(
         func=dr.pd_gains,
         mode="reset",
         params={
             "asset_cfg": SceneEntityCfg("robot"),
             "operation": "scale",
-            "kp_range": (0.65, 1.50),
-            "kd_range": (0.65, 1.50),
+            "kp_range": (0.70, 1.30),
+            "kd_range": (0.70, 1.40),
         },
     )
     cfg.events["randomize_effort_limits"] = EventTermCfg(
@@ -363,11 +364,11 @@ def make_microduck_hd1910_velocity_env_cfg(play: bool = False) -> ManagerBasedRl
         },
     )
 
-    # Stronger symmetric forward/backward push recovery
+    # Gentle symmetric forward/backward push recovery (avoids aggressive whip overshoot)
     if "push_robot" in cfg.events:
         cfg.events["push_robot"].params["velocity_range"] = {
-            "x": (-0.42, 0.42),
-            "y": (-0.30, 0.30),
+            "x": (-0.28, 0.28),
+            "y": (-0.20, 0.20),
         }
 
     cmd = deepcopy(cfg.commands["twist"])

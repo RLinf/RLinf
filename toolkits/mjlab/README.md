@@ -17,7 +17,7 @@ The exported graph fuses the running observation normalizer into the determinist
 
 ## Verify an HD-1910 Checkpoint in Pure MuJoCo
 
-Run the standalone 50 Hz closed-loop verifier to check upright ankle preload, push recovery, walking speed tracking, and tilt under matched loaded-actuator dynamics (defaults to `kp=2.0`, `kd=0.22`, and `50 ms` pure command delay; sweep with `--kp`, `--kd`, and `--delay-substeps`):
+Run the standalone 50 Hz closed-loop verifier to check upright ankle preload, push recovery, walking speed tracking, and tilt under matched HD-1910 actuator dynamics (defaults to `kp=3.5`, `kd=0.22`, and `15 ms` pure command delay; sweep with `--kp`, `--kd`, and `--delay-substeps`):
 
 ```bash
 PYTHONPATH=$(pwd) python3 toolkits/mjlab/verify_hd1910_mujoco.py \

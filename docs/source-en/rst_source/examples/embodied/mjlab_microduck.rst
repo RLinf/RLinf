@@ -211,13 +211,13 @@ After training, check closed-loop upright preload, push recovery, and walking in
         - 57.3° bird-leg knee bend, ±5° hip roll for flat soles, +6° hip/ankle trim keeping feet horizontal (trunk height ~118 mm)
         - Keep the real robot's static standing pose identical to the training home pose. Avoid overly deep static crouches with tight posture tolerances, which saturate posture rewards and induce deep-squat gaits.
       * - Loaded actuator PD and delay
-        - Stiffness 2.0 N·m/rad, damping 0.22 N·m·s/rad, torque cap 0.60/0.72 N·m, peak speed 6.5 rad/s, 35–65 ms command delay, 0.65–1.50× PD randomization
+        - Stiffness 3.5 N·m/rad, damping 0.22 N·m·s/rad, torque cap 0.72/0.88 N·m, peak speed 6.5 rad/s, 10–25 ms command delay, 0.70–1.30× Kp / 0.70–1.40× Kd randomization
         - Fit stiffness, damping, and delay from loaded real-robot flight traces (60–80 ms closed-loop lag on HD-1910 hips and knees). Running a soft-PD policy on stiff factory servo gains excites a 7 Hz pitch resonance; under-modeling actuator delay causes 2.5 Hz limit-cycle oscillations when raising deployment gain.
       * - Action scale and smoothness
         - 0.50 rad per action unit, hard clip ±1.5 (±43° max delta), squared-torque penalty -0.02, action-rate penalty curriculum -0.45 to -1.80
         - Smaller action scale plus torque and action-rate regularization produce smooth outputs natively so deployment requires minimal extra EMA filtering. Feed unscaled, unclipped previous actions back into the observation history.
       * - Still standing and push recovery
-        - Standing-environment curriculum 25% to 40%, zero-command stand-still penalty -1.20, tighter head tracking, symmetric ±0.42 m/s fore-aft and ±0.30 m/s lateral pushes
+        - Standing-environment curriculum 25% to 40%, zero-command stand-still penalty -1.20, tighter head tracking, symmetric ±0.28 m/s fore-aft and ±0.20 m/s lateral pushes
         - Increase the stand-still penalty if the robot marches in place at zero velocity command, and keep fore-aft push velocity ranges symmetric so the policy learns active catch steps in both directions.
 
 Acknowledgements
