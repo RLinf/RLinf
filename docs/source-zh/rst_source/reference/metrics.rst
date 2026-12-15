@@ -25,6 +25,9 @@ RLinf 通过 :doc:`MetricLogger <../guides/logger>` 在五个核心命名空间�
    * - ``train/actor/clip_fraction``
      - 概率比触发裁剪的样本比例。
      - 持续高于 ``0.3`` 说明每轮 policy 变化过快。
+   * - ``train/actor/dual_clip_fraction``
+     - 触发 dual-clip 边界常数 ``clip_ratio_c`` 的样本比例（同步 PPO / GRPO 与 Async PPO 均会上报；禁用时为 ``0.0``）。
+     - 持续偏高说明单步 policy 偏移过大。
    * - ``train/actor/clipped_ratio``
      - 裁剪后概率比的均值。
      - 正常训练应保持在 ``1.0`` 附近。
@@ -217,9 +220,6 @@ Async PPO 样本陈旧度
    * - ``train/actor/behav_clip_fraction``
      - 被 ``behave_weight_threshold`` 过滤掉的样本比例。
      - 过高说明大量陈旧样本被丢弃、有效吞吐下降。
-   * - ``train/actor/dual_clip_fraction``
-     - 触发双重裁剪上界 ``clip_ratio_c`` 的比例。
-     - 持续偏高说明单步策略偏移过大。
    * - ``train/actor/average_version`` / ``train/actor/current_version``
      - 训练批次的平均行为 policy 版本与当前 actor 版本。
      - 差值 ``current_version - average_version`` 直接量化样本滞后步数。

@@ -620,13 +620,14 @@ what catches a part that cannot be placed at all -- for example, a method whose
 name collides with the worker's own, or state that does not survive the process
 boundary.
 
-A whole training run works the same way. ``run.sh`` installs the fakes when the
-config name contains ``mock``. Turtle2 is the closest shipped example of a
-mobile manipulator and provides a working template for the new config:
+A whole training run works the same way. Setting ``RLINF_ROBOT_MOCKS=1`` causes
+``rlinf train`` to install the mock SDKs before starting workers. Turtle2 is the
+closest shipped example of a mobile manipulator and provides a working template
+for the new config:
 
 .. code-block:: bash
 
-   bash tests/e2e_tests/embodied/run.sh realworld_xsquare_turtle2_mock_sac_cnn
+   RLINF_ROBOT_MOCKS=1 rlinf train tests/e2e_tests/embodied/realworld_xsquare_turtle2_mock_sac_cnn.yaml
 
 Every shipped robot has one, so the composition, the wrapper stack, the
 observation space and the runner all run as they would on a bench:

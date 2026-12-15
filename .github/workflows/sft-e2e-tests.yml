@@ -2,9 +2,56 @@ name: SFT End-to-End Tests
 
 on:
   workflow_call:
+    inputs:
+      filters:
+        description: "JSON object of active target filter flags"
+        required: false
+        type: string
+        default: '{"all":"true"}'
 
 jobs:
+  sft-openwam-libero-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vla_common == 'true' || fromJSON(inputs.filters).openwam == 'true' }}
+    runs-on: embodied
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create OpenWAM environment
+        run: |
+          unset UV_DEFAULT_INDEX PYTHONPATH
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openwam --env libero
+
+      - name: OpenWAM LIBERO FSDP SFT test
+        timeout-minutes: 30
+        run: |
+          unset PYTHONPATH
+          rlinf train tests/e2e_tests/sft/libero_sft_openwam.yaml
+
+      - name: OpenWAM LIBERO evaluation
+        timeout-minutes: 25
+        run: |
+          PATH="$PWD/.venv/bin:$PATH" ray stop || true
+          unset PYTHONPATH
+          export ROBOT_PLATFORM=LIBERO
+          export LIBERO_TYPE=standard
+          rlinf eval tests/e2e_tests/evaluations/libero_spatial_openwam_eval.yaml
+
+      - name: Clean up
+        if: always()
+        run: |
+          ray stop || true
+          rm -rf .venv ../results
+          find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
+               -prune -exec rm -rf {} + 2>/dev/null || true
+
   sft-dreamzero-droid-wan22-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vla_common == 'true' || fromJSON(inputs.filters).dreamzero == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -12,21 +59,20 @@ jobs:
 
       - name: Create dreamzero sft environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export DREAMZERO_PATH=/workspace/dataset/DreamZero/dreamzero
-          bash requirements/install.sh embodied --model dreamzero
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model dreamzero
 
       - name: DreamZero DROID WAN22 SFT test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
           export DREAMZERO_PATH=/workspace/dataset/DreamZero/dreamzero
-          source .venv/bin/activate
-          bash tests/e2e_tests/sft/run_vla_sft.sh droid_sft_wan22
+          rlinf train tests/e2e_tests/sft/droid_sft_wan22.yaml
 
       - name: Clean up
         if: always()
@@ -36,6 +82,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   sft-dreamzero-droid-wan22-ascend-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vla_common == 'true' || fromJSON(inputs.filters).dreamzero == 'true' || fromJSON(inputs.filters).ascend == 'true' }}
     runs-on: ascend
     steps:
       - name: Checkout code
@@ -46,18 +93,17 @@ jobs:
           export DREAMZERO_PATH=/workspace/dataset/DreamZero/dreamzero
           export DECORD_PATH=/workspace/dataset/decord
           source .github/scripts/ascend_ci_workspace.sh setup
-          bash requirements/install.sh --platform ascend embodied --model dreamzero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform ascend embodied --model dreamzero
 
       - name: DreamZero DROID WAN22 SFT test
         timeout-minutes: 30
         run: |
           cd "$ASCEND_WORK_DIR"
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
           export DREAMZERO_PATH="${DREAMZERO_PATH:-/workspace/dataset/DreamZero/dreamzero}"
-          source .venv/bin/activate
-          bash tests/e2e_tests/sft/run_vla_sft.sh droid_sft_wan22_ascend
-          ray stop
+          rlinf train tests/e2e_tests/sft/droid_sft_wan22_ascend.yaml
+          PATH="$PWD/.venv/bin:$PATH" ray stop
 
       - name: Clean up
         if: always()
@@ -65,6 +111,7 @@ jobs:
           bash "$GITHUB_WORKSPACE/.github/scripts/ascend_ci_workspace.sh" cleanup
 
   sft-maniskill-openpi-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vla_common == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -72,28 +119,25 @@ jobs:
 
       - name: Create sft environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          bash requirements/install.sh embodied --model openpi --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openpi --env maniskill_libero
 
       - name: SFT ManiSkill OpenPI test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/sft/run_vla_sft.sh maniskill_sft_openpi
+          rlinf train tests/e2e_tests/sft/maniskill_sft_openpi.yaml
 
       - name: SFT ManiSkill RLT Stage1 OpenPI Pi05 test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/sft/run_vla_sft.sh maniskill_rlt_stage1_sft_openpi_pi05
+          rlinf train tests/e2e_tests/sft/maniskill_rlt_stage1_sft_openpi_pi05.yaml
 
       - name: Clean up
         if: always()
@@ -103,6 +147,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   sft-fastwam-libero-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vla_common == 'true' || fromJSON(inputs.filters).fastwam == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -110,34 +155,31 @@ jobs:
 
       - name: Create FastWAM environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           export FASTWAM_PATH=/workspace/dataset/FastWAM/FastWAM
-          bash requirements/install.sh embodied --model fastwam --env libero
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model fastwam --env libero
 
       - name: FastWAM LIBERO FSDP SFT test
         timeout-minutes: 25
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
           export DIFFSYNTH_MODEL_BASE_PATH=/workspace/dataset/
-          source .venv/bin/activate
-          bash tests/e2e_tests/sft/run_vla_sft.sh libero_sft_fastwam
+          rlinf train tests/e2e_tests/sft/libero_sft_fastwam.yaml
 
       - name: FastWAM LIBERO batch evaluation
         timeout-minutes: 25
         run: |
-          ray stop || true
+          PATH="$PWD/.venv/bin:$PATH" ray stop || true
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
           export ROBOT_PLATFORM=LIBERO
           export LIBERO_TYPE=standard
           export DIFFSYNTH_MODEL_BASE_PATH=/workspace/dataset/
-          source .venv/bin/activate
-          bash tests/e2e_tests/evaluations/run.sh libero_spatial_fastwam_eval
+          rlinf eval tests/e2e_tests/evaluations/libero_spatial_fastwam_eval.yaml
 
       - name: Clean up
         if: always()
@@ -148,6 +190,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   sft-openpi-behavior-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vla_common == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -155,23 +198,22 @@ jobs:
 
       - name: Create sft environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export BEHAVIOR_PATH=/workspace/dataset/BEHAVIOR-1K
           export ISAAC_SIM_WHEEL_PATH=/workspace/dataset/isaac_sim_wheels
-          bash requirements/install.sh embodied --model openpi --env behavior
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openpi --env behavior
 
       - name: SFT BEHAVIOR OpenPI test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export OMNIGIBSON_DATA_PATH=/workspace/dataset/behavior-datasets
           export ISAAC_PATH=/workspace/dataset/isaac-sim
-          bash tests/e2e_tests/sft/run_vla_sft.sh behavior_openpi_sft
+          rlinf train tests/e2e_tests/sft/behavior_openpi_sft.yaml
 
       - name: Clean up
         if: always()
@@ -181,6 +223,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   sft-robo2vlm-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vlm == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -188,37 +231,32 @@ jobs:
 
       - name: Create vlm sft environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          bash requirements/install.sh agentic
+          pip install -U --pre rlinf-cli
+          rlinf install agentic
 
       - name: SFT Robo2vlm train test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/sft/run_vlm_sft.sh robo2vlm_sft_train
+          rlinf train tests/e2e_tests/sft/robo2vlm_sft_train.yaml
 
       - name: SFT Robo2vlm Eval test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/sft/run_vlm_sft.sh robo2vlm_sft_eval
+          rlinf train tests/e2e_tests/sft/robo2vlm_sft_eval.yaml
       
       - name: SFT Megatron-bridge Eval test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export CUDA_DEVICE_MAX_CONNECTIONS=1
-          bash tests/e2e_tests/sft/run_vlm_sft.sh robo2vlm_sft_megatron_bridge_train
+          rlinf train tests/e2e_tests/sft/robo2vlm_sft_megatron_bridge_train.yaml
           rm -rf /workspace/results/qwen3_vl_megatron_sft/
 
       - name: Clean up
@@ -229,6 +267,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   sft-maniskill-reward-model-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).reward_model == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -236,20 +275,19 @@ jobs:
 
       - name: Create reward model environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          bash requirements/install.sh embodied --model openvla --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openvla --env maniskill_libero
 
       - name: ResNet Reward Model Training test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/sft/run_reward_training.sh resnet_reward_training
+          rlinf train tests/e2e_tests/sft/resnet_reward_training.yaml
 
       - name: Clean up
         if: always()
@@ -259,6 +297,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   sft-cosmos3-libero-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vla_common == 'true' || fromJSON(inputs.filters).cosmos3 == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -266,33 +305,30 @@ jobs:
 
       - name: Create Cosmos3 SFT and SGLang eval environments
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export COSMOS_FRAMEWORK_PATH=/workspace/dataset/cosmos-framework
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          bash requirements/install.sh embodied --model cosmos3 --env libero
-          bash requirements/install.sh embodied --model sglang --env libero --venv .venv-sglang
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model cosmos3 --env libero
+          rlinf install embodied --env libero --engine sglang --venv .venv-sglang
 
       - name: Cosmos3 LIBERO SFT test
         timeout-minutes: 40
         run: |
           unset PYTHONPATH UV_DEFAULT_INDEX
-          export REPO_PATH=$(pwd)
           export HF_HOME=/workspace/dataset/hf_cache HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-          source .venv/bin/activate
-          bash tests/e2e_tests/sft/run_vla_sft.sh libero_sft_cosmos3
+          rlinf train tests/e2e_tests/sft/libero_sft_cosmos3.yaml
 
       - name: Cosmos3 LIBERO SGLang evaluation
         timeout-minutes: 30
         run: |
-          ray stop || true
+          PATH="$PWD/.venv/bin:$PATH" ray stop || true
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
           export NO_PROXY=127.0.0.1,localhost
-          source .venv-sglang/bin/activate
-          bash tests/e2e_tests/evaluations/run.sh libero_spatial_cosmos3_eval_sglang
+          rlinf eval --venv .venv-sglang tests/e2e_tests/evaluations/libero_spatial_cosmos3_eval_sglang.yaml
 
       - name: Clean up
         if: always()
