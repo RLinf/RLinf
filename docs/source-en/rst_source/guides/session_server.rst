@@ -3,7 +3,7 @@ Session Server
 
 The session server keeps multi-turn trajectories on the rollout nodes. The buffer worker on node 0 receives group metadata, and the actor fetches each turn’s inputs, responses, and logprobs to build training sequences. The session server forwards requests through the SGLang router and exposes an OpenAI-compatible ``/v1/chat/completions`` endpoint.
 
-If you are new to the overall data plane or asynchronous agentic training, read :doc:`Session Server Architecture <../concepts/session_server_architecture>` and :doc:`Async Agentic RL <async_agentic>` first. For embodied SGLang evaluation and RL (which run over ``session_server.transport: channel``), see :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`.
+For multi-turn image tasks, see :ref:`Send Images from a Custom Agent <session-server-images>`. For background, see :doc:`Session Server Architecture <../concepts/session_server_architecture>` and :doc:`Async Agentic RL <async_agentic>`. For embodied SGLang evaluation and RL (which run over ``session_server.transport: channel``), see :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`.
 
 When to Use It
 --------------
@@ -112,16 +112,28 @@ Weight sync and control calls still go straight from each rollout worker to its 
 
    **Failure semantics:** Only connection failures to the router are retried (before reaching an engine). An isolated payload write failure or timeout voids and drops that single group; a generate timeout, engine abort, or crashed payload channel stops the run.
 
+.. _session-server-images:
+
 Send Images from a Custom Agent
 -------------------------------
 
-For multi-turn image training with an FSDP actor and an HTTP session server, call ``self.session_proxy.generate_multimodal`` in ``run_session_trajectory``. Keep ``session_server.verify_assembly=false``. Enabling it blocks multimodal requests.
+For multi-turn image training with an FSDP actor and an HTTP session server, keep ``session_server.verify_assembly=false``. Call ``generate_multimodal`` from the first turn, even if it contains only text. Send only the new ``text`` and matching ``input_ids`` each turn. Pass ``image_data`` only for new images. The server retains earlier images and replies.
 
-Send each turn’s new ``text`` and matching ``input_ids`` from the first turn, even if the first image arrives later. The session server keeps earlier images and model replies, so a follow-up question about the same image needs only the new text and its IDs.
+On SGLang 0.5.12.post1 or later, Qwen3-VL and Qwen3.5 can preserve the original token IDs and resize images on the CPU during both rollout and training. Image alignment is off by default. Enable it on 0.5.12.post1 to prevent the default processor from re-tokenizing earlier replies.
 
-Render each turn with the chat template. In this example, ``first_text`` includes the question and image marker, and ``followup_text`` contains only the follow-up question. For Qwen3-VL and Qwen3.5, include one ``<|vision_start|><|image_pad|><|vision_end|>`` marker per new image. Pass the Base64-encoded images in ``image_data`` in the order their markers appear.
+.. code-block:: yaml
+
+   rollout:
+     sglang:
+       align_multimodal_inputs: true
+
+Use the same resize and normalization settings for rollout and training. With alignment enabled, RLinf checks these settings at startup when the models are in different local directories.
+
+This example sends a Base64-encoded image (``image_b64``) in ``run_session_trajectory``, then asks about the object's color. Render ``first_text`` with the chat template, including the question and ``<|vision_start|><|image_pad|><|vision_end|>``. Choose the follow-up text based on whether the first reply already ends with a stop token.
 
 .. code-block:: python
+
+   from rlinf.data.multimodal_episode import render_incremental_user_delta
 
    async def ask(text, images=None):
        return await self.session_proxy.generate_multimodal(
@@ -133,25 +145,23 @@ Render each turn with the chat template. In this example, ``first_text`` include
        )
 
    first = await ask(first_text, [image_b64])
-   followup = await ask(followup_text)
+   followup, after_eos = render_incremental_user_delta(
+       self.tokenizer, {"role": "user", "content": "What color is it?"}, {}
+   )
+   ended = first["output_ids"][-1:] == [self.tokenizer.eos_token_id]
+   reply = await ask(after_eos if ended else followup)
+   text = self.tokenizer.decode(reply["output_ids"], skip_special_tokens=True)
+   reward = float(text.strip() == answer.strip())
+   return None, {}, reward
 
-For Qwen3-VL and Qwen3.5, enable image alignment to preserve the token IDs of earlier replies and resize images on the CPU during both rollout and training. This option requires SGLang 0.5.12.post1 or later and is off by default.
-
-On SGLang 0.5.12.post1, we recommend enabling it for multi-turn image sessions. The default processor can re-tokenize earlier replies. RLinf rejects the request if that changes the supplied text tokens.
-
-.. code-block:: yaml
-
-   rollout:
-     sglang:
-       align_multimodal_inputs: true
+The runner closes the session and reports the reward. All turns form a single training sequence. If you need ``extra_fields_train``, replace the empty dictionary with a mapping such as ``{"extra_fields_train": {"idx_to_sub_traj": [0]}}``. Supply one value per field.
 
 .. dropdown:: Troubleshoot mismatched images or token IDs
 
-   Check that each new image has one complete marker in ``text`` and that the turn omits previous replies.
-
-   With image alignment enabled, ``input_ids`` can contain one ``<|image_pad|>`` per image as in the example, or the full sequence of image tokens from the processor. Check the expanded token count for each image separately. The total can match even if the text between images shifts.
-
-   Setting ``disable_fast_image_processor: true`` selects the PIL backend in SGLang, which can resize images differently from the training worker. Keep it ``false`` when image alignment is enabled.
+   - Supply one complete marker in ``text`` per new image. Send images in marker order and omit previous replies.
+   - With alignment enabled, ``input_ids`` can contain one ``<|image_pad|>`` per image or all its expanded tokens. Check the token count for each image. Swapping the counts for two images leaves the total unchanged.
+   - Keep ``disable_fast_image_processor=false``. The PIL backend can produce different resized pixels.
+   - If Qwen generates an image or video placeholder ID, the session server drops the group so the actor cannot mistake a reply token for a visual feature.
 
 Choose a Routing Policy
 -----------------------
@@ -212,10 +222,12 @@ Reported every step under ``rollout/session_server/`` (counts/times are per-step
    * - ``chat_reasoning_responses``, ``chat_tool_call_responses``, ``chat_tool_call_parse_failed``
      - Chat completions responses with parsed reasoning, tool calls, or unparseable tool-call blocks.
 
-Verify Assembly
-~~~~~~~~~~~~~~~
+Configuration and Limits
+~~~~~~~~~~~~~~~~~~~~~~~~
 
-Use ``session_server.verify_assembly=true`` only for text agents that send token IDs through ``generate``. Before training, the actor compares the assembled fields against the direct channel path and reports any mismatch by field name. Run this check for a few steps during setup because it reduces throughput.
+.. dropdown:: Verify Text-Only Trajectories
+
+   Use ``session_server.verify_assembly=true`` only for text agents that send token IDs through ``generate``. Before training, the actor compares the assembled fields against the direct channel path and reports any mismatch by field name. Run this check for a few steps during setup because it reduces throughput.
 
 .. dropdown:: Configuration reference (session_server & rollout.router)
 
@@ -272,7 +284,7 @@ Use ``session_server.verify_assembly=true`` only for text agents that send token
         - Rollout server idle HTTP keep-alive in whole seconds (must exceed the router's 50 s pool timeout).
       * - ``verify_assembly``
         - ``False``
-        - Field-by-field assembly check against the direct-channel path (token-ID agents only).
+        - Field-by-field assembly check against the direct-channel path (text-only agents using ``generate``).
       * - ``topk_log_probs``
         - ``0``
         - Per-token top-K candidate logprobs collected from the engine for agentic score centering (``0`` disables collection).
@@ -340,7 +352,7 @@ Use ``session_server.verify_assembly=true`` only for text agents that send token
       * - Chat parameters
         - Does not support ``tool_choice: required``, named functions, or ``response_format``; ignores ``seed``.
       * - Assembly check
-        - ``session_server.verify_assembly`` supports token-ID agent loops only and rejects chat completions and multimodal requests.
+        - ``session_server.verify_assembly`` supports only text agents using ``generate`` and rejects chat completions and multimodal requests.
       * - Extra fields & logging
         - Only ``extra_fields_train`` is accepted; ``agentloop.print_outputs`` prints only when ``verify_assembly`` is enabled.
       * - Fault tolerance

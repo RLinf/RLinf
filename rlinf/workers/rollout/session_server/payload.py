@@ -43,6 +43,7 @@ logger = get_logger()
 # used for the pending-bytes backpressure, which needs an estimate, not an
 # exact size.
 _BYTES_PER_LIST_ELEMENT = 8
+_MIN_LOGPROB = torch.finfo(torch.float32).min
 _PART_OVERHEAD_BYTES = 256
 
 __all__ = [
@@ -459,7 +460,9 @@ def _parse_logprob(entry: Any, *, topk: bool) -> tuple[float, Optional[int]]:
         lp = float(value)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"Malformed {field} entry: {entry!r}.") from exc
-    if isinstance(value, bool) or not (math.isfinite(lp) or (topk and lp == -math.inf)):
+    if isinstance(value, bool) or not (
+        _MIN_LOGPROB <= lp <= 0 or (topk and lp == -math.inf)
+    ):
         raise ValueError(f"Invalid {field} logprob: {value!r}.")
     return lp, token_id
 

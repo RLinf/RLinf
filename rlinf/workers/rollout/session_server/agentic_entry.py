@@ -44,6 +44,7 @@ from rlinf.data.schema.reasoning_results import (
 )
 from rlinf.scheduler import Channel
 from rlinf.utils.logging import get_logger
+from rlinf.utils.multimodal_image import visual_placeholder_ids
 from rlinf.workers.rollout.session_server.chat_completions import (
     ChatCheckpoint,
     ChatCompletions,
@@ -237,6 +238,7 @@ class AgenticEntry:
         self._return_logprob = bool(cfg.rollout.return_logprobs)
         self._topk_log_probs = int(session_server_cfg.get("topk_log_probs", 0))
         self._detokenize = bool(cfg.rollout.get("detokenize", True))
+        self._visual_placeholder_ids = visual_placeholder_ids(cfg.rollout)
         self._discard_record_ttl_s = float(cfg.rollout.router.max_idle_secs)
         self._verify_assembly = bool(session_server_cfg.verify_assembly)
         self._use_media_urls = bool(session_server_cfg.get("use_media_urls", True))
@@ -886,6 +888,18 @@ class AgenticEntry:
                     session.traj_index,
                 )
                 return None, (410, f"group {session.group_id} was discarded")
+
+            # HF counts every image/video pad as a feature slot, even in replies.
+            if is_text_mode and self._visual_placeholder_ids:
+                unexpected = self._visual_placeholder_ids.intersection(output_ids)
+                if unexpected:
+                    reason = (
+                        f"group {session.group_id} trajectory {session.traj_index} "
+                        f"turn {len(session.turns)} generated visual placeholder "
+                        f"IDs {sorted(unexpected)}"
+                    )
+                    await self._void_group(session.group_id, reason)
+                    return None, (410, reason)
 
             logprobs = None
             topk_ids = None

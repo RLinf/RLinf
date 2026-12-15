@@ -6285,6 +6285,39 @@ class TestSGLang0522Compatibility:
             with pytest.raises(ValueError, match=arch):
                 validate(align_multimodal_inputs=True)
 
+    def test_image_alignment_checks_processor_settings(self, tmp_path):
+        from transformers import Qwen2VLImageProcessor
+
+        from rlinf.config import validate_rollout_cfg
+
+        actor_path, rollout_path = tmp_path / "actor", tmp_path / "rollout"
+        processor = Qwen2VLImageProcessor(image_mean=[0.5] * 3)
+        processor.save_pretrained(actor_path)
+        processor.save_pretrained(rollout_path)
+        actor = OmegaConf.create(
+            {"training_backend": "fsdp", "model": {"model_path": str(actor_path)}}
+        )
+
+        def validate(enabled):
+            rollout = OmegaConf.create(
+                {
+                    "model": {"model_type": "qwen3_5", "model_path": str(rollout_path)},
+                    "return_logprobs": True,
+                    "sglang": {
+                        "backend_type": "server",
+                        "align_multimodal_inputs": enabled,
+                    },
+                }
+            )
+            validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
+
+        validate(True)
+        processor.image_mean = [0.51] * 3
+        processor.save_pretrained(actor_path)
+        validate(False)
+        with pytest.raises(ValueError, match="image_mean"):
+            validate(True)
+
     def test_sglang_backends_env_and_lazy_io_struct(self, monkeypatch):
         import importlib
         import sys

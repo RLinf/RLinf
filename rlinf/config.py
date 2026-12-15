@@ -484,7 +484,14 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
             if align_multimodal_inputs_enabled(cfg.sglang):
                 from rlinf.utils.multimodal_image import validate_aligned_model
 
-                validate_aligned_model(cfg.model.model_type, cfg.model.model_path)
+                validate_aligned_model(
+                    cfg.model.model_type,
+                    cfg.model.model_path,
+                    OmegaConf.select(actor_cfg, "model.model_path")
+                    if actor_cfg is not None
+                    and actor_cfg.get("training_backend") == "fsdp"
+                    else None,
+                )
             if qwen_megatron:
                 cfg.sync_mtp = load_mtp
                 algorithm = cfg.sglang.get("speculative_algorithm")

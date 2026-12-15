@@ -994,12 +994,11 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         Returns:
             The trajectory's output, the fields its close request carries,
             and the trajectory reward. An override returns ``None`` as the
-            output — it holds no agent-side training data — and puts what
-            the close needs in the fields: ``kept_lens`` when the override
-            truncates turns, and ``extra_fields_train``, whose every field
-            carries one value per trained turn (a repeated request rolls
-            back the turn before it, and that turn is not trained), when
-            ``algorithm.loss_scales`` includes ``agent_level``.
+            output. Set ``kept_lens`` if the override truncates turns.
+            For ``agent_level`` loss scaling, each ``extra_fields_train`` field
+            is a list with one value per trained turn, excluding rolled-back
+            turns. Multimodal sessions fold all turns into one training
+            sequence, so each field takes a single value for the trajectory.
         """
         output = await self.run_one_query(copy.deepcopy(input_ids), answer=answer)
         close_fields = {

@@ -15,6 +15,7 @@
 """Qwen image preprocessing for token-ID rollouts."""
 
 import copy
+import logging
 
 import torch
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
@@ -50,6 +51,9 @@ class AlignedQwenVLProcessor(QwenVLImageProcessor):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         _use_cpu_image_preprocessing(self)
+        logging.getLogger(__name__).info(
+            "Loaded AlignedQwenVLProcessor for image requests"
+        )
         # SGLang 0.5.22 can expand image artifacts directly from token IDs.
         self._use_image_artifacts = hasattr(
             QwenVLImageProcessor, "uses_media_artifacts_without_cache"

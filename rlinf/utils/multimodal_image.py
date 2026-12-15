@@ -18,6 +18,8 @@ import json
 import os
 from pathlib import Path
 
+from omegaconf import DictConfig
+
 EXTERNAL_MM_PROCESSOR_PACKAGE = "rlinf.hybrid_engines.sglang.multimodal.processors"
 MIN_MULTIMODAL_SGLANG_VERSION = "0.5.12.post1"
 _ALIGNED_ARCHITECTURES = {
@@ -36,7 +38,30 @@ SUPPORTED_ALIGNED_VLM_ARCHITECTURES = frozenset().union(
 )
 
 
-def validate_aligned_model(model_type: str, model_path: str) -> None:
+def visual_placeholder_ids(rollout: DictConfig) -> frozenset[int]:
+    """Read the Qwen feature placeholders once, without loading a tokenizer."""
+    model = rollout.get("model")
+    if not model or model.get("model_type") not in _ALIGNED_ARCHITECTURES:
+        return frozenset()
+    path = model.model_path
+    if not (Path(path) / "config.json").is_file() and not rollout.get("sglang", {}).get(
+        "align_multimodal_inputs", False
+    ):
+        return frozenset()
+
+    from transformers import PretrainedConfig
+
+    config, _ = PretrainedConfig.get_config_dict(path)
+    return frozenset(
+        config[key]
+        for key in ("image_token_id", "video_token_id")
+        if config.get(key) is not None
+    )
+
+
+def validate_aligned_model(
+    model_type: str, model_path: str, actor_model_path: str | None = None
+) -> None:
     """Check the rollout model and any local checkpoint metadata without downloading it."""
     supported = _ALIGNED_ARCHITECTURES.get(model_type)
     if not supported:
@@ -56,6 +81,39 @@ def validate_aligned_model(model_type: str, model_path: str) -> None:
                 f"rollout.sglang.align_multimodal_inputs with {model_type!r} "
                 f"requires one of {supported}, got architectures={architectures!r} "
                 f"in {config}."
+            )
+
+    if not actor_model_path or actor_model_path == model_path:
+        return
+    if not (Path(model_path).is_dir() and Path(actor_model_path).is_dir()):
+        return
+
+    # Compare resolved defaults, including checkpoints saved in different HF formats.
+    from transformers import AutoImageProcessor
+
+    rollout, actor = (
+        AutoImageProcessor.from_pretrained(path, local_files_only=True).to_dict()
+        for path in (model_path, actor_model_path)
+    )
+    for key in (
+        "image_processor_type",
+        "do_resize",
+        "size",
+        "resample",
+        "do_convert_rgb",
+        "do_rescale",
+        "rescale_factor",
+        "do_normalize",
+        "image_mean",
+        "image_std",
+        "patch_size",
+        "temporal_patch_size",
+        "merge_size",
+    ):
+        if rollout.get(key) != actor.get(key):
+            raise ValueError(
+                f"Image processor {key} differs between rollout ({rollout.get(key)}) "
+                f"and actor ({actor.get(key)}). Use matching image preprocessing settings."
             )
 
 

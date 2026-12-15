@@ -3,7 +3,7 @@ Session Server
 
 Session Server 在 rollout 节点保存多轮 Agent 轨迹。节点 0 上的 Buffer Worker 只接收组元数据，Actor 取回各轮输入、回复和 logprob 后组装训练序列。Session Server 通过 SGLang Router 转发生成请求，也提供兼容 OpenAI 的 ``/v1/chat/completions`` 接口。
 
-如尚未了解整体数据面与异步训练流程，请先阅读 :doc:`Session Server 架构 <../concepts/session_server_architecture>` 与 :doc:`异步 Agent RL <async_agentic>`。具身 SGLang 评测与 RL 训练（使用 ``session_server.transport: channel``）见 :doc:`具身 Rollout 模型（SGLang） <../extending/sglang_embodied_model>`。
+多轮图文任务可直接查看 :ref:`在自定义 Agent 中逐轮传图 <session-server-images>`。了解数据流和训练流程，参见 :doc:`Session Server 架构 <../concepts/session_server_architecture>` 与 :doc:`异步 Agent RL <async_agentic>`。具身 SGLang 评测与 RL 训练（使用 ``session_server.transport: channel``）见 :doc:`具身 Rollout 模型（SGLang） <../extending/sglang_embodied_model>`。
 
 何时启用
 --------
@@ -102,9 +102,9 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
 
 2. **生成记录：** session server 经 Router 转发每轮请求，记录 token、logprob 与权重版本，先回复 Agent，再在后台写入 payload channel。
 
-3. **收尾关闭：** Agent Loop 关闭轨迹、上报 reward，并记录每轮保留的 token 长度（例如 Search-R1 在 ``</search>`` 处截断）。
+3. **结束会话：** Agent Loop 关闭轨迹、上报 reward，并记录每轮保留的 token 长度（例如 Search-R1 在 ``</search>`` 处截断）。
 
-4. **交付装配：** 整组完成后元数据发往 Buffer Worker；交付时 Actor 按引用拉取 payload 并装配训练序列。
+4. **组装训练样本：** 整组完成后元数据发往 Buffer Worker；交付时 Actor 按引用拉取 payload 并组装训练序列。
 
 权重同步等控制调用仍由各 Rollout Worker 直接发给对应引擎，不经过 Router。
 
@@ -112,16 +112,28 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
 
    **故障语义：** 仅连不上 Router 时才会重试（请求尚未到达引擎）。单次 payload 写入失败或超时只会作废并丢弃当前组；generate 超时、引擎中止或 payload channel 崩溃会直接终止训练。
 
+.. _session-server-images:
+
 在自定义 Agent 中逐轮传图
 -------------------------
 
-使用 FSDP Actor 和 HTTP Session Server 训练多轮图文 Agent 时，在 ``run_session_trajectory`` 中调用 ``self.session_proxy.generate_multimodal``。保持 ``session_server.verify_assembly=false``，开启该选项会拒绝多模态请求。
+使用 FSDP Actor 和 HTTP Session Server 训练多轮图文 Agent 时，保持 ``session_server.verify_assembly=false``。从第一轮起就调用 ``generate_multimodal``，即使首轮只有文字。每轮只传新增的 ``text`` 和对应的 ``input_ids``，有新图时再传 ``image_data``。Session Server 会保留之前的图片和回复。
 
-从第一轮起，每轮都要传新增的 ``text`` 和对应的 ``input_ids``，即使第一轮没有图片。Session Server 会保留之前的图片和模型回复。追问同一张图时，无需重传图片。
+Qwen3-VL 和 Qwen3.5 在 SGLang 0.5.12.post1 及以上版本可开启图片对齐，让推理端保留原始 token ID，并与训练端一样在 CPU 上缩放图片。该选项默认关闭。使用 0.5.12.post1 时建议开启，避免默认处理器对历史回复重新分词。
 
-示例中的两段文本都已按对话模板生成。``first_text`` 包含首轮问题和图片标记，``followup_text`` 只包含追问。对于 Qwen3-VL 和 Qwen3.5，每张新图对应一组 ``<|vision_start|><|image_pad|><|vision_end|>``。将图片编码为 Base64 字符串，按标记出现的顺序放入 ``image_data``。
+.. code-block:: yaml
+
+   rollout:
+     sglang:
+       align_multimodal_inputs: true
+
+推理端与训练端应使用相同的图片缩放和归一化参数。开启对齐后，如果模型分别位于两个本地目录，RLinf 会在启动时核对这些参数。
+
+下例在 ``run_session_trajectory`` 中发送一张 Base64 编码的图片 ``image_b64``，再追问图片中物体的颜色。首轮文本 ``first_text`` 已套用对话模板，包含问题和图片标记 ``<|vision_start|><|image_pad|><|vision_end|>``。追问时根据首轮回复是否已有结束符选择分隔方式，避免重复添加结束符。
 
 .. code-block:: python
+
+   from rlinf.data.multimodal_episode import render_incremental_user_delta
 
    async def ask(text, images=None):
        return await self.session_proxy.generate_multimodal(
@@ -133,25 +145,23 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
        )
 
    first = await ask(first_text, [image_b64])
-   followup = await ask(followup_text)
+   followup, after_eos = render_incremental_user_delta(
+       self.tokenizer, {"role": "user", "content": "What color is it?"}, {}
+   )
+   ended = first["output_ids"][-1:] == [self.tokenizer.eos_token_id]
+   reply = await ask(after_eos if ended else followup)
+   text = self.tokenizer.decode(reply["output_ids"], skip_special_tokens=True)
+   reward = float(text.strip() == answer.strip())
+   return None, {}, reward
 
-Qwen3-VL 和 Qwen3.5 开启图片对齐后，推理时会保留历史回复的原始 token ID，并和训练端一样在 CPU 上缩放图片。该选项需要 SGLang 0.5.12.post1 或更高版本，默认关闭。
-
-使用 SGLang 0.5.12.post1 做多轮图文训练时，建议开启图片对齐。该版本的默认处理器可能会对历史回复重新分词。一旦文本 token ID 发生变化，RLinf 就会拒绝这次请求。
-
-.. code-block:: yaml
-
-   rollout:
-     sglang:
-       align_multimodal_inputs: true
+Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练样本。若需返回 ``extra_fields_train``，用 ``{"extra_fields_train": {"idx_to_sub_traj": [0]}}`` 替换上例的空字典，每个字段只填一个值。
 
 .. dropdown:: 排查图片或 token ID 不一致
 
-   先核对本轮新增图片和图片标记的数量，再检查是否重复传入了历史回复。
-
-   ``text`` 中每张图只写一个完整标记。开启图片对齐后，``input_ids`` 可以像示例一样为每张图保留一个 ``<|image_pad|>``，也可以使用处理器已展开的 ID。此时要逐张核对视觉 token 数，不能只看总长度。
-
-   ``disable_fast_image_processor: true`` 会让 SGLang 选择 PIL 后端，缩放结果可能与训练端不同。开启图片对齐时请保持该项为 ``false``。
+   - 每张新图在 ``text`` 中对应一个完整标记。按标记出现的顺序传入图片，省略历史回复。
+   - 开启对齐后，``input_ids`` 中每张图可用一个 ``<|image_pad|>`` 或已展开的全部图片 token。请逐张核对展开后的 token 数。两张图的 token 数即使对调，总数也不会变。
+   - 保持 ``disable_fast_image_processor=false``。改用 PIL 后端可能改变缩放结果。
+   - 若 Qwen 在回复中生成了图片或视频占位符的保留 ID，Session Server 会丢弃该组，避免 Actor 将回复当作图片或视频处理。
 
 选择路由策略
 ------------
@@ -212,10 +222,12 @@ Qwen3-VL 和 Qwen3.5 开启图片对齐后，推理时会保留历史回复的�
    * - ``chat_reasoning_responses``、``chat_tool_call_responses``、``chat_tool_call_parse_failed``
      - 解析出推理内容、工具调用及解析失败的 chat completions 响应数。
 
-装配正确性校验
-~~~~~~~~~~~~~~
+配置与限制
+~~~~~~~~~~
 
-仅使用 ``generate`` 传入纯文本 token ID 的 Agent 可以开启 ``session_server.verify_assembly=true``。Actor 会在训练前将组装结果与直连 channel 的结果逐字段比对，发现差异时报告字段名。校验会降低吞吐，建议只在接入时短跑几步。
+.. dropdown:: 校验纯文本轨迹
+
+   仅使用 ``generate`` 传入纯文本 token ID 的 Agent 可以开启 ``session_server.verify_assembly=true``。Actor 会在训练前将组装结果与直连 channel 的结果逐字段比对，发现差异时报告字段名。校验会降低吞吐，建议仅在首次接入时运行几步。
 
 .. dropdown:: 完整配置参考（session_server 与 rollout.router）
 
@@ -272,7 +284,7 @@ Qwen3-VL 和 Qwen3.5 开启图片对齐后，推理时会保留历史回复的�
         - 推理服务空闲连接保活秒数（须大于 Router 的 50 秒连接池超时）。
       * - ``verify_assembly``
         - ``False``
-        - 与直连 channel 装配结果逐项比对（仅限 token-ID Agent）。
+        - 逐项比对纯文本轨迹与直连 channel 的组装结果。
       * - ``topk_log_probs``
         - ``0``
         - 为 Agentic score centering 采集的每 token top-K 候选对数概率数量（``0`` 表示不采集）。
@@ -339,8 +351,8 @@ Qwen3-VL 和 Qwen3.5 开启图片对齐后，推理时会保留历史回复的�
         - 不支持逐 token 流式返回：``stream: true`` 时整轮结果以单个 chunk 返回，随后发送 ``[DONE]``。
       * - Chat 参数
         - 不支持 ``tool_choice: required``、指定函数与 ``response_format``，且忽略 ``seed``。
-      * - 装配校验
-        - ``session_server.verify_assembly`` 仅支持 token-ID Agent，开启后拒绝 chat completions 与多模态请求。
+      * - 组装校验
+        - ``session_server.verify_assembly`` 仅支持通过 ``generate`` 发送纯文本 token ID 的 Agent，开启后拒绝 chat completions 与多模态请求。
       * - 额外字段与日志
         - 仅允许 ``extra_fields_train``；``agentloop.print_outputs`` 仅在开启 ``verify_assembly`` 时生效。
       * - 容错

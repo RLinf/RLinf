@@ -14,17 +14,25 @@
 
 """Compare a local SGLang router with the FSDP actor on the same image turns.
 
-Serve the same checkpoint on an isolated GPU with a numeric --weight-version.
-Use a different GPU for this single-rank test. From the repository root run
+Start the server from the repository root on an isolated GPU.
 
-    PYTHONPATH=. torchrun --standalone --nproc-per-node=1 \
+    SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE=rlinf.hybrid_engines.sglang.multimodal.processors \
+    SGLANG_MM_AVOID_RETOKENIZE=1 CUDA_VISIBLE_DEVICES=0 PYTHONPATH=. \
+        python -m sglang.launch_server --model-path /path/to/checkpoint \
+        --host 127.0.0.1 --port 30000 --weight-version 1
+
+Check the server log for "Loaded AlignedQwenVLProcessor". In another shell,
+run the single-rank actor on a different GPU with the same checkpoint.
+
+    CUDA_VISIBLE_DEVICES=1 PYTHONPATH=. torchrun --standalone --nproc-per-node=1 \
         tests/parity_tests/qwen35_image_alignment/check_image_alignment.py \
         --model /path/to/checkpoint --url http://127.0.0.1:30000
 
 The session and its payload collector run in-process. Images are sent inline.
 Each generated response is also scored via SGLang prefill. Structural errors,
-nonfinite values and an ineffective optimizer step always fail the check. Set
---max-abs-diff to enforce a calibrated rollout versus actor logprob tolerance.
+nonfinite values and an ineffective optimizer step always fail the check.
+Use --max-prefill-mae for the mean absolute error on identical prefixes and
+--max-abs-diff for the largest sampled-token error. Calibrate both for the model.
 """
 
 import argparse
@@ -136,7 +144,15 @@ async def _sample(url, processor):
         {
             "runner": {"seq_length": 4096},
             "algorithm": {"group_size": 1},
-            "rollout": {"return_logprobs": True, "router": {"max_idle_secs": 120}},
+            "rollout": {
+                "model": {
+                    "model_type": "qwen3_5",
+                    "model_path": processor.tokenizer.name_or_path,
+                },
+                "return_logprobs": True,
+                "detokenize": False,
+                "router": {"max_idle_secs": 120},
+            },
             "session_server": {
                 "per_task": {},
                 "verify_assembly": False,
@@ -268,7 +284,7 @@ def _report(name, diff):
     )
 
 
-def _replay(model_path, processor, batch, counts, forced, tolerance):
+def _replay(model_path, processor, batch, counts, forced, tolerance, max_prefill_mae):
     device = torch.accelerator.current_accelerator()
     actor = object.__new__(MAFSDPActor)
     actor.torch_platform = torch.get_device_module(device)
@@ -299,10 +315,14 @@ def _replay(model_path, processor, batch, counts, forced, tolerance):
     for turn, values in enumerate(diff.split(counts)):
         _report(f"turn {turn} (first={values[0]:.6f})", values)
     _report("sample vs actor", diff)
-    _report("prefill vs actor", (forced - replayed).abs())
+    prefill_diff = (forced - replayed).abs()
+    _report("prefill vs actor", prefill_diff)
     _report("sample vs prefill", (forced - sampled).abs())
     if tolerance is not None:
         assert diff.max() <= tolerance, f"Max logprob error {diff.max()} > {tolerance}"
+    if max_prefill_mae is not None:
+        mae = prefill_diff.mean().item()
+        assert mae <= max_prefill_mae, f"Prefill vs actor MAE {mae} > {max_prefill_mae}"
 
     loss = -train_lps.mean()
     loss.backward()
@@ -333,6 +353,11 @@ def main():
         type=float,
         help="Optional maximum rollout vs actor error per token",
     )
+    parser.add_argument(
+        "--max-prefill-mae",
+        type=float,
+        help="Maximum mean absolute logprob error between SGLang prefill and the actor",
+    )
     args = parser.parse_args()
     processor = AutoProcessor.from_pretrained(args.model)
     batch, counts, forced = asyncio.run(_sample(args.url, processor))
@@ -343,7 +368,15 @@ def main():
     )
     dist.init_process_group("nccl")
     try:
-        _replay(args.model, processor, batch, counts, forced, args.max_abs_diff)
+        _replay(
+            args.model,
+            processor,
+            batch,
+            counts,
+            forced,
+            args.max_abs_diff,
+            args.max_prefill_mae,
+        )
     finally:
         dist.destroy_process_group()
 

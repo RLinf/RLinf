@@ -6630,7 +6630,7 @@ def test_session_server_topk_logprobs_extraction_and_config():
             {"output_top_logprobs": [[(None, 7), (-1.0, 2)]]}, [7], topk=2
         )
 
-    for invalid in (float("nan"), float("inf"), float("-inf")):
+    for invalid in (float("nan"), float("inf"), float("-inf"), 0.2, -1e100):
         with pytest.raises(ValueError, match="output_top_logprobs"):
             extract_topk_logprobs({"output_top_logprobs": [[(invalid, 7)]]}, [7], 1)
     with pytest.raises(ValueError, match="output_top_logprobs"):
@@ -7159,6 +7159,8 @@ class TestMultimodalSessionServer:
         detokenize: bool = True,
         verify_assembly: bool = False,
         max_media_store_bytes: Optional[int] = 8 * 1024**3,
+        model=None,
+        reports=None,
     ):
         cfg = OmegaConf.create(
             {
@@ -7168,6 +7170,7 @@ class TestMultimodalSessionServer:
                     "return_logprobs": True,
                     "detokenize": detokenize,
                     "router": {"max_idle_secs": 600.0},
+                    "model": model,
                 },
                 "session_server": {
                     "per_task": {},
@@ -7226,7 +7229,8 @@ class TestMultimodalSessionServer:
 
         class _FakeChannel:
             def put(self, item, async_op=True):
-                del item, async_op
+                if reports is not None:
+                    reports.append(item)
 
                 class _Work:
                     async def async_wait(self):
@@ -7686,6 +7690,72 @@ class TestMultimodalSessionServer:
 
         asyncio.run(_run_cap_and_detok())
 
+    @pytest.mark.parametrize("bad_turn", [0, 1])
+    def test_generated_image_pad_discards_only_its_group(self, tmp_path, bad_turn):
+        from rlinf.data.schema.reasoning_results import DiscardedGroup
+
+        (tmp_path / "config.json").write_text(json.dumps({"image_token_id": 77}))
+        reports = []
+
+        class Router:
+            token = 11
+
+            async def async_post(self, path, body, **kwargs):
+                return {
+                    "output_ids": [self.token],
+                    "meta_info": {
+                        "weight_version": 1,
+                        "output_token_logprobs": [(-0.1, self.token)],
+                    },
+                }
+
+        router = Router()
+        entry, parts = self._make_entry(
+            router_client=router,
+            model={"model_type": "qwen3_5", "model_path": str(tmp_path)},
+            detokenize=False,
+            reports=reports,
+        )
+        image = {"text": "image", "input_ids": [77], "image_data": [_mm_b64(_MM_PNG_A)]}
+        followup = {"text": "again", "input_ids": [13]}
+
+        async def run():
+            async def open_session(group_id):
+                resp = await entry.create_session(
+                    {
+                        "group_id": group_id,
+                        "traj_index": 0,
+                        "group_size": 1,
+                        "task_name": "t",
+                    }
+                )
+                return resp.content["session_id"]
+
+            sid = await open_session(1)
+            if bad_turn:
+                assert (await entry.generate(sid, image)).status_code == 200
+            router.token = 77
+            failed = await entry.generate(sid, followup if bad_turn else image)
+            assert failed.status_code == 410
+            assert "77" in failed.content["error"]
+            assert len(parts) == bad_turn
+            assert entry.multimodal_storage_bytes() == (0, 0)
+            assert (await entry.generate(sid, followup)).status_code == 410
+            assert len(reports) == 1 and isinstance(reports[0], DiscardedGroup)
+            assert reports[0].group_id == 1
+
+            router.token = 11
+            assert (
+                await entry.generate(await open_session(2), image)
+            ).status_code == 200
+            assert parts[-1].output_ids == [11]
+            # A plain token-ID request has no image features to overwrite.
+            router.token = 77
+            text = await entry.generate(await open_session(3), {"input_ids": [1]})
+            assert text.status_code == 200
+
+        asyncio.run(run())
+
     def test_void_keeps_inflight_sibling_media_and_logprob_mismatch_fails_fast(self):
         release_turn = asyncio.Event()
         entered_forward = asyncio.Event()
@@ -7786,6 +7856,8 @@ class TestMultimodalSessionServer:
             ([11], [(float("nan"), 11)], 1),
             ([11], [{"logprob": float("inf"), "token_id": 11}], 1),
             ([11], [float("-inf")], 1),
+            ([11], [(0.2, 11)], 1),
+            ([11], [(-1e100, 11)], 1),
             ([11], [(False, 11)], 1),
             ([11], [(-0.1, 11.0)], 1),
             (["11"], [(-0.1, "11")], 1),
