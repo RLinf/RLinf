@@ -121,6 +121,8 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
 
 使用 Qwen-VL 时，在文本中为每张新图保留一个 ``<|image_pad|>`` 占位符，按占位符出现的顺序传入图片。
 
+对于 Qwen3-VL 和 Qwen3.5，若图片需要缩放，GPU 和 CPU 的缩放结果可能不同。将 ``rollout.sglang.align_multimodal_inputs`` 设为 ``True``，让 SGLang 和训练端使用同一模型的图像处理器在 CPU 上缩放图片。此选项默认关闭，要求 SGLang 0.5.12.post1 或更高版本。
+
 如果 SGLang 在展开图片占位符时改写了文本 token，RLinf 会拒绝这次请求。请检查多模态处理器是否保留了传入的 ``input_ids``。
 
 选择路由策略

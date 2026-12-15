@@ -121,6 +121,8 @@ Send the first image in ``image_data``. The session server keeps the image and t
 
 With Qwen-VL, use one ``<|image_pad|>`` placeholder per new image. Send the images in the order their placeholders appear in the text.
 
+For Qwen3-VL and Qwen3.5, resizing an image on the GPU can produce different pixels from resizing it on the CPU. Set ``rollout.sglang.align_multimodal_inputs`` to ``True`` to make SGLang resize images on the CPU with the same image processor as the training worker. This option is off by default and requires SGLang 0.5.12.post1 or later.
+
 If SGLang changes text tokens while expanding image placeholders, RLinf rejects the request. Check that the multimodal processor preserves the supplied ``input_ids``.
 
 Choose a Routing Policy

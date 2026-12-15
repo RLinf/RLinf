@@ -6312,6 +6312,13 @@ class TestSGLang0522Compatibility:
             "SGLANG_MM_AVOID_RETOKENIZE": "1",
         }
 
+        aligned_env = _init_with(
+            {"rollout": {"sglang": {"align_multimodal_inputs": True}}}
+        )
+        assert aligned_env["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] == (
+            "rlinf.hybrid_engines.sglang.multimodal.processors"
+        )
+
     def test_reward_video_processor_delegates_unknown_attributes(self):
         from rlinf.workers.rollout.sglang.video_processor import RewardVideoProcessor
 

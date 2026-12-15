@@ -7082,6 +7082,51 @@ class TestSessionMediaStore:
         assert extract_content_hash_from_url(_mm_b64(_MM_PNG_A)) is None
 
 
+def _make_synthetic_qwen35_model_dir(target_dir) -> str:
+    """Create a tiny weight-free Qwen3.5 config + processor dir for CI."""
+    from tokenizers import Tokenizer, decoders
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import (
+        PreTrainedTokenizerFast,
+        Qwen2VLImageProcessor,
+        Qwen2VLVideoProcessor,
+        Qwen3_5Config,
+        Qwen3VLProcessor,
+    )
+
+    tokens = [
+        "<unk>",
+        "<|vision_start|>",
+        "<|image_pad|>",
+        "<|vision_end|>",
+        "<|video_pad|>",
+        "A",
+        "B",
+    ]
+    tok = Tokenizer(
+        WordLevel(vocab={t: i for i, t in enumerate(tokens)}, unk_token="<unk>")
+    )
+    tok.pre_tokenizer, tok.decoder = Whitespace(), decoders.Fuse()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=tok,
+        unk_token="<unk>",
+        pad_token="<unk>",
+        additional_special_tokens=tokens[1:5],
+    )
+    Qwen3VLProcessor(
+        Qwen2VLImageProcessor(), tokenizer, video_processor=Qwen2VLVideoProcessor()
+    ).save_pretrained(target_dir)
+    Qwen3_5Config(
+        architectures=["Qwen3_5ForConditionalGeneration"],
+        vision_start_token_id=1,
+        image_token_id=2,
+        vision_end_token_id=3,
+        video_token_id=4,
+    ).save_pretrained(target_dir)
+    return str(target_dir)
+
+
 class TestMultimodalSessionServer:
     """Stateless multimodal turns, TITO input_ids, /media route, and assembly."""
 
@@ -8415,6 +8460,120 @@ class TestMultimodalSessionServer:
 
         monkeypatch.setattr(ray.util, "get_node_ip_address", _boom)
         assert worker._get_media_base_url() == "http://[::1]:8030"
+
+    def test_image_processor_registration(self, monkeypatch):
+        import os
+
+        from rlinf.utils.multimodal_image import (
+            EXTERNAL_MM_PROCESSOR_PACKAGE,
+            ensure_multimodal_processor_env,
+        )
+
+        key = "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"
+        monkeypatch.delenv(key, raising=False)
+        with pytest.raises(ValueError, match="0.5.12.post1"):
+            ensure_multimodal_processor_env("0.5.4")
+        ensure_multimodal_processor_env("0.5.22")
+        assert os.environ[key] == EXTERNAL_MM_PROCESSOR_PACKAGE
+        monkeypatch.setenv(key, "another.processor")
+        with pytest.raises(ValueError, match=key):
+            ensure_multimodal_processor_env("0.5.22")
+
+    def test_aligned_qwen_image_inputs(self, tmp_path):
+        """Keep Qwen pixels and text IDs identical for both forms of image input."""
+        from contextlib import nullcontext
+
+        pytest.importorskip("sglang.srt.multimodal.processors.qwen_vl")
+        pytest.importorskip("transformers.models.qwen3_5.configuration_qwen3_5")
+        from transformers import AutoConfig, AutoProcessor
+
+        from rlinf.hybrid_engines.sglang.multimodal.processors.qwen_vl import (
+            AlignedQwenVLProcessor,
+        )
+        from rlinf.utils.multimodal_image import IMAGE_SPANS_PARAM
+
+        path = _make_synthetic_qwen35_model_dir(tmp_path / "qwen35")
+        hf = AutoProcessor.from_pretrained(path, local_files_only=True)
+        config = AutoConfig.from_pretrained(path, local_files_only=True)
+        context = nullcontext()
+        if importlib.util.find_spec("sglang.srt.runtime_context") is not None:
+            from sglang.srt import runtime_context
+            from sglang.srt.server_args import ServerArgs
+
+            server = ServerArgs(
+                model_path=path,
+                mm_process_config={},
+                skip_tokenizer_init=True,
+                mm_preprocess_cache_size_mb=0,
+            )
+            # Only the image processor needs a context. Resolving the entire
+            # server would also select hardware-specific attention kernels.
+            ctx = runtime_context.RuntimeContext(runtime_context.ParallelContext())
+            ctx.set_server_args(server)
+            context = runtime_context.use_context(ctx)
+        else:
+            server = SimpleNamespace(
+                mm_process_config={},
+                skip_tokenizer_init=True,
+                disable_fast_image_processor=False,
+                keep_mm_feature_on_device=False,
+                tokenizer_worker_num=1,
+            )
+        with context:
+            processor = AlignedQwenVLProcessor(
+                config, server, hf, "cpu", skip_mm_pool=True
+            )
+            try:
+                self._check_qwen_image_inputs(processor, hf, IMAGE_SPANS_PARAM)
+                assert not server.disable_fast_image_processor
+            finally:
+                processor.io_executor.shutdown()
+                processor.cpu_executor.shutdown()
+
+    @staticmethod
+    def _check_qwen_image_inputs(processor, hf, span_key):
+        import base64
+        import io
+
+        from PIL import Image
+
+        img = Image.new("RGB", (260, 64))
+        img.putdata(
+            [(x % 256, y, (x * 7 + y) % 256) for y in range(64) for x in range(260)]
+        )
+        raw = io.BytesIO()
+        img.save(raw, format="PNG")
+        encoded = base64.b64encode(raw.getvalue()).decode("ascii")
+        ref = hf.image_processor(images=[img], return_tensors="pt")
+        width = int(ref.image_grid_thw.prod()) // hf.image_processor.merge_size**2
+        compact = [5, 1, 2, 3, 6]
+        expanded = [5, 1] + [2] * width + [3, 6]
+        spans = [[2, 2 + width]]
+
+        def process(ids, params=None, labels=None):
+            request = SimpleNamespace(
+                input_ids=ids,
+                audio_data=None,
+                video_data=None,
+                sampling_params=params,
+                custom_labels=labels,
+                rid="qwen-test",
+            )
+            return asyncio.run(processor.process_mm_data_async([encoded], ids, request))
+
+        for output in (
+            process(compact),
+            process(expanded, params={"custom_params": {span_key: spans}}),
+            process(expanded, labels={span_key: json.dumps(spans)}),
+        ):
+            assert list(output.input_ids) == expanded
+            (item,) = output.mm_items
+            assert item.offsets == [(2, 1 + width)]
+            assert item.feature.device.type == "cpu"
+            assert torch.equal(item.feature, ref.pixel_values)
+            assert torch.equal(item.image_grid_thw, ref.image_grid_thw)
+        with pytest.raises(ValueError, match="structured prompt markers"):
+            process(expanded, labels={span_key: json.dumps([[1, 1 + width]])})
 
     def test_sglang_preserves_text_tokens_around_images(self):
         pytest.importorskip("sglang.srt.managers.tokenizer_manager")

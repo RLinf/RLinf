@@ -371,6 +371,13 @@ class SGLangWorker(Worker):
             self._cfg_rollout.max_running_requests,
         )
 
+        if bool(self._cfg_rollout.sglang.get("align_multimodal_inputs", False)):
+            from sglang.version import __version__ as sglang_version
+
+            from rlinf.utils.multimodal_image import ensure_multimodal_processor_env
+
+            ensure_multimodal_processor_env(sglang_version)
+
         server_args = ServerArgs(
             model_path=self._cfg_rollout.model.model_path,
             disable_cuda_graph=not use_cudagraph,
