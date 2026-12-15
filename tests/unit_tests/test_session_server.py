@@ -5563,7 +5563,9 @@ def test_launch_sglang_session_server_wraps_by_node_group_size(monkeypatch):
 
         def get_node_info(self, rank):
             del rank
-            return SimpleNamespace(num_accelerators=4, accelerator_type="NV_GPU")
+            return SimpleNamespace(
+                num_accelerators=4, accelerator_type="NV_GPU", alive=True
+            )
 
     captured: dict = {}
 
@@ -5626,7 +5628,9 @@ def test_launch_sglang_session_server_agentic_enables_router_by_default(monkeypa
 
         def get_node_info(self, rank):
             del rank
-            return SimpleNamespace(num_accelerators=4, accelerator_type="NV_GPU")
+            return SimpleNamespace(
+                num_accelerators=4, accelerator_type="NV_GPU", alive=True
+            )
 
     launched: dict = {}
 

@@ -6403,7 +6403,12 @@ def test_env_receives_actions_and_feedback_in_both_modes(
     env._rank, env._world_size = 0, 1
     env._worker_address = SimpleNamespace(root_group_name="EnvGroup")
     env._worker_manager = SimpleNamespace(
-        get_worker_info=lambda _address: SimpleNamespace(group_world_size=rollout_ranks)
+        get_worker_info=lambda _address: SimpleNamespace(
+            group_world_size=rollout_ranks, alive=True
+        ),
+        get_group_ranks=lambda group_name: (
+            list(range(rollout_ranks)) if group_name == "RolloutGroup" else [0]
+        ),
     )
     env.batch_router = {}
     batch_size = env.eval_batch_size if mode == "eval" else env.train_batch_size
