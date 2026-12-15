@@ -557,6 +557,7 @@ jobs:
               - 'rlinf/workers/actor/ma_megatron_actor_worker.py'
               - 'rlinf/workers/critic/**'
             agent_fsdp: &agent_fsdp
+              - 'rlinf/algorithms/score_centering.py'
               - 'rlinf/workers/actor/fsdp_actor_worker.py'
               - 'rlinf/workers/actor/ma_fsdp_actor_worker.py'
             agent_vllm: &agent_vllm

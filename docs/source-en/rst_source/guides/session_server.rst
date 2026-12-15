@@ -230,6 +230,9 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - ``verify_assembly``
         - ``False``
         - Field-by-field assembly check against the direct-channel path (token-ID agents only).
+      * - ``topk_log_probs``
+        - ``0``
+        - Per-token top-K candidate logprobs collected from the engine for agentic score centering (``0`` disables collection).
       * - ``chat_template_kwargs``
         - ``{}``
         - Fixed chat template kwargs for ``/v1/chat/completions`` (for example ``clear_thinking``).
