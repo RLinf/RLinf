@@ -4400,6 +4400,12 @@ def test_validate_session_server_cfg_embodied_single_source(monkeypatch):
     with pytest.raises(ValueError, match="sglang_router"):
         validate_session_server_cfg(_base_cfg(router={"enable": True}))
 
+    # Embodied adapters do not use the SRT image processor.
+    image_cfg = _base_cfg()
+    image_cfg.rollout.sglang.align_multimodal_inputs = True
+    with pytest.raises(ValueError, match="align_multimodal_inputs.*embodied"):
+        validate_embodied_cfg(image_cfg)
+
     # validate_embodied_cfg must not silently bypass session_server/sglang validation.
     with pytest.raises(ValueError, match="rollout.sglang"):
         validate_embodied_cfg(
@@ -6619,6 +6625,15 @@ def test_session_server_topk_logprobs_extraction_and_config():
             {"output_top_logprobs": [[(None, 7), (-1.0, 2)]]}, [7], topk=2
         )
 
+    for invalid in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="output_top_logprobs"):
+            extract_topk_logprobs({"output_top_logprobs": [[(invalid, 7)]]}, [7], 1)
+    with pytest.raises(ValueError, match="output_top_logprobs"):
+        extract_topk_logprobs({"output_top_logprobs": [[(-0.2, 7)]]}, [], 1)
+    # Masked top-K alternatives can legitimately have zero probability.
+    masked = {"output_top_logprobs": [[(-0.1, 7), (float("-inf"), 8)]]}
+    assert extract_topk_logprobs(masked, [7], 2)[2] == [[-0.1, float("-inf")]]
+
     # Byte accounting includes topk_ids and topk_logprobs.
     base_part = PayloadPart(
         group_id=0,
@@ -7758,6 +7773,59 @@ class TestMultimodalSessionServer:
             assert parts[0].logprobs == [0.0, -0.3]
 
         asyncio.run(_run_bad_lp())
+
+    @pytest.mark.parametrize(
+        "output_ids, scores, prompt_tokens",
+        [
+            ([11], [(float("nan"), 11)], 1),
+            ([11], [{"logprob": float("inf"), "token_id": 11}], 1),
+            ([11], [float("-inf")], 1),
+            ([11], [(False, 11)], 1),
+            ([11], [(-0.1, 11.0)], 1),
+            (["11"], [(-0.1, "11")], 1),
+            ([], [(-0.1, 11)], 1),
+            ([11], [-0.1], "bad"),
+            ([11], [-0.1], -1),
+        ],
+    )
+    def test_invalid_sample_does_not_commit_image_turn(
+        self, output_ids, scores, prompt_tokens
+    ):
+        replies = iter([(output_ids, scores, prompt_tokens), ([11], [(-0.1, 11)], "1")])
+
+        class Router:
+            async def async_post(self, path, body, **kwargs):
+                assert body["input_ids"] == [7]
+                ids, logprobs, count = next(replies)
+                return {
+                    "output_ids": ids,
+                    "meta_info": {
+                        "weight_version": 1,
+                        "output_token_logprobs": logprobs,
+                        "prompt_tokens": count,
+                    },
+                }
+
+        async def run():
+            entry, parts = self._make_entry(router_client=Router(), detokenize=False)
+            session = await entry.create_session(
+                {"group_id": 1, "traj_index": 0, "group_size": 1, "task_name": "t"}
+            )
+            sid = session.content["session_id"]
+            request = {
+                "text": "A",
+                "input_ids": [7],
+                "image_data": [_mm_b64(_MM_PNG_A)],
+            }
+            assert (await entry.generate(sid, request)).status_code == 500
+            assert not parts
+            assert entry.multimodal_storage_bytes() == (0, 0)
+
+            assert (await entry.generate(sid, request)).status_code == 200
+            assert len(parts) == 1 and parts[0].turn_index == 0
+            assert parts[0].prompt_tokens == 1
+
+        asyncio.run(run())
 
     def test_fastapi_media_route_and_proxy_generate_multimodal(self):
         pytest.importorskip("fastapi")

@@ -135,7 +135,9 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
    first = await ask(first_text, [image_b64])
    followup = await ask(followup_text)
 
-如果需要让 Qwen3-VL 或 Qwen3.5 在推理时和训练时都用 CPU 缩放图片，可在 SGLang 0.5.12.post1 及以上版本使用以下配置。图片对齐默认关闭。
+Qwen3-VL 和 Qwen3.5 开启图片对齐后，推理时会保留历史回复的原始 token ID，并和训练端一样在 CPU 上缩放图片。该选项需要 SGLang 0.5.12.post1 或更高版本，默认关闭。
+
+使用 SGLang 0.5.12.post1 做多轮图文训练时，建议开启图片对齐。该版本的默认处理器可能会对历史回复重新分词。一旦文本 token ID 发生变化，RLinf 就会拒绝这次请求。
 
 .. code-block:: yaml
 

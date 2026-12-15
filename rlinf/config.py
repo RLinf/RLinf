@@ -524,6 +524,11 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                             cfg.sglang[name] = value
 
         else:
+            if align_multimodal_inputs_enabled(cfg.get("sglang")):
+                raise ValueError(
+                    "rollout.sglang.align_multimodal_inputs requires "
+                    f"rollout_backend='sglang', got {cfg.rollout_backend!r}."
+                )
             if qwen_megatron and load_mtp:
                 raise ValueError(
                     "Qwen3.5 MTP weight synchronization requires "
@@ -1910,6 +1915,11 @@ def validate_embodied_sglang_weight_sync_cfg(cfg: DictConfig) -> None:
 
 
 def validate_embodied_cfg(cfg):
+    if align_multimodal_inputs_enabled(cfg.rollout.get("sglang")):
+        raise ValueError(
+            "rollout.sglang.align_multimodal_inputs is not supported by embodied "
+            "rollouts, which use the model adapter for image preprocessing."
+        )
     with open_dict(cfg.rollout):
         cfg.rollout.rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
     if cfg.rollout.rollout_backend == "sglang":

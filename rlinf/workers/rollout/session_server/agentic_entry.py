@@ -859,6 +859,8 @@ class AgenticEntry:
                     "the engine aborted this generation; the turn failed and "
                     "no payload was written",
                 )
+            if any(type(token) is not int or token < 0 for token in output_ids):
+                return None, (500, "engine output_ids must be non-negative integers")
             weight_version = meta_info.get("weight_version")
             if weight_version == "default":
                 return None, (
@@ -898,13 +900,8 @@ class AgenticEntry:
                 if self._return_logprob:
                     if len(output_ids) == 0 and token_lps is None:
                         logprobs = []
-                    elif token_lps is None or len(token_lps) != len(output_ids):
-                        return None, (
-                            500,
-                            "engine omitted or mismatched output_token_logprobs "
-                            f"(got {None if token_lps is None else len(token_lps)}, "
-                            f"expected {len(output_ids)})",
-                        )
+                    elif token_lps is None:
+                        return None, (500, "engine omitted output_token_logprobs")
                     else:
                         logprobs = token_lps
 
@@ -916,10 +913,16 @@ class AgenticEntry:
                     "mode; enable rollout.detokenize=True or pass input_ids "
                     "for TITO mode",
                 )
-            raw_prompt_tokens = meta_info.get("prompt_tokens")
-            prompt_tokens = (
-                int(raw_prompt_tokens) if raw_prompt_tokens is not None else None
-            )
+            prompt_tokens = meta_info.get("prompt_tokens")
+            if isinstance(prompt_tokens, str) and prompt_tokens.isdecimal():
+                prompt_tokens = int(prompt_tokens)
+            if prompt_tokens is not None and (
+                type(prompt_tokens) is not int or prompt_tokens < 0
+            ):
+                return None, (
+                    500,
+                    "engine prompt_tokens must be a non-negative integer",
+                )
             turn.output_len = len(output_ids)
             part = PayloadPart(
                 group_id=session.group_id,
@@ -988,7 +991,7 @@ class AgenticEntry:
                     "finish_reason": dict(finish_reason),
                     "weight_version": weight_version,
                     "cached_tokens": meta_info.get("cached_tokens", 0),
-                    "prompt_tokens": meta_info.get("prompt_tokens", 0),
+                    "prompt_tokens": prompt_tokens or 0,
                     "logprobs": logprobs if self._verify_assembly else None,
                 },
                 None,

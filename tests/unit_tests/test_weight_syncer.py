@@ -6211,6 +6211,25 @@ class TestSGLang0522Compatibility:
                 )
             )
 
+    def test_image_alignment_requires_sglang(self):
+        from rlinf.config import validate_rollout_cfg
+
+        cfg = OmegaConf.create(
+            {
+                "model": {"model_type": "qwen3_5", "model_path": "/m"},
+                "rollout_backend": "vllm",
+                "return_logprobs": True,
+                "vllm": {},
+                "sglang": {"align_multimodal_inputs": False},
+            }
+        )
+        validate_rollout_cfg(cfg, OmegaConf.create({}))
+        cfg.sglang.align_multimodal_inputs = True
+        with pytest.raises(
+            ValueError, match="align_multimodal_inputs.*rollout_backend"
+        ):
+            validate_rollout_cfg(cfg, OmegaConf.create({}))
+
     def test_sglang_image_alignment_config(self, tmp_path):
         import json
 

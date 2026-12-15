@@ -135,7 +135,9 @@ Render each turn with the chat template. In this example, ``first_text`` include
    first = await ask(first_text, [image_b64])
    followup = await ask(followup_text)
 
-To resize Qwen3-VL or Qwen3.5 images on the CPU during both rollout and training, use the following settings with SGLang 0.5.12.post1 or later. Image alignment is off by default.
+For Qwen3-VL and Qwen3.5, enable image alignment to preserve the token IDs of earlier replies and resize images on the CPU during both rollout and training. This option requires SGLang 0.5.12.post1 or later and is off by default.
+
+On SGLang 0.5.12.post1, we recommend enabling it for multi-turn image sessions. The default processor can re-tokenize earlier replies. RLinf rejects the request if that changes the supplied text tokens.
 
 .. code-block:: yaml
 
