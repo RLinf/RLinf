@@ -305,16 +305,14 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
 
     # Build policies list
     policies = []
+    supported_model = SupportedModel.models.get(model_type)
 
-    if (
-        SupportedModel(model_type) == SupportedModel.PI0_FAST
-        and not use_custom_wrap_policy
-    ):
+    if supported_model == SupportedModel.PI0_FAST and not use_custom_wrap_policy:
         # PI0-Fast mixes small FP32 embedding/norm parameters with a BF16 backbone.
         # FSDP flat parameters must have one dtype, so split only on dtype-uniform modules.
         policies.append(_pi0_fast_dtype_auto_wrap_policy)
 
-    if SupportedModel(model_type) in [
+    if supported_model in [
         SupportedModel.CNN_POLICY,
         SupportedModel.FLOW_POLICY,
     ]:
@@ -326,7 +324,7 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
         policies.append(resnet_policy)
 
     # Add vision transformer policies for OpenVLA models
-    if SupportedModel(model_type) in [
+    if supported_model in [
         SupportedModel.OPENVLA,
         SupportedModel.OPENVLA_OFT,
     ]:
@@ -351,10 +349,7 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
         )
         policies.append(prismatic_fsdp_wrapping_policy)
 
-    if (
-        SupportedModel(model_type) == SupportedModel.CNN_POLICY
-        and not config.use_orig_params
-    ):
+    if supported_model == SupportedModel.CNN_POLICY and not config.use_orig_params:
         from torch.distributed.fsdp.wrap import lambda_auto_wrap_policy
 
         from rlinf.models.embodiment.modules.resnet_utils import ResNetEncoder

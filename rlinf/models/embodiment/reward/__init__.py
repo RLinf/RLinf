@@ -14,10 +14,13 @@
 
 """Reward models for embodied RL."""
 
-from importlib import import_module
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable, Union
 
 from rlinf.models.embodiment.reward.base_reward_model import BaseRewardModel
+from rlinf.utils.registry import (
+    LazyClassRegistry,
+    load_class_by_path,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from rlinf.models.embodiment.reward.resnet_reward_model import ResNetRewardModel
@@ -30,16 +33,22 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
         VLMRewardModel,
     )
 
+RewardModelLoader = Callable[[], type[BaseRewardModel]]
+
 __all__ = [
     "BaseRewardModel",
-    "ResNetRewardModel",
-    "RoboTwinT5RewardModel",
-    "VLMRewardModel",
     "BufferedVLMRewardModel",
+    "ResNetRewardModel",
+    "RewardModelLoader",
+    "RoboTwinT5RewardModel",
     "ShapedVLMRewardModel",
+    "VLMRewardModel",
+    "get_reward_model_class",
+    "register_reward_model",
+    "reward_model_registry",
 ]
 
-_REWARD_MODEL_IMPORTS = {
+_REWARD_MODEL_IMPORTS: dict[str, tuple[str, str]] = {
     "resnet": (
         "rlinf.models.embodiment.reward.resnet_reward_model",
         "ResNetRewardModel",
@@ -64,37 +73,51 @@ _EXPORT_IMPORTS = {
     for module_name, class_name in _REWARD_MODEL_IMPORTS.values()
 }
 
-
-def _load_class(module_name: str, class_name: str) -> Any:
-    module = import_module(module_name)
-    return getattr(module, class_name)
+reward_model_registry = LazyClassRegistry(kind="reward model", base_cls=BaseRewardModel)
 
 
-class _RewardModelRegistry(dict):
-    def __getitem__(self, reward_model_type: str) -> Any:
-        module_name, class_name = super().__getitem__(reward_model_type)
-        return _load_class(module_name, class_name)
+def register_reward_model(
+    reward_model_type: str,
+    model_cls_or_loader: Union[type[BaseRewardModel], RewardModelLoader],
+    *,
+    force: bool = False,
+) -> None:
+    """Register an embodied reward model class or lazy zero-arg loader.
 
-    def get(self, reward_model_type: str, default: Any = None) -> Any:
-        if reward_model_type not in self:
-            return default
-        return self[reward_model_type]
+    Args:
+        reward_model_type: Name selected by ``reward.model.model_type`` or
+            ``actor.model.model_type``.
+        model_cls_or_loader: ``BaseRewardModel`` subclass or zero-arg callable
+            returning one.
+        force: Replace an existing registration when ``True``.
+    """
+    reward_model_registry.register(
+        reward_model_type,
+        model_cls_or_loader,
+        force=force,
+    )
 
 
-reward_model_registry = _RewardModelRegistry(_REWARD_MODEL_IMPORTS)
+def _register_builtin_reward_models() -> None:
+    for reward_model_type, (module_name, class_name) in _REWARD_MODEL_IMPORTS.items():
+        reward_model_registry.register_lazy(reward_model_type, module_name, class_name)
+
+
+_register_builtin_reward_models()
 
 
 def __getattr__(name: str) -> Any:
     if name in _EXPORT_IMPORTS:
         module_name, class_name = _EXPORT_IMPORTS[name]
-        model_class = _load_class(module_name, class_name)
+        model_class = load_class_by_path(module_name, class_name)
         globals()[name] = model_class
         return model_class
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def get_reward_model_class(reward_model_type: str) -> Any:
-    if reward_model_type not in reward_model_registry:
-        raise ValueError(f"Unsupported reward model type: {reward_model_type}")
+def get_reward_model_class(reward_model_type: str) -> type[BaseRewardModel]:
+    """Resolve a registered embodied reward model class by name.
 
-    return reward_model_registry[reward_model_type]
+    Loads ``RLINF_EXT_MODULE`` automatically on lookup when configured.
+    """
+    return reward_model_registry.resolve(reward_model_type)

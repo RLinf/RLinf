@@ -16,7 +16,7 @@ Pick the reward path that fits your task: deterministic rule-based scorers for r
       :link: ../reward_model
       :link-type: doc
 
-      Subclass ``BaseRewardModel`` or train built-in ResNet / VLM reward models for embodied RL.
+      Subclass ``BaseRewardModel`` and register via ``register_reward_model``, or train built-in ResNet / VLM reward models for embodied RL.
 
 .. toctree::
    :hidden:
