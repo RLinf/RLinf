@@ -40,6 +40,7 @@ cluster:
             camera_ids: [2]
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: /workspace/results/realworld_xsquare_turtle2_mock_sac_cnn

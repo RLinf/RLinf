@@ -24,7 +24,7 @@ produces one sequence — the layout the agent loop's
 
 from typing import Any, Optional
 
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from rlinf.data.schema.reasoning_results import (
     DynamicRolloutResult,
@@ -62,7 +62,10 @@ _COMPARED_FIELDS = (
 
 
 def assemble_group_payload(
-    payload: GroupPayload, return_logprobs: bool
+    payload: GroupPayload,
+    return_logprobs: bool,
+    *,
+    expect_topk: bool = False,
 ) -> DynamicRolloutResult:
     """Assemble one group's parts into a `DynamicRolloutResult`.
 
@@ -80,6 +83,9 @@ def assemble_group_payload(
             finalize part.
         return_logprobs: Whether the result must carry per-token logprobs;
             the parts must then have recorded them.
+        expect_topk: Whether the result must carry per-token top-K candidate
+            ids and logprobs; when False, top-K fields are still assembled if
+            recorded consistently across all trained turns.
 
     Returns:
         The assembled result, without group identity — the caller sets it
@@ -114,6 +120,10 @@ def assemble_group_payload(
     rollout_logprobs = None
     if return_logprobs:
         rollout_logprobs = []
+    rollout_topk_ids: Optional[list[list[list[int]]]] = [] if expect_topk else None
+    rollout_topk_logprobs: Optional[list[list[list[float]]]] = (
+        [] if expect_topk else None
+    )
     is_end: list[bool] = []
     rewards: list[Any] = []
     version_start: list[int] = []
@@ -189,6 +199,32 @@ def assemble_group_payload(
                     f"carry them"
                 )
                 rollout_logprobs.append(part.logprobs[:kept])
+            has_part_topk = part.topk_ids is not None and part.topk_logprobs is not None
+            assert (part.topk_ids is None) == (part.topk_logprobs is None), (
+                f"trajectory {traj_index} turn {part.turn_index} of group "
+                f"{payload.group_id} has mismatched topk_ids / topk_logprobs presence"
+            )
+            if has_part_topk:
+                assert len(part.topk_ids) >= kept and len(part.topk_logprobs) >= kept, (
+                    f"trajectory {traj_index} turn {part.turn_index} of group "
+                    f"{payload.group_id} has top-K length "
+                    f"{len(part.topk_ids)}/{len(part.topk_logprobs)} < kept {kept}"
+                )
+                if rollout_topk_ids is None:
+                    assert len(idx_to_traj) == 1, (
+                        f"group {payload.group_id} has inconsistent topk_ids "
+                        "presence across turns"
+                    )
+                    rollout_topk_ids = []
+                    rollout_topk_logprobs = []
+                assert rollout_topk_logprobs is not None
+                rollout_topk_ids.append(part.topk_ids[:kept])
+                rollout_topk_logprobs.append(part.topk_logprobs[:kept])
+            elif rollout_topk_ids is not None:
+                raise AssertionError(
+                    f"trajectory {traj_index} turn {part.turn_index} of group "
+                    f"{payload.group_id} is missing topk_ids / topk_logprobs"
+                )
             is_end.append(ended[part.turn_index])
             rewards.append(finalize.rewards[traj_index])
             version_start.append(part.version_start)
@@ -207,6 +243,8 @@ def assemble_group_payload(
         response_lengths=response_lengths,
         input_ids=input_ids,
         rollout_logprobs=rollout_logprobs,
+        rollout_topk_ids=rollout_topk_ids,
+        rollout_topk_logprobs=rollout_topk_logprobs,
         is_end=is_end,
         rewards=rewards,
         version_start=version_start or None,
@@ -303,7 +341,20 @@ def receive_rollout_result(
     # Remove the now-empty keyed queue; the synchronous get above has already
     # consumed the single delivery for this group.
     payload_channel.remove_key(key=result.payload_ref.key, async_op=True)
-    assembled = assemble_group_payload(payload, not cfg.algorithm.recompute_logprobs)
+    rollout_cfg = cfg.get("rollout", None)
+    return_logprobs = (
+        bool(rollout_cfg.return_logprobs)
+        if rollout_cfg is not None
+        and rollout_cfg.get("return_logprobs", None) is not None
+        else not cfg.algorithm.recompute_logprobs
+    )
+    expect_topk = bool(
+        int(OmegaConf.select(cfg, "session_server.topk_log_probs", default=0) or 0) > 0
+        or OmegaConf.select(cfg, "algorithm.score_centering", default=False)
+    )
+    assembled = assemble_group_payload(
+        payload, return_logprobs, expect_topk=expect_topk
+    )
     assembled.group_id = result.group_id
     assembled.task_name = result.task_name
     verify = next(part.verify for part in payload.parts if part.last)

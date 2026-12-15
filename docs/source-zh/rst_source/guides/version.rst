@@ -5,7 +5,7 @@ RLinf 支持将不同的生成后端接入强化学习流水线，同时支持 *
 
 .. note::
 
-   RLinf 兼容 **SGLang 0.4.4 → 0.5.13**\ （具身 ``--model sglang`` 使用 **SGLang 0.5.19**）与 **vLLM 0.8.5 → 0.23.x**，无需手动打补丁，框架会自动检测已安装的版本并加载匹配的 shim。
+   RLinf 兼容 **SGLang 0.4.4 → 0.5.13**\ （具身 ``--engine sglang`` 使用 **SGLang 0.5.19**）与 **vLLM 0.8.5 → 0.23.x**，无需手动打补丁，框架会自动检测已安装的版本并加载匹配的 shim。
 
 支持的引擎版本
 -------------------------
@@ -32,8 +32,9 @@ vLLM          0.8.5           cu12       2.6.0
 
 .. code-block:: bash
 
-   bash requirements/install.sh agentic --engine sglang
-   bash requirements/install.sh agentic --venv .venv-vllm --engine vllm
+   pip install rlinf-cli
+   rlinf install agentic --engine sglang
+   rlinf install agentic --venv .venv-vllm --engine vllm
 
 reason Docker 镜像同时提供两者：``reason``\ （SGLang，默认激活）与 ``reason-vllm``。
 
@@ -45,13 +46,13 @@ reason Docker 镜像同时提供两者：``reason``\ （SGLang，默认激活）
 .. code-block:: bash
 
    # 默认：torch 2.11 上的 SGLang 0.5.12.post1
-   bash requirements/install.sh agentic
+   rlinf install agentic
 
    # SGLang 0.4.x 分支，torch 2.6
-   bash requirements/install.sh agentic --sglang 0.4.6.post5
+   rlinf install agentic --sglang 0.4.6.post5
 
    # vLLM 0.8.5，torch 2.6
-   bash requirements/install.sh agentic --engine vllm --vllm 0.8.5
+   rlinf install agentic --engine vllm --vllm 0.8.5
 
 传入不受支持的版本会立即报错并列出实际存在的版本，而不会解析出一个不可用的环境。
 

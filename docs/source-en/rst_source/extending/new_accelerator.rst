@@ -26,7 +26,9 @@ At a Glance
 1. Implement the Accelerator Manager
 ------------------------------------
 
-RLinf keeps all vendor-specific accelerator logic inside ``rlinf/scheduler/hardware/accelerators/``. Worker code calls ``self.torch_platform`` inside a ``Worker`` (and ``Worker.torch_platform`` elsewhere) instead of ``torch.cuda``. During worker startup, ``Worker._env_setup_before_init()`` resolves ``AcceleratorUtil.get_torch_platform()`` and ``AcceleratorUtil.get_device_type()`` from the registered manager and runs ``setup_worker_torch()``, keeping FSDP, Megatron, and rollout workers portable across NVIDIA, AMD, Ascend, MUSA, Kunlun, Biren, MetaX, and Intel backends.
+RLinf keeps all vendor-specific accelerator logic inside ``rlinf/scheduler/hardware/accelerators/``. Worker code calls ``self.torch_platform`` inside a ``Worker`` (and ``Worker.torch_platform`` elsewhere) instead of ``torch.cuda``.
+
+During worker startup the registered manager resolves ``AcceleratorUtil.get_torch_platform()`` and ``AcceleratorUtil.get_device_type()`` and runs ``setup_worker_torch()``, keeping FSDP, Megatron, and rollout workers portable across NVIDIA, AMD, Ascend, MUSA, Kunlun, Biren, MetaX, Intel, and Iluvatar backends.
 
 Create a backend module (for example ``rlinf/scheduler/hardware/accelerators/example_accel.py``) with a ``ProfileConfig`` subclass and an ``AcceleratorManager`` subclass. Always lazy-import vendor packages inside methods so CPU hosts and other platforms import the module without errors:
 
@@ -181,7 +183,7 @@ At cluster startup, ``Accelerator.enumerate()`` calls ``get_num_devices()`` on e
 3. Wire the Installer Platform Flag
 -----------------------------------
 
-To let users build environments with ``bash requirements/install.sh <target> --platform <name>``, add three hooks to ``requirements/install.sh``:
+To let users build environments with ``rlinf install <target> --platform <name>``, add three hooks to ``requirements/install.sh``:
 
 1. Append your platform name to ``SUPPORTED_PLATFORMS``.
 2. Define ``configure_<platform>()`` and add a matching ``case`` branch inside ``configure_platform()``. Platforms that run inside a vendor base container reuse the image's PyTorch stack through ``configure_vendor_torch_platform`` and ``PLATFORM_VENDOR_DISTS``; wheel-index platforms set ``PLATFORM_TORCH_INDEX`` and ``PLATFORM_TORCH_PACKAGES`` instead.
@@ -191,7 +193,7 @@ The pattern below follows ``configure_biren`` and ``install_biren_extras`` in ``
 
 .. code-block:: bash
 
-   SUPPORTED_PLATFORMS=("nvidia" "amd" "ascend" "musa" "kunlun" "biren" "metax" "example")
+   SUPPORTED_PLATFORMS=("nvidia" "amd" "ascend" "musa" "kunlun" "biren" "metax" "iluvatar" "example")
 
    configure_example() {
        configure_vendor_torch_platform example "is this an Example runtime container?"
