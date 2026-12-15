@@ -257,7 +257,7 @@ ARX X5
          export ARX5_SFT_CHECKPOINT="$(realpath ./logs/arx5_sft/dual_arx5_tcp_rot6d_openpi_sft/checkpoints/global_step_30000/actor/model_state_dict/full_weights.pt)"
          export ARX5_NORM_STATS="$(realpath ./arx5-data/lerobot_merged/norm_stats.json)"
          export ARX5_TASK_DESCRIPTION="Pick and place the objects with both arms."
-         bash examples/embodiment/run_realworld_async.sh realworld_dual_arx5_dagger_openpi
+         rlinf train --async realworld_dual_arx5_dagger_openpi
 
       **3. 接管纠正与退出**
 
@@ -267,7 +267,7 @@ ARX X5
 
       按 **X** 标记成功，按 **A** 标记失败。每个回合结束后，双臂复位并等待再次按 **B**\ 。按 Ctrl+C 停止，等待双臂回位再退出。
 
-      启动脚本自动创建 ``logs/<timestamp>-realworld_dual_arx5_dagger_openpi/`` 作为 ``<log_dir>``\ 。如果用 ``RLINF_LOG_DIR`` 指定目录，每轮实验需使用不同目录。在 GPU 主机查看：
+      启动脚本自动创建 ``logs/<timestamp>-realworld_dual_arx5_dagger_openpi/`` 作为 ``<log_dir>``\ 。如果用 ``--log-dir`` 或 ``RLINF_LOG_DIR`` 指定目录，每轮实验需使用不同目录。在 GPU 主机查看：
 
       - 已收到的回合：``<log_dir>/online_lerobot/``\ 。
       - checkpoint：``<log_dir>/realworld-dual-arx5-dagger-openpi/checkpoints/global_step_<step>/actor/model_state_dict/full_weights.pt``\ （可在标签页 4 中将其设为 ``ARX5_SFT_CHECKPOINT`` 用于评估）。

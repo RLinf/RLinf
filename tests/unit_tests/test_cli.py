@@ -2042,7 +2042,8 @@ def test_placement_flag_validation_errors():
         assert expected_msg in err.getvalue(), f"Unexpected stderr: {err.getvalue()}"
 
 
-def test_realworld_collect_eval_and_external_async_routing():
+@pytest.mark.parametrize("flush_logs", [None, "0"])
+def test_realworld_collect_eval_and_external_async_routing(flush_logs):
     # real-world collect/eval configs without 'realworld' in stem route accurately.
     arx5_collect = CATALOG.resolve("collect_data_dual_arx5", RecipeMode.COLLECT)
     assert (
@@ -2065,6 +2066,22 @@ def test_realworld_collect_eval_and_external_async_routing():
     assert so101_eval.mode == RecipeMode.EVAL
     assert so101_eval.entry_script == REPO_ROOT / "evaluations/eval_embodied_agent.py"
     assert so101_eval.env_profile == "embodied_real"
+
+    arx5_train = CATALOG.resolve(
+        "realworld_dual_arx5_dagger_openpi", RecipeMode.TRAIN, use_async=True
+    )
+    assert arx5_train.entry_script == REPO_ROOT / "examples/embodiment/train_async.py"
+    for spec in (arx5_collect, dosw1_train, so101_eval, arx5_train):
+        plan = PLANNER.build_plan(
+            spec,
+            base_env={}
+            if flush_logs is None
+            else {"RAY_FLUSH_DRIVER_LOGS": flush_logs},
+            python_executable=sys.executable,
+        )
+        assert plan.env["RAY_FLUSH_DRIVER_LOGS"] == (
+            "1" if flush_logs is None else flush_logs
+        )
 
     # external embodied YAML with 'async' in filename stays on train_embodied_agent.py
     # unless --async is passed explicitly.

@@ -360,6 +360,7 @@ class LaunchPlanner:
         env.setdefault("EMBODIED_PATH", str(self.repo_root / "examples/embodiment"))
         env.setdefault("EVALUATIONS_PATH", str(self.repo_root / "evaluations"))
         env.setdefault("TOKENIZERS_PARALLELISM", "false")
+        env.setdefault("RAY_FLUSH_DRIVER_LOGS", "1")
 
     def _apply_diffusion_env(self, env: dict[str, str], _recipe: RecipeSpec) -> None:
         env.setdefault("DIFFUSION_PATH", str(self.repo_root / "examples/diffusion"))

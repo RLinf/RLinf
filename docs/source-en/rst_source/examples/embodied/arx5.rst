@@ -257,7 +257,7 @@ Setup and Run
          export ARX5_SFT_CHECKPOINT="$(realpath ./logs/arx5_sft/dual_arx5_tcp_rot6d_openpi_sft/checkpoints/global_step_30000/actor/model_state_dict/full_weights.pt)"
          export ARX5_NORM_STATS="$(realpath ./arx5-data/lerobot_merged/norm_stats.json)"
          export ARX5_TASK_DESCRIPTION="Pick and place the objects with both arms."
-         bash examples/embodiment/run_realworld_async.sh realworld_dual_arx5_dagger_openpi
+         rlinf train --async realworld_dual_arx5_dagger_openpi
 
       **3. Correct actions and stop**
 
@@ -267,7 +267,7 @@ Setup and Run
 
       Press **X** for success or **A** for failure. Each episode ends with reset and waits for **B** again. Press Ctrl+C to stop and wait for both arms to park before exiting.
 
-      The launcher creates ``logs/<timestamp>-realworld_dual_arx5_dagger_openpi/`` as ``<log_dir>``. If you override it with ``RLINF_LOG_DIR``, choose a separate directory for each run. On the GPU host, find:
+      The launcher creates ``logs/<timestamp>-realworld_dual_arx5_dagger_openpi/`` as ``<log_dir>``. If you override it with ``--log-dir`` or ``RLINF_LOG_DIR``, choose a separate directory for each run. On the GPU host, find:
 
       - Received episodes: ``<log_dir>/online_lerobot/``.
       - Checkpoints: ``<log_dir>/realworld-dual-arx5-dagger-openpi/checkpoints/global_step_<step>/actor/model_state_dict/full_weights.pt`` (evaluate any saved checkpoint by setting ``ARX5_SFT_CHECKPOINT`` in Tab 4).
