@@ -16,6 +16,8 @@ import os
 import re
 import shutil
 import tempfile
+import threading
+import uuid
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any, Optional, Union
@@ -108,10 +110,16 @@ def cleanup_temporary_checkpoints(
     Returns:
         List of deleted temporary checkpoint directory paths.
     """
+    return _remove_checkpoints(
+        _expired_temporary_checkpoints(checkpoints_dir, before_step)
+    )
+
+
+def _expired_temporary_checkpoints(checkpoints_dir: str, before_step: int) -> list[str]:
     if not os.path.isdir(checkpoints_dir):
         return []
 
-    deleted_paths: list[str] = []
+    expired: list[str] = []
     for entry in os.scandir(checkpoints_dir):
         if not entry.is_dir(follow_symlinks=False):
             continue
@@ -121,17 +129,20 @@ def cleanup_temporary_checkpoints(
         step_num = int(match.group(1))
         if step_num >= before_step or not is_temporary_checkpoint(entry.path):
             continue
-        try:
-            shutil.rmtree(entry.path)
-            deleted_paths.append(entry.path)
-            logger.info(
-                f"Removed superseded temporary checkpoint global_step_{step_num} "
-                f"at {entry.path} after global_step_{before_step} completed."
-            )
-        except OSError as exc:
-            logger.warning(f"Failed to remove temporary checkpoint {entry.path}: {exc}")
+        expired.append(entry.path)
+    return expired
 
-    return deleted_paths
+
+def _remove_checkpoints(paths: list[str]) -> list[str]:
+    deleted = []
+    for path in paths:
+        try:
+            shutil.rmtree(path)
+            deleted.append(path)
+            logger.info(f"Removed checkpoint {path}.")
+        except OSError as exc:
+            logger.warning(f"Failed to remove checkpoint {path}: {exc}")
+    return deleted
 
 
 def safe_is_divisible(a, b):
@@ -223,6 +234,19 @@ def cleanup_old_checkpoints(
     Returns:
         List of deleted checkpoint directory paths.
     """
+    return _remove_checkpoints(
+        _expired_permanent_checkpoints(
+            checkpoints_dir, max_ckpt_to_keep, keep_steps, is_complete_fn
+        )
+    )
+
+
+def _expired_permanent_checkpoints(
+    checkpoints_dir: str,
+    max_ckpt_to_keep: Optional[int],
+    keep_steps: Optional[Iterable[int]],
+    is_complete_fn: Optional[Callable[[str], bool]],
+) -> list[str]:
     if max_ckpt_to_keep is None or max_ckpt_to_keep <= 0:
         return []
     if not os.path.isdir(checkpoints_dir):
@@ -233,12 +257,10 @@ def cleanup_old_checkpoints(
     for entry in os.scandir(checkpoints_dir):
         if not entry.is_dir(follow_symlinks=False):
             continue
-        if is_temporary_checkpoint(entry.path):
-            continue
-        if not is_complete_checkpoint(entry.path, extra_check=is_complete_fn):
-            continue
         match = _GLOBAL_STEP_DIR_RE.match(entry.name)
-        if match is not None:
+        if match is None or is_temporary_checkpoint(entry.path):
+            continue
+        if is_complete_checkpoint(entry.path, extra_check=is_complete_fn):
             step_dirs.append((int(match.group(1)), entry.path))
 
     if len(step_dirs) <= max_ckpt_to_keep:
@@ -256,19 +278,7 @@ def cleanup_old_checkpoints(
         else unprotected
     )
 
-    deleted_paths: list[str] = []
-    for step_num, path in to_delete:
-        try:
-            shutil.rmtree(path)
-            deleted_paths.append(path)
-            logger.info(
-                f"Removed old checkpoint global_step_{step_num} at {path} "
-                f"(max_ckpt_to_keep={max_ckpt_to_keep})."
-            )
-        except OSError as exc:
-            logger.warning(f"Failed to remove old checkpoint {path}: {exc}")
-
-    return deleted_paths
+    return [path for _, path in to_delete]
 
 
 def _checkpoint_statuses(results: Any) -> list[bool] | tuple[bool, ...]:
@@ -344,6 +354,7 @@ class CheckpointManager:
         self._active: CheckpointTransaction | None = None
         self._pending: CheckpointTransaction | None = None
         self._async_workers: dict[int, Any] = {}
+        self._cleanup_thread: threading.Thread | None = None
 
     @contextmanager
     def begin_save(
@@ -399,14 +410,53 @@ class CheckpointManager:
         if not checkpoint._prune:
             return
         root = os.path.dirname(checkpoint.checkpoint_dir)
-        cleanup_temporary_checkpoints(root, before_step=checkpoint.step)
+        expired = _expired_temporary_checkpoints(root, checkpoint.step)
         if not checkpoint.is_temporary:
-            cleanup_old_checkpoints(
-                root,
-                self.max_ckpt_to_keep,
-                keep_steps={checkpoint.step},
-                is_complete_fn=self.is_complete_fn,
+            expired.extend(
+                _expired_permanent_checkpoints(
+                    root, self.max_ckpt_to_keep, {checkpoint.step}, self.is_complete_fn
+                )
             )
+        if not expired:
+            return
+        if not checkpoint._workers:
+            _remove_checkpoints(expired)
+            return
+
+        self._remove_async(expired)
+
+    def _remove_async(self, expired: list[str]) -> None:
+        # Bound the backlog to one batch, even when deletion lags behind training.
+        self._join_cleanup()
+        retired = []
+        for path in expired:
+            # A resumed run may reuse the original step while deletion is in flight.
+            root, name = os.path.split(path)
+            target = os.path.join(root, f".deleting-{name}-{uuid.uuid4().hex}")
+            try:
+                os.rename(path, target)
+            except OSError as exc:
+                logger.warning(f"Failed to retire checkpoint {path}: {exc}")
+            else:
+                retired.append(target)
+        if retired:
+            thread = threading.Thread(
+                target=_remove_checkpoints, args=(retired,), name="CheckpointCleanup"
+            )
+            try:
+                thread.start()
+            except RuntimeError as exc:
+                logger.warning(
+                    f"Cannot start checkpoint cleanup thread, deleting synchronously: {exc}"
+                )
+                _remove_checkpoints(retired)
+            else:
+                self._cleanup_thread = thread
+
+    def _join_cleanup(self) -> None:
+        if self._cleanup_thread is not None:
+            self._cleanup_thread.join()
+            self._cleanup_thread = None
 
     @property
     def has_pending(self) -> bool:
@@ -457,7 +507,7 @@ class CheckpointManager:
             logger.exception("Failed to close checkpoint worker queues during abort.")
 
     def close(self) -> None:
-        """Terminate every queue, publishing only if all ranks completed successfully."""
+        """Close worker queues, publish successful saves and drain background removal."""
         if self._active is not None:
             raise RuntimeError(
                 "Expected to close after saving, found an open transaction."
@@ -471,10 +521,13 @@ class CheckpointManager:
             except BaseException as error:
                 if first_error is None:
                     first_error = error
-        if first_error is not None:
-            raise first_error
-        if pending is not None:
-            self._commit(pending)
+        try:
+            if first_error is not None:
+                raise first_error
+            if pending is not None:
+                self._commit(pending)
+        finally:
+            self._join_cleanup()
 
 
 class EarlyStopController:

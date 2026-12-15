@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import os
+import shutil
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -701,7 +703,7 @@ def test_async_per_step_save_deletes_previous_temp_only_after_new_completes(
     # Once step 2 finishes, step 1 temporary is removed.
     poll_ready["ready"] = True
     runner._checkpoint_manager.poll()
-    assert sorted(p.name for p in ckpt_root.iterdir()) == ["global_step_2"]
+    assert sorted(p.name for p in ckpt_root.glob("global_step_*")) == ["global_step_2"]
     assert runner._is_complete_checkpoint(str(ckpt_root / "global_step_2"))
 
     # Step 3 permanent starts asynchronously; step 2 stays until step 3 finishes.
@@ -709,7 +711,7 @@ def test_async_per_step_save_deletes_previous_temp_only_after_new_completes(
     runner.global_steps = 3
     runner._maybe_save_checkpoint(save_model=True)
     runner._checkpoint_manager.poll()
-    assert sorted(p.name for p in ckpt_root.iterdir()) == [
+    assert sorted(p.name for p in ckpt_root.glob("global_step_*")) == [
         "global_step_2",
         "global_step_3",
     ]
@@ -717,9 +719,86 @@ def test_async_per_step_save_deletes_previous_temp_only_after_new_completes(
     # Step 3 finishes -> step 2 temporary is removed, step 3 permanent remains.
     poll_ready["ready"] = True
     runner._checkpoint_manager.poll()
+    runner._checkpoint_manager.close()
     assert sorted(p.name for p in ckpt_root.iterdir()) == ["global_step_3"]
     assert runner._is_complete_checkpoint(str(ckpt_root / "global_step_3"))
     assert not is_temporary_checkpoint(str(ckpt_root / "global_step_3"))
+
+
+@pytest.mark.parametrize("temporary", [True, False])
+@pytest.mark.parametrize("finish", ["close", "abort"])
+def test_async_cleanup_isolates_reused_step_and_drains(
+    tmp_path: Path, monkeypatch, temporary: bool, finish: str
+):
+    from rlinf.utils.runner_utils import mark_temporary_checkpoint
+
+    manager = CheckpointManager(max_ckpt_to_keep=1)
+    old = _make_step_dir(tmp_path, 1)
+    mark_temporary_checkpoint(str(old), temporary)
+    current = tmp_path / "global_step_2"
+    worker = MagicMock()
+    worker.save_checkpoint.return_value.wait.return_value = [True]
+    worker.poll_checkpoint.return_value.wait.return_value = [True]
+    started, release, removed = threading.Event(), threading.Event(), threading.Event()
+    original = shutil.rmtree
+
+    def slow_delete(path):
+        started.set()
+        if release.wait(timeout=10):
+            original(path)
+            removed.set()
+
+    monkeypatch.setattr(shutil, "rmtree", slow_delete)
+    try:
+        with manager.begin_save(str(current), step=2, is_temporary=temporary) as save:
+            save.save_worker(worker, "actor")
+        assert old.exists() and not started.is_set()
+        assert manager.poll()
+        assert started.wait(timeout=5)
+        assert not old.exists()
+        assert not (current / ".in_progress").exists()
+        with manager.begin_save(str(old), step=1, prune=False) as save:
+            save.save_worker(worker, "actor")
+            (old / "actor" / "weights.bin").write_bytes(b"new")
+        assert not removed.is_set()
+    finally:
+        release.set()
+        getattr(manager, finish)()
+
+    assert removed.is_set()
+    assert (old / "actor" / "weights.bin").read_bytes() == b"new"
+    assert (old / ".in_progress").exists() == (finish == "abort")
+    assert sorted(tmp_path.iterdir()) == [old, current]
+    manager.close()
+
+
+@pytest.mark.parametrize("failure", ["rename", "start"])
+def test_async_cleanup_failure_preserves_published_checkpoint(
+    tmp_path: Path, monkeypatch, failure: str
+):
+    manager = CheckpointManager(max_ckpt_to_keep=1)
+    worker = MagicMock()
+    worker.save_checkpoint.return_value.wait.return_value = [True]
+    old = _make_step_dir(tmp_path, 1)
+    current = tmp_path / "global_step_2"
+    with manager.begin_save(str(current), step=2) as save:
+        save.save_worker(worker, "actor")
+
+    def fail(*args):
+        if failure == "rename":
+            raise OSError("rename denied")
+        raise RuntimeError("thread limit reached")
+
+    with monkeypatch.context() as patch:
+        if failure == "rename":
+            patch.setattr(os, "rename", fail)
+        else:
+            patch.setattr(threading.Thread, "start", fail)
+        manager.close()
+
+    assert current.is_dir() and not (current / ".in_progress").exists()
+    assert old.exists() == (failure == "rename")
+    assert not list(tmp_path.glob(".deleting-*"))
 
 
 def test_megatron_save_checkpoint_skips_hf_export_when_temporary(
