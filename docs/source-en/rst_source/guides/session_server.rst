@@ -142,7 +142,6 @@ To resize Qwen3-VL or Qwen3.5 images on the CPU during both rollout and training
    rollout:
      sglang:
        align_multimodal_inputs: true
-       disable_fast_image_processor: false
 
 .. dropdown:: Troubleshoot mismatched images or token IDs
 

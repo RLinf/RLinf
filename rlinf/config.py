@@ -425,7 +425,6 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                     "rollout.sglang.env is only supported with "
                     f"rollout.sglang.backend_type='server', found {backend_type!r}."
                 )
-        align_multimodal_inputs_enabled(cfg)
         return cfg
 
     def validate_vllm_cfg(cfg):
@@ -482,6 +481,10 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
         )
         if cfg.rollout_backend == "sglang":
             cfg.sglang = validate_sglang_cfg(cfg.sglang)
+            if align_multimodal_inputs_enabled(cfg.sglang):
+                from rlinf.utils.multimodal_image import validate_aligned_model
+
+                validate_aligned_model(cfg.model.model_type, cfg.model.model_path)
             if qwen_megatron:
                 cfg.sync_mtp = load_mtp
                 algorithm = cfg.sglang.get("speculative_algorithm")

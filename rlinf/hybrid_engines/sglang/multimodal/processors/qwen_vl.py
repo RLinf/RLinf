@@ -16,6 +16,9 @@
 
 import copy
 
+import torch
+from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
+from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 
 from rlinf.data.multimodal_episode import image_token_ranges
@@ -47,24 +50,41 @@ class AlignedQwenVLProcessor(QwenVLImageProcessor):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         _use_cpu_image_preprocessing(self)
+        # SGLang 0.5.22 can expand image artifacts directly from token IDs.
+        self._use_image_artifacts = hasattr(
+            QwenVLImageProcessor, "uses_media_artifacts_without_cache"
+        ) and (
+            self.uses_media_artifacts_without_cache or self.mm_preprocess_cache.enabled
+        )
 
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, **kwargs
     ):
-        widths = []
         if (
-            isinstance(input_text, list)
-            and image_data
-            and not request_obj.video_data
-            and not request_obj.audio_data
-            and not any(isinstance(image, dict) for image in image_data)
+            not isinstance(input_text, list)
+            or not image_data
+            or request_obj.video_data
+            or request_obj.audio_data
+            or any(isinstance(image, dict) for image in image_data)
         ):
-            input_text, widths = self._compact_image_placeholders(
-                input_text, len(image_data)
+            return await super().process_mm_data_async(
+                image_data, input_text, request_obj, **kwargs
             )
-        result = await super().process_mm_data_async(
-            image_data, input_text, request_obj, **kwargs
+
+        ids, widths = self._compact_image_placeholders(input_text, len(image_data))
+        # Without artifacts, SGLang decodes the prompt and tokenizes it again.
+        # Give it only the image markers so sampled text never takes that path.
+        prompt = (
+            ids
+            if self._use_image_artifacts
+            else self.mm_tokens.image_token * len(image_data)
         )
+        result = await super().process_mm_data_async(
+            image_data, prompt, request_obj, **kwargs
+        )
+        if not self._use_image_artifacts:
+            self._restore_prompt_ids(result, ids)
+
         if widths:
             # SGLang reports inclusive offsets after expanding each image.
             offsets = (pair for item in result.mm_items for pair in item.offsets)
@@ -75,6 +95,34 @@ class AlignedQwenVLProcessor(QwenVLImageProcessor):
                         f"but SGLang produced {end - start + 1}."
                     )
         return result
+
+    def _restore_prompt_ids(
+        self, result: MultimodalProcessorOutput, ids: list[int]
+    ) -> None:
+        """Expand only image pads and position the images in the original history."""
+        grids = torch.cat(
+            [item.image_grid_thw.reshape(-1, 3) for item in result.mm_items]
+        )
+        result.input_ids, offsets, _ = self.build_input_ids(ids, img_grid_thw=grids)
+        for item, offset in zip(result.mm_items, offsets, strict=True):
+            item.offsets = [offset]
+        if hasattr(result, "padded_input_ids"):
+            result.padded_input_ids = MultimodalProcessorOutput.build_padded_input_ids(
+                result.input_ids, result.mm_items
+            )
+
+        # SGLang 0.5.12's compute_mrope_positions only uses the last image grid.
+        positions, delta = MRotaryEmbedding.get_rope_index(
+            spatial_merge_size=self.spatial_merge_size,
+            image_token_id=self.IM_TOKEN_ID,
+            video_token_id=self.mm_tokens.video_token_id,
+            vision_start_token_id=self.vision_start_token_id,
+            model_type=self.model_type,
+            input_ids=torch.tensor([result.input_ids]),
+            image_grid_thw=grids,
+        )
+        result.mrope_positions = positions.squeeze(1)
+        result.mrope_position_delta = delta
 
     def _compact_image_placeholders(
         self, ids: list[int], image_count: int

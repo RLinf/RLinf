@@ -14,18 +14,49 @@
 
 """SGLang image processor registration without importing SGLang."""
 
+import json
 import os
+from pathlib import Path
 
 EXTERNAL_MM_PROCESSOR_PACKAGE = "rlinf.hybrid_engines.sglang.multimodal.processors"
 MIN_MULTIMODAL_SGLANG_VERSION = "0.5.12.post1"
-SUPPORTED_ALIGNED_VLM_ARCHITECTURES = frozenset(
-    {
+_ALIGNED_ARCHITECTURES = {
+    "qwen3_vl": (
         "Qwen3VLForConditionalGeneration",
         "Qwen3VLMoeForConditionalGeneration",
+    ),
+    "qwen3_vl_moe": ("Qwen3VLMoeForConditionalGeneration",),
+    "qwen3_5": (
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
-    }
+    ),
+}
+SUPPORTED_ALIGNED_VLM_ARCHITECTURES = frozenset().union(
+    *_ALIGNED_ARCHITECTURES.values()
 )
+
+
+def validate_aligned_model(model_type: str, model_path: str) -> None:
+    """Check the rollout model and any local checkpoint metadata without downloading it."""
+    supported = _ALIGNED_ARCHITECTURES.get(model_type)
+    if not supported:
+        raise ValueError(
+            "rollout.sglang.align_multimodal_inputs requires Qwen3-VL or Qwen3.5, "
+            f"got rollout.model.model_type={model_type!r}."
+        )
+
+    config = Path(model_path) / "config.json"
+    if config.is_file():
+        with config.open() as f:
+            architectures = json.load(f).get("architectures")
+        if not isinstance(architectures, list) or not any(
+            arch in supported for arch in architectures
+        ):
+            raise ValueError(
+                f"rollout.sglang.align_multimodal_inputs with {model_type!r} "
+                f"requires one of {supported}, got architectures={architectures!r} "
+                f"in {config}."
+            )
 
 
 def ensure_multimodal_processor_env(

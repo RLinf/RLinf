@@ -6211,14 +6211,16 @@ class TestSGLang0522Compatibility:
                 )
             )
 
-    def test_sglang_image_alignment_config(self):
+    def test_sglang_image_alignment_config(self, tmp_path):
+        import json
+
         from rlinf.config import validate_rollout_cfg
         from rlinf.utils.multimodal_image import EXTERNAL_MM_PROCESSOR_PACKAGE
 
-        def validate(**options):
+        def validate(model_type="qwen3_5", **options):
             cfg = OmegaConf.create(
                 {
-                    "model": {"model_type": "qwen3_5", "model_path": "/m"},
+                    "model": {"model_type": model_type, "model_path": str(tmp_path)},
                     "return_logprobs": True,
                     "sglang": {"backend_type": "server", **options},
                 }
@@ -6241,6 +6243,28 @@ class TestSGLang0522Compatibility:
             validate(align_multimodal_inputs=True, disable_fast_image_processor=True)
         with pytest.raises(ValueError, match=key):
             validate(align_multimodal_inputs=True, env=custom)
+
+        validate("qwen2.5_vl")
+        with pytest.raises(ValueError, match="qwen2.5_vl"):
+            validate("qwen2.5_vl", align_multimodal_inputs=True)
+
+        config = tmp_path / "config.json"
+        for model_type, arch in (
+            ("qwen3_vl", "Qwen3VLForConditionalGeneration"),
+            ("qwen3_vl_moe", "Qwen3VLMoeForConditionalGeneration"),
+            ("qwen3_5", "Qwen3_5ForConditionalGeneration"),
+            ("qwen3_5", "Qwen3_5MoeForConditionalGeneration"),
+        ):
+            config.write_text(json.dumps({"architectures": [arch]}))
+            validate(model_type, align_multimodal_inputs=True)
+        for arch in (
+            "Qwen2_5_VLForConditionalGeneration",
+            "Qwen3VLForConditionalGeneration",
+        ):
+            config.write_text(json.dumps({"architectures": [arch]}))
+            validate()
+            with pytest.raises(ValueError, match=arch):
+                validate(align_multimodal_inputs=True)
 
     def test_sglang_backends_env_and_lazy_io_struct(self, monkeypatch):
         import importlib

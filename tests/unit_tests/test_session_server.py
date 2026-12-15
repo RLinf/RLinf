@@ -8560,10 +8560,11 @@ class TestMultimodalSessionServer:
         with pytest.raises(ValueError, match=key):
             ensure_multimodal_processor_env("0.5.22")
 
-    def test_aligned_qwen_image_inputs(self, tmp_path):
+    def test_aligned_qwen_image_inputs(self, tmp_path, monkeypatch):
         """Compare each Qwen image and the intervening text with the training inputs."""
         from contextlib import nullcontext
 
+        monkeypatch.setenv("SGLANG_MM_AVOID_RETOKENIZE", "0")
         pytest.importorskip("sglang.srt.multimodal.processors.qwen_vl")
         pytest.importorskip("transformers.models.qwen3_5.configuration_qwen3_5")
         from transformers import AutoConfig, AutoProcessor
@@ -8673,6 +8674,27 @@ class TestMultimodalSessionServer:
             for actual, expected in zip(replay.mm_items, output.mm_items, strict=True):
                 assert actual.offsets == expected.offsets
                 assert torch.equal(actual.feature, expected.feature)
+
+        # A sampled "A" and "B" would merge into one token after a text round trip.
+        hf.tokenizer.add_tokens(["AB"])
+        reply = hf.tokenizer.convert_tokens_to_ids(["A", "B"])
+        assert len(hf.tokenizer.encode(hf.tokenizer.decode(reply))) == 1
+
+        def with_reply(ids):
+            start = ids.index(processor.vision_end_token_id) + 1
+            return ids[:start] + reply + ids[start + 1 :]
+
+        expected = with_reply(expected_ids)
+        for ids in (compact, mixed, expected_ids):
+            replay = process(with_reply(ids), encoded)
+            assert list(replay.input_ids) == expected
+            assert replay.mm_items[0].offsets == output.mm_items[0].offsets
+            assert replay.mm_items[1].offsets == [(second + 1, second + int(widths[1]))]
+            assert torch.equal(
+                replay.mrope_positions[..., second + 1 :],
+                output.mrope_positions[..., second:] + 1,
+            )
+            assert torch.equal(replay.mrope_position_delta, output.mrope_position_delta)
 
         with pytest.raises(ValueError, match="image"):
             process(expected_ids[:first] + expected_ids[first + 1 :], encoded)

@@ -142,9 +142,8 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
    rollout:
      sglang:
        align_multimodal_inputs: true
-       disable_fast_image_processor: false
 
-.. dropdown:: 图片或 token ID 不一致时怎么排查
+.. dropdown:: 排查图片或 token ID 不一致
 
    先核对本轮新增图片和图片标记的数量，再检查是否重复传入了历史回复。
 
