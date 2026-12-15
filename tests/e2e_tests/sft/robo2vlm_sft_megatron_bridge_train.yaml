@@ -12,6 +12,7 @@ cluster:
     actor: all
 
 runner:
+  type: sft/vlm
   task_type: sft
   logger:
     log_path: ${runner.output_dir}/${runner.experiment_name}

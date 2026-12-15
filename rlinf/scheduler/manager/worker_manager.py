@@ -14,7 +14,6 @@
 
 import bisect
 import threading
-import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -478,7 +477,22 @@ class WorkerManager(Manager):
                 worker_address, threading.RLock()
             )
 
+    def _can_batch_liveness_check(self) -> bool:
+        """Return True when liveness checks can safely use batched ``list_actors``."""
+        from ..worker import Worker
+
+        if "_is_worker_actor_alive" in self.__dict__:
+            return False
+        if (
+            getattr(type(self), "_is_worker_actor_alive", None)
+            is not _DEFAULT_IS_WORKER_ACTOR_ALIVE
+        ):
+            return False
+        return Worker._is_default_check_worker_alive()
+
     def _run_liveness_check_loop(self):
+        from ..worker import Worker
+
         while not self._liveness_stop_event.is_set():
             # Snapshot under the lock, then check aliveness without it; list_actors can take hundreds of ms.
             with self._liveness_lock:
@@ -498,26 +512,56 @@ class WorkerManager(Manager):
                 ]
 
             confirmed_dead: list[tuple[WorkerAddress, str | None]] = []
-            for address, actor_name, unique_id in candidates:
-                if self._liveness_stop_event.is_set():
-                    break
-                try:
-                    if self._is_worker_actor_alive(actor_name):
-                        continue
-                except Exception:
-                    continue
-                confirmed_dead.append((address, unique_id))
-
             revived: list[tuple[WorkerAddress, str | None]] = []
-            for address, actor_name, unique_id in dead_candidates:
-                if self._liveness_stop_event.is_set():
-                    break
-                try:
-                    if not self._is_worker_actor_alive(actor_name):
-                        continue
-                except Exception:
-                    continue
-                revived.append((address, unique_id))
+
+            if candidates or dead_candidates:
+                can_batch = self._can_batch_liveness_check()
+                alive_names = Worker.list_alive_worker_names() if can_batch else None
+                if alive_names is not None:
+                    for address, actor_name, unique_id in candidates:
+                        if self._liveness_stop_event.is_set():
+                            break
+                        if actor_name in alive_names:
+                            continue
+                        # Confirm before declaring dead so transiently restarting
+                        # or truncated actors are never falsely unregistered.
+                        try:
+                            if self._is_worker_actor_alive(actor_name):
+                                continue
+                        except Exception:
+                            continue
+                        confirmed_dead.append((address, unique_id))
+                    for address, actor_name, unique_id in dead_candidates:
+                        if actor_name in alive_names:
+                            revived.append((address, unique_id))
+                else:
+                    # If batching was enabled but returned None, the Ray State API /
+                    # dashboard is unavailable; query GCS directly to avoid N failed
+                    # dashboard HTTP requests per tick.
+                    alive_check = (
+                        Worker._check_worker_alive_via_gcs
+                        if can_batch
+                        else self._is_worker_actor_alive
+                    )
+                    for address, actor_name, unique_id in candidates:
+                        if self._liveness_stop_event.is_set():
+                            break
+                        try:
+                            if alive_check(actor_name):
+                                continue
+                        except Exception:
+                            continue
+                        confirmed_dead.append((address, unique_id))
+
+                    for address, actor_name, unique_id in dead_candidates:
+                        if self._liveness_stop_event.is_set():
+                            break
+                        try:
+                            if not alive_check(actor_name):
+                                continue
+                        except Exception:
+                            continue
+                        revived.append((address, unique_id))
 
             for address, unique_id in confirmed_dead:
                 self.unregister_worker(address, unique_id=unique_id)
@@ -525,7 +569,7 @@ class WorkerManager(Manager):
             for address, unique_id in revived:
                 self._revive_worker(address, unique_id=unique_id)
 
-            time.sleep(0.5)
+            self._liveness_stop_event.wait(0.5)
 
     def register_worker(self, worker_address: WorkerAddress, worker_info: WorkerInfo):
         """Register a new worker in the worker manager.
@@ -821,3 +865,6 @@ class WorkerManager(Manager):
                 info = info_for_rank(rank)
                 if info is None:
                     return None
+
+
+_DEFAULT_IS_WORKER_ACTOR_ALIVE = WorkerManager._is_worker_actor_alive

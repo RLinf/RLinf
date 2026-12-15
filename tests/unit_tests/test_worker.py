@@ -2456,3 +2456,275 @@ def test_clear_stub_import_preserves_real_flash_attn_module():
     Patcher.clear_stub_import("flash_attn")
 
     assert sys.modules["flash_attn"] is real_flash_attn
+
+
+def test_shutdown_workers_parallel_uses_batched_liveness_check():
+    """_shutdown_workers shuts down multiple ranks concurrently with batched checks."""
+    worker_group = object.__new__(WorkerGroup)
+    worker_group._worker_group_name = "parallel_shutdown_group"
+
+    w0 = mock.Mock()
+    w0._shutdown.remote.return_value = "ref-0"
+    w1 = mock.Mock()
+    w1._shutdown.remote.return_value = "ref-1"
+    workers = [
+        types.SimpleNamespace(rank=0, worker=w0),
+        types.SimpleNamespace(rank=1, worker=w1),
+    ]
+
+    mock_wm = mock.Mock()
+    mock_wm.get_worker_info.side_effect = [
+        types.SimpleNamespace(unique_id="uid-0"),
+        types.SimpleNamespace(unique_id="uid-1"),
+    ]
+
+    with (
+        mock.patch("ray.wait", return_value=(["ref-0", "ref-1"], [])) as wait_mock,
+        mock.patch("ray.get", return_value=None),
+        mock.patch(
+            "ray.kill", side_effect=[RuntimeError("already dead"), None]
+        ) as kill_mock,
+        mock.patch("ray.is_initialized", return_value=True),
+        mock.patch(
+            "ray.get_actor", side_effect=ValueError("released")
+        ) as get_actor_mock,
+        mock.patch("ray.util.state.list_actors", return_value=[]),
+        mock.patch.object(
+            Worker,
+            "list_alive_worker_names",
+            side_effect=[
+                {"parallel_shutdown_group:0", "parallel_shutdown_group:1"},
+                {"parallel_shutdown_group:1"},
+                set(),
+            ],
+        ) as list_alive_mock,
+        mock.patch.object(WorkerGroup, "_unregister_worker") as unregister_mock,
+        mock.patch("time.sleep", return_value=None),
+        mock.patch(
+            "rlinf.scheduler.manager.WorkerManager.get_proxy",
+            return_value=mock_wm,
+        ),
+    ):
+        worker_group._shutdown_workers(workers)
+
+    wait_mock.assert_called_once()
+    assert kill_mock.call_args_list == [mock.call(w0), mock.call(w1)]
+    assert list_alive_mock.call_count == 3
+    assert get_actor_mock.call_args_list == [
+        mock.call("parallel_shutdown_group:0", namespace=Cluster.NAMESPACE),
+        mock.call("parallel_shutdown_group:1", namespace=Cluster.NAMESPACE),
+    ]
+    assert unregister_mock.call_args_list == [
+        mock.call(0, unique_id="uid-0"),
+        mock.call(1, unique_id="uid-1"),
+    ]
+
+
+def test_worker_list_alive_worker_names_filters_namespace_and_state():
+    """list_alive_worker_names filters by ALIVE state and Cluster.NAMESPACE."""
+    records = [
+        types.SimpleNamespace(name="group:0"),
+        {"name": "group:1"},
+        {"name": ""},
+    ]
+    with mock.patch("ray.util.state.list_actors", return_value=records) as list_mock:
+        assert Worker.list_alive_worker_names(limit=10) == {"group:0", "group:1"}
+    expected_filters = [("STATE", "=", "ALIVE")]
+    if Cluster.NAMESPACE:
+        expected_filters.append(("RAY_NAMESPACE", "=", Cluster.NAMESPACE))
+    list_mock.assert_called_once_with(filters=expected_filters, limit=10)
+
+    with mock.patch(
+        "ray.util.state.list_actors", side_effect=RuntimeError("state api down")
+    ):
+        assert Worker.list_alive_worker_names() is None
+
+
+def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
+    """WorkerManager batches ALIVE checks, confirms missing actors, and handles dashboard-down."""
+    from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
+
+    wm = object.__new__(WorkerManager)
+    wm._root_workers = []
+    wm._concerned_worker_map = {}
+    wm._pending_death_notifications = {}
+    wm._worker_lifecycle_locks = {}
+    wm._known_dead_workers = set()
+    wm._liveness_lock = threading.RLock()
+    wm._liveness_stop_event = threading.Event()
+
+    def _make_info(addr: WorkerAddress, actor_name: str, uid: str) -> WorkerInfo:
+        return WorkerInfo(
+            address=addr,
+            actor_name=actor_name,
+            rank=addr.rank,
+            group_world_size=3,
+            cluster_node_rank=0,
+            accelerator_type=AcceleratorType.NO_ACCEL,
+            accelerator_model="",
+            accelerator_rank=-1,
+            node_ip="127.0.0.1",
+            node_port=10000,
+            available_accelerators=[],
+            hardware_infos=[],
+            unique_id=uid,
+            alive=True,
+        )
+
+    alive_addr = WorkerAddress("BatchGroup", 0)
+    dead_addr = WorkerAddress("BatchGroup", 1)
+    restarting_addr = WorkerAddress("BatchGroup", 2)
+    revived_addr = WorkerAddress("BatchGroup", 3)
+
+    wm.register_worker(alive_addr, _make_info(alive_addr, "BatchGroup:0", "u0"))
+    wm.register_worker(dead_addr, _make_info(dead_addr, "BatchGroup:1", "u1"))
+    wm.register_worker(
+        restarting_addr, _make_info(restarting_addr, "BatchGroup:2", "u2")
+    )
+    revived_info = _make_info(revived_addr, "BatchGroup:3", "u3")
+    wm.register_worker(revived_addr, revived_info)
+    revived_info.alive = False
+    wm._known_dead_workers.add(revived_addr)
+
+    unregistered: list[tuple[WorkerAddress, str | None]] = []
+    revived_calls: list[tuple[WorkerAddress, str | None]] = []
+
+    def _stop_after_one_tick(_timeout: float) -> bool:
+        wm._liveness_stop_event.set()
+        return True
+
+    def _confirm_list_actors(filters=None, **_kwargs):
+        # BatchGroup:2 is transiently RESTARTING (still non-DEAD); BatchGroup:1 is DEAD.
+        names = [v for k, _, v in (filters or []) if k == "NAME"]
+        if names == ["BatchGroup:2"]:
+            return [{"name": "BatchGroup:2"}]
+        return []
+
+    with (
+        mock.patch.object(
+            Worker,
+            "list_alive_worker_names",
+            return_value={"BatchGroup:0", "BatchGroup:3"},
+        ) as batch_mock,
+        mock.patch(
+            "ray.util.state.list_actors", side_effect=_confirm_list_actors
+        ) as confirm_mock,
+        mock.patch.object(
+            wm,
+            "unregister_worker",
+            side_effect=lambda addr, unique_id=None: unregistered.append(
+                (addr, unique_id)
+            ),
+        ),
+        mock.patch.object(
+            wm,
+            "_revive_worker",
+            side_effect=lambda addr, unique_id=None: revived_calls.append(
+                (addr, unique_id)
+            ),
+        ),
+        mock.patch.object(
+            wm._liveness_stop_event, "wait", side_effect=_stop_after_one_tick
+        ),
+    ):
+        wm._run_liveness_check_loop()
+
+    batch_mock.assert_called_once()
+    # Alive BatchGroup:0 was NOT individually queried; only missing candidates were confirmed.
+    assert confirm_mock.call_count == 2
+    assert unregistered == [(dead_addr, "u1")]
+    assert revived_calls == [(revived_addr, "u3")]
+
+    # When dashboard/State API is unavailable (list_alive_worker_names -> None),
+    # WorkerManager must fall back directly to GCS lookup without retrying list_actors.
+    wm._liveness_stop_event.clear()
+    unregistered.clear()
+    with (
+        mock.patch.object(Worker, "list_alive_worker_names", return_value=None),
+        mock.patch.object(
+            Worker,
+            "_check_worker_alive_via_gcs",
+            side_effect=lambda name: name != "BatchGroup:1",
+        ) as gcs_mock,
+        mock.patch.object(
+            wm,
+            "unregister_worker",
+            side_effect=lambda addr, unique_id=None: unregistered.append(
+                (addr, unique_id)
+            ),
+        ),
+        mock.patch.object(wm, "_revive_worker"),
+        mock.patch.object(
+            wm._liveness_stop_event, "wait", side_effect=_stop_after_one_tick
+        ),
+    ):
+        wm._run_liveness_check_loop()
+
+    assert gcs_mock.call_count == 4
+    assert unregistered == [(dead_addr, "u1")]
+
+
+def test_ascend_lazy_rotary_patch_defers_transformers_import(monkeypatch, tmp_path):
+    """install_npu_fused_rotary_lazy patches modeling_llama on import and reload."""
+    from rlinf.scheduler.hardware.accelerators import ascend_npu
+
+    pkg_root = tmp_path / "transformers" / "models" / "llama"
+    pkg_root.mkdir(parents=True)
+    for rel in (
+        tmp_path / "transformers" / "__init__.py",
+        tmp_path / "transformers" / "models" / "__init__.py",
+        pkg_root / "__init__.py",
+    ):
+        rel.write_text("")
+    (pkg_root / "modeling_llama.py").write_text(
+        "def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):\n"
+        "    return ('orig', q, k)\n"
+    )
+
+    fake_torch_npu = types.ModuleType("torch_npu")
+    fake_torch_npu.npu_rotary_mul = lambda x, cos, sin: ("fused", x, cos, sin)
+    fake_npu = types.SimpleNamespace(is_available=lambda: True)
+
+    saved_modules = {
+        name: sys.modules.pop(name)
+        for name in list(sys.modules)
+        if name == "transformers" or name.startswith("transformers.")
+    }
+    saved_meta_path = list(sys.meta_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+
+    try:
+        assert ascend_npu.install_npu_fused_rotary_lazy() is True
+        assert "transformers" not in sys.modules
+        assert ascend_npu._LLAMA_ROTARY_MODULE_NAME not in sys.modules
+        assert any(
+            isinstance(finder, ascend_npu._LlamaRotaryPatchFinder)
+            for finder in sys.meta_path
+        )
+
+        # Calling find_spec before importing must not disarm the hook.
+        assert (
+            importlib.util.find_spec(ascend_npu._LLAMA_ROTARY_MODULE_NAME) is not None
+        )
+        assert any(
+            isinstance(finder, ascend_npu._LlamaRotaryPatchFinder)
+            for finder in sys.meta_path
+        )
+
+        mod = importlib.import_module(ascend_npu._LLAMA_ROTARY_MODULE_NAME)
+        assert getattr(mod.apply_rotary_pos_emb, "_rlinf_npu_fused", False) is True
+        # Original loader must be restored on the module and spec.
+        assert not isinstance(mod.__loader__, ascend_npu._LlamaRotaryPatchLoader)
+        assert not isinstance(mod.__spec__.loader, ascend_npu._LlamaRotaryPatchLoader)
+
+        # importlib.reload must re-apply the fused rotary patch as well.
+        reloaded = importlib.reload(mod)
+        assert getattr(reloaded.apply_rotary_pos_emb, "_rlinf_npu_fused", False) is True
+    finally:
+        sys.meta_path[:] = saved_meta_path
+        for name in list(sys.modules):
+            if name == "transformers" or name.startswith("transformers."):
+                sys.modules.pop(name, None)
+        sys.modules.update(saved_modules)
