@@ -7868,10 +7868,34 @@ def test_ma_fsdp_forward_batch_qwen_vl_mrope_position_ids(dynamic):
             torch.testing.assert_close(actual[1], ref_txt_lps, atol=1e-5, rtol=1e-5)
 
 
+def _require_cpu_fsdp2_qwen3_vl():
+    import importlib.util
+
+    from packaging.version import Version
+
+    pytest.importorskip("transformers")
+    pytest.importorskip("torch.distributed.fsdp")
+    if Version(torch.__version__.split("+")[0]) < Version("2.9.0"):
+        pytest.skip(
+            "CPU FSDP2 Gloo forward/backward tests require PyTorch >= 2.9 "
+            "(2.6 lacks CPU Stream.record_event; <=2.8 Gloo ReduceOp.AVG sums)"
+        )
+    if importlib.util.find_spec("torch_musa") is not None:
+        pytest.skip("torch_musa FSDP2 forward/backward hooks assume MUSA streams")
+    try:
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.fsdp import fully_shard
+        from transformers import Qwen3VLConfig
+    except ImportError:
+        pytest.skip("requires FSDP2 fully_shard, init_device_mesh, and Qwen3VLConfig")
+    del fully_shard, init_device_mesh, Qwen3VLConfig
+
+
 def _ma_fsdp2_multimodal_visual_sync_worker(rank, dynamic, rendezvous):
     from datetime import timedelta
 
     import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.fsdp import fully_shard
 
     dist.init_process_group(
@@ -7911,12 +7935,13 @@ def _ma_fsdp2_multimodal_visual_sync_worker(rank, dynamic, rendezvous):
             for name, p in ref_model.named_parameters()
         }
 
+        mesh = init_device_mesh("cpu", (2,))
         model = _build_tiny_qwen3_vl()
         for blk in model.model.visual.blocks:
-            fully_shard(blk)
+            fully_shard(blk, mesh=mesh)
         for layer in model.model.language_model.layers:
-            fully_shard(layer)
-        fully_shard(model)
+            fully_shard(layer, mesh=mesh)
+        fully_shard(model, mesh=mesh)
 
         actor = _multi_turn_actor(dynamic)
         actor.model = model
@@ -7961,14 +7986,7 @@ def _ma_fsdp2_multimodal_visual_sync_worker(rank, dynamic, rendezvous):
 def test_ma_fsdp2_multimodal_visual_sync_no_deadlock(tmp_path, dynamic):
     """Multi-rank FSDP2 VLM forward+backward succeeds when rank 0 runs an image
     micro-batch and rank 1 runs a DP-padded all-None micro-batch."""
-    pytest.importorskip("transformers")
-    pytest.importorskip("torch.distributed.fsdp")
-    try:
-        from torch.distributed.fsdp import fully_shard
-        from transformers import Qwen3VLConfig
-    except ImportError:
-        pytest.skip("requires FSDP2 fully_shard and Qwen3VLConfig")
-    del fully_shard, Qwen3VLConfig
+    _require_cpu_fsdp2_qwen3_vl()
     torch.multiprocessing.spawn(
         _ma_fsdp2_multimodal_visual_sync_worker,
         args=(dynamic, str(tmp_path / "rendezvous")),
@@ -8210,6 +8228,7 @@ def _ma_fsdp2_mixed_image_video_sync_worker(rank, rendezvous):
     from datetime import timedelta
 
     import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.fsdp import fully_shard
 
     dist.init_process_group(
@@ -8220,12 +8239,13 @@ def _ma_fsdp2_mixed_image_video_sync_worker(rank, rendezvous):
         timeout=timedelta(seconds=30),
     )
     try:
+        mesh = init_device_mesh("cpu", (2,))
         model = _build_tiny_qwen3_vl()
         for blk in model.model.visual.blocks:
-            fully_shard(blk)
+            fully_shard(blk, mesh=mesh)
         for layer in model.model.language_model.layers:
-            fully_shard(layer)
-        fully_shard(model)
+            fully_shard(layer, mesh=mesh)
+        fully_shard(model, mesh=mesh)
 
         actor = _multi_turn_actor(dynamic=True)
         actor.model = model
@@ -8284,14 +8304,7 @@ def _ma_fsdp2_mixed_image_video_sync_worker(rank, rendezvous):
 def test_ma_fsdp2_multimodal_mixed_image_video_sync_no_deadlock(tmp_path):
     """FSDP2 visual sync matches collective counts when rank 0 has both image
     and video (2 visual calls) while rank 1 has image-only (1 visual call)."""
-    pytest.importorskip("transformers")
-    pytest.importorskip("torch.distributed.fsdp")
-    try:
-        from torch.distributed.fsdp import fully_shard
-        from transformers import Qwen3VLConfig
-    except ImportError:
-        pytest.skip("requires FSDP2 fully_shard and Qwen3VLConfig")
-    del fully_shard, Qwen3VLConfig
+    _require_cpu_fsdp2_qwen3_vl()
     torch.multiprocessing.spawn(
         _ma_fsdp2_mixed_image_video_sync_worker,
         args=(str(tmp_path / "rendezvous"),),
