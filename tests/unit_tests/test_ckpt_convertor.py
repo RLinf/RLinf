@@ -1108,3 +1108,71 @@ def test_qwen35_ffn_validation_uses_its_target_tp(dp_attention, ffn_size):
             Qwen35Convertor(cfg)
     else:
         Qwen35Convertor(cfg)
+
+
+@pytest.mark.parametrize("shape", [(256, 512), (192, 300)])
+def test_quantize_fp8_blockwise_roundtrip(shape):
+    from rlinf.utils.resharding.utils import quantize_fp8_blockwise
+
+    torch.manual_seed(0)
+    weight = torch.randn(shape, dtype=torch.bfloat16)
+    q, scale_inv = quantize_fp8_blockwise(weight, block_size=(128, 128))
+
+    assert q.shape == weight.shape
+    assert q.dtype == torch.float8_e4m3fn
+    assert scale_inv.dtype == torch.float32
+    assert scale_inv.shape == ((shape[0] + 127) // 128, (shape[1] + 127) // 128)
+
+    # Reconstruct each block and verify E4M3 quantization error stays bounded.
+    dequant = torch.empty_like(weight, dtype=torch.float32)
+    for bi in range(scale_inv.shape[0]):
+        r0, r1 = bi * 128, min((bi + 1) * 128, shape[0])
+        for bj in range(scale_inv.shape[1]):
+            c0, c1 = bj * 128, min((bj + 1) * 128, shape[1])
+            dequant[r0:r1, c0:c1] = q[r0:r1, c0:c1].float() * scale_inv[bi, bj]
+    rel_err = (dequant - weight.float()).abs().mean() / weight.float().abs().mean()
+    assert rel_err < 0.05
+
+
+def test_quantize_state_dict_fp8_blockwise_filters_and_batches():
+    from rlinf.utils.resharding.utils import (
+        quantize_fp8_blockwise,
+        quantize_state_dict_fp8_blockwise,
+    )
+
+    torch.manual_seed(1)
+    state_dict = {
+        "model.embed_tokens.weight": torch.randn(256, 256, dtype=torch.bfloat16),
+        "lm_head.weight": torch.randn(256, 256, dtype=torch.bfloat16),
+        "model.layers.0.input_layernorm.weight": torch.randn(256, dtype=torch.bfloat16),
+        "model.layers.0.mlp.gate.weight": torch.randn(128, 256, dtype=torch.bfloat16),
+        "model.layers.0.self_attn.q_proj.weight": torch.randn(
+            512, 256, dtype=torch.bfloat16
+        ),
+        "model.layers.0.mlp.experts.0.gate_proj.weight": torch.randn(
+            256, 256, dtype=torch.bfloat16
+        ),
+        "model.layers.0.mlp.experts.1.gate_proj.weight": torch.randn(
+            256, 256, dtype=torch.bfloat16
+        ),
+    }
+
+    quantized = quantize_state_dict_fp8_blockwise(state_dict, block_size=(128, 128))
+
+    for skipped in (
+        "model.embed_tokens.weight",
+        "lm_head.weight",
+        "model.layers.0.input_layernorm.weight",
+        "model.layers.0.mlp.gate.weight",
+    ):
+        assert quantized[skipped].dtype == torch.bfloat16
+        assert f"{skipped}_scale_inv" not in quantized
+
+    for name in (
+        "model.layers.0.self_attn.q_proj.weight",
+        "model.layers.0.mlp.experts.0.gate_proj.weight",
+        "model.layers.0.mlp.experts.1.gate_proj.weight",
+    ):
+        ref_q, ref_s = quantize_fp8_blockwise(state_dict[name], block_size=(128, 128))
+        _assert_tensor_bits_equal(quantized[name], ref_q)
+        _assert_tensor_bits_equal(quantized[f"{name}_scale_inv"], ref_s)
