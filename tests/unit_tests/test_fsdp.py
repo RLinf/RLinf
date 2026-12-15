@@ -7741,20 +7741,33 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch):
 
 def _build_tiny_qwen3_vl():
     try:
+        import transformers
         from transformers import Qwen3VLConfig, Qwen3VLForConditionalGeneration
     except ImportError:
         pytest.skip("transformers without Qwen3VL support")
 
+    text_cfg = {
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "vocab_size": 200,
+    }
+    if int(transformers.__version__.split(".")[0]) >= 5:
+        text_cfg["rope_parameters"] = {
+            "rope_theta": 10000.0,
+            "mrope_section": [2, 3, 3],
+        }
+    else:
+        text_cfg["rope_theta"] = 10000.0
+        text_cfg["rope_scaling"] = {
+            "rope_type": "default",
+            "mrope_section": [2, 3, 3],
+        }
+
     cfg = Qwen3VLConfig(
-        text_config={
-            "hidden_size": 64,
-            "intermediate_size": 128,
-            "num_hidden_layers": 1,
-            "num_attention_heads": 4,
-            "num_key_value_heads": 2,
-            "vocab_size": 200,
-            "rope_parameters": {"rope_theta": 10000.0, "mrope_section": [2, 3, 3]},
-        },
+        text_config=text_cfg,
         vision_config={
             "depth": 1,
             "hidden_size": 32,
@@ -7784,6 +7797,7 @@ def test_ma_fsdp_forward_batch_qwen_vl_mrope_position_ids(dynamic):
     actor = _multi_turn_actor(dynamic)
     actor.model = model
     actor.cfg.algorithm.sampling_params.temperature = 1.0
+    use_mm_types = actor._accepts_mm_token_type_ids()
 
     img_ids = torch.tensor([1, 152, 150, 150, 150, 150, 153, 2, 3], dtype=torch.long)
     txt_ids = torch.tensor([1, 5, 6, 7], dtype=torch.long)
@@ -7791,6 +7805,7 @@ def test_ma_fsdp_forward_batch_qwen_vl_mrope_position_ids(dynamic):
     torch.manual_seed(42)
     pix = torch.randn(16, 96)
     grid = torch.tensor([[1, 4, 4]], dtype=torch.long)
+    mm_type_kw = {"mm_token_type_ids": mm_types.unsqueeze(0)} if use_mm_types else {}
 
     with torch.no_grad():
         ref_img_logits = model(
@@ -7799,8 +7814,8 @@ def test_ma_fsdp_forward_batch_qwen_vl_mrope_position_ids(dynamic):
             position_ids=None,
             pixel_values=pix,
             image_grid_thw=grid,
-            mm_token_type_ids=mm_types.unsqueeze(0),
             use_cache=False,
+            **mm_type_kw,
         ).logits
         ref_img_lps = torch.cat(
             (
@@ -7817,25 +7832,21 @@ def test_ma_fsdp_forward_batch_qwen_vl_mrope_position_ids(dynamic):
             position_ids=torch.arange(img_ids.numel()).unsqueeze(0),
             pixel_values=pix,
             image_grid_thw=grid,
-            mm_token_type_ids=mm_types.unsqueeze(0),
             use_cache=False,
+            **mm_type_kw,
         ).logits
         assert (ref_img_logits - naive_2d_logits).abs().max().item() > 1e-2
 
+        img_mm = {"pixel_values": pix, "image_grid_thw": grid}
+        if use_mm_types:
+            img_mm["mm_token_type_ids"] = mm_types
         batch = {
             "input_ids": [img_ids, txt_ids],
             "position_ids": [
                 torch.arange(img_ids.numel(), dtype=torch.long),
                 torch.arange(txt_ids.numel(), dtype=torch.long),
             ],
-            "multi_modal_inputs": [
-                {
-                    "pixel_values": pix,
-                    "image_grid_thw": grid,
-                    "mm_token_type_ids": mm_types,
-                },
-                None,
-            ],
+            "multi_modal_inputs": [img_mm, None],
         }
         actual = actor.forward_batch(batch)
         torch.testing.assert_close(actual[0], ref_img_lps, atol=1e-5, rtol=1e-5)
@@ -7884,16 +7895,13 @@ def _ma_fsdp2_multimodal_visual_sync_worker(rank, dynamic, rendezvous):
         torch.manual_seed(7)
         pix = torch.randn(16, 96)
         grid = torch.tensor([[1, 4, 4]], dtype=torch.long)
+        img_mm = {"pixel_values": pix, "image_grid_thw": grid}
+        if ref_actor._accepts_mm_token_type_ids():
+            img_mm["mm_token_type_ids"] = mm_types
         img_batch = {
             "input_ids": [img_ids],
             "position_ids": [torch.arange(img_ids.numel(), dtype=torch.long)],
-            "multi_modal_inputs": [
-                {
-                    "pixel_values": pix,
-                    "image_grid_thw": grid,
-                    "mm_token_type_ids": mm_types,
-                }
-            ],
+            "multi_modal_inputs": [img_mm],
         }
         ref_actor._dummy_visual_modalities = lambda *args, **kwargs: ()
         ref_lps = ref_actor.forward_batch(img_batch)
@@ -8096,10 +8104,31 @@ def test_ma_fsdp_multimodal_transformers_4x_without_mm_token_type_ids(dynamic):
 def test_ma_fsdp_multimodal_mixed_missing_mm_token_type_ids_raises(dynamic):
     """On models whose get_rope_index requires mm_token_type_ids, a mixed batch
     with a visual row lacking mm_token_type_ids fails with a clear ValueError."""
-    pytest.importorskip("transformers")
-    model = _build_tiny_qwen3_vl().eval()
+
+    class _InnerWithMmTypes(torch.nn.Module):
+        def get_rope_index(
+            self,
+            input_ids,
+            mm_token_type_ids,
+            image_grid_thw=None,
+            video_grid_thw=None,
+            attention_mask=None,
+        ):
+            del mm_token_type_ids, image_grid_thw, video_grid_thw, attention_mask
+            seq_len = input_ids.shape[1]
+            pos = torch.arange(seq_len, dtype=torch.long).view(1, 1, seq_len)
+            return pos.expand(3, 1, seq_len), torch.zeros((1, 1), dtype=torch.long)
+
+    class _ModelRequiringMmTypes(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = _InnerWithMmTypes()
+
+        def forward(self, *args, **kwargs):
+            raise AssertionError("forward should not be reached on invalid mixed batch")
+
     actor = _multi_turn_actor(dynamic)
-    actor.model = model
+    actor.model = _ModelRequiringMmTypes()
     actor.cfg.algorithm.sampling_params.temperature = 1.0
 
     img_ids = torch.tensor([1, 152, 150, 150, 150, 150, 153, 2, 3], dtype=torch.long)
@@ -8202,6 +8231,7 @@ def _ma_fsdp2_mixed_image_video_sync_worker(rank, rendezvous):
         actor.model = model
         actor.cfg.algorithm.sampling_params.temperature = 1.0
 
+        use_mm_types = actor._accepts_mm_token_type_ids()
         torch.manual_seed(11)
         pix_img = torch.randn(16, 96)
         pix_vid = torch.randn(16, 96)
@@ -8215,33 +8245,33 @@ def _ma_fsdp2_mixed_image_video_sync_worker(rank, rendezvous):
             mm_types = torch.tensor(
                 [0, 0, 1, 1, 1, 1, 0, 0, 2, 2, 2, 2, 0, 0], dtype=torch.long
             )
+            mm_entry = {
+                "pixel_values": pix_img,
+                "image_grid_thw": grid,
+                "pixel_values_videos": pix_vid,
+                "video_grid_thw": grid,
+            }
+            if use_mm_types:
+                mm_entry["mm_token_type_ids"] = mm_types
             batch = {
                 "input_ids": [ids],
                 "position_ids": [torch.arange(ids.numel(), dtype=torch.long)],
-                "multi_modal_inputs": [
-                    {
-                        "pixel_values": pix_img,
-                        "image_grid_thw": grid,
-                        "pixel_values_videos": pix_vid,
-                        "video_grid_thw": grid,
-                        "mm_token_type_ids": mm_types,
-                    }
-                ],
+                "multi_modal_inputs": [mm_entry],
             }
         else:
             # Rank 1 runs image-only (1 visual tower call -> needs dummy video).
             ids = torch.tensor([1, 152, 150, 150, 150, 150, 153, 2], dtype=torch.long)
             mm_types = torch.tensor([0, 0, 1, 1, 1, 1, 0, 0], dtype=torch.long)
+            mm_entry = {
+                "pixel_values": pix_img,
+                "image_grid_thw": grid,
+            }
+            if use_mm_types:
+                mm_entry["mm_token_type_ids"] = mm_types
             batch = {
                 "input_ids": [ids],
                 "position_ids": [torch.arange(ids.numel(), dtype=torch.long)],
-                "multi_modal_inputs": [
-                    {
-                        "pixel_values": pix_img,
-                        "image_grid_thw": grid,
-                        "mm_token_type_ids": mm_types,
-                    }
-                ],
+                "multi_modal_inputs": [mm_entry],
             }
 
         lps = actor.forward_batch(batch)
