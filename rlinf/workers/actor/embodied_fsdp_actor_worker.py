@@ -125,7 +125,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
         # create weight syncer
         weight_syncer_cfg = OmegaConf.select(cfg, "weight_syncer")
-        if self.rollout_backend in ("huggingface", "phyai"):
+        if self.rollout_backend in ("huggingface", "phyai", "vllm_omni"):
             self.weight_syncer = WeightSyncer.create(weight_syncer_cfg)
         elif self.rollout_backend == "sglang" and weight_syncer_cfg is not None:
             self.weight_syncer = WeightSyncer.create(weight_syncer_cfg)
@@ -282,7 +282,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     cpu_offload=True,
                     version=self.get_rollout_sync_version(),
                 )
-        elif self.rollout_backend in ("huggingface", "phyai"):
+        elif self.rollout_backend in ("huggingface", "phyai", "vllm_omni"):
 
             async def send_func(data):
                 if not self._is_weight_sender:
@@ -321,7 +321,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         else:
             raise ValueError(
                 "Embodied weight synchronization supports 'sglang', 'huggingface', "
-                "and 'phyai', "
+                "'phyai', and 'vllm_omni', "
                 f"got rollout_backend={self.rollout_backend!r}"
             )
 
@@ -516,6 +516,64 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
         return rollout_batch, group_success_metrics
 
+    @Worker.timer("actor/recompute_prev_values")
+    def _recompute_prev_values_if_missing(self, batch: dict[str, Any]) -> None:
+        """Recompute ``prev_values`` on the actor critic when rollout lacks a value head."""
+        final_fwd = batch.pop("final_forward_inputs", None)
+        fwd = batch.get("forward_inputs")
+        if fwd is None:
+            return
+        T, B = int(batch["rewards"].shape[0]), int(batch["rewards"].shape[1])
+        mb_size = max(1, int(self.cfg.actor.micro_batch_size))
+        if self.is_weight_offloaded:
+            self.load_param_and_grad(self.device)
+
+        def _score(flat_inputs: dict[str, Any], total: int) -> torch.Tensor:
+            chunks = split_dict_to_chunk(
+                flat_inputs, max(1, math.ceil(total / mb_size))
+            )
+            with torch.no_grad(), self.amp_context:
+                return torch.cat(
+                    [
+                        self.model(
+                            forward_inputs=put_tensor_device(mb, self.device),
+                            compute_logprobs=False,
+                            compute_entropy=False,
+                            compute_values=True,
+                            use_cache=False,
+                        )["values"]
+                        .detach()
+                        .float()
+                        .cpu()
+                        for mb in chunks
+                    ],
+                    dim=0,
+                )
+
+        was_training = self.model.training
+        self.model.eval()
+        try:
+            vals = _score(flatten_nested_tensor_time_batch(fwd), T * B).reshape(
+                T, B, -1
+            )
+            if final_fwd is not None:
+                bootstrap = _score(
+                    flatten_nested_tensor_time_batch(final_fwd), B
+                ).reshape(1, B, -1)
+            else:
+                dones = batch.get("dones")
+                if dones is not None and bool(dones[-1].all()):
+                    bootstrap = torch.zeros_like(vals[-1:])
+                else:
+                    raise ValueError(
+                        "Nonterminal GAE value recomputation requires "
+                        "'final_forward_inputs' for the post-action bootstrap observation."
+                    )
+        finally:
+            if was_training:
+                self.model.train()
+        batch["prev_values"] = torch.cat([vals, bootstrap], dim=0).contiguous()
+
     @Worker.timer("actor/compute_adv")
     def compute_advantages_and_returns(self) -> dict[str, torch.Tensor]:
         """Compute each env's advantages and returns, then merge the envs.
@@ -530,6 +588,14 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             algorithm_cfg = self._env_algorithm_cfgs[spec.name]
             if algorithm_cfg.adv_type == "opd":
                 self.compute_opd_teacher_logprobs(batch)
+            if (
+                self.cfg.actor.model.get("add_value_head", False)
+                and batch.get("prev_values") is None
+                and batch.get("proximal_values") is None
+            ):
+                self._recompute_prev_values_if_missing(batch)
+            else:
+                batch.pop("final_forward_inputs", None)
 
             kwargs = {
                 "task_type": self.cfg.runner.task_type,

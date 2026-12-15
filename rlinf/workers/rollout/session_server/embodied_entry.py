@@ -15,7 +15,7 @@
 """Pure-Python embodied inference entry for :class:`SessionServerWorker`.
 
 Mirrors :class:`~rlinf.workers.rollout.session_server.chat_completions.ChatCompletions`
-for embodied SGLang models: owns the model-specific :class:`SGLangEmbodiedAdapter`,
+for embodied external serving models (SGLang and vLLM-Omni): owns an :class:`EmbodiedServingAdapter`,
 handles prompt grouping or direct-backend sharding, offloads CPU image encoding
 to worker threads with bounded concurrency, dispatches HTTP requests through the
 session server's backend pool, and emits ``PolicyPart`` / ``EnvPart`` payloads
@@ -38,10 +38,10 @@ from rlinf.data.schema.embodied_types import (
     split_batch_value,
 )
 from rlinf.models.embodiment.sglang_adapter import (
+    EmbodiedServingAdapter,
     RequestContext,
-    SGLangEmbodiedAdapter,
     gather_env_rows,
-    get_sglang_adapter_cls,
+    get_embodied_adapter_cls,
     select_env_rows,
 )
 from rlinf.scheduler.channel.channel import DEFAULT_KEY
@@ -49,7 +49,7 @@ from rlinf.utils.obs_compression import decompress_obs, infer_obs_batch_size
 
 
 class EmbodiedEntry:
-    """Model-plugin runtime executing embodied SGLang requests on CPU."""
+    """Model-plugin runtime executing embodied serving requests (SGLang and vLLM-Omni) on CPU."""
 
     def __init__(
         self,
@@ -66,7 +66,7 @@ class EmbodiedEntry:
         http_max_retries: int = 0,
         http_retry_backoff_s: float = 1.0,
         max_concurrent_requests: int = 2,
-        adapter: Optional[SGLangEmbodiedAdapter] = None,
+        adapter: Optional[EmbodiedServingAdapter] = None,
     ) -> None:
         self._rank = rank
         self._select_backend_client = select_backend_client
@@ -89,21 +89,31 @@ class EmbodiedEntry:
         if self._max_concurrent_requests < 1:
             raise ValueError("session_server.max_concurrent_requests must be positive")
         if not self._only_eval and self._http_max_retries != 0:
-            raise ValueError("Embodied SGLang training requires http_max_retries=0")
+            raise ValueError("Embodied training requires http_max_retries=0")
         self._encode_semaphore = asyncio.Semaphore(self._max_concurrent_requests)
         self._http_semaphore = asyncio.Semaphore(self._max_concurrent_requests)
 
         if adapter is not None:
             self.adapter = adapter
         else:
-            model_type = str(
-                OmegaConf.select(cfg, "rollout.model.model_type", default="") or ""
+            rollout_backend = str(
+                OmegaConf.select(cfg, "rollout.rollout_backend", default="sglang")
+                or "sglang"
             ).lower()
-            adapter_cls = get_sglang_adapter_cls(model_type) if model_type else None
+            model_type = str(
+                OmegaConf.select(cfg, "rollout.model.model_type", default="")
+                or OmegaConf.select(cfg, "actor.model.model_type", default="")
+                or ""
+            ).lower()
+            adapter_cls = (
+                get_embodied_adapter_cls(rollout_backend, model_type)
+                if model_type
+                else None
+            )
             if adapter_cls is None:
                 raise RuntimeError(
-                    f"no sglang adapter registered for model_type "
-                    f"'{model_type}'; cannot run the embodied sglang path"
+                    f"no embodied serving adapter registered for "
+                    f"backend={rollout_backend!r}, model_type={model_type!r}"
                 )
             if not self._only_eval:
                 adapter_cls.validate_training(cfg)
@@ -154,9 +164,10 @@ class EmbodiedEntry:
         caller_rank: Optional[int] = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Encode observations through the adapter, forward over HTTP, and decode."""
-        if mode == "train" and self._get_min_loaded_version() is None:
+        weight_version = self._get_min_loaded_version()
+        if mode == "train" and weight_version is None:
             raise RuntimeError(
-                "SGLang serving weights are not ready for rollout; synchronize "
+                "Serving weights are not ready for rollout; synchronize "
                 "weights and update loaded versions before generation"
             )
         if not self._has_router() and self._backend_client_count() == 0:
@@ -172,6 +183,7 @@ class EmbodiedEntry:
             reset=reset,
             routing_key=routing_key,
             caller_rank=caller_rank,
+            weight_version=weight_version,
         )
 
         groups = self.adapter.request_groups(env_obs)
@@ -195,6 +207,7 @@ class EmbodiedEntry:
                     reset=self._slice_reset(reset, group),
                     routing_key=routing_key,
                     caller_rank=caller_rank,
+                    weight_version=weight_version,
                 )
                 request_context = self.adapter.prepare_request_context(
                     group_obs, group_context
@@ -231,6 +244,7 @@ class EmbodiedEntry:
                     reset=self._slice_reset(reset, indices),
                     routing_key=routing_key,
                     caller_rank=caller_rank,
+                    weight_version=weight_version,
                 )
                 request_context = self.adapter.prepare_request_context(
                     shard_obs, shard_context
@@ -382,23 +396,35 @@ class EmbodiedEntry:
                 continue
             next_obs = part.next_obs if part.next_obs is not None else obs
             final_values = None
+            final_forward_inputs = None
             if part.requires_inference:
                 if next_obs is None:
                     raise ValueError(
                         "Terminal inference requires a post-action observation"
                     )
-                _, result = await self.predict(
-                    next_obs,
-                    mode="train",
-                    stage_id=stage_id,
-                    routing_key=routing_key,
-                    caller_rank=caller_rank,
+                needs_fwd = bool(
+                    getattr(self.adapter, "needs_final_forward_inputs", False)
                 )
-                final_values = result.get("prev_values")
+                if needs_fwd:
+                    final_forward_inputs = await asyncio.to_thread(
+                        self.adapter.build_terminal_forward_inputs, next_obs
+                    )
+                if final_forward_inputs is None:
+                    _, result = await self.predict(
+                        next_obs,
+                        mode="train",
+                        stage_id=stage_id,
+                        routing_key=routing_key,
+                        caller_rank=caller_rank,
+                    )
+                    final_values = result.get("prev_values")
+                    if needs_fwd:
+                        final_forward_inputs = result.get("forward_inputs")
             completed = part.complete(
                 next_obs=next_obs if self._collect_transitions else None,
                 next_rlt_obs=None,
                 final_prev_values=final_values,
+                final_forward_inputs=final_forward_inputs,
             )
             await payload_writer.emit(0, completed, key=DEFAULT_KEY)
 
