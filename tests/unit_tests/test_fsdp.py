@@ -5510,6 +5510,8 @@ def test_fsdp2_strategy_wrap_model_delegates_to_model_apply_fsdp2_hook(monkeypat
     invalid = FakeFSDPModel(return_mode="plain")
     with pytest.raises(TypeError, match="FSDPModule or None"):
         strategy.wrap_model(invalid, sentinel_mesh)
+
+
 def _has_test_accelerator() -> bool:
     from rlinf.scheduler import Worker
 

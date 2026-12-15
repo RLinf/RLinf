@@ -10309,6 +10309,8 @@ def test_lingbotvlav2_register_optimizer_hooks_attaches_moe_hook(monkeypatch):
     opt_no_moe.step()
     torch.testing.assert_close(adapter.moe.e_score_correction_bias, torch.zeros(2))
     torch.testing.assert_close(adapter.moe.tokens_per_expert, torch.tensor([10.0, 2.0]))
+
+
 def test_cosmos3_action_codec_validation_and_1d_array():
     from rlinf.models.embodiment.cosmos3.action_codec import Cosmos3ActionCodec
 
