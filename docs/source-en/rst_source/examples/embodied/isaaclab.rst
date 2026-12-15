@@ -230,8 +230,11 @@ Start the single-GPU recipe from the repository root:
       --config-dir "$EMBODIED_PATH/config" \
       --config-name isaaclab_allegro_sapg_mlp
 
-The model starts from random weights. The default configuration uses 384
-environments and eight steps per rollout. Observations contain 124 state values; actions contain 16 joint commands.
+The model starts from random weights. The default configuration uses 24,576
+environments (six blocks of 4,096), eight steps per rollout, and 101,726 updates
+(~20B environment steps), with ``sapg.embd_size=32``, ``reward_coef=0.01``,
+``lr=5e-4``, ``global_batch_size=98304``, and ``micro_batch_size=8192``.
+Observations contain 124 state values; actions contain 16 joint commands.
 Set ``cluster.component_placement`` to select GPUs. Environment counts must
 divide evenly across exploration blocks and rollout partitions.
 
@@ -260,10 +263,9 @@ dependencies. Add these overrides to the training command:
    env.eval.init_params.asset_root=<asset_root>
 
 The recipe sets ``ppo_compat`` to use the reference PPO's shared ELU actor-critic,
-observation and value normalization, and adaptive KL learning rate. It still uses
-IsaacLab, fewer environments, and different reward scaling than the paper setup.
-The current training curve remains below the PPO baseline, so this configuration
-does not establish paper-level convergence.
+observation and value normalization, and adaptive KL learning rate, aligned with
+the full 24,576-environment Allegro Hand setup on IsaacLab. Full 20B-step
+convergence on IsaacLab has not yet been verified to completion.
 
 .. note::
 

@@ -17,7 +17,7 @@ lora_rank: 32
 
 sapg:
   num_blocks: 6
-  embd_size: 16
+  embd_size: 32
   leader_aggregate: true
   off_policy_ratio: 1
   intrinsic_reward_type: none # Official Allegro Hand recipe.

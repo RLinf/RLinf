@@ -27,12 +27,12 @@ runner:
     experiment_name: "isaaclab_allegro_sapg_mlp"
     logger_backends: ["tensorboard"]
 
-  max_epochs: 2000
+  max_epochs: 101726
   max_steps: -1
 
   only_eval: False
-  val_check_interval: 100
-  save_interval: 200
+  val_check_interval: -1
+  save_interval: 1000
 
   seq_length: 1
   max_prompt_length: 1
@@ -71,22 +71,27 @@ algorithm:
   gamma: 0.99
   gae_lambda: 0.95
 
-  reward_coef: 1.0
+  reward_coef: 0.01
 
 env:
   group_name: EnvGroup
 
   train:
     rollout_epoch: 1
-    # Six exploration blocks of 64 environments each.
-    total_num_envs: 384
+    # Six exploration blocks of 4,096 environments each.
+    total_num_envs: 24576
     group_size: ${algorithm.group_size}
     max_steps_per_rollout_epoch: 8
-    max_episode_steps: 300
+    max_episode_steps: 600
 
     use_rel_reward: False
     reward_coef: ${algorithm.reward_coef}
     is_eval: False
+    init_params:
+      physx_capacities:
+        gpu_max_rigid_contact_count: 8388608
+        gpu_max_rigid_patch_count: 524288
+        gpu_found_lost_aggregate_pairs_capacity: 8388608
     video_cfg:
       save_video: False
       info_on_video: True
@@ -94,13 +99,15 @@ env:
   eval:
     rollout_epoch: 1
     total_num_envs: 64
+    max_steps_per_rollout_epoch: 600
+    max_episode_steps: 600
     group_size: ${algorithm.group_size}
 
     use_rel_reward: False
     reward_coef: ${algorithm.reward_coef}
     is_eval: True
     video_cfg:
-      save_video: True
+      save_video: False
       video_base_dir: ${runner.logger.log_path}/video/eval
 
 rollout:
@@ -120,14 +127,14 @@ rollout:
 actor:
   group_name: ActorGroup
   training_backend: fsdp
-  micro_batch_size: 512
-  global_batch_size: 512
+  micro_batch_size: 8192
+  global_batch_size: 98304
   seed: 42
   enable_offload: false
 
   optim:
-    lr: 3.0e-4
-    value_lr: 3.0e-4
+    lr: 5.0e-4
+    value_lr: 5.0e-4
     adam_beta1: 0.9
     adam_beta2: 0.999
     adam_eps: 1.0e-08

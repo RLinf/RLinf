@@ -225,7 +225,7 @@ IsaacLab 强化学习
       --config-dir "$EMBODIED_PATH/config" \
       --config-name isaaclab_allegro_sapg_mlp
 
-默认配置使用 384 个环境，每轮采样八步。观测包含 124 个状态值，动作包含 16 个关节控制量。通过 ``cluster.component_placement`` 选择 GPU。环境数量需满足探索块和 rollout 分片的整除要求。
+默认配置使用 24,576 个环境（六个探索块、每块 4,096 个环境），每轮采样八步，总计 101,726 次更新（约 200 亿环境步），并配置 ``sapg.embd_size=32``、``reward_coef=0.01``、``lr=5e-4``、``global_batch_size=98304`` 与 ``micro_batch_size=8192``。观测包含 124 个状态值，动作包含 16 个关节控制量。通过 ``cluster.component_placement`` 选择 GPU。环境数量需满足探索块和 rollout 分片的整除要求。
 
 以下双卡测试覆盖回合结束后的重置、继续采样和评估：
 
@@ -245,7 +245,7 @@ IsaacLab 强化学习
    env.train.init_params.asset_root=<asset_root> \
    env.eval.init_params.asset_root=<asset_root>
 
-示例将 ``ppo_compat`` 设为 true，使用参考 PPO 的共享 ELU actor-critic、观测与价值归一化，以及按 KL 调节学习率。它仍使用 IsaacLab，环境数量更少，奖励缩放也与论文配置不同。当前训练曲线仍低于 PPO 基线，因此还不能说明它复现了论文的收敛表现。
+示例将 ``ppo_compat`` 设为 true，使用参考 PPO 的共享 ELU actor-critic、观测与价值归一化，以及按 KL 调节学习率，并对齐至 IsaacLab 下的 24,576 环境全量 Allegro Hand 配方。当前尚未在 IsaacLab 上跑满 200 亿环境步，完整收敛结果仍待实测验证。
 
 .. note::
 
