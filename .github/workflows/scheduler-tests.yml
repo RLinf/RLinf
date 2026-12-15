@@ -25,7 +25,8 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          python3 -m rlinf.cli install agentic
+          pip install -U --pre rlinf-cli
+          rlinf install agentic
 
       - name: auto-placement
         timeout-minutes: 20
@@ -59,26 +60,23 @@ jobs:
           # One venv per engine: sglang and vllm pin the same kernel libraries to
           # different versions, so a shared venv breaks whichever is installed first.
           # params_resharding_release only supports Python <= 3.11.
-          python3 -m rlinf.cli install agentic --python 3.11.14 --engine sglang
-          python3 -m rlinf.cli install agentic --python 3.11.14 --venv .venv-vllm --engine vllm
+          pip install -U --pre rlinf-cli
+          rlinf install agentic --python 3.11.14 --engine sglang
+          rlinf install agentic --python 3.11.14 --venv .venv-vllm --engine vllm
 
       - name: Megatron SGLang
         timeout-minutes: 20
         run: |
-          source rlinf/.venv/bin/activate
           export PYTHONPATH=/workspace/dataset/Megatron-LM-011:/workspace/dataset/params_resharding_release
           cd rlinf
-          export REPO_PATH=$(pwd)
-          bash tests/e2e_tests/dynamic_scheduler/run.sh qwen2.5-1.5b-grpo-dynamic-mg-sgl
+          rlinf train tests/e2e_tests/dynamic_scheduler/qwen2.5-1.5b-grpo-dynamic-mg-sgl.yaml
 
       - name: Megatron vLLM
         timeout-minutes: 20
         run: |
-          source rlinf/.venv-vllm/bin/activate
           export PYTHONPATH=/workspace/dataset/Megatron-LM-011:/workspace/dataset/params_resharding_release
           cd rlinf
-          export REPO_PATH=$(pwd)
-          bash tests/e2e_tests/dynamic_scheduler/run.sh qwen2.5-1.5b-grpo-dynamic-mg-vllm
+          rlinf train --venv .venv-vllm tests/e2e_tests/dynamic_scheduler/qwen2.5-1.5b-grpo-dynamic-mg-vllm.yaml
 
       - name: Clean up
         if: always()
@@ -98,7 +96,8 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install --no-flash-attn embodied --env dummy
+          pip install -U --pre rlinf-cli
+          rlinf install --no-flash-attn embodied --env dummy
 
       - name: Elastic scaling and fault tolerance E2E
         timeout-minutes: 20
