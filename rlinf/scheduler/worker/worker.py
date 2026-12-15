@@ -1775,6 +1775,64 @@ class Worker(metaclass=WorkerMeta):
         AcceleratorUtil.stop_profiling(self._accelerator_type)
 
     @staticmethod
+    def _check_worker_alive_via_gcs(worker_name: str) -> bool:
+        """Check actor existence directly via GCS named-actor lookup."""
+        try:
+            ray.get_actor(name=worker_name, namespace=Cluster.NAMESPACE)
+            return True
+        except ValueError:
+            return False
+        except Exception:
+            return True
+
+    @staticmethod
+    def list_alive_worker_names(limit: int = 10000) -> set[str] | None:
+        """Return names of ``ALIVE`` Ray actors in this cluster's namespace.
+
+        Uses exact-equality filters (``STATE = ALIVE`` and ``RAY_NAMESPACE``) so
+        Ray GCS pushes both filters down before applying data-source limits,
+        preventing historical ``DEAD`` actors from silently truncating live ones
+        and avoiding cross-namespace name collisions.
+
+        Callers must still confirm any *missing* actor via ``check_worker_alive``
+        before acting on death (e.g. for transiently ``RESTARTING`` actors or
+        clusters exceeding ``limit`` live actors).
+
+        Args:
+            limit (int): Maximum number of ``ALIVE`` actor records to request.
+
+        Returns:
+            set[str] | None: Set of ``ALIVE`` actor names in ``Cluster.NAMESPACE``,
+            or ``None`` if the Ray State API is unavailable.
+        """
+        filters: list[tuple[str, str, str]] = [("STATE", "=", "ALIVE")]
+        if Cluster.NAMESPACE:
+            filters.append(("RAY_NAMESPACE", "=", Cluster.NAMESPACE))
+        try:
+            with without_http_proxies():
+                actors = ray.util.state.list_actors(
+                    filters=filters,
+                    limit=limit,
+                )
+            alive_names: set[str] = set()
+            for actor in actors:
+                name = (
+                    actor.get("name")
+                    if isinstance(actor, dict)
+                    else getattr(actor, "name", None)
+                )
+                if name:
+                    alive_names.add(name)
+            return alive_names
+        except Exception:
+            return None
+
+    @classmethod
+    def _is_default_check_worker_alive(cls) -> bool:
+        """Return True if ``check_worker_alive`` has not been overridden/patched."""
+        return cls.check_worker_alive is _DEFAULT_CHECK_WORKER_ALIVE
+
+    @staticmethod
     def check_worker_alive(worker_name: str) -> bool:
         """Check if a worker is alive.
 
@@ -1784,23 +1842,21 @@ class Worker(metaclass=WorkerMeta):
         Returns:
             bool: True if the worker is alive, False otherwise.
         """
+        filters: list[tuple[str, str, str]] = [
+            ("NAME", "=", worker_name),
+            ("STATE", "!=", "DEAD"),
+        ]
+        if Cluster.NAMESPACE:
+            filters.append(("RAY_NAMESPACE", "=", Cluster.NAMESPACE))
         try:
             with without_http_proxies():
-                actors = ray.util.state.list_actors(
-                    filters=[("NAME", "=", worker_name), ("STATE", "!=", "DEAD")]
-                )
+                actors = ray.util.state.list_actors(filters=filters)
 
             return len(actors) > 0
         except Exception:
             # Fall back to GCS named-actor lookup when the Ray State API /
             # dashboard is unavailable (e.g., --include-dashboard=false).
-            try:
-                ray.get_actor(name=worker_name, namespace=Cluster.NAMESPACE)
-                return True
-            except ValueError:
-                return False
-            except Exception:
-                return True
+            return Worker._check_worker_alive_via_gcs(worker_name)
 
     def _check_initialized(self):
         """Check if the Worker has been initialized.
@@ -2517,3 +2573,6 @@ class Worker(metaclass=WorkerMeta):
         group_name = getattr(self, "_group_name", self.__class__.__name__)
         rank = getattr(self, "_rank", "?")
         return f"{group_name}(rank={rank})"
+
+
+_DEFAULT_CHECK_WORKER_ALIVE = Worker.check_worker_alive

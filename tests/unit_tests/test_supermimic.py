@@ -554,6 +554,7 @@ def test_embodied_runners_delegate_eval_finalization_to_env_hook():
 
     eval_runner = object.__new__(EmbodiedEvalRunner)
     eval_runner.cfg = cfg
+    eval_runner.session_server = None
     eval_runner.env = _FakeEnv(({"normalized_return": 0.85}, "/tmp/eval_out"))
     eval_runner.rollout = _FakeRollout()
     eval_runner.env_channel = eval_runner.rollout_channel = None
@@ -564,6 +565,8 @@ def test_embodied_runners_delegate_eval_finalization_to_env_hook():
 
     train_runner = object.__new__(EmbodiedRunner)
     train_runner.cfg = cfg
+    train_runner.session_server = None
+    train_runner._session_rollout_offload = False
     train_runner.global_step = 2000
     train_runner.env = _FakeEnv(({"normalized_return": 0.80}, None))
     train_runner.rollout = _FakeRollout()
@@ -574,6 +577,7 @@ def test_embodied_runners_delegate_eval_finalization_to_env_hook():
 
     fallback_runner = object.__new__(EmbodiedEvalRunner)
     fallback_runner.cfg = cfg
+    fallback_runner.session_server = None
     fallback_runner.env = _FakeEnv(None)
     fallback_runner.rollout = _FakeRollout()
     fallback_runner.env_channel = fallback_runner.rollout_channel = None
@@ -626,9 +630,9 @@ _RANK_ROWS = (
 )
 
 
-def _fold_merged_moments(rank: int, port: int, out: str) -> None:
+def _fold_merged_moments(rank: int, out: str) -> None:
     dist.init_process_group(
-        "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2
+        "gloo", init_method=f"file://{out}/rendezvous", rank=rank, world_size=2
     )
     try:
         norm = EmpiricalNorm(2)
@@ -640,11 +644,8 @@ def _fold_merged_moments(rank: int, port: int, out: str) -> None:
 
 @needs_gloo
 def test_merged_moments_over_ranks_fold_like_one_batch(tmp_path):
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
     torch.multiprocessing.spawn(
-        _fold_merged_moments, args=(port, str(tmp_path)), nprocs=2, join=True
+        _fold_merged_moments, args=(str(tmp_path),), nprocs=2, join=True
     )
     one_batch = EmpiricalNorm(2)
     one_batch.fold(pack_moments(torch.cat(_RANK_ROWS)))

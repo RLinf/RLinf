@@ -1631,6 +1631,8 @@ def test_embodied_offline_supermimic_runners_use_checkpoint_manager(tmp_path: Pa
             }
         }
     )
+    embodied.session_server = None
+    embodied._log_stopped = False
     embodied.global_step = 3
     embodied.logger = MagicMock()
     embodied.metric_logger = MagicMock()
@@ -1689,6 +1691,8 @@ def test_embodied_offline_supermimic_runners_use_checkpoint_manager(tmp_path: Pa
             }
         }
     )
+    sm.session_server = None
+    sm._log_stopped = False
     sm.global_step = 4
     sm.anchor = 1.0
     sm.env_steps = 10
