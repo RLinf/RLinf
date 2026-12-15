@@ -480,9 +480,15 @@ def extract_topk_logprobs(
     raw_token_lps = meta_info.get("output_token_logprobs")
     token_logprobs: Optional[list[float]] = None
     if raw_token_lps is not None:
-        if not isinstance(raw_token_lps, list) or len(raw_token_lps) != len(output_ids):
+        if not isinstance(raw_token_lps, list):
             raise ValueError(
-                f"Expected {len(output_ids)} output_token_logprobs entries."
+                "output_token_logprobs must be a list, "
+                f"got {type(raw_token_lps).__name__}."
+            )
+        if len(raw_token_lps) != len(output_ids):
+            raise ValueError(
+                "output_token_logprobs length mismatch "
+                f"(got {len(raw_token_lps)}, expected {len(output_ids)})."
             )
         token_logprobs = []
         for pos, entry in enumerate(raw_token_lps):

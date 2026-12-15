@@ -6612,6 +6612,11 @@ def test_session_server_topk_logprobs_extraction_and_config():
         None,
     )
     assert extract_topk_logprobs({}, [], topk=2) == (None, [], [])
+    assert extract_topk_logprobs({"output_token_logprobs": []}, [], 2) == ([], [], [])
+    with pytest.raises(ValueError, match="got 1, expected 0"):
+        extract_topk_logprobs({"output_token_logprobs": [(-0.1, 99)]}, [], 0)
+    with pytest.raises(ValueError, match="output_token_logprobs.*dict"):
+        extract_topk_logprobs({"output_token_logprobs": {}}, [], 0)
     with pytest.raises(ValueError, match="output_token_logprobs"):
         extract_topk_logprobs(meta_tuple, [9, 7], topk=2)
 
@@ -7763,6 +7768,7 @@ class TestMultimodalSessionServer:
             resp = await entry2.generate(sid, {"text": "U0"})
             assert resp.status_code == 500
             assert "output_token_logprobs" in resp.content["error"]
+            assert "got 1, expected 2" in resp.content["error"]
             router.scores = [(0.0, 12), (-0.3, 11)]
             resp = await entry2.generate(sid, {"text": "U0"})
             assert resp.status_code == 500
