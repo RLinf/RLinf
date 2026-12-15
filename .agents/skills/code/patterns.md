@@ -59,6 +59,7 @@ Expect:
 
 Flag:
 
+- Module-level mutable state, sprawling module-level globals/tables, or procedural bags of standalone functions outside utility modules (`utils/`) where a cohesive class with methods/`@staticmethod` belongs.
 - Wrapper functions or classes that only forward one call.
 - Parallel vocabularies and unused compatibility shims: two names, classes, config keys, or re-export alias files for one internal concept whose only callers are tests or comments.
 - Dynamic machinery where a direct constructor or method works: string dispatch through `getattr`, `setattr` patching, `importlib` tricks, monkey-patches.
@@ -80,6 +81,8 @@ Flag:
 - `if x is None` for values that cannot be `None`, and defaults that hide a missing or wrong config.
 - `try: ... except Exception:` that logs and continues in a wrong state, and bare `except` or `except: pass`.
 - Retries, sleeps, or fallbacks for failures the PR never demonstrates.
+- Runtime safety nets, polling/retry loops, background daemon sweep threads, or extra locks/tracking sets added so non-canonical or invalid callers (such as non-owner handles mutating lifecycle state, or contradictory policies racing on the same resource) can limp along instead of enforcing a single-owner contract at the API boundary and failing fast.
+- Cascading defensive bypass flags (`ignore_*`, `skip_*`, `allow_*`) piled onto internal helpers because an earlier runtime guard falsely rejected a legitimate caller; step back and simplify the ownership or lock boundary instead.
 
 ### Keep the common path direct
 

@@ -56,7 +56,10 @@ from rlinf.scheduler.collective.collective_group import (
     CollectiveGroup,
     TensorData,
 )
-from rlinf.scheduler.collective.multi_channel_pg import MultiChannelProcessGroup
+from rlinf.scheduler.collective.multi_channel_pg import (
+    MCProcessGroupError,
+    MultiChannelProcessGroup,
+)
 from rlinf.scheduler.collective.tensor_buffer_pool import TensorBufferPool
 from rlinf.scheduler.collective.tensor_compression import (
     LZ4CodecProvider,
@@ -1028,7 +1031,7 @@ class CommCollectiveWorker(Worker):
 @pytest.fixture(scope="module")
 def cluster():
     """Provides a ClusterResource instance for the tests."""
-    return Cluster(
+    cluster_instance = Cluster(
         cluster_cfg=OmegaConf.create(
             {
                 "num_nodes": 1,
@@ -1044,6 +1047,7 @@ def cluster():
             }
         )
     )
+    yield cluster_instance
 
 
 def _close_worker_groups(*groups) -> None:
@@ -1058,7 +1062,7 @@ def _close_worker_groups(*groups) -> None:
         if hasattr(Worker.torch_platform, "ipc_collect"):
             Worker.torch_platform.ipc_collect()
     for group in groups:
-        group._close()
+        group.shutdown()
 
 
 @pytest.fixture(scope="class")
@@ -2119,15 +2123,26 @@ def multi_channel_group(
     monkeypatch.setattr(distributed_c10d, "get_group_rank", lambda group, rank: rank)
     monkeypatch.setattr(dist, "_get_process_group_name", lambda group: "test-group")
 
+    from rlinf.scheduler.hardware import AcceleratorType
+
     logger = logging.getLogger(__name__)
     caplog.set_level(logging.ERROR, logger=logger.name)
-    process_group = object.__new__(MultiChannelProcessGroup)
-    process_group._cur_rank = 1
-    process_group._peer_rank = 0
-    process_group._num_channels = 1
+    group_info = SimpleNamespace(
+        workers=[
+            SimpleNamespace(
+                accelerator_type=AcceleratorType.NO_ACCEL,
+                accelerator_model=None,
+            )
+        ]
+    )
+    process_group = MultiChannelProcessGroup(
+        cur_rank=1,
+        num_channels=1,
+        group_info=group_info,
+        logger=logger,
+    )
     process_group._is_initialized = True
     process_group._no_accel_ccl = False
-    process_group._logger = logger
     return process_group
 
 
@@ -2151,14 +2166,15 @@ class TestMultiChannelProcessGroupFailures:
         error = RuntimeError("connection closed by peer")
         multi_channel_group._recv_gloo_process_groups = [_BroadcastFailureGroup(error)]
 
-        with pytest.raises(RuntimeError) as exc_info:
+        # This fork wraps collective-op failures for its retry machinery.
+        with pytest.raises(MCProcessGroupError) as exc_info:
             multi_channel_group.recv(
                 torch.empty(1),
                 device=CollectiveGroup.CPU,
                 channel_id=0,
             )
 
-        assert exc_info.value is error
+        assert exc_info.value.__cause__ is error
         self._assert_failure_log(caplog, str(error))
 
     def test_recv_propagates_synchronous_wait_failure(
@@ -2169,14 +2185,15 @@ class TestMultiChannelProcessGroupFailures:
         error = RuntimeError("timed out waiting for recv")
         multi_channel_group._recv_gloo_process_groups = [_WaitFailureGroup(error)]
 
-        with pytest.raises(RuntimeError) as exc_info:
+        # This fork wraps collective-op failures for its retry machinery.
+        with pytest.raises(MCProcessGroupError) as exc_info:
             multi_channel_group.recv(
                 torch.empty(1),
                 device=CollectiveGroup.CPU,
                 channel_id=0,
             )
 
-        assert exc_info.value is error
+        assert exc_info.value.__cause__ is error
         self._assert_failure_log(caplog, str(error))
 
 
@@ -2842,6 +2859,7 @@ def test_collective_group_restores_a_compressed_cpu_tensor():
         _get_tensor_codec_provider=lambda: codec_provider,
     )
     group._peer_rank = 0
+    group._group_name = "test"
     group._group_info = SimpleNamespace(group_name="test")
     group._logger = SimpleNamespace(debug=lambda *_args: None)
     group._tensor_to_object = lambda *_args: metadata
@@ -3204,6 +3222,7 @@ def test_net_emulation_uses_the_compressed_wire_size():
     group._send = lambda *_args, **_kwargs: None
     group._send_tensor_list = lambda *_args, **_kwargs: events.append("send")
     group._cur_worker_address = SimpleNamespace(get_name=lambda: "Src:0")
+    group._group_name = "test"
     group._group_info = SimpleNamespace(group_name="test")
     group._logger = SimpleNamespace(debug=lambda *_args: None)
     group._net_emu_manager = object()
@@ -3251,6 +3270,7 @@ def test_compressed_send_skips_size_estimation_without_net_emulation():
     group._send = lambda *_args, **_kwargs: None
     group._send_tensor_list = lambda *_args, **_kwargs: None
     group._cur_worker_address = SimpleNamespace(get_name=lambda: "Src:0")
+    group._group_name = "test"
     group._group_info = SimpleNamespace(group_name="test")
     group._logger = SimpleNamespace(debug=lambda *_args: None)
 
@@ -3687,7 +3707,7 @@ def is_accel():
 
 
 def _make_fake_group(worker_specs):
-    """Minimal stub satisfying _classify_broadcast_ranks' _group_info.workers access.
+    """Minimal CollectiveGroup instance satisfying broadcast rank helpers.
 
     worker_specs: list of (cluster_node_rank, available_accelerators) tuples.
     """
@@ -3695,7 +3715,11 @@ def _make_fake_group(worker_specs):
         SimpleNamespace(cluster_node_rank=node, available_accelerators=list(devs))
         for node, devs in worker_specs
     ]
-    return SimpleNamespace(_group_info=SimpleNamespace(workers=workers))
+    group = object.__new__(CollectiveGroup)
+    group._group_name = "test-cg"
+    group._group_info = SimpleNamespace(workers=workers)
+    group._state_lock = threading.Lock()
+    return group
 
 
 def _classify(worker_specs, src_rank=0):
@@ -4168,8 +4192,8 @@ def test_close_worker_groups_collects_ipc_before_closing_groups(monkeypatch):
         ipc_collect=lambda: events.append("ipc_collect"),
     )
     monkeypatch.setattr(Worker, "torch_platform", fake_platform)
-    group_a = SimpleNamespace(_close=lambda: events.append("close_a"))
-    group_b = SimpleNamespace(_close=lambda: events.append("close_b"))
+    group_a = SimpleNamespace(shutdown=lambda: events.append("close_a"))
+    group_b = SimpleNamespace(shutdown=lambda: events.append("close_b"))
 
     _close_worker_groups(group_a, group_b)
 

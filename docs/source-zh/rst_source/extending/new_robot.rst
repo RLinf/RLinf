@@ -442,11 +442,11 @@ contract 已分别验证各项公开约定，下一步需要检查完整组合�
 
 添加 ``--remote`` 后，mock 测试会保留各 connection 声明的 ``node_rank``。声明了节点的 connection 会部署到 scheduler worker 中；没有 ``node_rank`` 的 connection 仍在当前进程打开。该模式可进一步发现 worker 方法名称冲突和状态无法跨进程传递等问题。
 
-还可以使用 mock 配置运行完整训练。``run.sh`` 会先安装相应的 mock SDK；Turtle2 是现有实现中最接近移动操作机器人的示例，可以作为新增配置的参考：
+还可以使用 mock 配置运行完整训练。设置 ``RLINF_ROBOT_MOCKS=1`` 后，``rlinf train`` 会在启动 worker 前自动加载对应的 mock SDK；Turtle2 是现有实现中最接近移动操作机器人的示例，可以作为新增配置的参考：
 
 .. code-block:: bash
 
-   bash tests/e2e_tests/embodied/run.sh realworld_xsquare_turtle2_mock_sac_cnn
+   RLINF_ROBOT_MOCKS=1 rlinf train tests/e2e_tests/embodied/realworld_xsquare_turtle2_mock_sac_cnn.yaml
 
 每种内置机器人均提供对应配置：
 

@@ -142,13 +142,13 @@ driver 与 worker **不共享文件系统**\ （如云边或跨机房部署）�
 .. code-block:: bash
 
    cd <RLinf 仓库根目录>
-   bash examples/embodiment/run_embodiment.sh libero_spatial_ppo_openpi
+   rlinf train libero_spatial_ppo_openpi
 
 推理任务示例：
 
 .. code-block:: bash
 
-   bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-grpo-megatron
+   rlinf train qwen2.5-1.5b-grpo-megatron
 
 启动前确认 head 节点满足以下条件：
 

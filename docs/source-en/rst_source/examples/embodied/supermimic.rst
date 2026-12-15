@@ -109,7 +109,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env supermimic --venv .venv-supermimic
+         pip install rlinf-cli
+         rlinf install embodied --env supermimic --venv .venv-supermimic
          source .venv-supermimic/bin/activate
 
       **2. Prepare LAFAN1**
@@ -130,7 +131,7 @@ Setup and Run
 
          export MUJOCO_GL=disabled
          export SUPERMIMIC_MOTION_PATH=./data/lafan1_g1
-         bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord
+         rlinf train supermimic_lafan1_gencoord
 
       The first run spends ~2–3 minutes in ``torch.compile`` warmup before printing ``Recorded the SuperMimic update as a CUDA graph.`` after update 3. Every 100 updates it prints a metrics table starting with ``Global Step: <N>/6000``. Checkpoints are written under ``logs/<timestamp>-supermimic_lafan1_gencoord/supermimic_lafan1_gencoord/checkpoints/global_step_<N>/`` every 2000 updates and at step 6000.
 
@@ -144,8 +145,9 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          export ROCM_PATH=/opt/rocm
-         bash requirements/install.sh --platform amd --rocm 7.2 --no-flash-attn \
+         rlinf install --platform amd --rocm 7.2 --no-flash-attn \
              embodied --env supermimic --venv .venv-supermimic
          source .venv-supermimic/bin/activate
 
@@ -163,7 +165,7 @@ Setup and Run
 
          export MUJOCO_GL=disabled
          export SUPERMIMIC_MOTION_PATH=./data/lafan1_g1
-         bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord
+         rlinf train supermimic_lafan1_gencoord
 
       .. note::
 
@@ -198,7 +200,7 @@ Setup and Run
 
    .. code-block:: bash
 
-      bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord \
+      rlinf train supermimic_lafan1_gencoord \
           '~cluster.component_placement' \
           '+cluster.component_placement={actor:0-1,env:0-1,rollout:0-1}'
 
@@ -208,7 +210,7 @@ Setup and Run
 
    .. code-block:: bash
 
-      bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord \
+      rlinf train supermimic_lafan1_gencoord \
           runner.logger.log_path=./logs/<timestamp>-supermimic_lafan1_gencoord \
           runner.resume_dir=auto
 
@@ -218,7 +220,7 @@ Setup and Run
 
    .. code-block:: bash
 
-      bash examples/embodiment/run_embodiment.sh supermimic_lafan1_maxcoord
+      rlinf train supermimic_lafan1_maxcoord
 
 .. dropdown:: Evaluate a Checkpoint
 
@@ -226,7 +228,7 @@ Setup and Run
 
    .. code-block:: bash
 
-      bash evaluations/run_eval.sh supermimic_lafan1_eval \
+      rlinf eval supermimic_lafan1_eval \
           runner.ckpt_path=./logs/<timestamp>-supermimic_lafan1_gencoord/supermimic_lafan1_gencoord/checkpoints/global_step_6000/actor/model_state_dict/full_weights.pt \
           runner.eval_export.output_dir=./eval_results/supermimic_6000
 
