@@ -543,8 +543,8 @@ class TestWorkerGroup:
         assert recv_result["received"]["message"] == "hello after scale_up"
 
     def test_worker_group_http_server(self, cluster: Cluster):
-        """Verify WorkerGroup can expose registered worker methods over HTTP."""
-        pytest.importorskip("flask")
+        """Verify WorkerGroup can expose registered worker methods over HTTP and upgraded transport."""
+        from rlinf.scheduler import SyncHTTPClient
 
         if torch.cuda.is_available() and cluster.num_accelerators >= 2:
             placement = PackedPlacementStrategy(0, 1)
@@ -559,6 +559,7 @@ class TestWorkerGroup:
 
         server_info = worker_group.start_http_server()
         url = server_info.url
+        base_url = f"http://{server_info.host}:{server_info.port}"
         assert server_info.host == cluster.get_node_ip(0)
         assert server_info.url == (
             f"http://{cluster.get_node_ip(0)}:{server_info.port}{server_info.path}"
@@ -591,6 +592,21 @@ class TestWorkerGroup:
                 public_payload = json.loads(response.read().decode("utf-8"))
             assert public_payload["results"][0]["rank"] == 0
             assert public_payload["results"][0]["result"]["value"] == "blocked"
+
+            # RLinf HTTPClient auto-upgrades and passes torch.Tensor payloads zero-pickle.
+            with SyncHTTPClient(base_url) as client:
+                health = client.get("/healthz")
+                assert health["status"] == "ok"
+                assert "http_echo" in health["registered_functions"]
+                tensor_arg = torch.arange(16, dtype=torch.float32)
+                upgraded = client.post(
+                    server_info.path,
+                    {"function": "http_echo", "ranks": [0], "args": [tensor_arg]},
+                )
+                assert client.transport == "connection"
+                assert torch.equal(
+                    upgraded["results"][0]["result"]["value"], tensor_arg
+                )
         finally:
             worker_group.stop_http_server()
 
@@ -2948,6 +2964,146 @@ def test_dynamic_scheduler_worker_module_and_state_isolation():
     state_a.update("rollout", released_gpu_num=2, incremental_gpu_num=0)
     assert managers_a["actor"]._get_scheduler_state().available_gpu_num == 2
     assert managers_b["actor"]._get_scheduler_state().available_gpu_num == 0
+
+
+def test_online_rollout_and_router_workers_http_server_routes():
+    """ServerRolloutWorker and OnlineRouterWorker serve JSON, SSE, and upgraded HTTPClient."""
+    import asyncio
+    from types import SimpleNamespace
+
+    import aiohttp
+
+    from rlinf.scheduler import HTTPClient, HTTPServer
+    from rlinf.workers.rollout.server.online_router_worker import OnlineRouterWorker
+    from rlinf.workers.rollout.server.server_rollout_worker import (
+        ServerRolloutWorker,
+        TrainingDataStorage,
+    )
+
+    async def _run():
+        # 1. ServerRolloutWorker /api/training/submit over HTTPServer
+        rollout_w = ServerRolloutWorker.__new__(ServerRolloutWorker)
+        rollout_w._server_host = "127.0.0.1"
+        rollout_w._server_port = 0
+        rollout_w._http_server_name = "tracking_rollout"
+        rollout_w._http_server = None
+        rollout_w._server_started = False
+        rollout_w._data_source = asyncio.Queue()
+        rollout_w._storage = TrainingDataStorage({"enabled": False})
+        rollout_w._track_data_enable = True
+        rollout_w._http_servers = {}
+        rollout_w.log_info = lambda _msg: None
+        rollout_w.log_debug = lambda _msg: None
+
+        def _make_local_server(
+            name, *, host="127.0.0.1", port=0, register=False, **_kw
+        ):
+            del register
+            srv = HTTPServer(host=host, port=port)
+            rollout_w._http_servers[name] = srv
+            return srv
+
+        async def _close_local_server(name):
+            srv = rollout_w._http_servers.pop(name, None)
+            if srv is not None:
+                await srv.close()
+
+        rollout_w.create_http_server = _make_local_server
+        rollout_w.close_http_server = _close_local_server
+        rollout_w._setup_routes()
+        await rollout_w.server_start()
+        try:
+            url = f"http://127.0.0.1:{rollout_w._server_port}"
+            async with HTTPClient(url, transport="auto") as client:
+                reply = await client.post(
+                    "/api/training/submit",
+                    {"prompt": "hi", "completion": "world", "accepted": 1.0},
+                )
+                assert client.transport == "connection"
+                assert reply["status"] == "submitted"
+                assert reply["queue_position"] == 1
+            queued = await rollout_w._data_source.get()
+            assert queued["prompt"] == "hi"
+        finally:
+            await rollout_w.server_stop()
+
+        # 2. OnlineRouterWorker /v1/completions (JSON + SSE + 422 validation)
+        router_w = OnlineRouterWorker.__new__(OnlineRouterWorker)
+        router_w._server_host = "127.0.0.1"
+        router_w._server_port = 0
+        router_w._http_server_name = "online_router"
+        router_w._http_server = None
+        router_w._server_started = False
+        router_w._rollout_instance_num = 1
+        router_w._rollout_entry_ranks = [0]
+        router_w._sampling_params = {"temperature": 0.7}
+        router_w._sync_in_progress = False
+        router_w._old_requests_complete = asyncio.Event()
+        router_w._new_requests_blocked = asyncio.Event()
+        router_w._new_requests_blocked.set()
+        router_w._active_requests = {}
+        router_w._http_servers = {}
+        router_w.log_info = lambda _msg: None
+
+        class _FakeGenHandle:
+            async def async_wait(self):
+                return [
+                    [
+                        {
+                            "text": "def f(): pass",
+                            "meta_info": {"finish_reason": {"type": "stop"}},
+                        }
+                    ]
+                ]
+
+        router_w.rollout_worker = SimpleNamespace(
+            execute_on=lambda _rank: SimpleNamespace(
+                async_generate=lambda **_kw: _FakeGenHandle()
+            )
+        )
+
+        def _make_router_server(
+            name, *, host="127.0.0.1", port=0, register=False, **_kw
+        ):
+            del register
+            srv = HTTPServer(host=host, port=port)
+            router_w._http_servers[name] = srv
+            return srv
+
+        async def _close_router_server(name):
+            srv = router_w._http_servers.pop(name, None)
+            if srv is not None:
+                await srv.close()
+
+        router_w.create_http_server = _make_router_server
+        router_w.close_http_server = _close_router_server
+        router_w._setup_routes()
+        await router_w.server_start()
+        try:
+            url = f"http://127.0.0.1:{router_w._server_port}"
+            async with aiohttp.ClientSession() as raw:
+                async with raw.post(
+                    f"{url}/v1/completions", json={"prompt": "code", "stream": False}
+                ) as resp:
+                    assert resp.status == 200
+                    body = await resp.json()
+                    assert body["choices"][0]["text"] == "def f(): pass"
+
+                async with raw.post(
+                    f"{url}/v1/completions", json={"prompt": "code", "stream": True}
+                ) as resp:
+                    assert resp.status == 200
+                    assert "text/event-stream" in resp.content_type
+                    sse_text = await resp.text()
+                    assert "def f(): pass" in sse_text
+                    assert "data: [DONE]" in sse_text
+
+                async with raw.post(f"{url}/v1/completions", json={}) as resp:
+                    assert resp.status == 422
+        finally:
+            await router_w.server_stop()
+
+    asyncio.run(_run())
 
 
 class _IsolatedHttpDeviceWorker(Worker):

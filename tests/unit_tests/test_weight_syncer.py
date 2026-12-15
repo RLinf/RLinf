@@ -2629,8 +2629,15 @@ def _ensure_embodied_sglang_stubs(monkeypatch):
                 self.status_code = status_code
                 self.detail = detail
 
+        class _Response:
+            def __init__(self, content=b"", media_type=None, status_code=200):
+                self.content = content
+                self.media_type = media_type
+                self.status_code = status_code
+
         fastapi.HTTPException = _HTTPException
         fastapi.Request = object
+        fastapi.Response = _Response
         monkeypatch.setitem(sys.modules, "fastapi", fastapi)
         installed_stub = True
 

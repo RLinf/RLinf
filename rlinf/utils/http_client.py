@@ -16,9 +16,7 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import os
-import pickle
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
@@ -26,6 +24,8 @@ from typing import Any, Iterator, Optional
 
 import aiohttp
 import requests
+
+from rlinf.scheduler.transport.codec import BinaryFrameCodec
 
 _PROXY_ENV_VARS = (
     "http_proxy",
@@ -38,15 +38,49 @@ _PROXY_ENV_VARS = (
     "GRPC_PROXY",
 )
 _NO_PROXIES = {"http": None, "https": None, "all": None}
+_CONTROL_CODEC = BinaryFrameCodec()
+_SPLIT_ENVELOPE_KEY = "__rlinf_split_frame__"
 
 
-def _b64_payload(obj: Any) -> dict:
-    """Wrap a pickled object as the body of an /rlinf/* control request.
+def encode_control_frame(obj: Any, *, allow_python_objects: bool = False) -> bytes:
+    """Encode an ``/rlinf/*`` control payload into a binary ``RLF1`` frame."""
+    try:
+        return bytes(_CONTROL_CODEC.encode(obj))
+    except TypeError:
+        if not allow_python_objects:
+            raise
+    skeleton, cpu_tensors, accel_tensors = _CONTROL_CODEC.split_payload(
+        obj, allow_pickle_leaf=True
+    )
+    return bytes(
+        _CONTROL_CODEC.encode(
+            {
+                _SPLIT_ENVELOPE_KEY: True,
+                "skel": skeleton,
+                "cpu": cpu_tensors,
+                "accel": accel_tensors,
+            }
+        )
+    )
 
-    Mirrors the wire format of the /rlinf/* routes mounted by
-    `rlinf.hybrid_engines.sglang.common.http_routes`.
-    """
-    return {"payload_b64": base64.b64encode(pickle.dumps(obj)).decode()}
+
+def decode_control_frame(raw: bytes, *, allow_python_objects: bool = False) -> Any:
+    """Decode a binary ``RLF1`` control response."""
+    if not raw:
+        return None
+    decoded = _CONTROL_CODEC.decode(raw)
+    if isinstance(decoded, dict) and decoded.get(_SPLIT_ENVELOPE_KEY) is True:
+        if not allow_python_objects:
+            raise ValueError(
+                "Split Python-object control frames are not permitted on this route."
+            )
+        return _CONTROL_CODEC.reassemble_payload(
+            decoded["skel"],
+            decoded["cpu"],
+            decoded["accel"],
+            allow_pickle_leaf=True,
+        )
+    return decoded
 
 
 @contextmanager
@@ -220,24 +254,69 @@ class InferenceHTTPClient:
         body = {} if tags is None else {"tags": tags}
         return await self.async_post("/resume_memory_occupation", body)
 
-    async def async_run_task_method(self, obj: Any) -> Any:
-        """POST a pickled TaskMethodInput to ``/rlinf/run_task_method``.
+    async def _async_post_frame(
+        self,
+        path: str,
+        obj: Any,
+        *,
+        allow_python_objects: bool = False,
+        decode_frame: bool = False,
+        timeout_s: Optional[float] = None,
+    ) -> Any:
+        """POST an ``application/x-rlinf-frame`` binary control request."""
+        session = self._get_or_create_session()
+        url = f"{self.base_url}{path}"
+        headers = {"Content-Type": BinaryFrameCodec.CONTENT_TYPE}
+        if decode_frame:
+            headers["Accept"] = BinaryFrameCodec.CONTENT_TYPE
+        body = encode_control_frame(obj, allow_python_objects=allow_python_objects)
+        timeout = aiohttp.ClientTimeout(
+            total=timeout_s,
+            sock_connect=self.connect_timeout,
+            sock_read=timeout_s,
+        )
+        async with session.post(
+            url, data=body, headers=headers, timeout=timeout
+        ) as resp:
+            if resp.status >= 400:
+                text = await resp.text()
+                raise HTTPStatusError(
+                    f"POST {url} failed with HTTP {resp.status}: {text}",
+                    status=resp.status,
+                    body=text,
+                )
+            if decode_frame:
+                return decode_control_frame(
+                    await resp.read(), allow_python_objects=allow_python_objects
+                )
+            return await resp.json()
 
-        The result is unpickled from the response, so arbitrary Python
-        objects (e.g. a scheduler state dict) come back intact. Callers
-        must only target servers they trust. Control routes are served on
-        loopback control URLs behind PeerWhitelistMiddleware.
-        """
-        resp = await self.async_post("/rlinf/run_task_method", _b64_payload(obj))
-        return pickle.loads(base64.b64decode(resp["payload_b64"]))
+    async def async_run_task_method(self, obj: Any) -> Any:
+        """POST a binary ``TaskMethodInput`` frame to ``/rlinf/run_task_method``."""
+        return await self._async_post_frame(
+            "/rlinf/run_task_method",
+            obj,
+            allow_python_objects=True,
+            decode_frame=True,
+        )
 
     async def async_sync_hf_weight(self, obj: Any = None) -> dict:
-        """Trigger an actor-to-rollout weight sync round via HTTP."""
-        return await self.async_post("/rlinf/sync_hf_weight", _b64_payload(obj))
+        """Trigger an actor-to-rollout weight sync round via binary control frame."""
+        return await self._async_post_frame(
+            "/rlinf/sync_hf_weight",
+            obj,
+            allow_python_objects=False,
+            decode_frame=False,
+        )
 
     async def async_abort_generation(self, obj: Any = None) -> None:
-        """Abort all in-flight generations via HTTP."""
-        await self.async_post("/rlinf/abort_generation", _b64_payload(obj))
+        """Abort all in-flight generations via binary control frame."""
+        await self._async_post_frame(
+            "/rlinf/abort_generation",
+            obj,
+            allow_python_objects=False,
+            decode_frame=False,
+        )
 
     async def async_pause_generation(self, mode: str) -> dict:
         """Pause generation via sglang's native route (in_place / retract)."""

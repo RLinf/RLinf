@@ -3552,3 +3552,54 @@ def test_http_zero_torch_and_zero_ray_standalone_and_mixed_peers(tmp_path):
             assert "MIXED_CLIENT_OK" in cli_res.stdout
 
     asyncio.run(_serve_for_no_torch_client())
+
+
+@pytest.mark.parametrize("mode", ["connection", "ws-stream", "http-frame", "http-json"])
+def test_http_path_templates_and_response_status_across_all_transports(mode):
+    """Path templates ({sid}, {group_id}) and custom error statuses work across every transport."""
+    from aiohttp import web
+
+    from rlinf.scheduler import TransportError
+
+    async def _run():
+        srv = HTTPServer()
+
+        @srv.post("/sessions/{sid}/items/{item_id}")
+        async def handle_item(data, params):
+            if params["sid"] == "gone":
+                return web.json_response({"error": "group gone"}, status=410)
+            return {
+                "sid": params["sid"],
+                "item_id": params["item_id"],
+                "q": params.get("q"),
+                "val": data["val"],
+            }
+
+        @srv.get("/groups/{gid}/status")
+        def handle_status(params):
+            return {"gid": params["gid"], "flag": params.get("flag")}
+
+        async with srv:
+            async with HTTPClient(srv.url, transport=mode) as cli:
+                res = await cli.post(
+                    "/sessions/s-9/items/42",
+                    {"val": 123},
+                    params={"q": "fast"},
+                )
+                assert cli.transport == mode
+                assert res == {
+                    "sid": "s-9",
+                    "item_id": "42",
+                    "q": "fast",
+                    "val": 123,
+                }
+
+                status = await cli.get("/groups/7/status", params={"flag": "1"})
+                assert status == {"gid": "7", "flag": "1"}
+
+                with pytest.raises((RPCError, TransportError)) as exc_info:
+                    await cli.post("/sessions/gone/items/1", {"val": 0})
+                assert exc_info.value.status == 410
+                assert "group gone" in str(exc_info.value)
+
+    asyncio.run(_run())

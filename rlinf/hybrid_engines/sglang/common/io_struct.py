@@ -17,21 +17,26 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
+from rlinf.scheduler.transport.codec import BinaryFrameCodec
+
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
 
 
+@BinaryFrameCodec.register_wire_dataclass
 @dataclass
 class AbortGenerationInput:
     pass
 
 
+@BinaryFrameCodec.register_wire_dataclass
 @dataclass
 class AbortGenerationOutput:
     waiting_reqs: list[Req]
     running_reqs: list[Req]
 
 
+@BinaryFrameCodec.register_wire_dataclass
 @dataclass
 class TaskMethodInput:
     method_name: str
@@ -39,12 +44,14 @@ class TaskMethodInput:
     kwargs: dict[str, Any] = field(default_factory=dict)
 
 
+@BinaryFrameCodec.register_wire_dataclass
 @dataclass
 class TaskMethodOutput:
     method_name: str
     result: Optional[Any] = None
 
 
+@BinaryFrameCodec.register_wire_dataclass
 @dataclass
 class SyncHFWeightInput:
     # The rollout's current pause mode during async training, None when not
@@ -53,6 +60,7 @@ class SyncHFWeightInput:
     pause_mode: Optional[str] = None
 
 
+@BinaryFrameCodec.register_wire_dataclass
 @dataclass
 class SyncHFWeightOutput:
     pass

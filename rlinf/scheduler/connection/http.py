@@ -32,6 +32,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import socket
 import threading
 import time
@@ -483,6 +484,9 @@ class HTTPServer:
 
         self._host_id: str | None = None
         self._routes: dict[tuple[str, str], _AdaptedRouteHandler] = {}
+        self._pattern_routes: list[
+            tuple[str, re.Pattern[str], _AdaptedRouteHandler]
+        ] = []
         self._connections: dict[str, Any] = {}
         self._connection_tasks: dict[str, asyncio.Task[None]] = {}
         self._connection_cancel_events: dict[str, threading.Event] = {}
@@ -710,6 +714,59 @@ class HTTPServer:
             "ws_stream_path": self.WS_STREAM_PATH,
         }
 
+    @staticmethod
+    def _compile_path_pattern(path: str) -> re.Pattern[str]:
+        """Compile a ``{param}`` route template into an anchored regex."""
+        parts: list[str] = []
+        pos = 0
+        for match in re.finditer(r"\{([^{}:/]+)\}", path):
+            parts.append(re.escape(path[pos : match.start()]))
+            parts.append(f"(?P<{match.group(1)}>[^/]+)")
+            pos = match.end()
+        parts.append(re.escape(path[pos:]))
+        return re.compile("^" + "".join(parts) + "$")
+
+    def _resolve_route(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, str],
+    ) -> tuple[_AdaptedRouteHandler | None, dict[str, str]]:
+        handler = self._routes.get((method, path))
+        if handler is not None:
+            return handler, params
+        for route_method, pattern, route_handler in self._pattern_routes:
+            if route_method == method:
+                matched = pattern.match(path)
+                if matched is not None:
+                    return route_handler, {**params, **matched.groupdict()}
+        return None, params
+
+    @staticmethod
+    def _response_to_rpc_envelope(result: Any) -> dict[str, Any]:
+        """Convert a route handler return value into a ``ws-stream`` / ``connection`` envelope."""
+        if isinstance(result, web.Response):
+            raw = (
+                bytes(result.body)
+                if isinstance(result.body, (bytes, bytearray, memoryview))
+                else b""
+            )
+            if result.status >= 400:
+                text = raw.decode("utf-8", errors="replace") if raw else result.reason
+                err_msg = text
+                if raw and (result.content_type or "").lower() == "application/json":
+                    try:
+                        parsed = json.loads(text)
+                        if isinstance(parsed, dict) and "error" in parsed:
+                            err_msg = str(parsed["error"])
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+                return {"__err__": err_msg, "__status__": int(result.status)}
+            if raw and (result.content_type or "").lower() == "application/json":
+                return {"__ok__": json.loads(raw.decode("utf-8"))}
+            return {"__ok__": raw}
+        return {"__ok__": result}
+
     def _extract_envelope_request(
         self, envelope: dict[str, Any]
     ) -> tuple[str, str, Any, dict[str, str]]:
@@ -924,7 +981,9 @@ class HTTPServer:
                         method, path, payload, params = self._extract_envelope_request(
                             envelope
                         )
-                        handler = self._routes.get((method, path))
+                        handler, route_params = self._resolve_route(
+                            method, path, params
+                        )
                         if handler is None:
                             await stream.send(
                                 {
@@ -934,7 +993,7 @@ class HTTPServer:
                             )
                             continue
                         try:
-                            result = await handler(payload, params)
+                            result = await handler(payload, route_params)
                         except RPCError as exc:
                             await stream.send(
                                 {"__err__": exc.message, "__status__": exc.status}
@@ -949,7 +1008,7 @@ class HTTPServer:
                         except Exception as exc:
                             await stream.send({"__err__": str(exc)})
                         else:
-                            await stream.send({"__ok__": result})
+                            await stream.send(self._response_to_rpc_envelope(result))
                     except (
                         ConnectionResetError,
                         aiohttp.ClientConnectionResetError,
@@ -1110,7 +1169,7 @@ class HTTPServer:
                 if not isinstance(req, dict) or req.get("__close__"):
                     break
                 method, path, payload, params = self._extract_envelope_request(req)
-                handler = self._routes.get((method, path))
+                handler, route_params = self._resolve_route(method, path, params)
                 if handler is None:
                     await asyncio.to_thread(
                         conn.send,
@@ -1121,7 +1180,7 @@ class HTTPServer:
                     )
                     continue
                 try:
-                    result = await handler(payload, params)
+                    result = await handler(payload, route_params)
                 except RPCError as exc:
                     await asyncio.to_thread(
                         conn.send, {"__err__": exc.message, "__status__": exc.status}
@@ -1137,7 +1196,9 @@ class HTTPServer:
                 except Exception as exc:
                     await asyncio.to_thread(conn.send, {"__err__": str(exc)})
                 else:
-                    await asyncio.to_thread(conn.send, {"__ok__": result})
+                    await asyncio.to_thread(
+                        conn.send, self._response_to_rpc_envelope(result)
+                    )
         except asyncio.CancelledError:
             cancelled.set()
             peer_dead = True
@@ -1190,7 +1251,12 @@ class HTTPServer:
         """Register a unified route served over Connection, WS, RLF1 HTTP, and JSON."""
         verb = method.upper()
         adapted = self._adapt_route_handler(verb, handler)
-        self._routes[(verb, path)] = adapted
+        if "{" in path:
+            self._pattern_routes.append(
+                (verb, self._compile_path_pattern(path), adapted)
+            )
+        else:
+            self._routes[(verb, path)] = adapted
 
         async def _http_handler(request: web.Request) -> web.StreamResponse:
             content_type = (request.content_type or "").lower()
@@ -1216,7 +1282,8 @@ class HTTPServer:
                 return web.json_response({"error": str(exc)}, status=400)
 
             try:
-                result = await adapted(payload, dict(request.query))
+                route_params = {**dict(request.query), **dict(request.match_info)}
+                result = await adapted(payload, route_params)
             except RPCError as exc:
                 return web.json_response(
                     {"error": exc.message},

@@ -1120,7 +1120,7 @@ class TestHttpSessionProxyRetry:
             self._error = error
             self._response = response
 
-        async def async_post(self, path, body, timeout_s=None):
+        async def post(self, path, body=None, *, timeout_s=None):
             self.calls += 1
             if self.calls <= self._failures:
                 raise self._error
@@ -2592,16 +2592,11 @@ class TestStartupFailure:
                 exited = asyncio.Event()
                 if mode == "http":
 
-                    class _FakeHttpServer:
-                        should_exit = False
-
-                    fake_http = _FakeHttpServer()
-                    srv._http_server = fake_http
-
                     async def _fake_http_loop():
-                        while not fake_http.should_exit:
-                            await asyncio.sleep(0.01)
-                        exited.set()
+                        try:
+                            await asyncio.Event().wait()
+                        finally:
+                            exited.set()
 
                     srv._http_server_task = asyncio.create_task(_fake_http_loop())
                 else:
@@ -2625,14 +2620,26 @@ class TestStartupFailure:
             asyncio.run(scenario())
 
     def test_http_startup_failure_clears_http_server_task(self):
-        """If HTTP readiness fails in _start_http_server(), the failed task is
-        cleaned up so stop() does not re-raise and serve() is not wedged."""
+        """If HTTP startup fails in _start_http_server(), state is cleaned up
+        so stop() does not re-raise and serve() is not wedged."""
+        closed = False
+
+        class _BoomHttpServer:
+            port = 0
+
+            async def start(self):
+                raise OSError("address already in use")
+
+            async def close(self):
+                nonlocal closed
+                closed = True
+
         server = SessionServerWorker.__new__(SessionServerWorker)
         server._server_index = 0
         server.task_type = "agentic"
         server._host = "127.0.0.1"
         server._port = 1
-        server._http_server = SimpleNamespace(started=False)
+        server._http_server = _BoomHttpServer()
         server._http_server_task = None
         server._channel_server_task = None
         server._stopping = False
@@ -2640,16 +2647,13 @@ class TestStartupFailure:
         server._serve_error = None
         server._fatal_error = None
 
-        async def _boom_serve():
-            raise SystemExit(1)
-
-        server._http_server.serve = _boom_serve
-
         async def scenario():
-            with pytest.raises(RuntimeError, match="stopped serving before accepting"):
+            with pytest.raises(RuntimeError, match="failed to start"):
                 await server._start_http_server()
+            assert server._http_server is None
             assert server._http_server_task is None
             assert isinstance(server._serve_error, RuntimeError)
+            assert closed is True
 
         asyncio.run(scenario())
 
@@ -3294,6 +3298,7 @@ from rlinf.workers.rollout.session_server import (
     SessionServerGroup,
     SessionServerWorker,
 )
+from rlinf.workers.rollout.session_server.http_server import build_http_server
 from rlinf.workers.rollout.session_server.payload import (
     PayloadWriter,
     estimate_payload_bytes,
@@ -3302,6 +3307,7 @@ from rlinf.workers.rollout.session_server.payload import (
 assert SessionServerWorker.create_group.__name__ == "create_group"
 assert AgenticEntry.__name__ == "AgenticEntry"
 assert SessionDiscardedError("x").reason == "x"
+assert build_http_server.__name__ == "build_http_server"
 """
     proc = subprocess.run(
         [sys.executable, "-c", code],
@@ -5196,6 +5202,95 @@ def test_http_server_has_no_embodied_pickle_routes_and_embodied_rejects_http():
         asyncio.run(worker.serve())
 
 
+def test_session_http_server_and_proxy_auto_upgrade_and_410():
+    """SessionServer HTTPServer serves plain JSON and auto-upgrades HttpSessionProxy."""
+    from rlinf.workers.rollout.session_server.agentic_entry import AgenticHttpResponse
+    from rlinf.workers.rollout.session_server.http_server import build_http_server
+    from rlinf.workers.rollout.session_server.proxy import SessionDiscardedError
+
+    class _StubEntry:
+        def __init__(self):
+            self.calls: list[tuple[str, Any]] = []
+
+        async def create_session(self, body):
+            self.calls.append(("create", body))
+            return AgenticHttpResponse(200, {"session_id": "sess-42"})
+
+        async def generate(self, sid, body):
+            self.calls.append(("generate", (sid, body)))
+            if sid == "gone":
+                return AgenticHttpResponse(410, {"error": "group discarded"})
+            return AgenticHttpResponse(
+                200, {"output_ids": [10, 11], "logprobs": [-0.1, -0.2]}
+            )
+
+        async def chat_completions(self, sid, body):
+            return AgenticHttpResponse(200, {"id": f"chat-{sid}", "choices": []})
+
+        async def close_session(self, sid, body):
+            self.calls.append(("close", (sid, body)))
+            return AgenticHttpResponse(200, {"status": "closed"})
+
+        async def reward(self, sid, body):
+            self.calls.append(("reward", (sid, body)))
+            return AgenticHttpResponse(200, {"group_complete": True})
+
+        async def abort(self, group_id, body):
+            self.calls.append(("abort", (group_id, body)))
+            return AgenticHttpResponse(200, {"status": "aborted"})
+
+    async def _run():
+        entry = _StubEntry()
+        server = build_http_server(
+            entry,
+            server_index=3,
+            host="127.0.0.1",
+            port=0,
+            keep_alive_s=60,
+        )
+        await server.start()
+        proxy = HttpSessionProxy(
+            [
+                SessionEndpointSpec(
+                    rank=0,
+                    node_rank=0,
+                    transport="http",
+                    http_url=server.url,
+                )
+            ]
+        )
+        try:
+            # Plain external HTTP JSON works on the same server.
+            async with aiohttp.ClientSession() as raw_client:
+                async with raw_client.get(f"{server.url}/health") as resp:
+                    assert resp.status == 200
+                    health = await resp.json()
+                    assert health == {"status": "healthy", "server_index": 3}
+
+            # HttpSessionProxy auto-upgrades to Connection across templated paths.
+            sid = await proxy.create_session(
+                group_id=7, traj_index=0, group_size=2, task_name="demo"
+            )
+            assert sid == "sess-42"
+            assert proxy._clients[0].transport == "connection"
+
+            gen = await proxy.generate(group_id=7, session_id=sid, input_ids=[1, 2, 3])
+            assert gen["output_ids"] == [10, 11]
+
+            with pytest.raises(SessionDiscardedError, match="group discarded"):
+                await proxy.generate(group_id=7, session_id="gone", input_ids=[1])
+
+            await proxy.close(group_id=7, session_id=sid, kept_lens={0: 2})
+            assert await proxy.reward(group_id=7, session_id=sid, reward=1.0) is True
+            await proxy.abort(group_id=7, reason="timeout")
+            assert ("abort", (7, {"reason": "timeout"})) in entry.calls
+        finally:
+            await proxy.aclose()
+            await server.close()
+
+    asyncio.run(_run())
+
+
 def test_channel_session_proxy_bounded_keys_stale_reply_and_resp_put_failure():
     from rlinf.workers.rollout.session_server.proxy import (
         EmbodiedInferRequest,
@@ -5351,6 +5446,7 @@ def test_channel_session_proxy_bounded_keys_stale_reply_and_resp_put_failure():
         worker._stopping = False
         worker._fatal_error = None
         worker._http_server = None
+        worker._http_server_task = None
         worker._channel_server_task = None
         worker._resp_channel = failing_resp
         worker._embodied_entry = SimpleNamespace(
@@ -5721,10 +5817,16 @@ def test_launch_sglang_session_server_agentic_enables_router_by_default(monkeypa
             await worker.serve(actor_channel=_MemoryChannel())
         assert worker._payload_writer is None
 
-        fake_http = SimpleNamespace(should_exit=False)
-        worker._http_server = fake_http
+        closed_http = False
+
+        class _StubHttpServer:
+            async def close(self):
+                nonlocal closed_http
+                closed_http = True
+
+        worker._http_server = _StubHttpServer()
         await worker.stop()
-        assert fake_http.should_exit is True
+        assert closed_http is True
         assert worker._http_server is None
 
         # Retryable 503 releases the response context before sleeping.
