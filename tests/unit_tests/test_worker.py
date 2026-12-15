@@ -39,6 +39,7 @@ import ray
 import torch
 from omegaconf import OmegaConf
 
+import rlinf.scheduler.hardware.accelerators.iluvatar_gpu as iluvatar_module
 import rlinf.scheduler.hardware.accelerators.intel_gpu as intel_module
 import rlinf.scheduler.hardware.accelerators.nvidia_gpu as nv_module
 from rlinf.scheduler import (
@@ -53,6 +54,7 @@ from rlinf.scheduler import (
 from rlinf.scheduler.cluster.utils import DistributedRayLogCollector
 from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
 from rlinf.scheduler.hardware import AcceleratorUtil
+from rlinf.scheduler.hardware.accelerators.iluvatar_gpu import IluvatarGPUManager
 from rlinf.scheduler.hardware.accelerators.intel_gpu import IntelGPUManager
 from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NvidiaGPUManager
 from rlinf.scheduler.manager.coll_manager import CollectiveManager
@@ -381,15 +383,16 @@ class TestWorkerGroup:
     def test_worker_group_pickle_excludes_runtime_locks(self):
         worker_group = DistributedTestWorker.create_group()
         worker_group._inflight_results["call"] = mock.Mock()
-        worker_group._recovering_ranks.add(1)
+        worker_group._active_recovery_ranks.add(1)
         worker_group._pending_recovery_ranks.add(2)
 
         restored = pickle.loads(pickle.dumps(worker_group))
 
         assert restored.worker_cls_name == worker_group.worker_cls_name
         assert restored.worker_group_name == worker_group.worker_group_name
+        assert restored._is_owner is False
         assert restored._inflight_results == {}
-        assert restored._recovering_ranks == set()
+        assert restored._active_recovery_ranks == set()
         assert restored._pending_recovery_ranks == set()
 
     def test_shutdown_worker_waits_for_actor_death(self):
@@ -397,12 +400,15 @@ class TestWorkerGroup:
         worker_group._worker_group_name = "shutdown_wait_group"
         worker = mock.Mock()
         worker._shutdown.remote.return_value = "shutdown-ok"
-        worker_info = types.SimpleNamespace(rank=1, worker=worker)
+        worker_info = WorkerGroup.WorkerRank(
+            rank=1, worker=worker, unique_id="test_uid", generation=1
+        )
 
         mock_wm = mock.Mock()
         mock_wm.get_worker_info.return_value = types.SimpleNamespace(
-            unique_id="test_uid"
+            unique_id="test_uid", alive=False
         )
+        mock_wm.unregister_worker.return_value = ("req-shutdown-1", 2)
 
         with (
             mock.patch("ray.get", return_value=None),
@@ -410,7 +416,7 @@ class TestWorkerGroup:
             mock.patch.object(
                 Worker, "check_worker_alive", side_effect=[True, True, False]
             ) as alive_mock,
-            mock.patch.object(WorkerGroup, "_unregister_worker") as unregister_mock,
+            mock.patch.object(Worker, "wait_for_cmd_responses") as wait_cmd_mock,
             mock.patch("time.sleep", return_value=None),
             mock.patch(
                 "rlinf.scheduler.manager.WorkerManager.get_proxy",
@@ -421,19 +427,29 @@ class TestWorkerGroup:
 
         kill_mock.assert_called_once_with(worker)
         alive_mock.assert_called_with("shutdown_wait_group:1")
-        unregister_mock.assert_called_once_with(1, unique_id="test_uid")
+        mock_wm.unregister_worker.assert_called_once_with(
+            WorkerAddress("shutdown_wait_group", 1),
+            unique_id="test_uid",
+            generation=1,
+            return_notify_request=True,
+            clear_auto_recovery=True,
+        )
+        wait_cmd_mock.assert_called_once_with("req-shutdown-1", 2, timeout_s=5.0)
 
     def test_shutdown_worker_kills_actor_when_shutdown_rpc_times_out(self):
         worker_group = object.__new__(WorkerGroup)
         worker_group._worker_group_name = "shutdown_timeout_group"
         worker = mock.Mock()
         worker._shutdown.remote.return_value = "shutdown-hanging"
-        worker_info = types.SimpleNamespace(rank=0, worker=worker)
+        worker_info = WorkerGroup.WorkerRank(
+            rank=0, worker=worker, unique_id="timeout_uid", generation=2
+        )
 
         mock_wm = mock.Mock()
         mock_wm.get_worker_info.return_value = types.SimpleNamespace(
-            unique_id="timeout_uid"
+            unique_id="timeout_uid", alive=False
         )
+        mock_wm.unregister_worker.return_value = None
 
         with (
             mock.patch(
@@ -441,7 +457,6 @@ class TestWorkerGroup:
             ) as get_mock,
             mock.patch("ray.kill") as kill_mock,
             mock.patch.object(Worker, "check_worker_alive", return_value=False),
-            mock.patch.object(WorkerGroup, "_unregister_worker") as unregister_mock,
             mock.patch(
                 "rlinf.scheduler.manager.WorkerManager.get_proxy",
                 return_value=mock_wm,
@@ -453,7 +468,15 @@ class TestWorkerGroup:
             "shutdown-hanging", timeout=WorkerGroup.SHUTDOWN_RPC_TIMEOUT_S
         )
         kill_mock.assert_called_once_with(worker)
-        unregister_mock.assert_called_once_with(0, unique_id="timeout_uid")
+        # Pre-kill unregister returned None, so post-kill safety unregister also runs.
+        assert mock_wm.unregister_worker.call_count == 2
+        mock_wm.unregister_worker.assert_called_with(
+            WorkerAddress("shutdown_timeout_group", 0),
+            unique_id="timeout_uid",
+            generation=2,
+            return_notify_request=True,
+            clear_auto_recovery=True,
+        )
 
     def test_worker_group_communication_after_scale_transitions(self, cluster: Cluster):
         """Verify point-to-point communication survives scale transitions."""
@@ -873,6 +896,9 @@ class TestCallWorkerFunc:
         worker._group_name = "caller_group"
         worker._worker_manager = mock.Mock()
         worker._worker_manager.get_group_ranks.side_effect = [[], [], [1]]
+        worker._worker_manager.get_worker_info.return_value = types.SimpleNamespace(
+            unique_id="target_uid", generation=1, alive=True
+        )
 
         with mock.patch.object(
             Worker,
@@ -939,6 +965,7 @@ class TestCollectiveRaceGuards:
         group = mock.Mock()
         group._worker_addresses = [dead_worker_address]
         group._group_info = None  # No group_info so guard is bypassed
+        group.get_child_sub_groups.return_value = []
         worker._collective = mock.Mock()
         worker._collective._name_group_map = {"cg-peer": group}
 
@@ -1073,13 +1100,7 @@ class TestCollectiveRaceGuards:
         from rlinf.scheduler.hardware import AcceleratorType
         from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
 
-        wm = object.__new__(WorkerManager)
-        wm._root_workers = []
-        wm._concerned_worker_map = {}
-        wm._pending_death_notifications = {}
-        wm._worker_lifecycle_locks = {}
-        wm._known_dead_workers = set()
-        wm._liveness_lock = threading.RLock()
+        wm = WorkerManager(start_liveness_thread=False)
 
         def _make_info(addr: WorkerAddress, actor_name: str, uid: str) -> WorkerInfo:
             return WorkerInfo(
@@ -1114,12 +1135,21 @@ class TestCollectiveRaceGuards:
 
         dispatched: list[dict] = []
 
-        def fake_dispatch(function_name, worker_addresses, kwargs, no_return=False):
+        def fake_dispatch(
+            function_name,
+            worker_addresses,
+            kwargs,
+            no_return=False,
+            target_unique_ids=None,
+            target_generations=None,
+        ):
             dispatched.append(
                 {
                     "function_name": function_name,
                     "worker_addresses": worker_addresses,
                     "kwargs": kwargs,
+                    "target_unique_ids": target_unique_ids,
+                    "target_generations": target_generations,
                 }
             )
 
@@ -1141,7 +1171,79 @@ class TestCollectiveRaceGuards:
         assert dispatched[0]["kwargs"] == {
             "dead_worker_address": child_addr,
             "dead_unique_id": "c-uid",
+            "dead_generation": 1,
         }
+        assert dispatched[0]["target_unique_ids"] == {watcher_addr: "a-uid"}
+        assert dispatched[0]["target_generations"] == {watcher_addr: 1}
+
+    def test_unregister_worker_twice_without_identity_notifies_once(self):
+        """Calling unregister_worker twice without unique_id/generation notifies watchers once."""
+        from rlinf.scheduler.hardware import AcceleratorType
+        from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
+
+        wm = WorkerManager(start_liveness_thread=False)
+
+        def _make_info(addr: WorkerAddress, actor_name: str, uid: str) -> WorkerInfo:
+            return WorkerInfo(
+                address=addr,
+                actor_name=actor_name,
+                rank=addr.rank,
+                group_world_size=1,
+                cluster_node_rank=0,
+                accelerator_type=AcceleratorType.NO_ACCEL,
+                accelerator_model="",
+                accelerator_rank=-1,
+                node_ip="127.0.0.1",
+                node_port=10000,
+                available_accelerators=[],
+                hardware_infos=[],
+                unique_id=uid,
+                alive=True,
+            )
+
+        target_addr = WorkerAddress("RolloutGroup", 0)
+        watcher_addr = WorkerAddress("ActorGroup", 0)
+        wm.register_worker(
+            target_addr, _make_info(target_addr, "RolloutGroup:0", "r-uid")
+        )
+        wm.register_worker(
+            watcher_addr, _make_info(watcher_addr, "ActorGroup:0", "a-uid")
+        )
+        wm.register_concerned_workers(watcher_addr, [target_addr])
+
+        dispatched: list[dict] = []
+
+        def fake_dispatch(
+            function_name,
+            worker_addresses,
+            kwargs,
+            no_return=False,
+            target_unique_ids=None,
+            target_generations=None,
+        ):
+            dispatched.append(
+                {
+                    "function_name": function_name,
+                    "worker_addresses": worker_addresses,
+                    "kwargs": kwargs,
+                }
+            )
+
+        with (
+            mock.patch.object(wm, "_is_worker_actor_alive", return_value=True),
+            mock.patch.object(Worker, "dispatch_worker_cmd", side_effect=fake_dispatch),
+            mock.patch(
+                "rlinf.scheduler.manager.command_manager.CommandManager.get_proxy",
+                return_value=mock.MagicMock(),
+            ),
+        ):
+            wm.unregister_worker(target_addr)
+            wm.unregister_worker(target_addr)
+
+        assert not wm.get_worker_info(target_addr).alive
+        assert len(dispatched) == 1
+        assert dispatched[0]["function_name"] == "on_concerned_worker_death"
+        assert dispatched[0]["worker_addresses"] == [watcher_addr]
 
     def test_worker_address_normalizes_sequence_ranks(self):
         """Tuple and list rank paths compare equal and share map lookups."""
@@ -1163,6 +1265,8 @@ class TestCollectiveRaceGuards:
     def test_run_collective_op_with_retry_waits_for_comm_lock(self):
         worker = object.__new__(Worker)
         worker._comm_lock = threading.RLock()
+        worker._worker_manager = None
+        worker._worker_address = WorkerAddress("self_group", 0)
         worker._collective = mock.Mock()
         worker._collective._get_group_name.return_value = "cg-peer"
         worker.log_warning = mock.Mock()
@@ -1929,6 +2033,413 @@ class TestIntelGPUManager:
         assert IntelGPUManager.get_worker_local_env_var([]) == expected
 
 
+class TestIluvatarGPUManager:
+    """CPU unit tests for CoreX detection and the float64 policy."""
+
+    @pytest.fixture(autouse=True)
+    def _hide_corex(self, monkeypatch):
+        real_isdir = os.path.isdir
+        monkeypatch.setattr(
+            os.path,
+            "isdir",
+            lambda path: False if path == "/usr/local/corex" else real_isdir(path),
+        )
+        monkeypatch.delenv("COREX_PATH", raising=False)
+        monkeypatch.delenv("IXSMI_PATH", raising=False)
+        monkeypatch.delenv("ACCELERATOR_MODEL", raising=False)
+        self._real_ixsmi_path = IluvatarGPUManager._ixsmi_path.__func__
+        monkeypatch.setattr(
+            IluvatarGPUManager,
+            "_ixsmi_path",
+            classmethod(lambda cls: None),
+        )
+        IluvatarGPUManager._gpu_list_output = IluvatarGPUManager._GPU_LIST_UNSET
+        import torch
+
+        for owner, name in (
+            (torch.Tensor, "to"),
+            (torch.Tensor, "double"),
+            (torch.Tensor, "cuda"),
+            (torch.Tensor, "sum"),
+            (torch.Tensor, "mean"),
+            (torch.Tensor, "var"),
+            (torch, "sum"),
+            (torch, "mean"),
+            (torch, "var"),
+            (torch, "tensor"),
+            (torch, "as_tensor"),
+            (torch, "linspace"),
+            (torch, "zeros"),
+            (torch, "ones"),
+            (torch, "empty"),
+            (torch, "full"),
+        ):
+            monkeypatch.setattr(owner, name, getattr(owner, name))
+        yield
+        IluvatarGPUManager._float64_patch_installed = False
+        IluvatarGPUManager._gpu_list_output = IluvatarGPUManager._GPU_LIST_UNSET
+
+    def test_detection_ignores_nvidia_host(self, monkeypatch):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+
+        assert IluvatarGPUManager._is_iluvatar_node() is False
+        assert IluvatarGPUManager.get_num_devices() == 0
+
+    def test_detection_accepts_corex_install_or_ixsmi(self, monkeypatch):
+        monkeypatch.setenv("COREX_PATH", "/opt/corex")
+        assert IluvatarGPUManager._is_iluvatar_node() is True
+
+        monkeypatch.delenv("COREX_PATH")
+        monkeypatch.setattr(
+            IluvatarGPUManager, "_ixsmi_path", classmethod(lambda cls: "/usr/bin/ixsmi")
+        )
+        assert IluvatarGPUManager._is_iluvatar_node() is True
+
+    def test_ixsmi_path_honors_corex_path(self, monkeypatch, tmp_path):
+        binary = tmp_path / "corex" / "bin" / "ixsmi"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\nexit 0\n")
+        binary.chmod(0o755)
+        monkeypatch.setenv("COREX_PATH", str(tmp_path / "corex"))
+        monkeypatch.setattr(iluvatar_module.shutil, "which", lambda _name: None)
+        monkeypatch.setattr(
+            IluvatarGPUManager, "_ixsmi_path", classmethod(self._real_ixsmi_path)
+        )
+
+        assert IluvatarGPUManager._ixsmi_path() == str(binary)
+
+    def test_ixsmi_listing(self, monkeypatch):
+        calls = {"n": 0}
+
+        def listing(cls, args):
+            del args
+            calls["n"] += 1
+            return "GPU 0: BI-V150 (UUID: a)\nGPU 1: BI-V150 (UUID: b)\n"
+
+        monkeypatch.setenv("COREX_PATH", "/opt/corex")
+        monkeypatch.setattr(IluvatarGPUManager, "_run_ixsmi", classmethod(listing))
+        assert IluvatarGPUManager.get_num_devices() == 2
+        assert IluvatarGPUManager.get_accelerator_model() == "BI-V150"
+        assert calls["n"] == 1
+
+    def test_accelerator_env_var(self, monkeypatch):
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        assert IluvatarGPUManager.get_accelerator_env_var(["0", "1"]) == {
+            "CUDA_VISIBLE_DEVICES": "0,1",
+            "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
+        }
+        assert IluvatarGPUManager.get_visible_devices() == []
+
+    def test_accelerator_util_dispatches_iluvatar_env(self):
+        env_vars = AcceleratorUtil.get_accelerator_env_var(
+            AcceleratorType.ILUVATAR_GPU, ["0"]
+        )
+
+        assert env_vars["CUDA_VISIBLE_DEVICES"] == "0"
+
+    def test_float64_downcast_follows_model_name(self):
+        for model in ("BI-V150", "BI-V150S", "MR-V100", "MR-V50"):
+            IluvatarGPUManager._gpu_list_output = f"GPU 0: {model} (UUID: a)\n"
+            assert IluvatarGPUManager.casts_float64_to_float32() is True
+        for model in ("BI-V200", "TG-V300"):
+            IluvatarGPUManager._gpu_list_output = f"GPU 0: {model} (UUID: a)\n"
+            assert IluvatarGPUManager.casts_float64_to_float32() is False
+        IluvatarGPUManager._gpu_list_output = None
+        assert IluvatarGPUManager.casts_float64_to_float32() is False
+
+    def test_model_name_without_uuid_suffix(self):
+        IluvatarGPUManager._gpu_list_output = "GPU 0: BI-V150\n"
+        assert IluvatarGPUManager.get_accelerator_model() == "BI-V150"
+        assert IluvatarGPUManager.casts_float64_to_float32() is True
+
+    def test_failed_ixsmi_listing_is_cached(self, monkeypatch):
+        calls = {"n": 0}
+
+        def fail(cls, args):
+            del cls, args
+            calls["n"] += 1
+            return None
+
+        monkeypatch.setenv("COREX_PATH", "/opt/corex")
+        monkeypatch.setattr(IluvatarGPUManager, "_run_ixsmi", classmethod(fail))
+        assert IluvatarGPUManager.get_accelerator_model() == "UNKNOWN"
+        assert IluvatarGPUManager.get_num_devices() == 0
+        assert IluvatarGPUManager.get_accelerator_model() == "UNKNOWN"
+        assert calls["n"] == 1
+
+    def test_worker_env_model_skips_ixsmi(self, monkeypatch):
+        def fail(cls, args):
+            del cls, args
+            raise AssertionError("ixsmi should not run when ACCELERATOR_MODEL is set")
+
+        monkeypatch.setattr(IluvatarGPUManager, "_run_ixsmi", classmethod(fail))
+        monkeypatch.setenv("ACCELERATOR_MODEL", "ILUVATAR_GPU:BI-V150")
+        assert IluvatarGPUManager.get_accelerator_model() == "BI-V150"
+        assert IluvatarGPUManager.casts_float64_to_float32() is True
+
+        monkeypatch.setenv("ACCELERATOR_MODEL", "ILUVATAR_GPU:MR-V100:extra")
+        assert IluvatarGPUManager.get_accelerator_model() == "MR-V100extra"
+        monkeypatch.setenv("ACCELERATOR_MODEL", "NV_GPU:A100")
+        IluvatarGPUManager._gpu_list_output = "GPU 0: BI-V150 (UUID: a)\n"
+        assert IluvatarGPUManager.get_accelerator_model() == "BI-V150"
+
+    def test_setup_worker_torch_downcasts_float64_onto_accelerator(self):
+        import torch
+
+        IluvatarGPUManager._gpu_list_output = "GPU 0: BI-V150 (UUID: a)\n"
+        IluvatarGPUManager.setup_worker_torch()
+        tensor = torch.zeros(2, dtype=torch.float64)
+        assert tensor.double().dtype == torch.float64
+        assert tensor.to(dtype=torch.float64).dtype == torch.float64
+        assert tensor.to("cpu").dtype == torch.float64
+        assert tensor.sum().dtype == torch.float64
+        assert tensor.mean().dtype == torch.float64
+        assert tensor.var().dtype == torch.float64
+        assert torch.sum(tensor).dtype == torch.float64
+        assert torch.tensor([1.0, 3.0], dtype=torch.float64).dtype == torch.float64
+        assert torch.linspace(0, 1, 4, dtype=torch.float64).dtype == torch.float64
+
+        meta = torch.zeros(2, dtype=torch.float64, device="meta")
+        assert meta.to(dtype=torch.float64).dtype == torch.float64
+        assert meta.sum().dtype == torch.float64
+
+        cuda_copy = iluvatar_module._rewrite_float64_to(tensor, ("cuda:0",), {})
+        assert cuda_copy[1]["device"] == "cuda:0"
+        assert cuda_copy[1]["dtype"] == torch.float32
+        cuda_fp32_copy = iluvatar_module._rewrite_float64_to(
+            tensor, ("cuda:0",), {"dtype": torch.float32}
+        )
+        assert cuda_fp32_copy[1]["device"] == "cuda:0"
+        assert cuda_fp32_copy[1]["dtype"] == torch.float32
+        assert (
+            iluvatar_module._rewrite_float64_to(
+                tensor, ("cuda:0",), {"dtype": torch.int64}
+            )
+            is None
+        )
+        assert iluvatar_module._rewrite_float64_to(tensor, ("cpu",), {}) is None
+        assert iluvatar_module._rewrite_float64_to(meta, (torch.float64,), {}) is None
+        indexed = iluvatar_module._rewrite_float64_to(
+            tensor, (0, torch.float64), {"non_blocking": True}
+        )
+        assert indexed[1]["device"] == 0
+        assert indexed[1]["dtype"] == torch.float32
+        assert indexed[1]["non_blocking"] is True
+        module_move = iluvatar_module._rewrite_float64_to(
+            tensor, (torch.device("cuda"), None, False), {}
+        )
+        assert module_move[1]["device"] == torch.device("cuda")
+        assert module_move[1]["dtype"] == torch.float32
+        assert module_move[1]["non_blocking"] is False
+        assert "copy" not in module_move[1]
+        factory = iluvatar_module._rewrite_factory_kwargs(
+            {"dtype": torch.float64, "device": "cuda:0"}
+        )
+        assert factory["dtype"] == torch.float32
+        assert (
+            iluvatar_module._rewrite_factory_kwargs(
+                {"dtype": torch.float64, "device": "cpu"}
+            )
+            is None
+        )
+        assert (
+            iluvatar_module._rewrite_factory_kwargs(
+                {"dtype": torch.float64, "device": "meta"}
+            )
+            is None
+        )
+        assert (
+            iluvatar_module._rewrite_factory_kwargs(
+                {"dtype": torch.float64, "device": False}
+            )
+            is None
+        )
+        indexed_alloc = iluvatar_module._rewrite_factory_kwargs(
+            {"dtype": torch.float64, "device": 0}
+        )
+        assert indexed_alloc["dtype"] == torch.float32
+        assert iluvatar_module._rewrite_float64_to(tensor, (False,), {}) is None
+        assert (
+            iluvatar_module._rewrite_float64_to(
+                tensor, (torch.device("cuda"), False), {}
+            )
+            is None
+        )
+        # torch_musa patches Tensor.to with isinstance(args[0], int), which
+        # treats bool as a device index and rejects tensor.to(False).
+        if not hasattr(torch, "musa"):
+            assert tensor.to(False).dtype == torch.bool
+
+        import numpy as np
+
+        numpy_cuda = iluvatar_module._rewrite_tensor_factory(
+            (np.array([1.0]),), {"device": "cuda"}
+        )
+        assert numpy_cuda["dtype"] == torch.float32
+        assert (
+            iluvatar_module._rewrite_tensor_factory(
+                (np.array([1.0]),), {"device": "cpu"}
+            )
+            is None
+        )
+        assert (
+            iluvatar_module._rewrite_tensor_factory(([1.0],), {"device": "cuda"})
+            is None
+        )
+        keyword_data = iluvatar_module._rewrite_tensor_factory(
+            (), {"data": np.array([1.0]), "device": "cuda"}
+        )
+        assert keyword_data["dtype"] == torch.float32
+        with mock.patch.object(torch, "get_default_dtype", return_value=torch.float64):
+            assert (
+                iluvatar_module._rewrite_tensor_factory(([1, 2],), {"device": "cuda"})
+                is None
+            )
+            assert (
+                iluvatar_module._rewrite_tensor_factory(
+                    ([True, False],), {"device": "cuda"}
+                )
+                is None
+            )
+            assert (
+                iluvatar_module._rewrite_full_factory(((2,), 1), {"device": "cuda"})
+                is None
+            )
+            float_fill = iluvatar_module._rewrite_full_factory(
+                ((2,), 1.0), {"device": "cuda"}
+            )
+            assert float_fill["dtype"] == torch.float32
+            python_float = iluvatar_module._rewrite_tensor_factory(
+                ([1.0],), {"device": "cuda"}
+            )
+            assert python_float["dtype"] == torch.float32
+        cpu_fp64 = torch.zeros(2, dtype=torch.float64)
+        copied = iluvatar_module._rewrite_tensor_factory(
+            (cpu_fp64,), {"device": "cuda:1"}
+        )
+        assert copied["dtype"] == torch.float32
+        buffer = torch.empty(4, dtype=torch.float64)
+        assert (
+            iluvatar_module._rewrite_factory_kwargs(
+                {
+                    "dtype": torch.float64,
+                    "device": "cuda",
+                    "out": buffer,
+                }
+            )
+            is None
+        )
+        float32_out = mock.Mock(dtype=torch.float32, device=torch.device("cuda:0"))
+        matched_out = iluvatar_module._rewrite_factory_kwargs(
+            {"dtype": torch.float64, "device": "cuda", "out": float32_out}
+        )
+        assert matched_out["dtype"] == torch.float32
+        assert matched_out["out"] is float32_out
+        cpu_cast = iluvatar_module._cast_float64_before_copy(cpu_fp64, torch.Tensor.to)
+        assert cpu_cast.dtype == torch.float32
+        assert cpu_cast.device.type == "cpu"
+        assert (
+            iluvatar_module._cast_float64_before_copy(cpu_cast, torch.Tensor.to)
+            is cpu_cast
+        )
+
+        with mock.patch.object(
+            torch, "get_default_device", return_value=torch.device("cuda")
+        ):
+            implicit = iluvatar_module._rewrite_factory_kwargs({"dtype": torch.float64})
+        assert implicit["dtype"] == torch.float32
+        with mock.patch.object(
+            torch, "get_default_device", return_value=torch.device("cpu")
+        ):
+            assert (
+                iluvatar_module._rewrite_factory_kwargs({"dtype": torch.float64})
+                is None
+            )
+
+        if torch.cuda.is_available():
+            moved = tensor.to("cuda:0")
+            assert moved.dtype == torch.float32
+            assert moved.device.type == "cuda"
+            assert moved.double().dtype == torch.float32
+            assert moved.sum().dtype == torch.float32
+            assert tensor.cuda().dtype == torch.float32
+            allocated = torch.tensor([1.0], dtype=torch.float64, device="cuda")
+            assert allocated.dtype == torch.float32
+            grid = torch.linspace(0, 1, 4, dtype=torch.float64, device="cuda")
+            assert grid.dtype == torch.float32
+
+        wrapped = torch.Tensor.to
+        IluvatarGPUManager.setup_worker_torch()
+        assert torch.Tensor.to is wrapped
+
+    def test_reduction_dtype_follows_the_patch(self, monkeypatch):
+        import numpy as np
+        import torch
+
+        IluvatarGPUManager._gpu_list_output = "GPU 0: BI-V150 (UUID: a)\n"
+        IluvatarGPUManager.setup_worker_torch()
+        assert torch.tensor(np.array([1.0])).dtype == torch.float64
+        assert torch.zeros(2, dtype=torch.float64).dtype == torch.float64
+        buffer = torch.empty(4, dtype=torch.float64)
+        grid = torch.linspace(0, 1, 4, dtype=torch.float64, out=buffer)
+        assert grid.dtype == torch.float64
+        fp32 = torch.zeros(4, dtype=torch.float32)
+        fp64 = torch.zeros(4, dtype=torch.float64)
+        # Force the device check so the dtype rewrite runs without a GPU.
+        monkeypatch.setattr(
+            iluvatar_module, "_is_accelerator_device", lambda _device: True
+        )
+        assert fp32.sum(dtype=torch.float64).dtype == torch.float32
+        assert torch.sum(fp32, dtype=torch.float64).dtype == torch.float32
+        assert fp32.mean(dtype=torch.float64).dtype == torch.float32
+        assert fp64.sum().dtype == torch.float32
+        assert torch.var(fp64).dtype == torch.float32
+        assert torch.sum(input=fp32, dtype=torch.float64).dtype == torch.float32
+        assert torch.mean(input=fp32, dtype=torch.float64).dtype == torch.float32
+        assert torch.var(input=fp64).dtype == torch.float32
+
+    def test_factory_device_context_survives_the_patch(self):
+        import torch
+        from torch.utils._device import _device_constructors
+
+        _device_constructors.cache_clear()
+        IluvatarGPUManager._gpu_list_output = "GPU 0: BI-V150 (UUID: a)\n"
+        IluvatarGPUManager.setup_worker_torch()
+        cpu_fp64 = torch.zeros(2, dtype=torch.float64)
+        other = torch.ones(2, dtype=torch.float32)
+        assert cpu_fp64.to(tensor=other).dtype == torch.float32
+        assert torch.sum(input=cpu_fp64).dtype == torch.float64
+
+        with torch.device("meta"):
+            assert torch.linspace(0, 1, 4).device.type == "meta"
+            assert torch.tensor([1.0, 2.0]).device.type == "meta"
+            assert torch.zeros(2).device.type == "meta"
+            assert torch.ones(2).device.type == "meta"
+            assert torch.empty(2).device.type == "meta"
+            assert torch.full((2,), 1).device.type == "meta"
+            assert torch.as_tensor([1.0, 2.0]).device.type == "meta"
+            grid = torch.linspace(0, 1, 4, dtype=torch.float64)
+            assert grid.dtype == torch.float64
+            assert grid.device.type == "meta"
+
+        torch.set_default_device("meta")
+        try:
+            assert torch.linspace(0, 1, 4).device.type == "meta"
+            assert torch.tensor([1, 2]).device.type == "meta"
+        finally:
+            torch.set_default_device("cpu")
+
+    def test_setup_worker_torch_skips_other_models(self):
+        import torch
+
+        for model in ("BI-V200", "TG-V300"):
+            IluvatarGPUManager._gpu_list_output = f"GPU 0: {model} (UUID: a)\n"
+            real_to = torch.Tensor.to
+            IluvatarGPUManager.setup_worker_torch()
+            assert torch.Tensor.to is real_to
+            assert IluvatarGPUManager._float64_patch_installed is False
+
+
 _PATCHER_UNDER_TEST = "_rlinf_utils_patcher_under_test"
 _TEST_MODULE_NAMES = (
     "flash_attn",
@@ -2047,3 +2558,272 @@ def test_clear_stub_import_preserves_real_flash_attn_module():
     Patcher.clear_stub_import("flash_attn")
 
     assert sys.modules["flash_attn"] is real_flash_attn
+
+
+def test_shutdown_workers_parallel_uses_batched_liveness_check():
+    """_shutdown_workers shuts down multiple ranks concurrently with batched checks."""
+    worker_group = object.__new__(WorkerGroup)
+    worker_group._worker_group_name = "parallel_shutdown_group"
+
+    w0 = mock.Mock()
+    w0._shutdown.remote.return_value = "ref-0"
+    w1 = mock.Mock()
+    w1._shutdown.remote.return_value = "ref-1"
+    workers = [
+        WorkerGroup.WorkerRank(worker=w0, rank=0, unique_id="uid-0", generation=1),
+        WorkerGroup.WorkerRank(worker=w1, rank=1, unique_id="uid-1", generation=1),
+    ]
+
+    mock_wm = mock.Mock()
+    mock_wm.unregister_worker.return_value = ("req-id", 0)
+
+    with (
+        mock.patch("ray.wait", return_value=(["ref-0", "ref-1"], [])) as wait_mock,
+        mock.patch("ray.get", return_value=None),
+        mock.patch(
+            "ray.kill", side_effect=[RuntimeError("already dead"), None]
+        ) as kill_mock,
+        mock.patch("ray.is_initialized", return_value=True),
+        mock.patch(
+            "ray.get_actor", side_effect=ValueError("released")
+        ) as get_actor_mock,
+        mock.patch("ray.util.state.list_actors", return_value=[]),
+        mock.patch.object(
+            Worker,
+            "list_alive_worker_names",
+            side_effect=[
+                {"parallel_shutdown_group:0", "parallel_shutdown_group:1"},
+                {"parallel_shutdown_group:1"},
+                set(),
+            ],
+        ) as list_alive_mock,
+        mock.patch.object(Worker, "wait_for_cmd_responses") as wait_cmd_mock,
+        mock.patch("time.sleep", return_value=None),
+        mock.patch(
+            "rlinf.scheduler.manager.WorkerManager.get_proxy",
+            return_value=mock_wm,
+        ),
+    ):
+        worker_group._shutdown_workers(workers)
+
+    wait_mock.assert_called_once()
+    assert kill_mock.call_args_list == [mock.call(w0), mock.call(w1)]
+    assert list_alive_mock.call_count == 3
+    assert get_actor_mock.call_args_list == [
+        mock.call("parallel_shutdown_group:0", namespace=Cluster.NAMESPACE),
+        mock.call("parallel_shutdown_group:1", namespace=Cluster.NAMESPACE),
+    ]
+    assert mock_wm.unregister_worker.call_args_list == [
+        mock.call(
+            WorkerAddress("parallel_shutdown_group", 0),
+            unique_id="uid-0",
+            generation=1,
+            return_notify_request=True,
+            clear_auto_recovery=True,
+        ),
+        mock.call(
+            WorkerAddress("parallel_shutdown_group", 1),
+            unique_id="uid-1",
+            generation=1,
+            return_notify_request=True,
+            clear_auto_recovery=True,
+        ),
+    ]
+    assert wait_cmd_mock.call_count == 2
+
+
+def test_worker_list_alive_worker_names_filters_namespace_and_state():
+    """list_alive_worker_names filters by ALIVE state and Cluster.NAMESPACE."""
+    records = [
+        types.SimpleNamespace(name="group:0"),
+        {"name": "group:1"},
+        {"name": ""},
+    ]
+    with mock.patch("ray.util.state.list_actors", return_value=records) as list_mock:
+        assert Worker.list_alive_worker_names(limit=10) == {"group:0", "group:1"}
+    expected_filters = [("STATE", "=", "ALIVE")]
+    if Cluster.NAMESPACE:
+        expected_filters.append(("RAY_NAMESPACE", "=", Cluster.NAMESPACE))
+    list_mock.assert_called_once_with(filters=expected_filters, limit=10)
+
+    with mock.patch(
+        "ray.util.state.list_actors", side_effect=RuntimeError("state api down")
+    ):
+        assert Worker.list_alive_worker_names() is None
+
+
+def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
+    """WorkerManager batches ALIVE checks, confirms missing actors, and handles dashboard-down."""
+    from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
+
+    wm = object.__new__(WorkerManager)
+    wm._root_workers = []
+    wm._concerned_worker_map = {}
+    wm._pending_death_notifications = {}
+    wm._slot_generations = {}
+    wm._fenced_generations = {}
+    wm._worker_lifecycle_locks = {}
+    wm._known_dead_workers = set()
+    wm._liveness_lock = threading.RLock()
+    wm._liveness_stop_event = threading.Event()
+
+    def _make_info(addr: WorkerAddress, actor_name: str, uid: str) -> WorkerInfo:
+        return WorkerInfo(
+            address=addr,
+            actor_name=actor_name,
+            rank=addr.rank,
+            group_world_size=3,
+            cluster_node_rank=0,
+            accelerator_type=AcceleratorType.NO_ACCEL,
+            accelerator_model="",
+            accelerator_rank=-1,
+            node_ip="127.0.0.1",
+            node_port=10000,
+            available_accelerators=[],
+            hardware_infos=[],
+            unique_id=uid,
+            alive=True,
+        )
+
+    alive_addr = WorkerAddress("BatchGroup", 0)
+    dead_addr = WorkerAddress("BatchGroup", 1)
+    restarting_addr = WorkerAddress("BatchGroup", 2)
+
+    wm.register_worker(alive_addr, _make_info(alive_addr, "BatchGroup:0", "u0"))
+    wm.register_worker(dead_addr, _make_info(dead_addr, "BatchGroup:1", "u1"))
+    wm.register_worker(
+        restarting_addr, _make_info(restarting_addr, "BatchGroup:2", "u2")
+    )
+
+    unregistered: list[tuple[WorkerAddress, str | None]] = []
+
+    def _stop_after_one_tick(_timeout: float) -> bool:
+        wm._liveness_stop_event.set()
+        return True
+
+    def _confirm_list_actors(filters=None, **_kwargs):
+        # BatchGroup:2 is transiently RESTARTING (still non-DEAD); BatchGroup:1 is DEAD.
+        names = [v for k, _, v in (filters or []) if k == "NAME"]
+        if names == ["BatchGroup:2"]:
+            return [{"name": "BatchGroup:2"}]
+        return []
+
+    with (
+        mock.patch.object(
+            Worker,
+            "list_alive_worker_names",
+            return_value={"BatchGroup:0"},
+        ) as batch_mock,
+        mock.patch(
+            "ray.util.state.list_actors", side_effect=_confirm_list_actors
+        ) as confirm_mock,
+        mock.patch.object(
+            wm,
+            "unregister_worker",
+            side_effect=lambda addr, unique_id=None: unregistered.append(
+                (addr, unique_id)
+            ),
+        ),
+        mock.patch.object(
+            wm._liveness_stop_event, "wait", side_effect=_stop_after_one_tick
+        ),
+    ):
+        wm._run_liveness_check_loop()
+
+    batch_mock.assert_called_once()
+    # Alive BatchGroup:0 was NOT individually queried; only missing candidates were confirmed.
+    assert confirm_mock.call_count == 2
+    assert unregistered == [(dead_addr, "u1")]
+
+    # When dashboard/State API is unavailable (list_alive_worker_names -> None),
+    # WorkerManager must fall back directly to GCS lookup without retrying list_actors.
+    wm._liveness_stop_event.clear()
+    unregistered.clear()
+    with (
+        mock.patch.object(Worker, "list_alive_worker_names", return_value=None),
+        mock.patch.object(
+            Worker,
+            "_check_worker_alive_via_gcs",
+            side_effect=lambda name: name != "BatchGroup:1",
+        ) as gcs_mock,
+        mock.patch.object(
+            wm,
+            "unregister_worker",
+            side_effect=lambda addr, unique_id=None: unregistered.append(
+                (addr, unique_id)
+            ),
+        ),
+        mock.patch.object(
+            wm._liveness_stop_event, "wait", side_effect=_stop_after_one_tick
+        ),
+    ):
+        wm._run_liveness_check_loop()
+
+    assert gcs_mock.call_count == 3
+    assert unregistered == [(dead_addr, "u1")]
+
+
+def test_ascend_lazy_rotary_patch_defers_transformers_import(monkeypatch, tmp_path):
+    """install_npu_fused_rotary_lazy patches modeling_llama on import and reload."""
+    from rlinf.scheduler.hardware.accelerators import ascend_npu
+
+    pkg_root = tmp_path / "transformers" / "models" / "llama"
+    pkg_root.mkdir(parents=True)
+    for rel in (
+        tmp_path / "transformers" / "__init__.py",
+        tmp_path / "transformers" / "models" / "__init__.py",
+        pkg_root / "__init__.py",
+    ):
+        rel.write_text("")
+    (pkg_root / "modeling_llama.py").write_text(
+        "def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):\n"
+        "    return ('orig', q, k)\n"
+    )
+
+    fake_torch_npu = types.ModuleType("torch_npu")
+    fake_torch_npu.npu_rotary_mul = lambda x, cos, sin: ("fused", x, cos, sin)
+    fake_npu = types.SimpleNamespace(is_available=lambda: True)
+
+    saved_modules = {
+        name: sys.modules.pop(name)
+        for name in list(sys.modules)
+        if name == "transformers" or name.startswith("transformers.")
+    }
+    saved_meta_path = list(sys.meta_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+
+    try:
+        assert ascend_npu.install_npu_fused_rotary_lazy() is True
+        assert "transformers" not in sys.modules
+        assert ascend_npu._LLAMA_ROTARY_MODULE_NAME not in sys.modules
+        assert any(
+            isinstance(finder, ascend_npu._LlamaRotaryPatchFinder)
+            for finder in sys.meta_path
+        )
+
+        # Calling find_spec before importing must not disarm the hook.
+        assert (
+            importlib.util.find_spec(ascend_npu._LLAMA_ROTARY_MODULE_NAME) is not None
+        )
+        assert any(
+            isinstance(finder, ascend_npu._LlamaRotaryPatchFinder)
+            for finder in sys.meta_path
+        )
+
+        mod = importlib.import_module(ascend_npu._LLAMA_ROTARY_MODULE_NAME)
+        assert getattr(mod.apply_rotary_pos_emb, "_rlinf_npu_fused", False) is True
+        # Original loader must be restored on the module and spec.
+        assert not isinstance(mod.__loader__, ascend_npu._LlamaRotaryPatchLoader)
+        assert not isinstance(mod.__spec__.loader, ascend_npu._LlamaRotaryPatchLoader)
+
+        # importlib.reload must re-apply the fused rotary patch as well.
+        reloaded = importlib.reload(mod)
+        assert getattr(reloaded.apply_rotary_pos_emb, "_rlinf_npu_fused", False) is True
+    finally:
+        sys.meta_path[:] = saved_meta_path
+        for name in list(sys.modules):
+            if name == "transformers" or name.startswith("transformers."):
+                sys.modules.pop(name, None)
+        sys.modules.update(saved_modules)

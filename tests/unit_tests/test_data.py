@@ -3819,6 +3819,7 @@ def test_embodied_eval_runner_stops_decoupled_evaluation_service():
     def _make_runner(env_error: Exception | None = None):
         runner = object.__new__(EmbodiedEvalRunner)
         runner.cfg = OmegaConf.create({"runner": {"enable_decoupled_mode": True}})
+        runner.session_server = None
         runner.env_channel = Mock()
         runner.rollout_channel = Mock()
         runner.logger = Mock()
@@ -4385,6 +4386,7 @@ def test_decoupled_gather_returns_a_partial_batch_at_the_deadline():
 def test_env_uses_mode_qualified_decoupled_response_tag():
     env = object.__new__(EnvWorker)
     env.cfg = SimpleNamespace(rollout=SimpleNamespace(group_name="RolloutGroup"))
+    env._session_proxy = None
     env.env_decoupled_mode = True
     env.train_batch_size = 32
     env._supplied_actions = {}
@@ -4412,6 +4414,7 @@ def test_env_uses_mode_qualified_decoupled_response_tag():
 def test_async_env_worker_stop_cancels_pending_action_receive():
     async def run():
         worker = object.__new__(AsyncEnvWorker)
+        worker._session_proxy = None
         worker._accelerator_type = AcceleratorType.NO_ACCEL
         worker._timer_metrics = {}
         worker._interact_task = None
@@ -4424,6 +4427,7 @@ def test_async_env_worker_stop_cancels_pending_action_receive():
         worker._prefetched_train_bootstrap = None
         worker._trajectory_step = 0
         worker.cfg = SimpleNamespace(rollout=SimpleNamespace(group_name="RolloutGroup"))
+        worker.rollout_group_name = worker.cfg.rollout.group_name
         worker.env_decoupled_mode = True
         worker.train_batch_size = 4
         worker._supplied_actions = {}
@@ -4486,6 +4490,7 @@ def test_async_env_stop_waits_for_blocking_hardware_before_close(operation):
     async def run():
         device = Device()
         worker = object.__new__(AsyncEnvWorker)
+        worker._active_proxy_eval_tasks = {}
         worker.env_list = [device]
         worker.should_stop = False
         worker._interact_task = None
@@ -4532,6 +4537,8 @@ def test_async_runner_preserves_errors_and_masks_interrupts(phase, error_type, c
         return [cleanup == "success"]
 
     runner = object.__new__(AsyncEmbodiedRunner)
+    runner.session_server = None
+    runner._log_stopped = True
     runner.global_step = 0
     runner.logger = Mock()
     runner.metric_logger = SimpleNamespace(
@@ -4576,7 +4583,9 @@ def test_async_runner_preserves_errors_and_masks_interrupts(phase, error_type, c
         with pytest.raises(error_type) as caught:
             getattr(runner, phase)()
         assert caught.value is original
-    expected = [] if error_type is SystemExit else ["env"]
+    expected = ["metrics"] if phase == "init_workers" else []
+    if error_type is not SystemExit:
+        expected.append("env")
     if error_type is not SystemExit and cleanup == "success":
         if phase == "run":
             expected += ["rollout", "actor", "reward"]
@@ -4626,6 +4635,8 @@ def test_async_runner_skips_non_cooperative_close_and_closes_eval_envs():
     previous = signal.getsignal(signal.SIGINT)
     for phase in ("init_workers", "run"):
         runner = object.__new__(AsyncEmbodiedRunner)
+        runner.session_server = None
+        runner._log_stopped = True
         runner.global_step = 0
         runner.logger = Mock()
         runner.metric_logger = SimpleNamespace(finish=Mock())
@@ -4654,6 +4665,8 @@ def test_async_runner_skips_non_cooperative_close_and_closes_eval_envs():
     # Cooperative eval envs are closed under SIG_IGN on interrupt and on exit.
     eval_closed_sigint = []
     runner = object.__new__(AsyncEmbodiedRunner)
+    runner.session_server = None
+    runner._log_stopped = True
     runner.global_step = 0
     runner.max_steps = 0
     runner.logger = Mock()
@@ -4713,6 +4726,7 @@ def test_async_env_initialization_and_concurrent_close_wait_for_hardware():
     async def run():
         device = Device()
         worker = object.__new__(AsyncEnvWorker)
+        worker._active_proxy_eval_tasks = {}
         worker._interact_task = worker._env_future = worker._train_stop_task = None
         worker._setup_future = worker._eval_stop_task = None
         worker._train_stop_requested = False
@@ -4777,6 +4791,8 @@ def test_async_env_unexpected_interrupt_becomes_runtime_error_and_allows_close()
         device = Device()
         loop_thread = threading.get_ident()
         worker = object.__new__(AsyncEnvWorker)
+        worker._active_proxy_eval_tasks = {}
+        worker._session_proxy = None
         worker.env_list = [device]
         worker._interact_task = worker._env_future = worker._train_stop_task = None
         worker._setup_future = worker._eval_stop_task = None
@@ -4864,6 +4880,7 @@ def test_async_env_close_ignores_prior_interact_failure():
     async def run():
         device = Device()
         worker = object.__new__(AsyncEnvWorker)
+        worker._active_proxy_eval_tasks = {}
         worker._accelerator_type = AcceleratorType.NO_ACCEL
         worker._timer_metrics = {}
         worker.env_list = [device]
@@ -4904,6 +4921,7 @@ def test_async_env_close_prevents_init_hardware_reset(timing):
     async def run():
         device = Device()
         worker = object.__new__(AsyncEnvWorker)
+        worker._active_proxy_eval_tasks = {}
         worker._interact_task = worker._env_future = worker._train_stop_task = None
         worker._setup_future = worker._eval_stop_task = None
         worker._train_stop_requested = False
@@ -5063,6 +5081,7 @@ def test_async_env_setup_stop_and_eval_close_are_cooperative(failure_timing):
 
     async def run():
         worker = object.__new__(AsyncEnvWorker)
+        worker._active_proxy_eval_tasks = {}
         worker._interact_task = worker._env_future = worker._train_stop_task = None
         worker._setup_future = worker._eval_future = worker._eval_stop_task = None
         worker._train_stop_requested = worker._envs_ready = worker.should_stop = False
@@ -5126,6 +5145,7 @@ def test_async_env_setup_stop_and_eval_close_are_cooperative(failure_timing):
 def test_eval_close_respects_capability(capable, expected):
     async def run():
         worker = object.__new__(EnvWorker)
+        worker._active_proxy_eval_tasks = {}
         worker._setup_future = worker._eval_future = worker._eval_stop_task = None
         worker.log_info = Mock()
         device = SimpleNamespace(
@@ -5145,6 +5165,7 @@ def test_env_evaluate_uses_async_channel_receive():
     env._accelerator_type = AcceleratorType.NO_ACCEL
     env._timer_metrics = {}
     env.cfg = SimpleNamespace(rollout=SimpleNamespace(group_name="RolloutGroup"))
+    env._session_proxy = None
     env.env_decoupled_mode = True
     env.eval_rollout_epoch = 1
     env.stage_num = 1
@@ -5239,6 +5260,7 @@ def test_smooth_intervention_requires_online_lerobot_dagger():
 def test_env_runs_its_own_actions_after_intervention_continues():
     env = object.__new__(EnvWorker)
     env.cfg = OmegaConf.create({"rollout": {"group_name": "rollout"}})
+    env.rollout_group_name = env.cfg.rollout.group_name
     env._trajectory_step = 0
     env._rank = 0
     env.train_num_envs_per_stage = 1
@@ -6155,6 +6177,7 @@ def test_decoupled_final_completion_sends_final_on_step_route():
     env.env_decoupled_mode = True
     env.collect_final_values = False
     env.cfg = OmegaConf.create({"rollout": {"group_name": "RolloutGroup"}})
+    env.rollout_group_name = env.cfg.rollout.group_name
     env.train_batch_size = 1
     env._policy_input_split_fn = None
     env._supplied_actions = {}
@@ -6218,6 +6241,7 @@ def test_reward_request_forwards_done_masks_and_final_info(chunked):
 
 def test_env_closes_reward_stream_with_final_chunk():
     env = object.__new__(EnvWorker)
+    env._session_proxy = None
     env.rollout_epoch = 2
     env.stage_num = 1
     env.n_train_chunk_steps = 2
@@ -7141,6 +7165,7 @@ def test_env_receives_actions_and_feedback_in_both_modes(
 
     env = object.__new__(EnvWorker)
     env.cfg = SimpleNamespace(rollout=SimpleNamespace(group_name="RolloutGroup"))
+    env.rollout_group_name = env.cfg.rollout.group_name
     env.env_decoupled_mode = decoupled
     env.train_batch_size = 4
     env.eval_batch_size = 8
@@ -7149,7 +7174,12 @@ def test_env_receives_actions_and_feedback_in_both_modes(
     env._rank, env._world_size = 0, 1
     env._worker_address = SimpleNamespace(root_group_name="EnvGroup")
     env._worker_manager = SimpleNamespace(
-        get_worker_info=lambda _address: SimpleNamespace(group_world_size=rollout_ranks)
+        get_worker_info=lambda _address: SimpleNamespace(
+            group_world_size=rollout_ranks, alive=True
+        ),
+        get_group_ranks=lambda group_name: (
+            list(range(rollout_ranks)) if group_name == "RolloutGroup" else [0]
+        ),
     )
     env.batch_router = {}
     batch_size = env.eval_batch_size if mode == "eval" else env.train_batch_size
@@ -9018,3 +9048,164 @@ def test_collect_launcher_sigint(tmp_path):
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)
             proc.wait(timeout=10)
+
+
+def test_dynamic_rollout_result_topk_roundtrip_pack_and_zero_response_padding(
+    monkeypatch,
+):
+    from rlinf.data.schema.actor_batch import pad_actor_batch_rows
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+    # 1. Include a 0-response-token row at index 0 to verify 2-D (0, K) preservation.
+    r_empty = DynamicRolloutResult(
+        num_sequence=1,
+        group_size=1,
+        idx_to_traj=[0],
+        input_ids=[[1, 2]],
+        prompt_lengths=[2],
+        response_lengths=[0],
+        is_end=[False],
+        rewards=[1.0],
+        rollout_topk_ids=[[]],
+        rollout_topk_logprobs=[[]],
+    )
+    r_turn0 = DynamicRolloutResult(
+        num_sequence=1,
+        group_size=1,
+        idx_to_traj=[0],
+        input_ids=[[1, 2, 3, 4]],
+        prompt_lengths=[2],
+        response_lengths=[2],
+        is_end=[False],
+        rewards=[1.0],
+        rollout_topk_ids=[[[3, 5], [4, 6]]],
+        rollout_topk_logprobs=[[[-0.3, -1.5], [-0.4, -1.2]]],
+    )
+    r_turn1 = DynamicRolloutResult(
+        num_sequence=1,
+        group_size=1,
+        idx_to_traj=[0],
+        input_ids=[[1, 2, 3, 4, 5, 6, 7]],
+        prompt_lengths=[4],
+        response_lengths=[3],
+        is_end=[True],
+        rewards=[1.0],
+        rollout_topk_ids=[[[5, 7], [6, 8], [7, 9]]],
+        rollout_topk_logprobs=[[[-0.2, -1.6], [-0.5, -1.1], [-0.6, -1.0]]],
+    )
+    r_no_topk = DynamicRolloutResult(
+        num_sequence=1,
+        group_size=1,
+        idx_to_traj=[0],
+        input_ids=[[1, 2, 3]],
+        prompt_lengths=[1],
+        response_lengths=[2],
+        is_end=[True],
+        rewards=[0.0],
+    )
+
+    with pytest.raises(ValueError, match="rollout_topk_ids"):
+        DynamicRolloutResult.merge_result_list([r_turn0, r_no_topk])
+    # Failed merge must not mutate caller fields in place.
+    assert r_turn0.rewards == [1.0]
+
+    merged = DynamicRolloutResult.merge_result_list([r_empty, r_turn0, r_turn1])
+    assert len(merged.rollout_topk_ids) == 3
+    assert len(merged.rollout_topk_logprobs) == 3
+
+    split = DynamicRolloutResult.split_results(merged, [1, 1, 1])
+    assert split[0].rollout_topk_ids == r_empty.rollout_topk_ids
+    assert split[1].rollout_topk_ids == r_turn0.rollout_topk_ids
+    assert split[2].rollout_topk_logprobs == r_turn1.rollout_topk_logprobs
+
+    batch = merged.to_actor_batch()
+    assert batch["rollout_topk_ids"][0].shape == (0, 2)
+    assert batch["rollout_topk_logprobs"][0].shape == (0, 2)
+    assert batch["rollout_topk_ids"][1].shape == (2, 2)
+    assert batch["rollout_topk_ids"][2].shape == (3, 2)
+    assert batch["rollout_topk_logprobs"][2].dtype == torch.float32
+
+    materialized = DynamicRolloutResult.materialize_actor_batch(
+        batch, seq_length=8, pad_token=0, device="cpu"
+    )
+    assert isinstance(materialized["rollout_topk_ids"], list)
+    assert isinstance(materialized["rollout_topk_logprobs"], list)
+    assert materialized["rollout_topk_ids"][0].shape == (0, 2)
+    assert materialized["rollout_topk_ids"][1].shape == (2, 2)
+    assert materialized["input_ids"].shape == (3, 8)
+
+    # 2. pack_traj_batch genuinely folds disjoint prefix+suffix turns and aligns top-K heads.
+    packable = DynamicRolloutResult.merge_result_list(
+        [r_turn0, r_turn1]
+    ).to_actor_batch()
+    packed = DynamicRolloutResult.pack_traj_batch({}, packable)
+    assert len(packed["input_ids"]) == 1
+    assert packed["response_mask"][0].tolist() == [
+        False,
+        False,
+        True,
+        True,
+        True,
+        True,
+        True,
+    ]
+    assert torch.equal(
+        packed["rollout_topk_ids"][0],
+        torch.tensor([[3, 5], [4, 6], [5, 7], [6, 8], [7, 9]], dtype=torch.long),
+    )
+    assert torch.allclose(
+        packed["rollout_topk_logprobs"][0],
+        torch.tensor(
+            [[-0.3, -1.5], [-0.4, -1.2], [-0.2, -1.6], [-0.5, -1.1], [-0.6, -1.0]],
+            dtype=torch.float32,
+        ),
+    )
+
+    # 3. pad_actor_batch_rows pads dummy rows to (0, K) even when row 0 is empty.
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    padded = pad_actor_batch_rows(batch, divisor=4, dp_group=None, device="cpu")
+    assert len(padded["input_ids"]) == 4
+    assert padded["rollout_topk_ids"][3].shape == (0, 2)
+    assert padded["rollout_topk_logprobs"][3].shape == (0, 2)
+
+    # Even if row 0 is a degenerate (0,) or empty-group (0, 0) tensor, trailing dim
+    # is inferred from the first non-zero-width row and pack_traj_batch handles it.
+    empty_only_batch = r_empty.to_actor_batch()
+    assert empty_only_batch["rollout_topk_ids"][0].shape == (0, 0)
+    turn0_batch = r_turn0.to_actor_batch()
+    mixed_zero_width = {
+        key: (
+            empty_only_batch[key] + turn0_batch[key]
+            if isinstance(empty_only_batch[key], list)
+            else torch.cat([empty_only_batch[key], turn0_batch[key]], dim=0)
+        )
+        for key in empty_only_batch
+    }
+    padded_zero_width = pad_actor_batch_rows(
+        mixed_zero_width, divisor=4, dp_group=None, device="cpu"
+    )
+    assert padded_zero_width["rollout_topk_ids"][2].shape == (0, 2)
+    assert padded_zero_width["rollout_topk_ids"][3].shape == (0, 2)
+    assert padded_zero_width["rollout_topk_logprobs"][3].shape == (0, 2)
+
+    packed_with_empty = DynamicRolloutResult.pack_traj_batch({}, mixed_zero_width)
+    assert len(packed_with_empty["input_ids"]) == 1
+    assert torch.equal(
+        packed_with_empty["rollout_topk_ids"][0], turn0_batch["rollout_topk_ids"][0]
+    )
+    assert torch.allclose(
+        packed_with_empty["rollout_topk_logprobs"][0],
+        turn0_batch["rollout_topk_logprobs"][0],
+    )
+
+    degen_batch = {
+        **batch,
+        "rollout_topk_ids": [
+            torch.zeros((0,), dtype=torch.long),
+            *batch["rollout_topk_ids"][1:],
+        ],
+    }
+    padded_degen = pad_actor_batch_rows(
+        degen_batch, divisor=4, dp_group=None, device="cpu"
+    )
+    assert padded_degen["rollout_topk_ids"][3].shape == (0, 2)

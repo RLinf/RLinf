@@ -23,7 +23,7 @@ workers exchange work.
    * - :doc:`Trajectory Collector <../trajectory_collector>`
      - Chunk ownership, accumulation, and Actor output for embodied algorithms.
    * - :doc:`Session Server Architecture <../session_server_architecture>`
-     - Control-plane and data-plane separation for multi-turn agent runs.
+     - Unified rollout data plane for multi-turn agentic and embodied workflows.
    * - :doc:`Collective Communication <../collective>`
      - Collective operations and asynchronous work handles.
 

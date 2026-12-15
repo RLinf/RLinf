@@ -103,7 +103,7 @@
    * - ``--model``\ （:doc:`VLA <../examples/vla_wam_index>`）
      - ``abot_m0``、``dexbotic``、``evo1``、``gr00t``、``gr00t_n1d6``、``gr00t_n1d7``、``lingbotvla``、``lingbotvlav2``、``molmoact2``、``openpi``、``openvla``、``openvla-oft``、``pi0_fast``、``psi0``、``starvla``
    * - ``--model``\ （:doc:`WAM / VLM / 生成 <../examples/vla_wam_index>`）
-     - ``cosmos3``、``diffusion``、``dreamzero``、``fastwam``、``openwam``、``qwen3_vl``、``sglang``
+     - ``cosmos3``、``diffusion``、``dreamzero``、``fastwam``、``openwam``、``qwen3_vl``
    * - ``--env``\ （:doc:`仿真器 <../examples/simulators_index>`）
      - ``behavior``、``calvin``、``d4rl``、``embodichain``、``frankasim``、``genesis``、``geniesim``、``habitat``、``isaaclab``、``libero``、``liberoplus``、``liberopro``、``maniskill_libero``、``metaworld``、``mujoco_warp``、``polaris``、``robocasa``、``robocasa365``、``robodojo``、``robolab``、``robotwin``、``roboverse``、``simple``、``supermimic``
    * - ``--env``\ （:doc:`世界模型 <../examples/world_model_index>`）
@@ -111,9 +111,9 @@
    * - ``--env``\ （:doc:`真机 <../examples/real_world_index>`）
      - ``arx5``、``dosw1``、``dummy``、``franka``、``franka-ros``、``gim_arm``、``lekiwi``、``piper``、``so101``、``ur5e``、``xsquare_turtle2``、``yam``\ （Robbyant R2 使用 RFrame 与 ROS 2，见 :doc:`../examples/embodied/r2`）
    * - ``--engine``
-     - ``sglang``\ （``agentic`` 默认）、``vllm``\ （``agentic``）、``phyai``\ （``embodied`` 搭配 ``--model openpi --env libero``）
+     - ``sglang``\ （``agentic`` 默认；亦支持 ``embodied`` 搭配 ``--env libero`` 或 ``maniskill_libero``，可选 ``--model cosmos3``）、``vllm``\ （``agentic``）、``phyai``\ （``embodied`` 搭配 ``--model openpi --env libero``）
    * - ``--platform``
-     - ``nvidia``\ （默认）、``amd``、``ascend``、``musa``、``kunlun``、``biren``、``metax``\ （Intel XPU 使用 PyTorch XPU 环境，暂未通过 ``--platform`` 选项安装，详见 :ref:`硬件支持矩阵 <model-hardware-support>`）
+     - ``nvidia``\ （默认）、``amd``、``ascend``、``musa``、``kunlun``、``biren``、``metax``、``iluvatar``\ （``iluvatar`` 复用已安装的天数智芯 CoreX PyTorch；Intel XPU 使用 PyTorch XPU 环境，暂不通过 ``--platform`` 选项安装，详见 :ref:`硬件支持矩阵 <model-hardware-support>`）
 
 .. dropdown:: 更多安装参数（可选）
 
@@ -163,7 +163,7 @@
      - 大规模分离式与混合式训练、Megatron + SGLang / vLLM、世界模型
      - :doc:`多节点训练 <../guides/multi_node>`
 
-除 NVIDIA GPU 外，RLinf 还支持 AMD ROCm、华为昇腾 CANN、摩尔线程 MUSA、Intel XPU、昆仑芯 XPU、沐曦 MACA 与壁仞 SUPA。已验证的模型与环境组合见 :ref:`硬件支持矩阵 <model-hardware-support>`。
+除 NVIDIA GPU 外，RLinf 还支持 AMD ROCm、华为昇腾 CANN、摩尔线程 MUSA、Intel XPU、昆仑芯 XPU、沐曦 MACA、壁仞 SUPA 与天数智芯 CoreX。已验证的模型与环境组合见 :ref:`硬件支持矩阵 <model-hardware-support>`。
 
 .. list-table:: 软件环境
    :header-rows: 1
