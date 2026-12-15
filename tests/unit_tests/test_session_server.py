@@ -5033,6 +5033,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
         worker_group_name="Env",
         init_worker=lambda: _Done(),
         close_session_proxy=_forbid_close_proxy,
+        shutdown=lambda: early_events.append("env.shutdown"),
     )
     with pytest.raises(RuntimeError, match="rollout init boom"):
         runner.init_workers()
@@ -5040,6 +5041,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
         "session_server.stop",
         "session_router.stop",
         "rollout.stop",
+        "env.shutdown",
     ]
     assert runner._session_stopped is True
     assert runner._log_stopped is True
@@ -5050,6 +5052,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
     eval_runner.session_req_channel = object()
     eval_runner.session_resp_channel = object()
     eval_runner._session_stopped = False
+    eval_runner._env_stopped = False
     eval_runner._session_serve_handles = []
     eval_runner.logger = SimpleNamespace(warning=lambda msg: None)
     eval_runner.metric_logger = SimpleNamespace(finish=lambda: None)
@@ -5074,6 +5077,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
     eval_runner.env = SimpleNamespace(
         init_worker=lambda: _Fail("env init boom"),
         close_session_proxy=_forbid_close_proxy,
+        shutdown=lambda: eval_events.append("env.shutdown"),
     )
     with pytest.raises(RuntimeError, match="env init boom"):
         eval_runner.init_workers()
@@ -5082,6 +5086,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
         "serve.wait",
         "session_router.stop",
         "rollout.stop",
+        "env.shutdown",
     ]
     assert eval_runner._session_stopped is True
 
@@ -5126,6 +5131,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
     # and tears down session server, router, rollout, and log worker once.
     teardown_events: list[str] = []
     runner._session_stopped = False
+    runner._env_stopped = False
     runner._session_serve_handles = []
     runner.rollout = SimpleNamespace(
         worker_group_name="Rollout",
@@ -5158,6 +5164,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
         close_session_proxy=lambda: (
             teardown_events.append("env.close_session_proxy") or _Done()
         ),
+        shutdown=lambda: teardown_events.append("env.shutdown"),
     )
     runner.actor = SimpleNamespace(
         worker_group_name="Actor",
@@ -5171,6 +5178,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
         "serve.wait",
         "session_router.stop",
         "rollout.stop",
+        "env.shutdown",
     ]
     assert runner._session_stopped is True
     assert runner._log_stopped is True
@@ -5599,12 +5607,14 @@ def test_embodied_session_server_stop_drains_inflight_and_eval_runner_shutdown()
     eval_runner.env = SimpleNamespace(
         close_session_proxy=lambda: (
             eval_events.append("env.close_session_proxy") or _Done()
-        )
+        ),
+        shutdown=lambda: eval_events.append("env.shutdown"),
     )
     eval_runner.session_server = _rec("session_server.stop")
     eval_runner.session_router = _rec("session_router.stop")
     eval_runner.rollout = _rec("rollout.stop")
     eval_runner._session_stopped = False
+    eval_runner._env_stopped = False
     eval_runner._session_serve_handles = []
     eval_runner.logger = SimpleNamespace(warning=lambda msg: None)
     eval_runner.metric_logger = SimpleNamespace(
@@ -5638,6 +5648,7 @@ def test_embodied_session_server_stop_drains_inflight_and_eval_runner_shutdown()
         "session_server.stop",
         "session_router.stop",
         "rollout.stop",
+        "env.shutdown",
         "log.finish",
         "log.finish",
     ]
