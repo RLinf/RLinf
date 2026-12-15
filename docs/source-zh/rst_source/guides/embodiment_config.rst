@@ -526,95 +526,28 @@ actor
    * - ``init_params.camera_widths``
      - 相机图像宽度（像素）。
 
-训练前校准 GPU 共享配额
------------------------
 
-环境仿真与 policy 推理共享 GPU 时，两者的 kernel 通常按时间片轮流执行。NVIDIA MPS（Multi-Process Service）支持两者并发执行，配额（quota）则限制每个 worker 组可使用的 GPU 计算单元份额。
+mps 配置
+--------
 
-RLinf 可在训练前为 env 和 rollout worker 自动选择配额：先通过短测搜索候选配额，再用完整 rollout epoch 验证，最后以选定配额启动训练。每轮试验都会重新启动 worker；默认配置下，首次训练前最多运行约 30 轮试验，也可能提前结束。如果 MPS 100/100 比无 MPS 短测更慢，则关闭 MPS 直接训练。
+用于同卡 env 与 rollout worker 的可选 NVIDIA MPS GPU 共享与训练前 SM 配额调优。适用场景、可运行示例配置、自动调优参数与限制详见 :doc:`MPS GPU 共享与自动调优 <mps_tuning>`。
 
-自动调优要求 env 与 rollout 共置部署，且 rollout 至少有两个 pipeline stage。``maniskill_ppo_openpi_pi05`` 和 ``maniskill_ppo_openvlaoft`` 默认均只有一个 stage，且 ``maniskill_ppo_openvlaoft`` 默认使用分离部署（``env: 0-3``，``rollout: 4-7``），启用自动调优时需同时改为共置部署：
+.. code:: yaml
 
-.. code-block:: yaml
+  mps:
+    enabled: false
+    env_percentage: null
+    rollout_percentage: null
 
-   cluster:
-     component_placement:
-       actor,env,rollout: all
-
-   rollout:
-     pipeline_stage_num: 2
-
-   mps:
-     enabled: true
-
-运行 ``rlinf train <config-name>`` 即可先校准再训练。``mps.enabled`` 为 false 或省略时，使用普通训练。在硬件与工作负载不变时，可在 ``mps`` 下指定固定配额复用已有结果。两侧百分比各自独立限制对应 worker 组的计算单元上限（取值 1–100，无需相加等于 100）：
-
-.. code-block:: yaml
-
-   mps:
-     enabled: true
-     env_percentage: 100
-     rollout_percentage: 89
-
-填写任意一侧即进入固定配额模式并跳过校准，未填写的一侧默认为 100。两侧均省略或均为 ``null`` 时启用自动调优。
-
-在 ``mps.auto_tuning`` 下覆盖相应字段即可调整测量预算：
-
-.. list-table:: 自动调优参数
+.. list-table::
    :header-rows: 1
-   :widths: 28 12 60
+   :widths: 32 68
 
    * - 参数
-     - 默认值
      - 说明
-   * - ``warmup_windows``
-     - 1
-     - 每轮短测的预热窗口数，不计入报告耗时。
-   * - ``measure_windows``
-     - 2
-     - 每轮短测的测量窗口数，使用耗时中位数比较。
-   * - ``window_chunks``
-     - 4
-     - 短测每个 epoch 的 action chunk 数，不超过原始 epoch 长度；``null`` 表示完整 epoch。
-   * - ``validation_warmup_windows``
-     - 1
-     - 完整窗口验证的预热 epoch 数。
-   * - ``validation_windows``
-     - 1
-     - 每轮完整窗口验证的测量 epoch 数，使用耗时中位数。
-   * - ``min_percentage``
-     - 10
-     - 配额搜索下限，单位为百分比。
-   * - ``max_trials``
-     - 24
-     - MPS 短测次数上限，包含 100/100 对照；无 MPS 基线与完整窗口验证另计。
-   * - ``trial_timeout_s``
-     - 3600
-     - 每轮试验的超时秒数，包含初始化和测量；退出清理使用单独的超时。
-
-MPS 管理要求单节点、Volta 或更新架构的 NVIDIA GPU、``PATH`` 中存在 ``nvidia-cuda-mps-control``，以及进程内（in-process）CUDA 仿真器（如 ManiSkill）。不支持 MIG 设备；使用子进程或 CPU 仿真器（如 LIBERO、CALVIN、Habitat）时，env worker 进程内不会创建 CUDA 上下文，会在 MPS 接入校验阶段超时。
-
-自动调优还要求可见 GPU 同构、env 与 rollout 的 placement 相同、单环境 ``env.train`` 配置、rollout 至少有两个 pipeline stage，且使用基于 HuggingFace 后端的标准同步具身训练 rollout。
-
-使用 ``runner.use_training_pipeline``、异构多环境（``env.train.envs``）、reward model、ART、ReFL、SuperMimic、RLT、prefix off-policy 训练或其他进程内 CUDA rollout 后端（如 PhyAI engine）时请改用固定配额；子进程 rollout 后端（如 SGLang）暂不支持。校准使用冻结权重，整体训练收益需结合端到端耗时评估。
-
-校准与训练产物均写入 ``runner.logger.log_path`` 目录下：
-
-.. list-table:: MPS 输出路径
-   :header-rows: 1
-   :widths: 42 58
-
-   * - 路径（相对于 ``runner.logger.log_path``）
-     - 说明
-   * - ``run_embodied.log``
-     - 主日志，记录各轮试验结果、回退决定、最终配额、耗时和提升。
-   * - ``training.yaml``
-     - 启动正式训练时使用的最终解析配置。
-   * - ``mps_tuning/resource_probe/resources.json``
-     - 实测的 MPS 百分比与 GPU SM 上限映射。
-   * - ``mps_tuning/<trial>/run.log``
-     - 单轮校准试验的 worker 输出日志。
-   * - ``mps_tuning/<trial>/measurement.json``
-     - 单轮试验记录的窗口与服务耗时中位数。
-   * - ``mps_tuning/<trial>/input.yaml``
-     - 单轮试验使用的解析配置。
+   * - ``enabled``
+     - 是否在训练前启用受管理的 NVIDIA MPS（默认 ``false``）。
+   * - ``env_percentage``
+     - 可选的 env worker 固定 SM 百分比上限（1–100）；两侧均省略时启用自动调优。
+   * - ``rollout_percentage``
+     - 可选的 rollout worker 固定 SM 百分比上限（1–100）；仅填一侧时另一侧默认为 100。

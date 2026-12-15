@@ -475,6 +475,11 @@ jobs:
             embodied_ascend: &embodied_ascend
               - '.github/scripts/ascend_ci_workspace.sh'
               - 'requirements/embodied/models/ascend/**'
+            embodied_mps: &embodied_mps
+              - 'toolkits/auto_mps_tuning/**'
+              - 'rlinf/scheduler/hardware/accelerators/mps.py'
+              - 'examples/embodiment/config/*mps*.yaml'
+              - 'tests/e2e_tests/embodied/maniskill_ppo_mlp_mps.yaml'
 
             embodied_filter: &embodied
               - *embodied_all
@@ -514,6 +519,7 @@ jobs:
               - *embodied_mlp_cnn
               - *embodied_sglang
               - *embodied_ascend
+              - *embodied_mps
 
             toolkits_no_ci_filter: &toolkits_no_ci
               - 'toolkits/standalone_eval_scripts/**'
@@ -966,7 +972,6 @@ jobs:
               - *toolkits_no_ci
               - 'cli/**'
               - 'toolkits/openwam/**'
-              - 'toolkits/auto_mps_tuning/**'
               - 'tests/unit_tests/**'
               - 'tests/conftest.py'
               - '.github/workflows/unit-tests.yml'
@@ -1111,6 +1116,7 @@ jobs:
           EMBODIED_MLP_CNN: ${{ steps.filter.outputs.embodied_mlp_cnn }}
           EMBODIED_SGLANG: ${{ steps.filter.outputs.embodied_sglang }}
           EMBODIED_ASCEND: ${{ steps.filter.outputs.embodied_ascend }}
+          EMBODIED_MPS: ${{ steps.filter.outputs.embodied_mps }}
 
           SCHEDULER_ALL: ${{ steps.filter.outputs.scheduler_all }}
           SCHEDULER_AUTO_PLACEMENT: ${{ steps.filter.outputs.scheduler_auto_placement }}
@@ -1233,6 +1239,7 @@ jobs:
                   "mlp_cnn": flag("EMBODIED_MLP_CNN"),
                   "sglang": flag("EMBODIED_SGLANG"),
                   "ascend": flag("EMBODIED_ASCEND"),
+                  "mps": flag("EMBODIED_MPS"),
               },
               "scheduler_filters": {
                   "all": all_flag("SCHEDULER_ALL"),

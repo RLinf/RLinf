@@ -48,6 +48,7 @@ from toolkits.auto_mps_tuning.tuning import (
     launch_config,
     quota_levels,
     search_pair,
+    tune_before_training,
     validate_pair,
     validate_tuning,
 )
@@ -187,6 +188,11 @@ elif cmd.startswith("get_client_list") and (pipes / "client").exists():
         exe.write_text(service)
         exe.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setattr(
+        AcceleratorUtil,
+        "get_accelerator_type",
+        staticmethod(lambda: AcceleratorType.NV_GPU),
+    )
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
     monkeypatch.setenv("FAKE_MPS_COMMANDS", str(tmp_path / "commands.log"))
     monkeypatch.delenv(SESSION_ENV, raising=False)
@@ -743,6 +749,8 @@ def test_launch_config_signal_cleanup(config, fake_mps, tmp_path, sig, pg):
     code = (
         f"import sys; sys.path.insert(0, {repo_root!r}); "
         f"from pathlib import Path; from omegaconf import OmegaConf; "
+        f"from rlinf.scheduler.hardware.accelerators.accelerator import AcceleratorType, AcceleratorUtil; "
+        f"AcceleratorUtil.get_accelerator_type = staticmethod(lambda: AcceleratorType.NV_GPU); "
         f"from toolkits.auto_mps_tuning.tuning import launch_config; "
         f"raise SystemExit(launch_config(OmegaConf.load({str(cfg_path)!r}), Path({str(child)!r})))"
     )
@@ -782,3 +790,49 @@ def test_launch_config_signal_cleanup(config, fake_mps, tmp_path, sig, pg):
             except ProcessLookupError:
                 pass
             launcher.wait()
+
+
+def test_mps_host_prerequisite_guards(config, fake_mps, monkeypatch, tmp_path):
+    """Reject non-NVIDIA hosts and missing MPS binaries before launching trials."""
+
+    def fail_popen(*_args, **_kwargs):
+        raise AssertionError("must fail before launching subprocess")
+
+    monkeypatch.setattr(subprocess, "Popen", fail_popen)
+    script = tmp_path / "train.py"
+
+    for accel in (
+        AcceleratorType.AMD_GPU,
+        AcceleratorType.NPU,
+        AcceleratorType.NO_ACCEL,
+    ):
+        monkeypatch.setattr(
+            AcceleratorUtil,
+            "get_accelerator_type",
+            staticmethod(lambda a=accel: a),
+        )
+        for fixed in (False, True):
+            cfg = OmegaConf.create(OmegaConf.to_container(config, resolve=False))
+            if fixed:
+                cfg.mps.env_percentage = 80
+            with pytest.raises(RuntimeError, match=accel.value):
+                tune_before_training(cfg, tmp_path / "log", script)
+
+    monkeypatch.setattr(
+        AcceleratorUtil,
+        "get_accelerator_type",
+        staticmethod(lambda: AcceleratorType.NV_GPU),
+    )
+    real_which = shutil.which
+    for missing in ("nvidia-smi", "nvidia-cuda-mps-control"):
+        monkeypatch.setattr(
+            shutil,
+            "which",
+            lambda name, m=missing: None if name == m else real_which(name),
+        )
+        for fixed in (False, True):
+            cfg = OmegaConf.create(OmegaConf.to_container(config, resolve=False))
+            if fixed:
+                cfg.mps.env_percentage = 80
+            with pytest.raises(RuntimeError, match=missing):
+                tune_before_training(cfg, tmp_path / "log", script)

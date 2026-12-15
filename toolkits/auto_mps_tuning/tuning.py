@@ -29,6 +29,7 @@ from pathlib import Path
 from omegaconf import DictConfig, OmegaConf, open_dict
 
 from rlinf.scheduler.hardware.accelerators.mps import (
+    check_mps_prerequisites,
     disabled_mps_environment,
     mps_daemon,
     mps_session,
@@ -540,6 +541,7 @@ def trial_config(cfg, directory: Path, settings: dict):
 def tune_before_training(cfg, log_dir: Path, training_script: Path) -> dict | None:
     """Return worker quotas, or None to train without MPS."""
     caps, settings = validate_tuning(cfg)
+    check_mps_prerequisites()
     if settings is None:
         get_logger().info(f"Using configured MPS quotas {caps}; skipping calibration")
         return caps

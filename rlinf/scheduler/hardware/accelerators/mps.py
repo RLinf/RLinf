@@ -222,6 +222,27 @@ def verify_current_process(
     )
 
 
+def check_mps_prerequisites() -> None:
+    """Verify the current host supports NVIDIA MPS before starting trials."""
+    from .accelerator import AcceleratorType, AcceleratorUtil
+
+    accel_type = AcceleratorUtil.get_accelerator_type()
+    if accel_type != AcceleratorType.NV_GPU:
+        raise RuntimeError(
+            f"NVIDIA MPS requires NVIDIA GPUs ({AcceleratorType.NV_GPU.value}), "
+            f"but detected accelerator type {accel_type!r}"
+        )
+    missing = [
+        binary
+        for binary in ("nvidia-smi", "nvidia-cuda-mps-control")
+        if shutil.which(binary) is None
+    ]
+    if missing:
+        raise RuntimeError(
+            "NVIDIA MPS requires executable(s) on PATH: " + ", ".join(missing)
+        )
+
+
 def _inventory() -> dict[str, str]:
     result = subprocess.run(
         ["nvidia-smi", "--query-gpu=index,uuid,compute_cap", "--format=csv,noheader"],
