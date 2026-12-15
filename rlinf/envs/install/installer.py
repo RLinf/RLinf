@@ -206,7 +206,7 @@ class EnvInstaller:
             steps.append(f"uv venv + install {len(manifest.deps)} deps into {slot_dir}")
 
         envd_target: Path | None = None
-        if resolved_sandbox.name in ("container", "bwrap", "nono"):
+        if type(resolved_sandbox).probe().uses_envd:
             envd_target = self.env_dir / "sandboxes" / "bin" / "rlinf-envd"
             if not envd_target.is_file():
                 steps.append(f"provision rlinf-envd into {envd_target}")
@@ -554,9 +554,16 @@ class EnvInstaller:
                     duration_s=time.monotonic() - start,
                 )
             if resolved_manifest.verify_import:
+                from ..sandbox.venv import VenvSandbox
+
+                python_cmd = (
+                    inst.python_executable
+                    if isinstance(inst, VenvSandbox) and inst.python_executable
+                    else "python3"
+                )
                 res = await inst.exec(
                     [
-                        "python3",
+                        python_cmd,
                         "-c",
                         "import importlib, sys; importlib.import_module(sys.argv[1])",
                         resolved_manifest.verify_import,

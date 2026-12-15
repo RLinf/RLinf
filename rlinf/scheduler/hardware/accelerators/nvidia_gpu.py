@@ -19,6 +19,7 @@ import ctypes
 import logging
 import os
 import shlex
+import threading
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
     from ...connection import ConnectionOptions
 
 logger = logging.getLogger(__name__)
+_NVML_LOCK = threading.Lock()
 
 # ---------------------------------------------------------------------------
 # Module-level profiling state — toggled by the runner around gated steps.
@@ -381,25 +383,26 @@ class NvidiaGPUManager(AcceleratorManager):
                 )
             return None
 
-        initialized = False
-        try:
-            pynvml.nvmlInit()
-            initialized = True
-            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-            model = pynvml.nvmlDeviceGetName(handle)
-            if isinstance(model, bytes):
-                model = model.decode("utf-8")
-            model = NvidiaGPUManager._parse_nvidia_gpu_model(model)
-            return model
-        except pynvml.NVMLError as _:
-            return "UNKNOWN"
-        finally:
-            if initialized:
-                try:
-                    pynvml.nvmlShutdown()
-                except Exception:
-                    # Ignore shutdown errors to avoid masking earlier exceptions.
-                    pass
+        with _NVML_LOCK:
+            initialized = False
+            try:
+                pynvml.nvmlInit()
+                initialized = True
+                handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+                model = pynvml.nvmlDeviceGetName(handle)
+                if isinstance(model, bytes):
+                    model = model.decode("utf-8")
+                model = NvidiaGPUManager._parse_nvidia_gpu_model(model)
+                return model
+            except pynvml.NVMLError as _:
+                return "UNKNOWN"
+            finally:
+                if initialized:
+                    try:
+                        pynvml.nvmlShutdown()
+                    except Exception:
+                        # Ignore shutdown errors to avoid masking earlier exceptions.
+                        pass
 
     @staticmethod
     def get_nccl_env_vars() -> dict[str, str]:

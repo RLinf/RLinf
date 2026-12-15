@@ -159,8 +159,12 @@ jobs:
               - *shared
               - 'rlinf/envs/__init__.py'
               - 'rlinf/envs/action_utils.py'
+              - 'rlinf/envs/install/**'
               - 'rlinf/envs/layout.py'
               - 'rlinf/envs/policy_obs.py'
+              - 'rlinf/envs/pool/**'
+              - 'rlinf/envs/registry.py'
+              - 'rlinf/envs/sandbox/**'
               - 'rlinf/envs/utils.py'
               - 'rlinf/envs/sim/__init__.py'
               - 'rlinf/envs/venv/**'
@@ -786,14 +790,18 @@ jobs:
               - '.github/workflows/unit-tests.yml'
             unit_accel: &unit_accel
               - 'tests/conftest.py'
+              - 'tests/unit_tests/scheduler_spec.py'
               - 'tests/unit_tests/test_channel.py'
               - 'tests/unit_tests/test_cluster_config.py'
               - 'tests/unit_tests/test_comm.py'
+              - 'tests/unit_tests/test_env_pool.py'
               - 'tests/unit_tests/test_fsdp.py'
               - 'tests/unit_tests/test_models.py'
               - 'tests/unit_tests/test_retriever.py'
               - 'tests/unit_tests/test_scaling.py'
+              - 'tests/unit_tests/test_scheduler_spec.py'
               - 'tests/unit_tests/test_supermimic.py'
+              - 'tests/unit_tests/test_transport.py'
               - 'tests/unit_tests/test_utils.py'
               - 'tests/unit_tests/test_weight_syncer.py'
               - 'tests/unit_tests/test_worker.py'
@@ -906,7 +914,6 @@ jobs:
             # -------------------- Scheduler Sub-filters --------------------
             scheduler_all: &scheduler_all
               - *shared
-              - 'tests/unit_tests/scheduler_spec.py'
               - '.github/workflows/scheduler-tests.yml'
             scheduler_auto_placement: &scheduler_auto_placement
               - 'tests/e2e_tests/auto_placement/**'
@@ -940,6 +947,7 @@ jobs:
               - 'rlinf/algorithms/rewards/math/**'
               - 'examples/reasoning/**'
             scheduler_elastic_scaling: &scheduler_elastic_scaling
+              - 'tests/unit_tests/scheduler_spec.py'
               - 'tests/e2e_tests/elastic_scaling/**'
             scheduler_test_filter: &scheduler
               - *scheduler_all

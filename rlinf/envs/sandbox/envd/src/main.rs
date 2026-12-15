@@ -23,12 +23,14 @@ use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -49,6 +51,14 @@ const MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
 const WNOHANG: i32 = 1;
+const POLLIN: i16 = 0x0001;
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 // Held in read mode while any `handle_exec` owns a live `Child` so background
@@ -60,6 +70,7 @@ extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
 }
 
 extern "C" fn handle_sigterm(_sig: i32) {
@@ -221,6 +232,96 @@ fn resolve_confined_path(workspace_root: &Path, requested: &str) -> io::Result<P
     Ok(resolved)
 }
 
+fn drain_exec_pipes(
+    stdout_pipe: &mut Option<ChildStdout>,
+    stderr_pipe: &mut Option<ChildStderr>,
+    stdout_bytes: &mut Vec<u8>,
+    stderr_bytes: &mut Vec<u8>,
+    timeout_ms: i32,
+) -> bool {
+    let mut pfds = [
+        PollFd {
+            fd: -1,
+            events: POLLIN,
+            revents: 0,
+        },
+        PollFd {
+            fd: -1,
+            events: POLLIN,
+            revents: 0,
+        },
+    ];
+    let mut is_stdout = [false; 2];
+    let mut nfds = 0usize;
+    if let Some(ref p) = stdout_pipe {
+        pfds[nfds].fd = p.as_raw_fd();
+        is_stdout[nfds] = true;
+        nfds += 1;
+    }
+    if let Some(ref p) = stderr_pipe {
+        pfds[nfds].fd = p.as_raw_fd();
+        is_stdout[nfds] = false;
+        nfds += 1;
+    }
+    if nfds == 0 {
+        return false;
+    }
+    let rc = unsafe { poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+    if rc <= 0 {
+        return false;
+    }
+    let max_out = MAX_OUTPUT_BYTES as usize;
+    let mut chunk = [0u8; 8192];
+    let mut progressed = false;
+    for idx in 0..nfds {
+        if pfds[idx].revents == 0 {
+            continue;
+        }
+        if is_stdout[idx] {
+            if let Some(ref mut p) = stdout_pipe {
+                match p.read(&mut chunk) {
+                    Ok(0) => {
+                        *stdout_pipe = None;
+                        progressed = true;
+                    }
+                    Ok(n) => {
+                        let rem = max_out.saturating_sub(stdout_bytes.len());
+                        if rem > 0 {
+                            stdout_bytes.extend_from_slice(&chunk[..n.min(rem)]);
+                        }
+                        progressed = true;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        *stdout_pipe = None;
+                        progressed = true;
+                    }
+                }
+            }
+        } else if let Some(ref mut p) = stderr_pipe {
+            match p.read(&mut chunk) {
+                Ok(0) => {
+                    *stderr_pipe = None;
+                    progressed = true;
+                }
+                Ok(n) => {
+                    let rem = max_out.saturating_sub(stderr_bytes.len());
+                    if rem > 0 {
+                        stderr_bytes.extend_from_slice(&chunk[..n.min(rem)]);
+                    }
+                    progressed = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    *stderr_pipe = None;
+                    progressed = true;
+                }
+            }
+        }
+    }
+    progressed
+}
+
 fn handle_exec(payload: &[u8], workspace_root: &Path) -> Vec<u8> {
     let mut pos = 0usize;
     let timeout_ms = match read_u32_le(payload, &mut pos) {
@@ -248,6 +349,38 @@ fn handle_exec(payload: &[u8], workspace_root: &Path) -> Vec<u8> {
         Err(e) => return encode_err(&e.to_string()),
     };
 
+    let mut extra_envs: Vec<(&str, &str)> = Vec::new();
+    if pos < payload.len() {
+        let env_count = match read_u32_le(payload, &mut pos) {
+            Ok(v) => v as usize,
+            Err(e) => return encode_err(&e.to_string()),
+        };
+        extra_envs.reserve(env_count.min(256));
+        for _ in 0..env_count {
+            let k_len = match read_u32_le(payload, &mut pos) {
+                Ok(v) => v as usize,
+                Err(e) => return encode_err(&e.to_string()),
+            };
+            let v_len = match read_u32_le(payload, &mut pos) {
+                Ok(v) => v as usize,
+                Err(e) => return encode_err(&e.to_string()),
+            };
+            let k_str = match read_bytes(payload, &mut pos, k_len)
+                .and_then(|b| std::str::from_utf8(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)))
+            {
+                Ok(s) => s,
+                Err(e) => return encode_err(&e.to_string()),
+            };
+            let v_str = match read_bytes(payload, &mut pos, v_len)
+                .and_then(|b| std::str::from_utf8(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)))
+            {
+                Ok(s) => s,
+                Err(e) => return encode_err(&e.to_string()),
+            };
+            extra_envs.push((k_str, v_str));
+        }
+    }
+
     let run_cwd = if cwd_str.is_empty() {
         workspace_root.to_path_buf()
     } else {
@@ -264,6 +397,9 @@ fn handle_exec(payload: &[u8], workspace_root: &Path) -> Vec<u8> {
         .current_dir(&run_cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (k, v) in extra_envs {
+        command.env(k, v);
+    }
 
     // Place every command in its own session/process group so timeouts reap
     // grandchildren holding stdout/stderr pipes cleanly.
@@ -276,7 +412,7 @@ fn handle_exec(payload: &[u8], workspace_root: &Path) -> Vec<u8> {
         });
     }
 
-    let _exec_guard = EXEC_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let mut exec_guard = Some(EXEC_LOCK.read().unwrap_or_else(|e| e.into_inner()));
     let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => return encode_err(&format!("spawn failed: {e}")),
@@ -285,75 +421,90 @@ fn handle_exec(payload: &[u8], workspace_root: &Path) -> Vec<u8> {
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
-    let stdout_done = Arc::new(AtomicBool::new(false));
-    let stderr_done = Arc::new(AtomicBool::new(false));
-    let stdout_flag = Arc::clone(&stdout_done);
-    let stderr_flag = Arc::clone(&stderr_done);
-    let stdout_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stdout_pipe {
-            let _ = p.take(MAX_OUTPUT_BYTES).read_to_end(&mut buf);
-        }
-        stdout_flag.store(true, Ordering::Release);
-        buf
-    });
-    let stderr_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stderr_pipe {
-            let _ = p.take(MAX_OUTPUT_BYTES).read_to_end(&mut buf);
-        }
-        stderr_flag.store(true, Ordering::Release);
-        buf
-    });
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut timed_out = 0u8;
-    let exit_code: i32 = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code().unwrap_or(-1),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = 1;
+    let mut exit_code: Option<i32> = None;
+
+    loop {
+        if exit_code.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit_code = Some(
+                        status
+                            .code()
+                            .or_else(|| status.signal().map(|s| -s))
+                            .unwrap_or(-1),
+                    );
+                    exec_guard.take();
+                }
+                Ok(None) => {}
+                Err(_) => {
                     unsafe {
                         kill(-child_pgid, SIGKILL);
                     }
                     let _ = child.wait();
-                    break -SIGKILL;
+                    exit_code = Some(-1);
+                    exec_guard.take();
                 }
-                thread::sleep(Duration::from_millis(2));
             }
-            Err(_) => {
+        }
+        if exit_code.is_some() && stdout_pipe.is_none() && stderr_pipe.is_none() {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            if exit_code.is_none() {
+                timed_out = 1;
                 unsafe {
                     kill(-child_pgid, SIGKILL);
                 }
                 let _ = child.wait();
-                break -1;
-            }
-        }
-    };
-    drop(_exec_guard);
-
-    // Ensure surviving background grandchildren holding stdout/stderr pipes
-    // cannot hang join() past timeout_ms, while letting properly detached
-    // background daemons (with closed stdio) keep running.
-    if timed_out == 1 {
-        unsafe {
-            kill(-child_pgid, SIGKILL);
-        }
-    } else {
-        while !(stdout_done.load(Ordering::Acquire) && stderr_done.load(Ordering::Acquire)) {
-            if Instant::now() >= deadline {
+                exit_code = Some(-SIGKILL);
+                exec_guard.take();
+            } else {
+                // Reap same-PGID grandchildren still holding stdout/stderr; detached
+                // setsid grandchildren are abandoned by dropping our pipe ends below.
                 unsafe {
                     kill(-child_pgid, SIGKILL);
                 }
-                break;
             }
-            thread::sleep(Duration::from_millis(2));
+            for _ in 0..8 {
+                if !drain_exec_pipes(
+                    &mut stdout_pipe,
+                    &mut stderr_pipe,
+                    &mut stdout_bytes,
+                    &mut stderr_bytes,
+                    0,
+                ) {
+                    break;
+                }
+            }
+            break;
+        }
+        let rem_ms = deadline.saturating_duration_since(now).as_millis();
+        let slice_ms = if exit_code.is_none() {
+            rem_ms.min(5).max(1) as i32
+        } else {
+            rem_ms.min(20).max(1) as i32
+        };
+        if stdout_pipe.is_some() || stderr_pipe.is_some() {
+            drain_exec_pipes(
+                &mut stdout_pipe,
+                &mut stderr_pipe,
+                &mut stdout_bytes,
+                &mut stderr_bytes,
+                slice_ms,
+            );
+        } else {
+            thread::sleep(Duration::from_millis(slice_ms as u64));
         }
     }
-
-    let stdout_bytes = stdout_thread.join().unwrap_or_default();
-    let stderr_bytes = stderr_thread.join().unwrap_or_default();
+    drop(stdout_pipe);
+    drop(stderr_pipe);
+    let exit_code = exit_code.unwrap_or(-1);
 
     let mut out = Vec::with_capacity(14 + stdout_bytes.len() + stderr_bytes.len());
     out.push(STATUS_OK);
@@ -417,37 +568,178 @@ fn handle_fs_get(payload: &[u8], workspace_root: &Path) -> Vec<u8> {
         Ok(p) => p,
         Err(e) => return encode_err(&e.to_string()),
     };
-    match fs::read(&path) {
-        Ok(data) => {
-            if data.len() > MAX_FRAME_BYTES {
-                return encode_err("file exceeds maximum frame size");
-            }
-            let mut out = Vec::with_capacity(5 + data.len());
-            out.push(STATUS_OK);
-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            out.extend_from_slice(&data);
-            out
-        }
-        Err(e) => encode_err(&format!("read failed: {e}")),
+    let max_payload = MAX_FRAME_BYTES.saturating_sub(5);
+    let meta = match fs::metadata(&path) {
+        Ok(m) => m,
+        Err(e) => return encode_err(&format!("read failed: {e}")),
+    };
+    if !meta.is_file() {
+        return encode_err("read failed: target is not a regular file");
     }
+    if meta.len() > max_payload as u64 {
+        return encode_err("file exceeds maximum frame size");
+    }
+    let file = match fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) => return encode_err(&format!("read failed: {e}")),
+    };
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    if let Err(e) = file.take((max_payload + 1) as u64).read_to_end(&mut data) {
+        return encode_err(&format!("read failed: {e}"));
+    }
+    if data.len() > max_payload {
+        return encode_err("file exceeds maximum frame size");
+    }
+    let mut out = Vec::with_capacity(5 + data.len());
+    out.push(STATUS_OK);
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&data);
+    out
+}
+
+fn remove_tree_force(path: &Path) -> io::Result<()> {
+    // Use symlink_metadata so symlinks to external read-only directories are
+    // unlinked directly without ever chmodding or traversing their targets.
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_dir() {
+        return fs::remove_file(path);
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        let mut perms = meta.permissions();
+        perms.set_mode(mode | 0o700);
+        let _ = fs::set_permissions(path, perms);
+    }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        remove_tree_force(&entry.path())?;
+    }
+    fs::remove_dir(path)
 }
 
 fn handle_reset(workspace_root: &Path) -> Vec<u8> {
-    if let Ok(entries) = fs::read_dir(workspace_root) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            // file_type() does not follow symlinks, so a symlink to an external
-            // directory is unlinked rather than traversed by remove_dir_all.
-            let is_real_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-            let _ = if is_real_dir {
-                fs::remove_dir_all(&p)
-            } else {
-                fs::remove_file(&p)
-            };
+    if let Ok(meta) = fs::symlink_metadata(workspace_root) {
+        let mode = meta.permissions().mode();
+        if meta.file_type().is_dir() && mode & 0o700 != 0o700 {
+            let mut perms = meta.permissions();
+            perms.set_mode(mode | 0o700);
+            let _ = fs::set_permissions(workspace_root, perms);
+        }
+    }
+    let entries = match fs::read_dir(workspace_root) {
+        Ok(rd) => rd,
+        Err(e) => return encode_err(&format!("reset read_dir failed: {e}")),
+    };
+    let mut first_err: Option<io::Error> = None;
+    for entry_res in entries {
+        match entry_res {
+            Ok(entry) => {
+                if let Err(e) = remove_tree_force(&entry.path()) {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
         }
     }
     reap_zombies();
+    if let Some(e) = first_err {
+        return encode_err(&format!("reset remove failed: {e}"));
+    }
     vec![STATUS_OK]
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn chunked_body_complete(body: &[u8]) -> bool {
+    let mut pos = 0usize;
+    loop {
+        let Some(rel) = find_subslice(&body[pos..], b"\r\n") else {
+            return false;
+        };
+        let line = &body[pos..pos + rel];
+        let size_part = match line.iter().position(|&b| b == b';') {
+            Some(semi) => &line[..semi],
+            None => line,
+        };
+        let Ok(size_str) = std::str::from_utf8(size_part) else {
+            return false;
+        };
+        let Ok(chunk_size) = usize::from_str_radix(size_str.trim(), 16) else {
+            return false;
+        };
+        pos += rel + 2;
+        if chunk_size == 0 {
+            // Final chunk is terminated either by an empty trailer (`\r\n`) or
+            // by trailer headers ending with `\r\n\r\n`.
+            let rem = &body[pos..];
+            return rem.starts_with(b"\r\n") || find_subslice(rem, b"\r\n\r\n").is_some();
+        }
+        let Some(next_pos) = pos.checked_add(chunk_size).and_then(|p| p.checked_add(2)) else {
+            return false;
+        };
+        if next_pos > body.len() {
+            return false;
+        }
+        pos = next_pos;
+    }
+}
+
+/// Detect complete HTTP/1.x responses so keep-alive servers do not stall `handle_tunnel`.
+fn http_response_complete(buf: &[u8]) -> bool {
+    if !buf.starts_with(b"HTTP/1.") {
+        return false;
+    }
+    let Some(hdr_end) = find_subslice(buf, b"\r\n\r\n") else {
+        return false;
+    };
+    let head = &buf[..hdr_end];
+    let body = &buf[hdr_end + 4..];
+    let Ok(head_str) = std::str::from_utf8(head) else {
+        return false;
+    };
+    let mut lines = head_str.split("\r\n");
+    let Some(status_line) = lines.next() else {
+        return false;
+    };
+    if let Some(code_str) = status_line.split_whitespace().nth(1) {
+        if let Ok(code) = code_str.parse::<u16>() {
+            if (100..200).contains(&code) || code == 204 || code == 304 {
+                return true;
+            }
+        }
+    }
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            let name_trim = name.trim();
+            let val_trim = value.trim();
+            if name_trim.eq_ignore_ascii_case("transfer-encoding")
+                && val_trim.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if name_trim.eq_ignore_ascii_case("content-length") {
+                if let Ok(n) = val_trim.parse::<usize>() {
+                    content_length = Some(n);
+                }
+            }
+        }
+    }
+    if is_chunked {
+        return chunked_body_complete(body);
+    }
+    if let Some(len) = content_length {
+        return body.len() >= len;
+    }
+    false
 }
 
 fn handle_tunnel(payload: &[u8]) -> Vec<u8> {
@@ -471,24 +763,57 @@ fn handle_tunnel(payload: &[u8]) -> Vec<u8> {
 
     let sock_addr = SocketAddr::from(([127, 0, 0, 1], port));
     let dur = Duration::from_millis(timeout_ms.max(100));
+    let deadline = Instant::now() + dur;
     let mut tcp = match TcpStream::connect_timeout(&sock_addr, dur) {
         Ok(s) => s,
         Err(e) => return encode_err(&format!("tunnel connect to {sock_addr} failed: {e}")),
     };
-    let _ = tcp.set_read_timeout(Some(dur));
-    let _ = tcp.set_write_timeout(Some(dur));
+    let rem_write = deadline.saturating_duration_since(Instant::now());
+    if rem_write.is_zero() {
+        return encode_err("tunnel write timed out");
+    }
+    let _ = tcp.set_write_timeout(Some(rem_write));
     if let Err(e) = tcp.write_all(req_bytes) {
         return encode_err(&format!("tunnel write failed: {e}"));
     }
     let _ = tcp.flush();
     let mut resp_buf = Vec::new();
-    if let Err(e) = tcp.take(MAX_OUTPUT_BYTES).read_to_end(&mut resp_buf) {
-        let is_timeout = matches!(
-            e.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-        );
-        if resp_buf.is_empty() || !is_timeout {
-            return encode_err(&format!("tunnel read failed: {e}"));
+    let mut chunk = [0u8; 8192];
+    let max_bytes = MAX_OUTPUT_BYTES as usize;
+    loop {
+        if resp_buf.len() >= max_bytes {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            if resp_buf.is_empty() {
+                return encode_err("tunnel read timed out");
+            }
+            break;
+        }
+        let _ = tcp.set_read_timeout(Some(rem));
+        let to_read = chunk.len().min(max_bytes - resp_buf.len());
+        match tcp.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                resp_buf.extend_from_slice(&chunk[..n]);
+                if http_response_complete(&resp_buf) {
+                    break;
+                }
+            }
+            Err(e) => {
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                let is_timeout = matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                );
+                if resp_buf.is_empty() || !is_timeout {
+                    return encode_err(&format!("tunnel read failed: {e}"));
+                }
+                break;
+            }
         }
     }
     let mut out = Vec::with_capacity(5 + resp_buf.len());
@@ -575,6 +900,9 @@ fn main() {
         eprintln!("Failed to bind UDS {uds}: {e}");
         std::process::exit(1);
     });
+    // Allow host processes under a different UID (inside a 0o700 host-owned
+    // parent dir) to connect when the container runs as a non-root USER.
+    let _ = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o666));
     let _ = listener.set_nonblocking(true);
 
     while !SHUTDOWN.load(Ordering::SeqCst) {
@@ -593,4 +921,29 @@ fn main() {
     }
     reap_zombies();
     let _ = fs::remove_file(sock_path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_http_response_complete_framing() {
+        assert!(http_response_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong"
+        ));
+        assert!(!http_response_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npo"
+        ));
+        assert!(http_response_complete(
+            b"HTTP/1.1 204 No Content\r\n\r\n"
+        ));
+        assert!(http_response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npong\r\n0\r\n\r\n"
+        ));
+        assert!(!http_response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npong\r\n"
+        ));
+        assert!(!http_response_complete(b"RAW-TCP-PAYLOAD\r\n\r\n"));
+    }
 }

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -357,21 +358,19 @@ class ConnectionWorkQueue:
                 try:
                     stream = None
                     stream_ctx: Any = nullcontext()
-                    if (
-                        self._has_accelerator
-                        and self._torch_platform is not None
-                        and self._torch_platform.is_initialized()
-                    ):
-                        dev_idx = work._accel_device_index
-                        if dev_idx is None:
-                            dev_idx = int(self._torch_platform.current_device())
-                        else:
-                            self._torch_platform.set_device(dev_idx)
-                        stream = self._accel_streams.get(dev_idx)
-                        if stream is None:
-                            stream = self._torch_platform.Stream(device=dev_idx)
-                            self._accel_streams[dev_idx] = stream
-                        stream_ctx = self._torch_platform.stream(stream)
+                    if self._has_accelerator and self._torch_platform is not None:
+                        work._torch_platform = self._torch_platform
+                        if self._torch_platform.is_initialized():
+                            dev_idx = work._accel_device_index
+                            if dev_idx is None:
+                                dev_idx = int(self._torch_platform.current_device())
+                            else:
+                                self._torch_platform.set_device(dev_idx)
+                            stream = self._accel_streams.get(dev_idx)
+                            if stream is None:
+                                stream = self._torch_platform.Stream(device=dev_idx)
+                                self._accel_streams[dev_idx] = stream
+                            stream_ctx = self._torch_platform.stream(stream)
 
                     with stream_ctx:
                         if event is not None and stream is not None:
@@ -459,6 +458,7 @@ class Connection:
         sub_connection_factory: Optional[Callable[..., Connection]] = None,
         start_work_queues: bool = True,
         abort_event: Optional[threading.Event] = None,
+        allow_pickle: bool = True,
     ) -> None:
         """Initialize a :class:`Connection`.
 
@@ -472,7 +472,15 @@ class Connection:
         self._rank = rank
         self._peer_rank = 1 if rank == 0 else 0
         self._rendezvous = rendezvous
-        self._worker_addresses = worker_addresses or []
+        self._worker_addresses = (
+            worker_addresses
+            if worker_addresses is not None
+            else (
+                [p.address for p in spec.peers if p.address is not None]
+                if spec is not None
+                else []
+            )
+        )
         self._cur_worker_address = cur_worker_address
         self._worker = worker
         self._sub_connection_factory = sub_connection_factory
@@ -481,6 +489,7 @@ class Connection:
         )
         self._small_accel_inline_bytes = small_accel_inline_bytes
         self._require_contiguous = require_contiguous
+        self._allow_pickle = bool(allow_pickle)
         self._default_options = options or (spec.options if spec is not None else None)
         self._timeout = timeout or timedelta(seconds=60)
         self._logger = logger or logging.getLogger(self._name or __name__)
@@ -611,6 +620,8 @@ class Connection:
         return self._transport
 
     def _torch_platform(self) -> Any:
+        if not self._has_local_accelerator():
+            return None
         if self._worker is not None:
             return self._worker.torch_platform
         dev_type = (
@@ -630,7 +641,9 @@ class Connection:
     def _resolve_recv_accel_device(self) -> torch.device:
         if self._local_device is not None:
             return self._local_device
-        if self._worker is not None and self._worker.has_accelerator:
+        if self._worker is not None:
+            if not self._worker.has_accelerator:
+                return torch.device("cpu")
             return torch.device(
                 f"{self._worker.torch_device_type}:{self._worker.torch_platform.current_device()}"
             )
@@ -671,12 +684,8 @@ class Connection:
 
     def _reset_work_queues(self) -> None:
         """Create fresh work queues and clear per-direction failure markers."""
-        has_accel = (
-            bool(self._worker.has_accelerator)
-            if self._worker is not None
-            else AccelPlane.accelerator_available()
-        )
-        torch_platform = self._torch_platform()
+        has_accel = self._has_local_accelerator()
+        torch_platform = self._torch_platform() if has_accel else None
         if self._start_work_queues:
             self._send_work_queues = [
                 ConnectionWorkQueue(
@@ -2170,7 +2179,21 @@ class Connection:
         raw = transport.recv_bytes(channel_id=channel_id)
         return self._decode_meta(raw)
 
+    def _recv_reply_meta_bytes(self, comm_id: int) -> Any:
+        transport = self._get_ready_transport()
+        channel_id = comm_id % Connection.POOL_SIZE
+        raw = transport.recv_reply_bytes(channel_id=channel_id)
+        return self._decode_meta(raw)
+
+    def _send_reply_meta_bytes(self, obj: Any, comm_id: int) -> None:
+        transport = self._get_ready_transport()
+        channel_id = comm_id % Connection.POOL_SIZE
+        encoded = self._encode_meta(obj)
+        transport.send_reply_bytes(encoded, channel_id=channel_id)
+
     def _encode_meta(self, obj: Any) -> bytes | bytearray:
+        if not self._allow_pickle:
+            return self._strict_meta_codec.encode(obj)
         try:
             return self._strict_meta_codec.encode(obj)
         except (TypeError, ValueError, OverflowError):
@@ -2190,10 +2213,18 @@ class Connection:
             magic = bytes(mv[:4])
             if magic == b"RLF1":
                 return self._strict_meta_codec.decode(mv)
+            if not self._allow_pickle:
+                raise ValueError(
+                    "Connection refuses non-RLF1 metadata frame; pickle fallback is disabled."
+                )
             if magic == b"PKL1":
                 import pickle
 
                 return pickle.loads(mv[4:])
+        if not self._allow_pickle:
+            raise ValueError(
+                "Connection refuses non-RLF1 metadata frame; pickle fallback is disabled."
+            )
         import pickle
 
         return pickle.loads(bytes(mv))
@@ -2269,6 +2300,11 @@ class Connection:
             and my_peer.host_id == other_peer.host_id
         ):
             return False
+        if not self._allow_pickle and my_peer.accelerator_type not in (
+            AcceleratorType.NV_GPU,
+            AcceleratorType.AMD_GPU,
+        ):
+            return False
         return True
 
     # ------------------------------------------------------------------
@@ -2280,8 +2316,40 @@ class Connection:
     ) -> tuple[
         list[torch.Tensor], Optional[TensorCompressionWireMetadata], list[BufferLease]
     ]:
-        if self._worker is None or not cpu_tensors:
+        if not cpu_tensors:
             return cpu_tensors, None, []
+        if self._worker is None:
+            codec_name = self._wire_codec.compression
+            if codec_name == "none":
+                return cpu_tensors, None, []
+            min_bytes = self._wire_codec.min_compress_bytes
+            wire_tensors = list(cpu_tensors)
+            compressed_numel: list[Optional[int]] = [None] * len(cpu_tensors)
+            compressed_any = False
+            for idx, tensor in enumerate(cpu_tensors):
+                nbytes = tensor.numel() * tensor.element_size()
+                if nbytes < min_bytes:
+                    continue
+                owner_u8, mv = self._wire_codec.tensor_to_byte_view(tensor)
+                comp_buf, comp_owner = self._wire_codec._compress(mv, owner_u8)
+                cbytes = len(comp_buf)
+                if cbytes >= nbytes:
+                    continue
+                if isinstance(comp_owner, torch.Tensor):
+                    wire_tensors[idx] = comp_owner[:cbytes]
+                else:
+                    wire_tensors[idx] = torch.frombuffer(
+                        bytearray(comp_buf), dtype=torch.uint8
+                    )
+                compressed_numel[idx] = cbytes
+                compressed_any = True
+            if not compressed_any:
+                return cpu_tensors, None, []
+            meta = TensorCompressionWireMetadata(
+                codec=codec_name,
+                compressed_numel=tuple(compressed_numel),
+            )
+            return wire_tensors, meta, []
         config = self._worker._tensor_compression_config
         if config is None or not any(config.should_compress(t) for t in cpu_tensors):
             return cpu_tensors, None, []
@@ -2291,7 +2359,7 @@ class Connection:
             return cpu_tensors, None, []
 
         wire_tensors = list(cpu_tensors)
-        compressed_numel: list[Optional[int]] = [None] * len(cpu_tensors)
+        compressed_numel = [None] * len(cpu_tensors)
         leases: list[BufferLease] = []
         try:
             for idx, tensor in enumerate(cpu_tensors):
@@ -2338,11 +2406,11 @@ class Connection:
         compressed_bytes: int,
         codec_name: str,
     ) -> torch.Tensor:
-        out = torch.empty(shape, dtype=dtype, device="cpu")
         if (
             self._worker is not None
             and self._worker._tensor_compression_config is not None
         ):
+            out = torch.empty(shape, dtype=dtype, device="cpu")
             provider = self._worker._get_tensor_codec_provider()
             decompressor = provider.acquire_decompressor()
             try:
@@ -2350,11 +2418,15 @@ class Connection:
             finally:
                 provider.release(decompressor)
             return out
-        from ..transport.compression import LZ4TensorCodec, ZstdTensorCodec
-
-        codec = LZ4TensorCodec() if codec_name == "lz4" else ZstdTensorCodec()
-        codec.decompress_into(wire_tensor, compressed_bytes, out)
-        return out
+        raw_nbytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
+        if raw_nbytes == 0:
+            return torch.empty(shape, dtype=dtype, device="cpu")
+        u8_slice = wire_tensor[:compressed_bytes]
+        mv = memoryview(u8_slice.numpy()).cast("B")
+        dst_u8 = self._wire_codec._decompress_to_u8_tensor(
+            mv, u8_slice, codec_name, raw_nbytes
+        )
+        return dst_u8.view(dtype).reshape(shape)
 
     # ------------------------------------------------------------------
     # Net emulation hooks
@@ -2439,7 +2511,7 @@ class Connection:
             presplit = self._wire_codec.split_payload(
                 object,
                 small_accel_inline_bytes=self._small_accel_inline_bytes,
-                allow_pickle_leaf=True,
+                allow_pickle_leaf=self._allow_pickle,
                 require_contiguous=self._require_contiguous,
             )
             has_accel_payload = bool(presplit[2])
@@ -2727,7 +2799,7 @@ class Connection:
             skeleton, cpu_tensors, accel_tensors = self._wire_codec.split_payload(
                 object,
                 small_accel_inline_bytes=self._small_accel_inline_bytes,
-                allow_pickle_leaf=True,
+                allow_pickle_leaf=self._allow_pickle,
                 require_contiguous=self._require_contiguous,
             )
         wire_cpu, compression_meta, leases = self._compress_cpu_tensors(cpu_tensors)
@@ -2849,7 +2921,7 @@ class Connection:
                     else []
                 )
             target_dev = (
-                self._resolve_recv_accel_device()
+                self._resolve_recv_accel_device
                 if self._has_local_accelerator()
                 else None
             )
@@ -2858,6 +2930,7 @@ class Connection:
                 cpu_tensors,
                 accel_tensors,
                 target_accel_device=target_dev,
+                allow_pickle_leaf=self._allow_pickle,
             )
             return (obj, pb) if has_pb else obj
 
@@ -2901,8 +2974,14 @@ class Connection:
     # Accelerator tensor routing (CUDA IPC vs CCL vs pinned CPU staging)
     # ------------------------------------------------------------------
 
+    def _sync_accel_devices(self, tensors: list[torch.Tensor]) -> None:
+        for dev in {t.device for t in tensors if t.device.type != "cpu"}:
+            self._sync_and_check_abort(dev)
+
     def _send_accel_tensors(self, tensors: list[torch.Tensor], comm_id: int) -> None:
         transport = self._get_ready_transport()
+        if tensors and tensors[0].device.type != "cpu":
+            AccelPlane.set_current_device(tensors[0].device)
         if not transport.has_accel_ccl and not self._can_use_ipc_with_peer():
             last_idx = len(tensors) - 1
             for idx, t in enumerate(tensors):
@@ -2932,7 +3011,7 @@ class Connection:
                 sync_ack=need_cpu_ack and idx == last_idx,
             )
         if tensors and transport.has_accel_ccl:
-            self._sync_and_check_abort(tensors[-1].device)
+            self._sync_accel_devices(tensors)
 
     def _recv_accel_tensors(
         self,
@@ -2941,6 +3020,8 @@ class Connection:
     ) -> list[torch.Tensor]:
         transport = self._get_ready_transport()
         target_dev = self._resolve_recv_accel_device()
+        if target_dev.type != "cpu":
+            AccelPlane.set_current_device(target_dev)
         if target_dev.type == "cpu" or (
             not transport.has_accel_ccl and not self._can_use_ipc_with_peer()
         ):
@@ -2953,6 +3034,8 @@ class Connection:
                     comm_id,
                 )
                 out.append(t)
+            if out and target_dev.type != "cpu":
+                self._sync_and_check_abort(target_dev)
             return out
 
         rel = self._check_same_device_with_peer()
@@ -2967,17 +3050,21 @@ class Connection:
             t = torch.empty(shape, dtype=dtype, device=target_dev)
             self._recv_raw(t, accel_dev, comm_id)
             out.append(t)
-        if out and transport.has_accel_ccl:
-            self._sync_and_check_abort(out[-1].device)
+        if out:
+            self._sync_accel_devices(out)
         return out
 
     def _recv_accel_tensors_into(
         self, targets: list[torch.Tensor], comm_id: int
     ) -> None:
         transport = self._get_ready_transport()
+        if targets and targets[0].device.type != "cpu":
+            AccelPlane.set_current_device(targets[0].device)
         if not transport.has_accel_ccl and not self._can_use_ipc_with_peer():
             for t in targets:
                 self._recv_raw(t, self._accel_device_type(), comm_id)
+            if targets:
+                self._sync_accel_devices(targets)
             return
 
         rel = self._check_same_device_with_peer()
@@ -2993,20 +3080,24 @@ class Connection:
         accel_dev = self._accel_device_type()
         for t in targets:
             self._recv_raw(t, accel_dev, comm_id)
-        if targets and transport.has_accel_ccl:
-            self._sync_and_check_abort(targets[-1].device)
+        if targets:
+            self._sync_accel_devices(targets)
 
     def _send_accel_list_via_ipc(
         self, tensors: list[torch.Tensor], comm_id: int
     ) -> None:
-        for t in tensors:
-            AccelPlane.sync_current_stream(t.device)
-        handles = [AccelPlane.pack_ipc_tensor(t) for t in tensors]
+        for dev in {t.device for t in tensors if t.device.type != "cpu"}:
+            AccelPlane.sync_current_stream(dev)
+        handles = [
+            AccelPlane.pack_ipc_tensor(t, allow_pickle=self._allow_pickle)
+            for t in tensors
+        ]
         self._send_meta_bytes(handles, comm_id)
         # Rendezvous ack ensures receiver finished copying from IPC handles
         # before sender releases source storage.
         self._send_meta_bytes(0, comm_id, sync_ack=True)
-        AccelPlane.ipc_collect(tensors[0].device if tensors else None)
+        for dev in {t.device for t in tensors if t.device.type != "cpu"}:
+            AccelPlane.ipc_collect(dev)
 
     def _recv_accel_list_via_ipc(
         self,
@@ -3019,12 +3110,17 @@ class Connection:
         try:
             if out_tensors is not None:
                 results = [
-                    AccelPlane.unpack_ipc_tensor(h, dst.device, out=dst)
+                    AccelPlane.unpack_ipc_tensor(
+                        h, dst.device, out=dst, allow_pickle=self._allow_pickle
+                    )
                     for h, dst in zip(handles, out_tensors)
                 ]
             else:
                 results = [
-                    AccelPlane.unpack_ipc_tensor(h, target_device) for h in handles
+                    AccelPlane.unpack_ipc_tensor(
+                        h, target_device, allow_pickle=self._allow_pickle
+                    )
+                    for h in handles
                 ]
         except RuntimeError as exc:
             try:
@@ -3037,7 +3133,13 @@ class Connection:
                 f"CUDA IPC receive failed on connection {self._name}: {exc}"
             ) from exc
         self._recv_meta_bytes(comm_id)
-        AccelPlane.ipc_collect(target_device)
+        ipc_devs = (
+            {dst.device for dst in out_tensors if dst.device.type != "cpu"}
+            if out_tensors is not None
+            else ({target_device} if target_device.type != "cpu" else set())
+        )
+        for dev in ipc_devs:
+            AccelPlane.ipc_collect(dev)
         return results
 
     def _send_accel_list_uncertain(
@@ -3045,7 +3147,7 @@ class Connection:
     ) -> None:
         my_ids = [self._get_accelerator_device_identity(t.device) for t in tensors]
         self._send_meta_bytes(my_ids, comm_id)
-        peer_id = self._recv_meta_bytes(comm_id)
+        peer_id = self._recv_reply_meta_bytes(comm_id)
 
         ipc_tensors = [t for t, d in zip(tensors, my_ids) if d == peer_id]
         ccl_tensors = [t for t, d in zip(tensors, my_ids) if d != peer_id]
@@ -3064,7 +3166,7 @@ class Connection:
                     sync_ack=need_cpu_ack and idx == last_idx,
                 )
             if transport.has_accel_ccl:
-                self._sync_and_check_abort(ccl_tensors[-1].device)
+                self._sync_accel_devices(ccl_tensors)
 
     def _recv_accel_list_uncertain(
         self,
@@ -3074,7 +3176,7 @@ class Connection:
     ) -> list[torch.Tensor]:
         peer_ids = self._recv_meta_bytes(comm_id)
         my_id = self._get_accelerator_device_identity(target_device)
-        self._send_meta_bytes(my_id, comm_id)
+        self._send_reply_meta_bytes(my_id, comm_id)
 
         ipc_indices = [i for i, d in enumerate(peer_ids) if d == my_id]
         ccl_indices = [i for i, d in enumerate(peer_ids) if d != my_id]
@@ -3086,12 +3188,14 @@ class Connection:
                 results[idx] = tensor
         if ccl_indices:
             accel_dev = self._accel_device_type()
+            ccl_bufs: list[torch.Tensor] = []
             for idx in ccl_indices:
                 shape, dtype = specs[idx]
                 buf = torch.empty(shape, dtype=dtype, device=target_device)
                 self._recv_raw(buf, accel_dev, comm_id)
                 results[idx] = buf
-            self._sync_and_check_abort(target_device)
+                ccl_bufs.append(buf)
+            self._sync_accel_devices(ccl_bufs)
         return results  # type: ignore[return-value]
 
     def _recv_accel_list_uncertain_into(
@@ -3099,7 +3203,7 @@ class Connection:
     ) -> None:
         peer_ids = self._recv_meta_bytes(comm_id)
         my_id = self._get_accelerator_device_identity(targets[0].device)
-        self._send_meta_bytes(my_id, comm_id)
+        self._send_reply_meta_bytes(my_id, comm_id)
 
         ipc_targets = [t for t, d in zip(targets, peer_ids) if d == my_id]
         ccl_targets = [t for t, d in zip(targets, peer_ids) if d != my_id]
@@ -3111,7 +3215,7 @@ class Connection:
             accel_dev = self._accel_device_type()
             for t in ccl_targets:
                 self._recv_raw(t, accel_dev, comm_id)
-            self._sync_and_check_abort(ccl_targets[-1].device)
+            self._sync_accel_devices(ccl_targets)
 
     # ------------------------------------------------------------------
     # N-rank broadcast (preserving hybrid IPC + ring broadcast + mixed containers)
@@ -3255,7 +3359,7 @@ class Connection:
             else:
                 skel, cpu_t, accel_t = self._wire_codec.split_payload(
                     object,
-                    allow_pickle_leaf=True,
+                    allow_pickle_leaf=self._allow_pickle,
                     require_contiguous=self._require_contiguous,
                 )
                 if self._require_contiguous:
@@ -3304,7 +3408,9 @@ class Connection:
         ]
         cpu_mask = list(meta["cpu_mask"])
         if not tensor_specs:
-            return self._wire_codec.reassemble_payload(meta["skel"], [], [])
+            return self._wire_codec.reassemble_payload(
+                meta["skel"], [], [], allow_pickle_leaf=self._allow_pickle
+            )
 
         all_tensors = self._broadcast_tensor_list(
             tensors_to_bcast,
@@ -3322,9 +3428,10 @@ class Connection:
             meta["skel"],
             all_tensors[:n_cpu],
             all_tensors[n_cpu:],
-            target_accel_device=self._resolve_recv_accel_device()
+            target_accel_device=self._resolve_recv_accel_device
             if self._has_local_accelerator()
             else None,
+            allow_pickle_leaf=self._allow_pickle,
         )
 
     def _broadcast_tensor_list(
@@ -3374,31 +3481,16 @@ class Connection:
                     for shape, dtype in tensor_specs
                 ]
             )
-            receivers = [i for i in range(spec.world_size) if i != src_rank]
             with self._track_payload_time(work):
-                if self._rank == src_rank:
-                    pending: list[AsyncWork] = []
-                    last_idx = len(broadcast_tensors) - 1
-                    for r in receivers:
-                        sub = self._get_or_create_sub_connection(src_rank, r)
-                        sub._ensure_initialized(options=options)
-                        for idx, t in enumerate(broadcast_tensors):
-                            h = sub._send_raw(
-                                t,
-                                self.CPU,
-                                next(sub._send_comm_id_iter),
-                                async_op=True,
-                                sync_ack=sub._require_delivery_ack and idx == last_idx,
-                            )
-                            if h is not None:
-                                pending.append(h)
-                    for h in pending:
-                        h.wait()
-                elif self._rank in receivers:
-                    sub = self._get_or_create_sub_connection(src_rank, self._rank)
-                    sub._ensure_initialized(options=options)
-                    for t in broadcast_tensors:
-                        sub._recv_raw(t, self.CPU, next(sub._recv_comm_id_iter))
+                last_idx = len(broadcast_tensors) - 1
+                for idx, tensor in enumerate(broadcast_tensors):
+                    self._broadcast_raw(
+                        tensor,
+                        self.CPU,
+                        comm_id,
+                        src_rank,
+                        sync_ack=self._require_delivery_ack and idx == last_idx,
+                    )
             return broadcast_tensors
 
         definitely_same, uncertain, diff_dev = self._classify_broadcast_ranks(src_rank)
@@ -3431,8 +3523,8 @@ class Connection:
             if (self._rank != src_rank and recv_accel_dev.type == "cpu")
             else self._accel_device_type()
         )
-        direct_accel_device: Optional[torch.device] = None
-        sub_conn_to_sync: Optional[tuple[Connection, torch.device]] = None
+        direct_accel_tensors: list[torch.Tensor] = []
+        sub_conn_to_sync: Optional[tuple[Connection, list[torch.Tensor]]] = None
         with self._track_payload_time(work):
             if not definitely_same and not uncertain and not diff_dev_ipc_recv:
                 transport = self._get_ready_transport()
@@ -3452,10 +3544,14 @@ class Connection:
                             self._require_delivery_ack and idx == last_cpu_plane_idx
                         ),
                     )
-                    if not cpu_tensor_mask[idx] and transport.has_accel_ccl:
-                        direct_accel_device = tensor.device
-                if direct_accel_device is not None:
-                    self._sync_and_check_abort(direct_accel_device)
+                    if (
+                        not cpu_tensor_mask[idx]
+                        and tensor.device.type != "cpu"
+                        and (transport.has_accel_ccl or self._rank != src_rank)
+                    ):
+                        direct_accel_tensors.append(tensor)
+                if direct_accel_tensors:
+                    self._sync_accel_devices(direct_accel_tensors)
                 return broadcast_tensors
 
             accel_tensors = [
@@ -3467,7 +3563,23 @@ class Connection:
                 if not is_cpu
             ]
 
-            if self._rank == src_rank:
+            if spec.world_size == 2 and (definitely_same or uncertain):
+                if definitely_same:
+                    received = self._broadcast_accel_list_via_ipc_2rank(
+                        accel_tensors, recv_accel_dev, comm_id, src_rank
+                    )
+                else:
+                    received = self._broadcast_accel_list_uncertain_2rank(
+                        accel_tensors,
+                        accel_specs,
+                        recv_accel_dev,
+                        accel_dev,
+                        comm_id,
+                        src_rank,
+                    )
+                if self._rank != src_rank:
+                    self._fill_accel_slots(broadcast_tensors, cpu_tensor_mask, received)
+            elif self._rank == src_rank:
                 for dst in definitely_same:
                     sub = self._get_or_create_sub_connection(src_rank, dst)
                     sub._ensure_initialized(options=options)
@@ -3498,7 +3610,7 @@ class Connection:
                             ),
                         )
                     if accel_tensors:
-                        sub_conn_to_sync = (sub, accel_tensors[-1].device)
+                        sub_conn_to_sync = (sub, accel_tensors)
             elif self._rank in definitely_same:
                 sub = self._get_or_create_sub_connection(src_rank, self._rank)
                 sub._ensure_initialized(options=options)
@@ -3524,7 +3636,7 @@ class Connection:
                 same_peers = next(g[1:] for g in diff_dev_groups if g[0] == self._rank)
                 if same_peers:
                     if accel_tensors:
-                        sub._sync_and_check_abort(accel_tensors[-1].device)
+                        sub._sync_accel_devices(accel_tensors)
                     else:
                         AccelPlane.sync_current_stream(recv_accel_dev)
                     for peer in same_peers:
@@ -3534,7 +3646,7 @@ class Connection:
                             accel_tensors, next(ipc_sub._send_comm_id_iter)
                         )
                 elif accel_tensors:
-                    sub_conn_to_sync = (sub, accel_tensors[-1].device)
+                    sub_conn_to_sync = (sub, accel_tensors)
             else:
                 repr_rank = next(g[0] for g in diff_dev_groups if self._rank in g)
                 ipc_sub = self._get_or_create_sub_connection(repr_rank, self._rank)
@@ -3557,9 +3669,126 @@ class Connection:
                     )
 
         if sub_conn_to_sync is not None:
-            sub_conn_to_sync[0]._sync_and_check_abort(sub_conn_to_sync[1])
+            sub_conn_to_sync[0]._sync_accel_devices(sub_conn_to_sync[1])
 
         return broadcast_tensors
+
+    def _broadcast_accel_list_via_ipc_2rank(
+        self,
+        accel_tensors: list[Any],
+        recv_accel_dev: torch.device,
+        comm_id: int,
+        src_rank: int,
+    ) -> list[torch.Tensor]:
+        """Exchange 2-rank same-GPU IPC handles strictly over the collective channel."""
+        dst_rank = 1 - src_rank
+        if self._rank == src_rank:
+            for t in accel_tensors:
+                AccelPlane.sync_current_stream(t.device)
+            handles = [
+                AccelPlane.pack_ipc_tensor(t, allow_pickle=self._allow_pickle)
+                for t in accel_tensors
+            ]
+            self._broadcast_meta_object(handles, comm_id, src_rank)
+            ack = torch.empty(1, dtype=torch.uint8, device="cpu")
+            self._broadcast_raw(ack, self.CPU, comm_id, dst_rank)
+            AccelPlane.ipc_collect(accel_tensors[0].device if accel_tensors else None)
+            return accel_tensors
+
+        handles = self._broadcast_meta_object(None, comm_id, src_rank)
+        try:
+            results = [
+                AccelPlane.unpack_ipc_tensor(
+                    h, recv_accel_dev, allow_pickle=self._allow_pickle
+                )
+                for h in handles
+            ]
+        except RuntimeError as exc:
+            try:
+                self._get_ready_transport().abort(
+                    reason=f"CUDA IPC broadcast receive failed: {exc}"
+                )
+            except Exception:
+                pass
+            raise TransportError(
+                f"CUDA IPC broadcast receive failed on connection {self._name}: {exc}"
+            ) from exc
+        ack = torch.ones(1, dtype=torch.uint8, device="cpu")
+        self._broadcast_raw(
+            ack,
+            self.CPU,
+            comm_id,
+            dst_rank,
+            sync_ack=self._require_delivery_ack,
+        )
+        AccelPlane.ipc_collect(recv_accel_dev)
+        return results
+
+    def _broadcast_accel_list_uncertain_2rank(
+        self,
+        accel_tensors: list[Any],
+        accel_specs: list[tuple[tuple[int, ...], torch.dtype]],
+        recv_accel_dev: torch.device,
+        accel_dev: str,
+        comm_id: int,
+        src_rank: int,
+    ) -> list[torch.Tensor]:
+        """Exchange 2-rank uncertain-device accel tensors strictly over the collective channel."""
+        dst_rank = 1 - src_rank
+        src_ids = self._broadcast_meta_object(
+            [self._get_accelerator_device_identity(t.device) for t in accel_tensors]
+            if self._rank == src_rank
+            else None,
+            comm_id,
+            src_rank,
+        )
+        dst_id = self._broadcast_meta_object(
+            self._get_accelerator_device_identity(recv_accel_dev)
+            if self._rank == dst_rank
+            else None,
+            comm_id,
+            dst_rank,
+        )
+        ipc_indices = [i for i, d in enumerate(src_ids) if d == dst_id]
+        ccl_indices = [i for i, d in enumerate(src_ids) if d != dst_id]
+        results: list[Optional[torch.Tensor]] = (
+            list(accel_tensors) if self._rank == src_rank else [None] * len(accel_specs)
+        )
+        if ipc_indices:
+            ipc_in = (
+                [accel_tensors[i] for i in ipc_indices]
+                if self._rank == src_rank
+                else []
+            )
+            ipc_out = self._broadcast_accel_list_via_ipc_2rank(
+                ipc_in, recv_accel_dev, comm_id, src_rank
+            )
+            if self._rank != src_rank:
+                for idx, tensor in zip(ipc_indices, ipc_out):
+                    results[idx] = tensor
+        if ccl_indices:
+            transport = self._get_ready_transport()
+            need_cpu_ack = self._require_delivery_ack and not transport.has_accel_ccl
+            last_pos = len(ccl_indices) - 1
+            ccl_bufs: list[torch.Tensor] = []
+            for pos, idx in enumerate(ccl_indices):
+                if self._rank == src_rank:
+                    buf = accel_tensors[idx]
+                else:
+                    shape, dtype = accel_specs[idx]
+                    buf = torch.empty(shape, dtype=dtype, device=recv_accel_dev)
+                    results[idx] = buf
+                self._broadcast_raw(
+                    buf,
+                    accel_dev,
+                    comm_id,
+                    src_rank,
+                    sync_ack=need_cpu_ack and pos == last_pos,
+                )
+                ccl_bufs.append(buf)
+            if ccl_bufs and (transport.has_accel_ccl or self._rank != src_rank):
+                self._sync_accel_devices(ccl_bufs)
+        return results  # type: ignore[return-value]
 
     @staticmethod
     def _fill_accel_slots(
@@ -3631,8 +3860,6 @@ class Connection:
         src_addr = spec.peers[src_rank].address
         dst_addr = spec.peers[dst_rank].address
         sub_addrs = sorted([src_addr, dst_addr])
-        if sorted(self._worker_addresses) == sub_addrs:
-            return self
         lo, hi = (src_rank, dst_rank) if src_rank <= dst_rank else (dst_rank, src_rank)
         sub_name = f"bcast-sub-{self._name}-{lo}-{hi}"
         sub_conn = self._sub_connection_factory(
@@ -3744,7 +3971,7 @@ class Connection:
         last_idx = len(broadcast_tensors) - 1
         if self._rank == src_rank:
             assert hop_conn is not None
-            last_accel_device: Optional[torch.device] = None
+            accel_sent: list[torch.Tensor] = []
             for idx, tensor in enumerate(broadcast_tensors):
                 dev_kind = _dev(idx)
                 hop_conn._send_raw(
@@ -3754,9 +3981,9 @@ class Connection:
                     sync_ack=hop_conn._require_delivery_ack and idx == last_idx,
                 )
                 if dev_kind != self.CPU:
-                    last_accel_device = tensor.device
-            if last_accel_device is not None:
-                hop_conn._sync_and_check_abort(last_accel_device)
+                    accel_sent.append(tensor)
+            if accel_sent:
+                hop_conn._sync_accel_devices(accel_sent)
         elif self._rank == first_receiver:
             assert hop_conn is not None
             prev_works: list[AsyncWork] = []
@@ -3764,7 +3991,7 @@ class Connection:
                 dev_kind = _dev(idx)
                 hop_conn._recv_raw(tensor, dev_kind, next(hop_conn._recv_comm_id_iter))
                 if dev_kind != self.CPU:
-                    hop_conn._sync_and_check_abort(tensor.device)
+                    hop_conn._sync_accel_devices([tensor])
                 for w in prev_works:
                     w.wait()
                 prev_works = []
@@ -3783,13 +4010,13 @@ class Connection:
                 w.wait()
         else:
             sub = fanout_conns[self._rank]
-            last_accel_device = None
+            accel_recvd: list[torch.Tensor] = []
             for idx, tensor in enumerate(broadcast_tensors):
                 dev_kind = _dev(idx)
                 sub._recv_raw(tensor, dev_kind, next(sub._recv_comm_id_iter))
                 if dev_kind != self.CPU:
-                    last_accel_device = tensor.device
-            if last_accel_device is not None:
-                sub._sync_and_check_abort(last_accel_device)
+                    accel_recvd.append(tensor)
+            if accel_recvd:
+                sub._sync_accel_devices(accel_recvd)
 
         return broadcast_tensors

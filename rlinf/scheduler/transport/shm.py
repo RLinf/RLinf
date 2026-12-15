@@ -22,15 +22,97 @@ mapped buffer via :func:`tensor_from_buffer`.
 
 from __future__ import annotations
 
+import mmap
+import os
+import sys
 import threading
 import uuid
 from dataclasses import dataclass
-from multiprocessing import resource_tracker, shared_memory
-from typing import Any, ClassVar
+from multiprocessing import shared_memory
+from typing import Any, ClassVar, Protocol
 
 import torch
 
 from .codec import BinaryFrameCodec
+
+try:
+    import _posixshmem  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    _posixshmem = None
+
+
+class _SharedMemoryHandle(Protocol):
+    """Minimal mapping interface shared by owned and attached segments."""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def size(self) -> int: ...
+
+    @property
+    def buf(self) -> memoryview: ...
+
+    def close(self) -> None: ...
+
+    def unlink(self) -> None: ...
+
+
+class _UntrackedSharedMemory:
+    """POSIX shared-memory attachment that bypasses ``resource_tracker``.
+
+    Used on Python < 3.13 where ``SharedMemory(create=False)`` always registers
+    the segment with the process's (potentially shared parent/child)
+    ``resource_tracker``, so unregistering from a child would delete the
+    creator's sole tracking entry.
+    """
+
+    def __init__(self, name: str) -> None:
+        if not name:
+            raise ValueError("Expected non-empty shared memory segment name.")
+        norm_name = name.lstrip("/")
+        fd = _posixshmem.shm_open(f"/{norm_name}", os.O_RDWR, mode=0o600)
+        try:
+            size = os.fstat(fd).st_size
+            mm = mmap.mmap(fd, size)
+        finally:
+            os.close(fd)
+        self._name = norm_name
+        self._size = size
+        self._mmap: mmap.mmap | None = mm
+        self._buf: memoryview | None = memoryview(mm)
+
+    @property
+    def name(self) -> str:
+        """Return the segment name without a leading slash."""
+        return self._name
+
+    @property
+    def size(self) -> int:
+        """Return the mapped segment size in bytes."""
+        return self._size
+
+    @property
+    def buf(self) -> memoryview:
+        """Return the active memoryview over the mapped segment."""
+        if self._buf is None:
+            raise ValueError(f"Shared memory mapping {self._name!r} is closed.")
+        return self._buf
+
+    def close(self) -> None:
+        """Release the memoryview and close the mmap handle."""
+        if self._buf is not None:
+            self._buf.release()
+            self._buf = None
+        if self._mmap is not None:
+            self._mmap.close()
+            self._mmap = None
+
+    def unlink(self) -> None:
+        """Reject unlinking from a non-owning attachment."""
+        raise RuntimeError(
+            f"Attached non-owner shared memory {self._name!r} cannot unlink."
+        )
 
 
 @dataclass(frozen=True)
@@ -92,8 +174,6 @@ class SHMBufferPool:
     """
 
     ALIGNMENT: ClassVar[int] = 64
-    _LOCAL_OWNED_SEGMENTS: ClassVar[set[str]] = set()
-    _LOCAL_OWNED_LOCK: ClassVar[threading.Lock] = threading.Lock()
 
     @classmethod
     def _align_up(cls, size: int) -> int:
@@ -103,19 +183,19 @@ class SHMBufferPool:
 
     def __init__(
         self,
-        shm: shared_memory.SharedMemory,
+        shm: _SharedMemoryHandle,
         *,
         is_owner: bool,
     ) -> None:
-        """Wrap an open ``SharedMemory`` handle.
+        """Wrap an open shared-memory handle.
 
         Use :meth:`create` or :meth:`attach` rather than calling this directly.
 
         Args:
-            shm: Open ``SharedMemory`` segment.
+            shm: Open shared-memory segment handle.
             is_owner: Whether this instance owns allocation and unlinking.
         """
-        self._shm: shared_memory.SharedMemory | None = shm
+        self._shm: _SharedMemoryHandle | None = shm
         self._name = shm.name
         self._size = shm.size
         self._is_owner = is_owner
@@ -123,9 +203,6 @@ class SHMBufferPool:
         self._free_blocks: list[tuple[int, int]] = [(0, shm.size)] if is_owner else []
         self._allocated: dict[int, int] = {}
         self._lock = threading.Lock()
-        if is_owner:
-            with self._LOCAL_OWNED_LOCK:
-                self._LOCAL_OWNED_SEGMENTS.add(self._name)
 
     @classmethod
     def create(
@@ -156,8 +233,9 @@ class SHMBufferPool:
     def attach(cls, name: str) -> SHMBufferPool:
         """Attach to an existing shared-memory tensor pool by name.
 
-        Unregisters the attached segment from this process's resource tracker
-        so the creator remains the single owner responsible for unlinking.
+        Opens the segment without registering it with ``resource_tracker`` so
+        the creator remains the single owner responsible for unlinking, even
+        when parent and child processes share one resource tracker.
 
         Args:
             name: Existing POSIX shared-memory segment name.
@@ -165,13 +243,13 @@ class SHMBufferPool:
         Returns:
             Attached peer :class:`SHMBufferPool`.
         """
-        shm = shared_memory.SharedMemory(name=name, create=False)
-        # Attached peers do not own the segment; unregister in separate
-        # processes so Python's resource_tracker does not emit leak warnings.
-        with cls._LOCAL_OWNED_LOCK:
-            is_local_owner = name in cls._LOCAL_OWNED_SEGMENTS
-        if not is_local_owner:
-            resource_tracker.unregister(shm._name, "shared_memory")
+        shm: _SharedMemoryHandle
+        if sys.version_info >= (3, 13):
+            shm = shared_memory.SharedMemory(name=name, create=False, track=False)
+        elif _posixshmem is not None:
+            shm = _UntrackedSharedMemory(name)
+        else:  # pragma: no cover - non-POSIX Python < 3.13
+            shm = shared_memory.SharedMemory(name=name, create=False)
         return cls(shm, is_owner=False)
 
     @property
@@ -184,7 +262,7 @@ class SHMBufferPool:
         """Return the segment size in bytes."""
         return self._size
 
-    def _require_open(self) -> shared_memory.SharedMemory:
+    def _require_open(self) -> _SharedMemoryHandle:
         if self._shm is None:
             raise RuntimeError(f"SHMBufferPool {self._name!r} is already closed.")
         return self._shm
@@ -388,8 +466,6 @@ class SHMBufferPool:
             finally:
                 if self._is_owner and not self._unlinked:
                     self._unlinked = True
-                    with self._LOCAL_OWNED_LOCK:
-                        self._LOCAL_OWNED_SEGMENTS.discard(self._name)
                     try:
                         shm.unlink()
                     except FileNotFoundError:

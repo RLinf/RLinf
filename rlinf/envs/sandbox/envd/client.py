@@ -103,6 +103,7 @@ class EnvdClient:
         *,
         timeout_s: float = 30.0,
         cwd: str = "",
+        env: dict[str, str] | None = None,
     ) -> ExecResult:
         """Execute ``command`` via ``/bin/sh -c`` inside the sandbox."""
         loop = asyncio.get_running_loop()
@@ -110,9 +111,20 @@ class EnvdClient:
         cwd_b = cwd.encode("utf-8")
         cmd_b = command.encode("utf-8")
         timeout_ms = max(1, int(timeout_s * 1000))
-        payload = (
-            struct.pack("<III", timeout_ms, len(cwd_b), len(cmd_b)) + cwd_b + cmd_b
-        )
+        parts = [
+            struct.pack("<III", timeout_ms, len(cwd_b), len(cmd_b)),
+            cwd_b,
+            cmd_b,
+        ]
+        if env:
+            parts.append(struct.pack("<I", len(env)))
+            for k, v in env.items():
+                kb = str(k).encode("utf-8")
+                vb = str(v).encode("utf-8")
+                parts.append(struct.pack("<II", len(kb), len(vb)))
+                parts.append(kb)
+                parts.append(vb)
+        payload = b"".join(parts)
         resp = await self._roundtrip(self.OP_EXEC, payload, timeout_s=timeout_s + 5.0)
         body = self._check_status(resp)
         if len(body) < 13:

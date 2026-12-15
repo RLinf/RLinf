@@ -333,6 +333,13 @@ class ConnectionManager(Manager):
         """Look up a registered HTTP server URL by ``name``, or ``None``."""
         return self._http_endpoints.get(name)
 
-    def unregister_http_endpoint(self, name: str) -> None:
-        """Remove a registered HTTP server endpoint idempotently."""
-        self._http_endpoints.pop(name, None)
+    def unregister_http_endpoint(
+        self, name: str, expected_url: Optional[str] = None
+    ) -> None:
+        """Remove a registered HTTP server endpoint idempotently.
+
+        When ``expected_url`` is provided, only removes the entry if its stored
+        URL still matches so late teardown cannot evict a newer owner's endpoint.
+        """
+        if expected_url is None or self._http_endpoints.get(name) == expected_url:
+            self._http_endpoints.pop(name, None)

@@ -4161,3 +4161,2259 @@ def test_typed_sandbox_blueprint_standalone_and_top_level_sandboxes_yaml(
         f"stdout={ext_proc.stdout}\nstderr={ext_proc.stderr}"
     )
     assert "EXT_SBX_OK" in ext_proc.stdout
+
+
+@pytest.mark.placement
+def test_cluster_sharding_vector_sandbox_installer_and_split_yaml(tmp_path):
+    """F2-F7: cluster EnvServer sharding, vector fail-fast, builtins, installer, split YAML."""
+    from rlinf.envs import BwrapSandbox, EnvServer, NonoSandbox
+    from rlinf.scheduler import Cluster
+
+    # F4: every built-in env manifest must reference a registered sandbox.
+    registered_sandboxes = set(SandboxRegistry.list_sandboxes())
+    assert "osworld" not in EnvRegistry._BUILTINS
+    for bname, bmanifest in EnvRegistry._BUILTINS.items():
+        assert bmanifest.sandbox in registered_sandboxes, (
+            f"Built-in env {bname!r} references unregistered sandbox {bmanifest.sandbox!r}"
+        )
+
+    # F6: EnvInstaller.resolve_plan only provisions rlinf-envd for sandboxes with uses_envd=True.
+    installer = EnvInstaller(env_dir=tmp_path / "envd_gate_root")
+    assert ContainerSandbox.probe().uses_envd is True
+    assert BwrapSandbox.probe().uses_envd is False
+    assert NonoSandbox.probe().uses_envd is False
+    assert VenvSandbox.probe().uses_envd is False
+    assert (
+        installer.resolve_plan("python_sandbox", sandbox=VenvSandbox()).envd_target
+        is None
+    )
+    if BwrapSandbox.probe().available:
+        assert (
+            installer.resolve_plan("python_sandbox", sandbox=BwrapSandbox()).envd_target
+            is None
+        )
+    if NonoSandbox.probe().available:
+        assert (
+            installer.resolve_plan("python_sandbox", sandbox=NonoSandbox()).envd_target
+            is None
+        )
+    if ContainerSandbox.probe().available:
+        assert (
+            installer.resolve_plan("swe_bench", sandbox=ContainerSandbox()).envd_target
+            is not None
+        )
+
+    # F5: EnvInstaller.verify uses VenvSandbox.python_executable instead of hardcoded python3.
+    bin_dir = tmp_path / "custom_py_bin"
+    bin_dir.mkdir()
+    decoy_py3 = bin_dir / "python3"
+    decoy_py3.write_text("#!/bin/sh\necho DECOY_PYTHON3_CALLED >&2\nexit 42\n")
+    decoy_py3.chmod(0o755)
+    custom_py = bin_dir / "python-custom"
+    custom_py.symlink_to(sys.executable)
+    verify_manifest = EnvManifest(
+        name="f5_custom_py_verify",
+        mode="session",
+        sandbox="venv",
+        verify_import="json",
+    )
+    rep = asyncio.run(
+        installer.verify(
+            "f5_custom_py_verify",
+            sandbox=VenvSandbox(python=str(custom_py)),
+            manifest=verify_manifest,
+        )
+    )
+    assert rep.passed is True, rep.detail
+
+    # F3: empty env_cfg for built-in vector env fails fast (never falls through to shell sessions);
+    # string vector loaders honor VenvSandbox.env_vars; callable/builtin reject unsupported overrides.
+    async def _check_f3() -> None:
+        with pytest.raises(ValueError, match="non-empty env_cfg"):
+            async with EnvPool("maniskill", num_envs=2):
+                pass
+        with pytest.raises(ValueError, match="non-empty env_cfg"):
+            EnvPool("maniskill", num_envs=2).sync().start()
+
+        # Built-in vector env rejects VenvSandbox(env_vars=...) and distinct python.
+        with pytest.raises(ValueError, match="cannot isolate sandbox env_vars"):
+            async with EnvPool(
+                "maniskill",
+                num_envs=1,
+                sandbox=VenvSandbox(env_vars={"RLINF_F3_VAR": "x"}),
+                env_cfg={"total_num_envs": 1},
+            ):
+                pass
+        with pytest.raises(ValueError, match="cannot use a different Python"):
+            async with EnvPool(
+                "maniskill",
+                num_envs=1,
+                sandbox=VenvSandbox(python=str(custom_py)),
+                env_cfg={"total_num_envs": 1},
+            ):
+                pass
+
+        # Callable vector loader rejects VenvSandbox(env_vars=...) instead of silently ignoring.
+        EnvRegistry.register(
+            EnvManifest(
+                name="f3_callable_vec",
+                mode="vector",
+                sandbox="venv",
+                loader=lambda num_envs, **kw: object(),
+            ),
+            force=True,
+        )
+        with pytest.raises(ValueError, match="cannot isolate env_vars"):
+            async with EnvPool(
+                "f3_callable_vec",
+                num_envs=2,
+                sandbox=VenvSandbox(env_vars={"RLINF_F3_VAR": "x"}),
+            ):
+                pass
+
+        # String module:attr vector loader honors VenvSandbox(env_vars=...) via subprocess.
+        vec_mod_dir = tmp_path / "f3_str_vec_pkg"
+        vec_mod_dir.mkdir()
+        (vec_mod_dir / "f3_vec_mod.py").write_text(
+            "import os\n"
+            "class ProbeVecEnv:\n"
+            "    def __init__(self, num_envs, **kwargs):\n"
+            "        self.num_envs = num_envs\n"
+            "        self.val = os.environ.get('RLINF_F3_SB_VAR')\n"
+            "    def reset(self):\n"
+            "        return {'seen': self.val}, {}\n"
+            "    def step(self, action):\n"
+            "        return {'seen': self.val}, [1.0], [False], [False], {}\n"
+            "    def close(self):\n"
+            "        pass\n",
+            encoding="utf-8",
+        )
+        sys.path.insert(0, str(vec_mod_dir))
+        prev_pp = os.environ.get("PYTHONPATH")
+        os.environ["PYTHONPATH"] = (
+            f"{vec_mod_dir}:{prev_pp}" if prev_pp else str(vec_mod_dir)
+        )
+        try:
+            EnvRegistry.register(
+                EnvManifest(
+                    name="f3_str_vec",
+                    mode="vector",
+                    sandbox="venv",
+                    loader="f3_vec_mod:ProbeVecEnv",
+                ),
+                force=True,
+            )
+            async with EnvPool(
+                "f3_str_vec",
+                num_envs=2,
+                sandbox=VenvSandbox(env_vars={"RLINF_F3_SB_VAR": "from_sandbox"}),
+            ) as vpool:
+                obs, _ = await vpool.reset()
+                assert obs["seen"] == "from_sandbox"
+        finally:
+            sys.path.remove(str(vec_mod_dir))
+            if prev_pp is None:
+                os.environ.pop("PYTHONPATH", None)
+            else:
+                os.environ["PYTHONPATH"] = prev_pp
+
+    asyncio.run(_check_f3())
+
+    # F7: Hydra composition resolves only the requested mode split so unset env vars in the
+    # unused split do not break EnvServeConfig.from_yaml.
+    hydra_dir = tmp_path / "f7_hydra"
+    hydra_dir.mkdir()
+    (hydra_dir / "base_split.yaml").write_text(
+        "train:\n"
+        "  env_type: python_sandbox\n"
+        "  total_num_envs: 2\n"
+        "  only_train_var: ${oc.env:RLINF_F7_UNSET_TRAIN_ONLY}\n"
+        "eval:\n"
+        "  env_type: python_sandbox\n"
+        "  total_num_envs: 4\n"
+        "  only_eval_var: ${oc.env:RLINF_F7_UNSET_EVAL_ONLY}\n",
+        encoding="utf-8",
+    )
+    (hydra_dir / "split_cfg.yaml").write_text(
+        "defaults:\n"
+        "  - base_split@env\n"
+        "  - _self_\n"
+        "env:\n"
+        "  train:\n"
+        "    only_train_var: ok_train\n",
+        encoding="utf-8",
+    )
+    train_cfg = EnvServeConfig.from_yaml(hydra_dir / "split_cfg.yaml", mode="train")
+    assert train_cfg.num_envs == 2
+    assert train_cfg.env_cfg["only_train_var"] == "ok_train"
+
+    (hydra_dir / "split_eval_cfg.yaml").write_text(
+        "defaults:\n"
+        "  - base_split@env\n"
+        "  - _self_\n"
+        "env:\n"
+        "  eval:\n"
+        "    only_eval_var: ok_eval\n",
+        encoding="utf-8",
+    )
+    eval_cfg = EnvServeConfig.from_yaml(hydra_dir / "split_eval_cfg.yaml", mode="eval")
+    assert eval_cfg.num_envs == 4
+    assert eval_cfg.env_cfg["only_eval_var"] == "ok_eval"
+
+    # F2: EnvServer.from_yaml(..., cluster=cluster) must not double-divide total_num_envs.
+    cluster_yaml = tmp_path / "f2_cluster.yaml"
+    cluster_yaml.write_text(
+        "cluster:\n"
+        "  num_nodes: 1\n"
+        "  component_placement:\n"
+        "    env:\n"
+        "      node_group: node\n"
+        "      placement: 0:0-1\n"
+        "sandboxes:\n"
+        "  v:\n"
+        "    type: venv\n"
+        "env:\n"
+        "  train:\n"
+        "    env_type: python_sandbox\n"
+        "    total_num_envs: 6\n"
+        "    sandbox: v\n",
+        encoding="utf-8",
+    )
+    # Single-process shard config divides 6 across 2 inferred ranks -> 3 per shard.
+    single_cfg = EnvServeConfig.from_yaml(cluster_yaml, mode="train")
+    assert single_cfg.num_shards == 2
+    assert single_cfg.num_envs == 3
+
+    # Cluster-backed EnvServer preserves all 6 envs and shards [3, 3] across the 2 workers.
+    cluster = Cluster(num_nodes=1)
+
+    async def _check_f2() -> None:
+        srv = EnvServer.from_yaml(
+            cluster_yaml,
+            mode="train",
+            host="127.0.0.1",
+            port=0,
+            dir_override=str(tmp_path / "f2_dir"),
+            cluster=cluster,
+        )
+        async with srv:
+            assert srv.pool.num_envs == 6
+            assert srv.pool._ray_backend is not None
+            assert srv.pool._ray_backend._world_size == 2
+            assert srv.pool._ray_backend._shard_sizes == [3, 3]
+
+    asyncio.run(_check_f2())
+
+
+@pytest.mark.placement
+def test_warm_cancel_no_leak_loader_num_envs_ray_sharding_and_bwrap_probe(
+    tmp_path, monkeypatch
+):
+    """Wave-2 F3-F6: warm cancel cleanup, loader num_envs strip, Ray sharding, bwrap start probe."""
+    import uuid
+
+    from rlinf.envs import BwrapSandbox, EnvServer
+    from rlinf.envs.pool.ray_pool import DistributedEnvPoolBackend, EnvPoolWorker
+    from rlinf.envs.sandbox import LocalWorkspaceSandbox, SandboxCapabilities
+    from rlinf.scheduler import Cluster, NodePlacementStrategy
+
+    # F3: cancelling EnvPool._warm_local() mid-gather closes already-started sandboxes.
+    started_instances: list[LocalWorkspaceSandbox] = []
+    first_started = asyncio.Event()
+    block_second = asyncio.Event()
+
+    @SandboxRegistry.register("f3_cancel_warm_sbx", force=True)
+    class _CancelWarmSandbox(LocalWorkspaceSandbox):
+        @classmethod
+        def probe(cls) -> SandboxCapabilities:
+            return SandboxCapabilities(
+                isolation="none", available=True, supports_fork=True
+            )
+
+        async def start(
+            self,
+            manifest: EnvManifest | None = None,
+            lease: LeaseSpec | None = None,
+        ) -> "_CancelWarmSandbox":
+            self._require_unstarted()
+            idx = len(started_instances)
+            if idx == 0:
+                self._init_local_workspace(self._resolve_lease(manifest, lease))
+                started_instances.append(self)
+                first_started.set()
+                return self
+            await block_second.wait()
+            self._init_local_workspace(self._resolve_lease(manifest, lease))
+            started_instances.append(self)
+            return self
+
+        async def exec(
+            self,
+            command,
+            *,
+            timeout_s: float = 30.0,
+            cwd: str | None = None,
+            env: dict[str, str] | None = None,
+        ):
+            raise NotImplementedError
+
+    async def _check_warm_cancel() -> None:
+        pool = EnvPool(
+            "python_sandbox",
+            num_envs=2,
+            sandbox=_CancelWarmSandbox(),
+            dir=tmp_path / "f3_dir",
+            scratch_dir=tmp_path / "f3_scratch",
+            warm_size=0,
+        )
+        await pool.start()
+        try:
+            warm_task = asyncio.create_task(pool.warm(2))
+            await asyncio.wait_for(first_started.wait(), timeout=5.0)
+            await asyncio.sleep(0.02)
+            warm_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await warm_task
+            assert len(started_instances) == 1
+            assert started_instances[0]._alive is False
+            assert await started_instances[0].health() is False
+            assert (
+                started_instances[0].workdir is None
+                or not started_instances[0].workdir.exists()
+            )
+            assert pool._warming_count == 0
+            assert pool.warm_count == 0
+        finally:
+            await pool.close()
+
+    asyncio.run(_check_warm_cancel())
+
+    # F4: custom vector loaders do not fail when env_cfg also carries 'num_envs'.
+    loader_mod_dir = tmp_path / "f4_loader_pkg"
+    loader_mod_dir.mkdir()
+    (loader_mod_dir / "f4_loader_mod.py").write_text(
+        "class F4VecEnv:\n"
+        "    def __init__(self, num_envs, extra=0):\n"
+        "        self.num_envs = num_envs\n"
+        "        self.extra = extra\n"
+        "    def reset(self):\n"
+        "        return {'n': self.num_envs, 'extra': self.extra}, {}\n"
+        "    def step(self, action):\n"
+        "        return {'n': self.num_envs}, [1.0] * self.num_envs, [False] * self.num_envs, [False] * self.num_envs, {}\n"
+        "    def close(self):\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    sys.path.insert(0, str(loader_mod_dir))
+    prev_pp = os.environ.get("PYTHONPATH")
+    os.environ["PYTHONPATH"] = (
+        f"{loader_mod_dir}:{prev_pp}" if prev_pp else str(loader_mod_dir)
+    )
+    try:
+        EnvRegistry.register(
+            EnvManifest(
+                name="f4_num_envs_vec",
+                mode="vector",
+                sandbox="venv",
+                loader="f4_loader_mod:F4VecEnv",
+            ),
+            force=True,
+        )
+        f4_yaml = tmp_path / "f4_serve.yaml"
+        f4_yaml.write_text(
+            "env:\n"
+            "  train:\n"
+            "    env_type: f4_num_envs_vec\n"
+            "    total_num_envs: 2\n"
+            "    num_envs: 99\n"
+            "    extra: 7\n",
+            encoding="utf-8",
+        )
+
+        async def _check_f4() -> None:
+            # In-process string loader via EnvServer.from_yaml (where env_cfg contains num_envs=99)
+            async with EnvServer.from_yaml(f4_yaml, host="127.0.0.1", port=0) as srv:
+                obs, _ = await srv.pool.reset()
+                assert obs == {"n": 2, "extra": 7}
+            # Subprocess string loader with VenvSandbox(env_vars=...)
+            async with EnvPool(
+                "f4_num_envs_vec",
+                num_envs=3,
+                sandbox=VenvSandbox(env_vars={"F4_SUB": "1"}),
+                env_cfg={"num_envs": 77, "extra": 11},
+            ) as sub_pool:
+                obs_sub, _ = await sub_pool.reset()
+                assert obs_sub == {"n": 3, "extra": 11}
+
+        asyncio.run(_check_f4())
+    finally:
+        sys.path.remove(str(loader_mod_dir))
+        if prev_pp is None:
+            os.environ.pop("PYTHONPATH", None)
+        else:
+            os.environ["PYTHONPATH"] = prev_pp
+
+    # F5: asymmetric shard-0 None merges cleanly; EnvPoolWorker passes worker_info & active shard count.
+    merged_dict = DistributedEnvPoolBackend._merge_shard_outputs(
+        [None, {"a": [1, 2], "t": torch.tensor([3.0, 4.0])}],
+        shard_sizes=[0, 2],
+    )
+    assert isinstance(merged_dict, dict)
+    assert merged_dict["a"] == [1, 2]
+    assert torch.equal(merged_dict["t"], torch.tensor([3.0, 4.0]))
+
+    merged_t = DistributedEnvPoolBackend._merge_shard_outputs(
+        [None, torch.tensor([5.0, 6.0])], shard_sizes=[0, 2]
+    )
+    assert torch.equal(merged_t, torch.tensor([5.0, 6.0]))
+
+    # Live Ray EnvPoolWorker with world_size=2 and shard_num_envs=[1, 0] -> active_shards=1,
+    # worker_info populated, seed_offset=0 on rank 0, and rank 1 idle (pool=None).
+    cluster = Cluster(num_nodes=1)
+
+    class _ProbeEnvPoolWorker(EnvPoolWorker):
+        def probe_pool_meta(self):
+            if self._pool is None:
+                return (False, None, None, None)
+            return (
+                True,
+                self._pool._worker_info is not None,
+                self._pool._total_num_processes,
+                self._pool._seed_offset,
+            )
+
+    group = _ProbeEnvPoolWorker.create_group(
+        env_name="python_sandbox",
+        shard_num_envs=[1, 0],
+        sandbox=VenvSandbox(),
+        env_dir=str(tmp_path / "f5_dir"),
+        scratch_dir=str(tmp_path / "f5_scratch"),
+        warm_size=[0, 0],
+    ).launch(
+        cluster,
+        name=f"f5_worker_info_probe_{uuid.uuid4().hex[:6]}",
+        placement_strategy=NodePlacementStrategy([0, 0]),
+    )
+    try:
+        worker_meta = group.probe_pool_meta().wait()
+        assert worker_meta == [(True, True, 1, 0), (False, None, None, None)]
+    finally:
+        group.shutdown()
+
+    # F6: BwrapSandbox.start() probes host namespace support up front instead of failing at exec().
+    monkeypatch.setattr(
+        BwrapSandbox,
+        "probe",
+        classmethod(
+            lambda cls: SandboxCapabilities(
+                isolation="os",
+                supports_fork=True,
+                available=False,
+                reason="bwrap namespace check failed: Permission denied",
+            )
+        ),
+    )
+    bwrap_scratch = tmp_path / "f6_bwrap_scratch"
+    bwrap_sb = BwrapSandbox()
+    with pytest.raises(RuntimeError, match="bwrap sandbox unavailable"):
+        asyncio.run(
+            bwrap_sb.start(
+                lease=LeaseSpec(lease_id="f6-bwrap", scratch_root=bwrap_scratch)
+            )
+        )
+    assert bwrap_sb.is_started is False
+    assert not bwrap_scratch.exists()
+
+
+def test_wave3_ray_placement_container_entrypoint_sync_pool_nono_and_rtc(
+    tmp_path: Path, monkeypatch
+):
+    """Wave-3 F3-F5, F7-F9: alive node-group placement, container --entrypoint, SyncEnvPool, nono probe, RTC registry."""
+    from types import SimpleNamespace
+
+    from omegaconf import OmegaConf
+
+    from rlinf.envs import ContainerSandbox, NonoSandbox
+    from rlinf.envs.pool.ray_pool import DistributedEnvPoolBackend
+    from rlinf.envs.sandbox import SandboxCapabilities
+    from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo
+    from rlinf.workers.env.rtc_env_worker import RTCEnvWorker
+
+    # F3: _resolve_strategy skips dead nodes and preserves named node_group_label.
+    def _make_node(rank: int, *, alive: bool) -> NodeInfo:
+        return NodeInfo(
+            node_labels=[],
+            node_rank=rank,
+            ray_id=f"ray-node-{rank}",
+            node_ip=f"10.0.0.{rank + 1}",
+            num_cpus=8,
+            python_interpreter_path=sys.executable,
+            default_env_vars={},
+            env_vars={},
+            hardware_resources=[],
+            alive=alive,
+        )
+
+    nodes = [
+        _make_node(0, alive=False),
+        _make_node(1, alive=True),
+        _make_node(2, alive=True),
+    ]
+    default_ng = NodeGroupInfo(label=NodeGroupInfo.DEFAULT_GROUP_LABEL, nodes=nodes)
+    sim_ng = NodeGroupInfo(label="sim_nodes", nodes=[nodes[0], nodes[2]])
+    dead_ng = NodeGroupInfo(label="dead_only", nodes=[nodes[0]])
+    groups = {
+        default_ng.label: default_ng,
+        sim_ng.label: sim_ng,
+        dead_ng.label: dead_ng,
+    }
+
+    class _MiniCluster:
+        @property
+        def alive_node_ranks(self) -> list[int]:
+            return [n.node_rank for n in nodes if n.alive]
+
+        def get_node_group(
+            self, label: str | None = NodeGroupInfo.DEFAULT_GROUP_LABEL
+        ) -> NodeGroupInfo | None:
+            key = NodeGroupInfo.DEFAULT_GROUP_LABEL if label is None else str(label)
+            return groups.get(key)
+
+        def get_node_info(self, node_rank: int) -> NodeInfo:
+            return nodes[node_rank]
+
+    mini_cluster = _MiniCluster()
+
+    # Default placement skips dead node 0 -> places on alive nodes [1, 2].
+    be_default = DistributedEnvPoolBackend(
+        env_name="python_sandbox", num_envs=4, cluster=mini_cluster, placement=None
+    )
+    strat_default = be_default._resolve_strategy()
+    placements_default = strat_default.get_placement(mini_cluster)
+    assert [p.cluster_node_rank for p in placements_default] == [1, 2]
+
+    # Named node group skips dead node 0, preserves node_group_label='sim_nodes', places on node 2.
+    for placement_arg in ("sim_nodes", {"node_group": "sim_nodes"}):
+        be_named = DistributedEnvPoolBackend(
+            env_name="python_sandbox",
+            num_envs=2,
+            cluster=mini_cluster,
+            placement=placement_arg,
+        )
+        strat_named = be_named._resolve_strategy()
+        placements_named = strat_named.get_placement(mini_cluster)
+        assert [p.cluster_node_rank for p in placements_named] == [2]
+        assert [p.node_group_label for p in placements_named] == ["sim_nodes"]
+
+    # Group with no alive nodes fails fast with RuntimeError.
+    be_dead = DistributedEnvPoolBackend(
+        env_name="python_sandbox",
+        num_envs=1,
+        cluster=mini_cluster,
+        placement="dead_only",
+    )
+    with pytest.raises(RuntimeError, match="no alive nodes"):
+        be_dead._resolve_strategy()
+
+    # F4: ContainerSandbox fallback (no envd) overrides ENTRYPOINT with --entrypoint /bin/sh.
+    captured_argvs: list[tuple[str, ...]] = []
+
+    class _FakeProc:
+        def __init__(self, stdout: bytes = b"cid-f4\n", rc: int = 0) -> None:
+            self._stdout = stdout
+            self.returncode = rc
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return self._stdout, b""
+
+    async def _fake_exec(*argv: str, **_kw) -> _FakeProc:
+        captured_argvs.append(tuple(str(a) for a in argv))
+        return _FakeProc()
+
+    monkeypatch.setattr(
+        ContainerSandbox, "_detect_cli", classmethod(lambda cls: ("docker", None))
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+
+    async def _check_f4_container_entrypoint() -> None:
+        sb = ContainerSandbox(image="python:3.11-slim")
+        await sb.start(
+            manifest=EnvManifest(
+                name="f4_img", mode="session", sandbox="container", image="custom:ep"
+            ),
+            lease=LeaseSpec(
+                lease_id="f4-ep",
+                scratch_root=tmp_path / "f4_container_scratch",
+                envd_binary=None,
+            ),
+        )
+        try:
+            assert captured_argvs
+            run_argv = captured_argvs[0]
+            ep_idx = run_argv.index("--entrypoint")
+            assert run_argv[ep_idx : ep_idx + 5] == (
+                "--entrypoint",
+                "/bin/sh",
+                "python:3.11-slim",
+                "-c",
+                "sleep infinity",
+            )
+        finally:
+            await sb.close()
+
+    asyncio.run(_check_f4_container_entrypoint())
+
+    # F5 & F8: Local session SyncEnvPool exposes seed/offload/onload and rejects unsupported reset kwargs.
+    with EnvPool(
+        "python_sandbox",
+        num_envs=2,
+        sandbox=VenvSandbox(),
+        dir=tmp_path / "f5_dir",
+        scratch_dir=tmp_path / "f5_scratch",
+        seed_offset=7,
+    ).sync() as sync_sess_pool:
+        assert sync_sess_pool.seed == 7
+        assert callable(sync_sess_pool.offload)
+        assert callable(sync_sess_pool.onload)
+        sync_sess_pool.offload()
+        sync_sess_pool.onload()
+        reset_results = sync_sess_pool.reset()
+        assert len(reset_results) == 2
+        with pytest.raises(TypeError, match="does not support extra arguments"):
+            sync_sess_pool.reset(options={"mode": "bad"})
+        with pytest.raises(TypeError, match="does not support extra arguments"):
+            sync_sess_pool.reset("unexpected_positional")
+
+    # F7: NonoSandbox.start() probes availability up front and leaks no workspace on failure.
+    monkeypatch.setattr(
+        NonoSandbox,
+        "probe",
+        classmethod(
+            lambda cls: SandboxCapabilities(
+                isolation="os",
+                supports_fork=True,
+                available=False,
+                reason="Linux kernel 5.4 < 5.13 (Landlock unavailable)",
+            )
+        ),
+    )
+    nono_scratch = tmp_path / "f7_nono_scratch"
+    nono_sb = NonoSandbox()
+    with pytest.raises(RuntimeError, match="nono sandbox unavailable"):
+        asyncio.run(
+            nono_sb.start(
+                lease=LeaseSpec(lease_id="f7-nono", scratch_root=nono_scratch)
+            )
+        )
+    assert nono_sb.is_started is False
+    assert not nono_scratch.exists()
+
+    # F9: RTCEnvWorker._assert_rtc_eval_supported accepts custom EnvRegistry env without ValueError.
+    EnvRegistry.register(
+        EnvManifest(name="unit_w3_rtc_env", mode="vector", sandbox="venv"),
+        force=True,
+    )
+    try:
+        rtc_stub = SimpleNamespace(
+            cfg=OmegaConf.create(
+                {
+                    "runner": {
+                        "rtc": {
+                            "enabled": True,
+                            "chunk_pause_seconds": 0.0,
+                            "inject_delay_ms": 0.0,
+                            "fixed_delay_steps": 0,
+                        }
+                    },
+                    "actor": {"model": {"model_type": "openpi"}},
+                    "env": {"eval": {"env_type": "unit_w3_rtc_env"}},
+                }
+            ),
+            stage_num=1,
+            eval_num_envs_per_stage=1,
+            eval_assignment=SimpleNamespace(
+                cfg=OmegaConf.create({"env_type": "unit_w3_rtc_env"})
+            ),
+        )
+        RTCEnvWorker._assert_rtc_eval_supported(rtc_stub)
+    finally:
+        EnvRegistry.unregister("unit_w3_rtc_env")
+
+
+def test_pause_resume_lifecycle_across_acquire_fork_warm_release_and_vector_pipe(
+    tmp_path: Path,
+):
+    """Wave-4 F1 & F3: EnvPool/ContainerSandbox pause/resume lifecycle and _SubprocessVectorEnv _write_exact."""
+    import subprocess
+
+    from rlinf.envs import ContainerSandbox
+    from rlinf.envs.pool.pool import _SubprocessVectorEnv
+    from rlinf.envs.sandbox import (
+        ExecResult,
+        LocalWorkspaceSandbox,
+        SandboxCapabilities,
+    )
+
+    # F1 (part 1): Strict non-idempotent pausable sandbox (mirrors raw `docker pause/unpause`
+    # failures when called out of order) verifies all EnvPool pause/resume transitions.
+    fail_pause_on_instance_idx: list[int] = []
+    created_instances: list[LocalWorkspaceSandbox] = []
+
+    @SandboxRegistry.register("w4_strict_pausable", force=True)
+    class _StrictPausableSandbox(LocalWorkspaceSandbox):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.paused = False
+            self.reset_calls = 0
+
+        @classmethod
+        def probe(cls) -> SandboxCapabilities:
+            return SandboxCapabilities(
+                isolation="none",
+                supports_fork=True,
+                supports_pause=True,
+                available=True,
+            )
+
+        async def start(
+            self,
+            manifest: EnvManifest | None = None,
+            lease: LeaseSpec | None = None,
+        ) -> "_StrictPausableSandbox":
+            self._require_unstarted()
+            self._init_local_workspace(self._resolve_lease(manifest, lease))
+            self.paused = False
+            created_instances.append(self)
+            return self
+
+        async def health(self) -> bool:
+            return self._alive and not self.paused
+
+        async def reset(self) -> None:
+            if self.paused:
+                raise RuntimeError("Cannot reset paused instance")
+            self.reset_calls += 1
+
+        async def pause(self) -> None:
+            self._require_alive()
+            if self.paused:
+                raise RuntimeError("Instance is already paused")
+            if len(created_instances) in fail_pause_on_instance_idx and (
+                self is created_instances[-1]
+            ):
+                raise RuntimeError("Simulated pause failure")
+            self.paused = True
+
+        async def resume(self) -> None:
+            self._require_alive()
+            if not self.paused:
+                raise RuntimeError("Instance is not paused")
+            self.paused = False
+
+        async def exec(
+            self,
+            command,
+            *,
+            timeout_s: float = 30.0,
+            cwd: str | None = None,
+            env: dict[str, str] | None = None,
+        ) -> ExecResult:
+            if self.paused:
+                return ExecResult(exit_code=1, stdout="", stderr="instance is paused")
+            return ExecResult(exit_code=0, stdout="RUNNING\n", stderr="")
+
+    async def _check_strict_pause_lifecycle() -> None:
+        # 1. warm_size=1: pause() -> acquire() auto-resumes warm standby so exec succeeds.
+        async with EnvPool(
+            "python_sandbox",
+            num_envs=2,
+            sandbox=_StrictPausableSandbox(),
+            dir=tmp_path / "w4_p1_dir",
+            scratch_dir=tmp_path / "w4_p1_scratch",
+            warm_size=1,
+        ) as pool:
+            await pool.pause()
+            assert pool._paused is True
+            sess = await pool.acquire()
+            assert pool._paused is False
+            res = await sess.exec("echo hi")
+            assert res.exit_code == 0 and "RUNNING" in res.stdout
+            await sess.close()
+
+        # 2. warm_size=0: pause() -> acquire() -> resume() never crashes on unpaused instance.
+        async with EnvPool(
+            "python_sandbox",
+            num_envs=2,
+            sandbox=_StrictPausableSandbox(),
+            dir=tmp_path / "w4_p2_dir",
+            scratch_dir=tmp_path / "w4_p2_scratch",
+            warm_size=0,
+        ) as pool:
+            await pool.pause()
+            sess = await pool.acquire()
+            assert pool._paused is False
+            await pool.resume()
+            assert (await sess.exec("echo ok")).exit_code == 0
+            await sess.close()
+
+        # 3. Active session: pause() -> sess.fork(1) auto-resumes; resume() stays clean.
+        async with EnvPool(
+            "python_sandbox",
+            num_envs=2,
+            sandbox=_StrictPausableSandbox(),
+            dir=tmp_path / "w4_p3_dir",
+            scratch_dir=tmp_path / "w4_p3_scratch",
+            warm_size=0,
+        ) as pool:
+            parent = await pool.acquire()
+            await pool.pause()
+            assert parent.instance.paused is True
+            children = await parent.fork(1)
+            assert pool._paused is False
+            assert parent.instance.paused is False
+            assert children[0].instance.paused is False
+            await pool.resume()
+            await children[0].close()
+            await parent.close()
+
+        # 4. pause() -> warm() / prefetch() -> resume() only unpauses actually-paused instances.
+        async with EnvPool(
+            "python_sandbox",
+            num_envs=3,
+            sandbox=_StrictPausableSandbox(),
+            dir=tmp_path / "w4_p4_dir",
+            scratch_dir=tmp_path / "w4_p4_scratch",
+            warm_size=1,
+        ) as pool:
+            await pool.pause()
+            first_warm = pool._warm_standby[0]
+            assert first_warm.paused is True
+            await pool.warm(2)
+            assert len(pool._warm_standby) == 2
+            assert pool._warm_standby[1].paused is False
+            await pool.prefetch([{}, {}, {}])
+            assert len(pool._warm_standby) == 3
+            await pool.resume()
+            assert pool._paused is False
+            assert all(not inst.paused for inst in pool._warm_standby)
+
+        # 5. Releasing a paused session skips recycling/reset and closes cleanly.
+        async with EnvPool(
+            "python_sandbox",
+            num_envs=2,
+            sandbox=_StrictPausableSandbox(),
+            dir=tmp_path / "w4_p5_dir",
+            scratch_dir=tmp_path / "w4_p5_scratch",
+            warm_size=1,
+        ) as pool:
+            sess = await pool.acquire()
+            inst = sess.instance
+            await pool.pause()
+            assert inst.paused is True
+            await sess.close()
+            assert inst.reset_calls == 0
+            assert inst._alive is False
+            await pool.resume()
+            assert pool._paused is False
+
+        # 6. Partial pause failure rolls back already-paused instances atomically.
+        created_instances.clear()
+        fail_pause_on_instance_idx.clear()
+        async with EnvPool(
+            "python_sandbox",
+            num_envs=2,
+            sandbox=_StrictPausableSandbox(),
+            dir=tmp_path / "w4_p6_dir",
+            scratch_dir=tmp_path / "w4_p6_scratch",
+            warm_size=0,
+        ) as pool:
+            s1 = await pool.acquire()
+            s2 = await pool.acquire()
+            fail_pause_on_instance_idx.append(len(created_instances))
+            with pytest.raises(RuntimeError, match="Simulated pause failure"):
+                await pool.pause()
+            assert pool._paused is False
+            assert s1.instance.paused is False
+            assert s2.instance.paused is False
+            await s1.close()
+            await s2.close()
+        fail_pause_on_instance_idx.clear()
+
+        # 7. Vector mode: pause() offloads _vec_env; acquire() auto-resumes (calls onload()).
+        offload_log: list[str] = []
+
+        @EnvRegistry.register(
+            "w4_offload_vec", mode="vector", sandbox="venv", force=True
+        )
+        class _OffloadVecEnv:
+            def __init__(self, num_envs: int = 1, **_kw):
+                self.num_envs = num_envs
+
+            def offload(self):
+                offload_log.append("offload")
+
+            def onload(self):
+                offload_log.append("onload")
+
+            def reset(self):
+                return {"v": [0] * self.num_envs}, {}
+
+            def step(self, actions):
+                return (
+                    {"v": [1] * self.num_envs},
+                    [1.0] * self.num_envs,
+                    [False] * self.num_envs,
+                    [False] * self.num_envs,
+                    {},
+                )
+
+            def close(self):
+                pass
+
+        try:
+            async with EnvPool("w4_offload_vec", num_envs=1) as vec_pool:
+                await vec_pool.pause()
+                assert offload_log == ["offload"]
+                lane = await vec_pool.acquire()
+                assert vec_pool._paused is False
+                assert offload_log == ["offload", "onload"]
+                await lane.close()
+        finally:
+            EnvRegistry.unregister("w4_offload_vec")
+
+    try:
+        asyncio.run(_check_strict_pause_lifecycle())
+    finally:
+        SandboxRegistry.unregister("w4_strict_pausable")
+
+    # F1 (part 2): Live Docker ContainerSandbox check when Docker + native-arch image are present.
+    if ContainerSandbox.probe().available:
+        import platform
+
+        arch_map = {
+            "x86_64": "amd64",
+            "amd64": "amd64",
+            "aarch64": "arm64",
+            "arm64": "arm64",
+        }
+        host_arch = arch_map.get(platform.machine().lower(), platform.machine().lower())
+        img_proc = subprocess.run(
+            ["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        docker_img: str | None = None
+        for line in img_proc.stdout.splitlines():
+            cand = line.strip()
+            if not cand or "<none>" in cand:
+                continue
+            arch_proc = subprocess.run(
+                ["docker", "image", "inspect", "-f", "{{.Architecture}}", cand],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if arch_proc.returncode == 0 and arch_proc.stdout.strip() == host_arch:
+                docker_img = cand
+                break
+        if docker_img is not None:
+
+            async def _check_live_docker_pause() -> None:
+                async with EnvPool(
+                    "python_sandbox",
+                    num_envs=2,
+                    sandbox=ContainerSandbox(image=docker_img),
+                    dir=tmp_path / "w4_docker_dir",
+                    scratch_dir=tmp_path / "w4_docker_scratch",
+                    warm_size=1,
+                    envd_binary=None,
+                ) as dpool:
+                    standby = dpool._warm_standby[0]
+                    await dpool.pause()
+                    assert await standby.health() is False
+                    # Idempotent ContainerSandbox pause/resume calls do not fail.
+                    await standby.pause()
+                    # Warming a second container while paused + resume() must not crash.
+                    await dpool.warm(2)
+                    await dpool.resume()
+                    assert await standby.health() is True
+                    # Pause again, then acquire() must auto-resume standby before exec.
+                    await dpool.pause()
+                    assert await standby.health() is False
+                    sess = await dpool.acquire()
+                    assert await sess.instance.health() is True
+                    res = await sess.exec("echo DOCKER_PAUSE_OK")
+                    assert res.exit_code == 0 and "paused" not in res.stderr.lower()
+                    await sess.instance.resume()
+                    await sess.close()
+
+            asyncio.run(_check_live_docker_pause())
+
+    # F3: _SubprocessVectorEnv._write_exact handles short writes and large payloads (> 512 KiB).
+    class _ChunkedRawFile:
+        def __init__(self, chunk_size: int = 17) -> None:
+            self.chunk_size = chunk_size
+            self.buf = bytearray()
+            self.calls = 0
+
+        def write(self, data: memoryview) -> int:
+            self.calls += 1
+            n = min(len(data), self.chunk_size)
+            self.buf.extend(data[:n])
+            return n
+
+    fake_sub = _SubprocessVectorEnv.__new__(_SubprocessVectorEnv)
+    fake_raw = _ChunkedRawFile(chunk_size=17)
+    fake_sub._w_file = fake_raw
+    payload_bytes = bytes(range(256)) * 4
+    fake_sub._write_exact(payload_bytes)
+    assert bytes(fake_raw.buf) == payload_bytes
+    assert fake_raw.calls > 1
+
+    # Also round-trip a > 512 KiB payload through a real _SubprocessVectorEnv pipe.
+    big_mod_dir = tmp_path / "w4_big_vec"
+    big_mod_dir.mkdir()
+    (big_mod_dir / "w4_big_mod.py").write_text(
+        "class BigPipeEnv:\n"
+        "    def __init__(self, num_envs=1):\n"
+        "        self.num_envs = num_envs\n"
+        "    def reset(self):\n"
+        "        return {'blob': b'A' * (600 * 1024)}, {}\n"
+        "    def step(self, action):\n"
+        "        return {'n': len(action['blob'])}, [1.0], [False], [False], {}\n"
+        "    def close(self):\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    prev_pp = os.environ.get("PYTHONPATH")
+    os.environ["PYTHONPATH"] = (
+        f"{big_mod_dir}:{prev_pp}" if prev_pp else str(big_mod_dir)
+    )
+    try:
+        sub_env = _SubprocessVectorEnv(
+            python_executable=Path(sys.executable),
+            loader_spec="w4_big_mod:BigPipeEnv",
+            num_envs=1,
+            env_cfg={},
+        )
+        try:
+            obs, _ = sub_env.reset()
+            assert len(obs["blob"]) == 600 * 1024
+            next_obs, _, _, _, _ = sub_env.step({"blob": b"B" * (600 * 1024)})
+            assert next_obs == {"n": 600 * 1024}
+        finally:
+            sub_env.close()
+    finally:
+        if prev_pp is None:
+            os.environ.pop("PYTHONPATH", None)
+        else:
+            os.environ["PYTHONPATH"] = prev_pp
+
+
+def test_remote_acquire_fork_close_race_and_action_shape_validation(tmp_path: Path):
+    """Wave-5 F2, F3, F4: remote acquire/fork vs close lease cleanup, action slicing/chunk validation."""
+    import numpy as np
+
+    from rlinf.envs.pool.ray_pool import DistributedEnvPoolBackend
+
+    # F2: Concurrent remote acquire() and fork() racing with EnvPool.close() must raise
+    # RuntimeError (not AssertionError) and release every granted server-side lease.
+    async def _check_remote_close_races() -> None:
+        # 1. Concurrent remote acquire() vs close()
+        srv_pool = EnvPool(
+            "python_sandbox",
+            num_envs=2,
+            sandbox=VenvSandbox(),
+            dir=tmp_path / "w5_acq_dir",
+            scratch_dir=tmp_path / "w5_acq_scratch",
+            warm_size=0,
+        )
+        server = EnvServer(srv_pool, host="127.0.0.1", port=0, lease_ttl_s=60.0)
+        acq_entered = asyncio.Event()
+        acq_release = asyncio.Event()
+        orig_acquire = srv_pool.acquire
+
+        async def _gated_acquire(*args, **kwargs):
+            sess = await orig_acquire(*args, **kwargs)
+            acq_entered.set()
+            await acq_release.wait()
+            return sess
+
+        srv_pool.acquire = _gated_acquire  # type: ignore[method-assign]
+        async with server:
+            remote = EnvPool("python_sandbox", num_envs=2, endpoint=server.url)
+            await remote.start()
+            acq_task = asyncio.create_task(remote.acquire())
+            await asyncio.wait_for(acq_entered.wait(), timeout=5.0)
+            close_task = asyncio.create_task(remote.close())
+            await asyncio.sleep(0.05)
+            acq_release.set()
+            with pytest.raises(RuntimeError, match="closed during acquire"):
+                await acq_task
+            await close_task
+            assert len(server._leases) == 0
+            assert len(srv_pool._active_sessions) == 0
+            assert srv_pool._available_permits == 2
+
+        # 2. Concurrent remote fork(2) vs close()
+        srv_pool2 = EnvPool(
+            "python_sandbox",
+            num_envs=3,
+            sandbox=VenvSandbox(),
+            dir=tmp_path / "w5_fork_dir",
+            scratch_dir=tmp_path / "w5_fork_scratch",
+            warm_size=0,
+        )
+        server2 = EnvServer(srv_pool2, host="127.0.0.1", port=0, lease_ttl_s=60.0)
+        async with server2:
+            remote2 = EnvPool("python_sandbox", num_envs=3, endpoint=server2.url)
+            await remote2.start()
+            parent = await remote2.acquire()
+            server_parent = server2._leases[parent.session_id]
+            fork_entered = asyncio.Event()
+            fork_release = asyncio.Event()
+            orig_fork = server_parent.fork
+
+            async def _gated_fork(n: int):
+                children = await orig_fork(n)
+                fork_entered.set()
+                await fork_release.wait()
+                return children
+
+            server_parent.fork = _gated_fork  # type: ignore[method-assign]
+            fork_task = asyncio.create_task(parent.fork(2))
+            await asyncio.wait_for(fork_entered.wait(), timeout=5.0)
+            close_task2 = asyncio.create_task(remote2.close())
+            await asyncio.sleep(0.05)
+            fork_release.set()
+            with pytest.raises(RuntimeError, match="closed during fork"):
+                await fork_task
+            await close_task2
+            assert len(server2._leases) == 0
+            assert len(srv_pool2._active_sessions) == 0
+            assert srv_pool2._available_permits == 3
+
+    asyncio.run(_check_remote_close_races())
+
+    # F3: _slice_shard_actions rejects str/bytes/bytearray instead of slicing characters across shards.
+    for bad_action in (
+        "eval",
+        b"bytes",
+        bytearray(b"ab"),
+        {"actions": torch.zeros((4, 2)), "mode": "eval"},
+    ):
+        with pytest.raises(TypeError, match="Expected batch actions"):
+            DistributedEnvPoolBackend._slice_shard_actions(bad_action, 2, [2, 2])
+        with pytest.raises(TypeError, match="Expected batch actions"):
+            DistributedEnvPoolBackend._slice_shard_actions(bad_action, 1, [4])
+
+    # F4: chunk_step validates ndim >= 2 and non-empty chunks for both Tensor and ndarray.
+    @EnvRegistry.register("w5_chunk_val_vec", mode="vector", sandbox="venv", force=True)
+    class _ChunkValVecEnv:
+        def __init__(self, num_envs: int = 2, **_kw):
+            self.num_envs = num_envs
+
+        def reset(self):
+            return {"s": torch.zeros((self.num_envs, 1))}, {}
+
+        def step(self, actions):
+            done = torch.zeros(self.num_envs, dtype=torch.bool)
+            return (
+                {"s": torch.ones((self.num_envs, 1))},
+                torch.ones(self.num_envs),
+                done,
+                done.clone(),
+                {},
+            )
+
+        def close(self):
+            pass
+
+    try:
+        with EnvPool("w5_chunk_val_vec", num_envs=2).sync() as vpool:
+            vpool.reset()
+            with pytest.raises(ValueError, match="shape \\[num_envs, chunk_size"):
+                vpool.chunk_step(torch.ones((2,)))
+            with pytest.raises(ValueError, match="shape \\[num_envs, chunk_size"):
+                vpool.chunk_step(np.ones((2,), dtype=np.float32))
+            with pytest.raises(ValueError, match="at least one action step"):
+                vpool.chunk_step(torch.ones((2, 0, 1)))
+            with pytest.raises(ValueError, match="at least one action step"):
+                vpool.chunk_step([])
+    finally:
+        EnvRegistry.unregister("w5_chunk_val_vec")
+
+
+@pytest.mark.placement
+def test_wave6_readonly_reset_ray_chunk_step_close_recovery_container_pause_and_prefetch(
+    tmp_path: Path,
+):
+    """Wave-6 F2-F8: non-root 0555 reset, Ray session chunk_step & prefetch, close recovery, paused ContainerSandbox, pre-start pause."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    from rlinf.envs import ContainerSandbox
+    from rlinf.envs.pool.ray_pool import DistributedEnvPoolBackend
+    from rlinf.envs.sandbox.envd import EnvdClient
+    from rlinf.scheduler import Cluster, NodePlacementStrategy
+
+    # F2 (part 1): CoWWorkspaceMixin.clear_directory & remove_workspace clear 0555 dirs even as non-root.
+    py_clear_code = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "from rlinf.envs.sandbox.base import CoWWorkspaceMixin\n"
+        "root = Path(sys.argv[1])\n"
+        "ext = root / 'ext_ro'\n"
+        "ext.mkdir()\n"
+        "(ext / 'keep.txt').write_text('keep', encoding='utf-8')\n"
+        "os.chmod(ext / 'keep.txt', 0o444)\n"
+        "os.chmod(ext, 0o555)\n"
+        "ws = root / 'ws'\n"
+        "ws.mkdir()\n"
+        "ro = ws / 'ro_cache' / 'nested'\n"
+        "ro.mkdir(parents=True)\n"
+        "(ro / 'pkg.go').write_text('secret', encoding='utf-8')\n"
+        "os.chmod(ro / 'pkg.go', 0o444)\n"
+        "os.chmod(ro, 0o555)\n"
+        "os.chmod(ws / 'ro_cache', 0o555)\n"
+        "os.symlink(ext, ws / 'ext_link')\n"
+        "CoWWorkspaceMixin.clear_directory(ws)\n"
+        "assert list(ws.iterdir()) == [], f'leftover: {list(ws.iterdir())}'\n"
+        "assert (ext / 'keep.txt').read_text(encoding='utf-8') == 'keep'\n"
+        "ro2 = ws / 'ro2'\n"
+        "ro2.mkdir()\n"
+        "(ro2 / 'a').write_text('x', encoding='utf-8')\n"
+        "os.chmod(ro2 / 'a', 0o444)\n"
+        "os.chmod(ro2, 0o555)\n"
+        "CoWWorkspaceMixin.remove_workspace(ws)\n"
+        "assert not ws.exists()\n"
+        "os.chmod(ext, 0o700)\n"
+        "os.chmod(ext / 'keep.txt', 0o600)\n"
+        "print('NONROOT_COW_OK')\n"
+    )
+    cow_tmp = Path(tempfile.mkdtemp(prefix="rlinf-w6-cow-", dir="/tmp"))
+    try:
+        popen_kw: dict = {}
+        if os.geteuid() == 0:
+            os.chmod(cow_tmp, 0o777)
+            popen_kw["user"] = 65534
+        res_cow = subprocess.run(
+            [sys.executable, "-c", py_clear_code, str(cow_tmp)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            **popen_kw,
+        )
+        assert res_cow.returncode == 0, f"{res_cow.stdout}\n{res_cow.stderr}"
+        assert "NONROOT_COW_OK" in res_cow.stdout
+    finally:
+        shutil.rmtree(cow_tmp, ignore_errors=True)
+
+    # F2 (part 2): Live Rust rlinf-envd reset as non-root removes 0555 dir without touching external symlink target.
+    cargo = shutil.which("cargo")
+    cargo_toml = (
+        Path(__file__).resolve().parents[2]
+        / "rlinf"
+        / "envs"
+        / "sandbox"
+        / "envd"
+        / "Cargo.toml"
+    )
+    if cargo and cargo_toml.is_file():
+        envd_run_tmp = Path(tempfile.mkdtemp(prefix="rlinf-w6-envd-", dir="/tmp"))
+        envd_target = envd_run_tmp / "target"
+        try:
+            subprocess.run(
+                [
+                    cargo,
+                    "build",
+                    "--manifest-path",
+                    str(cargo_toml),
+                    "--target-dir",
+                    str(envd_target),
+                    "--locked",
+                    "--offline",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            envd_bin = envd_target / "debug" / "rlinf-envd"
+            assert envd_bin.is_file()
+            envd_ws = envd_run_tmp / "ws"
+            envd_ext = envd_run_tmp / "ext_ro"
+            envd_ws.mkdir(parents=True)
+            envd_ext.mkdir(parents=True)
+            (envd_ext / "keep.txt").write_text("ext_keep", encoding="utf-8")
+            uds_path = envd_run_tmp / "envd.sock"
+            envd_popen_kw: dict = {}
+            if os.geteuid() == 0:
+                os.chmod(envd_run_tmp, 0o777)
+                os.chmod(envd_target, 0o755)
+                os.chmod(envd_target / "debug", 0o755)
+                os.chmod(envd_bin, 0o755)
+                os.chmod(envd_ws, 0o777)
+                os.chmod(envd_ext, 0o755)
+                envd_popen_kw["user"] = 65534
+            envd_proc = subprocess.Popen(
+                [str(envd_bin), "--uds", str(uds_path), "--workspace", str(envd_ws)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                **envd_popen_kw,
+            )
+            try:
+
+                async def _check_envd_ro_reset() -> None:
+                    cli = EnvdClient(uds_path)
+                    assert await cli.wait_ready(timeout_s=5.0)
+                    r1 = await cli.exec(
+                        f"mkdir -p ro_cache/sub && echo secret_ep1 > ro_cache/sub/data.txt "
+                        f"&& chmod 0444 ro_cache/sub/data.txt && chmod 0555 ro_cache/sub && chmod 0555 ro_cache "
+                        f"&& ln -s {envd_ext} ext_link"
+                    )
+                    assert r1.exit_code == 0, r1.stderr
+                    await cli.reset()
+                    r2 = await cli.exec("ls -A")
+                    assert r2.exit_code == 0 and r2.stdout.strip() == "", (
+                        f"Expected empty workspace after reset, got {r2.stdout!r}"
+                    )
+                    assert (envd_ext / "keep.txt").read_text(
+                        encoding="utf-8"
+                    ) == "ext_keep"
+                    await cli.shutdown()
+
+                asyncio.run(_check_envd_ro_reset())
+            finally:
+                envd_proc.terminate()
+                try:
+                    envd_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    envd_proc.kill()
+                    envd_proc.wait(timeout=5)
+        finally:
+            shutil.rmtree(envd_run_tmp, ignore_errors=True)
+
+    # F3 & F6: DistributedEnvPoolBackend session-mode chunk_step honors active batch_size
+    # and prefetch() balances no-affinity tasks across all shards in parallel.
+    async def _check_ray_chunk_step_and_prefetch() -> None:
+        cluster = Cluster(num_nodes=1)
+        backend = DistributedEnvPoolBackend(
+            env_name="python_sandbox",
+            num_envs=4,
+            cluster=cluster,
+            placement=NodePlacementStrategy([0, 0]),
+            sandbox=VenvSandbox(),
+            env_dir=tmp_path / "w6_ray_dir",
+            scratch_dir=tmp_path / "w6_ray_scratch",
+            warm_size=0,
+        )
+        await backend.start()
+        try:
+            # F3: Session-mode chunk_step fails fast on the driver with NotImplementedError
+            # without dispatching to Ray workers or mutating permit accounting.
+            with pytest.raises(NotImplementedError, match="chunk_step"):
+                await backend.chunk_step(torch.zeros((4, 2, 1)))
+            assert backend._batch_active is False
+            assert sum(backend._shard_batch) == 0
+
+            await backend.reset(batch_size=2)
+            assert sum(backend._shard_batch) == 2
+            with pytest.raises(NotImplementedError, match="chunk_step"):
+                await backend.chunk_step(torch.zeros((2, 2, 1)))
+            assert sum(backend._shard_batch) == 2
+            await backend.release_batch_sessions()
+
+            # F6: prefetch() distributes 4 no-affinity tasks evenly (2 per shard), not all to rank 0.
+            recorded: dict[int, int] = {}
+            orig_exec_on = backend._group.execute_on
+
+            class _SpyHandle:
+                def __init__(self, rank: int, inner):
+                    self._rank = rank
+                    self._inner = inner
+
+                def prefetch_shard(self, shard_tasks):
+                    recorded[self._rank] = len(shard_tasks)
+                    return self._inner.prefetch_shard(shard_tasks)
+
+            backend._group.execute_on = lambda rank, **kw: _SpyHandle(
+                rank, orig_exec_on(rank, **kw)
+            )
+            await backend.prefetch([{}, {}, {}, {}])
+            assert recorded == {0: 2, 1: 2}
+        finally:
+            await backend.close()
+
+    asyncio.run(_check_ray_chunk_step_and_prefetch())
+
+    # F4: EnvPool.close() recovers cleanly even when vec_env.close() raises.
+    @EnvRegistry.register("w6_bad_close_vec", mode="vector", sandbox="venv", force=True)
+    class _BadCloseVecEnv:
+        def __init__(self, num_envs: int = 1, **_kw):
+            self.num_envs = num_envs
+
+        def reset(self):
+            return {"v": [0] * self.num_envs}, {}
+
+        def step(self, actions):
+            return {"v": [1]}, [1.0], [False], [False], {}
+
+        def close(self):
+            raise RuntimeError("boom during vec_env.close")
+
+    try:
+
+        async def _check_close_recovery() -> None:
+            pool = EnvPool("w6_bad_close_vec", num_envs=1)
+            await pool.start()
+            await pool.close()
+            assert pool._started is False
+            assert pool._vec_env is None
+            await pool.start()
+            obs, _ = await pool.reset()
+            assert obs == {"v": [0]}
+            await pool.close()
+
+        asyncio.run(_check_close_recovery())
+    finally:
+        EnvRegistry.unregister("w6_bad_close_vec")
+
+    # F5: Paused ContainerSandbox fails fast on exec/put_file/get_file/reset without hanging on envd.
+    sb = ContainerSandbox(image="python:3.11-slim")
+    sb._started = True
+    sb._alive = True
+    sb._paused = True
+    sb.instance_id = "paused-sb"
+    sb.workdir = tmp_path
+
+    async def _check_paused_container_failfast() -> None:
+        with pytest.raises(RuntimeError, match="is paused"):
+            await sb.exec("echo hi")
+        with pytest.raises(RuntimeError, match="is paused"):
+            await sb.put_file("a.txt", b"x")
+        with pytest.raises(RuntimeError, match="is paused"):
+            await sb.get_file("a.txt")
+        with pytest.raises(RuntimeError, match="is paused"):
+            await sb.reset()
+
+    asyncio.run(_check_paused_container_failfast())
+
+    # F8: EnvPool.pause() before start() syncs remote server and is a clean no-op locally.
+    async def _check_prestart_pause() -> None:
+        local_unstarted = EnvPool(
+            "python_sandbox",
+            num_envs=1,
+            sandbox=VenvSandbox(),
+            dir=tmp_path / "w6_p_local_dir",
+            scratch_dir=tmp_path / "w6_p_local_scratch",
+            warm_size=0,
+        )
+        await local_unstarted.pause()
+        assert local_unstarted._started is False
+        assert local_unstarted._paused is False
+
+        srv_pool = EnvPool(
+            "python_sandbox",
+            num_envs=1,
+            sandbox=VenvSandbox(),
+            dir=tmp_path / "w6_p_srv_dir",
+            scratch_dir=tmp_path / "w6_p_srv_scratch",
+            warm_size=0,
+        )
+        server = EnvServer(srv_pool, host="127.0.0.1", port=0)
+        async with server:
+            cli = EnvPool("python_sandbox", num_envs=1, endpoint=server.url)
+            try:
+                await cli.pause()
+                assert cli._started is True
+                assert cli._paused is True
+                assert srv_pool._paused is True
+                await cli.resume()
+                assert cli._paused is False
+                assert srv_pool._paused is False
+            finally:
+                await cli.close()
+
+    asyncio.run(_check_prestart_pause())
+
+
+def test_wave8_nonroot_container_envd_exec_tunnel_behavior_and_bwrap(
+    tmp_path: Path, monkeypatch
+):
+    """Wave-8 M4, m7, m8, m9: non-root ContainerSandbox, BehaviorEnv serve config, envd exec/tunnel, bwrap probe."""
+    import platform as platform_mod
+    import shutil
+    import subprocess
+    import tempfile
+    import time
+
+    from aiohttp import web
+
+    from rlinf.envs import EnvServeConfig
+    from rlinf.envs.sandbox import BwrapSandbox, ContainerSandbox
+    from rlinf.envs.sandbox.base import LeaseSpec
+    from rlinf.envs.sandbox.envd import EnvdClient
+
+    # m7: BehaviorEnv YAML preserves total_num_envs and tolerates worker_info=None.
+    repo_root = Path(__file__).resolve().parents[2]
+    behavior_yaml = (
+        repo_root / "examples" / "embodiment" / "config" / "behavior_ppo_openpi.yaml"
+    )
+    if behavior_yaml.is_file():
+        serve_cfg = EnvServeConfig.from_yaml(behavior_yaml)
+        assert "total_num_envs" in serve_cfg.env_cfg
+        assert (
+            serve_cfg.env_cfg["total_num_envs"]
+            == serve_cfg.num_envs * serve_cfg.total_num_processes
+        )
+
+    # m9: BwrapSandbox.probe() passes the runtime --bind <dir> /workspace --chdir /workspace flags.
+    seen_bwrap_argv: list[list[str]] = []
+
+    def _fake_bwrap_run(argv, **_kw):
+        seen_bwrap_argv.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None
+    )
+    monkeypatch.setattr(subprocess, "run", _fake_bwrap_run)
+    bwrap_caps = BwrapSandbox.probe()
+    assert bwrap_caps.available is True
+    assert seen_bwrap_argv and "--bind" in seen_bwrap_argv[0]
+    assert "/workspace" in seen_bwrap_argv[0]
+    assert "--chdir" in seen_bwrap_argv[0]
+    monkeypatch.undo()
+
+    # m8: rlinf-envd handle_exec does not hang past timeout_ms on setsid grandchildren,
+    # and handle_tunnel completes HTTP/1.1 keep-alive responses immediately.
+    envd_bin: Path | None = None
+    cargo_bin = shutil.which("cargo")
+    envd_manifest = repo_root / "rlinf" / "envs" / "sandbox" / "envd" / "Cargo.toml"
+    if cargo_bin is not None and envd_manifest.is_file():
+        target_dir = tmp_path / "envd_target"
+        build = subprocess.run(
+            [
+                cargo_bin,
+                "build",
+                "--manifest-path",
+                str(envd_manifest),
+                "--target-dir",
+                str(target_dir),
+                "--locked",
+                "--offline",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert build.returncode == 0, f"cargo build failed:\n{build.stderr}"
+        envd_bin = target_dir / "debug" / "rlinf-envd"
+        assert envd_bin.is_file()
+
+        # Run live rlinf-envd daemon for m8 checks.
+        uds_dir = Path(tempfile.mkdtemp(prefix="rlinf-w8-ed-", dir="/tmp"))
+        ws_dir = tmp_path / "envd_ws"
+        ws_dir.mkdir()
+        uds_path = uds_dir / "envd.sock"
+        daemon = subprocess.Popen(
+            [str(envd_bin), "--uds", str(uds_path), "--workspace", str(ws_dir)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+
+            async def _check_envd_m8() -> None:
+                client = EnvdClient(uds_path)
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if uds_path.exists() and await client.health():
+                        break
+                    await asyncio.sleep(0.05)
+                assert await client.health()
+
+                # Detached setsid grandchild must NOT hang exec past timeout_s.
+                t0 = time.monotonic()
+                res = await client.exec(
+                    'setsid sh -c "sleep 6" & echo parent-done',
+                    timeout_s=0.3,
+                )
+                elapsed = time.monotonic() - t0
+                assert elapsed < 1.5, f"setsid exec hung for {elapsed:.2f}s"
+                assert res.exit_code == 0
+                assert "parent-done" in res.stdout
+
+                # HTTP/1.1 keep-alive tunnel response must return immediately (not wait timeout_s).
+                app = web.Application()
+
+                async def _ping(_req: web.Request) -> web.Response:
+                    return web.Response(text="pong")
+
+                app.router.add_get("/ping", _ping)
+                runner = web.AppRunner(app)
+                await runner.setup()
+                site = web.TCPSite(runner, "127.0.0.1", 0)
+                await site.start()
+                port = int(site._server.sockets[0].getsockname()[1])
+                try:
+                    t1 = time.monotonic()
+                    raw = await client.tunnel(
+                        port,
+                        b"GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                        timeout_s=3.0,
+                    )
+                    tunnel_elapsed = time.monotonic() - t1
+                    assert tunnel_elapsed < 0.8, (
+                        f"HTTP/1.1 keep-alive tunnel stalled {tunnel_elapsed:.2f}s"
+                    )
+                    assert b"200 OK" in raw and raw.endswith(b"pong")
+                finally:
+                    await runner.cleanup()
+
+            asyncio.run(_check_envd_m8())
+        finally:
+            daemon.terminate()
+            try:
+                daemon.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                daemon.kill()
+                daemon.wait(timeout=3)
+            shutil.rmtree(uds_dir, ignore_errors=True)
+
+    # M4: ContainerSandbox works with a non-root OCI image (USER 1000:1000) + rlinf-envd.
+    docker_bin = shutil.which("docker")
+    if docker_bin is not None and envd_bin is not None:
+        info = subprocess.run(
+            [docker_bin, "info"], capture_output=True, text=True, check=False
+        )
+        if info.returncode == 0:
+            host_arch = {
+                "x86_64": "amd64",
+                "aarch64": "arm64",
+                "arm64": "arm64",
+            }.get(platform_mod.machine().lower(), platform_mod.machine().lower())
+            imgs = subprocess.run(
+                [docker_bin, "images", "--format", "{{.Repository}}:{{.Tag}}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            base_image: str | None = None
+            for cand in imgs.stdout.splitlines():
+                if not cand or "<none>" in cand:
+                    continue
+                arch_p = subprocess.run(
+                    [docker_bin, "image", "inspect", "-f", "{{.Architecture}}", cand],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if arch_p.returncode == 0 and arch_p.stdout.strip() == host_arch:
+                    base_image = cand
+                    break
+            if base_image is not None:
+                tag = f"rlinf-w8-nonroot-{os.getpid()}:test"
+                ctx_dir = tmp_path / "nonroot_ctx"
+                ctx_dir.mkdir()
+                (ctx_dir / "Dockerfile").write_text(
+                    f"FROM {base_image}\nUSER 1000:1000\n",
+                    encoding="utf-8",
+                )
+                build_img = subprocess.run(
+                    [docker_bin, "build", "-q", "-t", tag, str(ctx_dir)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert build_img.returncode == 0, (
+                    f"docker build failed: {build_img.stderr}"
+                )
+                if build_img.returncode == 0:
+                    try:
+
+                        async def _check_nonroot_container() -> None:
+                            sb = ContainerSandbox(image=tag)
+                            lease = LeaseSpec(
+                                lease_id="w8_nonroot",
+                                scratch_root=tmp_path / "nonroot_scratch",
+                                envd_binary=envd_bin,
+                            )
+                            await sb.start(lease=lease)
+                            try:
+                                uid_res = await sb.exec("id -u")
+                                assert uid_res.exit_code == 0
+                                assert uid_res.stdout.strip() == "1000"
+                                await sb.put_file("hello.txt", b"nonroot-ok\n")
+                                assert await sb.get_file("hello.txt") == b"nonroot-ok\n"
+                                w_res = await sb.exec(
+                                    "echo append >> /workspace/hello.txt"
+                                )
+                                assert w_res.exit_code == 0
+                                assert (
+                                    await sb.get_file("hello.txt")
+                                    == b"nonroot-ok\nappend\n"
+                                )
+                            finally:
+                                await sb.close()
+
+                        asyncio.run(_check_nonroot_container())
+                    finally:
+                        subprocess.run(
+                            [docker_bin, "rmi", "-f", tag],
+                            capture_output=True,
+                            check=False,
+                        )
+
+
+def test_wave9_custom_dir_serve_subprocess_hang_close_and_scalar_chunk_step(
+    tmp_path: Path,
+):
+    """Wave-9 M4, M5, m8: custom --dir serve config, hung subprocess vector close timeout, 0-D scalar chunk_step."""
+    import sys
+    import time
+
+    from rlinf.envs import EnvServeConfig
+    from rlinf.envs.pool.pool import _SubprocessVectorEnv
+
+    # M4: External manifest installed under custom --dir parses with total_num_envs.
+    src_dir = tmp_path / "src_w9_custom"
+    src_dir.mkdir()
+    (src_dir / "manifest.yaml").write_text(
+        "name: w9_custom_dir_env\nmode: vector\nsandbox: venv\nloader: dummy_mod:make_env\n",
+        encoding="utf-8",
+    )
+    custom_dir = tmp_path / "custom_rlinf_dir"
+    installer = EnvInstaller(env_dir=custom_dir)
+    installer.execute(installer.resolve_plan(str(src_dir), sandbox=VenvSandbox()))
+    cfg_yaml = tmp_path / "w9_serve.yaml"
+    cfg_yaml.write_text(
+        "env:\n  train:\n    env_type: w9_custom_dir_env\n    total_num_envs: 4\n",
+        encoding="utf-8",
+    )
+    serve_cfg = EnvServeConfig.from_yaml(cfg_yaml, dir_override=str(custom_dir))
+    assert serve_cfg.env_name == "w9_custom_dir_env"
+    assert serve_cfg.num_envs == 4
+    assert "total_num_envs" not in serve_cfg.env_cfg
+
+    # M5: _SubprocessVectorEnv.close() terminates a hung child within its timeout instead of deadlocking.
+    mod_dir = tmp_path / "w9_hung_mod"
+    mod_dir.mkdir()
+    (mod_dir / "hung_vec_env.py").write_text(
+        "import time\n"
+        "class _HungEnv:\n"
+        "    def __init__(self, num_envs=1):\n"
+        "        self.num_envs = num_envs\n"
+        "    def reset(self):\n"
+        "        return {'v': [0]}, {}\n"
+        "    def step(self, actions):\n"
+        "        return {'v': [1]}, [1.0], [False], [False], {}\n"
+        "    def close(self):\n"
+        "        time.sleep(30)\n"
+        "def make_env(num_envs=1):\n"
+        "    return _HungEnv(num_envs=num_envs)\n",
+        encoding="utf-8",
+    )
+    prev_py = os.environ.get("PYTHONPATH", "")
+    sub_env = _SubprocessVectorEnv(
+        python_executable=Path(sys.executable),
+        loader_spec="hung_vec_env:make_env",
+        num_envs=1,
+        env_cfg={},
+        env_vars={
+            "PYTHONPATH": f"{mod_dir}:{prev_py}" if prev_py else str(mod_dir),
+        },
+    )
+    t0 = time.monotonic()
+    sub_env.close()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 5.0, f"_SubprocessVectorEnv.close() hung for {elapsed:.2f}s"
+    assert sub_env._proc.poll() is not None
+
+    # m8: EnvPool._run_local_vec_chunk_step handles 0-D scalar reward/done tensors without IndexError.
+    @EnvRegistry.register("w9_scalar_vec", mode="vector", sandbox="venv", force=True)
+    class _ScalarVecEnv:
+        def __init__(self, num_envs: int = 1, **_kw):
+            self.num_envs = num_envs
+            self.t = 0
+
+        def reset(self):
+            self.t = 0
+            return {"s": torch.tensor([0.0])}, {}
+
+        def step(self, _actions):
+            self.t += 1
+            return (
+                {"s": torch.tensor([float(self.t)])},
+                torch.tensor(float(self.t)),
+                torch.tensor(self.t >= 2),
+                torch.tensor(False),
+                {"step": self.t},
+            )
+
+    try:
+
+        async def _check_scalar_chunk() -> None:
+            pool = EnvPool("w9_scalar_vec", num_envs=1)
+            async with pool:
+                await pool.reset()
+                obs_list, rew, term, trunc, infos = await pool.chunk_step(
+                    torch.zeros((1, 2, 1))
+                )
+                assert len(obs_list) == 2 and len(infos) == 2
+                assert rew.shape == (1, 2)
+                assert torch.equal(rew, torch.tensor([[1.0, 2.0]]))
+                assert term.shape == (1, 2)
+                assert torch.equal(term, torch.tensor([[False, True]]))
+                assert trunc.shape == (1, 2)
+                assert torch.equal(trunc, torch.tensor([[False, False]]))
+
+        asyncio.run(_check_scalar_chunk())
+    finally:
+        EnvRegistry.unregister("w9_scalar_vec")
+
+
+def test_wave10_ray_error_policy_seed_offset_subvec_compression_and_envd(
+    tmp_path: Path,
+):
+    """Wave-10 C1, M2, M4, M5, m7, m8, m9: distributed ErrorPolicy.RAISE & seeds, SubVec seed proxy, YAML compression, envd env/signal/tunnel."""
+    import shutil
+    import subprocess
+    import tempfile
+    import time
+
+    from rlinf.cli.env import EnvCLI
+    from rlinf.envs import EnvServeConfig, EnvServer
+    from rlinf.envs.sandbox.envd import EnvdClient
+
+    # m7: reward=None does not raise TypeError.
+    sr = EnvPool._dict_to_step_result(
+        {"observation": {"x": 1}, "reward": None, "done": False}
+    )
+    assert sr.observation == {"x": 1} and sr.reward == 0.0 and sr.done is False
+
+    # M5: EnvServeConfig + EnvServer.from_yaml honor YAML transport_compression, and CLI defaults to None.
+    comp_yaml = tmp_path / "comp.yaml"
+    comp_yaml.write_text(
+        "env:\n"
+        "  transport_compression: lz4\n"
+        "  train:\n"
+        "    env_type: python_sandbox\n"
+        "    total_num_envs: 2\n"
+        "    transport_compression: zstd\n",
+        encoding="utf-8",
+    )
+    cfg = EnvServeConfig.from_yaml(comp_yaml)
+    assert cfg.transport_compression == "zstd"
+    srv_yaml = EnvServer.from_yaml(comp_yaml)
+    assert srv_yaml._codec.compression == "zstd"
+    srv_override = EnvServer.from_yaml(comp_yaml, compression="lz4")
+    assert srv_override._codec.compression == "lz4"
+
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd")
+    EnvCLI.register_subparser(sub)
+    parsed = parser.parse_args(["env", "serve", "--config", str(comp_yaml)])
+    assert parsed.compression is None
+
+    # M4: SyncEnvPool over _SubprocessVectorEnv exposes .seed fallback and proxies child attributes.
+    mod_dir = tmp_path / "w10_subvec_mod"
+    mod_dir.mkdir()
+    (mod_dir / "w10_subvec.py").write_text(
+        "class _Vec:\n"
+        "    custom_tag = 'subvec-attr-ok'\n"
+        "    def __init__(self, num_envs=1):\n"
+        "        self.num_envs = num_envs\n"
+        "    def reset(self):\n"
+        "        return {'v': [0] * self.num_envs}, {}\n"
+        "    def step(self, actions):\n"
+        "        return {'v': [1] * self.num_envs}, [1.0] * self.num_envs, [False] * self.num_envs, [False] * self.num_envs, {}\n"
+        "def make_vec(num_envs=1):\n"
+        "    return _Vec(num_envs=num_envs)\n",
+        encoding="utf-8",
+    )
+    prev_py = os.environ.get("PYTHONPATH", "")
+    sub_py = f"{mod_dir}:{prev_py}" if prev_py else str(mod_dir)
+    EnvRegistry.register(
+        "w10_subvec_env",
+        mode="vector",
+        sandbox="venv",
+        loader="w10_subvec:make_vec",
+        force=True,
+    )
+    try:
+        pool = EnvPool(
+            "w10_subvec_env",
+            num_envs=2,
+            sandbox=VenvSandbox(env_vars={"PYTHONPATH": sub_py}),
+            seed_offset=7,
+        )
+        sync_pool = pool.sync()
+        sync_pool.start()
+        try:
+            assert type(pool._vec_env).__name__ == "_SubprocessVectorEnv"
+            assert sync_pool.seed == 7
+            assert sync_pool.custom_tag == "subvec-attr-ok"
+            with pytest.raises(AttributeError):
+                _ = sync_pool.nonexistent_attr_xyz
+        finally:
+            sync_pool.close()
+    finally:
+        EnvRegistry.unregister("w10_subvec_env")
+
+    # m8 & m9: rlinf-envd exec(env=...), signal exit code (-9), and handle_tunnel total deadline.
+    repo_root = Path(__file__).resolve().parents[2]
+    cargo_bin = shutil.which("cargo")
+    envd_manifest = repo_root / "rlinf" / "envs" / "sandbox" / "envd" / "Cargo.toml"
+    if cargo_bin is not None and envd_manifest.is_file():
+        target_dir = tmp_path / "w10_envd_target"
+        build = subprocess.run(
+            [
+                cargo_bin,
+                "build",
+                "--manifest-path",
+                str(envd_manifest),
+                "--target-dir",
+                str(target_dir),
+                "--locked",
+                "--offline",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert build.returncode == 0, f"cargo build failed:\n{build.stderr}"
+        envd_bin = target_dir / "debug" / "rlinf-envd"
+        uds_dir = Path(tempfile.mkdtemp(prefix="rlinf-w10-ed-", dir="/tmp"))
+        ws_dir = tmp_path / "w10_envd_ws"
+        ws_dir.mkdir()
+        uds_path = uds_dir / "envd.sock"
+        daemon = subprocess.Popen(
+            [str(envd_bin), "--uds", str(uds_path), "--workspace", str(ws_dir)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+
+            async def _check_envd_w10() -> None:
+                client = EnvdClient(uds_path)
+                assert await client.wait_ready(timeout_s=5.0)
+
+                # m8: per-call env vars execute through rlinf-envd.
+                env_res = await client.exec(
+                    'printf "%s:%s" "$W10_A" "$W10_B"',
+                    env={"W10_A": "alpha", "W10_B": "beta"},
+                )
+                assert env_res.exit_code == 0 and env_res.stdout == "alpha:beta"
+
+                # m9a: signal termination preserves -sig exit code.
+                sig_res = await client.exec("kill -9 $$")
+                assert sig_res.exit_code == -9
+
+                # m9b: trickle TCP server respects total deadline instead of per-read timeout reset.
+                async def _trickle_handler(
+                    _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+                ) -> None:
+                    try:
+                        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n")
+                        await writer.drain()
+                        for _ in range(12):
+                            await asyncio.sleep(0.2)
+                            writer.write(b"x")
+                            await writer.drain()
+                    except Exception:
+                        pass
+                    finally:
+                        writer.close()
+
+                trickle_srv = await asyncio.start_server(
+                    _trickle_handler, "127.0.0.1", 0
+                )
+                port = int(trickle_srv.sockets[0].getsockname()[1])
+                try:
+                    t0 = time.monotonic()
+                    raw = await client.tunnel(
+                        port,
+                        b"GET /trickle HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                        timeout_s=0.6,
+                    )
+                    elapsed = time.monotonic() - t0
+                    assert elapsed < 1.3, (
+                        f"Trickle tunnel exceeded total deadline: {elapsed:.2f}s"
+                    )
+                    assert b"HTTP/1.1 200 OK" in raw
+                finally:
+                    trickle_srv.close()
+                    await trickle_srv.wait_closed()
+
+            asyncio.run(_check_envd_w10())
+        finally:
+            daemon.terminate()
+            try:
+                daemon.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                daemon.kill()
+                daemon.wait(timeout=3)
+            shutil.rmtree(uds_dir, ignore_errors=True)
+
+    # C1 & M2: Distributed Ray EnvPool surfaces worker exceptions (without killing driver)
+    # and forwards seed_offset & total_num_processes to worker shards.
+    from rlinf.scheduler import Cluster
+
+    cluster = Cluster(num_nodes=1)
+
+    async def _check_ray_c1_m2() -> None:
+        pool = EnvPool(
+            "python_sandbox",
+            num_envs=2,
+            cluster=cluster,
+            sandbox=VenvSandbox(),
+            dir=tmp_path / "w10_ray_dir",
+            scratch_dir=tmp_path / "w10_ray_scratch",
+            seed_offset=3,
+            total_num_processes=5,
+        )
+        async with pool:
+            backend = pool._ray_backend
+            assert backend is not None
+            assert backend._seed_offset == 3
+            assert backend._total_num_processes == 5
+            assert backend._group is not None
+            shard_info = (
+                await backend._call_all(backend._group).start_shard().async_wait()
+            )
+            assert shard_info[0]["seed_offset"] == 3
+            assert shard_info[0]["total_num_processes"] == 5
+
+            sess = await pool.acquire()
+            try:
+                with pytest.raises(FileNotFoundError):
+                    await sess.get_file("does_not_exist_w10.txt")
+                # Driver and worker shard stay healthy after worker-side error.
+                ok_res = await sess.exec("echo RAY_STILL_ALIVE")
+                assert ok_res.exit_code == 0 and "RAY_STILL_ALIVE" in ok_res.stdout
+            finally:
+                await sess.close()
+
+    asyncio.run(_check_ray_c1_m2())
+
+
+def test_wave11_remote_http_and_ray_session_state_eval_tools_and_sync_close(
+    tmp_path: Path,
+):
+    """Wave-11 M2 & m1: remote HTTP & Ray sessions forward state/evaluate/list_tools/call_tool; SyncEnvPool.close closes pre-started pools."""
+    from rlinf.envs import (
+        EnvServer,
+        EnvSession,
+        EnvState,
+        EvalResult,
+        ToolResult,
+        ToolSchema,
+    )
+    from rlinf.scheduler import Cluster
+
+    # M2 (HTTP): EnvServer + remote EnvPool forward state/evaluate/list_tools/call_tool
+    # over both binary Connection and plain http-json transports.
+    async def _check_http_session_parity() -> None:
+        base_pool = EnvPool(
+            "python_sandbox",
+            num_envs=2,
+            sandbox=VenvSandbox(),
+            dir=tmp_path / "w11_http_dir",
+            scratch_dir=tmp_path / "w11_http_scratch",
+            warm_size=0,
+        )
+        orig_acquire = base_pool.acquire
+
+        async def _acquire_with_handlers(task=None) -> EnvSession:
+            sess = await orig_acquire(task=task)
+
+            async def _state(s: EnvSession) -> EnvState:
+                return EnvState(
+                    session_id=s.session_id,
+                    env_name=s.env_name,
+                    sandbox=s.sandbox_name,
+                    step_count=99,
+                    extra={"server_side": True},
+                )
+
+            async def _eval(_s: EnvSession) -> EvalResult:
+                return EvalResult(score=0.95, passed=True, details={"k": 1})
+
+            async def _tools(_s: EnvSession) -> list[ToolSchema]:
+                return [
+                    ToolSchema(
+                        name="grader",
+                        description="grade solution",
+                        input_schema={"type": "object"},
+                    )
+                ]
+
+            async def _call_tool(
+                s: EnvSession, name: str, arguments: dict
+            ) -> ToolResult:
+                if name == "grader":
+                    return ToolResult(
+                        content={"grade": "A", "arg": arguments.get("x")},
+                        is_error=False,
+                        metadata={"by": "server"},
+                    )
+                raise KeyError(f"Unknown tool {name!r} on EnvSession {s.session_id!r}.")
+
+            sess._state_handler = _state
+            sess._eval_handler = _eval
+            sess._tools_handler = _tools
+            sess._tool_call_handler = _call_tool
+            return sess
+
+        base_pool.acquire = _acquire_with_handlers  # type: ignore[method-assign]
+        server = EnvServer(base_pool, host="127.0.0.1", port=0)
+        async with server:
+            for transport_mode in ("connection", "http-json"):
+                remote = EnvPool(
+                    "python_sandbox",
+                    num_envs=2,
+                    endpoint=server.url,
+                    transport=transport_mode,
+                )
+                async with remote:
+                    async with await remote.acquire() as rs:
+                        st = await rs.state()
+                        assert isinstance(st, EnvState)
+                        assert st.step_count == 99 and st.extra == {"server_side": True}
+
+                        ev = await rs.evaluate()
+                        assert isinstance(ev, EvalResult)
+                        assert ev.score == 0.95 and ev.passed is True
+                        assert ev.details == {"k": 1}
+
+                        tools = await rs.list_tools()
+                        assert len(tools) == 1 and isinstance(tools[0], ToolSchema)
+                        assert tools[0].name == "grader"
+
+                        tr = await rs.call_tool("grader", {"x": 7})
+                        assert isinstance(tr, ToolResult)
+                        assert tr.content == {"grade": "A", "arg": 7}
+                        assert tr.is_error is False and tr.metadata == {"by": "server"}
+
+                        with pytest.raises(KeyError, match="Unknown tool"):
+                            await rs.call_tool("missing_tool", {})
+
+    asyncio.run(_check_http_session_parity())
+
+    # m1: SyncEnvPool.close() closes an already-started non-local EnvPool even when _loop is None.
+    prestarted = EnvPool(
+        "python_sandbox",
+        num_envs=1,
+        sandbox=VenvSandbox(),
+        dir=tmp_path / "w11_sync_dir",
+        scratch_dir=tmp_path / "w11_sync_scratch",
+        warm_size=0,
+    )
+    asyncio.run(prestarted.start())
+    assert prestarted._started is True
+    sp = prestarted.sync()
+    assert sp._loop is None
+    sp.close()
+    assert prestarted._started is False
+
+    # M2 (Distributed Ray): acquired sessions forward state/evaluate/list_tools/call_tool to worker shard.
+    cluster = Cluster(num_nodes=1)
+
+    async def _check_ray_session_parity() -> None:
+        pool = EnvPool(
+            "python_sandbox",
+            num_envs=2,
+            cluster=cluster,
+            sandbox=VenvSandbox(),
+            dir=tmp_path / "w11_ray_dir",
+            scratch_dir=tmp_path / "w11_ray_scratch",
+            warm_size=0,
+        )
+        async with pool:
+            async with await pool.acquire() as sess:
+                assert sess._state_handler is not None
+                assert sess._eval_handler is not None
+                assert sess._tools_handler is not None
+                assert sess._tool_call_handler is not None
+
+                await sess.step({"cmd": "echo step1"})
+                st = await sess.state()
+                assert isinstance(st, EnvState) and st.step_count == 1
+
+                tools = await sess.list_tools()
+                assert any(t.name == "exec" for t in tools)
+
+                tr = await sess.call_tool("exec", {"cmd": "echo ray_tool_ok"})
+                assert isinstance(tr, ToolResult) and not tr.is_error
+                assert "ray_tool_ok" in str(tr.content["stdout"])
+
+                with pytest.raises(KeyError, match="Unknown tool"):
+                    await sess.call_tool("missing_ray_tool", {})
+
+                ev = await sess.evaluate()
+                assert isinstance(ev, EvalResult)
+
+    asyncio.run(_check_ray_session_parity())
+
+
+def test_wave12_workspace_uid_and_subprocess_unpicklable_methods(tmp_path: Path):
+    """Per-UID 0700 default scratch root and _SubprocessVectorEnv method proxy on unpicklable simulators."""
+    import stat
+
+    from rlinf.envs.pool.pool import _SubprocessVectorEnv
+    from rlinf.envs.sandbox.base import CoWWorkspaceMixin
+
+    ws_default = CoWWorkspaceMixin.create_workspace(lease_id=f"w12-{os.getpid()}")
+    try:
+        assert ws_default.parent.name == f"rlinf-env-workspaces-{os.getuid()}"
+        assert stat.S_IMODE(ws_default.parent.lstat().st_mode) == 0o700
+    finally:
+        CoWWorkspaceMixin.remove_workspace(ws_default)
+
+    mod_dir = tmp_path / "w12_unpicklable_pkg"
+    mod_dir.mkdir()
+    (mod_dir / "unpicklable_sim.py").write_text(
+        "import threading\n"
+        "class FakeUnpicklableSim:\n"
+        "    def __init__(self, num_envs=2):\n"
+        "        self.num_envs = num_envs\n"
+        "        self.seed = 42\n"
+        "        self.sim_lock = threading.Lock()\n"
+        "        self._rollout_infos = None\n"
+        "    def reset(self, *args, **kwargs):\n"
+        "        return {'obs': [0.0] * self.num_envs}, {}\n"
+        "    def step(self, actions):\n"
+        "        return {'obs': [1.0] * self.num_envs}, [0.0] * self.num_envs, [False] * self.num_envs, [False] * self.num_envs, {}\n"
+        "    def capture_image(self):\n"
+        "        with self.sim_lock:\n"
+        "            return 'frame_from_subprocess'\n"
+        "    def set_rollout_infos(self, infos):\n"
+        "        with self.sim_lock:\n"
+        "            self._rollout_infos = dict(infos)\n"
+        "    def get_rollout_infos(self):\n"
+        "        return self._rollout_infos\n"
+        "def make_sim(num_envs=2, **kwargs):\n"
+        "    return FakeUnpicklableSim(num_envs=num_envs)\n"
+    )
+    sub = _SubprocessVectorEnv(
+        python_executable=Path(sys.executable),
+        loader_spec="unpicklable_sim:make_sim",
+        num_envs=2,
+        env_cfg={},
+        env_vars={"PYTHONPATH": f"{mod_dir}:{os.environ.get('PYTHONPATH', '')}"},
+    )
+    try:
+        assert sub.seed == 42
+        assert hasattr(sub, "capture_image") is True
+        assert sub.capture_image() == "frame_from_subprocess"
+        assert hasattr(sub, "set_rollout_infos") is True
+        sub.set_rollout_infos({"step": 7})
+        assert sub.get_rollout_infos() == {"step": 7}
+        assert hasattr(sub, "sim_lock") is False
+        assert hasattr(sub, "does_not_exist") is False
+    finally:
+        sub.close()

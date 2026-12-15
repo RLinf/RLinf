@@ -329,11 +329,12 @@ class Transport:
         """Synchronize the accelerator stream once and raise if aborted out-of-band.
 
         ``ProcessGroupNCCL`` returns ``work=None`` for ``asyncOp=False`` and only
-        enqueues a stream op without blocking the host CPU. Synchronizing once per
-        logical transfer preserves multi-tensor CCL pipelining while catching
-        out-of-band ``pg.abort()`` before returning to callers.
+        enqueues a stream op without blocking the host CPU, and CPU-staged
+        accelerator receives copy via ``non_blocking=True``. Synchronizing once
+        per logical transfer preserves pipelining while making results visible
+        across streams and catching out-of-band ``pg.abort()`` before return.
         """
-        if device.type != "cpu" and not self._no_accel_ccl:
+        if device.type != "cpu":
             try:
                 AccelPlane.sync_current_stream(device)
             except TransportError:
@@ -388,6 +389,45 @@ class Transport:
                 f"Transport {self._group_name} was aborted during recv_bytes: {self._abort_reason}"
             )
         return result
+
+    def recv_reply_bytes(self, channel_id: int = 0) -> bytearray:
+        """Receive a reverse reply frame on the outgoing ``send_channels[channel_id]`` socket."""
+        self._validate_channel(channel_id)
+        try:
+            result = self._cpu_plane.send_channels[channel_id].recv_reply_bytes(
+                dst_rank=self._peer_rank
+            )
+        except Exception as exc:
+            self.abort(reason=f"recv_reply_bytes failed: {exc}")
+            raise TransportError(
+                f"Transport recv_reply_bytes failed on {self._group_name}: {exc}"
+            ) from exc
+        if self._aborted:
+            raise TransportError(
+                f"Transport {self._group_name} was aborted during recv_reply_bytes: {self._abort_reason}"
+            )
+        return result
+
+    def send_reply_bytes(
+        self,
+        data: bytes | bytearray | memoryview,
+        channel_id: int = 0,
+    ) -> None:
+        """Send a reverse reply frame on the incoming ``recv_channels[channel_id]`` socket."""
+        self._validate_channel(channel_id)
+        try:
+            self._cpu_plane.recv_channels[channel_id].send_reply_bytes(
+                data, src_rank=self._peer_rank
+            )
+        except Exception as exc:
+            self.abort(reason=f"send_reply_bytes failed: {exc}")
+            raise TransportError(
+                f"Transport send_reply_bytes failed on {self._group_name}: {exc}"
+            ) from exc
+        if self._aborted:
+            raise TransportError(
+                f"Transport {self._group_name} was aborted during send_reply_bytes: {self._abort_reason}"
+            )
 
     def register_recv_socket_callback(
         self,
@@ -580,6 +620,7 @@ class Transport:
             and accel_tensor is not staged_tensor
         ):
             accel_tensor.copy_(staged_tensor, non_blocking=True)
+            self.sync_and_check_abort(accel_tensor.device)
         return accel_tensor
 
     def shutdown(self, *, peer_dead: bool = False) -> None:

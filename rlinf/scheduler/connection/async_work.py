@@ -190,6 +190,7 @@ class AsyncFuncWork(AsyncWork):
         self._settled = False
         self._wq_traced = False
         self._accel_device_index: Optional[int] = None
+        self._torch_platform: Any = None
         self._result = None
         self._next_work = None
         self._cuda_event = None
@@ -318,16 +319,19 @@ class AsyncFuncWork(AsyncWork):
         else:
             self._result = func(*args, **kwargs)
         self._exec_time = time.perf_counter() - start
-        worker_mod = sys.modules.get("rlinf.scheduler.worker.worker")
-        if worker_mod is not None:
-            worker_cls = worker_mod.Worker
-            if (
-                worker_cls.current_worker is not None
-                and worker_cls.current_worker.has_accelerator
-                and worker_cls.torch_platform.is_initialized()
-            ):
-                self._cuda_event = worker_cls.torch_platform.Event()
-                self._cuda_event.record()
+        platform = self._torch_platform
+        if platform is None:
+            worker_mod = sys.modules.get("rlinf.scheduler.worker.worker")
+            if worker_mod is not None:
+                worker_cls = worker_mod.Worker
+                if (
+                    worker_cls.current_worker is not None
+                    and worker_cls.current_worker.has_accelerator
+                ):
+                    platform = worker_cls.torch_platform
+        if platform is not None and platform.is_initialized():
+            self._cuda_event = platform.Event()
+            self._cuda_event.record()
         return self._result
 
     def _run_with_retry(self) -> None:
@@ -516,7 +520,11 @@ class AsyncCollWork(AsyncWork):
         """Combine two AsyncCollWork objects."""
         if other is None:
             return self
-        return AsyncCollWork(self._works + other._works)
+        return AsyncCollWork(
+            self._works + other._works,
+            transport=self._transport or other._transport,
+            sync_device=self._sync_device or other._sync_device,
+        )
 
 
 class AsyncChannelWork(AsyncWork):

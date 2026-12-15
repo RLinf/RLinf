@@ -3638,8 +3638,16 @@ def test_empty_like_recv_buffer_scrambles():
     if bad_buffer.is_contiguous():
         pytest.skip("empty_like already yields a contiguous host buffer here")
 
-    transport = object.__new__(Transport)
-    transport._no_accel_ccl = True
+    transport = Transport(
+        rank=0,
+        num_channels=1,
+        spec=ConnectionSpec(
+            name="test_host_staging",
+            peers=(),
+            master_addr="127.0.0.1",
+            master_port=0,
+        ),
+    )
     staged = AccelPlane.stage_to_pinned_cpu(src)
     fake_gloo_transfer(staged, bad_buffer)
     transport.copy_staged_to_accel(Worker.torch_device_type, dst, bad_buffer)
@@ -3652,8 +3660,16 @@ def test_empty_like_recv_buffer_scrambles():
 def test_host_staging_round_trip_preserves_values(layout):
     """A tensor survives stage -> wire -> unstage with its layout restored."""
     src, dst = make_tensors(layout)
-    transport = object.__new__(Transport)
-    transport._no_accel_ccl = True
+    transport = Transport(
+        rank=0,
+        num_channels=1,
+        spec=ConnectionSpec(
+            name="test_host_staging",
+            peers=(),
+            master_addr="127.0.0.1",
+            master_port=0,
+        ),
+    )
 
     staged = AccelPlane.stage_to_pinned_cpu(src)
     recv_buffer = new_recv_buffer(dst)

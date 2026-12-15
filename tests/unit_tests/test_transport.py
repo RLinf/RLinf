@@ -1062,8 +1062,8 @@ asyncio.run(main())
 class _HTTPServiceWorker(Worker):
     """Ray Worker hosting a registered first-class HTTPServer."""
 
-    async def start_service(self, svc_name: str) -> str:
-        srv = self.create_http_server(svc_name, register=True)
+    async def start_service(self, svc_name: str, register: bool = True) -> str:
+        srv = self.create_http_server(svc_name, register=register)
 
         async def _double(payload):
             return {
@@ -1317,11 +1317,15 @@ def test_nvml_ownership_preserved_across_http_handshake_spec():
 
     pynvml.nvmlInit()
     try:
+        from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
+
         before_count = pynvml.nvmlDeviceGetCount()
         assert before_count >= 1
         srv = HTTPServer(host="127.0.0.1", port=0)
         try:
             for _ in range(3):
+                model = AcceleratorUtil.get_accelerator_model(AcceleratorType.NV_GPU)
+                assert model is not None
                 spec = srv._build_local_peer_spec("127.0.0.1")
                 assert spec.accelerator_model is not None
                 assert pynvml.nvmlDeviceGetCount() == before_count
@@ -1764,3 +1768,1497 @@ def test_state_dict_metadata_and_rlinf_http_json_tensor_requests():
             await runner.cleanup()
 
     asyncio.run(_run())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
+def test_bidirectional_uncertain_peer_p2p_channel_isolation():
+    """F1: Bidirectional P2P with rel == 0 keeps send/recv CPU channels isolated."""
+    worker_code = "\n".join(
+        [
+            "import os, socket, sys, torch",
+            "from datetime import timedelta",
+            "import torch.distributed as dist",
+            "from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec",
+            "from rlinf.scheduler.hardware import AcceleratorType",
+            "from rlinf.scheduler.transport.cpu_plane import SocketStreamIO",
+            "rank = int(sys.argv[1])",
+            "master_port = int(sys.argv[2])",
+            "mode = sys.argv[3]",
+            "torch.cuda.set_device(0)",
+            "host_id = SocketStreamIO.get_host_id()",
+            "peers = (",
+            "    PeerSpec(rank=0, name='peer0', ip='127.0.0.1', host_id=host_id, pid=1001 if rank == 1 else os.getpid(), accelerator_type=AcceleratorType.NV_GPU, device_uuid=None),",
+            "    PeerSpec(rank=1, name='peer1', ip='127.0.0.1', host_id=host_id, pid=1002 if rank == 0 else os.getpid(), accelerator_type=AcceleratorType.NV_GPU, device_uuid=None),",
+            ")",
+            "spec = ConnectionSpec(name=f'uncertain_bidir_{mode}_{master_port}', peers=peers, master_addr='127.0.0.1', master_port=master_port)",
+            "store = dist.TCPStore('127.0.0.1', master_port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20))",
+            "conn = Connection(spec, rank=rank, store=store, start_work_queues=True, local_device=torch.device('cuda:0'))",
+            "try:",
+            "    assert conn._check_same_device_with_peer() == 0",
+            "    for step in range(12):",
+            "        if mode == 'both_gpu':",
+            "            tx = torch.full((4096,), float(rank * 100 + step), dtype=torch.float32, device='cuda:0')",
+            "            s_work = conn.send(tx, async_op=True)",
+            "            r_work = conn.recv(async_op=True)",
+            "            s_work.wait()",
+            "            rx = r_work.wait()",
+            "            expected = float((1 - rank) * 100 + step)",
+            "            assert rx.device == torch.device('cuda:0')",
+            "            assert torch.equal(rx.cpu(), torch.full((4096,), expected))",
+            "            tx2 = torch.full((2048,), float(rank * 1000 + step), dtype=torch.float32, device='cuda:0')",
+            "            rx2 = torch.empty((2048,), dtype=torch.float32, device='cuda:0')",
+            "            sw2 = conn.send_tensor(tx2, async_op=True)",
+            "            rw2 = conn.recv_tensor(rx2, async_op=True)",
+            "            sw2.wait()",
+            "            rw2.wait()",
+            "            assert torch.equal(rx2.cpu(), torch.full((2048,), float((1 - rank) * 1000 + step)))",
+            "        else:",
+            "            if rank == 0:",
+            "                tx = {'tag': step, 'gpu': torch.full((4096,), float(step), dtype=torch.float32, device='cuda:0')}",
+            "            else:",
+            "                tx = {'tag': step, 'cpu': torch.full((4096,), float(step + 50), dtype=torch.float32, device='cpu')}",
+            "            s_work = conn.send(tx, async_op=True)",
+            "            r_work = conn.recv(async_op=True)",
+            "            s_work.wait()",
+            "            rx = r_work.wait()",
+            "            assert rx['tag'] == step",
+            "            if rank == 0:",
+            "                assert rx['cpu'].is_cpu and torch.equal(rx['cpu'], torch.full((4096,), float(step + 50)))",
+            "            else:",
+            "                assert rx['gpu'].device == torch.device('cuda:0') and torch.equal(rx['gpu'].cpu(), torch.full((4096,), float(step)))",
+            "    print(f'BIDIR_OK_{mode}_{rank}')",
+            "finally:",
+            "    conn.close()",
+        ]
+    )
+
+    for mode in ("both_gpu", "gpu_vs_cpu"):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+        p0 = subprocess.Popen(
+            [sys.executable, "-c", worker_code, "0", str(port), mode],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        p1 = subprocess.Popen(
+            [sys.executable, "-c", worker_code, "1", str(port), mode],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            out0, err0 = p0.communicate(timeout=45)
+            out1, err1 = p1.communicate(timeout=45)
+            assert p0.returncode == 0, f"rank0 ({mode}): {out0}\n{err0}"
+            assert p1.returncode == 0, f"rank1 ({mode}): {out1}\n{err1}"
+            assert f"BIDIR_OK_{mode}_0" in out0
+            assert f"BIDIR_OK_{mode}_1" in out1
+        finally:
+            _cleanup_procs([p0, p1])
+
+
+def test_2rank_concurrent_send_recv_and_broadcast_and_http_delete_fd_reuse():
+    """Wave-2 F1, F2, F7: 2-rank P2P+broadcast isolation, DELETE epoll FD reuse, WS cancel."""
+    # F1: 2-rank concurrent send/recv + broadcast over CPU and (when available) GPU IPC/uncertain.
+    worker_code = "\n".join(
+        [
+            "import os, sys, torch",
+            "from datetime import timedelta",
+            "import torch.distributed as dist",
+            "from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec, WorkerAddress",
+            "from rlinf.scheduler.hardware import AcceleratorType",
+            "from rlinf.scheduler.transport.cpu_plane import SocketStreamIO",
+            "rank = int(sys.argv[1])",
+            "master_port = int(sys.argv[2])",
+            "mode = sys.argv[3]",
+            "use_gpu = mode != 'cpu'",
+            "if use_gpu:",
+            "    torch.cuda.set_device(0)",
+            "host_id = SocketStreamIO.get_host_id()",
+            "accel_type = AcceleratorType.NV_GPU if use_gpu else AcceleratorType.NO_ACCEL",
+            "dev_ids = (0,) if mode == 'gpu_same' else ((0, 1) if mode == 'gpu_uncertain' else ())",
+            "addr0 = WorkerAddress('BcastP2P', 0)",
+            "addr1 = WorkerAddress('BcastP2P', 1)",
+            "peers = (",
+            "    PeerSpec(rank=0, name=addr0.get_name(), ip='127.0.0.1', host_id=host_id, pid=1001 if rank == 1 else os.getpid(), accelerator_type=accel_type, node_rank=0, global_accelerator_ids=dev_ids, address=addr0),",
+            "    PeerSpec(rank=1, name=addr1.get_name(), ip='127.0.0.1', host_id=host_id, pid=1002 if rank == 0 else os.getpid(), accelerator_type=accel_type, node_rank=0, global_accelerator_ids=dev_ids, address=addr1),",
+            ")",
+            "spec = ConnectionSpec(name=f'p2p_bcast_{mode}_{master_port}', peers=peers, master_addr='127.0.0.1', master_port=master_port)",
+            "store = dist.TCPStore('127.0.0.1', master_port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20))",
+            "local_dev = torch.device('cuda:0') if use_gpu else None",
+            "conn = Connection(spec, rank=rank, store=store, start_work_queues=True, local_device=local_dev)",
+            "try:",
+            "    for step in range(10):",
+            "        p2p_tx = torch.full((4096,), float(rank * 100 + step), dtype=torch.float32, device='cuda:0' if use_gpu else 'cpu')",
+            "        bcast_src = torch.full((8192,), float(500 + step), dtype=torch.float32, device='cuda:0' if use_gpu else 'cpu') if rank == 0 else None",
+            "        sw = conn.send(p2p_tx, async_op=True)",
+            "        rw = conn.recv(async_op=True)",
+            "        bw = conn.broadcast(bcast_src, src_addr=addr0, async_op=True)",
+            "        sw.wait()",
+            "        p2p_rx = rw.wait()",
+            "        bcast_rx = bw.wait()",
+            "        assert torch.equal(p2p_rx.cpu(), torch.full((4096,), float((1 - rank) * 100 + step)))",
+            "        assert torch.equal(bcast_rx.cpu(), torch.full((8192,), float(500 + step)))",
+            "        if use_gpu:",
+            "            assert p2p_rx.device == torch.device('cuda:0') and bcast_rx.device == torch.device('cuda:0')",
+            "    print(f'P2P_BCAST_OK_{mode}_{rank}')",
+            "finally:",
+            "    conn.close()",
+        ]
+    )
+
+    modes = ["cpu"]
+    if torch.cuda.is_available():
+        modes.extend(["gpu_same", "gpu_uncertain"])
+    for mode in modes:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+        p0 = subprocess.Popen(
+            [sys.executable, "-c", worker_code, "0", str(port), mode],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        p1 = subprocess.Popen(
+            [sys.executable, "-c", worker_code, "1", str(port), mode],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            out0, err0 = p0.communicate(timeout=45)
+            out1, err1 = p1.communicate(timeout=45)
+            assert p0.returncode == 0, f"rank0 ({mode}): {out0}\n{err0}"
+            assert p1.returncode == 0, f"rank1 ({mode}): {out1}\n{err1}"
+            assert f"P2P_BCAST_OK_{mode}_0" in out0
+            assert f"P2P_BCAST_OK_{mode}_1" in out1
+        finally:
+            _cleanup_procs([p0, p1])
+
+    # F2 & F7: DELETE /__rlinf_connection__ detaches epoll reader before closing FD so
+    # immediately reused FDs wake normally; ws-stream catches client cancel cleanly.
+    async def _check_http_fd_reuse_and_ws_cancel() -> None:
+        import aiohttp
+
+        loop = asyncio.get_running_loop()
+        unhandled: list[dict[str, Any]] = []
+        prev_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _l, ctx: unhandled.append(ctx))
+
+        srv = HTTPServer(host="127.0.0.1", port=0)
+        ws_handler_started = asyncio.Event()
+
+        async def _echo(payload: Any) -> Any:
+            return payload
+
+        async def _slow_ws(payload: Any) -> Any:
+            ws_handler_started.set()
+            await asyncio.sleep(0.15)
+            return payload
+
+        srv.add_frame_route("/echo", _echo)
+        srv.add_frame_route("/slow", _slow_ws)
+        try:
+            async with srv:
+                # F2: open connection, complete one RPC so server parks in epoll reader,
+                # record its incoming socket FD, trigger DELETE, then reuse that FD.
+                cli = HTTPClient(srv.url, transport="connection")
+                try:
+                    reply = await cli.post_frame("/echo", {"v": 42})
+                    assert reply == {"v": 42}
+                    await asyncio.sleep(0.05)
+                    assert len(srv._connections) == 1
+                    conn_id = next(iter(srv._connections))
+                    srv_conn = srv._connections[conn_id]
+                    assert srv_conn._transport is not None
+                    in_socks = list(
+                        srv_conn._transport._cpu_plane._incoming_conns.values()
+                    )
+                    assert in_socks
+                    watched_fd = in_socks[0].fileno()
+                    assert watched_fd >= 0
+
+                    async with aiohttp.ClientSession() as sess:
+                        async with sess.delete(
+                            f"{srv.url}/__rlinf_connection__/{conn_id}"
+                        ) as resp:
+                            assert resp.status == 200
+
+                    # Selector must not retain a stale key for watched_fd, and reusing
+                    # the FD (by opening fresh sockets) must receive readable wakeups.
+                    selector_map = getattr(
+                        getattr(loop, "_selector", None), "_fd_to_key", {}
+                    )
+                    assert watched_fd not in selector_map
+
+                    allocated: list[socket.socket] = []
+                    reused: tuple[socket.socket, socket.socket] | None = None
+                    try:
+                        for _ in range(32):
+                            a, b = socket.socketpair()
+                            allocated.extend([a, b])
+                            if a.fileno() == watched_fd:
+                                reused = (a, b)
+                                break
+                            if b.fileno() == watched_fd:
+                                reused = (b, a)
+                                break
+                        assert reused is not None, (
+                            f"Could not reuse closed FD {watched_fd}"
+                        )
+                        rd_sock, wr_sock = reused
+                        rd_sock.setblocking(False)
+                        fired = asyncio.Event()
+                        loop.add_reader(rd_sock.fileno(), fired.set)
+                        try:
+                            wr_sock.sendall(b"x")
+                            await asyncio.wait_for(fired.wait(), timeout=1.0)
+                        finally:
+                            loop.remove_reader(rd_sock.fileno())
+                    finally:
+                        for s in allocated:
+                            s.close()
+                finally:
+                    await cli.close()
+
+                # F7: cancel ws-stream RPC while server handler is in flight; no unhandled error.
+                ws_cli = HTTPClient(srv.url, transport="ws-stream")
+                rpc_task = asyncio.create_task(ws_cli.post_frame("/slow", {"k": 1}))
+                await asyncio.wait_for(ws_handler_started.wait(), timeout=5.0)
+                rpc_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await rpc_task
+                await ws_cli.close()
+                await asyncio.sleep(0.25)
+                assert not unhandled, f"Unhandled server exceptions: {unhandled}"
+        finally:
+            loop.set_exception_handler(prev_handler)
+
+    asyncio.run(_check_http_fd_reuse_and_ws_cancel())
+
+
+def test_cpu_only_payloads_keep_cuda_uninitialized_and_start_rollback_detaches_reader():
+    """Wave-3 F1 & F6: pure-CPU RPC/broadcast keep CUDA uninitialized; start rollback detaches epoll reader."""
+    # F1 (part 1): BinaryFrameCodec.reassemble_payload resolves target_accel_device lazily.
+    codec = BinaryFrameCodec()
+    calls = 0
+
+    def _lazy_dev() -> torch.device:
+        nonlocal calls
+        calls += 1
+        return torch.device("cpu")
+
+    skel_cpu, cpu_ts, accel_ts = codec.split_payload(
+        {"t": torch.tensor([1.0, 2.0]), "arr": np.arange(3, dtype=np.int32), "s": "ok"}
+    )
+    out_cpu = codec.reassemble_payload(
+        skel_cpu, cpu_ts, accel_ts, target_accel_device=_lazy_dev
+    )
+    assert calls == 0
+    assert torch.equal(out_cpu["t"], torch.tensor([1.0, 2.0]))
+    assert np.array_equal(out_cpu["arr"], np.arange(3, dtype=np.int32))
+    assert out_cpu["s"] == "ok"
+
+    # F1 (part 2): Subprocess HTTPClient/HTTPServer pure-CPU frame RPC and 2-rank pure-CPU
+    # Connection.broadcast never initialize CUDA on GPU hosts.
+    http_cpu_code = "\n".join(
+        [
+            "import asyncio, numpy as np, torch",
+            "from rlinf.scheduler import HTTPClient, HTTPServer",
+            "async def main():",
+            "    srv = HTTPServer(host='127.0.0.1', port=0)",
+            "    async def _echo(payload):",
+            "        return payload",
+            "    srv.add_frame_route('/echo', _echo)",
+            "    async with srv:",
+            "        cli = HTTPClient(srv.url, transport='connection')",
+            "        try:",
+            "            reply = await cli.post_frame('/echo', {'t': torch.arange(4, dtype=torch.float32), 'a': np.array([1, 2], dtype=np.int16)})",
+            "            assert torch.equal(reply['t'], torch.arange(4, dtype=torch.float32))",
+            "            assert np.array_equal(reply['a'], np.array([1, 2], dtype=np.int16))",
+            "        finally:",
+            "            await cli.close()",
+            "    assert not torch.cuda.is_initialized(), 'pure-CPU HTTP connection initialized CUDA'",
+            "    print('HTTP_CPU_NO_CUDA_OK')",
+            "asyncio.run(main())",
+        ]
+    )
+    res_http = subprocess.run(
+        [sys.executable, "-c", http_cpu_code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res_http.returncode == 0, f"{res_http.stdout}\n{res_http.stderr}"
+    assert "HTTP_CPU_NO_CUDA_OK" in res_http.stdout
+
+    bcast_cpu_code = "\n".join(
+        [
+            "import os, sys, torch",
+            "from datetime import timedelta",
+            "import torch.distributed as dist",
+            "from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec, WorkerAddress",
+            "from rlinf.scheduler.hardware import AcceleratorType",
+            "from rlinf.scheduler.transport.cpu_plane import SocketStreamIO",
+            "rank = int(sys.argv[1])",
+            "port = int(sys.argv[2])",
+            "host_id = SocketStreamIO.get_host_id()",
+            "addr0 = WorkerAddress('CpuNoCuda', 0)",
+            "addr1 = WorkerAddress('CpuNoCuda', 1)",
+            "peers = (",
+            "    PeerSpec(rank=0, name=addr0.get_name(), ip='127.0.0.1', host_id=host_id, pid=1001 if rank == 1 else os.getpid(), accelerator_type=AcceleratorType.NO_ACCEL, node_rank=0, global_accelerator_ids=(), address=addr0),",
+            "    PeerSpec(rank=1, name=addr1.get_name(), ip='127.0.0.1', host_id=host_id, pid=1002 if rank == 0 else os.getpid(), accelerator_type=AcceleratorType.NO_ACCEL, node_rank=0, global_accelerator_ids=(), address=addr1),",
+            ")",
+            "spec = ConnectionSpec(name=f'cpu_no_cuda_{port}', peers=peers, master_addr='127.0.0.1', master_port=port)",
+            "store = dist.TCPStore('127.0.0.1', port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20))",
+            "conn = Connection(spec, rank=rank, store=store, start_work_queues=True, local_device=None)",
+            "try:",
+            "    src_payload = {'t': torch.arange(8, dtype=torch.float32)} if rank == 0 else None",
+            "    rx = conn.broadcast(src_payload, src_addr=addr0)",
+            "    assert torch.equal(rx['t'], torch.arange(8, dtype=torch.float32))",
+            "    assert not torch.cuda.is_initialized(), 'pure-CPU broadcast initialized CUDA'",
+            "    print(f'BCAST_CPU_NO_CUDA_OK_{rank}')",
+            "finally:",
+            "    conn.close()",
+        ]
+    )
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        bcast_port = int(s.getsockname()[1])
+    p0 = subprocess.Popen(
+        [sys.executable, "-c", bcast_cpu_code, "0", str(bcast_port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    p1 = subprocess.Popen(
+        [sys.executable, "-c", bcast_cpu_code, "1", str(bcast_port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        out0, err0 = p0.communicate(timeout=30)
+        out1, err1 = p1.communicate(timeout=30)
+        assert p0.returncode == 0, f"rank0: {out0}\n{err0}"
+        assert p1.returncode == 0, f"rank1: {out1}\n{err1}"
+        assert "BCAST_CPU_NO_CUDA_OK_0" in out0
+        assert "BCAST_CPU_NO_CUDA_OK_1" in out1
+    finally:
+        _cleanup_procs([p0, p1])
+
+    # F6: HTTPServer.start() rollback detaches epoll readers before closing sockets.
+    async def _check_start_rollback_detaches_reader() -> None:
+        loop = asyncio.get_running_loop()
+        watched_fd: int | None = None
+        cli_holder: list[HTTPClient] = []
+
+        async def _failing_on_start(url: str) -> None:
+            nonlocal watched_fd
+            cli = HTTPClient(url, transport="connection")
+            cli_holder.append(cli)
+            reply = await cli.post_frame("/echo", {"k": 9})
+            assert reply == {"k": 9}
+            await asyncio.sleep(0.05)
+            assert len(srv._connections) == 1
+            srv_conn = next(iter(srv._connections.values()))
+            assert srv_conn._transport is not None
+            in_socks = list(srv_conn._transport._cpu_plane._incoming_conns.values())
+            assert in_socks
+            watched_fd = in_socks[0].fileno()
+            assert watched_fd >= 0
+            raise RuntimeError("boom during on_start")
+
+        srv = HTTPServer(host="127.0.0.1", port=0, on_start=_failing_on_start)
+
+        async def _echo(payload: Any) -> Any:
+            return payload
+
+        srv.add_frame_route("/echo", _echo)
+        try:
+            with pytest.raises(RuntimeError, match="boom during on_start"):
+                await srv.start()
+            assert watched_fd is not None
+            assert not srv._connections
+            assert not srv._connection_tasks
+            assert not srv._connection_detach_readers
+            selector_map = getattr(getattr(loop, "_selector", None), "_fd_to_key", {})
+            assert watched_fd not in selector_map
+
+            allocated: list[socket.socket] = []
+            reused: tuple[socket.socket, socket.socket] | None = None
+            try:
+                for _ in range(32):
+                    a, b = socket.socketpair()
+                    allocated.extend([a, b])
+                    if a.fileno() == watched_fd:
+                        reused = (a, b)
+                        break
+                    if b.fileno() == watched_fd:
+                        reused = (b, a)
+                        break
+                assert reused is not None, f"Could not reuse closed FD {watched_fd}"
+                rd_sock, wr_sock = reused
+                rd_sock.setblocking(False)
+                fired = asyncio.Event()
+                loop.add_reader(rd_sock.fileno(), fired.set)
+                try:
+                    wr_sock.sendall(b"x")
+                    await asyncio.wait_for(fired.wait(), timeout=1.0)
+                finally:
+                    loop.remove_reader(rd_sock.fileno())
+            finally:
+                for s in allocated:
+                    s.close()
+        finally:
+            for cli in cli_holder:
+                await cli.close()
+
+    asyncio.run(_check_start_rollback_detaches_reader())
+
+
+@pytest.mark.placement
+def test_http_endpoint_registration_fencing_and_conj_neg_tensors():
+    """Wave-4 F2 & F4: HTTP endpoint ownership/fencing on Worker shutdown and conj/neg tensors."""
+    from rlinf.scheduler.manager.connection_manager import ConnectionManager
+    from rlinf.scheduler.transport.cpu_plane import CPUTensorGroup
+
+    # F2 (part 1): ConnectionManager.unregister_http_endpoint respects expected_url fencing.
+    local_mgr = ConnectionManager()
+    local_mgr.register_http_endpoint("svc_fence", "http://127.0.0.1:11111")
+    local_mgr.register_http_endpoint("svc_fence", "http://127.0.0.1:22222")
+    local_mgr.unregister_http_endpoint(
+        "svc_fence", expected_url="http://127.0.0.1:11111"
+    )
+    assert local_mgr.get_http_endpoint("svc_fence") == "http://127.0.0.1:22222"
+    local_mgr.unregister_http_endpoint(
+        "svc_fence", expected_url="http://127.0.0.1:22222"
+    )
+    assert local_mgr.get_http_endpoint("svc_fence") is None
+
+    # F2 (part 2): Live Ray Cluster — register=False shutdown and stale owner shutdown
+    # must never delete another worker's active registered endpoint.
+    cluster = Cluster(num_nodes=1)
+    placement = NodePlacementStrategy([0])
+    svc_name = f"wave4_shared_svc_{os.getpid()}"
+    g1 = _HTTPServiceWorker.create_group().launch(
+        cluster=cluster, placement_strategy=placement, name="wave4_http_g1"
+    )
+    g2 = _HTTPServiceWorker.create_group().launch(
+        cluster=cluster, placement_strategy=placement, name="wave4_http_g2"
+    )
+    g3 = _HTTPServiceWorker.create_group().launch(
+        cluster=cluster, placement_strategy=placement, name="wave4_http_g3"
+    )
+    conn_mgr = ConnectionManager.get_proxy()
+    try:
+        url1 = g1.start_service(svc_name, register=True).wait()[0]
+        assert conn_mgr.get_http_endpoint(svc_name) == url1
+
+        # g2 creates an unregistered local server with the same logical name;
+        # shutting g2 down must NOT delete g1's registered endpoint.
+        url2 = g2.start_service(svc_name, register=False).wait()[0]
+        assert url2 != url1
+        g2.shutdown()
+        assert conn_mgr.get_http_endpoint(svc_name) == url1
+
+        # g3 replaces the cluster registration; late shutdown of stale owner g1
+        # must NOT delete g3's active endpoint.
+        url3 = g3.start_service(svc_name, register=True).wait()[0]
+        assert url3 != url1
+        assert conn_mgr.get_http_endpoint(svc_name) == url3
+        g1.shutdown()
+        assert conn_mgr.get_http_endpoint(svc_name) == url3
+
+        # Shutting down the active owner g3 cleans up its registered endpoint.
+        g3.shutdown()
+        assert conn_mgr.get_http_endpoint(svc_name) is None
+    finally:
+        for grp in (g1, g2, g3):
+            try:
+                grp.shutdown()
+            except Exception:
+                pass
+        conn_mgr.unregister_http_endpoint(svc_name)
+
+    # F4: Lazy conjugate and negative view tensors round-trip through codec and CPUTensorGroup.
+    codec = BinaryFrameCodec()
+    c64 = torch.complex(
+        torch.tensor([1.0, 2.0, -3.0, 4.0], dtype=torch.float32),
+        torch.tensor([5.0, -6.0, 7.0, -8.0], dtype=torch.float32),
+    )
+    c64_conj = c64.conj()
+    assert c64_conj.is_conj() and c64_conj.is_contiguous()
+    neg_view = c64_conj.imag
+    assert neg_view.is_neg()
+
+    owner, mv = CPUTensorGroup._tensor_raw_view(c64_conj)
+    assert owner.dtype == torch.uint8 and len(mv) == c64_conj.numel() * 8
+    decoded_raw = torch.frombuffer(bytearray(mv), dtype=torch.complex64).reshape(4)
+    assert torch.equal(decoded_raw, c64_conj.resolve_conj())
+
+    with codec.encode_frame({"c": c64_conj, "n": neg_view}) as frame:
+        out = codec.decode(b"".join(bytes(c) for c in frame.chunks))
+    assert torch.equal(out["c"], c64_conj.resolve_conj())
+    assert torch.equal(out["n"], neg_view.resolve_neg())
+
+    skel, cpu_ts, accel_ts = codec.split_payload({"c": c64_conj, "n": neg_view})
+    assert not cpu_ts[0].is_conj()
+    assert not cpu_ts[1].is_neg()
+    rebuilt = codec.reassemble_payload(skel, cpu_ts, accel_ts)
+    assert torch.equal(rebuilt["c"], c64_conj.resolve_conj())
+    assert torch.equal(rebuilt["n"], neg_view.resolve_neg())
+
+    if torch.cuda.is_available():
+        gpu_conj = c64.to("cuda:0").conj()
+        assert gpu_conj.is_conj() and gpu_conj.is_contiguous()
+        with codec.encode_frame({"g": gpu_conj}) as gframe:
+            gout = codec.decode(b"".join(bytes(c) for c in gframe.chunks))
+        assert torch.equal(gout["g"], c64_conj.resolve_conj())
+        gskel, gcpu_ts, gaccel_ts = codec.split_payload(
+            {"g": gpu_conj}, small_accel_inline_bytes=0
+        )
+        assert len(gaccel_ts) == 1 and not gaccel_ts[0].is_conj()
+        assert torch.equal(gaccel_ts[0].cpu(), c64_conj.resolve_conj())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_same_gpu_cuda_ipc_preserves_conj_and_neg_views():
+    """Wave-5 F1: same-GPU CUDA IPC send, send_tensor, and broadcast preserve conj() and _neg_view()."""
+    worker_code = "\n".join(
+        [
+            "import os, sys, torch",
+            "from datetime import timedelta",
+            "import torch.distributed as dist",
+            "from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec, WorkerAddress",
+            "from rlinf.scheduler.hardware import AcceleratorType",
+            "from rlinf.scheduler.transport.cpu_plane import SocketStreamIO",
+            "rank = int(sys.argv[1])",
+            "port = int(sys.argv[2])",
+            "torch.cuda.set_device(0)",
+            "host_id = SocketStreamIO.get_host_id()",
+            "addr0 = WorkerAddress('IpcConjNeg', 0)",
+            "addr1 = WorkerAddress('IpcConjNeg', 1)",
+            "peers = (",
+            "    PeerSpec(rank=0, name=addr0.get_name(), ip='127.0.0.1', host_id=host_id, pid=1001 if rank == 1 else os.getpid(), accelerator_type=AcceleratorType.NV_GPU, node_rank=0, global_accelerator_ids=(0,), address=addr0),",
+            "    PeerSpec(rank=1, name=addr1.get_name(), ip='127.0.0.1', host_id=host_id, pid=1002 if rank == 0 else os.getpid(), accelerator_type=AcceleratorType.NV_GPU, node_rank=0, global_accelerator_ids=(0,), address=addr1),",
+            ")",
+            "spec = ConnectionSpec(name=f'ipc_conj_neg_{port}', peers=peers, master_addr='127.0.0.1', master_port=port)",
+            "store = dist.TCPStore('127.0.0.1', port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20))",
+            "conn = Connection(spec, rank=rank, store=store, start_work_queues=True, local_device=torch.device('cuda:0'))",
+            "base_c = torch.complex(torch.tensor([1.0, 3.0], device='cuda:0'), torch.tensor([2.0, -4.0], device='cuda:0'))",
+            "conj_t = base_c.conj()",
+            "assert conj_t.is_conj() and conj_t.is_contiguous()",
+            "expected_c = conj_t.resolve_conj().clone()",
+            "base_f = torch.tensor([1.0, -2.0, 3.0], device='cuda:0')",
+            "neg_t = torch._neg_view(base_f)",
+            "assert neg_t.is_neg() and neg_t.is_contiguous()",
+            "expected_f = neg_t.resolve_neg().clone()",
+            "try:",
+            "    if rank == 0:",
+            "        conn.send({'c': conj_t, 'n': neg_t})",
+            "        conn.send_tensor(conj_t)",
+            "        conn.send_tensor(neg_t)",
+            "        conn.broadcast(conj_t, src_addr=addr0)",
+            "        conn.broadcast(neg_t, src_addr=addr0)",
+            "    else:",
+            "        rx_dict = conn.recv()",
+            "        assert torch.equal(rx_dict['c'], expected_c), f'send conj mismatch: {rx_dict[\"c\"]} vs {expected_c}'",
+            "        assert torch.equal(rx_dict['n'], expected_f), f'send neg mismatch: {rx_dict[\"n\"]} vs {expected_f}'",
+            "        rx_c = torch.empty_like(expected_c)",
+            "        conn.recv_tensor(rx_c)",
+            "        assert torch.equal(rx_c, expected_c), f'send_tensor conj mismatch: {rx_c} vs {expected_c}'",
+            "        rx_f = torch.empty_like(expected_f)",
+            "        conn.recv_tensor(rx_f)",
+            "        assert torch.equal(rx_f, expected_f), f'send_tensor neg mismatch: {rx_f} vs {expected_f}'",
+            "        bc_c = conn.broadcast(None, src_addr=addr0)",
+            "        assert torch.equal(bc_c, expected_c), f'broadcast conj mismatch: {bc_c} vs {expected_c}'",
+            "        bc_f = conn.broadcast(None, src_addr=addr0)",
+            "        assert torch.equal(bc_f, expected_f), f'broadcast neg mismatch: {bc_f} vs {expected_f}'",
+            "    print(f'IPC_CONJ_NEG_OK_{rank}')",
+            "finally:",
+            "    conn.close()",
+        ]
+    )
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+    p0 = subprocess.Popen(
+        [sys.executable, "-c", worker_code, "0", str(port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    p1 = subprocess.Popen(
+        [sys.executable, "-c", worker_code, "1", str(port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        out0, err0 = p0.communicate(timeout=45)
+        out1, err1 = p1.communicate(timeout=45)
+        assert p0.returncode == 0, f"rank0: {out0}\n{err0}"
+        assert p1.returncode == 0, f"rank1: {out1}\n{err1}"
+        assert "IPC_CONJ_NEG_OK_0" in out0
+        assert "IPC_CONJ_NEG_OK_1" in out1
+    finally:
+        _cleanup_procs([p0, p1])
+
+
+def test_http_concurrent_handshakes_short_timeout_and_cached_accel_model(monkeypatch):
+    """Wave-6 F1: concurrent short-timeout handshakes succeed with use_libuv=False and cached model probe."""
+    from rlinf.scheduler.transport import accel_plane as ap_mod
+
+    probe_calls = 0
+    orig_get_model = ap_mod.AcceleratorUtil.get_accelerator_model
+
+    def _counting_get_model(accel_type):
+        nonlocal probe_calls
+        probe_calls += 1
+        return orig_get_model(accel_type)
+
+    monkeypatch.setattr(
+        ap_mod.AcceleratorUtil, "get_accelerator_model", _counting_get_model
+    )
+    ap_mod.AccelPlane._accel_model_cache.clear()
+
+    async def _run_bursts() -> None:
+        for burst in range(3):
+            srv = HTTPServer(
+                host="127.0.0.1",
+                port=0,
+                connection_timeout_s=1.0,
+                max_pending_handshakes=16,
+            )
+
+            async def _echo(payload: Any) -> Any:
+                return payload
+
+            srv.add_frame_route("/echo", _echo)
+            async with srv:
+                clients = [
+                    HTTPClient(srv.url, transport="connection", timeout_s=5.0)
+                    for _ in range(12)
+                ]
+                try:
+                    replies = await asyncio.gather(
+                        *(
+                            cli.post_frame("/echo", {"burst": burst, "idx": i})
+                            for i, cli in enumerate(clients)
+                        )
+                    )
+                    assert [r["idx"] for r in replies] == list(range(12))
+                finally:
+                    await asyncio.gather(*(cli.close() for cli in clients))
+
+    asyncio.run(_run_bursts())
+    # Accelerator model is queried at most once per process across 36 concurrent handshakes.
+    assert probe_calls <= 1
+
+
+class _Wave7UnregisteredPayload:
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+
+def test_wave7_http_zero_pickle_compression_ndarray_native_and_ipv6_url(monkeypatch):
+    """Wave-7 C1, M3, M4, m7: HTTP Connection zero-pickle, standalone compression, native ndarray, IPv6 URL."""
+    import dataclasses
+    import pickle
+
+    from rlinf.scheduler import Connection
+    from rlinf.scheduler.transport.accel_plane import AccelPlane
+
+    # C1 (part 1): HTTPServer/HTTPClient transport='connection' enforces zero-pickle.
+    async def _check_zero_pickle_http_conn() -> None:
+        server_saw: list[Any] = []
+        srv = HTTPServer(host="127.0.0.1", port=0)
+
+        async def _echo(payload: Any) -> Any:
+            server_saw.append(payload)
+            return payload
+
+        srv.add_frame_route("/echo", _echo)
+        async with srv:
+            cli = HTTPClient(srv.url, transport="connection")
+            try:
+                assert await cli.post_frame("/echo", {"ok": 1}) == {"ok": 1}
+                with pytest.raises(TypeError, match="cannot split unsupported type"):
+                    await cli.post_frame("/echo", {"bad": _Wave7UnregisteredPayload(7)})
+                assert len(server_saw) == 1
+            finally:
+                await cli.close()
+
+    asyncio.run(_check_zero_pickle_http_conn())
+
+    # C1 (part 2): Direct codec/Connection/AccelPlane zero-pickle decode guards.
+    codec = BinaryFrameCodec()
+    skel_pkl, cpu_ts, accel_ts = codec.split_payload(
+        {"x": _Wave7UnregisteredPayload(9)}, allow_pickle_leaf=True
+    )
+    with pytest.raises(ValueError, match="pickle fallback is disabled"):
+        codec.reassemble_payload(skel_pkl, cpu_ts, accel_ts, allow_pickle_leaf=False)
+
+    @dataclasses.dataclass
+    class _UnregDC:
+        x: int
+
+    skel_dc, cpu_ts2, accel_ts2 = codec.split_payload(
+        _UnregDC(3), allow_pickle_leaf=True
+    )
+    with pytest.raises(ValueError, match="pickle fallback is disabled"):
+        codec.reassemble_payload(skel_dc, cpu_ts2, accel_ts2, allow_pickle_leaf=False)
+
+    zero_pkl_conn = Connection(None, allow_pickle=False, start_work_queues=False)
+    with pytest.raises(ValueError, match="pickle fallback is disabled"):
+        zero_pkl_conn._decode_meta(b"PKL1" + pickle.dumps({"evil": 1}))
+    with pytest.raises(TypeError, match="pickle fallback is disabled"):
+        zero_pkl_conn._encode_meta(_Wave7UnregisteredPayload(1))
+    with pytest.raises(ValueError, match="Zero-pickle IPC requires structured dict"):
+        AccelPlane.unpack_ipc_tensor((lambda: None, ()), "cpu", allow_pickle=False)
+
+    # M3: Standalone Connection honors BinaryFrameCodec(compression='lz4'|'zstd').
+    big_t = torch.zeros((1024, 1024), dtype=torch.float32)
+    for comp_name in ("lz4", "zstd"):
+        comp_codec = BinaryFrameCodec(compression=comp_name)
+        if comp_codec._get_native_codec(comp_name) is None:
+            continue
+        probe_conn = Connection(
+            None, codec=comp_codec, allow_pickle=False, start_work_queues=False
+        )
+        wire_ts, meta, leases = probe_conn._compress_cpu_tensors([big_t])
+        assert leases == []
+        assert meta is not None and meta.codec == comp_name
+        assert meta.compressed_numel[0] is not None
+        assert meta.compressed_numel[0] < big_t.numel() * big_t.element_size() // 10
+        restored = probe_conn._decompress_cpu_tensor(
+            wire_ts[0],
+            tuple(big_t.shape),
+            big_t.dtype,
+            meta.compressed_numel[0],
+            comp_name,
+        )
+        assert torch.equal(restored, big_t)
+
+        async def _check_http_conn_comp(c_name: str = comp_name) -> None:
+            srv_c = HTTPServer(
+                host="127.0.0.1", port=0, codec=BinaryFrameCodec(compression=c_name)
+            )
+
+            async def _echo(payload: Any) -> Any:
+                return payload
+
+            srv_c.add_frame_route("/echo", _echo)
+            async with srv_c:
+                cli_c = HTTPClient(
+                    srv_c.url,
+                    transport="connection",
+                    codec=BinaryFrameCodec(compression=c_name),
+                )
+                try:
+                    rep = await cli_c.post_frame("/echo", {"big": big_t})
+                    assert torch.equal(rep["big"], big_t)
+                finally:
+                    await cli_c.close()
+
+        asyncio.run(_check_http_conn_comp())
+
+    # M4: BinaryFrameCodec._compress uses native ctypes for np.ndarray even without Python lz4/zstandard.
+    arr = np.zeros((512, 512), dtype=np.float32)
+    ro_arr = arr.copy()
+    ro_arr.setflags(write=False)
+    for comp_name in ("lz4", "zstd"):
+        comp_codec = BinaryFrameCodec(compression=comp_name)
+        if comp_codec._get_native_codec(comp_name) is None:
+            continue
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "lz4", None)
+            mp.setitem(sys.modules, "lz4.block", None)
+            mp.setitem(sys.modules, "zstandard", None)
+            with comp_codec.encode_frame({"a": arr, "ro": ro_arr}) as frame:
+                raw_bytes = b"".join(bytes(c) for c in frame.chunks)
+            assert len(raw_bytes) < arr.nbytes // 4
+            decoded = comp_codec.decode(raw_bytes)
+            assert np.array_equal(decoded["a"], arr)
+            assert np.array_equal(decoded["ro"], ro_arr)
+
+    # m7: HTTPServer.url rewrites IPv6 wildcard '::' to '[::1]'.
+    ipv6_srv = HTTPServer(host="::", port=0)
+    ipv6_srv._bound_port = 12345
+    assert ipv6_srv.url == "http://[::1]:12345"
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.device_count() < 2,
+    reason="At least 2 CUDA devices required",
+)
+def test_wave7_multigpu_http_connection_no_duplicate_gpu_nccl_crash():
+    """Wave-7 C2: multi-GPU HTTPServer/HTTPClient routes per-tensor UUIDs without NCCL Duplicate GPU."""
+    server_code = "\n".join(
+        [
+            "import asyncio, sys, torch",
+            "from rlinf.scheduler import HTTPServer",
+            "mode = sys.argv[1]",
+            "async def main():",
+            "    if mode == 'envserver_gpu1':",
+            "        torch.cuda.set_device(1)",
+            "        srv = HTTPServer(host='127.0.0.1', port=0, local_device=None)",
+            "        async def _op(payload):",
+            "            return {'t': torch.full((64, 64), 7.0, device='cuda:1')}",
+            "    else:",
+            "        torch.cuda.set_device(0)",
+            "        srv = HTTPServer(host='127.0.0.1', port=0, local_device='cuda:0')",
+            "        async def _op(payload):",
+            "            return {'val': float(payload['t'].sum().item()), 'dev': str(payload['t'].device)}",
+            "    srv.add_frame_route('/op', _op)",
+            "    async with srv:",
+            "        print(f'URL={srv.url}', flush=True)",
+            "        await asyncio.sleep(30)",
+            "asyncio.run(main())",
+        ]
+    )
+    client_code = "\n".join(
+        [
+            "import asyncio, sys, torch",
+            "from rlinf.scheduler import HTTPClient",
+            "mode, url = sys.argv[1], sys.argv[2]",
+            "async def main():",
+            "    torch.cuda.set_device(1)",
+            "    cli = HTTPClient(url, transport='connection', local_device='cuda:1', timeout_s=15.0)",
+            "    try:",
+            "        if mode == 'envserver_gpu1':",
+            "            rep = await cli.post_frame('/op', {'k': 1})",
+            "            assert rep['t'].device == torch.device('cuda:1')",
+            "            assert float(rep['t'][0, 0].item()) == 7.0",
+            "        else:",
+            "            # Send a cuda:0 tensor (same physical GPU as server cuda:0) AND a cuda:1 tensor (cross-GPU).",
+            "            t0 = torch.ones((64, 64), device='cuda:0') * 2.0",
+            "            r0 = await cli.post_frame('/op', {'t': t0})",
+            "            assert r0['val'] == 8192.0 and r0['dev'] == 'cuda:0'",
+            "            t1 = torch.ones((64, 64), device='cuda:1') * 3.0",
+            "            r1 = await cli.post_frame('/op', {'t': t1})",
+            "            assert r1['val'] == 12288.0 and r1['dev'] == 'cuda:0'",
+            "    finally:",
+            "        await cli.close()",
+            "    print(f'MULTIGPU_HTTP_OK_{mode}')",
+            "asyncio.run(main())",
+        ]
+    )
+
+    for mode in ("envserver_gpu1", "explicit_cross_dev"):
+        srv_p = subprocess.Popen(
+            [sys.executable, "-c", server_code, mode],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert srv_p.stdout is not None
+            url_line = srv_p.stdout.readline().strip()
+            assert url_line.startswith("URL=http://"), (
+                f"Server failed ({mode}): {url_line}\n"
+                f"{srv_p.stderr.read() if srv_p.stderr else ''}"
+            )
+            url = url_line.split("=", 1)[1]
+            cli_res = subprocess.run(
+                [sys.executable, "-c", client_code, mode, url],
+                capture_output=True,
+                text=True,
+                timeout=45,
+            )
+            assert cli_res.returncode == 0, (
+                f"Client failed ({mode}):\n{cli_res.stdout}\n{cli_res.stderr}"
+            )
+            assert f"MULTIGPU_HTTP_OK_{mode}" in cli_res.stdout
+        finally:
+            _cleanup_procs([srv_p])
+
+
+def test_wave8_loopback_binding_auth_handshake_and_split_payload_types(monkeypatch):
+    """Wave-8 C2 & M6: loopback CPUTensorGroup binding + authenticated handshake + dtype/Size split parity."""
+    from rlinf.scheduler.transport.cpu_plane import CPUTensorGroup, SocketStreamIO
+
+    # C2 (part 1): Explicit loopback stays on loopback even with GLOO_SOCKET_IFNAME set.
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "eth0")
+    monkeypatch.setenv("RLINF_COMM_NET_DEVICES", "eth0")
+    assert SocketStreamIO.resolve_local_ip("127.0.0.1") == "127.0.0.1"
+    assert SocketStreamIO.resolve_local_ip("localhost") == "127.0.0.1"
+    assert SocketStreamIO.resolve_local_ip("::1") == "::1"
+
+    # C2 (part 2) + M6: HTTPServer(host='127.0.0.1') binds 127.0.0.1 only, rejects
+    # spoofed/duplicate CPU-plane handshakes, and round-trips torch.dtype & torch.Size.
+    async def _run() -> None:
+        srv = HTTPServer(host="127.0.0.1", port=0)
+
+        async def _echo(payload: Any) -> Any:
+            return payload
+
+        srv.add_frame_route("/echo", _echo)
+        async with srv:
+            cli = HTTPClient(srv.url, transport="connection", timeout_s=10.0)
+            try:
+                sample = {
+                    "dt": torch.bfloat16,
+                    "sz": torch.Size([2, 3, 4]),
+                    "n": 42,
+                }
+                reply = await cli.post_frame("/echo", sample)
+                assert reply["dt"] == torch.bfloat16
+                assert reply["sz"] == torch.Size([2, 3, 4])
+                assert isinstance(reply["sz"], torch.Size)
+                assert reply["n"] == 42
+
+                assert len(srv._connections) == 1
+                srv_conn = next(iter(srv._connections.values()))
+                cpu_plane = srv_conn._transport._cpu_plane
+                assert cpu_plane is not None
+                tcp_sock = cpu_plane._listen_socks[0]
+                bound_ip, bound_port = tcp_sock.getsockname()[:2]
+                assert bound_ip == "127.0.0.1", f"Expected 127.0.0.1, got {bound_ip}"
+
+                # Duplicate incoming handshakes for an already-connected channel must be rejected
+                # without closing or replacing the live incoming socket.
+                rogue = socket.create_connection(("127.0.0.1", bound_port), timeout=2.0)
+                try:
+                    hdr = CPUTensorGroup._HANDSHAKE_STRUCT.pack(
+                        CPUTensorGroup._HANDSHAKE_MAGIC, 1, 0, 1
+                    )
+                    rogue.sendall(hdr)
+                    rogue.settimeout(1.0)
+                    assert rogue.recv(16) == b""
+                finally:
+                    rogue.close()
+
+                # Legitimate client connection must still be alive and functional.
+                reply2 = await cli.post_frame(
+                    "/echo", {"ok": True, "dt": torch.float16}
+                )
+                assert reply2 == {"ok": True, "dt": torch.float16}
+            finally:
+                await cli.close()
+
+    asyncio.run(_run())
+
+    # M6 direct codec zero-pickle parity check.
+    codec = BinaryFrameCodec()
+    skel, cpu_ts, accel_ts = codec.split_payload(
+        {"dt": torch.float32, "sz": torch.Size([5, 6])},
+        allow_pickle_leaf=False,
+    )
+    rebuilt = codec.reassemble_payload(skel, cpu_ts, accel_ts, allow_pickle_leaf=False)
+    assert rebuilt["dt"] == torch.float32
+    assert rebuilt["sz"] == torch.Size([5, 6])
+    assert isinstance(rebuilt["sz"], torch.Size)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_wave8_no_ccl_cross_stream_sync_nccl_options_and_server_device():
+    """Wave-8 C1, M3, M5: cross-stream GPU sync on _no_accel_ccl/standalone WQ, fresh NCCL options, server set_device."""
+    import threading
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec, WorkerAddress
+    from rlinf.scheduler.hardware import AcceleratorType
+    from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
+
+    # C1: Same-PID GPU pair forces _no_accel_ccl=True; verify zero cross-stream corruption
+    # in BOTH standalone start_work_queues=True (async_op=True) AND start_work_queues=False (sync).
+    torch.cuda.set_device(0)
+    host_id = SocketStreamIO.get_host_id()
+    pid = os.getpid()
+    user_stream = torch.cuda.Stream(device=0)
+    for use_wq in (True, False):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+        addr0 = WorkerAddress(f"NoCclA_{use_wq}", 0)
+        addr1 = WorkerAddress(f"NoCclB_{use_wq}", 0)
+        peers = (
+            PeerSpec(
+                rank=0,
+                name=addr0.get_name(),
+                ip="127.0.0.1",
+                host_id=host_id,
+                pid=pid,
+                accelerator_type=AcceleratorType.NV_GPU,
+                address=addr0,
+            ),
+            PeerSpec(
+                rank=1,
+                name=addr1.get_name(),
+                ip="127.0.0.1",
+                host_id=host_id,
+                pid=pid,
+                accelerator_type=AcceleratorType.NV_GPU,
+                address=addr1,
+            ),
+        )
+        spec = ConnectionSpec(
+            name=f"wave8_noccl_{use_wq}_{port}",
+            peers=peers,
+            master_addr="127.0.0.1",
+            master_port=port,
+        )
+        store0 = dist.TCPStore(
+            "127.0.0.1",
+            port,
+            2,
+            is_master=True,
+            timeout=timedelta(seconds=15),
+            wait_for_workers=False,
+        )
+        store1 = dist.TCPStore(
+            "127.0.0.1",
+            port,
+            2,
+            is_master=False,
+            timeout=timedelta(seconds=15),
+            wait_for_workers=False,
+        )
+        c0_box: list[Connection] = []
+        c1_box: list[Connection] = []
+        t0 = threading.Thread(
+            target=lambda: c0_box.append(
+                Connection(
+                    spec,
+                    rank=0,
+                    store=store0,
+                    start_work_queues=use_wq,
+                    local_device=torch.device("cuda:0"),
+                )
+            )
+        )
+        t1 = threading.Thread(
+            target=lambda: c1_box.append(
+                Connection(
+                    spec,
+                    rank=1,
+                    store=store1,
+                    start_work_queues=use_wq,
+                    local_device=torch.device("cuda:0"),
+                )
+            )
+        )
+        t0.start()
+        t1.start()
+        t0.join(timeout=15)
+        t1.join(timeout=15)
+        c0, c1 = c0_box[0], c1_box[0]
+        try:
+            assert c0._transport is not None and not c0._transport.has_accel_ccl
+            src = torch.full(
+                (16 * 1024 * 1024,), 3.5, dtype=torch.float32, device="cuda:0"
+            )
+            torch.cuda.synchronize()
+            for it in range(8):
+                val = float(it + 1)
+                src.fill_(val)
+                dst = torch.full_like(src, -999.0)
+                torch.cuda.synchronize()
+                if use_wq:
+                    ws = c0.send_tensor(src, async_op=True)
+                    wr = c1.recv_tensor(dst, async_op=True)
+                    ws.wait()
+                    wr.wait()
+                else:
+                    sender = threading.Thread(target=c0.send_tensor, args=(src,))
+                    sender.start()
+                    c1.recv_tensor(dst)
+                    sender.join(timeout=15)
+                # Read immediately on default stream and on a separate user CUDA stream.
+                assert float(dst.min().item()) == val
+                assert float(dst.max().item()) == val
+                with torch.cuda.stream(user_stream):
+                    mn = dst.min()
+                    mx = dst.max()
+                user_stream.synchronize()
+                assert float(mn.item()) == val
+                assert float(mx.item()) == val
+        finally:
+            c0.close()
+            c1.close()
+
+    if torch.cuda.device_count() < 2:
+        return
+
+    # M3: AccelPlane with ConnectionOptions creates distinct ProcessGroupNCCL.Options per PG (no self-cycle).
+    m3_code = "\n".join(
+        [
+            "import sys, torch",
+            "from datetime import timedelta",
+            "import torch.distributed as dist",
+            "from rlinf.scheduler import ConnectionOptions",
+            "from rlinf.scheduler.hardware import AcceleratorType",
+            "from rlinf.scheduler.transport.accel_plane import AccelPlane",
+            "rank = int(sys.argv[1])",
+            "port = int(sys.argv[2])",
+            "torch.cuda.set_device(rank)",
+            "store = dist.TCPStore('127.0.0.1', port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20))",
+            "ap = AccelPlane(rank=rank, world_size=2, num_channels=2, group_name=f'm3_{port}_', accel_type=AcceleratorType.NV_GPU, ccl_backend='nccl', store=store, timeout=timedelta(seconds=20), options=ConnectionOptions(accel_max_ctas=16, is_high_priority_stream=True))",
+            "try:",
+            "    ap.ensure_initialized()",
+            "    base = ap._created_groups[0]",
+            "    recv0 = ap._created_groups[1]",
+            "    coll0 = ap._created_groups[2]",
+            "    b_be = base._get_backend(torch.device(f'cuda:{rank}'))",
+            "    r_be = recv0._get_backend(torch.device(f'cuda:{rank}'))",
+            "    c_be = coll0._get_backend(torch.device(f'cuda:{rank}'))",
+            "    b_opts, r_opts, c_opts = b_be.options, r_be.options, c_be.options",
+            "    assert b_opts is not r_opts and r_opts is not c_opts and b_opts is not c_opts",
+            "    assert b_opts.split_from is not b_be",
+            "    assert b_opts.group_name.endswith('nccl_send_0')",
+            "    assert r_opts.group_name.endswith('nccl_recv_0')",
+            "    print(f'M3_OK_{rank}')",
+            "finally:",
+            "    ap.shutdown()",
+        ]
+    )
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        m3_port = int(s.getsockname()[1])
+    p0 = subprocess.Popen(
+        [sys.executable, "-c", m3_code, "0", str(m3_port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    p1 = subprocess.Popen(
+        [sys.executable, "-c", m3_code, "1", str(m3_port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        out0, err0 = p0.communicate(timeout=45)
+        out1, err1 = p1.communicate(timeout=45)
+        assert p0.returncode == 0, f"M3 rank0: {out0}\n{err0}"
+        assert p1.returncode == 0, f"M3 rank1: {out1}\n{err1}"
+        assert "M3_OK_0" in out0 and "M3_OK_1" in out1
+    finally:
+        _cleanup_procs([p0, p1])
+
+    # M5: Standalone HTTPServer(local_device=None) honors torch.cuda.set_device(1) and leaves cuda:0 untouched.
+    m5_srv = "\n".join(
+        [
+            "import asyncio, torch",
+            "from rlinf.scheduler import HTTPServer",
+            "async def main():",
+            "    torch.cuda.set_device(1)",
+            "    _ = torch.empty(1, device='cuda:1')",
+            "    srv = HTTPServer(host='127.0.0.1', port=0, local_device=None)",
+            "    async def _op(payload):",
+            "        t = payload['t']",
+            "        return {'dev': str(t.device), 'cuda0_mem': int(torch.cuda.memory_allocated(0)), 'sum': float(t.sum().item())}",
+            "    srv.add_frame_route('/op', _op)",
+            "    async with srv:",
+            "        print(f'URL={srv.url}', flush=True)",
+            "        await asyncio.sleep(30)",
+            "asyncio.run(main())",
+        ]
+    )
+    m5_cli = "\n".join(
+        [
+            "import asyncio, sys, torch",
+            "from rlinf.scheduler import HTTPClient",
+            "async def main():",
+            "    torch.cuda.set_device(1)",
+            "    t = torch.full((200000,), 2.0, device='cuda:1')",
+            "    cli = HTTPClient(sys.argv[1], transport='connection', local_device=None, timeout_s=15.0)",
+            "    try:",
+            "        rep = await cli.post_frame('/op', {'t': t})",
+            "        assert rep['dev'] == 'cuda:1', f'Wrong server recv dev: {rep}'",
+            "        assert rep['cuda0_mem'] == 0, f'Unexpected cuda:0 alloc: {rep}'",
+            "        assert rep['sum'] == 400000.0",
+            "    finally:",
+            "        await cli.close()",
+            "    print('M5_OK')",
+            "asyncio.run(main())",
+        ]
+    )
+    srv_p = subprocess.Popen(
+        [sys.executable, "-c", m5_srv],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert srv_p.stdout is not None
+        url_line = srv_p.stdout.readline().strip()
+        assert url_line.startswith("URL=http://"), (
+            f"M5 server failed: {url_line}\n{srv_p.stderr.read() if srv_p.stderr else ''}"
+        )
+        cli_res = subprocess.run(
+            [sys.executable, "-c", m5_cli, url_line.split("=", 1)[1]],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        assert cli_res.returncode == 0, (
+            f"M5 client failed:\n{cli_res.stdout}\n{cli_res.stderr}"
+        )
+        assert "M5_OK" in cli_res.stdout
+    finally:
+        _cleanup_procs([srv_p])
+
+
+def test_wave9_json_tag_validation_cpu_isolation_and_coll_work_add():
+    """Wave-9 C2, M3, m7: JSON tag shape/size validation, CPU-only isolation on GPU host, AsyncCollWork.__add__."""
+    import aiohttp
+
+    from rlinf.scheduler.connection.async_work import AsyncCollWork
+
+    # C2: Empty/mismatched/negative/object JSON tensor/ndarray tags must raise ValueError.
+    with pytest.raises(ValueError, match="Payload size mismatch"):
+        HTTPServer.from_json_compatible(
+            {"__rlinf_tensor__": {"dtype": "f32", "shape": [1000], "data": ""}}
+        )
+    with pytest.raises(ValueError, match="Payload size mismatch"):
+        HTTPServer.from_json_compatible(
+            {"__rlinf_ndarray__": {"dtype": "float32", "shape": [1000], "data": ""}}
+        )
+    with pytest.raises(ValueError, match="non-negative ints"):
+        HTTPServer.from_json_compatible(
+            {"__rlinf_tensor__": {"dtype": "f32", "shape": [-5], "data": ""}}
+        )
+    with pytest.raises(ValueError, match="unsupported dtype"):
+        HTTPServer.from_json_compatible(
+            {"__rlinf_ndarray__": {"dtype": "O", "shape": [0], "data": ""}}
+        )
+    zero_t = HTTPServer.from_json_compatible(
+        {"__rlinf_tensor__": {"dtype": "f32", "shape": [0, 3], "data": ""}}
+    )
+    assert isinstance(zero_t, torch.Tensor) and zero_t.shape == (0, 3)
+    zero_np = HTTPServer.from_json_compatible(
+        {"__rlinf_ndarray__": {"dtype": "float32", "shape": [0, 3], "data": ""}}
+    )
+    assert isinstance(zero_np, np.ndarray) and zero_np.shape == (0, 3)
+
+    async def _check_http_400() -> None:
+        srv = HTTPServer(host="127.0.0.1", port=0)
+
+        async def _echo(payload: Any) -> Any:
+            return payload
+
+        srv.add_frame_route("/echo", _echo)
+        async with srv:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    f"{srv.url}/echo",
+                    json={
+                        "__rlinf_tensor__": {
+                            "dtype": "f32",
+                            "shape": [1000000000],
+                            "data": "",
+                        }
+                    },
+                ) as resp:
+                    assert resp.status == 400
+
+    asyncio.run(_check_http_400())
+
+    # m7: AsyncCollWork.__add__ preserves _transport and _sync_device.
+    sentinel_tr = object()
+    dev = torch.device("cpu")
+    w1 = AsyncCollWork([], transport=sentinel_tr, sync_device=dev)
+    w2 = AsyncCollWork([])
+    combined_a = w1 + w2
+    combined_b = w2 + w1
+    assert combined_a._transport is sentinel_tr and combined_a._sync_device == dev
+    assert combined_b._transport is sentinel_tr and combined_b._sync_device == dev
+
+    # M3: CPU-pinned Connection and CPU-only worker never initialize CUDA on a GPU host.
+    m3_probe = "\n".join(
+        [
+            "import torch",
+            "from types import SimpleNamespace",
+            "from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec",
+            "from rlinf.scheduler.hardware import AcceleratorType",
+            "spec = ConnectionSpec(name='cpu_iso', peers=(PeerSpec(rank=0, name='a', ip='127.0.0.1', accelerator_type=AcceleratorType.NO_ACCEL),), master_addr='127.0.0.1', master_port=0)",
+            "c_cpu = Connection(spec, rank=0, local_device=torch.device('cpu'), start_work_queues=True)",
+            "try:",
+            "    assert c_cpu._has_local_accelerator() is False",
+            "    assert c_cpu._torch_platform() is None",
+            "    assert c_cpu._resolve_recv_accel_device() == torch.device('cpu')",
+            "    assert c_cpu._send_work_queues[0]._has_accelerator is False",
+            "    if torch.cuda.is_available():",
+            "        assert torch.cuda.is_initialized() is False",
+            "finally:",
+            "    c_cpu.close()",
+            "cpu_worker = SimpleNamespace(has_accelerator=False, torch_platform=torch.cuda, torch_device_type='cpu', _worker_address=None)",
+            "c_wk = Connection(spec, rank=0, worker=cpu_worker, start_work_queues=False)",
+            "try:",
+            "    assert c_wk._has_local_accelerator() is False",
+            "    assert c_wk._torch_platform() is None",
+            "    assert c_wk._resolve_recv_accel_device() == torch.device('cpu')",
+            "    if torch.cuda.is_available():",
+            "        assert torch.cuda.is_initialized() is False",
+            "finally:",
+            "    c_wk.close()",
+            "print('CPU_ISO_OK')",
+        ]
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", m3_probe],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, f"M3 CPU isolation failed:\n{res.stdout}\n{res.stderr}"
+    assert "CPU_ISO_OK" in res.stdout
+
+
+def test_wave10_host_id_shm_mount_and_auto_transport_fast_fallback(monkeypatch):
+    """Wave-10 M3 & M6: host_id includes /dev/shm identity; unreachable store_port falls back to ws-stream fast."""
+    import time
+
+    from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
+
+    # M3: get_host_id() includes /dev/shm st_dev:st_ino when /dev/shm exists.
+    host_id = SocketStreamIO.get_host_id()
+    if os.path.exists("/dev/shm"):
+        st = os.stat("/dev/shm")
+        assert f"shm={st.st_dev}:{st.st_ino}" in host_id
+
+    # M6: Unreachable TCPStore port (e.g. Docker -p port-forwarding) must fail fast
+    # and fall back to ws-stream without a 15-20s C++ TCPStore retry stall.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        closed_port = int(s.getsockname()[1])
+
+    async def _check_fast_fallback() -> None:
+        from aiohttp import web
+
+        srv = HTTPServer(host="127.0.0.1", port=0)
+
+        async def _echo(payload: Any) -> Any:
+            return payload
+
+        srv.add_frame_route("/echo", _echo)
+
+        # Simulate a port-forwarded server whose handshake advertises an unexposed store_port.
+        orig_handshake = None
+        for res in srv._app.router.resources():
+            if res.canonical == HTTPServer.HANDSHAKE_PATH:
+                for route in res:
+                    if route.method == "POST":
+                        orig_handshake = route._handler
+
+                        async def _fake_unreachable_store(
+                            request: web.Request, _orig=orig_handshake
+                        ) -> web.StreamResponse:
+                            resp = await _orig(request)
+                            import json
+
+                            data = json.loads(resp.text)
+                            data["store_port"] = closed_port
+                            return web.json_response(data)
+
+                        route._handler = _fake_unreachable_store
+                        break
+        assert orig_handshake is not None
+
+        async with srv:
+            cli = HTTPClient(srv.url, transport="auto", timeout_s=15.0)
+            try:
+                t0 = time.monotonic()
+                out = await cli.post_frame("/echo", {"ok": 123})
+                elapsed = time.monotonic() - t0
+                assert out == {"ok": 123}
+                assert cli.negotiated_transport == "ws-stream"
+                assert elapsed < 2.0, (
+                    f"Auto-fallback to ws-stream stalled for {elapsed:.2f}s"
+                )
+            finally:
+                await cli.close()
+
+    asyncio.run(_check_fast_fallback())
+
+
+def test_wave12_shm_spawn_resource_tracker_and_nested_structured_numpy_dtype(tmp_path):
+    """SHMBufferPool.attach across spawned children emits zero resource_tracker KeyErrors; nested structured NumPy dtypes round-trip."""
+    # M4: Parent creates SHMBufferPool, spawned child attaches & reads & closes,
+    # parent closes & unlinks with zero resource_tracker errors on stderr.
+    m4_script = tmp_path / "w12_shm_spawn.py"
+    m4_script.write_text(
+        "\n".join(
+            [
+                "import multiprocessing as mp, torch",
+                "from rlinf.scheduler import SHMBufferPool",
+                "def _child(pool_name, ref_dict):",
+                "    from rlinf.scheduler.transport.shm import SHMTensorRef",
+                "    with SHMBufferPool.attach(pool_name) as attached:",
+                "        ref = SHMTensorRef.from_dict(ref_dict)",
+                "        t = attached.get_tensor(ref, copy=True)",
+                "        assert t.shape == (8,) and float(t.sum().item()) == 36.0",
+                "if __name__ == '__main__':",
+                "    ctx = mp.get_context('spawn')",
+                "    with SHMBufferPool.create(size_bytes=4096) as pool:",
+                "        ref = pool.put_tensor(torch.arange(1, 9, dtype=torch.float32))",
+                "        p = ctx.Process(target=_child, args=(pool.name, ref.to_dict()))",
+                "        p.start()",
+                "        p.join(timeout=20)",
+                "        assert p.exitcode == 0, f'child exitcode={p.exitcode}'",
+                "    print('W12_SHM_OK')",
+            ]
+        )
+    )
+    res = subprocess.run(
+        [sys.executable, str(m4_script)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, f"M4 probe failed:\n{res.stdout}\n{res.stderr}"
+    assert "W12_SHM_OK" in res.stdout
+    assert "KeyError" not in res.stderr, (
+        f"Unexpected resource_tracker error:\n{res.stderr}"
+    )
+    assert "resource_tracker" not in res.stderr, (
+        f"Unexpected resource_tracker warning:\n{res.stderr}"
+    )
+
+    nested_dt = np.dtype(
+        [
+            ("sub", [("x", "<f4"), ("y", ">i2"), ("mat", "<f4", (2, 3))]),
+            ("z", "u1"),
+        ]
+    )
+    arr = np.zeros((2,), dtype=nested_dt)
+    arr["sub"]["x"] = [1.5, -2.5]
+    arr["sub"]["y"] = [10, -20]
+    arr["sub"]["mat"][0] = np.arange(6, dtype=np.float32).reshape(2, 3)
+    arr["sub"]["mat"][1] = np.arange(6, 12, dtype=np.float32).reshape(2, 3)
+    arr["z"] = [7, 42]
+
+    codec = BinaryFrameCodec()
+    decoded_frame = codec.decode(codec.encode({"arr": arr}))
+    assert decoded_frame["arr"].dtype == nested_dt
+    assert np.array_equal(decoded_frame["arr"], arr)
+
+    meta, cpu_tensors, accel_tensors = codec.split_payload({"arr": arr})
+    reassembled = codec.reassemble_payload(meta, cpu_tensors, accel_tensors)
+    assert reassembled["arr"].dtype == nested_dt
+    assert np.array_equal(reassembled["arr"], arr)
+
+    json_rt = HTTPServer.from_json_compatible(
+        HTTPServer.to_json_compatible({"arr": arr}, tag_tensors=True)
+    )
+    assert json_rt["arr"].dtype == nested_dt
+    assert np.array_equal(json_rt["arr"], arr)
+
+    with pytest.raises(ValueError, match="unsupported dtype"):
+        HTTPServer.from_json_compatible(
+            {
+                "__rlinf_ndarray__": {
+                    "dtype": [["sub", [["obj", "|O"]]]],
+                    "shape": [0],
+                    "data": "",
+                }
+            }
+        )

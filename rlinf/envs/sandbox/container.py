@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 import uuid
@@ -76,6 +78,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin):
         self._owns_workdir: bool = False
         self._envd: EnvdClient | None = None
         self._sock_dir: Path | None = None
+        self._paused: bool = False
 
     def to_config(self) -> dict[str, Any]:
         data = super().to_config()
@@ -114,6 +117,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin):
             supports_pause=True,
             supports_gpu=False,
             supports_vectorized=False,
+            uses_envd=True,
             available=cli is not None,
             reason=reason,
         )
@@ -145,6 +149,12 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin):
             scratch_root=resolved.scratch_root,
             explicit_workdir=resolved.workdir,
         )
+        if resolved.workdir is None:
+            # Allow non-root OCI image USERs to write inside /workspace.
+            with contextlib.suppress(OSError):
+                os.chmod(workdir, 0o777)
+            if resolved.base_workdir is not None:
+                self._make_workspace_world_writable(workdir)
         envd_client: EnvdClient | None = None
         sock_dir: Path | None = None
         uds_path: Path | None = None
@@ -187,17 +197,20 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin):
                 resolved.envd_binary is not None
                 and Path(resolved.envd_binary).is_file()
             ):
-                # Mount the control socket in a separate short temp directory outside
-                # /workspace so untrusted workspace operations and CoW forks never
-                # touch or copy the daemon socket and sun_path stays under 108 bytes.
+                # Keep sock_dir 0o700 so other host users cannot traverse it,
+                # while bind-mounting a 0o777 subdir so non-root container USERs
+                # can bind /run/rlinf-envd/envd.sock and sun_path stays < 108 B.
                 sock_dir = Path(tempfile.mkdtemp(prefix="rlinf-ed-"))
-                uds_path = sock_dir / "envd.sock"
+                sock_mount = sock_dir / "s"
+                sock_mount.mkdir(mode=0o777)
+                os.chmod(sock_mount, 0o777)
+                uds_path = sock_mount / "envd.sock"
                 argv.extend(
                     [
                         "-v",
                         f"{Path(resolved.envd_binary).resolve()}:/rlinf-envd:ro",
                         "-v",
-                        f"{sock_dir}:/run/rlinf-envd",
+                        f"{sock_mount}:/run/rlinf-envd",
                         "--entrypoint",
                         "/rlinf-envd",
                         image,
@@ -209,7 +222,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin):
                 )
                 envd_client = EnvdClient(uds_path)
             else:
-                argv.extend([image, "/bin/sh", "-c", "sleep infinity"])
+                argv.extend(["--entrypoint", "/bin/sh", image, "-c", "sleep infinity"])
 
             proc = await asyncio.create_subprocess_exec(
                 *argv,
@@ -259,10 +272,33 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin):
         self._sock_dir = sock_dir
         self._started = True
         self._alive = True
+        self._paused = False
         return self
+
+    @staticmethod
+    def _make_workspace_world_writable(root: Path) -> None:
+        """Grant rw (and +x for dirs/executables) on cloned entries without following symlinks."""
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dp = Path(dirpath)
+            for name in dirnames:
+                p = dp / name
+                if p.is_symlink():
+                    continue
+                with contextlib.suppress(OSError):
+                    mode = stat.S_IMODE(p.lstat().st_mode)
+                    os.chmod(p, mode | 0o777)
+            for name in filenames:
+                p = dp / name
+                if p.is_symlink():
+                    continue
+                with contextlib.suppress(OSError):
+                    mode = stat.S_IMODE(p.lstat().st_mode)
+                    extra = 0o777 if (mode & 0o111) else 0o666
+                    os.chmod(p, mode | extra)
 
     async def close(self) -> None:
         self._alive = False
+        self._paused = False
         container_id = self.container_id
         self.container_id = None
         self._envd = None
@@ -299,6 +335,13 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin):
         )
         await proc.wait()
 
+    def _require_running(self) -> None:
+        self._require_alive()
+        if self._paused:
+            raise RuntimeError(
+                f"ContainerSandbox {self.instance_id!r} is paused; call resume() first."
+            )
+
     async def exec(
         self,
         command: str | Sequence[str],
@@ -307,7 +350,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin):
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
-        self._require_alive()
+        self._require_running()
         assert self.workdir is not None
         assert self.container_id is not None
         if cwd is not None:
@@ -319,14 +362,14 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin):
         else:
             cwd_in_container = "/workspace"
 
-        if self._envd is not None and not env:
+        if self._envd is not None:
             cmd_str = (
                 command
                 if isinstance(command, str)
                 else shlex.join(str(c) for c in command)
             )
             return await self._envd.exec(
-                cmd_str, timeout_s=timeout_s, cwd=cwd_in_container
+                cmd_str, timeout_s=timeout_s, cwd=cwd_in_container, env=env
             )
 
         exec_tag = uuid.uuid4().hex[:12]
@@ -380,7 +423,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin):
         )
 
     async def put_file(self, rel_path: str, content: bytes) -> None:
-        self._require_alive()
+        self._require_running()
         assert self.workdir is not None
         target = CoWWorkspaceMixin.resolve_safe_path(self.workdir, rel_path)
         if self._envd is not None:
@@ -391,7 +434,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin):
         target.write_bytes(content)
 
     async def get_file(self, rel_path: str) -> bytes:
-        self._require_alive()
+        self._require_running()
         assert self.workdir is not None
         target = CoWWorkspaceMixin.resolve_safe_path(self.workdir, rel_path)
         if self._envd is not None:
@@ -400,7 +443,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin):
         return target.read_bytes()
 
     async def health(self) -> bool:
-        if not self._alive or self.container_id is None:
+        if not self._alive or self.container_id is None or self._paused:
             return False
         if self._envd is not None:
             return await self._envd.health()
@@ -408,16 +451,16 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin):
             self._cli,
             "inspect",
             "-f",
-            "{{.State.Running}}",
+            "{{.State.Running}} {{.State.Paused}}",
             self.container_id,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         stdout_b, _ = await proc.communicate()
-        return proc.returncode == 0 and stdout_b.strip() == b"true"
+        return proc.returncode == 0 and stdout_b.strip() == b"true false"
 
     async def reset(self) -> None:
-        self._require_alive()
+        self._require_running()
         assert self.workdir is not None
         if self._envd is not None:
             await self._envd.reset()
@@ -426,6 +469,8 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin):
 
     async def pause(self) -> None:
         self._require_alive()
+        if self._paused:
+            return
         assert self.container_id is not None
         proc = await asyncio.create_subprocess_exec(
             self._cli,
@@ -440,9 +485,12 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin):
                 f"Failed pausing container {self.container_id}: "
                 f"{stderr_b.decode('utf-8', errors='replace').strip()}"
             )
+        self._paused = True
 
     async def resume(self) -> None:
         self._require_alive()
+        if not self._paused:
+            return
         assert self.container_id is not None
         proc = await asyncio.create_subprocess_exec(
             self._cli,
@@ -457,6 +505,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin):
                 f"Failed unpausing container {self.container_id}: "
                 f"{stderr_b.decode('utf-8', errors='replace').strip()}"
             )
+        self._paused = False
 
     @staticmethod
     async def _container_logs(cli: str, container_id: str) -> str:

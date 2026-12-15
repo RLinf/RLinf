@@ -65,13 +65,6 @@ class EnvRegistry:
             network=False,
             resources=ResourceSpec(cpu=2.0, memory_mb=4096, pids_limit=512),
         ),
-        "osworld": EnvManifest(
-            name="osworld",
-            mode="session",
-            sandbox="crosvm",
-            network=False,
-            resources=ResourceSpec(cpu=2.0, memory_mb=4096, kvm=True, disk_mb=8192),
-        ),
     }
 
     @classmethod

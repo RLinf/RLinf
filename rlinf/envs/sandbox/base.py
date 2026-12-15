@@ -17,9 +17,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import uuid
@@ -45,6 +47,7 @@ class SandboxCapabilities:
     supports_pause: bool = False
     supports_gpu: bool = False
     supports_vectorized: bool = False
+    uses_envd: bool = False
     available: bool = True
     reason: str | None = None
 
@@ -109,15 +112,53 @@ class CoWWorkspaceMixin:
         return resolved
 
     @staticmethod
-    def clear_directory(directory: Path) -> None:
+    def _make_owner_writable(path: str | Path) -> None:
+        """Add owner rwx/rw bits on a non-symlink path so non-root cleanup succeeds."""
+        p = str(path)
+        if os.path.islink(p):
+            return
+        with contextlib.suppress(OSError):
+            st = os.lstat(p)
+            add_bits = 0o700 if stat.S_ISDIR(st.st_mode) else 0o600
+            if (st.st_mode & add_bits) != add_bits:
+                os.chmod(p, stat.S_IMODE(st.st_mode) | add_bits)
+
+    @classmethod
+    def _rmtree_force(cls, path: Path, *, ignore_errors: bool = False) -> None:
+        """Remove a directory tree, repairing read-only directories for non-root users."""
+
+        def _on_error(func: Any, target: str, _exc_info: Any) -> None:
+            parent = os.path.dirname(target)
+            if parent:
+                cls._make_owner_writable(parent)
+            cls._make_owner_writable(target)
+            try:
+                func(target)
+            except OSError:
+                if not ignore_errors:
+                    raise
+
+        try:
+            shutil.rmtree(path, onerror=_on_error)
+        except OSError:
+            if not ignore_errors:
+                raise
+
+    @classmethod
+    def clear_directory(cls, directory: Path) -> None:
         """Remove every child entry inside ``directory`` while preserving the dir."""
         if not directory.is_dir():
             return
+        cls._make_owner_writable(directory)
         for entry in directory.iterdir():
             if entry.is_dir() and not entry.is_symlink():
-                shutil.rmtree(entry)
+                cls._rmtree_force(entry)
             else:
-                entry.unlink()
+                try:
+                    entry.unlink()
+                except PermissionError:
+                    cls._make_owner_writable(directory)
+                    entry.unlink()
 
     @staticmethod
     def create_workspace(
@@ -133,17 +174,20 @@ class CoWWorkspaceMixin:
             workdir = Path(explicit_workdir)
             workdir.mkdir(parents=True, exist_ok=True)
         else:
-            root = (
-                Path(scratch_root).resolve()
-                if scratch_root is not None
-                else (Path(tempfile.gettempdir()) / "rlinf-env-workspaces").resolve()
-            )
-            root.mkdir(parents=True, exist_ok=True)
+            if scratch_root is not None:
+                root = Path(scratch_root).resolve()
+                root.mkdir(parents=True, exist_ok=True)
+            else:
+                root = (
+                    Path(tempfile.gettempdir()) / f"rlinf-env-workspaces-{os.getuid()}"
+                ).resolve()
+                root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                os.chmod(root, 0o700)
             workdir = (root / f"ws-{lease_id}").resolve()
             if root not in workdir.parents:
                 raise ValueError(f"Workspace {workdir} escapes scratch root {root}.")
             if workdir.exists():
-                shutil.rmtree(workdir)
+                CoWWorkspaceMixin._rmtree_force(workdir)
             workdir.mkdir(parents=True, exist_ok=True)
 
         if base_workdir is not None:
@@ -195,11 +239,11 @@ class CoWWorkspaceMixin:
             scratch_root=scratch_root or src_workdir.parent,
         )
 
-    @staticmethod
-    def remove_workspace(workdir: Path) -> None:
+    @classmethod
+    def remove_workspace(cls, workdir: Path) -> None:
         """Remove a workspace directory idempotently."""
         if workdir.exists():
-            shutil.rmtree(workdir, ignore_errors=True)
+            cls._rmtree_force(workdir, ignore_errors=True)
 
 
 class ProcessGroupMixin:

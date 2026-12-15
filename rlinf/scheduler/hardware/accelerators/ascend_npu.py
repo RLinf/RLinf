@@ -363,7 +363,7 @@ class AscendNPUManager(AcceleratorManager):
 
         # torch.cuda.ipc_collect() exists for inter-process CUDA tensor cleanup;
         # torch_npu doesn't expose it (NPU has no equivalent IPC mechanism).
-        # Scheduler call sites (collective_group, utils.utils) invoke
+        # Scheduler call sites (AccelPlane, utils.utils) invoke
         # `Worker.torch_platform.ipc_collect()` unconditionally, so attach a
         # no-op when missing instead of guarding every call site.
         if not hasattr(torch.npu, "ipc_collect"):

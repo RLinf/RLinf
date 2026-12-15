@@ -56,6 +56,24 @@ class AccelPlane:
     ] = {}
     _base_pg_options_lock: ClassVar[threading.Lock] = threading.Lock()
     _host_ccl_cache: ClassVar[tuple[AcceleratorType, str | None] | None] = None
+    _host_ccl_lock: ClassVar[threading.Lock] = threading.Lock()
+    _accel_model_cache: ClassVar[dict[tuple[int, AcceleratorType], str | None]] = {}
+    _accel_model_lock: ClassVar[threading.Lock] = threading.Lock()
+
+    @classmethod
+    def get_accelerator_model(cls, accel_type: AcceleratorType) -> str | None:
+        """Resolve and cache static host accelerator model name once per process."""
+        if accel_type == AcceleratorType.NO_ACCEL:
+            return None
+        key = (os.getpid(), accel_type)
+        with cls._accel_model_lock:
+            if key in cls._accel_model_cache:
+                return cls._accel_model_cache[key]
+            model: str | None = None
+            with contextlib.suppress(Exception):
+                model = AcceleratorUtil.get_accelerator_model(accel_type)
+            cls._accel_model_cache[key] = model
+            return model
 
     @classmethod
     def detect_host_ccl(cls) -> tuple[AcceleratorType, str | None]:
@@ -66,31 +84,34 @@ class AccelPlane:
         """
         if cls._host_ccl_cache is not None:
             return cls._host_ccl_cache
-        try:
-            accel_type = AcceleratorUtil.get_accelerator_type()
-        except Exception:
-            result: tuple[AcceleratorType, str | None] = (
-                AcceleratorType.NO_ACCEL,
-                None,
-            )
+        with cls._host_ccl_lock:
+            if cls._host_ccl_cache is not None:
+                return cls._host_ccl_cache
+            try:
+                accel_type = AcceleratorUtil.get_accelerator_type()
+            except Exception:
+                result: tuple[AcceleratorType, str | None] = (
+                    AcceleratorType.NO_ACCEL,
+                    None,
+                )
+                cls._host_ccl_cache = result
+                return result
+            if (
+                accel_type == AcceleratorType.NO_ACCEL
+                or accel_type not in AcceleratorUtil.CCL_SUPPORT_LIST
+            ):
+                result = (accel_type, None)
+                cls._host_ccl_cache = result
+                return result
+            try:
+                ccl_backend = AcceleratorUtil.get_ccl_backend(accel_type)
+            except Exception:
+                result = (accel_type, None)
+                cls._host_ccl_cache = result
+                return result
+            result = (accel_type, ccl_backend)
             cls._host_ccl_cache = result
             return result
-        if (
-            accel_type == AcceleratorType.NO_ACCEL
-            or accel_type not in AcceleratorUtil.CCL_SUPPORT_LIST
-        ):
-            result = (accel_type, None)
-            cls._host_ccl_cache = result
-            return result
-        try:
-            ccl_backend = AcceleratorUtil.get_ccl_backend(accel_type)
-        except Exception:
-            result = (accel_type, None)
-            cls._host_ccl_cache = result
-            return result
-        result = (accel_type, ccl_backend)
-        cls._host_ccl_cache = result
-        return result
 
     @classmethod
     def apply_default_ccl_env(cls) -> None:
@@ -128,6 +149,39 @@ class AccelPlane:
     def accelerator_available(cls) -> bool:
         """Return ``True`` when an accelerator device is available on this host."""
         return cls.current_device_type() is not None
+
+    @classmethod
+    def device_count(cls) -> int:
+        """Return the number of accelerators visible to this process without initializing CUDA."""
+        dev_type = cls.current_device_type()
+        if dev_type is None or dev_type == "cpu":
+            return 0
+        platform = cls.torch_platform_for(dev_type)
+        if platform is None:
+            return 0
+        count_fn = getattr(platform, "device_count", None)
+        if callable(count_fn):
+            try:
+                return int(count_fn())
+            except Exception:
+                return 0
+        return 1
+
+    @classmethod
+    def single_device_uuid(
+        cls, device: torch.device | str | int | None = None
+    ) -> str | None:
+        """Return the physical UUID only when exactly one accelerator is visible.
+
+        When multiple accelerators are visible to a process, scalar peer UUIDs
+        cannot represent per-tensor device placement (and thread-local
+        ``current_device()`` differs across threads), so callers leave
+        ``PeerSpec.device_uuid`` unset and let :class:`Connection` route each
+        tensor by its actual physical UUID.
+        """
+        if cls.device_count() != 1:
+            return None
+        return cls.device_uuid(device, init_if_needed=(device is not None))
 
     @classmethod
     def torch_platform_for(cls, device_type: str) -> Any | None:
@@ -267,19 +321,19 @@ class AccelPlane:
     def stage_to_pinned_cpu(cls, tensor: torch.Tensor) -> torch.Tensor:
         """Copy an accelerator tensor into freshly page-locked contiguous host memory."""
         if tensor.device.type == "cpu":
-            return tensor.contiguous()
+            return tensor.detach().resolve_conj().resolve_neg().contiguous()
         pinned = cls.empty_pinned(tensor.shape, tensor.dtype, tensor.device.type)
         pinned.copy_(tensor)
         return pinned
 
     @staticmethod
-    def pack_ipc_tensor(tensor: torch.Tensor) -> Any:
+    def pack_ipc_tensor(tensor: torch.Tensor, *, allow_pickle: bool = True) -> Any:
         """Export an accelerator tensor IPC handle (zero-pickle dict on CUDA/ROCm)."""
         if tensor.device.type == "cpu":
             raise TypeError(
                 "AccelPlane.pack_ipc_tensor requires an accelerator tensor, got CPU."
             )
-        t = tensor.detach().contiguous()
+        t = tensor.detach().resolve_conj().resolve_neg().contiguous()
         if t.numel() == 0:
             return {
                 "empty": True,
@@ -288,6 +342,11 @@ class AccelPlane:
             }
         rebuild_fn, args = reduce_tensor(t)
         if rebuild_fn is not rebuild_cuda_tensor:
+            if not allow_pickle:
+                raise TypeError(
+                    "Zero-pickle IPC requires structured CUDA/ROCm handles, "
+                    f"got {rebuild_fn!r}."
+                )
             return (rebuild_fn, args)
         (
             _tensor_cls,
@@ -329,6 +388,7 @@ class AccelPlane:
         target_device: torch.device | str | int,
         *,
         out: torch.Tensor | None = None,
+        allow_pickle: bool = True,
     ) -> torch.Tensor:
         """Reconstruct and clone an accelerator tensor from :meth:`pack_ipc_tensor`."""
         if isinstance(target_device, int):
@@ -387,6 +447,11 @@ class AccelPlane:
             finally:
                 del remote_tensor
 
+        if not allow_pickle:
+            raise ValueError(
+                "Zero-pickle IPC requires structured dict handles; "
+                f"got {type(handle).__name__}."
+            )
         remote_tensor_func, remote_tensor_args = handle
         remote_tensor = remote_tensor_func(*remote_tensor_args)
         try:
@@ -481,11 +546,13 @@ class AccelPlane:
                     f"AccelPlane for group {self._group_name} requires a dist.Store."
                 )
 
-            pg_options = AcceleratorUtil.get_accel_pg_options(
-                self._accel_type, self._options
-            )
-            if pg_options is not None:
-                pg_options._timeout = self._timeout
+            def _make_pg_options() -> Any:
+                opts = AcceleratorUtil.get_accel_pg_options(
+                    self._accel_type, self._options
+                )
+                if opts is not None:
+                    opts._timeout = self._timeout
+                return opts
 
             if self._handshake_timeout is not None:
                 with contextlib.suppress(Exception):
@@ -527,7 +594,7 @@ class AccelPlane:
                     store=base_store,
                     group_name=base_name,
                     timeout=self._timeout,
-                    pg_options=pg_options,
+                    pg_options=_make_pg_options(),
                 )
                 _register_created(base_group)
                 for i in range(self._num_channels):
@@ -537,7 +604,7 @@ class AccelPlane:
                             backend=self._ccl_backend,
                             group_name=f"{self._group_name}{self._ccl_backend}_send_{i}",
                             timeout=self._timeout,
-                            pg_options=pg_options,
+                            pg_options=_make_pg_options(),
                         )
                         _register_created(send_pg)
                     else:
@@ -547,7 +614,7 @@ class AccelPlane:
                         backend=self._ccl_backend,
                         group_name=f"{self._group_name}{self._ccl_backend}_recv_{i}",
                         timeout=self._timeout,
-                        pg_options=pg_options,
+                        pg_options=_make_pg_options(),
                     )
                     _register_created(recv_pg)
                     coll_pg = self.split_process_group(
@@ -555,7 +622,7 @@ class AccelPlane:
                         backend=self._ccl_backend,
                         group_name=f"{self._group_name}{self._ccl_backend}_collective_{i}",
                         timeout=self._timeout,
-                        pg_options=pg_options,
+                        pg_options=_make_pg_options(),
                     )
                     _register_created(coll_pg)
                     send_groups[i] = send_pg

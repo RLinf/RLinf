@@ -120,6 +120,9 @@ class NonoSandbox(LocalWorkspaceSandbox):
         lease: LeaseSpec | None = None,
     ) -> NonoSandbox:
         self._require_unstarted()
+        caps = self.probe()
+        if not caps.available:
+            raise RuntimeError(f"nono sandbox unavailable: {caps.reason}")
         nono_bin = shutil.which("nono")
         if nono_bin is None:
             raise RuntimeError("`nono` binary not found in PATH.")

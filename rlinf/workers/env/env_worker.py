@@ -410,15 +410,6 @@ class EnvWorker(Worker):
             return endpoint_cfg
         return str(endpoint_cfg[stage_idx])
 
-    def _resolve_worker_local_device(self) -> str | None:
-        if (
-            self.has_accelerator
-            and self.torch_platform is not None
-            and self.torch_platform.is_available()
-        ):
-            return f"{self.torch_device_type}:{self.torch_platform.current_device()}"
-        return None
-
     def _wrap_stage_env(
         self,
         stage_box: list[Any],
@@ -518,7 +509,7 @@ class EnvWorker(Worker):
                     endpoint_cfg, stage_idx, expected_stages
                 )
                 worker_device = (
-                    self._resolve_worker_local_device() if stage_endpoint else None
+                    str(self._resolve_http_local_device()) if stage_endpoint else None
                 )
                 env = EnvPool(
                     env_cfg.env_type,

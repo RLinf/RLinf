@@ -40,9 +40,17 @@ from rlinf.scheduler import (
 )
 from rlinf.utils.logging import get_logger
 
+from ..registry import EnvRegistry
 from ..sandbox import Sandbox
 from .pool import EnvPool
-from .session import EnvSession, StepResult
+from .session import (
+    EnvSession,
+    EnvState,
+    EvalResult,
+    StepResult,
+    ToolResult,
+    ToolSchema,
+)
 
 logger = get_logger()
 
@@ -63,6 +71,7 @@ class EnvServeConfig:
     num_shards: int = 1
     seed_offset: int = 0
     total_num_processes: int = 1
+    transport_compression: CompressionCodec = "none"
     cluster_slice: dict[str, Any] = field(default_factory=dict)
     env_cfg: dict[str, Any] = field(default_factory=dict)
 
@@ -86,6 +95,8 @@ class EnvServeConfig:
         cls,
         config_path: Path,
         overrides: Sequence[str] | None = None,
+        *,
+        mode: str = "train",
     ) -> dict[str, Any]:
         """Load a standalone YAML or compose a Hydra training YAML when ``defaults`` exist."""
         raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
@@ -136,7 +147,25 @@ class EnvServeConfig:
                         cfg.sandboxes, resolve=True
                     )
                 if "env" in cfg and cfg.env is not None:
-                    result["env"] = OmegaConf.to_container(cfg.env, resolve=True)
+                    env_cfg_node = cfg.env
+                    if OmegaConf.is_dict(env_cfg_node) and any(
+                        split in env_cfg_node for split in ("train", "eval")
+                    ):
+                        env_result: dict[str, Any] = {}
+                        for key in env_cfg_node.keys():
+                            if key in ("train", "eval") and key != mode:
+                                continue
+                            sub = env_cfg_node[key]
+                            env_result[str(key)] = (
+                                OmegaConf.to_container(sub, resolve=True)
+                                if OmegaConf.is_config(sub)
+                                else sub
+                            )
+                        result["env"] = env_result
+                    else:
+                        result["env"] = OmegaConf.to_container(
+                            env_cfg_node, resolve=True
+                        )
                 if "cluster" in cfg and cfg.cluster is not None:
                     result["cluster"] = OmegaConf.to_container(
                         cfg.cluster, resolve=True
@@ -233,6 +262,7 @@ class EnvServeConfig:
         shard_index: int = 0,
         num_shards: int | None = None,
         overrides: Sequence[str] | None = None,
+        distributed: bool = False,
     ) -> EnvServeConfig:
         """Slice ``env.*`` and env-related ``cluster.*`` from a YAML file.
 
@@ -248,7 +278,7 @@ class EnvServeConfig:
             resolve_env_sandbox,
         )
 
-        raw = cls._load_yaml_or_hydra(Path(config_path), overrides=overrides)
+        raw = cls._load_yaml_or_hydra(Path(config_path), overrides=overrides, mode=mode)
         sandboxes = parse_sandboxes_cfg(raw.get("sandboxes"))
         env_block = raw.get("env")
         if not isinstance(env_block, dict):
@@ -284,7 +314,9 @@ class EnvServeConfig:
         inferred_world_size = (
             cls._infer_placement_world_size(cluster_slice.get("env_placement")) or 1
         )
-        derived_shards = inferred_world_size * stage_num
+        # Distributed cluster servers shard total_num_envs across placed workers
+        # inside DistributedEnvPoolBackend, so only pipeline stages divide here.
+        derived_shards = stage_num if distributed else inferred_world_size * stage_num
         endpoint_count = (
             len(endpoint)
             if isinstance(endpoint, (list, tuple)) and len(endpoint) > 0
@@ -377,9 +409,27 @@ class EnvServeConfig:
         if port_override is not None:
             port = port_override
 
+        raw_compression = mode_block.get("transport_compression")
+        if raw_compression is None:
+            raw_compression = env_block.get("transport_compression")
+        transport_compression = (
+            "none" if raw_compression is None else str(raw_compression).strip().lower()
+        )
+        if transport_compression not in ("none", "lz4", "zstd"):
+            raise ValueError(
+                f"Expected transport_compression in ('none', 'lz4', 'zstd'), "
+                f"got {raw_compression!r}."
+            )
+
         extra_cfg = {
             k: v for k, v in mode_block.items() if k not in cls._SERVE_ONLY_KEYS
         }
+        if (
+            total_num_envs_val is not None
+            and EnvRegistry.resolve_supported_env_type(str(env_name), env_dir=env_dir)
+            is not None
+        ):
+            extra_cfg["total_num_envs"] = int(total_num_envs_val)
         resolve_embodied_env_defaults(str(env_name), extra_cfg, raw, mode=mode)
 
         return cls(
@@ -395,6 +445,7 @@ class EnvServeConfig:
             num_shards=total_shards,
             seed_offset=shard_index,
             total_num_processes=total_shards,
+            transport_compression=transport_compression,  # type: ignore[arg-type]
             cluster_slice=cluster_slice,
             env_cfg=extra_cfg,
         )
@@ -429,6 +480,7 @@ class EnvServer:
         lease_ttl_s: float = 300.0,
         reap_interval_s: float | None = None,
         compression: CompressionCodec = "none",
+        local_device: torch.device | str | None = None,
     ) -> None:
         self.pool = pool
         self.lease_ttl_s = lease_ttl_s
@@ -439,8 +491,11 @@ class EnvServer:
             else max(0.05, min(lease_ttl_s / 2.0, 15.0))
         )
         self._codec = BinaryFrameCodec(compression=compression)
-        self._codec.register_dataclass(StepResult)
-        self._http = HTTPServer(host=host, port=port, codec=self._codec)
+        for wire_dc in (StepResult, EnvState, EvalResult, ToolSchema, ToolResult):
+            self._codec.register_dataclass(wire_dc)
+        self._http = HTTPServer(
+            host=host, port=port, codec=self._codec, local_device=local_device
+        )
         self._pool_lock = asyncio.Lock()
         self._leases: dict[str, EnvSession] = {}
         self._lease_owner: dict[str, str] = {}
@@ -465,7 +520,7 @@ class EnvServer:
         cluster: Any | None = None,
         lease_ttl_s: float = 300.0,
         reap_interval_s: float | None = None,
-        compression: CompressionCodec = "none",
+        compression: CompressionCodec | None = None,
         overrides: Sequence[str] | None = None,
     ) -> EnvServer:
         """Build an :class:`EnvServer` directly from a training or standalone YAML."""
@@ -478,6 +533,7 @@ class EnvServer:
             shard_index=shard_index,
             num_shards=num_shards,
             overrides=overrides,
+            distributed=cluster is not None,
         )
         placement = (
             cfg.cluster_slice.get("env_placement") if cluster is not None else None
@@ -495,6 +551,9 @@ class EnvServer:
             total_num_processes=cfg.total_num_processes,
             warm_size=cfg.warm_size,
         )
+        effective_compression: CompressionCodec = (
+            compression if compression is not None else cfg.transport_compression
+        )
         return cls(
             pool,
             host=cfg.host,
@@ -502,7 +561,7 @@ class EnvServer:
             advertise_url=advertise_url,
             lease_ttl_s=lease_ttl_s,
             reap_interval_s=reap_interval_s,
-            compression=compression,
+            compression=effective_compression,
         )
 
     @property
@@ -726,6 +785,14 @@ class EnvServer:
             if self._is_vector_pool():
                 async with self._pool_lock:
                     if (
+                        self._stopping
+                        or request.transport is None
+                        or request.transport.is_closing()
+                    ):
+                        with contextlib.suppress(Exception):
+                            await asyncio.shield(sess.close())
+                        return web.Response(status=503, text="EnvServer is stopping.")
+                    if (
                         self._batch_owner is not None
                         and self._batch_owner != client_id
                         and not self._is_client_expired(self._batch_owner)
@@ -739,9 +806,21 @@ class EnvServer:
                                 f"by batch client {self._batch_owner!r}."
                             ),
                         )
-            self._touch_client(client_id)
-            self._leases[sess.session_id] = sess
-            self._lease_owner[sess.session_id] = client_id
+                    self._touch_client(client_id)
+                    self._leases[sess.session_id] = sess
+                    self._lease_owner[sess.session_id] = client_id
+            else:
+                if (
+                    self._stopping
+                    or request.transport is None
+                    or request.transport.is_closing()
+                ):
+                    with contextlib.suppress(Exception):
+                        await asyncio.shield(sess.close())
+                    return web.Response(status=503, text="EnvServer is stopping.")
+                self._touch_client(client_id)
+                self._leases[sess.session_id] = sess
+                self._lease_owner[sess.session_id] = client_id
             resp = web.json_response(
                 {
                     "lease_id": sess.session_id,
@@ -841,6 +920,8 @@ class EnvServer:
             }
 
         async def _fork(request: web.Request) -> Any:
+            if self._stopping:
+                return web.Response(status=503, text="EnvServer is stopping.")
             body = await request.json()
             client_id = self._normalize_client_id(body.get("client_id"))
             self._touch_client(client_id)
@@ -975,6 +1056,48 @@ class EnvServer:
             content = await sess.get_file(str(payload["rel_path"]))
             return {"content": content}
 
+        async def _state_frame(payload: dict[str, Any]) -> EnvState:
+            client_id = payload.get("client_id")
+            self._touch_client(client_id)
+            lease_id = str(payload["lease_id"])
+            sess, status, err = self._require_lease_for_client(lease_id, client_id)
+            if sess is None:
+                raise RPCError(status, err)
+            return await sess.state()
+
+        async def _evaluate_frame(payload: dict[str, Any]) -> EvalResult:
+            client_id = payload.get("client_id")
+            self._touch_client(client_id)
+            lease_id = str(payload["lease_id"])
+            sess, status, err = self._require_lease_for_client(lease_id, client_id)
+            if sess is None:
+                raise RPCError(status, err)
+            return await sess.evaluate()
+
+        async def _list_tools_frame(payload: dict[str, Any]) -> list[ToolSchema]:
+            client_id = payload.get("client_id")
+            self._touch_client(client_id)
+            lease_id = str(payload["lease_id"])
+            sess, status, err = self._require_lease_for_client(lease_id, client_id)
+            if sess is None:
+                raise RPCError(status, err)
+            return await sess.list_tools()
+
+        async def _call_tool_frame(payload: dict[str, Any]) -> ToolResult:
+            client_id = payload.get("client_id")
+            self._touch_client(client_id)
+            lease_id = str(payload["lease_id"])
+            sess, status, err = self._require_lease_for_client(lease_id, client_id)
+            if sess is None:
+                raise RPCError(status, err)
+            try:
+                return await sess.call_tool(
+                    str(payload["name"]), dict(payload.get("arguments") or {})
+                )
+            except KeyError as exc:
+                msg = exc.args[0] if exc.args else str(exc)
+                raise RPCError(404, str(msg)) from exc
+
         self._http.add_json_route("GET", "/health", _health)
         self._http.add_json_route("POST", "/acquire", _acquire)
         self._http.add_json_route("POST", "/release", _release)
@@ -992,6 +1115,10 @@ class EnvServer:
         self._http.add_frame_route("/chunk_step", _chunk_step_frame)
         self._http.add_frame_route("/put_file", _put_file_frame)
         self._http.add_frame_route("/get_file", _get_file_frame)
+        self._http.add_frame_route("/state", _state_frame)
+        self._http.add_frame_route("/evaluate", _evaluate_frame)
+        self._http.add_frame_route("/list_tools", _list_tools_frame)
+        self._http.add_frame_route("/call_tool", _call_tool_frame)
 
     async def start(self) -> None:
         """Start and pre-warm the underlying pool, then begin serving HTTP."""

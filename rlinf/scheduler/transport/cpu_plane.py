@@ -76,6 +76,11 @@ class SocketStreamIO:
                 parts.append(f"{ns_name}={os.readlink(f'/proc/self/ns/{ns_name}')}")
             except OSError:
                 pass
+        try:
+            st = os.stat("/dev/shm")
+            parts.append(f"shm={st.st_dev}:{st.st_ino}")
+        except OSError:
+            pass
         return "|".join(parts)
 
     @staticmethod
@@ -100,9 +105,15 @@ class SocketStreamIO:
     def resolve_local_ip(cls, advertised_ip: str | None = None) -> str:
         """Resolve the local IP address for CPU transport listeners.
 
-        Honors ``GLOO_SOCKET_IFNAME`` and ``RLINF_COMM_NET_DEVICES`` when set,
-        then falls back to ``advertised_ip`` and finally loopback.
+        Preserves explicit loopback addresses so local-only listeners stay bound
+        to loopback even when ``GLOO_SOCKET_IFNAME`` or
+        ``RLINF_COMM_NET_DEVICES`` is exported. Otherwise honors those interface
+        overrides, then falls back to ``advertised_ip`` and finally loopback.
         """
+        if advertised_ip in ("127.0.0.1", "localhost"):
+            return "127.0.0.1"
+        if advertised_ip == "::1":
+            return "::1"
         for env_var in ("GLOO_SOCKET_IFNAME", "RLINF_COMM_NET_DEVICES"):
             raw = os.environ.get(env_var, "").strip()
             if not raw:
@@ -340,6 +351,40 @@ class CPUTensorChannel:
 
         return self._run_sync(_op)
 
+    def recv_reply_bytes(self, *, dst_rank: int) -> bytearray:
+        """Receive a reverse reply frame on this outgoing send channel."""
+        if self._group.world_size <= 1:
+            return bytearray()
+
+        def _op() -> bytearray:
+            return self._group._recv_reply_bytes_from_peer(
+                dst_rank=dst_rank,
+                channel_id=self._channel_id,
+                role=self._role,
+            )
+
+        return self._run_sync(_op)
+
+    def send_reply_bytes(
+        self,
+        data: bytes | bytearray | memoryview,
+        *,
+        src_rank: int,
+    ) -> None:
+        """Send a reverse reply frame on this incoming receive channel."""
+        if self._group.world_size <= 1:
+            return
+
+        def _op() -> None:
+            self._group._send_reply_bytes_to_peer(
+                data,
+                src_rank=src_rank,
+                channel_id=self._channel_id,
+                role=self._role,
+            )
+
+        self._run_sync(_op)
+
     def close(self) -> None:
         """Stop the optional async worker thread idempotently."""
         with self._queue_lock:
@@ -378,7 +423,8 @@ class CPUTensorGroup:
         if tensor.numel() == 0:
             empty = torch.empty(0, dtype=torch.uint8)
             return empty, memoryview(b"")
-        contig = tensor if tensor.is_contiguous() else tensor.contiguous()
+        base = tensor.detach().resolve_conj().resolve_neg()
+        contig = base if base.is_contiguous() else base.contiguous()
         u8 = contig.reshape(-1).view(torch.uint8)
         return u8, memoryview(u8.numpy()).cast("B")
 
@@ -748,20 +794,26 @@ class CPUTensorGroup:
             magic, src_rank, channel_id, role = self._HANDSHAKE_STRUCT.unpack_from(
                 hdr, 0
             )
-            if magic != self._HANDSHAKE_MAGIC:
+            if (
+                magic != self._HANDSHAKE_MAGIC
+                or src_rank >= self.world_size
+                or src_rank == self.rank
+                or channel_id >= self.num_channels
+                or role not in (0, 1, 2)
+            ):
                 conn.close()
                 return
             conn.settimeout(self._timeout_s)
             key = (src_rank, channel_id, role)
             with self._incoming_cond:
-                if self._closed:
+                if (
+                    self._closed
+                    or key in self._incoming_conns
+                    or key in self._failed_incoming
+                ):
                     with contextlib.suppress(OSError):
                         conn.close()
                     return
-                old = self._incoming_conns.get(key)
-                if old is not None:
-                    with contextlib.suppress(OSError):
-                        old.close()
                 self._incoming_conns[key] = conn
                 waiters = self._incoming_waiters.pop(key, [])
                 self._incoming_cond.notify_all()
@@ -1187,6 +1239,64 @@ class CPUTensorGroup:
             self._evict_incoming_socket(key, sock)
             raise
 
+    def _send_reply_bytes_to_peer(
+        self,
+        data: bytes | bytearray | memoryview,
+        *,
+        src_rank: int,
+        channel_id: int,
+        role: int,
+    ) -> None:
+        """Send an inline reply frame back over the peer's incoming socket."""
+        key = (src_rank, channel_id, role)
+        sock = self._get_incoming_socket(src_rank, channel_id, role)
+        mv = memoryview(data).cast("B")
+        nbytes = len(mv)
+        hdr = self._PACKET_HDR.pack(self._MODE_INLINE, 0, 0, nbytes, 0)
+        try:
+            if nbytes == 0:
+                SocketStreamIO.send_chunks(sock, [hdr])
+            else:
+                SocketStreamIO.send_chunks(sock, [hdr, mv])
+        except (OSError, TimeoutError, EOFError):
+            self._evict_incoming_socket(key, sock)
+            raise
+
+    def _recv_reply_bytes_from_peer(
+        self,
+        *,
+        dst_rank: int,
+        channel_id: int,
+        role: int,
+    ) -> bytearray:
+        """Read an inline reply frame from the reverse direction of an outgoing socket."""
+        key = (dst_rank, channel_id, role)
+        sock = self._get_outgoing_socket(dst_rank, channel_id, role)
+        try:
+            hdr_buf = bytearray(self._PACKET_HDR.size)
+            SocketStreamIO.recv_exact_into(sock, memoryview(hdr_buf))
+            mode, _, _, nbytes, _ = self._PACKET_HDR.unpack_from(hdr_buf, 0)
+            if mode != self._MODE_INLINE:
+                self._evict_outgoing_socket(key, sock)
+                raise RuntimeError(
+                    f"Unexpected CPU reply wire mode {mode!r} on group {self.group_name} "
+                    f"from rank {dst_rank}."
+                )
+            if nbytes > SocketStreamIO.MAX_FRAME_BYTES:
+                self._evict_outgoing_socket(key, sock)
+                raise ValueError(
+                    f"CPU reply frame size {nbytes} exceeds limit "
+                    f"{SocketStreamIO.MAX_FRAME_BYTES}."
+                )
+            if nbytes == 0:
+                return bytearray()
+            out = bytearray(nbytes)
+            SocketStreamIO.recv_exact_into(sock, memoryview(out))
+            return out
+        except (OSError, TimeoutError, EOFError):
+            self._evict_outgoing_socket(key, sock)
+            raise
+
     def _recv_from_peer(
         self,
         tensor: torch.Tensor,
@@ -1229,7 +1339,9 @@ class CPUTensorGroup:
                     SocketStreamIO.send_chunks(sock, [b"\x01"])
                 return
 
-            contig_target = tensor.is_contiguous()
+            contig_target = (
+                tensor.is_contiguous() and not tensor.is_conj() and not tensor.is_neg()
+            )
             if contig_target:
                 dst_owner = tensor.detach().reshape(-1).view(torch.uint8)
             else:

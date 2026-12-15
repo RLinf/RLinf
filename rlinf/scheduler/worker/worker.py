@@ -579,6 +579,7 @@ class Worker(metaclass=WorkerMeta):
         self._worker_manager = None
         self._rendezvous: Optional[ClusterRendezvous] = None
         self._http_servers: dict[str, HTTPServer] = {}
+        self._registered_http_servers: dict[str, str] = {}
         self._http_clients: dict[str, HTTPClient] = {}
         self._setup_managers()
 
@@ -1030,6 +1031,22 @@ class Worker(metaclass=WorkerMeta):
 
         return Channel.connect(name=channel_name, current_worker=self)
 
+    def _resolve_http_local_device(self) -> torch.device:
+        if (
+            not self.has_accelerator
+            or self.torch_platform is None
+            or not self.torch_platform.is_available()
+        ):
+            return torch.device("cpu")
+        is_init_fn = getattr(self.torch_platform, "is_initialized", None)
+        if callable(is_init_fn) and is_init_fn():
+            idx = int(self.torch_platform.current_device())
+        elif self._local_rank >= 0:
+            idx = int(self._local_rank)
+        else:
+            idx = 0
+        return torch.device(f"{self.torch_device_type}:{idx}")
+
     def create_http_server(
         self,
         name: str,
@@ -1067,13 +1084,7 @@ class Worker(metaclass=WorkerMeta):
                 f"Worker {self._worker_name} already owns an HTTPServer named {name!r}."
             )
         bind_host = host if host is not None else self._worker_info.node_ip
-        local_device = (
-            torch.device(
-                f"{self.torch_device_type}:{self.torch_platform.current_device()}"
-            )
-            if self.has_accelerator and self.torch_platform.is_initialized()
-            else None
-        )
+        local_device = self._resolve_http_local_device()
         codec = kwargs.pop("codec", None) or BinaryFrameCodec(compression=compression)
         on_start = None
         on_close = None
@@ -1082,11 +1093,22 @@ class Worker(metaclass=WorkerMeta):
             conn_mgr = self._rendezvous.connection_manager
 
             async def _on_start(url: str) -> None:
-                await asyncio.to_thread(conn_mgr.register_http_endpoint, name, url)
+                self._registered_http_servers[name] = url
+                try:
+                    await asyncio.to_thread(conn_mgr.register_http_endpoint, name, url)
+                except BaseException:
+                    self._registered_http_servers.pop(name, None)
+                    raise
 
             async def _on_close() -> None:
                 self._http_servers.pop(name, None)
-                await asyncio.to_thread(conn_mgr.unregister_http_endpoint, name)
+                registered_url = self._registered_http_servers.pop(name, None)
+                if registered_url is not None:
+                    await asyncio.to_thread(
+                        conn_mgr.unregister_http_endpoint,
+                        name,
+                        expected_url=registered_url,
+                    )
 
             on_start = _on_start
             on_close = _on_close
@@ -1172,13 +1194,7 @@ class Worker(metaclass=WorkerMeta):
                 self.log_warning(
                     f"Failed to close replaced HTTPClient {key!r}:\n{traceback.format_exc()}"
                 )
-        local_device = (
-            torch.device(
-                f"{self.torch_device_type}:{self.torch_platform.current_device()}"
-            )
-            if self.has_accelerator and self.torch_platform.is_initialized()
-            else None
-        )
+        local_device = self._resolve_http_local_device()
         codec = kwargs.pop("codec", None) or BinaryFrameCodec(compression=compression)
         client = HTTPClient(
             resolved_url,
@@ -2415,10 +2431,21 @@ class Worker(metaclass=WorkerMeta):
                 self.log_warning(
                     f"Failed to close HTTPServer {server_name!r} during shutdown:\n{traceback.format_exc()}"
                 )
-            if self._rendezvous is not None:
+            registered_url = self._registered_http_servers.pop(server_name, None)
+            if registered_url is not None and self._rendezvous is not None:
                 try:
                     self._rendezvous.connection_manager.unregister_http_endpoint(
-                        server_name
+                        server_name, expected_url=registered_url
+                    )
+                except Exception:
+                    pass
+        remaining_registered = list(self._registered_http_servers.items())
+        self._registered_http_servers.clear()
+        if self._rendezvous is not None:
+            for server_name, registered_url in remaining_registered:
+                try:
+                    self._rendezvous.connection_manager.unregister_http_endpoint(
+                        server_name, expected_url=registered_url
                     )
                 except Exception:
                     pass

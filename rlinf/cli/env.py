@@ -165,9 +165,9 @@ class EnvCLI:
         )
         p_serve.add_argument(
             "--compression",
-            default="none",
+            default=None,
             choices=("none", "lz4", "zstd"),
-            help="Binary frame compression codec (default: none).",
+            help="Optional binary frame compression override (defaults to YAML transport_compression or none).",
         )
         p_serve.add_argument(
             "--dir",

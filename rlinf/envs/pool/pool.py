@@ -53,7 +53,14 @@ from ..sandbox import (
     Sandbox,
     SandboxRegistry,
 )
-from .session import EnvSession, StepResult
+from .session import (
+    EnvSession,
+    EnvState,
+    EvalResult,
+    StepResult,
+    ToolResult,
+    ToolSchema,
+)
 
 logger = get_logger()
 
@@ -89,9 +96,17 @@ class _SubprocessVectorEnv:
         "    (size,) = HDR.unpack(hdr)\n"
         "    body = _read_exact(size)\n"
         "    return None if body is None else pickle.loads(body)\n"
+        "def _write_exact(buf):\n"
+        "    view = memoryview(buf)\n"
+        "    while view:\n"
+        "        n = w_f.write(view)\n"
+        "        if not n:\n"
+        "            raise BrokenPipeError('Short write on isolated vector worker pipe.')\n"
+        "        view = view[n:]\n"
+        "def _send_raw(data):\n"
+        "    _write_exact(HDR.pack(len(data)) + data)\n"
         "def _send(obj):\n"
-        "    data = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)\n"
-        "    w_f.write(HDR.pack(len(data)) + data)\n"
+        "    _send_raw(pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL))\n"
         "env = None\n"
         "try:\n"
         "    while True:\n"
@@ -109,7 +124,8 @@ class _SubprocessVectorEnv:
         "                _, loader_spec, num_envs, env_cfg = req\n"
         "                mod_name, attr_name = loader_spec.split(':', 1)\n"
         "                loader = getattr(importlib.import_module(mod_name), attr_name)\n"
-        "                env = loader(num_envs=num_envs, **env_cfg)\n"
+        "                loader_kwargs = {k: v for k, v in env_cfg.items() if k != 'num_envs'}\n"
+        "                env = loader(num_envs=num_envs, **loader_kwargs)\n"
         "                _send(('ok', {\n"
         "                    'has_chunk_step': callable(getattr(env, 'chunk_step', None)),\n"
         "                    'has_torch': importlib.util.find_spec('torch') is not None,\n"
@@ -125,8 +141,29 @@ class _SubprocessVectorEnv:
         "            elif op == 'call_opt':\n"
         "                fn = getattr(env, req[1], None)\n"
         "                _send(('ok', fn() if callable(fn) else None))\n"
+        "            elif op == 'call_method':\n"
+        "                _, name, args, kwargs = req\n"
+        "                fn = getattr(env, name)\n"
+        "                _send(('ok', fn(*args, **kwargs)))\n"
         "            elif op == 'get_attr':\n"
         "                _send(('ok', getattr(env, req[1], req[2])))\n"
+        "            elif op == 'get_attr_strict':\n"
+        "                _missing = object()\n"
+        "                _val = getattr(env, req[1], _missing)\n"
+        "                if _val is _missing:\n"
+        "                    _send(('ok', ('missing', None)))\n"
+        "                elif callable(_val):\n"
+        "                    _send(('ok', ('callable', None)))\n"
+        "                else:\n"
+        "                    try:\n"
+        "                        _blob = pickle.dumps(\n"
+        "                            ('ok', ('value', _val)),\n"
+        "                            protocol=pickle.HIGHEST_PROTOCOL,\n"
+        "                        )\n"
+        "                    except Exception:\n"
+        "                        _send(('ok', ('unpicklable', type(_val).__name__)))\n"
+        "                    else:\n"
+        "                        _send_raw(_blob)\n"
         "            elif op == 'set_attr':\n"
         "                setattr(env, req[1], req[2])\n"
         "                _send(('ok', None))\n"
@@ -232,6 +269,16 @@ class _SubprocessVectorEnv:
             buf.extend(chunk)
         return bytes(buf)
 
+    def _write_exact(self, buf: bytes) -> None:
+        view = memoryview(buf)
+        while view:
+            n = self._w_file.write(view)
+            if not n:
+                raise BrokenPipeError(
+                    "Isolated vector environment subprocess pipe closed during write."
+                )
+            view = view[n:]
+
     def _rpc(self, payload: Any) -> Any:
         with self._lock:
             if self._closed:
@@ -239,12 +286,14 @@ class _SubprocessVectorEnv:
             raw = pickle.dumps(
                 self._prepare_outbound(payload), protocol=pickle.HIGHEST_PROTOCOL
             )
-            self._w_file.write(self._HEADER.pack(len(raw)) + raw)
+            self._write_exact(self._HEADER.pack(len(raw)) + raw)
             (size,) = self._HEADER.unpack(self._read_exact(self._HEADER.size))
             status, value = pickle.loads(self._read_exact(size))
             if status == "ok":
                 return value
             exc_name, exc_msg = value
+            if exc_name == "AttributeError":
+                raise AttributeError(exc_msg)
             if exc_name == "NotImplementedError":
                 raise NotImplementedError(exc_msg)
             if exc_name == "ValueError":
@@ -287,6 +336,28 @@ class _SubprocessVectorEnv:
     def is_start(self, value: bool) -> None:
         self._rpc(("set_attr", "is_start", bool(value)))
 
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        kind, value = self._rpc(("get_attr_strict", name))
+        if kind == "value":
+            return value
+        if kind == "callable":
+
+            def _remote_method(*args: Any, **kwargs: Any) -> Any:
+                return self._rpc(("call_method", name, args, kwargs))
+
+            _remote_method.__name__ = name
+            return _remote_method
+        if kind == "unpicklable":
+            raise AttributeError(
+                f"{type(self).__name__!r} attribute {name!r} of type {value!r} "
+                "cannot be transferred across the isolated subprocess boundary."
+            )
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}"
+        )
+
     def close(self) -> None:
         with self._lock:
             if self._closed:
@@ -294,23 +365,23 @@ class _SubprocessVectorEnv:
             self._closed = True
             with contextlib.suppress(Exception):
                 raw = pickle.dumps(("close",), protocol=pickle.HIGHEST_PROTOCOL)
-                self._w_file.write(self._HEADER.pack(len(raw)) + raw)
-                (size,) = self._HEADER.unpack(self._read_exact(self._HEADER.size))
-                pickle.loads(self._read_exact(size))
+                self._write_exact(self._HEADER.pack(len(raw)) + raw)
             with contextlib.suppress(Exception):
                 self._w_file.close()
-            with contextlib.suppress(Exception):
-                self._r_file.close()
-        if self._proc.poll() is None:
-            try:
-                self._proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                self._proc.terminate()
+        try:
+            if self._proc.poll() is None:
                 try:
                     self._proc.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
-                    self._proc.kill()
-                    self._proc.wait(timeout=2.0)
+                    self._proc.terminate()
+                    try:
+                        self._proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        self._proc.kill()
+                        self._proc.wait(timeout=2.0)
+        finally:
+            with contextlib.suppress(Exception):
+                self._r_file.close()
 
 
 class EnvPool:
@@ -397,7 +468,8 @@ class EnvPool:
         self.warm_size = min(resolved_warm, num_envs)
         self._envd_binary = self._resolve_envd_binary(envd_binary)
         self._codec = BinaryFrameCodec(compression=compression)
-        self._codec.register_dataclass(StepResult)
+        for wire_dc in (StepResult, EnvState, EvalResult, ToolSchema, ToolResult):
+            self._codec.register_dataclass(wire_dc)
         self._transport: TransportMode = transport
         if local_device is not None:
             self._local_device: torch.device | None = torch.device(local_device)
@@ -431,6 +503,9 @@ class EnvPool:
         self._started = False
         self._closing = False
         self._paused = False
+        self._paused_instances: set[Sandbox] = set()
+        self._inflight_remote_ops: int = 0
+        self._remote_ops_idle: asyncio.Event | None = None
 
     def _resolve_envd_binary(self, explicit: str | Path | None) -> Path | None:
         if explicit is not None:
@@ -482,18 +557,24 @@ class EnvPool:
             pass
         return dict(env_cfg)
 
-    def _build_builtin_vector_env(self) -> Any | None:
+    def _build_builtin_vector_env(self) -> Any:
         """Construct a built-in RLinf embodied simulator via ``get_env_cls()``."""
-        if self._raw_env_cfg is None and not self.env_cfg:
-            return None
         from omegaconf import OmegaConf
 
         from .. import SupportedEnvType, get_env_cls
 
         try:
             SupportedEnvType(self.name)
-        except ValueError:
-            return None
+        except ValueError as exc:
+            raise ValueError(
+                f"Vector environment {self.name!r} has no loader and is not a "
+                "built-in SupportedEnvType."
+            ) from exc
+        if self._raw_env_cfg is None and not self.env_cfg:
+            raise ValueError(
+                f"Built-in vector environment {self.name!r} requires a non-empty "
+                "env_cfg (or a remote endpoint)."
+            )
 
         if OmegaConf.is_config(self._raw_env_cfg):
             cfg_obj = self._raw_env_cfg
@@ -550,28 +631,52 @@ class EnvPool:
             return None
         return candidate
 
-    def _build_vector_env_from_manifest(self, manifest: EnvManifest) -> Any | None:
+    def _build_vector_env_from_manifest(self, manifest: EnvManifest) -> Any:
         """Instantiate a local vector env, honoring sandbox overrides and isolated venvs."""
         resolved_sb = self._resolve_local_vector_sandbox(manifest)
         merged_env_vars = dict(manifest.env_vars)
         if resolved_sb is not None and resolved_sb.env_vars:
             merged_env_vars.update(resolved_sb.env_vars)
+        isolated_py = self._resolve_isolated_vector_python(manifest, resolved_sb)
         if manifest.loader is not None:
-            isolated_py = (
-                self._resolve_isolated_vector_python(manifest, resolved_sb)
-                if isinstance(manifest.loader, str)
-                else None
-            )
+            loader_kwargs = {k: v for k, v in self.env_cfg.items() if k != "num_envs"}
+            if isinstance(manifest.loader, str):
+                if isolated_py is not None or merged_env_vars:
+                    return _SubprocessVectorEnv(
+                        python_executable=isolated_py or Path(sys.executable),
+                        loader_spec=manifest.loader,
+                        num_envs=self.num_envs,
+                        env_cfg=loader_kwargs,
+                        env_vars=merged_env_vars,
+                    )
+                loader = manifest.resolve_loader()
+                return loader(num_envs=self.num_envs, **loader_kwargs)
             if isolated_py is not None:
-                return _SubprocessVectorEnv(
-                    python_executable=isolated_py,
-                    loader_spec=manifest.loader,
-                    num_envs=self.num_envs,
-                    env_cfg=self.env_cfg,
-                    env_vars=merged_env_vars,
+                raise ValueError(
+                    f"In-process callable vector loader for {manifest.name!r} cannot run "
+                    f"under a different Python interpreter ({isolated_py}); register a "
+                    "'module:attr' string loader instead."
+                )
+            if merged_env_vars:
+                raise ValueError(
+                    f"In-process callable vector loader for {manifest.name!r} cannot "
+                    f"isolate env_vars {sorted(merged_env_vars)}; register a "
+                    "'module:attr' string loader to run in a subprocess."
                 )
             loader = manifest.resolve_loader()
-            return loader(num_envs=self.num_envs, **self.env_cfg)
+            return loader(num_envs=self.num_envs, **loader_kwargs)
+        if isolated_py is not None:
+            raise ValueError(
+                f"Built-in vector environment {manifest.name!r} runs in-process and "
+                f"cannot use a different Python interpreter ({isolated_py}); launch it "
+                "in that environment with `rlinf env serve`."
+            )
+        if merged_env_vars:
+            raise ValueError(
+                f"Built-in vector environment {manifest.name!r} runs in-process and "
+                f"cannot isolate sandbox env_vars {sorted(merged_env_vars)}; set them "
+                "in the process environment or launch via `rlinf env serve`."
+            )
         return self._build_builtin_vector_env()
 
     def _try_start_local_vector_sync(self) -> bool:
@@ -590,8 +695,6 @@ class EnvPool:
             return False
 
         vec_env = self._build_vector_env_from_manifest(manifest)
-        if vec_env is None:
-            return False
 
         self._manifest = manifest
         self._vec_env = vec_env
@@ -728,6 +831,8 @@ class EnvPool:
                     env_dir=self.dir,
                     scratch_dir=self.scratch_dir,
                     env_cfg=self.env_cfg,
+                    seed_offset=self._seed_offset,
+                    total_num_processes=self._total_num_processes,
                     warm_size=self.warm_size,
                     envd_binary=self._envd_binary,
                     is_vector=(self._manifest.mode == "vector"),
@@ -740,11 +845,9 @@ class EnvPool:
             manifest = EnvRegistry.get(self.name, env_dir=self.dir)
             self._manifest = manifest
             if manifest.mode == "vector":
-                vec_env = self._build_vector_env_from_manifest(manifest)
-                if vec_env is not None:
-                    self._vec_env = vec_env
-                    self._started = True
-                    return
+                self._vec_env = self._build_vector_env_from_manifest(manifest)
+                self._started = True
+                return
 
             manifest_for_resolve = manifest
             if self.sandbox_override is None:
@@ -785,15 +888,19 @@ class EnvPool:
                 return len(self._warm_standby)
             self._warming_count += needed
 
+        started: list[Sandbox] = []
+
         async def _create_one() -> Sandbox:
             lease = self._make_lease(lease_id=f"warm-{uuid.uuid4().hex[:10]}")
             inst = template.clone()
-            return await inst.start(manifest, lease)
+            await inst.start(manifest, lease)
+            started.append(inst)
+            return inst
 
+        tasks = [asyncio.create_task(_create_one()) for _ in range(needed)]
+        committed = False
         try:
-            results = await asyncio.gather(
-                *(_create_one() for _ in range(needed)), return_exceptions=True
-            )
+            results = await asyncio.gather(*tasks, return_exceptions=True)
             created: list[Sandbox] = []
             first_err: BaseException | None = None
             for item in results:
@@ -803,15 +910,10 @@ class EnvPool:
                 else:
                     created.append(item)
             if first_err is not None:
-                for inst in created:
-                    try:
-                        await inst.close()
-                    except Exception as exc:
-                        logger.warning("Cleanup after warm() failure failed: %s", exc)
                 raise first_err
             async with cond:
                 if self._closing or self._generation != gen:
-                    to_destroy = created
+                    to_destroy = list(started)
                 else:
                     headroom = max(
                         0,
@@ -820,12 +922,25 @@ class EnvPool:
                         - len(self._warm_standby),
                     )
                     keep = created[:headroom]
-                    to_destroy = created[headroom:]
+                    keep_ids = {id(inst) for inst in keep}
+                    to_destroy = [inst for inst in started if id(inst) not in keep_ids]
                     self._warm_standby.extend(keep)
+                committed = True
             for inst in to_destroy:
                 with contextlib.suppress(Exception):
                     await inst.close()
             return len(self._warm_standby)
+        except BaseException:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
+            if not committed:
+                for inst in list(started):
+                    with contextlib.suppress(Exception):
+                        await asyncio.shield(inst.close())
+            raise
         finally:
             async with cond:
                 if self._generation == gen:
@@ -889,6 +1004,8 @@ class EnvPool:
         if orig_fork is not None:
 
             async def _tracked_fork(s: EnvSession, n: int) -> list[EnvSession]:
+                if self._paused:
+                    await self.resume()
                 children = await orig_fork(s, n)
                 return [self._track_session(c) for c in children]
 
@@ -903,6 +1020,8 @@ class EnvPool:
     ) -> EnvSession:
         """Acquire a single isolated :class:`EnvSession` lease from the pool."""
         await self.start()
+        if self._paused:
+            await self.resume()
         if self._http_client is not None:
             if base_workdir is not None:
                 raise ValueError(
@@ -989,12 +1108,16 @@ class EnvPool:
 
         async def _release(sess: EnvSession) -> None:
             self._active_sessions.pop(sess.session_id, None)
+            was_paused = inst in self._paused_instances
+            self._paused_instances.discard(inst)
             cond = self._ensure_permit_cond()
             try:
                 should_try_recycle = False
                 async with cond:
                     should_try_recycle = (
-                        not self._closing
+                        not was_paused
+                        and not self._paused
+                        and not self._closing
                         and self._generation == session_gen
                         and len(self._warm_standby) < self.warm_size
                     )
@@ -1005,7 +1128,8 @@ class EnvPool:
                             await inst.reset()
                             async with cond:
                                 if (
-                                    not self._closing
+                                    not self._paused
+                                    and not self._closing
                                     and self._generation == session_gen
                                     and len(self._warm_standby) < self.warm_size
                                 ):
@@ -1023,6 +1147,8 @@ class EnvPool:
 
         async def _fork(sess: EnvSession, n: int) -> list[EnvSession]:
             assert self._manifest is not None
+            if self._paused:
+                await self.resume()
             fork_gen = await self._reserve_permits(n, wait=False)
             cond = self._ensure_permit_cond()
             children: list[EnvSession] = []
@@ -1170,21 +1296,57 @@ class EnvPool:
         self._active_sessions[sid] = sess
         return sess
 
+    async def _release_remote_lease_ids(
+        self, client: HTTPClient, lease_ids: Sequence[str]
+    ) -> None:
+        for lid in lease_ids:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(
+                    client.post_json(
+                        "/release",
+                        {"client_id": self._client_id, "lease_id": str(lid)},
+                    )
+                )
+
     async def _acquire_remote(self, task: dict[str, Any] | None) -> EnvSession:
-        assert self._http_client is not None
-        resp = await self._http_client.post_json(
-            "/acquire",
-            {"client_id": self._client_id, "name": self.name, "task": task or {}},
-        )
-        return self._build_remote_session_from_lease(resp, task=task)
+        client = self._http_client
+        if self._closing or client is None:
+            raise RuntimeError(f"EnvPool {self.name!r} is closing.")
+        gen = self._generation
+        self._inflight_remote_ops += 1
+        if self._remote_ops_idle is not None:
+            self._remote_ops_idle.clear()
+        try:
+            resp = await client.post_json(
+                "/acquire",
+                {"client_id": self._client_id, "name": self.name, "task": task or {}},
+            )
+            if (
+                self._closing
+                or self._generation != gen
+                or self._http_client is not client
+            ):
+                lease_id = resp.get("lease_id") if isinstance(resp, dict) else None
+                if lease_id is not None:
+                    await self._release_remote_lease_ids(client, [str(lease_id)])
+                raise RuntimeError(f"EnvPool {self.name!r} was closed during acquire.")
+            return self._build_remote_session_from_lease(
+                resp, task=task, http_client=client
+            )
+        finally:
+            self._inflight_remote_ops = max(0, self._inflight_remote_ops - 1)
+            if self._inflight_remote_ops == 0 and self._remote_ops_idle is not None:
+                self._remote_ops_idle.set()
 
     def _build_remote_session_from_lease(
         self,
         lease_info: dict[str, Any],
         *,
         task: dict[str, Any] | None = None,
+        http_client: HTTPClient | None = None,
     ) -> EnvSession:
-        assert self._http_client is not None
+        pool_client = http_client if http_client is not None else self._http_client
+        assert pool_client is not None
         assert self.endpoint is not None
         lease_id = str(lease_info["lease_id"])
         raw_worker_url = lease_info.get("worker_url")
@@ -1195,7 +1357,7 @@ class EnvPool:
                 worker_url = candidate
         sandbox_name = str(lease_info.get("sandbox", "remote"))
         client = (
-            self._http_client
+            pool_client
             if worker_url == self.endpoint
             else HTTPClient(
                 worker_url,
@@ -1204,7 +1366,7 @@ class EnvPool:
                 local_device=self._local_device,
             )
         )
-        owns_client = client is not self._http_client
+        owns_client = client is not pool_client
 
         async def _reset(
             sess: EnvSession, t: dict[str, Any] | None, seed: int | None
@@ -1285,23 +1447,125 @@ class EnvPool:
             )
             return bytes(data["content"])
 
-        async def _fork(sess: EnvSession, n: int) -> list[EnvSession]:
-            fork_resp = await client.post_json(
-                "/fork",
-                {"client_id": self._client_id, "lease_id": lease_id, "n": n},
+        async def _state(sess: EnvSession) -> EnvState:
+            del sess
+            data = await client.post_frame(
+                "/state",
+                {"client_id": self._client_id, "lease_id": lease_id},
+            )
+            if isinstance(data, EnvState):
+                return data
+            return EnvState(
+                session_id=str(data["session_id"]),
+                env_name=str(data["env_name"]),
+                sandbox=str(data["sandbox"]),
+                step_count=int(data.get("step_count", 0)),
+                extra=dict(data.get("extra") or {}),
+            )
+
+        async def _evaluate(sess: EnvSession) -> EvalResult:
+            del sess
+            data = await client.post_frame(
+                "/evaluate",
+                {"client_id": self._client_id, "lease_id": lease_id},
+            )
+            if isinstance(data, EvalResult):
+                return data
+            return EvalResult(
+                score=float(data.get("score", 0.0)),
+                passed=bool(data.get("passed", False)),
+                details=dict(data.get("details") or {}),
+            )
+
+        async def _list_tools(sess: EnvSession) -> list[ToolSchema]:
+            del sess
+            data = await client.post_frame(
+                "/list_tools",
+                {"client_id": self._client_id, "lease_id": lease_id},
             )
             return [
-                self._build_remote_session_from_lease(item, task=sess.task)
-                for item in fork_resp["leases"]
+                item
+                if isinstance(item, ToolSchema)
+                else ToolSchema(
+                    name=str(item["name"]),
+                    description=str(item.get("description", "")),
+                    input_schema=dict(item.get("input_schema") or {}),
+                )
+                for item in data
             ]
+
+        async def _call_tool(
+            sess: EnvSession, name: str, arguments: dict[str, Any]
+        ) -> ToolResult:
+            del sess
+            try:
+                data = await client.post_frame(
+                    "/call_tool",
+                    {
+                        "client_id": self._client_id,
+                        "lease_id": lease_id,
+                        "name": name,
+                        "arguments": arguments,
+                    },
+                )
+            except RPCError as exc:
+                if exc.status == 404 and "Unknown tool" in exc.message:
+                    raise KeyError(exc.message) from exc
+                raise
+            if isinstance(data, ToolResult):
+                return data
+            return ToolResult(
+                content=data.get("content"),
+                is_error=bool(data.get("is_error", False)),
+                metadata=dict(data.get("metadata") or {}),
+            )
+
+        async def _fork(sess: EnvSession, n: int) -> list[EnvSession]:
+            if self._closing or self._http_client is not pool_client:
+                raise RuntimeError(f"EnvPool {self.name!r} is closing.")
+            if self._paused:
+                await self.resume()
+            if self._closing or self._http_client is not pool_client:
+                raise RuntimeError(f"EnvPool {self.name!r} is closing.")
+            gen = self._generation
+            self._inflight_remote_ops += 1
+            if self._remote_ops_idle is not None:
+                self._remote_ops_idle.clear()
+            try:
+                fork_resp = await client.post_json(
+                    "/fork",
+                    {"client_id": self._client_id, "lease_id": lease_id, "n": n},
+                )
+                leases = list(fork_resp["leases"])
+                if (
+                    self._closing
+                    or self._generation != gen
+                    or self._http_client is not pool_client
+                ):
+                    await self._release_remote_lease_ids(
+                        pool_client, [str(item["lease_id"]) for item in leases]
+                    )
+                    raise RuntimeError(f"EnvPool {self.name!r} was closed during fork.")
+                return [
+                    self._build_remote_session_from_lease(
+                        item, task=sess.task, http_client=pool_client
+                    )
+                    for item in leases
+                ]
+            finally:
+                self._inflight_remote_ops = max(0, self._inflight_remote_ops - 1)
+                if self._inflight_remote_ops == 0 and self._remote_ops_idle is not None:
+                    self._remote_ops_idle.set()
 
         async def _close(sess: EnvSession) -> None:
             self._active_sessions.pop(sess.session_id, None)
+            release_client = self._http_client or pool_client
             try:
-                await self._http_client.post_json(
-                    "/release",
-                    {"client_id": self._client_id, "lease_id": lease_id},
-                )
+                if release_client is not None and not release_client._closed:
+                    await release_client.post_json(
+                        "/release",
+                        {"client_id": self._client_id, "lease_id": lease_id},
+                    )
             finally:
                 if owns_client:
                     await client.close()
@@ -1312,9 +1576,13 @@ class EnvPool:
             sandbox_name=sandbox_name,
             reset_handler=_reset,
             step_handler=_step,
+            state_handler=_state,
             exec_handler=_exec,
             put_file_handler=_put_file,
             get_file_handler=_get_file,
+            eval_handler=_evaluate,
+            tools_handler=_list_tools,
+            tool_call_handler=_call_tool,
             on_fork=_fork,
             on_close=_close,
             remote_endpoint=worker_url,
@@ -1523,14 +1791,20 @@ class EnvPool:
             if isinstance(chunk_actions, dict) and "actions" in chunk_actions
             else chunk_actions
         )
-        if isinstance(raw_actions, torch.Tensor):
-            num_chunks = int(raw_actions.shape[1])
-            step_iter = [raw_actions[:, i] for i in range(num_chunks)]
-        elif isinstance(raw_actions, np.ndarray) and raw_actions.ndim >= 2:
+        if isinstance(raw_actions, (torch.Tensor, np.ndarray)):
+            if raw_actions.ndim < 2:
+                raise ValueError(
+                    "chunk_step expects actions with shape [num_envs, chunk_size, ...], "
+                    f"got {type(raw_actions).__name__} with shape {tuple(raw_actions.shape)}."
+                )
             num_chunks = int(raw_actions.shape[1])
             step_iter = [raw_actions[:, i] for i in range(num_chunks)]
         else:
             step_iter = list(raw_actions)
+        if not step_iter:
+            raise ValueError(
+                "chunk_step expects at least one action step (chunk_size >= 1), got 0."
+            )
 
         obs_list: list[Any] = []
         rewards: list[torch.Tensor] = []
@@ -1546,9 +1820,13 @@ class EnvPool:
                 )
             obs, rew, term, trunc, info = res
             obs_list.append(self._snapshot_step_value(obs))
-            rewards.append(torch.as_tensor(rew).clone())
-            terminations.append(torch.as_tensor(term, dtype=torch.bool).clone())
-            truncations.append(torch.as_tensor(trunc, dtype=torch.bool).clone())
+            rewards.append(torch.atleast_1d(torch.as_tensor(rew)).clone())
+            terminations.append(
+                torch.atleast_1d(torch.as_tensor(term, dtype=torch.bool)).clone()
+            )
+            truncations.append(
+                torch.atleast_1d(torch.as_tensor(trunc, dtype=torch.bool)).clone()
+            )
             infos_list.append(self._snapshot_step_value(info))
         return (
             obs_list,
@@ -1620,6 +1898,11 @@ class EnvPool:
         """Suspend GPU/CPU consumption during actor update phases."""
         if self._paused:
             return
+        if not self._started:
+            if self.endpoint is not None:
+                await self.start()
+            else:
+                return
         if self._http_client is not None:
             await self._call_remote_batch(
                 self._http_client.post_json(
@@ -1643,16 +1926,28 @@ class EnvPool:
             *(s.instance for s in self._active_sessions.values() if s.instance),
             *self._warm_standby,
         ]
-        for inst in instances:
-            try:
-                await inst.pause()
-            except NotImplementedError:
-                pass
+        newly_paused: list[Sandbox] = []
+        try:
+            for inst in instances:
+                if inst in self._paused_instances:
+                    continue
+                try:
+                    await inst.pause()
+                    self._paused_instances.add(inst)
+                    newly_paused.append(inst)
+                except NotImplementedError:
+                    pass
+        except BaseException:
+            for inst in reversed(newly_paused):
+                with contextlib.suppress(Exception):
+                    await inst.resume()
+                self._paused_instances.discard(inst)
+            raise
         self._paused = True
 
     async def resume(self) -> None:
         """Resume environment execution when entering rollout."""
-        if not self._paused:
+        if not self._paused and not self._paused_instances:
             return
         if self._http_client is not None:
             await self._call_remote_batch(
@@ -1673,15 +1968,20 @@ class EnvPool:
             self._paused = False
             return
 
-        instances = [
+        live_instances = {
             *(s.instance for s in self._active_sessions.values() if s.instance),
             *self._warm_standby,
+        }
+        to_resume = [
+            inst for inst in list(self._paused_instances) if inst in live_instances
         ]
-        for inst in instances:
+        self._paused_instances.intersection_update(live_instances)
+        for inst in to_resume:
             try:
                 await inst.resume()
             except NotImplementedError:
                 pass
+            self._paused_instances.discard(inst)
         self._paused = False
 
     async def on_phase_change(self, phase: Literal["rollout", "actor_update"]) -> None:
@@ -1753,14 +2053,26 @@ class EnvPool:
                 self._remote_batch_active = False
                 logger.warning("Releasing batch sessions on close failed: %s", exc)
 
-            for sess in list(self._active_sessions.values()):
-                try:
-                    await sess.close()
-                except Exception as exc:
-                    logger.warning(
-                        "Closing active session %r failed: %s", sess.session_id, exc
-                    )
-            self._active_sessions.clear()
+            while self._active_sessions:
+                for sess in list(self._active_sessions.values()):
+                    self._active_sessions.pop(sess.session_id, None)
+                    try:
+                        await sess.close()
+                    except Exception as exc:
+                        logger.warning(
+                            "Closing active session %r failed: %s",
+                            sess.session_id,
+                            exc,
+                        )
+
+            if self._inflight_remote_ops > 0:
+                if self._remote_ops_idle is None:
+                    self._remote_ops_idle = asyncio.Event()
+                if self._inflight_remote_ops > 0:
+                    with contextlib.suppress(asyncio.TimeoutError, Exception):
+                        await asyncio.wait_for(
+                            self._remote_ops_idle.wait(), timeout=5.0
+                        )
 
             while self._warm_standby:
                 inst = self._warm_standby.popleft()
@@ -1779,23 +2091,43 @@ class EnvPool:
                 self._vec_env = None
                 close_fn = getattr(vec_env, "close", None)
                 if callable(close_fn):
-                    close_fn()
+                    try:
+                        close_fn()
+                    except Exception as exc:
+                        logger.warning(
+                            "Closing vector environment %r failed: %s", self.name, exc
+                        )
 
             if self._http_client is not None:
-                await self._http_client.close()
+                http_client = self._http_client
                 self._http_client = None
+                try:
+                    await http_client.close()
+                except Exception as exc:
+                    logger.warning(
+                        "Closing HTTPClient for %r failed: %s", self.name, exc
+                    )
 
             if self._ray_backend is not None:
-                await self._ray_backend.close()
+                ray_backend = self._ray_backend
                 self._ray_backend = None
-
+                try:
+                    await ray_backend.close()
+                except Exception as exc:
+                    logger.warning(
+                        "Closing distributed Ray backend for %r failed: %s",
+                        self.name,
+                        exc,
+                    )
+        finally:
             self._free_vector_lanes = deque(range(self.num_envs))
             self._available_permits = self.num_envs
             self._permit_cond = None
             self._batch_lock = None
+            self._remote_ops_idle = None
+            self._paused_instances.clear()
             self._paused = False
             self._started = False
-        finally:
             self._closing = False
 
     async def __aenter__(self) -> EnvPool:
@@ -1815,9 +2147,10 @@ class EnvPool:
         if isinstance(data, StepResult):
             return data
         if isinstance(data, dict) and "observation" in data:
+            raw_reward = data.get("reward", 0.0)
             return StepResult(
                 observation=data["observation"],
-                reward=float(data.get("reward", 0.0)),
+                reward=float(0.0 if raw_reward is None else raw_reward),
                 done=bool(data.get("done", False)),
                 truncated=bool(data.get("truncated", False)),
                 info=dict(data.get("info") or {}),
@@ -1940,6 +2273,12 @@ class SyncEnvPool:
             if seed is not None:
                 kwargs["seed"] = seed
             return self._pool._vec_env.reset(*args, **kwargs)
+        extra_kwargs = {k: v for k, v in kwargs.items() if v is not None}
+        if args or extra_kwargs:
+            raise TypeError(
+                "Remote/session SyncEnvPool.reset does not support extra arguments: "
+                f"args={args!r}, kwargs={extra_kwargs!r}."
+            )
         return self._run(
             self._pool.reset(seed=seed, tasks=tasks, batch_size=batch_size)
         )
@@ -2006,19 +2345,18 @@ class SyncEnvPool:
     def __getattr__(self, name: str) -> Any:
         vec_env = self._pool._vec_env
         if vec_env is not None:
-            return getattr(vec_env, name)
-        if (
-            self._pool._http_client is not None
-            or self._pool._ray_backend is not None
-            or self._pool.endpoint is not None
-            or self._pool._cluster is not None
-        ):
-            if name == "seed":
-                return self._pool._seed_offset or 0
-            if name == "offload":
-                return self.pause
-            if name == "onload":
-                return self.resume
+            try:
+                return getattr(vec_env, name)
+            except AttributeError:
+                if name == "seed":
+                    return self._pool._seed_offset or 0
+                raise
+        if name == "seed":
+            return self._pool._seed_offset or 0
+        if name == "offload":
+            return self.pause
+        if name == "onload":
+            return self.resume
         raise AttributeError(
             f"{type(self).__name__!r} object has no attribute {name!r}"
         )
@@ -2047,7 +2385,9 @@ class SyncEnvPool:
                 self._direct_local = False
             return
         try:
-            if self._loop is not None and not self._loop.is_closed():
+            if (
+                self._loop is not None and not self._loop.is_closed()
+            ) or self._pool._started:
                 self._run(self._pool.close())
         finally:
             loop = self._loop

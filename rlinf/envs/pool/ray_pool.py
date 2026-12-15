@@ -27,11 +27,25 @@ from typing import Any
 import numpy as np
 import torch
 
-from rlinf.scheduler import Cluster, NodePlacementStrategy, PlacementStrategy, Worker
+from rlinf.scheduler import (
+    Cluster,
+    ErrorPolicy,
+    NodePlacementStrategy,
+    PlacementStrategy,
+    Worker,
+    WorkerGroupFuncExecutionError,
+)
 from rlinf.utils.logging import get_logger
 
 from ..sandbox import ExecResult, Sandbox, SandboxRegistry
-from .session import EnvSession, StepResult
+from .session import (
+    EnvSession,
+    EnvState,
+    EvalResult,
+    StepResult,
+    ToolResult,
+    ToolSchema,
+)
 
 logger = get_logger()
 
@@ -48,22 +62,34 @@ class EnvPoolWorker(Worker):
         env_dir: str = ".rlinf",
         scratch_dir: str | None = None,
         env_cfg: dict[str, Any] | None = None,
+        seed_offset: int | None = None,
+        total_num_processes: int | None = None,
         warm_size: int | Sequence[int] = 0,
         envd_binary: str | None = None,
     ) -> None:
         super().__init__()
         from .pool import EnvPool
 
-        local_num_envs = (
-            int(shard_num_envs[self._rank])
-            if isinstance(shard_num_envs, Sequence)
-            else int(shard_num_envs)
-        )
+        if isinstance(shard_num_envs, Sequence):
+            local_num_envs = int(shard_num_envs[self._rank])
+            active_shards = sum(1 for n in shard_num_envs if int(n) > 0)
+            active_rank = sum(1 for n in shard_num_envs[: self._rank] if int(n) > 0)
+        else:
+            local_num_envs = int(shard_num_envs)
+            active_shards = self._world_size if local_num_envs > 0 else 0
+            active_rank = self._rank
         local_warm = (
             int(warm_size[self._rank])
             if isinstance(warm_size, Sequence)
             else int(warm_size)
         )
+        effective_shards = max(1, active_shards)
+        base_seed_offset = 0 if seed_offset is None else int(seed_offset)
+        base_total_procs = (
+            1 if total_num_processes is None else max(1, int(total_num_processes))
+        )
+        worker_seed_offset = base_seed_offset * effective_shards + active_rank
+        worker_total_procs = base_total_procs * effective_shards
         self._pool: Any | None = (
             EnvPool(
                 env_name,
@@ -72,8 +98,9 @@ class EnvPoolWorker(Worker):
                 dir=env_dir,
                 scratch_dir=scratch_dir,
                 env_cfg=env_cfg,
-                seed_offset=self._rank,
-                total_num_processes=self._world_size,
+                seed_offset=worker_seed_offset,
+                total_num_processes=worker_total_procs,
+                worker_info=self.worker_info,
                 warm_size=local_warm,
                 envd_binary=envd_binary,
             )
@@ -98,6 +125,10 @@ class EnvPoolWorker(Worker):
             "rank": self._rank,
             "warm": self._pool.warm_count if self._pool is not None else 0,
             "capacity": self._pool.num_envs if self._pool is not None else 0,
+            "seed_offset": self._pool._seed_offset if self._pool is not None else None,
+            "total_num_processes": (
+                self._pool._total_num_processes if self._pool is not None else None
+            ),
             "sandboxes": caps,
         }
 
@@ -161,6 +192,24 @@ class EnvPoolWorker(Worker):
     async def get_file_lease(self, lease_id: str, rel_path: str) -> bytes:
         """Read a file from an active lease workspace."""
         return await self._leases[lease_id].get_file(rel_path)
+
+    async def state_lease(self, lease_id: str) -> EnvState:
+        """Return bookkeeping state for an active lease on this shard."""
+        return await self._leases[lease_id].state()
+
+    async def evaluate_lease(self, lease_id: str) -> EvalResult:
+        """Run the episode evaluator for an active lease on this shard."""
+        return await self._leases[lease_id].evaluate()
+
+    async def list_tools_lease(self, lease_id: str) -> list[ToolSchema]:
+        """List MCP tools exposed by an active lease on this shard."""
+        return await self._leases[lease_id].list_tools()
+
+    async def call_tool_lease(
+        self, lease_id: str, name: str, arguments: dict[str, Any]
+    ) -> ToolResult:
+        """Invoke a named MCP tool on an active lease on this shard."""
+        return await self._leases[lease_id].call_tool(name, arguments)
 
     async def fork_lease(self, lease_id: str, n: int) -> list[dict[str, Any]]:
         """CoW-fork an active lease into ``n`` sibling leases on this shard."""
@@ -257,19 +306,78 @@ class DistributedEnvPoolBackend:
             return outputs[0]
         if all(o is None for o in outputs):
             return None
-        first = outputs[0]
+        first = next(o for o in outputs if o is not None)
+        has_none = any(o is None for o in outputs)
+        inferred_sizes = (
+            list(shard_sizes)
+            if shard_sizes is not None and len(shard_sizes) == len(outputs)
+            else None
+        )
         if isinstance(first, torch.Tensor):
+            if has_none:
+                if first.ndim == 0:
+                    return torch.stack(
+                        [
+                            o
+                            if o is not None
+                            else torch.zeros((), dtype=first.dtype, device=first.device)
+                            for o in outputs
+                        ],
+                        dim=0,
+                    )
+                sizes = (
+                    inferred_sizes
+                    if inferred_sizes is not None
+                    else [first.shape[0]] * len(outputs)
+                )
+                return torch.cat(
+                    [
+                        o
+                        if o is not None
+                        else torch.zeros(
+                            (sizes[i], *first.shape[1:]),
+                            dtype=first.dtype,
+                            device=first.device,
+                        )
+                        for i, o in enumerate(outputs)
+                    ],
+                    dim=0,
+                )
             if first.ndim == 0:
                 return torch.stack(outputs, dim=0)
             return torch.cat(outputs, dim=0)
         if isinstance(first, np.ndarray):
+            if has_none:
+                if first.ndim == 0:
+                    return np.stack(
+                        [
+                            o if o is not None else np.zeros((), dtype=first.dtype)
+                            for o in outputs
+                        ],
+                        axis=0,
+                    )
+                sizes = (
+                    inferred_sizes
+                    if inferred_sizes is not None
+                    else [first.shape[0]] * len(outputs)
+                )
+                return np.concatenate(
+                    [
+                        o
+                        if o is not None
+                        else np.zeros((sizes[i], *first.shape[1:]), dtype=first.dtype)
+                        for i, o in enumerate(outputs)
+                    ],
+                    axis=0,
+                )
             if first.ndim == 0:
                 return np.stack(outputs, axis=0)
             return np.concatenate(outputs, axis=0)
         if isinstance(first, tuple):
             return tuple(
                 cls._merge_shard_outputs(
-                    [o[i] for o in outputs], shard_sizes=shard_sizes
+                    [o[i] if o is not None else None for o in outputs],
+                    shard_sizes=shard_sizes,
                 )
                 for i in range(len(first))
             )
@@ -355,8 +463,11 @@ class DistributedEnvPoolBackend:
             return merged_dict
         if isinstance(first, list):
             merged: list[Any] = []
-            for part in outputs:
-                merged.extend(part)
+            for i, part in enumerate(outputs):
+                if part is not None:
+                    merged.extend(part)
+                elif inferred_sizes is not None:
+                    merged.extend([None] * inferred_sizes[i])
             return merged
         return outputs
 
@@ -427,6 +538,11 @@ class DistributedEnvPoolBackend:
                 raise ValueError(
                     f"Expected {expected_total} actions for batch step, got {len(actions)}."
                 )
+        else:
+            raise TypeError(
+                "Expected batch actions to be a dict, torch.Tensor, np.ndarray, "
+                f"or non-string sequence, got {type(actions).__name__}."
+            )
         if world_size == 1:
             return [actions]
         slices: list[Any] = []
@@ -447,6 +563,8 @@ class DistributedEnvPoolBackend:
         env_dir: Path = Path(".rlinf"),
         scratch_dir: Path | None = None,
         env_cfg: dict[str, Any] | None = None,
+        seed_offset: int | None = None,
+        total_num_processes: int | None = None,
         warm_size: int = 0,
         envd_binary: Path | None = None,
         group_name: str | None = None,
@@ -461,6 +579,8 @@ class DistributedEnvPoolBackend:
         self._env_dir = str(env_dir)
         self._scratch_dir = str(scratch_dir) if scratch_dir else None
         self._env_cfg = dict(env_cfg) if env_cfg else {}
+        self._seed_offset = seed_offset
+        self._total_num_processes = total_num_processes
         self._warm_size = warm_size
         self._envd_binary = str(envd_binary) if envd_binary else None
         self._group_name = group_name or f"EnvPool-{env_name}-{uuid.uuid4().hex[:8]}"
@@ -504,8 +624,30 @@ class DistributedEnvPoolBackend:
         return avail >= target
 
     def _resolve_strategy(self) -> PlacementStrategy:
+        def _alive_group_strategy(
+            node_group: Any, *, preserve_label: bool = True
+        ) -> NodePlacementStrategy:
+            alive_ranks = set(self._cluster.alive_node_ranks)
+            alive_local = [
+                i for i, nr in enumerate(node_group.node_ranks) if nr in alive_ranks
+            ]
+            if not alive_local:
+                raise RuntimeError(
+                    f"Node group {node_group.label!r} has no alive nodes."
+                )
+            return NodePlacementStrategy(
+                alive_local,
+                node_group_label=node_group.label if preserve_label else None,
+            )
+
         if self._placement is None:
-            return NodePlacementStrategy(list(range(self._cluster.num_nodes)))
+            default_group = self._cluster.get_node_group()
+            if default_group is not None:
+                return _alive_group_strategy(default_group, preserve_label=False)
+            alive_ranks = self._cluster.alive_node_ranks
+            if not alive_ranks:
+                raise RuntimeError("Cluster has no alive nodes.")
+            return NodePlacementStrategy(alive_ranks)
         if isinstance(self._placement, PlacementStrategy):
             return self._placement
         if isinstance(self._placement, (str, int)) and not isinstance(
@@ -514,7 +656,7 @@ class DistributedEnvPoolBackend:
             spec_str = str(self._placement).strip()
             node_group = self._cluster.get_node_group(spec_str)
             if node_group is not None:
-                return NodePlacementStrategy(list(node_group.node_ranks))
+                return _alive_group_strategy(node_group)
             from omegaconf import OmegaConf
 
             from rlinf.scheduler import ComponentPlacement
@@ -543,7 +685,7 @@ class DistributedEnvPoolBackend:
                     raise ValueError(
                         f"Unknown node group {spec_dict['node_group']!r} in cluster."
                     )
-                return NodePlacementStrategy(list(node_group.node_ranks))
+                return _alive_group_strategy(node_group)
             try:
                 cp = ComponentPlacement(
                     OmegaConf.create(
@@ -560,6 +702,30 @@ class DistributedEnvPoolBackend:
             f"Unsupported placement specification {self._placement!r} "
             f"(type {type(self._placement).__name__})."
         )
+
+    @staticmethod
+    def _call_all(group: Any) -> Any:
+        """Return a WorkerGroup proxy that raises errors without terminating the driver."""
+        return group.on_error(ErrorPolicy.RAISE)
+
+    @staticmethod
+    def _call_rank(group: Any, rank: int) -> Any:
+        """Return a single-rank WorkerGroup proxy that raises errors without killing the driver."""
+        return group.execute_on(rank, on_error=ErrorPolicy.RAISE)
+
+    @staticmethod
+    async def _await_rpc(work: Any) -> Any:
+        """Await a WorkerGroup call and unwrap single-rank worker exceptions."""
+        try:
+            return await work.async_wait()
+        except WorkerGroupFuncExecutionError as exc:
+            if len(exc.last_exceptions) == 1:
+                err = next(iter(exc.last_exceptions.values()))
+                cause = getattr(err, "cause", None)
+                if isinstance(cause, BaseException):
+                    raise cause from exc
+                raise err from exc
+            raise
 
     async def start(self) -> None:
         """Launch the :class:`EnvPoolWorker` group across placed nodes."""
@@ -596,6 +762,8 @@ class DistributedEnvPoolBackend:
             env_dir=self._env_dir,
             scratch_dir=self._scratch_dir,
             env_cfg=self._env_cfg,
+            seed_offset=self._seed_offset,
+            total_num_processes=self._total_num_processes,
             warm_size=shard_warm_sizes,
             envd_binary=self._envd_binary,
         ).launch(
@@ -604,11 +772,15 @@ class DistributedEnvPoolBackend:
             placement_strategy=strategy,
         )
         try:
-            await group.start_shard().async_wait()
+            await self._await_rpc(self._call_all(group).start_shard())
         except BaseException:
-            with contextlib.suppress(Exception):
-                await group.close_shard().async_wait()
-            group.shutdown()
+            import ray
+
+            if ray.is_initialized():
+                with contextlib.suppress(Exception):
+                    await self._await_rpc(self._call_all(group).close_shard())
+                with contextlib.suppress(Exception):
+                    group.shutdown()
             raise
         self._group = group
         self._started = True
@@ -642,15 +814,15 @@ class DistributedEnvPoolBackend:
         async def _reclaim() -> None:
             cond = self._ensure_permit_cond()
             try:
-                res = await work.async_wait()
+                res = await self._await_rpc(work)
                 items = res[0]
                 lease_list = items if isinstance(items, list) else [items]
                 for item in lease_list:
                     with contextlib.suppress(Exception):
-                        await (
-                            group.execute_on(rank)
-                            .release_lease(str(item["lease_id"]))
-                            .async_wait()
+                        await self._await_rpc(
+                            self._call_rank(group, rank).release_lease(
+                                str(item["lease_id"])
+                            )
                         )
             except Exception:
                 pass
@@ -680,19 +852,15 @@ class DistributedEnvPoolBackend:
             sess: EnvSession, t: dict[str, Any] | None, seed: int | None
         ) -> StepResult:
             del sess
-            res = (
-                await self._group.execute_on(rank)
-                .reset_lease(lease_id, t, seed)
-                .async_wait()
+            res = await self._await_rpc(
+                self._call_rank(self._group, rank).reset_lease(lease_id, t, seed)
             )
             return res[0]
 
         async def _step(sess: EnvSession, action: Any) -> StepResult:
             del sess
-            res = (
-                await self._group.execute_on(rank)
-                .step_lease(lease_id, action)
-                .async_wait()
+            res = await self._await_rpc(
+                self._call_rank(self._group, rank).step_lease(lease_id, action)
             )
             return res[0]
 
@@ -704,27 +872,57 @@ class DistributedEnvPoolBackend:
             env: dict[str, str] | None,
         ) -> ExecResult:
             del sess
-            res = (
-                await self._group.execute_on(rank)
-                .exec_lease(lease_id, command, timeout_s, cwd, env)
-                .async_wait()
+            res = await self._await_rpc(
+                self._call_rank(self._group, rank).exec_lease(
+                    lease_id, command, timeout_s, cwd, env
+                )
             )
             return res[0]
 
         async def _put_file(sess: EnvSession, rel_path: str, content: bytes) -> None:
             del sess
-            await (
-                self._group.execute_on(rank)
-                .put_file_lease(lease_id, rel_path, content)
-                .async_wait()
+            await self._await_rpc(
+                self._call_rank(self._group, rank).put_file_lease(
+                    lease_id, rel_path, content
+                )
             )
 
         async def _get_file(sess: EnvSession, rel_path: str) -> bytes:
             del sess
-            res = (
-                await self._group.execute_on(rank)
-                .get_file_lease(lease_id, rel_path)
-                .async_wait()
+            res = await self._await_rpc(
+                self._call_rank(self._group, rank).get_file_lease(lease_id, rel_path)
+            )
+            return res[0]
+
+        async def _state(sess: EnvSession) -> EnvState:
+            del sess
+            res = await self._await_rpc(
+                self._call_rank(self._group, rank).state_lease(lease_id)
+            )
+            return res[0]
+
+        async def _evaluate(sess: EnvSession) -> EvalResult:
+            del sess
+            res = await self._await_rpc(
+                self._call_rank(self._group, rank).evaluate_lease(lease_id)
+            )
+            return res[0]
+
+        async def _list_tools(sess: EnvSession) -> list[ToolSchema]:
+            del sess
+            res = await self._await_rpc(
+                self._call_rank(self._group, rank).list_tools_lease(lease_id)
+            )
+            return res[0]
+
+        async def _call_tool(
+            sess: EnvSession, name: str, arguments: dict[str, Any]
+        ) -> ToolResult:
+            del sess
+            res = await self._await_rpc(
+                self._call_rank(self._group, rank).call_tool_lease(
+                    lease_id, name, arguments
+                )
             )
             return res[0]
 
@@ -742,9 +940,9 @@ class DistributedEnvPoolBackend:
                     )
                 self._shard_leases[rank] += n
                 group = self._group
-            work = group.execute_on(rank).fork_lease(lease_id, n)
+            work = self._call_rank(group, rank).fork_lease(lease_id, n)
             try:
-                forked = await work.async_wait()
+                forked = await self._await_rpc(work)
             except asyncio.CancelledError:
                 self._schedule_reclaim_leases(group, rank, work, n)
                 raise
@@ -756,10 +954,10 @@ class DistributedEnvPoolBackend:
             if self._closed or self._group is None:
                 for item in forked[0]:
                     with contextlib.suppress(Exception):
-                        await (
-                            group.execute_on(rank)
-                            .release_lease(str(item["lease_id"]))
-                            .async_wait()
+                        await self._await_rpc(
+                            self._call_rank(group, rank).release_lease(
+                                str(item["lease_id"])
+                            )
                         )
                 async with cond:
                     self._shard_leases[rank] = max(0, self._shard_leases[rank] - n)
@@ -773,10 +971,8 @@ class DistributedEnvPoolBackend:
             del sess
             try:
                 if self._group is not None:
-                    await (
-                        self._group.execute_on(rank)
-                        .release_lease(lease_id)
-                        .async_wait()
+                    await self._await_rpc(
+                        self._call_rank(self._group, rank).release_lease(lease_id)
                     )
             finally:
                 cond = self._ensure_permit_cond()
@@ -790,9 +986,13 @@ class DistributedEnvPoolBackend:
             sandbox_name=sandbox_name,
             reset_handler=_reset,
             step_handler=_step,
+            state_handler=_state,
             exec_handler=_exec,
             put_file_handler=_put_file,
             get_file_handler=_get_file,
+            eval_handler=_evaluate,
+            tools_handler=_list_tools,
+            tool_call_handler=_call_tool,
             on_fork=_fork,
             on_close=_close,
         )
@@ -820,9 +1020,9 @@ class DistributedEnvPoolBackend:
             rank = self._pick_rank(task)
             self._shard_leases[rank] += 1
             group = self._group
-        work = group.execute_on(rank).acquire_lease(task)
+        work = self._call_rank(group, rank).acquire_lease(task)
         try:
-            res = await work.async_wait()
+            res = await self._await_rpc(work)
         except asyncio.CancelledError:
             self._schedule_reclaim_leases(group, rank, work, 1)
             raise
@@ -833,10 +1033,8 @@ class DistributedEnvPoolBackend:
             raise
         if self._closed or self._group is None:
             with contextlib.suppress(Exception):
-                await (
-                    group.execute_on(rank)
-                    .release_lease(str(res[0]["lease_id"]))
-                    .async_wait()
+                await self._await_rpc(
+                    self._call_rank(group, rank).release_lease(str(res[0]["lease_id"]))
                 )
             async with cond:
                 self._shard_leases[rank] = max(0, self._shard_leases[rank] - 1)
@@ -944,11 +1142,11 @@ class DistributedEnvPoolBackend:
         tasks_list = list(tasks) if tasks is not None else None
         try:
             release_works = [
-                group.execute_on(rank).release_batch_sessions_shard()
+                self._call_rank(group, rank).release_batch_sessions_shard()
                 for rank in zero_ranks
             ]
             for w in release_works:
-                await w.async_wait()
+                await self._await_rpc(w)
 
             if zero_ranks:
                 async with cond:
@@ -966,13 +1164,13 @@ class DistributedEnvPoolBackend:
                     else None
                 )
                 reset_works.append(
-                    group.execute_on(rank).batch_reset(
+                    self._call_rank(group, rank).batch_reset(
                         r_seed, rank_tasks, batch_size=size
                     )
                 )
                 offset += size
 
-            outputs = [(await w.async_wait())[0] for w in reset_works]
+            outputs = [(await self._await_rpc(w))[0] for w in reset_works]
             async with cond:
                 for rank in self._active_ranks:
                     self._shard_batch[rank] = target_by_rank[rank]
@@ -982,7 +1180,9 @@ class DistributedEnvPoolBackend:
         except BaseException:
             if not self._is_vector:
                 with contextlib.suppress(Exception):
-                    await group.release_batch_sessions_shard().async_wait()
+                    await self._await_rpc(
+                        self._call_all(group).release_batch_sessions_shard()
+                    )
             async with cond:
                 self._shard_batch = [0] * self._world_size
                 self._batch_active = False
@@ -1040,12 +1240,14 @@ class DistributedEnvPoolBackend:
                 )
                 group = await self._reserve_vector_batch_locked()
                 works = [
-                    group.execute_on(rank).batch_step(rank_actions, batch_size=size)
+                    self._call_rank(group, rank).batch_step(
+                        rank_actions, batch_size=size
+                    )
                     for rank, size, rank_actions in zip(
                         self._active_ranks, active_sizes, action_slices
                     )
                 ]
-                outputs = [(await w.async_wait())[0] for w in works]
+                outputs = [(await self._await_rpc(w))[0] for w in works]
                 return self._merge_shard_outputs(outputs, shard_sizes=active_sizes)
 
             if not self._batch_active:
@@ -1070,71 +1272,101 @@ class DistributedEnvPoolBackend:
                 actions, len(nonzero_ranks), nonzero_sizes
             )
             works = [
-                self._group.execute_on(rank).batch_step(rank_actions, batch_size=size)
+                self._call_rank(self._group, rank).batch_step(
+                    rank_actions, batch_size=size
+                )
                 for rank, size, rank_actions in zip(
                     nonzero_ranks, nonzero_sizes, action_slices
                 )
             ]
-            outputs = [(await w.async_wait())[0] for w in works]
+            outputs = [(await self._await_rpc(w))[0] for w in works]
             return self._merge_shard_outputs(outputs, shard_sizes=nonzero_sizes)
 
     async def chunk_step(self, chunk_actions: Any) -> Any:
         """Slice ``chunk_actions`` across worker shards, step in parallel, and merge."""
         await self.start()
         assert self._group is not None
+        if not self._is_vector:
+            raise NotImplementedError(
+                f"EnvPool {self.env_name!r} does not implement chunk_step()."
+            )
         async with self._ensure_batch_lock():
             active_sizes = [self._shard_sizes[r] for r in self._active_ranks]
             action_slices = self._slice_shard_actions(
                 chunk_actions, len(self._active_ranks), active_sizes
             )
-            group = (
-                await self._reserve_vector_batch_locked()
-                if self._is_vector
-                else self._group
-            )
+            group = await self._reserve_vector_batch_locked()
             works = [
-                group.execute_on(rank).batch_chunk_step(rank_actions)
+                self._call_rank(group, rank).batch_chunk_step(rank_actions)
                 for rank, rank_actions in zip(self._active_ranks, action_slices)
             ]
-            outputs = [(await w.async_wait())[0] for w in works]
+            outputs = [(await self._await_rpc(w))[0] for w in works]
             return self._merge_chunk_step_outputs(outputs, shard_sizes=active_sizes)
 
     async def update_reset_state_ids(self) -> None:
         """Advance reset-state sampling on all worker shards."""
         if self._group is not None:
-            await self._group.update_reset_state_ids_shard().async_wait()
+            await self._await_rpc(
+                self._call_all(self._group).update_reset_state_ids_shard()
+            )
 
     async def set_is_start(self, value: bool) -> None:
         """Set embodied ``is_start`` flag on all worker shards."""
         if self._group is not None:
-            await self._group.set_is_start_shard(bool(value)).async_wait()
+            await self._await_rpc(
+                self._call_all(self._group).set_is_start_shard(bool(value))
+            )
 
     async def prefetch(self, tasks: Sequence[dict[str, Any]]) -> None:
-        """Route lookahead prefetch hints to their affinity shards."""
+        """Route lookahead prefetch hints across shards and warm them in parallel."""
         await self.start()
         assert self._group is not None
-        buckets: dict[int, list[dict[str, Any]]] = {
-            r: [] for r in range(self._world_size)
-        }
+        if not self._active_ranks or not tasks:
+            return
+        buckets: dict[int, list[dict[str, Any]]] = {r: [] for r in self._active_ranks}
+        planned: dict[int, int] = dict.fromkeys(self._active_ranks, 0)
         for task in tasks:
-            buckets[self._pick_rank(task)].append(task)
-        for rank, shard_tasks in buckets.items():
-            if shard_tasks:
-                await (
-                    self._group.execute_on(rank)
-                    .prefetch_shard(shard_tasks)
-                    .async_wait()
+            chosen: int | None = None
+            if task:
+                affinity = (
+                    task.get("image") or task.get("repo") or task.get("affinity_key")
                 )
+                if affinity:
+                    digest = hashlib.blake2b(
+                        str(affinity).encode("utf-8"), digest_size=4
+                    ).digest()
+                    preferred = self._active_ranks[
+                        int.from_bytes(digest, "little") % len(self._active_ranks)
+                    ]
+                    if self._shard_free(preferred) - planned[preferred] > 0:
+                        chosen = preferred
+            if chosen is None:
+                chosen = min(
+                    self._active_ranks,
+                    key=lambda r: (
+                        self._shard_free(r) - planned[r] <= 0,
+                        self._shard_occupied(r) + planned[r],
+                    ),
+                )
+            buckets[chosen].append(task)
+            planned[chosen] += 1
+        works = [
+            self._call_rank(self._group, rank).prefetch_shard(shard_tasks)
+            for rank, shard_tasks in buckets.items()
+            if shard_tasks
+        ]
+        if works:
+            await asyncio.gather(*(self._await_rpc(w) for w in works))
 
     async def pause(self) -> None:
         """Pause/offload all worker shards."""
         if self._group is not None:
-            await self._group.pause_shard().async_wait()
+            await self._await_rpc(self._call_all(self._group).pause_shard())
 
     async def resume(self) -> None:
         """Resume all worker shards."""
         if self._group is not None:
-            await self._group.resume_shard().async_wait()
+            await self._await_rpc(self._call_all(self._group).resume_shard())
 
     async def warm(self, count: int) -> int:
         """Pre-warm ``count`` instances across worker shards."""
@@ -1145,12 +1377,12 @@ class DistributedEnvPoolBackend:
         n_active = len(self._active_ranks)
         base, rem = divmod(min(count, self.num_envs), n_active)
         works = [
-            self._group.execute_on(rank).warm_shard(
+            self._call_rank(self._group, rank).warm_shard(
                 min(self._shard_sizes[rank], base + (1 if idx < rem else 0))
             )
             for idx, rank in enumerate(self._active_ranks)
         ]
-        counts = [(await w.async_wait())[0] for w in works]
+        counts = [(await self._await_rpc(w))[0] for w in works]
         return sum(int(c) for c in counts)
 
     async def release_batch_sessions(self) -> int:
@@ -1162,7 +1394,9 @@ class DistributedEnvPoolBackend:
             counts: list[int] = []
             try:
                 if group is not None:
-                    counts = await group.release_batch_sessions_shard().async_wait()
+                    counts = await self._await_rpc(
+                        self._call_all(group).release_batch_sessions_shard()
+                    )
             finally:
                 async with cond:
                     self._shard_batch = [0] * self._world_size
@@ -1191,10 +1425,14 @@ class DistributedEnvPoolBackend:
         if self._group is not None:
             group = self._group
             self._group = None
-            try:
-                await group.close_shard().async_wait()
-            except Exception as exc:
-                logger.warning("Closing EnvPoolWorker shards failed: %s", exc)
-            finally:
-                group.shutdown()
+            import ray
+
+            if ray.is_initialized():
+                try:
+                    await self._await_rpc(self._call_all(group).close_shard())
+                except Exception as exc:
+                    logger.warning("Closing EnvPoolWorker shards failed: %s", exc)
+                finally:
+                    with contextlib.suppress(Exception):
+                        group.shutdown()
         self._started = False

@@ -100,6 +100,11 @@ class WorkerGroupFuncExecutionError(RuntimeError):
             for rank, error in last_errors.items()
             if rank in failed_ranks
         }
+        self.last_exceptions: dict[int, BaseException] = {
+            rank: error
+            for rank, error in last_errors.items()
+            if rank in failed_ranks and isinstance(error, BaseException)
+        }
         details = ", ".join(
             (
                 f"rank={rank} restarts={self.restart_counts.get(rank, 0)} "

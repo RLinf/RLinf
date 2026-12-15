@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -102,27 +103,21 @@ class BwrapSandbox(LocalWorkspaceSandbox):
                 available=False,
                 reason="`bwrap` binary not found in PATH",
             )
-        # Verify the exact namespace flags used at runtime actually succeed.
-        proc = subprocess.run(
-            [
-                bwrap_bin,
-                "--unshare-all",
-                "--ro-bind",
-                "/",
-                "/",
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "--tmpfs",
-                "/tmp",
-                "--",
-                "/bin/true",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        # Verify the exact namespace + workspace mount flags used at runtime succeed.
+        with tempfile.TemporaryDirectory(prefix="rlinf-bwrap-probe-") as tmpdir:
+            argv = cls.build_command(
+                bwrap_bin=bwrap_bin,
+                workdir=Path(tmpdir),
+                command=["/bin/true"],
+                network=False,
+                cwd_in_sandbox="/workspace",
+            )
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).strip()
             return SandboxCapabilities(
@@ -143,6 +138,9 @@ class BwrapSandbox(LocalWorkspaceSandbox):
         lease: LeaseSpec | None = None,
     ) -> BwrapSandbox:
         self._require_unstarted()
+        caps = self.probe()
+        if not caps.available:
+            raise RuntimeError(f"bwrap sandbox unavailable: {caps.reason}")
         bwrap_bin = shutil.which("bwrap")
         if bwrap_bin is None:
             raise RuntimeError("`bwrap` binary not found in PATH.")

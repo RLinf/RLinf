@@ -646,6 +646,32 @@ class TestWorkerGroup:
         assert responses[0].rank == 1
         assert responses[0].result["value"] == "hello-cross-group"
 
+    def test_isolated_multigpu_worker_http_resolves_local_rank(self, cluster: Cluster):
+        """Isolated multi-GPU Ray workers resolve cuda:0 (local_rank), not physical local_accelerator_rank."""
+        if not (torch.cuda.is_available() and cluster.num_accelerators >= 2):
+            pytest.skip("Requires at least 2 GPUs")
+
+        placement = PackedPlacementStrategy(0, 1)
+        group = _IsolatedHttpDeviceWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=placement,
+            name="w12_iso_http_group",
+        )
+        srv_name = f"w12_iso_srv_{os.getpid()}"
+        try:
+            srv_info = group.execute_on(1).start_http_probe_server(srv_name).wait()[0]
+            assert srv_info["local_accelerator_rank"] == 1
+            assert srv_info["local_rank"] == 0
+            assert srv_info["resolved"] == "cuda:0"
+
+            cli_info = group.execute_on(0).run_http_probe_client(srv_name).wait()[0]
+            assert cli_info["local_rank"] == 0
+            assert cli_info["resolved"] == "cuda:0"
+            assert cli_info["reply"]["dev"] == "cuda:0"
+            assert cli_info["reply"]["sum"] == pytest.approx(3072.0)
+        finally:
+            group.execute_on(1).stop_http_probe_server().wait()
+
 
 class TestLoadUserExtensions:
     """Tests for the Worker._load_user_extensions method."""
@@ -715,6 +741,7 @@ class TestWorkerShutdown:
         worker._worker_manager = mock.Mock()
         worker._rendezvous = None
         worker._http_servers = {}
+        worker._registered_http_servers = {}
         worker._http_clients = {}
         worker._stop_cmd_dispatcher = mock.Mock()
         worker.log_warning = mock.Mock()
@@ -2751,3 +2778,76 @@ def test_ascend_lazy_rotary_patch_defers_transformers_import(monkeypatch, tmp_pa
             if name == "transformers" or name.startswith("transformers."):
                 sys.modules.pop(name, None)
         sys.modules.update(saved_modules)
+
+
+class _IsolatedHttpDeviceWorker(Worker):
+    """Worker verifying HTTP device resolution under isolated multi-GPU placement."""
+
+    def __init__(self):
+        super().__init__()
+        self._srv = None
+
+    def start_http_probe_server(self, name: str) -> dict:
+        import asyncio
+
+        assert self.torch_platform is not None
+        assert self.torch_platform.is_initialized() is False
+        resolved = self._resolve_http_local_device()
+        self._srv = self.create_http_server(name, register=True)
+
+        async def _echo_gpu(payload: dict) -> dict:
+            t = payload["t"]
+            return {"dev": str(t.device), "sum": float(t.sum().item())}
+
+        self._srv.add_frame_route("/echo_gpu", _echo_gpu)
+        self._srv_loop = asyncio.new_event_loop()
+        self._srv_thread = threading.Thread(
+            target=self._srv_loop.run_forever, daemon=True
+        )
+        self._srv_thread.start()
+        asyncio.run_coroutine_threadsafe(self._srv.start(), self._srv_loop).result(
+            timeout=15
+        )
+        return {
+            "rank": self._rank,
+            "local_rank": self._local_rank,
+            "local_accelerator_rank": self._local_accelerator_rank,
+            "resolved": str(resolved),
+            "url": self._srv.url,
+        }
+
+    def run_http_probe_client(self, name: str) -> dict:
+        import asyncio
+
+        assert self.torch_platform is not None
+        assert self.torch_platform.is_initialized() is False
+        resolved = self._resolve_http_local_device()
+
+        async def _call() -> dict:
+            cli = self.connect_http_server(name, transport="connection", timeout_s=20.0)
+            try:
+                t = torch.full((1024,), 3.0, device=resolved)
+                return await cli.post_frame("/echo_gpu", {"t": t})
+            finally:
+                await cli.close()
+
+        reply = asyncio.run(_call())
+        return {
+            "rank": self._rank,
+            "local_rank": self._local_rank,
+            "local_accelerator_rank": self._local_accelerator_rank,
+            "resolved": str(resolved),
+            "reply": reply,
+        }
+
+    def stop_http_probe_server(self) -> None:
+        import asyncio
+
+        if self._srv is not None:
+            asyncio.run_coroutine_threadsafe(self._srv.close(), self._srv_loop).result(
+                timeout=15
+            )
+            self._srv_loop.call_soon_threadsafe(self._srv_loop.stop)
+            self._srv_thread.join(timeout=5)
+            self._srv_loop.close()
+            self._srv = None

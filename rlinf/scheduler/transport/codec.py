@@ -32,6 +32,7 @@ import math
 import struct
 import threading
 from collections import OrderedDict
+from collections.abc import Callable
 from typing import Any, ClassVar, Literal
 
 import msgpack
@@ -181,18 +182,51 @@ class BinaryFrameCodec:
             return _register(target_cls)
         return _register
 
-    @staticmethod
-    def _encode_numpy_dtype(dtype: np.dtype) -> Any:
+    @classmethod
+    def _encode_numpy_dtype(cls, dtype: np.dtype) -> Any:
         """Serialize a NumPy dtype preserving byte order and structured fields."""
         if dtype.names is not None:
-            return [list(field) for field in dtype.descr]
+            return [
+                [
+                    list(f[0]) if isinstance(f[0], tuple) else f[0],
+                    cls._encode_numpy_dtype(dtype.fields[f[0]][0])
+                    if isinstance(f[1], list)
+                    and isinstance(f[0], str)
+                    and dtype.fields is not None
+                    and f[0] in dtype.fields
+                    else f[1],
+                    *(
+                        [list(f[2]) if isinstance(f[2], tuple) else f[2]]
+                        if len(f) == 3
+                        else []
+                    ),
+                ]
+                for f in dtype.descr
+            ]
         return dtype.str
 
-    @staticmethod
-    def _decode_numpy_dtype(spec: Any) -> np.dtype:
+    @classmethod
+    def _decode_dtype_descr(cls, descr: list[Any]) -> list[tuple[Any, ...]]:
+        out: list[tuple[Any, ...]] = []
+        for field in descr:
+            name = tuple(field[0]) if isinstance(field[0], list) else field[0]
+            sub = (
+                cls._decode_dtype_descr(field[1])
+                if isinstance(field[1], list)
+                else field[1]
+            )
+            if len(field) == 3:
+                shape = tuple(field[2]) if isinstance(field[2], list) else field[2]
+                out.append((name, sub, shape))
+            else:
+                out.append((name, sub))
+        return out
+
+    @classmethod
+    def _decode_numpy_dtype(cls, spec: Any) -> np.dtype:
         """Restore a NumPy dtype serialized by :meth:`_encode_numpy_dtype`."""
         if isinstance(spec, list):
-            return np.dtype([tuple(field) for field in spec])
+            return np.dtype(cls._decode_dtype_descr(spec))
         return np.dtype(spec)
 
     @classmethod
@@ -220,7 +254,9 @@ class BinaryFrameCodec:
     @staticmethod
     def tensor_to_byte_view(tensor: torch.Tensor) -> tuple[torch.Tensor, memoryview]:
         """Return a CPU contiguous uint8 tensor owner and its zero-copy byte view."""
-        flat = tensor.detach().cpu().contiguous().reshape(-1)
+        flat = (
+            tensor.detach().resolve_conj().resolve_neg().cpu().contiguous().reshape(-1)
+        )
         if flat.numel() == 0:
             empty = torch.empty(0, dtype=torch.uint8)
             return empty, memoryview(b"")
@@ -434,7 +470,14 @@ class BinaryFrameCodec:
         pos = 0
         try:
             for tid, tensor in device_tensors.items():
-                flat_u8 = tensor.detach().contiguous().reshape(-1).view(torch.uint8)
+                flat_u8 = (
+                    tensor.detach()
+                    .resolve_conj()
+                    .resolve_neg()
+                    .contiguous()
+                    .reshape(-1)
+                    .view(torch.uint8)
+                )
                 nbytes = flat_u8.numel()
                 end = pos + nbytes
                 staging_slice = staging_tensor[pos:end]
@@ -990,10 +1033,18 @@ class BinaryFrameCodec:
         self, view: memoryview, owner: Any
     ) -> tuple[bytes | memoryview, Any | None]:
         native = self._get_native_codec(self.compression)
-        if native is not None and isinstance(owner, torch.Tensor):
-            src_u8 = owner
-            if src_u8.dtype != torch.uint8 or src_u8.device.type != "cpu":
-                src_u8 = torch.frombuffer(view, dtype=torch.uint8)
+        if native is not None:
+            if (
+                isinstance(owner, torch.Tensor)
+                and owner.dtype == torch.uint8
+                and owner.device.type == "cpu"
+            ):
+                src_u8 = owner
+            else:
+                src_u8 = torch.frombuffer(
+                    view if not view.readonly else bytearray(view),
+                    dtype=torch.uint8,
+                )
             bound = native.compress_bound(len(view))
             if bound is not None and bound > 0:
                 dst = torch.empty(bound, dtype=torch.uint8)
@@ -1128,9 +1179,8 @@ class BinaryFrameCodec:
                         "All tensors must be contiguous when using P2P communication. "
                         "Call .contiguous() before sending."
                     )
-                contig = (
-                    obj.detach() if require_contiguous else obj.detach().contiguous()
-                )
+                base = obj.detach().resolve_conj().resolve_neg()
+                contig = base if require_contiguous else base.contiguous()
                 dtype_name = self.dtype_to_wire_name(contig.dtype)
                 shape = list(contig.shape)
                 if contig.device.type == "cpu":
@@ -1212,6 +1262,10 @@ class BinaryFrameCodec:
                 }
             if obj_type is list:
                 return [_split(item) for item in obj]
+            if obj_type is torch.dtype or isinstance(obj, torch.dtype):
+                return {marker_key: "dtype", "v": self.dtype_to_wire_name(obj)}
+            if obj_type is torch.Size or isinstance(obj, torch.Size):
+                return {marker_key: "size", "v": list(obj)}
             if obj_type is tuple:
                 return {marker_key: "tuple", "v": [_split(item) for item in obj]}
             if obj_type is set:
@@ -1257,7 +1311,11 @@ class BinaryFrameCodec:
         cpu_tensors: list[torch.Tensor],
         accel_tensors: list[torch.Tensor],
         *,
-        target_accel_device: torch.device | str | None = None,
+        target_accel_device: torch.device
+        | str
+        | Callable[[], torch.device]
+        | None = None,
+        allow_pickle_leaf: bool = True,
     ) -> Any:
         """Reconstruct a payload split by :meth:`split_payload`."""
         import pickle
@@ -1269,8 +1327,23 @@ class BinaryFrameCodec:
             )
         tree = msgpack.unpackb(mv[4:], raw=False, strict_map_key=False)
         marker_key = self._MARKER_KEY
+        resolved_accel_device: torch.device | str | None = None
+        accel_device_resolved = False
+        moved_accel_device: torch.device | None = None
+
+        def _get_target_accel_device() -> torch.device | str | None:
+            nonlocal resolved_accel_device, accel_device_resolved
+            if not accel_device_resolved:
+                resolved_accel_device = (
+                    target_accel_device()
+                    if callable(target_accel_device)
+                    else target_accel_device
+                )
+                accel_device_resolved = True
+            return resolved_accel_device
 
         def _restore(obj: Any) -> Any:
+            nonlocal moved_accel_device
             if isinstance(obj, dict):
                 tag = obj.get(marker_key)
                 if tag is None:
@@ -1279,7 +1352,11 @@ class BinaryFrameCodec:
                     t = cpu_tensors[int(obj["i"])]
                     dev_str = obj.get("dev")
                     if dev_str is not None and target_accel_device is not None:
-                        t = t.to(target_accel_device, non_blocking=True)
+                        target_dev = _get_target_accel_device()
+                        if target_dev is not None:
+                            t = t.to(target_dev, non_blocking=True)
+                            if t.device.type != "cpu":
+                                moved_accel_device = t.device
                     return t
                 if tag == "slot_accel":
                     return accel_tensors[int(obj["i"])]
@@ -1293,6 +1370,10 @@ class BinaryFrameCodec:
                     if obj.get("u8") or arr.dtype != target_dtype:
                         arr = arr.view(target_dtype)
                     return arr.reshape(shape)
+                if tag == "dtype":
+                    return self.wire_name_to_dtype(str(obj["v"]))
+                if tag == "size":
+                    return torch.Size(int(d) for d in obj["v"])
                 if tag == "tuple":
                     return tuple(_restore(x) for x in obj["v"])
                 if tag == "set":
@@ -1323,16 +1404,29 @@ class BinaryFrameCodec:
                         object.__setattr__(instance, k, _restore(v))
                     return instance
                 if tag == "dc_dyn":
+                    if not allow_pickle_leaf:
+                        raise ValueError(
+                            "BinaryFrameCodec refuses pickled dataclass ('dc_dyn'); "
+                            "pickle fallback is disabled."
+                        )
                     dc_cls = pickle.loads(obj["cls"])
                     instance = object.__new__(dc_cls)
                     for k, v in obj["f"].items():
                         object.__setattr__(instance, k, _restore(v))
                     return instance
                 if tag == "pkl":
+                    if not allow_pickle_leaf:
+                        raise ValueError(
+                            "BinaryFrameCodec refuses pickled leaf ('pkl'); "
+                            "pickle fallback is disabled."
+                        )
                     return pickle.loads(obj["v"])
                 raise ValueError(f"Unknown split payload tag {tag!r}.")
             if isinstance(obj, list):
                 return [_restore(x) for x in obj]
             return obj
 
-        return _restore(tree)
+        restored = _restore(tree)
+        if moved_accel_device is not None:
+            self._sync_device_stream(moved_accel_device)
+        return restored

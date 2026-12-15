@@ -5265,7 +5265,7 @@ class TestDynamicNodeJoinDiscovery:
         ):
             assert Worker.check_worker_alive("group:0") is False
 
-    def test_force_unregister_allows_recreating_real_nccl_process_group(self):
+    def test_gpu_force_unregister_allows_recreating_real_nccl_process_group(self):
         """AccelPlane._force_unregister_process_group must cleanly allow same-name recreate."""
         from datetime import timedelta
 
@@ -5886,7 +5886,7 @@ class TestDynamicNodeJoinDiscovery:
             cur_worker_address=a,
             start_work_queues=True,
         )
-        conn_ab._sub_connection_factory = lambda _addrs: conn_ab
+        conn_ab._sub_connection_factory = lambda _addrs, **_kwargs: conn_ab
         try:
             assert conn_ab._get_or_create_sub_connection(0, 1) is conn_ab
             # Even if manually populated cyclically, abort_for_dead_peer must terminate.

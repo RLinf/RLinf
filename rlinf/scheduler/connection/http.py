@@ -35,6 +35,7 @@ import dataclasses
 import inspect
 import itertools
 import json
+import logging
 import os
 import socket
 import threading
@@ -52,7 +53,7 @@ import torch
 import torch.distributed as dist
 from aiohttp import web
 
-from ..hardware import AcceleratorType, AcceleratorUtil
+from ..hardware import AcceleratorType
 from ..trace import emit_scheduler_trace
 from ..transport import (
     AccelPlane,
@@ -63,6 +64,9 @@ from ..transport import (
 )
 from .connection import Connection
 from .spec import ConnectionSpec, PeerSpec
+
+logger = logging.getLogger(__name__)
+
 
 FrameHandler = Callable[[Any], Awaitable[Any]]
 TransportMode = Literal["auto", "connection", "ws-stream", "http-frame", "http-json"]
@@ -132,6 +136,41 @@ class HTTPServer:
     JSON_TAGGED_HEADER: ClassVar[str] = "X-RLinf-JSON-Tagged"
     RPC_ERROR_HEADER: ClassVar[str] = "X-RLinf-RPC-Error"
     _server_counter: ClassVar[itertools.count] = itertools.count(1)
+    _tcpstore_supports_use_libuv: ClassVar[bool] = True
+
+    @classmethod
+    def _create_tcp_store(
+        cls,
+        *,
+        host_name: str,
+        port: int,
+        world_size: int,
+        is_master: bool,
+        timeout: timedelta,
+        wait_for_workers: bool = False,
+    ) -> dist.TCPStore:
+        """Create a ``TCPStore`` preferring ``use_libuv=False`` to avoid libuv stalls."""
+        if cls._tcpstore_supports_use_libuv:
+            try:
+                return dist.TCPStore(
+                    host_name=host_name,
+                    port=port,
+                    world_size=world_size,
+                    is_master=is_master,
+                    timeout=timeout,
+                    wait_for_workers=wait_for_workers,
+                    use_libuv=False,
+                )
+            except TypeError:
+                cls._tcpstore_supports_use_libuv = False
+        return dist.TCPStore(
+            host_name=host_name,
+            port=port,
+            world_size=world_size,
+            is_master=is_master,
+            timeout=timeout,
+            wait_for_workers=wait_for_workers,
+        )
 
     @classmethod
     def to_json_compatible(
@@ -229,8 +268,10 @@ class HTTPServer:
                 if cls.TENSOR_TAG in obj and isinstance(obj[cls.TENSOR_TAG], dict):
                     desc = obj[cls.TENSOR_TAG]
                     dtype = BinaryFrameCodec.wire_name_to_dtype(str(desc["dtype"]))
-                    shape = tuple(int(d) for d in desc["shape"])
                     raw = base64.b64decode(str(desc["data"]))
+                    shape = BinaryFrameCodec._validate_shape_and_nbytes(
+                        desc["shape"], dtype.itemsize, len(raw)
+                    )
                     if not raw:
                         return torch.empty(shape, dtype=dtype)
                     buf = bytearray(raw)
@@ -240,8 +281,14 @@ class HTTPServer:
                 if cls.NDARRAY_TAG in obj and isinstance(obj[cls.NDARRAY_TAG], dict):
                     desc = obj[cls.NDARRAY_TAG]
                     dtype = BinaryFrameCodec._decode_numpy_dtype(desc["dtype"])
-                    shape = tuple(int(d) for d in desc["shape"])
+                    if dtype.hasobject or dtype.itemsize <= 0:
+                        raise ValueError(
+                            f"JSON ndarray tag refuses unsupported dtype {dtype!r}."
+                        )
                     raw = base64.b64decode(str(desc["data"]))
+                    shape = BinaryFrameCodec._validate_shape_and_nbytes(
+                        desc["shape"], dtype.itemsize, len(raw)
+                    )
                     if not raw:
                         return np.empty(shape, dtype=dtype)
                     return np.frombuffer(bytearray(raw), dtype=dtype).reshape(shape)
@@ -278,11 +325,15 @@ class HTTPServer:
         self._send_ring = StagingRingBuffer(staging_ring_bytes)
         self._coalesce_threshold_bytes = coalesce_threshold_bytes
         self._direct_threshold_bytes = direct_threshold_bytes
-        self._local_device = (
+        self._explicit_local_device = (
             torch.device(local_device) if local_device is not None else None
+        )
+        self._local_device = self._explicit_local_device or AccelPlane.current_device(
+            init_if_needed=False
         )
         self._connection_timeout_s = connection_timeout_s
         self._max_pending_handshakes = max(1, int(max_pending_handshakes))
+        self._preparing_handshakes: int = 0
         self._handshake_executor: ThreadPoolExecutor | None = None
         self._on_start = on_start
         self._on_close = on_close
@@ -292,6 +343,7 @@ class HTTPServer:
         self._connections: dict[str, Connection] = {}
         self._connection_tasks: dict[str, asyncio.Task[None]] = {}
         self._connection_cancel_events: dict[str, threading.Event] = {}
+        self._connection_detach_readers: dict[str, Callable[[], None]] = {}
         self._open_traced_conns: set[str] = set()
         self._ws_connections: dict[str, web.WebSocketResponse] = {}
         self._open_traced_ws: set[str] = set()
@@ -391,27 +443,42 @@ class HTTPServer:
     @property
     def url(self) -> str:
         """Return the base HTTP URL (``http://<host>:<port>``)."""
-        display_host = "127.0.0.1" if self._host in ("0.0.0.0", "") else self._host
+        display_host = (
+            "127.0.0.1"
+            if self._host in ("0.0.0.0", "")
+            else "::1"
+            if self._host == "::"
+            else self._host
+        )
         if ":" in display_host and not display_host.startswith("["):
             display_host = f"[{display_host}]"
         return f"http://{display_host}:{self.port}"
 
-    def _build_local_peer_spec(self, advertised_ip: str) -> PeerSpec:
+    def _resolve_local_device(self) -> torch.device | None:
+        if self._explicit_local_device is not None:
+            return self._explicit_local_device
+        cur = AccelPlane.current_device(init_if_needed=False)
+        if cur is not None:
+            self._local_device = cur
+        return self._local_device
+
+    def _build_local_peer_spec(
+        self,
+        advertised_ip: str,
+        *,
+        local_device: torch.device | None = None,
+    ) -> PeerSpec:
         accel_type, _ = AccelPlane.detect_host_ccl()
         if accel_type != AcceleratorType.NO_ACCEL:
             AccelPlane.apply_default_ccl_env()
+        effective_dev = local_device if local_device is not None else self._local_device
         if not AccelPlane.accelerator_available() or (
-            self._local_device is not None and self._local_device.type == "cpu"
+            effective_dev is not None and effective_dev.type == "cpu"
         ):
             accel_type = AcceleratorType.NO_ACCEL
-        accel_model: str | None = None
-        if accel_type != AcceleratorType.NO_ACCEL:
-            with contextlib.suppress(Exception):
-                accel_model = AcceleratorUtil.get_accelerator_model(accel_type)
+        accel_model = AccelPlane.get_accelerator_model(accel_type)
         dev_uuid = (
-            AccelPlane.device_uuid(
-                self._local_device, init_if_needed=(self._local_device is not None)
-            )
+            AccelPlane.single_device_uuid(effective_dev)
             if accel_type != AcceleratorType.NO_ACCEL
             else None
         )
@@ -455,7 +522,11 @@ class HTTPServer:
                 return web.json_response(
                     {"error": "HTTPServer is shutting down."}, status=503
                 )
-            pending_count = len(self._connection_tasks) - len(self._connections)
+            pending_count = (
+                self._preparing_handshakes
+                + len(self._connection_tasks)
+                - len(self._connections)
+            )
             if pending_count >= self._max_pending_handshakes:
                 return web.json_response(
                     {"error": "Too many concurrent connection handshakes."}, status=503
@@ -465,7 +536,11 @@ class HTTPServer:
                 return web.json_response(
                     {"error": "HTTPServer is shutting down."}, status=503
                 )
-            pending_count = len(self._connection_tasks) - len(self._connections)
+            pending_count = (
+                self._preparing_handshakes
+                + len(self._connection_tasks)
+                - len(self._connections)
+            )
             if pending_count >= self._max_pending_handshakes:
                 return web.json_response(
                     {"error": "Too many concurrent connection handshakes."}, status=503
@@ -482,7 +557,6 @@ class HTTPServer:
             ):
                 client_peer = dataclasses.replace(client_peer, ip=str(request.remote))
             advertised_ip = self._resolve_advertised_ip(request)
-            server_peer = self._build_local_peer_spec(advertised_ip)
             conn_id = uuid.uuid4().hex[:16]
             store_bind = (
                 "127.0.0.1"
@@ -494,15 +568,39 @@ class HTTPServer:
                 else "::"
             )
             io_timeout = timedelta(seconds=self._connection_timeout_s)
-            handshake_timeout = timedelta(seconds=min(self._connection_timeout_s, 15.0))
-            store = dist.TCPStore(
-                host_name=store_bind,
-                port=0,
-                world_size=2,
-                is_master=True,
-                timeout=handshake_timeout,
-                wait_for_workers=False,
+            handshake_timeout = timedelta(
+                seconds=min(max(self._connection_timeout_s, 5.0), 15.0)
             )
+
+            effective_device = self._resolve_local_device()
+
+            def _prepare_handshake() -> tuple[PeerSpec, dist.TCPStore]:
+                srv_peer = self._build_local_peer_spec(
+                    advertised_ip, local_device=effective_device
+                )
+                tcp_store = self._create_tcp_store(
+                    host_name=store_bind,
+                    port=0,
+                    world_size=2,
+                    is_master=True,
+                    timeout=handshake_timeout,
+                    wait_for_workers=False,
+                )
+                return srv_peer, tcp_store
+
+            loop = asyncio.get_running_loop()
+            self._preparing_handshakes += 1
+            try:
+                server_peer, store = await loop.run_in_executor(
+                    self._get_handshake_executor(), _prepare_handshake
+                )
+            finally:
+                self._preparing_handshakes = max(0, self._preparing_handshakes - 1)
+            if self._closed:
+                del store
+                return web.json_response(
+                    {"error": "HTTPServer is shutting down."}, status=503
+                )
             store_port = int(store.port)
             spec = ConnectionSpec(
                 name=f"rlinf_http_{conn_id}",
@@ -514,7 +612,13 @@ class HTTPServer:
             self._connection_cancel_events[conn_id] = cancel_event
             task = asyncio.create_task(
                 self._serve_connection(
-                    conn_id, spec, store, io_timeout, handshake_timeout, cancel_event
+                    conn_id,
+                    spec,
+                    store,
+                    io_timeout,
+                    handshake_timeout,
+                    cancel_event,
+                    local_device=effective_device,
                 )
             )
             self._connection_tasks[conn_id] = task
@@ -531,16 +635,25 @@ class HTTPServer:
             cancel_event = self._connection_cancel_events.get(conn_id)
             if cancel_event is not None:
                 cancel_event.set()
+            # Detach any event-loop epoll reader synchronously BEFORE aborting or
+            # closing the underlying socket FD so a reused FD never sees a stale key.
+            detach = self._connection_detach_readers.pop(conn_id, None)
+            if detach is not None:
+                detach()
             conn = self._connections.pop(conn_id, None)
             # Keep conn_id in _connection_tasks until _serve_connection's finally
             # removes it so HTTPServer.close() never misses an active teardown.
             task = self._connection_tasks.get(conn_id)
-            if conn is not None:
-                await asyncio.to_thread(conn.close, peer_dead=True)
             if task is not None and not task.done():
                 task.cancel()
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.abort_local("DELETE /__rlinf_connection__")
+            if task is not None and not task.done():
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
+            if conn is not None:
+                await asyncio.to_thread(conn.close, peer_dead=True)
             return web.json_response({"closed": True})
 
         async def _ws_stream(request: web.Request) -> web.WebSocketResponse:
@@ -562,35 +675,45 @@ class HTTPServer:
                         envelope = await stream.recv()
                     except EOFError:
                         break
-                    if not isinstance(envelope, dict) or "path" not in envelope:
-                        await stream.send(
-                            {"__err__": "Malformed WebSocket RPC envelope."}
-                        )
-                        continue
-                    path = str(envelope["path"])
-                    handler = self._frame_routes.get(path)
-                    if handler is None:
-                        await stream.send(
-                            {"__err__": f"Unknown route {path!r}.", "__status__": 404}
-                        )
-                        continue
                     try:
-                        result = await handler(envelope.get("payload"))
-                    except RPCError as exc:
-                        await stream.send(
-                            {"__err__": exc.message, "__status__": exc.status}
-                        )
-                    except web.HTTPException as exc:
-                        await stream.send(
-                            {
-                                "__err__": exc.text or exc.reason,
-                                "__status__": exc.status,
-                            }
-                        )
-                    except Exception as exc:
-                        await stream.send({"__err__": str(exc)})
-                    else:
-                        await stream.send({"__ok__": result})
+                        if not isinstance(envelope, dict) or "path" not in envelope:
+                            await stream.send(
+                                {"__err__": "Malformed WebSocket RPC envelope."}
+                            )
+                            continue
+                        path = str(envelope["path"])
+                        handler = self._frame_routes.get(path)
+                        if handler is None:
+                            await stream.send(
+                                {
+                                    "__err__": f"Unknown route {path!r}.",
+                                    "__status__": 404,
+                                }
+                            )
+                            continue
+                        try:
+                            result = await handler(envelope.get("payload"))
+                        except RPCError as exc:
+                            await stream.send(
+                                {"__err__": exc.message, "__status__": exc.status}
+                            )
+                        except web.HTTPException as exc:
+                            await stream.send(
+                                {
+                                    "__err__": exc.text or exc.reason,
+                                    "__status__": exc.status,
+                                }
+                            )
+                        except Exception as exc:
+                            await stream.send({"__err__": str(exc)})
+                        else:
+                            await stream.send({"__ok__": result})
+                    except (
+                        ConnectionResetError,
+                        aiohttp.ClientConnectionResetError,
+                        EOFError,
+                    ):
+                        break
             finally:
                 self._ws_connections.pop(ws_id, None)
                 try:
@@ -606,6 +729,14 @@ class HTTPServer:
         self._app.router.add_delete(self.CONN_CLOSE_PATH, _close_connection)
         self._app.router.add_get(self.WS_STREAM_PATH, _ws_stream)
 
+    def _get_handshake_executor(self) -> ThreadPoolExecutor:
+        if self._handshake_executor is None:
+            self._handshake_executor = ThreadPoolExecutor(
+                max_workers=self._max_pending_handshakes,
+                thread_name_prefix="rlinf-http-hs",
+            )
+        return self._handshake_executor
+
     async def _serve_connection(
         self,
         conn_id: str,
@@ -614,10 +745,15 @@ class HTTPServer:
         timeout: timedelta,
         handshake_timeout: timedelta,
         cancelled: threading.Event,
+        *,
+        local_device: torch.device | None = None,
     ) -> None:
         conn_box: list[Connection | None] = [None]
         peer_dead = False
         opened_traced = False
+        effective_device = (
+            local_device if local_device is not None else self._local_device
+        )
 
         def _create_conn() -> Connection:
             created = Connection(
@@ -626,12 +762,13 @@ class HTTPServer:
                 store=store,
                 timeout=timeout,
                 handshake_timeout=handshake_timeout,
-                local_device=self._local_device,
+                local_device=effective_device,
                 small_accel_inline_bytes=self._direct_threshold_bytes,
                 require_contiguous=False,
                 codec=self._codec,
                 start_work_queues=False,
                 abort_event=cancelled,
+                allow_pickle=False,
             )
             # Record in conn_box BEFORE returning so even if the awaiting task
             # is cancelled before asyncio resumes, finally: closes created.
@@ -648,12 +785,9 @@ class HTTPServer:
             if self._closed or cancelled.is_set():
                 peer_dead = True
                 return
-            if self._handshake_executor is None:
-                self._handshake_executor = ThreadPoolExecutor(
-                    max_workers=self._max_pending_handshakes,
-                    thread_name_prefix="rlinf-http-hs",
-                )
-            conn = await loop.run_in_executor(self._handshake_executor, _create_conn)
+            conn = await loop.run_in_executor(
+                self._get_handshake_executor(), _create_conn
+            )
             if self._closed or cancelled.is_set():
                 peer_dead = True
                 return
@@ -686,23 +820,38 @@ class HTTPServer:
                         conn.unregister_recv_socket_callback(ch_id, _on_socket_ready)
                     if sock is None:
                         raise EOFError("Connection transport closed.")
+                if self._closed or cancelled.is_set():
+                    raise EOFError("Connection transport closed.")
                 fd = sock.fileno()
                 if fd < 0:
                     raise EOFError("Connection socket closed.")
                 ready_fut: asyncio.Future[None] = loop.create_future()
+                reader_installed = False
+
+                def _remove_reader_once() -> None:
+                    nonlocal reader_installed
+                    if reader_installed:
+                        reader_installed = False
+                        if (
+                            self._connection_detach_readers.get(conn_id)
+                            is _remove_reader_once
+                        ):
+                            self._connection_detach_readers.pop(conn_id, None)
+                        with contextlib.suppress(Exception):
+                            loop.remove_reader(fd)
 
                 def _on_readable() -> None:
-                    with contextlib.suppress(Exception):
-                        loop.remove_reader(fd)
+                    _remove_reader_once()
                     if not ready_fut.done():
                         ready_fut.set_result(None)
 
                 loop.add_reader(fd, _on_readable)
+                reader_installed = True
+                self._connection_detach_readers[conn_id] = _remove_reader_once
                 try:
                     await ready_fut
                 finally:
-                    with contextlib.suppress(Exception):
-                        loop.remove_reader(fd)
+                    _remove_reader_once()
 
             while True:
                 await _wait_next_recv_readable()
@@ -740,10 +889,19 @@ class HTTPServer:
             peer_dead = True
         except (EOFError, ConnectionError, OSError, TransportError):
             peer_dead = True
-        except Exception:
+        except Exception as exc:
             peer_dead = True
+            if not self._closed and not cancelled.is_set():
+                logger.warning(
+                    "HTTPServer connection %s closed on unexpected error: %s",
+                    conn_id,
+                    exc,
+                )
         finally:
             cancelled.set()
+            detach = self._connection_detach_readers.pop(conn_id, None)
+            if detach is not None:
+                detach()
             self._connection_cancel_events.pop(conn_id, None)
             self._connections.pop(conn_id, None)
             conn_to_close = conn_box[0]
@@ -799,12 +957,15 @@ class HTTPServer:
             tagged_json = (
                 not is_frame and request.headers.get(self.JSON_TAGGED_HEADER) == "1"
             )
-            if is_frame:
-                raw = await request.read()
-                payload = self._codec.decode(bytearray(raw))
-            else:
-                raw_json = await request.json() if request.can_read_body else {}
-                payload = self.from_json_compatible(raw_json)
+            try:
+                if is_frame:
+                    raw = await request.read()
+                    payload = self._codec.decode(bytearray(raw))
+                else:
+                    raw_json = await request.json() if request.can_read_body else {}
+                    payload = self.from_json_compatible(raw_json)
+            except (ValueError, KeyError, TypeError) as exc:
+                return web.json_response({"error": str(exc)}, status=400)
 
             try:
                 result = await handler(payload)
@@ -931,38 +1092,38 @@ class HTTPServer:
                             res = cb()
                             if inspect.isawaitable(res):
                                 await res
-                    # Stop accepting new connections first, then drain any active ones.
+                    # Stop accepting new connections first, then detach epoll readers
+                    # and stop connection tasks before closing sockets.
                     if site is not None:
                         self._site = None
                         with contextlib.suppress(Exception):
                             await site.stop()
-                    for cancel_ev in list(self._connection_cancel_events.values()):
-                        cancel_ev.set()
-                    ws_list = list(self._ws_connections.values())
-                    if ws_list:
-                        await asyncio.gather(
-                            *(self._close_ws_bounded(ws) for ws in ws_list),
-                            return_exceptions=True,
-                        )
-                    for conn in list(self._connections.values()):
+                    rollback_conns: list[Connection] = []
+                    try:
+                        while (
+                            self._connections
+                            or self._ws_connections
+                            or self._connection_tasks
+                            or self._connection_cancel_events
+                        ):
+                            await self._drain_active_connections(
+                                "HTTPServer start failed", rollback_conns
+                            )
+                        self._runner = None
+                        self._site = None
+                        self._bound_port = None
+                        self._loop = None
                         with contextlib.suppress(Exception):
-                            await asyncio.to_thread(conn.close, peer_dead=True)
-                    self._connections.clear()
-                    tasks = list(self._connection_tasks.values())
-                    for task in tasks:
-                        if not task.done():
-                            task.cancel()
-                    if tasks:
-                        await asyncio.gather(*tasks, return_exceptions=True)
-                    self._connection_tasks.clear()
-                    self._connection_cancel_events.clear()
-                    self._ws_connections.clear()
-                    self._runner = None
-                    self._site = None
-                    self._bound_port = None
-                    self._loop = None
-                    with contextlib.suppress(Exception):
-                        await runner.cleanup()
+                            await runner.cleanup()
+                        if self._connection_tasks or self._connections:
+                            await self._drain_active_connections(
+                                "HTTPServer start failed", rollback_conns
+                            )
+                    finally:
+                        for conn in rollback_conns:
+                            with contextlib.suppress(Exception):
+                                conn.close(peer_dead=True)
+                        rollback_conns.clear()
                 finally:
                     if site is not None:
                         self._close_tcp_site_sync(site)
@@ -1042,33 +1203,9 @@ class HTTPServer:
                 or self._connection_tasks
                 or self._connection_cancel_events
             ):
-                for cancel_ev in list(self._connection_cancel_events.values()):
-                    cancel_ev.set()
-                ws_list = list(self._ws_connections.values())
-                if ws_list:
-                    await asyncio.gather(
-                        *(self._close_ws_bounded(ws) for ws in ws_list),
-                        return_exceptions=True,
-                    )
-                pending_conns.extend(self._connections.values())
-                self._connections.clear()
-                tasks = list(self._connection_tasks.values())
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                for conn in pending_conns:
-                    with contextlib.suppress(Exception):
-                        conn.abort_local("HTTPServer closing")
-                if tasks:
-                    await asyncio.gather(*tasks, return_exceptions=True)
-                while pending_conns:
-                    conn = pending_conns[0]
-                    with contextlib.suppress(Exception):
-                        await asyncio.to_thread(conn.close, peer_dead=True)
-                    pending_conns.pop(0)
-                self._connection_tasks.clear()
-                self._connection_cancel_events.clear()
-                self._ws_connections.clear()
+                await self._drain_active_connections(
+                    "HTTPServer closing", pending_conns
+                )
             if self._runner is not None:
                 runner = self._runner
                 self._runner = None
@@ -1076,22 +1213,9 @@ class HTTPServer:
                     await runner.cleanup()
             # Drain any task or executor that raced into existence before runner.cleanup() finished.
             if self._connection_tasks or self._connections:
-                for cancel_ev in list(self._connection_cancel_events.values()):
-                    cancel_ev.set()
-                pending_conns.extend(self._connections.values())
-                self._connections.clear()
-                while pending_conns:
-                    conn = pending_conns[0]
-                    with contextlib.suppress(Exception):
-                        await asyncio.to_thread(conn.close, peer_dead=True)
-                    pending_conns.pop(0)
-                remaining_tasks = list(self._connection_tasks.values())
-                for task in remaining_tasks:
-                    if not task.done():
-                        task.cancel()
-                if remaining_tasks:
-                    await asyncio.gather(*remaining_tasks, return_exceptions=True)
-                self._connection_tasks.clear()
+                await self._drain_active_connections(
+                    "HTTPServer closing", pending_conns
+                )
         finally:
             if pending_site is not None:
                 self._close_tcp_site_sync(pending_site)
@@ -1109,6 +1233,42 @@ class HTTPServer:
             self._loop = None
             self._finalize_server_close_traces()
 
+    async def _drain_active_connections(
+        self, reason: str, pending_conns: list[Connection]
+    ) -> None:
+        """Detach epoll readers, cancel tasks, abort, and close active connections."""
+        for cancel_ev in list(self._connection_cancel_events.values()):
+            cancel_ev.set()
+        for detach in list(self._connection_detach_readers.values()):
+            with contextlib.suppress(Exception):
+                detach()
+        self._connection_detach_readers.clear()
+        ws_list = list(self._ws_connections.values())
+        if ws_list:
+            await asyncio.gather(
+                *(self._close_ws_bounded(ws) for ws in ws_list),
+                return_exceptions=True,
+            )
+        pending_conns.extend(self._connections.values())
+        self._connections.clear()
+        tasks = list(self._connection_tasks.values())
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        for conn in pending_conns:
+            with contextlib.suppress(Exception):
+                conn.abort_local(reason)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        while pending_conns:
+            conn = pending_conns[0]
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(conn.close, peer_dead=True)
+            pending_conns.pop(0)
+        self._connection_tasks.clear()
+        self._connection_cancel_events.clear()
+        self._ws_connections.clear()
+
     def _teardown_sync_handles(self, *, emit_close_traces: bool = False) -> None:
         """Close non-loop-bound resources synchronously when the owning loop is gone."""
         if self._on_close is not None:
@@ -1122,6 +1282,10 @@ class HTTPServer:
         for cancel_ev in list(self._connection_cancel_events.values()):
             cancel_ev.set()
         self._connection_cancel_events.clear()
+        for detach in list(self._connection_detach_readers.values()):
+            with contextlib.suppress(Exception):
+                detach()
+        self._connection_detach_readers.clear()
         conns = list(self._connections.values())
         self._connections.clear()
         for conn in conns:
@@ -1255,8 +1419,11 @@ class HTTPClient:
         self._send_ring = StagingRingBuffer(staging_ring_bytes)
         self._coalesce_threshold_bytes = coalesce_threshold_bytes
         self._direct_threshold_bytes = direct_threshold_bytes
-        self._local_device = (
+        self._explicit_local_device = (
             torch.device(local_device) if local_device is not None else None
+        )
+        self._local_device = self._explicit_local_device or AccelPlane.current_device(
+            init_if_needed=False
         )
         self._headers = dict(headers) if headers else {}
 
@@ -1343,24 +1510,35 @@ class HTTPClient:
                 pass
             finally:
                 sock.close()
-        return SocketStreamIO.resolve_local_ip("127.0.0.1")
+        return SocketStreamIO.resolve_local_ip("::1" if host == "::1" else "127.0.0.1")
 
-    def _build_client_peer_spec(self) -> PeerSpec:
+    def _resolve_local_device(self) -> torch.device | None:
+        if self._explicit_local_device is not None:
+            return self._explicit_local_device
+        if (
+            self._sync_thread is not None
+            and threading.current_thread() is self._sync_thread
+        ):
+            return self._local_device
+        cur = AccelPlane.current_device(init_if_needed=False)
+        if cur is not None:
+            self._local_device = cur
+        return self._local_device
+
+    def _build_client_peer_spec(
+        self, *, local_device: torch.device | None = None
+    ) -> PeerSpec:
         accel_type, _ = AccelPlane.detect_host_ccl()
         if accel_type != AcceleratorType.NO_ACCEL:
             AccelPlane.apply_default_ccl_env()
+        effective_dev = local_device if local_device is not None else self._local_device
         if not AccelPlane.accelerator_available() or (
-            self._local_device is not None and self._local_device.type == "cpu"
+            effective_dev is not None and effective_dev.type == "cpu"
         ):
             accel_type = AcceleratorType.NO_ACCEL
-        accel_model: str | None = None
-        if accel_type != AcceleratorType.NO_ACCEL:
-            with contextlib.suppress(Exception):
-                accel_model = AcceleratorUtil.get_accelerator_model(accel_type)
+        accel_model = AccelPlane.get_accelerator_model(accel_type)
         dev_uuid = (
-            AccelPlane.device_uuid(
-                self._local_device, init_if_needed=(self._local_device is not None)
-            )
+            AccelPlane.single_device_uuid(effective_dev)
             if accel_type != AcceleratorType.NO_ACCEL
             else None
         )
@@ -1380,7 +1558,10 @@ class HTTPClient:
         if self._closed:
             raise RuntimeError("HTTPClient has been closed.")
         session = await self._ensure_session()
-        client_peer = self._build_client_peer_spec()
+        effective_device = self._resolve_local_device()
+        client_peer = await asyncio.to_thread(
+            self._build_client_peer_spec, local_device=effective_device
+        )
         url = f"{self._base_url}{HTTPServer.HANDSHAKE_PATH}"
         async with session.post(
             url, json={"client_peer": client_peer.to_wire_dict()}
@@ -1414,7 +1595,14 @@ class HTTPClient:
         def _connect_client() -> Connection:
             if combined_abort.is_set():
                 raise RuntimeError("HTTPClient handshake cancelled before connect.")
-            store = dist.TCPStore(
+            probe_timeout = min(1.0, max(0.2, self._timeout_s))
+            with socket.create_connection(
+                (connect_host, store_port), timeout=probe_timeout
+            ):
+                pass
+            if combined_abort.is_set():
+                raise RuntimeError("HTTPClient handshake cancelled before connect.")
+            store = HTTPServer._create_tcp_store(
                 host_name=connect_host,
                 port=store_port,
                 world_size=2,
@@ -1428,12 +1616,13 @@ class HTTPClient:
                 store=store,
                 timeout=timedelta(seconds=self._timeout_s),
                 handshake_timeout=timeout,
-                local_device=self._local_device,
+                local_device=effective_device,
                 small_accel_inline_bytes=self._direct_threshold_bytes,
                 require_contiguous=False,
                 codec=self._codec,
                 start_work_queues=False,
                 abort_event=combined_abort,
+                allow_pickle=False,
             )
             conn_box[0] = created
             if combined_abort.is_set():
@@ -2066,6 +2255,10 @@ class HTTPClient:
         return self._sync_loop
 
     def _run_sync(self, coro: Awaitable[Any]) -> Any:
+        if self._explicit_local_device is None:
+            cur = AccelPlane.current_device(init_if_needed=False)
+            if cur is not None:
+                self._local_device = cur
         try:
             with self._sync_lock:
                 loop = self._ensure_sync_loop_locked()
