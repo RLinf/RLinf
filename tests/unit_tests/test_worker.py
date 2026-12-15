@@ -2871,6 +2871,85 @@ def test_ascend_lazy_rotary_patch_defers_transformers_import(monkeypatch, tmp_pa
         sys.modules.update(saved_modules)
 
 
+def test_dynamic_scheduler_worker_module_and_state_isolation():
+    """Dynamic scheduler lives under rlinf.workers and keeps per-instance state."""
+    from types import SimpleNamespace
+
+    from omegaconf import OmegaConf
+
+    from rlinf.workers.dynamic_scheduler import (
+        ComponentManager,
+        RolloutScalingScheduler,
+        SchedulerWorker,
+    )
+    from rlinf.workers.dynamic_scheduler.utils import (
+        DynamicSchedulerState,
+        get_valid_dp_sizes,
+    )
+
+    assert issubclass(SchedulerWorker, Worker)
+    assert RolloutScalingScheduler is not None
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("rlinf.scheduler.dynamic_scheduler")
+
+    cfg = OmegaConf.create(
+        {
+            "algorithm": {"group_size": 2, "n_minibatches": 2},
+            "data": {"rollout_batch_size": 8},
+            "rollout": {"max_running_requests": 4},
+        }
+    )
+    assert get_valid_dp_sizes(cfg, total_gpus=8, model_parallel_size_with_cp=2) == [
+        1,
+        2,
+        4,
+    ]
+
+    placement = SimpleNamespace(
+        _components=["rollout", "actor", "inference"],
+        rollout_num_model_instances=2,
+        rollout_world_size=4,
+        actor_dp_size=1,
+        actor_world_size=2,
+        inference_dp_size=1,
+        inference_world_size=2,
+    )
+    kwargs = {
+        "config": cfg,
+        "component_placement": placement,
+        "use_pre_process_policy": True,
+        "use_wait_before_last_iter_policy": True,
+        "channel_factory": lambda name: name,
+        "_logger": logging.getLogger("test_dynamic_scheduler"),
+    }
+
+    with pytest.raises(ValueError, match="Expected component_role"):
+        ComponentManager.create("unknown", **kwargs)
+
+    managers_a = {
+        role: ComponentManager.create(role, **kwargs)
+        for role in ("rollout", "actor", "inference")
+    }
+    managers_b = {
+        role: ComponentManager.create(role, **kwargs)
+        for role in ("rollout", "actor", "inference")
+    }
+
+    with pytest.raises(RuntimeError, match="DynamicSchedulerState"):
+        managers_a["actor"]._get_scheduler_state()
+
+    state_a = DynamicSchedulerState(cfg, total_gpus=8, component_managers=managers_a)
+    state_b = DynamicSchedulerState(cfg, total_gpus=8, component_managers=managers_b)
+    for m in managers_a.values():
+        m.bind_scheduler_state(state_a)
+    for m in managers_b.values():
+        m.bind_scheduler_state(state_b)
+
+    state_a.update("rollout", released_gpu_num=2, incremental_gpu_num=0)
+    assert managers_a["actor"]._get_scheduler_state().available_gpu_num == 2
+    assert managers_b["actor"]._get_scheduler_state().available_gpu_num == 0
+
+
 class _IsolatedHttpDeviceWorker(Worker):
     """Worker verifying HTTP device resolution under isolated multi-GPU placement."""
 
