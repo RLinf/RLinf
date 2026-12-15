@@ -124,6 +124,13 @@ class BinaryFrameCodec:
     _FRAME_MAGIC: ClassVar[bytes] = b"RLF1"
     _PREFIX_STRUCT: ClassVar[struct.Struct] = struct.Struct("<4sI")
     _MARKER_KEY: ClassVar[str] = "__rlf__"
+    _MARKER_BYTES: ClassVar[bytes] = b"__rlf__"
+    _FAST_SCALARS: ClassVar[frozenset[type]] = frozenset(
+        (int, float, str, bytes, bool, type(None))
+    )
+    _FAST_SCALAR_KEYS: ClassVar[frozenset[type]] = frozenset(
+        (str, int, bytes, bool, type(None))
+    )
     _DTYPE_TO_NAME: ClassVar[dict[Any, str]] = (
         {
             _torch.bool: "bool",
@@ -478,9 +485,37 @@ class BinaryFrameCodec:
         if _torch is None:
             return {}, []
         torch_mod = _torch
+        fast_scalars = self._FAST_SCALARS
+        _type = type
+        if _type(payload) in fast_scalars:
+            return {}, []
         device_tensors: dict[int, torch.Tensor] = {}
 
         def _collect(obj: Any) -> None:
+            t = _type(obj)
+            if t in fast_scalars:
+                return
+            if t is list:
+                n = len(obj)
+                if n == 0:
+                    return
+                if (
+                    n == 2
+                    and _type(obj[0]) in fast_scalars
+                    and _type(obj[1]) in fast_scalars
+                ):
+                    return
+                if n > 4 and set(map(_type, obj)) <= fast_scalars:
+                    return
+                for v in obj:
+                    _collect(v)
+                return
+            if t is dict:
+                if not obj or set(map(_type, obj.values())) <= fast_scalars:
+                    return
+                for v in obj.values():
+                    _collect(v)
+                return
             if isinstance(obj, torch_mod.Tensor):
                 if obj.device.type != "cpu" and obj.numel() > 0:
                     device_tensors.setdefault(id(obj), obj)
@@ -626,11 +661,17 @@ class BinaryFrameCodec:
             )
 
         marker_key = self._MARKER_KEY
+        fast_scalars = self._FAST_SCALARS
+        fast_scalar_keys = self._FAST_SCALAR_KEYS
+        _type = type
+        check_bigint = False
 
         def _transform(obj: Any) -> Any:
+            obj_type = _type(obj)
+            if not check_bigint and obj_type in fast_scalars:
+                return obj
             if obj is None:
                 return None
-            obj_type = type(obj)
             if obj_type in (bool, float, str, bytes) or (
                 not strict and isinstance(obj, (bool, float, str, bytes))
             ):
@@ -639,6 +680,32 @@ class BinaryFrameCodec:
                 if -(1 << 63) <= obj < (1 << 64):
                     return obj
                 return {marker_key: "bigint", "v": str(obj)}
+            if obj_type is list:
+                n = len(obj)
+                if n == 0:
+                    return obj
+                if not check_bigint:
+                    if (
+                        n == 2
+                        and _type(obj[0]) in fast_scalars
+                        and _type(obj[1]) in fast_scalars
+                    ):
+                        return obj
+                    if n > 4 and set(map(_type, obj)) <= fast_scalars:
+                        return obj
+                return [_transform(v) for v in obj]
+            if obj_type is dict:
+                if marker_key in obj:
+                    raise ValueError(
+                        f"Reserved wire marker key {marker_key!r} cannot appear in user dicts."
+                    )
+                if not obj:
+                    return obj
+                if not check_bigint and set(map(_type, obj.keys())) <= fast_scalar_keys:
+                    if set(map(_type, obj.values())) <= fast_scalars:
+                        return obj
+                    return {k: _transform(v) for k, v in obj.items()}
+                return {_validate_dict_key(k): _transform(v) for k, v in obj.items()}
             if _np is not None and not strict and isinstance(obj, _np.generic):
                 return obj.item()
             if _torch is not None and (
@@ -704,13 +771,13 @@ class BinaryFrameCodec:
                 if obj.__dict__:
                     node["attrs"] = _transform(obj.__dict__)
                 return node
-            if obj_type is dict or (not strict and isinstance(obj, dict)):
+            if not strict and isinstance(obj, dict):
                 if marker_key in obj:
                     raise ValueError(
                         f"Reserved wire marker key {marker_key!r} cannot appear in user dicts."
                     )
                 return {_validate_dict_key(k): _transform(v) for k, v in obj.items()}
-            if obj_type is list or (not strict and isinstance(obj, list)):
+            if not strict and isinstance(obj, list):
                 return [_transform(v) for v in obj]
             if _torch is not None and (
                 obj_type is _torch.dtype
@@ -746,7 +813,15 @@ class BinaryFrameCodec:
 
         try:
             header_obj = _transform(payload)
-            header_bytes = msgpack.packb(header_obj, use_bin_type=True)
+            try:
+                header_bytes = msgpack.packb(header_obj, use_bin_type=True)
+            except OverflowError:
+                data_chunks.clear()
+                owners[:] = d2h_owners
+                cursor = 0
+                check_bigint = True
+                header_obj = _transform(payload)
+                header_bytes = msgpack.packb(header_obj, use_bin_type=True)
         except BaseException:
             for item in d2h_owners:
                 if isinstance(item, RingBufferLease):
@@ -874,6 +949,32 @@ class BinaryFrameCodec:
         """
         raw_tensor: Any = None
         owned_buf: Any = None
+        prefix_size = self._PREFIX_STRUCT.size
+        if isinstance(buffer, (bytes, bytearray)):
+            total_len = len(buffer)
+            if total_len < prefix_size:
+                raise ValueError(
+                    f"Binary frame too short: expected at least {prefix_size} "
+                    f"bytes, got {total_len}."
+                )
+            magic, header_len = self._PREFIX_STRUCT.unpack_from(buffer, 0)
+            if magic != self._FRAME_MAGIC:
+                raise ValueError(
+                    f"Invalid binary frame magic: expected {self._FRAME_MAGIC!r}, got {magic!r}."
+                )
+            data_base = prefix_size + header_len
+            if data_base > total_len:
+                raise ValueError(
+                    f"Corrupt binary frame header length {header_len} exceeds "
+                    f"buffer size {total_len}."
+                )
+            if buffer.find(self._MARKER_BYTES, prefix_size, data_base) == -1:
+                return msgpack.unpackb(
+                    memoryview(buffer)[prefix_size:data_base],
+                    raw=False,
+                    strict_map_key=False,
+                )
+
         if _torch is not None and isinstance(buffer, _torch.Tensor):
             if (
                 buffer.device.type != "cpu"
@@ -927,11 +1028,14 @@ class BinaryFrameCodec:
                 f"Corrupt binary frame header length {header_len} exceeds "
                 f"buffer size {total_len}."
             )
+        header_slice = raw_mv[self._PREFIX_STRUCT.size : data_base]
         header_obj = msgpack.unpackb(
-            raw_mv[self._PREFIX_STRUCT.size : data_base],
+            header_slice,
             raw=False,
             strict_map_key=False,
         )
+        if bytes(header_slice).find(self._MARKER_BYTES) == -1:
+            return header_obj
         payload_len = total_len - data_base
 
         def _validate_desc(desc: dict[str, Any]) -> tuple[int, int, int, str]:
@@ -1248,16 +1352,63 @@ class BinaryFrameCodec:
                 return -(1 << 63) <= key < (1 << 64)
             return False
 
+        fast_scalars = self._FAST_SCALARS
+        fast_scalar_keys = self._FAST_SCALAR_KEYS
+        _type = type
+        check_bigint = False
+
         def _split(obj: Any) -> Any:
+            obj_type = _type(obj)
+            if not check_bigint and obj_type in fast_scalars:
+                return obj
             if obj is None:
                 return None
-            obj_type = type(obj)
             if obj_type in (bool, float, str, bytes):
                 return obj
             if obj_type is int:
                 if -(1 << 63) <= obj < (1 << 64):
                     return obj
                 return {marker_key: "bigint", "v": str(obj)}
+            if obj_type is list:
+                n = len(obj)
+                if n == 0:
+                    return obj
+                if not check_bigint:
+                    if (
+                        n == 2
+                        and _type(obj[0]) in fast_scalars
+                        and _type(obj[1]) in fast_scalars
+                    ):
+                        return obj
+                    if n > 4 and set(map(_type, obj)) <= fast_scalars:
+                        return obj
+                return [_split(item) for item in obj]
+            if obj_type is dict:
+                if not obj:
+                    return obj
+                if not check_bigint and set(map(_type, obj.keys())) <= fast_scalar_keys:
+                    if marker_key not in obj:
+                        if set(map(_type, obj.values())) <= fast_scalars:
+                            return obj
+                        return {k: _split(v) for k, v in obj.items()}
+                    return {
+                        marker_key: "dict",
+                        "v": {k: _split(v) for k, v in obj.items()},
+                    }
+                if all(_is_scalar_key(k) for k in obj.keys()):
+                    out: dict[Any, Any] = {}
+                    escaped = False
+                    for k, v in obj.items():
+                        if k == marker_key:
+                            escaped = True
+                        out[k] = _split(v)
+                    if escaped:
+                        return {marker_key: "dict", "v": out}
+                    return out
+                return {
+                    marker_key: "kv_dict",
+                    "items": [[_split(k), _split(v)] for k, v in obj.items()],
+                }
             if _np is not None and isinstance(obj, _np.generic):
                 return obj.item()
             if obj_type is bytearray:
@@ -1334,23 +1485,6 @@ class BinaryFrameCodec:
                 if obj.__dict__:
                     od_node["attrs"] = _split(obj.__dict__)
                 return od_node
-            if obj_type is dict:
-                if all(_is_scalar_key(k) for k in obj.keys()):
-                    out: dict[Any, Any] = {}
-                    escaped = False
-                    for k, v in obj.items():
-                        if k == marker_key:
-                            escaped = True
-                        out[k] = _split(v)
-                    if escaped:
-                        return {marker_key: "dict", "v": out}
-                    return out
-                return {
-                    marker_key: "kv_dict",
-                    "items": [[_split(k), _split(v)] for k, v in obj.items()],
-                }
-            if obj_type is list:
-                return [_split(item) for item in obj]
             if obj_type is torch_mod.dtype or isinstance(obj, torch_mod.dtype):
                 return {marker_key: "dtype", "v": self.dtype_to_wire_name(obj)}
             if obj_type is torch_mod.Size or isinstance(obj, torch_mod.Size):
@@ -1391,7 +1525,15 @@ class BinaryFrameCodec:
             )
 
         tree = _split(payload)
-        skeleton = self._SPLIT_MAGIC + msgpack.packb(tree, use_bin_type=True)
+        try:
+            packed = msgpack.packb(tree, use_bin_type=True)
+        except OverflowError:
+            cpu_tensors.clear()
+            accel_tensors.clear()
+            check_bigint = True
+            tree = _split(payload)
+            packed = msgpack.packb(tree, use_bin_type=True)
+        skeleton = self._SPLIT_MAGIC + packed
         return skeleton, cpu_tensors, accel_tensors
 
     def reassemble_payload(
@@ -1415,7 +1557,13 @@ class BinaryFrameCodec:
             raise ValueError(
                 f"Invalid split skeleton header: expected {self._SPLIT_MAGIC!r}."
             )
-        tree = msgpack.unpackb(mv[4:], raw=False, strict_map_key=False)
+        body_mv = mv[4:]
+        tree = msgpack.unpackb(body_mv, raw=False, strict_map_key=False)
+        if isinstance(skeleton_bytes, (bytes, bytearray)):
+            if skeleton_bytes.find(self._MARKER_BYTES, 4) == -1:
+                return tree
+        elif bytes(body_mv).find(self._MARKER_BYTES) == -1:
+            return tree
         marker_key = self._MARKER_KEY
         resolved_accel_device: torch.device | str | None = None
         accel_device_resolved = False

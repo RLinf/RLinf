@@ -3603,3 +3603,67 @@ def test_http_path_templates_and_response_status_across_all_transports(mode):
                 assert "group gone" in str(exc_info.value)
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("mode", ["connection", "ws-stream"])
+def test_http_concurrent_multiplexing_out_of_order(mode):
+    """Concurrent RPCs on one HTTPClient complete out-of-order without head-of-line blocking."""
+
+    async def _run():
+        srv = HTTPServer()
+        slow_entered = asyncio.Event()
+        slow_release = asyncio.Event()
+
+        @srv.post("/slow")
+        async def handle_slow(data):
+            slow_entered.set()
+            await slow_release.wait()
+            return {"tag": data["tag"], "order": "slow"}
+
+        @srv.post("/fast")
+        async def handle_fast(data):
+            slow_release.set()
+            return {"tag": data["tag"], "tensor": data["tensor"] + 1}
+
+        async with srv:
+            async with HTTPClient(srv.url, transport=mode) as cli:
+                slow_task = asyncio.create_task(cli.post("/slow", {"tag": "first"}))
+                await asyncio.wait_for(slow_entered.wait(), timeout=5.0)
+                fast_reply = await asyncio.wait_for(
+                    cli.post(
+                        "/fast",
+                        {"tag": "second", "tensor": torch.arange(4, dtype=torch.int64)},
+                    ),
+                    timeout=5.0,
+                )
+                slow_reply = await asyncio.wait_for(slow_task, timeout=5.0)
+                assert fast_reply["tag"] == "second"
+                assert torch.equal(
+                    fast_reply["tensor"], torch.arange(1, 5, dtype=torch.int64)
+                )
+                assert slow_reply == {"tag": "first", "order": "slow"}
+
+    asyncio.run(_run())
+
+
+def test_binary_frame_codec_fast_path_bigint_and_marker_roundtrip():
+    """Fast-path scalar skips preserve >64-bit ints, tuples, and reserved marker escaping."""
+    codec = BinaryFrameCodec()
+    big = 1 << 100
+    payload = {
+        "ids": list(range(32)),
+        "pairs": [[-0.5, i] for i in range(16)],
+        "big_val": big,
+        "big_list": [1, big, -big],
+        "tup": (1, 2, 3),
+    }
+    assert codec.decode(codec.encode(payload)) == payload
+
+    split_payload = {**payload, big: "big_key", "__rlf__": "user_key"}
+    skel, cpu_t, accel_t = codec.split_payload(split_payload, allow_pickle_leaf=False)
+    assert (
+        codec.reassemble_payload(skel, cpu_t, accel_t, allow_pickle_leaf=False)
+        == split_payload
+    )
+    with pytest.raises(TypeError, match="64-bit"):
+        codec.encode({big: "rejected_in_frame"})

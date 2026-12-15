@@ -956,15 +956,74 @@ class HTTPServer:
                 return ws
             self._ws_connections[ws_id] = ws
             stream = WebSocketStream(ws, self._codec)
+            ws_send_lock = asyncio.Lock()
+            inflight_tasks: set[asyncio.Task[None]] = set()
+            ws_broken = False
+
+            async def _send_ws_reply(reply: dict[str, Any], req_id: Any) -> None:
+                nonlocal ws_broken
+                if req_id is not None:
+                    reply["__id__"] = req_id
+                async with ws_send_lock:
+                    if ws_broken or ws.closed or self._closed:
+                        return
+                    try:
+                        await stream.send(reply)
+                    except (
+                        ConnectionResetError,
+                        aiohttp.ClientConnectionResetError,
+                        EOFError,
+                    ):
+                        ws_broken = True
+
+            async def _handle_ws_envelope(envelope: Any) -> None:
+                req_id = envelope.get("__id__") if isinstance(envelope, dict) else None
+                if not isinstance(envelope, dict) or "path" not in envelope:
+                    await _send_ws_reply(
+                        {"__err__": "Malformed WebSocket RPC envelope."}, req_id
+                    )
+                    return
+                method, path, payload, params = self._extract_envelope_request(envelope)
+                handler, route_params = self._resolve_route(method, path, params)
+                if handler is None:
+                    await _send_ws_reply(
+                        {
+                            "__err__": f"Unknown route {method} {path!r}.",
+                            "__status__": 404,
+                        },
+                        req_id,
+                    )
+                    return
+                try:
+                    result = await handler(payload, route_params)
+                except RPCError as exc:
+                    reply: dict[str, Any] = {
+                        "__err__": exc.message,
+                        "__status__": exc.status,
+                    }
+                except web.HTTPException as exc:
+                    reply = {
+                        "__err__": exc.text or exc.reason,
+                        "__status__": exc.status,
+                    }
+                except Exception as exc:
+                    reply = {"__err__": str(exc)}
+                else:
+                    reply = self._response_to_rpc_envelope(result)
+                await _send_ws_reply(reply, req_id)
+
             try:
-                while True:
+                while not ws_broken:
                     try:
                         envelope = await stream.recv()
                     except EOFError:
                         break
                     except (ValueError, ImportError) as exc:
                         try:
-                            await stream.send({"__err__": str(exc), "__status__": 400})
+                            async with ws_send_lock:
+                                await stream.send(
+                                    {"__err__": str(exc), "__status__": 400}
+                                )
                         except (
                             ConnectionResetError,
                             aiohttp.ClientConnectionResetError,
@@ -972,50 +1031,16 @@ class HTTPServer:
                         ):
                             break
                         continue
-                    try:
-                        if not isinstance(envelope, dict) or "path" not in envelope:
-                            await stream.send(
-                                {"__err__": "Malformed WebSocket RPC envelope."}
-                            )
-                            continue
-                        method, path, payload, params = self._extract_envelope_request(
-                            envelope
-                        )
-                        handler, route_params = self._resolve_route(
-                            method, path, params
-                        )
-                        if handler is None:
-                            await stream.send(
-                                {
-                                    "__err__": f"Unknown route {method} {path!r}.",
-                                    "__status__": 404,
-                                }
-                            )
-                            continue
-                        try:
-                            result = await handler(payload, route_params)
-                        except RPCError as exc:
-                            await stream.send(
-                                {"__err__": exc.message, "__status__": exc.status}
-                            )
-                        except web.HTTPException as exc:
-                            await stream.send(
-                                {
-                                    "__err__": exc.text or exc.reason,
-                                    "__status__": exc.status,
-                                }
-                            )
-                        except Exception as exc:
-                            await stream.send({"__err__": str(exc)})
-                        else:
-                            await stream.send(self._response_to_rpc_envelope(result))
-                    except (
-                        ConnectionResetError,
-                        aiohttp.ClientConnectionResetError,
-                        EOFError,
-                    ):
-                        break
+                    task = asyncio.create_task(_handle_ws_envelope(envelope))
+                    inflight_tasks.add(task)
+                    task.add_done_callback(inflight_tasks.discard)
             finally:
+                ws_broken = True
+                pending = list(inflight_tasks)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
                 self._ws_connections.pop(ws_id, None)
                 try:
                     ws_loop = self._loop
@@ -1163,42 +1188,77 @@ class HTTPServer:
                 finally:
                     _remove_reader_once()
 
-            while True:
-                await _wait_next_recv_readable()
-                req = await asyncio.to_thread(conn.recv)
-                if not isinstance(req, dict) or req.get("__close__"):
-                    break
+            conn_send_lock = asyncio.Lock()
+            inflight_tasks: set[asyncio.Task[None]] = set()
+            send_failed = False
+            serve_task = asyncio.current_task()
+
+            async def _send_conn_reply(reply: dict[str, Any], req_id: Any) -> None:
+                nonlocal peer_dead, send_failed
+                if req_id is not None:
+                    reply["__id__"] = req_id
+                async with conn_send_lock:
+                    if cancelled.is_set() or send_failed or self._closed:
+                        return
+                    try:
+                        await asyncio.to_thread(conn.send, reply)
+                    except (EOFError, ConnectionError, OSError, TransportError):
+                        send_failed = True
+                        peer_dead = True
+                        if serve_task is not None and not serve_task.done():
+                            serve_task.cancel()
+
+            async def _handle_conn_req(req: dict[str, Any]) -> None:
+                req_id = req.get("__id__")
                 method, path, payload, params = self._extract_envelope_request(req)
                 handler, route_params = self._resolve_route(method, path, params)
                 if handler is None:
-                    await asyncio.to_thread(
-                        conn.send,
+                    await _send_conn_reply(
                         {
                             "__err__": f"Unknown route {method} {path!r}.",
                             "__status__": 404,
                         },
+                        req_id,
                     )
-                    continue
+                    return
                 try:
                     result = await handler(payload, route_params)
                 except RPCError as exc:
-                    await asyncio.to_thread(
-                        conn.send, {"__err__": exc.message, "__status__": exc.status}
-                    )
+                    reply: dict[str, Any] = {
+                        "__err__": exc.message,
+                        "__status__": exc.status,
+                    }
                 except web.HTTPException as exc:
-                    await asyncio.to_thread(
-                        conn.send,
-                        {
-                            "__err__": exc.text or exc.reason,
-                            "__status__": exc.status,
-                        },
-                    )
+                    reply = {
+                        "__err__": exc.text or exc.reason,
+                        "__status__": exc.status,
+                    }
                 except Exception as exc:
-                    await asyncio.to_thread(conn.send, {"__err__": str(exc)})
+                    reply = {"__err__": str(exc)}
                 else:
-                    await asyncio.to_thread(
-                        conn.send, self._response_to_rpc_envelope(result)
-                    )
+                    reply = self._response_to_rpc_envelope(result)
+                await _send_conn_reply(reply, req_id)
+
+            try:
+                while not send_failed:
+                    await _wait_next_recv_readable()
+                    req = await asyncio.to_thread(conn.recv)
+                    if not isinstance(req, dict) or req.get("__close__"):
+                        break
+                    task = asyncio.create_task(_handle_conn_req(req))
+                    inflight_tasks.add(task)
+                    task.add_done_callback(inflight_tasks.discard)
+            finally:
+                cancelled.set()
+                pending = list(inflight_tasks)
+                if pending:
+                    if peer_dead and conn_box[0] is not None:
+                        with contextlib.suppress(Exception):
+                            conn_box[0].abort_local("HTTPServer connection closing")
+                    for task in pending:
+                        task.cancel()
+                    if not loop.is_closed():
+                        await asyncio.gather(*pending, return_exceptions=True)
         except asyncio.CancelledError:
             cancelled.set()
             peer_dead = True
@@ -1951,8 +2011,15 @@ class HTTPClient:
         self._conn: Any = None
         self._conn_id: str | None = None
         self._conn_lock: asyncio.Lock | None = None
+        self._conn_req_counter = itertools.count(1)
+        self._conn_pending: dict[int, asyncio.Future[Any]] = {}
+        self._conn_reader_task: asyncio.Task[None] | None = None
+        self._conn_detach_reader: Callable[[], None] | None = None
         self._ws_stream: WebSocketStream | None = None
         self._ws_lock: asyncio.Lock | None = None
+        self._ws_req_counter = itertools.count(1)
+        self._ws_pending: dict[int, asyncio.Future[Any]] = {}
+        self._ws_reader_task: asyncio.Task[None] | None = None
         self._negotiate_lock: asyncio.Lock | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._closed = False
@@ -2225,6 +2292,8 @@ class HTTPClient:
             raise RuntimeError("HTTPClient was closed during connection handshake.")
         self._conn = conn
         self._conn_id = conn_id
+        loop = asyncio.get_running_loop()
+        self._conn_reader_task = loop.create_task(self._run_conn_reader(conn))
         return conn
 
     async def _open_ws_stream(self) -> WebSocketStream:
@@ -2241,6 +2310,8 @@ class HTTPClient:
                 await stream.close()
             raise RuntimeError("HTTPClient was closed during WebSocket connect.")
         self._ws_stream = stream
+        loop = asyncio.get_running_loop()
+        self._ws_reader_task = loop.create_task(self._run_ws_reader(stream))
         return stream
 
     async def _open_custom_ws(self, path: str) -> WebSocketStream:
@@ -2360,12 +2431,178 @@ class HTTPClient:
     def _call_timeout(self, timeout_s: float | None) -> aiohttp.ClientTimeout | None:
         return aiohttp.ClientTimeout(total=timeout_s) if timeout_s is not None else None
 
-    @staticmethod
-    def _conn_rpc(conn: Any, envelope: dict[str, Any]) -> Any:
-        conn.send(envelope)
-        return conn.recv()
+    def _fail_pending(
+        self, pending: dict[int, asyncio.Future[Any]], exc: BaseException
+    ) -> None:
+        items = list(pending.values())
+        pending.clear()
+        for fut in items:
+            if not fut.done():
+                fut.set_exception(exc)
+
+    async def _wait_conn_readable(self, conn: Any) -> None:
+        loop = asyncio.get_running_loop()
+        sock_fut: asyncio.Future[socket.socket | None] = loop.create_future()
+
+        def _on_socket_ready(sock_or_none: Any | None) -> None:
+            def _resolve() -> None:
+                if not sock_fut.done():
+                    sock_fut.set_result(sock_or_none)
+
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(_resolve)
+
+        sock, closed, ch_id = conn.register_next_recv_socket_callback(_on_socket_ready)
+        if closed:
+            raise EOFError("Connection transport closed.")
+        if sock is None:
+            try:
+                sock = await sock_fut
+            finally:
+                conn.unregister_recv_socket_callback(ch_id, _on_socket_ready)
+            if sock is None:
+                raise EOFError("Connection transport closed.")
+        if self._closed:
+            raise EOFError("HTTPClient closed.")
+        fd = sock.fileno()
+        if fd < 0:
+            raise EOFError("Connection socket closed.")
+        ready_fut: asyncio.Future[None] = loop.create_future()
+        reader_installed = False
+
+        def _remove_reader_once() -> None:
+            nonlocal reader_installed
+            if reader_installed:
+                reader_installed = False
+                if self._conn_detach_reader is _remove_reader_once:
+                    self._conn_detach_reader = None
+                with contextlib.suppress(Exception):
+                    loop.remove_reader(fd)
+
+        def _on_readable() -> None:
+            _remove_reader_once()
+            if not ready_fut.done():
+                ready_fut.set_result(None)
+
+        loop.add_reader(fd, _on_readable)
+        reader_installed = True
+        self._conn_detach_reader = _remove_reader_once
+        try:
+            await ready_fut
+        finally:
+            _remove_reader_once()
+
+    async def _run_conn_reader(self, conn: Any) -> None:
+        try:
+            while True:
+                await self._wait_conn_readable(conn)
+                reply = await asyncio.to_thread(conn.recv)
+                req_id = reply.get("__id__") if isinstance(reply, dict) else None
+                if req_id is not None:
+                    fut = self._conn_pending.pop(int(req_id), None)
+                elif len(self._conn_pending) == 1:
+                    _, fut = self._conn_pending.popitem()
+                else:
+                    fut = None
+                if fut is not None and not fut.done():
+                    fut.set_result(reply)
+        except asyncio.CancelledError:
+            self._fail_pending(
+                self._conn_pending, RuntimeError("HTTPClient connection closed.")
+            )
+            raise
+        except Exception as exc:
+            self._fail_pending(self._conn_pending, exc)
+            if self._conn is conn:
+                conn_id = self._conn_id
+                self._conn = None
+                self._conn_id = None
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(conn.close, peer_dead=True)
+                if (
+                    conn_id is not None
+                    and self._session is not None
+                    and not self._session.closed
+                ):
+                    with contextlib.suppress(Exception):
+                        async with self._session.delete(
+                            f"{self._base_url}/__rlinf_connection__/{conn_id}",
+                            timeout=aiohttp.ClientTimeout(
+                                total=min(self._timeout_s, 1.0)
+                            ),
+                        ) as _resp:
+                            await _resp.release()
+        finally:
+            if self._conn_reader_task is asyncio.current_task():
+                self._conn_reader_task = None
+
+    async def _run_ws_reader(self, ws_stream: WebSocketStream) -> None:
+        try:
+            while True:
+                reply = await ws_stream.recv()
+                req_id = reply.get("__id__") if isinstance(reply, dict) else None
+                if req_id is not None:
+                    fut = self._ws_pending.pop(int(req_id), None)
+                elif len(self._ws_pending) == 1:
+                    _, fut = self._ws_pending.popitem()
+                else:
+                    fut = None
+                if fut is not None and not fut.done():
+                    fut.set_result(reply)
+        except asyncio.CancelledError:
+            self._fail_pending(
+                self._ws_pending, RuntimeError("HTTPClient WebSocket closed.")
+            )
+            raise
+        except Exception as exc:
+            self._fail_pending(self._ws_pending, exc)
+            if self._ws_stream is ws_stream:
+                self._ws_stream = None
+                with contextlib.suppress(Exception):
+                    await ws_stream.close()
+        finally:
+            if self._ws_reader_task is asyncio.current_task():
+                self._ws_reader_task = None
+
+    async def _stop_conn_reader(self, *, abort_conn: bool = False) -> None:
+        detach = self._conn_detach_reader
+        self._conn_detach_reader = None
+        if detach is not None:
+            detach()
+        task = self._conn_reader_task
+        self._conn_reader_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            if abort_conn and self._conn is not None:
+                with contextlib.suppress(Exception):
+                    self._conn.abort_local("HTTPClient closing")
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=0.05)
+            except asyncio.TimeoutError:
+                if self._conn is not None:
+                    with contextlib.suppress(Exception):
+                        self._conn.abort_local("HTTPClient closing")
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await task
+            except (Exception, asyncio.CancelledError):
+                pass
+        self._fail_pending(
+            self._conn_pending, RuntimeError("HTTPClient connection closed.")
+        )
+
+    async def _stop_ws_reader(self) -> None:
+        task = self._ws_reader_task
+        self._ws_reader_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await task
+        self._fail_pending(
+            self._ws_pending, RuntimeError("HTTPClient WebSocket closed.")
+        )
 
     async def _reset_broken_connection(self) -> None:
+        await self._stop_conn_reader(abort_conn=True)
         conn = self._conn
         conn_id = self._conn_id
         self._conn = None
@@ -2391,6 +2628,7 @@ class HTTPClient:
         if ws is not None:
             with contextlib.suppress(Exception):
                 await ws.close()
+        await self._stop_ws_reader()
 
     @staticmethod
     def _unwrap_envelope_reply(path: str, reply: Any) -> Any:
@@ -2427,47 +2665,93 @@ class HTTPClient:
                 envelope["params"] = str_params
 
             if mode == "connection":
+                loop = asyncio.get_running_loop()
+                req_id = next(self._conn_req_counter)
+                envelope["__id__"] = req_id
+                fut: asyncio.Future[Any] = loop.create_future()
+                deadline = (
+                    time.monotonic() + timeout_s if timeout_s is not None else None
+                )
                 async with conn_lock:
                     if self._closed:
                         raise RuntimeError("HTTPClient has been closed.")
                     conn = self._conn
-                    if conn is None:
+                    if (
+                        conn is None
+                        or self._conn_reader_task is None
+                        or self._conn_reader_task.done()
+                    ):
+                        if conn is not None:
+                            await self._reset_broken_connection()
                         conn = await self._open_connection()
+                    self._conn_pending[req_id] = fut
                     try:
-                        rpc_coro = asyncio.to_thread(self._conn_rpc, conn, envelope)
-                        reply = (
-                            await asyncio.wait_for(rpc_coro, timeout=timeout_s)
-                            if timeout_s is not None
-                            else await rpc_coro
-                        )
+                        send_coro = asyncio.to_thread(conn.send, envelope)
+                        if deadline is not None:
+                            await asyncio.wait_for(
+                                send_coro,
+                                timeout=max(0.001, deadline - time.monotonic()),
+                            )
+                        else:
+                            await send_coro
                     except BaseException:
+                        self._conn_pending.pop(req_id, None)
                         await self._reset_broken_connection()
                         raise
+                try:
+                    reply = (
+                        await asyncio.wait_for(
+                            fut, timeout=max(0.001, deadline - time.monotonic())
+                        )
+                        if deadline is not None
+                        else await fut
+                    )
+                except BaseException:
+                    self._conn_pending.pop(req_id, None)
+                    raise
                 return self._unwrap_envelope_reply(path, reply)
 
+            loop = asyncio.get_running_loop()
+            req_id = next(self._ws_req_counter)
+            envelope["__id__"] = req_id
+            fut = loop.create_future()
+            deadline = time.monotonic() + timeout_s if timeout_s is not None else None
             async with ws_lock:
                 if self._closed:
                     raise RuntimeError("HTTPClient has been closed.")
                 ws_stream = self._ws_stream
-                if ws_stream is None:
+                if (
+                    ws_stream is None
+                    or self._ws_reader_task is None
+                    or self._ws_reader_task.done()
+                ):
+                    if ws_stream is not None:
+                        await self._reset_broken_ws_stream()
                     ws_stream = await self._open_ws_stream()
+                self._ws_pending[req_id] = fut
                 try:
-                    if timeout_s is not None:
-                        deadline = time.monotonic() + timeout_s
+                    if deadline is not None:
                         await asyncio.wait_for(
                             ws_stream.send(envelope),
                             timeout=max(0.001, deadline - time.monotonic()),
                         )
-                        reply = await asyncio.wait_for(
-                            ws_stream.recv(),
-                            timeout=max(0.001, deadline - time.monotonic()),
-                        )
                     else:
                         await ws_stream.send(envelope)
-                        reply = await ws_stream.recv()
                 except BaseException:
+                    self._ws_pending.pop(req_id, None)
                     await self._reset_broken_ws_stream()
                     raise
+            try:
+                reply = (
+                    await asyncio.wait_for(
+                        fut, timeout=max(0.001, deadline - time.monotonic())
+                    )
+                    if deadline is not None
+                    else await fut
+                )
+            except BaseException:
+                self._ws_pending.pop(req_id, None)
+                raise
             return self._unwrap_envelope_reply(path, reply)
 
         session = await self._ensure_session()
@@ -2680,6 +2964,7 @@ class HTTPClient:
                     await inflight_ws.close()
             async with negotiate_lock:
                 async with conn_lock:
+                    await self._stop_conn_reader(abort_conn=False)
                     conn = self._conn
                     conn_id = self._conn_id
                     self._conn = None
@@ -2719,6 +3004,7 @@ class HTTPClient:
                         self._ws_stream = None
                         with contextlib.suppress(Exception):
                             await ws.close()
+                    await self._stop_ws_reader()
 
                 if self._session is not None:
                     session = self._session
@@ -2804,6 +3090,16 @@ class HTTPClient:
 
     def _teardown_sync_fallback(self) -> None:
         """Close non-loop handles and emit close trace when async close cannot run."""
+        detach = self._conn_detach_reader
+        self._conn_detach_reader = None
+        if detach is not None:
+            detach()
+        self._fail_pending(
+            self._conn_pending, RuntimeError("HTTPClient connection closed.")
+        )
+        self._fail_pending(
+            self._ws_pending, RuntimeError("HTTPClient WebSocket closed.")
+        )
         conn = self._conn
         self._conn = None
         self._conn_id = None
@@ -2870,10 +3166,9 @@ class HTTPClient:
             and running_loop.is_running()
             and (owner_loop is None or owner_loop is running_loop)
         ):
-            if (
-                self._conn is not None
-                and self._conn_lock is not None
-                and self._conn_lock.locked()
+            if self._conn is not None and (
+                self._conn_pending
+                or (self._conn_lock is not None and self._conn_lock.locked())
             ):
                 with contextlib.suppress(Exception):
                     self._conn.abort_local("HTTPClient closing")
