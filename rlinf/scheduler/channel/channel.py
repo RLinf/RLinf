@@ -795,7 +795,17 @@ class Channel:
             send_work = current_send_work[0]
             if send_work is None or send_work.done():
                 return
-            send_work._fail_done(err)
+            from ..collective.multi_channel_pg import MCProcessGroupError
+            from .channel_worker import StaleGenerationError
+
+            send_err = (
+                err
+                if isinstance(err, (MCProcessGroupError, StaleGenerationError))
+                else MCProcessGroupError(
+                    f"channel put to {channel_addr.get_name()} failed: {err}"
+                )
+            )
+            send_work._fail_done(send_err)
             collective = worker._collective
             workers = sorted(
                 [worker.worker_address, channel_addr], key=lambda addr: addr.get_name()

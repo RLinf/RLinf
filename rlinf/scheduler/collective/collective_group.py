@@ -2044,15 +2044,16 @@ class CollectiveGroup:
                 # do not stall behind the 120s membership wait.
                 self._aborted_event.set()
                 return False
-            if dead_unique_id is not None:
-                matched = next(
-                    (w for w in group_info.workers if w.address == dead_worker_address),
-                    None,
-                )
-                if matched is None or (
-                    matched.unique_id and matched.unique_id != dead_unique_id
-                ):
-                    return False
+            matched = next(
+                (w for w in group_info.workers if w.address == dead_worker_address),
+                None,
+            )
+            if matched is None or (
+                dead_unique_id is not None
+                and matched.unique_id
+                and matched.unique_id != dead_unique_id
+            ):
+                return False
             self._aborted_event.set()
             emit_scheduler_trace(
                 "pg_oob_abort",

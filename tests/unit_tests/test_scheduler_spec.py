@@ -4481,7 +4481,7 @@ class TestSchedulerRuntimeVerification:
     def test_recovery_replay_second_failure_and_scale_down_validation(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
-        """Regression tests for F1 (fast second failure during replay fan-out) and F3 (invalid scale_down)."""
+        """Regression tests for fast second failure during replay fan-out and invalid scale_down."""
         trace_path = str(tmp_path / "wg_replay_second_fail.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
 
@@ -5275,7 +5275,7 @@ class TestSchedulerRuntimeVerification:
             cw._collective = None
             return cw
 
-        # F5: blocked gen-1 put_via_ray on a full bounded queue must not insert after fence + drain.
+        # Blocked gen-1 put_via_ray on a full bounded queue must not insert after fence + drain.
         async def _run_f5():
             src = WorkerAddress("prod", 0)
             cw = _make_cw(maxsize=1, wm=None)
@@ -5306,7 +5306,7 @@ class TestSchedulerRuntimeVerification:
 
         asyncio.run(_run_f5())
 
-        # F6: cold-cache lookup failure must propagate and keep cache cold.
+        # Cold-cache lookup failure must propagate and keep cache cold.
         calls = [0]
 
         def _flaky_lookup(_addr):
@@ -5326,7 +5326,7 @@ class TestSchedulerRuntimeVerification:
             cw_cold._validate_sender_generation(src_cold, 1)
         assert calls[0] == 2
 
-        # F7: distributed channel with non-contiguous alive nodes [0, 2] routes node 2 -> replica 1.
+        # Distributed channel with non-contiguous alive nodes [0, 2] routes node 2 -> replica 1.
         cw_loc = _make_cw(maxsize=0, wm=None, node_map={0: 0, 2: 1})
         assert asyncio.run(cw_loc.ensure_key_replica("k_node2", src_node_rank=2)) == 1
         assert asyncio.run(cw_loc.ensure_key_replica("k_node0", src_node_rank=0)) == 0
@@ -5416,7 +5416,7 @@ class TestSchedulerRuntimeVerification:
             cw._collective = None
             return cw
 
-        # F1: rejected gen-1 write must not enter stateful collector buffer.
+        # Rejected gen-1 write must not enter stateful collector buffer.
         async def _run_f1():
             src = WorkerAddress("prod", 0)
             cw = _make_cw(maxsize=0, collector=_BatchTwoCollector())
@@ -5439,7 +5439,7 @@ class TestSchedulerRuntimeVerification:
 
         asyncio.run(_run_f1())
 
-        # PR-F2 (Dispatcher): fenced _enqueue must not advance stateful RoundRobinDispatcher.
+        # Fenced _enqueue must not advance stateful RoundRobinDispatcher.
         async def _run_f2_dispatcher():
             from rlinf.scheduler.channel.hooks import (
                 ChannelContext,
@@ -5468,7 +5468,7 @@ class TestSchedulerRuntimeVerification:
 
         asyncio.run(_run_f2_dispatcher())
 
-        # F2: when woken producer fails revalidation, wakeup must pass to next waiting producer.
+        # When woken producer fails revalidation, wakeup must pass to next waiting producer.
         async def _run_f2():
             q = PeekQueue(maxsize=1)
             q.put_nowait("existing")
@@ -5516,7 +5516,7 @@ class TestSchedulerRuntimeVerification:
 
         from rlinf.scheduler.trace import emit_scheduler_trace
 
-        # F4: after forced scale-down (stale self._world_size=2, active_ranks=[1]),
+        # After forced scale-down (stale self._world_size=2, active_ranks=[1]),
         # sending a 4-element tensor infers total batch_size=4 (split_sizes=[4]), not [8].
         wm = SimpleNamespace(
             get_group_ranks=lambda g: [1] if g == "src" else [0],
@@ -5538,7 +5538,7 @@ class TestSchedulerRuntimeVerification:
         assert len(put_calls) == 1
         assert put_calls[0][1].tolist() == [0, 1, 2, 3]
 
-        # F7: same PID across different proc_ids must not collide in CH-2 checks.
+        # Same PID across different proc_ids must not collide in CH-2 checks.
         trace_path = str(tmp_path / "proc_id.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
         emit_scheduler_trace("ch_work_settle", work_id="ch-emit-1", channel_key="k")
@@ -5604,7 +5604,7 @@ class TestSchedulerRuntimeVerification:
             failover=False,
         )
         try:
-            # F5: busy 2.0s actor method must not delay WorkerGroup.from_group_name().
+            # Busy 2.0s actor method must not delay WorkerGroup.from_group_name().
             busy_future = wg.sleep_for(2.0)
             time.sleep(0.1)
             t0 = time.monotonic()
@@ -5617,7 +5617,7 @@ class TestSchedulerRuntimeVerification:
             assert all(w.unique_id is not None for w in looked_up._workers)
             assert busy_future.wait() == ["done", "done"]
 
-            # F6: execute_on() and on_error() proxies must serialize cleanly across Ray tasks.
+            # execute_on() and on_error() proxies must serialize cleanly across Ray tasks.
             @ray.remote(
                 runtime_env={"env_vars": {"PYTHONPATH": os.pathsep.join(sys.path)}}
             )
@@ -6057,7 +6057,7 @@ class TestSchedulerRuntimeVerification:
         finally:
             wg.shutdown()
 
-    def test_live_f1_f2_f3_f4_recovery_scaling_multi_raise_prune_and_channel_settle(
+    def test_live_recovery_scaling_multi_raise_prune_and_channel_settle(
         self, cluster, tmp_path
     ):
         """Regression tests for serialized scaling during recovery, RAISE+sync cleanup, PRUNE with dead sibling, and channel settle cleanup."""
@@ -6210,7 +6210,7 @@ class TestSchedulerRuntimeVerification:
         from rlinf.scheduler.collective.collective_group import CollectiveGroup
         from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
 
-        # B-F1: stress concurrent _settle_exception (AsyncChannelWork.lock) vs
+        # Stress concurrent _settle_exception (AsyncChannelWork.lock) vs
         # _store_channel_data (AsyncChannelCommWork.store_lock) across 100 iterations.
         for i in range(100):
             peer = (f"abba_ch_{i}", 0)
@@ -6257,7 +6257,7 @@ class TestSchedulerRuntimeVerification:
                 AsyncChannelCommWork.channel_data_store.pop(peer, None)
             del comm
 
-        # B-F4: _wait_for_sync_queue_idle must wait until reset_on_failure finishes requeuing.
+        # _wait_for_sync_queue_idle must wait until reset_on_failure finishes requeuing.
         src = WorkerAddress("sync_wait_s", 0)
         dst = WorkerAddress("sync_wait_r", 0)
         with (
@@ -6326,7 +6326,7 @@ class TestSchedulerRuntimeVerification:
 
         from rlinf.scheduler.worker.worker_group import WorkerGroup
 
-        # A-F2: unregister_worker(clear_auto_recovery=True) and clear_worker_auto_recovery()
+        # unregister_worker(clear_auto_recovery=True) and clear_worker_auto_recovery()
         # must both clear auto_recovery on child/descendant workers.
         monkeypatch.setattr(WorkerManager, "manager", WorkerManager.manager)
         wm = WorkerManager(start_liveness_thread=False)
@@ -6375,7 +6375,7 @@ class TestSchedulerRuntimeVerification:
         assert parent_info2.auto_recovery is False
         assert child_info2.auto_recovery is False
 
-        # A-F9 & execute_on duplicate rank guard:
+        # HTTP target fencing & execute_on duplicate rank guard:
         wg = WorkerGroup(Worker, (), {})
         wg._worker_group_name = "http_guard_grp"
         wg._cluster = object()
@@ -6413,12 +6413,12 @@ class TestSchedulerRuntimeVerification:
     def test_live_channel_close_fast_fail_async_put_fifo_and_non_owner_trace(
         self, cluster, tmp_path, monkeypatch
     ):
-        """Live Ray regressions for B-F2 (non-owner close fast-fail), B-F3 (async put FIFO), and B-F6 (non-owner close trace)."""
+        """Live Ray tests for non-owner close fast-fail, async put FIFO, and non-owner close trace."""
         import uuid
 
         tag = uuid.uuid4().hex[:8]
 
-        # B-F2: non-owner qsize() and concurrent in-flight gets fail fast after owner close()
+        # Non-owner qsize() and concurrent in-flight gets fail fast after owner close()
         # without exhausting the global AsyncChannelWork._retry_executor pool.
         ch_name = f"ch_close_ff_{tag}"
         ch = Channel.create(ch_name, auto_recovery=True)
@@ -6458,7 +6458,7 @@ class TestSchedulerRuntimeVerification:
             ch.close()
             wg.shutdown()
 
-        # B-F3: two consecutive async puts across ChannelWorker crash recovery preserve FIFO order.
+        # Two consecutive async puts across ChannelWorker crash recovery preserve FIFO order.
         fifo_name = f"ch_fifo_rec_{tag}"
         ch_fifo = Channel.create(fifo_name, maxsize=1, auto_recovery=True)
         wg_fifo = _DelayedRecoveryProbeWorker.create_group().launch(
@@ -6476,7 +6476,7 @@ class TestSchedulerRuntimeVerification:
             ch_fifo.close()
             wg_fifo.shutdown()
 
-        # B-F6: non-owner Channel.close() must not emit ch_close or trigger CH-1/CH-3.
+        # Non-owner Channel.close() must not emit ch_close or trigger CH-1/CH-3.
         trace_path = str(tmp_path / f"non_owner_close_{tag}.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
         ch_owner = Channel.create(f"ch_trace_{tag}", auto_recovery=True)
@@ -6490,7 +6490,7 @@ class TestSchedulerRuntimeVerification:
         validate_scheduler_trace(load_scheduler_trace(trace_path))
 
     def test_live_control_plane_canonical_regressions(self, cluster, tmp_path):
-        """Live Ray regressions for A-F4, A-F5a, A-F6, A-F7, A-F8, and B-F5."""
+        """Live Ray tests for post-shutdown scale_up, lookup liveness, isolated recovery, rollback refresh, error_msg, and abort epoch advance."""
         import uuid
         from unittest import mock
 
@@ -6500,7 +6500,7 @@ class TestSchedulerRuntimeVerification:
 
         tag = uuid.uuid4().hex[:8]
 
-        # A-F5a: scale_up() after shutdown() raises RuntimeError instead of leaking actors.
+        # scale_up() after shutdown() raises RuntimeError instead of leaking actors.
         wg_sd = _DelayedRecoveryProbeWorker.create_group().launch(
             cluster=cluster,
             placement_strategy=NodePlacementStrategy([0]),
@@ -6511,7 +6511,7 @@ class TestSchedulerRuntimeVerification:
         with pytest.raises(RuntimeError, match="after shutdown"):
             wg_sd.scale_up(NodePlacementStrategy([0]))
 
-        # A-F4: from_group_name() does not hang if a rank disappears mid-lookup.
+        # from_group_name() does not hang if a rank disappears mid-lookup.
         fg_name = f"from_grp_gone_{tag}"
         wg_fg = _DelayedRecoveryProbeWorker.create_group().launch(
             cluster=cluster,
@@ -6538,7 +6538,7 @@ class TestSchedulerRuntimeVerification:
         finally:
             wg_fg.shutdown()
 
-        # A-F6: multi-rank recovery with partial __init__ failure keeps healthy rank alive.
+        # Multi-rank recovery with partial __init__ failure keeps healthy rank alive.
         fail_file = str(tmp_path / f"fail_rank_{tag}")
         wg_rec = _DelayedRecoveryProbeWorker.create_group(None, fail_file).launch(
             cluster=cluster,
@@ -6559,7 +6559,7 @@ class TestSchedulerRuntimeVerification:
             Path(fail_file).unlink(missing_ok=True)
             wg_rec.shutdown()
 
-        # A-F7: scale_up rollback after partial update_state restores _world_size/_group_size
+        # scale_up rollback after partial update_state restores _world_size/_group_size
         #       and surviving workers' world_size.
         wg_rb = _DelayedRecoveryProbeWorker.create_group().launch(
             cluster=cluster,
@@ -6592,7 +6592,7 @@ class TestSchedulerRuntimeVerification:
         finally:
             wg_rb.shutdown()
 
-        # A-F8: _wait_for_worker_up preserves error_msg in str(RayActorError).
+        # _wait_for_worker_up preserves error_msg in str(RayActorError).
         wg_msg = _DelayedRecoveryProbeWorker.create_group().launch(
             cluster=cluster,
             placement_strategy=NodePlacementStrategy([0]),
@@ -6617,7 +6617,7 @@ class TestSchedulerRuntimeVerification:
         finally:
             wg_msg.shutdown()
 
-        # B-F5: non-master abort_local() on an initialized group advances CollectiveManager
+        # Non-master abort_local() on an initialized group advances CollectiveManager
         #       epoch during _init_group() so reconnect cannot hang on the completed epoch.
         wg_p2p = _DelayedRecoveryProbeWorker.create_group().launch(
             cluster=cluster,
@@ -6641,10 +6641,10 @@ class TestSchedulerRuntimeVerification:
         finally:
             wg_p2p.shutdown()
 
-    def test_final_review_control_and_data_plane_regressions(
+    def test_control_and_data_plane_concurrency_and_fencing(
         self, monkeypatch, tmp_path
     ):
-        """Regression suite for shutdown lock ordering, stale PRUNE/RAISE fencing, wedged queue isolation, sync abort, and chain executor isolation."""
+        """Concurrency and fencing tests for shutdown ordering, stale PRUNE/RAISE, wedged queues, sync abort, chain executor, and sub-group OOB abort."""
         from types import SimpleNamespace
         from unittest import mock
 
@@ -6661,7 +6661,7 @@ class TestSchedulerRuntimeVerification:
             WorkerGroupFuncResult,
         )
 
-        # 1. A-F1: concurrent shutdown() waits for teardown and cannot AB-BA deadlock with _dispatch().
+        # 1. Concurrent shutdown() waits for teardown and cannot AB-BA deadlock with _dispatch().
         wg = WorkerGroup(Worker, (), {})
         wg._worker_group_name = "shutdown_lock_grp"
         wg._cluster = object()
@@ -6701,7 +6701,7 @@ class TestSchedulerRuntimeVerification:
         assert not t1.is_alive() and not t2.is_alive()
         assert teardown_finished.is_set() and second_returned.is_set()
 
-        # 2. A-F2: stale ErrorPolicy.PRUNE failure after replacement must not poison _cancelled_recovery_ranks or sibling calls.
+        # 2. Stale ErrorPolicy.PRUNE failure after replacement must not poison _cancelled_recovery_ranks or sibling calls.
         wg2 = WorkerGroup(Worker, (), {})
         wg2._worker_group_name = "stale_prune_grp"
         wg2._cluster = None
@@ -6752,7 +6752,7 @@ class TestSchedulerRuntimeVerification:
         assert 1 not in sibling._cancelled_ranks
         assert wg2._active_ranks() == [1]
 
-        # 3. A-F3: _unregister_dead_rank_on_raise skips WorkerManager when rank already removed.
+        # 3. _unregister_dead_rank_on_raise skips WorkerManager when rank already removed.
         monkeypatch.setattr(WorkerManager, "manager", WorkerManager.manager)
         wm = WorkerManager(start_liveness_thread=False)
         addr = WorkerAddress("raise_fence_grp", 0)
@@ -6781,7 +6781,7 @@ class TestSchedulerRuntimeVerification:
             wg3._unregister_dead_rank_on_raise(0, expected_worker=w1)
         assert w2_info.alive is True and w2_info.auto_recovery is True
 
-        # 4. B-F1 & B-F2: wedged queue timeout settles comm_id=0 BEFORE replacement runs comm_id=1,
+        # 4. Wedged queue timeout settles comm_id=0 BEFORE replacement runs comm_id=1,
         #    detached thread blocked on _init_lock never touches new PG, and sync wait aborts on _aborted_event.
         trace_path = str(tmp_path / "bf1_trace.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
@@ -6809,7 +6809,7 @@ class TestSchedulerRuntimeVerification:
         cg.collective_work_queues = []
         cg._reset_work_queues()
 
-        # B-F1a: CO-1 ordering across wedged queue timeout + concurrently pending comm_id=1.
+        # CO-1 ordering across wedged queue timeout + concurrently pending comm_id=1.
         w0_started = threading.Event()
         w0_release = threading.Event()
         settled_order: list[tuple[str, str]] = []
@@ -6856,7 +6856,7 @@ class TestSchedulerRuntimeVerification:
         assert settled_order == [("w0", "err"), ("w1", "ok")]
         validate_scheduler_trace(load_scheduler_trace(trace_path))
 
-        # B-F1b: detached settled work blocked on _init_lock must not touch replacement PG.
+        # Detached settled work blocked on _init_lock must not touch replacement PG.
         new_pg = mock.Mock(is_initialized=True, is_aborted=False)
         detached_exc: list[BaseException] = []
         r0_waiting = threading.Event()
@@ -6887,7 +6887,7 @@ class TestSchedulerRuntimeVerification:
         )
         new_pg.recv.assert_not_called()
 
-        # B-F2: _wait_for_sync_queue_idle aborts promptly when _aborted_event is set.
+        # _wait_for_sync_queue_idle aborts promptly when _aborted_event is set.
         busy_started = threading.Event()
         busy_release = threading.Event()
         busy_work = AsyncFuncWork(
@@ -6913,7 +6913,7 @@ class TestSchedulerRuntimeVerification:
         assert len(sync_exc) == 1 and isinstance(sync_exc[0], MCProcessGroupError)
         cg.reset_on_failure(drain_timeout=1.0, peer_dead=True, recreate_queues=False)
 
-        # 5. B-F3: saturated _retry_executor on a dead recovering channel must not starve chained healthy channel puts.
+        # 5. Saturated _retry_executor on a dead recovering channel must not starve chained healthy channel puts.
         from concurrent.futures import Future as ConcurrentFuture
 
         block_recovery = threading.Event()
@@ -6997,7 +6997,7 @@ class TestSchedulerRuntimeVerification:
                 with pytest.raises(RuntimeError):
                     dw.wait()
 
-        # 6. B-F5 & B-F6: cold gen-1 validation does not call fence_sender; AsyncFuncWork._reset_for_retry keeps _next_work.
+        # 6. Cold gen-1 validation does not call fence_sender; AsyncFuncWork._reset_for_retry keeps _next_work.
         cw_gen1 = ChannelWorker.__new__(ChannelWorker)
         cw_gen1._group_name = "ch_gen1"
         cw_gen1._rank = 0
@@ -7019,6 +7019,139 @@ class TestSchedulerRuntimeVerification:
         assert fw1.get_next_work() is fw2
         assert fw1.get_last_work() is fw2
 
+        # 7. abort_for_dead_peer(dead_addr, None) checks membership before aborting healthy sub-groups.
+        w0_addr = WorkerAddress("oob_g", 0)
+        w1_addr = WorkerAddress("oob_g", 1)
+        w2_addr = WorkerAddress("oob_g", 2)
+        healthy_sub = CollectiveGroup.__new__(CollectiveGroup)
+        healthy_sub._group_name = "cg-oob_g:0-oob_g:2"
+        healthy_sub._cur_worker_address = w0_addr
+        healthy_sub._state_lock = threading.Lock()
+        healthy_sub._aborted_event = threading.Event()
+        healthy_sub._initialized_epoch = 0
+        healthy_sub._mc_group = mock.Mock()
+        healthy_sub._group_info = SimpleNamespace(
+            workers=[
+                SimpleNamespace(address=w0_addr, unique_id="u0"),
+                SimpleNamespace(address=w2_addr, unique_id="u2"),
+            ]
+        )
+        healthy_sub._ipc_sub_groups = {}
+        healthy_sub._diff_dev_broadcast_sub_groups = {}
+
+        parent_cg = CollectiveGroup.__new__(CollectiveGroup)
+        parent_cg._group_name = "cg-oob_g:0-oob_g:1-oob_g:2"
+        parent_cg._cur_worker_address = w0_addr
+        parent_cg._state_lock = threading.Lock()
+        parent_cg._aborted_event = threading.Event()
+        parent_cg._initialized_epoch = 0
+        parent_cg._mc_group = mock.Mock()
+        parent_cg._group_info = SimpleNamespace(
+            workers=[
+                SimpleNamespace(address=w0_addr, unique_id="u0"),
+                SimpleNamespace(address=w1_addr, unique_id="u1"),
+                SimpleNamespace(address=w2_addr, unique_id="u2"),
+            ]
+        )
+        parent_cg._ipc_sub_groups = {}
+        parent_cg._diff_dev_broadcast_sub_groups = {2: (healthy_sub, 0)}
+
+        assert parent_cg.abort_for_dead_peer(w1_addr, None) is True
+        parent_cg._mc_group.abort.assert_called_once()
+        assert not healthy_sub._aborted_event.is_set()
+        healthy_sub._mc_group.abort.assert_not_called()
+
+        # 8. Concurrent scale_down([1]) vs scale_up(1) with rank 1 in _pending_recovery_ranks
+        #    must preserve linearizability and never kill a freshly scaled-up rank 1.
+        wg_race = WorkerGroup(Worker, (), {})
+        wg_race._worker_group_name = "sd_su_linear"
+        wg_race._cluster = object()
+        wg_race._isolate_gpu = False
+        wg_race._workers = [
+            WorkerGroup.WorkerRank(worker=object(), rank=0, unique_id="u0")
+        ]
+        wg_race._pending_recovery_ranks.add(1)
+        wg_race._placements_by_rank = {0: object(), 1: object()}
+        wg_race.sync_worker_state = mock.Mock(return_value=[])
+        wg_race.update_state = mock.Mock()
+        wg_race._wait_for_worker_up = mock.Mock()
+        wg_race._clear_dead_ranks_auto_recovery = mock.Mock()
+        killed_ranks: list[int] = []
+        wg_race._shutdown_workers = lambda ws, **_kw: killed_ranks.extend(
+            w.rank for w in ws
+        )
+
+        def _fake_launch_placements(placements, sync_all_workers=True):
+            del sync_all_workers
+            with wg_race._membership_lock:
+                for p in placements:
+                    wg_race._workers.append(
+                        WorkerGroup.WorkerRank(
+                            worker=object(), rank=p.rank, unique_id=f"u{p.rank}"
+                        )
+                    )
+
+        wg_race._launch_placements = _fake_launch_placements
+        fake_wm = SimpleNamespace(get_group_registered_ranks=lambda _name: [0, 1])
+        fake_strategy = SimpleNamespace(
+            get_placement=lambda *_a, **_kw: [
+                SimpleNamespace(rank=0, cluster_node_rank=0)
+            ]
+        )
+        # Hold _lifecycle_lock while scale_down([1]) validates and blocks before _lifecycle_lock;
+        # scale_up(1) then acquires _lifecycle_lock first while rank 1 is still reserved in
+        # _pending_recovery_ranks, so scale_up allocates rank 2 and scale_down never kills it.
+        su_returned: list[int] = []
+        with mock.patch.object(WorkerManager, "get_proxy", return_value=fake_wm):
+            with wg_race._lifecycle_lock:
+                t_sd = threading.Thread(
+                    target=lambda: wg_race.scale_down([1], force=True), daemon=True
+                )
+                t_sd.start()
+                deadline = time.monotonic() + 5.0
+                while (
+                    1 not in wg_race._cancelled_recovery_ranks
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.005)
+                assert 1 in wg_race._pending_recovery_ranks
+                su_returned.extend(wg_race.scale_up(fake_strategy))
+            t_sd.join(timeout=5.0)
+        assert not t_sd.is_alive()
+        assert su_returned == [2]
+        assert killed_ranks == []
+        assert wg_race._active_ranks() == [0, 2]
+
+        # 9. Channel._abort_send_on_put_error wraps raw remote errors as MCProcessGroupError
+        #    so CollectiveGroup._direction_failures["send"] is not permanently poisoned.
+        from rlinf.scheduler.channel.channel import Channel
+
+        ch_group = CollectiveGroup.__new__(CollectiveGroup)
+        ch_group._group_name = "cg-ch_poison:0-w_sender:0"
+        ch_group._cur_worker_address = WorkerAddress("w_sender", 0)
+        ch_group._logger = mock.Mock()
+        ch_group._direction_failures = {"send": None, "recv": None}
+        ch_group.abort_local = mock.Mock()
+        send_work = AsyncFuncWork(lambda: None)
+        ch_group._watch_work(send_work, "send", 0, is_async=True)
+
+        fake_put_work = AsyncFuncWork(lambda: None)
+        ch_obj = Channel.__new__(Channel)
+        ch_obj._channel_name = "ch_poison"
+        ch_obj._current_worker = SimpleNamespace(
+            worker_address=WorkerAddress("w_sender", 0),
+            _collective=SimpleNamespace(
+                _get_group_name=lambda _ws: ch_group._group_name,
+                _name_group_map={ch_group._group_name: ch_group},
+            ),
+        )
+        ch_obj._abort_send_on_put_error(fake_put_work, [send_work], target_rank=0)
+        fake_put_work._fail_done(ValueError("collector rejected payload"))
+        with pytest.raises(MCProcessGroupError, match="collector rejected payload"):
+            send_work.wait()
+        assert ch_group._direction_failures["send"] is None
+        ch_group.abort_local.assert_called_once()
+
     def test_live_recovery_rollback_prekill_unregister_and_non_owner_policy(
         self, cluster, monkeypatch, tmp_path
     ):
@@ -7031,10 +7164,10 @@ class TestSchedulerRuntimeVerification:
         from rlinf.scheduler.worker.worker_group import WorkerGroup
 
         tag = uuid.uuid4().hex[:8]
-        trace_path = str(tmp_path / f"f1_f4_trace_{tag}.jsonl")
+        trace_path = str(tmp_path / f"recovery_policy_trace_{tag}.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
 
-        # F1: failed replacement __init__ during auto-recovery emits scale_up_rollback before pruning (AR-6).
+        # Failed replacement __init__ during auto-recovery emits scale_up_rollback before pruning (AR-6).
         fail_file = tmp_path / f"fail_rank_{tag}.txt"
         wg_ar6 = _DelayedRecoveryProbeWorker.create_group(
             fail_rank_file=str(fail_file)
@@ -7053,7 +7186,7 @@ class TestSchedulerRuntimeVerification:
         finally:
             wg_ar6.shutdown()
 
-        # F2: unregister_worker(addr, unique_id=uid) on an unregistered slot is a no-op so later register_worker keeps T1/T2 intact.
+        # unregister_worker(addr, unique_id=uid) on an unregistered slot is a no-op so later register_worker keeps T1/T2 intact.
         monkeypatch.setattr(WorkerManager, "manager", WorkerManager.manager)
         wm = WorkerManager(start_liveness_thread=False)
         addr_f2 = WorkerAddress(f"prekill_{tag}", 0)
@@ -7084,7 +7217,7 @@ class TestSchedulerRuntimeVerification:
         wm.unregister_worker(addr_f2, unique_id="u-prekill", clear_auto_recovery=True)
         assert info_f2.alive is False
 
-        # F3: unpickled non-owner failover=False handles reject explicit PRUNE and normalize implicit calls to RAISE (AR-5).
+        # Unpickled non-owner failover=False handles reject explicit PRUNE and normalize implicit calls to RAISE (AR-5).
         wg_prune = _DelayedRecoveryProbeWorker.create_group().launch(
             cluster=cluster,
             placement_strategy=NodePlacementStrategy([0, 0]),
@@ -7116,7 +7249,7 @@ class TestSchedulerRuntimeVerification:
         finally:
             wg_ar.shutdown()
 
-        # R2-F1: 3-rank tensor-list broadcast rebuilds cleanly after replacing a non-last rank (no cascading sub-group reset deadlock).
+        # 3-rank tensor-list broadcast rebuilds cleanly after replacing a non-last rank (no cascading sub-group reset deadlock).
         wg_bcast3 = ElasticProbeWorker.create_group().launch(
             cluster=cluster,
             placement_strategy=NodePlacementStrategy([0, 0, 0]),
@@ -7152,7 +7285,7 @@ class TestSchedulerRuntimeVerification:
         finally:
             wg_bcast3.shutdown()
 
-        # R2-F2: concurrent _dispatch between scale_down entry and _workers removal must still be cancelled before actor kill.
+        # Concurrent _dispatch between scale_down entry and _workers removal must still be cancelled before actor kill.
         wg_sd_race = ElasticProbeWorker.create_group().launch(
             cluster=cluster,
             placement_strategy=NodePlacementStrategy([0, 0]),
@@ -7197,8 +7330,8 @@ class TestSchedulerRuntimeVerification:
         # Verify all live trace invariants (AR-6, T1/T2, AR-5, AR-4, T4) hold cleanly.
         validate_scheduler_trace(load_scheduler_trace(trace_path))
 
-        # F4: shutdown() snapshots _pending_recovery_ranks BEFORE clearing under _lifecycle_lock so AR-4 catches concurrent leaks.
-        leak_trace = str(tmp_path / f"f4_leak_{tag}.jsonl")
+        # shutdown() snapshots _pending_recovery_ranks BEFORE clearing under _lifecycle_lock so AR-4 catches concurrent leaks.
+        leak_trace = str(tmp_path / f"shutdown_leak_{tag}.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, leak_trace)
         wg_leak = WorkerGroup(Worker, (), {})
         wg_leak._worker_group_name = f"leak_grp_{tag}"

@@ -1100,11 +1100,13 @@ class WorkerGroup(Generic[WorkerClsType]):
                 self._pending_recovery_ranks | self._active_recovery_ranks
             )
             self._cancelled_recovery_ranks.update(requested_ranks)
-            self._pending_recovery_ranks.difference_update(requested_ranks)
         for result in self._snapshot_inflight_results():
             result._mark_ranks_terminal_forced(sorted_requested)
 
         with self._lifecycle_lock:
+            with self._recovery_state_lock:
+                self._pending_recovery_ranks.difference_update(requested_ranks)
+                still_cancelled = requested_ranks & self._cancelled_recovery_ranks
             Worker.logger.info(
                 f"Scaling down worker group {self._worker_group_name}; requested ranks: {sorted_requested}, current active ranks: {self._active_ranks()}."
             )
@@ -1126,11 +1128,13 @@ class WorkerGroup(Generic[WorkerClsType]):
                     f"Trying to scale down non-existing ranks {invalid_ranks} in group {self._worker_group_name}. Active ranks: {active_ranks}, Synced dead ranks: {synced_dead_ranks}, Pre-sync active ranks: {pre_sync_active_ranks}."
                 )
 
-            ranks_to_remove = sorted(requested_ranks & active_ranks)
+            cancelled_targets = sorted(requested_ranks & still_cancelled)
+            ranks_to_remove = sorted(requested_ranks & active_ranks & still_cancelled)
             if not ranks_to_remove:
-                self._clear_dead_ranks_auto_recovery(sorted_requested)
-                for result in self._snapshot_inflight_results():
-                    result._mark_ranks_terminal_forced(sorted_requested)
+                if cancelled_targets:
+                    self._clear_dead_ranks_auto_recovery(cancelled_targets)
+                    for result in self._snapshot_inflight_results():
+                        result._mark_ranks_terminal_forced(cancelled_targets)
                 if not force:
                     self.update_state()
                     self._wait_for_worker_up(probe_actors=False)
@@ -1146,8 +1150,11 @@ class WorkerGroup(Generic[WorkerClsType]):
                 ranks_to_remove,
                 force=force,
                 clear_auto_recovery=True,
-                on_removed=lambda _: self._cancel_inflight_calls(sorted_requested),
+                on_removed=lambda _: self._cancel_inflight_calls(cancelled_targets),
             )
+            dead_cancelled = sorted(set(cancelled_targets) - set(ranks_to_remove))
+            if dead_cancelled:
+                self._clear_dead_ranks_auto_recovery(dead_cancelled)
             Worker.logger.info(
                 f"Scaled down worker group {self._worker_group_name}; removed ranks {ranks_to_remove}, remaining active ranks {self._active_ranks()}."
             )
@@ -2427,11 +2434,14 @@ class WorkerGroupFunc:
                 for worker_info in self._worker_group._workers
             }
             active_ranks = sorted(rank_worker_info_map.keys())
-            pending_recovery_ranks = (
-                self._worker_group._snapshot_pending_recovery_ranks()
-                if recovery_enabled
-                else set()
-            )
+            if recovery_enabled:
+                with self._worker_group._recovery_state_lock:
+                    pending_recovery_ranks = (
+                        set(self._worker_group._pending_recovery_ranks)
+                        - self._worker_group._cancelled_recovery_ranks
+                    )
+            else:
+                pending_recovery_ranks = set()
 
             target_ranks = execution_ranks
             if target_ranks is None:
