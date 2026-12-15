@@ -8342,30 +8342,59 @@ class TestMultimodalSessionServer:
         assert res_no_img.input_ids == [[10, 20, 30, 40]]
         assert res_no_img.multi_modal_inputs is None
 
-        for width in (2, 3):
+        # A complete run of image tokens is also a valid TITO input.
+        expanded = replace(t0, input_ids=res.input_ids[0][:5])
+        replay = assemble_group_payload(
+            GroupPayload(
+                group_id=11, parts=[expanded, t1, _finalize(11, {0: 2, 1: 1})]
+            ),
+            return_logprobs=True,
+            processor=_ExpandingProcessor(),
+        )
+        assert replay.input_ids == res.input_ids
+        assert replay.response_mask == res.response_mask
+        assert replay.rollout_logprobs == res.rollout_logprobs
+
+        def assemble_image_turn(turn, processor):
+            return assemble_group_payload(
+                GroupPayload(group_id=11, parts=[turn, _finalize(11, {0: 2})]),
+                return_logprobs=True,
+                processor=processor,
+            )
+
+        for width in (2, 4):
+            bad_turn = replace(t0, input_ids=[ord("A"), *([img_tok] * width), ord("B")])
             with pytest.raises(ValueError, match="placeholder"):
-                assemble_group_payload(
-                    GroupPayload(
-                        group_id=11,
-                        parts=[
-                            replace(
-                                t0, input_ids=[ord("A"), *([img_tok] * width), ord("B")]
-                            ),
-                            _finalize(11, {0: 2}),
-                        ],
-                    ),
-                    return_logprobs=True,
-                    processor=_ExpandingProcessor(),
-                )
+                assemble_image_turn(bad_turn, _ExpandingProcessor())
+
+        # Keep the total token count unchanged but put the middle text in the wrong place.
+        class _WrongImageWidths(_ExpandingProcessor):
+            def __call__(self, **kwargs):
+                result = super().__call__(**kwargs)
+                result["image_grid_thw"] = torch.tensor([[1, 2, 4], [1, 2, 8]])
+                return result
+
+        two_images = replace(
+            t0,
+            input_ids=[
+                ord("A"),
+                *([img_tok] * 3),
+                ord("B"),
+                *([img_tok] * 3),
+                ord("C"),
+            ],
+            delta_text="A@B@C",
+            image_data=[img0, img0],
+            prompt_tokens=9,
+        )
+        with pytest.raises(ValueError, match="image_grid_thw"):
+            assemble_image_turn(two_images, _WrongImageWidths())
 
         bad_grid = _ExpandingProcessor()
         bad_grid.image_processor = SimpleNamespace(merge_size=1)
-        with pytest.raises(ValueError, match="image_grid_thw"):
-            assemble_group_payload(
-                GroupPayload(group_id=11, parts=[t0, _finalize(11, {0: 2})]),
-                return_logprobs=True,
-                processor=bad_grid,
-            )
+        for turn in (t0, expanded):
+            with pytest.raises(ValueError, match="image_grid_thw"):
+                assemble_image_turn(turn, bad_grid)
 
         class _ShiftedImageTypes(_ExpandingProcessor):
             def __call__(self, **kwargs):
@@ -8375,12 +8404,9 @@ class TestMultimodalSessionServer:
                 )
                 return result
 
-        with pytest.raises(ValueError, match="mm_token_type_ids"):
-            assemble_group_payload(
-                GroupPayload(group_id=11, parts=[t0, _finalize(11, {0: 2})]),
-                return_logprobs=True,
-                processor=_ShiftedImageTypes(),
-            )
+        for turn in (t0, expanded):
+            with pytest.raises(ValueError, match="mm_token_type_ids"):
+                assemble_image_turn(turn, _ShiftedImageTypes())
 
         # 3. Equal-length text tokenization drift on an image turn fails fast even
         # when total expanded length still matches prompt_tokens.
@@ -8636,9 +8662,24 @@ class TestMultimodalSessionServer:
             cursor = end
         assert cursor == len(ref.pixel_values)
 
-        for ids in (compact + [processor.IM_TOKEN_ID], expected_ids):
-            with pytest.raises(ValueError, match="placeholder per image"):
-                process(ids, encoded)
+        # A history may include both pre-expanded images and new placeholders.
+        first, second = starts
+        mixed = expected_ids[: second + 1] + expected_ids[second + int(widths[1]) :]
+        for ids in (expected_ids, mixed):
+            original = ids.copy()
+            replay = process(ids, encoded)
+            assert ids == original
+            assert list(replay.input_ids) == expected_ids
+            for actual, expected in zip(replay.mm_items, output.mm_items, strict=True):
+                assert actual.offsets == expected.offsets
+                assert torch.equal(actual.feature, expected.feature)
+
+        with pytest.raises(ValueError, match="image"):
+            process(expected_ids[:first] + expected_ids[first + 1 :], encoded)
+        with pytest.raises(ValueError, match="image"):
+            process(expected_ids, encoded[::-1])
+        with pytest.raises(ValueError, match="placeholder per image"):
+            process(compact + [processor.IM_TOKEN_ID], encoded)
         with pytest.raises(ValueError, match="Incomplete image placeholder"):
             process([processor.IM_TOKEN_ID] * 2, encoded)
 

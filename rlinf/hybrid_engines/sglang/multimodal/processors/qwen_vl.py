@@ -18,6 +18,7 @@ import copy
 
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 
+from rlinf.data.multimodal_episode import image_token_ranges
 from rlinf.utils.multimodal_image import SUPPORTED_ALIGNED_VLM_ARCHITECTURES
 
 
@@ -34,7 +35,7 @@ def _use_cpu_image_preprocessing(processor):
 
 
 class AlignedQwenVLProcessor(QwenVLImageProcessor):
-    """Keep the training resize kernel and expand one placeholder per image."""
+    """Use the training resize kernel and preserve supplied image token positions."""
 
     models = [
         model
@@ -50,6 +51,7 @@ class AlignedQwenVLProcessor(QwenVLImageProcessor):
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, **kwargs
     ):
+        widths = []
         if (
             isinstance(input_text, list)
             and image_data
@@ -57,30 +59,51 @@ class AlignedQwenVLProcessor(QwenVLImageProcessor):
             and not request_obj.audio_data
             and not any(isinstance(image, dict) for image in image_data)
         ):
-            self._validate_image_placeholders(input_text, len(image_data))
-        return await super().process_mm_data_async(
+            input_text, widths = self._compact_image_placeholders(
+                input_text, len(image_data)
+            )
+        result = await super().process_mm_data_async(
             image_data, input_text, request_obj, **kwargs
         )
+        if widths:
+            # SGLang reports inclusive offsets after expanding each image.
+            offsets = (pair for item in result.mm_items for pair in item.offsets)
+            for width, (start, end) in zip(widths, offsets, strict=True):
+                if width not in (1, end - start + 1):
+                    raise ValueError(
+                        f"Pre-expanded image has {width} tokens, "
+                        f"but SGLang produced {end - start + 1}."
+                    )
+        return result
 
-    def _validate_image_placeholders(self, ids: list[int], image_count: int) -> None:
-        # A sampled image token must never be mistaken for another input image.
-        count = ids.count(self.IM_TOKEN_ID)
-        if count != image_count:
+    def _compact_image_placeholders(
+        self, ids: list[int], image_count: int
+    ) -> tuple[list[int], list[int]]:
+        """Give SGLang one pad per image and retain supplied widths for validation."""
+        markers = image_token_ranges(ids, self.IM_TOKEN_ID, image_count)
+        if len(markers) != image_count:
             raise ValueError(
-                f"Expected one placeholder per image, got {count} image pad tokens "
-                f"for {image_count} images. Check for pre-expanded or literal image tokens."
+                f"Expected one placeholder per image, got {len(markers)} "
+                f"placeholders for {image_count} images."
             )
-        cursor = 0
-        for _ in range(count):
-            pos = ids.index(self.IM_TOKEN_ID, cursor)
+        for start, end in markers:
             if (
-                pos == 0
-                or pos + 1 == len(ids)
-                or ids[pos - 1] != self.vision_start_token_id
-                or ids[pos + 1] != self.vision_end_token_id
+                start == 0
+                or end == len(ids)
+                or ids[start - 1] != self.vision_start_token_id
+                or ids[end] != self.vision_end_token_id
             ):
                 raise ValueError(
-                    f"Incomplete image placeholder at token {pos}. "
+                    f"Incomplete image placeholder at token {start}. "
                     "Expected <|vision_start|><|image_pad|><|vision_end|>."
                 )
-            cursor = pos + 1
+        if all(end == start + 1 for start, end in markers):
+            return ids, []
+
+        compact = []
+        cursor = 0
+        for start, end in markers:
+            compact.extend(ids[cursor : start + 1])
+            cursor = end
+        compact.extend(ids[cursor:])
+        return compact, [end - start for start, end in markers]

@@ -28,6 +28,26 @@ from typing import Any, Optional
 import torch
 
 
+def image_token_ranges(
+    input_ids: list[int], image_token_id: int, image_count: int
+) -> list[tuple[int, int]]:
+    """Return half-open ranges of compact or pre-expanded image tokens."""
+    remaining = input_ids.count(image_token_id)
+    # Adjacent single-token placeholders can represent distinct images.
+    compact = remaining == image_count
+    ranges = []
+    cursor = 0
+    while remaining:
+        start = input_ids.index(image_token_id, cursor)
+        cursor = start + 1
+        if not compact:
+            while cursor < len(input_ids) and input_ids[cursor] == image_token_id:
+                cursor += 1
+        ranges.append((start, cursor))
+        remaining -= cursor - start
+    return ranges
+
+
 def matches_image_token_expansion(
     recorded: list[int], proc_ids: list[int], image_token_id: int
 ) -> bool:

@@ -146,7 +146,9 @@ To resize Qwen3-VL or Qwen3.5 images on the CPU during both rollout and training
 
 .. dropdown:: Troubleshoot mismatched images or token IDs
 
-   Check that each new image has one complete marker and that the turn omits previous replies. Use one ``<|image_pad|>`` per marker. The processor expands it based on the image size. RLinf rejects the request if expansion changes other tokens.
+   Check that each new image has one complete marker in ``text`` and that the turn omits previous replies.
+
+   With image alignment enabled, ``input_ids`` can contain one ``<|image_pad|>`` per image as in the example, or the full sequence of image tokens from the processor. Check the expanded token count for each image separately. The total can match even if the text between images shifts.
 
    Setting ``disable_fast_image_processor: true`` selects the PIL backend in SGLang, which can resize images differently from the training worker. Keep it ``false`` when image alignment is enabled.
 

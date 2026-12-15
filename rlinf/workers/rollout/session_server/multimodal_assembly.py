@@ -19,6 +19,7 @@ from typing import Any, Optional
 
 from rlinf.data.multimodal_episode import (
     IncrementalEpisodeTokens,
+    image_token_ranges,
     matches_image_token_expansion,
 )
 from rlinf.workers.rollout.session_server.media_store import decode_base64_image
@@ -121,9 +122,9 @@ def _expand_image_placeholders(
     merge_size: int,
     location: str,
 ) -> tuple[list[int], list[int]]:
-    """Expand one marker per image using the processor's per-image patch grid."""
+    """Expand compact markers and check pre-expanded runs against each image grid."""
     grids = image_grid_thw.reshape(-1, 3).tolist()
-    markers = [i for i, token in enumerate(recorded) if token == image_token_id]
+    markers = image_token_ranges(recorded, image_token_id, image_count)
     if len(markers) != image_count or len(grids) != image_count:
         raise ValueError(
             f"{location}: expected one placeholder and grid per image, "
@@ -132,18 +133,23 @@ def _expand_image_placeholders(
     ids = []
     types = []
     cursor = 0
-    for pos, (t, h, w) in zip(markers, grids, strict=True):
+    for (pos, end), (t, h, w) in zip(markers, grids, strict=True):
         width, remainder = divmod(t * h * w, merge_size**2)
         if remainder or width <= 0:
             raise ValueError(
                 f"{location}: image_grid_thw {[t, h, w]} is incompatible "
                 f"with merge_size={merge_size}."
             )
+        if end - pos not in (1, width):
+            raise ValueError(
+                f"{location}: image placeholder at token {pos} has {end - pos} tokens, "
+                f"expected 1 or {width} from image_grid_thw."
+            )
         ids.extend(recorded[cursor:pos])
         types.extend([0] * (pos - cursor))
         ids.extend([image_token_id] * width)
         types.extend([1] * width)
-        cursor = pos + 1
+        cursor = end
     ids.extend(recorded[cursor:])
     types.extend([0] * (len(recorded) - cursor))
     return ids, types
@@ -163,10 +169,8 @@ def _verify_tito_input_ids(
 ) -> None:
     """Verify actor processor token IDs match caller-supplied TITO ``input_ids``.
 
-    Accepts exact token-ID equality as well as image placeholder expansion
-    (where each unexpanded image placeholder in ``recorded`` expands to one or
-    more vision tokens in ``proc_ids`` while every non-image token stays
-    bit-for-bit identical). Raises :class:`ValueError` on any text drift.
+    With an image grid, each image must occupy one placeholder or its full
+    grid width. Check the type mask even when the supplied IDs match exactly.
     """
     mm_types = (
         _extract_1d_ints(mm_token_type_ids) if mm_token_type_ids is not None else None
