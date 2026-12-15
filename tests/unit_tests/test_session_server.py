@@ -8482,6 +8482,26 @@ class TestMultimodalSessionServer:
             with pytest.raises(ValueError, match="mm_token_type_ids"):
                 assemble_image_turn(turn, _ShiftedImageTypes())
 
+        # A missing image mask must not be filled with text zeros across turns.
+        class _MissingImageTypes(_ExpandingProcessor):
+            def __call__(self, **kwargs):
+                result = super().__call__(**kwargs)
+                if kwargs["text"] == ["B@A"]:
+                    del result["mm_token_type_ids"]
+                return result
+
+        missing = replace(t0, input_ids=[ord("B"), img_tok, ord("A")], delta_text="B@A")
+        for first, second in ((t0, missing), (missing, t0)):
+            parts = [first, replace(second, turn_index=1, prompt_tokens=12)]
+            with pytest.raises(ValueError, match="mm_token_type_ids"):
+                assemble_group_payload(
+                    GroupPayload(
+                        group_id=11, parts=[*parts, _finalize(11, {0: 2, 1: 2})]
+                    ),
+                    return_logprobs=True,
+                    processor=_MissingImageTypes(),
+                )
+
         # 3. Equal-length text tokenization drift on an image turn fails fast even
         # when total expanded length still matches prompt_tokens.
         with pytest.raises(ValueError, match="Multimodal TITO input_ids mismatch"):

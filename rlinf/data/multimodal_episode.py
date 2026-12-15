@@ -246,23 +246,35 @@ class IncrementalEpisodeTokens:
         if self.response_length + len(delta_ids) >= self.response_budget:
             self.budget_exhausted = True
             return False
+        image_grid_thw = delta_inputs.get("image_grid_thw")
+        delta_types = delta_inputs.get("mm_token_type_ids")
+        has_delta_types = torch.is_tensor(delta_types)
+        # Zero filling is valid only for text, including a text-only prefix.
+        if (
+            self.has_mm_token_types
+            and image_grid_thw is not None
+            and not has_delta_types
+        ) or (has_delta_types and self.grid_chunks and not self.has_mm_token_types):
+            raise ValueError(
+                "Inconsistent mm_token_type_ids: an image turn is missing token "
+                "types supplied for other turns in this episode."
+            )
+
         prior_len = len(self.input_ids)
         self.input_ids.extend(delta_ids)
         self.response_mask.extend([0] * len(delta_ids))
         pixel_values = delta_inputs.get("pixel_values")
         if pixel_values is not None:
             self.pixel_chunks.append(_squeeze_leading_batch(pixel_values))
-        image_grid_thw = delta_inputs.get("image_grid_thw")
         if image_grid_thw is not None:
             self.grid_chunks.append(
                 _squeeze_leading_batch(image_grid_thw, expected_batched_ndim=3)
             )
-        delta_types = delta_inputs.get("mm_token_type_ids")
-        if not self.has_mm_token_types and torch.is_tensor(delta_types):
+        if not self.has_mm_token_types and has_delta_types:
             self.has_mm_token_types = True
             self.mm_token_type_ids = [0] * prior_len
         if self.has_mm_token_types:
-            if torch.is_tensor(delta_types):
+            if has_delta_types:
                 types_list = _extract_1d_tokens(delta_types)
                 if len(types_list) < len(delta_ids):
                     types_list.extend([0] * (len(delta_ids) - len(types_list)))
