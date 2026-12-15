@@ -613,9 +613,12 @@ jobs:
               - 'examples/agent/agentlightning/**'
               - 'tests/e2e_tests/agentlightning/**'
             agent_session_unit: &agent_session_unit
+              - 'rlinf/data/multimodal_episode.py'
               - 'rlinf/workers/rollout/session_server/agentic_entry.py'
               - 'rlinf/workers/rollout/session_server/assembly.py'
               - 'rlinf/workers/rollout/session_server/chat_completions.py'
+              - 'rlinf/workers/rollout/session_server/media_store.py'
+              - 'rlinf/workers/rollout/session_server/multimodal_assembly.py'
               - 'rlinf/workers/rollout/session_server/turns.py'
               - 'tests/unit_tests/test_session_server.py'
               - 'tests/unit_tests/test_agentic_tokenizer.py'
