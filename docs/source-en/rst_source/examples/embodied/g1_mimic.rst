@@ -168,7 +168,7 @@ Follow :ref:`Setup and Run <supermimic-hardware>` on the :doc:`SuperMimic <super
          source .venv-supermimic/bin/activate
          export MUJOCO_GL=disabled
          export SUPERMIMIC_MOTION_PATH=./data/lafan1_g1
-         bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord
+         rlinf train supermimic_lafan1_gencoord
 
 Visualization and Results
 -------------------------

@@ -13,13 +13,14 @@ RLinf is a distributed reinforcement learning framework for embodied and agentic
 
 ## Setup and commands
 
-`requirements/install.sh` builds a uv virtual environment (`.venv` unless `--venv` says otherwise) for one target: `embodied`, `agentic`, or `docs`. `--platform` selects a non-NVIDIA accelerator (`amd`, `ascend`, `musa`, `kunlun`, `biren`).
+Install the `rlinf-cli` launcher once, then use `rlinf install` (backed by `requirements/install.sh`) to build a uv virtual environment (`.venv` unless `--venv` says otherwise) for `embodied`, `agentic`, or `docs`. `--platform` selects a non-NVIDIA accelerator (`amd`, `ascend`, `musa`, `kunlun`, `biren`).
 
 ```bash
-bash requirements/install.sh embodied --model <model> --env <env>
-bash requirements/install.sh agentic --engine sglang            # or vllm
-bash requirements/install.sh --no-flash-attn embodied --env dummy  # the unit-test CI environment
-bash requirements/install.sh docs --venv .docs-venv
+pip install rlinf-cli
+rlinf install embodied --model <model> --env <env>
+rlinf install agentic --engine sglang            # or vllm
+rlinf install --no-flash-attn embodied --env dummy  # the unit-test CI environment
+rlinf install docs --venv .docs-venv
 ```
 
 Lint runs through pre-commit: Ruff lint and format, plus Conventional Commit and sign-off checks on the commit message.
@@ -37,10 +38,11 @@ pytest tests/unit_tests/test_worker.py; ray stop
 pytest --doctest-modules rlinf/scheduler
 ```
 
-Embodied end-to-end tests need GPUs and model assets. `<config>` is a file name in `tests/e2e_tests/embodied/` without `.yaml`; the optional second argument is the render backend (default `egl`). Use `run_async.sh` for async configs.
+End-to-end tests need GPUs and model assets and run directly through `rlinf` without manual venv activation (each e2e YAML declares its own `runner.type`; pass `--venv <dir>` for non-default venvs, `MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa` for OSMesa, and `RLINF_ROBOT_MOCKS=1` for mock robot configs):
 
 ```bash
-REPO_PATH=$(pwd) bash tests/e2e_tests/embodied/run.sh <config>
+rlinf train tests/e2e_tests/embodied/<config>.yaml
+rlinf eval tests/e2e_tests/evaluations/<config>.yaml
 ```
 
 Docs must build in both languages with no new warnings. The docs check builds both the way Read the Docs does and checks the changed pages:
@@ -96,7 +98,7 @@ Each extension point is a registry or an enum. Register the component, select it
 
 - `tests/unit_tests/` has one file per component, named for it (`test_worker.py`, `test_placement.py`, `test_robotics.py`, and so on). Add cases to the file of the component you change. A new file needs a new component; a file named after a fix, symptom, platform, or single function belongs in the component's file.
 - Test through the contract a caller uses. A value visible only inside an implementation, such as a unit conversion or a wire format, is tested at the layer that owns it.
-- Mock only what lies outside RLinf: vendor SDKs, hardware, and remote services. Robot fakes live in `tests/robot_mocks/`, and e2e configs whose names contain `mock` run real-world envs against them. A test that is mostly mock setup only proves the mocks were called; use a real object, a fake at the process edge, or no test. Never weaken product code (for example replacing direct member access with `getattr` or adding guard branches) so a mock or stub test passes; construct the real object or satisfy its contract in the test.
+- Avoid mocks in unit tests unless forced by hardware limits, external vendor SDKs/remote services, or fault cases that cannot be triggered reliably on real objects. Robot fakes live in `tests/robot_mocks/`, and e2e configs whose names contain `mock` run real-world envs against them. Prefer real objects, real process groups, and real Ray workers; a test built mostly on mocks proves only the mock wiring and hides real runtime regressions (mismatched signatures, deadlocks, missing fast-failover, platform-specific imports). Never weaken product code (for example replacing direct member access with `getattr` or adding guard branches) so a mock or stub test passes; construct the real object or satisfy its contract in the test.
 - Mark a test that hosts parts in real scheduler workers with `@pytest.mark.placement`.
 - Delete a test when you cannot name the change that would make it fail.
 - New user-facing behavior needs a unit or e2e test. If the test needs GPUs, assets, or hardware that CI lacks, say so in the PR and ask the maintainers.

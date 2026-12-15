@@ -32,7 +32,7 @@ PolaRiS is a tabletop manipulation simulation platform built on Isaac Sim 5.1.0 
 Setup and Run
 -------------
 
-Install Isaac Sim 5.1.0 and source its ``setup_conda_env.sh`` in every new terminal first (see :doc:`../../examples/embodied/polaris`). In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
+Install Isaac Sim 5.1.0 and source its ``setup_conda_env.sh`` in every new terminal first (see :doc:`../../examples/embodied/polaris`). In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
 
 .. tab-set::
 
@@ -43,7 +43,8 @@ Install Isaac Sim 5.1.0 and source its ``setup_conda_env.sh`` in every new termi
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env polaris && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env polaris && source .venv/bin/activate
 
       **2. Download Scenes and Model**
 
@@ -57,7 +58,7 @@ Install Isaac Sim 5.1.0 and source its ``setup_conda_env.sh`` in every new termi
       .. code-block:: bash
 
          export POLARIS_DATA_PATH="$(pwd)/PolaRiS-Hub"
-         bash evaluations/run_eval.sh polaris polaris_tapeintocontainer_openpi_pi05_eval \
+         rlinf eval polaris_tapeintocontainer_openpi_pi05_eval \
            rollout.model.model_path=./RLinf-Pi05-Polaris-droid_jointpos
 
    .. tab-item:: OpenPI π₀ (MoveLatteCup)
@@ -67,7 +68,8 @@ Install Isaac Sim 5.1.0 and source its ``setup_conda_env.sh`` in every new termi
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env polaris && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env polaris && source .venv/bin/activate
 
       **2. Download Scenes and Model**
 
@@ -81,7 +83,7 @@ Install Isaac Sim 5.1.0 and source its ``setup_conda_env.sh`` in every new termi
       .. code-block:: bash
 
          export POLARIS_DATA_PATH="$(pwd)/PolaRiS-Hub"
-         bash evaluations/run_eval.sh polaris polaris_movelattecup_openpi_eval \
+         rlinf eval polaris_movelattecup_openpi_eval \
            rollout.model.model_path=./RLinf-Pi0-Polaris-droid_jointpos
 
 .. dropdown:: Example Configs and Overrides
@@ -122,10 +124,10 @@ The terminal prints ``eval/success_once``; logs and videos go to ``logs/<timesta
    * - Symptom
      - Fix
    * - Scene assets not found
-     - Export ``POLARIS_DATA_PATH`` to your ``PolaRiS-Hub`` root directory; ``run_eval.sh`` reads it automatically.
+     - Export ``POLARIS_DATA_PATH`` to your ``PolaRiS-Hub`` root directory; ``rlinf eval`` reads it automatically.
    * - Checkpoint format mismatch
      - Convert JAX checkpoints to PyTorch format per :doc:`../../examples/embodied/polaris` before evaluation.
    * - Isaac Sim import or startup errors
-     - Install Isaac Sim 5.1.0 and source its ``setup_conda_env.sh`` in every new terminal before activating ``.venv`` and launching ``run_eval.sh``.
+     - Install Isaac Sim 5.1.0 and source its ``setup_conda_env.sh`` in every new terminal before activating ``.venv`` and running ``rlinf eval``.
    * - Step count validation error
      - Set ``max_steps_per_rollout_epoch`` to a multiple of ``rollout.model.num_action_chunks`` (15 for π₀.₅, 8 for π₀).
