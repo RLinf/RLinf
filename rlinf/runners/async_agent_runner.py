@@ -15,8 +15,10 @@
 import asyncio
 import logging
 import os
+import shutil
 import time
 import typing
+import uuid
 from typing import Optional, Union
 
 from omegaconf.dictconfig import DictConfig
@@ -121,6 +123,7 @@ class AsyncAgentRunner(AgentRunner):
         self._session_server = session_server
         self._session_router = session_router
         self._session_payload_channels: list[list[Channel]] = []
+        self._payload_offload_run_dir: Optional[str] = None
         # Per-rank wait_until_stopped() handles, filled by
         # _start_session_servers and watched by _wait_actor for server death.
         # One handle per rank ensures a single rank failure surfaces
@@ -212,11 +215,22 @@ class AsyncAgentRunner(AgentRunner):
 
         self._session_server.init_worker().wait()
         node_ranks = self._session_server.get_node_rank().wait()
+        offload_cfg = self.cfg.session_server.get("payload_offload", None) or {}
+        offload_dir = offload_cfg.get("dir", None)
+        offload_shared_fs = bool(offload_cfg.get("shared_fs", True))
+        offload_run_id = uuid.uuid4().hex[:12] if offload_dir is not None else None
+        if offload_dir is not None:
+            self._payload_offload_run_dir = os.path.join(offload_dir, offload_run_id)
+        offload_threshold_bytes = offload_cfg.get("threshold_bytes", None)
         self._session_payload_channels = [
             create_payload_channels(
                 f"SessionPayload-{server_index}",
                 num_shards=self.cfg.session_server.payload_shards,
                 node_rank=node_rank,
+                offload_dir=offload_dir,
+                offload_threshold_bytes=offload_threshold_bytes,
+                offload_shared_fs=offload_shared_fs,
+                offload_run_id=offload_run_id,
             )
             for server_index, node_rank in enumerate(node_ranks)
         ]
@@ -529,6 +543,22 @@ class AsyncAgentRunner(AgentRunner):
                 rollout_metrics["rollout/buffer/repeatedly_dropped_prompts"] = (
                     buffer_metrics["repeatedly_dropped_prompts"]
                 )
+                for prefilter_key in (
+                    "finished_groups",
+                    "finished_trajectories",
+                    "finished_trajectories_per_hour",
+                    "raw_gen_tokens",
+                    "raw_gen_tokens_per_s",
+                    "raw_generate_calls",
+                    "raw_rollout_reward_mean",
+                    "group_all_zero_rate",
+                    "group_mixed_rate",
+                    "group_all_one_rate",
+                ):
+                    if prefilter_key in buffer_metrics:
+                        rollout_metrics[f"rollout/buffer/{prefilter_key}"] = (
+                            buffer_metrics[prefilter_key]
+                        )
                 loaded_versions = list(self._rollout_loaded_versions.values())
                 rollout_metrics["rollout/loaded_version_min"] = min(loaded_versions)
                 rollout_metrics["rollout/loaded_version_max"] = max(loaded_versions)
@@ -606,6 +636,8 @@ class AsyncAgentRunner(AgentRunner):
                 global_pbar.close()
             except Exception as e:
                 logging.error(f"Closing the progress bar failed: {e}")
+            if self._payload_offload_run_dir is not None:
+                shutil.rmtree(self._payload_offload_run_dir, ignore_errors=True)
             self.metric_logger.finish()
 
     def _push_loaded_versions_to_session_servers(self):

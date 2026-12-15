@@ -15,12 +15,18 @@
 """Read-side multimodal trajectory assembly for Session Server payloads."""
 
 import io
+from collections import OrderedDict
+from collections.abc import MutableMapping
 from typing import Any, Optional
 
 from rlinf.workers.rollout.session_server.media_store import decode_base64_image
 from rlinf.workers.rollout.session_server.payload import PayloadPart
 
-__all__ = ["assemble_multimodal_trajectory"]
+__all__ = [
+    "assemble_multimodal_trajectory",
+    "expand_segment_multimodal_inputs",
+    "get_multimodal_assembly_context",
+]
 
 
 def _decode_image_b64(encoded: str) -> Any:
@@ -442,3 +448,241 @@ def assemble_multimodal_trajectory(
         "version_start": min(v_starts),
         "version_end": max(v_ends),
     }
+
+
+def get_multimodal_assembly_context(
+    cfg: Any,
+    processor_cache: Optional[dict[str, Any]] = None,
+) -> tuple[Any, Any, OrderedDict]:
+    """Lazily load and cache ``(processor, pixel_dtype, image_cache)`` for assembly.
+
+    Args:
+        cfg: Run configuration providing ``rollout.model.model_path`` and precision.
+        processor_cache: Worker-owned dict used to cache the loaded processor
+            and image LRU across groups.
+
+    Returns:
+        Tuple of ``(processor, pixel_dtype, image_cache)``.
+    """
+    from omegaconf import OmegaConf
+
+    model_path = OmegaConf.select(cfg, "rollout.model.model_path", default=None)
+    if not model_path:
+        raise ValueError(
+            "Multimodal payload assembly requires rollout.model.model_path to be configured."
+        )
+    trust_remote_code = bool(
+        OmegaConf.select(cfg, "rollout.model.trust_remote_code", default=False)
+    )
+    precision = OmegaConf.select(cfg, "actor.model.precision", default=None)
+    if precision is None:
+        precision = OmegaConf.select(cfg, "rollout.model.precision", default=None)
+    cache_key = f"{model_path}:{trust_remote_code}:{precision}"
+
+    if processor_cache is not None and cache_key in processor_cache:
+        return processor_cache[cache_key]
+
+    from transformers import AutoProcessor
+
+    from rlinf.utils.precision import torch_dtype_from_precision
+
+    processor = AutoProcessor.from_pretrained(
+        model_path, trust_remote_code=trust_remote_code
+    )
+    pixel_dtype = (
+        torch_dtype_from_precision(precision) if precision is not None else None
+    )
+    image_cache: OrderedDict = OrderedDict()
+    context = (processor, pixel_dtype, image_cache)
+    if processor_cache is not None:
+        processor_cache[cache_key] = context
+    return context
+
+
+def _resolve_processor_image_token_id(processor: Any) -> int:
+    """Resolve the single image placeholder token ID from a HF processor."""
+    for obj in (processor, getattr(processor, "tokenizer", None)):
+        token_id = getattr(obj, "image_token_id", None)
+        if isinstance(token_id, int) and not isinstance(token_id, bool):
+            return token_id
+    tokenizer = getattr(processor, "tokenizer", None)
+    if tokenizer is not None and hasattr(tokenizer, "convert_tokens_to_ids"):
+        unk_id = getattr(tokenizer, "unk_token_id", None)
+        candidates: list[str] = []
+        image_token = getattr(processor, "image_token", None)
+        if isinstance(image_token, str) and image_token:
+            candidates.append(image_token)
+        candidates.append("<|image_pad|>")
+        for token_str in candidates:
+            token_id = tokenizer.convert_tokens_to_ids(token_str)
+            if (
+                isinstance(token_id, int)
+                and not isinstance(token_id, bool)
+                and token_id >= 0
+                and (unk_id is None or token_id != unk_id)
+            ):
+                return token_id
+    raise ValueError(
+        "Unable to resolve image_token_id from multimodal processor for "
+        "read-side placeholder expansion."
+    )
+
+
+def expand_segment_multimodal_inputs(
+    seq_ids: list[int],
+    prompt_len: int,
+    response_mask: Optional[list[bool]],
+    rollout_logprobs: Optional[list[float]],
+    last_part: PayloadPart,
+    image_blobs: dict[str, bytes],
+    processor: Any,
+    *,
+    pixel_dtype: Any = None,
+    image_cache: Optional[MutableMapping] = None,
+    cache_max_items: int = 64,
+) -> tuple[
+    list[int],
+    int,
+    Optional[list[bool]],
+    Optional[list[float]],
+    Optional[dict[str, Any]],
+]:
+    """Expand compact single-placeholder image tokens and build multimodal inputs.
+
+    Args:
+        seq_ids: Compact segment token IDs containing one ``image_token_id``
+            placeholder per image in ``last_part.image_hashes``.
+        prompt_len: Compact prompt token length of the segment.
+        response_mask: Optional compact per-token mask (length ``len(seq_ids)``).
+        rollout_logprobs: Optional compact response logprobs (length
+            ``len(seq_ids) - prompt_len``).
+        last_part: Final ``PayloadPart`` of the continuous segment, carrying
+            the active ``image_hashes`` for that segment.
+        image_blobs: Group-level deduplicated mapping from SHA-256 hex digest
+            to raw image bytes.
+        processor: HuggingFace multimodal processor.
+        pixel_dtype: Optional target dtype (or precision string) for ``pixel_values``.
+        image_cache: Optional LRU cache passed to :func:`process_single_image`.
+        cache_max_items: Maximum entries retained in ``image_cache``.
+
+    Returns:
+        Tuple ``(expanded_ids, expanded_prompt_len, expanded_mask,
+        expanded_logprobs, multi_modal_inputs)``. When ``last_part`` carries
+        no images, returns the inputs unchanged with ``multi_modal_inputs=None``.
+    """
+    if not last_part.image_hashes:
+        return seq_ids, prompt_len, response_mask, rollout_logprobs, None
+    if processor is None:
+        raise ValueError(
+            f"Group {last_part.group_id} carries multimodal payloads but no "
+            "processor was supplied to assemble_group_payload."
+        )
+
+    import torch
+
+    from rlinf.utils.multimodal import build_mm_token_type_ids, process_single_image
+
+    image_token_id = _resolve_processor_image_token_id(processor)
+    placeholder_positions = [
+        idx for idx, tok in enumerate(seq_ids) if tok == image_token_id
+    ]
+    if len(placeholder_positions) != len(last_part.image_hashes):
+        raise ValueError(
+            f"Group {last_part.group_id} traj {last_part.traj_index} turn "
+            f"{last_part.turn_index}: expected {len(last_part.image_hashes)} "
+            f"image placeholder tokens (id={image_token_id}), found "
+            f"{len(placeholder_positions)}."
+        )
+    prompt_scope = len(last_part.input_ids)
+    for idx, pos in enumerate(placeholder_positions):
+        if pos >= prompt_scope or (response_mask is not None and response_mask[pos]):
+            raise ValueError(
+                f"Group {last_part.group_id} traj {last_part.traj_index} turn "
+                f"{last_part.turn_index}: image placeholder {idx} at token "
+                f"index {pos} falls inside a model response span."
+            )
+
+    resolved_dtype = pixel_dtype
+    if isinstance(resolved_dtype, str):
+        from rlinf.utils.precision import torch_dtype_from_precision
+
+        resolved_dtype = torch_dtype_from_precision(resolved_dtype)
+
+    pixel_list: list[torch.Tensor] = []
+    grid_list: list[torch.Tensor] = []
+    token_counts: list[int] = []
+    for index, img_hash in enumerate(last_part.image_hashes):
+        blob = image_blobs.get(img_hash)
+        if blob is None:
+            raise ValueError(
+                f"Group {last_part.group_id} is missing image blob for hash "
+                f"{img_hash!r} (traj {last_part.traj_index}, turn "
+                f"{last_part.turn_index}, image {index})."
+            )
+        pixels, grid_thw, num_tokens = process_single_image(
+            blob,
+            processor,
+            dtype=resolved_dtype,
+            cache=image_cache,
+            cache_max_items=cache_max_items,
+        )
+        if num_tokens <= 0:
+            raise ValueError(
+                f"Group {last_part.group_id} traj {last_part.traj_index} turn "
+                f"{last_part.turn_index} image {index}: processor returned "
+                f"non-positive visual token count {num_tokens}."
+            )
+        pixel_list.append(pixels)
+        grid_list.append(grid_thw)
+        token_counts.append(num_tokens)
+
+    expanded_ids: list[int] = []
+    expanded_prompt_len = prompt_len
+    expanded_mask: Optional[list[bool]] = [] if response_mask is not None else None
+    expanded_logprobs: Optional[list[float]] = (
+        [] if rollout_logprobs is not None else None
+    )
+    spans: list[list[int]] = []
+    cursor = 0
+    for pos, num_tokens in zip(placeholder_positions, token_counts):
+        expanded_ids.extend(seq_ids[cursor:pos])
+        if expanded_mask is not None and response_mask is not None:
+            expanded_mask.extend(response_mask[cursor:pos])
+        if expanded_logprobs is not None and rollout_logprobs is not None:
+            resp_lo = max(cursor, prompt_len)
+            if pos > resp_lo:
+                expanded_logprobs.extend(
+                    rollout_logprobs[resp_lo - prompt_len : pos - prompt_len]
+                )
+
+        span_start = len(expanded_ids)
+        expanded_ids.extend([image_token_id] * num_tokens)
+        spans.append([span_start, len(expanded_ids)])
+        if expanded_mask is not None:
+            expanded_mask.extend([False] * num_tokens)
+        if pos < prompt_len:
+            expanded_prompt_len += num_tokens - 1
+        elif expanded_logprobs is not None:
+            expanded_logprobs.extend([0.0] * num_tokens)
+        cursor = pos + 1
+
+    expanded_ids.extend(seq_ids[cursor:])
+    if expanded_mask is not None and response_mask is not None:
+        expanded_mask.extend(response_mask[cursor:])
+    if expanded_logprobs is not None and rollout_logprobs is not None:
+        resp_lo = max(cursor, prompt_len)
+        if len(seq_ids) > resp_lo:
+            expanded_logprobs.extend(rollout_logprobs[resp_lo - prompt_len :])
+
+    mm_inputs = {
+        "pixel_values": pixel_list,
+        "image_grid_thw": torch.cat(grid_list, dim=0),
+        "mm_token_type_ids": build_mm_token_type_ids(len(expanded_ids), spans),
+    }
+    return (
+        expanded_ids,
+        expanded_prompt_len,
+        expanded_mask,
+        expanded_logprobs,
+        mm_inputs,
+    )
