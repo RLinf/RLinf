@@ -6321,6 +6321,8 @@ class TestSGLang0522Compatibility:
             _ = RewardVideoProcessor.__new__(RewardVideoProcessor).image_token_id
 
     def test_http_client_empty_and_whitespace_200_sync_and_async(self, monkeypatch):
+        import sys
+
         from aiohttp import web
 
         from rlinf.utils import http_client as http_client_mod
@@ -6349,6 +6351,8 @@ class TestSGLang0522Compatibility:
             assert sync_client.post("/release_memory_occupation", {}) == {}
         with pytest.raises(RuntimeError, match="expected a msgpack response"):
             sync_client.post("/bin", {}, msgpack=True)
+        # Validate content-type before lazily importing optional msgspec.
+        monkeypatch.setitem(sys.modules, "msgspec", None)
         with pytest.raises(RuntimeError, match="Expected a msgpack rollout response"):
             sync_client.post("/bin", {}, response_msgpack=True)
 
@@ -6373,6 +6377,10 @@ class TestSGLang0522Compatibility:
                 assert await client.async_post("/json", {}) == {"status": "ok"}
                 with pytest.raises(RuntimeError, match="expected a msgpack response"):
                     await client.async_post("/empty", {}, msgpack=True)
+                with pytest.raises(
+                    RuntimeError, match="Expected a msgpack rollout response"
+                ):
+                    await client.async_post("/empty", {}, response_msgpack=True)
             finally:
                 await client.aclose()
                 await runner.cleanup()
