@@ -6113,13 +6113,13 @@ class TestSchedulerRuntimeVerification:
             )
             try:
                 with pytest.raises(TransportError):
-                    await bad_client.post_frame("/echo", {"x": 1})
-                assert bad_client.negotiated_transport is None
+                    await bad_client.post("/echo", {"x": 1})
+                assert bad_client.transport is None
             finally:
                 await bad_client.close()
 
             srv = HTTPServer(host="127.0.0.1", port=0)
-            srv.add_frame_route("/echo", lambda p: asyncio.sleep(0, result=p))
+            srv.post("/echo", lambda p: asyncio.sleep(0, result=p))
 
             async def _custom_ws_echo(stream) -> None:
                 while True:
@@ -6129,12 +6129,12 @@ class TestSchedulerRuntimeVerification:
                         break
                     await stream.send(msg)
 
-            srv.add_ws_frame_route("/custom_ws", _custom_ws_echo)
+            srv.websocket("/custom_ws", _custom_ws_echo)
 
             async def _not_found(_p):
                 raise RPCError(404, "missing-item")
 
-            srv.add_frame_route("/missing", _not_found)
+            srv.post("/missing", _not_found)
 
             slow_entered = asyncio.Event()
             slow_release = asyncio.Event()
@@ -6144,16 +6144,16 @@ class TestSchedulerRuntimeVerification:
                 await slow_release.wait()
                 return {"done": True}
 
-            srv.add_frame_route("/slow", _slow)
+            srv.post("/slow", _slow)
             url = await srv.start()
             try:
                 # Transport-agnostic RPCError across all 4 transports (R2-M6).
                 for mode in ("connection", "ws-stream", "http-frame", "http-json"):
                     cli = HTTPClient(url, transport=mode)
                     try:
-                        assert await cli.post_frame("/echo", {"v": 42}) == {"v": 42}
+                        assert await cli.post("/echo", {"v": 42}) == {"v": 42}
                         with pytest.raises(RPCError) as exc_info:
-                            await cli.post_frame("/missing", {})
+                            await cli.post("/missing", {})
                         assert exc_info.value.status == 404
                         assert "missing-item" in exc_info.value.message
                     finally:
@@ -6161,8 +6161,8 @@ class TestSchedulerRuntimeVerification:
 
                 # HTTPClient.close() wakes in-flight conn.recv() promptly (R2-M4).
                 cli_stall = HTTPClient(url, transport="connection", timeout_s=30.0)
-                assert await cli_stall.post_frame("/echo", {"ok": 1}) == {"ok": 1}
-                slow_task = asyncio.create_task(cli_stall.post_frame("/slow", {}))
+                assert await cli_stall.post("/echo", {"ok": 1}) == {"ok": 1}
+                slow_task = asyncio.create_task(cli_stall.post("/slow", {}))
                 await asyncio.wait_for(slow_entered.wait(), timeout=2.0)
                 t0 = time.monotonic()
                 await asyncio.wait_for(cli_stall.close(), timeout=3.0)
@@ -6171,10 +6171,10 @@ class TestSchedulerRuntimeVerification:
                 with pytest.raises(Exception):
                     await slow_task
                 # Round 3/5 FV-M3 & R5-M2: Closing HTTPServer while BOTH a ws-stream client
-                # AND a custom add_ws_frame_route WebSocket are active closes promptly (HTTP-1).
+                # AND a custom websocket() stream are active closes promptly (HTTP-1).
                 cli_ws_active = HTTPClient(url, transport="ws-stream")
-                assert await cli_ws_active.post_frame("/echo", {"ws": 1}) == {"ws": 1}
-                custom_ws = await cli_ws_active.open_ws_stream("/custom_ws")
+                assert await cli_ws_active.post("/echo", {"ws": 1}) == {"ws": 1}
+                custom_ws = await cli_ws_active.websocket("/custom_ws")
                 await custom_ws.send({"ping": 1})
                 assert await custom_ws.recv() == {"ping": 1}
                 await asyncio.wait_for(srv.close(), timeout=3.0)
@@ -6189,10 +6189,10 @@ class TestSchedulerRuntimeVerification:
             # Round 5 R5-M1: close_sync() on the owning running loop with active ws-stream
             # must preserve _ws_connections and finish promptly via deduplicated _close_task.
             srv_same_loop = HTTPServer(host="127.0.0.1", port=0)
-            srv_same_loop.add_frame_route("/echo", lambda p: asyncio.sleep(0, result=p))
+            srv_same_loop.post("/echo", lambda p: asyncio.sleep(0, result=p))
             url_sl = await srv_same_loop.start()
             cli_sl = HTTPClient(url_sl, transport="ws-stream")
-            assert await cli_sl.post_frame("/echo", {"ok": 2}) == {"ok": 2}
+            assert await cli_sl.post("/echo", {"ok": 2}) == {"ok": 2}
             srv_same_loop.close_sync()
             await asyncio.wait_for(srv_same_loop.close(), timeout=3.0)
             await cli_sl.close()
@@ -6210,13 +6210,14 @@ class TestSchedulerRuntimeVerification:
                 close_entered.set()
                 await close_release.wait()
 
-            srv_shield = HTTPServer(host="127.0.0.1", port=0, on_close=_gated_on_close)
-            srv_shield.add_frame_route("/echo", lambda p: asyncio.sleep(0, result=p))
+            srv_shield = HTTPServer(host="127.0.0.1", port=0)
+            srv_shield._set_lifecycle_hooks(on_close=_gated_on_close)
+            srv_shield.post("/echo", lambda p: asyncio.sleep(0, result=p))
             url_shield = await srv_shield.start()
             shield_port = srv_shield.port
             assert shield_port is not None
             cli_shield = HTTPClient(url_shield, transport="http-frame")
-            assert await cli_shield.post_frame("/echo", {"ok": 3}) == {"ok": 3}
+            assert await cli_shield.post("/echo", {"ok": 3}) == {"ok": 3}
 
             close_caller = asyncio.create_task(srv_shield.close())
             await asyncio.wait_for(close_entered.wait(), timeout=2.0)
@@ -6251,9 +6252,8 @@ class TestSchedulerRuntimeVerification:
                 start_entered.set()
                 await start_release.wait()
 
-            srv_race = HTTPServer(
-                host="127.0.0.1",
-                port=0,
+            srv_race = HTTPServer(host="127.0.0.1", port=0)
+            srv_race._set_lifecycle_hooks(
                 on_start=_gated_on_start,
                 on_close=lambda: race_on_close_count.__setitem__(
                     0, race_on_close_count[0] + 1
@@ -6287,15 +6287,15 @@ class TestSchedulerRuntimeVerification:
         bg_ready.wait()
         try:
             srv_bg = HTTPServer(host="127.0.0.1", port=0)
-            srv_bg.add_frame_route("/ping", lambda p: asyncio.sleep(0, result=p))
+            srv_bg.post("/ping", lambda p: asyncio.sleep(0, result=p))
             bg_url = asyncio.run_coroutine_threadsafe(srv_bg.start(), bg_loop).result(
                 timeout=5.0
             )
             cli_bg = HTTPClient(bg_url, transport="connection")
             assert asyncio.run_coroutine_threadsafe(
-                cli_bg.post_frame("/ping", {"ok": True}), bg_loop
+                cli_bg.post("/ping", {"ok": True}), bg_loop
             ).result(timeout=5.0) == {"ok": True}
-            cli_bg.close_sync()
+            cli_bg.sync().close()
             srv_bg.close_sync()
             assert srv_bg._closed is True
             assert len(srv_bg._connections) == 0
@@ -6309,23 +6309,22 @@ class TestSchedulerRuntimeVerification:
         loop_open = asyncio.new_event_loop()
         open_on_close_count = [0]
         try:
-            srv_open = HTTPServer(
-                host="127.0.0.1",
-                port=0,
+            srv_open = HTTPServer(host="127.0.0.1", port=0)
+            srv_open._set_lifecycle_hooks(
                 on_close=lambda: open_on_close_count.__setitem__(
                     0, open_on_close_count[0] + 1
-                ),
+                )
             )
-            srv_open.add_frame_route("/ping", lambda p: asyncio.sleep(0, result=p))
+            srv_open.post("/ping", lambda p: asyncio.sleep(0, result=p))
             url_open = loop_open.run_until_complete(srv_open.start())
             open_port = srv_open.port
             assert open_port is not None
             cli_open = HTTPClient(url_open, transport="http-frame")
             assert loop_open.run_until_complete(
-                cli_open.post_frame("/ping", {"open": 1})
+                cli_open.post("/ping", {"open": 1})
             ) == {"open": 1}
             assert cli_open._session is not None and not cli_open._session.closed
-            cli_open.close_sync()
+            cli_open.sync().close()
             srv_open.close_sync()
             assert cli_open._session is None
             assert srv_open._site is None and srv_open._runner is None
@@ -6341,25 +6340,24 @@ class TestSchedulerRuntimeVerification:
         for stopped_mode in ("connection", "ws-stream", "http-json"):
             loop_a = asyncio.new_event_loop()
             closed_on_close_count = [0]
-            srv_stopped = HTTPServer(
-                host="127.0.0.1",
-                port=0,
+            srv_stopped = HTTPServer(host="127.0.0.1", port=0)
+            srv_stopped._set_lifecycle_hooks(
                 on_close=lambda: closed_on_close_count.__setitem__(
                     0, closed_on_close_count[0] + 1
-                ),
+                )
             )
-            srv_stopped.add_frame_route("/ping", lambda p: asyncio.sleep(0, result=p))
+            srv_stopped.post("/ping", lambda p: asyncio.sleep(0, result=p))
             url_stopped = loop_a.run_until_complete(srv_stopped.start())
             stopped_port = srv_stopped.port
             assert stopped_port is not None
             cli_stopped = HTTPClient(url_stopped, transport=stopped_mode)
-            assert loop_a.run_until_complete(
-                cli_stopped.post_frame("/ping", {"a": 1})
-            ) == {"a": 1}
+            assert loop_a.run_until_complete(cli_stopped.post("/ping", {"a": 1})) == {
+                "a": 1
+            }
             loop_a.close()
 
             async def _close_from_loop_b(c=cli_stopped, s=srv_stopped) -> None:
-                c.close_sync()
+                c.sync().close()
                 s.close_sync()
 
             asyncio.run(_close_from_loop_b())
@@ -6383,16 +6381,16 @@ class TestSchedulerRuntimeVerification:
 
             async def _close_sync_and_exit_immediately(mode: str = cancel_mode) -> None:
                 s = HTTPServer(host="127.0.0.1", port=0)
-                s.add_frame_route("/ping", lambda p: asyncio.sleep(0, result=p))
+                s.post("/ping", lambda p: asyncio.sleep(0, result=p))
                 u = await s.start()
                 port_box.append(s.port)
                 c = HTTPClient(u, transport=mode)
-                assert await c.post_frame("/ping", {"m": mode}) == {"m": mode}
+                assert await c.post("/ping", {"m": mode}) == {"m": mode}
                 session_box.append(c._session)
                 conn_box.append(c._conn)
                 cli_box.append(c)
                 srv_box.append(s)
-                c.close_sync()
+                c.sync().close()
                 s.close_sync()
                 # Yield once so _close_task starts and suspends on its first await,
                 # then exit asyncio.run() so _close_task is cancelled mid-teardown.
@@ -6407,20 +6405,20 @@ class TestSchedulerRuntimeVerification:
                 assert probe.connect_ex(("127.0.0.1", port_box[0])) != 0
             # Sync facade must reject calls after close without spawning a thread (R7-Minor-3).
             with pytest.raises(RuntimeError, match="closed"):
-                cli_box[0].post_frame_sync("/ping", {"after": True})
+                cli_box[0].sync().post("/ping", {"after": True})
             assert cli_box[0]._sync_thread is None
 
         # Foreign-loop async close() after owner_loop closes must not fail on cross-loop
         # gather and must close sockets + traces cleanly (R7-Minor-4).
         loop_foreign = asyncio.new_event_loop()
         srv_foreign = HTTPServer(host="127.0.0.1", port=0)
-        srv_foreign.add_frame_route("/ping", lambda p: asyncio.sleep(0, result=p))
+        srv_foreign.post("/ping", lambda p: asyncio.sleep(0, result=p))
         url_foreign = loop_foreign.run_until_complete(srv_foreign.start())
         foreign_port = srv_foreign.port
         cli_foreign = HTTPClient(url_foreign, transport="connection")
-        assert loop_foreign.run_until_complete(
-            cli_foreign.post_frame("/ping", {"f": 1})
-        ) == {"f": 1}
+        assert loop_foreign.run_until_complete(cli_foreign.post("/ping", {"f": 1})) == {
+            "f": 1
+        }
         loop_foreign.close()
 
         async def _async_close_from_foreign_loop() -> None:
@@ -6455,10 +6453,11 @@ class TestSchedulerRuntimeVerification:
             async def _ws_quick_exit(_stream) -> None:
                 return
 
-            srv_conc = HTTPServer(host="127.0.0.1", port=0, on_start=_slow_on_start)
-            srv_conc.add_frame_route("/ping", lambda p: asyncio.sleep(0, result=p))
-            srv_conc.add_frame_route("/ws_slow", _ws_slow)
-            srv_conc.add_ws_frame_route("/quick_exit_ws", _ws_quick_exit)
+            srv_conc = HTTPServer(host="127.0.0.1", port=0)
+            srv_conc._set_lifecycle_hooks(on_start=_slow_on_start)
+            srv_conc.post("/ping", lambda p: asyncio.sleep(0, result=p))
+            srv_conc.post("/ws_slow", _ws_slow)
+            srv_conc.websocket("/quick_exit_ws", _ws_quick_exit)
             t_a = asyncio.create_task(srv_conc.start())
             await asyncio.wait_for(on_start_entered.wait(), timeout=2.0)
             t_b = asyncio.create_task(srv_conc.start())
@@ -6471,11 +6470,11 @@ class TestSchedulerRuntimeVerification:
             assert on_start_done[0] is True
             assert url_a == url_b
 
-            # Round 8 R8-M2: Using sync facade (post_frame_sync) and closing via
+            # Round 8 R8-M2: Using sync facade (sync().post) and closing via
             # async await cli.close() must stop/join _sync_thread and close _sync_loop.
             cli_sync_async_close = HTTPClient(url_a, transport="http-frame")
             res = await asyncio.to_thread(
-                cli_sync_async_close.post_frame_sync, "/ping", {"sync": 1}
+                cli_sync_async_close.sync().post, "/ping", {"sync": 1}
             )
             assert res == {"sync": 1}
             sync_thread = cli_sync_async_close._sync_thread
@@ -6489,12 +6488,12 @@ class TestSchedulerRuntimeVerification:
             assert sync_loop.is_closed()
 
             # Round 9 R9-M1 & R9-M2: Stalled ws-stream RPC closed via BOTH async
-            # await cli.close() and sync cli.close_sync() must finish promptly (< 3s,
-            # not 10s ws_close stall) and wake any blocked post_frame_sync() caller
+            # await cli.close() and sync cli.sync().close() must finish promptly (< 3s,
+            # not 10s ws_close stall) and wake any blocked sync().post() caller
             # instead of deadlocking on _sync_loop teardown.
             cli_ws_async = HTTPClient(url_a, transport="ws-stream", timeout_s=30.0)
-            assert await cli_ws_async.post_frame("/ping", {"ws": 1}) == {"ws": 1}
-            t_ws_slow = asyncio.create_task(cli_ws_async.post_frame("/ws_slow", {}))
+            assert await cli_ws_async.post("/ping", {"ws": 1}) == {"ws": 1}
+            t_ws_slow = asyncio.create_task(cli_ws_async.post("/ws_slow", {}))
             await asyncio.wait_for(ws_slow_entered.wait(), timeout=2.0)
             t0 = time.monotonic()
             await asyncio.wait_for(cli_ws_async.close(), timeout=3.0)
@@ -6505,14 +6504,14 @@ class TestSchedulerRuntimeVerification:
             ws_slow_entered.clear()
             cli_ws_sync = HTTPClient(url_a, transport="ws-stream", timeout_s=30.0)
             assert await asyncio.to_thread(
-                cli_ws_sync.post_frame_sync, "/ping", {"ws": 2}
+                cli_ws_sync.sync().post, "/ping", {"ws": 2}
             ) == {"ws": 2}
             sync_exc: list[BaseException] = []
             sync_done = threading.Event()
 
             def _blocked_sync_rpc() -> None:
                 try:
-                    cli_ws_sync.post_frame_sync("/ws_slow", {})
+                    cli_ws_sync.sync().post("/ws_slow", {})
                 except BaseException as exc:
                     sync_exc.append(exc)
                 finally:
@@ -6522,10 +6521,10 @@ class TestSchedulerRuntimeVerification:
             t_sync_rpc.start()
             await asyncio.wait_for(ws_slow_entered.wait(), timeout=2.0)
             t0 = time.monotonic()
-            await asyncio.to_thread(cli_ws_sync.close_sync)
+            await asyncio.to_thread(cli_ws_sync.sync().close)
             assert time.monotonic() - t0 < 2.5
             assert await asyncio.to_thread(sync_done.wait, 2.0), (
-                "post_frame_sync caller deadlocked after close_sync()"
+                "sync().post caller deadlocked after sync().close()"
             )
             assert len(sync_exc) == 1
             ws_slow_release.set()
@@ -6533,7 +6532,7 @@ class TestSchedulerRuntimeVerification:
             # Round 10 R10-M1: Server custom WS handler exiting while client is NOT
             # reading must not stall ws.close() / srv.close() for aiohttp's 10s default.
             cli_quick_ws = HTTPClient(url_a, transport="http-frame")
-            idle_ws = await cli_quick_ws.open_ws_stream("/quick_exit_ws")
+            idle_ws = await cli_quick_ws.websocket("/quick_exit_ws")
             await asyncio.sleep(0.05)
             t0 = time.monotonic()
             await asyncio.wait_for(srv_conc.close(), timeout=3.0)

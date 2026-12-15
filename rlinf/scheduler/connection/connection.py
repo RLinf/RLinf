@@ -12,16 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unified peer-to-peer and collective Connection over dual-plane Transport.
+"""Peer-to-peer and collective connection over the dual-plane transport.
 
-Zero Ray top-level dependencies. Used identically for:
-* N-rank cluster worker communication negotiated by :class:`ClusterRendezvous`.
-* 2-rank HTTP server/client RPC channels negotiated by :mod:`.http`.
-
-Supports arbitrary nested mixed CPU + GPU + scalar/NumPy payloads via a single
-recursive split (:meth:`BinaryFrameCodec.split_payload`) that routes CPU data
-over :class:`CPUTensorGroup` and accelerator tensors over :class:`AccelPlane`
-(CUDA IPC on the same physical GPU, stateless CCL across GPUs/nodes).
+Shared by cluster worker groups (negotiated via :class:`ClusterRendezvous`)
+and HTTP server/client pairs (negotiated via :mod:`.http`). Nested payloads
+mixing CPU tensors, accelerator tensors, NumPy arrays, and Python values are
+split in one pass and routed across the CPU and accelerator planes.
 """
 
 from __future__ import annotations

@@ -12,13 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Accelerator data plane for scheduler transports (CUDA IPC and multi-vendor CCL).
+"""Accelerator data plane supporting same-GPU IPC and multi-vendor CCL.
 
-Owns stateless ``torch.distributed`` process-group creation/splitting across
-NVIDIA NCCL, AMD RCCL, MUSA MCCL, Kunlun KCCL, and Biren BCCL (without
-touching PyTorch's global default process group), zero-pickle same-GPU IPC
-handle packing/unpacking, pinned host staging helpers, and safe vs.
-dead-peer teardown (``ncclCommAbort``).
+Manages standalone process groups across NVIDIA NCCL, AMD RCCL, MUSA MCCL,
+Kunlun KCCL, and Biren BCCL, same-GPU IPC handle exchange, and peer-failure
+teardown.
 """
 
 from __future__ import annotations

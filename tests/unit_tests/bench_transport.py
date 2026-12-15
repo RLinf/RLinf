@@ -75,11 +75,9 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-from aiohttp import web
 
 from rlinf.scheduler import (
     AccelPlane,
-    BinaryFrameCodec,
     HTTPClient,
     HTTPServer,
 )
@@ -257,27 +255,22 @@ async def _serve_forever(
             _sync_device(device)
         return payload_cache[size_bytes]
 
-    codec_raw = BinaryFrameCodec(compression="none")
-    codec_lz4 = BinaryFrameCodec(compression="lz4", min_compress_bytes=512)
-
     srv = HTTPServer(
         host=host,
         port=port,
-        codec=codec_raw,
-        local_device=device,
+        device=device,
     )
     srv_lz4 = HTTPServer(
         host=host,
         port=0,
-        codec=codec_lz4,
-        local_device=device,
+        compression="lz4",
+        device=device,
     )
 
     async def _fetch_frame(payload: dict[str, Any]) -> Any:
         return _get_payload(int(payload["size"]))
 
-    async def _fetch_pickle_b64(request: web.Request) -> dict[str, Any]:
-        body = await request.json()
+    async def _fetch_pickle_b64(body: dict[str, Any]) -> dict[str, Any]:
         raw_req = body.get("payload_b64")
         if raw_req:
             req_obj = pickle.loads(base64.b64decode(raw_req))
@@ -293,8 +286,7 @@ async def _serve_forever(
         }
         return {"payload_b64": base64.b64encode(pickle.dumps(cpu_out)).decode("ascii")}
 
-    async def _health(request: web.Request) -> dict[str, Any]:
-        del request
+    async def _health() -> dict[str, Any]:
         return {
             "status": "ok",
             "device": str(device),
@@ -302,10 +294,10 @@ async def _serve_forever(
             "transport": srv.transport_capabilities(),
         }
 
-    srv.add_json_route("GET", "/health", _health)
-    srv.add_json_route("POST", "/fetch_pickle_b64", _fetch_pickle_b64)
-    srv.add_frame_route("/fetch", _fetch_frame)
-    srv_lz4.add_frame_route("/fetch", _fetch_frame)
+    srv.get("/health", _health)
+    srv.post("/fetch_pickle_b64", _fetch_pickle_b64)
+    srv.post("/fetch", _fetch_frame)
+    srv_lz4.post("/fetch", _fetch_frame)
 
     async with srv_lz4:
         async with srv:
@@ -326,7 +318,7 @@ async def _bench_http_tiers(
 ) -> list[BenchResult]:
     results: list[BenchResult] = []
     async with HTTPClient(endpoint, transport="http-json") as meta_cli:
-        health = await meta_cli.get_json("/health")
+        health = await meta_cli.get("/health")
     lz4_port = health.get("lz4_port")
     lz4_url: str | None = None
     if lz4_port:
@@ -347,17 +339,21 @@ async def _bench_http_tiers(
 
         # 1. Plain HTTP JSON with tensor.tolist()
         if "http-json-list" in selected:
-            async with HTTPClient(endpoint, transport="http-json") as cli:
+            import aiohttp
+
+            async with aiohttp.ClientSession(trust_env=False) as session:
                 req = {"size": size_bytes, "action": req_action_small.tolist()}
                 for _ in range(min(warmup, 2)):
-                    await cli.post_json("/fetch", req)
+                    async with session.post(f"{endpoint}/fetch", json=req) as resp:
+                        await resp.json()
                 ts = []
                 for _ in range(json_iters):
                     t0 = time.perf_counter()
-                    resp = await cli.post_json("/fetch", req)
+                    async with session.post(f"{endpoint}/fetch", json=req) as resp:
+                        resp_json = await resp.json()
                     _ = {
                         k: torch.tensor(v, dtype=torch.float32)
-                        for k, v in resp["tensors"].items()
+                        for k, v in resp_json["tensors"].items()
                     }
                     ts.append((time.perf_counter() - t0) * 1000.0)
                 results.append(
@@ -379,9 +375,7 @@ async def _bench_http_tiers(
                     req_b64 = base64.b64encode(
                         pickle.dumps({"size": size_bytes, "action": req_action_small})
                     ).decode("ascii")
-                    r = await cli.post_json(
-                        "/fetch_pickle_b64", {"payload_b64": req_b64}
-                    )
+                    r = await cli.post("/fetch_pickle_b64", {"payload_b64": req_b64})
                     _ = pickle.loads(base64.b64decode(r["payload_b64"]))
                 ts = []
                 for _ in range(eff_iters):
@@ -389,9 +383,7 @@ async def _bench_http_tiers(
                     req_b64 = base64.b64encode(
                         pickle.dumps({"size": size_bytes, "action": req_action_small})
                     ).decode("ascii")
-                    r = await cli.post_json(
-                        "/fetch_pickle_b64", {"payload_b64": req_b64}
-                    )
+                    r = await cli.post("/fetch_pickle_b64", {"payload_b64": req_b64})
                     _ = pickle.loads(base64.b64decode(r["payload_b64"]))
                     ts.append((time.perf_counter() - t0) * 1000.0)
                 results.append(
@@ -408,9 +400,9 @@ async def _bench_http_tiers(
 
         # 3. RLinf zero-pickle HTTP / WS / auto-negotiated 2-rank Connection
         tier_map = [
-            ("http-frame", "http-frame", endpoint, BinaryFrameCodec("none")),
-            ("ws-stream", "ws-stream", endpoint, BinaryFrameCodec("none")),
-            ("connection", "connection", endpoint, BinaryFrameCodec("none")),
+            ("http-frame", "http-frame", endpoint, "none"),
+            ("ws-stream", "ws-stream", endpoint, "none"),
+            ("connection", "connection", endpoint, "none"),
         ]
         if lz4_url:
             tier_map.insert(
@@ -419,26 +411,29 @@ async def _bench_http_tiers(
                     "http-frame-lz4",
                     "http-frame",
                     lz4_url,
-                    BinaryFrameCodec("lz4", min_compress_bytes=512),
+                    "lz4",
                 ),
             )
 
-        for label, mode, url, codec in tier_map:
+        for label, mode, url, comp in tier_map:
             if label not in selected:
                 continue
             try:
                 async with HTTPClient(
-                    url, codec=codec, transport=mode, local_device=local_device
+                    url,
+                    transport=mode,
+                    compression=comp,
+                    device=local_device,
                 ) as cli:
                     req = {"size": size_bytes, "action": req_action_small}
                     for _ in range(warmup):
-                        await cli.post_frame("/fetch", req)
+                        await cli.post("/fetch", req)
                     if local_device is not None and local_device.type != "cpu":
                         AccelPlane.sync_current_stream(local_device)
                     ts = []
                     for _ in range(eff_iters):
                         t0 = time.perf_counter()
-                        out = await cli.post_frame("/fetch", req)
+                        out = await cli.post("/fetch", req)
                         if local_device is not None and local_device.type != "cpu":
                             AccelPlane.sync_current_stream(local_device)
                         ts.append((time.perf_counter() - t0) * 1000.0)

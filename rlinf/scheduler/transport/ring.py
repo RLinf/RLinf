@@ -12,20 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Reusable circular staging ring buffer for low-latency tensor transport.
-
-Eliminates per-frame heap allocations and fragmented small-chunk writes while
-preserving immediate send latency (no artificial batching timers) and optional
-page-locked pinned host memory for non-blocking accelerator-to-host DMA copies.
-"""
+"""Reusable circular staging buffer for frame coalescing and host DMA copies."""
 
 from __future__ import annotations
 
+import ctypes
 import threading
 from collections import deque
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
-import torch
+try:
+    import torch as _torch
+except ImportError:  # pragma: no cover - optional dependency
+    _torch = None
+
+if TYPE_CHECKING:
+    import torch
 
 
 @dataclass
@@ -47,7 +50,7 @@ class RingBufferLease:
         self,
         ring: StagingRingBuffer | None,
         slot: _RingSlot | None,
-        tensor: torch.Tensor,
+        tensor: torch.Tensor | None,
         view: memoryview,
     ) -> None:
         """Create a lease wrapping a contiguous byte slice.
@@ -55,7 +58,8 @@ class RingBufferLease:
         Args:
             ring: Owning ring buffer, or ``None`` for a zero-length lease.
             slot: Internal reservation slot tracked by ``ring``.
-            tensor: Contiguous 1D ``torch.uint8`` tensor over the slice.
+            tensor: Contiguous 1D ``torch.uint8`` tensor over the slice, or
+                ``None`` when PyTorch is not installed.
             view: Zero-copy byte ``memoryview`` over the same storage.
         """
         self._ring = ring
@@ -119,26 +123,42 @@ class StagingRingBuffer:
         if capacity_bytes <= 0:
             raise ValueError(f"Expected capacity_bytes > 0, got {capacity_bytes}.")
         self.capacity_bytes = capacity_bytes
-        use_pinned = pinned and self._accelerator_available()
-        if use_pinned:
-            try:
-                self._storage = torch.empty(
-                    capacity_bytes, dtype=torch.uint8, pin_memory=True
-                )
-            except Exception:
-                self._storage = torch.empty(capacity_bytes, dtype=torch.uint8)
-                use_pinned = False
+        self._storage: Any
+        if _torch is not None:
+            use_pinned = pinned and self._accelerator_available()
+            if use_pinned:
+                try:
+                    self._storage = _torch.empty(
+                        capacity_bytes, dtype=_torch.uint8, pin_memory=True
+                    )
+                except Exception:
+                    self._storage = _torch.empty(capacity_bytes, dtype=_torch.uint8)
+                    use_pinned = False
+            else:
+                self._storage = _torch.empty(capacity_bytes, dtype=_torch.uint8)
+            self.is_pinned = use_pinned
+            self._mv = self._tensor_memoryview(self._storage, capacity_bytes)
         else:
-            self._storage = torch.empty(capacity_bytes, dtype=torch.uint8)
-        self.is_pinned = use_pinned
-        self._mv = memoryview(self._storage.numpy()).cast("B")
+            self._storage = bytearray(capacity_bytes)
+            self.is_pinned = False
+            self._mv = memoryview(self._storage).cast("B")
         self._lock = threading.Lock()
         self._head = 0
         self._slots: deque[_RingSlot] = deque()
 
     @staticmethod
+    def _tensor_memoryview(tensor: Any, nbytes: int) -> memoryview:
+        try:
+            return memoryview(tensor.numpy()).cast("B")
+        except Exception:
+            buf = (ctypes.c_ubyte * nbytes).from_address(tensor.data_ptr())
+            return memoryview(buf).cast("B")
+
+    @staticmethod
     def _accelerator_available() -> bool:
-        accel = getattr(torch, "accelerator", None)
+        if _torch is None:
+            return False
+        accel = getattr(_torch, "accelerator", None)
         if accel is not None and callable(getattr(accel, "is_available", None)):
             try:
                 return bool(accel.is_available())
@@ -168,7 +188,7 @@ class StagingRingBuffer:
         if size < 0:
             raise ValueError(f"Expected size >= 0, got {size}.")
         if size == 0:
-            empty = torch.empty(0, dtype=torch.uint8)
+            empty = _torch.empty(0, dtype=_torch.uint8) if _torch is not None else None
             return RingBufferLease(None, None, empty, memoryview(b""))
         if size > self.capacity_bytes:
             return None
@@ -203,10 +223,11 @@ class StagingRingBuffer:
             slot = _RingSlot(start=start, end=end, active=True)
             self._slots.append(slot)
 
+        tensor_slice = self._storage[start:end] if _torch is not None else None
         return RingBufferLease(
             self,
             slot,
-            self._storage[start:end],
+            tensor_slice,
             self._mv[start:end],
         )
 

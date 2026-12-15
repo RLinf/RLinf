@@ -1,12 +1,51 @@
 HTTP 高性能传输
 ===============
 
-RLinf 的 HTTP 传输层通过标准 ``http://host:port`` 入口传输嵌套字典、PyTorch tensor 和 NumPy 数组，全程免 ``pickle``\ 。客户端只需连接一个 HTTP 地址，就会自动升级为双 rank 调度连接，按拓扑选择共享内存、零拷贝 TCP 流、CUDA IPC 或 CCL；外部客户端访问同一路径仍会收到标准 JSON 响应。
+分布式强化学习与具身智能系统经常需要跨进程、跨容器甚至跨机器协作：仿真环境运行在独立虚拟环境中，策略或奖励服务部署在另一台节点上，评测脚本则可能从外部接入。标准 HTTP 非常适合串联这类边界——接入简单、方便调试、天然兼容各种网络代理；但如果直接用 HTTP JSON 或 base64 编码的 pickle 传输几兆到几十兆的图像和 tensor，单步通信就会消耗数百毫秒。
 
-启动服务与连接客户端
---------------------
+RLinf 的思路是将 **HTTP 控制面** 与 **自动加速数据面** 分离。每个服务对外只暴露一个普通的 ``http://host:port`` 入口和常规 HTTP 路由：外部工具（如 ``curl`` 或第三方客户端）按标准 JSON 直接访问；RLinf 客户端则在首次访问时借同一条 HTTP 链路完成拓扑握手，自动把数据传输升级到双方共同支持的最快通道（共享内存、零拷贝 TCP 流、CUDA IPC 或 CCL）。业务代码保持普通 HTTP 的写法，就能获得接近原生集群通信的延迟与吞吐。
 
-从 ``rlinf.scheduler`` 顶层直接导入服务端与客户端即可。默认开启 ``transport="auto"``\ ，业务代码无需手动指定传输通道：
+核心理念：HTTP 控制与自动传输优化
+---------------------------------
+
+控制面与数据面解耦后，开发者写服务时不用操心底层通信细节，系统却能按部署环境自动跑到最优路径：
+
+- **统一入口，内外兼顾**：服务用熟悉的 ``GET``\ 、\ ``POST``\ 、\ ``DELETE`` 与 WebSocket 路由组织接口，只暴露一个 HTTP 地址。健康检查、负载均衡、\ ``curl`` 调试与第三方非 RLinf 客户端都可以直接通过标准 JSON 访问同一批接口。
+- **拓扑自适应，零配置提速**：业务代码只管收发字典、NumPy 数组和 PyTorch tensor，不需要手动建 socket、管理共享内存或初始化 NCCL 进程组。把服务从同卡移到跨卡、独立容器或远程机器时，只需改一下 URL，客户端会自动切换到最优传输方式。
+- **跨环境隔离，免 pickle 风险**：独立依赖的环境虚拟环境、不装 PyTorch 和 Ray 的轻量服务、GPU 训练 worker 之间可以用同一套接口互通，既不要求两侧依赖版本一致，也不引入 pickle 的兼容性与安全隐患。
+
+默认 ``transport="auto"`` 模式下，客户端会根据双方实际拓扑自动选择底层通道：
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 24 52
+
+   * - 部署拓扑
+     - 自动启用的数据通道
+     - 传输方式
+   * - 同机同卡 GPU
+     - ``connection``\ （CUDA IPC）
+     - GPU tensor 走零拷贝 CUDA IPC 句柄，同载荷中的 CPU 字段走 Unix 套接字与共享内存。
+   * - 同机跨卡 / 跨机 GPU
+     - ``connection``\ （CCL）
+     - GPU tensor 走独立双 rank CCL 通信组（NCCL / RCCL / MCCL / KCCL / BCCL）。
+   * - 同机 CPU
+     - ``connection``\ （UDS + SHM）
+     - 小消息走 Unix 域套接字内联帧，大 tensor 自动切 POSIX 共享内存零拷贝。
+   * - 跨机 CPU
+     - ``connection``\ （TCP 流）
+     - 持久 ``TCP_NODELAY`` 连接通过分散聚集写直接发送原始 tensor 缓冲区。
+   * - 无 PyTorch 环境或七层代理
+     - ``ws-stream`` / ``http-frame``
+     - 复用 HTTP 端口，以零 pickle 二进制帧收发数据，可选 LZ4 或 Zstd 压缩。
+   * - 外部 HTTP 服务或 ``curl``
+     - ``http-json``
+     - 标准 ``application/json``\ ，无需接入 RLinf 客户端。
+
+服务端与客户端用法
+------------------
+
+下面的例子在 ``HTTPServer`` 上注册一个 ``/echo`` 接口，并用 ``HTTPClient`` 发送包含 PyTorch tensor 的字典。业务代码不需要指定底层通道，客户端会在首次请求时自动协商最优传输：
 
 .. code-block:: python
 
@@ -16,38 +55,43 @@ RLinf 的 HTTP 传输层通过标准 ``http://host:port`` 入口传输嵌套字�
 
 
    async def main() -> None:
-       server = HTTPServer(host="127.0.0.1", port=0)
+       server = HTTPServer()
 
-       async def echo(payload):
-           return {"step": payload["step"], "obs": payload["obs"] + 1.0}
-
-       server.add_frame_route("/echo", echo)
+       @server.post("/echo")
+       def echo(data):
+           return {"step": data["step"], "obs": data["obs"] + 1.0}
 
        async with server:
            async with HTTPClient(server.url) as client:
-               reply = await client.post_frame(
+               reply = await client.post(
                    "/echo", {"step": 1, "obs": torch.zeros((256, 256))}
                )
-               print(client.negotiated_transport, reply["obs"].shape)
+               print(client.transport, reply["obs"].shape)
 
 
    asyncio.run(main())
 
-在调度器 worker 内部，可以直接调用内置方法 ``self.create_http_server(name, register=False)`` 与 ``self.connect_http_server(url_or_name)``\ （及配套关闭方法）。开启 ``register=True`` 后，服务地址会自动登记到集群连接管理器，其他 worker 按名称即可连接。
+``get``\ 、\ ``post``\ 、\ ``delete`` 和 ``websocket`` 路由同时支持装饰器与直接调用，同步和异步处理函数都能直接注册。同步代码可以通过 ``client.sync()`` 使用完全一致的请求方法。
 
-``/echo`` 路由同时支持 RLinf 直连、二进制 WebSocket、\ ``RLF1`` HTTP 帧与标准 ``application/json``\ 。使用 ``curl`` 或标准库 ``urllib`` 的客户端直接发 JSON 即可获得标准 JSON 响应。
+同一个 ``/echo`` 接口同时兼容外部 JSON 请求，用 ``curl`` 发 JSON 即可直接拿到 JSON 结果。在 Ray 集群的 worker 中，调用 ``self.create_http_server(name, register=True)`` 会把服务地址自动登记到集群连接管理器，其他 worker 用 ``self.connect_http_server(name)`` 按名称就能连接，worker 退出时资源自动回收。
 
-连接握手与双面路由
-------------------
+如需免 pickle 收发自定义 dataclass，在两端分别调用 ``server.register_type(MyClass)`` 与 ``client.register_type(MyClass)`` 注册类型即可。
 
-首次调用 ``post_frame`` 时，\ ``transport="auto"`` 经一次 HTTP 握手交换双方拓扑，建立底层共用调度传输层的双 rank 连接：
+自动传输协商与双面路由
+----------------------
 
-1. **CPU 数据面**：同机且共享 IPC 与网络命名空间时，通过 Unix 域套接字通信，大 tensor（≥ 256 KB，默认单槽上限 32 MB）自动切 POSIX 共享内存零拷贝，小消息走内联帧；跨机使用持久 ``TCP_NODELAY`` 零拷贝流。
-2. **加速卡数据面**\ （首个 GPU tensor 出现时懒初始化）：载荷包含超过阈值（RPC 默认 64 KB）的 GPU tensor 时，按每张 tensor 的物理 GPU UUID 路由。同卡跨进程走零 pickle CUDA IPC，跨卡或跨节点走独立的双 rank CCL（NCCL / RCCL / MCCL / KCCL / BCCL，不干扰 PyTorch 默认进程组）。纯 CPU 负载不会初始化加速卡数据面或 CUDA 上下文。
-3. **CPU 与 GPU 混合载荷**：同一个嵌套字典、列表或 dataclass 同时包含 CPU tensor 与 GPU tensor 时，发送端单次递归拆分，两类张量分别走 CPU 数据面和加速卡数据面，不触发多余的主机与显存拷贝。
-4. **代理与外部兼容回退**\ （\ ``ws-stream`` → ``http-frame`` → ``http-json``\ ）：经过七层代理、仅开放 HTTP 端口时，自动退化到同端口二进制 WebSocket 或 ``RLF1`` HTTP 帧（支持 LZ4 / Zstd 压缩）；对接非 RLinf 服务时回退为标准 JSON。
+客户端在 ``transport="auto"`` 模式下发起首次请求时，先通过一次轻量 HTTP 握手与服务端交换主机标识、命名空间和加速卡信息，据此决定后续全部请求的传输通道。
 
-在双节点 NVIDIA A100-SXM4-80GB 上实测 16 MB（8 个 tensor）往返 p50 延迟对比如下（自动协商均选择 ``"connection"``\ ，括号内标注底层自动启用的数据面）：
+只要两端都具备 PyTorch 且网络直通，握手后会建立一条独立的双 rank 连接，底层与 RLinf 集群 worker 通信共用同一套双面传输底座。
+
+同一个嵌套字典、列表或 dataclass 里同时包含 CPU 数据和 GPU tensor 时，发送端一次拆分、双面并行：CPU tensor 和 NumPy 数组走 CPU 数据面（同机用 Unix 域套接字加共享内存，跨机用持久 TCP 流），GPU tensor 按物理 GPU UUID 路由（同卡走 CUDA IPC，跨卡或跨机走独立 CCL 通信组）。载荷只包含 CPU 数据时，整个过程不会初始化 CUDA 或加速卡数据面。
+
+若任意一端运行在未安装 PyTorch 的轻量环境中，或经过七层代理只能访问 HTTP 端口，客户端会自动停留在同一 HTTP 端口上，采用持久二进制 WebSocket（\ ``ws-stream``\ ）或二进制 HTTP 帧（\ ``http-frame``\ ，支持 LZ4 / Zstd 压缩）；对接普通外部服务时则自然回退为标准 JSON。客户端异常崩溃时，服务端会在本地立即回收该客户端对应的套接字、共享内存与 CCL 通信组，不影响其他正常客户端。
+
+实测性能
+--------
+
+由于数据面完全绕开了 JSON 序列化、base64 编码与 pickle，同样一套 HTTP 接口的往返延迟可以降低一到两个数量级。在双节点 NVIDIA A100-SXM4-80GB 上实测 16 MB 载荷（单次往返 8 个 tensor），\ ``transport="auto"`` 相比 HTTP Pickle+Base64 提速 24 倍至 211 倍，相比 HTTP JSON 提速 300 倍至 3000 倍；共用 CPU 数据面的性能也超过 PyTorch Gloo（同机 16 MB 达 Gloo 的 1.39 倍，跨机 1 KB 达 Gloo 的 1.56 倍）。
 
 .. list-table::
    :header-rows: 1
@@ -84,18 +128,8 @@ RLinf 的 HTTP 传输层通过标准 ``http://host:port`` 入口传输嵌套字�
      - 3.55 ms（跨机 NCCL）
      - 49.4x
 
-调度层统一数据面
-----------------
-
-集群 worker 间的点对点通信、异步通道与 HTTP 服务端点共用同一套连接与双面传输底座。CPU 数据面以共享内存和零拷贝 TCP 替代 PyTorch Gloo（同机 16 MB 达 Gloo 的 1.39 倍，跨机 1 KB 达 Gloo 的 1.56 倍）。客户端异常退出时，服务端在本地立即回收 CPU 通道与共享内存并本地中止 CCL 通信组，不会阻塞常驻服务。
-
-自定义数据类型
---------------
-
-如需免 pickle 传输自定义 dataclass，发送前在二进制帧编解码器上注册该 dataclass（全局注册或在独立 codec 实例上注册）即可。
-
 延伸阅读
 --------
 
-- 了解调度层的异步队列与连接通信模型，见 :doc:`channel` 与 :doc:`collective`\ 。
-- 查看 Worker 上的 HTTP 服务端/客户端接口，见 :doc:`../reference/api/worker`\ 。
+- 了解共用调度传输底座的异步队列与集群通信机制，见 :doc:`channel` 与 :doc:`collective`\ 。
+- 查看 worker 上的 HTTP 生命周期接口，见 :doc:`../reference/api/worker`\ 。

@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Top-level public exports for RLinf's scheduler, connection, and transport layers.
-
-Uses PEP 562 lazy module resolution so importing lightweight submodules (such as
-``rlinf.scheduler.transport`` or ``rlinf.scheduler.connection.http``) never
-transitively imports ``ray`` or ``aiohttp`` when unused.
-"""
+"""Public API for RLinf's scheduler, connection, and transport layers."""
 
 from __future__ import annotations
 
@@ -55,8 +50,9 @@ if TYPE_CHECKING:
         PeerCommunicationError,
         PeerSpec,
         RPCError,
+        SyncHTTPClient,
         TransportMode,
-        WebSocketBinaryStream,
+        WebSocketStream,
     )
     from .hardware import (
         AcceleratorType,
@@ -144,8 +140,9 @@ _EXPORTS: dict[str, str] = {
     "PeerCommunicationError": ".connection",
     "PeerSpec": ".connection",
     "RPCError": ".connection",
+    "SyncHTTPClient": ".connection",
     "TransportMode": ".connection",
-    "WebSocketBinaryStream": ".connection",
+    "WebSocketStream": ".connection",
     # hardware
     "AcceleratorType": ".hardware",
     "AcceleratorUtil": ".hardware",
@@ -245,6 +242,7 @@ __all__ = [
     "SHMTensorRef",
     "StagingRingBuffer",
     "StaleGenerationError",
+    "SyncHTTPClient",
     "TensorBufferPool",
     "TensorCodec",
     "TensorCodecProvider",
@@ -253,7 +251,7 @@ __all__ = [
     "Transport",
     "TransportError",
     "TransportMode",
-    "WebSocketBinaryStream",
+    "WebSocketStream",
     "WeightedItem",
     "Worker",
     "WorkerGroup",
@@ -278,7 +276,7 @@ __all__ = [
 
 
 def __getattr__(name: str) -> Any:
-    """Lazily resolve top-level scheduler exports without eager Ray/aiohttp imports."""
+    """Resolve top-level scheduler exports on demand."""
     mod_name = _EXPORTS.get(name)
     if mod_name is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

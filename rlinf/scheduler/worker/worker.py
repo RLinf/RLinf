@@ -1054,8 +1054,8 @@ class Worker(metaclass=WorkerMeta):
         host: Optional[str] = None,
         port: int = 0,
         compression: str = "none",
+        timeout_s: float = 60.0,
         register: bool = False,
-        **kwargs: Any,
     ) -> "HTTPServer":
         """Create a worker-owned :class:`HTTPServer` bound to this worker's node and device.
 
@@ -1069,14 +1069,13 @@ class Worker(metaclass=WorkerMeta):
             host: Optional bind host; defaults to this worker's ``node_ip``.
             port: Bind port; ``0`` chooses an ephemeral port.
             compression: Payload compression codec (``"none"``, ``"lz4"``, or ``"zstd"``).
+            timeout_s: Timeout in seconds for upgraded 2-rank connection I/O.
             register: Register the bound URL in :class:`ConnectionManager` when started.
-            **kwargs: Extra keyword arguments forwarded to :class:`HTTPServer`.
 
         Returns:
             The created :class:`HTTPServer` ready for route registration and ``await server.start()``.
         """
         from ..connection import HTTPServer
-        from ..transport import BinaryFrameCodec
 
         self._setup_managers()
         if name in self._http_servers:
@@ -1085,7 +1084,6 @@ class Worker(metaclass=WorkerMeta):
             )
         bind_host = host if host is not None else self._worker_info.node_ip
         local_device = self._resolve_http_local_device()
-        codec = kwargs.pop("codec", None) or BinaryFrameCodec(compression=compression)
         on_start = None
         on_close = None
         if register:
@@ -1122,12 +1120,11 @@ class Worker(metaclass=WorkerMeta):
         server = HTTPServer(
             host=bind_host,
             port=port,
-            codec=codec,
-            local_device=kwargs.pop("local_device", local_device),
-            on_start=on_start,
-            on_close=on_close,
-            **kwargs,
+            compression=compression,  # type: ignore[arg-type]
+            device=local_device,
+            timeout_s=timeout_s,
         )
+        server._set_lifecycle_hooks(on_start=on_start, on_close=on_close)
         self._http_servers[name] = server
         return server
 
@@ -1153,7 +1150,7 @@ class Worker(metaclass=WorkerMeta):
         transport: str = "auto",
         compression: str = "none",
         timeout_s: float = 60.0,
-        **kwargs: Any,
+        headers: Optional[dict[str, str]] = None,
     ) -> "HTTPClient":
         """Create a worker-owned :class:`HTTPClient` for a URL or registered service name.
 
@@ -1164,13 +1161,12 @@ class Worker(metaclass=WorkerMeta):
             transport: Transport mode (``"auto"``, ``"connection"``, ``"ws-stream"``, ``"http-frame"``, ``"http-json"``).
             compression: Payload compression codec (``"none"``, ``"lz4"``, or ``"zstd"``).
             timeout_s: Request and handshake timeout in seconds.
-            **kwargs: Extra keyword arguments forwarded to :class:`HTTPClient`.
+            headers: Optional default HTTP headers.
 
         Returns:
             A tracked :class:`HTTPClient` bound to this worker's accelerator when available.
         """
         from ..connection import HTTPClient
-        from ..transport import BinaryFrameCodec
 
         self._setup_managers()
         if "://" in url_or_name:
@@ -1189,20 +1185,19 @@ class Worker(metaclass=WorkerMeta):
         previous_client = self._http_clients.pop(key, None)
         if previous_client is not None:
             try:
-                previous_client.close_sync()
+                previous_client._close_sync()
             except Exception:
                 self.log_warning(
                     f"Failed to close replaced HTTPClient {key!r}:\n{traceback.format_exc()}"
                 )
         local_device = self._resolve_http_local_device()
-        codec = kwargs.pop("codec", None) or BinaryFrameCodec(compression=compression)
         client = HTTPClient(
             resolved_url,
             transport=transport,  # type: ignore[arg-type]
-            codec=codec,
+            compression=compression,  # type: ignore[arg-type]
+            device=local_device,
             timeout_s=timeout_s,
-            local_device=kwargs.pop("local_device", local_device),
-            **kwargs,
+            headers=headers,
         )
         self._http_clients[key] = client
         return client
@@ -2469,7 +2464,7 @@ class Worker(metaclass=WorkerMeta):
         for client_name, client in list(self._http_clients.items()):
             self._http_clients.pop(client_name, None)
             try:
-                client.close_sync()
+                client._close_sync()
             except Exception:
                 self.log_warning(
                     f"Failed to close HTTPClient {client_name!r} during shutdown:\n{traceback.format_exc()}"

@@ -12,44 +12,59 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unified Connection layer (ClusterRendezvous, HTTPServer/HTTPClient, Connection)."""
+"""Connection layer exports: cluster rendezvous, HTTP gateway, and peer connections."""
 
 from __future__ import annotations
 
 import importlib
 from typing import TYPE_CHECKING, Any
 
-from .async_work import (
-    AsyncChannelCommWork,
-    AsyncChannelWork,
-    AsyncCollWork,
-    AsyncFuncWork,
-    AsyncRayWork,
-    AsyncRouteWork,
-    AsyncWork,
-    AsyncWorkRetryInterrupted,
-    PeerCommunicationError,
-)
-from .connection import Connection, ConnectionWorkQueue
-from .spec import ConnectionOptions, ConnectionSpec, PeerSpec
-
 if TYPE_CHECKING:
+    from .async_work import (
+        AsyncChannelCommWork,
+        AsyncChannelWork,
+        AsyncCollWork,
+        AsyncFuncWork,
+        AsyncRayWork,
+        AsyncRouteWork,
+        AsyncWork,
+        AsyncWorkRetryInterrupted,
+        PeerCommunicationError,
+    )
+    from .connection import Connection, ConnectionWorkQueue
     from .http import (
         HTTPClient,
         HTTPServer,
         RPCError,
+        SyncHTTPClient,
         TransportMode,
-        WebSocketBinaryStream,
+        WebSocketStream,
     )
     from .rendezvous import ClusterRendezvous
+    from .spec import ConnectionOptions, ConnectionSpec, PeerSpec
 
 _LAZY_EXPORTS: dict[str, str] = {
+    "AsyncChannelCommWork": ".async_work",
+    "AsyncChannelWork": ".async_work",
+    "AsyncCollWork": ".async_work",
+    "AsyncFuncWork": ".async_work",
+    "AsyncRayWork": ".async_work",
+    "AsyncRouteWork": ".async_work",
+    "AsyncWork": ".async_work",
+    "AsyncWorkRetryInterrupted": ".async_work",
     "ClusterRendezvous": ".rendezvous",
+    "Connection": ".connection",
+    "ConnectionOptions": ".spec",
+    "ConnectionSpec": ".spec",
+    "ConnectionWorkQueue": ".connection",
     "HTTPClient": ".http",
     "HTTPServer": ".http",
+    "PeerCommunicationError": ".async_work",
+    "PeerSpec": ".spec",
     "RPCError": ".http",
+    "SyncHTTPClient": ".http",
     "TransportMode": ".http",
-    "WebSocketBinaryStream": ".http",
+    "WebSocketStream": ".http",
 }
 
 __all__ = [
@@ -71,13 +86,14 @@ __all__ = [
     "PeerCommunicationError",
     "PeerSpec",
     "RPCError",
+    "SyncHTTPClient",
     "TransportMode",
-    "WebSocketBinaryStream",
+    "WebSocketStream",
 ]
 
 
 def __getattr__(name: str) -> Any:
-    """Lazily resolve Ray rendezvous and aiohttp HTTP exports on demand."""
+    """Resolve connection layer exports on demand."""
     mod_name = _LAZY_EXPORTS.get(name)
     if mod_name is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -2889,7 +2889,7 @@ class _IsolatedHttpDeviceWorker(Worker):
             t = payload["t"]
             return {"dev": str(t.device), "sum": float(t.sum().item())}
 
-        self._srv.add_frame_route("/echo_gpu", _echo_gpu)
+        self._srv.post("/echo_gpu", _echo_gpu)
         self._srv_loop = asyncio.new_event_loop()
         self._srv_thread = threading.Thread(
             target=self._srv_loop.run_forever, daemon=True
@@ -2917,7 +2917,7 @@ class _IsolatedHttpDeviceWorker(Worker):
             cli = self.connect_http_server(name, transport="connection", timeout_s=20.0)
             try:
                 t = torch.full((1024,), 3.0, device=resolved)
-                return await cli.post_frame("/echo_gpu", {"t": t})
+                return await cli.post("/echo_gpu", {"t": t})
             finally:
                 await cli.close()
 

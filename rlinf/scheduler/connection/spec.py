@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pure-data connection specifications shared by cluster and HTTP connections.
-
-Zero Ray dependencies. Both Ray worker groups (N-rank) and HTTP server/client
-pairs (2-rank) produce a :class:`ConnectionSpec` to construct a
-:class:`~rlinf.scheduler.connection.Connection`.
-"""
+"""Data models describing peers, connection endpoints, and transport options."""
 
 from __future__ import annotations
 

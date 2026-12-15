@@ -12,12 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""POSIX shared-memory tensor pool for same-node zero-pickle IPC.
+"""POSIX shared-memory buffer pool for same-host cross-process tensor transfer.
 
-Enables zero-copy tensor exchange between isolated Python virtual environments
-or processes on the same host without Ray or ``pickle``. One owner creates and
-unlinks the segment; peers attach by name and read tensors directly from the
-mapped buffer via :func:`tensor_from_buffer`.
+One owner creates and unlinks the shared segment; peer processes attach by
+name and reconstruct tensors directly over the mapped memory.
 """
 
 from __future__ import annotations

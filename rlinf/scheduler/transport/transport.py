@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unified dual-plane transport facade (CPU plane + lazy accelerator plane).
-
-Zero Ray and zero ``aiohttp`` dependencies. Owns one :class:`CPUTensorGroup`
-(auto UDS+SHM / TCP_NODELAY) and one lazily initialized :class:`AccelPlane`
-(auto CUDA IPC / stateless multi-vendor CCL), plus safe vs. dead-peer shutdown.
-"""
+"""Dual-plane transport coordinating a CPU data plane and a lazy accelerator plane."""
 
 from __future__ import annotations
 
@@ -37,25 +32,10 @@ from ..trace import emit_scheduler_trace
 from .accel_plane import AccelPlane
 from .codec import BinaryFrameCodec
 from .cpu_plane import CPUTensorGroup, SocketStreamIO
+from .errors import TransportError
 
 if TYPE_CHECKING:
     from ..connection.spec import ConnectionOptions, ConnectionSpec
-
-
-class TransportError(RuntimeError):
-    """Unified error raised when a CPU, accelerator, or HTTP transport operation fails."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        status: int | None = None,
-        body: str = "",
-    ) -> None:
-        """Store optional HTTP status code and response body alongside ``message``."""
-        super().__init__(message)
-        self.status = status
-        self.body = body
 
 
 class Transport:

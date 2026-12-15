@@ -12,36 +12,67 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Zero-pickle binary frame codec for tensors, arrays, and structured payloads.
+"""Binary frame codec for nested Python objects, PyTorch tensors, and NumPy arrays.
 
 Wire format::
 
     [4B magic b"RLF1"][4B uint32 LE header_len][MessagePack header][raw payload bytes...]
 
-Tensors and NumPy arrays are stripped out of nested Python containers into raw
-contiguous byte segments referenced by byte offset, shape, and dtype in the
-MessagePack header. Decoding reconstructs tensors directly over a writable
-buffer via ``torch.frombuffer(...).view(dtype).reshape(shape)`` with no
-``pickle`` and no base64 encoding.
+Tensor and array buffers are extracted from nested containers into contiguous
+byte segments referenced by offset, shape, and dtype in the header, allowing
+direct buffer-backed reconstruction on decode.
 """
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 import math
 import struct
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import msgpack
-import numpy as np
-import torch
+
+try:
+    import numpy as _np
+except ImportError:  # pragma: no cover - optional dependency
+    _np = None
+
+try:
+    import torch as _torch
+except ImportError:  # pragma: no cover - optional dependency
+    _torch = None
+
+if TYPE_CHECKING:
+    import numpy as np
+    import torch
 
 from .ring import RingBufferLease, StagingRingBuffer
 
 CompressionCodec = Literal["none", "lz4", "zstd"]
+
+
+def _require_torch(operation: str) -> Any:
+    """Return the imported ``torch`` module or raise an actionable ``ImportError``."""
+    if _torch is None:
+        raise ImportError(
+            f"PyTorch is required to {operation}; install 'torch' or exchange "
+            "plain Python / NumPy payloads instead."
+        )
+    return _torch
+
+
+def _require_numpy(operation: str) -> Any:
+    """Return the imported ``numpy`` module or raise an actionable ``ImportError``."""
+    if _np is None:
+        raise ImportError(
+            f"NumPy is required to {operation}; install 'numpy' or exchange "
+            "plain Python payloads instead."
+        )
+    return _np
 
 
 class EncodedFrame:
@@ -113,31 +144,33 @@ class BinaryFrameCodec:
     _FRAME_MAGIC: ClassVar[bytes] = b"RLF1"
     _PREFIX_STRUCT: ClassVar[struct.Struct] = struct.Struct("<4sI")
     _MARKER_KEY: ClassVar[str] = "__rlf__"
-    _DTYPE_TO_NAME: ClassVar[dict[torch.dtype, str]] = {
-        torch.bool: "bool",
-        torch.uint8: "u8",
-        torch.int8: "i8",
-        torch.int16: "i16",
-        torch.int32: "i32",
-        torch.int64: "i64",
-        torch.float16: "f16",
-        torch.bfloat16: "bf16",
-        torch.float32: "f32",
-        torch.float64: "f64",
-        torch.complex64: "c64",
-        torch.complex128: "c128",
-        **{
-            getattr(torch, attr): wire
-            for attr, wire in (
-                ("float8_e4m3fn", "f8_e4m3fn"),
-                ("float8_e5m2", "f8_e5m2"),
-            )
-            if hasattr(torch, attr)
-        },
-    }
-    _NAME_TO_DTYPE: ClassVar[dict[str, torch.dtype]] = {
-        v: k for k, v in _DTYPE_TO_NAME.items()
-    }
+    _DTYPE_TO_NAME: ClassVar[dict[Any, str]] = (
+        {
+            _torch.bool: "bool",
+            _torch.uint8: "u8",
+            _torch.int8: "i8",
+            _torch.int16: "i16",
+            _torch.int32: "i32",
+            _torch.int64: "i64",
+            _torch.float16: "f16",
+            _torch.bfloat16: "bf16",
+            _torch.float32: "f32",
+            _torch.float64: "f64",
+            _torch.complex64: "c64",
+            _torch.complex128: "c128",
+            **{
+                getattr(_torch, attr): wire
+                for attr, wire in (
+                    ("float8_e4m3fn", "f8_e4m3fn"),
+                    ("float8_e5m2", "f8_e5m2"),
+                )
+                if hasattr(_torch, attr)
+            },
+        }
+        if _torch is not None
+        else {}
+    )
+    _NAME_TO_DTYPE: ClassVar[dict[str, Any]] = {v: k for k, v in _DTYPE_TO_NAME.items()}
     _GLOBAL_DATACLASSES: ClassVar[dict[str, type[Any]]] = {}
     _GLOBAL_DATACLASS_NAMES: ClassVar[dict[type[Any], str]] = {}
 
@@ -225,13 +258,15 @@ class BinaryFrameCodec:
     @classmethod
     def _decode_numpy_dtype(cls, spec: Any) -> np.dtype:
         """Restore a NumPy dtype serialized by :meth:`_encode_numpy_dtype`."""
+        np_mod = _require_numpy("decode numpy.dtype")
         if isinstance(spec, list):
-            return np.dtype(cls._decode_dtype_descr(spec))
-        return np.dtype(spec)
+            return np_mod.dtype(cls._decode_dtype_descr(spec))
+        return np_mod.dtype(spec)
 
     @classmethod
     def dtype_to_wire_name(cls, dtype: torch.dtype) -> str:
         """Map a PyTorch dtype to its stable wire name."""
+        _require_torch("encode torch.dtype")
         name = cls._DTYPE_TO_NAME.get(dtype)
         if name is None:
             supported = sorted(cls._NAME_TO_DTYPE)
@@ -243,6 +278,7 @@ class BinaryFrameCodec:
     @classmethod
     def wire_name_to_dtype(cls, name: str) -> torch.dtype:
         """Resolve a wire dtype name back to a PyTorch dtype."""
+        _require_torch("decode torch.dtype")
         dtype = cls._NAME_TO_DTYPE.get(name)
         if dtype is None:
             supported = sorted(cls._NAME_TO_DTYPE)
@@ -254,14 +290,18 @@ class BinaryFrameCodec:
     @staticmethod
     def tensor_to_byte_view(tensor: torch.Tensor) -> tuple[torch.Tensor, memoryview]:
         """Return a CPU contiguous uint8 tensor owner and its zero-copy byte view."""
+        torch_mod = _require_torch("encode torch.Tensor")
         flat = (
             tensor.detach().resolve_conj().resolve_neg().cpu().contiguous().reshape(-1)
         )
         if flat.numel() == 0:
-            empty = torch.empty(0, dtype=torch.uint8)
+            empty = torch_mod.empty(0, dtype=torch_mod.uint8)
             return empty, memoryview(b"")
-        u8 = flat.view(torch.uint8)
-        return u8, memoryview(u8.numpy()).cast("B")
+        u8 = flat.view(torch_mod.uint8)
+        if _np is not None:
+            return u8, memoryview(u8.numpy()).cast("B")
+        raw_buf = (ctypes.c_ubyte * u8.numel()).from_address(u8.data_ptr())
+        return u8, memoryview(raw_buf).cast("B")
 
     @staticmethod
     def _validate_shape_and_nbytes(
@@ -294,15 +334,20 @@ class BinaryFrameCodec:
         nbytes: int,
     ) -> torch.Tensor:
         """Reconstruct a PyTorch tensor directly over a writable byte buffer."""
+        torch_mod = _require_torch("decode torch.Tensor")
         valid_shape = cls._validate_shape_and_nbytes(shape, dtype.itemsize, nbytes)
         if nbytes == 0:
-            return torch.empty(valid_shape, dtype=dtype)
-        raw = torch.frombuffer(buf, dtype=torch.uint8, count=nbytes, offset=offset)
+            return torch_mod.empty(valid_shape, dtype=dtype)
+        raw = torch_mod.frombuffer(
+            buf, dtype=torch_mod.uint8, count=nbytes, offset=offset
+        )
         return raw.view(dtype).reshape(valid_shape)
 
     @staticmethod
     def _load_native_tensor_codec(codec_name: str) -> Any | None:
         """Lazily bind the transport layer's ctypes LZ4/Zstd tensor codec."""
+        if _torch is None:
+            return None
         try:
             from .compression import (
                 LZ4TensorCodec,
@@ -319,11 +364,12 @@ class BinaryFrameCodec:
 
     @staticmethod
     def _sync_device_stream(device: torch.device) -> None:
-        accel = getattr(torch, "accelerator", None)
+        torch_mod = _require_torch("synchronize accelerator stream")
+        accel = getattr(torch_mod, "accelerator", None)
         if accel is not None and callable(getattr(accel, "current_stream", None)):
             accel.current_stream(device).synchronize()
             return
-        mod = getattr(torch, device.type, None)
+        mod = getattr(torch_mod, device.type, None)
         if mod is not None:
             if callable(getattr(mod, "current_stream", None)):
                 mod.current_stream(device).synchronize()
@@ -427,10 +473,13 @@ class BinaryFrameCodec:
         payload: Any,
     ) -> tuple[dict[int, tuple[Any, memoryview]], list[Any]]:
         """Batch-copy all non-CPU tensors in ``payload`` with one stream sync."""
+        if _torch is None:
+            return {}, []
+        torch_mod = _torch
         device_tensors: dict[int, torch.Tensor] = {}
 
         def _collect(obj: Any) -> None:
-            if isinstance(obj, torch.Tensor):
+            if isinstance(obj, torch_mod.Tensor):
                 if obj.device.type != "cpu" and obj.numel() > 0:
                     device_tensors.setdefault(id(obj), obj)
             elif isinstance(obj, dict):
@@ -461,8 +510,10 @@ class BinaryFrameCodec:
             staging_mv = lease.view
             extra_owners: list[Any] = [lease]
         else:
-            staging_tensor = torch.empty(total_bytes, dtype=torch.uint8)
-            staging_mv = memoryview(staging_tensor.numpy()).cast("B")
+            staging_tensor = torch_mod.empty(total_bytes, dtype=torch_mod.uint8)
+            staging_mv = StagingRingBuffer._tensor_memoryview(
+                staging_tensor, total_bytes
+            )
             extra_owners = [staging_tensor]
 
         staged: dict[int, tuple[Any, memoryview]] = {}
@@ -476,7 +527,7 @@ class BinaryFrameCodec:
                     .resolve_neg()
                     .contiguous()
                     .reshape(-1)
-                    .view(torch.uint8)
+                    .view(torch_mod.uint8)
                 )
                 nbytes = flat_u8.numel()
                 end = pos + nbytes
@@ -586,10 +637,11 @@ class BinaryFrameCodec:
                 if -(1 << 63) <= obj < (1 << 64):
                     return obj
                 return {marker_key: "bigint", "v": str(obj)}
-            if not strict and isinstance(obj, np.generic):
+            if _np is not None and not strict and isinstance(obj, _np.generic):
                 return obj.item()
-            if obj_type is torch.Tensor or (
-                not strict and isinstance(obj, torch.Tensor)
+            if _torch is not None and (
+                obj_type is _torch.Tensor
+                or (not strict and isinstance(obj, _torch.Tensor))
             ):
                 if strict and (obj.device.type != "cpu" or obj.requires_grad):
                     raise TypeError(
@@ -613,14 +665,16 @@ class BinaryFrameCodec:
                     "raw_nbytes": raw_nbytes,
                     "codec": codec_name,
                 }
-            if obj_type is np.ndarray or (not strict and isinstance(obj, np.ndarray)):
+            if _np is not None and (
+                obj_type is _np.ndarray or (not strict and isinstance(obj, _np.ndarray))
+            ):
                 if obj.dtype.hasobject:
                     raise TypeError(
                         "BinaryFrameCodec refuses object-dtype NumPy arrays; "
                         "pickle fallback is disabled."
                     )
                 orig_shape = list(obj.shape)
-                arr = np.ascontiguousarray(obj)
+                arr = _np.ascontiguousarray(obj)
                 mv = (
                     memoryview(b"")
                     if arr.nbytes == 0
@@ -656,9 +710,14 @@ class BinaryFrameCodec:
                 return {_validate_dict_key(k): _transform(v) for k, v in obj.items()}
             if obj_type is list or (not strict and isinstance(obj, list)):
                 return [_transform(v) for v in obj]
-            if obj_type is torch.dtype or (not strict and isinstance(obj, torch.dtype)):
+            if _torch is not None and (
+                obj_type is _torch.dtype
+                or (not strict and isinstance(obj, _torch.dtype))
+            ):
                 return {marker_key: "dtype", "v": self.dtype_to_wire_name(obj)}
-            if obj_type is torch.Size or (not strict and isinstance(obj, torch.Size)):
+            if _torch is not None and (
+                obj_type is _torch.Size or (not strict and isinstance(obj, _torch.Size))
+            ):
                 return {marker_key: "size", "v": list(obj)}
             if obj_type is tuple or (not strict and isinstance(obj, tuple)):
                 return {marker_key: "tuple", "v": [_transform(v) for v in obj]}
@@ -811,12 +870,12 @@ class BinaryFrameCodec:
             ValueError: If the frame magic, header length, or payload slice
                 bounds are invalid.
         """
-        raw_tensor: torch.Tensor | None = None
+        raw_tensor: Any = None
         owned_buf: Any = None
-        if isinstance(buffer, torch.Tensor):
+        if _torch is not None and isinstance(buffer, _torch.Tensor):
             if (
                 buffer.device.type != "cpu"
-                or buffer.dtype != torch.uint8
+                or buffer.dtype != _torch.uint8
                 or not buffer.is_contiguous()
             ):
                 raise ValueError(
@@ -826,11 +885,14 @@ class BinaryFrameCodec:
             raw_mv = (
                 memoryview(b"")
                 if raw_tensor.numel() == 0
-                else memoryview(raw_tensor.numpy()).cast("B")
+                else StagingRingBuffer._tensor_memoryview(
+                    raw_tensor, raw_tensor.numel()
+                )
             )
             owned_buf = raw_mv
         elif (
-            isinstance(buffer, np.ndarray)
+            _np is not None
+            and isinstance(buffer, _np.ndarray)
             and buffer.flags.writeable
             and buffer.flags.c_contiguous
         ):
@@ -897,13 +959,14 @@ class BinaryFrameCodec:
             return offset, stored_nbytes, raw_nbytes, codec_name
 
         def _reconstruct_tensor(desc: dict[str, Any]) -> torch.Tensor:
+            torch_mod = _require_torch("decode torch.Tensor payload")
             dtype = self.wire_name_to_dtype(desc["dtype"])
             offset, stored_nbytes, raw_nbytes, codec_name = _validate_desc(desc)
             valid_shape = self._validate_shape_and_nbytes(
                 desc["shape"], dtype.itemsize, raw_nbytes
             )
             if raw_nbytes == 0:
-                return torch.empty(valid_shape, dtype=dtype)
+                return torch_mod.empty(valid_shape, dtype=dtype)
             abs_offset = data_base + offset
             if codec_name == "none":
                 if raw_tensor is not None and abs_offset % dtype.itemsize == 0:
@@ -933,6 +996,7 @@ class BinaryFrameCodec:
             return dst_u8.view(dtype).reshape(valid_shape)
 
         def _reconstruct_ndarray(desc: dict[str, Any]) -> np.ndarray:
+            np_mod = _require_numpy("decode numpy.ndarray payload")
             dtype = self._decode_numpy_dtype(desc["dtype"])
             if dtype.hasobject or dtype.itemsize <= 0:
                 raise ValueError(
@@ -943,29 +1007,41 @@ class BinaryFrameCodec:
                 desc["shape"], dtype.itemsize, raw_nbytes
             )
             if raw_nbytes == 0:
-                return np.empty(valid_shape, dtype=dtype)
+                return np_mod.empty(valid_shape, dtype=dtype)
             abs_offset = data_base + offset
             count = raw_nbytes // dtype.itemsize
             if codec_name == "none":
-                return np.frombuffer(
+                return np_mod.frombuffer(
                     owned_buf,
                     dtype=dtype,
                     count=count,
                     offset=abs_offset,
                 ).reshape(valid_shape)
-            src_u8 = (
-                raw_tensor[abs_offset : abs_offset + stored_nbytes]
-                if raw_tensor is not None
-                else None
-            )
-            dst_u8 = self._decompress_to_u8_tensor(
+            if _torch is not None:
+                src_u8 = (
+                    raw_tensor[abs_offset : abs_offset + stored_nbytes]
+                    if raw_tensor is not None
+                    else None
+                )
+                dst_u8 = self._decompress_to_u8_tensor(
+                    raw_mv[abs_offset : abs_offset + stored_nbytes],
+                    src_u8,
+                    codec_name,
+                    raw_nbytes,
+                )
+                return np_mod.frombuffer(
+                    memoryview(dst_u8.numpy()).cast("B"),
+                    dtype=dtype,
+                    count=count,
+                    offset=0,
+                ).reshape(valid_shape)
+            raw_bytes = self._decompress_to_bytes(
                 raw_mv[abs_offset : abs_offset + stored_nbytes],
-                src_u8,
                 codec_name,
                 raw_nbytes,
             )
-            return np.frombuffer(
-                memoryview(dst_u8.numpy()).cast("B"),
+            return np_mod.frombuffer(
+                raw_bytes,
                 dtype=dtype,
                 count=count,
                 offset=0,
@@ -983,7 +1059,8 @@ class BinaryFrameCodec:
                 if kind == "tuple":
                     return tuple(_reconstruct(v) for v in obj["v"])
                 if kind == "size":
-                    return torch.Size(int(d) for d in obj["v"])
+                    torch_mod = _require_torch("decode torch.Size")
+                    return torch_mod.Size(int(d) for d in obj["v"])
                 if kind == "dtype":
                     return self.wire_name_to_dtype(str(obj["v"]))
                 if kind == "bigint":
@@ -1033,27 +1110,28 @@ class BinaryFrameCodec:
         self, view: memoryview, owner: Any
     ) -> tuple[bytes | memoryview, Any | None]:
         native = self._get_native_codec(self.compression)
-        if native is not None:
+        if native is not None and _torch is not None:
+            torch_mod = _torch
             if (
-                isinstance(owner, torch.Tensor)
-                and owner.dtype == torch.uint8
+                isinstance(owner, torch_mod.Tensor)
+                and owner.dtype == torch_mod.uint8
                 and owner.device.type == "cpu"
             ):
                 src_u8 = owner
             else:
-                src_u8 = torch.frombuffer(
+                src_u8 = torch_mod.frombuffer(
                     view if not view.readonly else bytearray(view),
-                    dtype=torch.uint8,
+                    dtype=torch_mod.uint8,
                 )
             bound = native.compress_bound(len(view))
             if bound is not None and bound > 0:
-                dst = torch.empty(bound, dtype=torch.uint8)
+                dst = torch_mod.empty(bound, dtype=torch_mod.uint8)
                 if self.compression == "zstd":
                     with self._zstd_lock:
                         n = native.compress_into(src_u8, dst)
                 else:
                     n = native.compress_into(src_u8, dst)
-                return memoryview(dst[:n].numpy()).cast("B"), dst
+                return StagingRingBuffer._tensor_memoryview(dst[:n], n), dst
         if self.compression == "lz4":
             try:
                 import lz4.block as py_lz4_block
@@ -1072,30 +1150,10 @@ class BinaryFrameCodec:
             return py_zstd.ZstdCompressor(level=1).compress(view), None
         raise ValueError(f"Unsupported compression codec {self.compression!r}.")
 
-    def _decompress_to_u8_tensor(
-        self,
-        view: memoryview,
-        src_u8: torch.Tensor | None,
-        codec_name: str,
-        raw_nbytes: int,
-    ) -> torch.Tensor:
-        native = self._get_native_codec(codec_name)
-        if native is not None:
-            src_tensor = (
-                src_u8
-                if src_u8 is not None
-                else torch.frombuffer(
-                    view if not view.readonly else bytearray(view),
-                    dtype=torch.uint8,
-                )
-            )
-            dst = torch.empty(raw_nbytes, dtype=torch.uint8)
-            if codec_name == "zstd":
-                with self._zstd_lock:
-                    native.decompress_into(src_tensor, len(view), dst)
-            else:
-                native.decompress_into(src_tensor, len(view), dst)
-            return dst
+    @staticmethod
+    def _decompress_to_bytes(
+        view: memoryview, codec_name: str, raw_nbytes: int
+    ) -> bytearray:
         if codec_name == "lz4":
             try:
                 import lz4.block as py_lz4_block
@@ -1103,8 +1161,9 @@ class BinaryFrameCodec:
                 raise RuntimeError(
                     "Neither system liblz4 nor python lz4 is installed."
                 ) from exc
-            raw = bytearray(py_lz4_block.decompress(view, uncompressed_size=raw_nbytes))
-            return torch.frombuffer(raw, dtype=torch.uint8)
+            return bytearray(
+                py_lz4_block.decompress(view, uncompressed_size=raw_nbytes)
+            )
         if codec_name == "zstd":
             try:
                 import zstandard as py_zstd
@@ -1112,11 +1171,38 @@ class BinaryFrameCodec:
                 raise RuntimeError(
                     "Neither system libzstd nor python zstandard is installed."
                 ) from exc
-            raw = bytearray(
+            return bytearray(
                 py_zstd.ZstdDecompressor().decompress(view, max_output_size=raw_nbytes)
             )
-            return torch.frombuffer(raw, dtype=torch.uint8)
         raise ValueError(f"Unknown wire compression codec {codec_name!r}.")
+
+    def _decompress_to_u8_tensor(
+        self,
+        view: memoryview,
+        src_u8: torch.Tensor | None,
+        codec_name: str,
+        raw_nbytes: int,
+    ) -> torch.Tensor:
+        torch_mod = _require_torch("decompress into torch.Tensor")
+        native = self._get_native_codec(codec_name)
+        if native is not None:
+            src_tensor = (
+                src_u8
+                if src_u8 is not None
+                else torch_mod.frombuffer(
+                    view if not view.readonly else bytearray(view),
+                    dtype=torch_mod.uint8,
+                )
+            )
+            dst = torch_mod.empty(raw_nbytes, dtype=torch_mod.uint8)
+            if codec_name == "zstd":
+                with self._zstd_lock:
+                    native.decompress_into(src_tensor, len(view), dst)
+            else:
+                native.decompress_into(src_tensor, len(view), dst)
+            return dst
+        raw = self._decompress_to_bytes(view, codec_name, raw_nbytes)
+        return torch_mod.frombuffer(raw, dtype=torch_mod.uint8)
 
     _SPLIT_MAGIC: ClassVar[bytes] = b"RLS1"
 
@@ -1138,6 +1224,7 @@ class BinaryFrameCodec:
         """
         import pickle
 
+        torch_mod = _require_torch("split dual-plane tensor payloads")
         cpu_tensors: list[torch.Tensor] = []
         accel_tensors: list[torch.Tensor] = []
         marker_key = self._MARKER_KEY
@@ -1169,11 +1256,11 @@ class BinaryFrameCodec:
                 if -(1 << 63) <= obj < (1 << 64):
                     return obj
                 return {marker_key: "bigint", "v": str(obj)}
-            if isinstance(obj, np.generic):
+            if _np is not None and isinstance(obj, _np.generic):
                 return obj.item()
             if obj_type is bytearray:
                 return {marker_key: "bytearray", "v": bytes(obj)}
-            if isinstance(obj, torch.Tensor):
+            if isinstance(obj, torch_mod.Tensor):
                 if require_contiguous and not obj.is_contiguous():
                     raise ValueError(
                         "All tensors must be contiguous when using P2P communication. "
@@ -1212,7 +1299,7 @@ class BinaryFrameCodec:
                     "s": shape,
                     "dev": str(contig.device),
                 }
-            if isinstance(obj, np.ndarray):
+            if _np is not None and isinstance(obj, _np.ndarray):
                 if obj.dtype.hasobject:
                     if not allow_pickle_leaf:
                         raise TypeError(
@@ -1221,13 +1308,13 @@ class BinaryFrameCodec:
                         )
                     return {marker_key: "pkl", "v": _pickle_leaf(obj)}
                 orig_shape = list(obj.shape)
-                arr = np.ascontiguousarray(obj)
+                arr = _np.ascontiguousarray(obj)
                 if arr.nbytes == 0:
-                    byte_tensor = torch.empty((0,), dtype=torch.uint8)
+                    byte_tensor = torch_mod.empty((0,), dtype=torch_mod.uint8)
                 else:
                     writable = arr if arr.flags.writeable else arr.copy()
-                    byte_arr = np.frombuffer(writable.data, dtype=np.uint8)
-                    byte_tensor = torch.from_numpy(byte_arr)
+                    byte_arr = _np.frombuffer(writable.data, dtype=_np.uint8)
+                    byte_tensor = torch_mod.from_numpy(byte_arr)
                 idx = len(cpu_tensors)
                 cpu_tensors.append(byte_tensor)
                 return {
@@ -1262,9 +1349,9 @@ class BinaryFrameCodec:
                 }
             if obj_type is list:
                 return [_split(item) for item in obj]
-            if obj_type is torch.dtype or isinstance(obj, torch.dtype):
+            if obj_type is torch_mod.dtype or isinstance(obj, torch_mod.dtype):
                 return {marker_key: "dtype", "v": self.dtype_to_wire_name(obj)}
-            if obj_type is torch.Size or isinstance(obj, torch.Size):
+            if obj_type is torch_mod.Size or isinstance(obj, torch_mod.Size):
                 return {marker_key: "size", "v": list(obj)}
             if obj_type is tuple:
                 return {marker_key: "tuple", "v": [_split(item) for item in obj]}
@@ -1320,6 +1407,7 @@ class BinaryFrameCodec:
         """Reconstruct a payload split by :meth:`split_payload`."""
         import pickle
 
+        torch_mod = _require_torch("reassemble dual-plane tensor payloads")
         mv = memoryview(skeleton_bytes)
         if len(mv) < 4 or bytes(mv[:4]) != self._SPLIT_MAGIC:
             raise ValueError(
@@ -1361,11 +1449,12 @@ class BinaryFrameCodec:
                 if tag == "slot_accel":
                     return accel_tensors[int(obj["i"])]
                 if tag == "slot_np":
+                    np_mod = _require_numpy("reassemble numpy.ndarray payload")
                     t = cpu_tensors[int(obj["i"])]
                     target_dtype = self._decode_numpy_dtype(obj["d"])
                     shape = tuple(int(d) for d in obj["s"])
                     if t.numel() == 0:
-                        return np.empty(shape, dtype=target_dtype)
+                        return np_mod.empty(shape, dtype=target_dtype)
                     arr = t.numpy()
                     if obj.get("u8") or arr.dtype != target_dtype:
                         arr = arr.view(target_dtype)
@@ -1373,7 +1462,7 @@ class BinaryFrameCodec:
                 if tag == "dtype":
                     return self.wire_name_to_dtype(str(obj["v"]))
                 if tag == "size":
-                    return torch.Size(int(d) for d in obj["v"])
+                    return torch_mod.Size(int(d) for d in obj["v"])
                 if tag == "tuple":
                     return tuple(_restore(x) for x in obj["v"])
                 if tag == "set":

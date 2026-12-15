@@ -12,18 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""HTTP / WebSocket service gateway built directly on :class:`Connection`.
+"""HTTP and WebSocket service gateway with automatic transport upgrade.
 
-The only module in ``rlinf/scheduler/`` that imports ``aiohttp``.
-
-* **RLinf-to-RLinf clients** (``transport="auto"`` or ``"connection"``) perform
-  one HTTP handshake (``POST /__rlinf_connection__/handshake``) to mint a
-  2-rank :class:`ConnectionSpec` and run all RPCs over a dedicated
-  :class:`Connection` (automatically using UDS+SHM / TCP for CPU tensors and
-  CUDA IPC / multi-vendor CCL for accelerator tensors).
-* **External non-RLinf clients** (``curl``, OpenEnv, browsers) or L7-proxied
-  clients hit the exact same HTTP routes using standard JSON, ``RLF1`` binary
-  HTTP frames, or WebSocket binary streams.
+Serves standard HTTP routes and WebSocket streams behind one ``http://``
+endpoint. RLinf clients negotiate a 2-rank :class:`Connection` (shared memory,
+TCP streams, CUDA IPC, or CCL) when available, falling back to binary
+WebSockets, ``RLF1`` HTTP frames, or standard JSON for proxied, lightweight,
+and external clients.
 """
 
 from __future__ import annotations
@@ -44,32 +39,125 @@ import uuid
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from urllib.parse import urlsplit
 
 import aiohttp
-import numpy as np
-import torch
-import torch.distributed as dist
 from aiohttp import web
 
-from ..hardware import AcceleratorType
 from ..trace import emit_scheduler_trace
-from ..transport import (
-    AccelPlane,
-    BinaryFrameCodec,
-    SocketStreamIO,
-    StagingRingBuffer,
-    TransportError,
-)
-from .connection import Connection
-from .spec import ConnectionSpec, PeerSpec
+from ..transport.codec import BinaryFrameCodec, CompressionCodec
+from ..transport.errors import TransportError
+from ..transport.ring import StagingRingBuffer
+
+try:
+    import numpy as _np
+except ImportError:  # pragma: no cover - optional dependency
+    _np = None
+
+try:
+    import torch as _torch
+except ImportError:  # pragma: no cover - optional dependency
+    _torch = None
+
+if TYPE_CHECKING:
+    from .connection import Connection
 
 logger = logging.getLogger(__name__)
 
 
-FrameHandler = Callable[[Any], Awaitable[Any]]
 TransportMode = Literal["auto", "connection", "ws-stream", "http-frame", "http-json"]
+_AdaptedRouteHandler = Callable[[Any, dict[str, str]], Awaitable[Any]]
+
+
+def _has_torch() -> bool:
+    """Return ``True`` when PyTorch is importable in this process."""
+    return _torch is not None
+
+
+def _import_connection_runtime() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
+    """Lazily import PyTorch-backed connection primitives for 2-rank upgrade."""
+    if _torch is None:
+        raise ImportError(
+            "PyTorch is required for transport='connection'; install 'torch' or "
+            "use transport='auto', 'ws-stream', 'http-frame', or 'http-json'."
+        )
+    import torch.distributed as dist
+
+    from ..hardware import AcceleratorType
+    from ..transport.accel_plane import AccelPlane
+    from ..transport.cpu_plane import SocketStreamIO
+    from .connection import Connection
+    from .spec import ConnectionSpec, PeerSpec
+
+    return (
+        dist,
+        AcceleratorType,
+        AccelPlane,
+        SocketStreamIO,
+        Connection,
+        ConnectionSpec,
+        PeerSpec,
+    )
+
+
+def _adapt_route_handler(
+    method: str,
+    handler: Callable[..., Any],
+) -> _AdaptedRouteHandler:
+    """Wrap a sync or async route handler into ``async (payload, params) -> Any``."""
+    if not callable(handler):
+        raise TypeError(f"Expected a callable route handler, got {handler!r}.")
+    sig = inspect.signature(handler)
+    pos_params = [
+        p
+        for p in sig.parameters.values()
+        if p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    has_varargs = any(
+        p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()
+    )
+    required_pos = sum(1 for p in pos_params if p.default is inspect.Parameter.empty)
+
+    if method == "POST":
+        if not pos_params and not has_varargs:
+            call_mode = "none"
+        elif required_pos >= 2 or (
+            len(pos_params) >= 2 and pos_params[1].name == "params"
+        ):
+            call_mode = "payload_and_params"
+        else:
+            call_mode = "payload"
+    else:
+        if not pos_params and not has_varargs:
+            call_mode = "none"
+        elif (
+            required_pos >= 1
+            or (len(pos_params) >= 1 and pos_params[0].name == "params")
+            or has_varargs
+        ):
+            call_mode = "params"
+        else:
+            call_mode = "none"
+
+    async def _invoke(payload: Any, params: dict[str, str]) -> Any:
+        if call_mode == "none":
+            result = handler()
+        elif call_mode == "payload":
+            result = handler(payload)
+        elif call_mode == "payload_and_params":
+            result = handler(payload, params)
+        else:
+            result = handler(params)
+        if inspect.isawaitable(result):
+            return await result
+        return result
+
+    return _invoke
 
 
 class RPCError(RuntimeError):
@@ -82,7 +170,7 @@ class RPCError(RuntimeError):
         self.message = str(message)
 
 
-class WebSocketBinaryStream:
+class WebSocketStream:
     """Bidirectional zero-pickle binary frame stream over an aiohttp WebSocket."""
 
     def __init__(
@@ -94,9 +182,9 @@ class WebSocketBinaryStream:
         self._ws = ws
         self._codec = codec
 
-    async def send(self, payload: Any) -> None:
-        """Encode ``payload`` as an ``RLF1`` binary frame and send it."""
-        await self._ws.send_bytes(bytes(self._codec.encode(payload)))
+    async def send(self, data: Any) -> None:
+        """Encode ``data`` as an ``RLF1`` binary frame and send it."""
+        await self._ws.send_bytes(bytes(self._codec.encode(data)))
 
     async def recv(self) -> Any:
         """Receive and decode the next ``RLF1`` binary frame."""
@@ -120,6 +208,37 @@ class WebSocketBinaryStream:
         with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
             await asyncio.wait_for(self._ws.close(), timeout=timeout_s)
 
+    async def __aenter__(self) -> WebSocketStream:
+        """Return self on async context entry."""
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        """Close the WebSocket stream on async context exit."""
+        del exc_type, exc, tb
+        await self.close()
+
+
+class _WebSocketConnectContext:
+    """Async context manager (and awaitable) yielding a :class:`WebSocketStream`."""
+
+    def __init__(self, client: HTTPClient, path: str) -> None:
+        self._client = client
+        self._path = path
+        self._stream: WebSocketStream | None = None
+
+    def __await__(self):
+        return self._client._open_custom_ws(self._path).__await__()
+
+    async def __aenter__(self) -> WebSocketStream:
+        self._stream = await self._client._open_custom_ws(self._path)
+        return self._stream
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        del exc_type, exc, tb
+        if self._stream is not None:
+            await self._stream.close()
+            self._stream = None
+
 
 class HTTPServer:
     """Async HTTP/WebSocket gateway that upgrades RLinf clients to :class:`Connection`."""
@@ -135,6 +254,13 @@ class HTTPServer:
     TUPLE_TAG: ClassVar[str] = "__rlinf_tuple__"
     JSON_TAGGED_HEADER: ClassVar[str] = "X-RLinf-JSON-Tagged"
     RPC_ERROR_HEADER: ClassVar[str] = "X-RLinf-RPC-Error"
+
+    _DEFAULT_CLIENT_MAX_SIZE: ClassVar[int] = 256 * 1024 * 1024
+    _DEFAULT_STAGING_RING_BYTES: ClassVar[int] = 4 * 1024 * 1024
+    _DEFAULT_COALESCE_THRESHOLD_BYTES: ClassVar[int] = 256 * 1024
+    _DEFAULT_DIRECT_THRESHOLD_BYTES: ClassVar[int] = 64 * 1024
+    _DEFAULT_MAX_PENDING_HANDSHAKES: ClassVar[int] = 16
+
     _server_counter: ClassVar[itertools.count] = itertools.count(1)
     _tcpstore_supports_use_libuv: ClassVar[bool] = True
 
@@ -148,8 +274,10 @@ class HTTPServer:
         is_master: bool,
         timeout: timedelta,
         wait_for_workers: bool = False,
-    ) -> dist.TCPStore:
+    ) -> Any:
         """Create a ``TCPStore`` preferring ``use_libuv=False`` to avoid libuv stalls."""
+        import torch.distributed as dist
+
         if cls._tcpstore_supports_use_libuv:
             try:
                 return dist.TCPStore(
@@ -173,26 +301,19 @@ class HTTPServer:
         )
 
     @classmethod
-    def to_json_compatible(
+    def _to_json_compatible(
         cls,
         obj: Any,
         *,
         tag_bytes: bool = False,
         tag_tensors: bool = False,
     ) -> Any:
-        """Convert tensors, arrays, and raw bytes into JSON-serializable values.
-
-        When ``tag_bytes=True``, raw byte payloads are wrapped in a single-key
-        tagged object. When ``tag_tensors=True``, ``torch.Tensor``,
-        ``np.ndarray``, and ``tuple`` values are also tagged so RLinf clients
-        restore exact dtypes, shapes, and container types losslessly while
-        external plain-JSON peers continue receiving standard JSON.
-        """
+        """Convert tensors, arrays, and raw bytes into JSON-serializable values."""
         if obj is None or isinstance(obj, (bool, int, float, str)):
             return obj
-        if isinstance(obj, np.generic):
+        if _np is not None and isinstance(obj, _np.generic):
             return obj.item()
-        if isinstance(obj, torch.Tensor):
+        if _torch is not None and isinstance(obj, _torch.Tensor):
             if tag_tensors:
                 t = obj.detach().cpu().contiguous()
                 dtype_name = BinaryFrameCodec.dtype_to_wire_name(t.dtype)
@@ -209,10 +330,10 @@ class HTTPServer:
                     }
                 }
             return obj.detach().cpu().tolist()
-        if isinstance(obj, np.ndarray):
+        if _np is not None and isinstance(obj, _np.ndarray):
             if tag_tensors and not obj.dtype.hasobject:
                 orig_shape = list(obj.shape)
-                arr = np.ascontiguousarray(obj)
+                arr = _np.ascontiguousarray(obj)
                 raw_b = (
                     b""
                     if arr.nbytes == 0
@@ -231,25 +352,25 @@ class HTTPServer:
             return {cls.BYTES_TAG: encoded} if tag_bytes else encoded
         if isinstance(obj, dict):
             return {
-                str(k): cls.to_json_compatible(
+                str(k): cls._to_json_compatible(
                     v, tag_bytes=tag_bytes, tag_tensors=tag_tensors
                 )
                 for k, v in obj.items()
             }
         if isinstance(obj, tuple):
             items = [
-                cls.to_json_compatible(v, tag_bytes=tag_bytes, tag_tensors=tag_tensors)
+                cls._to_json_compatible(v, tag_bytes=tag_bytes, tag_tensors=tag_tensors)
                 for v in obj
             ]
             return {cls.TUPLE_TAG: items} if tag_tensors else items
         if isinstance(obj, list):
             return [
-                cls.to_json_compatible(v, tag_bytes=tag_bytes, tag_tensors=tag_tensors)
+                cls._to_json_compatible(v, tag_bytes=tag_bytes, tag_tensors=tag_tensors)
                 for v in obj
             ]
         if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
             return {
-                f.name: cls.to_json_compatible(
+                f.name: cls._to_json_compatible(
                     getattr(obj, f.name),
                     tag_bytes=tag_bytes,
                     tag_tensors=tag_tensors,
@@ -259,7 +380,7 @@ class HTTPServer:
         return obj
 
     @classmethod
-    def from_json_compatible(cls, obj: Any) -> Any:
+    def _from_json_compatible(cls, obj: Any) -> Any:
         """Decode tagged binary, tensor, ndarray, and tuple markers from JSON."""
         if isinstance(obj, dict):
             if len(obj) == 1:
@@ -273,7 +394,8 @@ class HTTPServer:
                         desc["shape"], dtype.itemsize, len(raw)
                     )
                     if not raw:
-                        return torch.empty(shape, dtype=dtype)
+                        assert _torch is not None
+                        return _torch.empty(shape, dtype=dtype)
                     buf = bytearray(raw)
                     return BinaryFrameCodec.tensor_from_buffer(
                         buf, dtype=dtype, shape=shape, offset=0, nbytes=len(buf)
@@ -289,16 +411,17 @@ class HTTPServer:
                     shape = BinaryFrameCodec._validate_shape_and_nbytes(
                         desc["shape"], dtype.itemsize, len(raw)
                     )
+                    assert _np is not None
                     if not raw:
-                        return np.empty(shape, dtype=dtype)
-                    return np.frombuffer(bytearray(raw), dtype=dtype).reshape(shape)
+                        return _np.empty(shape, dtype=dtype)
+                    return _np.frombuffer(bytearray(raw), dtype=dtype).reshape(shape)
                 if cls.TUPLE_TAG in obj and isinstance(obj[cls.TUPLE_TAG], list):
                     return tuple(
-                        cls.from_json_compatible(v) for v in obj[cls.TUPLE_TAG]
+                        cls._from_json_compatible(v) for v in obj[cls.TUPLE_TAG]
                     )
-            return {k: cls.from_json_compatible(v) for k, v in obj.items()}
+            return {k: cls._from_json_compatible(v) for k, v in obj.items()}
         if isinstance(obj, list):
-            return [cls.from_json_compatible(v) for v in obj]
+            return [cls._from_json_compatible(v) for v in obj]
         return obj
 
     def __init__(
@@ -306,41 +429,55 @@ class HTTPServer:
         host: str = "127.0.0.1",
         port: int = 0,
         *,
-        codec: BinaryFrameCodec | None = None,
-        client_max_size: int = 256 * 1024 * 1024,
-        staging_ring_bytes: int = 4 * 1024 * 1024,
-        coalesce_threshold_bytes: int = 256 * 1024,
-        direct_threshold_bytes: int = 64 * 1024,
-        local_device: torch.device | str | None = None,
-        connection_timeout_s: float = 60.0,
-        max_pending_handshakes: int = 16,
-        on_start: Callable[[str], Any] | None = None,
-        on_close: Callable[[], Any] | None = None,
+        compression: CompressionCodec = "none",
+        device: Any = None,
+        timeout_s: float = 60.0,
     ) -> None:
-        """Initialize the HTTP server without binding a socket yet."""
+        """Initialize the HTTP server without binding a socket yet.
+
+        Args:
+            host: Bind address (e.g. ``"127.0.0.1"`` or ``"0.0.0.0"``).
+            port: Bind port; ``0`` selects an ephemeral port on :meth:`start`.
+            compression: Optional payload compression (``"none"``, ``"lz4"``,
+                or ``"zstd"``).
+            device: Optional PyTorch device (e.g. ``"cuda:0"`` or ``"cpu"``) for
+                2-rank accelerator transfers. Requires PyTorch when specified.
+            timeout_s: Timeout in seconds for upgraded 2-rank connection I/O.
+        """
+        if device is not None and not _has_torch():
+            raise ImportError(
+                "Setting 'device' on HTTPServer requires PyTorch ('torch')."
+            )
         self._server_id = f"http-srv-{next(HTTPServer._server_counter)}"
         self._host = host
         self._port = port
-        self._codec = codec or BinaryFrameCodec()
-        self._send_ring = StagingRingBuffer(staging_ring_bytes)
-        self._coalesce_threshold_bytes = coalesce_threshold_bytes
-        self._direct_threshold_bytes = direct_threshold_bytes
-        self._explicit_local_device = (
-            torch.device(local_device) if local_device is not None else None
-        )
-        self._local_device = self._explicit_local_device or AccelPlane.current_device(
-            init_if_needed=False
-        )
-        self._connection_timeout_s = connection_timeout_s
-        self._max_pending_handshakes = max(1, int(max_pending_handshakes))
+        self._codec = BinaryFrameCodec(compression=compression)
+        self._send_ring = StagingRingBuffer(self._DEFAULT_STAGING_RING_BYTES)
+        self._coalesce_threshold_bytes = self._DEFAULT_COALESCE_THRESHOLD_BYTES
+        self._direct_threshold_bytes = self._DEFAULT_DIRECT_THRESHOLD_BYTES
+        self._explicit_device: Any = None
+        self._local_device: Any = None
+        if _has_torch():
+            assert _torch is not None
+            self._explicit_device = (
+                _torch.device(device) if device is not None else None
+            )
+            if self._explicit_device is not None:
+                self._local_device = self._explicit_device
+            else:
+                from ..transport.accel_plane import AccelPlane
+
+                self._local_device = AccelPlane.current_device(init_if_needed=False)
+        self._connection_timeout_s = float(timeout_s)
+        self._max_pending_handshakes = self._DEFAULT_MAX_PENDING_HANDSHAKES
         self._preparing_handshakes: int = 0
         self._handshake_executor: ThreadPoolExecutor | None = None
-        self._on_start = on_start
-        self._on_close = on_close
+        self._on_start: Callable[[str], Any] | None = None
+        self._on_close: Callable[[], Any] | None = None
 
-        self._host_id = SocketStreamIO.get_host_id()
-        self._frame_routes: dict[str, FrameHandler] = {}
-        self._connections: dict[str, Connection] = {}
+        self._host_id: str | None = None
+        self._routes: dict[tuple[str, str], _AdaptedRouteHandler] = {}
+        self._connections: dict[str, Any] = {}
         self._connection_tasks: dict[str, asyncio.Task[None]] = {}
         self._connection_cancel_events: dict[str, threading.Event] = {}
         self._connection_detach_readers: dict[str, Callable[[], None]] = {}
@@ -348,7 +485,7 @@ class HTTPServer:
         self._ws_connections: dict[str, web.WebSocketResponse] = {}
         self._open_traced_ws: set[str] = set()
         self._ws_counter = itertools.count(1)
-        self._app = web.Application(client_max_size=client_max_size)
+        self._app = web.Application(client_max_size=self._DEFAULT_CLIENT_MAX_SIZE)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -360,6 +497,26 @@ class HTTPServer:
         self._close_trace_emitted = False
         self._trace_lock = threading.Lock()
         self._register_builtin_routes()
+
+    def _set_lifecycle_hooks(
+        self,
+        *,
+        on_start: Callable[[str], Any] | None = None,
+        on_close: Callable[[], Any] | None = None,
+    ) -> None:
+        """Attach internal start/close callbacks (used by ``Worker`` registry wiring)."""
+        self._on_start = on_start
+        self._on_close = on_close
+
+    def _get_host_id(self) -> str:
+        if self._host_id is None:
+            if _has_torch():
+                from ..transport.cpu_plane import SocketStreamIO
+
+                self._host_id = SocketStreamIO.get_host_id()
+            else:
+                self._host_id = socket.gethostname()
+        return self._host_id
 
     def _emit_conn_open(self, conn_id: str) -> bool:
         with self._trace_lock:
@@ -454,9 +611,25 @@ class HTTPServer:
             display_host = f"[{display_host}]"
         return f"http://{display_host}:{self.port}"
 
-    def _resolve_local_device(self) -> torch.device | None:
-        if self._explicit_local_device is not None:
-            return self._explicit_local_device
+    def register_type(self, cls: type[Any], *, name: str | None = None) -> type[Any]:
+        """Register a custom dataclass type for zero-pickle wire serialization.
+
+        Args:
+            cls: Dataclass type to register on this server.
+            name: Optional stable wire identifier (defaults to ``module.qualname``).
+
+        Returns:
+            The registered dataclass type.
+        """
+        return self._codec.register_dataclass(cls, name=name)
+
+    def _resolve_local_device(self) -> Any:
+        if not _has_torch():
+            return None
+        if self._explicit_device is not None:
+            return self._explicit_device
+        from ..transport.accel_plane import AccelPlane
+
         cur = AccelPlane.current_device(init_if_needed=False)
         if cur is not None:
             self._local_device = cur
@@ -466,8 +639,17 @@ class HTTPServer:
         self,
         advertised_ip: str,
         *,
-        local_device: torch.device | None = None,
-    ) -> PeerSpec:
+        local_device: Any = None,
+    ) -> Any:
+        (
+            _dist,
+            AcceleratorType,
+            AccelPlane,
+            _SocketStreamIO,
+            _Connection,
+            _ConnectionSpec,
+            PeerSpec,
+        ) = _import_connection_runtime()
         accel_type, _ = AccelPlane.detect_host_ccl()
         if accel_type != AcceleratorType.NO_ACCEL:
             AccelPlane.apply_default_ccl_env()
@@ -486,7 +668,7 @@ class HTTPServer:
             rank=0,
             name=f"http_srv_{os.getpid()}_{uuid.uuid4().hex[:8]}",
             ip=advertised_ip,
-            host_id=self._host_id,
+            host_id=self._get_host_id(),
             pid=os.getpid(),
             accelerator_type=accel_type,
             accelerator_model=accel_model,
@@ -499,25 +681,57 @@ class HTTPServer:
         parsed = urlsplit(f"//{request.host}")
         if parsed.hostname:
             return parsed.hostname
-        return SocketStreamIO.resolve_local_ip("127.0.0.1")
+        if _has_torch():
+            from ..transport.cpu_plane import SocketStreamIO
+
+            return SocketStreamIO.resolve_local_ip("127.0.0.1")
+        return "127.0.0.1"
 
     def transport_capabilities(self) -> dict[str, Any]:
         """Return server transport capability metadata for discovery and diagnostics."""
+        protocols = (
+            ["connection", "ws-stream", "http-frame", "http-json"]
+            if _has_torch()
+            else ["ws-stream", "http-frame", "http-json"]
+        )
         return {
             "version": 2,
-            "host_id": self._host_id,
+            "host_id": self._get_host_id(),
             "pid": os.getpid(),
-            "protocols": ["connection", "ws-stream", "http-frame", "http-json"],
+            "protocols": protocols,
             "json_tagged": True,
             "handshake_path": self.HANDSHAKE_PATH,
             "ws_stream_path": self.WS_STREAM_PATH,
         }
+
+    def _extract_envelope_request(
+        self, envelope: dict[str, Any]
+    ) -> tuple[str, str, Any, dict[str, str]]:
+        method = str(envelope.get("method", "POST")).upper()
+        path = str(envelope.get("path", ""))
+        raw_params = envelope.get("params")
+        params = (
+            {str(k): str(v) for k, v in raw_params.items()}
+            if isinstance(raw_params, dict)
+            else {}
+        )
+        return method, path, envelope.get("payload"), params
 
     def _register_builtin_routes(self) -> None:
         async def _transport_info(_request: web.Request) -> web.Response:
             return web.json_response(self.transport_capabilities())
 
         async def _handshake(request: web.Request) -> web.Response:
+            if not _has_torch():
+                return web.json_response(
+                    {
+                        "error": (
+                            "Connection upgrade requires PyTorch on the server; "
+                            "use ws-stream or http-frame."
+                        )
+                    },
+                    status=501,
+                )
             if self._closed:
                 return web.json_response(
                     {"error": "HTTPServer is shutting down."}, status=503
@@ -551,6 +765,15 @@ class HTTPServer:
                     {"error": "Missing 'client_peer' in connection handshake."},
                     status=400,
                 )
+            (
+                _dist,
+                _AcceleratorType,
+                _AccelPlane,
+                _SocketStreamIO,
+                _Connection,
+                ConnectionSpec,
+                PeerSpec,
+            ) = _import_connection_runtime()
             client_peer = PeerSpec.from_wire_dict({**raw_client_peer, "rank": 1})
             if client_peer.ip in ("127.0.0.1", "::1", "0.0.0.0", "") and (
                 request.remote and request.remote not in ("127.0.0.1", "::1")
@@ -574,7 +797,7 @@ class HTTPServer:
 
             effective_device = self._resolve_local_device()
 
-            def _prepare_handshake() -> tuple[PeerSpec, dist.TCPStore]:
+            def _prepare_handshake() -> tuple[Any, Any]:
                 srv_peer = self._build_local_peer_spec(
                     advertised_ip, local_device=effective_device
                 )
@@ -660,7 +883,8 @@ class HTTPServer:
             if self._closed:
                 raise web.HTTPServiceUnavailable(text="HTTPServer is shutting down.")
             ws = web.WebSocketResponse(
-                timeout=self.WS_CLOSE_TIMEOUT_S, max_msg_size=256 * 1024 * 1024
+                timeout=self.WS_CLOSE_TIMEOUT_S,
+                max_msg_size=self._DEFAULT_CLIENT_MAX_SIZE,
             )
             await ws.prepare(request)
             ws_id = f"ws-{next(self._ws_counter)}"
@@ -668,31 +892,43 @@ class HTTPServer:
                 await self._close_ws_bounded(ws)
                 return ws
             self._ws_connections[ws_id] = ws
-            stream = WebSocketBinaryStream(ws, self._codec)
+            stream = WebSocketStream(ws, self._codec)
             try:
                 while True:
                     try:
                         envelope = await stream.recv()
                     except EOFError:
                         break
+                    except (ValueError, ImportError) as exc:
+                        try:
+                            await stream.send({"__err__": str(exc), "__status__": 400})
+                        except (
+                            ConnectionResetError,
+                            aiohttp.ClientConnectionResetError,
+                            EOFError,
+                        ):
+                            break
+                        continue
                     try:
                         if not isinstance(envelope, dict) or "path" not in envelope:
                             await stream.send(
                                 {"__err__": "Malformed WebSocket RPC envelope."}
                             )
                             continue
-                        path = str(envelope["path"])
-                        handler = self._frame_routes.get(path)
+                        method, path, payload, params = self._extract_envelope_request(
+                            envelope
+                        )
+                        handler = self._routes.get((method, path))
                         if handler is None:
                             await stream.send(
                                 {
-                                    "__err__": f"Unknown route {path!r}.",
+                                    "__err__": f"Unknown route {method} {path!r}.",
                                     "__status__": 404,
                                 }
                             )
                             continue
                         try:
-                            result = await handler(envelope.get("payload"))
+                            result = await handler(payload, params)
                         except RPCError as exc:
                             await stream.send(
                                 {"__err__": exc.message, "__status__": exc.status}
@@ -740,23 +976,32 @@ class HTTPServer:
     async def _serve_connection(
         self,
         conn_id: str,
-        spec: ConnectionSpec,
-        store: dist.Store,
+        spec: Any,
+        store: Any,
         timeout: timedelta,
         handshake_timeout: timedelta,
         cancelled: threading.Event,
         *,
-        local_device: torch.device | None = None,
+        local_device: Any = None,
     ) -> None:
-        conn_box: list[Connection | None] = [None]
+        (
+            _dist,
+            _AcceleratorType,
+            _AccelPlane,
+            _SocketStreamIO,
+            ConnectionCls,
+            _ConnectionSpec,
+            _PeerSpec,
+        ) = _import_connection_runtime()
+        conn_box: list[Any | None] = [None]
         peer_dead = False
         opened_traced = False
         effective_device = (
             local_device if local_device is not None else self._local_device
         )
 
-        def _create_conn() -> Connection:
-            created = Connection(
+        def _create_conn() -> Any:
+            created = ConnectionCls(
                 spec,
                 rank=0,
                 store=store,
@@ -858,16 +1103,19 @@ class HTTPServer:
                 req = await asyncio.to_thread(conn.recv)
                 if not isinstance(req, dict) or req.get("__close__"):
                     break
-                path = str(req.get("path", ""))
-                handler = self._frame_routes.get(path)
+                method, path, payload, params = self._extract_envelope_request(req)
+                handler = self._routes.get((method, path))
                 if handler is None:
                     await asyncio.to_thread(
                         conn.send,
-                        {"__err__": f"Unknown route {path!r}.", "__status__": 404},
+                        {
+                            "__err__": f"Unknown route {method} {path!r}.",
+                            "__status__": 404,
+                        },
                     )
                     continue
                 try:
-                    result = await handler(req.get("payload"))
+                    result = await handler(payload, params)
                 except RPCError as exc:
                     await asyncio.to_thread(
                         conn.send, {"__err__": exc.message, "__status__": exc.status}
@@ -927,48 +1175,42 @@ class HTTPServer:
                     self._emit_conn_close(conn_id)
                 self._connection_tasks.pop(conn_id, None)
 
-    def add_json_route(
+    def _register_route(
         self,
         method: str,
         path: str,
-        handler: Callable[[web.Request], Awaitable[Any]],
-    ) -> None:
-        """Register an aiohttp route handler returning a Response or JSON-compatible value."""
-
-        async def _wrapped(request: web.Request) -> web.StreamResponse:
-            result = await handler(request)
-            if isinstance(result, web.StreamResponse):
-                return result
-            return web.json_response(self.to_json_compatible(result))
-
-        self._app.router.add_route(method.upper(), path, _wrapped)
-
-    def add_frame_route(
-        self,
-        path: str,
-        handler: FrameHandler,
-    ) -> None:
-        """Register a route serving Connection RPC, WS, RLF1 HTTP, and plain JSON."""
-        self._frame_routes[path] = handler
+        handler: Callable[..., Any],
+    ) -> Callable[..., Any]:
+        """Register a unified route served over Connection, WS, RLF1 HTTP, and JSON."""
+        verb = method.upper()
+        adapted = _adapt_route_handler(verb, handler)
+        self._routes[(verb, path)] = adapted
 
         async def _http_handler(request: web.Request) -> web.StreamResponse:
             content_type = (request.content_type or "").lower()
-            is_frame = content_type == BinaryFrameCodec.CONTENT_TYPE
+            accept = (request.headers.get("Accept") or "").lower()
+            is_frame_req = content_type == BinaryFrameCodec.CONTENT_TYPE
+            wants_frame = is_frame_req or (BinaryFrameCodec.CONTENT_TYPE in accept)
             tagged_json = (
-                not is_frame and request.headers.get(self.JSON_TAGGED_HEADER) == "1"
+                not wants_frame and request.headers.get(self.JSON_TAGGED_HEADER) == "1"
             )
+            payload: Any = None
             try:
-                if is_frame:
-                    raw = await request.read()
-                    payload = self._codec.decode(bytearray(raw))
-                else:
-                    raw_json = await request.json() if request.can_read_body else {}
-                    payload = self.from_json_compatible(raw_json)
-            except (ValueError, KeyError, TypeError) as exc:
+                if verb == "POST":
+                    if is_frame_req:
+                        raw = await request.read()
+                        payload = self._codec.decode(bytearray(raw))
+                    elif request.can_read_body:
+                        raw = await request.read()
+                        if raw:
+                            payload = self._from_json_compatible(
+                                json.loads(raw.decode("utf-8"))
+                            )
+            except (ValueError, KeyError, TypeError, ImportError) as exc:
                 return web.json_response({"error": str(exc)}, status=400)
 
             try:
-                result = await handler(payload)
+                result = await adapted(payload, dict(request.query))
             except RPCError as exc:
                 return web.json_response(
                     {"error": exc.message},
@@ -976,9 +1218,12 @@ class HTTPServer:
                     headers={self.RPC_ERROR_HEADER: "1"},
                 )
 
-            if not is_frame:
+            if isinstance(result, web.StreamResponse):
+                return result
+
+            if not wants_frame:
                 return web.json_response(
-                    self.to_json_compatible(
+                    self._to_json_compatible(
                         result, tag_bytes=tagged_json, tag_tensors=tagged_json
                     )
                 )
@@ -1006,41 +1251,113 @@ class HTTPServer:
                 await resp.write_eof()
                 return resp
 
-        self._app.router.add_post(path, _http_handler)
+        self._app.router.add_route(verb, path, _http_handler)
+        return handler
 
-    def add_ws_frame_route(
+    def get(
         self,
         path: str,
-        handler: Callable[[WebSocketBinaryStream], Awaitable[None]],
-    ) -> None:
-        """Register a dedicated WebSocket binary-frame route."""
+        handler: Callable[..., Any] | None = None,
+    ) -> Any:
+        """Register a ``GET`` route as a decorator or direct call.
 
-        async def _ws_handler(request: web.Request) -> web.WebSocketResponse:
-            if self._closed:
-                raise web.HTTPServiceUnavailable(text="HTTPServer is shutting down.")
-            ws = web.WebSocketResponse(
-                timeout=self.WS_CLOSE_TIMEOUT_S, max_msg_size=256 * 1024 * 1024
-            )
-            await ws.prepare(request)
-            ws_id = f"ws-{next(self._ws_counter)}"
-            if not self._emit_ws_open(ws_id):
-                await self._close_ws_bounded(ws)
-                return ws
-            self._ws_connections[ws_id] = ws
-            stream = WebSocketBinaryStream(ws, self._codec)
-            try:
-                await handler(stream)
-            finally:
-                self._ws_connections.pop(ws_id, None)
+        Accepts either sync or async handlers taking ``()`` or ``(params)``.
+        """
+        if handler is not None:
+            return self._register_route("GET", path, handler)
+
+        def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+            return self._register_route("GET", path, fn)
+
+        return _decorator
+
+    def post(
+        self,
+        path: str,
+        handler: Callable[..., Any] | None = None,
+    ) -> Any:
+        """Register a ``POST`` route as a decorator or direct call.
+
+        Accepts either sync or async handlers taking ``()``, ``(data)``, or
+        ``(data, params)``.
+        """
+        if handler is not None:
+            return self._register_route("POST", path, handler)
+
+        def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+            return self._register_route("POST", path, fn)
+
+        return _decorator
+
+    def delete(
+        self,
+        path: str,
+        handler: Callable[..., Any] | None = None,
+    ) -> Any:
+        """Register a ``DELETE`` route as a decorator or direct call.
+
+        Accepts either sync or async handlers taking ``()`` or ``(params)``.
+        """
+        if handler is not None:
+            return self._register_route("DELETE", path, handler)
+
+        def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+            return self._register_route("DELETE", path, fn)
+
+        return _decorator
+
+    def websocket(
+        self,
+        path: str,
+        handler: Callable[[WebSocketStream], Any] | None = None,
+    ) -> Any:
+        """Register a bidirectional WebSocket binary-frame route.
+
+        Can be used as ``@server.websocket("/stream")`` or
+        ``server.websocket("/stream", fn)``. The handler receives a
+        :class:`WebSocketStream`.
+        """
+
+        def _register(fn: Callable[[WebSocketStream], Any]) -> Callable[..., Any]:
+            if not callable(fn):
+                raise TypeError(f"Expected a callable WebSocket handler, got {fn!r}.")
+
+            async def _ws_handler(request: web.Request) -> web.WebSocketResponse:
+                if self._closed:
+                    raise web.HTTPServiceUnavailable(
+                        text="HTTPServer is shutting down."
+                    )
+                ws = web.WebSocketResponse(
+                    timeout=self.WS_CLOSE_TIMEOUT_S,
+                    max_msg_size=self._DEFAULT_CLIENT_MAX_SIZE,
+                )
+                await ws.prepare(request)
+                ws_id = f"ws-{next(self._ws_counter)}"
+                if not self._emit_ws_open(ws_id):
+                    await self._close_ws_bounded(ws)
+                    return ws
+                self._ws_connections[ws_id] = ws
+                stream = WebSocketStream(ws, self._codec)
                 try:
-                    ws_loop = self._loop
-                    if ws_loop is not None and not ws_loop.is_closed():
-                        await self._close_ws_bounded(ws)
+                    res = fn(stream)
+                    if inspect.isawaitable(res):
+                        await res
                 finally:
-                    self._emit_ws_close(ws_id)
-            return ws
+                    self._ws_connections.pop(ws_id, None)
+                    try:
+                        ws_loop = self._loop
+                        if ws_loop is not None and not ws_loop.is_closed():
+                            await self._close_ws_bounded(ws)
+                    finally:
+                        self._emit_ws_close(ws_id)
+                return ws
 
-        self._app.router.add_get(path, _ws_handler)
+            self._app.router.add_get(path, _ws_handler)
+            return fn
+
+        if handler is not None:
+            return _register(handler)
+        return _register
 
     async def start(self) -> str:
         """Bind and start serving HTTP/WebSocket traffic; returns :attr:`url`."""
@@ -1098,7 +1415,7 @@ class HTTPServer:
                         self._site = None
                         with contextlib.suppress(Exception):
                             await site.stop()
-                    rollback_conns: list[Connection] = []
+                    rollback_conns: list[Any] = []
                     try:
                         while (
                             self._connections
@@ -1178,7 +1495,7 @@ class HTTPServer:
     async def _close_impl(self) -> None:
         """Perform deduplicated asynchronous teardown of all server resources."""
         pending_site: web.TCPSite | None = None
-        pending_conns: list[Connection] = []
+        pending_conns: list[Any] = []
         try:
             if self._on_close is not None:
                 cb = self._on_close
@@ -1187,9 +1504,6 @@ class HTTPServer:
                     res = cb()
                     if inspect.isawaitable(res):
                         await res
-            # Stop accepting new HTTP requests first, then drain all active connections,
-            # WebSockets, tasks, and the handshake executor in a loop so no handler
-            # resuming during shutdown can leak a task or executor past close().
             if self._site is not None:
                 site = self._site
                 self._site = None
@@ -1211,7 +1525,6 @@ class HTTPServer:
                 self._runner = None
                 with contextlib.suppress(Exception):
                     await runner.cleanup()
-            # Drain any task or executor that raced into existence before runner.cleanup() finished.
             if self._connection_tasks or self._connections:
                 await self._drain_active_connections(
                     "HTTPServer closing", pending_conns
@@ -1234,7 +1547,7 @@ class HTTPServer:
             self._finalize_server_close_traces()
 
     async def _drain_active_connections(
-        self, reason: str, pending_conns: list[Connection]
+        self, reason: str, pending_conns: list[Any]
     ) -> None:
         """Detach epoll readers, cancel tasks, abort, and close active connections."""
         for cancel_ev in list(self._connection_cancel_events.values()):
@@ -1332,9 +1645,6 @@ class HTTPServer:
             and running_loop.is_running()
             and (owner_loop is None or owner_loop is running_loop)
         ):
-            # Already on the owning event loop thread: reject new admissions,
-            # signal in-flight handshakes/connections without wiping _ws_connections,
-            # and schedule deduplicated async cleanup once.
             self._closed = True
             for cancel_ev in list(self._connection_cancel_events.values()):
                 cancel_ev.set()
@@ -1361,8 +1671,6 @@ class HTTPServer:
                 return
             except Exception:
                 pass
-        # Owning loop is closed or unreachable from this thread: tear down sockets,
-        # handles, and close traces synchronously so nothing leaks.
         self._closed = True
         self._teardown_sync_handles(emit_close_traces=True)
         self._bound_port = None
@@ -1380,23 +1688,146 @@ class HTTPServer:
         await self.close()
 
 
-class HTTPClient:
-    """Async and sync client negotiating RLinf :class:`Connection` or HTTP fallback."""
+class SyncHTTPClient:
+    """Synchronous facade over :class:`HTTPClient` backed by a background event loop."""
 
     def __init__(
         self,
-        base_url: str,
+        url: str,
         *,
         transport: TransportMode = "auto",
-        codec: BinaryFrameCodec | None = None,
+        compression: CompressionCodec = "none",
+        device: Any = None,
         timeout_s: float = 60.0,
-        staging_ring_bytes: int = 4 * 1024 * 1024,
-        coalesce_threshold_bytes: int = 256 * 1024,
-        direct_threshold_bytes: int = 64 * 1024,
-        local_device: torch.device | str | None = None,
         headers: dict[str, str] | None = None,
     ) -> None:
-        """Initialize the client for ``base_url`` without opening sockets yet."""
+        """Create a synchronous HTTP client for ``url``.
+
+        Args:
+            url: Target server base URL.
+            transport: Transport mode (``"auto"``, ``"connection"``,
+                ``"ws-stream"``, ``"http-frame"``, or ``"http-json"``).
+            compression: Optional payload compression (``"none"``, ``"lz4"``,
+                or ``"zstd"``).
+            device: Optional PyTorch device for 2-rank accelerator transfers.
+            timeout_s: Default request and handshake timeout in seconds.
+            headers: Optional default HTTP headers.
+        """
+        self._client = HTTPClient(
+            url,
+            transport=transport,
+            compression=compression,
+            device=device,
+            timeout_s=timeout_s,
+            headers=headers,
+        )
+
+    @classmethod
+    def _from_async(cls, client: HTTPClient) -> SyncHTTPClient:
+        wrapper = cls.__new__(cls)
+        wrapper._client = client
+        return wrapper
+
+    @property
+    def url(self) -> str:
+        """Return the normalized target server URL."""
+        return self._client.url
+
+    @property
+    def transport(self) -> str | None:
+        """Return the active transport mode (``None`` until first request in auto mode)."""
+        return self._client.transport
+
+    @property
+    def connection(self) -> Connection | None:
+        """Return the underlying 2-rank :class:`Connection`, if active."""
+        return self._client.connection
+
+    def register_type(self, cls: type[Any], *, name: str | None = None) -> type[Any]:
+        """Register a custom dataclass type on the underlying client codec."""
+        return self._client.register_type(cls, name=name)
+
+    def get(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
+    ) -> Any:
+        """Send a synchronous ``GET`` request and return the decoded response."""
+        return self._client._run_sync(
+            self._client.get(path, params=params, timeout_s=timeout_s)
+        )
+
+    def post(
+        self,
+        path: str,
+        data: Any = None,
+        *,
+        params: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
+    ) -> Any:
+        """Send a synchronous ``POST`` request and return the decoded response."""
+        return self._client._run_sync(
+            self._client.post(path, data, params=params, timeout_s=timeout_s)
+        )
+
+    def delete(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
+    ) -> Any:
+        """Send a synchronous ``DELETE`` request and return the decoded response."""
+        return self._client._run_sync(
+            self._client.delete(path, params=params, timeout_s=timeout_s)
+        )
+
+    def close(self) -> None:
+        """Synchronously close the underlying client and its background loop."""
+        self._client._close_sync()
+
+    def __enter__(self) -> SyncHTTPClient:
+        """Return self on sync context entry."""
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        """Close the client on sync context exit."""
+        del exc_type, exc, tb
+        self.close()
+
+
+class HTTPClient:
+    """Async client negotiating RLinf :class:`Connection`, WebSocket, or HTTP."""
+
+    _DEFAULT_STAGING_RING_BYTES: ClassVar[int] = 4 * 1024 * 1024
+    _DEFAULT_COALESCE_THRESHOLD_BYTES: ClassVar[int] = 256 * 1024
+    _DEFAULT_DIRECT_THRESHOLD_BYTES: ClassVar[int] = 64 * 1024
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        transport: TransportMode = "auto",
+        compression: CompressionCodec = "none",
+        device: Any = None,
+        timeout_s: float = 60.0,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        """Initialize the client for ``url`` without opening sockets yet.
+
+        Args:
+            url: Target server base URL.
+            transport: Transport mode (``"auto"``, ``"connection"``,
+                ``"ws-stream"``, ``"http-frame"``, or ``"http-json"``).
+            compression: Optional payload compression (``"none"``, ``"lz4"``,
+                or ``"zstd"``).
+            device: Optional PyTorch device (e.g. ``"cuda:0"`` or ``"cpu"``) for
+                2-rank accelerator transfers. Requires PyTorch when specified.
+            timeout_s: Default request and handshake timeout in seconds.
+            headers: Optional default HTTP headers.
+        """
         if transport not in (
             "auto",
             "connection",
@@ -1408,30 +1839,46 @@ class HTTPClient:
                 f"Unsupported transport mode {transport!r}; expected one of "
                 "'auto', 'connection', 'ws-stream', 'http-frame', 'http-json'."
             )
-        self._base_url = base_url.rstrip("/")
+        if transport == "connection" and not _has_torch():
+            raise ImportError(
+                "transport='connection' requires PyTorch ('torch'); use "
+                "transport='auto', 'ws-stream', 'http-frame', or 'http-json'."
+            )
+        if device is not None and not _has_torch():
+            raise ImportError(
+                "Setting 'device' on HTTPClient requires PyTorch ('torch')."
+            )
+        self._base_url = url.rstrip("/")
         self._requested_transport: TransportMode = transport
         self._negotiated_transport: str | None = (
             None if transport == "auto" else transport
         )
         self._json_tagged: bool | None = None
-        self._codec = codec or BinaryFrameCodec()
-        self._timeout_s = timeout_s
-        self._send_ring = StagingRingBuffer(staging_ring_bytes)
-        self._coalesce_threshold_bytes = coalesce_threshold_bytes
-        self._direct_threshold_bytes = direct_threshold_bytes
-        self._explicit_local_device = (
-            torch.device(local_device) if local_device is not None else None
-        )
-        self._local_device = self._explicit_local_device or AccelPlane.current_device(
-            init_if_needed=False
-        )
+        self._codec = BinaryFrameCodec(compression=compression)
+        self._timeout_s = float(timeout_s)
+        self._send_ring = StagingRingBuffer(self._DEFAULT_STAGING_RING_BYTES)
+        self._coalesce_threshold_bytes = self._DEFAULT_COALESCE_THRESHOLD_BYTES
+        self._direct_threshold_bytes = self._DEFAULT_DIRECT_THRESHOLD_BYTES
+        self._explicit_device: Any = None
+        self._local_device: Any = None
+        if _has_torch():
+            assert _torch is not None
+            self._explicit_device = (
+                _torch.device(device) if device is not None else None
+            )
+            if self._explicit_device is not None:
+                self._local_device = self._explicit_device
+            else:
+                from ..transport.accel_plane import AccelPlane
+
+                self._local_device = AccelPlane.current_device(init_if_needed=False)
         self._headers = dict(headers) if headers else {}
 
         self._session: aiohttp.ClientSession | None = None
-        self._conn: Connection | None = None
+        self._conn: Any = None
         self._conn_id: str | None = None
         self._conn_lock: asyncio.Lock | None = None
-        self._ws_stream: WebSocketBinaryStream | None = None
+        self._ws_stream: WebSocketStream | None = None
         self._ws_lock: asyncio.Lock | None = None
         self._negotiate_lock: asyncio.Lock | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -1448,12 +1895,12 @@ class HTTPClient:
         self._sync_lock = threading.Lock()
 
     @property
-    def base_url(self) -> str:
+    def url(self) -> str:
         """Return the normalized target server URL."""
         return self._base_url
 
     @property
-    def negotiated_transport(self) -> str | None:
+    def transport(self) -> str | None:
         """Return the active transport mode (``None`` until first request in auto mode)."""
         return self._negotiated_transport
 
@@ -1461,6 +1908,22 @@ class HTTPClient:
     def connection(self) -> Connection | None:
         """Return the underlying 2-rank :class:`Connection`, if active."""
         return self._conn
+
+    def register_type(self, cls: type[Any], *, name: str | None = None) -> type[Any]:
+        """Register a custom dataclass type for zero-pickle wire serialization.
+
+        Args:
+            cls: Dataclass type to register on this client.
+            name: Optional stable wire identifier (defaults to ``module.qualname``).
+
+        Returns:
+            The registered dataclass type.
+        """
+        return self._codec.register_dataclass(cls, name=name)
+
+    def sync(self) -> SyncHTTPClient:
+        """Return a synchronous :class:`SyncHTTPClient` sharing this client."""
+        return SyncHTTPClient._from_async(self)
 
     def _ensure_locks(self) -> None:
         with contextlib.suppress(RuntimeError):
@@ -1495,6 +1958,8 @@ class HTTPClient:
         return self._session
 
     def _resolve_outbound_ip(self) -> str:
+        from ..transport.cpu_plane import SocketStreamIO
+
         parsed = urlsplit(self._base_url)
         host = parsed.hostname or ""
         if host and host not in ("127.0.0.1", "localhost", "::1"):
@@ -1512,22 +1977,33 @@ class HTTPClient:
                 sock.close()
         return SocketStreamIO.resolve_local_ip("::1" if host == "::1" else "127.0.0.1")
 
-    def _resolve_local_device(self) -> torch.device | None:
-        if self._explicit_local_device is not None:
-            return self._explicit_local_device
+    def _resolve_local_device(self) -> Any:
+        if not _has_torch():
+            return None
+        if self._explicit_device is not None:
+            return self._explicit_device
         if (
             self._sync_thread is not None
             and threading.current_thread() is self._sync_thread
         ):
             return self._local_device
+        from ..transport.accel_plane import AccelPlane
+
         cur = AccelPlane.current_device(init_if_needed=False)
         if cur is not None:
             self._local_device = cur
         return self._local_device
 
-    def _build_client_peer_spec(
-        self, *, local_device: torch.device | None = None
-    ) -> PeerSpec:
+    def _build_client_peer_spec(self, *, local_device: Any = None) -> Any:
+        (
+            _dist,
+            AcceleratorType,
+            AccelPlane,
+            SocketStreamIO,
+            _Connection,
+            _ConnectionSpec,
+            PeerSpec,
+        ) = _import_connection_runtime()
         accel_type, _ = AccelPlane.detect_host_ccl()
         if accel_type != AcceleratorType.NO_ACCEL:
             AccelPlane.apply_default_ccl_env()
@@ -1554,9 +2030,18 @@ class HTTPClient:
             device_uuid=dev_uuid,
         )
 
-    async def _open_connection(self) -> Connection:
+    async def _open_connection(self) -> Any:
         if self._closed:
             raise RuntimeError("HTTPClient has been closed.")
+        (
+            _dist,
+            _AcceleratorType,
+            _AccelPlane,
+            _SocketStreamIO,
+            ConnectionCls,
+            ConnectionSpec,
+            _PeerSpec,
+        ) = _import_connection_runtime()
         session = await self._ensure_session()
         effective_device = self._resolve_local_device()
         client_peer = await asyncio.to_thread(
@@ -1580,7 +2065,7 @@ class HTTPClient:
         connect_host = parsed.hostname or spec.master_addr
         timeout = timedelta(seconds=min(self._timeout_s, 15.0))
         hs_cancel = threading.Event()
-        conn_box: list[Connection | None] = [None]
+        conn_box: list[Any | None] = [None]
 
         class _ClientHandshakeAbort:
             def __init__(self, a: threading.Event, b: threading.Event) -> None:
@@ -1592,7 +2077,7 @@ class HTTPClient:
 
         combined_abort: Any = _ClientHandshakeAbort(self._abort_event, hs_cancel)
 
-        def _connect_client() -> Connection:
+        def _connect_client() -> Any:
             if combined_abort.is_set():
                 raise RuntimeError("HTTPClient handshake cancelled before connect.")
             probe_timeout = min(1.0, max(0.2, self._timeout_s))
@@ -1610,7 +2095,7 @@ class HTTPClient:
                 timeout=timeout,
                 wait_for_workers=False,
             )
-            created = Connection(
+            created = ConnectionCls(
                 spec,
                 rank=1,
                 store=store,
@@ -1666,21 +2151,29 @@ class HTTPClient:
         self._conn_id = conn_id
         return conn
 
-    async def _open_ws_stream(self) -> WebSocketBinaryStream:
+    async def _open_ws_stream(self) -> WebSocketStream:
         if self._closed:
             raise RuntimeError("HTTPClient has been closed.")
         session = await self._ensure_session()
         ws = await session.ws_connect(
             f"{self._base_url}{HTTPServer.WS_STREAM_PATH}",
-            max_msg_size=256 * 1024 * 1024,
+            max_msg_size=HTTPServer._DEFAULT_CLIENT_MAX_SIZE,
         )
-        stream = WebSocketBinaryStream(ws, self._codec)
+        stream = WebSocketStream(ws, self._codec)
         if self._closed:
             with contextlib.suppress(Exception):
                 await stream.close()
             raise RuntimeError("HTTPClient was closed during WebSocket connect.")
         self._ws_stream = stream
         return stream
+
+    async def _open_custom_ws(self, path: str) -> WebSocketStream:
+        session = await self._ensure_session()
+        ws = await session.ws_connect(
+            f"{self._base_url}{path}",
+            max_msg_size=HTTPServer._DEFAULT_CLIENT_MAX_SIZE,
+        )
+        return WebSocketStream(ws, self._codec)
 
     async def _probe_rlinf_transport_info(
         self, session: aiohttp.ClientSession
@@ -1756,14 +2249,15 @@ class HTTPClient:
                 raise RuntimeError("HTTPClient has been closed.")
             if self._negotiated_transport is not None:
                 return self._negotiated_transport
-            try:
-                async with self._conn_lock:
-                    await self._open_connection()
-                self._negotiated_transport = "connection"
-                return "connection"
-            except Exception:
-                if self._closed:
-                    raise
+            if _has_torch():
+                try:
+                    async with self._conn_lock:
+                        await self._open_connection()
+                    self._negotiated_transport = "connection"
+                    return "connection"
+                except Exception:
+                    if self._closed:
+                        raise
             try:
                 async with self._ws_lock:
                     await self._open_ws_stream()
@@ -1794,7 +2288,7 @@ class HTTPClient:
         return aiohttp.ClientTimeout(total=timeout_s) if timeout_s is not None else None
 
     @staticmethod
-    def _conn_rpc(conn: Connection, envelope: dict[str, Any]) -> Any:
+    def _conn_rpc(conn: Any, envelope: dict[str, Any]) -> Any:
         conn.send(envelope)
         return conn.recv()
 
@@ -1825,48 +2319,60 @@ class HTTPClient:
             with contextlib.suppress(Exception):
                 await ws.close()
 
-    async def post_frame(
+    @staticmethod
+    def _unwrap_envelope_reply(path: str, reply: Any) -> Any:
+        if isinstance(reply, dict):
+            if "__err__" in reply:
+                if "__status__" in reply:
+                    raise RPCError(int(reply["__status__"]), str(reply["__err__"]))
+                raise RuntimeError(f"Remote RPC {path!r} failed: {reply['__err__']}")
+            if "__ok__" in reply:
+                return reply["__ok__"]
+        return reply
+
+    async def _request(
         self,
+        method: str,
         path: str,
-        payload: Any,
+        data: Any = None,
         *,
+        params: dict[str, Any] | None = None,
         timeout_s: float | None = None,
     ) -> Any:
-        """Send an RPC payload over the negotiated transport and return the response."""
+        verb = method.upper()
+        str_params = (
+            {str(k): str(v) for k, v in params.items()} if params is not None else None
+        )
         mode = await self._ensure_transport()
 
-        if mode == "connection":
-            assert self._conn_lock is not None
-            async with self._conn_lock:
-                if self._closed:
-                    raise RuntimeError("HTTPClient has been closed.")
-                if self._conn is None:
-                    await self._open_connection()
-                assert self._conn is not None
-                conn = self._conn
-                envelope = {"path": path, "payload": payload}
-                try:
-                    rpc_coro = asyncio.to_thread(self._conn_rpc, conn, envelope)
-                    reply = (
-                        await asyncio.wait_for(rpc_coro, timeout=timeout_s)
-                        if timeout_s is not None
-                        else await rpc_coro
-                    )
-                except BaseException:
-                    await self._reset_broken_connection()
-                    raise
-            if isinstance(reply, dict):
-                if "__err__" in reply:
-                    if "__status__" in reply:
-                        raise RPCError(int(reply["__status__"]), str(reply["__err__"]))
-                    raise RuntimeError(
-                        f"Remote RPC {path!r} failed: {reply['__err__']}"
-                    )
-                if "__ok__" in reply:
-                    return reply["__ok__"]
-            return reply
+        if mode in ("connection", "ws-stream"):
+            envelope: dict[str, Any] = {"method": verb, "path": path}
+            if verb == "POST":
+                envelope["payload"] = data
+            if str_params is not None:
+                envelope["params"] = str_params
 
-        if mode == "ws-stream":
+            if mode == "connection":
+                assert self._conn_lock is not None
+                async with self._conn_lock:
+                    if self._closed:
+                        raise RuntimeError("HTTPClient has been closed.")
+                    if self._conn is None:
+                        await self._open_connection()
+                    assert self._conn is not None
+                    conn = self._conn
+                    try:
+                        rpc_coro = asyncio.to_thread(self._conn_rpc, conn, envelope)
+                        reply = (
+                            await asyncio.wait_for(rpc_coro, timeout=timeout_s)
+                            if timeout_s is not None
+                            else await rpc_coro
+                        )
+                    except BaseException:
+                        await self._reset_broken_connection()
+                        raise
+                return self._unwrap_envelope_reply(path, reply)
+
             assert self._ws_lock is not None
             async with self._ws_lock:
                 if self._closed:
@@ -1879,7 +2385,7 @@ class HTTPClient:
                     if timeout_s is not None:
                         deadline = time.monotonic() + timeout_s
                         await asyncio.wait_for(
-                            ws_stream.send({"path": path, "payload": payload}),
+                            ws_stream.send(envelope),
                             timeout=max(0.001, deadline - time.monotonic()),
                         )
                         reply = await asyncio.wait_for(
@@ -1887,36 +2393,29 @@ class HTTPClient:
                             timeout=max(0.001, deadline - time.monotonic()),
                         )
                     else:
-                        await ws_stream.send({"path": path, "payload": payload})
+                        await ws_stream.send(envelope)
                         reply = await ws_stream.recv()
                 except BaseException:
                     await self._reset_broken_ws_stream()
                     raise
-            if isinstance(reply, dict):
-                if "__err__" in reply:
-                    if "__status__" in reply:
-                        raise RPCError(int(reply["__status__"]), str(reply["__err__"]))
-                    raise RuntimeError(
-                        f"Remote RPC {path!r} failed: {reply['__err__']}"
-                    )
-                if "__ok__" in reply:
-                    return reply["__ok__"]
-            return reply
+            return self._unwrap_envelope_reply(path, reply)
+
+        session = await self._ensure_session()
+        url = f"{self._base_url}{path}"
 
         if mode == "http-json":
-            session = await self._ensure_session()
-            url = f"{self._base_url}{path}"
             tagged = bool(self._json_tagged)
-            json_body = HTTPServer.to_json_compatible(
-                payload, tag_bytes=tagged, tag_tensors=tagged
-            )
             headers = {HTTPServer.JSON_TAGGED_HEADER: "1"} if tagged else None
-            async with session.post(
-                url,
-                json=json_body,
-                headers=headers,
-                timeout=self._call_timeout(timeout_s),
-            ) as resp:
+            req_kwargs: dict[str, Any] = {
+                "params": str_params,
+                "headers": headers,
+                "timeout": self._call_timeout(timeout_s),
+            }
+            if verb == "POST" and data is not None:
+                req_kwargs["json"] = HTTPServer._to_json_compatible(
+                    data, tag_bytes=tagged, tag_tensors=tagged
+                )
+            async with session.request(verb, url, **req_kwargs) as resp:
                 if resp.status >= 400:
                     text = await resp.text()
                     if resp.headers.get(HTTPServer.RPC_ERROR_HEADER) == "1":
@@ -1926,28 +2425,38 @@ class HTTPClient:
                             err_msg = text
                         raise RPCError(resp.status, err_msg)
                     raise TransportError(
-                        f"HTTP JSON POST {url} failed ({resp.status}): {text}",
+                        f"HTTP JSON {verb} {url} failed ({resp.status}): {text}",
                         status=resp.status,
                         body=text,
                     )
-                return HTTPServer.from_json_compatible(await resp.json())
+                if resp.status == 204:
+                    return None
+                raw_json = await resp.json()
+                return (
+                    HTTPServer._from_json_compatible(raw_json) if tagged else raw_json
+                )
 
-        session = await self._ensure_session()
-        url = f"{self._base_url}{path}"
-        with self._codec.encode_frame(
-            payload,
-            ring=self._send_ring,
-            coalesce_threshold=self._coalesce_threshold_bytes,
-        ) as frame:
-            body = (
-                bytes(frame.chunks[0])
-                if frame.is_contiguous
-                else b"".join(bytes(c) for c in frame.chunks)
-            )
-        async with session.post(
+        # http-frame
+        headers = {"Accept": BinaryFrameCodec.CONTENT_TYPE}
+        body: bytes | None = None
+        if verb == "POST":
+            headers["Content-Type"] = BinaryFrameCodec.CONTENT_TYPE
+            with self._codec.encode_frame(
+                data,
+                ring=self._send_ring,
+                coalesce_threshold=self._coalesce_threshold_bytes,
+            ) as frame:
+                body = (
+                    bytes(frame.chunks[0])
+                    if frame.is_contiguous
+                    else b"".join(bytes(c) for c in frame.chunks)
+                )
+        async with session.request(
+            verb,
             url,
             data=body,
-            headers={"Content-Type": BinaryFrameCodec.CONTENT_TYPE},
+            params=str_params,
+            headers=headers,
             timeout=self._call_timeout(timeout_s),
         ) as resp:
             if resp.status >= 400:
@@ -1959,7 +2468,7 @@ class HTTPClient:
                         err_msg = text
                     raise RPCError(resp.status, err_msg)
                 raise TransportError(
-                    f"HTTP frame POST {url} failed ({resp.status}): {text}",
+                    f"HTTP frame {verb} {url} failed ({resp.status}): {text}",
                     status=resp.status,
                     body=text,
                 )
@@ -1967,90 +2476,50 @@ class HTTPClient:
             if ct == BinaryFrameCodec.CONTENT_TYPE:
                 raw = await resp.read()
                 return self._codec.decode(bytearray(raw))
+            if resp.status == 204:
+                return None
             return await resp.json()
 
-    async def post_json(
-        self,
-        path: str,
-        payload: dict[str, Any],
-        *,
-        params: dict[str, Any] | None = None,
-        timeout_s: float | None = None,
-    ) -> Any:
-        """Send a standard JSON HTTP POST request."""
-        session = await self._ensure_session()
-        url = f"{self._base_url}{path}"
-        async with session.post(
-            url,
-            json=payload,
-            params=params,
-            timeout=self._call_timeout(timeout_s),
-        ) as resp:
-            if resp.status >= 400:
-                text = await resp.text()
-                raise TransportError(
-                    f"HTTP JSON POST {url} failed ({resp.status}): {text}",
-                    status=resp.status,
-                    body=text,
-                )
-            return await resp.json()
-
-    async def get_json(
+    async def get(
         self,
         path: str,
         *,
         params: dict[str, Any] | None = None,
         timeout_s: float | None = None,
     ) -> Any:
-        """Send a standard JSON HTTP GET request."""
-        session = await self._ensure_session()
-        url = f"{self._base_url}{path}"
-        async with session.get(
-            url,
-            params=params,
-            timeout=self._call_timeout(timeout_s),
-        ) as resp:
-            if resp.status >= 400:
-                text = await resp.text()
-                raise TransportError(
-                    f"HTTP JSON GET {url} failed ({resp.status}): {text}",
-                    status=resp.status,
-                    body=text,
-                )
-            return await resp.json()
+        """Send a ``GET`` request over the negotiated transport."""
+        return await self._request("GET", path, params=params, timeout_s=timeout_s)
 
-    async def delete_json(
+    async def post(
         self,
         path: str,
+        data: Any = None,
         *,
         params: dict[str, Any] | None = None,
         timeout_s: float | None = None,
     ) -> Any:
-        """Send a standard JSON HTTP DELETE request."""
-        session = await self._ensure_session()
-        url = f"{self._base_url}{path}"
-        async with session.delete(
-            url,
-            params=params,
-            timeout=self._call_timeout(timeout_s),
-        ) as resp:
-            if resp.status >= 400:
-                text = await resp.text()
-                raise TransportError(
-                    f"HTTP JSON DELETE {url} failed ({resp.status}): {text}",
-                    status=resp.status,
-                    body=text,
-                )
-            return await resp.json()
-
-    async def open_ws_stream(self, path: str) -> WebSocketBinaryStream:
-        """Open a dedicated WebSocket binary stream at ``path``."""
-        session = await self._ensure_session()
-        ws = await session.ws_connect(
-            f"{self._base_url}{path}",
-            max_msg_size=256 * 1024 * 1024,
+        """Send a ``POST`` request with arbitrary Python/NumPy/Tensor ``data``."""
+        return await self._request(
+            "POST", path, data, params=params, timeout_s=timeout_s
         )
-        return WebSocketBinaryStream(ws, self._codec)
+
+    async def delete(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
+    ) -> Any:
+        """Send a ``DELETE`` request over the negotiated transport."""
+        return await self._request("DELETE", path, params=params, timeout_s=timeout_s)
+
+    def websocket(self, path: str) -> _WebSocketConnectContext:
+        """Open a bidirectional WebSocket binary stream at ``path``.
+
+        Use as ``async with client.websocket("/stream") as ws:`` or
+        ``ws = await client.websocket("/stream")``.
+        """
+        return _WebSocketConnectContext(self, path)
 
     def _finalize_client_close_trace(self) -> None:
         with self._trace_lock:
@@ -2127,15 +2596,13 @@ class HTTPClient:
 
     async def _close_impl(self) -> None:
         """Perform deduplicated asynchronous teardown of all client resources."""
-        pending_conn: Connection | None = None
+        pending_conn: Any = None
         pending_session: aiohttp.ClientSession | None = None
         try:
             self._ensure_locks()
             assert self._negotiate_lock is not None
             assert self._conn_lock is not None
             assert self._ws_lock is not None
-            # Abort any in-flight blocking RPC before awaiting _conn_lock / _ws_lock
-            # so close() does not stall for timeout_s behind a blocked recv().
             inflight_conn = self._conn
             if inflight_conn is not None and self._conn_lock.locked():
                 with contextlib.suppress(Exception):
@@ -2144,9 +2611,6 @@ class HTTPClient:
             if inflight_ws is not None and self._ws_lock.locked():
                 with contextlib.suppress(Exception):
                     await inflight_ws.close()
-            # Acquire locks in deterministic order (_negotiate_lock -> _conn_lock -> _ws_lock)
-            # so in-flight handshakes or RPCs finish cleanly and never leak resources
-            # after close() returns.
             async with self._negotiate_lock:
                 async with self._conn_lock:
                     conn = self._conn
@@ -2215,7 +2679,7 @@ class HTTPClient:
         await self.close()
 
     # ------------------------------------------------------------------
-    # Synchronous facade backed by a lazily started background event loop
+    # Internal synchronous event-loop support backing SyncHTTPClient
     # ------------------------------------------------------------------
 
     def _ensure_sync_loop_locked(self) -> asyncio.AbstractEventLoop:
@@ -2255,7 +2719,9 @@ class HTTPClient:
         return self._sync_loop
 
     def _run_sync(self, coro: Awaitable[Any]) -> Any:
-        if self._explicit_local_device is None:
+        if _has_torch() and self._explicit_device is None:
+            from ..transport.accel_plane import AccelPlane
+
             cur = AccelPlane.current_device(init_if_needed=False)
             if cur is not None:
                 self._local_device = cur
@@ -2268,22 +2734,6 @@ class HTTPClient:
                 coro.close()
             raise
         return fut.result()
-
-    def post_frame_sync(self, path: str, payload: Any) -> Any:
-        """Synchronous wrapper for :meth:`post_frame`."""
-        return self._run_sync(self.post_frame(path, payload))
-
-    def post_json_sync(self, path: str, payload: dict[str, Any]) -> Any:
-        """Synchronous wrapper for :meth:`post_json`."""
-        return self._run_sync(self.post_json(path, payload))
-
-    def get_json_sync(self, path: str) -> Any:
-        """Synchronous wrapper for :meth:`get_json`."""
-        return self._run_sync(self.get_json(path))
-
-    def delete_json_sync(self, path: str) -> Any:
-        """Synchronous wrapper for :meth:`delete_json`."""
-        return self._run_sync(self.delete_json(path))
 
     def _teardown_sync_fallback(self) -> None:
         """Close non-loop handles and emit close trace when async close cannot run."""
@@ -2301,7 +2751,7 @@ class HTTPClient:
         self._loop = None
         self._finalize_client_close_trace()
 
-    def close_sync(self) -> None:
+    def _close_sync(self) -> None:
         """Synchronously close the client and stop any background event loop."""
         self._closed = True
         self._abort_event.set()
@@ -2331,8 +2781,6 @@ class HTTPClient:
             self._teardown_sync_fallback()
             return
 
-        # No background sync loop was started; close on the owning loop if alive,
-        # or tear down thread/socket resources directly if the owning loop stopped.
         try:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -2386,14 +2834,4 @@ class HTTPClient:
                 return
             except Exception:
                 pass
-        # Owning loop is closed or unreachable: close non-loop handles cleanly.
         self._teardown_sync_fallback()
-
-    def __enter__(self) -> HTTPClient:
-        """Return self on sync context entry."""
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        """Close the client on sync context exit."""
-        del exc_type, exc, tb
-        self.close_sync()

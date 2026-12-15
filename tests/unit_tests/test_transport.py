@@ -37,10 +37,11 @@ from rlinf.scheduler import (
     HTTPServer,
     NodePlacementStrategy,
     PeerSpec,
+    RPCError,
     SHMBufferPool,
     StagingRingBuffer,
-    TransportError,
-    WebSocketBinaryStream,
+    SyncHTTPClient,
+    WebSocketStream,
     Worker,
 )
 
@@ -397,101 +398,130 @@ def test_connection_manager_epoch_and_endpoint_registry():
 
 def test_http_server_client_all_transports_proxy_bypass_and_external_json(monkeypatch):
     """Test HTTPServer + HTTPClient across connection, ws-stream, http-frame, http-json, and external JSON server."""
+    import aiohttp
+
     monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
 
     async def _run():
-        codec = BinaryFrameCodec(compression="lz4", min_compress_bytes=64)
-        server = HTTPServer(host="127.0.0.1", port=0, codec=codec)
+        server = HTTPServer(host="127.0.0.1", port=0, compression="lz4")
 
-        async def _health(request: web.Request):
-            return {"status": "ok", "tag": request.query.get("tag", "")}
+        @server.get("/health")
+        def _health(params):
+            return {"status": "ok", "tag": params.get("tag", "")}
 
-        async def _echo_json(request: web.Request):
-            data = await request.json()
+        @server.post("/echo")
+        async def _echo(data):
             if data.get("fail"):
-                return web.Response(status=422, text="bad payload")
+                raise RPCError(422, "bad payload")
             return {"echo": data}
 
-        async def _step_frame(payload):
+        @server.delete("/item")
+        def _delete_item(params):
+            return {"deleted": params.get("id", "")}
+
+        @server.post("/step")
+        async def _step(payload, params):
             x = torch.as_tensor(payload["action"], dtype=torch.float32) * 2.0
             return {
                 "obs": x.to(torch.bfloat16),
                 "big": torch.full((64, 64, 3), 9, dtype=torch.uint8),
                 "reward": float(x.sum().item()),
                 "step": payload["step"] + 1,
+                "env": params.get("env", ""),
             }
 
-        async def _ws_echo(ws: WebSocketBinaryStream):
+        @server.websocket("/ws")
+        async def _ws_echo(ws: WebSocketStream):
             for _ in range(2):
                 msg = await ws.recv()
                 await ws.send({"seq": msg["seq"], "img": msg["img"] + 1})
 
-        server.add_json_route("GET", "/health", _health)
-        server.add_json_route("POST", "/echo", _echo_json)
-        server.add_frame_route("/step", _step_frame)
-        server.add_ws_frame_route("/ws", _ws_echo)
-
         async with server:
             # 1. Auto-negotiated 2-rank Connection (CPU plane UDS+SHM / inline).
-            async with HTTPClient(server.url, codec=codec, transport="auto") as client:
-                health = await client.get_json("/health", params={"tag": "p1"})
+            async with HTTPClient(
+                server.url, compression="lz4", transport="auto"
+            ) as client:
+                health = await client.get("/health", params={"tag": "p1"})
                 assert health == {"status": "ok", "tag": "p1"}
+                assert client.transport == "connection"
 
-                echoed = await client.post_json("/echo", {"k": "v"})
+                echoed = await client.post("/echo", {"k": "v"})
                 assert echoed == {"echo": {"k": "v"}}
 
-                with pytest.raises(TransportError) as exc_info:
-                    await client.post_json("/echo", {"fail": True})
+                deleted = await client.delete("/item", params={"id": "42"})
+                assert deleted == {"deleted": "42"}
+
+                with pytest.raises(RPCError) as exc_info:
+                    await client.post("/echo", {"fail": True})
                 assert exc_info.value.status == 422
-                assert "bad payload" in exc_info.value.body
+                assert "bad payload" in exc_info.value.message
 
                 actions = [torch.full((8, 4), float(i + 1)) for i in range(6)]
                 results = await asyncio.gather(
                     *[
-                        client.post_frame("/step", {"step": i, "action": act})
+                        client.post(
+                            "/step",
+                            {"step": i, "action": act},
+                            params={"env": f"e{i}"},
+                        )
                         for i, act in enumerate(actions)
                     ]
                 )
-                assert client.negotiated_transport == "connection"
+                assert client.transport == "connection"
                 assert client.connection is not None
                 assert client.connection.transport is not None
                 assert not client.connection.transport.accel_plane.is_initialized
                 for i, res in enumerate(results):
                     expected = (actions[i] * 2.0).to(torch.bfloat16)
                     assert res["step"] == i + 1
+                    assert res["env"] == f"e{i}"
                     assert res["obs"].dtype == torch.bfloat16
                     assert torch.equal(res["obs"], expected)
                     assert res["big"].shape == (64, 64, 3)
 
-                ws = await client.open_ws_stream("/ws")
-                try:
+                async with client.websocket("/ws") as ws:
                     for seq in range(2):
                         img = torch.full((4, 8, 8, 3), seq + 5, dtype=torch.uint8)
                         await ws.send({"seq": seq, "img": img})
                         reply = await ws.recv()
                         assert reply["seq"] == seq
                         assert torch.equal(reply["img"], img + 1)
-                finally:
-                    await ws.close()
 
-                # External standard JSON client hitting the same frame route.
-                json_reply = await client.post_json(
-                    "/step", {"step": 10, "action": torch.ones((2, 2)).tolist()}
-                )
+            # External standard JSON client (like curl) hitting the exact same routes.
+            async with aiohttp.ClientSession(trust_env=False) as ext_sess:
+                async with ext_sess.post(
+                    f"{server.url}/step",
+                    json={"step": 10, "action": torch.ones((2, 2)).tolist()},
+                    params={"env": "curl"},
+                ) as resp:
+                    assert resp.status == 200
+                    json_reply = await resp.json()
                 assert json_reply["step"] == 11
+                assert json_reply["env"] == "curl"
                 assert json_reply["obs"] == [[2.0, 2.0], [2.0, 2.0]]
                 assert json_reply["reward"] == pytest.approx(8.0)
 
-            # 2. Explicit ws-stream, http-frame, and http-json modes.
+            # 2. Explicit ws-stream, http-frame, and http-json modes (GET + POST + DELETE).
             for mode in ("ws-stream", "http-frame", "http-json"):
-                async with HTTPClient(server.url, codec=codec, transport=mode) as cli_m:
-                    res = await cli_m.post_frame(
+                async with HTTPClient(
+                    server.url, compression="lz4", transport=mode
+                ) as cli_m:
+                    assert await cli_m.get("/health", params={"tag": mode}) == {
+                        "status": "ok",
+                        "tag": mode,
+                    }
+                    assert await cli_m.delete("/item", params={"id": mode}) == {
+                        "deleted": mode
+                    }
+                    res = await cli_m.post(
                         "/step",
                         {"step": 3, "action": torch.ones((2, 2), dtype=torch.float32)},
+                        params={"env": mode},
                     )
-                    assert cli_m.negotiated_transport == mode
+                    assert cli_m.transport == mode
                     assert res["step"] == 4
+                    assert res["env"] == mode
                     assert torch.equal(
                         res["obs"], torch.full((2, 2), 2.0, dtype=torch.bfloat16)
                     )
@@ -514,11 +544,11 @@ def test_http_server_client_all_transports_proxy_bypass_and_external_json(monkey
             site = web.TCPSite(runner, "127.0.0.1", 0)
             await site.start()
             port = int(site._server.sockets[0].getsockname()[1])
-            async with HTTPClient(f"http://127.0.0.1:{port}", codec=codec) as cli:
-                res = await cli.post_frame(
+            async with HTTPClient(f"http://127.0.0.1:{port}", compression="lz4") as cli:
+                res = await cli.post(
                     "/op", {"x": torch.tensor([1.0, 2.0, 3.0]), "tag": "ext"}
                 )
-                assert cli.negotiated_transport == "http-json"
+                assert cli.transport == "http-json"
                 assert ext_posts["count"] == 1
                 assert res == {"echo": "ext", "sum": 6.0}
         finally:
@@ -537,9 +567,9 @@ def test_http_server_recovers_after_abrupt_client_crash(tmp_path):
                 "from rlinf.scheduler import HTTPServer",
                 "async def main():",
                 "    srv = HTTPServer(host='127.0.0.1', port=0)",
+                "    @srv.post('/echo')",
                 "    async def _echo(payload):",
                 "        return {'v': payload['v'] + 1, 'big': torch.ones((256, 256))}",
-                "    srv.add_frame_route('/echo', _echo)",
                 "    stop = asyncio.Event()",
                 "    loop = asyncio.get_running_loop()",
                 "    for s in (signal.SIGTERM, signal.SIGINT):",
@@ -560,7 +590,7 @@ def test_http_server_recovers_after_abrupt_client_crash(tmp_path):
                 "from rlinf.scheduler import HTTPClient",
                 "async def main():",
                 "    cli = HTTPClient(sys.argv[1], transport='connection')",
-                "    rep = await cli.post_frame('/echo', {'v': torch.ones(1024)})",
+                "    rep = await cli.post('/echo', {'v': torch.ones(1024)})",
                 "    assert float(rep['v'][0]) == 2.0",
                 "    os._exit(0)",
                 "asyncio.run(main())",
@@ -588,9 +618,9 @@ def test_http_server_recovers_after_abrupt_client_crash(tmp_path):
         assert res.returncode == 0, res.stderr
 
         # Subsequent healthy client connects cleanly to the same resident server.
-        with HTTPClient(url, transport="auto") as healthy:
-            rep = healthy.post_frame_sync("/echo", {"v": torch.full((16,), 5.0)})
-            assert healthy.negotiated_transport == "connection"
+        with SyncHTTPClient(url, transport="auto") as healthy:
+            rep = healthy.post("/echo", {"v": torch.full((16,), 5.0)})
+            assert healthy.transport == "connection"
             assert float(rep["v"][0]) == 6.0
     finally:
         srv_proc.terminate()
@@ -895,7 +925,7 @@ def test_http_connection_auto_gpu_ipc_ccl_and_mixed_payloads(tmp_path):
                 "async def main():",
                 "    dev = torch.device('cuda:0')",
                 "    torch.cuda.set_device(dev)",
-                "    srv = HTTPServer(host='127.0.0.1', port=0, local_device=dev)",
+                "    srv = HTTPServer(host='127.0.0.1', port=0, device=dev)",
                 "    async def _mixed(payload):",
                 "        assert payload['obs']['rgb'].is_cuda",
                 "        assert not payload['obs']['state'].is_cuda",
@@ -911,9 +941,9 @@ def test_http_connection_auto_gpu_ipc_ccl_and_mixed_payloads(tmp_path):
                 "        return {'step': step, 'obs': torch.full((256, 256), float(step), device=dev)}",
                 "    async def _cpu_echo(payload):",
                 "        return {'v': payload['v'] + 1}",
-                "    srv.add_frame_route('/mixed', _mixed)",
-                "    srv.add_frame_route('/gpu_obs', _gpu_obs)",
-                "    srv.add_frame_route('/cpu_echo', _cpu_echo)",
+                "    srv.post('/mixed', _mixed)",
+                "    srv.post('/gpu_obs', _gpu_obs)",
+                "    srv.post('/cpu_echo', _cpu_echo)",
                 "    stop = asyncio.Event()",
                 "    loop = asyncio.get_running_loop()",
                 "    for sig in (signal.SIGTERM, signal.SIGINT):",
@@ -939,23 +969,23 @@ def test_http_connection_auto_gpu_ipc_ccl_and_mixed_payloads(tmp_path):
                 "    dev = torch.device('cuda:0')",
                 "    torch.cuda.set_device(dev)",
                 "    # 1. Pure CPU client never initializes AccelPlane CCL.",
-                "    async with HTTPClient(url, transport='auto', local_device='cpu') as cpu_cli:",
-                "        r_cpu = await cpu_cli.post_frame('/cpu_echo', {'v': torch.ones(1024)})",
-                "        assert cpu_cli.negotiated_transport == 'connection'",
+                "    async with HTTPClient(url, transport='auto', device='cpu') as cpu_cli:",
+                "        r_cpu = await cpu_cli.post('/cpu_echo', {'v': torch.ones(1024)})",
+                "        assert cpu_cli.transport == 'connection'",
                 "        assert not r_cpu['v'].is_cuda",
                 "        assert not cpu_cli.connection.transport.accel_plane.is_initialized",
                 "    # 2. Mixed nested CPU + GPU payload stays on native planes.",
-                "    async with HTTPClient(url, transport='auto', local_device=dev) as cli:",
+                "    async with HTTPClient(url, transport='auto', device=dev) as cli:",
                 "        rgb = torch.arange(131072, dtype=torch.float32, device=dev)",
                 "        state = torch.arange(1024, dtype=torch.float32)",
-                "        rep = await cli.post_frame('/mixed', {'tag': 7, 'obs': {'rgb': rgb, 'state': state}})",
+                "        rep = await cli.post('/mixed', {'tag': 7, 'obs': {'rgb': rgb, 'state': state}})",
                 "        assert rep['tag'] == 7",
                 "        assert rep['obs']['rgb'].is_cuda and torch.equal(rep['obs']['rgb'], rgb + 1.0)",
                 "        assert not rep['obs']['state'].is_cuda and torch.equal(rep['obs']['state'], state * 2.0)",
                 "        assert cli.connection.transport.accel_plane.is_initialized == expect_ccl",
                 "    # 3. CPU request -> GPU response delivers directly on call #1 (no lazy retry).",
-                "    async with HTTPClient(url, transport='auto', local_device=dev) as obs_cli:",
-                "        r1 = await obs_cli.post_frame('/gpu_obs', {'step': 1})",
+                "    async with HTTPClient(url, transport='auto', device=dev) as obs_cli:",
+                "        r1 = await obs_cli.post('/gpu_obs', {'step': 1})",
                 "        assert r1['step'] == 1 and r1['obs'].is_cuda and float(r1['obs'][0, 0]) == 1.0",
                 "        assert obs_cli.connection.transport.accel_plane.is_initialized == expect_ccl",
                 "    print(json.dumps({'ok': True}), flush=True)",
@@ -1028,9 +1058,9 @@ import asyncio, torch
 from rlinf.scheduler import HTTPClient
 
 async def main():
-    async with HTTPClient({asym_url!r}, transport="auto", local_device="cpu", timeout_s=15.0) as cli:
-        rep = await cli.post_frame("/gpu_obs", {{"step": 5}})
-        assert cli.negotiated_transport == "connection"
+    async with HTTPClient({asym_url!r}, transport="auto", device="cpu", timeout_s=15.0) as cli:
+        rep = await cli.post("/gpu_obs", {{"step": 5}})
+        assert cli.transport == "connection"
         assert rep["step"] == 5
         assert rep["obs"].device.type == "cpu"
         assert rep["obs"].shape == (256, 256)
@@ -1071,7 +1101,7 @@ class _HTTPServiceWorker(Worker):
                 "tensor": payload["tensor"] * 2.0,
             }
 
-        srv.add_frame_route("/double", _double)
+        srv.post("/double", _double)
         return await srv.start()
 
     async def stop_service(self) -> None:
@@ -1084,11 +1114,11 @@ class _HTTPClientWorker(Worker):
     async def call_service(self, svc_name: str) -> tuple[str | None, int, float]:
         cli = self.connect_http_server(svc_name)
         try:
-            rep = await cli.post_frame(
+            rep = await cli.post(
                 "/double", {"step": 4, "tensor": torch.full((64, 64), 3.0)}
             )
             return (
-                cli.negotiated_transport,
+                cli.transport,
                 int(rep["step"]),
                 float(rep["tensor"][0, 0]),
             )
@@ -1211,11 +1241,11 @@ def test_http_json_restores_tensor_ndarray_and_tuple_types():
             infos = [{"arr": np.array(7, dtype=np.uint16)}]
             return (obs, rewards, terms, truncs, infos)
 
-        srv.add_frame_route("/chunk_step", _chunk_step)
+        srv.post("/chunk_step", _chunk_step)
         url = await srv.start()
         try:
             async with HTTPClient(url, transport="http-json") as cli:
-                result = await cli.post_frame(
+                result = await cli.post(
                     "/chunk_step", {"actions": torch.ones((2, 1, 3))}
                 )
                 assert isinstance(result, tuple) and len(result) == 5
@@ -1284,10 +1314,10 @@ def test_http_client_ignores_catch_all_200_external_servers():
             for mode in ("http-json", "auto"):
                 received.clear()
                 async with HTTPClient(url, transport=mode) as cli:
-                    resp = await cli.post_frame(
+                    resp = await cli.post(
                         "/step", {"vec": torch.tensor([1.5, 2.5], dtype=torch.float32)}
                     )
-                    assert cli.negotiated_transport == "http-json"
+                    assert cli.transport == "http-json"
                     assert len(received) == 1
                     ctype, raw = received[0]
                     assert ctype == "application/json"
@@ -1419,10 +1449,10 @@ def test_http_gpu_connection_aligns_nccl_cumem_between_server_and_worker(tmp_pat
             "from rlinf.scheduler import HTTPServer",
             "async def main():",
             "    torch.cuda.set_device(0)",
-            "    srv = HTTPServer(host='127.0.0.1', port=0, local_device=torch.device('cuda:0'))",
+            "    srv = HTTPServer(host='127.0.0.1', port=0, device=torch.device('cuda:0'))",
             "    async def _echo(payload):",
             "        return {'t': payload['t'] + 1.0, 'cumem': os.environ.get('NCCL_CUMEM_ENABLE')}",
-            "    srv.add_frame_route('/echo', _echo)",
+            "    srv.post('/echo', _echo)",
             "    url = await srv.start()",
             "    print(f'READY {url}', flush=True)",
             "    stop = asyncio.Event()",
@@ -1438,9 +1468,9 @@ def test_http_gpu_connection_aligns_nccl_cumem_between_server_and_worker(tmp_pat
             "from rlinf.scheduler import HTTPClient",
             "async def main():",
             "    torch.cuda.set_device(1)",
-            "    async with HTTPClient(sys.argv[1], transport='connection', local_device=torch.device('cuda:1')) as cli:",
+            "    async with HTTPClient(sys.argv[1], transport='connection', device=torch.device('cuda:1')) as cli:",
             "        x = torch.arange(32768, dtype=torch.float32, device='cuda:1')",
-            "        reply = await cli.post_frame('/echo', {'t': x})",
+            "        reply = await cli.post('/echo', {'t': x})",
             "        assert reply['cumem'] == '0', f'Expected server NCCL_CUMEM_ENABLE=0, got {reply[\"cumem\"]}'",
             "        assert reply['t'].device == torch.device('cuda:1')",
             "        assert torch.equal(reply['t'].cpu(), x.cpu() + 1.0)",
@@ -1525,10 +1555,10 @@ def test_ordered_dict_large_state_dict_transfer():
                 "b_sum": float(b.sum()),
             }
 
-        srv.add_frame_route("/state", _check_state)
+        srv.post("/state", _check_state)
         async with srv:
             async with HTTPClient(srv.url, transport="connection") as cli:
-                reply = await cli.post_frame("/state", state_dict)
+                reply = await cli.post("/state", state_dict)
                 assert reply == {
                     "keys": ["layer0.weight", "layer1.bias"],
                     "w_shape": [64, 1024, 1024],
@@ -1551,14 +1581,12 @@ def test_http_connection_idle_does_not_exhaust_executor_or_timeout():
         loop = asyncio.get_running_loop()
         executor = ThreadPoolExecutor(max_workers=max_workers)
         loop.set_default_executor(executor)
-        srv = HTTPServer(
-            host="127.0.0.1", port=0, connection_timeout_s=server_timeout_s
-        )
+        srv = HTTPServer(host="127.0.0.1", port=0, timeout_s=server_timeout_s)
 
         async def _ping(payload: Any) -> dict[str, Any]:
             return {"echo": payload["id"]}
 
-        srv.add_frame_route("/ping", _ping)
+        srv.post("/ping", _ping)
         clients: list[HTTPClient] = []
         try:
             async with srv:
@@ -1570,15 +1598,15 @@ def test_http_connection_idle_does_not_exhaust_executor_or_timeout():
                             timeout_s=5.0,
                         )
                         clients.append(cli)
-                        res = await cli.post_frame("/ping", {"id": i})
+                        res = await cli.post("/ping", {"id": i})
                         assert res == {"echo": i}
 
                     # Exercise >= 9 RPCs on client 0 so all 8 channel sockets are already established.
                     for step in range(9):
-                        res = await clients[0].post_frame("/ping", {"id": step})
+                        res = await clients[0].post("/ping", {"id": step})
                         assert res == {"echo": step}
 
-                    # Sleep past 2x server connection_timeout_s with all 12 connections idle
+                    # Sleep past 2x server timeout_s with all 12 connections idle
                     # (covering BOTH unopened lazy channels and already-established sockets).
                     await asyncio.sleep(server_timeout_s * 2.2)
 
@@ -1589,9 +1617,9 @@ def test_http_connection_idle_does_not_exhaust_executor_or_timeout():
                     )
                     assert probe == "executor-free"
 
-                    # Idle connections must still serve RPCs after exceeding connection_timeout_s.
+                    # Idle connections must still serve RPCs after exceeding timeout_s.
                     for idx in (0, num_clients // 2, num_clients - 1):
-                        res = await clients[idx].post_frame("/ping", {"id": idx + 100})
+                        res = await clients[idx].post("/ping", {"id": idx + 100})
                         assert res == {"echo": idx + 100}
                 finally:
                     for cli in clients:
@@ -1625,10 +1653,10 @@ def test_cuda_ipc_unpack_respects_receiver_local_ordinal_and_ccl_env_hook():
             "from rlinf.scheduler import HTTPServer",
             "async def main():",
             "    torch.cuda.set_device(1)",
-            "    srv = HTTPServer(host='127.0.0.1', port=0, local_device=torch.device('cuda:1'))",
+            "    srv = HTTPServer(host='127.0.0.1', port=0, device=torch.device('cuda:1'))",
             "    async def _echo(payload):",
             "        return {'t': payload['t'] + 2.0}",
-            "    srv.add_frame_route('/echo', _echo)",
+            "    srv.post('/echo', _echo)",
             "    url = await srv.start()",
             "    print(f'READY {url}', flush=True)",
             "    stop = asyncio.Event()",
@@ -1644,9 +1672,9 @@ def test_cuda_ipc_unpack_respects_receiver_local_ordinal_and_ccl_env_hook():
             "from rlinf.scheduler import HTTPClient",
             "async def main():",
             "    torch.cuda.set_device(0)",
-            "    async with HTTPClient(sys.argv[1], transport='connection', local_device=torch.device('cuda:0')) as cli:",
+            "    async with HTTPClient(sys.argv[1], transport='connection', device=torch.device('cuda:0')) as cli:",
             "        x = torch.arange(32768, dtype=torch.float32, device='cuda:0')",
-            "        reply = await cli.post_frame('/echo', {'t': x})",
+            "        reply = await cli.post('/echo', {'t': x})",
             "        assert reply['t'].device == torch.device('cuda:0'), f'Got {reply[\"t\"].device}'",
             "        assert torch.equal(reply['t'].cpu(), x.cpu() + 2.0)",
             "        print('MISMATCHED_MASK_IPC_OK')",
@@ -1722,13 +1750,13 @@ def test_state_dict_metadata_and_rlinf_http_json_tensor_requests():
         async def _add_one(payload: Any) -> dict[str, Any]:
             return {"obs": payload["obs"] + 1.0}
 
-        srv.add_frame_route("/sd", _echo_sd)
-        srv.add_frame_route("/add", _add_one)
+        srv.post("/sd", _echo_sd)
+        srv.post("/add", _add_one)
         async with srv:
             # J-F1: Versioned state_dict round-trip over connection, ws-stream, and http-frame.
             for mode in ("connection", "ws-stream", "http-frame"):
                 async with HTTPClient(srv.url, transport=mode) as cli:
-                    restored = await cli.post_frame("/sd", orig_sd)
+                    restored = await cli.post("/sd", orig_sd)
                     assert getattr(restored, "_metadata", None) == orig_sd._metadata
                     loaded = MinMaxObserver()
                     loaded.load_state_dict(restored, strict=True)
@@ -1736,7 +1764,7 @@ def test_state_dict_metadata_and_rlinf_http_json_tensor_requests():
 
             # A-F3: Explicit transport="http-json" against an RLinf server preserves Tensor inputs.
             async with HTTPClient(srv.url, transport="http-json") as cli:
-                reply = await cli.post_frame(
+                reply = await cli.post(
                     "/add", {"obs": torch.zeros((2, 2), dtype=torch.float32)}
                 )
                 assert isinstance(reply["obs"], torch.Tensor)
@@ -1760,9 +1788,7 @@ def test_state_dict_metadata_and_rlinf_http_json_tensor_requests():
             ext_port = site._server.sockets[0].getsockname()[1]
             ext_url = f"http://127.0.0.1:{ext_port}"
             async with HTTPClient(ext_url, transport="http-json") as ext_cli:
-                res = await ext_cli.post_frame(
-                    "/sum", {"x": torch.tensor([1.0, 2.0, 3.0])}
-                )
+                res = await ext_cli.post("/sum", {"x": torch.tensor([1.0, 2.0, 3.0])})
                 assert res == {"sum": 6.0}
         finally:
             await runner.cleanup()
@@ -1959,15 +1985,15 @@ def test_2rank_concurrent_send_recv_and_broadcast_and_http_delete_fd_reuse():
             await asyncio.sleep(0.15)
             return payload
 
-        srv.add_frame_route("/echo", _echo)
-        srv.add_frame_route("/slow", _slow_ws)
+        srv.post("/echo", _echo)
+        srv.post("/slow", _slow_ws)
         try:
             async with srv:
                 # F2: open connection, complete one RPC so server parks in epoll reader,
                 # record its incoming socket FD, trigger DELETE, then reuse that FD.
                 cli = HTTPClient(srv.url, transport="connection")
                 try:
-                    reply = await cli.post_frame("/echo", {"v": 42})
+                    reply = await cli.post("/echo", {"v": 42})
                     assert reply == {"v": 42}
                     await asyncio.sleep(0.05)
                     assert len(srv._connections) == 1
@@ -2026,7 +2052,7 @@ def test_2rank_concurrent_send_recv_and_broadcast_and_http_delete_fd_reuse():
 
                 # F7: cancel ws-stream RPC while server handler is in flight; no unhandled error.
                 ws_cli = HTTPClient(srv.url, transport="ws-stream")
-                rpc_task = asyncio.create_task(ws_cli.post_frame("/slow", {"k": 1}))
+                rpc_task = asyncio.create_task(ws_cli.post("/slow", {"k": 1}))
                 await asyncio.wait_for(ws_handler_started.wait(), timeout=5.0)
                 rpc_task.cancel()
                 with pytest.raises(asyncio.CancelledError):
@@ -2072,11 +2098,11 @@ def test_cpu_only_payloads_keep_cuda_uninitialized_and_start_rollback_detaches_r
             "    srv = HTTPServer(host='127.0.0.1', port=0)",
             "    async def _echo(payload):",
             "        return payload",
-            "    srv.add_frame_route('/echo', _echo)",
+            "    srv.post('/echo', _echo)",
             "    async with srv:",
             "        cli = HTTPClient(srv.url, transport='connection')",
             "        try:",
-            "            reply = await cli.post_frame('/echo', {'t': torch.arange(4, dtype=torch.float32), 'a': np.array([1, 2], dtype=np.int16)})",
+            "            reply = await cli.post('/echo', {'t': torch.arange(4, dtype=torch.float32), 'a': np.array([1, 2], dtype=np.int16)})",
             "            assert torch.equal(reply['t'], torch.arange(4, dtype=torch.float32))",
             "            assert np.array_equal(reply['a'], np.array([1, 2], dtype=np.int16))",
             "        finally:",
@@ -2160,7 +2186,7 @@ def test_cpu_only_payloads_keep_cuda_uninitialized_and_start_rollback_detaches_r
             nonlocal watched_fd
             cli = HTTPClient(url, transport="connection")
             cli_holder.append(cli)
-            reply = await cli.post_frame("/echo", {"k": 9})
+            reply = await cli.post("/echo", {"k": 9})
             assert reply == {"k": 9}
             await asyncio.sleep(0.05)
             assert len(srv._connections) == 1
@@ -2172,12 +2198,13 @@ def test_cpu_only_payloads_keep_cuda_uninitialized_and_start_rollback_detaches_r
             assert watched_fd >= 0
             raise RuntimeError("boom during on_start")
 
-        srv = HTTPServer(host="127.0.0.1", port=0, on_start=_failing_on_start)
+        srv = HTTPServer(host="127.0.0.1", port=0)
+        srv._set_lifecycle_hooks(on_start=_failing_on_start)
 
         async def _echo(payload: Any) -> Any:
             return payload
 
-        srv.add_frame_route("/echo", _echo)
+        srv.post("/echo", _echo)
         try:
             with pytest.raises(RuntimeError, match="boom during on_start"):
                 await srv.start()
@@ -2431,14 +2458,13 @@ def test_http_concurrent_handshakes_short_timeout_and_cached_accel_model(monkeyp
             srv = HTTPServer(
                 host="127.0.0.1",
                 port=0,
-                connection_timeout_s=1.0,
-                max_pending_handshakes=16,
+                timeout_s=1.0,
             )
 
             async def _echo(payload: Any) -> Any:
                 return payload
 
-            srv.add_frame_route("/echo", _echo)
+            srv.post("/echo", _echo)
             async with srv:
                 clients = [
                     HTTPClient(srv.url, transport="connection", timeout_s=5.0)
@@ -2447,7 +2473,7 @@ def test_http_concurrent_handshakes_short_timeout_and_cached_accel_model(monkeyp
                 try:
                     replies = await asyncio.gather(
                         *(
-                            cli.post_frame("/echo", {"burst": burst, "idx": i})
+                            cli.post("/echo", {"burst": burst, "idx": i})
                             for i, cli in enumerate(clients)
                         )
                     )
@@ -2482,13 +2508,13 @@ def test_wave7_http_zero_pickle_compression_ndarray_native_and_ipv6_url(monkeypa
             server_saw.append(payload)
             return payload
 
-        srv.add_frame_route("/echo", _echo)
+        srv.post("/echo", _echo)
         async with srv:
             cli = HTTPClient(srv.url, transport="connection")
             try:
-                assert await cli.post_frame("/echo", {"ok": 1}) == {"ok": 1}
+                assert await cli.post("/echo", {"ok": 1}) == {"ok": 1}
                 with pytest.raises(TypeError, match="cannot split unsupported type"):
-                    await cli.post_frame("/echo", {"bad": _Wave7UnregisteredPayload(7)})
+                    await cli.post("/echo", {"bad": _Wave7UnregisteredPayload(7)})
                 assert len(server_saw) == 1
             finally:
                 await cli.close()
@@ -2545,22 +2571,20 @@ def test_wave7_http_zero_pickle_compression_ndarray_native_and_ipv6_url(monkeypa
         assert torch.equal(restored, big_t)
 
         async def _check_http_conn_comp(c_name: str = comp_name) -> None:
-            srv_c = HTTPServer(
-                host="127.0.0.1", port=0, codec=BinaryFrameCodec(compression=c_name)
-            )
+            srv_c = HTTPServer(host="127.0.0.1", port=0, compression=c_name)
 
             async def _echo(payload: Any) -> Any:
                 return payload
 
-            srv_c.add_frame_route("/echo", _echo)
+            srv_c.post("/echo", _echo)
             async with srv_c:
                 cli_c = HTTPClient(
                     srv_c.url,
                     transport="connection",
-                    codec=BinaryFrameCodec(compression=c_name),
+                    compression=c_name,
                 )
                 try:
-                    rep = await cli_c.post_frame("/echo", {"big": big_t})
+                    rep = await cli_c.post("/echo", {"big": big_t})
                     assert torch.equal(rep["big"], big_t)
                 finally:
                     await cli_c.close()
@@ -2606,15 +2630,15 @@ def test_wave7_multigpu_http_connection_no_duplicate_gpu_nccl_crash():
             "async def main():",
             "    if mode == 'envserver_gpu1':",
             "        torch.cuda.set_device(1)",
-            "        srv = HTTPServer(host='127.0.0.1', port=0, local_device=None)",
+            "        srv = HTTPServer(host='127.0.0.1', port=0, device=None)",
             "        async def _op(payload):",
             "            return {'t': torch.full((64, 64), 7.0, device='cuda:1')}",
             "    else:",
             "        torch.cuda.set_device(0)",
-            "        srv = HTTPServer(host='127.0.0.1', port=0, local_device='cuda:0')",
+            "        srv = HTTPServer(host='127.0.0.1', port=0, device='cuda:0')",
             "        async def _op(payload):",
             "            return {'val': float(payload['t'].sum().item()), 'dev': str(payload['t'].device)}",
-            "    srv.add_frame_route('/op', _op)",
+            "    srv.post('/op', _op)",
             "    async with srv:",
             "        print(f'URL={srv.url}', flush=True)",
             "        await asyncio.sleep(30)",
@@ -2628,19 +2652,19 @@ def test_wave7_multigpu_http_connection_no_duplicate_gpu_nccl_crash():
             "mode, url = sys.argv[1], sys.argv[2]",
             "async def main():",
             "    torch.cuda.set_device(1)",
-            "    cli = HTTPClient(url, transport='connection', local_device='cuda:1', timeout_s=15.0)",
+            "    cli = HTTPClient(url, transport='connection', device='cuda:1', timeout_s=15.0)",
             "    try:",
             "        if mode == 'envserver_gpu1':",
-            "            rep = await cli.post_frame('/op', {'k': 1})",
+            "            rep = await cli.post('/op', {'k': 1})",
             "            assert rep['t'].device == torch.device('cuda:1')",
             "            assert float(rep['t'][0, 0].item()) == 7.0",
             "        else:",
             "            # Send a cuda:0 tensor (same physical GPU as server cuda:0) AND a cuda:1 tensor (cross-GPU).",
             "            t0 = torch.ones((64, 64), device='cuda:0') * 2.0",
-            "            r0 = await cli.post_frame('/op', {'t': t0})",
+            "            r0 = await cli.post('/op', {'t': t0})",
             "            assert r0['val'] == 8192.0 and r0['dev'] == 'cuda:0'",
             "            t1 = torch.ones((64, 64), device='cuda:1') * 3.0",
-            "            r1 = await cli.post_frame('/op', {'t': t1})",
+            "            r1 = await cli.post('/op', {'t': t1})",
             "            assert r1['val'] == 12288.0 and r1['dev'] == 'cuda:0'",
             "    finally:",
             "        await cli.close()",
@@ -2697,7 +2721,7 @@ def test_wave8_loopback_binding_auth_handshake_and_split_payload_types(monkeypat
         async def _echo(payload: Any) -> Any:
             return payload
 
-        srv.add_frame_route("/echo", _echo)
+        srv.post("/echo", _echo)
         async with srv:
             cli = HTTPClient(srv.url, transport="connection", timeout_s=10.0)
             try:
@@ -2706,7 +2730,7 @@ def test_wave8_loopback_binding_auth_handshake_and_split_payload_types(monkeypat
                     "sz": torch.Size([2, 3, 4]),
                     "n": 42,
                 }
-                reply = await cli.post_frame("/echo", sample)
+                reply = await cli.post("/echo", sample)
                 assert reply["dt"] == torch.bfloat16
                 assert reply["sz"] == torch.Size([2, 3, 4])
                 assert isinstance(reply["sz"], torch.Size)
@@ -2734,9 +2758,7 @@ def test_wave8_loopback_binding_auth_handshake_and_split_payload_types(monkeypat
                     rogue.close()
 
                 # Legitimate client connection must still be alive and functional.
-                reply2 = await cli.post_frame(
-                    "/echo", {"ok": True, "dt": torch.float16}
-                )
+                reply2 = await cli.post("/echo", {"ok": True, "dt": torch.float16})
                 assert reply2 == {"ok": True, "dt": torch.float16}
             finally:
                 await cli.close()
@@ -2943,7 +2965,7 @@ def test_wave8_no_ccl_cross_stream_sync_nccl_options_and_server_device():
     finally:
         _cleanup_procs([p0, p1])
 
-    # M5: Standalone HTTPServer(local_device=None) honors torch.cuda.set_device(1) and leaves cuda:0 untouched.
+    # M5: Standalone HTTPServer(device=None) honors torch.cuda.set_device(1) and leaves cuda:0 untouched.
     m5_srv = "\n".join(
         [
             "import asyncio, torch",
@@ -2951,11 +2973,11 @@ def test_wave8_no_ccl_cross_stream_sync_nccl_options_and_server_device():
             "async def main():",
             "    torch.cuda.set_device(1)",
             "    _ = torch.empty(1, device='cuda:1')",
-            "    srv = HTTPServer(host='127.0.0.1', port=0, local_device=None)",
+            "    srv = HTTPServer(host='127.0.0.1', port=0, device=None)",
             "    async def _op(payload):",
             "        t = payload['t']",
             "        return {'dev': str(t.device), 'cuda0_mem': int(torch.cuda.memory_allocated(0)), 'sum': float(t.sum().item())}",
-            "    srv.add_frame_route('/op', _op)",
+            "    srv.post('/op', _op)",
             "    async with srv:",
             "        print(f'URL={srv.url}', flush=True)",
             "        await asyncio.sleep(30)",
@@ -2969,9 +2991,9 @@ def test_wave8_no_ccl_cross_stream_sync_nccl_options_and_server_device():
             "async def main():",
             "    torch.cuda.set_device(1)",
             "    t = torch.full((200000,), 2.0, device='cuda:1')",
-            "    cli = HTTPClient(sys.argv[1], transport='connection', local_device=None, timeout_s=15.0)",
+            "    cli = HTTPClient(sys.argv[1], transport='connection', device=None, timeout_s=15.0)",
             "    try:",
-            "        rep = await cli.post_frame('/op', {'t': t})",
+            "        rep = await cli.post('/op', {'t': t})",
             "        assert rep['dev'] == 'cuda:1', f'Wrong server recv dev: {rep}'",
             "        assert rep['cuda0_mem'] == 0, f'Unexpected cuda:0 alloc: {rep}'",
             "        assert rep['sum'] == 400000.0",
@@ -3015,26 +3037,26 @@ def test_wave9_json_tag_validation_cpu_isolation_and_coll_work_add():
 
     # C2: Empty/mismatched/negative/object JSON tensor/ndarray tags must raise ValueError.
     with pytest.raises(ValueError, match="Payload size mismatch"):
-        HTTPServer.from_json_compatible(
+        HTTPServer._from_json_compatible(
             {"__rlinf_tensor__": {"dtype": "f32", "shape": [1000], "data": ""}}
         )
     with pytest.raises(ValueError, match="Payload size mismatch"):
-        HTTPServer.from_json_compatible(
+        HTTPServer._from_json_compatible(
             {"__rlinf_ndarray__": {"dtype": "float32", "shape": [1000], "data": ""}}
         )
     with pytest.raises(ValueError, match="non-negative ints"):
-        HTTPServer.from_json_compatible(
+        HTTPServer._from_json_compatible(
             {"__rlinf_tensor__": {"dtype": "f32", "shape": [-5], "data": ""}}
         )
     with pytest.raises(ValueError, match="unsupported dtype"):
-        HTTPServer.from_json_compatible(
+        HTTPServer._from_json_compatible(
             {"__rlinf_ndarray__": {"dtype": "O", "shape": [0], "data": ""}}
         )
-    zero_t = HTTPServer.from_json_compatible(
+    zero_t = HTTPServer._from_json_compatible(
         {"__rlinf_tensor__": {"dtype": "f32", "shape": [0, 3], "data": ""}}
     )
     assert isinstance(zero_t, torch.Tensor) and zero_t.shape == (0, 3)
-    zero_np = HTTPServer.from_json_compatible(
+    zero_np = HTTPServer._from_json_compatible(
         {"__rlinf_ndarray__": {"dtype": "float32", "shape": [0, 3], "data": ""}}
     )
     assert isinstance(zero_np, np.ndarray) and zero_np.shape == (0, 3)
@@ -3045,7 +3067,7 @@ def test_wave9_json_tag_validation_cpu_isolation_and_coll_work_add():
         async def _echo(payload: Any) -> Any:
             return payload
 
-        srv.add_frame_route("/echo", _echo)
+        srv.post("/echo", _echo)
         async with srv:
             async with aiohttp.ClientSession() as session:
                 async with session.post(
@@ -3139,7 +3161,7 @@ def test_wave10_host_id_shm_mount_and_auto_transport_fast_fallback(monkeypatch):
         async def _echo(payload: Any) -> Any:
             return payload
 
-        srv.add_frame_route("/echo", _echo)
+        srv.post("/echo", _echo)
 
         # Simulate a port-forwarded server whose handshake advertises an unexposed store_port.
         orig_handshake = None
@@ -3167,10 +3189,10 @@ def test_wave10_host_id_shm_mount_and_auto_transport_fast_fallback(monkeypatch):
             cli = HTTPClient(srv.url, transport="auto", timeout_s=15.0)
             try:
                 t0 = time.monotonic()
-                out = await cli.post_frame("/echo", {"ok": 123})
+                out = await cli.post("/echo", {"ok": 123})
                 elapsed = time.monotonic() - t0
                 assert out == {"ok": 123}
-                assert cli.negotiated_transport == "ws-stream"
+                assert cli.transport == "ws-stream"
                 assert elapsed < 2.0, (
                     f"Auto-fallback to ws-stream stalled for {elapsed:.2f}s"
                 )
@@ -3246,14 +3268,14 @@ def test_wave12_shm_spawn_resource_tracker_and_nested_structured_numpy_dtype(tmp
     assert reassembled["arr"].dtype == nested_dt
     assert np.array_equal(reassembled["arr"], arr)
 
-    json_rt = HTTPServer.from_json_compatible(
-        HTTPServer.to_json_compatible({"arr": arr}, tag_tensors=True)
+    json_rt = HTTPServer._from_json_compatible(
+        HTTPServer._to_json_compatible({"arr": arr}, tag_tensors=True)
     )
     assert json_rt["arr"].dtype == nested_dt
     assert np.array_equal(json_rt["arr"], arr)
 
     with pytest.raises(ValueError, match="unsupported dtype"):
-        HTTPServer.from_json_compatible(
+        HTTPServer._from_json_compatible(
             {
                 "__rlinf_ndarray__": {
                     "dtype": [["sub", [["obj", "|O"]]]],
@@ -3262,3 +3284,271 @@ def test_wave12_shm_spawn_resource_tracker_and_nested_structured_numpy_dtype(tmp
                 }
             }
         )
+
+
+def test_http_zero_torch_and_zero_ray_standalone_and_mixed_peers(tmp_path):
+    """HTTPServer/HTTPClient/BinaryFrameCodec run without torch/ray/numpy and interoperate with PyTorch peers."""
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{repo_root}:{env.get('PYTHONPATH', '')}".rstrip(":")
+
+    blocker_preamble = [
+        "import sys",
+        "class _BlockDeps:",
+        "    def __init__(self, blocked):",
+        "        self._blocked = blocked",
+        "    def find_spec(self, fullname, path, target=None):",
+        "        top = fullname.split('.', 1)[0]",
+        "        if top in self._blocked:",
+        "            raise ImportError(f'{fullname} intentionally blocked')",
+        "        return None",
+    ]
+
+    # Part A1: Full HTTPServer + HTTPClient + SyncHTTPClient + WebSocket + NumPy + dataclass with NO torch & NO ray.
+    no_torch_script = tmp_path / "no_torch_http.py"
+    no_torch_script.write_text(
+        "\n".join(
+            [
+                *blocker_preamble,
+                "sys.meta_path.insert(0, _BlockDeps({'torch', 'ray'}))",
+                "import asyncio, dataclasses, numpy as np",
+                "from rlinf.scheduler import (",
+                "    BinaryFrameCodec, HTTPClient, HTTPServer, RPCError,",
+                "    StagingRingBuffer, SyncHTTPClient, TransportError, WebSocketStream,",
+                ")",
+                "assert 'torch' not in sys.modules and 'ray' not in sys.modules",
+                "@dataclasses.dataclass",
+                "class StepOut:",
+                "    step: int",
+                "    obs: np.ndarray",
+                "async def main():",
+                "    ring = StagingRingBuffer(1024)",
+                "    with ring.try_acquire(16) as lease:",
+                "        assert lease is not None and lease.tensor is None and len(lease.view) == 16",
+                "    try:",
+                "        HTTPServer(device='cuda:0')",
+                "        raise AssertionError('Expected ImportError for device without torch')",
+                "    except ImportError:",
+                "        pass",
+                "    try:",
+                "        HTTPClient('http://127.0.0.1:1', transport='connection')",
+                "        raise AssertionError('Expected ImportError for connection without torch')",
+                "    except ImportError:",
+                "        pass",
+                "    server = HTTPServer()",
+                "    server.register_type(StepOut)",
+                "    @server.get('/health')",
+                "    def health():",
+                "        return {'ok': True}",
+                "    @server.get('/items')",
+                "    def items(params):",
+                "        return {'q': params.get('q', '')}",
+                "    @server.post('/step')",
+                "    def step(data, params):",
+                "        if data.get('fail'):",
+                "            raise RPCError(422, 'invalid step')",
+                "        scale = int(params.get('scale', '1'))",
+                "        return StepOut(step=data['step'] + 1, obs=data['arr'] * scale)",
+                "    @server.post('/default_arg')",
+                "    def default_arg(data, scale=3):",
+                "        return {'v': data['v'] * scale}",
+                "    @server.delete('/session')",
+                "    async def drop_session(params):",
+                "        return {'dropped': params.get('id')}",
+                "    @server.websocket('/stream')",
+                "    async def ws_echo(ws: WebSocketStream):",
+                "        msg = await ws.recv()",
+                "        await ws.send({'arr': msg['arr'] + 10})",
+                "    async with server:",
+                "        assert 'connection' not in server.transport_capabilities()['protocols']",
+                "        async with HTTPClient(server.url) as client:",
+                "            client.register_type(StepOut)",
+                "            assert await client.get('/health') == {'ok': True}",
+                "            assert client.transport == 'ws-stream'",
+                "            assert await client.get('/items', params={'q': 'hi'}) == {'q': 'hi'}",
+                "            assert await client.delete('/session', params={'id': 's1'}) == {'dropped': 's1'}",
+                "            assert await client.post('/default_arg', {'v': 4}) == {'v': 12}",
+                "            arr = np.arange(12, dtype=np.float32).reshape(3, 4)",
+                "            out = await client.post('/step', {'step': 5, 'arr': arr}, params={'scale': '2'})",
+                "            assert isinstance(out, StepOut) and out.step == 6",
+                "            assert np.array_equal(out.obs, arr * 2)",
+                "            try:",
+                "                await client.post('/step', {'fail': True})",
+                "                raise AssertionError('Expected RPCError')",
+                "            except RPCError as exc:",
+                "                assert exc.status == 422 and 'invalid step' in exc.message",
+                "            async with client.websocket('/stream') as ws:",
+                "                await ws.send({'arr': arr})",
+                "                ws_rep = await ws.recv()",
+                "                assert np.array_equal(ws_rep['arr'], arr + 10)",
+                "        for mode in ('http-frame', 'http-json'):",
+                "            async with HTTPClient(server.url, transport=mode) as cli_m:",
+                "                cli_m.register_type(StepOut)",
+                "                assert await cli_m.get('/items', params={'q': mode}) == {'q': mode}",
+                "                rep = await cli_m.post('/default_arg', {'v': 5})",
+                "                assert rep == {'v': 15} and cli_m.transport == mode",
+                "        def _sync_calls():",
+                "            with SyncHTTPClient(server.url) as scli:",
+                "                assert scli.get('/health') == {'ok': True}",
+                "                assert scli.transport == 'ws-stream'",
+                "                assert scli.post('/default_arg', {'v': 7}) == {'v': 21}",
+                "                assert scli.delete('/session', params={'id': 's2'}) == {'dropped': 's2'}",
+                "        await asyncio.to_thread(_sync_calls)",
+                "    assert 'torch' not in sys.modules and 'ray' not in sys.modules",
+                "    print('ZERO_TORCH_RAY_OK')",
+                "asyncio.run(main())",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    res_a1 = subprocess.run(
+        [sys.executable, str(no_torch_script)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res_a1.returncode == 0, f"stdout={res_a1.stdout}\nstderr={res_a1.stderr}"
+    assert "ZERO_TORCH_RAY_OK" in res_a1.stdout
+
+    # Part A2: Pure Python with NO torch, NO ray, AND NO numpy.
+    pure_py_script = tmp_path / "pure_python_http.py"
+    pure_py_script.write_text(
+        "\n".join(
+            [
+                *blocker_preamble,
+                "sys.meta_path.insert(0, _BlockDeps({'torch', 'ray', 'numpy'}))",
+                "import asyncio",
+                "from rlinf.scheduler import HTTPClient, HTTPServer",
+                "async def main():",
+                "    srv = HTTPServer()",
+                "    srv.post('/echo', lambda d: {'got': d, 'raw': b'abc'})",
+                "    async with srv:",
+                "        async with HTTPClient(srv.url) as cli:",
+                "            rep = await cli.post('/echo', {'n': 123, 't': (1, 'a')})",
+                "            assert cli.transport == 'ws-stream'",
+                "            assert rep == {'got': {'n': 123, 't': (1, 'a')}, 'raw': b'abc'}",
+                "    for dep in ('torch', 'ray', 'numpy'):",
+                "        assert dep not in sys.modules, f'Unexpectedly imported {dep}'",
+                "    print('PURE_PYTHON_OK')",
+                "asyncio.run(main())",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    res_a2 = subprocess.run(
+        [sys.executable, str(pure_py_script)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res_a2.returncode == 0, f"stdout={res_a2.stdout}\nstderr={res_a2.stderr}"
+    assert "PURE_PYTHON_OK" in res_a2.stdout
+
+    # Part B1: Torch-less HTTPServer subprocess <-> PyTorch HTTPClient(transport="auto").
+    no_torch_srv = tmp_path / "no_torch_srv.py"
+    no_torch_srv.write_text(
+        "\n".join(
+            [
+                *blocker_preamble,
+                "sys.meta_path.insert(0, _BlockDeps({'torch', 'ray'}))",
+                "import asyncio, json, signal, numpy as np",
+                "from rlinf.scheduler import HTTPServer",
+                "async def main():",
+                "    srv = HTTPServer()",
+                "    @srv.post('/scale')",
+                "    def scale(data):",
+                "        return {'arr': data['arr'] * 3.0, 'tag': data['tag']}",
+                "    stop = asyncio.Event()",
+                "    loop = asyncio.get_running_loop()",
+                "    for s in (signal.SIGTERM, signal.SIGINT):",
+                "        loop.add_signal_handler(s, stop.set)",
+                "    async with srv:",
+                "        print(json.dumps({'url': srv.url}), flush=True)",
+                "        await stop.wait()",
+                "asyncio.run(main())",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    srv_proc = subprocess.Popen(
+        [sys.executable, str(no_torch_srv)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert srv_proc.stdout is not None
+        ready = srv_proc.stdout.readline()
+        assert ready, (
+            f"Torch-less server failed: {srv_proc.stderr.read() if srv_proc.stderr else ''}"
+        )
+        no_torch_url = json.loads(ready)["url"]
+
+        async def _call_no_torch_server() -> None:
+            async with HTTPClient(no_torch_url, transport="auto") as cli:
+                arr = np.arange(8, dtype=np.float32)
+                rep = await cli.post("/scale", {"arr": arr, "tag": "mixed-1"})
+                assert cli.transport == "ws-stream"
+                assert rep["tag"] == "mixed-1"
+                assert np.array_equal(rep["arr"], arr * 3.0)
+
+                # Sending a torch.Tensor to a torch-less server returns RPCError(400)
+                # cleanly without tearing down the WebSocket stream.
+                with pytest.raises(RPCError) as exc_info:
+                    await cli.post("/scale", {"arr": torch.ones(4), "tag": "bad"})
+                assert exc_info.value.status == 400
+                assert "PyTorch" in exc_info.value.message
+
+                rep2 = await cli.post("/scale", {"arr": arr, "tag": "recovered"})
+                assert rep2["tag"] == "recovered"
+                assert np.array_equal(rep2["arr"], arr * 3.0)
+
+        asyncio.run(_call_no_torch_server())
+    finally:
+        srv_proc.terminate()
+        _cleanup_procs([srv_proc])
+
+    # Part B2: PyTorch HTTPServer in parent <-> Torch-less HTTPClient(transport="auto") subprocess.
+    no_torch_cli = tmp_path / "no_torch_cli.py"
+    no_torch_cli.write_text(
+        "\n".join(
+            [
+                *blocker_preamble,
+                "sys.meta_path.insert(0, _BlockDeps({'torch', 'ray'}))",
+                "import asyncio, sys, numpy as np",
+                "from rlinf.scheduler import HTTPClient",
+                "async def main():",
+                "    async with HTTPClient(sys.argv[1], transport='auto') as cli:",
+                "        arr = np.arange(6, dtype=np.int32)",
+                "        rep = await cli.post('/echo_np', {'arr': arr})",
+                "        assert cli.transport == 'ws-stream'",
+                "        assert np.array_equal(rep['arr'], arr + 5)",
+                "    assert 'torch' not in sys.modules and 'ray' not in sys.modules",
+                "    print('MIXED_CLIENT_OK')",
+                "asyncio.run(main())",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    async def _serve_for_no_torch_client() -> None:
+        srv = HTTPServer()
+        srv.post("/echo_np", lambda d: {"arr": d["arr"] + 5})
+        async with srv:
+            cli_res = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, str(no_torch_cli), srv.url],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert cli_res.returncode == 0, (
+                f"stdout={cli_res.stdout}\nstderr={cli_res.stderr}"
+            )
+            assert "MIXED_CLIENT_OK" in cli_res.stdout
+
+    asyncio.run(_serve_for_no_torch_client())

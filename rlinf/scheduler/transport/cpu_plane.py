@@ -12,16 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Zero-Gloo CPU data plane for scheduler transports.
+"""CPU data plane for point-to-point tensor transfers, binary frames, and broadcast.
 
-Implements point-to-point tensor transfers, variable-length binary frame exchange,
-and N-rank binomial-tree broadcast over persistent sockets:
-
-* Same-host peers sharing IPC/net namespaces use Unix Domain Sockets with
-  automatic zero-copy POSIX :class:`SHMBufferPool` offload above
-  ``shm_threshold_bytes`` and inline framing for small messages.
-* Cross-host peers use tuned ``TCP_NODELAY`` sockets with blocking C-level
-  ``sendmsg`` gather-writes and ``recv_into`` reads.
+Same-host peers sharing IPC and network namespaces communicate over Unix
+domain sockets with POSIX shared-memory offload for large tensors; cross-host
+peers use persistent ``TCP_NODELAY`` streams.
 """
 
 from __future__ import annotations
