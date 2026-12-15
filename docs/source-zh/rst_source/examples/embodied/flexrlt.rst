@@ -281,7 +281,7 @@ EXPO-FT：ManiSkill 末端预插入（1 mm）
 
 本次 EXPO 微调（EXPO-FT）使用 ``maniskill_prefix_expo_openpi_pi05_eef_preinsert_async`` 配置，在两张 RTX 6000D 上训练 actor 和 critic。SFT policy 的权重保持冻结。
 
-.. figure:: https://raw.githubusercontent.com/lancel-nv/RLinf/2c14949a6d7390811c733de63f9524edfb4053f6/pic/expo_preinsert_eval_first_100k_five_seeds.png
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/expo_preinsert_eval_first_100k_five_seeds.png
    :alt: 冻结的 SFT policy 及 EXPO 每 2 万次 critic 更新后的评测成功率
    :width: 100%
 

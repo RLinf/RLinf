@@ -281,7 +281,7 @@ EXPO-FT: ManiSkill EEF Pre-Insertion (1 mm)
 
 For EXPO fine-tuning (EXPO-FT), we trained the actor and critic on two RTX 6000D GPUs with ``maniskill_prefix_expo_openpi_pi05_eef_preinsert_async``. The SFT policy stayed frozen.
 
-.. figure:: https://raw.githubusercontent.com/lancel-nv/RLinf/2c14949a6d7390811c733de63f9524edfb4053f6/pic/expo_preinsert_eval_first_100k_five_seeds.png
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/expo_preinsert_eval_first_100k_five_seeds.png
    :alt: Evaluation success rates for the frozen SFT policy and EXPO checkpoints every 20,000 critic updates
    :width: 100%
 
