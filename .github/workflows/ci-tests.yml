@@ -7,6 +7,12 @@ on:
       - main
     types: [synchronize, labeled]
   workflow_dispatch:
+    inputs:
+      run_all:
+        description: "Run all CI suites and jobs regardless of changed paths"
+        required: false
+        type: boolean
+        default: true
 
 concurrency:
   group: code-test-${{ github.ref }}
@@ -18,20 +24,24 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       install_filter: ${{ steps.filter.outputs.install_filter }}
-      docker_filter: ${{ steps.filter.outputs.docker_filter }}
+      docker_filter: ${{ steps.payloads.outputs.docker_filter }}
       shared_filter: ${{ steps.filter.outputs.shared_filter }}
-      embodied_filter: ${{ steps.filter.outputs.embodied_filter }}
-      agent_reason_filter: ${{ steps.filter.outputs.agent_reason_filter }}
-      sft_filter: ${{ steps.filter.outputs.sft_filter }}
-      offline_rl_filter: ${{ steps.filter.outputs.offline_rl_filter }}
-      unit_test_filter: ${{ steps.filter.outputs.unit_test_filter }}
-      scheduler_test_filter: ${{ steps.filter.outputs.scheduler_test_filter }}
+      embodied_filter: ${{ steps.payloads.outputs.embodied_filter }}
+      agent_reason_filter: ${{ steps.payloads.outputs.agent_reason_filter }}
+      sft_filter: ${{ steps.payloads.outputs.sft_filter }}
+      offline_rl_filter: ${{ steps.payloads.outputs.offline_rl_filter }}
+      unit_test_filter: ${{ steps.payloads.outputs.unit_test_filter }}
+      scheduler_test_filter: ${{ steps.payloads.outputs.scheduler_test_filter }}
 
-      checked_files_filter: ${{ steps.filter.outputs.checked_files_filter }}
-      all_changes_filter: ${{ steps.filter.outputs.all_changes_filter }}
-      checked_files_filter_files: ${{ steps.filter.outputs.checked_files_filter_files }}
-      all_changes_no_delete_filter_files: ${{ steps.filter.outputs.all_changes_no_delete_filter_files }}
- 
+      docker_filters: ${{ steps.payloads.outputs.docker_filters }}
+      unit_filters: ${{ steps.payloads.outputs.unit_filters }}
+      agent_filters: ${{ steps.payloads.outputs.agent_filters }}
+      sft_filters: ${{ steps.payloads.outputs.sft_filters }}
+      embodied_filters: ${{ steps.payloads.outputs.embodied_filters }}
+      scheduler_filters: ${{ steps.payloads.outputs.scheduler_filters }}
+
+      all_changes_no_delete_filter_files: ${{ steps.changed_files.outputs.all_changes_no_delete_filter_files }}
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
@@ -52,84 +62,459 @@ jobs:
         id: filter
         uses: dorny/paths-filter@v3
         with:
-          list-files: json
+          list-files: none
           filters: |
+            # -------------------- Shared / Install Core --------------------
             install_filter: &install
               - 'pyproject.toml'
               - 'requirements/*.sh'
-              - 'requirements/**/*.txt'
+              - 'requirements/embodied/*.sh'
+              - 'requirements/embodied/envs/common.txt'
               - '.github/workflows/install.yml'
-            docker_filter: &docker
-              - *install
-              - 'docker/**'
-              - '.github/workflows/docker-build.yml'
+
             shared_filter: &shared
               - *install
               - 'rlinf/cli/**'
-              - 'rlinf/data/**'
-              - 'rlinf/algorithms/**'
               - 'rlinf/scheduler/**'
               - 'rlinf/utils/**'
               - 'rlinf/models/tokenization/**'
               - 'rlinf/workers/actor/__init__.py'
               - 'rlinf/workers/reward/*.py'
-              - 'rlinf/workers/rollout/**'
-              - 'rlinf/hybrid_engines/**'
+              - 'rlinf/workers/rollout/__init__.py'
+              - 'rlinf/workers/rollout/backend.py'
+              - 'rlinf/workers/rollout/utils.py'
+              - 'rlinf/hybrid_engines/__init__.py'
+              - 'rlinf/hybrid_engines/fsdp/**'
+              - 'rlinf/hybrid_engines/weight_syncer/**'
+              - 'rlinf/algorithms/__init__.py'
+              - 'rlinf/algorithms/advantages.py'
+              - 'rlinf/algorithms/losses.py'
+              - 'rlinf/algorithms/loss_scales.py'
+              - 'rlinf/algorithms/registry.py'
+              - 'rlinf/algorithms/utils.py'
+              - 'rlinf/data/__init__.py'
+              - 'rlinf/data/datasets/__init__.py'
+              - 'rlinf/data/datasets/common/**'
+              - 'rlinf/data/datasets/reward_model.py'
+              - 'rlinf/data/schema/__init__.py'
+              - 'rlinf/data/schema/actor_batch.py'
+              - 'rlinf/data/schema/reasoning_requests.py'
+              - 'rlinf/data/schema/reasoning_results.py'
+              - 'rlinf/data/storage/__init__.py'
               - 'rlinf/config.py'
               - 'rlinf/__init__.py'
-              - 'rlinf/algorithms/__init__.py'
-              - 'rlinf/data/__init__.py'
-              - 'rlinf/hybrid_engines/__init__.py'
               - 'rlinf/models/__init__.py'
               - 'rlinf/runners/__init__.py'
               - 'rlinf/scheduler/__init__.py'
               - 'rlinf/utils/__init__.py'
               - 'rlinf/workers/__init__.py'
               - 'toolkits/auto_placement/**'
-            embodied_filter: &embodied
+
+            # -------------------- Docker Sub-filters --------------------
+            docker_all: &docker_all
+              - *install
+              - 'docker/Dockerfile'
+              - '.github/workflows/docker-build.yml'
+            docker_reason: &docker_reason
+              - 'requirements/agentic/megatron.txt'
+              - 'requirements/agentic/sglang_*.txt'
+              - 'requirements/agentic/vllm_*.txt'
+            docker_maniskill_libero: &docker_maniskill_libero
+              - 'requirements/embodied/models/abot.txt'
+              - 'requirements/embodied/models/dreamzero.txt'
+              - 'requirements/embodied/models/evo1.txt'
+              - 'requirements/embodied/models/openwam.txt'
+              - 'requirements/embodied/models/starvla.txt'
+            docker_openpi: &docker_openpi
+              - 'requirements/embodied/models/openpi.txt'
+            docker_gr00t: &docker_gr00t
+              - 'requirements/embodied/models/gr00t*.txt'
+            docker_fastwam: &docker_fastwam
+              - 'requirements/embodied/models/fastwam.txt'
+            docker_ascend: &docker_ascend
+              - 'requirements/embodied/models/ascend/**'
+            docker_opensora: &docker_opensora
+              - 'requirements/embodied/models/opensora.txt'
+            docker_wan: &docker_wan
+              - 'requirements/embodied/models/wan.txt'
+            docker_franka: &docker_franka
+              - 'requirements/embodied/envs/franka.txt'
+            docker_supermimic: &docker_supermimic
+              - 'requirements/embodied/envs/supermimic*.txt'
+            docker_filter: &docker
+              - *docker_all
+              - *docker_reason
+              - *docker_maniskill_libero
+              - *docker_openpi
+              - *docker_gr00t
+              - *docker_fastwam
+              - *docker_ascend
+              - *docker_opensora
+              - *docker_wan
+              - *docker_franka
+              - *docker_supermimic
+
+            # -------------------- Embodied Sub-filters --------------------
+            embodied_all: &embodied_all
               - *shared
-              - 'rlinf/robotics/**'
+              - 'rlinf/envs/__init__.py'
+              - 'rlinf/envs/action_utils.py'
+              - 'rlinf/envs/layout.py'
+              - 'rlinf/envs/policy_obs.py'
+              - 'rlinf/envs/utils.py'
+              - 'rlinf/envs/sim/__init__.py'
+              - 'rlinf/envs/venv/**'
+              - 'rlinf/envs/wrappers/**'
+              - 'rlinf/models/embodiment/__init__.py'
+              - 'rlinf/models/embodiment/base_policy.py'
+              - 'rlinf/models/embodiment/prefix_features.py'
+              - 'rlinf/models/embodiment/modules/**'
+              - 'rlinf/workers/env/__init__.py'
+              - 'rlinf/workers/env/async_env_worker.py'
+              - 'rlinf/workers/env/env_worker.py'
+              - 'rlinf/workers/env/rtc_env_worker.py'
+              - 'rlinf/workers/actor/embodied_fsdp_actor_worker.py'
               - 'rlinf/workers/actor/async_ppo_fsdp_worker.py'
-              - 'rlinf/workers/actor/fsdp_iql_policy_worker.py'
               - 'rlinf/workers/actor/fsdp_actor_worker_pipeline.py'
-              - 'rlinf/runners/offline_runner.py'
+              - 'rlinf/workers/rollout/hf/__init__.py'
+              - 'rlinf/workers/rollout/hf/async_huggingface_worker.py'
+              - 'rlinf/workers/rollout/hf/huggingface_worker.py'
+              - 'rlinf/workers/rollout/hf/rtc_huggingface_worker.py'
+              - 'rlinf/runners/*embodied*.py'
+              - 'rlinf/runners/async_weight_sync_mixin.py'
+              - 'rlinf/data/schema/embodied_trajectory.py'
+              - 'rlinf/data/schema/embodied_types.py'
+              - 'rlinf/data/storage/lerobot/**'
+              - 'rlinf/data/storage/replay/**'
+              - 'examples/embodiment/*'
+              - 'examples/embodiment/config/algorithm/**'
+              - 'examples/embodiment/config/base/**'
+              - 'examples/embodiment/config/cluster/**'
+              - 'examples/embodiment/config/hybrid_engines/**'
+              - 'examples/embodiment/config/profile/**'
+              - 'examples/embodiment/config/weight_syncer/**'
+              - 'tests/e2e_tests/embodied/run*.sh'
+              - 'tests/e2e_tests/evaluations/run.sh'
+              - 'evaluations/eval_embodied_agent.py'
+              - 'evaluations/run_eval.sh'
+              - '.github/workflows/embodied-e2e-tests.yml'
+            embodied_realworld: &embodied_realworld
+              - 'rlinf/robotics/**'
+              - 'rlinf/envs/real/**'
+              - 'tests/robot_mocks/**'
               - 'rlinf/workers/actor/async_fsdp_dagger_policy_worker.py'
-              - 'rlinf/envs/**'
               - 'rlinf/workers/actor/async_fsdp_sac_policy_worker.py'
               - 'rlinf/workers/actor/fsdp_dagger_policy_worker.py'
+              - 'rlinf/workers/actor/fsdp_sac_policy_worker.py'
+              - 'rlinf/data/datasets/dagger/**'
+              - 'requirements/embodied/envs/arx5.txt'
+              - 'requirements/embodied/envs/dosw1.txt'
+              - 'requirements/embodied/envs/franka.txt'
+              - 'requirements/embodied/envs/gim_arm.txt'
+              - 'requirements/embodied/envs/piper.txt'
+              - 'requirements/embodied/envs/so101.txt'
+              - 'requirements/embodied/envs/ur5e.txt'
+              - 'requirements/embodied/envs/xsquare_turtle2.txt'
+              - 'requirements/embodied/envs/yam*.txt'
+              - 'examples/embodiment/config/env/*realworld*'
+              - 'examples/embodiment/config/env/*dosw1*'
+              - 'examples/embodiment/config/env/*piper*'
+              - 'examples/embodiment/config/env/*so101*'
+              - 'examples/embodiment/config/env/*ur5e*'
+              - 'examples/embodiment/config/env/*yam*'
+              - 'examples/embodiment/config/env/*franka*'
+              - 'examples/embodiment/config/env/*arx5*'
+              - 'examples/embodiment/config/env/*gim_arm*'
+              - 'examples/embodiment/config/env/*turtle2*'
+              - 'examples/embodiment/config/env/*lekiwi*'
+              - 'examples/embodiment/config/env/*r2*'
+              - 'evaluations/realworld/**'
+              - 'tests/e2e_tests/embodied/*realworld*'
+              - 'tests/e2e_tests/embodied/*dosw1*'
+              - 'tests/e2e_tests/embodied/*so101*'
+              - 'tests/e2e_tests/embodied/*piper*'
+              - 'tests/e2e_tests/embodied/*gim_arm*'
+              - 'tests/e2e_tests/embodied/*sac*'
+              - 'tests/e2e_tests/embodied/*dagger*'
+              - 'tests/e2e_tests/evaluations/*realworld*'
+              - 'tests/e2e_tests/evaluations/*sac*'
+            embodied_d4rl: &embodied_d4rl
+              - 'rlinf/envs/sim/d4rl/**'
+              - 'rlinf/data/datasets/d4rl.py'
+              - 'rlinf/workers/actor/fsdp_iql_policy_worker.py'
+              - 'rlinf/runners/offline_runner.py'
+              - 'examples/embodiment/config/env/d4rl*.yaml'
+              - 'tests/e2e_tests/embodied/*d4rl*'
+            embodied_supermimic: &embodied_supermimic
+              - 'rlinf/envs/sim/g1_mimic/**'
+              - 'rlinf/models/embodiment/supermimic/**'
+              - 'rlinf/algorithms/supermimic/**'
+              - 'rlinf/workers/actor/fsdp_supermimic_policy_worker.py'
+              - 'rlinf/workers/env/supermimic_env_worker.py'
+              - 'rlinf/workers/rollout/hf/supermimic_rollout_worker.py'
+              - 'rlinf/runners/supermimic*.py'
+              - 'requirements/embodied/envs/supermimic*.txt'
+              - 'examples/embodiment/config/supermimic*.yaml'
+              - 'examples/embodiment/config/env/g1_mimic*.yaml'
+              - 'examples/embodiment/config/model/supermimic*.yaml'
+              - 'evaluations/supermimic/**'
+              - 'tests/e2e_tests/embodied/*supermimic*'
+              - 'tests/e2e_tests/evaluations/*supermimic*'
+            embodied_frankasim: &embodied_frankasim
+              - 'rlinf/envs/sim/frankasim/**'
+              - 'examples/embodiment/config/env/frankasim*.yaml'
+              - 'tests/e2e_tests/embodied/*frankasim*'
+            embodied_genesis: &embodied_genesis
+              - 'rlinf/envs/sim/genesis/**'
+              - 'examples/embodiment/config/env/genesis*.yaml'
+              - 'tests/e2e_tests/embodied/*genesis*'
+            embodied_mujoco_warp: &embodied_mujoco_warp
+              - 'rlinf/envs/sim/mujoco_warp/**'
+              - 'examples/embodiment/config/env/mujoco_warp*.yaml'
+              - 'tests/e2e_tests/embodied/*mujoco_warp*'
+            embodied_dexjoco: &embodied_dexjoco
+              - 'rlinf/envs/sim/dexjoco/**'
+              - 'examples/embodiment/config/env/dexjoco*.yaml'
+              - 'evaluations/dexjoco/**'
+              - 'tests/e2e_tests/embodied/*dexjoco*'
+            embodied_embodichain: &embodied_embodichain
+              - 'rlinf/envs/sim/embodichain/**'
+              - 'examples/embodiment/config/env/embodichain*.yaml'
+              - 'tests/e2e_tests/embodied/*embodichain*'
+            embodied_behavior: &embodied_behavior
+              - 'rlinf/envs/sim/behavior/**'
+              - 'examples/embodiment/config/env/behavior*.yaml'
+              - 'evaluations/behavior/**'
+              - 'tests/e2e_tests/embodied/*behavior*'
+              - 'tests/e2e_tests/evaluations/*behavior*'
+            embodied_isaaclab: &embodied_isaaclab
+              - 'rlinf/envs/sim/isaaclab/**'
+              - 'examples/embodiment/config/env/isaaclab*.yaml'
+              - 'tests/e2e_tests/embodied/*isaaclab*'
+            embodied_metaworld: &embodied_metaworld
+              - 'rlinf/envs/sim/metaworld/**'
+              - 'examples/embodiment/config/env/metaworld*.yaml'
+              - 'tests/e2e_tests/embodied/*metaworld*'
+            embodied_calvin: &embodied_calvin
+              - 'rlinf/envs/sim/calvin/**'
+              - 'examples/embodiment/config/env/calvin*.yaml'
+              - 'tests/e2e_tests/embodied/*calvin*'
+            embodied_robocasa: &embodied_robocasa
+              - 'rlinf/envs/sim/robocasa/**'
+              - 'rlinf/envs/sim/robocasa365/**'
+              - 'examples/embodiment/config/env/robocasa*.yaml'
+              - 'evaluations/robocasa365/**'
+              - 'tests/e2e_tests/embodied/*robocasa*'
+            embodied_roboverse: &embodied_roboverse
+              - 'rlinf/envs/sim/roboverse/**'
+              - 'examples/embodiment/config/env/roboverse*.yaml'
+              - 'tests/e2e_tests/embodied/*roboverse*'
+            embodied_robodojo: &embodied_robodojo
+              - 'rlinf/envs/sim/robodojo/**'
+              - 'requirements/embodied/envs/robodojo-override.txt'
+              - 'examples/embodiment/config/env/robodojo*.yaml'
+              - 'evaluations/robodojo/**'
+              - 'tests/e2e_tests/embodied/*robodojo*'
+              - 'tests/e2e_tests/evaluations/*robodojo*'
+            embodied_polaris: &embodied_polaris
+              - 'rlinf/envs/sim/polaris/**'
+              - 'examples/embodiment/config/env/polaris*.yaml'
+              - 'evaluations/polaris/**'
+              - 'tests/e2e_tests/embodied/*polaris*'
+            embodied_robolab: &embodied_robolab
+              - 'rlinf/envs/sim/robolab/**'
+              - 'examples/embodiment/config/env/robolab*.yaml'
+              - 'evaluations/robolab/**'
+              - 'tests/e2e_tests/embodied/*robolab*'
+              - 'tests/e2e_tests/evaluations/*robolab*'
+            embodied_robotwin: &embodied_robotwin
+              - 'rlinf/envs/sim/robotwin/**'
+              - 'examples/embodiment/config/env/*robotwin*'
+              - 'evaluations/robotwin/**'
+              - 'tests/e2e_tests/embodied/*robotwin*'
+              - 'tests/e2e_tests/evaluations/*robotwin*'
+            embodied_world_model: &embodied_world_model
+              - 'rlinf/envs/sim/world_model/**'
+              - 'rlinf/models/worldmodel/**'
+              - 'rlinf/data/datasets/world_model.py'
+              - 'requirements/embodied/models/opensora.txt'
+              - 'requirements/embodied/models/wan.txt'
+              - 'examples/embodiment/config/env/opensora*.yaml'
+              - 'examples/embodiment/config/env/wan*.yaml'
+              - 'tests/e2e_tests/embodied/*opensora*'
+              - 'tests/e2e_tests/embodied/*wan*'
+            embodied_simple_psi0: &embodied_simple_psi0
+              - 'rlinf/envs/sim/simple/**'
+              - 'rlinf/models/embodiment/psi0/**'
+              - 'requirements/embodied/envs/simple.txt'
+              - 'requirements/embodied/models/psi0.txt'
+              - 'examples/embodiment/config/env/simple*.yaml'
+              - 'examples/embodiment/config/model/psi0*.yaml'
+              - 'evaluations/simple/**'
+              - 'tests/e2e_tests/embodied/*psi0*'
+              - 'tests/e2e_tests/evaluations/*psi0*'
+              - 'tests/e2e_tests/evaluations/*simple*'
+            embodied_reward_vlm: &embodied_reward_vlm
+              - 'rlinf/models/embodiment/reward/**'
+              - 'rlinf/models/embodiment/qwen_vl/**'
+              - 'rlinf/runners/*reward*.py'
+              - 'rlinf/data/datasets/vlm/vlm_trend_reward.py'
+              - 'rlinf/data/datasets/vlm/__init__.py'
+              - 'rlinf/data/datasets/vlm/base.py'
+              - 'rlinf/data/datasets/vlm/collate_fn.py'
+              - 'rlinf/data/datasets/vlm/registry.py'
+              - 'examples/reward/**'
+              - 'tests/e2e_tests/embodied/*reward*'
+            embodied_maniskill_libero: &embodied_maniskill_libero
+              - 'rlinf/envs/sim/maniskill/**'
+              - 'rlinf/envs/sim/libero/**'
+              - 'rlinf/envs/sim/geniesim/**'
+              - 'rlinf/envs/sim/habitat/**'
+              - 'rlinf/envs/sim/diffusion/**'
+              - 'examples/embodiment/config/env/libero*.yaml'
+              - 'examples/embodiment/config/env/maniskill*.yaml'
+              - 'examples/embodiment/config/env/manikill*.yaml'
+              - 'examples/embodiment/config/env/gsenv*.yaml'
+              - 'examples/embodiment/config/env/geniesim*.yaml'
+              - 'examples/embodiment/config/env/habitat*.yaml'
+              - 'evaluations/libero/**'
+              - 'evaluations/maniskill/**'
+              - 'evaluations/geniesim/**'
+              - 'tests/e2e_tests/embodied/*libero*'
+              - 'tests/e2e_tests/embodied/*maniskill*'
+              - 'tests/e2e_tests/embodied/*gsenv*'
+              - 'tests/e2e_tests/evaluations/*libero*'
+            embodied_openpi: &embodied_openpi
+              - 'rlinf/models/embodiment/openpi/**'
+              - 'rlinf/models/embodiment/pi0_fast/**'
+              - 'rlinf/models/diffusion/**'
+              - 'rlinf/algorithms/diffusion/**'
+              - 'rlinf/algorithms/refl_scorers.py'
               - 'rlinf/workers/actor/fsdp_art_policy_worker.py'
               - 'rlinf/workers/actor/fsdp_nft_policy_worker.py'
-              - 'rlinf/workers/actor/fsdp_prefix_off_policy_worker.py'
               - 'rlinf/workers/actor/fsdp_refl_policy_worker.py'
+              - 'rlinf/workers/rollout/hf/art_huggingface_worker.py'
+              - 'rlinf/workers/rollout/apxinf/**'
+              - 'rlinf/workers/rollout/embodied_http_worker.py'
+              - 'rlinf/runners/refl_runner.py'
+              - 'rlinf/data/datasets/diffusion/**'
+              - 'requirements/embodied/models/openpi.txt'
+              - 'requirements/embodied/models/pi0_fast.txt'
+              - 'requirements/embodied/models/diffusion.txt'
+              - 'examples/diffusion/**'
+              - 'examples/embodiment/config/model/*pi0*'
+              - 'examples/embodiment/config/model/*openpi*'
+            embodied_rlt: &embodied_rlt
+              - 'rlinf/algorithms/prefix_off_policy/**'
+              - 'rlinf/algorithms/rlt/**'
+              - 'rlinf/algorithms/expert.py'
+              - 'rlinf/workers/actor/fsdp_prefix_off_policy_worker.py'
               - 'rlinf/workers/actor/fsdp_rlt_ac_policy_worker.py'
               - 'rlinf/workers/actor/fsdp_rlt_td3_policy_worker.py'
-              - 'rlinf/workers/actor/fsdp_sac_policy_worker.py'
-              - 'rlinf/workers/actor/embodied_fsdp_actor_worker.py'
-              - 'rlinf/workers/actor/fsdp_supermimic_policy_worker.py'
-              - 'rlinf/workers/env/**'
-              - 'rlinf/workers/rollout/hf/**'
-              - 'rlinf/models/embodiment/**'
-              - 'rlinf/models/diffusion/**'
-              - 'rlinf/models/worldmodel/**'
-              - 'rlinf/runners/*embodied*.py'
-              - 'rlinf/runners/supermimic*.py'
-              - 'rlinf/runners/refl_runner.py'
-              - 'rlinf/runners/async_weight_sync_mixin.py'
-              - 'rlinf/runners/*reward*.py'
-              - 'examples/embodiment/*'
-              - 'examples/embodiment/config/*/**'
-              # The SuperMimic CI configs build on this recipe.
-              - 'examples/embodiment/config/supermimic*.yaml'
-              - 'examples/diffusion/**'
-              - 'examples/reward/**'
-              - 'tests/e2e_tests/embodied/**'
-              - 'tests/e2e_tests/evaluations/**'
-              # The mock-robot e2e runs are these fakes; a change to one of
-              # them changes what those tests exercise.
-              - 'tests/robot_mocks/**'
-              - 'evaluations/**'
-              - '.github/workflows/embodied-e2e-tests.yml'
+              - 'rlinf/data/datasets/steam/**'
+              - 'rlinf/models/embodiment/value_model/steam/**'
+              - 'tests/e2e_tests/embodied/*rlt*'
+            embodied_phyai: &embodied_phyai
+              - 'rlinf/workers/rollout/phyai/**'
+              - 'rlinf/workers/rollout/embodied_http_worker.py'
+              - 'requirements/agentic/phyai_*.txt'
+              - 'tests/e2e_tests/embodied/*phyai*'
+              - 'tests/e2e_tests/evaluations/*phyai*'
+            embodied_openvla: &embodied_openvla
+              - 'rlinf/models/embodiment/openvla/**'
+              - 'rlinf/models/embodiment/openvla_oft/**'
+              - 'rlinf/models/embodiment/prismatic/**'
+              - 'examples/embodiment/config/model/*openvla*'
+            embodied_gr00t: &embodied_gr00t
+              - 'rlinf/models/embodiment/gr00t/**'
+              - 'rlinf/models/embodiment/qwen_vl/**'
+              - 'requirements/embodied/models/gr00t*.txt'
+              - 'examples/embodiment/config/model/*gr00t*'
+            embodied_dexbotic: &embodied_dexbotic
+              - 'rlinf/models/embodiment/dexbotic_dm0/**'
+              - 'rlinf/models/embodiment/dexbotic_pi/**'
+              - 'examples/embodiment/config/model/*dexbotic*'
+            embodied_starvla: &embodied_starvla
+              - 'rlinf/models/embodiment/starvla/**'
+              - 'rlinf/models/embodiment/qwen_vl/**'
+              - 'requirements/embodied/models/starvla.txt'
+              - 'examples/embodiment/config/model/*starvla*'
+            embodied_lingbot: &embodied_lingbot
+              - 'rlinf/models/embodiment/lingbotvla/**'
+              - 'rlinf/models/embodiment/lingbotvlav2/**'
+              - 'requirements/embodied/models/lingbotvla*.txt'
+              - 'examples/embodiment/config/model/*lingbot*'
+            embodied_evo1: &embodied_evo1
+              - 'rlinf/models/embodiment/evo1/**'
+              - 'requirements/embodied/models/evo1.txt'
+              - 'examples/embodiment/config/model/*evo1*'
+            embodied_abot: &embodied_abot
+              - 'rlinf/models/embodiment/abot_m0/**'
+              - 'requirements/embodied/models/abot.txt'
+              - 'examples/embodiment/config/model/*abot*'
+            embodied_molmoact2: &embodied_molmoact2
+              - 'rlinf/models/embodiment/molmoact2/**'
+              - 'examples/embodiment/config/model/*molmoact*'
+            embodied_mlp_cnn: &embodied_mlp_cnn
+              - 'rlinf/models/embodiment/mlp_policy/**'
+              - 'rlinf/models/embodiment/cnn_policy/**'
+              - 'rlinf/models/embodiment/flow_policy/**'
+              - 'examples/embodiment/config/model/*mlp*'
+              - 'examples/embodiment/config/model/*cnn*'
+              - 'examples/embodiment/config/model/*flow*'
+            embodied_sglang: &embodied_sglang
+              - 'rlinf/hybrid_engines/sglang/**'
+              - 'rlinf/workers/rollout/sglang/**'
+              - 'rlinf/workers/rollout/session_server/__init__.py'
+              - 'rlinf/workers/rollout/session_server/embodied_entry.py'
+              - 'rlinf/workers/rollout/session_server/http_server.py'
+              - 'rlinf/workers/rollout/session_server/payload.py'
+              - 'rlinf/workers/rollout/session_server/proxy.py'
+              - 'rlinf/workers/rollout/session_server/server_worker.py'
+              - 'requirements/agentic/sglang_*.txt'
+            embodied_ascend: &embodied_ascend
               - '.github/scripts/ascend_ci_workspace.sh'
+              - 'requirements/embodied/models/ascend/**'
+
+            embodied_filter: &embodied
+              - *embodied_all
+              - *embodied_realworld
+              - *embodied_d4rl
+              - *embodied_supermimic
+              - *embodied_frankasim
+              - *embodied_genesis
+              - *embodied_mujoco_warp
+              - *embodied_dexjoco
+              - *embodied_embodichain
+              - *embodied_behavior
+              - *embodied_isaaclab
+              - *embodied_metaworld
+              - *embodied_calvin
+              - *embodied_robocasa
+              - *embodied_roboverse
+              - *embodied_robodojo
+              - *embodied_polaris
+              - *embodied_robolab
+              - *embodied_robotwin
+              - *embodied_world_model
+              - *embodied_simple_psi0
+              - *embodied_reward_vlm
+              - *embodied_maniskill_libero
+              - *embodied_openpi
+              - *embodied_rlt
+              - *embodied_phyai
+              - *embodied_openvla
+              - *embodied_gr00t
+              - *embodied_dexbotic
+              - *embodied_starvla
+              - *embodied_lingbot
+              - *embodied_evo1
+              - *embodied_abot
+              - *embodied_molmoact2
+              - *embodied_mlp_cnn
+              - *embodied_sglang
+              - *embodied_ascend
+
             toolkits_no_ci_filter: &toolkits_no_ci
               - 'toolkits/standalone_eval_scripts/**'
               - 'toolkits/realworld_check/**'
@@ -140,157 +525,431 @@ jobs:
               - 'toolkits/supermimic/**'
               - 'toolkits/rlt/**'
               - 'toolkits/__init__.py'
-            agent_reason_filter: &agent
+
+            # -------------------- Agent / Reasoning Sub-filters --------------------
+            agent_all: &agent_all
               - *shared
-              - 'rlinf/agents/**'
-              - 'rlinf/workers/actor/ma_megatron_actor_worker.py'
+              - 'rlinf/agents/tokenization/**'
+              - 'rlinf/runners/reasoning_runner.py'
+              - 'rlinf/runners/reasoning_eval_runner.py'
+              - 'rlinf/data/datasets/reasoning/__init__.py'
+              - 'rlinf/data/datasets/reasoning/collate_fn.py'
+              - 'rlinf/data/datasets/reasoning/dataset.py'
+              - 'rlinf/algorithms/rewards/__init__.py'
+              - 'rlinf/hybrid_engines/sglang/**'
+              - 'rlinf/workers/rollout/sglang/**'
+              - 'rlinf/workers/rollout/server/**'
+              - 'rlinf/workers/rollout/session_server/__init__.py'
+              - 'rlinf/workers/rollout/session_server/embodied_entry.py'
+              - 'rlinf/workers/rollout/session_server/http_server.py'
+              - 'rlinf/workers/rollout/session_server/payload.py'
+              - 'rlinf/workers/rollout/session_server/proxy.py'
+              - 'rlinf/workers/rollout/session_server/server_worker.py'
+              - 'rlinf/workers/inference/**'
+              - 'rlinf/workers/rollout_buffer/**'
+              - 'requirements/agentic/sglang_*.txt'
+              - '.github/workflows/agent-e2e-tests.yml'
+            agent_megatron: &agent_megatron
+              - 'requirements/agentic/megatron.txt'
+              - 'rlinf/hybrid_engines/megatron/**'
+              - 'rlinf/workers/megatron_worker.py'
               - 'rlinf/workers/actor/megatron_actor_worker.py'
+              - 'rlinf/workers/actor/ma_megatron_actor_worker.py'
+              - 'rlinf/workers/critic/**'
+            agent_fsdp: &agent_fsdp
+              - 'rlinf/algorithms/score_centering.py'
               - 'rlinf/workers/actor/fsdp_actor_worker.py'
               - 'rlinf/workers/actor/ma_fsdp_actor_worker.py'
-              - 'rlinf/workers/critic/**'
-              - 'rlinf/workers/megatron_worker.py'
-              - 'rlinf/workers/agent/**'
-              - 'rlinf/workers/inference/**'
-              - 'rlinf/workers/rollout/server/**'
-              - 'rlinf/workers/rollout/sglang/**'
+            agent_vllm: &agent_vllm
+              - 'requirements/agentic/vllm_*.txt'
+              - 'rlinf/hybrid_engines/vllm/**'
               - 'rlinf/workers/rollout/vllm/**'
-              - 'rlinf/workers/rollout_buffer/**'
+            agent_reasoning: &agent_reasoning
+              - 'rlinf/algorithms/rewards/math/**'
+              - 'rlinf/algorithms/rewards/code/**'
+              - 'examples/reasoning/**'
+              - 'tests/e2e_tests/reasoning/**'
+            agent_vlm: &agent_vlm
+              - 'rlinf/data/datasets/vlm/__init__.py'
+              - 'rlinf/data/datasets/vlm/base.py'
+              - 'rlinf/data/datasets/vlm/collate_fn.py'
+              - 'rlinf/data/datasets/vlm/registry.py'
+              - 'rlinf/algorithms/rewards/vqa/**'
+            agent_common: &agent_common
+              - 'rlinf/agents/__init__.py'
+              - 'rlinf/agents/tool_call/**'
+              - 'rlinf/workers/agent/**'
               - 'rlinf/runners/agent_runner.py'
               - 'rlinf/runners/agent_ppo_runner.py'
               - 'rlinf/runners/async_agent_runner.py'
-              - 'rlinf/runners/agentlightning_runner.py'
-              - 'rlinf/runners/reasoning_runner.py'
-              - 'rlinf/runners/coding_online_rl_runner.py'
               - 'rlinf/runners/agent_eval_runner.py'
-              - 'rlinf/runners/reasoning_eval_runner.py'
-              - 'examples/agent/**'
-              - 'examples/reasoning/**'
-              - 'tests/e2e_tests/agent/**'
+              - 'examples/agent/tools/**'
+            agent_rstar2: &agent_rstar2
+              - 'rlinf/agents/rstar2/**'
+              - 'rlinf/algorithms/rewards/rstar2/**'
+              - 'rlinf/data/datasets/reasoning/rstar2.py'
+              - 'examples/agent/rstar2/**'
+              - 'tests/e2e_tests/agent/rstar2/**'
+            agent_searchr1: &agent_searchr1
+              - 'rlinf/agents/searchr1/**'
+              - 'rlinf/algorithms/rewards/searchr1/**'
+              - 'examples/agent/searchr1/**'
+              - 'tests/e2e_tests/agent/searchr1/**'
+            agent_wideseek: &agent_wideseek
+              - 'rlinf/agents/wideseek_r1/**'
+              - 'rlinf/data/datasets/reasoning/wideseek_r1.py'
+              - 'examples/agent/wideseek_r1/**'
+              - 'tests/e2e_tests/agent/wideseek/**'
+              # wideseek-r1-qwen-grpo-test also runs coding_online_rl E2E.
+              - 'rlinf/runners/coding_online_rl_runner.py'
+              - 'rlinf/algorithms/rewards/code/**'
+              - 'examples/agent/coding_online_rl/**'
+              - 'tests/e2e_tests/agent/coding_online_rl/**'
+            agent_agentlightning: &agent_agentlightning
+              - 'requirements/agentic/agentlightning_constraints.txt'
+              - 'rlinf/agents/agentlightning/**'
+              - 'rlinf/algorithms/rewards/code/**'
+              - 'rlinf/runners/agentlightning_runner.py'
+              - 'examples/agent/agentlightning/**'
               - 'tests/e2e_tests/agentlightning/**'
-              - 'tests/e2e_tests/reasoning/**'
-              - 'tests/unit_tests/test_ma_megatron_actor.py'
-              - 'tests/unit_tests/test_utils.py'
-              - 'tests/unit_tests/test_weight_syncer.py'
-              - 'tests/unit_tests/test_ckpt_convertor.py'
+            agent_session_unit: &agent_session_unit
+              - 'rlinf/workers/rollout/session_server/agentic_entry.py'
+              - 'rlinf/workers/rollout/session_server/assembly.py'
+              - 'rlinf/workers/rollout/session_server/chat_completions.py'
+              - 'rlinf/workers/rollout/session_server/turns.py'
               - 'tests/unit_tests/test_session_server.py'
               - 'tests/unit_tests/test_agentic_tokenizer.py'
               - 'tests/unit_tests/test_peer_whitelist.py'
               - 'tests/unit_tests/mock_sglang_server.py'
-              - '.github/workflows/agent-e2e-tests.yml'
-            sft_filter: &sft
+            agent_mbridge_unit: &agent_mbridge_unit
+              - 'tests/unit_tests/test_ma_megatron_actor.py'
+              - 'tests/unit_tests/test_utils.py'
+              - 'tests/unit_tests/test_weight_syncer.py'
+              - 'tests/unit_tests/test_ckpt_convertor.py'
+            agent_reason_filter: &agent
+              - *agent_all
+              - *agent_megatron
+              - *agent_fsdp
+              - *agent_vllm
+              - *agent_reasoning
+              - *agent_vlm
+              - *agent_common
+              - *agent_rstar2
+              - *agent_searchr1
+              - *agent_wideseek
+              - *agent_agentlightning
+              - *agent_session_unit
+              - *agent_mbridge_unit
+
+            # -------------------- SFT Sub-filters --------------------
+            sft_all: &sft_all
               - *shared
-              - 'rlinf/workers/sft/**'
+              - 'rlinf/workers/sft/__init__.py'
+              - 'rlinf/workers/sft/fsdp_sft_worker.py'
+              - 'rlinf/workers/sft/utils.py'
               - 'rlinf/runners/sft_runner.py'
-              - 'examples/sft/**'
-              - 'tests/e2e_tests/sft/**'
+              - 'examples/sft/config/hybrid_engines/**'
+              - 'examples/sft/config/model/**'
               - '.github/workflows/sft-e2e-tests.yml'
-              - '.github/scripts/ascend_ci_workspace.sh'
-              - 'rlinf/models/embodiment/cosmos3/**'
-              - 'rlinf/models/embodiment/sglang_adapter.py'
-              - 'rlinf/models/embodiment/dreamzero/**'
-              - 'rlinf/models/embodiment/fastwam/**'
+            sft_vla_common: &sft_vla_common
+              - 'rlinf/workers/sft/fsdp_vla_sft_worker.py'
+              - 'rlinf/models/embodiment/__init__.py'
+              - 'rlinf/models/embodiment/base_policy.py'
+              - 'rlinf/models/embodiment/modules/**'
+              - 'rlinf/workers/rollout/hf/**'
+              - 'rlinf/envs/sim/libero/**'
+              - 'rlinf/runners/embodied_eval_runner.py'
+              - 'rlinf/data/datasets/image_action_chunks.py'
+              - 'rlinf/data/storage/lerobot/**'
+              - 'examples/sft/train_vla_sft.py'
+              - 'examples/sft/run_vla_sft.sh'
+              - 'tests/e2e_tests/sft/run_vla_sft.sh'
+              - 'tests/e2e_tests/evaluations/run.sh'
+              - 'evaluations/eval_embodied_agent.py'
+            sft_openwam: &sft_openwam
               - 'rlinf/models/embodiment/openwam/**'
+              - 'rlinf/data/datasets/openwam/**'
               - 'requirements/embodied/models/openwam.txt'
+              - 'examples/sft/config/*openwam*'
+              - 'tests/e2e_tests/sft/*openwam*'
               - 'tests/e2e_tests/evaluations/libero_spatial_openwam_eval.yaml'
               - 'evaluations/libero/*openwam*'
-              - 'tests/e2e_tests/evaluations/libero_spatial_cosmos3_eval_sglang.yaml'
-              - 'evaluations/libero/*cosmos3*'
+            sft_fastwam: &sft_fastwam
+              - 'rlinf/models/embodiment/fastwam/**'
+              - 'rlinf/data/datasets/fastwam.py'
+              - 'requirements/embodied/models/fastwam.txt'
+              - 'examples/embodiment/config/model/fastwam.yaml'
+              - 'examples/sft/config/*fastwam*'
+              - 'tests/e2e_tests/sft/*fastwam*'
               - 'tests/e2e_tests/evaluations/libero_spatial_fastwam_eval.yaml'
               - 'evaluations/libero/*fastwam*'
+            sft_cosmos3: &sft_cosmos3
+              - 'rlinf/models/embodiment/cosmos3/**'
+              - 'rlinf/models/embodiment/sglang_adapter.py'
+              - 'rlinf/data/datasets/cosmos3/**'
+              - 'rlinf/hybrid_engines/sglang/**'
+              - 'rlinf/workers/rollout/sglang/**'
+              - 'rlinf/workers/rollout/session_server/__init__.py'
+              - 'rlinf/workers/rollout/session_server/embodied_entry.py'
+              - 'rlinf/workers/rollout/session_server/http_server.py'
+              - 'rlinf/workers/rollout/session_server/payload.py'
+              - 'rlinf/workers/rollout/session_server/proxy.py'
+              - 'rlinf/workers/rollout/session_server/server_worker.py'
+              - 'requirements/agentic/sglang_*.txt'
+              - 'requirements/embodied/models/cosmos3.txt'
               - 'examples/embodiment/config/model/cosmos3*.yaml'
-              - 'examples/embodiment/config/model/fastwam.yaml'
+              - 'examples/sft/config/*cosmos3*'
+              - 'tests/e2e_tests/sft/*cosmos3*'
+              - 'tests/e2e_tests/evaluations/libero_spatial_cosmos3_eval_sglang.yaml'
+              - 'evaluations/libero/*cosmos3*'
+            sft_dreamzero: &sft_dreamzero
+              - 'rlinf/models/embodiment/dreamzero/**'
+              - 'rlinf/data/datasets/dreamzero/**'
+              - 'requirements/embodied/models/dreamzero.txt'
+              - 'examples/embodiment/config/model/dreamzero*.yaml'
+              - 'examples/sft/config/*dreamzero*'
+              - 'tests/e2e_tests/sft/*droid*'
+              - 'tests/e2e_tests/sft/*dreamzero*'
+            sft_openpi: &sft_openpi
+              - 'rlinf/models/embodiment/openpi/**'
+              - 'rlinf/data/datasets/openpi/**'
+              - 'requirements/embodied/models/openpi.txt'
+              - 'examples/sft/config/*openpi*'
+              - 'examples/sft/config/*dexjoco*'
+              - 'examples/sft/config/*evo1*'
+              - 'examples/sft/config/*lingbot*'
+              - 'tests/e2e_tests/sft/*openpi*'
+            sft_vlm: &sft_vlm
+              - 'rlinf/workers/sft/fsdp_vlm_sft_worker.py'
+              - 'rlinf/workers/sft/megatron_vlm_sft_worker.py'
+              - 'rlinf/hybrid_engines/megatron/**'
+              - 'requirements/agentic/megatron.txt'
+              - 'requirements/agentic/sglang_*.txt'
+              - 'rlinf/data/datasets/vlm/**'
+              - 'examples/sft/train_vlm_sft.py'
+              - 'examples/sft/run_vlm_sft.sh'
+              - 'examples/sft/config/*vlm*'
+              - 'tests/e2e_tests/sft/run_vlm_sft.sh'
+              - 'tests/e2e_tests/sft/*robo2vlm*'
+            sft_reward_model: &sft_reward_model
+              - 'rlinf/models/embodiment/reward/**'
+              - 'examples/reward/**'
+              - 'tests/e2e_tests/sft/run_reward_training.sh'
+              - 'tests/e2e_tests/sft/*reward*'
+            sft_ascend: &sft_ascend
+              - '.github/scripts/ascend_ci_workspace.sh'
+              - 'requirements/embodied/models/ascend/**'
+            sft_filter: &sft
+              - *sft_all
+              - *sft_vla_common
+              - *sft_openwam
+              - *sft_fastwam
+              - *sft_cosmos3
+              - *sft_dreamzero
+              - *sft_openpi
+              - *sft_vlm
+              - *sft_reward_model
+              - *sft_ascend
+
+            # -------------------- Offline RL Filter --------------------
             offline_rl_filter: &offline_rl
               - *shared
-              - 'rlinf/workers/sft/**'
+              - 'rlinf/workers/sft/__init__.py'
+              - 'rlinf/workers/sft/fsdp_sft_worker.py'
+              - 'rlinf/workers/sft/fsdp_cfg_worker.py'
+              - 'rlinf/workers/sft/fsdp_steam_sft_worker.py'
+              - 'rlinf/workers/sft/fsdp_value_sft_worker.py'
+              - 'rlinf/workers/sft/utils.py'
               - 'rlinf/runners/sft_runner.py'
-              - 'rlinf/algorithms/offline/process/**'
+              - 'rlinf/algorithms/offline/**'
+              - 'rlinf/data/datasets/recap/**'
+              - 'rlinf/data/datasets/steam/**'
+              - 'rlinf/data/storage/lerobot/**'
+              - 'rlinf/models/embodiment/__init__.py'
+              - 'rlinf/models/embodiment/base_policy.py'
+              - 'rlinf/models/embodiment/modules/**'
+              - 'rlinf/models/embodiment/openpi/**'
+              - 'rlinf/models/embodiment/openpi_cfg/**'
+              - 'rlinf/models/embodiment/value_model/**'
+              - 'requirements/embodied/models/openpi.txt'
               - 'examples/offline_rl/config/**'
               - 'examples/offline_rl/policy_optimization/cfg_rl/train_cfg.py'
               - 'examples/offline_rl/policy_optimization/cfg_rl/run_cfg_rl.sh'
               - 'examples/offline_rl/advantage_labeling/recap/**'
               - 'examples/offline_rl/advantage_labeling/steam/**'
-              - 'rlinf/models/embodiment/value_model/recap/**'
-              - 'rlinf/models/embodiment/value_model/steam/**'
-              - 'rlinf/data/datasets/steam/**'
               - 'examples/sft/**'
               - 'tests/e2e_tests/offline_rl/**'
               - '.github/workflows/offline_rl-e2e-tests.yml'
-            unit_test_filter: &unit
-              - 'examples/agent/tools/search_local_server_qdrant/**'
+
+            # -------------------- Unit Test Sub-filters --------------------
+            unit_all: &unit_all
               - *shared
-              - 'cli/**'
-              - 'rlinf/workers/actor/fsdp_prefix_off_policy_worker.py'
-              - 'rlinf/workers/sft/fsdp_steam_sft_worker.py'
-              - 'rlinf/models/embodiment/mlp_policy/**'
-              - 'rlinf/models/embodiment/prefix_features.py'
-              - 'toolkits/rlt/**'
-              - 'toolkits/cosmos3/convert_checkpoint.py'
-              - 'rlinf/models/embodiment/cosmos3/**'
-              - 'examples/embodiment/config/*cosmos3*.yaml'
-              - 'rlinf/models/embodiment/sglang_adapter.py'
-              - 'rlinf/models/embodiment/dreamzero/sglang_adapter.py'
-              - 'rlinf/robotics/**'
-              - 'rlinf/models/embodiment/openpi/**'
-              # Unit tests import env modules directly (robot task envs, the
-              # real-world compatibility suite, maniskill offload, delay
-              # sampler), so env changes have to trigger this job.
-              - 'rlinf/envs/**'
-              - 'rlinf/workers/actor/embodied_fsdp_actor_worker.py'
-              - 'rlinf/workers/actor/fsdp_nft_policy_worker.py'
-              - 'rlinf/workers/env/env_worker.py'
-              # test_supermimic.py imports SuperMimic models, workers, runners,
-              # toolkit prep, and configs directly.
-              - 'rlinf/models/embodiment/base_policy.py'
-              - 'rlinf/models/embodiment/supermimic/**'
-              - 'rlinf/workers/actor/fsdp_supermimic_policy_worker.py'
-              - 'rlinf/workers/env/supermimic_env_worker.py'
+              - '.github/workflows/unit-tests.yml'
+            unit_accel: &unit_accel
+              - 'tests/conftest.py'
+              - 'tests/unit_tests/test_channel.py'
+              - 'tests/unit_tests/test_cluster_config.py'
+              - 'tests/unit_tests/test_comm.py'
+              - 'tests/unit_tests/test_fsdp.py'
+              - 'tests/unit_tests/test_models.py'
+              - 'tests/unit_tests/test_retriever.py'
+              - 'tests/unit_tests/test_scaling.py'
+              - 'tests/unit_tests/test_supermimic.py'
+              - 'tests/unit_tests/test_utils.py'
+              - 'tests/unit_tests/test_weight_syncer.py'
+              - 'tests/unit_tests/test_worker.py'
+              - 'tests/unit_tests/testing_workers.py'
+              - 'examples/agent/tools/search_local_server_qdrant/**'
+              - 'rlinf/algorithms/**'
+              - 'rlinf/hybrid_engines/**'
+              - 'rlinf/workers/rollout/**'
+              - 'rlinf/workers/actor/**'
+              - 'rlinf/workers/critic/**'
+              - 'rlinf/workers/env/**'
+              - 'rlinf/workers/inference/**'
+              - 'rlinf/workers/megatron_worker.py'
+              - 'rlinf/workers/sft/**'
+              - 'rlinf/data/schema/embodied_trajectory.py'
+              - 'rlinf/data/schema/embodied_types.py'
+              - 'rlinf/data/storage/replay/**'
               - 'rlinf/runners/supermimic_runner.py'
               - 'rlinf/runners/embodied_eval_runner.py'
               - 'rlinf/runners/embodied_runner.py'
+              - 'rlinf/runners/async_embodied_runner.py'
+              - 'rlinf/runners/async_ppo_embodied_runner.py'
+              - 'rlinf/runners/async_weight_sync_mixin.py'
+              - 'rlinf/runners/reasoning_runner.py'
+              - 'rlinf/models/embodiment/base_policy.py'
+              - 'rlinf/models/embodiment/prefix_features.py'
+              - 'rlinf/models/embodiment/mlp_policy/**'
+              - 'rlinf/models/embodiment/cosmos3/**'
+              - 'rlinf/models/embodiment/sglang_adapter.py'
+              - 'rlinf/models/embodiment/dreamzero/**'
+              - 'rlinf/models/embodiment/openpi/**'
+              - 'rlinf/models/embodiment/openwam/**'
+              - 'rlinf/models/embodiment/supermimic/**'
+              - 'rlinf/models/embodiment/openvla/**'
+              - 'rlinf/models/embodiment/openvla_oft/**'
+              - 'rlinf/models/embodiment/prismatic/**'
+              - 'rlinf/models/embodiment/evo1/**'
+              - 'rlinf/models/embodiment/gr00t/**'
+              - 'rlinf/models/embodiment/qwen_vl/**'
+              - 'rlinf/models/embodiment/abot_m0/**'
+              - 'rlinf/models/embodiment/dexbotic_dm0/**'
+              - 'rlinf/models/embodiment/dexbotic_pi/**'
+              - 'rlinf/models/embodiment/psi0/**'
+              - 'rlinf/models/embodiment/lingbotvlav2/**'
+              - 'rlinf/models/embodiment/reward/**'
+              - 'rlinf/envs/**'
               - 'toolkits/supermimic/**'
               - 'examples/embodiment/config/env/g1_mimic.yaml'
               - 'examples/embodiment/config/model/supermimic.yaml'
               - 'examples/embodiment/config/supermimic*.yaml'
               - 'evaluations/supermimic/*.yaml'
-              - 'rlinf/workers/actor/fsdp_actor_worker_pipeline.py'
-              - 'rlinf/workers/actor/fsdp_art_policy_worker.py'
-              # The agent loop, rollout buffer, agentic tokenizer, Megatron MA actor
-              # and async agent runner have unit tests that import them.
-              - 'rlinf/agents/**'
-              - 'rlinf/workers/actor/fsdp_actor_worker.py'
-              - 'rlinf/workers/actor/ma_fsdp_actor_worker.py'
-              - 'rlinf/workers/actor/megatron_actor_worker.py'
-              - 'rlinf/workers/actor/ma_megatron_actor_worker.py'
-              - 'rlinf/workers/critic/**'
-              - 'rlinf/workers/megatron_worker.py'
-              - 'rlinf/workers/agent/**'
-              - 'rlinf/workers/rollout_buffer/**'
-              - 'rlinf/runners/async_agent_runner.py'
+              - 'examples/embodiment/config/*cosmos3*.yaml'
               - 'examples/embodiment/config/libero_object_0_art_openpi.yaml'
               - 'examples/embodiment/config/libero_object_0_art_cluster_openpi.yaml'
               - 'examples/embodiment/config/libero_spatial_0_art_openpi.yaml'
               - 'examples/embodiment/config/libero_spatial_0_art_cluster_openpi.yaml'
-              # test_data.py loads this script to test reward split preprocessing.
-              - 'examples/reward/preprocess_reward_dataset.py'
-              # The OpenWAM adapter, SFT worker and toolkits have unit tests.
-              - 'rlinf/models/embodiment/openwam/**'
-              - 'rlinf/workers/sft/**'
+            unit_cpu_only: &unit_cpu_only
+              - 'cli/**'
+              - 'rlinf/robotics/**'
+              - 'rlinf/agents/**'
+              - 'rlinf/workers/agent/**'
+              - 'rlinf/workers/rollout_buffer/**'
+              - 'rlinf/runners/async_agent_runner.py'
+              - 'rlinf/data/**'
+              - 'toolkits/rlt/**'
+              - 'toolkits/cosmos3/convert_checkpoint.py'
               - 'toolkits/openwam/**'
+              - 'examples/reward/preprocess_reward_dataset.py'
               - 'tests/unit_tests/**'
-              - 'tests/conftest.py'
-              - '.github/workflows/unit-tests.yml'
-              - '.github/scripts/ascend_ci_workspace.sh'
-              # ROCm, MUSA, and Ascend unit jobs load these checkpoints.
+            unit_openvla: &unit_openvla
+              - 'rlinf/models/embodiment/__init__.py'
+              - 'rlinf/models/embodiment/base_policy.py'
+              - 'rlinf/models/embodiment/modules/**'
               - 'rlinf/models/embodiment/openvla/**'
+              - 'rlinf/models/embodiment/prismatic/**'
+              - 'tests/unit_tests/test_models.py'
+            unit_openvlaoft: &unit_openvlaoft
+              - 'rlinf/models/embodiment/__init__.py'
+              - 'rlinf/models/embodiment/base_policy.py'
+              - 'rlinf/models/embodiment/modules/**'
               - 'rlinf/models/embodiment/openvla_oft/**'
               - 'rlinf/models/embodiment/prismatic/**'
-            scheduler_test_filter: &scheduler
+              - 'tests/unit_tests/test_models.py'
+            unit_ascend: &unit_ascend
+              - '.github/scripts/ascend_ci_workspace.sh'
+              - 'requirements/embodied/models/ascend/**'
+            unit_package_build: &unit_package_build
+              - 'requirements/agentic/*.txt'
+              - 'tests/unit_tests/check_import_rlinf_package.py'
+              - 'rlinf/*.py'
+              - 'rlinf/agents/**'
+              - 'rlinf/algorithms/**'
+              - 'rlinf/cli/**'
+              - 'rlinf/data/**'
+              - 'rlinf/hybrid_engines/**'
+              - 'rlinf/robotics/**'
+              - 'rlinf/runners/**'
+              - 'rlinf/scheduler/**'
+              - 'rlinf/utils/**'
+              - 'rlinf/workers/**'
+            unit_test_filter: &unit
+              - *unit_all
+              - *unit_accel
+              - *unit_cpu_only
+              - *unit_openvla
+              - *unit_openvlaoft
+              - *unit_ascend
+              - *unit_package_build
+
+            # -------------------- Scheduler Sub-filters --------------------
+            scheduler_all: &scheduler_all
               - *shared
-              - *agent
-              - 'tests/e2e_tests/auto_placement/**'
-              - 'tests/e2e_tests/dynamic_scheduler/**'
-              - 'tests/e2e_tests/elastic_scaling/**'
               - '.github/workflows/scheduler-tests.yml'
+            scheduler_auto_placement: &scheduler_auto_placement
+              - 'tests/e2e_tests/auto_placement/**'
+              - 'requirements/agentic/megatron.txt'
+              - 'requirements/agentic/sglang_*.txt'
+            scheduler_dynamic_scheduler: &scheduler_dynamic_scheduler
+              - 'tests/e2e_tests/dynamic_scheduler/**'
+              - 'requirements/agentic/megatron.txt'
+              - 'requirements/agentic/sglang_*.txt'
+              - 'requirements/agentic/vllm_*.txt'
+              - 'rlinf/runners/reasoning_runner.py'
+              - 'rlinf/workers/actor/megatron_actor_worker.py'
+              - 'rlinf/workers/megatron_worker.py'
+              - 'rlinf/workers/inference/**'
+              - 'rlinf/hybrid_engines/megatron/**'
+              - 'rlinf/hybrid_engines/sglang/**'
+              - 'rlinf/hybrid_engines/vllm/**'
+              - 'rlinf/workers/rollout/sglang/**'
+              - 'rlinf/workers/rollout/vllm/**'
+              - 'rlinf/workers/rollout/server/**'
+              - 'rlinf/workers/rollout/session_server/__init__.py'
+              - 'rlinf/workers/rollout/session_server/embodied_entry.py'
+              - 'rlinf/workers/rollout/session_server/http_server.py'
+              - 'rlinf/workers/rollout/session_server/payload.py'
+              - 'rlinf/workers/rollout/session_server/proxy.py'
+              - 'rlinf/workers/rollout/session_server/server_worker.py'
+              - 'rlinf/data/datasets/reasoning/__init__.py'
+              - 'rlinf/data/datasets/reasoning/collate_fn.py'
+              - 'rlinf/data/datasets/reasoning/dataset.py'
+              - 'rlinf/algorithms/rewards/__init__.py'
+              - 'rlinf/algorithms/rewards/math/**'
+              - 'examples/reasoning/**'
+            scheduler_elastic_scaling: &scheduler_elastic_scaling
+              - 'tests/e2e_tests/elastic_scaling/**'
+            scheduler_test_filter: &scheduler
+              - *scheduler_all
+              - *scheduler_auto_placement
+              - *scheduler_dynamic_scheduler
+              - *scheduler_elastic_scaling
+
+            # -------------------- Strict Coverage Filter (no blanket rlinf/** or requirements/**) --------------------
+            # Used by filter-coverage-test so any newly added file under rlinf/,
+            # requirements/, or docker/ must be explicitly routed.
             checked_files_filter:
               - *install
               - *docker
@@ -299,20 +958,51 @@ jobs:
               - *agent
               - *sft
               - *offline_rl
-              - *unit
               - *scheduler
               - *toolkits_no_ci
+              - 'cli/**'
+              - 'toolkits/openwam/**'
+              - 'tests/unit_tests/**'
+              - 'tests/conftest.py'
+              - '.github/workflows/unit-tests.yml'
+              - 'docker/README.md'
+              - 'requirements/docs/**'
               - 'tests/parity_tests/**'
               - '.pre-commit-config.yaml'
-              - docs/**/*.py
+              - 'docs/**/*.py'
               - '.github/workflows/ci-tests.yml'
               - '.agents/skills/**'
               - '.claude/skills/**'
               - 'AGENTS.md'
               - 'CLAUDE.md'
+            all_changes_filter:
+              - 'pyproject.toml'
+              - 'requirements/*.sh'
+              - 'requirements/embodied/*.sh'
+              - 'requirements/**/*.txt'
+              - '.github/workflows/install.yml'
+              - 'docker/**'
+              - '.github/workflows/docker-build.yml'
+              - '**/*.py'
+              - 'tests/**'
+              - '.github/workflows/*tests.yml'
+              - '.pre-commit-config.yaml'
+              - '*.yaml'
+
+      - name: List changed files for coverage check
+        id: changed_files
+        uses: dorny/paths-filter@v3
+        with:
+          list-files: json
+          filters: |
             all_changes_filter: &all_changes
-              - *install
-              - *docker
+              - 'pyproject.toml'
+              - 'requirements/*.sh'
+              - 'requirements/embodied/*.sh'
+              - 'requirements/**/*.txt'
+              - '.github/workflows/install.yml'
+              - 'docker/**'
+              - '.github/workflows/docker-build.yml'
               - '**/*.py'
               - 'tests/**'
               - '.github/workflows/*tests.yml'
@@ -321,42 +1011,301 @@ jobs:
             all_changes_no_delete_filter:
               - added|modified: *all_changes
 
+      - name: Build job filter payloads
+        id: payloads
+        env:
+          FORCE_ALL: ${{ github.event_name == 'workflow_dispatch' && inputs.run_all != false }}
+
+          DOCKER_FILTER: ${{ steps.filter.outputs.docker_filter }}
+          UNIT_TEST_FILTER: ${{ steps.filter.outputs.unit_test_filter }}
+          AGENT_REASON_FILTER: ${{ steps.filter.outputs.agent_reason_filter }}
+          EMBODIED_FILTER: ${{ steps.filter.outputs.embodied_filter }}
+          SFT_FILTER: ${{ steps.filter.outputs.sft_filter }}
+          OFFLINE_RL_FILTER: ${{ steps.filter.outputs.offline_rl_filter }}
+          SCHEDULER_TEST_FILTER: ${{ steps.filter.outputs.scheduler_test_filter }}
+
+          DOCKER_ALL: ${{ steps.filter.outputs.docker_all }}
+          DOCKER_REASON: ${{ steps.filter.outputs.docker_reason }}
+          DOCKER_MANISKILL_LIBERO: ${{ steps.filter.outputs.docker_maniskill_libero }}
+          DOCKER_OPENPI: ${{ steps.filter.outputs.docker_openpi }}
+          DOCKER_GR00T: ${{ steps.filter.outputs.docker_gr00t }}
+          DOCKER_FASTWAM: ${{ steps.filter.outputs.docker_fastwam }}
+          DOCKER_ASCEND: ${{ steps.filter.outputs.docker_ascend }}
+          DOCKER_OPENSORA: ${{ steps.filter.outputs.docker_opensora }}
+          DOCKER_WAN: ${{ steps.filter.outputs.docker_wan }}
+          DOCKER_FRANKA: ${{ steps.filter.outputs.docker_franka }}
+          DOCKER_SUPERMIMIC: ${{ steps.filter.outputs.docker_supermimic }}
+
+          UNIT_ALL: ${{ steps.filter.outputs.unit_all }}
+          UNIT_ACCEL: ${{ steps.filter.outputs.unit_accel }}
+          UNIT_CPU_ONLY: ${{ steps.filter.outputs.unit_cpu_only }}
+          UNIT_OPENVLA: ${{ steps.filter.outputs.unit_openvla }}
+          UNIT_OPENVLAOFT: ${{ steps.filter.outputs.unit_openvlaoft }}
+          UNIT_ASCEND: ${{ steps.filter.outputs.unit_ascend }}
+          UNIT_PACKAGE_BUILD: ${{ steps.filter.outputs.unit_package_build }}
+
+          AGENT_ALL: ${{ steps.filter.outputs.agent_all }}
+          AGENT_MEGATRON: ${{ steps.filter.outputs.agent_megatron }}
+          AGENT_FSDP: ${{ steps.filter.outputs.agent_fsdp }}
+          AGENT_VLLM: ${{ steps.filter.outputs.agent_vllm }}
+          AGENT_REASONING: ${{ steps.filter.outputs.agent_reasoning }}
+          AGENT_VLM: ${{ steps.filter.outputs.agent_vlm }}
+          AGENT_COMMON: ${{ steps.filter.outputs.agent_common }}
+          AGENT_RSTAR2: ${{ steps.filter.outputs.agent_rstar2 }}
+          AGENT_SEARCHR1: ${{ steps.filter.outputs.agent_searchr1 }}
+          AGENT_WIDESEEK: ${{ steps.filter.outputs.agent_wideseek }}
+          AGENT_AGENTLIGHTNING: ${{ steps.filter.outputs.agent_agentlightning }}
+          AGENT_SESSION_UNIT: ${{ steps.filter.outputs.agent_session_unit }}
+          AGENT_MBRIDGE_UNIT: ${{ steps.filter.outputs.agent_mbridge_unit }}
+
+          SFT_ALL: ${{ steps.filter.outputs.sft_all }}
+          SFT_VLA_COMMON: ${{ steps.filter.outputs.sft_vla_common }}
+          SFT_OPENWAM: ${{ steps.filter.outputs.sft_openwam }}
+          SFT_FASTWAM: ${{ steps.filter.outputs.sft_fastwam }}
+          SFT_COSMOS3: ${{ steps.filter.outputs.sft_cosmos3 }}
+          SFT_DREAMZERO: ${{ steps.filter.outputs.sft_dreamzero }}
+          SFT_OPENPI: ${{ steps.filter.outputs.sft_openpi }}
+          SFT_VLM: ${{ steps.filter.outputs.sft_vlm }}
+          SFT_REWARD_MODEL: ${{ steps.filter.outputs.sft_reward_model }}
+          SFT_ASCEND: ${{ steps.filter.outputs.sft_ascend }}
+
+          EMBODIED_ALL: ${{ steps.filter.outputs.embodied_all }}
+          EMBODIED_REALWORLD: ${{ steps.filter.outputs.embodied_realworld }}
+          EMBODIED_D4RL: ${{ steps.filter.outputs.embodied_d4rl }}
+          EMBODIED_SUPERMIMIC: ${{ steps.filter.outputs.embodied_supermimic }}
+          EMBODIED_FRANKASIM: ${{ steps.filter.outputs.embodied_frankasim }}
+          EMBODIED_GENESIS: ${{ steps.filter.outputs.embodied_genesis }}
+          EMBODIED_MUJOCO_WARP: ${{ steps.filter.outputs.embodied_mujoco_warp }}
+          EMBODIED_DEXJOCO: ${{ steps.filter.outputs.embodied_dexjoco }}
+          EMBODIED_EMBODICHAIN: ${{ steps.filter.outputs.embodied_embodichain }}
+          EMBODIED_BEHAVIOR: ${{ steps.filter.outputs.embodied_behavior }}
+          EMBODIED_ISAACLAB: ${{ steps.filter.outputs.embodied_isaaclab }}
+          EMBODIED_METAWORLD: ${{ steps.filter.outputs.embodied_metaworld }}
+          EMBODIED_CALVIN: ${{ steps.filter.outputs.embodied_calvin }}
+          EMBODIED_ROBOCASA: ${{ steps.filter.outputs.embodied_robocasa }}
+          EMBODIED_ROBOVERSE: ${{ steps.filter.outputs.embodied_roboverse }}
+          EMBODIED_ROBODOJO: ${{ steps.filter.outputs.embodied_robodojo }}
+          EMBODIED_POLARIS: ${{ steps.filter.outputs.embodied_polaris }}
+          EMBODIED_ROBOLAB: ${{ steps.filter.outputs.embodied_robolab }}
+          EMBODIED_ROBOTWIN: ${{ steps.filter.outputs.embodied_robotwin }}
+          EMBODIED_WORLD_MODEL: ${{ steps.filter.outputs.embodied_world_model }}
+          EMBODIED_SIMPLE_PSI0: ${{ steps.filter.outputs.embodied_simple_psi0 }}
+          EMBODIED_REWARD_VLM: ${{ steps.filter.outputs.embodied_reward_vlm }}
+          EMBODIED_MANISKILL_LIBERO: ${{ steps.filter.outputs.embodied_maniskill_libero }}
+          EMBODIED_OPENPI: ${{ steps.filter.outputs.embodied_openpi }}
+          EMBODIED_RLT: ${{ steps.filter.outputs.embodied_rlt }}
+          EMBODIED_PHYAI: ${{ steps.filter.outputs.embodied_phyai }}
+          EMBODIED_OPENVLA: ${{ steps.filter.outputs.embodied_openvla }}
+          EMBODIED_GR00T: ${{ steps.filter.outputs.embodied_gr00t }}
+          EMBODIED_DEXBOTIC: ${{ steps.filter.outputs.embodied_dexbotic }}
+          EMBODIED_STARVLA: ${{ steps.filter.outputs.embodied_starvla }}
+          EMBODIED_LINGBOT: ${{ steps.filter.outputs.embodied_lingbot }}
+          EMBODIED_EVO1: ${{ steps.filter.outputs.embodied_evo1 }}
+          EMBODIED_ABOT: ${{ steps.filter.outputs.embodied_abot }}
+          EMBODIED_MOLMOACT2: ${{ steps.filter.outputs.embodied_molmoact2 }}
+          EMBODIED_MLP_CNN: ${{ steps.filter.outputs.embodied_mlp_cnn }}
+          EMBODIED_SGLANG: ${{ steps.filter.outputs.embodied_sglang }}
+          EMBODIED_ASCEND: ${{ steps.filter.outputs.embodied_ascend }}
+
+          SCHEDULER_ALL: ${{ steps.filter.outputs.scheduler_all }}
+          SCHEDULER_AUTO_PLACEMENT: ${{ steps.filter.outputs.scheduler_auto_placement }}
+          SCHEDULER_DYNAMIC_SCHEDULER: ${{ steps.filter.outputs.scheduler_dynamic_scheduler }}
+          SCHEDULER_ELASTIC_SCALING: ${{ steps.filter.outputs.scheduler_elastic_scaling }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          force_all = os.environ.get("FORCE_ALL") == "true"
+
+          def flag(name: str) -> str:
+              return "true" if os.environ.get(name) == "true" else "false"
+
+          def any_flag(*names: str) -> str:
+              return "true" if any(os.environ.get(n) == "true" for n in names) else "false"
+
+          def suite_flag(name: str) -> str:
+              return "true" if force_all else flag(name)
+
+          def all_flag(name: str) -> str:
+              return "true" if force_all else flag(name)
+
+          suite_flags = {
+              "docker_filter": suite_flag("DOCKER_FILTER"),
+              "unit_test_filter": suite_flag("UNIT_TEST_FILTER"),
+              "agent_reason_filter": suite_flag("AGENT_REASON_FILTER"),
+              "embodied_filter": suite_flag("EMBODIED_FILTER"),
+              "sft_filter": suite_flag("SFT_FILTER"),
+              "offline_rl_filter": suite_flag("OFFLINE_RL_FILTER"),
+              "scheduler_test_filter": suite_flag("SCHEDULER_TEST_FILTER"),
+          }
+
+          payloads = {
+              "docker_filters": {
+                  "all": all_flag("DOCKER_ALL"),
+                  "reason": flag("DOCKER_REASON"),
+                  "maniskill_libero": flag("DOCKER_MANISKILL_LIBERO"),
+                  "openpi": flag("DOCKER_OPENPI"),
+                  "gr00t": flag("DOCKER_GR00T"),
+                  "fastwam": flag("DOCKER_FASTWAM"),
+                  "ascend": flag("DOCKER_ASCEND"),
+                  "opensora": flag("DOCKER_OPENSORA"),
+                  "wan": flag("DOCKER_WAN"),
+                  "franka": flag("DOCKER_FRANKA"),
+                  "supermimic": flag("DOCKER_SUPERMIMIC"),
+              },
+              "unit_filters": {
+                  "all": all_flag("UNIT_ALL"),
+                  "cpu": "true" if force_all else any_flag("UNIT_ALL", "UNIT_ACCEL", "UNIT_CPU_ONLY", "UNIT_OPENVLA", "UNIT_OPENVLAOFT"),
+                  "accel": flag("UNIT_ACCEL"),
+                  "openvla": flag("UNIT_OPENVLA"),
+                  "openvlaoft": flag("UNIT_OPENVLAOFT"),
+                  "ascend": flag("UNIT_ASCEND"),
+                  "package_build": flag("UNIT_PACKAGE_BUILD"),
+              },
+              "agent_filters": {
+                  "all": all_flag("AGENT_ALL"),
+                  "megatron": flag("AGENT_MEGATRON"),
+                  "fsdp": flag("AGENT_FSDP"),
+                  "vllm": flag("AGENT_VLLM"),
+                  "reasoning": flag("AGENT_REASONING"),
+                  "vlm": flag("AGENT_VLM"),
+                  "agent_common": flag("AGENT_COMMON"),
+                  "rstar2": flag("AGENT_RSTAR2"),
+                  "searchr1": flag("AGENT_SEARCHR1"),
+                  "wideseek": flag("AGENT_WIDESEEK"),
+                  "agentlightning": flag("AGENT_AGENTLIGHTNING"),
+                  "session_unit": flag("AGENT_SESSION_UNIT"),
+                  "mbridge_unit": flag("AGENT_MBRIDGE_UNIT"),
+              },
+              "sft_filters": {
+                  "all": all_flag("SFT_ALL"),
+                  "vla_common": flag("SFT_VLA_COMMON"),
+                  "openwam": flag("SFT_OPENWAM"),
+                  "fastwam": flag("SFT_FASTWAM"),
+                  "cosmos3": flag("SFT_COSMOS3"),
+                  "dreamzero": flag("SFT_DREAMZERO"),
+                  "openpi": flag("SFT_OPENPI"),
+                  "vlm": flag("SFT_VLM"),
+                  "reward_model": flag("SFT_REWARD_MODEL"),
+                  "ascend": flag("SFT_ASCEND"),
+              },
+              "embodied_filters": {
+                  "all": all_flag("EMBODIED_ALL"),
+                  "realworld": flag("EMBODIED_REALWORLD"),
+                  "d4rl": flag("EMBODIED_D4RL"),
+                  "supermimic": flag("EMBODIED_SUPERMIMIC"),
+                  "frankasim": flag("EMBODIED_FRANKASIM"),
+                  "genesis": flag("EMBODIED_GENESIS"),
+                  "mujoco_warp": flag("EMBODIED_MUJOCO_WARP"),
+                  "dexjoco": flag("EMBODIED_DEXJOCO"),
+                  "embodichain": flag("EMBODIED_EMBODICHAIN"),
+                  "behavior": flag("EMBODIED_BEHAVIOR"),
+                  "isaaclab": flag("EMBODIED_ISAACLAB"),
+                  "metaworld": flag("EMBODIED_METAWORLD"),
+                  "calvin": flag("EMBODIED_CALVIN"),
+                  "robocasa": flag("EMBODIED_ROBOCASA"),
+                  "roboverse": flag("EMBODIED_ROBOVERSE"),
+                  "robodojo": flag("EMBODIED_ROBODOJO"),
+                  "polaris": flag("EMBODIED_POLARIS"),
+                  "robolab": flag("EMBODIED_ROBOLAB"),
+                  "robotwin": flag("EMBODIED_ROBOTWIN"),
+                  "world_model": flag("EMBODIED_WORLD_MODEL"),
+                  "simple_psi0": flag("EMBODIED_SIMPLE_PSI0"),
+                  "reward_vlm": flag("EMBODIED_REWARD_VLM"),
+                  "maniskill_libero": flag("EMBODIED_MANISKILL_LIBERO"),
+                  "openpi": flag("EMBODIED_OPENPI"),
+                  "rlt": flag("EMBODIED_RLT"),
+                  "phyai": flag("EMBODIED_PHYAI"),
+                  "openvla": flag("EMBODIED_OPENVLA"),
+                  "gr00t": flag("EMBODIED_GR00T"),
+                  "dexbotic": flag("EMBODIED_DEXBOTIC"),
+                  "starvla": flag("EMBODIED_STARVLA"),
+                  "lingbot": flag("EMBODIED_LINGBOT"),
+                  "evo1": flag("EMBODIED_EVO1"),
+                  "abot": flag("EMBODIED_ABOT"),
+                  "molmoact2": flag("EMBODIED_MOLMOACT2"),
+                  "mlp_cnn": flag("EMBODIED_MLP_CNN"),
+                  "sglang": flag("EMBODIED_SGLANG"),
+                  "ascend": flag("EMBODIED_ASCEND"),
+              },
+              "scheduler_filters": {
+                  "all": all_flag("SCHEDULER_ALL"),
+                  "auto_placement": flag("SCHEDULER_AUTO_PLACEMENT"),
+                  "dynamic_scheduler": flag("SCHEDULER_DYNAMIC_SCHEDULER"),
+                  "elastic_scaling": flag("SCHEDULER_ELASTIC_SCALING"),
+              },
+          }
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              for key, val in suite_flags.items():
+                  fh.write(f"{key}={val}\n")
+              for key, mapping in payloads.items():
+                  encoded = json.dumps(mapping, separators=(",", ":"))
+                  active = [k for k, v in mapping.items() if v == "true"]
+                  print(f"{key}: active={active}")
+                  fh.write(f"{key}={encoded}\n")
+          PY
+
   # =============================================== filter coverage test ============================================
 
   filter-coverage-test:
     needs: [check-changes]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
       - name: Print files not covered by any CI filter
+        env:
+          CHANGED_FILES_JSON: ${{ needs.check-changes.outputs.all_changes_no_delete_filter_files }}
         run: |
           set -euo pipefail
+          python3 -c "import yaml" 2>/dev/null || pip install --quiet pyyaml
+          python3 - <<'PY'
+          import json, os, re, sys
+          from pathlib import Path
+          import yaml
 
-          json_input=$(cat << 'EOF'
-          {
-            "all": ${{ needs.check-changes.outputs.all_changes_no_delete_filter_files }},
-            "checked": ${{ needs.check-changes.outputs.checked_files_filter_files }}
-          }
-          EOF
-          )
+          doc = yaml.safe_load(Path(".github/workflows/ci-tests.yml").read_text(encoding="utf-8"))
+          steps = doc["jobs"]["check-changes"]["steps"]
+          filter_step = next(s for s in steps if s.get("id") == "filter")
+          raw = yaml.safe_load(filter_step["with"]["filters"])
 
-          missing=$(echo "$json_input" | jq -r '
-            def to_set:
-              reduce .[] as $x ({}; .[$x] = true);
+          def flatten(item):
+              if isinstance(item, str):
+                  return [item]
+              if isinstance(item, list):
+                  return [x for elem in item for x in flatten(elem)]
+              if isinstance(item, dict):
+                  return [x for val in item.values() for x in flatten(val)]
+              return []
 
-            .all as $all
-            | (.checked // []) as $chk
-            | $chk | to_set as $covered
-            | [
-                $all[]
-                | select((. as $p | ($covered[$p] // false)) | not)
-              ]
-          ')
+          def glob_to_regex(pat):
+              i, n, parts = 0, len(pat), ["^"]
+              while i < n:
+                  if pat[i : i + 3] == "**/":
+                      parts.append("(?:.*/)?"); i += 3
+                  elif pat[i : i + 2] == "**":
+                      parts.append(".*"); i += 2
+                  elif pat[i] == "*":
+                      parts.append("[^/]*"); i += 1
+                  elif pat[i] == "?":
+                      parts.append("[^/]"); i += 1
+                  else:
+                      parts.append(re.escape(pat[i])); i += 1
+              parts.append("$")
+              return re.compile("".join(parts))
 
-          if [ "$missing" != "[]" ]; then
-            echo "The following changed files are not covered by any CI filter:" >&2
-            echo "$missing" | jq -r '.[]' >&2
-            exit 1
-          fi
+          covered = [glob_to_regex(p) for p in flatten(raw["checked_files_filter"])]
+          changed = json.loads(os.environ.get("CHANGED_FILES_JSON") or "[]")
+          missing = [p for p in changed if not any(rx.match(p) for rx in covered)]
+          if missing:
+              print("The following changed files are not covered by any CI filter:", file=sys.stderr)
+              for path in missing:
+                  print(path, file=sys.stderr)
+              raise SystemExit(1)
+          PY
 
   # =============================================== docker tests ====================================================
 
@@ -364,6 +1313,8 @@ jobs:
     needs: [check-changes]
     if: needs.check-changes.outputs.docker_filter == 'true'
     uses: ./.github/workflows/docker-build.yml
+    with:
+      filters: ${{ needs.check-changes.outputs.docker_filters }}
 
   # =============================================== unit tests ====================================================
 
@@ -371,6 +1322,8 @@ jobs:
     needs: [check-changes]
     if: needs.check-changes.outputs.unit_test_filter == 'true'
     uses: ./.github/workflows/unit-tests.yml
+    with:
+      filters: ${{ needs.check-changes.outputs.unit_filters }}
 
   # =============================================== agent e2e tests ====================================================
 
@@ -378,6 +1331,8 @@ jobs:
     needs: [check-changes]
     if: needs.check-changes.outputs.agent_reason_filter == 'true'
     uses: ./.github/workflows/agent-e2e-tests.yml
+    with:
+      filters: ${{ needs.check-changes.outputs.agent_filters }}
 
   # =============================================== embodied e2e tests ====================================================
 
@@ -385,6 +1340,8 @@ jobs:
     needs: [check-changes]
     if: needs.check-changes.outputs.embodied_filter == 'true'
     uses: ./.github/workflows/embodied-e2e-tests.yml
+    with:
+      filters: ${{ needs.check-changes.outputs.embodied_filters }}
 
   # =============================================== sft e2e tests ====================================================
 
@@ -392,6 +1349,8 @@ jobs:
     needs: [check-changes]
     if: needs.check-changes.outputs.sft_filter == 'true'
     uses: ./.github/workflows/sft-e2e-tests.yml
+    with:
+      filters: ${{ needs.check-changes.outputs.sft_filters }}
 
   # =============================================== offline rl e2e tests ====================================================
 
@@ -406,6 +1365,8 @@ jobs:
     needs: [check-changes]
     if: needs.check-changes.outputs.scheduler_test_filter == 'true'
     uses: ./.github/workflows/scheduler-tests.yml
+    with:
+      filters: ${{ needs.check-changes.outputs.scheduler_filters }}
 
   # =============================================== finale ====================================================
 
