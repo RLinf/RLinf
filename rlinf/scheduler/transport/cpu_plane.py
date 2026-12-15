@@ -21,6 +21,7 @@ peers use persistent ``TCP_NODELAY`` streams.
 
 from __future__ import annotations
 
+import array
 import contextlib
 import fcntl
 import json
@@ -30,6 +31,7 @@ import queue
 import socket
 import struct
 import tempfile
+import termios
 import threading
 import time
 import uuid
@@ -660,6 +662,59 @@ class CPUTensorGroup:
         """Return whether ``peer_rank`` shares this process's IPC/net namespaces."""
         peer = self._peer_endpoints.get(peer_rank)
         return peer is not None and peer.get("host_id") == self._host_id
+
+    def get_ready_outgoing_socket(
+        self, dst_rank: int, channel_id: int
+    ) -> socket.socket | None:
+        """Return an already-connected outgoing socket for ``(dst_rank, channel_id)``."""
+        if not self.send_channels or self._is_aborted():
+            return None
+        ch = self.send_channels[channel_id % len(self.send_channels)]
+        key = (dst_rank, ch._channel_id, ch._role)
+        with self._lock:
+            if self._is_aborted() or key in self._failed_outgoing:
+                return None
+            return self._outgoing_conns.get(key)
+
+    def peek_incoming_inline_ready(
+        self,
+        src_rank: int,
+        channel_id: int,
+        magic: bytes,
+        max_bytes: int,
+    ) -> bool:
+        """Return ``True`` when a full inline frame starting with ``magic`` is buffered."""
+        if not self.recv_channels or self._is_aborted():
+            return False
+        ch = self.recv_channels[channel_id % len(self.recv_channels)]
+        key = (src_rank, ch._channel_id, ch._role)
+        with self._incoming_cond:
+            if self._is_aborted() or key in self._failed_incoming:
+                return False
+            sock = self._incoming_conns.get(key)
+        if sock is None:
+            return False
+        hdr_size = self._PACKET_HDR.size
+        need_peek = hdr_size + len(magic)
+        try:
+            fd = sock.fileno()
+            if fd < 0:
+                return False
+            avail = array.array("i", [0])
+            fcntl.ioctl(fd, termios.FIONREAD, avail)
+            if avail[0] < need_peek:
+                return False
+            peek = sock.recv(need_peek, socket.MSG_PEEK)
+            if len(peek) < need_peek:
+                return False
+            mode, _, _, nbytes, _ = self._PACKET_HDR.unpack_from(peek, 0)
+            if mode != self._MODE_INLINE or nbytes > max_bytes:
+                return False
+            if peek[hdr_size:] != magic:
+                return False
+            return avail[0] >= hdr_size + nbytes
+        except OSError:
+            return False
 
     def register_incoming_socket_callback(
         self,

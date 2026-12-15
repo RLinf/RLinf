@@ -1201,7 +1201,8 @@ class HTTPServer:
                     if cancelled.is_set() or send_failed or self._closed:
                         return
                     try:
-                        await asyncio.to_thread(conn.send, reply)
+                        if not conn.try_send_inline(reply):
+                            await asyncio.to_thread(conn.send, reply)
                     except (EOFError, ConnectionError, OSError, TransportError):
                         send_failed = True
                         peer_dead = True
@@ -1240,9 +1241,21 @@ class HTTPServer:
                 await _send_conn_reply(reply, req_id)
 
             try:
+                inline_streak = 0
                 while not send_failed:
-                    await _wait_next_recv_readable()
-                    req = await asyncio.to_thread(conn.recv)
+                    if conn.peek_next_recv_inline_ready():
+                        req = conn.recv()
+                        inline_streak += 1
+                        if inline_streak >= 16:
+                            inline_streak = 0
+                            await asyncio.sleep(0)
+                    else:
+                        inline_streak = 0
+                        await _wait_next_recv_readable()
+                        if conn.peek_next_recv_inline_ready():
+                            req = conn.recv()
+                        else:
+                            req = await asyncio.to_thread(conn.recv)
                     if not isinstance(req, dict) or req.get("__close__"):
                         break
                     task = asyncio.create_task(_handle_conn_req(req))
@@ -2494,9 +2507,21 @@ class HTTPClient:
 
     async def _run_conn_reader(self, conn: Any) -> None:
         try:
+            inline_streak = 0
             while True:
-                await self._wait_conn_readable(conn)
-                reply = await asyncio.to_thread(conn.recv)
+                if conn.peek_next_recv_inline_ready():
+                    reply = conn.recv()
+                    inline_streak += 1
+                    if inline_streak >= 16:
+                        inline_streak = 0
+                        await asyncio.sleep(0)
+                else:
+                    inline_streak = 0
+                    await self._wait_conn_readable(conn)
+                    if conn.peek_next_recv_inline_ready():
+                        reply = conn.recv()
+                    else:
+                        reply = await asyncio.to_thread(conn.recv)
                 req_id = reply.get("__id__") if isinstance(reply, dict) else None
                 if req_id is not None:
                     fut = self._conn_pending.pop(int(req_id), None)
@@ -2686,14 +2711,15 @@ class HTTPClient:
                         conn = await self._open_connection()
                     self._conn_pending[req_id] = fut
                     try:
-                        send_coro = asyncio.to_thread(conn.send, envelope)
-                        if deadline is not None:
-                            await asyncio.wait_for(
-                                send_coro,
-                                timeout=max(0.001, deadline - time.monotonic()),
-                            )
-                        else:
-                            await send_coro
+                        if not conn.try_send_inline(envelope):
+                            send_coro = asyncio.to_thread(conn.send, envelope)
+                            if deadline is not None:
+                                await asyncio.wait_for(
+                                    send_coro,
+                                    timeout=max(0.001, deadline - time.monotonic()),
+                                )
+                            else:
+                                await send_coro
                     except BaseException:
                         self._conn_pending.pop(req_id, None)
                         await self._reset_broken_connection()

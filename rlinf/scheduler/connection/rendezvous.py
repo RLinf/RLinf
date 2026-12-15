@@ -381,9 +381,6 @@ class ClusterRendezvous:
             barrier_count = self._conn_manager.get_connection_barrier_count(
                 spec.name, barrier_epoch
             )
-            barrier_deadline = (
-                time.monotonic() + Cluster.GROUP_RENDEZVOUS_CONNECT_TIMEOUT_S
-            )
             count = 0
             while barrier_count < spec.world_size:
                 if abort_event is not None and abort_event.is_set():
@@ -393,13 +390,6 @@ class ClusterRendezvous:
                         worker_addresses,
                         on_stale_reset,
                         abort_event=abort_event,
-                    )
-                if time.monotonic() > barrier_deadline:
-                    on_stale_reset()
-                    self.advance_epoch(spec.name, expected_epoch=barrier_epoch)
-                    raise TransportError(
-                        f"Timed out waiting for reconnect barrier of connection {spec.name} "
-                        f"at epoch {barrier_epoch} ({barrier_count}/{spec.world_size} joined)"
                     )
                 time.sleep(0.001)
                 barrier_count = self._conn_manager.get_connection_barrier_count(
@@ -499,6 +489,7 @@ class ClusterRendezvous:
         connect_timeout: timedelta,
         *,
         abort_event: Optional[threading.Event] = None,
+        on_wait_slice: Optional[Callable[[], None]] = None,
     ) -> dist.Store:
         """Connect non-master ``TCPStore`` and synchronize all ranks outside local locks."""
         if abort_event is not None and abort_event.is_set():
@@ -533,6 +524,8 @@ class ClusterRendezvous:
                     )
                     break
                 except Exception:
+                    if on_wait_slice is not None:
+                        on_wait_slice()
                     if abort_event is not None and abort_event.is_set():
                         raise TransportError(
                             f"Connection {spec.name} aborted during TCPStore connect."
@@ -561,6 +554,8 @@ class ClusterRendezvous:
                 store.wait(["__rlinf_init_ready__"], slice_timeout)
                 return store
             except dist.DistStoreError:
+                if on_wait_slice is not None:
+                    on_wait_slice()
                 if abort_event is not None and abort_event.is_set():
                     raise TransportError(
                         f"Connection {spec.name} aborted while waiting for TCPStore barrier."

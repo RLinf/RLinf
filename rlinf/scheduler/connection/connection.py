@@ -25,6 +25,7 @@ from __future__ import annotations
 import itertools
 import logging
 import math
+import select
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -516,6 +517,7 @@ class Connection:
         self._diff_dev_broadcast_sub_connections: dict[int, tuple[Connection, int]] = {}
 
         self._send_comm_id_iter = itertools.count()
+        self._next_send_comm_id: int = 0
         self._recv_comm_id_iter = itertools.count()
         self._next_recv_comm_id: int = 0
         self._broadcast_comm_id_iter = itertools.count()
@@ -1068,6 +1070,15 @@ class Connection:
                     master_port=master_port,
                     connect_timeout=connect_timeout,
                     abort_event=self._aborted_event,
+                    on_wait_slice=lambda: (
+                        self._rendezvous.raise_if_rendezvous_should_abort(
+                            spec,
+                            barrier_epoch,
+                            self._worker_addresses,
+                            self._clear_local_state,
+                            abort_event=self._aborted_event,
+                        )
+                    ),
                 )
                 transport.init(
                     store=store,
@@ -2376,6 +2387,7 @@ class Connection:
             has_accel_payload = bool(presplit[2])
 
         send_comm_id = next(self._send_comm_id_iter)
+        self._next_send_comm_id = send_comm_id + 1
 
         if not self._start_work_queues:
             if async_op:
@@ -2431,6 +2443,47 @@ class Connection:
         send_work(None)
         send_work.wait()
         return None
+
+    def try_send_inline(self, obj: Any, *, max_bytes: int = 32768) -> bool:
+        """Send a small tensor-free payload inline without blocking when the socket is ready."""
+        if (
+            self._start_work_queues
+            or self._require_delivery_ack
+            or self._net_emu_manager is not None
+            or self._transport is None
+            or isinstance(obj, torch.Tensor)
+        ):
+            return False
+        skeleton, cpu_tensors, accel_tensors = self._wire_codec.split_payload(
+            obj,
+            small_accel_inline_bytes=self._small_accel_inline_bytes,
+            allow_pickle_leaf=self._allow_pickle,
+            require_contiguous=self._require_contiguous,
+        )
+        if cpu_tensors or accel_tensors or len(skeleton) > max_bytes:
+            return False
+        channel_id = self._next_send_comm_id % Connection.POOL_SIZE
+        sock = self._transport.get_ready_send_socket(channel_id)
+        if sock is None:
+            return False
+        try:
+            if not select.select([], [sock], [], 0.0)[1]:
+                return False
+        except OSError:
+            return False
+        send_comm_id = next(self._send_comm_id_iter)
+        self._next_send_comm_id = send_comm_id + 1
+        self._transport.send_bytes(skeleton, channel_id=channel_id, sync_ack=False)
+        return True
+
+    def peek_next_recv_inline_ready(self, *, max_bytes: int = 32768) -> bool:
+        """Return ``True`` when the next incoming frame is a buffered small tensor-free skeleton."""
+        if self._start_work_queues or self._transport is None:
+            return False
+        channel_id = self._next_recv_comm_id % Connection.POOL_SIZE
+        return self._transport.peek_recv_inline_ready(
+            channel_id, self._wire_codec._SPLIT_MAGIC, max_bytes
+        )
 
     def register_next_recv_socket_callback(
         self, callback: Callable[[Any | None], None]
@@ -2502,6 +2555,7 @@ class Connection:
             raise TypeError(f"send_tensor expects a torch.Tensor, got {type(tensor)}.")
         self._check_contiguous([tensor])
         send_comm_id = next(self._send_comm_id_iter)
+        self._next_send_comm_id = send_comm_id + 1
 
         if not self._start_work_queues:
             if async_op:
@@ -2657,6 +2711,19 @@ class Connection:
                 allow_pickle_leaf=self._allow_pickle,
                 require_contiguous=self._require_contiguous,
             )
+        if (
+            not cpu_tensors
+            and not accel_tensors
+            and piggyback_payload is None
+            and self._net_emu_manager is None
+        ):
+            transport = self._get_ready_transport()
+            transport.send_bytes(
+                skeleton,
+                channel_id=comm_id % Connection.POOL_SIZE,
+                sync_ack=self._require_delivery_ack,
+            )
+            return
         wire_cpu, compression_meta, leases = self._compress_cpu_tensors(cpu_tensors)
         try:
             if self._net_emu_manager is not None:
@@ -2709,7 +2776,16 @@ class Connection:
         options: Optional[ConnectionOptions] = None,
     ) -> Any:
         self._ensure_initialized(options=options)
-        header = self._recv_meta_bytes(comm_id)
+        transport = self._get_ready_transport()
+        raw_meta = transport.recv_bytes(channel_id=comm_id % Connection.POOL_SIZE)
+        if len(raw_meta) >= 4 and raw_meta[:4] == self._wire_codec._SPLIT_MAGIC:
+            return self._wire_codec.reassemble_payload(
+                raw_meta,
+                [],
+                [],
+                allow_pickle_leaf=self._allow_pickle,
+            )
+        header = self._decode_meta(raw_meta)
         tag = header["t"]
         has_pb = "pb" in header
         pb = header.get("pb")

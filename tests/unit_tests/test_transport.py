@@ -3667,3 +3667,96 @@ def test_binary_frame_codec_fast_path_bigint_and_marker_roundtrip():
     )
     with pytest.raises(TypeError, match="64-bit"):
         codec.encode({big: "rejected_in_frame"})
+
+
+def test_http_inline_fast_path_and_mixed_tensor_roundtrip():
+    """Default auto HTTPClient handles interleaved inline scalar and tensor RPCs cleanly."""
+
+    async def _run():
+        srv = HTTPServer()
+
+        @srv.post("/scalar")
+        async def handle_scalar(data):
+            return {"i": data["i"], "echo": data["msg"]}
+
+        @srv.post("/tensor")
+        async def handle_tensor(data):
+            return {
+                "i": data["i"],
+                "sum": int(data["t"].sum().item()),
+                "t": data["t"] + 1,
+            }
+
+        async with srv:
+            async with HTTPClient(srv.url) as cli:
+                # Warm up the auto-upgraded Connection so inline fast path is active.
+                assert await cli.post("/scalar", {"i": -1, "msg": "warmup"}) == {
+                    "i": -1,
+                    "echo": "warmup",
+                }
+                tasks = []
+                for i in range(64):
+                    if i % 8 == 0:
+                        t = torch.arange(i, i + 16, dtype=torch.int64)
+                        tasks.append(cli.post("/tensor", {"i": i, "t": t}))
+                    else:
+                        tasks.append(cli.post("/scalar", {"i": i, "msg": f"m-{i}"}))
+                replies = await asyncio.gather(*tasks)
+                for i, rep in enumerate(replies):
+                    assert rep["i"] == i
+                    if i % 8 == 0:
+                        expected = torch.arange(i, i + 16, dtype=torch.int64)
+                        assert rep["sum"] == int(expected.sum().item())
+                        assert torch.equal(rep["t"], expected + 1)
+                    else:
+                        assert rep["echo"] == f"m-{i}"
+
+    asyncio.run(_run())
+
+
+def test_connect_store_invokes_on_wait_slice_abort():
+    """ClusterRendezvous.connect_store checks on_wait_slice on each 500 ms wait slice."""
+    import time
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from rlinf.scheduler.connection import ClusterRendezvous, ConnectionSpec, PeerSpec
+    from rlinf.scheduler.transport import TransportError
+
+    store = dist.TCPStore(
+        host_name="127.0.0.1",
+        port=0,
+        world_size=2,
+        is_master=True,
+        timeout=timedelta(seconds=10),
+        wait_for_workers=False,
+    )
+    spec = ConnectionSpec(
+        name="cg-test-abort-slice",
+        peers=(
+            PeerSpec(rank=0, name="w0", ip="127.0.0.1"),
+            PeerSpec(rank=1, name="w1", ip="127.0.0.1"),
+        ),
+        master_addr="127.0.0.1",
+        master_port=store.port,
+    )
+    calls = 0
+
+    def _abort_on_first_slice() -> None:
+        nonlocal calls
+        calls += 1
+        raise TransportError("aborted on slice")
+
+    t0 = time.monotonic()
+    with pytest.raises(TransportError, match="aborted on slice"):
+        ClusterRendezvous.connect_store(
+            spec=spec,
+            store=store,
+            master_port=store.port,
+            connect_timeout=timedelta(seconds=30),
+            on_wait_slice=_abort_on_first_slice,
+        )
+    elapsed = time.monotonic() - t0
+    assert calls == 1
+    assert elapsed < 5.0

@@ -409,6 +409,22 @@ class Transport:
                 f"Transport {self._group_name} was aborted during send_reply_bytes: {self._abort_reason}"
             )
 
+    def get_ready_send_socket(self, channel_id: int) -> Any | None:
+        """Return an already-connected outgoing socket for ``channel_id``, if any."""
+        if self._cpu_plane is None:
+            return None
+        return self._cpu_plane.get_ready_outgoing_socket(self._peer_rank, channel_id)
+
+    def peek_recv_inline_ready(
+        self, channel_id: int, magic: bytes, max_bytes: int
+    ) -> bool:
+        """Return ``True`` when a complete inline frame starting with ``magic`` is buffered."""
+        if self._cpu_plane is None:
+            return False
+        return self._cpu_plane.peek_incoming_inline_ready(
+            self._peer_rank, channel_id, magic, max_bytes
+        )
+
     def register_recv_socket_callback(
         self,
         channel_id: int,
